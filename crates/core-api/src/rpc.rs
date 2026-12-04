@@ -1,0 +1,603 @@
+//! API requests from paired devices, carried inside an encrypted [`Session`].
+//!
+//! Every session message is `kind(1) || request id(4, big-endian) || payload`, with a payload of at
+//! most [`MAX_CHUNK_LEN`] bytes:
+//!
+//! | Kind | Name | Payload |
+//! |---|---|---|
+//! | 1 | head | JSON: [`RequestHead`] from the device, [`ResponseHead`] from the daemon |
+//! | 2 | body | the next raw bytes of the body |
+//! | 3 | end | empty: the message is complete |
+//! | 4 | reset | empty: the message ends here and is incomplete |
+//!
+//! A request or response is one head, any number of bodies, and an end. Frames of different requests
+//! may be interleaved, so one slow answer does not hold up the others, and an answer is sent while it
+//! is being produced, which is how chat streams. Only an end means that a response is complete.
+//!
+//! The device numbers its requests in increasing order and never uses a number twice. A reset from the
+//! device cancels a request; parts of its answer may still arrive. Request bodies are always JSON.
+//!
+//! Being inside a session is what authorises a request: the handshake proved which paired device it is
+//! from, and the session stops working when that device is revoked. Loopback checks (`Host`, `Origin`,
+//! bearer token) therefore do not apply. What can be requested is limited by [`crate::remote_app`] and
+//! [`to_http`] instead.
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    panic::AssertUnwindSafe,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use axum::{
+    body::Body,
+    http::{header, HeaderValue, Method, Request, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    Router,
+};
+use core_e2ee::{Event, RevocationToken, Session};
+use futures_util::{
+    stream::{SplitSink, SplitStream},
+    FutureExt, SinkExt, StreamExt,
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+    task::{AbortHandle, JoinSet},
+    time::{interval_at, timeout, Instant},
+};
+use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
+use tracing::debug;
+
+use crate::{
+    auth::RemoteDevice,
+    devices::device_uuid,
+    error::ApiError,
+    relay::{Ws, PING_EVERY, SILENCE_LIMIT},
+    MAX_BODY_BYTES,
+};
+
+/// Largest payload of one message. Leaves ample room in a 64 KiB frame.
+pub const MAX_CHUNK_LEN: usize = 48 * 1024;
+const PREFIX_LEN: usize = 5;
+const _: () = assert!(PREFIX_LEN + MAX_CHUNK_LEN <= core_e2ee::MAX_PLAINTEXT_LEN);
+
+/// Requests a device may have in progress at once. Further ones are answered with 429.
+pub const MAX_CONCURRENT_REQUESTS: usize = 16;
+/// Answers being sent at once, refusals included. A device that exceeds this is disconnected.
+const MAX_ANSWERS: usize = 4 * MAX_CONCURRENT_REQUESTS;
+/// Messages waiting to be encrypted and sent. Producers wait when it is full.
+const QUEUE_LEN: usize = 8;
+const MAX_PATH_LEN: usize = 8 * 1024;
+const API_PREFIX: &str = "/api/v1/";
+
+/// How long running requests may take to finish after the device has closed its side.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+/// Longest time one frame may take to leave.
+const WRITE_LIMIT: Duration = Duration::from_secs(90);
+/// How long to wait for the relay to hang up after our close, so that it is not lost in a reset.
+const LINGER: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    Head = 1,
+    Body = 2,
+    End = 3,
+    Reset = 4,
+}
+
+/// One session message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame<'a> {
+    pub kind: Kind,
+    pub id: u32,
+    pub payload: &'a [u8],
+}
+
+impl<'a> Frame<'a> {
+    pub fn new(kind: Kind, id: u32, payload: &'a [u8]) -> Self {
+        debug_assert!(payload.len() <= MAX_CHUNK_LEN);
+        Self { kind, id, payload }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut message = Vec::with_capacity(PREFIX_LEN + self.payload.len());
+        message.push(self.kind as u8);
+        message.extend(self.id.to_be_bytes());
+        message.extend(self.payload);
+        message
+    }
+
+    /// `None` if the message is not exactly of the specified form.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let (prefix, payload) = message.split_first_chunk::<PREFIX_LEN>()?;
+        let [kind, id @ ..] = *prefix;
+        let kind = match kind {
+            1 => Kind::Head,
+            2 => Kind::Body,
+            3 => Kind::End,
+            4 => Kind::Reset,
+            _ => return None,
+        };
+        let max_len = match kind {
+            Kind::Head | Kind::Body => MAX_CHUNK_LEN,
+            Kind::End | Kind::Reset => 0,
+        };
+        (payload.len() <= max_len).then_some(Self {
+            kind,
+            id: u32::from_be_bytes(id),
+            payload,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestHead {
+    /// `GET`, `POST` or `PUT`.
+    pub method: String,
+    /// Path below `/api/v1/`, with an optional query.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseHead {
+    pub status: u16,
+    pub content_type: Option<String>,
+}
+
+/// Turns a request into what the API router takes, or refuses it.
+///
+/// The router matches paths literally. Escapes, dots and empty segments have no use in this API, so
+/// they are refused rather than relied on to be interpreted the same way everywhere.
+fn to_http(head: &RequestHead, body: Vec<u8>) -> Result<Request<Body>, ApiError> {
+    let method = match head.method.as_str() {
+        "GET" => Method::GET,
+        "POST" => Method::POST,
+        "PUT" => Method::PUT,
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "Only GET, POST and PUT are available.",
+            ))
+        }
+    };
+    let (path, query) = head.path.split_once('?').unwrap_or((&head.path, ""));
+    let path_ok = path.strip_prefix(API_PREFIX).is_some_and(|rest| {
+        rest.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    });
+    let query_ok = query.bytes().all(|b| b.is_ascii_graphic() && b != b'#');
+    if !path_ok || !query_ok || head.path.len() > MAX_PATH_LEN {
+        return Err(ApiError::not_found("endpoint"));
+    }
+    let uri: Uri = head
+        .path
+        .parse()
+        .map_err(|_| ApiError::not_found("endpoint"))?;
+    let has_body = !body.is_empty();
+    let mut request = Request::new(Body::from(body));
+    *request.method_mut() = method;
+    *request.uri_mut() = uri;
+    if has_body {
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    Ok(request)
+}
+
+/// Why a connection ended without a clean close.
+#[derive(Debug, thiserror::Error)]
+enum Broken {
+    /// The device did not follow the rules above.
+    #[error("{0}")]
+    Protocol(&'static str),
+    #[error(transparent)]
+    Session(#[from] core_e2ee::Error),
+    #[error("the relay went silent")]
+    Silent,
+}
+
+struct Incoming {
+    head: RequestHead,
+    body: Vec<u8>,
+    slot: OwnedSemaphorePermit,
+}
+
+enum Progress {
+    Receiving(Incoming),
+    Answering(AbortHandle),
+}
+
+/// Requests of one connection. Dropping it stops those that are still running.
+struct Requests {
+    api: Router,
+    device: RevocationToken,
+    out: mpsc::Sender<Vec<u8>>,
+    slots: Arc<Semaphore>,
+    answers: JoinSet<()>,
+    open: HashMap<u32, Progress>,
+    last_id: Option<u32>,
+}
+
+impl Requests {
+    fn new(api: Router, device: RevocationToken, out: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            api,
+            device,
+            out,
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            answers: JoinSet::new(),
+            open: HashMap::new(),
+            last_id: None,
+        }
+    }
+
+    /// Never waits, so that resets and the end of the connection are always noticed.
+    fn handle(&mut self, message: &[u8]) -> Result<(), Broken> {
+        let Frame { kind, id, payload } =
+            Frame::decode(message).ok_or(Broken::Protocol("malformed message"))?;
+        if kind == Kind::Head {
+            return self.begin(id, payload);
+        }
+        if self.last_id.is_none_or(|last| id > last) {
+            return Err(Broken::Protocol("message for a request that never began"));
+        }
+        // Not open any more: answered early or finished, while the device was still sending.
+        let Some(progress) = self.open.remove(&id) else {
+            return Ok(());
+        };
+        match (kind, progress) {
+            (Kind::Reset, Progress::Answering(answer)) => answer.abort(),
+            (Kind::Reset, Progress::Receiving(_)) => {}
+            (_, Progress::Answering(_)) => {
+                return Err(Broken::Protocol("message after the end of a request"))
+            }
+            (Kind::End, Progress::Receiving(request)) => self.dispatch(id, request),
+            (_, Progress::Receiving(mut request)) => {
+                if request.body.len() + payload.len() > MAX_BODY_BYTES {
+                    let refusal = ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "invalid_request",
+                        "The request body is too large.",
+                    );
+                    self.refuse(id, refusal);
+                } else {
+                    request.body.extend(payload);
+                    self.open.insert(id, Progress::Receiving(request));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, id: u32, head: &[u8]) -> Result<(), Broken> {
+        if self.last_id.is_some_and(|last| id <= last) {
+            return Err(Broken::Protocol("request numbers must increase"));
+        }
+        self.last_id = Some(id);
+        while self.answers.try_join_next().is_some() {}
+        self.open.retain(|_, progress| match progress {
+            Progress::Receiving(_) => true,
+            Progress::Answering(answer) => !answer.is_finished(),
+        });
+        if self.answers.len() >= MAX_ANSWERS {
+            return Err(Broken::Protocol("too many unread answers"));
+        }
+        let Ok(head) = serde_json::from_slice(head) else {
+            self.refuse(id, ApiError::invalid("malformed request head"));
+            return Ok(());
+        };
+        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
+            let refusal = ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "Too many requests at once.",
+            );
+            self.refuse(id, refusal);
+            return Ok(());
+        };
+        let request = Incoming {
+            head,
+            body: Vec::new(),
+            slot,
+        };
+        self.open.insert(id, Progress::Receiving(request));
+        Ok(())
+    }
+
+    fn dispatch(&mut self, id: u32, request: Incoming) {
+        let Incoming { head, body, slot } = request;
+        let mut request = match to_http(&head, body) {
+            Ok(request) => request,
+            Err(refusal) => return self.refuse(id, refusal),
+        };
+        let (api, device) = (self.api.clone(), self.device.clone());
+        let caller = RemoteDevice(device_uuid(&device.device_id()));
+        request.extensions_mut().insert(caller);
+        let response = async move {
+            // Checked again because this may run a moment after the request was decrypted.
+            if device.is_revoked() {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            match api.oneshot(request).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            }
+        };
+        let answer = self.answer(id, Some(slot), response);
+        self.open.insert(id, Progress::Answering(answer));
+    }
+
+    /// The request counts as over, so whatever the device still sends for it is ignored.
+    fn refuse(&mut self, id: u32, refusal: ApiError) {
+        self.answer(id, None, std::future::ready(refusal.into_response()));
+    }
+
+    fn answer(
+        &mut self,
+        id: u32,
+        slot: Option<OwnedSemaphorePermit>,
+        response: impl Future<Output = Response> + Send + 'static,
+    ) -> AbortHandle {
+        let out = self.out.clone();
+        self.answers.spawn(async move {
+            let sent = AssertUnwindSafe(send_response(id, response, &out))
+                .catch_unwind()
+                .await;
+            let last = match sent {
+                Ok(Ok(())) => Kind::End,
+                Ok(Err(())) | Err(_) => Kind::Reset,
+            };
+            // Before the device learns that it may start another request.
+            drop(slot);
+            let _ = out.send(Frame::new(last, id, &[]).encode()).await;
+        })
+    }
+
+    /// Gives running requests a moment to finish.
+    async fn drain(&mut self) {
+        self.open.clear();
+        let finished = async { while self.answers.join_next().await.is_some() {} };
+        let _ = timeout(DRAIN_LIMIT, finished).await;
+    }
+}
+
+/// Sends everything but the final frame. Fails if the response breaks off.
+async fn send_response(
+    id: u32,
+    response: impl Future<Output = Response>,
+    out: &mpsc::Sender<Vec<u8>>,
+) -> Result<(), ()> {
+    let send = |kind, payload: &[u8]| {
+        let message = Frame::new(kind, id, payload).encode();
+        async { out.send(message).await.map_err(|_| ()) }
+    };
+    let (parts, body) = response.await.into_parts();
+    let head = ResponseHead {
+        status: parts.status.as_u16(),
+        content_type: parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    };
+    let head = serde_json::to_vec(&head).map_err(|_| ())?;
+    send(Kind::Head, &head).await?;
+    let mut body = body.into_data_stream();
+    while let Some(data) = body.next().await {
+        for chunk in data.map_err(|_| ())?.chunks(MAX_CHUNK_LEN) {
+            send(Kind::Body, chunk).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Serves requests until the device closes, the connection breaks or `stop` resolves.
+///
+/// The caller must drop this future as soon as the device is revoked. Reading and writing run
+/// independently: if one waited for the other, two sides sending at full speed could block each other.
+pub(crate) async fn serve(
+    ws: Ws,
+    session: Session,
+    api: Router,
+    device: RevocationToken,
+    now: impl Fn() -> u64,
+    stop: impl Future<Output = ()>,
+) {
+    let (mut sink, mut stream) = ws.split();
+    let session = Mutex::new(session);
+    let (out, queue) = mpsc::channel(QUEUE_LEN);
+    let requests = Requests::new(api, device, out);
+    {
+        let mut write = std::pin::pin!(write_frames(&mut sink, &session, queue, now));
+        let read = async {
+            tokio::select! {
+                // Drops the requests and with them the last senders, so the writer then closes.
+                () = stop => Ok(()),
+                ended = read_frames(&mut stream, &session, requests) => ended,
+            }
+        };
+        let written = tokio::select! {
+            ended = read => match ended {
+                Ok(()) => timeout(DRAIN_LIMIT, write).await.unwrap_or(Err(())),
+                Err(reason) => {
+                    debug!(%reason, "remote connection dropped");
+                    return;
+                }
+            },
+            written = &mut write => written,
+        };
+        if written.is_err() {
+            return;
+        }
+    }
+    let _ = timeout(LINGER, async {
+        while let Some(Ok(_)) = stream.next().await {}
+    })
+    .await;
+}
+
+fn lock(session: &Mutex<Session>) -> MutexGuard<'_, Session> {
+    session.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Returns `Ok` once the device has closed its side and its requests are done.
+async fn read_frames(
+    stream: &mut SplitStream<Ws>,
+    session: &Mutex<Session>,
+    mut requests: Requests,
+) -> Result<(), Broken> {
+    loop {
+        let received = timeout(SILENCE_LIMIT, stream.next())
+            .await
+            .map_err(|_| Broken::Silent)?;
+        let frame = match received {
+            Some(Ok(Message::Binary(frame))) => frame,
+            Some(Ok(Message::Text(_))) => return Err(Broken::Protocol("text message")),
+            Some(Ok(_)) => continue,
+            // The close was not seen yet, so this reports a truncated stream.
+            Some(Err(_)) | None => return Ok(lock(session).on_transport_eof()?),
+        };
+        let event = lock(session).open(&frame)?;
+        match event {
+            Event::Data(message) => requests.handle(&message)?,
+            Event::Close => {
+                requests.drain().await;
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Encrypts and sends what is queued, then the encrypted close once no sender is left.
+async fn write_frames(
+    sink: &mut SplitSink<Ws, Message>,
+    session: &Mutex<Session>,
+    mut queue: mpsc::Receiver<Vec<u8>>,
+    now: impl Fn() -> u64,
+) -> Result<(), ()> {
+    let mut ping = interval_at(Instant::now() + PING_EVERY, PING_EVERY);
+    loop {
+        let message = tokio::select! {
+            message = queue.recv() => message,
+            _ = ping.tick() => {
+                send(sink, Message::Ping(Vec::new())).await?;
+                continue;
+            }
+        };
+        // Sealed in the order of sending, as the peer insists on consecutive sequence numbers.
+        let frame = match &message {
+            Some(message) => lock(session).seal(message, now()),
+            None => lock(session).close(now()),
+        };
+        send(sink, Message::Binary(frame.map_err(|_| ())?)).await?;
+        if message.is_none() {
+            return send(sink, Message::Close(None)).await;
+        }
+    }
+}
+
+async fn send(sink: &mut SplitSink<Ws, Message>, message: Message) -> Result<(), ()> {
+    match timeout(WRITE_LIMIT, sink.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(method: &str, path: &str) -> Option<StatusCode> {
+        let head = RequestHead {
+            method: method.to_owned(),
+            path: path.to_owned(),
+        };
+        let refused = to_http(&head, Vec::new()).err()?;
+        Some(refused.into_response().status())
+    }
+
+    #[test]
+    fn wire_format_is_frozen() {
+        let frame = Frame::new(Kind::Body, 0x0102_0304, b"xy");
+        assert_eq!(frame.encode(), [2, 1, 2, 3, 4, b'x', b'y']);
+        assert_eq!(Frame::decode(&frame.encode()), Some(frame));
+        assert_eq!(Frame::new(Kind::Head, 0, b"").encode()[0], 1);
+        assert_eq!(Frame::new(Kind::End, 0, b"").encode(), [3, 0, 0, 0, 0]);
+        assert_eq!(Frame::new(Kind::Reset, 0, b"").encode()[0], 4);
+    }
+
+    #[test]
+    fn malformed_messages_are_refused() {
+        let mut oversized = vec![2, 0, 0, 0, 0];
+        oversized.resize(PREFIX_LEN + MAX_CHUNK_LEN, 0);
+        assert!(Frame::decode(&oversized).is_some());
+        oversized.push(0);
+        for message in [
+            &[][..],
+            &[1, 0, 0, 0],
+            &[0, 0, 0, 0, 0],
+            &[5, 0, 0, 0, 0],
+            &[3, 0, 0, 0, 0, 0],
+            &[4, 0, 0, 0, 0, 0],
+            &oversized,
+        ] {
+            assert_eq!(Frame::decode(message), None);
+        }
+    }
+
+    #[test]
+    fn only_plain_api_paths_and_known_methods_pass() {
+        for path in [
+            "/api/v1/tasks",
+            "/api/v1/tasks?limit=5&status=open",
+            "/api/v1/memory?q=a%20b",
+            "/api/v1/devices/0b9c8f0e-0000-4000-8000-000000000000/revoke",
+        ] {
+            assert_eq!(refusal("GET", path), None, "{path}");
+        }
+        for path in [
+            "",
+            "/",
+            "/index.html",
+            "/api/v1",
+            "/api/v1/",
+            "/api/v2/tasks",
+            "/API/v1/tasks",
+            "api/v1/tasks",
+            "//api/v1/tasks",
+            "/api/v1//tasks",
+            "/api/v1/tasks/",
+            "/api/v1/../v1/tasks",
+            "/api/v1/./tasks",
+            "/api/v1/%2e%2e/tasks",
+            "/api/v1/tasks#x",
+            "/api/v1/tasks?a=b#x",
+            "/api/v1/tasks?a b",
+            "/api/v1/tasks\r\nhost: x",
+            "http://localhost/api/v1/tasks",
+        ] {
+            assert_eq!(refusal("GET", path), Some(StatusCode::NOT_FOUND), "{path}");
+        }
+        let long = format!("/api/v1/tasks?q={}", "x".repeat(MAX_PATH_LEN));
+        assert_eq!(refusal("GET", &long), Some(StatusCode::NOT_FOUND));
+        for method in ["", "get", "DELETE", "PATCH", "CONNECT", "OPTIONS", "HEAD"] {
+            assert_eq!(
+                refusal(method, "/api/v1/tasks"),
+                Some(StatusCode::METHOD_NOT_ALLOWED),
+                "{method}"
+            );
+        }
+    }
+}

@@ -22,9 +22,9 @@ Today you have to choose between cloud AI assistants that want your entire priva
 
 | Release | Status | Theme & Capabilities |
 |---|---|---|
-| **v0.1** | *In Progress* (`core-e2ee`, `relayd`, `core-types`, `core-store`, `core-router` merged — 134 tests green; `core-api` + `daemon` + `apps/web` PWA in flight) | **Private Brain + Zero-VPS E2EE Remote Connect** — `core-e2ee` (Hybrid PQ + SPAKE2 + QR) + `relayd` + local `EvilRelay` adversarial test gate, encrypted SQLite FTS5 store, decoupled Privacy Engine, direct local/cloud Router with inline consent, embedded Web PWA. *100% locally testable without a phone or VPS.* |
-| **v0.2** | *Planned* | **Always-On Ears, Proactive Pulse & PC Context** — CPU ONNX Silero VAD + Parakeet TDT/Nemotron speech, 3-stage ephemeral-to-consolidated memory, deduplicated Heartbeat + redacted push, PC Companion activity & quick-capture. |
-| **v0.3** | *Planned* | **Life Context & Approval-Gated Actions** — Native IMAP/JMAP, CalDAV, SimpleFIN/CSV, Health webhook, Gated MCP Host (`<= 4` tools/turn + 1-Tap Approval Queue), First-Run Web Setup Wizard. |
+| **v0.1** | **Complete** (`201` workspace tests green, `0` clippy warnings) | **Private Brain + Zero-VPS E2EE Remote Connect** — `core-e2ee` (Hybrid PQ + SPAKE2 + QR) + `relayd` + `EvilRelay` adversarial test gate, encrypted SQLite FTS5 store, decoupled Privacy Engine, direct local/cloud Router with inline consent, live daemon-to-relay E2EE WSS RPC client (`<100ms` revocation), and embedded Web PWA. *100% locally testable without a phone or VPS.* |
+| **v0.2** | *In Progress* (`core-heartbeat` merged; subscription CLI cloud drivers & `core-audio` in flight) | **Subscription Cloud CLIs, Always-On Ears & Proactive Pulse** — Local authenticated subscription CLIs (`claude`, `codex`, `gemini`) behind `CloudCleared<T>`, CPU ONNX Silero VAD + Parakeet TDT/Nemotron speech (`core-audio`), 3-stage ephemeral-to-consolidated memory, deduplicated Heartbeat + redacted push + local-first recurring scheduler. |
+| **v0.3** | *Planned* | **Hub-of-Hubs Context & Approval-Gated Actions** — Scoped Webhooks/Share Sheet, Dropbox/iCloud/Obsidian-safe Local Drop-Folder Watcher, CalDAV/`.ics`, SimpleFIN, JMAP/IMAP, and Gated MCP Host (`rmcp`, `<= 4` tools/turn + 1-Tap Approval Queue). |
 | **v0.4** | *Planned* | **Mobile Companion (iOS & Android via Capacitor)** — Native Keychain/Keystore E2EE outbox, Share Sheet, HealthKit / Health Connect, Geofencing, Action-Button Voice Notes, Android Notification Ingest. |
 | **v0.5** | *Planned* | **Malleable / Generative Personal UI** — Create custom dashboards and views simply by telling Centerpiece (typed declarative view specs + strictly sandboxed widgets synced across web & mobile). |
 
@@ -47,7 +47,7 @@ The daemon prints its address and the file that holds the access token for the w
 ## Documentation
 - [Architecture Blueprint](docs/ARCHITECTURE.md)
 - [Architecture Decision Records (ADRs)](docs/DECISIONS.md)
-- [Research Memos Index](docs/research/README.md) — [Extensibility](docs/research/extensibility.md) · [Local Inference & Post-Training](docs/research/local-inference-and-post-training.md)
+- [Research Memos Index](docs/research/README.md) — [Extensibility](docs/research/extensibility.md) · [Local Inference & Post-Training](docs/research/local-inference-and-post-training.md) · [UI/UX & Performance](docs/research/ui-ux-and-performance.md) · [Device & Ecosystem Hubs](docs/research/device-and-ecosystem-hubs.md)
 - [Software Factory Contract](AGENTS.md)
 - [Active Issue Queue](factory/queue.md)
 - [Review Log & Scoreboard](factory/reviews.md)

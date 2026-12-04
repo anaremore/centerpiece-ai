@@ -14,9 +14,12 @@ core-e2ee = { path = "../core-e2ee" }
 core-router = { path = "../core-router" }
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
+futures-util = { workspace = true, features = ["sink"] }
 rand = "0.8"
 # `debug-embed` so that tests serve the same bundled files as a release build.
 rust-embed = { version = "8.7", features = ["debug-embed", "mime-guess"] }
+# Only for the TLS side of relay connections; same provider and roots as `reqwest` uses.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,11 +27,16 @@ subtle = { version = "2.6", default-features = false }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+# Same version as axum 0.7 uses, to keep a single WebSocket implementation in the tree.
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing.workspace = true
 uuid.workspace = true
+webpki-roots = "1"
 zeroize.workspace = true
 
 [dev-dependencies]
+relayd = { path = "../relayd" }
 reqwest.workspace = true
 tempfile = "3.13"
 toml.workspace = true

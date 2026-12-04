@@ -22,7 +22,6 @@ axum.workspace = true
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
 clap.workspace = true
 core-api = { path = "../core-api" }
-core-e2ee = { path = "../core-e2ee" }
 core-router = { path = "../core-router" }
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
@@ -37,4 +36,7 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+core-e2ee = { path = "../core-e2ee" }
+reqwest.workspace = true
 tempfile = "3.13"
+tokio-tungstenite = "0.24"

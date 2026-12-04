@@ -54,7 +54,7 @@ File-based source of truth for active issues, risk tiers, and merge order.
 
 ### Issue #4b — Live Daemon-to-Relay E2EE WSS Client Loop (`daemon` + `core-api`)
 - **Risk Tier:** **A** (Remote E2EE transport, live revocation enforcement, RPC multiplexing)
-- **Status:** `in-polish` (0 Blockers from both Claude Opus 5.5 + Gemini 4 Carbon Tier A reviews; 3 Should-Fix polish items in flight)
+- **Status:** `merged` (2 cross-provider Tier A approvals + Gemini Carbon re-check `APPROVE_WITH_NOTES`; 201/201 workspace tests + clippy green — **`v0.1` COMPLETE**)
 - **Scope:**
   - Connect `centerpieced` outbound to `relayd` over WSS for active QR/PIN pairing rooms and hourly-rotated per-device reconnect rooms (`core-e2ee`).
   - Route decrypted E2EE RPC frames cleanly into `core-api` handlers, drop live sockets in `<100ms` on device revocation, and verify end-to-end locally with `--local-relay` + headless E2EE client tests.

@@ -1,13 +1,14 @@
-use std::{fmt, net::SocketAddr};
+use std::{convert::Infallible, fmt, net::SocketAddr};
 
 use axum::{
-    extract::{Request, State},
-    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    extract::{FromRequestParts, Request, State},
+    http::{header, request::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 use crate::{error::ApiError, AppState};
 
@@ -89,6 +90,39 @@ fn single<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Result<Option<&'a st
 
 fn forbidden(code: &'static str, message: &str) -> Response {
     ApiError::new(StatusCode::FORBIDDEN, code, message).into_response()
+}
+
+/// Marks a request as coming from this paired device. Only [`crate::rpc`] attaches it, after the device
+/// proved its identity; nothing a client sends can set it.
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteDevice(pub Uuid);
+
+/// Who caused a change, for the audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    LocalUser,
+    Device(Uuid),
+}
+
+impl fmt::Display for Actor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalUser => f.write_str("local-user"),
+            Self::Device(id) => write!(f, "device:{id}"),
+        }
+    }
+}
+
+#[axum::async_trait]
+impl<S: Sync> FromRequestParts<S> for Actor {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(match parts.extensions.get::<RemoteDevice>() {
+            Some(RemoteDevice(id)) => Self::Device(*id),
+            None => Self::LocalUser,
+        })
+    }
 }
 
 pub async fn require_known_host(

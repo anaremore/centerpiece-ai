@@ -8,7 +8,7 @@ use std::{process::ExitCode, sync::Arc};
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
-use core_api::{AccessPolicy, AppState, DeviceService, PairingConfig};
+use core_api::{AccessPolicy, AppState, DeviceService, PairingConfig, RelayClient};
 use core_router::ModelRouter;
 use core_store::SqliteStore;
 use core_types::{env_var_name, BrandInfo, APP_NAME, DAEMON_NAME, TAGLINE};
@@ -148,6 +148,8 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         cloud_model,
     );
 
+    let remote = RelayClient::spawn(state.clone());
+
     // The token itself stays out of terminals, scrollback and service logs.
     println!("{APP_NAME} is running at http://{addr} (access token [redacted], {token_source})");
     tokio::select! {
@@ -155,6 +157,9 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         stopped = stop_requested() => stopped?,
     }
     info!("stopping");
+    if let Some(remote) = remote {
+        remote.shutdown().await;
+    }
     drop(relay);
     store.checkpoint_wal().await?;
     Ok(())
