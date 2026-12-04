@@ -5,23 +5,34 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now
-*(None in flight — `v0.1`, `v0.2`, and `v0.3` Core are all complete and live on `main`! Ready to pick from Up Next or take `centerpieced` for a live local dogfood run.)*
+## Active Now (`v0.3` Dogfood Controls, IMAP & 2-Lane Voice Memo)
+
+### Issue #7c — Thin `v0.3` Dogfood Controls in Existing PWA (`apps/web`)
+- **Risk Tier:** **B** (Frontend wiring to live `v0.3` APIs — no premature UIX redesign)
+- **Status:** `in-progress` (Google Neon implementing in isolated worktree)
+- **Scope:**
+  - Add compact **1-Tap Approvals** section on `Pulse` (`GET /api/v1/approvals`, `POST .../decide`, `POST .../execute` with inline cloud consent prompt when needed).
+  - Add clean **Schedules** list/create/delete panel (`GET/POST/DELETE /api/v1/schedules` + run history) and read-only **Connected Tools** list (`GET /api/v1/mcp/tools`).
+  - Add **Open Default / Strict Local** preset controls (`POST /api/v1/privacy/strict-local` + preset apply) and fix the outdated `v0.1` pairing copy on `Privacy & Devices` to reflect live E2EE relay.
+  - Stay under `< 120 KiB` gzip JS budget and verify `npm run build`.
+
+### Issue #6d — IMAP Mail Poller (`crates/core-connectors`)
+- **Risk Tier:** **B** (External IMAP parser, TLS/Proton Bridge loopback hygiene, `UIDVALIDITY`/`UIDNEXT` cursors, `UntrustedExternal` taint)
+- **Status:** `in-progress` (Google Neon implementing in isolated worktree)
+- **Scope:**
+  - Clean async IMAP poller (`imap.rs`) supporting Gmail, Outlook/M365, iCloud, and local Proton Mail Bridge (`127.0.0.1:1143` loopback allowed; TLS required for all non-loopback hosts).
+  - Encrypted `UIDVALIDITY` + `UIDNEXT` incremental sync via `sync_cursors`, bounded batch size, redacted `Zeroizing<String>` credentials, and local loopback mock IMAP server integration tests.
+
+### Issue #7b — 2-Lane Voice Memo Ingest (`crates/core-audio` + `crates/core-api`)
+- **Risk Tier:** **B** (RAM-only voice memo decode, chunked E2EE upload, `core-audio` wiring)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
+- **Scope:**
+  - Add `POST /api/v1/audio/memo` accepting bounded voice memo uploads (decoded strictly in RAM into `EphemeralPcmBuffer` → `AudioPipeline`, zero disk writes, returning cleaned transcript summary + `RawCapture` IDs) and extend `rpc.rs` so paired phones can upload memos cleanly over E2EE relay.
+  - Keep quick phone dictation zero-compute via OS keyboard dictation into standard chat/capture routes.
 
 ---
 
-## Up Next (`v0.3` Follow-Ups & Voice)
-
-### Issue #7b — 2-Lane Voice Memo Ingest & Optional `ort` ONNX Adapter (`crates/core-audio` + `crates/core-api`)
-- **Risk Tier:** **B** (Opus audio decode in RAM, chunked E2EE upload, opt-in local ONNX adapter)
-- **Status:** `queued`
-- **Scope:**
-  - Add `POST /api/v1/audio/memo` (chunked `16–24 kbps` Opus decode in RAM → `core-audio` `AudioPipeline`, extending `rpc.rs` for chunked binary memos over E2EE relay; quick phone notes remain zero-compute via OS keyboard dictation).
-  - Add opt-in, user-provisioned `ort` Silero VAD + Parakeet TDT adapter (never auto-downloading multi-GB weights without explicit user action).
-
-### Issue #6d — IMAP Mail Poller (Follow-Up)
-- **Risk Tier:** **B** (`async-imap` for Gmail, Outlook/M365, iCloud, Proton Bridge; deferred from `#6c` which shipped `.ics` + SimpleFIN + JMAP)
-- **Status:** `queued`
+## Up Next
 
 ---
 
