@@ -1,97 +1,76 @@
 # Factory Queue & Merge Order
 
-File-based source of truth for active issues, risk tiers, and merge order.
+Live source of truth for what is **Active Now**, **Up Next**, **Deferred**, and **Completed**.
+Updated by the Planner on every dispatch, review transition, and merge.
 
 ---
 
-## Active Milestone: `v0.1` — Private Brain + Zero-VPS E2EE Remote Connect
-**Goal:** 100% locally testable on a single dev machine (zero VPS, zero physical phone required).
+## Active Now (`v0.3` — Hub-of-Hubs Context & Gated MCP)
 
-### Issue #1 — Zero-VPS E2EE Remote Connect (`core-e2ee` + `relayd` + `EvilRelay` Harness)
-- **Risk Tier:** **A** (Cryptography, pairing, remote transport, device revocation)
-- **Status:** `merged` (2 cross-provider Tier A approvals, 83/83 E2EE + relayd tests + wasm32 check green)
+### Issue #6a — Hub-of-Hubs Ingestion Foundation (`crates/core-connectors`: Drop-Folder + Scoped Webhooks)
+- **Risk Tier:** **B** (Local filesystem hygiene, webhook auth, CSV/Markdown parsing, taint enforcement)
+- **Status:** `in-polish` (Round 1 fixes in progress after Claude Opus review caught 5 Blockers + key Should-Fix items)
 - **Scope:**
-  - Create zero-IO `crates/core-e2ee` (compiling to native + `wasm32-unknown-unknown`):
-    - Hardcoded `protocol_version = 1`, `suite_id = 1` (no cipher-suite negotiation).
-    - Hybrid PQ key exchange (`X25519 + ML-KEM-768`), `ChaCha20-Poly1305` AEAD, `Ed25519` static device/daemon identities, `SPAKE2` for 6-digit manual pairing, `zeroize` on secret buffers.
-    - Mode 1 QR Pairing: URL `#`-fragment secrets (`daemon_pk`, single-use 256-bit `psk`, `TTL <= 120s`).
-    - Mode 2 6-Digit Pairing: `SPAKE2` with strict **single-attempt burn** + `90s` TTL.
-    - Per-connection forward secrecy, directional `k_c2d`/`k_d2c` keys, strictly monotonic 64-bit `seq` counters, AEAD AAD (`version || suite_id || session_id || direction || seq || frame_type`), encrypted `CLOSE` anti-truncation frame.
-    - Blinded rotating room IDs (`HKDF-SHA256(routing_secret, "relay-room" || utc_hour_bucket)`).
-  - Create `crates/relayd`: stateless WSS relay with `64 KiB` frame cap, per-IP connection/room/bandwidth rate limits, idle eviction, zero payload persistence, zero HTML/JS serving.
-  - Create in-process local `EvilRelay` adversarial test harness (`127.0.0.1:0`, deterministic clock/RNG) asserting failure on:
-    1. Active pubkey-swap MITM on QR & SPAKE2 handshakes + 2nd PIN guess after single-attempt burn.
-    2. Frame replay, `c2d -> c2c` reflection, frame reordering, ciphertext bit-flip, unauthenticated EOF truncation.
-    3. Mid-stream device revocation (`<100ms` drop + blocked reconnect).
-    4. Buffer/log inspection proving zero plaintext leaks in `relayd`.
-- **Merge Rule:** Merges alone on green `main` after 2 cross-provider Tier A reviews + re-check.
+  - Read-only Local Drop-Folder & Markdown/CSV Watcher compatible with Dropbox, iCloud Drive, OneDrive, Obsidian, Logseq, and Syncthing (OS placeholder stub detection before `canonicalize`, temp/conflict ignores, subfolder case-insensitive `DomainTag` rules, RFC 4180 CSV parser, SHA-256 content dedup, iterative bounded walk).
+  - Scoped Webhook / Push Ingest engine (constant-time SHA-256 token auth >= 32 chars, `8 MiB` cap, server-pinned `DomainTag` + `UntrustedExternal`, presets for Shortcuts/Share Sheet, Health Auto Export, Home Assistant).
 
-### Issue #2 — Core Contracts, Decoupled Privacy Engine & Encrypted SQLite Store (`core-types` + `core-store`)
-- **Risk Tier:** **A** (Privacy boundaries, taint propagation, at-rest encryption, DB schema)
-- **Status:** `merged` (`b6c0cd0` — 2 cross-provider Tier A approvals, 32/32 tests green on Windows + WSL Linux `--features core-store/sqlcipher`)
+### Issue #6b — Gated MCP Host (`crates/core-mcp`)
+- **Risk Tier:** **A** (Outbound cloud MCP gate, write-approval enforcement, child-process isolation)
+- **Status:** `in-progress` (Claude Opus 5.5 implementing in isolated worktree)
 - **Scope:**
-  - `crates/core-types`: `build.rs` reading `brand.toml`, immutable `DomainTag`, configurable `DomainPolicy` (`LocalOnly | AskBeforeCloud | CloudAllowed`), `TrustTaint` (`TrustedUser | UntrustedExternal`), `background_allow_cloud = false`, `TaintedContext<T>` -> `CloudCleared<T>` with policy & consent grant checks.
-  - `crates/core-store`: Async repository traits + encrypted SQLite (SQLCipher AES-256 + WAL + pooled writer/readers), real FTS5 (`BM25`) + vector search, all filters pushed into SQL `WHERE` clauses.
-  - Tables: `paired_devices`, `chat_threads` (server-authoritative taint lock), `chat_messages`, `tasks`, `pending_approvals`, `raw_captures`, `memories`, `health_metrics`, `ledger_transactions`, `proactive_insights`, `insight_fingerprints`, `audit_events`.
-
-### Issue #3 — Privacy-Enforcing Model Router (`core-router`)
-- **Risk Tier:** **A** (Outbound LLM privacy boundary, prompt injection defense)
-- **Status:** `merged` (2 cross-provider Tier A approvals; 134/134 workspace tests + clippy green)
-- **Scope:**
-  - Direct SSE streaming to local Ollama/`llama-server` and cloud OpenAI/Anthropic/Gemini.
-  - Loopback-only local URL check + `:cloud`/`-cloud` tag rejection.
-  - Server-authoritative `chat_threads` taint locking.
-  - `<context_data trust="...">` inside `User` blocks (never `System`), critical system instructions **last**.
-  - `AskBeforeCloud` returns `ConsentRequired { request_id, domains, preview_summary, est_cost_usd }`.
-  - Immutable `AuditEvent` logging + mock-server integration tests proving tainted payloads hit cloud `0` times.
-
-### Issue #4 — Thin Axum Daemon & Embedded PWA Shell (`core-api` + `daemon` + `apps/web`)
-- **Risk Tier:** **B** (Product vertical slice; loopback `Origin`/`Host`/`Sec-Fetch-Site` + auth + consent tokens reviewed at Tier A rigor)
-- **Status:** `merged` (Cross-provider Gemini Carbon approval; 161/161 workspace tests + clippy + Vite build green)
-- **Scope:**
-  - `crates/core-api` + `crates/daemon` (`centerpieced`): Axum HTTP/SSE server, `Host`/`Origin`/`Sec-Fetch-Site` + constant-time Bearer auth on `127.0.0.1`, strict CSP (`connect-src 'self'`), server-minted thread-bound consent tokens, `/api/v1/brand`, `rust-embed` PWA.
-  - `apps/web`: Vite + React + TypeScript + Tailwind PWA (`Pulse`, `Chat` with inline `[Keep Local]` / `[Allow Cloud Once]` consent card, `Tasks & Memory`, `Privacy & Devices` with QR + `<nameplate>-<pin>` pairing & Revoke All).
-
-### Issue #4b — Live Daemon-to-Relay E2EE WSS Client Loop (`daemon` + `core-api`)
-- **Risk Tier:** **A** (Remote E2EE transport, live revocation enforcement, RPC multiplexing)
-- **Status:** `merged` (2 cross-provider Tier A approvals + Gemini Carbon re-check `APPROVE_WITH_NOTES`; 201/201 workspace tests + clippy green — **`v0.1` COMPLETE**)
-- **Scope:**
-  - Connect `centerpieced` outbound to `relayd` over WSS for active QR/PIN pairing rooms and hourly-rotated per-device reconnect rooms (`core-e2ee`).
-  - Route decrypted E2EE RPC frames cleanly into `core-api` handlers, drop live sockets in `<100ms` on device revocation, and verify end-to-end locally with `--local-relay` + headless E2EE client tests.
+  - `EffectClass::{ReadOnly, LowRiskLocal, Mutating}` defaulting to `Mutating`; `<= 4` tools per local LLM turn (`ADR-007`).
+  - `LocalStdio` argv-only JSON-RPC 2.0 transport (unlocks `hue-mcp`, `ha-mcp`, `actual-budget-mcp`, GitHub, Linear, Notion) + `RemoteCloud` compile-time `CloudCleared<McpToolCall>` gate.
+  - 1-Tap `ApprovalStore` (`pending_approvals`) enforcement for all `Mutating` / unattended actions + verbatim replay-protected `execute_approved`.
+- **Merge Rule:** Tier A — merges alone on green `main` after 2 cross-provider reviews + re-check.
 
 ---
 
-## Active Milestone: `v0.2` — Subscription Cloud CLIs, Local Speech & Proactive Brain
+## Up Next (Ready to Dispatch in Order)
 
-### Issue #5a — Proactive Heartbeat, Stage-3 Consolidation & Redacted Push (`core-heartbeat`)
-- **Risk Tier:** **B** (with Tier A push privacy rigor)
-- **Status:** `merged` (`b1dda3f` — Cross-provider Claude Opus review + re-check; 175/175 workspace tests + clippy green)
+### Issue #6c — Core Protocol Connectors (`crates/core-connectors`: CalDAV/`.ics` + SimpleFIN + JMAP/IMAP)
+- **Risk Tier:** **B** (External HTTP/IMAP/JMAP parsers, credential hygiene, `UntrustedExternal` taint)
+- **Status:** `queued`
 - **Scope:**
-  - Data-driven `Trigger -> Guard -> Insight` rule engine with `spec.id`-namespaced `insight_fingerprints` deduplication and per-rule cooldowns.
-  - Deterministic Stage-3 `raw_captures` → `memories`/`tasks` consolidation with monotonic `UntrustedExternal` taint propagation.
-  - `TaintedContext`-gated redacted `ntfy` push dispatcher with loopback `.no_proxy()` and non-redirecting cloud client.
+  - **CalDAV + `.ics` Poller** (`ETag`/cursor incremental sync for Google, Outlook, iCloud, Proton Calendar).
+  - **SimpleFIN Bridge Poller** (single HTTPS `GET /accounts` → `LedgerTransaction`, `DomainTag::Finance`).
+  - **JMAP + IMAP Poller** (Gmail, Outlook/M365, iCloud, Fastmail, Proton Bridge, Stalwart → `RawCapture` / receipts / action items, `UntrustedExternal`).
 
-### Issue #3b — Subscription CLI Cloud Drivers First (`core-router`)
-- **Risk Tier:** **A** (Outbound cloud boundary, child-process isolation, argument/prompt injection defense)
-- **Status:** `merged` (2 cross-provider Tier A approvals: Gemini Carbon `APPROVE_WITH_NOTES` + Claude Opus re-check `APPROVE_WITH_NOTES`; 302/302 workspace tests + clippy green — **`v0.2` CORE COMPLETE**)
+### Issue #7 — Daemon & API Wiring (`crates/core-api` + `crates/daemon`)
+- **Risk Tier:** **A** (Wires subscription CLIs, webhook HTTP endpoint, recurring scheduler, and MCP approval queue into live `centerpieced`)
+- **Status:** `queued`
 - **Scope:**
-  - Add locked-down local subscription CLI cloud drivers (`claude`, `codex`, `gemini`) behind `CloudCleared<T>` (`ADR-012`), keeping existing HTTP API-key dispatchers as optional fallback.
-  - Strictly argv-only `tokio::process::Command` (never shell), disabled tools/MCP/file/web flags, empty temp working directory, stripped sensitive env vars, stdin prompt delivery, bounded stdout/stderr + timeout, streaming line/chunk output, and availability probing (`--version`).
-  - Adversarial & regression tests with a fake CLI test binary verifying `LocalOnly` payloads never spawn the child process, prompt flags (`--...`) cannot inject CLI arguments, and timeouts kill the child process cleanly.
+  - Wire `SubscriptionCliCloudDispatcher` auto-probe (`claude` / `codex` / `gemini`) into `centerpieced` startup (`ADR-012`), with HTTP API-key fallback.
+  - Mount `POST /api/v1/ingest/:source_slug` with uniform `401` auth, `8 MiB` body cap, and drop-folder watcher lifecycle.
+  - Run `HeartbeatEngine` + `SchedulerEngine` background tick loop in `centerpieced` and expose `/api/v1/schedules` + `/api/v1/approvals` endpoints.
+  - Expose read-only MCP tool discovery + 1-tap approve/reject/execute flow for `core-mcp`.
 
-### Issue #5b — CPU ONNX Speech-to-Text Pipeline (`core-audio`)
-- **Risk Tier:** **B** (Local audio pipeline, RAM-only hygiene, taint & overlap deduplication)
-- **Status:** `merged` (Cross-provider Claude Opus review + 2 re-checks `APPROVE_WITH_NOTES`; 232/232 workspace tests + clippy green; capture-adapter note: WASAPI/OS loopback adapters must emit silence frames or call `flush_source` on idle)
+### Issue #8 — Privacy Presets & Hard-PII Secret Scrubber (`crates/core-types` + `crates/core-router`)
+- **Risk Tier:** **A** (Outbound privacy defaults & deterministic credential/PII scrubbing)
+- **Status:** `queued`
 - **Scope:**
-  - Create `crates/core-audio` implementing the `ADR-006` speech pipeline:
-    - Ephemeral RAM-only PCM audio ring/segment buffers (`ZeroizeOnDrop`, never written to disk).
-    - Pluggable `VadEngine` + `AsrEngine` traits (ready for Silero VAD + Parakeet TDT / Nemotron ONNX runtimes without downloading multi-GB weights in CI).
-    - Strict `<= 10s` pause-cut segmentation rule, deterministic rule-based text tidying (no LLM rewriting), multi-source `TrustTaint` tagging (`UserMic` vs `SystemLoopback`/`Meeting`), and `±5s` overlap deduplication into `raw_captures` (`DomainTag::Audio`).
-    - Deterministic synthetic PCM & transcript tests verifying zero disk writes, `<=10s` chunking, and overlap dedup.
+  - Support clean privacy presets (e.g., **Open / Balanced Default** vs **Strict Local-First** 1-click toggle) so everyday productivity has low friction while extreme PII stays protected.
+  - Add a microsecond deterministic hard-PII / secret scrubber (`sk-...`, `ghp_...`, bearer tokens, PEM blocks, SSNs, card numbers) on outbound cloud payloads.
 
 ---
 
-## Upcoming Milestones
-- **Issue #4c (`v0.2`, Tier B):** Flagship PWA UI + 4-Piece Performance Spine (`apps/web`: warm neutral dark/light palette, `rAF` `StreamStore`, SWR/optimistic hooks, setup wizard, `<120 KiB` gzip budget).
-- **Issue #5c (`v0.2`, Tier B):** **MERGED** — Local-First Recurring Scheduler (`core-heartbeat` + `core-store` `MIGRATION_V2`: encrypted `scheduled_jobs` + `job_runs`, DST-safe wall-clock/interval/one-shot/idle triggers, laptop sleep/wake misfire policies `coalesce_once | skip_if_stale | catch_up`, claim-before-execute CAS, approval-only unattended mutations).
-- **Issue #6 (`v0.3`, Tier A/B):** Hub-of-Hubs Ingestion (`core-connectors`: Scoped Webhooks, Dropbox/iCloud/Obsidian-safe Local Drop-Folder Watcher, CalDAV/`.ics`, SimpleFIN, JMAP/IMAP) + Gated MCP Host (`core-mcp` via `rmcp`, `<=4` tools/turn + 1-Tap Approval Queue).
+## Deferred (On Hold by Owner Direction)
+
+- **Issue #4c (`apps/web`, Tier B):** Flagship PWA UI & 4-Piece Performance Spine (`docs/research/ui-ux-and-performance.md`, reference mockups in `docs/mockups/`) — held until core `v0.3` backend capabilities are wired so UX grows from real features.
+- **v0.4 Mobile Companion (Capacitor iOS/Android):** Native Keychain/Keystore E2EE, HealthKit/Health Connect, Share Sheet, Action-Button Opus voice notes (`16–24 kbps` → home `core-audio`), Android Notification Ingest.
+- **v0.5 Declarative Custom Views:** Typed `SurfaceSpec` JSON layouts over read-only SQL views (strictly no coding-agent loop or generated-app builds).
+
+---
+
+## Completed (`v0.1` & `v0.2` — 9 Crates, 302 Tests Green)
+
+| Issue | Milestone | Tier | Commit | Summary |
+|---|---|---|---|---|
+| **#1** | `v0.1` | A | `72a8d1f` | `core-e2ee` (Hybrid PQ `X25519 + ML-KEM-768` + `SPAKE2` + QR, wasm32 clean) + `relayd` + `EvilRelay` harness |
+| **#2** | `v0.1` | A | `b6c0cd0` | `core-types` (`brand.toml` `build.rs`, `DomainTag` × `DomainPolicy` × `TrustTaint`) + `core-store` (SQLCipher + column AEAD + FTS5) |
+| **#3** | `v0.1` | A | `a1373a1` | `core-router` (compile-time `CloudCleared<T>`, loopback/`.no_proxy()`/no-redirect, `<context_data>` defense, server-locked local threads) |
+| **#4** | `v0.1` | B | `577d528` | `core-api` + `daemon` (`centerpieced`, `--local-relay`, CSP, bearer auth, server-held consent tokens) + embedded Vite/React PWA |
+| **#4b** | `v0.1` | A | `26e380c` | Live daemon-to-relay E2EE WSS RPC client (`<100ms` revocation, hourly room rotation, loopback-only policy mutations, device audit actor) |
+| **#5a** | `v0.2` | B | `b1dda3f` | `core-heartbeat` (deduplicated `Trigger → Guard → Insight` rules, Stage-3 consolidation, `TaintedContext`-gated redacted `ntfy` push) |
+| **#5b** | `v0.2` | B | `4056803` | `core-audio` (`ZeroizeOnDrop` pre-allocated RAM PCM, `<=10s` pause-cut segmenter, deterministic tidying, multi-source `TrustTaint` + `±5s` dedup) |
+| **#5c** | `v0.2` | B | `0f267a0` | Local-First Recurring Scheduler (`MIGRATION_V2` encrypted `scheduled_jobs` + `job_runs`, DST-safe triggers, sleep/wake misfire policies, CAS claim) |
+| **#3b** | `v0.2` | A | `b3cf039` | Locked-down Subscription CLI Cloud Drivers (`claude`, `codex`, `gemini`) behind `CloudCleared<T>` (argv-only, zero shell, Codex catalog lockdown) |
