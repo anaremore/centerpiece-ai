@@ -29,9 +29,73 @@ const outcomeTone: Record<string, Tone> = {
   consent_required: "ask",
   privacy_blocked: "danger",
   guardrail_rejected: "danger",
+  tightened: "local",
+  approved: "local",
+  executed: "local",
+  rejected: "danger",
+  refused: "danger",
+  failed: "danger",
 };
 
-const EVENT_TYPES = ["router_decision", "privacy_policy", "device_pairing", "device_revocation"];
+const EVENT_TYPES = [
+  "router_decision",
+  "privacy_policy",
+  "device_pairing",
+  "device_revocation",
+  "approval",
+  "mcp_tool_call",
+  "schedule",
+];
+
+type PresetId = "open_default" | "balanced_ask" | "strict_local";
+
+const PRESET_DOMAINS: Record<PresetId, Record<Domain, DomainPolicy>> = {
+  open_default: {
+    audio: "local_only",
+    health: "local_only",
+    finance: "local_only",
+    vision: "local_only",
+    activity: "cloud_allowed",
+    email: "cloud_allowed",
+    calendar: "cloud_allowed",
+    notes: "cloud_allowed",
+    tasks: "cloud_allowed",
+    smart_home: "cloud_allowed",
+    public: "cloud_allowed",
+  },
+  balanced_ask: {
+    audio: "local_only",
+    health: "local_only",
+    finance: "local_only",
+    vision: "local_only",
+    activity: "local_only",
+    email: "ask_before_cloud",
+    calendar: "ask_before_cloud",
+    notes: "ask_before_cloud",
+    tasks: "ask_before_cloud",
+    smart_home: "ask_before_cloud",
+    public: "cloud_allowed",
+  },
+  strict_local: {
+    audio: "local_only",
+    health: "local_only",
+    finance: "local_only",
+    vision: "local_only",
+    activity: "local_only",
+    email: "local_only",
+    calendar: "local_only",
+    notes: "local_only",
+    tasks: "local_only",
+    smart_home: "local_only",
+    public: "ask_before_cloud",
+  },
+};
+
+function matchesPreset(policy: PrivacyPolicy, preset: PresetId): boolean {
+  if (policy.background_allow_cloud) return false;
+  const expected = PRESET_DOMAINS[preset];
+  return DOMAINS.every((domain) => policy.domain_policies[domain] === expected[domain]);
+}
 
 const auditColumns: Column<AuditEvent>[] = [
   {
@@ -141,6 +205,22 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
     });
   }
 
+  function applyPreset(preset: PresetId) {
+    if (!current) return;
+    if (preset === "strict_local") {
+      void action.run(async () => {
+        policy.setData(await api.tightenStrictLocal());
+        onChange();
+      });
+      return;
+    }
+    save({
+      ...current,
+      domain_policies: { ...PRESET_DOMAINS[preset] },
+      background_allow_cloud: false,
+    });
+  }
+
   const columns: Column<Domain>[] = [
     { id: "domain", header: "Domain", grow: true, cell: (domain) => domainLabel[domain] },
     {
@@ -163,10 +243,46 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
     },
   ];
 
+  const isStrict =
+    current !== undefined &&
+    !current.background_allow_cloud &&
+    DOMAINS.every((domain) =>
+      domain === "public"
+        ? current.domain_policies[domain] !== "cloud_allowed"
+        : current.domain_policies[domain] === "local_only",
+    );
+
   return (
     <Section
       title="Data domains"
       description="Changes apply to the next message. A chat that has touched local-only data stays local, even if you loosen that domain later."
+      actions={
+        current && (
+          <>
+            <Button
+              look={matchesPreset(current, "open_default") ? "primary" : "secondary"}
+              disabled={action.busy}
+              onClick={() => applyPreset("open_default")}
+            >
+              Open Default
+            </Button>
+            <Button
+              look={matchesPreset(current, "balanced_ask") ? "primary" : "secondary"}
+              disabled={action.busy}
+              onClick={() => applyPreset("balanced_ask")}
+            >
+              Balanced (Ask First)
+            </Button>
+            <Button
+              look={isStrict ? "primary" : "secondary"}
+              disabled={action.busy}
+              onClick={() => applyPreset("strict_local")}
+            >
+              Strict Local
+            </Button>
+          </>
+        )
+      }
     >
       <ErrorNote>{action.error ?? policy.error}</ErrorNote>
       <DataTable
@@ -330,7 +446,7 @@ function Devices({ onChange }: { onChange: () => void }) {
           <p className="max-w-prose text-muted">
             {devices.data && !relay
               ? "Pairing needs a relay. Set relay_url in the configuration or start the daemon with --local-relay."
-              : "Codes work once and expire quickly. This version creates them but does not answer devices yet; that comes with the remote connection."}
+              : "Codes work once and expire quickly. Devices connect end-to-end encrypted through your configured relay."}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
