@@ -16,6 +16,8 @@ import { useAction, useResource } from "../hooks";
 import { QrCard } from "./Privacy";
 
 const STEPS = ["Models & Voice", "Privacy", "Connect", "Pair phone"] as const;
+/** As many CLI profiles as one failover takes (`MAX_CLI_PROFILES`). */
+const MAX_CLI_PROFILES = 8;
 
 const PRESETS: { id: PrivacyPreset; title: string; text: string }[] = [
   {
@@ -47,7 +49,10 @@ function ManagedBadge() {
   return <Badge tone="ask">Managed by config.toml</Badge>;
 }
 
-/** The first-run setup: four skippable steps. Settings are saved and applied after step 2. */
+/**
+ * The first-run setup: four skippable steps. Settings are saved and applied after step 2, again
+ * each time step 2 is left forward, so changes made after going back are never lost.
+ */
 export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: () => void }) {
   const brand = useBrand();
   const managed = status.managed_by_config;
@@ -58,9 +63,12 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
   const [profiles, setProfiles] = useState<ProfileRow[]>();
   const [stt, setStt] = useState<string>();
   const [tts, setTts] = useState<string>();
-  const [preset, setPreset] = useState<PrivacyPreset>(
-    status.settings.privacy_preset ?? "balanced_ask",
+  // Starts from the policy in force; it is only sent once the user picks a preset, so clicking
+  // through never loosens a stricter or custom policy.
+  const [preset, setPreset] = useState<PrivacyPreset | undefined>(
+    status.active_preset === "custom" ? undefined : status.active_preset,
   );
+  const [presetChosen, setPresetChosen] = useState(false);
   const finish = useAction();
 
   // Preselects from what discovery found, once.
@@ -95,7 +103,7 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
         .filter((row) => row.enabled)
         .map(({ provider, label, config_dir }) => ({ provider, label, config_dir }));
     }
-    if (!managed.privacy) out.privacy_preset = preset;
+    if (!managed.privacy && presetChosen && preset) out.privacy_preset = preset;
     if (!managed.audio) {
       out.audio_stt_base_url = stt ?? "";
       out.audio_tts_base_url = tts ?? "";
@@ -105,7 +113,7 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
 
   const next = () =>
     void finish.run(async () => {
-      if (step === 1 && !saved) {
+      if (step === 1) {
         await api.completeSetup(settings());
         setSaved(true);
       }
@@ -160,7 +168,15 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
             />
           )}
           {step === 1 && (
-            <PrivacyStep preset={preset} setPreset={setPreset} managed={managed.privacy} />
+            <PrivacyStep
+              preset={preset}
+              custom={status.active_preset === "custom"}
+              setPreset={(next) => {
+                setPreset(next);
+                setPresetChosen(true);
+              }}
+              managed={managed.privacy}
+            />
           )}
           {step === 2 && <ConnectStep />}
           {step === 3 && <PairStep relay={status.relay_configured} />}
@@ -191,26 +207,39 @@ function preselect(found: Discovery, status: SetupStatus): LocalChoice | undefin
   if (pick && pickServer) {
     return { backend: pickServer.backend, base_url: pickServer.base_url, model: pick };
   }
+  // Keeps the model in use if it is installed; never pins one that is not.
   const effective = status.effective;
-  return reachable.length === 0
-    ? undefined
-    : {
+  const current = reachable.find(
+    (server) =>
+      server.base_url === effective.local_llm_base_url &&
+      server.models.some((model) => model.name === effective.local_llm_model),
+  );
+  return current
+    ? {
         backend: effective.local_llm_backend,
         base_url: effective.local_llm_base_url,
         model: effective.local_llm_model,
-      };
+      }
+    : undefined;
 }
 
 function profileRows(found: Discovery): ProfileRow[] {
   const installed = new Set(found.clis.filter((cli) => cli.installed).map((cli) => cli.provider));
-  return found.cli_profiles.map((profile) => ({
-    key: `${profile.provider}:${profile.folder}`,
-    folder: profile.folder,
-    provider: profile.provider,
-    label: profile.is_default ? null : profile.folder.replace(/^\./, ""),
-    config_dir: profile.config_dir,
-    enabled: profile.signed_in && installed.has(profile.provider),
-  }));
+  let enabled = 0;
+  return found.cli_profiles.map((profile) => {
+    const usable = profile.signed_in && installed.has(profile.provider);
+    const on = usable && enabled < MAX_CLI_PROFILES;
+    if (on) enabled++;
+    return {
+      key: `${profile.provider}:${profile.folder}`,
+      folder: profile.folder,
+      provider: profile.provider,
+      // Folder names are unique, so the labels are too (`claude`, `claude-work`, …).
+      label: profile.folder.replace(/^\./, ""),
+      config_dir: profile.config_dir,
+      enabled: on,
+    };
+  });
 }
 
 function formatGib(bytes: number | null): string {
@@ -240,6 +269,10 @@ function ModelsStep(props: {
     );
   }
   const reachable = found.local_servers.filter((server) => server.reachable);
+  const enabledCount = profiles.filter((row) => row.enabled).length;
+  const audioOptions = found.audio_servers
+    .filter((s) => s.openai_compatible && s.role_hint !== "llm")
+    .map((s) => s.base_url);
   const ollama = reachable.find((server) => server.kind === "ollama");
   const recommended = found.recommendation.models;
   const firstRecommended = recommended[0];
@@ -359,6 +392,7 @@ function ModelsStep(props: {
                   type="checkbox"
                   aria-label={`Use ${row.folder}`}
                   checked={row.enabled}
+                  disabled={!row.enabled && enabledCount >= MAX_CLI_PROFILES}
                   onChange={() =>
                     setProfiles(
                       profiles.map((other) =>
@@ -404,13 +438,13 @@ function ModelsStep(props: {
               label="Speech-to-text"
               value={props.stt}
               onChange={props.setStt}
-              options={found.audio_servers.filter((s) => s.openai_compatible).map((s) => s.base_url)}
+              options={audioOptions}
             />
             <AudioPick
               label="Text-to-speech"
               value={props.tts}
               onChange={props.setTts}
-              options={found.audio_servers.filter((s) => s.openai_compatible).map((s) => s.base_url)}
+              options={audioOptions}
             />
           </div>
         )}
@@ -499,7 +533,8 @@ function PullOffer(props: { model: string; hardware: string | null; onInstalled:
 }
 
 function PrivacyStep(props: {
-  preset: PrivacyPreset;
+  preset: PrivacyPreset | undefined;
+  custom: boolean;
   setPreset: (preset: PrivacyPreset) => void;
   managed: boolean;
 }) {
@@ -509,6 +544,11 @@ function PrivacyStep(props: {
         <h2 className="font-medium">How private should answers be?</h2>
         {props.managed && <ManagedBadge />}
       </div>
+      {props.custom && !props.managed && (
+        <p className="text-muted">
+          Your current policy is customized. It stays as it is unless you choose a preset here.
+        </p>
+      )}
       <div className="flex flex-col gap-2">
         {PRESETS.map((preset) => (
           <label

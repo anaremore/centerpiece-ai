@@ -58,7 +58,7 @@ pub use audio::{AudioMemoService, AUDIO_SOURCE_HEADER, MAX_ADMITTED_MEMOS};
 pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
 pub use consent::CONSENT_TTL_SECS;
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
-pub use records::{initial_policy, load_policy};
+pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};
 pub use relay::RelayClient;
 pub use discovery::{
     discover, recommended_models, Discovery, DiscoveryTargets, Hardware, CLI_PROBE_TIMEOUT,
@@ -519,6 +519,33 @@ mod tests {
             .expect("request");
         let response = local.oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// SF2: a pull request that goes away before it is answered never leaves the download slot
+    /// taken, so a later click still works.
+    #[tokio::test]
+    async fn an_abandoned_pull_request_does_not_wedge_the_slot() {
+        use futures_util::FutureExt;
+        let state = state().await;
+        let local = app(state.clone());
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/setup/ollama/pull")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(header::AUTHORIZATION, "Bearer 0123456789abcdef0123456789abcdef")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"model":"qwen2.5:7b"}"#))
+            .expect("request");
+        // Polled once, then dropped, like a browser tab closed mid-request.
+        let _ = local.oneshot(request).now_or_never();
+        let slot = state
+            .setup
+            .pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|status| status.state);
+        assert_ne!(slot, Some("running"));
     }
 
     /// Paired devices can neither mint launch tickets nor start or end browser sessions.

@@ -26,7 +26,7 @@ use core_api::{
 };
 use core_router::{LocalBackendKind, LocalProviderConfig, ModelRouter, RouterConfig};
 use core_store::{AuditFilter, AuditStore, SecretVaultStore, SqliteStore, StoreKey};
-use core_types::PrivacyPolicy;
+use core_types::{PrivacyPolicy, PrivacyPreset};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -189,9 +189,11 @@ impl Daemon {
         )
         .with_setup(SetupOptions {
             managed,
+            pinned_policy: managed.privacy.then(PrivacyPolicy::default),
             targets,
             audio_factory: None,
             simplefin: Arc::clone(&claimer) as _,
+            taken_slugs: ["from-config".to_owned()].into(),
         });
         tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
         Self {
@@ -390,6 +392,29 @@ async fn settings_pinned_in_config_toml_win_over_the_wizard() {
     assert_eq!(daemon.router.local_config().model, "qwen3:8b");
     assert_eq!(daemon.router.policy().await, PrivacyPolicy::default());
 
+    // B1 (Carbon): the policy routes give way to the file too, except the panic button.
+    let open = serde_json::to_value(PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault))
+        .expect("json");
+    let (status, text) = daemon
+        .call(Method::PUT, "/privacy/policy", Some(open))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert!(text.contains("managed_by_config"));
+    assert_eq!(daemon.router.policy().await, PrivacyPolicy::default());
+    let strict = daemon
+        .ok(Method::POST, "/privacy/strict-local", Some(json!({})))
+        .await;
+    assert_eq!(strict["domain_policies"]["public"], "ask_before_cloud");
+    // The latch records the file's policy, so that a restart keeps strict-local.
+    let latch = daemon
+        .store
+        .get_secret(core_api::STRICT_LATCH_KEY)
+        .await
+        .expect("vault")
+        .expect("latched");
+    let latched: PrivacyPolicy = serde_json::from_slice(&latch).expect("policy");
+    assert_eq!(latched, PrivacyPolicy::default());
+
     // Skipping is always possible, and remembered.
     daemon
         .ok(Method::POST, "/setup/complete", Some(json!({})))
@@ -575,4 +600,91 @@ async fn a_refused_simplefin_claim_stores_nothing() {
     assert!(!text.contains("bridge.example"), "{text}");
     let keys = daemon.store.list_secret_keys().await.expect("keys");
     assert!(!keys.iter().any(|key| key.contains("simplefin")), "{keys:?}");
+}
+
+/// B1 (Claude): finishing the wizard without touching the privacy step keeps a saved strict or
+/// custom policy, and choosing a preset keeps the cloud budget.
+#[tokio::test]
+async fn the_wizard_never_loosens_the_policy_in_force() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    let strict = PrivacyPolicy {
+        monthly_cloud_budget_usd: 3.5,
+        ..PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal)
+    };
+    daemon
+        .ok(
+            Method::PUT,
+            "/privacy/policy",
+            Some(serde_json::to_value(&strict).expect("json")),
+        )
+        .await;
+    let status = daemon.ok(Method::GET, "/setup/status", None).await;
+    assert_eq!(status["active_preset"], "strict_local");
+
+    // What the wizard sends when the user only clicks through.
+    daemon
+        .ok(
+            Method::POST,
+            "/setup/complete",
+            Some(json!({"cloud_cli_profiles": [], "audio_stt_base_url": "", "audio_tts_base_url": ""})),
+        )
+        .await;
+    assert_eq!(daemon.router.policy().await, strict);
+
+    // A preset the user picks replaces the domains, never the budget.
+    daemon
+        .ok(
+            Method::PUT,
+            "/setup/settings",
+            Some(json!({"privacy_preset": "balanced_ask"})),
+        )
+        .await;
+    let policy = daemon.router.policy().await;
+    assert!(policy.matches_preset(PrivacyPreset::BalancedAsk));
+    assert!((policy.monthly_cloud_budget_usd - 3.5).abs() < f64::EPSILON);
+
+    let mut custom = policy;
+    custom.background_allow_cloud = true;
+    daemon
+        .ok(
+            Method::PUT,
+            "/privacy/policy",
+            Some(serde_json::to_value(&custom).expect("json")),
+        )
+        .await;
+    let status = daemon.ok(Method::GET, "/setup/status", None).await;
+    assert_eq!(status["active_preset"], "custom");
+}
+
+/// A slug in use is refused before the one-time Setup Token is spent.
+#[tokio::test]
+async fn a_simplefin_claim_for_a_taken_slug_keeps_the_token_unused() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    let token = Base64::encode_string(b"https://bridge.example/claim/once");
+    let (status, text) = daemon
+        .call(
+            Method::POST,
+            "/connectors/simplefin/claim",
+            Some(json!({"setup_token": token, "slug": "from-config"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    daemon
+        .ok(
+            Method::POST,
+            "/connectors/simplefin/claim",
+            Some(json!({"setup_token": token, "slug": "bank"})),
+        )
+        .await;
+    let (status, _) = daemon
+        .call(
+            Method::POST,
+            "/connectors/simplefin/claim",
+            Some(json!({"setup_token": token, "slug": "bank"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(daemon.claimer.claimed.lock().expect("lock").len(), 1);
 }

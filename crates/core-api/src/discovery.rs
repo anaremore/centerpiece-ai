@@ -31,6 +31,8 @@ pub const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 pub const HARDWARE_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Deadline of one CLI's `--version`. Node-based CLIs need more than an HTTP probe on a cold start.
 pub const CLI_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Deadline of the home directory scan for profile folders (a slow or network home directory).
+pub const PROFILE_SCAN_TIMEOUT: Duration = Duration::from_millis(400);
 /// Home directory entries looked at, at most, when looking for profile folders.
 const MAX_HOME_ENTRIES: usize = 4096;
 /// Profile folders reported per CLI, at most.
@@ -124,7 +126,8 @@ pub struct AudioServer {
     pub reachable: bool,
     /// It answered `GET /v1/models` with success.
     pub openai_compatible: bool,
-    /// What servers on this port usually are: `tts` for 8880 (`Kokoro-FastAPI`), `stt` otherwise.
+    /// What servers on this port usually are: `tts` for 8880 (`Kokoro-FastAPI`), `stt` otherwise,
+    /// and `llm` when a local LLM server answers on the same port.
     pub role_hint: &'static str,
 }
 
@@ -217,14 +220,29 @@ pub async fn discover(targets: &DiscoveryTargets) -> Discovery {
     let home = targets.home_dir.clone();
     let profiles = async move {
         match home {
-            Some(home) => tokio::task::spawn_blocking(move || scan_profiles(&home))
-                .await
-                .unwrap_or_default(),
+            Some(home) => tokio::time::timeout(
+                PROFILE_SCAN_TIMEOUT,
+                tokio::task::spawn_blocking(move || scan_profiles(&home)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
             None => Vec::new(),
         }
     };
-    let (local_servers, audio_servers, clis, hardware, cli_profiles) =
+    let (local_servers, mut audio_servers, clis, hardware, cli_profiles) =
         tokio::join!(servers, audio, clis, hardware, profiles);
+    // `llama-server` and some speech servers share port 8080. One that lists chat models is an LLM
+    // server, not speech-to-text.
+    for audio in &mut audio_servers {
+        let is_llm = local_servers
+            .iter()
+            .any(|server| server.reachable && same_port(&server.base_url, audio.port));
+        if is_llm {
+            audio.role_hint = "llm";
+        }
+    }
     let recommendation = recommend(&hardware, &local_servers);
     Discovery {
         local_servers,
@@ -234,6 +252,13 @@ pub async fn discover(targets: &DiscoveryTargets) -> Discovery {
         hardware,
         recommendation,
     }
+}
+
+fn same_port(base_url: &str, port: u16) -> bool {
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.port_or_known_default())
+        == Some(port)
 }
 
 /// No proxy, no redirects, [`HTTP_PROBE_TIMEOUT`]. `None` only if TLS cannot be set up at all.
@@ -320,12 +345,16 @@ async fn probe_clis() -> Vec<CliStatus> {
     .await
 }
 
-/// The credentials file whose existence means "signed in" for each CLI.
-fn credentials_file(provider: SubscriptionCliProvider) -> &'static str {
+/// The credentials file whose existence means "signed in", relative to the profile folder.
+///
+/// Gemini's `GEMINI_CLI_HOME` is a home directory, not the `.gemini` folder: a profile in
+/// `~/.gemini-work` keeps its sign-in in `~/.gemini-work/.gemini/oauth_creds.json`.
+fn credentials_file(provider: SubscriptionCliProvider, is_default: bool) -> PathBuf {
     match provider {
-        SubscriptionCliProvider::Claude => ".credentials.json",
-        SubscriptionCliProvider::Codex => "auth.json",
-        SubscriptionCliProvider::Gemini => "oauth_creds.json",
+        SubscriptionCliProvider::Claude => PathBuf::from(".credentials.json"),
+        SubscriptionCliProvider::Codex => PathBuf::from("auth.json"),
+        SubscriptionCliProvider::Gemini if is_default => PathBuf::from("oauth_creds.json"),
+        SubscriptionCliProvider::Gemini => Path::new(".gemini").join("oauth_creds.json"),
     }
 }
 
@@ -345,7 +374,8 @@ pub fn scan_profiles(home: &Path) -> Vec<CliProfile> {
         let Some((provider, is_default)) = profile_folder(&name) else {
             continue;
         };
-        if !entry.path().is_dir() {
+        // A real folder only: a symbolic link could point anywhere, such as a network share.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let provider_name = provider.default_executable();
@@ -359,7 +389,7 @@ pub fn scan_profiles(home: &Path) -> Vec<CliProfile> {
         }
         let path = entry.path();
         let signed_in = path
-            .join(credentials_file(provider))
+            .join(credentials_file(provider, is_default))
             .symlink_metadata()
             .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink());
         found.push(CliProfile {
@@ -599,12 +629,17 @@ mod tests {
             (".claude-work", None),
             (".codex-personal", Some("auth.json")),
             (".gemini", Some("oauth_creds.json")),
+            // S1: a Gemini profile keeps its sign-in one level down, like `GEMINI_CLI_HOME`.
+            (".gemini-work", Some(".gemini/oauth_creds.json")),
+            (".gemini-flat", Some("oauth_creds.json")),
             (".config", Some("auth.json")),
         ] {
             let dir = home.path().join(folder);
             std::fs::create_dir(&dir).expect("dir");
             if let Some(file) = file {
-                std::fs::write(dir.join(file), secret).expect("file");
+                let file = dir.join(file);
+                std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+                std::fs::write(file, secret).expect("file");
             }
         }
         // A file named like a profile is no profile.
@@ -622,6 +657,8 @@ mod tests {
                 ("claude", ".claude-work", false, false),
                 ("codex", ".codex-personal", false, true),
                 ("gemini", ".gemini", true, true),
+                ("gemini", ".gemini-flat", false, false),
+                ("gemini", ".gemini-work", false, true),
             ]
         );
         assert_eq!(profiles[0].config_dir, None);
@@ -629,5 +666,41 @@ mod tests {
         assert!(Path::new(work).is_absolute());
         let json = serde_json::to_string(&profiles).expect("json");
         assert!(!json.contains(secret));
+    }
+
+    /// S1: a symbolic link named like a profile is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn profile_scan_ignores_symlinked_folders() {
+        let home = tempfile::tempdir().expect("home");
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        std::fs::write(elsewhere.path().join(".credentials.json"), "x").expect("file");
+        std::os::unix::fs::symlink(elsewhere.path(), home.path().join(".claude-linked"))
+            .expect("link");
+        assert!(scan_profiles(home.path()).is_empty());
+    }
+
+    /// S2: an LLM server on 8080 is not offered as speech-to-text.
+    #[tokio::test]
+    async fn an_llm_server_on_an_audio_port_is_not_speech_to_text() {
+        use axum::{routing::get, Json, Router};
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async { Json(serde_json::json!({"data": [{"id": "qwen2.5-7b"}]})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let targets = DiscoveryTargets {
+            llama_server_url: format!("http://127.0.0.1:{port}"),
+            audio_ports: vec![port],
+            ..DiscoveryTargets::offline()
+        };
+        let found = discover(&targets).await;
+        assert!(found
+            .local_servers
+            .iter()
+            .any(|server| server.kind == "llama_server" && server.reachable));
+        assert_eq!(found.audio_servers[0].role_hint, "llm");
     }
 }

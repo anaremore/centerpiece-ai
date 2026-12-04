@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+/** Asks the shell to show the setup wizard again (Privacy & Devices → Run setup wizard). */
+export const OPEN_SETUP_EVENT = "setup:open";
+
 export function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

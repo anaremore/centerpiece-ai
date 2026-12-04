@@ -6,7 +6,11 @@
 //! in `Zeroizing` memory, stored only in the `SecretVaultStore`, and never returned to the browser,
 //! logged or written to the audit log. The token works only once, so a failed claim is not retried.
 
-use std::time::Duration;
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
@@ -66,23 +70,24 @@ pub trait SimplefinClaimer: Send + Sync {
     async fn claim(&self, claim_url: &Url) -> Result<Zeroizing<String>, ClaimError>;
 }
 
-/// The real claim: HTTPS only, no redirects, a 20 s deadline, a bounded answer. A claim URL on
-/// loopback bypasses any proxy.
+/// The real claim: HTTPS only, no redirects, a 20 s deadline, a bounded answer. The host must be
+/// public: `localhost`, loopback, private, link-local and other non-global addresses are refused,
+/// as literals in the URL and as the result of resolving its name ([`PublicOnlyResolver`]), so a
+/// Setup Token cannot make this machine send requests to itself or its network.
 pub struct HttpsSimplefinClaimer;
 
 #[async_trait]
 impl SimplefinClaimer for HttpsSimplefinClaimer {
     async fn claim(&self, claim_url: &Url) -> Result<Zeroizing<String>, ClaimError> {
         check_claim_url(claim_url)?;
-        let mut builder = reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(PublicOnlyResolver))
             .connect_timeout(CLAIM_TIMEOUT)
-            .timeout(CLAIM_TIMEOUT);
-        if is_loopback(claim_url) {
-            builder = builder.no_proxy();
-        }
-        let client = builder.build().map_err(|_| ClaimError::Unreachable)?;
+            .timeout(CLAIM_TIMEOUT)
+            .build()
+            .map_err(|_| ClaimError::Unreachable)?;
         let mut response = client
             .post(claim_url.as_str())
             .header(reqwest::header::CONTENT_LENGTH, "0")
@@ -107,19 +112,84 @@ impl SimplefinClaimer for HttpsSimplefinClaimer {
     }
 }
 
-fn is_loopback(url: &Url) -> bool {
+/// Resolves names like the system does, and drops every address that is not public. A name with
+/// no public address fails to resolve.
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|addr| is_public_ip(addr.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err("no public address".into());
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Whether `ip` is a public unicast address: not loopback, private (RFC 1918), shared (RFC 6598),
+/// link-local, unique-local, documentation, benchmarking, multicast, broadcast or unspecified.
+#[must_use]
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_v4(ip),
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_public_v4(v4);
+            }
+            let first = ip.segments()[0];
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (first & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (first & 0xffc0) == 0xfec0 // site-local fec0::/10
+                || first == 0x2001 && ip.segments()[1] == 0x0db8 // documentation
+                || first == 0x0064 && ip.segments()[1] == 0xff9b // NAT64 of IPv4
+                || first == 0x2002 // 6to4, which embeds IPv4
+                || ip.segments()[..6] == [0; 6]) // IPv4-compatible ::a.b.c.d
+        }
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (64..128).contains(&b)) // shared 100.64.0.0/10
+        || (a == 198 && (b == 18 || b == 19)) // benchmarking
+        || a >= 240) // reserved
+}
+
+/// The host is not `localhost` (or a name under it) and not a non-public IP literal.
+fn has_public_host(url: &Url) -> bool {
     match url.host() {
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            !(domain == "localhost" || domain.ends_with(".localhost") || domain.is_empty())
+        }
+        Some(Host::Ipv4(ip)) => is_public_v4(ip),
+        Some(Host::Ipv6(ip)) => is_public_ip(IpAddr::V6(ip)),
         None => false,
     }
 }
 
-/// `https`, with a host, without credentials or a fragment.
+/// `https`, with a public host, without credentials or a fragment.
 fn check_claim_url(url: &Url) -> Result<(), ClaimError> {
     let ok = url.scheme() == "https"
-        && url.host().is_some()
+        && has_public_host(url)
         && url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none();
@@ -127,6 +197,19 @@ fn check_claim_url(url: &Url) -> Result<(), ClaimError> {
         Ok(())
     } else {
         Err(ClaimError::BadClaimUrl)
+    }
+}
+
+/// The Access URL SimpleFIN answered: `https` to a public host. Its credentials are expected.
+fn check_access_url(access_url: &str) -> Result<(), ClaimError> {
+    if access_url.len() > MAX_ACCESS_URL_LEN {
+        return Err(ClaimError::BadAnswer);
+    }
+    let url = Url::parse(access_url).map_err(|_| ClaimError::BadAnswer)?;
+    if url.scheme() == "https" && has_public_host(&url) && url.fragment().is_none() {
+        Ok(())
+    } else {
+        Err(ClaimError::BadAnswer)
     }
 }
 
@@ -175,6 +258,20 @@ pub async fn claim(
             "slug must be 1 to 32 lowercase letters, digits, '-' or '_'",
         ));
     }
+    // Checked before the one-time token is used up.
+    let taken = state.setup.taken_slugs.contains(&slug)
+        || state
+            .store
+            .get_secret(&simplefin_vault_key(&slug))
+            .await?
+            .is_some();
+    if taken {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "slug_taken",
+            "A source with this slug already exists; choose another one.",
+        ));
+    }
     let claim_url = claim_url_of_token(&setup_token)
         .map_err(|_| ApiError::invalid("This is not a SimpleFIN Setup Token."))?;
     let claimer = std::sync::Arc::clone(&state.setup.simplefin);
@@ -182,13 +279,9 @@ pub async fn claim(
         let access_url = claimer.claim(&claim_url).await.map_err(|err| {
             ApiError::new(StatusCode::BAD_GATEWAY, "simplefin_claim_failed", err.to_string())
         })?;
-        if access_url.len() > MAX_ACCESS_URL_LEN || !access_url.starts_with("https://") {
-            return Err(ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "simplefin_claim_failed",
-                ClaimError::BadAnswer.to_string(),
-            ));
-        }
+        check_access_url(&access_url).map_err(|err| {
+            ApiError::new(StatusCode::BAD_GATEWAY, "simplefin_claim_failed", err.to_string())
+        })?;
         // The same checks a poller makes, so that what is stored can be used.
         let source = IngestSourceConfig {
             slug: slug.clone(),
@@ -249,6 +342,53 @@ mod tests {
         ] {
             assert!(claim_url_of_token(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// SF1: a Setup Token cannot point the claim, or the stored Access URL, at this machine or its
+    /// network.
+    #[test]
+    fn claim_and_access_urls_must_be_public() {
+        let private = [
+            "https://127.0.0.1/claim",
+            "https://127.8.9.10/claim",
+            "https://169.254.169.254/latest/meta-data",
+            "https://localhost/claim",
+            "https://LOCALHOST./claim",
+            "https://bank.localhost/claim",
+            "https://[::1]/claim",
+            "https://[::ffff:127.0.0.1]/claim",
+            "https://[fd00::1]/claim",
+            "https://[fe80::1]/claim",
+            "https://10.0.0.5/claim",
+            "https://172.16.0.1/claim",
+            "https://192.168.1.1/claim",
+            "https://100.64.0.1/claim",
+            "https://0.0.0.0/claim",
+        ];
+        for url in private {
+            assert!(claim_url_of_token(&token(url)).is_err(), "claim {url}");
+            let with_user = url.replacen("https://", "https://u:p@", 1);
+            assert!(check_access_url(&with_user).is_err(), "access {with_user}");
+        }
+        assert!(check_access_url("https://u:p@bridge.example/simplefin").is_ok());
+        assert!(check_access_url("https://u:p@93.184.216.34/simplefin").is_ok());
+        assert!(check_access_url("http://u:p@bridge.example/simplefin").is_err());
+        assert!(is_public_ip("8.8.8.8".parse().expect("ip")));
+        assert!(is_public_ip("2606:4700::1111".parse().expect("ip")));
+        assert!(!is_public_ip("::".parse().expect("ip")));
+    }
+
+    /// Names that resolve only to private addresses are not connected to.
+    #[tokio::test]
+    async fn the_claim_resolver_drops_non_public_addresses() {
+        use reqwest::dns::Resolve;
+        let name: reqwest::dns::Name = "localhost".parse().expect("name");
+        assert!(PublicOnlyResolver.resolve(name).await.is_err());
+        let err = HttpsSimplefinClaimer
+            .claim(&Url::parse("https://127.0.0.1:9/claim").expect("url"))
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, ClaimError::BadClaimUrl));
     }
 
     #[test]

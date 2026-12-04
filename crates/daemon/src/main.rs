@@ -437,7 +437,7 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         LocalModelCheck::Installed | LocalModelCheck::Unreachable => {}
     }
 
-    let policy = core_api::initial_policy(&store, &config.app)
+    let policy = core_api::initial_policy(&store, &config.app, config.managed.privacy)
         .await
         .context("cannot load the privacy policy")?;
     let cli = cloud_cli(std::mem::replace(&mut config.cloud_cli, CloudCli::Off)).await?;
@@ -495,6 +495,8 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     .with_webhooks(webhooks)
     .with_setup(SetupOptions {
         managed: config.managed,
+        pinned_policy: config.managed.privacy.then(|| config.app.privacy.clone()),
+        taken_slugs: integrations.slugs.clone(),
         targets: DiscoveryTargets::default(),
         audio_factory: Some(audio_factory(&config, &store)),
         simplefin: Arc::new(HttpsSimplefinClaimer),

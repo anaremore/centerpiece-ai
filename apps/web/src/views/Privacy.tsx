@@ -14,7 +14,7 @@ import {
 } from "../api";
 import { type Column, DataTable, FilterBar, Section } from "../components";
 import { Badge, Button, DomainBadge, ErrorNote, type Tone, toneText } from "../components/ui";
-import { useAction, useResource, useSecondsLeft } from "../hooks";
+import { OPEN_SETUP_EVENT, useAction, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel, formatDate, humanize, policyLabel } from "../labels";
 
 const policyTone: Record<DomainPolicy, Tone> = {
@@ -159,7 +159,12 @@ export function Privacy() {
   const audit = useResource(() => api.audit(eventType || undefined), eventType);
   return (
     <>
-      <h1 className="text-2xl font-semibold tracking-tight">Privacy & Devices</h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-semibold tracking-tight">Privacy & Devices</h1>
+        <Button look="ghost" onClick={() => window.dispatchEvent(new Event(OPEN_SETUP_EVENT))}>
+          Run setup wizard
+        </Button>
+      </div>
       <PolicyEditor onChange={audit.reload} />
       <Devices onChange={audit.reload} />
       <Section

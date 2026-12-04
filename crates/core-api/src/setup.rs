@@ -12,6 +12,7 @@
 //! paired devices reach through the relay.
 
 use std::{
+    collections::BTreeSet,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
@@ -21,7 +22,7 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use core_router::{
     validate_local_endpoint, validate_local_model_tag, verify_local_model, CloudDispatcher,
     FailoverCloudDispatcher, LocalBackendKind, LocalProviderConfig, SubscriptionCliCloudDispatcher,
-    SubscriptionCliConfig, SubscriptionCliProvider,
+    SubscriptionCliConfig, SubscriptionCliProvider, MAX_CLI_PROFILES,
 };
 use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult};
 use core_types::{PrivacyPolicy, PrivacyPreset};
@@ -137,13 +138,21 @@ impl VaultSettings {
         if profiles.is_empty() {
             return Ok(Some(None));
         }
+        if profiles.len() > MAX_CLI_PROFILES {
+            return Err(format!("at most {MAX_CLI_PROFILES} CLI profiles can be used"));
+        }
         let mut dispatchers = Vec::with_capacity(profiles.len());
+        let mut labels = BTreeSet::new();
         for (index, profile) in profiles.iter().enumerate() {
             let provider = SubscriptionCliProvider::from(profile.provider);
             let label = profile
                 .label
                 .clone()
                 .unwrap_or_else(|| format!("{}-{}", provider.default_executable(), index + 1));
+            // The audit log and the failover names a profile by its label.
+            if !labels.insert(label.clone()) {
+                return Err(format!("CLI profile {}: the label is used twice", index + 1));
+            }
             let mut config = SubscriptionCliConfig::new(provider).with_label(label);
             if let Some(dir) = &profile.config_dir {
                 config = config.with_config_dir(dir);
@@ -179,37 +188,47 @@ pub type AudioFactory = Arc<dyn Fn(&str) -> Result<AudioMemoService, String> + S
 /// Everything the setup routes need besides the router and the store.
 pub struct SetupOptions {
     pub managed: ManagedByConfig,
+    /// The policy `config.toml` pins, when `managed.privacy`. The strict-local latch records it.
+    pub pinned_policy: Option<PrivacyPolicy>,
     pub targets: DiscoveryTargets,
     pub audio_factory: Option<AudioFactory>,
     pub simplefin: Arc<dyn SimplefinClaimer>,
+    /// Source slugs `config.toml` already uses; a SimpleFIN claim may not take one.
+    pub taken_slugs: BTreeSet<String>,
 }
 
 impl Default for SetupOptions {
     fn default() -> Self {
         Self {
             managed: ManagedByConfig::default(),
+            pinned_policy: None,
             targets: DiscoveryTargets::default(),
             audio_factory: None,
             simplefin: Arc::new(HttpsSimplefinClaimer),
+            taken_slugs: BTreeSet::new(),
         }
     }
 }
 
 pub(crate) struct SetupContext {
     pub managed: ManagedByConfig,
+    pub pinned_policy: Option<PrivacyPolicy>,
     pub targets: DiscoveryTargets,
     pub audio_factory: Option<AudioFactory>,
     pub simplefin: Arc<dyn SimplefinClaimer>,
-    pull: StdMutex<Option<PullStatus>>,
+    pub taken_slugs: BTreeSet<String>,
+    pub(crate) pull: StdMutex<Option<PullStatus>>,
 }
 
 impl From<SetupOptions> for SetupContext {
     fn from(options: SetupOptions) -> Self {
         Self {
             managed: options.managed,
+            pinned_policy: options.pinned_policy.filter(|_| options.managed.privacy),
             targets: options.targets,
             audio_factory: options.audio_factory,
             simplefin: options.simplefin,
+            taken_slugs: options.taken_slugs,
             pull: StdMutex::new(None),
         }
     }
@@ -227,8 +246,10 @@ struct Effective {
 pub async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let settings = load_vault_settings(&state.store).await?.unwrap_or_default();
     let local = state.router.local_config();
+    let policy = state.router.policy().await;
     Ok(Json(json!({
         "completed": settings.completed,
+        "active_preset": active_preset(&policy),
         "managed_by_config": state.setup.managed,
         "settings": settings,
         "effective": Effective {
@@ -240,6 +261,19 @@ pub async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, 
         },
         "relay_configured": state.devices.relay_url().is_some(),
     })))
+}
+
+/// The preset the policy in force matches, or `custom`. The wizard starts from it, so that saving
+/// without touching the privacy step never changes the policy.
+fn active_preset(policy: &PrivacyPolicy) -> &'static str {
+    [
+        PrivacyPreset::StrictLocal,
+        PrivacyPreset::BalancedAsk,
+        PrivacyPreset::OpenDefault,
+    ]
+    .into_iter()
+    .find(|preset| policy.matches_preset(*preset))
+    .map_or("custom", PrivacyPreset::as_str)
 }
 
 /// What the wizard or the settings page sends. Fields left out stay as they are.
@@ -285,7 +319,7 @@ impl SettingsRequest {
     }
 }
 
-fn managed_error(what: &str) -> ApiError {
+pub(crate) fn managed_error(what: &str) -> ApiError {
     ApiError::new(
         StatusCode::CONFLICT,
         "managed_by_config",
@@ -442,7 +476,12 @@ async fn prepare(
     } else {
         None
     };
-    let policy = request.privacy_preset.map(PrivacyPolicy::from_preset);
+    // A preset decides what may leave the machine; the budget is not part of it and stays.
+    let budget = state.router.policy().await.monthly_cloud_budget_usd;
+    let policy = request.privacy_preset.map(|preset| PrivacyPolicy {
+        monthly_cloud_budget_usd: budget,
+        ..PrivacyPolicy::from_preset(preset)
+    });
     Ok(Prepared {
         local,
         cloud,
@@ -530,7 +569,7 @@ async fn save(
 pub struct PullStatus {
     model: String,
     /// `running`, `done` or `failed`.
-    state: &'static str,
+    pub(crate) state: &'static str,
     /// Ollama's last status line, such as `pulling manifest`.
     detail: Option<String>,
     completed_bytes: Option<u64>,
@@ -558,6 +597,13 @@ pub async fn pull(
         ApiError::invalid("only local model tags can be installed; cloud tags are refused")
     })?;
     let base = loopback_url("ollama_url", &state.setup.targets.ollama_url)?;
+    if pull_running(&state.setup) {
+        return Err(pull_conflict());
+    }
+    // Recorded before the slot is taken: from here to the spawn nothing awaits, so neither a
+    // failed audit write nor a client that goes away can leave the slot "running" for good.
+    let event = audit_event(actor, "ollama_pull", "started", json!({ "model": model }));
+    state.store.append_audit_event(&event).await?;
     {
         let mut slot = state
             .setup
@@ -565,11 +611,7 @@ pub async fn pull(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot.as_ref().is_some_and(|status| status.state == "running") {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "pull_running",
-                "A model is already being installed.",
-            ));
+            return Err(pull_conflict());
         }
         *slot = Some(PullStatus {
             model: model.clone(),
@@ -579,8 +621,6 @@ pub async fn pull(
             total_bytes: None,
         });
     }
-    let event = audit_event(actor, "ollama_pull", "started", json!({ "model": model }));
-    state.store.append_audit_event(&event).await?;
     let setup = Arc::clone(&state.setup);
     tokio::spawn(async move {
         let finished = run_pull(&setup, &base, &model).await;
@@ -606,6 +646,23 @@ pub async fn pull(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     Ok((StatusCode::ACCEPTED, Json(json!({ "pull": status }))))
+}
+
+fn pull_running(setup: &SetupContext) -> bool {
+    setup
+        .pull
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|status| status.state == "running")
+}
+
+fn pull_conflict() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "pull_running",
+        "A model is already being installed.",
+    )
 }
 
 pub async fn pull_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -700,6 +757,42 @@ mod tests {
 
     fn request(json: serde_json::Value) -> SettingsRequest {
         serde_json::from_value(json).expect("request")
+    }
+
+    /// S5: labels name profiles in the audit log and the failover; two alike are refused, and so
+    /// are more profiles than a failover takes.
+    #[test]
+    fn cli_profile_labels_are_unique_and_profiles_capped() {
+        let profile = |label: Option<&str>| CliProfileSetting {
+            provider: CliProvider::Claude,
+            label: label.map(str::to_owned),
+            config_dir: None,
+        };
+        let twice = VaultSettings {
+            cloud_cli_profiles: Some(vec![profile(Some("work")), profile(Some("work"))]),
+            ..VaultSettings::default()
+        };
+        assert!(twice.cloud_dispatcher().is_err());
+        // An explicit label equal to another's default one is a clash too.
+        let clash = VaultSettings {
+            cloud_cli_profiles: Some(vec![profile(None), profile(Some("claude-1"))]),
+            ..VaultSettings::default()
+        };
+        assert!(clash.cloud_dispatcher().is_err());
+        let many = VaultSettings {
+            cloud_cli_profiles: Some(
+                (0..=MAX_CLI_PROFILES)
+                    .map(|i| profile(Some(&format!("p{i}"))))
+                    .collect(),
+            ),
+            ..VaultSettings::default()
+        };
+        assert!(many.cloud_dispatcher().is_err());
+        let ok = VaultSettings {
+            cloud_cli_profiles: Some(vec![profile(None), profile(Some("work"))]),
+            ..VaultSettings::default()
+        };
+        assert!(ok.cloud_dispatcher().is_ok());
     }
 
     #[test]

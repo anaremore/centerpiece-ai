@@ -2,6 +2,7 @@ import { Activity, ListTodo, LogOut, MessageSquare, ShieldCheck } from "lucide-r
 import { useEffect, useState } from "react";
 import { api, type SetupStatus } from "./api";
 import { BrandContext, useDaemonBrand } from "./brand";
+import { OPEN_SETUP_EVENT } from "./hooks";
 import { signOut, useSession } from "./session";
 import { SignIn } from "./SignIn";
 import { Chat } from "./views/Chat";
@@ -49,17 +50,25 @@ export function App() {
   );
 }
 
-/** Whether the first-run setup is still to do. Without an answer (an older daemon) it never shows. */
+/**
+ * Whether the setup wizard shows: on first run, and again whenever it is asked for. Without an
+ * answer (an older daemon) it never shows.
+ */
 function useSetup() {
   const [status, setStatus] = useState<SetupStatus>();
   useEffect(() => {
     let current = true;
-    api.setupStatus().then(
-      (next) => current && setStatus(next),
-      () => {},
-    );
+    const load = (reopen: boolean) =>
+      api.setupStatus().then(
+        (next) => current && setStatus(reopen ? { ...next, completed: false } : next),
+        () => {},
+      );
+    void load(false);
+    const reopen = () => void load(true);
+    window.addEventListener(OPEN_SETUP_EVENT, reopen);
     return () => {
       current = false;
+      window.removeEventListener(OPEN_SETUP_EVENT, reopen);
     };
   }, []);
   return { status, done: () => setStatus((old) => old && { ...old, completed: true }) };

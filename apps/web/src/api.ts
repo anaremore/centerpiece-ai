@@ -281,6 +281,8 @@ export interface ManagedByConfig {
 
 export interface SetupStatus {
   completed: boolean;
+  /** The preset the policy in force matches, or `custom`. */
+  active_preset: PrivacyPreset | "custom";
   managed_by_config: ManagedByConfig;
   settings: SetupSettings & { completed: boolean };
   effective: {
@@ -307,7 +309,7 @@ export interface Discovery {
     base_url: string;
     reachable: boolean;
     openai_compatible: boolean;
-    role_hint: "stt" | "tts";
+    role_hint: "stt" | "tts" | "llm";
   }[];
   clis: { provider: CliProvider; installed: boolean; version: string | null }[];
   cli_profiles: {
