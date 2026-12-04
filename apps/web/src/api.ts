@@ -1,4 +1,4 @@
-import { getToken, signOut } from "./session";
+import { CSRF_HEADERS, markSignedOut } from "./session";
 
 export const DOMAINS = [
   "audio",
@@ -293,16 +293,16 @@ export class ApiError extends Error {
   }
 }
 
+/** The session travels as an `HttpOnly` cookie; the custom header proves the request is this page's. */
 async function rawSend(method: string, path: string, body?: unknown, signal?: AbortSignal) {
-  const token = getToken();
-  const headers = new Headers();
-  if (token) headers.set("authorization", `Bearer ${token}`);
+  const headers = new Headers(CSRF_HEADERS);
   if (body !== undefined) headers.set("content-type", "application/json");
   let response: Response;
   try {
     response = await fetch(`/api/v1${path}`, {
       method,
       headers,
+      credentials: "same-origin",
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     });
@@ -310,7 +310,7 @@ async function rawSend(method: string, path: string, body?: unknown, signal?: Ab
     if (signal?.aborted) throw cause;
     throw new ApiError("unreachable", "The daemon is not answering. Check that it is running.");
   }
-  if (response.status === 401) signOut(token);
+  if (response.status === 401) markSignedOut(true);
   return response;
 }
 
@@ -381,16 +381,19 @@ async function uploadVoiceMemo(file: File): Promise<VoiceMemoResult> {
   if (file.size > MAX_VOICE_MEMO_BYTES) {
     throw new ApiError("too_large", "Voice memos can be at most 2 MiB (about a minute of WAV).");
   }
-  const token = getToken();
-  const headers = new Headers({ "content-type": "audio/wav" });
-  if (token) headers.set("authorization", `Bearer ${token}`);
+  const headers = new Headers({ ...CSRF_HEADERS, "content-type": "audio/wav" });
   let response: Response;
   try {
-    response = await fetch("/api/v1/audio/memo", { method: "POST", headers, body: file });
+    response = await fetch("/api/v1/audio/memo", {
+      method: "POST",
+      headers,
+      credentials: "same-origin",
+      body: file,
+    });
   } catch {
     throw new ApiError("unreachable", "The daemon is not answering. Check that it is running.");
   }
-  if (response.status === 401) signOut(token);
+  if (response.status === 401) markSignedOut(true);
   if (!response.ok) {
     const error = await response.json().then(
       (payload) => payload?.error,

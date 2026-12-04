@@ -1,52 +1,118 @@
 import { useSyncExternalStore } from "react";
 
-const KEY = `${import.meta.env.VITE_SLUG}.token`;
+/**
+ * Whether this browser has a session with the daemon. The session itself is an `HttpOnly` cookie
+ * that scripts cannot read; the page never holds the access token.
+ */
+export type SessionStatus = "checking" | "signed_in" | "signed_out";
+
+/** Sent with every API request. Pages of other origins cannot add it, so the cookie alone is useless. */
+export const CSRF_HEADERS = { "x-cp-csrf": "1" } as const;
+
+const LEGACY_KEY = `${import.meta.env.VITE_SLUG}.token`;
+const TICKET = /^[A-Za-z0-9_-]{43}$/;
+
 const listeners = new Set<() => void>();
-
-let token = read();
+let status: SessionStatus = "checking";
 let rejected = false;
-
-function read(): string | null {
-  try {
-    return sessionStorage.getItem(KEY) ?? localStorage.getItem(KEY);
-  } catch {
-    return null; // Storage is blocked; the token then lives as long as the page.
-  }
-}
+/** Changes with every sign-in, so that the app starts over with a fresh state. */
+let epoch = 0;
 
 function changed() {
   listeners.forEach((listener) => listener());
 }
 
-export function getToken(): string | null {
-  return token;
+/**
+ * Takes a launch ticket out of `#launch=…` and out of the address bar, history and any later
+ * `Referer` at once, before anything else runs. It is good for one use within a minute.
+ */
+function takeLaunchTicket(): string | null {
+  if (!location.hash.startsWith("#launch=")) return null;
+  const ticket = location.hash.slice("#launch=".length);
+  history.replaceState(null, "", location.pathname + location.search);
+  return TICKET.test(ticket) ? ticket : null;
 }
 
-/** Keeps the token for this tab, or with `remember` until it is rejected. */
-export function signIn(next: string, remember: boolean) {
-  token = next;
+/** A token kept by earlier versions in web storage. It is exchanged for a cookie once and erased. */
+function takeLegacyToken(): string | null {
+  try {
+    const token = sessionStorage.getItem(LEGACY_KEY) ?? localStorage.getItem(LEGACY_KEY);
+    sessionStorage.removeItem(LEGACY_KEY);
+    localStorage.removeItem(LEGACY_KEY);
+    return token;
+  } catch {
+    return null; // Storage is blocked.
+  }
+}
+
+const launchTicket = takeLaunchTicket();
+
+async function post(path: string, body?: unknown): Promise<Response> {
+  return fetch(`/api/v1/auth/${path}`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers:
+      body === undefined ? CSRF_HEADERS : { ...CSRF_HEADERS, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+export function markSignedIn() {
+  status = "signed_in";
   rejected = false;
-  try {
-    (remember ? localStorage : sessionStorage).setItem(KEY, next);
-  } catch {
-    // See `read`.
-  }
+  epoch += 1;
   changed();
 }
 
-/** Forgets the token. `refused` is the one the daemon turned down, which may be outdated by now. */
-export function signOut(refused?: string | null) {
-  if (refused !== undefined && refused !== token) return;
-  rejected = Boolean(refused);
-  token = null;
-  try {
-    sessionStorage.removeItem(KEY);
-    localStorage.removeItem(KEY);
-  } catch {
-    // See `read`.
-  }
+/** After the daemon turned the session down (`refused`) or the user locked the browser. */
+export function markSignedOut(refused = false) {
+  if (status === "signed_out" && rejected === refused) return;
+  status = "signed_out";
+  rejected = refused;
   changed();
 }
+
+/** Exchanges a pasted access token for a session cookie. `false` if the daemon refused it. */
+export async function signInWithToken(token: string): Promise<boolean> {
+  const response = await post("token-session", { token });
+  if (response.ok) {
+    markSignedIn();
+    return true;
+  }
+  if (response.status === 401) return false;
+  throw new Error(`The daemon answered with status ${response.status}.`);
+}
+
+/** Ends this browser's session on the daemon, which also removes the cookie. */
+export async function signOut() {
+  try {
+    await post("logout");
+  } finally {
+    markSignedOut();
+  }
+}
+
+/** Runs once at start: a launch ticket first, then an earlier token, then an existing cookie. */
+async function start() {
+  try {
+    if (launchTicket && (await post("claim-ticket", { ticket: launchTicket })).ok) {
+      markSignedIn();
+      return;
+    }
+    const legacy = takeLegacyToken();
+    if (legacy && (await signInWithToken(legacy))) return;
+    const probe = await fetch("/api/v1/auth/session", {
+      credentials: "same-origin",
+      headers: CSRF_HEADERS,
+    });
+    if (probe.ok) markSignedIn();
+    else markSignedOut(false);
+  } catch {
+    markSignedOut(false); // The daemon is not answering; the sign-in page says how to start it.
+  }
+}
+
+void start();
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
@@ -55,7 +121,8 @@ function subscribe(listener: () => void) {
 
 export function useSession() {
   return {
-    token: useSyncExternalStore(subscribe, () => token),
+    status: useSyncExternalStore(subscribe, () => status),
     rejected: useSyncExternalStore(subscribe, () => rejected),
+    epoch: useSyncExternalStore(subscribe, () => epoch),
   };
 }

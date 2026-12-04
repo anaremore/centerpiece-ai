@@ -343,3 +343,157 @@ async fn configured_speech_to_text_transcribes_voice_memos() {
     assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+/// Starts `serve` on a free port with the generated token, and waits for its greeting.
+fn serve_generated_token(
+    config: &std::path::Path,
+    data: &std::path::Path,
+    extra: &[&str],
+) -> (Running, u16) {
+    let mut daemon = Command::new(binary())
+        .args(["serve", "--no-open", "--bind", "127.0.0.1:0"])
+        .args(extra)
+        .arg("--config")
+        .arg(config)
+        .arg("--data-dir")
+        .arg(data)
+        .env_remove(env_var_name("BOOTSTRAP_TOKEN"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .map(Running)
+        .expect("start the daemon");
+    let mut line = String::new();
+    BufReader::new(daemon.0.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("greeting");
+    // The token itself is never printed.
+    if let Ok(token) = std::fs::read_to_string(data.join("bootstrap.token")) {
+        assert!(!line.contains(token.trim()), "{line}");
+    }
+    let port = line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("http://localhost:"))
+        .and_then(|rest| {
+            rest.trim_end_matches(|c: char| !c.is_ascii_digit())
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no port in {line:?}"));
+    (daemon, port)
+}
+
+fn cli(
+    config: &std::path::Path,
+    data: &std::path::Path,
+    args: &[&str],
+    port: u16,
+) -> std::process::Output {
+    Command::new(binary())
+        .args(args)
+        .args(["--bind", &format!("127.0.0.1:{port}")])
+        .arg("--config")
+        .arg(config)
+        .arg("--data-dir")
+        .arg(data)
+        .env_remove(env_var_name("BOOTSTRAP_TOKEN"))
+        .output()
+        .expect("run the CLI")
+}
+
+async fn status_with_token(port: u16, token: &str) -> reqwest::StatusCode {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client")
+        .get(format!("http://127.0.0.1:{port}/api/v1/tasks"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .expect("response")
+        .status()
+}
+
+#[tokio::test]
+async fn the_generated_token_survives_restarts_and_drives_open_and_pair() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_config(dir.path(), "");
+    let data = dir.path().join("data");
+    let token_file = data.join("bootstrap.token");
+
+    let (first_run, port) = serve_generated_token(&config, &data, &["--local-relay"]);
+    let token = std::fs::read_to_string(&token_file).expect("token file");
+    assert!(token.len() >= 32);
+    assert_eq!(
+        status_with_token(port, &token).await,
+        reqwest::StatusCode::OK
+    );
+
+    // A one-time link for a browser elsewhere, and pairing without a browser at all.
+    let open = cli(&config, &data, &["open", "--print-url"], port);
+    assert!(open.status.success(), "{open:?}");
+    let url = String::from_utf8(open.stdout).expect("utf-8");
+    let ticket = url
+        .trim()
+        .strip_prefix(&format!("http://localhost:{port}/#launch="))
+        .unwrap_or_else(|| panic!("{url}"));
+    assert!(core_api::is_secret_shaped(ticket), "{ticket}");
+    assert!(!url.contains(token.trim()));
+
+    let pin = cli(&config, &data, &["pair", "--pin"], port);
+    assert!(pin.status.success(), "{pin:?}");
+    assert!(String::from_utf8_lossy(&pin.stdout).contains("Pairing code: "));
+    let qr = cli(&config, &data, &["pair"], port);
+    assert!(qr.status.success(), "{qr:?}");
+    let qr = String::from_utf8_lossy(&qr.stdout).into_owned();
+    assert!(qr.lines().any(|line| line.starts_with("https://")), "{qr}");
+    drop(first_run);
+
+    let (second_run, port) = serve_generated_token(&config, &data, &[]);
+    assert_eq!(std::fs::read_to_string(&token_file).expect("token"), token);
+    assert_eq!(
+        status_with_token(port, &token).await,
+        reqwest::StatusCode::OK
+    );
+    drop(second_run);
+
+    let (rotated_run, port) = serve_generated_token(&config, &data, &["--rotate-token"]);
+    let rotated = std::fs::read_to_string(&token_file).expect("token");
+    assert_ne!(rotated, token);
+    assert_eq!(
+        status_with_token(port, &token).await,
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status_with_token(port, &rotated).await,
+        reqwest::StatusCode::OK
+    );
+    drop(rotated_run);
+
+    // `open` against a daemon that does not run fails without printing the token.
+    let offline = cli(&config, &data, &["open", "--print-url"], port);
+    assert!(!offline.status.success());
+    let stderr = String::from_utf8_lossy(&offline.stderr);
+    assert!(!stderr.contains(rotated.trim()), "{stderr}");
+}
+
+#[test]
+fn check_config_reports_push_without_its_topic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let off = check_config(&write_config(dir.path(), ""));
+    assert!(off.status.success(), "{off:?}");
+    assert!(String::from_utf8_lossy(&off.stdout).contains("push        off"));
+
+    let on = write_config(
+        dir.path(),
+        "[daemon.push]\nbase_url = \"https://ntfy.sh\"\ntopic = \"secret_topic_42\"\n",
+    );
+    let on = check_config(&on);
+    assert!(on.status.success(), "{on:?}");
+    let stdout = String::from_utf8_lossy(&on.stdout);
+    assert!(
+        stdout.contains("push        configured (https://ntfy.sh, redacted"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("secret_topic_42"), "{stdout}");
+}

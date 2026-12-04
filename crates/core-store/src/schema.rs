@@ -255,6 +255,20 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
 );
 "#;
 
+/// Browser sessions of the local web app (ADR-014). Only the SHA-256 of the cookie value is kept, so
+/// a copy of the database cannot be replayed as a session.
+const MIGRATION_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS local_sessions (
+    id TEXT PRIMARY KEY,
+    token_hash BLOB NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -291,6 +305,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![4_i64, &now],
+        )?;
+    }
+    let has_v5: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 5)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v5 {
+        tx.execute_batch(MIGRATION_V5)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![5_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -343,5 +369,22 @@ mod tests {
             )
             .expect("sync_cursors table exists");
         assert!(sync_cursors_exists);
+
+        let v5_recorded: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version = 5",
+                [],
+                |row| row.get(0),
+            )
+            .expect("v5 recorded");
+        assert_eq!(v5_recorded, 1);
+        let local_sessions_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_sessions')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("local_sessions table exists");
+        assert!(local_sessions_exists);
     }
 }

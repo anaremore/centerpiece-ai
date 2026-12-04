@@ -9,7 +9,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ### Issue #9c — Phase 1A Seamless Zero-Paste Auth, Outbound Push & Headless CLI (`crates/core-store`, `crates/core-api`, `crates/core-heartbeat`, `crates/daemon`, `apps/web`)
 - **Risk Tier:** **A** (Local browser session cookies, `#launch=` ticket exchange, `localhost` CSRF/cross-port isolation, `PushDispatcher` outbound sink — 2 fresh cross-provider reviewers, merges alone)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
+- **Status:** `in-review` (implementation committed on `t3/zero-paste-auth-push-cli`; awaiting 2 fresh cross-provider Tier A reviewers)
 - **Scope (ADR-014 Phase 1A):**
   - Dual-stack `127.0.0.1` + `[::1]` bind on default loopback with `302 -> http://localhost:<port>` on browser `GET /`.
   - Zero-paste `#launch=<60s-single-use-ticket>` auto-open on interactive boot & `<daemon> open [--print-url]`, scrubbing `location.hash` and exchanging via `POST /api/v1/auth/claim-ticket` for a 30-day `HttpOnly; SameSite=Strict; Path=/api` cookie (`__<slug>_session_<port>`) guarded by `Sec-Fetch-Site: same-origin` + `Origin` + `X-CP-CSRF: 1` + `local_sessions` revocation table (removing raw bearer token storage in `localStorage`).

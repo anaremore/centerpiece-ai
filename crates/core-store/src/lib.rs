@@ -9,8 +9,8 @@ pub use error::{StoreError, StoreResult};
 pub use sqlite::SqliteStore;
 pub use traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
-    InsightFilter, InsightStore, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit,
-    MemoryStore, RawCaptureFilter, RawCaptureStore, ScheduledJobStore, SecretVaultStore,
-    SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter, TaskStore, ThreadStore,
-    TimeSeriesStore,
+    InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
+    MemoryFilter, MemorySearchHit, MemoryStore, RawCaptureFilter, RawCaptureStore,
+    ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
+    TaskStore, ThreadStore, TimeSeriesStore,
 };

@@ -204,6 +204,13 @@ impl Daemon {
             .request(method, format!("http://{}{path}", self.addr))
     }
 
+    /// A page load on the web app's own origin, `http://localhost:<port>`. On the IP literals the
+    /// daemon redirects there.
+    fn page(&self, method: Method, path: &str) -> RequestBuilder {
+        self.anonymous(method, path)
+            .header("host", format!("localhost:{}", self.addr.port()))
+    }
+
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.anonymous(method, path).bearer_auth(TOKEN)
     }
@@ -439,7 +446,7 @@ async fn brand_comes_from_brand_toml() {
 #[tokio::test]
 async fn web_app_is_embedded_and_locked_down() {
     let daemon = Daemon::start().await;
-    let response = send(daemon.anonymous(Method::GET, "/")).await;
+    let response = send(daemon.page(Method::GET, "/")).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -477,7 +484,7 @@ async fn web_app_is_embedded_and_locked_down() {
         .collect();
     assert!(assets.len() >= 2, "{assets:?}");
     for asset in assets {
-        let response = send(daemon.anonymous(Method::GET, asset)).await;
+        let response = send(daemon.page(Method::GET, asset)).await;
         assert_eq!(response.status(), StatusCode::OK, "{asset}");
         let kind = response.headers()["content-type"].to_str().expect("type");
         assert!(
@@ -486,14 +493,14 @@ async fn web_app_is_embedded_and_locked_down() {
         );
     }
 
-    let route = send(daemon.anonymous(Method::GET, "/privacy")).await;
+    let route = send(daemon.page(Method::GET, "/privacy")).await;
     assert_eq!(route.text().await.expect("route"), index);
     for (method, path, status) in [
         (Method::GET, "/assets/missing.js", StatusCode::NOT_FOUND),
         (Method::GET, "/..%2f..%2fCargo.toml", StatusCode::NOT_FOUND),
         (Method::POST, "/", StatusCode::METHOD_NOT_ALLOWED),
     ] {
-        let response = send(daemon.anonymous(method, path)).await;
+        let response = send(daemon.page(method, path)).await;
         assert_eq!(response.status(), status, "{path}");
         assert_eq!(
             response.headers()["content-security-policy"],

@@ -25,12 +25,17 @@ clap.workspace = true
 core-api = { path = "../core-api" }
 core-audio = { path = "../core-audio" }
 core-connectors = { path = "../core-connectors" }
+core-heartbeat = { path = "../core-heartbeat" }
 core-mcp = { path = "../core-mcp" }
 core-router = { path = "../core-router" }
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
+# Opens the browser on a `#launch=` link. Only ever given `http://localhost:<u16>/#launch=<base64url>`.
+open = "5.3"
 rand = "0.8"
 relayd = { path = "../relayd" }
+# For `open` and `pair`, which talk to the running daemon on loopback.
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -41,6 +46,5 @@ zeroize.workspace = true
 
 [dev-dependencies]
 core-e2ee = { path = "../core-e2ee" }
-reqwest.workspace = true
 tempfile = "3.13"
 tokio-tungstenite = "0.24"

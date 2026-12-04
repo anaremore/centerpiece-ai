@@ -82,9 +82,70 @@ pub fn open_master_key(path: &Path, database: &Path) -> anyhow::Result<StoreKey>
     read_master_key(path)
 }
 
+/// Whether the bootstrap token file was kept or written anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenOrigin {
+    Reused,
+    Created,
+    Rotated,
+}
+
+/// Reads the generated bootstrap token, or creates it if it is missing or unusable. It stays the
+/// same across restarts, so that scripts and `<daemon> open` keep working; `rotate` replaces it.
+pub fn open_bootstrap_token(
+    path: &Path,
+    rotate: bool,
+) -> anyhow::Result<(Zeroizing<String>, TokenOrigin)> {
+    if !rotate && path.exists() {
+        let token = read_secret(path)?;
+        if usable_token(&token) {
+            return Ok((token, TokenOrigin::Reused));
+        }
+        tracing::warn!(file = %path.display(), "the bootstrap token file is unusable; replacing it");
+    }
+    let token = random_secret();
+    replace_secret(path, &token)?;
+    let origin = if rotate {
+        TokenOrigin::Rotated
+    } else {
+        TokenOrigin::Created
+    };
+    Ok((token, origin))
+}
+
+fn usable_token(token: &str) -> bool {
+    token.len() >= core_api::MIN_TOKEN_LEN && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_token_survives_restarts_until_rotated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data/bootstrap.token");
+
+        let (first, origin) = open_bootstrap_token(&path, false).expect("create");
+        assert_eq!(origin, TokenOrigin::Created);
+        assert!(usable_token(&first));
+        let (again, origin) = open_bootstrap_token(&path, false).expect("reuse");
+        assert_eq!(origin, TokenOrigin::Reused);
+        assert_eq!(*again, *first);
+
+        let (rotated, origin) = open_bootstrap_token(&path, true).expect("rotate");
+        assert_eq!(origin, TokenOrigin::Rotated);
+        assert_ne!(*rotated, *first);
+        assert_eq!(*read_secret(&path).expect("read"), *rotated);
+        let (after, _) = open_bootstrap_token(&path, false).expect("reuse rotated");
+        assert_eq!(*after, *rotated);
+
+        // A damaged file is replaced instead of weakening the daemon.
+        fs::write(&path, "short").expect("damage");
+        let (fixed, origin) = open_bootstrap_token(&path, false).expect("replace");
+        assert_eq!(origin, TokenOrigin::Created);
+        assert!(usable_token(&fixed));
+    }
 
     #[test]
     fn master_key_is_created_once_and_never_replaced_under_a_database() {
