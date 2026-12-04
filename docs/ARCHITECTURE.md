@@ -1,0 +1,166 @@
+# Architecture — Centerpiece (Working Title)
+
+> **Status:** Locked baseline (`v0.1`–`v0.4` blueprint)  
+> **Repository:** `https://github.com/anaremore/centerpiece-ai`  
+> **Rebranding:** Single-source-of-truth in [`brand.toml`](../brand.toml) + [`scripts/rename.sh`](../scripts/rename.sh)
+
+---
+
+## 1. Product North Star
+
+Centerpiece is an open-source, headless, always-on **Personal AI Operating System** designed to run 24/7 on user-owned hardware (Linux server, home mini-PC, or workstation) and interact through a fast, minimalist Web PWA and multi-platform Mobile & PC companions.
+
+Core design invariants:
+1. **Local-First & Privacy-by-Construction:** Sensitive personal context stays on-device by default. Privacy boundaries are enforced in Rust's type system — never by prompt wording.
+2. **Flexible, Cost-Protected Hybrid Cloud:** Users can open individual domains to cloud frontier models (Claude, OpenAI, Gemini) via explicit policy or one-time inline consent, while background/always-on pipelines remain `LocalOnly` by default so cloud AI is never silently listening or burning tokens.
+3. **Zero-VPS Remote Access:** Boot the box, scan a QR code, and connect from anywhere in 10 seconds — no VPS, no port forwarding, and no VPN required.
+4. **Prior-Art & Proven Primitives First:** Reuse audited cryptography, battle-tested open-source protocols (Noise/PAKE/ML-KEM, MCP, SQLCipher, Silero VAD, Parakeet TDT, IMAP/JMAP, CalDAV), and proven local-first UX patterns instead of reinventing wheels.
+5. **1 Daemon = 1 Principal (`v1`):** Single-user self-hosting with embedded SQLite keeps the core tiny, fast, and auditable. Multi-user/business deployments scale later by running isolated per-user or per-role daemon instances.
+
+---
+
+## 2. System Topology & Workspace Layout
+
+```text
+.
+├── brand.toml                  # Single source of truth for display name, slug, binary, env prefix, bundle ID
+├── Cargo.toml                  # Rust workspace
+├── AGENTS.md                   # Software factory operating contract & risk-tier review rules
+├── docs/
+│   ├── ARCHITECTURE.md         # This document
+│   └── DECISIONS.md            # Numbered Architecture Decision Records (ADRs)
+├── factory/
+│   ├── queue.md                # Issue queue & merge order
+│   └── reviews.md              # Reviewer scoreboard & findings log
+├── scripts/
+│   └── rename.sh               # One-command rebrand script
+├── crates/
+│   ├── core-e2ee/              # Zero-IO Hybrid PQ E2EE + SPAKE2 + framing (compiles to native + wasm32)
+│   ├── relayd/                 # Stateless zero-knowledge WSS relay (hosted default + local test harness)
+│   ├── core-types/             # Brand constants, DomainTag, DomainPolicy, TrustTaint, TaintedContext<T>
+│   ├── core-store/             # Async repository traits + encrypted SQLite (SQLCipher + FTS5 + sqlite-vec)
+│   ├── core-router/            # Privacy-enforcing direct SSE LLM router (Ollama/llama-server + Cloud)
+│   ├── core-audio/             # CPU ONNX Silero VAD + Parakeet TDT/Nemotron, <=10s pause cuts, rule tidying
+│   ├── core-connectors/        # Tier 1 native Rust sync & webhooks (IMAP/CalDAV/SimpleFIN/Markdown/Health)
+│   ├── core-mcp/               # Tier 2 gated MCP client (<=4 tools/turn + Approval Queue for mutations)
+│   ├── core-heartbeat/         # Deterministic-first proactive engine + redacted push notifications
+│   ├── core-api/               # Axum HTTP/SSE/WS routes, Origin/auth guards, rust-embed static PWA
+│   └── daemon/                 # Single static binary (`centerpieced`)
+├── apps/
+│   ├── web/                    # Vite + React + TypeScript + Tailwind PWA (also wrapped by Capacitor)
+│   └── desktop-agent/          # Optional lightweight PC tray companion (v0.2+)
+└── deploy/
+    ├── systemd/                # Daemon + llama-server unit templates
+    └── docker/                 # Optional sidecar compose
+```
+
+---
+
+## 3. Pillar 1 — Zero-VPS E2EE Remote Connect (`core-e2ee` + `relayd`)
+
+### 3.1 Delivery & Origin Model
+- **Default Zero-VPS Relay:** Out of the box, `centerpieced` establishes an outbound WSS connection (port 443) to a lightweight, stateless, zero-knowledge hosted relay (`relay.<domain>`). Users never need a VPS, port forwarding, or VPN. Power users can override `relay_url` or set `connect.mode = "lan_only"` / `"tailscale"`.
+- **Immutable Remote PWA Origin (Anti-JS-MITM):** `relayd` **never** serves HTML or JavaScript. Remote web clients load from an immutable, SRI-pinned static origin (or packaged Capacitor/desktop bundle) with strict CSP.
+- **LAN Fast-Path:** When on the same network, direct connections use WebRTC DataChannels (signaled over the E2EE relay so `https://` PWAs avoid browser Mixed Content / `crypto.subtle` Secure Context errors) or Tailscale/pinned TLS — always carrying the `core-e2ee` envelope inside.
+- **Loopback (`127.0.0.1`) Protection:** Even local browser access on `127.0.0.1` enforces strict `Origin` and `Sec-Fetch-Site` validation plus a local bootstrap token / loopback pairing session to prevent localhost drive-by and DNS-rebinding hijacks.
+
+### 3.2 Cryptographic Protocol (`core-e2ee`)
+- **Zero Cipher-Suite Negotiation:** Hardcode `protocol_version = 1` with a single audited suite compiled into a zero-IO Rust crate targeting both native (`centerpieced`, CLI test client) and `wasm32-unknown-unknown` (PWA/Capacitor) for byte-identical framing:
+  - **Hybrid Post-Quantum Key Exchange:** `X25519 + ML-KEM-768` (FIPS 203) combined via HKDF-SHA256 so session confidentiality holds even if either classical curves or lattice math weakens.
+  - **AEAD & Signatures:** `ChaCha20-Poly1305` (256-bit key, quantum-resistant), `Ed25519` device/daemon identity keys, `SPAKE2` for manual code pairing, `zeroize` on all secret memory.
+  - **Crypto-Agility:** Explicit `suite_id` in frame headers allows clean future upgrades without negotiation downgrades.
+- **Two MITM-Proof Pairing Modes:**
+  1. **QR Code Pairing (256-bit Entropy):** QR encodes `https://<app>/pair#relay=<wss>&room=<id>&daemon_pk=<b64url>&psk=<32B_b64url>&exp=<ts>`. All secrets live in the **URL fragment (`#`)**, never query parameters (`?`), so HTTP servers, CDNs, and `Referer` headers never see them. Single-use `psk` (`TTL <= 120s`) binds `daemon_pk` and newly generated `device_pk`.
+  2. **6-Digit Manual Code Pairing (`SPAKE2` Mandatory):** Runs `SPAKE2` keyed by `<room_id> + <6-digit-code>` with **strict single-attempt burn** and `90s` TTL. `centerpieced` invalidates the code on the **first** failed key-confirmation MAC, capping online guessing at $10^{-6}$ and giving a malicious `relayd` zero offline brute-force oracle.
+- **Per-Connection Forward Secrecy & Replay Protection:**
+  - Every reconnect executes a fresh ephemeral hybrid handshake authenticated by pinned static keys (`daemon_pk`, `device_pk`). Rekey symmetric keys every $2^{16}$ frames or `60 min`.
+  - Distinct directional keys (`k_c2d`, `k_d2c`) derived from the handshake transcript prevent relay reflection attacks.
+  - Strictly monotonic 64-bit sequence counter (`seq = 0, 1, 2...`); any out-of-order or replayed `seq` on ordered WSS immediately aborts the session.
+  - AEAD Associated Data authenticates `version || suite_id || session_id || direction || seq || frame_type`. Clean EOF requires an encrypted `CLOSE` frame so `relayd` cannot silently truncate streams.
+- **Relay Blindness, Abuse Caps & Instant Revocation:**
+  - `relayd` routes on rotating HKDF blinded room IDs (`HKDF-SHA256(routing_secret, "relay-room" || utc_hour_bucket)`, accepting `t` and `t - 1`) — never raw `daemon_pk`.
+  - `relayd` enforces `64 KiB` max frame size, per-IP connection/room/bandwidth limits, idle eviction, and zero payload persistence.
+  - Revoking a device in `paired_devices` drops live sessions in `<100ms`, rejects `device_pk` during handshake, rotates routing secrets, and exposes a one-click **"Revoke All / Disconnect Remote"** panic control.
+- **Local Adversarial Test Harness (`EvilRelay` — `v0.1` Merge Gate):**
+  - Runs 100% locally on `127.0.0.1:0` with deterministic clock/RNG (zero internet or physical phone needed). Must deterministically verify failure on: (1) pubkey-swap MITM on QR & SPAKE2, (2) 2nd PIN guess after single-attempt burn, (3) frame replay, reflection, reorder, bit-flip, and unauthenticated EOF truncation, (4) `<100ms` mid-stream revocation, and (5) zero plaintext in `relayd` buffers/logs.
+
+---
+
+## 4. Pillar 2 — On-Device Encryption at Rest
+
+- **Encrypted SQLite (SQLCipher AES-256):** All persistent state (memories, transcripts, health, finance, chat threads, audit log) is encrypted at rest using 256-bit symmetric encryption (quantum-resistant).
+- **Local Secrets Vault:** Cloud API keys, IMAP credentials, SimpleFIN tokens, and daemon static keys are stored encrypted — never plaintext in `config.toml`.
+- **Key Management:** Master key unlocked automatically via OS-native hardware/keychain (**Linux TPM2 / `systemd-creds`**, macOS Keychain, Windows DPAPI) with an optional **Argon2id** recovery passphrase. On mobile (iOS/Android), client E2EE keys and the offline encrypted outbox live in **native iOS Keychain / Android Keystore** (never solely in WebView IndexedDB).
+
+---
+
+## 5. Pillar 3 — Decoupled Privacy & Trust Engine (`core-types`)
+
+Data classification is strictly **two-axis** and decoupled from user policy:
+
+1. **Axis 1 — Immutable `DomainTag` (what the data is):**
+   `Audio | Health | Finance | Email | Calendar | Notes | Tasks | SmartHome | Activity | Public | Vision`
+2. **Axis 2 — User-Configurable `DomainPolicy` (where it may go):**
+   - `LocalOnly` — Never leaves the device. Defaults: **Audio, Health, Finance, Activity, Vision**.
+   - `AskBeforeCloud` — Local by default; if cloud is requested, returns `ConsentRequired` so the UI displays an inline **`[Keep Local]` / `[Allow Cloud Once (~$X.XXX)]`** card. Defaults: **Email, Calendar, Notes, Tasks, SmartHome**.
+   - `CloudAllowed` — May route to configured cloud subscriptions. Default: **Public**.
+   - **Background Guard:** `background_allow_cloud = false` by default (always-on audio, heartbeat briefings, and consolidation never spend cloud tokens unless explicitly enabled per job with a `monthly_cloud_budget_usd` cap).
+3. **Axis 3 — Orthogonal `TrustTaint` (prompt-injection defense):**
+   - `TrustedUser` — Direct typed chat, explicit voice commands, user-created tasks.
+   - `UntrustedExternal` — Emails, calendar invites, web pages, **Screen OCR**, **Android Notifications**, Share Sheet web clips, webhooks.
+   - *Rule:* Screen OCR and Phone Notifications are simultaneously **`LocalOnly`** AND **`UntrustedExternal`**. Consolidation either separates trusted vs. untrusted streams or propagates `UntrustedExternal` taint to derived summaries.
+4. **Compile-Time Outbound Gate (`TaintedContext<T>` -> `CloudCleared<T>`):**
+   - Every outbound network sink — cloud LLM dispatchers, non-loopback push relays (`ntfy`/APNs/FCM), and cloud-backed MCP servers — accepts **only** `CloudCleared<T>`.
+   - Non-loopback push notifications for `LocalOnly` insights automatically redact payloads (e.g., *"New Finance Alert — open app to view"*).
+
+---
+
+## 6. Pillar 4 — Hybrid Model Router (`core-router`)
+
+Applying real-world local-inference lessons from Chord:
+- **Direct Model Calls:** Talk directly to local Ollama / `llama-server` and cloud OpenAI/Anthropic/Gemini SSE endpoints (~900 token overhead instead of 3,000–7,700 token coding-agent harnesses).
+- **Verified Local Endpoints:** Refuse non-loopback `local.base_url` (unless explicitly opted in) and block cloud-passthrough model tags (e.g. `:cloud` / `-cloud`).
+- **Server-Authoritative Thread Locking:** `chat_threads` in SQLite records `taint_tags` and `locked_local`. A conversation that touched `LocalOnly` data never silently continues in a cloud provider; switching to Cloud starts a fresh clean thread unless the user explicitly grants consent.
+- **Prompt Ordering & Injection Boundary:** Retrieved context is wrapped in `<context_data trust="...">` inside a `User` block (never `ChatRole::System`), and the critical behavioral/anti-injection instruction is placed **last** so 4B–32B local models follow it reliably.
+
+---
+
+## 7. Pillar 5 — Two-Tier Plugin Boundary (`core-connectors` + `core-mcp`)
+
+- **Tier 1 — Native Rust Sync & Webhooks (`core-connectors`):**
+  - Stateful, cursor-driven background ingestion stays native in Rust: CPU ONNX Audio (Silero VAD + Parakeet TDT / Nemotron via `parakeet-rs`/`transcribe-rs`), Markdown/Obsidian watcher, IMAP/JMAP + CalDAV incremental sync (`UIDNEXT` / `sync-token`), SimpleFIN / CSV finance, and `/api/v1/ingest/{health,activity,sensor}` webhooks.
+  - Zero LLM tokens spent syncing; deterministic provenance & `DomainTag`/`TrustTaint` applied at ingestion.
+- **Tier 2 — Gated MCP Host (`core-mcp`, via `rmcp`):**
+  - External community MCP servers (`actual-budget-mcp`, `ha-mcp`, custom FastMCP modules) run **only** for on-demand chat queries and user-approved actions.
+  - **Local Tool Budget:** Route intent first and expose **<= 4 relevant tools** per local 4B–32B model turn.
+  - **Approval Queue:** Every tool declares `EffectClass { ReadOnly | Mutating }`. All `Mutating` calls are intercepted in Rust, persisted to `pending_approvals` with a human-readable diff, and require explicit 1-tap approval in the Web/Mobile UI before execution.
+
+---
+
+## 8. Pillar 6 — SQLite Data Model & 3-Stage Anti-Noise Memory
+
+- **Concurrency & Search:** Embedded SQLite (SQLCipher) in WAL mode with a pooled writer + concurrent readers (`r2d2`/`deadpool`), **all filters pushed into SQL `WHERE` clauses**, real **FTS5 (`BM25`)** + **`sqlite-vec`** hybrid RRF search.
+- **Structured Tables:** `paired_devices`, `chat_threads`, `chat_messages`, `tasks`, `pending_approvals`, `sync_cursors`, `health_metrics`, `ledger_transactions`, `proactive_insights`, `insight_fingerprints` (heartbeat deduplication/cooldowns), `audit_events`.
+- **3-Stage Anti-Noise Lifecycle (Audio & Passive Capture):**
+  1. **Edge Gate:** Silero VAD (<=10s pause cuts, ephemeral RAM audio, rule-based tidying) for audio; perceptual hash (`dHash`) delta + idle pause for screen OCR.
+  2. **Ephemeral Staging (`raw_captures` / `utterances_ephemeral`, `LocalOnly`, 24–72h TTL):** Deterministic non-LLM sessionizer & dedup; excluded from direct chat retrieval by default.
+  3. **Consolidated Memory (`memories` + `tasks`):** Periodic local pass distills sessionized spans into concise provenance-linked episodic memories and actionable tasks, then expires raw noise.
+
+---
+
+## 9. Pillar 7 — Permissioned PC & Phone Companions
+
+All passive capture sensors are **OFF by default**, per-device opt-in, with visible status (`Off | Capturing | Paused`), **"Pause 1h"**, and **"Forget Last 15m / 1h"** panic controls:
+- **PC Companion (`v0.2+`):** Active app/window timeline (ActivityWatch-style), opt-in browser page context (Chord-style, `UntrustedExternal`), global quick-capture hotkey, and optional RAM-only screen-change OCR with **TOCTOU-safe before-and-after blocklist checks** (hard non-disableable blocklist for password managers, private windows, OS credential prompts, 2FA, honoring `WDA_EXCLUDEFROMCAPTURE` / `kCGWindowSharingNone`) + deterministic secret/OTP/PAN scrubber before storage.
+- **Phone Companion (`v0.4`, Capacitor iOS & Android):** Action-Button / lock-screen voice notes (on-device VAD + Opus offline-queued upload — never 24/7 phone WebSocket PCM streaming), OS Share Sheet, HealthKit / Health Connect, native Geofence place transitions, and **Android-only** Notification Ingest (filtering OTP/2FA & `VISIBILITY_SECRET` on-device; iOS blocks third-party notification mirroring).
+
+---
+
+## 10. Release Roadmap
+
+| Release | Theme | Key Capabilities (Locally Testable First) |
+|---|---|---|
+| **v0.1** | **Private Brain + E2EE Remote Connect** | `core-e2ee` (Hybrid PQ + SPAKE2 + QR) + `relayd` + `EvilRelay` local test gate, encrypted SQLite FTS5 store, decoupled Privacy Engine, direct local/cloud Router with inline `AskBeforeCloud` consent, embedded PWA (`Pulse`, `Chat`, `Tasks & Memory`, `Privacy & Devices`). **100% locally testable without a phone or VPS.** |
+| **v0.2** | **Always-On Ears, Pulse & PC Context** | CPU ONNX Silero VAD + Parakeet TDT/Nemotron audio, ephemeral -> consolidated memory, deduplicated Heartbeat + redacted push, PC Companion activity & quick-capture. |
+| **v0.3** | **Life Context & Approval-Gated Actions** | Native IMAP/JMAP + CalDAV + SimpleFIN/CSV + Health webhook, Gated MCP Host (`<= 4` tools/turn + 1-tap Approval Queue), First-Run Web Setup Wizard. |
+| **v0.4** | **Mobile Companion (iOS & Android)** | Capacitor app with native Keychain/Keystore E2EE outbox, Share Sheet, HealthKit/Health Connect, Geofencing, Action-Button Voice Notes, Android Notification Ingest. |

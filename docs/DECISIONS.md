@@ -1,0 +1,45 @@
+# Architecture Decision Records (ADRs)
+
+Short, durable records of *why* core bets were made so future agents and contributors do not accidentally undo them.
+
+---
+
+## ADR-001: Single-Binary Rust Daemon + Embedded SQLite (`1 Daemon = 1 Principal`)
+- **Decision:** Build the core control plane as a single static Rust binary (`centerpieced`) with embedded SQLite (SQLCipher + WAL + FTS5 + `sqlite-vec`) and embedded static PWA assets (`rust-embed`).
+- **Why:** Eliminates Docker-compose sprawl (Postgres + Redis + Qdrant + Python GIL), keeps idle RAM tiny, simplifies backups to one encrypted folder, and avoids 5x multi-tenant RAG taint complexity in `v1`. Business/team scale later uses isolated per-user or per-role daemon instances.
+
+## ADR-002: Zero-VPS E2EE Remote Connect First (`core-e2ee` + `relayd`)
+- **Decision:** Ship zero-VPS remote access in `v0.1` via a stateless zero-knowledge WSS relay (`relayd`, hosted by default, swappable via `relay_url` or disableable for `lan_only`/`tailscale`), with a shared zero-IO Rust/WASM `core-e2ee` crate using Hybrid `X25519 + ML-KEM-768` + `ChaCha20-Poly1305` + `Ed25519` + `SPAKE2`.
+- **Why:** Requiring a VPS or Tailscale blocks non-technical users and corporate-VPN laptops. Standard WSS on port 443 works in every browser and behind every NAT. Hybrid PQ protects against "harvest-now, decrypt-later" while staying resilient to theoretical lattice advances. Remote PWAs load from an immutable, SRI-pinned origin (never served by `relayd`).
+
+## ADR-003: On-Device Encryption at Rest (SQLCipher + OS Keyring)
+- **Decision:** Encrypt SQLite at rest with SQLCipher (AES-256, quantum-resistant) and store all API keys/connector secrets in an encrypted local vault unlocked via OS keyring / Linux TPM2 / `systemd-creds` (+ Argon2id recovery passphrase).
+- **Why:** Always-on personal OS data (transcripts, finance, health, notes) is a high-value target if hardware or backups are stolen.
+
+## ADR-004: Decoupled `DomainTag` × `DomainPolicy` × `TrustTaint`
+- **Decision:** Separate immutable `DomainTag` (what data is) from user-configurable `DomainPolicy` (`LocalOnly | AskBeforeCloud | CloudAllowed`) and orthogonal `TrustTaint` (`TrustedUser | UntrustedExternal`), enforced at compile time via `TaintedContext<T>` -> `CloudCleared<T>` across all outbound sinks (cloud LLMs, push relays, cloud MCPs).
+- **Why:** Users need sane, cost-protected defaults (`LocalOnly` for Audio/Health/Finance/Activity/Vision and all background loops) *and* the ability to intentionally ask a cloud model for help (`AskBeforeCloud` inline consent). Orthogonal `TrustTaint` prevents prompt injection from Screen OCR, Email, and Notifications.
+
+## ADR-005: Direct Local Model Calls + Chord Local-Inference Guardrails
+- **Decision:** Call Ollama / `llama-server` and cloud SSE endpoints directly (no multi-thousand-token coding-agent harness), verify loopback-only local URLs, reject `:cloud` passthrough tags, lock local sessions server-side in SQLite, wrap retrieved context in `<context_data>` inside `User` blocks, and place critical instructions **last**.
+- **Why:** Validated empirically in Chord (Dec 2026): avoids prompt bloat, prevents silent cloud leaks, and dramatically improves 4B–32B instruction following and prompt-injection resistance.
+
+## ADR-006: CPU ONNX Speech (Silero VAD + Parakeet TDT / Nemotron)
+- **Decision:** Default local speech pipeline to CPU ONNX (`parakeet-rs` / `transcribe-rs` + Silero VAD), pause-cut at `<= 10s`, ephemeral RAM audio (never written to disk), and deterministic rule-based tidying (no LLM rewriting).
+- **Why:** Runs ~6x faster than CPU Whisper, keeps GPU VRAM 100% free for the local LLM, cuts WER from 17% to ~5.4% via 10s pause segmentation, and eliminates disk-forensics liability and rewrite hallucinations.
+
+## ADR-007: Two-Tier Plugin Boundary (Native Rust Ingest + Gated MCP)
+- **Decision:** Keep cursor-driven background ingestion native in Rust (`core-connectors`) and use MCP (`core-mcp` / `rmcp`) strictly for on-demand chat queries and Approval-Gated actions, capped at `<= 4` tools per local model turn.
+- **Why:** Community MCP servers are great for long-tail integrations (`actual-budget-mcp`, `ha-mcp`), but MCP is not a stateful sync protocol and dumping 40+ tool schemas into a 9B–27B model destroys accuracy.
+
+## ADR-008: PWA + Capacitor Mobile Companion (Over Tauri v2 Mobile)
+- **Decision:** Serve the Vite/React PWA directly for web/desktop and use Capacitor for the `v0.4` iOS/Android companion, storing device E2EE keys and offline queues in native Keychain/Keystore.
+- **Why:** Capacitor provides mature, battle-tested native bridges for HealthKit, Health Connect, Share Sheet, Geofencing, and Action Button voice upload without maintaining custom Swift/Kotlin bridges *plus* mobile Rust cross-compilation. Notification Ingest is explicitly Android-only due to iOS platform restrictions.
+
+## ADR-009: 3-Stage Anti-Noise Memory Lifecycle
+- **Decision:** Route raw voice utterances and passive PC/phone captures through an Edge Gate -> short-TTL `raw_captures` / `utterances_ephemeral` staging table -> periodic local consolidation into `memories` and `tasks`.
+- **Why:** Prevents raw chitchat, TV noise, and window switches from turning SQLite FTS5 / vector search into unusable transcript sludge.
+
+## ADR-010: Centralized One-Command Rebranding (`brand.toml`)
+- **Decision:** Drive all product display names, slugs, binary names, env prefixes, and bundle IDs from root `brand.toml` via `core-types/build.rs`, `/api/v1/brand`, and `scripts/rename.sh`, using neutral internal crate names (`core-*`).
+- **Why:** Allows effortless renaming from the working title "Centerpiece" at any time without refactoring business logic.

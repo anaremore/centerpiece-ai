@@ -1,0 +1,12 @@
+# Single source of truth for product branding.
+# Change these values or run `scripts/rename.sh` to rebrand the entire monorepo.
+
+[brand]
+display_name = "Centerpiece"
+slug = "centerpiece"
+daemon_name = "centerpieced"
+cli_alias = "cpctl"
+env_prefix = "CENTERPIECE"
+bundle_id = "ai.centerpiece.client"
+default_domain = "centerpiece.local"
+tagline = "Private, local-first personal AI operating system"

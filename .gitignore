@@ -1,0 +1,9 @@
+/target
+/apps/client/node_modules
+/apps/client/dist
+/apps/client/src-tauri/target
+*.db
+*.db-shm
+*.db-wal
+.env
+.DS_Store
