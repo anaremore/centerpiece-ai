@@ -5,21 +5,30 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use core_store::{SyncCursor, SyncCursorStore};
 use core_types::{DomainTag, LedgerTransaction, TrustTaint};
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::drop_folder::parse_amount_cents;
 use crate::error::ConnectorError;
 use crate::http::{
-    build_basic_auth_header, build_http_client, map_reqwest_error, percent_decode_userinfo,
-    read_bounded_body, validate_connector_url, DEFAULT_HTTP_TIMEOUT,
+    build_basic_auth_header, build_http_client, cursor_scope_hash, finalize_capped_errors,
+    map_reqwest_error, percent_decode_userinfo, push_capped_error, read_bounded_body,
+    validate_connector_url, DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL,
 };
 use crate::ingest::{
     compute_dedup_key, deterministic_uuid, IngestBatch, IngestItem, IngestRecord, IngestSink,
     IngestSourceConfig, IngestStats, IngestStore, DEFAULT_MAX_PAYLOAD_BYTES,
 };
+use crate::webhook::validate_timestamp_bounds;
+
+/// Lookback overlap window (7 days) subtracted from the stored SimpleFIN cursor when
+/// requesting `?start-date=...` so slower-settling institutions are never skipped.
+pub const SIMPLEFIN_LOOKBACK_SECS: i64 = 7 * 24 * 60 * 60;
+
+const SIMPLEFIN_CURSOR_KIND: &str = "simplefin";
 
 /// Configuration for the SimpleFIN Bridge poller.
 ///
@@ -31,6 +40,7 @@ pub struct SimplefinConfig {
     pub access_url: Zeroizing<String>,
     pub timeout: Duration,
     pub max_payload_bytes: usize,
+    pub max_items_per_poll: usize,
 }
 
 impl fmt::Debug for SimplefinConfig {
@@ -40,6 +50,7 @@ impl fmt::Debug for SimplefinConfig {
             .field("access_url", &"[REDACTED]")
             .field("timeout", &self.timeout)
             .field("max_payload_bytes", &self.max_payload_bytes)
+            .field("max_items_per_poll", &self.max_items_per_poll)
             .finish()
     }
 }
@@ -57,6 +68,7 @@ impl SimplefinConfig {
             access_url: Zeroizing::new(raw),
             timeout: DEFAULT_HTTP_TIMEOUT,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+            max_items_per_poll: MAX_ITEMS_PER_POLL,
         })
     }
 
@@ -69,6 +81,12 @@ impl SimplefinConfig {
     #[must_use]
     pub const fn with_max_payload_bytes(mut self, max_payload_bytes: usize) -> Self {
         self.max_payload_bytes = max_payload_bytes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_items_per_poll(mut self, max_items: usize) -> Self {
+        self.max_items_per_poll = max_items.clamp(1, MAX_ITEMS_PER_POLL);
         self
     }
 }
@@ -126,36 +144,38 @@ fn parse_simplefin_access_url(raw: &str) -> Result<ParsedAccessUrl, ConnectorErr
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SimplefinCursorPayload {
+    kind: String,
+    scope_hash: String,
     start_date: i64,
 }
 
 #[derive(Debug, Deserialize)]
-struct SimplefinAccountSet {
+struct SimplefinAccountSetRaw {
     #[serde(default)]
-    errors: Vec<String>,
+    errors: Vec<Value>,
     #[serde(default)]
-    accounts: Vec<SimplefinAccount>,
+    accounts: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
-struct SimplefinAccount {
+struct SimplefinAccountRaw {
     id: String,
     #[serde(default)]
-    name: String,
+    name: Option<String>,
     #[serde(default)]
-    currency: String,
+    currency: Option<String>,
     #[serde(default)]
-    transactions: Vec<SimplefinTransaction>,
+    transactions: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SimplefinTransaction {
     id: String,
     #[serde(default)]
-    posted: i64,
+    posted: Option<i64>,
     amount: String,
     #[serde(default)]
-    description: String,
+    description: Option<String>,
     #[serde(default)]
     payee: Option<String>,
     #[serde(default)]
@@ -168,6 +188,7 @@ struct SimplefinTransaction {
 pub struct SimplefinPoller<S: IngestStore + SyncCursorStore> {
     config: SimplefinConfig,
     accounts_url: Url,
+    scope_hash: String,
     client: reqwest::Client,
     auth_header: HeaderValue,
     sink: Arc<IngestSink<S>>,
@@ -185,22 +206,29 @@ impl<S: IngestStore + SyncCursorStore> SimplefinPoller<S> {
     pub fn new(config: SimplefinConfig, sink: Arc<IngestSink<S>>) -> Result<Self, ConnectorError> {
         config.source.validate()?;
         let parsed = parse_simplefin_access_url(config.access_url.as_str())?;
+        let scope_input = Zeroizing::new(format!(
+            "{}\0{}",
+            parsed.accounts_url.as_str(),
+            parsed.username.as_str()
+        ));
+        let scope_hash = cursor_scope_hash(SIMPLEFIN_CURSOR_KIND, scope_input.as_str());
         let auth_header =
             build_basic_auth_header(parsed.username.as_str(), parsed.password.as_str())?;
         let client = build_http_client(parsed.is_loopback, config.timeout)?;
         Ok(Self {
             config,
             accounts_url: parsed.accounts_url,
+            scope_hash,
             client,
             auth_header,
             sink,
         })
     }
 
-    /// Fetches `/accounts` (passing `?start-date=<cursor>` when a prior cursor exists),
+    /// Fetches `/accounts` (passing `?start-date=<cursor - 7d>` when a matching prior cursor exists),
     /// persists transactions as `LedgerTransaction`s under `DomainTag::Finance` +
-    /// `TrustTaint::UntrustedExternal`, and advances `sync_cursors` only after batch
-    /// ingestion succeeds cleanly.
+    /// `TrustTaint::UntrustedExternal`, and advances `sync_cursors` only after clean, non-empty,
+    /// non-truncated ingestion with zero upstream errors.
     pub async fn poll(&self) -> Result<IngestStats, ConnectorError> {
         if !self.config.source.enabled {
             return Err(ConnectorError::SourceDisabled(
@@ -212,13 +240,18 @@ impl<S: IngestStore + SyncCursorStore> SimplefinPoller<S> {
         let existing_cursor = store
             .get_sync_cursor(&self.config.source.slug)
             .await?
-            .and_then(|c| serde_json::from_str::<SimplefinCursorPayload>(&c.cursor).ok());
+            .and_then(|c| serde_json::from_str::<SimplefinCursorPayload>(&c.cursor).ok())
+            .filter(|p| p.kind == SIMPLEFIN_CURSOR_KIND && p.scope_hash == self.scope_hash);
 
         let mut request_url = self.accounts_url.clone();
         if let Some(ref cursor) = existing_cursor {
+            let lookback_epoch = cursor
+                .start_date
+                .saturating_sub(SIMPLEFIN_LOOKBACK_SECS)
+                .max(0);
             request_url
                 .query_pairs_mut()
-                .append_pair("start-date", &cursor.start_date.to_string());
+                .append_pair("start-date", &lookback_epoch.to_string());
         }
 
         let response = self
@@ -238,70 +271,165 @@ impl<S: IngestStore + SyncCursorStore> SimplefinPoller<S> {
         }
 
         let body = read_bounded_body(response, self.config.max_payload_bytes).await?;
-        let payload: SimplefinAccountSet = serde_json::from_slice(&body).map_err(|_| {
+        let payload: SimplefinAccountSetRaw = serde_json::from_slice(&body).map_err(|_| {
             ConnectorError::ParseError("SimpleFIN response JSON is malformed".to_owned())
         })?;
 
         let now = Utc::now();
+        let now_epoch = now.timestamp();
         let source_slug = &self.config.source.slug;
+        let item_cap = self.config.max_items_per_poll.clamp(1, MAX_ITEMS_PER_POLL);
+
         let mut items = Vec::new();
         let mut parse_errors = Vec::new();
+        let mut suppressed_errors = 0usize;
         let mut max_tx_epoch: Option<i64> = None;
+        let mut truncated = false;
 
-        for api_err in &payload.errors {
-            if !api_err.trim().is_empty() {
-                tracing::warn!(source = %source_slug, "SimpleFIN bridge reported upstream warning");
-            }
+        let upstream_error_count = payload
+            .errors
+            .iter()
+            .filter(|v| match v {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                _ => true,
+            })
+            .count();
+        if upstream_error_count > 0 {
+            tracing::warn!(
+                source = %source_slug,
+                count = upstream_error_count,
+                "SimpleFIN bridge reported upstream error(s); holding cursor"
+            );
+            push_capped_error(
+                &mut parse_errors,
+                &mut suppressed_errors,
+                format!(
+                    "SimpleFIN bridge reported {upstream_error_count} upstream error(s); cursor not advanced"
+                ),
+            );
         }
 
-        for account in payload.accounts {
-            let account_id = account.id.trim();
-            if account_id.is_empty() {
-                parse_errors.push("SimpleFIN account missing id".to_owned());
-                continue;
-            }
-            let account_label = if account.name.trim().is_empty() {
-                account_id.to_owned()
-            } else {
-                account.name.trim().to_owned()
-            };
-            let currency = if account.currency.trim().is_empty() {
-                "USD".to_owned()
-            } else {
-                account.currency.trim().to_ascii_uppercase()
+        'accounts: for account_val in payload.accounts {
+            let account: SimplefinAccountRaw = match serde_json::from_value(account_val) {
+                Ok(a) => a,
+                Err(_) => {
+                    push_capped_error(
+                        &mut parse_errors,
+                        &mut suppressed_errors,
+                        "SimpleFIN skipped malformed account object".to_owned(),
+                    );
+                    continue;
+                }
             };
 
-            for tx in account.transactions {
+            let account_id = account.id.trim();
+            if account_id.is_empty() {
+                push_capped_error(
+                    &mut parse_errors,
+                    &mut suppressed_errors,
+                    "SimpleFIN account missing id".to_owned(),
+                );
+                continue;
+            }
+            let account_label = account
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(account_id)
+                .to_owned();
+            let currency = account
+                .currency
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase)
+                .unwrap_or_else(|| "USD".to_owned());
+
+            for tx_val in account.transactions {
+                if items.len() >= item_cap {
+                    truncated = true;
+                    push_capped_error(
+                        &mut parse_errors,
+                        &mut suppressed_errors,
+                        format!(
+                            "SimpleFIN poll exceeded per-poll item cap ({item_cap}); truncated and cursor not advanced"
+                        ),
+                    );
+                    break 'accounts;
+                }
+
+                let tx: SimplefinTransaction = match serde_json::from_value(tx_val) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        push_capped_error(
+                            &mut parse_errors,
+                            &mut suppressed_errors,
+                            "SimpleFIN skipped malformed transaction object".to_owned(),
+                        );
+                        continue;
+                    }
+                };
+
                 let tx_id = tx.id.trim();
                 if tx_id.is_empty() {
-                    parse_errors.push("SimpleFIN transaction missing id".to_owned());
+                    push_capped_error(
+                        &mut parse_errors,
+                        &mut suppressed_errors,
+                        "SimpleFIN transaction missing id".to_owned(),
+                    );
                     continue;
                 }
 
                 let amount_cents = match parse_amount_cents(&tx.amount) {
                     Ok(cents) => cents,
                     Err(_) => {
-                        parse_errors.push(format!(
-                            "SimpleFIN transaction '{tx_id}' has invalid amount format"
-                        ));
+                        push_capped_error(
+                            &mut parse_errors,
+                            &mut suppressed_errors,
+                            "SimpleFIN skipped transaction with invalid amount format".to_owned(),
+                        );
                         continue;
                     }
                 };
 
-                let epoch = tx
+                let epoch = match tx
                     .transacted_at
                     .filter(|&ts| ts > 0)
-                    .unwrap_or(tx.posted);
-                let Some(transacted_at) = DateTime::from_timestamp(epoch, 0) else {
-                    parse_errors.push(format!(
-                        "SimpleFIN transaction '{tx_id}' has out-of-range timestamp"
-                    ));
-                    continue;
+                    .or(tx.posted)
+                {
+                    Some(ts) => ts,
+                    None => {
+                        push_capped_error(
+                            &mut parse_errors,
+                            &mut suppressed_errors,
+                            "SimpleFIN skipped transaction missing timestamp".to_owned(),
+                        );
+                        continue;
+                    }
                 };
-                max_tx_epoch = Some(max_tx_epoch.map_or(epoch, |cur| cur.max(epoch)));
+
+                let transacted_at = match DateTime::from_timestamp(epoch, 0)
+                    .and_then(|dt| validate_timestamp_bounds(dt).ok())
+                {
+                    Some(dt) => dt,
+                    None => {
+                        push_capped_error(
+                            &mut parse_errors,
+                            &mut suppressed_errors,
+                            "SimpleFIN skipped transaction with out-of-range timestamp".to_owned(),
+                        );
+                        continue;
+                    }
+                };
+
+                // Clamp cursor watermark to `<= now` so future timestamps never fast-forward it.
+                let clamped_epoch = epoch.min(now_epoch);
+                max_tx_epoch = Some(max_tx_epoch.map_or(clamped_epoch, |cur| cur.max(clamped_epoch)));
 
                 let payee = tx.payee.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                let desc = tx.description.trim();
+                let desc = tx.description.as_deref().map(str::trim).unwrap_or_default();
                 let merchant = payee
                     .or_else(|| (!desc.is_empty()).then_some(desc))
                     .unwrap_or("Unknown")
@@ -346,18 +474,34 @@ impl<S: IngestStore + SyncCursorStore> SimplefinPoller<S> {
             }
         }
 
+        finalize_capped_errors(&mut parse_errors, suppressed_errors);
+
         let mut stats = self
             .sink
             .persist_batch(IngestBatch::new(source_slug.clone(), items))
             .await;
         stats.errors.extend(parse_errors);
 
-        // Advance cursor only after batch ingestion succeeds with zero errors.
-        if stats.errors.is_empty() {
-            let next_start_date = max_tx_epoch
-                .or_else(|| existing_cursor.as_ref().map(|c| c.start_date))
-                .unwrap_or_else(|| now.timestamp());
+        // Advance cursor only when:
+        // - batch ingestion succeeded with zero errors (including zero upstream `payload.errors`),
+        // - response was not truncated, AND
+        // - either at least one valid transaction was observed OR a prior cursor already existed
+        //   (do NOT create a cursor on an empty first sync).
+        if stats.errors.is_empty()
+            && !truncated
+            && upstream_error_count == 0
+            && (max_tx_epoch.is_some() || existing_cursor.is_some())
+        {
+            let next_start_date = match (max_tx_epoch, existing_cursor.as_ref()) {
+                (Some(max_ep), Some(prev)) => max_ep.max(prev.start_date).min(now_epoch),
+                (Some(max_ep), None) => max_ep.min(now_epoch),
+                (None, Some(prev)) => prev.start_date.min(now_epoch),
+                (None, None) => unreachable!("guarded by condition above"),
+            };
+
             let cursor_json = serde_json::to_string(&SimplefinCursorPayload {
+                kind: SIMPLEFIN_CURSOR_KIND.to_owned(),
+                scope_hash: self.scope_hash.clone(),
                 start_date: next_start_date,
             })
             .map_err(|err| ConnectorError::ParseError(format!("cursor encode failed: {err}")))?;
@@ -366,7 +510,6 @@ impl<S: IngestStore + SyncCursorStore> SimplefinPoller<S> {
                 .upsert_sync_cursor(&SyncCursor {
                     source_slug: source_slug.clone(),
                     cursor: cursor_json,
-                    etag: None,
                     last_synced_at: now,
                     updated_at: now,
                 })

@@ -23,7 +23,6 @@ use crate::error::StoreResult;
 pub struct SyncCursor {
     pub source_slug: String,
     pub cursor: String,
-    pub etag: Option<String>,
     pub last_synced_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -33,7 +32,6 @@ impl fmt::Debug for SyncCursor {
         f.debug_struct("SyncCursor")
             .field("source_slug", &self.source_slug)
             .field("cursor", &"[REDACTED]")
-            .field("etag", &self.etag.as_ref().map(|_| "[REDACTED]"))
             .field("last_synced_at", &self.last_synced_at)
             .field("updated_at", &self.updated_at)
             .finish()

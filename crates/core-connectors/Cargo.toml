@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
 reqwest.workspace = true

@@ -3,16 +3,68 @@ use std::time::Duration;
 
 use reqwest::header::HeaderValue;
 use reqwest::Response;
+use sha2::{Digest, Sha256};
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
 use crate::error::ConnectorError;
+use crate::ingest::hex_encode;
 
 /// Default per-request HTTP timeout for open-protocol pollers.
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default TCP/TLS connect timeout for open-protocol pollers.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Hard per-poll cap on parsed items for pull connectors (`caldav`, `simplefin`).
+pub const MAX_ITEMS_PER_POLL: usize = 10_000;
+
+/// Maximum number of per-item error notices retained in `IngestStats::errors` per poll.
+pub const MAX_POLL_ERRORS: usize = 64;
+
+/// Computes a deterministic SHA-256 hex scope hash binding a sync cursor to its
+/// connector kind and endpoint/account identity.
+pub(crate) fn cursor_scope_hash(kind: &str, scope: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"core-connectors:cursor-scope:v1:");
+    hasher.update((kind.len() as u64).to_be_bytes());
+    hasher.update(kind.as_bytes());
+    hasher.update((scope.len() as u64).to_be_bytes());
+    hasher.update(scope.as_bytes());
+    hex_encode(&hasher.finalize())
+}
+
+/// Formats a URL showing only `scheme://host[:port]` (redacting path, query, fragment,
+/// and userinfo) for safe `Debug` output.
+pub(crate) fn redact_url_origin(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return "[REDACTED]".to_owned();
+    };
+    let host = parsed.host_str().unwrap_or("[unknown]");
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}/[REDACTED]", parsed.scheme()),
+        None => format!("{}://{host}/[REDACTED]", parsed.scheme()),
+    }
+}
+
+/// Pushes an error notice into `errors` up to `MAX_POLL_ERRORS`, incrementing `suppressed`
+/// once the cap is reached.
+pub(crate) fn push_capped_error(errors: &mut Vec<String>, suppressed: &mut usize, msg: String) {
+    if errors.len() < MAX_POLL_ERRORS {
+        errors.push(msg);
+    } else {
+        *suppressed += 1;
+    }
+}
+
+/// Appends a summary notice if any errors were suppressed past `MAX_POLL_ERRORS`.
+pub(crate) fn finalize_capped_errors(errors: &mut Vec<String>, suppressed: usize) {
+    if suppressed > 0 {
+        errors.push(format!(
+            "... and {suppressed} additional error(s) suppressed (cap {MAX_POLL_ERRORS})"
+        ));
+    }
+}
 
 /// Returns `true` only for strict loopback hosts (`127.0.0.1`, `[::1]`, `localhost`).
 pub(crate) fn is_strict_loopback_host(host: &Host<&str>) -> bool {

@@ -250,7 +250,6 @@ const MIGRATION_V4: &str = r#"
 CREATE TABLE IF NOT EXISTS sync_cursors (
     source_slug TEXT PRIMARY KEY,
     cursor_enc BLOB NOT NULL,
-    etag TEXT,
     last_synced_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

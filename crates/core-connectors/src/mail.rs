@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,7 +6,7 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use core_store::{SyncCursor, SyncCursorStore};
 use core_types::{DomainTag, RawCapture, TrustTaint};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
@@ -13,19 +14,32 @@ use zeroize::Zeroizing;
 
 use crate::error::ConnectorError;
 use crate::http::{
-    build_bearer_header, build_http_client, map_reqwest_error, read_bounded_body,
+    build_bearer_header, build_http_client, cursor_scope_hash, finalize_capped_errors,
+    map_reqwest_error, push_capped_error, read_bounded_body, redact_url_origin,
     validate_connector_url, DEFAULT_HTTP_TIMEOUT,
 };
 use crate::ingest::{
     compute_dedup_key, deterministic_uuid, IngestBatch, IngestItem, IngestRecord, IngestSink,
     IngestSourceConfig, IngestStats, IngestStore, DEFAULT_MAX_PAYLOAD_BYTES,
 };
+use crate::webhook::validate_timestamp_bounds;
 
-/// Hard upper bound on messages fetched per JMAP poll.
+/// Hard upper bound on messages fetched per JMAP page/request.
 pub const MAX_JMAP_BATCH_SIZE: usize = 200;
+
+/// Maximum number of `Email/changes` pages followed in a single poll when `hasMoreChanges == true`.
+pub const MAX_JMAP_CHANGES_PAGES: usize = 50;
+
+/// Maximum number of `Email/query` backfill pages followed on `cannotCalculateChanges`.
+pub const MAX_JMAP_BACKFILL_PAGES: usize = 100;
+
+/// Overlap subtracted from `last_synced_at` when backfilling after `cannotCalculateChanges`.
+const BACKFILL_OVERLAP_SECS: i64 = 3600;
 
 /// Default TTL in days for ingested email raw captures.
 const EMAIL_CAPTURE_TTL_DAYS: i64 = 30;
+
+const JMAP_CURSOR_KIND: &str = "jmap";
 
 const JMAP_CAPABILITIES: [&str; 2] = [
     "urn:ietf:params:jmap:core",
@@ -59,7 +73,7 @@ impl fmt::Debug for JmapMailConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JmapMailConfig")
             .field("source", &self.source)
-            .field("api_url", &self.api_url)
+            .field("api_url", &redact_url_origin(&self.api_url))
             .field("account_id", &self.account_id)
             .field("bearer_token", &"[REDACTED]")
             .field("max_messages_per_poll", &self.max_messages_per_poll)
@@ -119,6 +133,8 @@ impl JmapMailConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct JmapCursorPayload {
+    kind: String,
+    scope_hash: String,
     state: String,
 }
 
@@ -161,24 +177,45 @@ struct JmapEmailGetResponse {
     state: String,
     #[serde(default)]
     list: Vec<JmapEmail>,
+    #[serde(rename = "notFound", default)]
+    not_found: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct JmapEmailChangesResponse {
     #[serde(rename = "newState", default)]
     new_state: String,
+    #[serde(rename = "hasMoreChanges", default)]
+    has_more_changes: bool,
+    #[serde(default)]
+    created: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct JmapEmailQueryResponse {
-    #[serde(rename = "queryState", default)]
-    query_state: String,
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+struct QueryPageResult {
+    email_state: String,
+    query_ids_len: usize,
+    emails: Vec<JmapEmail>,
+    dropped_ids: bool,
+}
+
+struct ChangesPageResult {
+    new_state: String,
+    has_more_changes: bool,
+    emails: Vec<JmapEmail>,
+    dropped_ids: bool,
 }
 
 /// JMAP (`RFC 8620`/`8621`) HTTP JSON mail poller backed by `IngestSink` and `SyncCursorStore`.
 pub struct JmapMailPoller<S: IngestStore + SyncCursorStore> {
     config: JmapMailConfig,
     api_url: Url,
+    scope_hash: String,
     client: reqwest::Client,
     auth_header: HeaderValue,
     sink: Arc<IngestSink<S>>,
@@ -201,11 +238,16 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
             ));
         }
         let (api_url, is_loopback) = validate_connector_url(&config.api_url, false)?;
+        let scope_hash = cursor_scope_hash(
+            JMAP_CURSOR_KIND,
+            &format!("{}\0{}", api_url.as_str(), config.account_id),
+        );
         let auth_header = build_bearer_header(config.bearer_token.as_str())?;
         let client = build_http_client(is_loopback, config.timeout)?;
         Ok(Self {
             config,
             api_url,
+            scope_hash,
             client,
             auth_header,
             sink,
@@ -213,12 +255,15 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
     }
 
     /// Executes one JMAP poll cycle:
-    /// - Initial poll (no cursor): `Email/query` + `Email/get`
-    /// - Incremental poll (existing cursor): `Email/changes(sinceState)` + `Email/get`
-    ///   (automatically falling back to `Email/query` + `Email/get` on `cannotCalculateChanges`).
+    /// - Initial poll (no matching cursor): `Email/query` + `Email/get`
+    /// - Incremental poll (matching cursor): `Email/changes(sinceState)` + `Email/get`,
+    ///   following `hasMoreChanges` across bounded pages.
+    /// - On `cannotCalculateChanges`: paginates `Email/query(position)` + `Email/get` until
+    ///   passing `last_synced_at` (with overlap) or exhausting results, saving the new
+    ///   `Email` state only once backfill completes cleanly.
     ///
     /// Persists messages as `RawCapture` under `DomainTag::Email` + `TrustTaint::UntrustedExternal`
-    /// and updates `sync_cursors` only after batch ingestion succeeds cleanly.
+    /// and updates `sync_cursors` only after clean ingestion.
     pub async fn poll(&self) -> Result<IngestStats, ConnectorError> {
         if !self.config.source.enabled {
             return Err(ConnectorError::SourceDisabled(
@@ -227,58 +272,244 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
         }
 
         let store = self.sink.store();
-        let existing_state = store
-            .get_sync_cursor(&self.config.source.slug)
-            .await?
-            .and_then(|c| serde_json::from_str::<JmapCursorPayload>(&c.cursor).ok())
-            .map(|p| p.state)
-            .filter(|s| !s.trim().is_empty());
+        let existing_cursor_row = store.get_sync_cursor(&self.config.source.slug).await?;
+        let matching_cursor = existing_cursor_row.and_then(|row| {
+            let parsed = serde_json::from_str::<JmapCursorPayload>(&row.cursor).ok()?;
+            if parsed.kind == JMAP_CURSOR_KIND
+                && parsed.scope_hash == self.scope_hash
+                && !parsed.state.trim().is_empty()
+            {
+                Some((parsed.state, row.last_synced_at))
+            } else {
+                None
+            }
+        });
 
         let batch_limit = self.config.max_messages_per_poll.clamp(1, MAX_JMAP_BATCH_SIZE);
+        let now = Utc::now();
 
-        let (new_state, emails) = match existing_state {
-            Some(ref since_state) => match self.fetch_changes(since_state, batch_limit).await {
-                Ok(res) => res,
+        match matching_cursor {
+            Some((since_state, last_synced_at)) => {
+                self.poll_incremental(since_state, last_synced_at, batch_limit, now)
+                    .await
+            }
+            None => self.poll_initial(batch_limit, now).await,
+        }
+    }
+
+    async fn poll_initial(
+        &self,
+        batch_limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<IngestStats, ConnectorError> {
+        let page = self.fetch_query_page(0, batch_limit).await?;
+        let (items, mut parse_errors, mut suppressed) = self.build_items(page.emails, batch_limit, now);
+        if page.dropped_ids {
+            push_capped_error(
+                &mut parse_errors,
+                &mut suppressed,
+                "JMAP Email/get omitted requested message IDs; cursor not advanced".to_owned(),
+            );
+        }
+        finalize_capped_errors(&mut parse_errors, suppressed);
+
+        let mut stats = self
+            .sink
+            .persist_batch(IngestBatch::new(self.config.source.slug.clone(), items))
+            .await;
+        stats.errors.extend(parse_errors);
+
+        if stats.errors.is_empty() && !page.dropped_ids && !page.email_state.trim().is_empty() {
+            self.save_cursor(&page.email_state, now).await?;
+        }
+        Ok(stats)
+    }
+
+    async fn poll_incremental(
+        &self,
+        initial_since_state: String,
+        last_synced_at: DateTime<Utc>,
+        batch_limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<IngestStats, ConnectorError> {
+        let mut total_stats = IngestStats::default();
+        let mut current_state = initial_since_state;
+
+        for _page_idx in 0..MAX_JMAP_CHANGES_PAGES {
+            match self.fetch_changes_page(&current_state, batch_limit).await {
+                Ok(page) => {
+                    let (items, mut parse_errors, mut suppressed) =
+                        self.build_items(page.emails, batch_limit, now);
+                    if page.dropped_ids {
+                        push_capped_error(
+                            &mut parse_errors,
+                            &mut suppressed,
+                            "JMAP Email/get omitted or truncated created message IDs; cursor not advanced"
+                                .to_owned(),
+                        );
+                    }
+                    finalize_capped_errors(&mut parse_errors, suppressed);
+
+                    let mut page_stats = self
+                        .sink
+                        .persist_batch(IngestBatch::new(self.config.source.slug.clone(), items))
+                        .await;
+                    page_stats.errors.extend(parse_errors);
+
+                    let page_clean = page_stats.errors.is_empty()
+                        && !page.dropped_ids
+                        && !page.new_state.trim().is_empty();
+                    total_stats.merge(page_stats);
+
+                    if !page_clean {
+                        // Do not advance cursor past a partial/errored page.
+                        return Ok(total_stats);
+                    }
+
+                    self.save_cursor(&page.new_state, now).await?;
+
+                    if !page.has_more_changes || page.new_state == current_state {
+                        return Ok(total_stats);
+                    }
+                    current_state = page.new_state;
+                }
                 Err(FetchChangesError::CannotCalculateChanges) => {
-                    self.fetch_initial(batch_limit).await?
+                    let backfill_stats = self
+                        .poll_backfill(last_synced_at, batch_limit, now)
+                        .await?;
+                    total_stats.merge(backfill_stats);
+                    return Ok(total_stats);
                 }
                 Err(FetchChangesError::Connector(err)) => return Err(err),
-            },
-            None => self.fetch_initial(batch_limit).await?,
-        };
-
-        let now = Utc::now();
-        let source_slug = &self.config.source.slug;
-        let items: Vec<IngestItem> = emails
-            .into_iter()
-            .take(batch_limit)
-            .filter(|email| !email.id.trim().is_empty())
-            .map(|email| email_to_ingest_item(source_slug, &self.config.account_id, &email, now))
-            .collect();
-
-        let stats = self
-            .sink
-            .persist_batch(IngestBatch::new(source_slug.clone(), items))
-            .await;
-
-        // Advance cursor only after batch ingestion succeeds with zero errors.
-        if stats.errors.is_empty() && !new_state.trim().is_empty() {
-            let cursor_json = serde_json::to_string(&JmapCursorPayload { state: new_state })
-                .map_err(|err| {
-                    ConnectorError::ParseError(format!("cursor encode failed: {err}"))
-                })?;
-            store
-                .upsert_sync_cursor(&SyncCursor {
-                    source_slug: source_slug.clone(),
-                    cursor: cursor_json,
-                    etag: None,
-                    last_synced_at: now,
-                    updated_at: now,
-                })
-                .await?;
+            }
         }
 
-        Ok(stats)
+        Ok(total_stats)
+    }
+
+    async fn poll_backfill(
+        &self,
+        last_synced_at: DateTime<Utc>,
+        batch_limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<IngestStats, ConnectorError> {
+        let cutoff = last_synced_at - ChronoDuration::seconds(BACKFILL_OVERLAP_SECS);
+        let mut total_stats = IngestStats::default();
+        let mut snapshot_state: Option<String> = None;
+        let mut position: usize = 0;
+        let mut completed = false;
+        let mut any_dropped = false;
+
+        for _page_idx in 0..MAX_JMAP_BACKFILL_PAGES {
+            let page = self.fetch_query_page(position, batch_limit).await?;
+            if snapshot_state.is_none() && !page.email_state.trim().is_empty() {
+                snapshot_state = Some(page.email_state.clone());
+            }
+            if page.dropped_ids {
+                any_dropped = true;
+            }
+
+            let oldest_ts = page
+                .emails
+                .iter()
+                .filter_map(|e| {
+                    e.received_at
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .and_then(|dt| validate_timestamp_bounds(dt).ok())
+                })
+                .min();
+
+            let (items, mut parse_errors, mut suppressed) =
+                self.build_items(page.emails, batch_limit, now);
+            if page.dropped_ids {
+                push_capped_error(
+                    &mut parse_errors,
+                    &mut suppressed,
+                    "JMAP backfill Email/get omitted requested message IDs".to_owned(),
+                );
+            }
+            finalize_capped_errors(&mut parse_errors, suppressed);
+
+            let mut page_stats = self
+                .sink
+                .persist_batch(IngestBatch::new(self.config.source.slug.clone(), items))
+                .await;
+            page_stats.errors.extend(parse_errors);
+            total_stats.merge(page_stats);
+
+            let exhausted = page.query_ids_len < batch_limit;
+            let passed_cutoff = oldest_ts.is_some_and(|ts| ts < cutoff);
+            if exhausted || passed_cutoff {
+                completed = true;
+                break;
+            }
+
+            position = position.saturating_add(page.query_ids_len);
+        }
+
+        if !completed {
+            total_stats.errors.push(format!(
+                "JMAP backfill reached safety page cap ({MAX_JMAP_BACKFILL_PAGES}); cursor not advanced"
+            ));
+        }
+
+        if completed && !any_dropped && total_stats.errors.is_empty() {
+            if let Some(state) = snapshot_state {
+                self.save_cursor(&state, now).await?;
+            }
+        }
+
+        Ok(total_stats)
+    }
+
+    fn build_items(
+        &self,
+        emails: Vec<JmapEmail>,
+        batch_limit: usize,
+        now: DateTime<Utc>,
+    ) -> (Vec<IngestItem>, Vec<String>, usize) {
+        let mut items = Vec::new();
+        let mut errors = Vec::new();
+        let mut suppressed = 0usize;
+        let source_slug = &self.config.source.slug;
+
+        for email in emails.into_iter().take(batch_limit) {
+            if email.id.trim().is_empty() {
+                push_capped_error(
+                    &mut errors,
+                    &mut suppressed,
+                    "JMAP skipped message with empty id".to_owned(),
+                );
+                continue;
+            }
+            match email_to_ingest_item(source_slug, &self.config.account_id, &email, now) {
+                Ok(item) => items.push(item),
+                Err(msg) => push_capped_error(&mut errors, &mut suppressed, msg),
+            }
+        }
+        (items, errors, suppressed)
+    }
+
+    async fn save_cursor(&self, state: &str, now: DateTime<Utc>) -> Result<(), ConnectorError> {
+        let cursor_json = serde_json::to_string(&JmapCursorPayload {
+            kind: JMAP_CURSOR_KIND.to_owned(),
+            scope_hash: self.scope_hash.clone(),
+            state: state.to_owned(),
+        })
+        .map_err(|err| ConnectorError::ParseError(format!("cursor encode failed: {err}")))?;
+
+        self.sink
+            .store()
+            .upsert_sync_cursor(&SyncCursor {
+                source_slug: self.config.source.slug.clone(),
+                cursor: cursor_json,
+                last_synced_at: now,
+                updated_at: now,
+            })
+            .await?;
+        Ok(())
     }
 
     async fn send_jmap(&self, body: &Value) -> Result<JmapResponseEnvelope, ConnectorError> {
@@ -308,10 +539,11 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
             .map_err(|_| ConnectorError::ParseError("JMAP response JSON is malformed".to_owned()))
     }
 
-    async fn fetch_initial(
+    async fn fetch_query_page(
         &self,
+        position: usize,
         batch_limit: usize,
-    ) -> Result<(String, Vec<JmapEmail>), ConnectorError> {
+    ) -> Result<QueryPageResult, ConnectorError> {
         let request = json!({
             "using": JMAP_CAPABILITIES,
             "methodCalls": [
@@ -320,6 +552,7 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
                     {
                         "accountId": self.config.account_id,
                         "sort": [{ "property": "receivedAt", "isAscending": false }],
+                        "position": position,
                         "limit": batch_limit
                     },
                     "q1"
@@ -341,9 +574,8 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
         });
 
         let envelope = self.send_jmap(&request).await?;
-        let mut query_state = String::new();
-        let mut get_state = String::new();
-        let mut emails = Vec::new();
+        let mut query_resp: Option<JmapEmailQueryResponse> = None;
+        let mut get_resp: Option<JmapEmailGetResponse> = None;
 
         for (method, args, _call_id) in envelope.method_responses {
             match method.as_str() {
@@ -357,38 +589,60 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
                     )));
                 }
                 "Email/query" => {
-                    if let Ok(parsed) = serde_json::from_value::<JmapEmailQueryResponse>(args) {
-                        query_state = parsed.query_state;
-                    }
+                    query_resp = Some(serde_json::from_value(args).map_err(|_| {
+                        ConnectorError::ParseError(
+                            "JMAP Email/query response is malformed".to_owned(),
+                        )
+                    })?);
                 }
                 "Email/get" => {
-                    let parsed: JmapEmailGetResponse = serde_json::from_value(args).map_err(
-                        |_| {
-                            ConnectorError::ParseError(
-                                "JMAP Email/get response is malformed".to_owned(),
-                            )
-                        },
-                    )?;
-                    get_state = parsed.state;
-                    emails = parsed.list;
+                    get_resp = Some(serde_json::from_value(args).map_err(|_| {
+                        ConnectorError::ParseError(
+                            "JMAP Email/get response is malformed".to_owned(),
+                        )
+                    })?);
                 }
                 _ => {}
             }
         }
 
-        let state = if !get_state.trim().is_empty() {
-            get_state
-        } else {
-            query_state
-        };
-        Ok((state, emails))
+        let query = query_resp.ok_or_else(|| {
+            ConnectorError::ParseError("JMAP response missing Email/query result".to_owned())
+        })?;
+        let get = get_resp.ok_or_else(|| {
+            ConnectorError::ParseError("JMAP response missing Email/get result".to_owned())
+        })?;
+
+        // SF6: Never fall back to `queryState` as `Email` state.
+        if get.state.trim().is_empty() {
+            return Err(ConnectorError::ParseError(
+                "JMAP Email/get response missing Email state".to_owned(),
+            ));
+        }
+
+        let returned_ids: HashSet<&str> = get
+            .list
+            .iter()
+            .map(|e| e.id.as_str())
+            .chain(get.not_found.iter().map(String::as_str))
+            .collect();
+        let dropped_ids = get.list.len() > batch_limit
+            || query.ids.len() > batch_limit
+            || query.ids.iter().any(|id| !returned_ids.contains(id.as_str()));
+
+        Ok(QueryPageResult {
+            email_state: get.state,
+            query_ids_len: query.ids.len(),
+            emails: get.list,
+            dropped_ids,
+        })
     }
 
-    async fn fetch_changes(
+    async fn fetch_changes_page(
         &self,
         since_state: &str,
         batch_limit: usize,
-    ) -> Result<(String, Vec<JmapEmail>), FetchChangesError> {
+    ) -> Result<ChangesPageResult, FetchChangesError> {
         let request = json!({
             "using": JMAP_CAPABILITIES,
             "methodCalls": [
@@ -422,9 +676,8 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
             .await
             .map_err(FetchChangesError::Connector)?;
 
-        let mut changes_state = String::new();
-        let mut get_state = String::new();
-        let mut emails = Vec::new();
+        let mut changes_resp: Option<JmapEmailChangesResponse> = None;
+        let mut get_resp: Option<JmapEmailGetResponse> = None;
 
         for (method, args, call_id) in envelope.method_responses {
             match method.as_str() {
@@ -441,36 +694,60 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
                     ))));
                 }
                 "Email/changes" => {
-                    let parsed: JmapEmailChangesResponse = serde_json::from_value(args).map_err(
-                        |_| {
-                            FetchChangesError::Connector(ConnectorError::ParseError(
-                                "JMAP Email/changes response is malformed".to_owned(),
-                            ))
-                        },
-                    )?;
-                    changes_state = parsed.new_state;
+                    changes_resp = Some(serde_json::from_value(args).map_err(|_| {
+                        FetchChangesError::Connector(ConnectorError::ParseError(
+                            "JMAP Email/changes response is malformed".to_owned(),
+                        ))
+                    })?);
                 }
                 "Email/get" => {
-                    let parsed: JmapEmailGetResponse = serde_json::from_value(args).map_err(
-                        |_| {
-                            FetchChangesError::Connector(ConnectorError::ParseError(
-                                "JMAP Email/get response is malformed".to_owned(),
-                            ))
-                        },
-                    )?;
-                    get_state = parsed.state;
-                    emails = parsed.list;
+                    get_resp = Some(serde_json::from_value(args).map_err(|_| {
+                        FetchChangesError::Connector(ConnectorError::ParseError(
+                            "JMAP Email/get response is malformed".to_owned(),
+                        ))
+                    })?);
                 }
                 _ => {}
             }
         }
 
-        let state = if !changes_state.trim().is_empty() {
-            changes_state
-        } else {
-            get_state
-        };
-        Ok((state, emails))
+        // SF6: Require both Email/changes and Email/get responses.
+        let changes = changes_resp.ok_or_else(|| {
+            FetchChangesError::Connector(ConnectorError::ParseError(
+                "JMAP response missing Email/changes result".to_owned(),
+            ))
+        })?;
+        let get = get_resp.ok_or_else(|| {
+            FetchChangesError::Connector(ConnectorError::ParseError(
+                "JMAP response missing Email/get result".to_owned(),
+            ))
+        })?;
+
+        if changes.new_state.trim().is_empty() {
+            return Err(FetchChangesError::Connector(ConnectorError::ParseError(
+                "JMAP Email/changes response missing newState".to_owned(),
+            )));
+        }
+
+        let returned_ids: HashSet<&str> = get
+            .list
+            .iter()
+            .map(|e| e.id.as_str())
+            .chain(get.not_found.iter().map(String::as_str))
+            .collect();
+        let dropped_ids = changes.created.len() > batch_limit
+            || get.list.len() > batch_limit
+            || changes
+                .created
+                .iter()
+                .any(|id| !returned_ids.contains(id.as_str()));
+
+        Ok(ChangesPageResult {
+            new_state: changes.new_state,
+            has_more_changes: changes.has_more_changes,
+            emails: get.list,
+            dropped_ids,
+        })
     }
 }
 
@@ -507,10 +784,26 @@ fn email_to_ingest_item(
     account_id: &str,
     email: &JmapEmail,
     now: DateTime<Utc>,
-) -> IngestItem {
+) -> Result<IngestItem, String> {
     let canonical_key = format!("{account_id}\0{}", email.id.trim());
     let dedup_key = compute_dedup_key(source_slug, "jmap_email", canonical_key.as_bytes());
     let id = deterministic_uuid(&dedup_key);
+
+    let received_at = match email
+        .received_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let parsed = DateTime::parse_from_rfc3339(raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|_| "JMAP skipped message with invalid receivedAt timestamp".to_owned())?;
+            validate_timestamp_bounds(parsed)
+                .map_err(|_| "JMAP skipped message with out-of-range receivedAt timestamp".to_owned())?
+        }
+        None => now,
+    };
 
     let subject = email
         .subject
@@ -520,12 +813,6 @@ fn email_to_ingest_item(
         .unwrap_or("(No subject)");
     let from = format_addresses(email.from.as_deref());
     let to = format_addresses(email.to.as_deref());
-    let received_at = email
-        .received_at
-        .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or(now);
     let preview = email
         .preview
         .as_deref()
@@ -554,6 +841,7 @@ fn email_to_ingest_item(
 
     let expires_at = now
         .checked_add_signed(ChronoDuration::days(EMAIL_CAPTURE_TTL_DAYS))
+        .and_then(|dt| validate_timestamp_bounds(dt).ok())
         .unwrap_or(now);
 
     let capture = RawCapture {
@@ -568,7 +856,7 @@ fn email_to_ingest_item(
         consolidated: false,
     };
 
-    IngestItem::new(dedup_key, IngestRecord::RawCapture(capture))
+    Ok(IngestItem::new(dedup_key, IngestRecord::RawCapture(capture)))
 }
 
 #[cfg(test)]
@@ -576,7 +864,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jmap_config_redacts_bearer_token_and_rejects_non_loopback_http() {
+    fn jmap_config_redacts_bearer_token_and_url_path_query_and_rejects_non_loopback_http() {
         let source = IngestSourceConfig {
             slug: "fastmail-main".to_owned(),
             display_name: "Fastmail".to_owned(),
@@ -596,13 +884,16 @@ mod tests {
 
         let cfg = JmapMailConfig::new(
             source,
-            "https://api.fastmail.com/jmap/api/",
+            "https://api.fastmail.com/jmap/secret-path?api_key=leakme",
             "u123",
             secret,
         )
         .expect("valid config");
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains(secret));
+        assert!(!dbg.contains("secret-path"));
+        assert!(!dbg.contains("leakme"));
+        assert!(dbg.contains("https://api.fastmail.com/[REDACTED]"));
         assert!(dbg.contains("[REDACTED]"));
     }
 }

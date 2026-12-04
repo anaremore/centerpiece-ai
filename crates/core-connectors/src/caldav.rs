@@ -2,10 +2,11 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use core_store::{SyncCursor, SyncCursorStore};
 use core_types::{DomainTag, RawCapture, TrustTaint};
-use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, HeaderValue};
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -13,16 +14,19 @@ use zeroize::Zeroizing;
 
 use crate::error::ConnectorError;
 use crate::http::{
-    build_basic_auth_header, build_bearer_header, build_http_client, map_reqwest_error,
-    read_bounded_body, validate_connector_url, DEFAULT_HTTP_TIMEOUT,
+    build_basic_auth_header, build_bearer_header, build_http_client, cursor_scope_hash,
+    finalize_capped_errors, map_reqwest_error, push_capped_error, read_bounded_body,
+    validate_connector_url, DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL,
 };
 use crate::ingest::{
     compute_dedup_key, deterministic_uuid, IngestBatch, IngestItem, IngestRecord, IngestSink,
     IngestSourceConfig, IngestStats, IngestStore, DEFAULT_MAX_PAYLOAD_BYTES,
 };
+use crate::webhook::validate_timestamp_bounds;
 
 /// Default TTL in days for ingested calendar event captures past their end time.
 const CALENDAR_CAPTURE_TTL_DAYS: i64 = 30;
+const CALDAV_CURSOR_KIND: &str = "caldav";
 
 /// Optional authentication for a CalDAV / `.ics` feed endpoint.
 #[derive(Clone)]
@@ -55,6 +59,7 @@ pub struct CaldavConfig {
     pub auth: CaldavAuth,
     pub timeout: Duration,
     pub max_payload_bytes: usize,
+    pub max_items_per_poll: usize,
 }
 
 impl fmt::Debug for CaldavConfig {
@@ -65,6 +70,7 @@ impl fmt::Debug for CaldavConfig {
             .field("auth", &self.auth)
             .field("timeout", &self.timeout)
             .field("max_payload_bytes", &self.max_payload_bytes)
+            .field("max_items_per_poll", &self.max_items_per_poll)
             .finish()
     }
 }
@@ -83,6 +89,7 @@ impl CaldavConfig {
             auth: CaldavAuth::None,
             timeout: DEFAULT_HTTP_TIMEOUT,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+            max_items_per_poll: MAX_ITEMS_PER_POLL,
         })
     }
 
@@ -116,6 +123,12 @@ impl CaldavConfig {
         self.max_payload_bytes = max_payload_bytes;
         self
     }
+
+    #[must_use]
+    pub fn with_max_items_per_poll(mut self, max_items: usize) -> Self {
+        self.max_items_per_poll = max_items.clamp(1, MAX_ITEMS_PER_POLL);
+        self
+    }
 }
 
 /// Parsed RFC 5545 `VEVENT`.
@@ -123,18 +136,42 @@ impl CaldavConfig {
 pub struct CalendarEvent {
     pub uid: String,
     pub summary: String,
-    pub dtstart: DateTime<Utc>,
-    pub dtend: Option<DateTime<Utc>>,
+    /// Resolved UTC start time, or `None` when the event uses a floating local time
+    /// without a recognized `TZID` or `Z` suffix.
+    pub dtstart_utc: Option<DateTime<Utc>>,
+    /// Raw RFC 5545 `DTSTART` value (always preserved, especially for floating local times).
+    pub dtstart_raw: String,
+    /// Resolved UTC end time, if `DTEND` was present and resolved to UTC.
+    pub dtend_utc: Option<DateTime<Utc>>,
+    /// Raw RFC 5545 `DTEND` value, if present.
+    pub dtend_raw: Option<String>,
+    /// `TZID` parameter on `DTSTART`, if present.
+    pub tzid: Option<String>,
+    /// `true` when `DTSTART` is a floating local time (no `Z` and no recognized `TZID`).
+    pub is_floating: bool,
     pub all_day: bool,
     pub location: Option<String>,
     pub description: Option<String>,
     pub status: Option<String>,
     pub cancelled: bool,
     pub recurrence_id: Option<String>,
+    pub rrule: Option<String>,
+    pub exdates: Vec<String>,
+    pub rdates: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Output of parsing an `.ics` calendar document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcsParseOutput {
+    pub events: Vec<CalendarEvent>,
+    pub skipped_events: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CaldavCursorPayload {
+    kind: String,
+    scope_hash: String,
     etag: Option<String>,
 }
 
@@ -142,6 +179,7 @@ struct CaldavCursorPayload {
 pub struct CaldavPoller<S: IngestStore + SyncCursorStore> {
     config: CaldavConfig,
     url: Url,
+    scope_hash: String,
     client: reqwest::Client,
     auth_header: Option<HeaderValue>,
     sink: Arc<IngestSink<S>>,
@@ -159,6 +197,7 @@ impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
     pub fn new(config: CaldavConfig, sink: Arc<IngestSink<S>>) -> Result<Self, ConnectorError> {
         config.source.validate()?;
         let (url, is_loopback) = validate_connector_url(config.ics_url.as_str(), false)?;
+        let scope_hash = cursor_scope_hash(CALDAV_CURSOR_KIND, config.ics_url.as_str());
         let auth_header = match &config.auth {
             CaldavAuth::None => None,
             CaldavAuth::Bearer(tok) => Some(build_bearer_header(tok.as_str())?),
@@ -170,6 +209,7 @@ impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
         Ok(Self {
             config,
             url,
+            scope_hash,
             client,
             auth_header,
             sink,
@@ -178,7 +218,7 @@ impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
 
     /// Executes a single conditional `GET` poll, persists new/updated `VEVENT`s as
     /// `DomainTag::Calendar` + `TrustTaint::UntrustedExternal`, and updates `sync_cursors`
-    /// only after batch ingestion succeeds cleanly.
+    /// only after batch ingestion succeeds cleanly with no skipped or truncated items.
     pub async fn poll(&self) -> Result<IngestStats, ConnectorError> {
         if !self.config.source.enabled {
             return Err(ConnectorError::SourceDisabled(
@@ -187,15 +227,12 @@ impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
         }
 
         let store = self.sink.store();
-        let existing_cursor = store.get_sync_cursor(&self.config.source.slug).await?;
-        let existing_etag = existing_cursor
-            .as_ref()
-            .and_then(|c| {
-                serde_json::from_str::<CaldavCursorPayload>(&c.cursor)
-                    .ok()
-                    .and_then(|p| p.etag)
-                    .or_else(|| c.etag.clone())
-            })
+        let existing_etag = store
+            .get_sync_cursor(&self.config.source.slug)
+            .await?
+            .and_then(|c| serde_json::from_str::<CaldavCursorPayload>(&c.cursor).ok())
+            .filter(|p| p.kind == CALDAV_CURSOR_KIND && p.scope_hash == self.scope_hash)
+            .and_then(|p| p.etag)
             .filter(|e| !e.trim().is_empty());
 
         let mut req = self
@@ -219,6 +256,8 @@ impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
         let now = Utc::now();
         if response.status() == StatusCode::NOT_MODIFIED {
             let cursor_json = serde_json::to_string(&CaldavCursorPayload {
+                kind: CALDAV_CURSOR_KIND.to_owned(),
+                scope_hash: self.scope_hash.clone(),
                 etag: existing_etag,
             })
             .map_err(|err| ConnectorError::ParseError(format!("cursor encode failed: {err}")))?;
@@ -226,7 +265,6 @@ impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
                 .upsert_sync_cursor(&SyncCursor {
                     source_slug: self.config.source.slug.clone(),
                     cursor: cursor_json,
-                    etag: None,
                     last_synced_at: now,
                     updated_at: now,
                 })
@@ -253,22 +291,49 @@ impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
             ConnectorError::ParseError("CalDAV .ics response is not valid UTF-8".to_owned())
         })?;
 
-        let events = parse_ics_events(&text);
+        let item_cap = self.config.max_items_per_poll.clamp(1, MAX_ITEMS_PER_POLL);
+        let parsed = parse_ics_calendar_bounded(&text, item_cap)?;
+
         let source_slug = &self.config.source.slug;
-        let items: Vec<IngestItem> = events
-            .into_iter()
-            .map(|ev| event_to_ingest_item(source_slug, &ev, now))
+        let items: Vec<IngestItem> = parsed
+            .events
+            .iter()
+            .map(|ev| event_to_ingest_item(source_slug, ev, now))
             .collect();
 
-        let stats = self
+        let mut stats = self
             .sink
             .persist_batch(IngestBatch::new(source_slug.clone(), items))
             .await;
 
-        // Only advance sync_cursors after batch ingestion succeeds with zero errors.
-        if stats.errors.is_empty() {
+        let mut suppressed_errors = 0usize;
+        if parsed.skipped_events > 0 {
+            push_capped_error(
+                &mut stats.errors,
+                &mut suppressed_errors,
+                format!(
+                    "CalDAV skipped {} malformed or out-of-range VEVENT(s)",
+                    parsed.skipped_events
+                ),
+            );
+        }
+        if parsed.truncated {
+            push_capped_error(
+                &mut stats.errors,
+                &mut suppressed_errors,
+                format!(
+                    "CalDAV feed exceeded per-poll item cap ({item_cap}); truncated and ETag not advanced"
+                ),
+            );
+        }
+        finalize_capped_errors(&mut stats.errors, suppressed_errors);
+
+        // Only advance sync_cursors after clean ingestion with no errors, skipped events, or truncation.
+        if stats.errors.is_empty() && !parsed.truncated && parsed.skipped_events == 0 {
             let effective_etag = new_etag.or(existing_etag);
             let cursor_json = serde_json::to_string(&CaldavCursorPayload {
+                kind: CALDAV_CURSOR_KIND.to_owned(),
+                scope_hash: self.scope_hash.clone(),
                 etag: effective_etag,
             })
             .map_err(|err| ConnectorError::ParseError(format!("cursor encode failed: {err}")))?;
@@ -276,7 +341,6 @@ impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
                 .upsert_sync_cursor(&SyncCursor {
                     source_slug: source_slug.clone(),
                     cursor: cursor_json,
-                    etag: None,
                     last_synced_at: now,
                     updated_at: now,
                 })
@@ -293,16 +357,26 @@ fn event_to_ingest_item(
     now: DateTime<Utc>,
 ) -> IngestItem {
     let canonical = format!(
-        "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
         ev.uid,
         ev.recurrence_id.as_deref().unwrap_or(""),
-        ev.dtstart.to_rfc3339(),
-        ev.dtend.map(|d| d.to_rfc3339()).unwrap_or_default(),
+        ev.dtstart_utc
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_else(|| format!("floating:{}", ev.dtstart_raw)),
+        ev.dtend_utc
+            .map(|d| d.to_rfc3339())
+            .or_else(|| ev.dtend_raw.clone())
+            .unwrap_or_default(),
+        ev.tzid.as_deref().unwrap_or(""),
+        ev.is_floating,
         ev.summary,
         ev.location.as_deref().unwrap_or(""),
         ev.description.as_deref().unwrap_or(""),
         ev.status.as_deref().unwrap_or(""),
-        ev.cancelled
+        ev.cancelled,
+        ev.rrule.as_deref().unwrap_or(""),
+        ev.exdates.join(","),
+        ev.rdates.join(","),
     );
     let dedup_key = compute_dedup_key(source_slug, "caldav_vevent", canonical.as_bytes());
     let id = deterministic_uuid(&dedup_key);
@@ -312,14 +386,39 @@ fn event_to_ingest_item(
         content.push_str("[CANCELLED] ");
     }
     content.push_str(&ev.summary);
-    content.push_str("\nStart: ");
-    content.push_str(&ev.dtstart.to_rfc3339());
-    if let Some(end) = ev.dtend {
+    if let Some(start) = ev.dtstart_utc {
+        content.push_str("\nStart: ");
+        content.push_str(&start.to_rfc3339());
+    } else {
+        content.push_str("\nStart (floating): ");
+        content.push_str(&ev.dtstart_raw);
+        if let Some(tzid) = &ev.tzid {
+            content.push_str(" [TZID=");
+            content.push_str(tzid);
+            content.push(']');
+        }
+    }
+    if let Some(end) = ev.dtend_utc {
         content.push_str("\nEnd: ");
         content.push_str(&end.to_rfc3339());
+    } else if let Some(end_raw) = &ev.dtend_raw {
+        content.push_str("\nEnd (floating): ");
+        content.push_str(end_raw);
     }
     if ev.all_day {
         content.push_str("\nAll-Day: true");
+    }
+    if let Some(rrule) = &ev.rrule {
+        content.push_str("\nRecurrence: ");
+        content.push_str(rrule);
+    }
+    if !ev.exdates.is_empty() {
+        content.push_str("\nExdates: ");
+        content.push_str(&ev.exdates.join(", "));
+    }
+    if !ev.rdates.is_empty() {
+        content.push_str("\nRdates: ");
+        content.push_str(&ev.rdates.join(", "));
     }
     if let Some(loc) = &ev.location {
         content.push_str("\nLocation: ");
@@ -331,10 +430,15 @@ fn event_to_ingest_item(
     }
 
     let metadata_json = serde_json::to_string(ev).ok();
-    let anchor = ev.dtend.unwrap_or(ev.dtstart).max(now);
+    let fallback_expiry = now
+        .checked_add_signed(ChronoDuration::days(CALENDAR_CAPTURE_TTL_DAYS))
+        .and_then(|dt| validate_timestamp_bounds(dt).ok())
+        .unwrap_or(now);
+    let anchor = ev.dtend_utc.or(ev.dtstart_utc).unwrap_or(now).max(now);
     let expires_at = anchor
         .checked_add_signed(ChronoDuration::days(CALENDAR_CAPTURE_TTL_DAYS))
-        .unwrap_or_else(|| now + ChronoDuration::days(CALENDAR_CAPTURE_TTL_DAYS));
+        .and_then(|dt| validate_timestamp_bounds(dt).ok())
+        .unwrap_or(fallback_expiry);
 
     let capture = RawCapture {
         id,
@@ -376,26 +480,45 @@ pub fn unfold_ics_lines(input: &str) -> Vec<String> {
 
 /// Deterministically parses RFC 5545 `VEVENT` components from an `.ics` document.
 ///
-/// Handles folded lines, quoted property parameters, nested sub-components (such as
-/// `VALARM`), `VALUE=DATE` all-day dates, UTC `Z` timestamps, local/floating timestamps,
-/// RFC 5545 text escapes, and `STATUS:CANCELLED`.
-#[must_use]
-pub fn parse_ics_events(ics_text: &str) -> Vec<CalendarEvent> {
+/// Requires a valid `BEGIN:VCALENDAR` .. `END:VCALENDAR` envelope and rejects unclosed
+/// `VEVENT` blocks. Resolves `TZID` parameters with `chrono-tz`, keeps unknown/missing
+/// non-UTC times explicitly marked as floating, validates `1970..=9999` timestamp bounds,
+/// and preserves `RRULE`, `EXDATE`, and `RDATE`.
+pub fn parse_ics_events(ics_text: &str) -> Result<Vec<CalendarEvent>, ConnectorError> {
+    Ok(parse_ics_calendar_bounded(ics_text, MAX_ITEMS_PER_POLL)?.events)
+}
+
+/// Parses an `.ics` calendar document with a hard event cap, returning both valid events
+/// and counts of skipped/truncated events.
+pub fn parse_ics_calendar_bounded(
+    ics_text: &str,
+    max_events: usize,
+) -> Result<IcsParseOutput, ConnectorError> {
     let lines = unfold_ics_lines(ics_text);
     let mut events = Vec::new();
+    let mut skipped_events = 0usize;
+    let mut truncated = false;
 
     #[derive(Default)]
     struct EventBuilder {
         uid: Option<String>,
         summary: Option<String>,
-        dtstart: Option<(DateTime<Utc>, bool)>,
-        dtend: Option<DateTime<Utc>>,
+        dtstart: Option<ParsedIcsDateTime>,
+        dtstart_invalid: bool,
+        dtend: Option<ParsedIcsDateTime>,
+        dtend_invalid: bool,
         location: Option<String>,
         description: Option<String>,
         status: Option<String>,
         recurrence_id: Option<String>,
+        rrule: Option<String>,
+        exdates: Vec<String>,
+        rdates: Vec<String>,
     }
 
+    let mut saw_vcalendar = false;
+    let mut in_vcalendar = false;
+    let mut closed_vcalendar = false;
     let mut current: Option<EventBuilder> = None;
     let mut subcomponent_depth: usize = 0;
 
@@ -406,6 +529,14 @@ pub fn parse_ics_events(ics_text: &str) -> Vec<CalendarEvent> {
 
         if name == "BEGIN" {
             let comp = value.trim().to_ascii_uppercase();
+            if comp == "VCALENDAR" && !in_vcalendar {
+                saw_vcalendar = true;
+                in_vcalendar = true;
+                continue;
+            }
+            if !in_vcalendar {
+                continue;
+            }
             if current.is_some() {
                 subcomponent_depth += 1;
             } else if comp == "VEVENT" {
@@ -417,47 +548,71 @@ pub fn parse_ics_events(ics_text: &str) -> Vec<CalendarEvent> {
 
         if name == "END" {
             let comp = value.trim().to_ascii_uppercase();
+            if !in_vcalendar {
+                continue;
+            }
             if current.is_some() {
                 if subcomponent_depth > 0 {
                     subcomponent_depth -= 1;
                 } else if comp == "VEVENT" {
                     if let Some(builder) = current.take() {
-                        if let Some((dtstart, all_day)) = builder.dtstart {
-                            let summary = builder
-                                .summary
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| "(No title)".to_owned());
-                            let uid = builder.uid.filter(|s| !s.trim().is_empty()).unwrap_or_else(
-                                || format!("synthetic:{}:{}", dtstart.timestamp(), summary),
-                            );
-                            let status = builder
-                                .status
-                                .map(|s| s.trim().to_ascii_uppercase())
-                                .filter(|s| !s.is_empty());
-                            let cancelled = status.as_deref() == Some("CANCELLED");
-
-                            events.push(CalendarEvent {
-                                uid,
-                                summary,
-                                dtstart,
-                                dtend: builder.dtend,
-                                all_day,
-                                location: builder.location.filter(|s| !s.trim().is_empty()),
-                                description: builder.description.filter(|s| !s.trim().is_empty()),
-                                status,
-                                cancelled,
-                                recurrence_id: builder
-                                    .recurrence_id
-                                    .filter(|s| !s.trim().is_empty()),
-                            });
+                        if builder.dtstart_invalid || builder.dtend_invalid {
+                            skipped_events += 1;
+                            continue;
                         }
+                        let Some(dtstart) = builder.dtstart else {
+                            skipped_events += 1;
+                            continue;
+                        };
+                        if events.len() >= max_events {
+                            truncated = true;
+                            continue;
+                        }
+
+                        let summary = builder
+                            .summary
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "(No title)".to_owned());
+                        let uid = builder.uid.filter(|s| !s.trim().is_empty()).unwrap_or_else(
+                            || format!("synthetic:{}:{}", dtstart.raw, summary),
+                        );
+                        let status = builder
+                            .status
+                            .map(|s| s.trim().to_ascii_uppercase())
+                            .filter(|s| !s.is_empty());
+                        let cancelled = status.as_deref() == Some("CANCELLED");
+
+                        events.push(CalendarEvent {
+                            uid,
+                            summary,
+                            dtstart_utc: dtstart.utc,
+                            dtstart_raw: dtstart.raw,
+                            dtend_utc: builder.dtend.as_ref().and_then(|d| d.utc),
+                            dtend_raw: builder.dtend.map(|d| d.raw),
+                            tzid: dtstart.tzid,
+                            is_floating: dtstart.is_floating,
+                            all_day: dtstart.all_day,
+                            location: builder.location.filter(|s| !s.trim().is_empty()),
+                            description: builder.description.filter(|s| !s.trim().is_empty()),
+                            status,
+                            cancelled,
+                            recurrence_id: builder
+                                .recurrence_id
+                                .filter(|s| !s.trim().is_empty()),
+                            rrule: builder.rrule.filter(|s| !s.trim().is_empty()),
+                            exdates: builder.exdates,
+                            rdates: builder.rdates,
+                        });
                     }
                 }
+            } else if comp == "VCALENDAR" {
+                in_vcalendar = false;
+                closed_vcalendar = true;
             }
             continue;
         }
 
-        if subcomponent_depth > 0 {
+        if !in_vcalendar || subcomponent_depth > 0 {
             continue;
         }
 
@@ -472,23 +627,63 @@ pub fn parse_ics_events(ics_text: &str) -> Vec<CalendarEvent> {
             "DESCRIPTION" => builder.description = Some(unescape_ics_text(value)),
             "STATUS" => builder.status = Some(value.trim().to_owned()),
             "RECURRENCE-ID" => builder.recurrence_id = Some(value.trim().to_owned()),
+            "RRULE" => builder.rrule = Some(value.trim().to_owned()),
+            "EXDATE" => {
+                let v = value.trim();
+                if !v.is_empty() {
+                    builder.exdates.push(v.to_owned());
+                }
+            }
+            "RDATE" => {
+                let v = value.trim();
+                if !v.is_empty() {
+                    builder.rdates.push(v.to_owned());
+                }
+            }
             "DTSTART" => {
                 let is_date_param = has_value_date_param(&params);
-                if let Some(parsed) = parse_ics_datetime(value, is_date_param) {
-                    builder.dtstart = Some(parsed);
+                let tzid = extract_tzid_param(&params);
+                match parse_ics_datetime(value, is_date_param, tzid) {
+                    Some(parsed) => builder.dtstart = Some(parsed),
+                    None => builder.dtstart_invalid = true,
                 }
             }
             "DTEND" => {
                 let is_date_param = has_value_date_param(&params);
-                if let Some((dt, _)) = parse_ics_datetime(value, is_date_param) {
-                    builder.dtend = Some(dt);
+                let tzid = extract_tzid_param(&params);
+                match parse_ics_datetime(value, is_date_param, tzid) {
+                    Some(parsed) => builder.dtend = Some(parsed),
+                    None => builder.dtend_invalid = true,
                 }
             }
             _ => {}
         }
     }
 
-    events
+    if !saw_vcalendar || !closed_vcalendar {
+        return Err(ConnectorError::ParseError(
+            "CalDAV response missing valid BEGIN:VCALENDAR .. END:VCALENDAR envelope".to_owned(),
+        ));
+    }
+    if current.is_some() {
+        return Err(ConnectorError::ParseError(
+            "CalDAV response contains an unclosed VEVENT component".to_owned(),
+        ));
+    }
+
+    Ok(IcsParseOutput {
+        events,
+        skipped_events,
+        truncated,
+    })
+}
+
+struct ParsedIcsDateTime {
+    utc: Option<DateTime<Utc>>,
+    raw: String,
+    tzid: Option<String>,
+    is_floating: bool,
+    all_day: bool,
 }
 
 fn split_ics_content_line(line: &str) -> Option<(String, Vec<String>, &str)> {
@@ -533,29 +728,100 @@ fn split_ics_content_line(line: &str) -> Option<(String, Vec<String>, &str)> {
 
 fn has_value_date_param(params: &[String]) -> bool {
     params.iter().any(|p| {
-        p.split_once('=')
-            .is_some_and(|(k, v)| {
-                k.trim().eq_ignore_ascii_case("VALUE")
-                    && v.trim().trim_matches('"').eq_ignore_ascii_case("DATE")
-            })
+        p.split_once('=').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("VALUE")
+                && v.trim().trim_matches('"').eq_ignore_ascii_case("DATE")
+        })
     })
 }
 
-fn parse_ics_datetime(raw: &str, force_date: bool) -> Option<(DateTime<Utc>, bool)> {
+fn extract_tzid_param(params: &[String]) -> Option<String> {
+    params.iter().find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case("TZID") {
+            let trimmed = v.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        None
+    })
+}
+
+fn resolve_tz_datetime(tz: Tz, naive: NaiveDateTime) -> Option<DateTime<Utc>> {
+    match tz.from_local_datetime(&naive) {
+        LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
+        // DST fall-back fold: pick the earlier occurrence deterministically.
+        LocalResult::Ambiguous(earliest, _latest) => Some(earliest.with_timezone(&Utc)),
+        // DST spring-forward gap: advance past the non-existent hour deterministically.
+        LocalResult::None => {
+            let shifted = naive.checked_add_signed(ChronoDuration::hours(1))?;
+            match tz.from_local_datetime(&shifted) {
+                LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
+                LocalResult::Ambiguous(earliest, _) => Some(earliest.with_timezone(&Utc)),
+                LocalResult::None => None,
+            }
+        }
+    }
+}
+
+fn parse_ics_datetime(
+    raw: &str,
+    force_date: bool,
+    tzid: Option<String>,
+) -> Option<ParsedIcsDateTime> {
     let val = raw.trim();
     if force_date || (val.len() == 8 && val.bytes().all(|b| b.is_ascii_digit())) {
         let date = NaiveDate::parse_from_str(val, "%Y%m%d").ok()?;
         let dt = date.and_hms_opt(0, 0, 0)?.and_utc();
-        return Some((dt, true));
+        let dt = validate_timestamp_bounds(dt).ok()?;
+        return Some(ParsedIcsDateTime {
+            utc: Some(dt),
+            raw: val.to_owned(),
+            tzid,
+            is_floating: false,
+            all_day: true,
+        });
     }
     if let Some(stripped) = val.strip_suffix('Z').or_else(|| val.strip_suffix('z')) {
         let naive = NaiveDateTime::parse_from_str(stripped, "%Y%m%dT%H%M%S").ok()?;
-        return Some((naive.and_utc(), false));
+        let dt = validate_timestamp_bounds(naive.and_utc()).ok()?;
+        return Some(ParsedIcsDateTime {
+            utc: Some(dt),
+            raw: val.to_owned(),
+            tzid: None,
+            is_floating: false,
+            all_day: false,
+        });
     }
-    if let Ok(naive) = NaiveDateTime::parse_from_str(val, "%Y%m%dT%H%M%S") {
-        return Some((naive.and_utc(), false));
+    let naive = NaiveDateTime::parse_from_str(val, "%Y%m%dT%H%M%S").ok()?;
+    // Enforce 1970..=9999 bounds even on floating local timestamps.
+    let _ = validate_timestamp_bounds(naive.and_utc()).ok()?;
+
+    if let Some(ref tz_name) = tzid {
+        if let Ok(tz) = tz_name.parse::<Tz>() {
+            if let Some(resolved) = resolve_tz_datetime(tz, naive) {
+                let resolved = validate_timestamp_bounds(resolved).ok()?;
+                return Some(ParsedIcsDateTime {
+                    utc: Some(resolved),
+                    raw: val.to_owned(),
+                    tzid,
+                    is_floating: false,
+                    all_day: false,
+                });
+            }
+        }
     }
-    None
+
+    // No `Z` and missing/unrecognized `TZID`: explicitly preserve as floating local time
+    // rather than mislabeling it as UTC `+00:00`.
+    Some(ParsedIcsDateTime {
+        utc: None,
+        raw: val.to_owned(),
+        tzid,
+        is_floating: true,
+        all_day: false,
+    })
 }
 
 fn unescape_ics_text(input: &str) -> String {
@@ -586,7 +852,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_folded_vevents_all_day_utc_local_cancelled_and_ignores_valarm() {
+    fn parses_folded_vevents_tzid_floating_rrule_and_rejects_bad_envelopes() {
         let ics = concat!(
             "BEGIN:VCALENDAR\r\n",
             "VERSION:2.0\r\n",
@@ -596,6 +862,9 @@ mod tests {
             "  Session\\, Q4\r\n",
             "DTSTART:20261205T150000Z\r\n",
             "DTEND:20261205T163000Z\r\n",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO,WE\r\n",
+            "EXDATE:20261214T150000Z\r\n",
+            "RDATE:20261215T150000Z\r\n",
             "LOCATION:Room 4B\\; HQ\r\n",
             "DESCRIPTION:Bring notes\\nLine two\r\n",
             "\tcontinued.\r\n",
@@ -614,14 +883,19 @@ mod tests {
             "END:VEVENT\r\n",
             "BEGIN:VEVENT\r\n",
             "UID:evt-3@example.com\r\n",
-            "SUMMARY:Local Dentist\r\n",
-            "DTSTART;TZID=\"America/New_York\":20261206T093000\r\n",
+            "SUMMARY:NY Dentist\r\n",
+            "DTSTART;TZID=\"America/New_York\":20230102T093000\r\n",
+            "END:VEVENT\r\n",
+            "BEGIN:VEVENT\r\n",
+            "UID:evt-4@example.com\r\n",
+            "SUMMARY:Floating Reminder\r\n",
+            "DTSTART:20261206T093000\r\n",
             "END:VEVENT\r\n",
             "END:VCALENDAR\r\n"
         );
 
-        let events = parse_ics_events(ics);
-        assert_eq!(events.len(), 3);
+        let events = parse_ics_events(ics).expect("valid VCALENDAR");
+        assert_eq!(events.len(), 4);
 
         assert_eq!(events[0].uid, "evt-1@example.com");
         assert_eq!(events[0].summary, "Quarterly Planning Session, Q4");
@@ -630,7 +904,11 @@ mod tests {
             events[0].description.as_deref(),
             Some("Bring notes\nLine twocontinued.")
         );
+        assert_eq!(events[0].rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=MO,WE"));
+        assert_eq!(events[0].exdates, vec!["20261214T150000Z"]);
+        assert_eq!(events[0].rdates, vec!["20261215T150000Z"]);
         assert!(!events[0].all_day);
+        assert!(!events[0].is_floating);
         assert!(!events[0].cancelled);
 
         assert_eq!(events[1].uid, "evt-2@example.com");
@@ -638,8 +916,23 @@ mod tests {
         assert!(events[1].cancelled);
         assert_eq!(events[1].status.as_deref(), Some("CANCELLED"));
 
+        // B3: America/New_York winter (EST = UTC-5) 09:30 -> 14:30Z
         assert_eq!(events[2].uid, "evt-3@example.com");
         assert!(!events[2].all_day);
-        assert_eq!(events[2].dtstart.to_rfc3339(), "2026-12-06T09:30:00+00:00");
+        assert!(!events[2].is_floating);
+        assert_eq!(
+            events[2].dtstart_utc.expect("resolved UTC").to_rfc3339(),
+            "2023-01-02T14:30:00+00:00"
+        );
+
+        // B3: Floating time without TZID/Z must NOT be mislabeled as UTC
+        assert_eq!(events[3].uid, "evt-4@example.com");
+        assert!(events[3].is_floating);
+        assert!(events[3].dtstart_utc.is_none());
+        assert_eq!(events[3].dtstart_raw, "20261206T093000");
+
+        // SF2: HTML login page and unclosed VEVENT must be rejected
+        assert!(parse_ics_events("<html><body>Please log in</body></html>").is_err());
+        assert!(parse_ics_events("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nEND:VCALENDAR").is_err());
     }
 }

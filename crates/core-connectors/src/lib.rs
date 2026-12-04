@@ -18,22 +18,26 @@ pub mod simplefin;
 pub mod webhook;
 
 pub use caldav::{
-    parse_ics_events, unfold_ics_lines, CaldavAuth, CaldavConfig, CaldavPoller, CalendarEvent,
+    parse_ics_calendar_bounded, parse_ics_events, unfold_ics_lines, CaldavAuth, CaldavConfig,
+    CaldavPoller, CalendarEvent, IcsParseOutput,
 };
 pub use drop_folder::{
     is_ignored_path, normalize_subfolder_prefix, parse_bank_csv, parse_csv_records,
     parse_markdown_note, CsvParseOutput, DropFolderConfig, DropFolderWatcher,
-    OsPlaceholderDetector, PlaceholderDetector, SubfolderRule, DEFAULT_MAX_FILES_PER_SCAN,
-    DEFAULT_MAX_WALK_DEPTH, MAX_ERRORS_PER_FILE,
+    OsPlaceholderDetector, ParsedMarkdownNote, PlaceholderDetector, SubfolderRule,
+    DEFAULT_MAX_FILES_PER_SCAN, DEFAULT_MAX_WALK_DEPTH, MAX_ERRORS_PER_FILE,
 };
 pub use error::ConnectorError;
-pub use http::DEFAULT_HTTP_TIMEOUT;
+pub use http::{DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL, MAX_POLL_ERRORS};
 pub use ingest::{
     compute_dedup_key, deterministic_uuid, IngestBatch, IngestItem, IngestRecord, IngestSink,
     IngestSourceConfig, IngestStats, IngestStore, DEFAULT_MAX_PAYLOAD_BYTES,
 };
-pub use mail::{JmapMailConfig, JmapMailPoller, MAX_JMAP_BATCH_SIZE};
-pub use simplefin::{SimplefinConfig, SimplefinPoller};
+pub use mail::{
+    JmapMailConfig, JmapMailPoller, MAX_JMAP_BACKFILL_PAGES, MAX_JMAP_BATCH_SIZE,
+    MAX_JMAP_CHANGES_PAGES,
+};
+pub use simplefin::{SimplefinConfig, SimplefinPoller, SIMPLEFIN_LOOKBACK_SECS};
 pub use webhook::{
     extract_bearer_token, WebhookIngestEngine, WebhookPreset, WebhookSourceConfig,
     WebhookTokenHash, MAX_WEBHOOK_ITEMS, MIN_WEBHOOK_TOKEN_LEN,

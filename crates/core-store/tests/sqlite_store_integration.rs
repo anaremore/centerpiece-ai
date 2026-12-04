@@ -1512,7 +1512,6 @@ async fn sync_cursors_crud_aad_binding_and_at_rest_encryption() {
     let cursor = SyncCursor {
         source_slug: "fastmail-inbox".to_owned(),
         cursor: format!(r#"{{"state":"{cursor_sentinel}"}}"#),
-        etag: None,
         last_synced_at: t0,
         updated_at: t0,
     };
@@ -1547,7 +1546,6 @@ async fn sync_cursors_crud_aad_binding_and_at_rest_encryption() {
     let updated = SyncCursor {
         source_slug: "fastmail-inbox".to_owned(),
         cursor: format!(r#"{{"state":"{updated_sentinel}"}}"#),
-        etag: None,
         last_synced_at: t1,
         updated_at: t1,
     };
@@ -1615,8 +1613,8 @@ async fn sync_cursors_crud_aad_binding_and_at_rest_encryption() {
             .expect("select raw blob");
         raw_conn
             .execute(
-                "INSERT INTO sync_cursors (source_slug, cursor_enc, etag, last_synced_at, updated_at)
-                 VALUES ('swapped-slug', ?1, NULL, ?2, ?2)",
+                "INSERT INTO sync_cursors (source_slug, cursor_enc, last_synced_at, updated_at)
+                 VALUES ('swapped-slug', ?1, ?2, ?2)",
                 rusqlite::params![blob, t1.to_rfc3339()],
             )
             .expect("insert swapped row");
