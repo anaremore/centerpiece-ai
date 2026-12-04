@@ -29,7 +29,7 @@ impl PairedDevice {
 }
 
 /// Server-authoritative chat thread tracking cumulative taint domains and local-only lock state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatThread {
     pub id: Uuid,
     pub title: String,
@@ -38,6 +38,20 @@ pub struct ChatThread {
     pub locked_local: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for ChatThread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatThread")
+            .field("id", &self.id)
+            .field("title", &"[REDACTED]")
+            .field("taint_domains", &self.taint_domains)
+            .field("trust", &self.trust)
+            .field("locked_local", &self.locked_local)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Role of a participant in a chat thread.
@@ -161,7 +175,7 @@ impl FromStr for TaskStatus {
 }
 
 /// An actionable user or consolidated task.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskItem {
     pub id: Uuid,
     pub title: String,
@@ -174,6 +188,24 @@ pub struct TaskItem {
     pub source_ref: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for TaskItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskItem")
+            .field("id", &self.id)
+            .field("title", &"[REDACTED]")
+            .field("notes", &self.notes.as_ref().map(|_| "[REDACTED]"))
+            .field("status", &self.status)
+            .field("priority", &self.priority)
+            .field("due_at", &self.due_at)
+            .field("domain", &self.domain)
+            .field("trust", &self.trust)
+            .field("source_ref", &self.source_ref)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Decision state for a mutating MCP tool call in the Approval Queue.
@@ -316,7 +348,7 @@ impl fmt::Debug for MemoryEntry {
 }
 
 /// Time-series health measurement (e.g. heart_rate, steps, sleep_minutes).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct HealthMetric {
     pub id: Uuid,
     pub metric_type: String,
@@ -328,8 +360,23 @@ pub struct HealthMetric {
     pub trust: TrustTaint,
 }
 
+impl fmt::Debug for HealthMetric {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HealthMetric")
+            .field("id", &self.id)
+            .field("metric_type", &self.metric_type)
+            .field("value", &"[REDACTED]")
+            .field("unit", &"[REDACTED]")
+            .field("source", &"[REDACTED]")
+            .field("recorded_at", &self.recorded_at)
+            .field("domain", &self.domain)
+            .field("trust", &self.trust)
+            .finish()
+    }
+}
+
 /// Financial ledger transaction using integer cents to avoid floating-point rounding bugs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerTransaction {
     pub id: Uuid,
     pub account: String,
@@ -341,6 +388,23 @@ pub struct LedgerTransaction {
     pub transacted_at: DateTime<Utc>,
     pub domain: DomainTag,
     pub trust: TrustTaint,
+}
+
+impl fmt::Debug for LedgerTransaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LedgerTransaction")
+            .field("id", &self.id)
+            .field("account", &"[REDACTED]")
+            .field("merchant", &"[REDACTED]")
+            .field("amount_cents", &"[REDACTED]")
+            .field("currency", &self.currency)
+            .field("category", &self.category)
+            .field("memo", &self.memo.as_ref().map(|_| "[REDACTED]"))
+            .field("transacted_at", &self.transacted_at)
+            .field("domain", &self.domain)
+            .field("trust", &self.trust)
+            .finish()
+    }
 }
 
 /// Severity of a proactive heartbeat insight.
@@ -532,5 +596,61 @@ mod tests {
             created_at: now,
         };
         assert!(!format!("{evt:?}").contains(sentinel));
+
+        let thread = ChatThread {
+            id: Uuid::new_v4(),
+            title: sentinel.to_owned(),
+            taint_domains: BTreeSet::from([DomainTag::Health]),
+            trust: TrustTaint::TrustedUser,
+            locked_local: true,
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(!format!("{thread:?}").contains(sentinel));
+
+        let task = TaskItem {
+            id: Uuid::new_v4(),
+            title: sentinel.to_owned(),
+            notes: Some(sentinel.to_owned()),
+            status: TaskStatus::Open,
+            priority: 1,
+            due_at: None,
+            domain: DomainTag::Tasks,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(!format!("{task:?}").contains(sentinel));
+
+        let metric = HealthMetric {
+            id: Uuid::new_v4(),
+            metric_type: "hr".to_owned(),
+            value: 98.6,
+            unit: sentinel.to_owned(),
+            source: sentinel.to_owned(),
+            recorded_at: now,
+            domain: DomainTag::Health,
+            trust: TrustTaint::TrustedUser,
+        };
+        let metric_dbg = format!("{metric:?}");
+        assert!(!metric_dbg.contains(sentinel));
+        assert!(!metric_dbg.contains("98.6"));
+
+        let ledger = LedgerTransaction {
+            id: Uuid::new_v4(),
+            account: sentinel.to_owned(),
+            merchant: sentinel.to_owned(),
+            amount_cents: -42_199,
+            currency: "USD".to_owned(),
+            category: None,
+            memo: Some(sentinel.to_owned()),
+            transacted_at: now,
+            domain: DomainTag::Finance,
+            trust: TrustTaint::TrustedUser,
+        };
+        let ledger_dbg = format!("{ledger:?}");
+        assert!(!ledger_dbg.contains(sentinel));
+        assert!(!ledger_dbg.contains("42199"));
     }
 }

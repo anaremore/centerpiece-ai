@@ -2,32 +2,43 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{StoreError, StoreResult};
 
 const CIPHER_MAGIC: &[u8; 4] = b"CPV2";
 const XNONCE_LEN: usize = 24;
+const HKDF_SALT: &[u8] = b"core-store-v1-key-separation";
+const HKDF_INFO_AEAD: &[u8] = b"xchacha20poly1305-column-aead";
+const HKDF_INFO_BLIND_INDEX: &[u8] = b"hmac-sha256-blind-index";
+const HKDF_INFO_SQLCIPHER: &[u8] = b"sqlcipher-page-key";
 
-/// 256-bit master encryption key for at-rest column & vault encryption.
+type HmacSha256 = Hmac<Sha256>;
+
+/// 256-bit master encryption key for at-rest storage.
 ///
 /// Automatically zeroized on drop and redacted in `Debug` output.
+/// Independent 32-byte subkeys are derived via HKDF-SHA256 for AEAD column encryption,
+/// HMAC-SHA256 blind indexing, and SQLCipher page-level encryption so key material is
+/// never reused across primitives.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct StoreKey {
     bytes: [u8; 32],
 }
 
 impl StoreKey {
-    /// Wraps a raw 32-byte key (e.g. loaded from OS keyring, TPM2, or Argon2id KDF).
+    /// Wraps a raw 32-byte master key (e.g. loaded from OS keyring, TPM2, or Argon2id KDF).
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self { bytes }
     }
 
-    /// Generates a fresh cryptographically random 256-bit key using the OS CSPRNG.
+    /// Generates a fresh cryptographically random 256-bit master key using the OS CSPRNG.
     #[must_use]
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
@@ -35,19 +46,46 @@ impl StoreKey {
         Self { bytes }
     }
 
-    /// Exposes key material for cryptographic primitives.
+    /// Exposes raw master key material for persistence/backup only.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.bytes
     }
 
-    /// Formats the key as a SQLCipher raw-key pragma (`PRAGMA key = "x'<64-hex>'";`)
-    /// inside a `Zeroizing<String>`.
+    fn derive_subkey(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {
+        let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), &self.bytes);
+        let mut okm = Zeroizing::new([0u8; 32]);
+        hk.expand(info, okm.as_mut())
+            .expect("32-byte HKDF-SHA256 output length is always valid");
+        okm
+    }
+
+    /// Derives the 32-byte `XChaCha20-Poly1305` column/vault AEAD subkey.
+    #[must_use]
+    pub fn derive_aead_key(&self) -> Zeroizing<[u8; 32]> {
+        self.derive_subkey(HKDF_INFO_AEAD)
+    }
+
+    /// Derives the 32-byte `HMAC-SHA256` blind-index subkey.
+    #[must_use]
+    pub fn derive_blind_index_key(&self) -> Zeroizing<[u8; 32]> {
+        self.derive_subkey(HKDF_INFO_BLIND_INDEX)
+    }
+
+    /// Derives the 32-byte SQLCipher page-encryption subkey.
+    #[must_use]
+    pub fn derive_sqlcipher_key(&self) -> Zeroizing<[u8; 32]> {
+        self.derive_subkey(HKDF_INFO_SQLCIPHER)
+    }
+
+    /// Formats the HKDF-derived SQLCipher subkey as a raw-key pragma
+    /// (`PRAGMA key = "x'<64-hex>'";`) inside a `Zeroizing<String>`.
     #[must_use]
     pub fn to_sqlcipher_key_pragma(&self) -> Zeroizing<String> {
+        let subkey = self.derive_sqlcipher_key();
         let mut s = String::with_capacity(80);
         s.push_str("PRAGMA key = \"x'");
-        for b in self.bytes {
+        for b in *subkey {
             use std::fmt::Write as _;
             let _ = write!(s, "{b:02x}");
         }
@@ -62,18 +100,19 @@ impl fmt::Debug for StoreKey {
     }
 }
 
-/// Application-layer AEAD cipher (`XChaCha20-Poly1305`, 192-bit nonces) for encrypting
-/// sensitive database columns and local secrets vault entries with per-value random nonces
-/// and magic + sibling-metadata Associated Authenticated Data (AAD).
+/// Application-layer AEAD cipher (`XChaCha20-Poly1305`, 192-bit nonces) and
+/// `HMAC-SHA256` blind-index helper backed by HKDF-separated subkeys.
 #[derive(Clone)]
 pub struct VaultCipher {
-    key: StoreKey,
+    aead_key: Zeroizing<[u8; 32]>,
+    blind_index_key: Zeroizing<[u8; 32]>,
 }
 
 impl fmt::Debug for VaultCipher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultCipher")
-            .field("key", &self.key)
+            .field("aead_key", &"[REDACTED]")
+            .field("blind_index_key", &"[REDACTED]")
             .finish()
     }
 }
@@ -81,12 +120,12 @@ impl fmt::Debug for VaultCipher {
 impl VaultCipher {
     #[must_use]
     pub fn new(key: StoreKey) -> Self {
-        Self { key }
-    }
-
-    #[must_use]
-    pub fn key(&self) -> &StoreKey {
-        &self.key
+        let aead_key = key.derive_aead_key();
+        let blind_index_key = key.derive_blind_index_key();
+        Self {
+            aead_key,
+            blind_index_key,
+        }
     }
 
     fn build_aad(aad: &str) -> Vec<u8> {
@@ -99,7 +138,7 @@ impl VaultCipher {
 
     /// Encrypts `plaintext` bytes with `CIPHER_MAGIC` + sibling-metadata `aad`.
     pub fn encrypt_bytes(&self, aad: &str, plaintext: &[u8]) -> StoreResult<Vec<u8>> {
-        let cipher = XChaCha20Poly1305::new(self.key.as_bytes().into());
+        let cipher = XChaCha20Poly1305::new(self.aead_key.as_ref().into());
         let mut nonce_bytes = [0u8; XNONCE_LEN];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = XNonce::from_slice(&nonce_bytes);
@@ -139,7 +178,7 @@ impl VaultCipher {
         let nonce = XNonce::from_slice(&blob[CIPHER_MAGIC.len()..header_len]);
         let ciphertext = &blob[header_len..];
         let full_aad = Self::build_aad(aad);
-        let cipher = XChaCha20Poly1305::new(self.key.as_bytes().into());
+        let cipher = XChaCha20Poly1305::new(self.aead_key.as_ref().into());
 
         let plaintext = cipher
             .decrypt(
@@ -170,20 +209,19 @@ impl VaultCipher {
         })
     }
 
-    /// Computes a deterministic keyed blind index (`SHA-256(key || 0x00 || context || 0x00 || value)`)
-    /// so exact-match SQL `WHERE` filters (e.g. `account`, `source`) can use SQLite indexes
-    /// without storing plaintext values on disk.
+    /// Computes a deterministic `HMAC-SHA256` blind index using the HKDF-separated
+    /// `blind_index_key` over length-prefixed `context` and `value`.
     #[must_use]
     pub fn blind_index(&self, context: &str, value: &str) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(self.key.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(context.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(value.as_bytes());
-        let digest = hasher.finalize();
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(self.blind_index_key.as_ref())
+            .expect("HMAC-SHA256 accepts any key length");
+        mac.update(&(context.len() as u64).to_be_bytes());
+        mac.update(context.as_bytes());
+        mac.update(&(value.len() as u64).to_be_bytes());
+        mac.update(value.as_bytes());
+        let tag = mac.finalize().into_bytes();
         let mut hex = String::with_capacity(64);
-        for b in digest {
+        for b in tag {
             use std::fmt::Write as _;
             let _ = write!(hex, "{b:02x}");
         }
@@ -244,12 +282,36 @@ mod tests {
     }
 
     #[test]
-    fn store_key_debug_is_redacted() {
+    fn hkdf_subkeys_are_distinct_and_debug_is_redacted() {
         let key = StoreKey::from_bytes([0xAB; 32]);
         let dbg = format!("{key:?}");
         assert_eq!(dbg, "StoreKey([REDACTED])");
+
+        let aead = key.derive_aead_key();
+        let blind = key.derive_blind_index_key();
+        let sqlcipher = key.derive_sqlcipher_key();
+        assert_ne!(*aead, *key.as_bytes());
+        assert_ne!(*blind, *key.as_bytes());
+        assert_ne!(*sqlcipher, *key.as_bytes());
+        assert_ne!(*aead, *blind);
+        assert_ne!(*aead, *sqlcipher);
+        assert_ne!(*blind, *sqlcipher);
+
         let pragma = key.to_sqlcipher_key_pragma();
-        assert!(pragma.starts_with("PRAGMA key = \"x'abab"));
+        assert!(pragma.starts_with("PRAGMA key = \"x'"));
         assert!(pragma.ends_with("'\";"));
+        // Must NOT embed raw master key bytes `abab...`
+        assert!(!pragma.contains("abababababababab"));
+
+        // HMAC blind index is deterministic and domain-separated (length-prefixed)
+        let cipher = VaultCipher::new(key);
+        assert_eq!(
+            cipher.blind_index("ctx", "val"),
+            cipher.blind_index("ctx", "val")
+        );
+        assert_ne!(
+            cipher.blind_index("ab", "c"),
+            cipher.blind_index("a", "bc")
+        );
     }
 }

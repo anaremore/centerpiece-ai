@@ -56,14 +56,15 @@ async fn wal_mode_and_encrypted_at_rest_roundtrip() {
 
     // Opening with a different StoreKey must fail (immediately at open under sqlcipher,
     // or at AEAD decryption without sqlcipher).
-    match SqliteStore::open(&db_path, StoreKey::generate()) {
-        Ok(wrong_store) => {
-            assert!(wrong_store.get_secret("openai_api_key").await.is_err());
-        }
-        Err(_) => {
-            #[cfg(not(feature = "sqlcipher"))]
-            panic!("expected SqliteStore::open to succeed without sqlcipher and fail on decrypt");
-        }
+    #[cfg(feature = "sqlcipher")]
+    {
+        assert!(SqliteStore::open(&db_path, StoreKey::generate()).is_err());
+    }
+    #[cfg(not(feature = "sqlcipher"))]
+    {
+        let wrong_store =
+            SqliteStore::open(&db_path, StoreKey::generate()).expect("reopen wrong key");
+        assert!(wrong_store.get_secret("openai_api_key").await.is_err());
     }
 }
 
@@ -891,6 +892,17 @@ async fn punctuated_and_hostile_fts5_queries_and_like_escaping() {
         .expect("query escaped like");
     assert_eq!(exact.len(), 1);
     assert_eq!(exact[0].merchant, "100% Organic_Market");
+
+    // merchant_contains with limit: Some(0) must return empty vec
+    let zero_limit = store
+        .query_transactions(&LedgerFilter {
+            merchant_contains: Some("100% Organic_Market".to_owned()),
+            limit: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect("query with limit 0");
+    assert!(zero_limit.is_empty());
 }
 
 #[tokio::test]
@@ -1015,6 +1027,9 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
         "SENTINEL_RAW_CAPTURE_CONTENT_8859",
         "SENTINEL_RAW_CAPTURE_META_9960",
         "SENTINEL_VAULT_SECRET_0071",
+        "SENTINEL_APPROVAL_ARGS_1122",
+        "SENTINEL_APPROVAL_DIFF_3344",
+        "SENTINEL_AUDIT_DETAIL_5566",
     ];
 
     // 1. Memory (title + content)
@@ -1150,12 +1165,69 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
         .await
         .expect("put secret");
 
-    // Force WAL checkpoint and close connections before scanning disk bytes
-    store.checkpoint_wal().await.expect("checkpoint_wal");
-    drop(store);
+    // 9. Pending approval (arguments + human_diff)
+    store
+        .create_approval(&PendingApproval {
+            id: Uuid::new_v4(),
+            tool_name: "send_mail".to_owned(),
+            server_name: "mail-mcp".to_owned(),
+            arguments_json: format!("{{\"body\":\"{}\"}}", sentinels[16]),
+            human_diff: sentinels[17].to_owned(),
+            status: ApprovalStatus::Pending,
+            requested_at: now,
+            decided_at: None,
+            expires_at: now + Duration::minutes(10),
+        })
+        .await
+        .expect("create approval");
+
+    // 10. Audit event (detail_json)
+    store
+        .append_audit_event(&AuditEvent {
+            id: Uuid::new_v4(),
+            event_type: "privacy_gate".to_owned(),
+            actor: "router".to_owned(),
+            domains: BTreeSet::from([DomainTag::Health]),
+            trust: TrustTaint::TrustedUser,
+            outcome: "blocked".to_owned(),
+            detail_json: format!("{{\"note\":\"{}\"}}", sentinels[18]),
+            created_at: now,
+        })
+        .await
+        .expect("append audit");
 
     let wal_path = db_path.with_extension("db-wal");
     let shm_path = db_path.with_extension("db-shm");
+
+    // Scan live WAL + DB BEFORE checkpointing and assert WAL exists and is non-empty!
+    assert!(
+        wal_path.exists(),
+        "expected WAL file {} to exist before checkpoint",
+        wal_path.display()
+    );
+    let pre_wal_bytes = std::fs::read(&wal_path).expect("read pre-checkpoint wal");
+    assert!(
+        !pre_wal_bytes.is_empty(),
+        "expected WAL file to be non-empty before checkpoint"
+    );
+    for path in [&db_path, &wal_path, &shm_path] {
+        if !path.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(path).expect("read raw pre-checkpoint artifact");
+        for sentinel in sentinels {
+            let needle = sentinel.as_bytes();
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "found plaintext sentinel '{sentinel}' in pre-checkpoint file {}",
+                path.display()
+            );
+        }
+    }
+
+    // Force WAL checkpoint and close connections before scanning post-checkpoint disk bytes
+    store.checkpoint_wal().await.expect("checkpoint_wal");
+    drop(store);
 
     for path in [&db_path, &wal_path, &shm_path] {
         if !path.exists() {
@@ -1183,4 +1255,42 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
             "unkeyed connection must fail to query SQLCipher database"
         );
     }
+}
+
+#[tokio::test]
+async fn upsert_device_preserves_revocation_and_immutable_public_key() {
+    let store = SqliteStore::open_in_memory(StoreKey::generate()).expect("open");
+    let now = Utc::now();
+
+    let mut dev = PairedDevice {
+        id: Uuid::new_v4(),
+        name: "Work Laptop".to_owned(),
+        device_public_key: "ed25519_pk_original".to_owned(),
+        platform: "desktop".to_owned(),
+        paired_at: now,
+        last_seen_at: None,
+        revoked_at: None,
+    };
+    store.upsert_device(&dev).await.expect("initial upsert");
+
+    // Revoke the device
+    assert!(store.revoke_device(dev.id, now + Duration::seconds(5)).await.expect("revoke"));
+
+    // Stale upsert with revoked_at = None MUST NOT un-revoke the device
+    dev.name = "Work Laptop (renamed)".to_owned();
+    dev.revoked_at = None;
+    store.upsert_device(&dev).await.expect("stale upsert");
+
+    let loaded = store
+        .get_device(dev.id)
+        .await
+        .expect("get_device")
+        .expect("exists");
+    assert!(loaded.is_revoked(), "stale upsert must never un-revoke a device");
+    assert_eq!(loaded.name, "Work Laptop (renamed)");
+
+    // Attempting to overwrite device_public_key must be refused
+    let mut swapped_pk = dev.clone();
+    swapped_pk.device_public_key = "ed25519_pk_attacker".to_owned();
+    assert!(store.upsert_device(&swapped_pk).await.is_err());
 }

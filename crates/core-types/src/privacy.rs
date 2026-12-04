@@ -360,9 +360,16 @@ impl<T> TaintedContext<T> {
     }
 
     /// Binds this context to a specific `ChatThread` for consent-grant scoping.
+    ///
+    /// Fail-closed: if this context is already bound to a different thread ID,
+    /// refuses rebinding and permanently sets `force_local_only = true`.
     #[must_use]
     pub const fn with_thread_id(mut self, thread_id: Uuid) -> Self {
-        self.thread_id = Some(thread_id);
+        match self.thread_id {
+            None => self.thread_id = Some(thread_id),
+            Some(existing) if existing.as_u128() == thread_id.as_u128() => {}
+            Some(_) => self.force_local_only = true,
+        }
         self
     }
 
@@ -772,6 +779,23 @@ mod tests {
             .try_into_cloud_payload_at(&policy, Some(&grant), now)
             .expect("matching thread_id should clear");
         assert_eq!(cleared.payload(), &"note text");
+
+        // Attempting to rebind thread_a -> thread_b locks force_local_only and blocks even with a grant for thread_b
+        let grant_b = CloudConsentGrant::new(
+            [DomainTag::Notes],
+            now - Duration::seconds(5),
+            now + Duration::minutes(5),
+        )
+        .for_thread(thread_b);
+        let rebound = TaintedContext::new("note text", DomainTag::Notes, TrustTaint::TrustedUser)
+            .with_thread_id(thread_a)
+            .with_thread_id(thread_b);
+        assert!(rebound.is_force_local_only());
+        assert_eq!(rebound.thread_id(), Some(thread_a));
+        assert!(matches!(
+            rebound.try_into_cloud_payload_at(&policy, Some(&grant_b), now),
+            Err(CloudGateError::BlockedLocalOnly { .. })
+        ));
     }
 
     #[test]

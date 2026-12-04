@@ -68,8 +68,21 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     /// Opens (or creates) a file-backed SQLite database in WAL mode with a reader pool.
+    ///
+    /// - Under `--features sqlcipher`: encrypts all SQLite pages, WAL, and FTS5 tables
+    ///   with SQLCipher AES-256 using an HKDF-separated subkey, plus `XChaCha20-Poly1305`
+    ///   column/vault encryption.
+    /// - Without `--features sqlcipher` (dev/Windows-without-Perl mode): encrypts sensitive
+    ///   text/payload columns with `XChaCha20-Poly1305` and keeps `memories_fts` empty, but
+    ///   SQLite schema metadata and numeric/enum filter columns are not page-encrypted.
+    ///   Production deployments MUST compile with `--features sqlcipher`.
     pub fn open(path: impl AsRef<Path>, key: StoreKey) -> StoreResult<Self> {
         let path = path.as_ref();
+        #[cfg(not(feature = "sqlcipher"))]
+        tracing::warn!(
+            path = %path.display(),
+            "opening SqliteStore without `--features sqlcipher`: dev column-encrypted mode only (enable `sqlcipher` for full page-level encryption in production)"
+        );
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|err| {
@@ -415,18 +428,34 @@ impl DeviceStore for SqliteStore {
     async fn upsert_device(&self, device: &PairedDevice) -> StoreResult<()> {
         let device = device.clone();
         self.with_writer(move |conn, _| {
-            conn.execute(
+            let id_str = device.id.to_string();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing_pk: Option<String> = tx
+                .query_row(
+                    "SELECT device_public_key FROM paired_devices WHERE id = ?1",
+                    params![&id_str],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(pk) = existing_pk {
+                if pk != device.device_public_key {
+                    return Err(StoreError::InvalidData(format!(
+                        "refusing to change immutable device_public_key for device {}",
+                        device.id
+                    )));
+                }
+            }
+            tx.execute(
                 "INSERT INTO paired_devices
                     (id, name, device_public_key, platform, paired_at, last_seen_at, revoked_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
-                    device_public_key = excluded.device_public_key,
                     platform = excluded.platform,
                     last_seen_at = excluded.last_seen_at,
-                    revoked_at = excluded.revoked_at",
+                    revoked_at = COALESCE(paired_devices.revoked_at, excluded.revoked_at)",
                 params![
-                    device.id.to_string(),
+                    id_str,
                     device.name,
                     device.device_public_key,
                     device.platform,
@@ -435,6 +464,7 @@ impl DeviceStore for SqliteStore {
                     device.revoked_at.map(fmt_ts),
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -2065,6 +2095,9 @@ impl LedgerStore for SqliteStore {
     }
 
     async fn query_transactions(&self, filter: &LedgerFilter) -> StoreResult<Vec<LedgerTransaction>> {
+        if filter.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let filter = filter.clone();
         self.with_reader(move |conn, cipher| {
             let mut sql = String::from(
@@ -2505,7 +2538,7 @@ impl AuditStore for SqliteStore {
 impl SecretVaultStore for SqliteStore {
     async fn put_secret(&self, key: &str, value: &[u8]) -> StoreResult<()> {
         let key = key.to_owned();
-        let value = value.to_vec();
+        let value = Zeroizing::new(value.to_vec());
         self.with_writer(move |conn, cipher| {
             let value_enc = cipher.encrypt_bytes(&format!("secrets_vault:value:{key}"), &value)?;
             conn.execute(
