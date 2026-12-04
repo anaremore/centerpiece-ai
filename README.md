@@ -1,17 +1,38 @@
 # Centerpiece *(Working Title)*
 
-> A fast, local-first, privacy-by-construction **Personal AI Operating System** — single-binary Rust daemon, zero-VPS end-to-end encrypted remote access, and flexible local/cloud boundaries.
+> **An open-source, always-on personal AI operating system that runs privately on your own hardware, connects to your phone in 10 seconds with post-quantum end-to-end encryption, and lets you choose — with real code-enforced guarantees — what stays local and what can use the cloud.**
 
-## Key Pillars
-- **Zero-VPS E2EE Remote Connect:** Boot your home box, scan a QR code, and connect from web or mobile in 10 seconds via a zero-knowledge relay — using Hybrid Post-Quantum (`X25519 + ML-KEM-768`) + `ChaCha20-Poly1305` + `SPAKE2` pairing. No VPS, port forwarding, or VPN required (LAN/Tailscale fast-path supported too).
-- **Encrypted On-Device Storage:** SQLCipher AES-256 encrypted SQLite + OS keyring/TPM2 key management + local secrets vault.
-- **Compile-Time Privacy Boundaries:** Immutable `DomainTag` decoupled from user-configurable `DomainPolicy` (`LocalOnly | AskBeforeCloud | CloudAllowed`) and orthogonal `TrustTaint` (`TrustedUser | UntrustedExternal`), enforced via Rust's type system (`TaintedContext<T>` -> `CloudCleared<T>`) across all outbound sinks.
-- **Local-First, Cloud When You Ask:** Direct Ollama / `llama-server` streaming with loopback & `:cloud` guardrails, CPU ONNX speech (Silero VAD + Parakeet TDT/Nemotron keeping GPU VRAM free for the LLM), and inline `[Keep Local]` / `[Allow Cloud Once]` consent cards.
-- **Two-Tier Extensibility:** Native Rust background sync/webhooks + Gated MCP Host (`<= 4` tools/turn for local models + 1-Tap Approval Queue for write actions).
-- **One-Command Rebranding:** Change the working title across the entire monorepo via [`brand.toml`](brand.toml) and [`scripts/rename.sh`](scripts/rename.sh).
+---
+
+## Why Centerpiece?
+
+Today you have to choose between cloud AI assistants that want your entire private life on someone else's servers, or fragile self-hosted stacks that take a weekend of Docker, VPNs, and YAML to maintain.
+
+**Centerpiece** *(working title — one-command rebrandable via [`brand.toml`](brand.toml))* is a fast, single-binary Rust personal AI OS designed to run 24/7 on your own hardware:
+- **Zero-VPS E2EE Remote Connect:** Boot your box, scan a QR code from your browser or phone, and connect from anywhere in 10 seconds via a zero-knowledge relay — using Hybrid Post-Quantum (`X25519 + ML-KEM-768`) + `ChaCha20-Poly1305` + `SPAKE2` pairing. No VPS, no port forwarding, no VPN required (LAN/Tailscale fast-path supported too).
+- **Encrypted On-Device Storage:** SQLCipher AES-256 encrypted SQLite + OS keyring/TPM2 key management + encrypted local secrets vault.
+- **Code-Enforced, Flexible Privacy Boundaries:** Immutable `DomainTag` decoupled from user-configurable `DomainPolicy` (`LocalOnly | AskBeforeCloud | CloudAllowed`) and orthogonal `TrustTaint` (`TrustedUser | UntrustedExternal`), enforced at compile time (`TaintedContext<T>` -> `CloudCleared<T>`) across **all** outbound sinks (cloud LLMs, push relays, cloud MCPs). Background loops stay `LocalOnly` by default for both privacy and cost.
+- **Local-First, Cloud When You Ask:** Direct Ollama / `llama-server` streaming with loopback & `:cloud` guardrails, CPU ONNX speech (Silero VAD + Parakeet TDT/Nemotron keeping GPU VRAM free for the LLM), and inline **`[Keep Local]` / `[Allow Cloud Once]`** consent cards.
+- **Two-Tier Extensibility:** Native Rust background sync & webhooks + Gated MCP Host (`<= 4` tools/turn for local models + **1-Tap Approval Queue** for every write action).
+- **Opt-In Day-to-Day Context:** Permissioned PC & Phone companions (all sensors OFF by default, Pause/Forget panic controls) capturing activity, notes, voice, email, calendar, finances, health, and smart home without noise sludge.
+
+---
+
+## Release Roadmap
+
+| Release | Status | Theme & Capabilities |
+|---|---|---|
+| **v0.1** | *In Progress* | **Private Brain + Zero-VPS E2EE Remote Connect** — `core-e2ee` (Hybrid PQ + SPAKE2 + QR) + `relayd` + local `EvilRelay` adversarial test gate, encrypted SQLite FTS5 store, decoupled Privacy Engine, direct local/cloud Router with inline consent, embedded Web PWA. *100% locally testable without a phone or VPS.* |
+| **v0.2** | *Planned* | **Always-On Ears, Proactive Pulse & PC Context** — CPU ONNX Silero VAD + Parakeet TDT/Nemotron speech, 3-stage ephemeral-to-consolidated memory, deduplicated Heartbeat + redacted push, PC Companion activity & quick-capture. |
+| **v0.3** | *Planned* | **Life Context & Approval-Gated Actions** — Native IMAP/JMAP, CalDAV, SimpleFIN/CSV, Health webhook, Gated MCP Host (`<= 4` tools/turn + 1-Tap Approval Queue), First-Run Web Setup Wizard. |
+| **v0.4** | *Planned* | **Mobile Companion (iOS & Android via Capacitor)** — Native Keychain/Keystore E2EE outbox, Share Sheet, HealthKit / Health Connect, Geofencing, Action-Button Voice Notes, Android Notification Ingest. |
+| **v0.5** | *Planned* | **Malleable / Generative Personal UI** — Create custom dashboards and views simply by telling Centerpiece (typed declarative view specs + strictly sandboxed widgets synced across web & mobile). |
+
+---
 
 ## Documentation
 - [Architecture Blueprint](docs/ARCHITECTURE.md)
 - [Architecture Decision Records (ADRs)](docs/DECISIONS.md)
 - [Software Factory Contract](AGENTS.md)
 - [Active Issue Queue](factory/queue.md)
+- [Review Log & Scoreboard](factory/reviews.md)
