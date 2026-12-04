@@ -34,7 +34,7 @@ use std::{
 };
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes, HttpBody},
     http::{header, HeaderValue, Method, Request, StatusCode, Uri},
     response::{IntoResponse, Response},
     Router,
@@ -191,7 +191,7 @@ pub struct ResponseHead {
 ///
 /// The router matches paths literally. Escapes, dots and empty segments have no use in this API, so
 /// they are refused rather than relied on to be interpreted the same way everywhere.
-fn to_http(head: &RequestHead, body: Vec<u8>) -> Result<Request<Body>, ApiError> {
+fn to_http(head: &RequestHead, body: Zeroizing<Vec<u8>>) -> Result<Request<Body>, ApiError> {
     let memo = head.is_memo();
     if !memo && (head.content_type.is_some() || head.audio_source.is_some()) {
         return Err(ApiError::invalid(
@@ -234,7 +234,7 @@ fn to_http(head: &RequestHead, body: Vec<u8>) -> Result<Request<Body>, ApiError>
         None => None,
     };
     let audio_source = head.audio_source.as_deref().map(header_value).transpose()?;
-    let mut request = Request::new(Body::from(body));
+    let mut request = Request::new(Body::new(WipedBody(Some(body))));
     *request.method_mut() = method;
     *request.uri_mut() = uri;
     if let Some(content_type) = content_type {
@@ -248,6 +248,41 @@ fn to_http(head: &RequestHead, body: Vec<u8>) -> Result<Request<Body>, ApiError>
             .insert(AUDIO_SOURCE_HEADER, audio_source);
     }
     Ok(request)
+}
+
+/// A request body that is wiped if it is dropped unread, as when a request is refused, revoked or
+/// cancelled before its handler reads it. Once read, the bytes are handed on whole and without a
+/// copy, and the reader is responsible for them (see `audio::take_body`).
+struct WipedBody(Option<Zeroizing<Vec<u8>>>);
+
+impl HttpBody for WipedBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let frame = self
+            .0
+            .take()
+            .filter(|body| !body.is_empty())
+            .map(|mut body| {
+                Ok(http_body::Frame::data(Bytes::from(std::mem::take(
+                    &mut *body,
+                ))))
+            });
+        std::task::Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.as_ref().is_none_or(|body| body.is_empty())
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let len = self.0.as_ref().map_or(0, |body| body.len());
+        http_body::SizeHint::with_exact(len as u64)
+    }
 }
 
 /// Why a connection ended without a clean close.
@@ -400,12 +435,12 @@ impl Requests {
     fn dispatch(&mut self, id: u32, request: Incoming) {
         let Incoming {
             head,
-            mut body,
+            body,
             slot,
             memo_slot,
             ..
         } = request;
-        let mut request = match to_http(&head, std::mem::take(&mut *body)) {
+        let mut request = match to_http(&head, body) {
             Ok(request) => request,
             Err(refusal) => return self.refuse(id, refusal),
         };
@@ -559,7 +594,11 @@ async fn read_frames(
         };
         let event = lock(session).open(&frame)?;
         match event {
-            Event::Data(message) => requests.handle(&message)?,
+            Event::Data(message) => {
+                // Decrypted request bodies are user data, such as voice memos.
+                let message = Zeroizing::new(message);
+                requests.handle(&message)?;
+            }
             Event::Close => {
                 requests.drain().await;
                 return Ok(());
@@ -613,7 +652,7 @@ mod tests {
             path: path.to_owned(),
             ..RequestHead::default()
         };
-        let refused = to_http(&head, Vec::new()).err()?;
+        let refused = to_http(&head, Zeroizing::default()).err()?;
         Some(refused.into_response().status())
     }
 
@@ -655,7 +694,7 @@ mod tests {
             audio_source: Some("meeting_feed".to_owned()),
         };
         assert_eq!(memo.body_limit(), MAX_AUDIO_MEMO_BYTES);
-        let request = to_http(&memo, vec![1, 2]).expect("memo");
+        let request = to_http(&memo, Zeroizing::new(vec![1, 2])).expect("memo");
         assert_eq!(request.headers()[header::CONTENT_TYPE], "audio/wav");
         assert_eq!(request.headers()[AUDIO_SOURCE_HEADER], "meeting_feed");
 
@@ -664,7 +703,7 @@ mod tests {
             content_type: None,
             ..memo.clone()
         };
-        let request = to_http(&untyped, vec![1, 2]).expect("memo");
+        let request = to_http(&untyped, Zeroizing::new(vec![1, 2])).expect("memo");
         assert!(request.headers().get(header::CONTENT_TYPE).is_none());
 
         for (method, path) in [
@@ -682,7 +721,7 @@ mod tests {
                 content_type: Some("audio/wav".to_owned()),
                 ..other
             };
-            let refused = to_http(&typed, Vec::new()).expect_err("not a memo");
+            let refused = to_http(&typed, Zeroizing::default()).expect_err("not a memo");
             assert_eq!(refused.into_response().status(), StatusCode::BAD_REQUEST);
         }
 
@@ -690,7 +729,7 @@ mod tests {
             content_type: Some("audio/wav\r\nx-evil: 1".to_owned()),
             ..memo
         };
-        assert!(to_http(&smuggled, Vec::new()).is_err());
+        assert!(to_http(&smuggled, Zeroizing::default()).is_err());
     }
 
     #[test]

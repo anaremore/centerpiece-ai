@@ -48,7 +48,11 @@ use crate::{auth::Actor, error::ApiError, records::audit_event, to_completion, A
 pub const AUDIO_SOURCE_HEADER: &str = "x-audio-source";
 
 /// Memos transcribed at once. ASR is CPU-bound, and each memo holds its decoded chunks in RAM.
-const MAX_CONCURRENT_MEMOS: usize = 1;
+const MAX_RUNNING_MEMOS: usize = 1;
+/// Memos admitted at once, daemon-wide: the one being transcribed plus those waiting for it, each
+/// holding up to [`MAX_AUDIO_MEMO_BYTES`]. Further uploads are refused with `429` before their body
+/// is read.
+pub const MAX_ADMITTED_MEMOS: usize = 2;
 
 /// Runs one memo through a fresh pipeline. Object-safe face of the generic [`AudioPipeline`].
 #[async_trait]
@@ -103,6 +107,9 @@ where
 pub struct AudioMemoService {
     transcriber: Arc<dyn MemoTranscriber>,
     has_opus: bool,
+    /// Taken before the body is read, released once the memo is answered or dropped.
+    admission: Arc<Semaphore>,
+    /// Taken by the memo being transcribed.
     running: Arc<Semaphore>,
 }
 
@@ -138,8 +145,15 @@ impl AudioMemoService {
                 store,
                 opus,
             }),
-            running: Arc::new(Semaphore::new(MAX_CONCURRENT_MEMOS)),
+            admission: Arc::new(Semaphore::new(MAX_ADMITTED_MEMOS)),
+            running: Arc::new(Semaphore::new(MAX_RUNNING_MEMOS)),
         })
+    }
+
+    /// Memos admitted right now: being received, waiting, or being transcribed.
+    #[must_use]
+    pub fn memos_admitted(&self) -> usize {
+        MAX_ADMITTED_MEMOS - self.admission.available_permits()
     }
 
     fn decodes(&self, format: AudioMemoFormat) -> bool {
@@ -284,6 +298,16 @@ async fn receive(state: AppState, actor: Actor, request: Request) -> Result<Resp
     if declared_len.is_some_and(|len| len > MAX_AUDIO_MEMO_BYTES as u64) {
         return Err(too_large());
     }
+    // Bounds the memo buffers held daemon-wide, whoever sends them and however they are cancelled.
+    let admitted = Arc::clone(&service.admission)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "Too many voice memos are being processed. Try again shortly.",
+            )
+        })?;
     let body = match Bytes::from_request(request, &()).await {
         Ok(body) => body,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
@@ -300,13 +324,18 @@ async fn receive(state: AppState, actor: Actor, request: Request) -> Result<Resp
         ));
     }
 
-    // Runs to its end even if the client hangs up, so the audit log matches what was stored.
+    // Waits outside `to_completion`: a memo cancelled while it waits (device reset, hang-up) is
+    // dropped here, wiping its buffer and freeing its admission, and is never transcribed.
+    let turn = Arc::clone(&service.running)
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("memo queue closed"))?;
+
+    // Once transcription starts it runs to its end even if the client hangs up, so the audit log
+    // matches what was stored.
     to_completion(async move {
-        let _turn = service
-            .running
-            .acquire()
-            .await
-            .map_err(|_| ApiError::internal("memo queue closed"))?;
+        let _admitted = admitted;
+        let _turn = turn;
         let bytes = memo.len();
         let received_at = Utc::now();
         let transcriber = Arc::clone(&service.transcriber);

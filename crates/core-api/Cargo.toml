@@ -20,6 +20,8 @@ core-router = { path = "../core-router" }
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
 futures-util = { workspace = true, features = ["sink"] }
+# Same version as axum 0.7 uses; for the request body that is wiped when dropped unread.
+http-body = "1"
 rand = "0.8"
 # `debug-embed` so that tests serve the same bundled files as a release build.
 rust-embed = { version = "8.7", features = ["debug-embed", "mime-guess"] }

@@ -229,23 +229,27 @@ impl<'a> ResamplingPcmReader<'a> {
         })
     }
 
+    /// Output sample `j`. Index arithmetic is `u64`: `j * rate` reaches about 4.6e11, which
+    /// overflows a 32-bit `usize`. Every result is clamped below `frames`, so the casts back are lossless.
     fn sample(&self, j: usize) -> f32 {
-        let rate = self.rate_hz as usize;
-        let target = TARGET_SAMPLE_RATE_HZ as usize;
+        let rate = u64::from(self.rate_hz);
+        let target = u64::from(TARGET_SAMPLE_RATE_HZ);
         if rate == target {
             return self.view.mono(j);
         }
-        let last = self.view.frames - 1;
+        let j = j as u64;
+        let frames = self.view.frames as u64;
+        let last = frames - 1;
         if rate < target {
             let num = j * rate;
             let i0 = (num / target).min(last);
             let i1 = (i0 + 1).min(last);
             let frac = (num % target) as f32 / target as f32;
-            let (s0, s1) = (self.view.mono(i0), self.view.mono(i1));
+            let (s0, s1) = (self.view.mono(i0 as usize), self.view.mono(i1 as usize));
             s0 + (s1 - s0) * frac
         } else {
-            let start = (j * rate / target).min(last);
-            let end = ((j + 1) * rate / target).clamp(start + 1, self.view.frames);
+            let start = (j * rate / target).min(last) as usize;
+            let end = ((j + 1) * rate / target).clamp(start as u64 + 1, frames) as usize;
             let mut sum = 0.0_f32;
             for i in start..end {
                 sum += self.view.mono(i);
@@ -297,6 +301,10 @@ struct WavFormat {
 
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+/// `KSDATAFORMAT_SUBTYPE_PCM`, `00000001-0000-0010-8000-00AA00389B71`, as stored in a file.
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
 /// Chunks examined before giving up on finding `data`.
 const MAX_WAV_CHUNKS: usize = 64;
 
@@ -325,11 +333,17 @@ fn parse_wav_fmt(body: &[u8]) -> AudioResult<WavFormat> {
     match tag {
         WAVE_FORMAT_PCM => {}
         WAVE_FORMAT_EXTENSIBLE => {
-            // cbSize(2) validBits(2) channelMask(4) subFormat GUID(16); the GUID starts with the tag.
-            if body.len() < 40 || le_u16(body, 24) != WAVE_FORMAT_PCM {
+            // cbSize(2) wValidBitsPerSample(2) dwChannelMask(4) SubFormat GUID(16).
+            if body.len() < 40 || body[24..40] != KSDATAFORMAT_SUBTYPE_PCM {
                 return Err(AudioError::UnsupportedMemoFormat(
                     "WAV must contain integer PCM".to_owned(),
                 ));
+            }
+            let valid_bits = le_u16(body, 18);
+            if valid_bits != 16 && valid_bits != 0 {
+                return Err(AudioError::UnsupportedMemoFormat(format!(
+                    "WAV must use all 16 bits of each sample, got {valid_bits} valid bits"
+                )));
             }
         }
         _ => {
@@ -525,24 +539,37 @@ fn parse_opus_head(packet: &[u8]) -> AudioResult<OpusHead> {
     })
 }
 
-/// Granule position of the last audio page of stream `serial` (scanning backwards), if any has one.
+/// Header type flag of the last page of a logical stream (RFC 3533 §6).
+const OGG_EOS: u8 = 0x04;
+
+/// Granule position of the end-of-stream page of stream `serial`, found by scanning backwards.
 ///
-/// Only used to refuse an over-long declaration early; the decoded-sample cap is what is enforced.
-fn last_granule(memo: &[u8], serial: u32) -> Option<u64> {
+/// A stream without one was cut short, which is refused rather than transcribed in part. The granule
+/// is checked against the caps before decoding; the reader then also insists on reaching that page.
+fn eos_granule(memo: &[u8], serial: u32) -> AudioResult<u64> {
     let mut end = memo.len();
     while end >= 27 {
         let window = &memo[..end];
-        let at = window.windows(4).rposition(|w| w == b"OggS")?;
-        if at + 27 <= memo.len() && memo[at + 4] == 0 && le_u32(memo, at + 14) == serial {
-            let granule = u64::from_le_bytes(memo[at + 6..at + 14].try_into().ok()?);
-            // -1: no packet ends on this page. 0: a header page (RFC 7845 §3), which says nothing.
-            if granule != u64::MAX && granule != 0 {
-                return Some(granule);
+        let Some(at) = window.windows(4).rposition(|w| w == b"OggS") else {
+            break;
+        };
+        if at + 27 <= memo.len()
+            && memo[at + 4] == 0
+            && memo[at + 5] & OGG_EOS != 0
+            && le_u32(memo, at + 14) == serial
+        {
+            let granule = u64::from_le_bytes(memo[at + 6..at + 14].try_into().unwrap_or([0xFF; 8]));
+            // -1 says no packet ends on the page, which cannot be true of the last one.
+            if granule == u64::MAX {
+                return Err(malformed("Ogg end-of-stream page has no granule position"));
             }
+            return Ok(granule);
         }
         end = at + 3;
     }
-    None
+    Err(malformed(
+        "Ogg stream is truncated: it has no end-of-stream page",
+    ))
 }
 
 fn ogg_error(err: ogg::OggReadError) -> AudioError {
@@ -572,14 +599,15 @@ impl AudioMemoDecoder for OggOpusDecoder {
         let serial = head.stream_serial();
         let opus_head = parse_opus_head(&head.data)?;
 
-        let declared_out = last_granule(memo, serial).map(|granule| {
-            // Opus granules count 48 kHz samples, including the pre-skip (RFC 7845 §4).
-            u128::from(granule.saturating_sub(opus_head.pre_skip)) / u128::from(OPUS_DECIMATION)
-        });
-        if let Some(out) = declared_out {
-            if out > MAX_DECODED_SAMPLES as u128 {
-                return Err(too_long(out));
-            }
+        // Opus granules count 48 kHz samples, including the pre-skip (RFC 7845 §4).
+        let granule = eos_granule(memo, serial)?;
+        let declared_out =
+            u128::from(granule.saturating_sub(opus_head.pre_skip)) / u128::from(OPUS_DECIMATION);
+        if declared_out > MAX_DECODED_SAMPLES as u128 {
+            return Err(too_long(declared_out));
+        }
+        if declared_out == 0 {
+            return Err(malformed("memo contains no audio frames"));
         }
 
         // The comment header must follow; its content is irrelevant here.
@@ -603,7 +631,8 @@ impl AudioMemoDecoder for OggOpusDecoder {
             channels: usize::from(opus_head.channels),
             decoder,
             pre_skip_left: opus_head.pre_skip,
-            declared_out: declared_out.map(|out| out as usize),
+            declared_out: declared_out as usize,
+            seen_last: tags.last_in_stream(),
             produced: 0,
             scratch: Zeroizing::new(Vec::with_capacity(
                 MAX_OPUS_PACKET_SAMPLES * usize::from(opus_head.channels),
@@ -625,7 +654,9 @@ struct OggOpusReader<'a> {
     decoder: Box<dyn OpusPacketDecoder>,
     pre_skip_left: u64,
     /// End trimming from the final granule position (RFC 7845 §4.4), in 16 kHz samples.
-    declared_out: Option<usize>,
+    declared_out: usize,
+    /// Whether the packet that ends the stream has been read.
+    seen_last: bool,
     /// 16 kHz samples produced so far.
     produced: usize,
     scratch: Zeroizing<Vec<f32>>,
@@ -638,23 +669,27 @@ struct OggOpusReader<'a> {
 }
 
 impl OggOpusReader<'_> {
-    /// Decodes one packet of our stream into `pending`. Returns `false` at the end of the stream.
+    /// Decodes one packet of our stream into `pending`. Returns `false` once the packet that ends
+    /// the stream has been read; reaching the end of the input before that is an error.
     fn decode_next(&mut self) -> AudioResult<bool> {
-        // Past the end the final granule declares: nothing more is audible, so stop decoding.
-        if self
-            .declared_out
-            .is_some_and(|limit| self.produced >= limit)
-        {
+        if self.seen_last {
             return Ok(false);
         }
         let packet = loop {
             match self.packets.read_packet().map_err(ogg_error)? {
-                None => return Ok(false),
+                None => return Err(malformed("Ogg stream is truncated")),
                 Some(packet) if packet.stream_serial() == self.serial => break packet,
                 Some(mut other) => other.data.zeroize(),
             }
         };
+        self.seen_last = packet.last_in_stream();
         let mut data = Zeroizing::new(packet.data);
+        // Past the end the final granule declares nothing is audible: read on to the end of the
+        // stream, to know it is complete, but do not decode.
+        if self.produced >= self.declared_out {
+            data.zeroize();
+            return Ok(true);
+        }
         let per_channel = self.decoder.decode_packet(&data, &mut self.scratch)?;
         data.zeroize();
         if per_channel > MAX_OPUS_PACKET_SAMPLES
@@ -676,10 +711,7 @@ impl OggOpusReader<'_> {
                 let sample = self.acc / f32::from(OPUS_DECIMATION);
                 self.acc = 0.0;
                 self.acc_len = 0;
-                if self
-                    .declared_out
-                    .is_some_and(|limit| self.produced >= limit)
-                {
+                if self.produced >= self.declared_out {
                     continue;
                 }
                 if self.produced >= MAX_DECODED_SAMPLES {
@@ -696,8 +728,10 @@ impl OggOpusReader<'_> {
 
 impl MemoChunkReader for OggOpusReader<'_> {
     fn declared_duration_ms(&self) -> Option<u64> {
-        self.declared_out
-            .map(|out| samples_to_duration_ms(out, TARGET_SAMPLE_RATE_HZ))
+        Some(samples_to_duration_ms(
+            self.declared_out,
+            TARGET_SAMPLE_RATE_HZ,
+        ))
     }
 
     fn next_chunk(&mut self) -> AudioResult<Option<EphemeralPcmBuffer>> {
@@ -707,6 +741,9 @@ impl MemoChunkReader for OggOpusReader<'_> {
             }
         }
         if self.pending.is_empty() {
+            if self.produced == 0 {
+                return Err(malformed("memo contains no audio frames"));
+            }
             return Ok(None);
         }
         let n = self.pending.len().min(HARD_MAX_SEGMENT_SAMPLES);
@@ -1013,48 +1050,72 @@ mod tests {
     }
 
     /// Codec that turns every packet, however small, into the longest legal Opus frame.
-    struct Expanding;
+    /// Codec that turns every packet, however small, into the longest legal Opus frame, and counts
+    /// its calls.
+    #[derive(Clone, Default)]
+    struct Expanding(Arc<std::sync::atomic::AtomicUsize>);
 
     impl OpusDecoderFactory for Expanding {
         fn create(&self, _channels: u8) -> AudioResult<Box<dyn OpusPacketDecoder>> {
-            Ok(Box::new(Expanding))
+            Ok(Box::new(self.clone()))
         }
     }
 
     impl OpusPacketDecoder for Expanding {
         fn decode_packet(&mut self, _packet: &[u8], out: &mut Vec<f32>) -> AudioResult<usize> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             out.clear();
             out.resize(MAX_OPUS_PACKET_SAMPLES, 0.1);
             Ok(MAX_OPUS_PACKET_SAMPLES)
         }
     }
 
-    /// `packets` one-byte packets on pages that never declare a granule position.
-    fn bomb_stream(packets: usize) -> Vec<u8> {
+    /// `packets` one-byte packets; the end-of-stream page declares `final_granule`.
+    fn tiny_packets(packets: usize, pre_skip: u16, final_granule: u64) -> Vec<u8> {
         use ogg::{PacketWriteEndInfo, PacketWriter};
         let mut out = Vec::new();
         {
             let mut writer = PacketWriter::new(&mut out);
             let serial = 7;
             writer
-                .write_packet(opus_head(1, 0), serial, PacketWriteEndInfo::EndPage, 0)
+                .write_packet(
+                    opus_head(1, pre_skip),
+                    serial,
+                    PacketWriteEndInfo::EndPage,
+                    0,
+                )
                 .expect("head");
+            let tags_end = if packets == 0 {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::EndPage
+            };
             writer
-                .write_packet(b"OpusTags".to_vec(), serial, PacketWriteEndInfo::EndPage, 0)
+                .write_packet(b"OpusTags".to_vec(), serial, tags_end, final_granule)
                 .expect("tags");
             for i in 0..packets {
-                let end = if i + 1 == packets {
-                    PacketWriteEndInfo::EndStream
+                let (end, granule) = if i + 1 == packets {
+                    (PacketWriteEndInfo::EndStream, final_granule)
                 } else {
-                    PacketWriteEndInfo::NormalPacket
+                    (PacketWriteEndInfo::NormalPacket, u64::MAX)
                 };
                 writer
-                    .write_packet(vec![0xF8], serial, end, u64::MAX)
+                    .write_packet(vec![0xF8], serial, end, granule)
                     .expect("packet");
             }
         }
         assert!(out.len() < MAX_AUDIO_MEMO_BYTES);
         out
+    }
+
+    fn drain_err(reader: &mut dyn MemoChunkReader) -> AudioError {
+        loop {
+            match reader.next_chunk() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("decoded to the end"),
+                Err(err) => return err,
+            }
+        }
     }
 
     #[test]
@@ -1096,25 +1157,135 @@ mod tests {
             decoder.open(&declared).err(),
             Some(AudioError::MemoTooLong { .. })
         ));
-        // No granule declared anywhere (all -1): the running cap on decoded samples stops it.
-        let undeclared = bomb_stream(6_000);
-        let bomb = OggOpusDecoder::new(Some(Arc::new(Expanding)));
-        let mut reader = bomb.open(&undeclared).expect("framing is valid");
-        assert_eq!(reader.declared_duration_ms(), None);
-        let mut total = 0_usize;
-        let err = loop {
-            match reader.next_chunk() {
-                Ok(Some(chunk)) => total += chunk.len(),
-                Ok(None) => panic!("bomb decoded to the end"),
-                Err(err) => break err,
-            }
-        };
-        assert!(matches!(err, AudioError::MemoTooLong { .. }), "{err:?}");
-        assert!(total <= MAX_DECODED_SAMPLES);
+        // An end-of-stream page that declares nothing (-1).
+        let undeclared = tiny_packets(10, 0, u64::MAX);
+        assert!(matches!(
+            decoder.open(&undeclared).err(),
+            Some(AudioError::MalformedMemo(_))
+        ));
+        // 6000 tiny packets that each expand to 120 ms (12 minutes), declared as 1 s: the output is
+        // trimmed to 1 s and decoding stops there.
+        let codec = Expanding::default();
+        let bomb = OggOpusDecoder::new(Some(Arc::new(codec.clone())));
+        let memo = tiny_packets(6_000, 0, 48_000);
+        let mut reader = bomb.open(&memo).expect("framing is valid");
+        assert_eq!(drain(reader.as_mut()), vec![16_000]);
+        let calls = codec.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(calls <= 9, "decoded {calls} packets");
         // Not a valid Ogg stream at all.
         assert!(matches!(
             decoder.open(b"OggS but not really").err(),
             Some(AudioError::MalformedMemo(_))
         ));
+    }
+
+    #[test]
+    fn truncated_ogg_streams_are_refused() {
+        let decoder = OggOpusDecoder::new(Some(Arc::new(PcmAsOpus)));
+        let memo = ogg_opus(600, 100, None);
+        // Cut inside the end-of-stream page (seen once reading reaches it), or before it (refused
+        // at once).
+        for cut in [memo.len() - 10, memo.len() / 2, 2_000] {
+            let err = match decoder.open(&memo[..cut]) {
+                Ok(mut reader) => drain_err(reader.as_mut()),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, AudioError::MalformedMemo(_)),
+                "{cut}: {err:?}"
+            );
+        }
+        for cut in [memo.len() / 2, 2_000] {
+            assert!(decoder.open(&memo[..cut]).is_err(), "{cut}");
+        }
+        // Cut in the middle, with the header of the end-of-stream page glued on after: the declared
+        // length looks fine, but the stream never reaches that page.
+        let last_page = memo.windows(4).rposition(|w| w == b"OggS").expect("page");
+        let mut spliced = memo[..memo.len() / 2].to_vec();
+        spliced.extend(&memo[last_page..last_page + 27]);
+        let mut reader = decoder.open(&spliced).expect("declares an end");
+        let err = drain_err(reader.as_mut());
+        assert!(matches!(err, AudioError::MalformedMemo(_)), "{err:?}");
+    }
+
+    #[test]
+    fn ogg_streams_without_audio_are_refused() {
+        let decoder = OggOpusDecoder::new(Some(Arc::new(PcmAsOpus)));
+        // OpusHead and OpusTags only.
+        let header_only = tiny_packets(0, 0, 0);
+        let err = decoder.open(&header_only).err();
+        assert!(matches!(err, Some(AudioError::MalformedMemo(_))), "{err:?}");
+        // All audio falls inside the pre-skip.
+        let pre_skip_only = tiny_packets(1, 312, 300);
+        let err = decoder.open(&pre_skip_only).err();
+        assert!(matches!(err, Some(AudioError::MalformedMemo(_))), "{err:?}");
+        // Declares audio, but its packets decode to nothing.
+        // (`PcmAsOpus` reads the one-byte packet as zero samples.)
+        let silent = tiny_packets(1, 0, 960);
+        let mut reader = decoder.open(&silent).expect("declares 20 ms");
+        let err = drain_err(reader.as_mut());
+        assert!(matches!(err, AudioError::MalformedMemo(_)), "{err:?}");
+    }
+
+    /// `WAVE_FORMAT_EXTENSIBLE` mono 16 kHz with the given sub-format GUID and valid bits.
+    fn extensible_wav(guid: [u8; 16], valid_bits: u16) -> Vec<u8> {
+        let samples = [100_i16; 32];
+        let mut out = Vec::new();
+        out.extend(b"RIFF");
+        out.extend((4 + 8 + 40 + 8 + 64_u32).to_le_bytes());
+        out.extend(b"WAVEfmt ");
+        out.extend(40_u32.to_le_bytes());
+        out.extend(WAVE_FORMAT_EXTENSIBLE.to_le_bytes());
+        out.extend(1_u16.to_le_bytes());
+        out.extend(16_000_u32.to_le_bytes());
+        out.extend(32_000_u32.to_le_bytes());
+        out.extend(2_u16.to_le_bytes());
+        out.extend(16_u16.to_le_bytes());
+        out.extend(22_u16.to_le_bytes());
+        out.extend(valid_bits.to_le_bytes());
+        out.extend(4_u32.to_le_bytes());
+        out.extend(guid);
+        out.extend(b"data");
+        out.extend(64_u32.to_le_bytes());
+        for s in samples {
+            out.extend(s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn extensible_wav_needs_the_pcm_guid_and_16_valid_bits() {
+        for valid_bits in [16, 0] {
+            let wav = extensible_wav(KSDATAFORMAT_SUBTYPE_PCM, valid_bits);
+            assert!(WavPcmDecoder.open(&wav).is_ok(), "{valid_bits}");
+        }
+        let mut other_guid = KSDATAFORMAT_SUBTYPE_PCM;
+        other_guid[15] ^= 0xFF;
+        let mut float_guid = KSDATAFORMAT_SUBTYPE_PCM;
+        float_guid[0] = 0x03;
+        for wav in [
+            extensible_wav(other_guid, 16),
+            extensible_wav(float_guid, 16),
+            extensible_wav(KSDATAFORMAT_SUBTYPE_PCM, 12),
+        ] {
+            assert!(matches!(
+                WavPcmDecoder.open(&wav).err(),
+                Some(AudioError::UnsupportedMemoFormat(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn resampling_indices_do_not_overflow_near_the_cap() {
+        // 9.9 minutes at 48 kHz: `j * rate` near the end is ~4.6e11.
+        let frames = 48_000 * 594;
+        let data = vec![0_u8; frames * 2];
+        let view = Pcm16View::new(&data, 1, false);
+        let reader = ResamplingPcmReader::new(view, 48_000).expect("within cap");
+        let last = reader.out_total - 1;
+        assert_eq!(reader.sample(last), 0.0);
+        let upsampled = ResamplingPcmReader::new(Pcm16View::new(&data[..16_000], 1, false), 8_000)
+            .expect("valid");
+        assert_eq!(upsampled.sample(upsampled.out_total - 1), 0.0);
     }
 }

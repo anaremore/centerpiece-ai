@@ -8,7 +8,7 @@ use core_types::{DomainTag, RawCapture, TrustTaint};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::buffer::{samples_to_duration_ms, HARD_MAX_SEGMENT_MS, TARGET_SAMPLE_RATE_HZ};
 use crate::error::{AudioError, AudioResult};
@@ -778,8 +778,17 @@ impl<V: VadEngine, A: AsrEngine> AudioPipeline<V, A> {
         let result = self
             .ingest_memo_chunks(reader.as_mut(), source, started_at)
             .await;
-        let receipts = self.receipts.take().unwrap_or_default();
-        let (decoded_samples, stats) = result?;
+        let mut receipts = self.receipts.take().unwrap_or_default();
+        let (decoded_samples, stats) = match result {
+            Ok(done) => done,
+            Err(err) => {
+                // The transcripts are stored; these copies are not needed any more.
+                for (_, text) in &mut receipts {
+                    text.zeroize();
+                }
+                return Err(err);
+            }
+        };
         let (capture_ids, transcripts) = receipts.into_iter().unzip();
         Ok(MemoIngestSummary {
             format: decoder.format(),

@@ -48,7 +48,7 @@ use core_types::CloudConsentGrant;
 use tokio::sync::Mutex;
 
 pub use assets::CONTENT_SECURITY_POLICY;
-pub use audio::{AudioMemoService, AUDIO_SOURCE_HEADER};
+pub use audio::{AudioMemoService, AUDIO_SOURCE_HEADER, MAX_ADMITTED_MEMOS};
 pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
 pub use consent::CONSENT_TTL_SECS;
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
