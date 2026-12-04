@@ -10,6 +10,6 @@ pub use sqlite::SqliteStore;
 pub use traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit,
-    MemoryStore, RawCaptureFilter, RawCaptureStore, SecretVaultStore, TaskFilter, TaskStore,
-    ThreadStore, TimeSeriesStore,
+    MemoryStore, RawCaptureFilter, RawCaptureStore, ScheduledJobStore, SecretVaultStore,
+    TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
 };

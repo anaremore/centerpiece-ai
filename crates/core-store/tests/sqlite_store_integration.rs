@@ -4,13 +4,14 @@ use chrono::{Duration, Utc};
 use core_store::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore,
-    RawCaptureFilter, RawCaptureStore, SecretVaultStore, SqliteStore, StoreKey, TaskFilter,
-    TaskStore, ThreadStore, TimeSeriesStore,
+    RawCaptureFilter, RawCaptureStore, ScheduledJobStore, SecretVaultStore, SqliteStore, StoreKey,
+    TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
     ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DomainTag, HealthMetric,
-    InsightSeverity, LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval,
-    ProactiveInsight, RawCapture, TaskItem, TaskStatus, TrustTaint,
+    InsightSeverity, JobAction, JobRun, JobRunOutcome, LedgerTransaction, MemoryEntry,
+    MisfirePolicy, PairedDevice, PendingApproval, ProactiveInsight, RawCapture, ScheduledJob,
+    TaskItem, TaskStatus, TriggerSpec, TrustTaint,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -1293,4 +1294,133 @@ async fn upsert_device_preserves_revocation_and_immutable_public_key() {
     let mut swapped_pk = dev.clone();
     swapped_pk.device_public_key = "ed25519_pk_attacker".to_owned();
     assert!(store.upsert_device(&swapped_pk).await.is_err());
+}
+
+#[tokio::test]
+async fn scheduled_jobs_crud_due_queries_and_at_rest_encryption() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("scheduler_at_rest.db");
+    let store = SqliteStore::open(&db_path, StoreKey::generate()).expect("open sqlite");
+
+    let t0 = Utc::now();
+    let prompt_sentinel = "SCHED_CUSTOM_PROMPT_SENTINEL_X9Q7";
+    let name_sentinel = "SCHED_JOB_NAME_SENTINEL_M4K2";
+    let outcome_sentinel = "SCHED_OUTCOME_SENTINEL_P8V1";
+    let summary_sentinel = "SCHED_RUN_SUMMARY_SENTINEL_R3N6";
+    let error_sentinel = "SCHED_RUN_ERROR_SENTINEL_Z5W8";
+
+    let mut due_job = ScheduledJob::new(
+        name_sentinel,
+        TriggerSpec::Interval { every_secs: 3600 },
+        JobAction::CustomPrompt {
+            prompt: prompt_sentinel.to_owned(),
+            domains: vec![DomainTag::Health, DomainTag::Notes],
+        },
+        t0,
+    );
+    due_job.misfire_policy = MisfirePolicy::SkipIfStale {
+        max_staleness_secs: 1800,
+    };
+    due_job.status.next_run_at = Some(t0 - Duration::minutes(5));
+    due_job.status.last_outcome = Some(outcome_sentinel.to_owned());
+
+    let mut future_job = ScheduledJob::new(
+        "Future Job",
+        TriggerSpec::Once {
+            run_at: t0 + Duration::hours(2),
+        },
+        JobAction::MorningBriefing,
+        t0,
+    );
+    future_job.status.next_run_at = Some(t0 + Duration::hours(2));
+
+    let mut disabled_job = ScheduledJob::new(
+        "Disabled Job",
+        TriggerSpec::Interval { every_secs: 600 },
+        JobAction::HeartbeatSweep,
+        t0,
+    );
+    disabled_job.status.enabled = false;
+    disabled_job.status.next_run_at = Some(t0 - Duration::hours(1));
+
+    store
+        .upsert_scheduled_job(&due_job)
+        .await
+        .expect("upsert due_job");
+    store
+        .upsert_scheduled_job(&future_job)
+        .await
+        .expect("upsert future_job");
+    store
+        .upsert_scheduled_job(&disabled_job)
+        .await
+        .expect("upsert disabled_job");
+
+    let loaded = store
+        .get_scheduled_job(due_job.id)
+        .await
+        .expect("get job")
+        .expect("exists");
+    assert_eq!(loaded, due_job);
+    assert!(!loaded.allow_cloud);
+    assert!(loaded.mutating_actions_require_approval);
+
+    let enabled_only = store.list_scheduled_jobs(true).await.expect("list enabled");
+    assert_eq!(enabled_only.len(), 2);
+    let all_jobs = store.list_scheduled_jobs(false).await.expect("list all");
+    assert_eq!(all_jobs.len(), 3);
+
+    let due = store.list_due_jobs(t0).await.expect("list due");
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, due_job.id);
+
+    // Record a job run with sensitive summary and error sentinels
+    let approval_id = Uuid::new_v4();
+    let run = JobRun {
+        id: Uuid::new_v4(),
+        job_id: due_job.id,
+        scheduled_for: t0 - Duration::minutes(5),
+        started_at: t0,
+        finished_at: t0 + Duration::seconds(2),
+        outcome: JobRunOutcome::Failed,
+        summary: Some(summary_sentinel.to_owned()),
+        error: Some(error_sentinel.to_owned()),
+        approval_ids: vec![approval_id],
+    };
+    store.record_job_run(&run).await.expect("record run");
+
+    let runs = store
+        .list_job_runs(due_job.id, 10)
+        .await
+        .expect("list runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0], run);
+
+    // Force WAL checkpoint and scan raw .db, -wal, -shm bytes for plaintext sentinels
+    store.checkpoint_wal().await.expect("checkpoint");
+    drop(store);
+
+    let sentinels = [
+        prompt_sentinel,
+        name_sentinel,
+        outcome_sentinel,
+        summary_sentinel,
+        error_sentinel,
+    ];
+    let wal_path = db_path.with_extension("db-wal");
+    let shm_path = db_path.with_extension("db-shm");
+    for path in [&db_path, &wal_path, &shm_path] {
+        if !path.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(path).expect("read raw sqlite file");
+        for sentinel in sentinels {
+            let needle = sentinel.as_bytes();
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "found plaintext sentinel '{sentinel}' in raw file {}",
+                path.display()
+            );
+        }
+    }
 }

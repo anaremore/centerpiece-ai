@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use core_types::{
-    ApprovalStatus, AuditEvent, ChatMessage, ChatThread, DomainTag, HealthMetric,
+    ApprovalStatus, AuditEvent, ChatMessage, ChatThread, DomainTag, HealthMetric, JobRun,
     LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight, RawCapture,
-    TaskItem, TaskStatus, TrustTaint,
+    ScheduledJob, TaskItem, TaskStatus, TrustTaint,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -238,4 +238,17 @@ pub trait SecretVaultStore: Send + Sync {
     async fn get_secret(&self, key: &str) -> StoreResult<Option<Zeroizing<Vec<u8>>>>;
     async fn delete_secret(&self, key: &str) -> StoreResult<bool>;
     async fn list_secret_keys(&self) -> StoreResult<Vec<String>>;
+}
+
+#[async_trait]
+pub trait ScheduledJobStore: Send + Sync {
+    async fn upsert_scheduled_job(&self, job: &ScheduledJob) -> StoreResult<()>;
+    async fn get_scheduled_job(&self, id: Uuid) -> StoreResult<Option<ScheduledJob>>;
+    async fn list_scheduled_jobs(&self, enabled_only: bool) -> StoreResult<Vec<ScheduledJob>>;
+    async fn delete_scheduled_job(&self, id: Uuid) -> StoreResult<bool>;
+    /// Returns all enabled scheduled jobs whose `next_run_at` is `<= now`, ordered by `next_run_at ASC`.
+    async fn list_due_jobs(&self, now: DateTime<Utc>) -> StoreResult<Vec<ScheduledJob>>;
+    async fn record_job_run(&self, run: &JobRun) -> StoreResult<()>;
+    /// Returns recent `JobRun` records for `job_id`, newest first.
+    async fn list_job_runs(&self, job_id: Uuid, limit: usize) -> StoreResult<Vec<JobRun>>;
 }

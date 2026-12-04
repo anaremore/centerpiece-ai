@@ -209,13 +209,53 @@ CREATE TABLE IF NOT EXISTS secrets_vault (
 );
 "#;
 
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+    id TEXT PRIMARY KEY,
+    name_enc BLOB NOT NULL,
+    trigger_json TEXT NOT NULL,
+    misfire_policy_json TEXT NOT NULL,
+    action_enc BLOB NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_run_at TEXT,
+    last_run_at TEXT,
+    last_outcome_enc BLOB,
+    allow_cloud INTEGER NOT NULL DEFAULT 0,
+    mutating_actions_require_approval INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due
+    ON scheduled_jobs(enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS job_runs (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES scheduled_jobs(id) ON DELETE CASCADE,
+    scheduled_for TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    summary_enc BLOB,
+    error_enc BLOB,
+    approval_ids_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_job_runs_job_started
+    ON job_runs(job_id, started_at DESC);
+"#;
+
 /// Applies all idempotent SQLite schema migrations.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
+    let now = chrono::Utc::now().to_rfc3339();
     tx.execute_batch(MIGRATION_V1)?;
     tx.execute(
         "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-        rusqlite::params![1_i64, chrono::Utc::now().to_rfc3339()],
+        rusqlite::params![1_i64, &now],
+    )?;
+    tx.execute_batch(MIGRATION_V2)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        rusqlite::params![2_i64, &now],
     )?;
     tx.commit()?;
     Ok(())

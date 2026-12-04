@@ -511,6 +511,260 @@ impl fmt::Debug for AuditEvent {
     }
 }
 
+/// Minimum allowed recurring interval in seconds for `TriggerSpec::Interval` and
+/// `TriggerSpec::IdleMaintenance`.
+pub const MIN_SCHEDULER_INTERVAL_SECS: u64 = 60;
+
+/// When a `ScheduledJob` fires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TriggerSpec {
+    /// Fixed recurring interval (minimum `60` seconds).
+    Interval { every_secs: u64 },
+    /// Local wall-clock schedule in an IANA timezone (e.g. `"America/Chicago"`, `"UTC"`).
+    /// `weekdays` uses `0=Sun..=6=Sat`; an empty list means every day.
+    WallClock {
+        hour: u8,
+        minute: u8,
+        weekdays: Vec<u8>,
+        timezone: String,
+    },
+    /// One-shot trigger that auto-disables after firing or skipping stale.
+    Once { run_at: DateTime<Utc> },
+    /// Background maintenance job that only runs when the machine is idle and at least
+    /// `min_interval_secs` (minimum `60` seconds) have elapsed.
+    IdleMaintenance { min_interval_secs: u64 },
+}
+
+/// Laptop sleep/wake misfire behavior when one or more scheduled slots were missed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MisfirePolicy {
+    /// Collapse any number of missed intervals into a single execution, then advance strictly
+    /// into the future.
+    #[default]
+    CoalesceOnce,
+    /// Skip execution and record `JobRunOutcome::SkippedStale` if `now - scheduled_for` exceeds
+    /// `max_staleness_secs`, then advance to the next future slot.
+    SkipIfStale { max_staleness_secs: u64 },
+    /// Execute up to `max_catchup_runs` missed slots in chronological order, then advance strictly
+    /// into the future (never unbounded).
+    CatchUp { max_catchup_runs: u32 },
+}
+
+/// Declarative action executed by a `ScheduledJob`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JobAction {
+    HeartbeatSweep,
+    ConsolidateMemories,
+    MorningBriefing,
+    WeeklyReview,
+    CustomPrompt {
+        prompt: String,
+        domains: Vec<DomainTag>,
+    },
+}
+
+impl fmt::Debug for JobAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HeartbeatSweep => f.write_str("JobAction::HeartbeatSweep"),
+            Self::ConsolidateMemories => f.write_str("JobAction::ConsolidateMemories"),
+            Self::MorningBriefing => f.write_str("JobAction::MorningBriefing"),
+            Self::WeeklyReview => f.write_str("JobAction::WeeklyReview"),
+            Self::CustomPrompt { domains, .. } => f
+                .debug_struct("CustomPrompt")
+                .field("prompt", &"[REDACTED]")
+                .field("domains", domains)
+                .finish(),
+        }
+    }
+}
+
+/// Runtime scheduling state for a `ScheduledJob`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobStatus {
+    pub enabled: bool,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub last_outcome: Option<String>,
+}
+
+impl Default for JobStatus {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            next_run_at: None,
+            last_run_at: None,
+            last_outcome: None,
+        }
+    }
+}
+
+impl fmt::Debug for JobStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobStatus")
+            .field("enabled", &self.enabled)
+            .field("next_run_at", &self.next_run_at)
+            .field("last_run_at", &self.last_run_at)
+            .field(
+                "last_outcome",
+                &self.last_outcome.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Persisted local-first recurring or one-shot scheduled job.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledJob {
+    pub id: Uuid,
+    pub name: String,
+    pub trigger: TriggerSpec,
+    #[serde(default)]
+    pub misfire_policy: MisfirePolicy,
+    pub action: JobAction,
+    #[serde(default)]
+    pub status: JobStatus,
+    /// Unattended safety flag: defaults to `false` (local-only).
+    #[serde(default)]
+    pub allow_cloud: bool,
+    /// Unattended safety flag: defaults to `true`, ensuring mutating actions route through
+    /// `pending_approvals` and never execute directly unattended.
+    #[serde(default = "default_true")]
+    pub mutating_actions_require_approval: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl ScheduledJob {
+    /// Creates a new enabled `ScheduledJob` with safe unattended defaults
+    /// (`allow_cloud = false`, `mutating_actions_require_approval = true`,
+    /// `misfire_policy = MisfirePolicy::CoalesceOnce`).
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        trigger: TriggerSpec,
+        action: JobAction,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            trigger,
+            misfire_policy: MisfirePolicy::CoalesceOnce,
+            action,
+            status: JobStatus::default(),
+            allow_cloud: false,
+            mutating_actions_require_approval: true,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+impl fmt::Debug for ScheduledJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScheduledJob")
+            .field("id", &self.id)
+            .field("name", &"[REDACTED]")
+            .field("trigger", &self.trigger)
+            .field("misfire_policy", &self.misfire_policy)
+            .field("action", &self.action)
+            .field("status", &self.status)
+            .field("allow_cloud", &self.allow_cloud)
+            .field(
+                "mutating_actions_require_approval",
+                &self.mutating_actions_require_approval,
+            )
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// Terminal outcome of a single `JobRun`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobRunOutcome {
+    Succeeded,
+    Failed,
+    SkippedStale,
+    ApprovalQueued,
+}
+
+impl JobRunOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::SkippedStale => "skipped_stale",
+            Self::ApprovalQueued => "approval_queued",
+        }
+    }
+}
+
+impl fmt::Display for JobRunOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("unknown job run outcome: {0}")]
+pub struct ParseJobRunOutcomeError(pub String);
+
+impl FromStr for JobRunOutcome {
+    type Err = ParseJobRunOutcomeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "skipped_stale" => Ok(Self::SkippedStale),
+            "approval_queued" => Ok(Self::ApprovalQueued),
+            other => Err(ParseJobRunOutcomeError(other.to_owned())),
+        }
+    }
+}
+
+/// Execution history record for a single scheduled job slot.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRun {
+    pub id: Uuid,
+    pub job_id: Uuid,
+    pub scheduled_for: DateTime<Utc>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub outcome: JobRunOutcome,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub approval_ids: Vec<Uuid>,
+}
+
+impl fmt::Debug for JobRun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobRun")
+            .field("id", &self.id)
+            .field("job_id", &self.job_id)
+            .field("scheduled_for", &self.scheduled_for)
+            .field("started_at", &self.started_at)
+            .field("finished_at", &self.finished_at)
+            .field("outcome", &self.outcome)
+            .field("summary", &self.summary.as_ref().map(|_| "[REDACTED]"))
+            .field("error", &self.error.as_ref().map(|_| "[REDACTED]"))
+            .field("approval_ids", &self.approval_ids)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,5 +906,34 @@ mod tests {
         let ledger_dbg = format!("{ledger:?}");
         assert!(!ledger_dbg.contains(sentinel));
         assert!(!ledger_dbg.contains("42199"));
+
+        let mut job = ScheduledJob::new(
+            sentinel,
+            TriggerSpec::Interval { every_secs: 3600 },
+            JobAction::CustomPrompt {
+                prompt: sentinel.to_owned(),
+                domains: vec![DomainTag::Notes],
+            },
+            now,
+        );
+        job.status.last_outcome = Some(sentinel.to_owned());
+        assert!(!job.allow_cloud);
+        assert!(job.mutating_actions_require_approval);
+        let job_dbg = format!("{job:?}");
+        assert!(!job_dbg.contains(sentinel));
+
+        let run = JobRun {
+            id: Uuid::new_v4(),
+            job_id: job.id,
+            scheduled_for: now,
+            started_at: now,
+            finished_at: now,
+            outcome: JobRunOutcome::Failed,
+            summary: Some(sentinel.to_owned()),
+            error: Some(sentinel.to_owned()),
+            approval_ids: vec![],
+        };
+        let run_dbg = format!("{run:?}");
+        assert!(!run_dbg.contains(sentinel));
     }
 }
