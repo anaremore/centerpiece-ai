@@ -195,11 +195,14 @@ struct JmapEmailChangesResponse {
 struct JmapEmailQueryResponse {
     #[serde(default)]
     ids: Vec<String>,
+    #[serde(default)]
+    total: Option<usize>,
 }
 
 struct QueryPageResult {
     email_state: String,
     query_ids_len: usize,
+    query_total: Option<usize>,
     emails: Vec<JmapEmail>,
     dropped_ids: bool,
 }
@@ -320,7 +323,7 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
         stats.errors.extend(parse_errors);
 
         if stats.errors.is_empty() && !page.dropped_ids && !page.email_state.trim().is_empty() {
-            self.save_cursor(&page.email_state, now).await?;
+            self.save_cursor(&page.email_state, now, now).await?;
         }
         Ok(stats)
     }
@@ -366,9 +369,14 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
                         return Ok(total_stats);
                     }
 
-                    self.save_cursor(&page.new_state, now).await?;
+                    let is_final_page = !page.has_more_changes || page.new_state == current_state;
+                    // Preserve the previous `last_synced_at` while `has_more_changes == true`
+                    // so an interrupted multi-page sync followed by `cannotCalculateChanges`
+                    // still backfills all older unfetched mail.
+                    let synced_at = if is_final_page { now } else { last_synced_at };
+                    self.save_cursor(&page.new_state, synced_at, now).await?;
 
-                    if !page.has_more_changes || page.new_state == current_state {
+                    if is_final_page {
                         return Ok(total_stats);
                     }
                     current_state = page.new_state;
@@ -439,14 +447,20 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
             page_stats.errors.extend(parse_errors);
             total_stats.merge(page_stats);
 
-            let exhausted = page.query_ids_len < batch_limit;
+            let next_position = position.saturating_add(page.query_ids_len);
+            // RFC 8620 §5.5 allows servers to return fewer IDs than `limit`, so only treat
+            // results as exhausted when the page is empty or `total` has been reached.
+            let exhausted = page.query_ids_len == 0
+                || page
+                    .query_total
+                    .is_some_and(|total| next_position >= total);
             let passed_cutoff = oldest_ts.is_some_and(|ts| ts < cutoff);
             if exhausted || passed_cutoff {
                 completed = true;
                 break;
             }
 
-            position = position.saturating_add(page.query_ids_len);
+            position = next_position;
         }
 
         if !completed {
@@ -457,7 +471,7 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
 
         if completed && !any_dropped && total_stats.errors.is_empty() {
             if let Some(state) = snapshot_state {
-                self.save_cursor(&state, now).await?;
+                self.save_cursor(&state, now, now).await?;
             }
         }
 
@@ -492,7 +506,12 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
         (items, errors, suppressed)
     }
 
-    async fn save_cursor(&self, state: &str, now: DateTime<Utc>) -> Result<(), ConnectorError> {
+    async fn save_cursor(
+        &self,
+        state: &str,
+        last_synced_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> Result<(), ConnectorError> {
         let cursor_json = serde_json::to_string(&JmapCursorPayload {
             kind: JMAP_CURSOR_KIND.to_owned(),
             scope_hash: self.scope_hash.clone(),
@@ -505,8 +524,8 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
             .upsert_sync_cursor(&SyncCursor {
                 source_slug: self.config.source.slug.clone(),
                 cursor: cursor_json,
-                last_synced_at: now,
-                updated_at: now,
+                last_synced_at,
+                updated_at,
             })
             .await?;
         Ok(())
@@ -633,6 +652,7 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
         Ok(QueryPageResult {
             email_state: get.state,
             query_ids_len: query.ids.len(),
+            query_total: query.total,
             emails: get.list,
             dropped_ids,
         })

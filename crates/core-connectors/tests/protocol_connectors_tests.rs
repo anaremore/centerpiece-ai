@@ -8,12 +8,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use core_connectors::{
-    CaldavConfig, CaldavPoller, ConnectorError, IngestSink, IngestSourceConfig, JmapMailConfig,
-    JmapMailPoller, SimplefinConfig, SimplefinPoller, SIMPLEFIN_LOOKBACK_SECS,
+    parse_ics_events, CaldavConfig, CaldavPoller, ConnectorError, IngestSink, IngestSourceConfig,
+    JmapMailConfig, JmapMailPoller, SimplefinConfig, SimplefinPoller, MAX_POLL_ERRORS,
+    SIMPLEFIN_LOOKBACK_SECS,
 };
 use core_store::{
     LedgerFilter, LedgerStore, RawCaptureFilter, RawCaptureStore, SqliteStore, StoreKey,
-    SyncCursorStore,
+    SyncCursor, SyncCursorStore,
 };
 use core_types::{DomainTag, TrustTaint};
 use serde_json::{json, Value};
@@ -1243,4 +1244,491 @@ async fn b4_jmap_cannot_calculate_changes_backfill_500_messages_and_has_more_cha
         .await
         .expect("list");
     assert_eq!(total_stored.len(), 626);
+}
+
+#[tokio::test]
+async fn b4_r1_jmap_backfill_handles_server_capped_page_size() {
+    struct CappedQueryServer {
+        emails: Vec<Value>,
+        expired: bool,
+    }
+
+    let now = Utc::now();
+    let initial = json!({
+        "id": "INIT-CAP",
+        "subject": "Initial",
+        "receivedAt": (now - ChronoDuration::hours(12)).to_rfc3339(),
+        "preview": "initial"
+    });
+    let state = Arc::new(Mutex::new(CappedQueryServer {
+        emails: vec![initial],
+        expired: false,
+    }));
+
+    let app = Router::new()
+        .route(
+            "/jmap",
+            post(
+                move |State(st): State<Arc<Mutex<CappedQueryServer>>>,
+                      Json(body): Json<Value>| async move {
+                    let calls = body["methodCalls"].as_array().cloned().unwrap_or_default();
+                    let method = calls
+                        .first()
+                        .and_then(|c| c.get(0))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let args = calls.first().and_then(|c| c.get(1)).cloned().unwrap_or(json!({}));
+                    let guard = st.lock().expect("lock");
+                    let total = guard.emails.len();
+
+                    if method == "Email/changes" && guard.expired {
+                        return Json(json!({
+                            "methodResponses": [[ "error", { "type": "cannotCalculateChanges" }, "c1" ]]
+                        }));
+                    }
+
+                    let position = args.get("position").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    // RFC 8620 §5.5: Server caps page size to 25 even when client requests 50,
+                    // and omits `total` so client must keep paging until empty page or cutoff.
+                    let server_cap = 25usize;
+                    let req_limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+                    let page_size = req_limit.min(server_cap);
+
+                    let page: Vec<Value> = guard
+                        .emails
+                        .iter()
+                        .skip(position)
+                        .take(page_size)
+                        .cloned()
+                        .collect();
+                    let ids: Vec<String> = page
+                        .iter()
+                        .filter_map(|e| e["id"].as_str().map(str::to_owned))
+                        .collect();
+
+                    Json(json!({
+                        "methodResponses": [
+                            ["Email/query", { "accountId": "u1", "position": position, "ids": ids }, "q1"],
+                            ["Email/get", { "accountId": "u1", "state": format!("sc-{total}"), "list": page }, "g1"]
+                        ]
+                    }))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&state));
+
+    let base_url = spawn_mock_server(app).await;
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::generate()).expect("store"));
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let source = IngestSourceConfig {
+        slug: "jmap-b4-r1".to_owned(),
+        display_name: "JMAP B4-R1".to_owned(),
+        domain: DomainTag::Email,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: true,
+    };
+
+    let cfg = JmapMailConfig::new(source, format!("{base_url}/jmap"), "u1", "tok-r1")
+        .expect("cfg")
+        .with_max_messages_per_poll(50);
+    let poller = JmapMailPoller::new(cfg, sink).expect("poller");
+
+    assert_eq!(poller.poll().await.expect("initial").items_ingested, 1);
+
+    // 110 messages arrive while offline and state expires; server caps query pages to 25.
+    {
+        let mut guard = state.lock().expect("lock");
+        let mut msgs = Vec::with_capacity(110);
+        for i in (0..110).rev() {
+            msgs.push(json!({
+                "id": format!("CAP-{i}"),
+                "subject": format!("Capped #{i}"),
+                "receivedAt": (now + ChronoDuration::seconds(i + 1)).to_rfc3339(),
+                "preview": "server-capped page test"
+            }));
+        }
+        msgs.append(&mut guard.emails);
+        guard.emails = msgs;
+        guard.expired = true;
+    }
+
+    let stats = poller.poll().await.expect("backfill with server cap");
+    assert_eq!(
+        stats.items_ingested, 110,
+        "all 110 messages must be recovered even when server caps page size to 25"
+    );
+    assert!(stats.errors.is_empty());
+}
+
+#[tokio::test]
+async fn b4_r2_interrupted_has_more_changes_preserves_last_synced_at_for_backfill() {
+    struct InterruptedServer {
+        emails: Vec<Value>,
+        changes_calls: usize,
+        expired: bool,
+    }
+
+    let now = Utc::now();
+    // Pre-seed cursor with `last_synced_at` = 6 hours ago.
+    let old_synced_at = now - ChronoDuration::hours(6);
+
+    // 40 messages arrived between 5h ago and 2h ago (all newer than old_synced_at,
+    // all OLDER than `now - 1h`!).
+    // Page 1 of Email/changes returns the newest 20 (3h..2h ago) with hasMoreChanges=true.
+    // Page 2 of Email/changes fails with HTTP 503.
+    // On the next poll, state has expired (`cannotCalculateChanges`).
+    // If page 1 had overwritten `last_synced_at` with `now`, the cutoff `now - 1h` would
+    // stop backfill before reaching the remaining 20 messages from 5h..4h ago!
+    let mut emails = Vec::with_capacity(40);
+    for i in (0..40).rev() {
+        // i = 39 -> 2h ago (newest), i = 0 -> 5h15m ago (oldest)
+        let mins_ago = 120 + (39 - i) * 5;
+        emails.push(json!({
+            "id": format!("INT-{i}"),
+            "subject": format!("Interrupted #{i}"),
+            "receivedAt": (now - ChronoDuration::minutes(mins_ago)).to_rfc3339(),
+            "preview": "interrupted pagination test"
+        }));
+    }
+
+    let server_state = Arc::new(Mutex::new(InterruptedServer {
+        emails,
+        changes_calls: 0,
+        expired: false,
+    }));
+
+    let app = Router::new()
+        .route(
+            "/jmap",
+            post(
+                move |State(st): State<Arc<Mutex<InterruptedServer>>>,
+                      Json(body): Json<Value>| async move {
+                    let calls = body["methodCalls"].as_array().cloned().unwrap_or_default();
+                    let method = calls
+                        .first()
+                        .and_then(|c| c.get(0))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let args = calls.first().and_then(|c| c.get(1)).cloned().unwrap_or(json!({}));
+
+                    let mut guard = st.lock().expect("lock");
+                    if method == "Email/changes" {
+                        if guard.expired {
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "methodResponses": [[ "error", { "type": "cannotCalculateChanges" }, "c1" ]]
+                                })),
+                            )
+                                .into_response();
+                        }
+                        guard.changes_calls += 1;
+                        if guard.changes_calls == 1 {
+                            let slice = guard.emails[0..20].to_vec();
+                            let created: Vec<String> = slice
+                                .iter()
+                                .filter_map(|e| e["id"].as_str().map(str::to_owned))
+                                .collect();
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "methodResponses": [
+                                        [
+                                            "Email/changes",
+                                            {
+                                                "accountId": "u1",
+                                                "oldState": "s-old",
+                                                "newState": "s-mid",
+                                                "hasMoreChanges": true,
+                                                "created": created
+                                            },
+                                            "c1"
+                                        ],
+                                        [
+                                            "Email/get",
+                                            { "accountId": "u1", "state": "s-mid", "list": slice },
+                                            "g1"
+                                        ]
+                                    ]
+                                })),
+                            )
+                                .into_response();
+                        }
+                        // Page 2 fails with 503 and expires state for the next poll.
+                        guard.expired = true;
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response();
+                    }
+
+                    // Backfill Email/query + Email/get
+                    let position = args.get("position").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                    let page: Vec<Value> = guard
+                        .emails
+                        .iter()
+                        .skip(position)
+                        .take(limit)
+                        .cloned()
+                        .collect();
+                    let ids: Vec<String> = page
+                        .iter()
+                        .filter_map(|e| e["id"].as_str().map(str::to_owned))
+                        .collect();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "methodResponses": [
+                                ["Email/query", { "accountId": "u1", "position": position, "ids": ids, "total": guard.emails.len() }, "q1"],
+                                ["Email/get", { "accountId": "u1", "state": "s-recovered", "list": page }, "g1"]
+                            ]
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .with_state(Arc::clone(&server_state));
+
+    let base_url = spawn_mock_server(app).await;
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::generate()).expect("store"));
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let source = IngestSourceConfig {
+        slug: "jmap-b4-r2".to_owned(),
+        display_name: "JMAP B4-R2".to_owned(),
+        domain: DomainTag::Email,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: true,
+    };
+
+    let cfg = JmapMailConfig::new(source.clone(), format!("{base_url}/jmap"), "u1", "tok-r2")
+        .expect("cfg")
+        .with_max_messages_per_poll(20);
+    let poller = JmapMailPoller::new(cfg, Arc::clone(&sink)).expect("poller");
+
+    // Seed initial cursor via a quick poll, then backdate its `last_synced_at` to 6h ago.
+    // To get the exact scope_hash, run a helper initial state by directly backdating after setting up
+    // a matching cursor from a temporary seed poll — or simply seed with a matching initial poll!
+    // Here we compute the cursor by running poll() with expired=false? Wait: let's insert a cursor
+    // via a 1-step initial poll against a tiny helper or backdate after poll 1!
+    // Even simpler: start with a seeded cursor from a first poll on an empty server? No, we can
+    // seed using `poller` by first setting `expired = true`? No, without a cursor `poller` calls Email/query!
+    // So let's let poll 0 run when `emails` is empty, then populate `emails` and backdate `last_synced_at`!
+    let saved_emails = {
+        let mut guard = server_state.lock().expect("lock");
+        std::mem::take(&mut guard.emails)
+    };
+    let _ = poller.poll().await.expect("seed cursor");
+    // Backdate cursor `last_synced_at` to 6 hours ago and restore the 40 offline emails.
+    let mut seeded = store
+        .get_sync_cursor("jmap-b4-r2")
+        .await
+        .expect("get")
+        .expect("seeded");
+    seeded.last_synced_at = old_synced_at;
+    store.upsert_sync_cursor(&seeded).await.expect("backdate");
+    {
+        let mut guard = server_state.lock().expect("lock");
+        guard.emails = saved_emails;
+    }
+
+    // Poll 1: page 1 succeeds (20 msgs, hasMoreChanges=true), page 2 fails with 503.
+    assert!(poller.poll().await.is_err());
+
+    // Verify `last_synced_at` was preserved at `old_synced_at` (NOT overwritten with `now`)!
+    let mid_cursor = store
+        .get_sync_cursor("jmap-b4-r2")
+        .await
+        .expect("get mid")
+        .expect("mid exists");
+    assert!(mid_cursor.cursor.contains("\"s-mid\""));
+    assert_eq!(mid_cursor.last_synced_at, old_synced_at);
+
+    // Poll 2: `cannotCalculateChanges` triggers backfill using preserved `old_synced_at`.
+    // All remaining 20 older messages must be recovered (total 40 stored, 0 dropped).
+    let stats = poller.poll().await.expect("backfill recovery");
+    assert_eq!(stats.items_ingested, 20);
+    assert!(stats.errors.is_empty());
+
+    let stored = store
+        .list_raw_captures(&RawCaptureFilter {
+            domain: Some(DomainTag::Email),
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .expect("list");
+    assert_eq!(stored.len(), 40);
+}
+
+#[tokio::test]
+async fn sf_a_simplefin_future_clamp_64_error_cap_scope_hash_resets_and_ics_bom() {
+    // 1. UTF-8 BOM-prefixed .ics parses cleanly.
+    let bom_ics = "\u{feff}BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:bom-1\r\nSUMMARY:BOM Event\r\nDTSTART:20261205T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let bom_events = parse_ics_events(bom_ics).expect("BOM .ics must parse");
+    assert_eq!(bom_events.len(), 1);
+    assert_eq!(bom_events[0].summary, "BOM Event");
+
+    // 2. SimpleFIN future-epoch clamp (<= now), 64-error cap, and scope_hash mismatch reset.
+    let seen_start_dates = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let future_epoch = (Utc::now() + ChronoDuration::days(365)).timestamp();
+
+    let app = Router::new()
+        .route(
+            "/sf-future/accounts",
+            get(
+                move |State(dates): State<Arc<Mutex<Vec<Option<String>>>>>,
+                      Query(params): Query<HashMap<String, String>>| async move {
+                    dates.lock().expect("lock").push(params.get("start-date").cloned());
+                    Json(json!({
+                        "errors": [],
+                        "accounts": [{
+                            "id": "ACT-F",
+                            "name": "Future Bank",
+                            "currency": "USD",
+                            "transactions": [{
+                                "id": "TX-FUT-1",
+                                "posted": future_epoch,
+                                "amount": "-10.00",
+                                "description": "Future Dated"
+                            }]
+                        }]
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/sf-errors/accounts",
+            get(|| async {
+                let mut txs = Vec::new();
+                for i in 0..70 {
+                    txs.push(json!({
+                        "id": format!("BAD-{i}"),
+                        "posted": 1733300000_i64,
+                        "amount": "not-a-number"
+                    }));
+                }
+                Json(json!({
+                    "errors": [],
+                    "accounts": [{
+                        "id": "ACT-ERR",
+                        "name": "Err Bank",
+                        "currency": "USD",
+                        "transactions": txs
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/jmap-scope",
+            post(|Json(body): Json<Value>| async move {
+                let method = body["methodCalls"][0][0].as_str().unwrap_or_default();
+                assert_eq!(
+                    method, "Email/query",
+                    "mismatched account_id must reset cursor and run Email/query, not Email/changes"
+                );
+                Json(json!({
+                    "methodResponses": [
+                        ["Email/query", { "accountId": "u-new", "ids": [] }, "q1"],
+                        ["Email/get", { "accountId": "u-new", "state": "s-new", "list": [] }, "g1"]
+                    ]
+                }))
+            }),
+        )
+        .with_state(Arc::clone(&seen_start_dates));
+
+    let base_url = spawn_mock_server(app).await;
+    let host_port = base_url.strip_prefix("http://").expect("http");
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::generate()).expect("store"));
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+
+    // Future epoch must be clamped to <= now in sync_cursors.
+    let sf_source = IngestSourceConfig {
+        slug: "sf-scope".to_owned(),
+        display_name: "SF Scope".to_owned(),
+        domain: DomainTag::Finance,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: true,
+    };
+    let before_poll = Utc::now().timestamp();
+    let cfg1 = SimplefinConfig::new(
+        sf_source.clone(),
+        format!("http://user1:pass1@{host_port}/sf-future"),
+    )
+    .expect("cfg1");
+    let poller1 = SimplefinPoller::new(cfg1, Arc::clone(&sink)).expect("poller1");
+    let stats1 = poller1.poll().await.expect("poll1");
+    let after_poll = Utc::now().timestamp();
+    assert_eq!(stats1.items_ingested, 1);
+
+    let cursor1 = store
+        .get_sync_cursor("sf-scope")
+        .await
+        .expect("cursor")
+        .expect("exists");
+    let parsed_cursor: Value = serde_json::from_str(&cursor1.cursor).expect("json");
+    let saved_start = parsed_cursor["start_date"].as_i64().expect("start_date");
+    assert!(
+        saved_start >= before_poll && saved_start <= after_poll,
+        "future epoch {future_epoch} must be clamped to <= now ({before_poll}..={after_poll}), got {saved_start}"
+    );
+
+    // Changing SimpleFIN credentials/scope under same slug must ignore stale cursor (no ?start-date).
+    let cfg2 = SimplefinConfig::new(
+        sf_source.clone(),
+        format!("http://user2:pass2@{host_port}/sf-future"),
+    )
+    .expect("cfg2");
+    let poller2 = SimplefinPoller::new(cfg2, Arc::clone(&sink)).expect("poller2");
+    let _ = poller2.poll().await.expect("poll2");
+    let recorded_dates = seen_start_dates.lock().expect("lock").clone();
+    assert_eq!(recorded_dates, vec![None, None]);
+
+    // 70 bad rows must be capped at MAX_POLL_ERRORS (64) + 1 suppression summary = 65.
+    let err_source = IngestSourceConfig {
+        slug: "sf-err-cap".to_owned(),
+        ..sf_source
+    };
+    let err_cfg = SimplefinConfig::new(
+        err_source,
+        format!("http://u:p@{host_port}/sf-errors"),
+    )
+    .expect("err cfg");
+    let err_poller = SimplefinPoller::new(err_cfg, Arc::clone(&sink)).expect("err poller");
+    let err_stats = err_poller.poll().await.expect("err poll");
+    assert_eq!(err_stats.errors.len(), MAX_POLL_ERRORS + 1);
+    assert!(err_stats
+        .errors
+        .last()
+        .expect("summary")
+        .contains("6 additional error(s) suppressed"));
+
+    // JMAP scope_hash mismatch reset: pre-seed cursor for account "u-old", poll with "u-new".
+    let jmap_source = IngestSourceConfig {
+        slug: "jmap-scope".to_owned(),
+        display_name: "JMAP Scope".to_owned(),
+        domain: DomainTag::Email,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: true,
+    };
+    let now = Utc::now();
+    store
+        .upsert_sync_cursor(&SyncCursor {
+            source_slug: "jmap-scope".to_owned(),
+            cursor: r#"{"kind":"jmap","scope_hash":"stale-hash-from-u-old","state":"s-old"}"#
+                .to_owned(),
+            last_synced_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("seed stale jmap cursor");
+
+    let jmap_cfg = JmapMailConfig::new(
+        jmap_source,
+        format!("{base_url}/jmap-scope"),
+        "u-new",
+        "tok-scope",
+    )
+    .expect("jmap cfg");
+    let jmap_poller = JmapMailPoller::new(jmap_cfg, sink).expect("jmap poller");
+    let jmap_stats = jmap_poller.poll().await.expect("jmap poll with reset");
+    assert!(jmap_stats.errors.is_empty());
 }

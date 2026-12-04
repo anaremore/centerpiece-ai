@@ -458,7 +458,8 @@ fn event_to_ingest_item(
 /// Unfolds RFC 5545 folded lines (`CRLF`/`LF` followed by a single space or tab).
 #[must_use]
 pub fn unfold_ics_lines(input: &str) -> Vec<String> {
-    let normalized = input.replace("\r\n", "\n");
+    let without_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let normalized = without_bom.replace("\r\n", "\n");
     let mut lines: Vec<String> = Vec::new();
     for raw_line in normalized.split('\n') {
         if let Some(rest) = raw_line
