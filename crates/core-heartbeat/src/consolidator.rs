@@ -9,9 +9,59 @@ use core_store::{MemoryStore, RawCaptureFilter, RawCaptureStore, TaskStore, Thre
 use core_types::{
     ChatThread, DomainTag, MemoryEntry, RawCapture, TaskItem, TaskStatus, TrustTaint,
 };
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::HeartbeatResult;
+
+/// Derives a deterministic RFC 4122 v5-shaped UUID from a SHA-256 digest of `parts`.
+fn deterministic_uuid(namespace: &[u8], parts: &[&[u8]]) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(namespace);
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // Set version 5 (name-based) and RFC 4122 variant bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// Computes a deterministic `MemoryEntry::id` from `(domain, sorted capture IDs)`
+/// so retrying a consolidation batch after partial failure upserts idempotently.
+#[must_use]
+pub fn deterministic_memory_id(domain: DomainTag, capture_ids: &[Uuid]) -> Uuid {
+    let mut sorted = capture_ids.to_vec();
+    sorted.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(b"core-heartbeat:memory:v1\0");
+    hasher.update(domain.as_str().as_bytes());
+    hasher.update(b"\0");
+    for id in &sorted {
+        hasher.update(id.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// Computes a deterministic `TaskItem::id` from `(capture_id, phrase_index, phrase)`
+/// so retrying a consolidation pass upserts idempotently with zero duplicate tasks.
+#[must_use]
+pub fn deterministic_task_id(capture_id: Uuid, phrase_index: usize, phrase: &str) -> Uuid {
+    let idx_bytes = (phrase_index as u64).to_be_bytes();
+    deterministic_uuid(
+        b"core-heartbeat:task:v1\0",
+        &[capture_id.as_bytes(), &idx_bytes, phrase.as_bytes()],
+    )
+}
 
 /// Configuration for Stage-3 local-only memory consolidation (`raw_captures` -> `memories` + `tasks`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,9 +255,10 @@ impl Consolidator {
                 deterministic_summary
             };
 
+            let capture_ids: Vec<Uuid> = group.iter().map(|c| c.id).collect();
             let date = now.format("%Y-%m-%d");
             let count = group.len();
-            let memory_id = Uuid::new_v4();
+            let memory_id = deterministic_memory_id(domain, &capture_ids);
             let memory = MemoryEntry {
                 id: memory_id,
                 title: format!(
@@ -240,8 +291,8 @@ impl Consolidator {
                     continue;
                 }
 
-                for phrase in extracted_phrases {
-                    let task_id = Uuid::new_v4();
+                for (phrase_idx, phrase) in extracted_phrases.into_iter().enumerate() {
+                    let task_id = deterministic_task_id(cap.id, phrase_idx, &phrase);
                     let (source_ref, notes) = if effective_trust.is_untrusted() {
                         (
                             format!("untrusted:raw_capture:{}", cap.id),

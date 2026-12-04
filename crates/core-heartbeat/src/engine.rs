@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use core_router::{Clock, SystemClock};
 use core_store::{InsightStore, LedgerStore, MemoryStore, TaskStore, TimeSeriesStore};
 use core_types::ProactiveInsight;
@@ -10,7 +10,10 @@ use uuid::Uuid;
 
 use crate::error::HeartbeatResult;
 use crate::push::{PushDispatchReport, PushDispatcher};
-use crate::rules::{RuleContext, RuleRegistry, RuleTrigger};
+use crate::rules::{
+    clamp_duration, safe_duration_from_i64, safe_duration_from_u64, RuleContext, RuleRegistry,
+    RuleTrigger,
+};
 
 /// Summary of a single `HeartbeatEngine::tick()` execution.
 #[derive(Debug, Clone)]
@@ -20,6 +23,9 @@ pub struct HeartbeatTickReport {
     pub rules_skipped: usize,
     pub emitted_insights: Vec<ProactiveInsight>,
     pub deduplicated_fingerprints: Vec<String>,
+    /// Per-rule evaluation or persistence errors `(rule_id, error_message)`.
+    /// One failing rule never aborts remaining rules in the same tick.
+    pub rule_errors: Vec<(String, String)>,
     pub push_reports: Vec<PushDispatchReport>,
     pub push_errors: Vec<(Uuid, String)>,
 }
@@ -27,7 +33,7 @@ pub struct HeartbeatTickReport {
 /// Deterministic-first proactive heartbeat engine (`Trigger -> Guard -> Insight`).
 ///
 /// Evaluates registered `HeartbeatRule`s against local stores with zero LLM token
-/// spend on routine ticks, enforces mandatory fingerprint deduplication via
+/// spend on routine ticks, enforces mandatory namespaced fingerprint deduplication via
 /// `InsightStore::check_and_record_fingerprint`, persists new `ProactiveInsight`s,
 /// and optionally dispatches privacy-gated push notifications.
 pub struct HeartbeatEngine {
@@ -112,6 +118,9 @@ impl HeartbeatEngine {
     }
 
     /// Executes one heartbeat tick across all enabled, trigger-eligible rules.
+    ///
+    /// Per-rule evaluation or persistence errors are isolated in `rule_errors`
+    /// so a single broken rule never prevents remaining rules from running.
     pub async fn tick(&self) -> HeartbeatResult<HeartbeatTickReport> {
         let now = self.clock.now();
         let ctx = RuleContext {
@@ -126,6 +135,7 @@ impl HeartbeatEngine {
         let mut rules_skipped = 0_usize;
         let mut emitted_insights = Vec::new();
         let mut deduplicated_fingerprints = Vec::new();
+        let mut rule_errors = Vec::new();
         let mut push_reports = Vec::new();
         let mut push_errors = Vec::new();
 
@@ -137,10 +147,11 @@ impl HeartbeatEngine {
             }
 
             if let RuleTrigger::Interval { every_seconds } = spec.trigger {
+                let interval = safe_duration_from_u64(every_seconds);
                 let guard = self.last_run.lock().await;
                 if let Some(&prev) = guard.get(&spec.id) {
                     let elapsed = now.signed_duration_since(prev);
-                    if elapsed < Duration::seconds(every_seconds as i64) {
+                    if elapsed < interval {
                         rules_skipped += 1;
                         continue;
                     }
@@ -148,27 +159,43 @@ impl HeartbeatEngine {
             }
 
             rules_evaluated += 1;
-            let candidates = rule.evaluate(&ctx).await?;
+            let candidates = match rule.evaluate(&ctx).await {
+                Ok(c) => c,
+                Err(err) => {
+                    rule_errors.push((spec.id.clone(), err.to_string()));
+                    continue;
+                }
+            };
             self.last_run.lock().await.insert(spec.id.clone(), now);
 
             for candidate in candidates {
-                let cooldown = candidate
-                    .cooldown_override
-                    .unwrap_or_else(|| Duration::seconds(spec.cooldown_seconds.max(0)));
+                let all_domains = candidate.all_domains();
+                let namespaced_fp = format!("{}:{}", spec.id, candidate.fingerprint);
+                let cooldown = match candidate.cooldown_override {
+                    Some(ov) => clamp_duration(ov),
+                    None => safe_duration_from_i64(spec.cooldown_seconds),
+                };
 
-                let allowed = self
+                let allowed = match self
                     .insights
-                    .check_and_record_fingerprint(&candidate.fingerprint, now, cooldown)
-                    .await?;
+                    .check_and_record_fingerprint(&namespaced_fp, now, cooldown)
+                    .await
+                {
+                    Ok(allowed) => allowed,
+                    Err(err) => {
+                        rule_errors.push((spec.id.clone(), err.to_string()));
+                        continue;
+                    }
+                };
 
                 if !allowed {
-                    deduplicated_fingerprints.push(candidate.fingerprint);
+                    deduplicated_fingerprints.push(namespaced_fp);
                     continue;
                 }
 
                 let insight = ProactiveInsight {
                     id: Uuid::new_v4(),
-                    fingerprint: candidate.fingerprint,
+                    fingerprint: namespaced_fp,
                     title: candidate.title,
                     body: candidate.body,
                     redacted_summary: candidate.redacted_summary,
@@ -179,10 +206,16 @@ impl HeartbeatEngine {
                     created_at: now,
                 };
 
-                self.insights.insert_insight(&insight).await?;
+                if let Err(err) = self.insights.insert_insight(&insight).await {
+                    rule_errors.push((spec.id.clone(), err.to_string()));
+                    continue;
+                }
 
                 if let Some(dispatcher) = &self.push {
-                    match dispatcher.dispatch(&insight).await {
+                    match dispatcher
+                        .dispatch_with_domains(&insight, &all_domains)
+                        .await
+                    {
                         Ok(report) => push_reports.push(report),
                         Err(err) => push_errors.push((insight.id, err.to_string())),
                     }
@@ -198,6 +231,7 @@ impl HeartbeatEngine {
             rules_skipped,
             emitted_insights,
             deduplicated_fingerprints,
+            rule_errors,
             push_reports,
             push_errors,
         })

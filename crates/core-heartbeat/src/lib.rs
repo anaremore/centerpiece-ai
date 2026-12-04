@@ -17,12 +17,14 @@ pub mod push;
 pub mod rules;
 
 pub use consolidator::{
-    extract_action_phrases, ConsolidationReport, Consolidator, ConsolidatorConfig,
+    deterministic_memory_id, deterministic_task_id, extract_action_phrases, ConsolidationReport,
+    Consolidator, ConsolidatorConfig,
 };
 pub use engine::{HeartbeatEngine, HeartbeatTickReport};
 pub use error::{HeartbeatError, HeartbeatResult};
 pub use push::{validate_ntfy_endpoint, NtfyConfig, PushDispatchReport, PushDispatcher};
 pub use rules::{
-    HeartbeatRule, LowSleepRecoveryRule, OverdueTasksRule, RuleCandidate, RuleContext,
-    RuleRegistry, RuleSpec, RuleTrigger, SpendingAnomalyRule,
+    clamp_duration, safe_duration_from_i64, safe_duration_from_u64, HeartbeatRule,
+    LowSleepRecoveryRule, OverdueTasksRule, RuleCandidate, RuleContext, RuleRegistry, RuleSpec,
+    RuleTrigger, SpendingAnomalyRule, MAX_SAFE_SECONDS,
 };

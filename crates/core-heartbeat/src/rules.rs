@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, TimeDelta, Utc};
 use core_store::{
     HealthMetricFilter, LedgerFilter, LedgerStore, MemoryStore, TaskFilter, TaskStore,
     TimeSeriesStore,
@@ -12,6 +12,38 @@ use core_types::{DomainTag, InsightSeverity, TaskStatus, TrustTaint};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HeartbeatError, HeartbeatResult};
+
+/// Upper bound (10 years in seconds) for rule intervals, cooldowns, and lookbacks.
+///
+/// Prevents `chrono::TimeDelta` overflow, negative wrapping on `u64 as i64`, or
+/// `DateTime::checked_add_signed` / `checked_sub_signed` panics.
+pub const MAX_SAFE_SECONDS: i64 = 10 * 365 * 24 * 3600;
+
+/// Maximum lookback in hours (10 years).
+pub const MAX_SAFE_LOOKBACK_HOURS: i64 = 10 * 365 * 24;
+
+/// Maximum lookback in days (10 years).
+pub const MAX_SAFE_LOOKBACK_DAYS: i64 = 10 * 365;
+
+/// Converts a signed second count into a safe, non-negative `TimeDelta` clamped to `MAX_SAFE_SECONDS`.
+#[must_use]
+pub fn safe_duration_from_i64(seconds: i64) -> Duration {
+    let clamped = seconds.clamp(0, MAX_SAFE_SECONDS);
+    TimeDelta::try_seconds(clamped).unwrap_or_else(Duration::zero)
+}
+
+/// Converts an unsigned second count into a safe `TimeDelta` clamped to `MAX_SAFE_SECONDS`.
+#[must_use]
+pub fn safe_duration_from_u64(seconds: u64) -> Duration {
+    let clamped = seconds.min(MAX_SAFE_SECONDS as u64) as i64;
+    TimeDelta::try_seconds(clamped).unwrap_or_else(Duration::zero)
+}
+
+/// Clamps any `Duration` (including `Duration::MAX` or negative values) into `[0, MAX_SAFE_SECONDS]`.
+#[must_use]
+pub fn clamp_duration(duration: Duration) -> Duration {
+    safe_duration_from_i64(duration.num_seconds())
+}
 
 /// When a proactive rule is eligible to run (`Trigger` in `Trigger -> Guard -> Insight`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,16 +86,32 @@ pub struct RuleContext<'a> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct RuleCandidate {
     /// Deterministic deduplication key (e.g. `sleep:2026-12-04`, `spend_anomaly:<txn_id>`).
+    /// `HeartbeatEngine` namespaces this with `<spec.id>:` before persistence.
     pub fingerprint: String,
     pub title: String,
     pub body: String,
-    /// Safe summary suitable for non-loopback push relays when domain is `LocalOnly`.
+    /// Safe summary suitable for non-loopback push relays when any source domain is `LocalOnly`.
     pub redacted_summary: String,
+    /// Primary domain recorded on `ProactiveInsight.domain`.
     pub domain: DomainTag,
+    /// Full set of source `DomainTag`s that contributed to this candidate (e.g., `Health`, `Finance`,
+    /// `Audio` alongside `Tasks`). Passed to `TaintedContext::new_multi` so cross-domain summaries
+    /// never leak `LocalOnly` data.
+    pub domains: BTreeSet<DomainTag>,
     pub trust: TrustTaint,
     pub severity: InsightSeverity,
     /// Optional per-candidate cooldown override; defaults to `RuleSpec::cooldown_seconds`.
     pub cooldown_override: Option<Duration>,
+}
+
+impl RuleCandidate {
+    /// Returns the monotonic union of `self.domains` and `{self.domain}`.
+    #[must_use]
+    pub fn all_domains(&self) -> BTreeSet<DomainTag> {
+        let mut set = self.domains.clone();
+        set.insert(self.domain);
+        set
+    }
 }
 
 impl fmt::Debug for RuleCandidate {
@@ -74,6 +122,7 @@ impl fmt::Debug for RuleCandidate {
             .field("body", &"[REDACTED]")
             .field("redacted_summary", &self.redacted_summary)
             .field("domain", &self.domain)
+            .field("domains", &self.domains)
             .field("trust", &self.trust)
             .field("severity", &self.severity)
             .field("cooldown_override", &self.cooldown_override)
@@ -121,16 +170,37 @@ impl RuleRegistry {
     #[must_use]
     pub fn with_builtin_defaults() -> Self {
         let mut reg = Self::new();
-        // Built-in rule IDs are statically distinct.
+        // Built-in rule IDs and timing bounds are statically valid and distinct.
         let _ = reg.register(Arc::new(LowSleepRecoveryRule::default()));
         let _ = reg.register(Arc::new(SpendingAnomalyRule::default()));
         let _ = reg.register(Arc::new(OverdueTasksRule::default()));
         reg
     }
 
-    /// Registers a rule, rejecting duplicate `RuleSpec::id` values.
+    /// Registers a rule after validating its ID and timing bounds (`cooldown_seconds`, `every_seconds`).
     pub fn register(&mut self, rule: Arc<dyn HeartbeatRule>) -> HeartbeatResult<()> {
-        let id = rule.spec().id.clone();
+        let spec = rule.spec();
+        if spec.id.trim().is_empty() {
+            return Err(HeartbeatError::InvalidConfig(
+                "rule id must not be empty".to_owned(),
+            ));
+        }
+        if spec.cooldown_seconds < 0 || spec.cooldown_seconds > MAX_SAFE_SECONDS {
+            return Err(HeartbeatError::InvalidConfig(format!(
+                "rule '{}' cooldown_seconds {} is outside valid range 0..={MAX_SAFE_SECONDS}",
+                spec.id, spec.cooldown_seconds
+            )));
+        }
+        if let RuleTrigger::Interval { every_seconds } = spec.trigger {
+            if every_seconds == 0 || every_seconds > MAX_SAFE_SECONDS as u64 {
+                return Err(HeartbeatError::InvalidConfig(format!(
+                    "rule '{}' interval every_seconds {every_seconds} is outside valid range 1..={MAX_SAFE_SECONDS}",
+                    spec.id
+                )));
+            }
+        }
+
+        let id = spec.id.clone();
         if !self.ids.insert(id.clone()) {
             return Err(HeartbeatError::DuplicateRuleId(id));
         }
@@ -172,13 +242,13 @@ impl LowSleepRecoveryRule {
                 name: "Low Sleep Recovery".to_owned(),
                 domain: DomainTag::Health,
                 trigger: RuleTrigger::EveryTick,
-                cooldown_seconds,
+                cooldown_seconds: cooldown_seconds.clamp(0, MAX_SAFE_SECONDS),
                 enabled: true,
                 system_seeded: true,
             },
             metric_type: "sleep_hours".to_owned(),
             min_sleep_hours,
-            lookback_hours,
+            lookback_hours: lookback_hours.clamp(1, MAX_SAFE_LOOKBACK_HOURS),
         }
     }
 }
@@ -190,7 +260,10 @@ impl HeartbeatRule for LowSleepRecoveryRule {
     }
 
     async fn evaluate(&self, ctx: &RuleContext<'_>) -> HeartbeatResult<Vec<RuleCandidate>> {
-        let since = ctx.now - Duration::hours(self.lookback_hours.max(1));
+        let lookback = TimeDelta::try_hours(self.lookback_hours.clamp(1, MAX_SAFE_LOOKBACK_HOURS))
+            .unwrap_or_else(|| TimeDelta::hours(24));
+        let since = ctx.now.checked_sub_signed(lookback).unwrap_or(ctx.now);
+
         let metrics = ctx
             .time_series
             .query_health_metrics(&HealthMetricFilter {
@@ -239,6 +312,7 @@ impl HeartbeatRule for LowSleepRecoveryRule {
             ),
             redacted_summary: Self::REDACTED_SUMMARY.to_owned(),
             domain: DomainTag::Health,
+            domains: BTreeSet::from([DomainTag::Health, latest.domain]),
             trust: latest.trust,
             severity,
             cooldown_override: None,
@@ -279,13 +353,13 @@ impl SpendingAnomalyRule {
                 name: "Spending Anomaly".to_owned(),
                 domain: DomainTag::Finance,
                 trigger: RuleTrigger::EveryTick,
-                cooldown_seconds,
+                cooldown_seconds: cooldown_seconds.clamp(0, MAX_SAFE_SECONDS),
                 enabled: true,
                 system_seeded: true,
             },
             multiplier,
             min_outflows: min_outflows.max(2),
-            lookback_days,
+            lookback_days: lookback_days.clamp(1, MAX_SAFE_LOOKBACK_DAYS),
         }
     }
 }
@@ -297,7 +371,10 @@ impl HeartbeatRule for SpendingAnomalyRule {
     }
 
     async fn evaluate(&self, ctx: &RuleContext<'_>) -> HeartbeatResult<Vec<RuleCandidate>> {
-        let since = ctx.now - Duration::days(self.lookback_days.max(1));
+        let lookback = TimeDelta::try_days(self.lookback_days.clamp(1, MAX_SAFE_LOOKBACK_DAYS))
+            .unwrap_or_else(|| TimeDelta::days(30));
+        let since = ctx.now.checked_sub_signed(lookback).unwrap_or(ctx.now);
+
         let txs = ctx
             .ledger
             .query_transactions(&LedgerFilter {
@@ -355,6 +432,7 @@ impl HeartbeatRule for SpendingAnomalyRule {
             ),
             redacted_summary: Self::REDACTED_SUMMARY.to_owned(),
             domain: DomainTag::Finance,
+            domains: BTreeSet::from([DomainTag::Finance, latest.domain]),
             trust: latest.trust,
             severity,
             cooldown_override: None,
@@ -363,6 +441,10 @@ impl HeartbeatRule for SpendingAnomalyRule {
 }
 
 /// Built-in rule #3: detects open `TaskItem`s whose `due_at` is in the past.
+///
+/// Groups overdue tasks by their source `DomainTag` and preserves both the source domain
+/// and `DomainTag::Tasks` in `RuleCandidate::domains` so `LocalOnly` tasks (e.g. `Health`,
+/// `Finance`, `Audio`) can never leak their titles through a `Tasks = CloudAllowed` policy.
 #[derive(Debug, Clone)]
 pub struct OverdueTasksRule {
     spec: RuleSpec,
@@ -376,7 +458,7 @@ impl Default for OverdueTasksRule {
 }
 
 impl OverdueTasksRule {
-    /// Default safe redacted summary sent when `DomainTag::Tasks` cannot cross a cloud relay.
+    /// Default safe redacted summary sent when an overdue task domain cannot cross a cloud relay.
     pub const REDACTED_SUMMARY: &'static str = "You have overdue tasks — open app to view";
 
     #[must_use]
@@ -387,7 +469,7 @@ impl OverdueTasksRule {
                 name: "Overdue Tasks".to_owned(),
                 domain: DomainTag::Tasks,
                 trigger: RuleTrigger::EveryTick,
-                cooldown_seconds,
+                cooldown_seconds: cooldown_seconds.clamp(0, MAX_SAFE_SECONDS),
                 enabled: true,
                 system_seeded: true,
             },
@@ -412,50 +494,64 @@ impl HeartbeatRule for OverdueTasksRule {
             })
             .await?;
 
-        let overdue: Vec<_> = tasks
+        let mut grouped: BTreeMap<DomainTag, Vec<_>> = BTreeMap::new();
+        for task in tasks
             .into_iter()
             .filter(|t| t.due_at.is_some_and(|due| due < ctx.now))
-            .collect();
+        {
+            grouped.entry(task.domain).or_default().push(task);
+        }
 
-        if overdue.is_empty() {
+        if grouped.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Propagate untrusted taint monotonically across all overdue tasks in the summary.
-        let combined_trust = overdue
-            .iter()
-            .fold(TrustTaint::TrustedUser, |acc, t| acc.combine(t.trust));
-
         let date = ctx.now.format("%Y-%m-%d");
-        let fingerprint = format!("overdue_tasks:{date}");
-        let count = overdue.len();
-        let severity = if count >= 3 {
-            InsightSeverity::Warning
-        } else {
-            InsightSeverity::Info
-        };
+        let mut candidates = Vec::with_capacity(grouped.len());
 
-        let mut lines: Vec<String> = overdue
-            .iter()
-            .take(self.max_tasks_in_body)
-            .map(|t| format!("- {}", t.title))
-            .collect();
-        if count > self.max_tasks_in_body {
-            lines.push(format!("... and {} more", count - self.max_tasks_in_body));
+        for (source_domain, overdue) in grouped {
+            // Propagate untrusted taint monotonically across all overdue tasks in this domain group.
+            let combined_trust = overdue
+                .iter()
+                .fold(TrustTaint::TrustedUser, |acc, t| acc.combine(t.trust));
+
+            let fingerprint = format!("overdue_tasks:{}:{date}", source_domain.as_str());
+            let count = overdue.len();
+            let severity = if count >= 3 {
+                InsightSeverity::Warning
+            } else {
+                InsightSeverity::Info
+            };
+
+            let mut lines: Vec<String> = overdue
+                .iter()
+                .take(self.max_tasks_in_body)
+                .map(|t| format!("- {}", t.title))
+                .collect();
+            if count > self.max_tasks_in_body {
+                lines.push(format!("... and {} more", count - self.max_tasks_in_body));
+            }
+
+            let mut domains = BTreeSet::new();
+            domains.insert(DomainTag::Tasks);
+            domains.insert(source_domain);
+
+            candidates.push(RuleCandidate {
+                fingerprint,
+                title: format!(
+                    "{count} overdue {}",
+                    if count == 1 { "task" } else { "tasks" }
+                ),
+                body: format!("Open tasks past their due time:\n{}", lines.join("\n")),
+                redacted_summary: Self::REDACTED_SUMMARY.to_owned(),
+                domain: source_domain,
+                domains,
+                trust: combined_trust,
+                severity,
+                cooldown_override: None,
+            });
         }
 
-        Ok(vec![RuleCandidate {
-            fingerprint,
-            title: format!(
-                "{count} overdue {}",
-                if count == 1 { "task" } else { "tasks" }
-            ),
-            body: format!("Open tasks past their due time:\n{}", lines.join("\n")),
-            redacted_summary: Self::REDACTED_SUMMARY.to_owned(),
-            domain: DomainTag::Tasks,
-            trust: combined_trust,
-            severity,
-            cooldown_override: None,
-        }])
+        Ok(candidates)
     }
 }

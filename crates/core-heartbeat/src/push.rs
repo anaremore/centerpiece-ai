@@ -7,8 +7,8 @@ use std::time::Duration;
 use core_router::{Clock, SystemClock};
 use core_store::AuditStore;
 use core_types::{
-    AuditEvent, CloudCleared, CloudGateError, InsightSeverity, PrivacyPolicy, ProactiveInsight,
-    TaintedContext, APP_NAME, SLUG,
+    AuditEvent, CloudCleared, CloudGateError, DomainTag, InsightSeverity, PrivacyPolicy,
+    ProactiveInsight, TaintedContext, APP_NAME, SLUG,
 };
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde_json::json;
@@ -37,6 +37,14 @@ pub struct NtfyConfig {
     ///
     /// Note: setting this to `false` NEVER weakens a genuinely non-loopback URL.
     pub treat_as_cloud_relay: bool,
+    /// Explicit opt-in asserting that a loopback `ntfy` endpoint is a strictly local,
+    /// non-forwarding sink (not a local tunnel like `cloudflared`/`ngrok` and not
+    /// configured with upstream Firebase/APNs forwarding).
+    ///
+    /// Defaults to `false` (fail-closed): even loopback endpoints go through the
+    /// `TaintedContext -> CloudCleared` redaction gate unless explicitly opted in.
+    /// Has NO effect on non-loopback endpoints, which ALWAYS pass through the gate.
+    pub trusted_local_sink: bool,
 }
 
 impl fmt::Debug for NtfyConfig {
@@ -50,6 +58,7 @@ impl fmt::Debug for NtfyConfig {
             )
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("treat_as_cloud_relay", &self.treat_as_cloud_relay)
+            .field("trusted_local_sink", &self.trusted_local_sink)
             .finish()
     }
 }
@@ -63,6 +72,7 @@ impl NtfyConfig {
             bearer_token: None,
             request_timeout_secs: 15,
             treat_as_cloud_relay: false,
+            trusted_local_sink: false,
         }
     }
 
@@ -73,10 +83,20 @@ impl NtfyConfig {
     }
 
     /// Forces this dispatcher to apply the non-loopback `TaintedContext -> CloudCleared`
-    /// redaction gate even when talking to a loopback test server.
+    /// redaction gate and use `cloud_http` even when talking to a loopback test server.
     #[must_use]
     pub const fn as_cloud_relay(mut self) -> Self {
         self.treat_as_cloud_relay = true;
+        self
+    }
+
+    /// Explicitly marks a loopback `ntfy` server as a trusted local-only sink
+    /// (non-forwarding, non-tunneled) so unredacted local delivery is permitted.
+    ///
+    /// Ignored for non-loopback endpoints and whenever `as_cloud_relay()` is set.
+    #[must_use]
+    pub const fn with_trusted_local_sink(mut self) -> Self {
+        self.trusted_local_sink = true;
         self
     }
 }
@@ -298,7 +318,8 @@ async fn send_cloud_redacted(
     post_ntfy(client, url, headers, redacted.body).await
 }
 
-/// Verified loopback-only push sink (uses `.no_proxy()` + `.redirect(Policy::none())`).
+/// Verified loopback-only push sink (uses `.no_proxy()` + `.redirect(Policy::none())`
+/// and requires explicit `NtfyConfig::trusted_local_sink == true`).
 async fn send_loopback_local(
     client: &reqwest::Client,
     url: &Url,
@@ -314,8 +335,9 @@ async fn send_loopback_local(
 /// Enforces:
 /// 1. Strict endpoint validation (`https://` mandatory for non-loopback).
 /// 2. `.redirect(Policy::none())` on all clients and `.no_proxy()` on loopback clients.
-/// 3. Compile-time `TaintedContext` -> `CloudCleared` gate for non-loopback relays:
-///    any insight that does not clear is automatically redacted to `insight.redacted_summary`.
+/// 3. Compile-time `TaintedContext` -> `CloudCleared` gate by default for all relays
+///    (including loopback unless `trusted_local_sink` is explicitly opted in):
+///    any insight whose domains do not clear is automatically redacted to `insight.redacted_summary`.
 /// 4. Immutable `AuditEvent` logging in `AuditStore` for every dispatch attempt.
 pub struct PushDispatcher {
     config: NtfyConfig,
@@ -388,22 +410,41 @@ impl PushDispatcher {
         })
     }
 
-    /// Returns whether this dispatcher treats its target as a non-loopback cloud relay.
+    /// Returns whether this dispatcher routes through the `TaintedContext -> CloudCleared`
+    /// privacy gate (true for all non-loopback hosts, whenever `as_cloud_relay()` is set,
+    /// and by default for loopback hosts unless `trusted_local_sink` is explicitly opted in).
     #[must_use]
     pub const fn is_cloud_relay(&self) -> bool {
-        !self.is_loopback_host || self.config.treat_as_cloud_relay
+        !self.is_loopback_host || self.config.treat_as_cloud_relay || !self.config.trusted_local_sink
     }
 
-    /// Dispatches a `ProactiveInsight` through the privacy gate and records an immutable `AuditEvent`.
+    /// Dispatches a `ProactiveInsight` through the privacy gate using `insight.domain`.
     pub async fn dispatch(&self, insight: &ProactiveInsight) -> HeartbeatResult<PushDispatchReport> {
+        let domains = BTreeSet::from([insight.domain]);
+        self.dispatch_with_domains(insight, &domains).await
+    }
+
+    /// Dispatches a `ProactiveInsight` through the privacy gate using the full set of
+    /// contributing `DomainTag`s (monotonically unioned with `insight.domain`) and records
+    /// an immutable `AuditEvent`.
+    pub async fn dispatch_with_domains(
+        &self,
+        insight: &ProactiveInsight,
+        source_domains: &BTreeSet<DomainTag>,
+    ) -> HeartbeatResult<PushDispatchReport> {
         let now = self.clock.now();
         let is_cloud_relay = self.is_cloud_relay();
-        let client = if self.is_loopback_host {
-            &self.local_http
-        } else {
+        // Use `cloud_http` whenever the cloud-relay path is active (including `as_cloud_relay()`
+        // tests), and `local_http` (`.no_proxy()`) for trusted loopback sinks.
+        let client = if is_cloud_relay {
             &self.cloud_http
+        } else {
+            &self.local_http
         };
         let token = self.config.bearer_token.as_deref().map(String::as_str);
+
+        let mut effective_domains = source_domains.clone();
+        effective_domains.insert(insight.domain);
 
         let priority = severity_to_ntfy_priority(insight.severity);
         let tags = severity_to_ntfy_tag(insight.severity);
@@ -418,13 +459,17 @@ impl PushDispatcher {
         let (redacted, gate_reason, send_result) = if !is_cloud_relay {
             (
                 false,
-                "loopback_local".to_owned(),
+                "loopback_trusted_local".to_owned(),
                 send_loopback_local(client, &self.target_url, token, full_payload).await,
             )
         } else {
             let policy = self.policy.read().await.clone();
-            let tainted =
-                TaintedContext::new(full_payload, insight.domain, insight.trust).as_background();
+            let tainted = TaintedContext::new_multi(
+                full_payload,
+                effective_domains.iter().copied(),
+                insight.trust,
+            )
+            .as_background();
 
             match tainted.try_into_cloud_payload_at(&policy, None, now) {
                 Ok(cleared) => (
@@ -484,7 +529,7 @@ impl PushDispatcher {
             id: audit_event_id,
             event_type: "push_dispatch".to_owned(),
             actor: format!("{SLUG}:core-heartbeat"),
-            domains: BTreeSet::from([insight.domain]),
+            domains: effective_domains,
             trust: insight.trust,
             outcome: outcome.to_owned(),
             detail_json: json!({
@@ -564,5 +609,6 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("tk_secret_999"));
         assert!(dbg.contains("[REDACTED]"));
+        assert!(!cfg.trusted_local_sink);
     }
 }
