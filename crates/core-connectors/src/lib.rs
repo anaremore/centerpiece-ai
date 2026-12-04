@@ -5,13 +5,15 @@
 //! - Local read-only drop-folders & Markdown vaults (`drop_folder`) compatible with
 //!   Obsidian, Logseq, Dropbox, iCloud Drive, OneDrive, Google Drive, and Syncthing,
 //! - CalDAV / `.ics` calendar feed poller (`caldav`),
-//! - SimpleFIN Bridge financial poller (`simplefin`), and
-//! - JMAP (`RFC 8620`/`8621`) mail poller (`mail`).
+//! - SimpleFIN Bridge financial poller (`simplefin`),
+//! - JMAP (`RFC 8620`/`8621`) mail poller (`mail`), and
+//! - IMAP (`RFC 3501`/`9051`) read-only mail poller (`imap`).
 
 pub mod caldav;
 pub mod drop_folder;
 pub mod error;
 mod http;
+pub mod imap;
 pub mod ingest;
 pub mod mail;
 pub mod simplefin;
@@ -29,6 +31,11 @@ pub use drop_folder::{
 };
 pub use error::ConnectorError;
 pub use http::{DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL, MAX_POLL_ERRORS};
+pub use imap::{
+    decode_rfc2047_header, ImapAuth, ImapConfig, ImapPoller, DEFAULT_IMAPS_PORT,
+    DEFAULT_IMAP_TIMEOUT, MAX_IMAP_BATCH_SIZE, MAX_IMAP_BODY_SNIPPET_BYTES, MAX_IMAP_LINE_BYTES,
+    MAX_IMAP_MESSAGE_BYTES, MAX_IMAP_POLL_BYTES,
+};
 pub use ingest::{
     compute_dedup_key, deterministic_uuid, IngestBatch, IngestItem, IngestRecord, IngestSink,
     IngestSourceConfig, IngestStats, IngestStore, DEFAULT_MAX_PAYLOAD_BYTES,
