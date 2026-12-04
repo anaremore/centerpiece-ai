@@ -6,6 +6,7 @@ use crate::privacy::PrivacyPolicy;
 
 /// Daemon runtime configuration (non-secret settings only; secrets live in the encrypted vault).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     /// Local HTTP/WS bind address (loopback by default).
     pub bind_addr: String,
@@ -26,7 +27,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            bind_addr: "127.0.0.1:8787".to_owned(),
+            bind_addr: "127.0.0.1:8420".to_owned(),
             data_dir: None,
             privacy: PrivacyPolicy::default(),
             local_llm_base_url: "http://127.0.0.1:11434".to_owned(),

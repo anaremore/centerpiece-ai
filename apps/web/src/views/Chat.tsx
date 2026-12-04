@@ -1,0 +1,526 @@
+import { ArrowUp, Cloud, HardDrive, Lock, Plus, Square } from "lucide-react";
+import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  api,
+  ApiError,
+  type ChatRequest,
+  type ConsentQuestion,
+  type Domain,
+  type Message,
+  type RouteTarget,
+  streamChat,
+  type Thread,
+  type TurnStart,
+} from "../api";
+import { Badge, Button, DomainSelect, ErrorNote, Select } from "../components/ui";
+import { message as errorMessage, useResource, useSecondsLeft } from "../hooks";
+import { domainLabel } from "../labels";
+
+/** What a message is taken to be about unless the user says otherwise. */
+const PERSONAL: Domain = "notes";
+
+/** A message that has been sent and is not part of the stored conversation yet. */
+interface Turn {
+  request: ChatRequest;
+  answer: string;
+  start?: TurnStart;
+  question?: ConsentQuestion;
+}
+
+export function Chat({ active }: { active: boolean }) {
+  const threads = useResource(api.threads);
+  // For the name of the cloud model, which tells cloud answers from local ones.
+  const pulse = useResource(api.pulse);
+  const [thread, setThread] = useState<Thread>();
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [turn, setTurn] = useState<Turn>();
+  const [error, setError] = useState<string>();
+
+  const [draft, setDraft] = useState("");
+  const [domain, setDomain] = useState<Domain>(PERSONAL);
+  const [target, setTarget] = useState<RouteTarget>("auto");
+  const [useMemory, setUseMemory] = useState(false);
+
+  // Stands for what is on screen. Anything that belongs to an earlier one is dropped on arrival.
+  const shown = useRef(new AbortController());
+  useEffect(() => {
+    shown.current = new AbortController();
+    return () => shown.current.abort();
+  }, []);
+
+  function leave(): AbortSignal {
+    shown.current.abort();
+    shown.current = new AbortController();
+    setTurn(undefined);
+    setError(undefined);
+    return shown.current.signal;
+  }
+
+  function startClean() {
+    leave();
+    setThread(undefined);
+    setMessages([]);
+  }
+
+  async function openThread(next: Thread) {
+    const signal = leave();
+    setThread(next);
+    setMessages([]);
+    await refresh(next.id, signal);
+  }
+
+  async function refresh(id: string, signal: AbortSignal): Promise<Message[]> {
+    try {
+      const loaded = await api.messages(id);
+      if (signal.aborted) return [];
+      setThread(loaded.thread);
+      setMessages(loaded.messages);
+      return loaded.messages;
+    } catch (cause) {
+      if (!signal.aborted) setError(errorMessage(cause));
+      return [];
+    }
+  }
+
+  /** Puts a message that was not stored back into the composer. */
+  function takeBack(request: ChatRequest) {
+    setTurn(undefined);
+    setDraft(request.message);
+    setDomain(request.domains[0] ?? PERSONAL);
+  }
+
+  async function submit() {
+    const text = draft.trim();
+    if (!text || turn) return;
+    const signal = shown.current.signal;
+    const request: ChatRequest = {
+      thread_id: thread?.id ?? "",
+      message: text,
+      domains: [domain],
+      target: thread?.locked_local ? "force_local" : target,
+      use_memory: useMemory,
+    };
+    setDraft("");
+    // A choice like "Public" is about one message and must not cover the next one by accident.
+    setDomain(PERSONAL);
+    setError(undefined);
+    setTurn({ request, answer: "" });
+    if (!thread) {
+      try {
+        const created = await api.createThread(text.replace(/\s+/g, " ").slice(0, 60));
+        if (signal.aborted) return;
+        request.thread_id = created.id;
+        setThread(created);
+      } catch (cause) {
+        if (signal.aborted) return;
+        setError(errorMessage(cause));
+        takeBack(request);
+        return;
+      }
+    }
+    await run(request);
+  }
+
+  async function run(request: ChatRequest) {
+    const signal = shown.current.signal;
+    let failure: string | undefined;
+    setError(undefined);
+    setTurn({ request, answer: "" });
+    try {
+      for await (const event of streamChat(request, signal)) {
+        if (signal.aborted) return;
+        switch (event.type) {
+          case "start":
+            setTurn((current) => current && { ...current, start: event.data });
+            break;
+          case "delta":
+            setTurn(
+              (current) => current && { ...current, answer: current.answer + event.data.text },
+            );
+            break;
+          case "consent_required":
+            setTurn({ request, answer: "", question: event.data });
+            void threads.reload();
+            return;
+          case "error":
+            failure = event.data.message;
+            break;
+          case "done":
+            break;
+        }
+      }
+    } catch (cause) {
+      if (signal.aborted) return;
+      failure = cause instanceof ApiError ? cause.message : "The connection to the daemon was lost.";
+    }
+    const stored = await refresh(request.thread_id, signal);
+    if (signal.aborted) return;
+    setTurn(undefined);
+    void threads.reload();
+    if (failure) {
+      setError(failure);
+      // Some refusals come before anything is stored. Then the text goes back for another try.
+      const last = stored.findLast((message) => message.role === "user");
+      if (last?.content !== request.message) takeBack(request);
+    }
+  }
+
+  async function stop(id: string) {
+    const signal = leave();
+    // Gives the daemon a moment to notice and to store what was written so far.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await refresh(id, signal);
+    void threads.reload();
+  }
+
+  function answerConsent({ request, question }: Turn, allow: boolean) {
+    void run(
+      allow
+        ? { ...request, consent_token: question?.consent_token }
+        : { ...request, consent_token: undefined, target: "force_local" },
+    );
+  }
+
+  const cloudModel = pulse.data?.cloud_model ?? null;
+  const lastModel = messages.findLast((message) => message.role === "assistant")?.model_used;
+
+  return (
+    <div className="flex h-full flex-col md:flex-row">
+      <aside className="flex shrink-0 items-center gap-2 border-b border-line p-3 md:w-60 md:flex-col md:items-stretch md:border-r md:border-b-0">
+        <Button onClick={startClean}>
+          <Plus aria-hidden className="size-4" />
+          New clean chat
+        </Button>
+        <Select
+          aria-label="Chats"
+          className="grow md:hidden"
+          value={thread?.id ?? ""}
+          onChange={(event) => {
+            const next = threads.data?.find((item) => item.id === event.target.value);
+            if (next) void openThread(next);
+          }}
+        >
+          <option value="" disabled>
+            New chat
+          </option>
+          {threads.data?.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.locked_local ? `${item.title} (locked local)` : item.title}
+            </option>
+          ))}
+        </Select>
+        <ul aria-label="Chats" className="hidden min-h-0 flex-col gap-0.5 overflow-y-auto md:flex">
+          {threads.data?.map((item) => (
+            <li key={item.id}>
+              <button
+                type="button"
+                aria-current={item.id === thread?.id ? "true" : undefined}
+                onClick={() => void openThread(item)}
+                className="flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-muted transition-colors hover:bg-raised hover:text-text aria-[current]:bg-raised aria-[current]:text-text"
+              >
+                <span className="min-w-0 grow truncate">{item.title}</span>
+                {item.locked_local && (
+                  <Lock
+                    role="img"
+                    aria-label="Locked to this machine"
+                    className="size-3.5 shrink-0 text-local"
+                  />
+                )}
+              </button>
+            </li>
+          ))}
+        </ul>
+        <ErrorNote>{threads.error}</ErrorNote>
+      </aside>
+
+      <section aria-label="Conversation" className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <header className="flex min-h-13 items-center justify-between gap-3 border-b border-line px-4 py-2">
+          <h1 className="min-w-0 truncate font-medium">{thread?.title ?? "New chat"}</h1>
+          <PrivacyPill
+            locked={turn?.start?.locked_local || thread?.locked_local || false}
+            start={turn?.start}
+            lastModel={lastModel}
+            cloudModel={cloudModel}
+            target={target}
+          />
+        </header>
+
+        <Transcript active={active} length={messages.length + (turn ? 1 + turn.answer.length : 0)}>
+          {messages.length === 0 && !turn && !error && (
+            <div className="m-auto max-w-sm text-center text-muted">
+              <p className="text-base font-medium text-text">What is on your mind?</p>
+              <p className="mt-1">
+                {cloudModel
+                  ? "Personal topics stay on this machine unless you allow otherwise."
+                  : "No cloud model is configured, so everything stays on this machine."}
+              </p>
+            </div>
+          )}
+          {messages.map((message) => (
+            <Bubble key={message.id} mine={message.role === "user"} note={message.model_used}>
+              {message.content}
+            </Bubble>
+          ))}
+          {turn && (
+            <>
+              <Bubble mine>{turn.request.message}</Bubble>
+              {turn.question ? (
+                <ConsentCard
+                  question={turn.question}
+                  onAnswer={(allow) => answerConsent(turn, allow)}
+                  onCancel={() => takeBack(turn.request)}
+                />
+              ) : (
+                <Bubble note={turn.start?.model}>
+                  {turn.answer || (
+                    <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
+                  )}
+                </Bubble>
+              )}
+            </>
+          )}
+          <ErrorNote>{error}</ErrorNote>
+        </Transcript>
+
+        <Composer
+          draft={draft}
+          onDraft={setDraft}
+          onSubmit={() => void submit()}
+          onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}
+          waiting={Boolean(turn)}
+        >
+          <DomainSelect label="What this message is about" value={domain} onChange={setDomain} />
+          <Select
+            aria-label="Model"
+            title={thread?.locked_local ? "This chat contains local-only data." : undefined}
+            value={thread?.locked_local ? "force_local" : target}
+            disabled={thread?.locked_local}
+            onChange={(event) => setTarget(event.target.value as RouteTarget)}
+          >
+            <option value="auto">Auto</option>
+            <option value="force_local">Local model</option>
+            <option value="force_cloud" disabled={!cloudModel}>
+              Cloud model
+            </option>
+          </Select>
+          <label className="flex items-center gap-2 text-muted">
+            <input
+              type="checkbox"
+              className="size-4 accent-local"
+              checked={useMemory}
+              onChange={(event) => setUseMemory(event.target.checked)}
+            />
+            Use memories
+          </label>
+        </Composer>
+      </section>
+    </div>
+  );
+}
+
+/** Says where this conversation is processed, as decided by the daemon. */
+function PrivacyPill({
+  locked,
+  start,
+  lastModel,
+  cloudModel,
+  target,
+}: {
+  locked: boolean;
+  start?: TurnStart;
+  lastModel?: string | null;
+  cloudModel: string | null;
+  target: RouteTarget;
+}) {
+  const model = start?.model ?? lastModel;
+  const cloud = start ? start.backend === "cloud" : Boolean(lastModel) && lastModel === cloudModel;
+  let pill: ReactNode;
+  if (locked) {
+    pill = (
+      <Badge tone="local">
+        <Lock aria-hidden className="size-3.5" />
+        Local
+        <span className="font-normal">Privacy locked</span>
+      </Badge>
+    );
+  } else if (!model) {
+    // Nothing has been decided yet.
+    const local = target === "force_local" || !cloudModel;
+    pill = <Badge tone={local ? "local" : "neutral"}>{local ? "Local" : "Local or cloud"}</Badge>;
+  } else {
+    const Icon = cloud ? Cloud : HardDrive;
+    pill = (
+      <Badge tone={cloud ? "cloud" : "local"}>
+        <Icon aria-hidden className="size-3.5" />
+        {cloud ? "Cloud" : "Local"}
+        <span className="max-w-40 truncate font-normal max-sm:hidden">{model}</span>
+      </Badge>
+    );
+  }
+  return (
+    <span role="status" className="shrink-0">
+      {pill}
+    </span>
+  );
+}
+
+/** Scrolls along with new text unless the user has scrolled up. */
+function Transcript({
+  active,
+  length,
+  children,
+}: {
+  active: boolean;
+  length: number;
+  children: ReactNode;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  useEffect(() => {
+    if (following.current) box.current?.scrollTo({ top: box.current.scrollHeight });
+  }, [active, length]);
+  return (
+    <div
+      ref={box}
+      onScroll={({ currentTarget: el }) => {
+        following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+      }}
+      className="min-h-0 flex-1 overflow-y-auto"
+    >
+      <div className="mx-auto flex min-h-full max-w-3xl flex-col gap-5 px-4 py-6">{children}</div>
+    </div>
+  );
+}
+
+function Bubble({
+  mine = false,
+  note,
+  children,
+}: {
+  mine?: boolean;
+  note?: string | null;
+  children: ReactNode;
+}) {
+  return (
+    <article className={mine ? "max-w-[85%] self-end rounded-2xl bg-raised px-4 py-2.5" : ""}>
+      <div className="text-[0.9375rem] leading-relaxed whitespace-pre-wrap wrap-anywhere">
+        {children}
+      </div>
+      {!mine && note && <p className="mt-1.5 font-mono text-xs text-muted">{note}</p>}
+    </article>
+  );
+}
+
+function ConsentCard({
+  question,
+  onAnswer,
+  onCancel,
+}: {
+  question: ConsentQuestion;
+  onAnswer: (allow: boolean) => void;
+  onCancel: () => void;
+}) {
+  const left = useSecondsLeft(question.expires_at);
+  const cost = question.est_cost_usd < 0.001 ? "<$0.001" : `~$${question.est_cost_usd.toFixed(3)}`;
+  return (
+    <section
+      aria-label="Permission to use the cloud"
+      className="flex flex-col gap-3 rounded-xl border border-ask/50 bg-panel p-4"
+    >
+      <div>
+        <h2 className="font-semibold">
+          Send this conversation to {question.cloud_model ?? "the cloud model"}?
+        </h2>
+        <p className="mt-1 text-muted">
+          It touches{" "}
+          <strong className="font-medium text-text">
+            {question.domains.map((domain) => domainLabel[domain]).join(", ")}
+          </strong>
+          , which your settings keep here unless you agree. Nothing has been sent yet.
+        </p>
+        {question.trust === "untrusted_external" && (
+          <p className="mt-1 text-ask">It also contains text from external sources.</p>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button look="primary" onClick={() => onAnswer(false)}>
+          <HardDrive aria-hidden className="size-4" />
+          Keep local
+        </Button>
+        <Button disabled={left === 0} onClick={() => onAnswer(true)}>
+          <Cloud aria-hidden className="size-4 text-cloud" />
+          Allow cloud once ({cost})
+        </Button>
+        <Button look="ghost" onClick={onCancel}>
+          Edit message
+        </Button>
+      </div>
+      {left === 0 && (
+        <p className="text-muted">This question has expired. Edit the message to ask again.</p>
+      )}
+    </section>
+  );
+}
+
+function Composer({
+  draft,
+  onDraft,
+  onSubmit,
+  onStop,
+  waiting,
+  children,
+}: {
+  draft: string;
+  onDraft: (draft: string) => void;
+  onSubmit: () => void;
+  onStop?: () => void;
+  waiting: boolean;
+  children: ReactNode;
+}) {
+  function onKeyDown(event: KeyboardEvent) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      onSubmit();
+    }
+  }
+  return (
+    <form
+      className="mx-auto w-full max-w-3xl px-4 pb-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSubmit();
+      }}
+    >
+      <div className="rounded-2xl border border-line bg-panel p-2 focus-within:border-muted">
+        <textarea
+          aria-label="Message"
+          placeholder="Write a message"
+          rows={2}
+          className="field-sizing-content max-h-48 w-full resize-none bg-transparent px-2 py-1.5 text-[0.9375rem] outline-none placeholder:text-muted"
+          value={draft}
+          onChange={(event) => onDraft(event.target.value)}
+          onKeyDown={onKeyDown}
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          {children}
+          {onStop ? (
+            <Button key="stop" aria-label="Stop" className="ml-auto" onClick={onStop}>
+              <Square aria-hidden className="size-4" />
+            </Button>
+          ) : (
+            <Button
+              key="send"
+              type="submit"
+              look="primary"
+              aria-label="Send"
+              className="ml-auto"
+              disabled={waiting || !draft.trim()}
+            >
+              <ArrowUp aria-hidden className="size-4" />
+            </Button>
+          )}
+        </div>
+      </div>
+    </form>
+  );
+}

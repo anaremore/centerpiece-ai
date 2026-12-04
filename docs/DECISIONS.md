@@ -43,3 +43,7 @@ Short, durable records of *why* core bets were made so future agents and contrib
 ## ADR-010: Centralized One-Command Rebranding (`brand.toml`)
 - **Decision:** Drive all product display names, slugs, binary names, env prefixes, and bundle IDs from root `brand.toml` via `core-types/build.rs`, `/api/v1/brand`, and `scripts/rename.sh`, using neutral internal crate names (`core-*`).
 - **Why:** Allows effortless renaming from the working title "Centerpiece" at any time without refactoring business logic.
+
+## ADR-011: Consent Is a Server-Held Request, Not a Client-Held Grant
+- **Decision:** When the router asks for consent, `core-api` stores the complete request (message, retrieved memories, domains, trust level) and gives the client an opaque 256-bit token. Redeeming the token runs the stored request with a grant for exactly the domains and trust level the user was asked about, in that thread. Any attempt uses the token up. `CloudConsentGrant` stays non-`Deserialize`, which `core-api` checks at compile time.
+- **Why:** If the client sent the grant or the context back, a bug or injected script could widen it. Keeping the request also means that memories retrieved after the question cannot slip into what the user approved. The router still applies the live policy, so a domain that became `LocalOnly` in the meantime stays local.

@@ -1,0 +1,148 @@
+//! HTTP/SSE API of the daemon plus the embedded web app.
+//!
+//! Every request must carry a `Host` this daemon answers to, which defeats DNS rebinding. Every
+//! `/api/*` request must also be same-origin, and all but `/api/v1/health` and `/api/v1/brand` need
+//! the bearer token. See [`AccessPolicy`].
+#![forbid(unsafe_code)]
+
+mod assets;
+mod auth;
+mod chat;
+mod consent;
+mod devices;
+mod error;
+mod records;
+
+use std::sync::Arc;
+
+use axum::{
+    extract::DefaultBodyLimit,
+    middleware,
+    routing::{get, post},
+    Router,
+};
+use core_router::ModelRouter;
+use core_store::SqliteStore;
+use core_types::CloudConsentGrant;
+use tokio::sync::Mutex;
+
+pub use assets::CONTENT_SECURITY_POLICY;
+pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
+pub use consent::CONSENT_TTL_SECS;
+pub use devices::{routing_secret_key, DeviceService, DeviceServiceError, PairingConfig};
+pub use records::load_policy;
+
+use consent::ConsentStore;
+use error::ApiError;
+
+/// Largest accepted request body.
+const MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// Everything the handlers share.
+#[derive(Clone)]
+pub struct AppState {
+    store: Arc<SqliteStore>,
+    router: Arc<ModelRouter>,
+    devices: Arc<DeviceService>,
+    access: Arc<AccessPolicy>,
+    cloud_model: Option<String>,
+    consents: Arc<ConsentStore>,
+    /// Keeps the stored and the live privacy policy in the same order.
+    policy_write: Arc<Mutex<()>>,
+}
+
+impl AppState {
+    /// `cloud_model` is the configured cloud model, shown to the user before they consent to it.
+    pub fn new(
+        store: Arc<SqliteStore>,
+        router: Arc<ModelRouter>,
+        devices: Arc<DeviceService>,
+        access: AccessPolicy,
+        cloud_model: Option<String>,
+    ) -> Self {
+        Self {
+            store,
+            router,
+            devices,
+            access: Arc::new(access),
+            cloud_model,
+            consents: Arc::default(),
+            policy_write: Arc::default(),
+        }
+    }
+}
+
+/// Builds the complete application: API, access guards and web app.
+pub fn app(state: AppState) -> Router {
+    let private = Router::new()
+        .route("/pulse", get(records::pulse))
+        .route(
+            "/threads",
+            get(records::list_threads).post(records::create_thread),
+        )
+        .route("/threads/:id/messages", get(records::list_messages))
+        .route("/chat", post(chat::chat))
+        .route(
+            "/tasks",
+            get(records::list_tasks).post(records::create_task),
+        )
+        .route("/tasks/:id/status", post(records::set_task_status))
+        .route(
+            "/memory",
+            get(records::search_memory).post(records::create_memory),
+        )
+        .route(
+            "/privacy/policy",
+            get(records::get_policy).put(records::put_policy),
+        )
+        .route("/audit", get(records::list_audit))
+        .route("/devices", get(devices::list))
+        .route("/devices/pair/qr", post(devices::pair_qr))
+        .route("/devices/pair/pin", post(devices::pair_pin))
+        .route("/devices/:id/revoke", post(devices::revoke))
+        .route("/devices/revoke-all", post(devices::revoke_all))
+        // Unknown paths are behind the token too, so the API surface cannot be probed without it.
+        .fallback(|| async { ApiError::not_found("endpoint") })
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_bearer,
+        ));
+    let api = Router::new()
+        .route("/v1/health", get(records::health))
+        .route("/v1/brand", get(records::brand))
+        .nest("/v1", private)
+        .fallback(|| async { ApiError::not_found("endpoint") })
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_same_origin,
+        ));
+    Router::new()
+        .nest("/api", api)
+        .fallback(assets::serve)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_known_host,
+        ))
+        .layer(middleware::map_response(assets::security_headers))
+        .with_state(state)
+}
+
+/// Runs a state change to its end even if the client hangs up and the handler is dropped.
+async fn to_completion<T: Send + 'static>(
+    change: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(change)
+        .await
+        .unwrap_or_else(|_| Err(ApiError::internal("state change panicked")))
+}
+
+// `CloudConsentGrant` must never be built from client input; `consent` is the only place that makes
+// one. If it ever becomes `Deserialize`, these two impls collide and this crate stops compiling.
+trait NotDeserialize<Marker> {
+    const OK: () = ();
+}
+struct IsDeserialize;
+impl<T> NotDeserialize<()> for T {}
+impl<T: serde::de::DeserializeOwned> NotDeserialize<IsDeserialize> for T {}
+const _: () = <CloudConsentGrant as NotDeserialize<_>>::OK;

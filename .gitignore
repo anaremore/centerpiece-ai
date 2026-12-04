@@ -1,4 +1,6 @@
 /target
+/apps/web/node_modules
+/apps/web/dist
 /apps/client/node_modules
 /apps/client/dist
 /apps/client/src-tauri/target
