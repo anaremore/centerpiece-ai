@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -22,8 +22,15 @@ use axum::{
 use chrono::{DateTime, Utc};
 use core_api::{
     routing_secret_key,
-    rpc::{Frame, Kind, RequestHead, ResponseHead, MAX_CHUNK_LEN, MAX_CONCURRENT_REQUESTS},
-    AccessPolicy, AppState, DeviceService, DeviceServiceError, PairingConfig, RelayClient,
+    rpc::{
+        Frame, Kind, RequestHead, ResponseHead, MAX_CHUNK_LEN, MAX_CONCURRENT_MEMOS,
+        MAX_CONCURRENT_REQUESTS,
+    },
+    AccessPolicy, AppState, AudioMemoService, DeviceService, DeviceServiceError, PairingConfig,
+    RelayClient, MAX_ADMITTED_MEMOS, MAX_AUDIO_MEMO_BYTES,
+};
+use core_audio::{
+    AsrEngine, AudioPipelineConfig, AudioResult, EnergyVad, FixtureAsrEngine, TranscriptResult,
 };
 use core_e2ee::{
     ClientHandshake, Error, Event, Identity, ManualCode, PairedDaemon, QrInvite, RoomId, Session,
@@ -33,7 +40,10 @@ use core_mcp::{
     McpToolCall, McpToolOutput, ToolDescriptor,
 };
 use core_router::{LocalProviderConfig, ModelRouter, RouterConfig};
-use core_store::{DeviceStore, MemoryStore, SecretVaultStore, SqliteStore, StoreKey};
+use core_store::{
+    AuditFilter, AuditStore, DeviceStore, MemoryStore, RawCaptureFilter, RawCaptureStore,
+    SecretVaultStore, SqliteStore, StoreKey,
+};
 use core_types::{
     DomainTag, MemoryEntry, PrivacyPolicy, PrivacyPreset, TaintedContext, TrustTaint,
 };
@@ -94,7 +104,32 @@ impl Daemon {
         (Self::on_store(store, relay_url, time).await, dir)
     }
 
+    /// With `asr` as the local speech-to-text engine. Also returns the memo service, to watch it.
+    async fn start_with_asr<A: AsrEngine + 'static>(
+        relay_url: &str,
+        asr: Arc<A>,
+    ) -> (Self, TempDir, AudioMemoService) {
+        let dir = TempDir::new().expect("tempdir");
+        let key = StoreKey::from_bytes([7; 32]);
+        let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
+        let time = Time(Arc::new(AtomicI64::new(START + 600)));
+        let audio = memo_service(asr, &store);
+        let daemon = Self::on_store_with(store, relay_url, time, audio.clone()).await;
+        (daemon, dir, audio)
+    }
+
     async fn on_store(store: Arc<SqliteStore>, relay_url: &str, time: Time) -> Self {
+        let asr = Arc::new(FixtureAsrEngine::fixed(MEMO_TRANSCRIPT));
+        let audio = memo_service(asr, &store);
+        Self::on_store_with(store, relay_url, time, audio).await
+    }
+
+    async fn on_store_with(
+        store: Arc<SqliteStore>,
+        relay_url: &str,
+        time: Time,
+        audio: AudioMemoService,
+    ) -> Self {
         let config = RouterConfig {
             local: LocalProviderConfig {
                 base_url: mock_llm().await,
@@ -128,7 +163,8 @@ impl Daemon {
             Arc::new(devices),
             AccessPolicy::new(TOKEN, addr).expect("token"),
             None,
-        );
+        )
+        .with_audio(audio);
         let relay_client = RelayClient::spawn(state.clone());
         let mcp = state.mcp().clone();
         assert!(relay_client.is_some());
@@ -190,6 +226,17 @@ impl Daemon {
         let client = self.relay_client.take().expect("running");
         client.shutdown().await;
     }
+}
+
+fn memo_service<A: AsrEngine + 'static>(asr: Arc<A>, store: &Arc<SqliteStore>) -> AudioMemoService {
+    AudioMemoService::new(
+        AudioPipelineConfig::default(),
+        EnergyVad::default(),
+        asr,
+        Arc::clone(store) as _,
+        None,
+    )
+    .expect("audio")
 }
 
 async fn mock_llm() -> String {
@@ -338,15 +385,36 @@ impl Remote {
     }
 
     async fn begin(&mut self, method: &str, path: &str) -> u32 {
-        let id = self.next_id;
-        self.next_id += 1;
         let head = RequestHead {
             method: method.to_owned(),
             path: path.to_owned(),
+            ..RequestHead::default()
         };
-        let head = serde_json::to_vec(&head).expect("JSON");
+        self.begin_with(&head).await
+    }
+
+    async fn begin_with(&mut self, head: &RequestHead) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let head = serde_json::to_vec(head).expect("JSON");
         self.send(&Frame::new(Kind::Head, id, &head).encode()).await;
         id
+    }
+
+    /// Sends a whole request with `head`, without waiting for the answer.
+    async fn send_whole(&mut self, head: &RequestHead, body: &[u8]) -> u32 {
+        let id = self.begin_with(head).await;
+        for chunk in body.chunks(MAX_CHUNK_LEN) {
+            self.send(&Frame::new(Kind::Body, id, chunk).encode()).await;
+        }
+        self.send(&Frame::new(Kind::End, id, &[]).encode()).await;
+        id
+    }
+
+    /// Sends a whole request with `head` and waits for its answer.
+    async fn upload(&mut self, head: &RequestHead, body: &[u8]) -> Answer {
+        let id = self.send_whole(head, body).await;
+        self.answers(1).await.remove(&id).expect("answer")
     }
 
     async fn start(&mut self, method: &str, path: &str, body: &[u8]) -> u32 {
@@ -1182,4 +1250,250 @@ async fn a_device_can_approve_and_execute_a_waiting_call() {
     for outcome in ["approved", "executed", "refused"] {
         assert!(actors.iter().any(|(_, o)| o == outcome), "{outcome}");
     }
+}
+
+const MEMO_TRANSCRIPT: &str = "pick up the dry cleaning on thursday";
+
+/// 16 kHz mono 16-bit WAV of `secs` seconds of a 330 Hz tone.
+fn wav_memo(secs: f32) -> Vec<u8> {
+    let frames = (secs * 16_000.0) as usize;
+    let data_len = (frames * 2) as u32;
+    let mut out = Vec::with_capacity(44 + frames * 2);
+    out.extend(b"RIFF");
+    out.extend((36 + data_len).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16_u32.to_le_bytes());
+    out.extend(1_u16.to_le_bytes());
+    out.extend(1_u16.to_le_bytes());
+    out.extend(16_000_u32.to_le_bytes());
+    out.extend(32_000_u32.to_le_bytes());
+    out.extend(2_u16.to_le_bytes());
+    out.extend(16_u16.to_le_bytes());
+    out.extend(b"data");
+    out.extend(data_len.to_le_bytes());
+    for i in 0..frames {
+        let t = i as f32 / 16_000.0;
+        let sample = ((2.0 * std::f32::consts::PI * 330.0 * t).sin() * 11_000.0) as i16;
+        out.extend(sample.to_le_bytes());
+    }
+    out
+}
+
+fn memo_head(content_type: &str, audio_source: Option<&str>) -> RequestHead {
+    RequestHead {
+        method: "POST".to_owned(),
+        path: "/api/v1/audio/memo".to_owned(),
+        content_type: Some(content_type.to_owned()),
+        audio_source: audio_source.map(str::to_owned),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_uploads_a_voice_memo_but_json_bodies_stay_small() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (_, mut remote) = daemon.pair().await;
+    let device = daemon.device_id().await;
+
+    // About 400 KiB: over the 256 KiB limit of JSON requests.
+    let memo = wav_memo(12.8);
+    assert!(memo.len() > 256 * 1024);
+    let answer = remote
+        .upload(&memo_head("audio/wav", Some("user_mic")), &memo)
+        .await;
+    assert_eq!(
+        answer.status(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let result = answer.json();
+    assert_eq!(result["decoded_duration_ms"], 12_800);
+    let ids = result["capture_ids"].as_array().expect("ids").clone();
+    assert!(!ids.is_empty());
+    assert!(result["transcript"]
+        .as_str()
+        .expect("transcript")
+        .contains("dry cleaning"));
+
+    let captures = daemon
+        .store
+        .list_raw_captures(&RawCaptureFilter::default())
+        .await
+        .expect("captures");
+    assert_eq!(captures.len(), ids.len());
+    assert!(captures
+        .iter()
+        .all(|c| c.domain == DomainTag::Audio && c.trust == TrustTaint::TrustedUser));
+
+    let events = daemon
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    let event = events
+        .iter()
+        .find(|event| event.event_type == "audio_memo")
+        .expect("audio_memo event");
+    assert_eq!(event.actor, format!("device:{device}"));
+    assert_eq!(event.outcome, "ingested");
+    assert!(!event.detail_json.contains("dry cleaning"));
+
+    // Every other route keeps the 256 KiB limit, even for the same device right after.
+    let huge = json!({ "title": "y".repeat(300 * 1024) });
+    let answer = remote.request("POST", "/api/v1/tasks", huge).await;
+    assert_eq!(answer.status(), 413);
+    // Audio headers are refused anywhere but the memo route.
+    let smuggled = RequestHead {
+        path: "/api/v1/tasks".to_owned(),
+        ..memo_head("audio/wav", None)
+    };
+    let answer = remote.upload(&smuggled, &wav_memo(0.5)).await;
+    assert_eq!(answer.status(), 400);
+    // A memo without its content type is not taken for JSON or audio.
+    let untyped = RequestHead {
+        content_type: None,
+        ..memo_head("audio/wav", None)
+    };
+    let answer = remote.upload(&untyped, &wav_memo(0.5)).await;
+    assert_eq!(answer.status(), 415);
+    let answer = remote
+        .upload(
+            &memo_head("audio/wav", Some("system_loopback")),
+            &wav_memo(0.5),
+        )
+        .await;
+    assert_eq!(answer.status(), 400);
+
+    // Memos have their own, larger limit.
+    let mut oversized = wav_memo(1.0);
+    oversized.resize(MAX_AUDIO_MEMO_BYTES + 1, 0);
+    let answer = remote
+        .upload(&memo_head("audio/wav", None), &oversized)
+        .await;
+    assert_eq!(answer.status(), 413);
+
+    // Few memo uploads may be open at once, as each may buffer 2 MiB.
+    for _ in 0..MAX_CONCURRENT_MEMOS {
+        remote.begin_with(&memo_head("audio/wav", None)).await;
+    }
+    let answer = remote
+        .upload(&memo_head("audio/wav", None), &wav_memo(0.5))
+        .await;
+    assert_eq!(answer.status(), 429);
+    // Other requests are not held up by them.
+    remote.get("/api/v1/brand").await;
+}
+
+/// Speech-to-text that holds every transcription until it is opened.
+#[derive(Default)]
+struct GatedAsr {
+    calls: AtomicUsize,
+    open: Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl GatedAsr {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn open(&self) {
+        *self.open.lock().expect("gate") = true;
+        self.opened.notify_all();
+    }
+}
+
+impl AsrEngine for GatedAsr {
+    fn transcribe(&self, pcm_16k: &[f32]) -> AudioResult<TranscriptResult> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let open = self.open.lock().expect("gate");
+        let _open = self
+            .opened
+            // Outlasts every wait in the tests, so a regression cannot pass by the gate timing out.
+            .wait_timeout_while(open, 6 * PATIENCE, |open| !*open)
+            .expect("gate");
+        Ok(TranscriptResult {
+            text: MEMO_TRANSCRIPT.to_owned(),
+            language: None,
+            confidence: Some(0.9),
+            duration_ms: (pcm_16k.len() / 16) as u64,
+        })
+    }
+
+    fn model_name(&self) -> &str {
+        "gated"
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_memos_are_dropped_before_transcription_and_admission_is_bounded() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let asr = Arc::new(GatedAsr::default());
+    let (daemon, _dir, audio) = Daemon::start_with_asr(&relay.ws_url(), Arc::clone(&asr)).await;
+    let (_, mut remote) = daemon.pair().await;
+    let memo = wav_memo(2.0);
+
+    // A is being transcribed and holds the engine.
+    let a = remote
+        .send_whole(&memo_head("audio/wav", None), &memo)
+        .await;
+    eventually("memo A is transcribed", || asr.calls() == 1).await;
+    // B is complete and waits for its turn.
+    let b = remote
+        .send_whole(&memo_head("audio/wav", None), &memo)
+        .await;
+    eventually("memo B is admitted", || {
+        audio.memos_admitted() == MAX_ADMITTED_MEMOS
+    })
+    .await;
+
+    // Daemon-wide, nothing more is admitted, from any client.
+    let local_memo = |body: Vec<u8>| {
+        daemon
+            .http
+            .post(format!("http://{}/api/v1/audio/memo", daemon.addr))
+            .bearer_auth(TOKEN)
+            .header("content-type", "audio/wav")
+            .body(body)
+            .send()
+    };
+    let refused = local_memo(wav_memo(0.01)).await.expect("response");
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // The device cancels B while it waits: it is dropped and frees its place at once.
+    remote.send(&Frame::new(Kind::Reset, b, &[]).encode()).await;
+    eventually("memo B is dropped", || audio.memos_admitted() == 1).await;
+
+    // So another memo is admitted, and waits behind A.
+    let later = tokio::spawn(local_memo(memo.clone()));
+    eventually("a later memo is admitted", || audio.memos_admitted() == 2).await;
+    assert_eq!(asr.calls(), 1);
+
+    asr.open();
+    let answers = remote.answers(1).await;
+    assert_eq!(answers[&a].status(), 200);
+    assert!(!answers.contains_key(&b));
+    let later = later.await.expect("task").expect("response");
+    assert_eq!(later.status(), StatusCode::OK);
+    eventually("all memos are done", || audio.memos_admitted() == 0).await;
+
+    // B was never transcribed or stored.
+    assert_eq!(asr.calls(), 2);
+    let captures = daemon
+        .store
+        .list_raw_captures(&RawCaptureFilter::default())
+        .await
+        .expect("captures");
+    assert_eq!(captures.len(), 2);
+    let events = daemon
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    let memos = events
+        .iter()
+        .filter(|e| e.event_type == "audio_memo")
+        .count();
+    assert_eq!(memos, 2);
 }

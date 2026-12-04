@@ -5,14 +5,9 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3` 2-Lane Voice Memo)
+## Active Now
 
-### Issue #7b — 2-Lane Voice Memo Ingest (`crates/core-audio` + `crates/core-api`)
-- **Risk Tier:** **B** (RAM-only voice memo decode, chunked E2EE upload, `core-audio` wiring)
-- **Status:** `in-review` (Implemented by Claude 2 Opus at `6042116`; Tier B cross-provider review running on Gemini 4 Carbon high)
-- **Scope:**
-  - Add `POST /api/v1/audio/memo` accepting bounded voice memo uploads (decoded strictly in RAM into `EphemeralPcmBuffer` → `AudioPipeline`, zero disk writes, returning cleaned transcript summary + `RawCapture` IDs) and extend `rpc.rs` so paired phones can upload memos cleanly over E2EE relay.
-  - Keep quick phone dictation zero-compute via OS keyboard dictation into standard chat/capture routes.
+*(All `v0.1`, `v0.2`, and `v0.3` issues are merged and green on `main`. Ready for live dogfooding + next roadmap audit.)*
 
 ---
 
@@ -28,7 +23,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Completed (`v0.1`, `v0.2` & `v0.3` Core — 11 Crates, 450+ Tests Green)
+## Completed (`v0.1`, `v0.2` & `v0.3` — 11 Crates, 475 Tests Green)
 
 | Issue | Milestone | Tier | Commit | Summary |
 |---|---|---|---|---|
@@ -47,4 +42,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#8** | `v0.3` | A | `16ea0fd` | Privacy Presets (`OpenDefault` / `BalancedAsk` / `StrictLocal`, `tightened_to_strict_local`) + zero-dep linear-time Hard-PII & Secret Scrubber at every cloud sink |
 | **#7** | `v0.3` | A | `d468e74` | Live `centerpieced` & `core-api` wiring: Subscription CLI boot, `POST /api/v1/ingest/:slug`, remote `strict-local`, `/schedules`, 1-tap `/approvals` + `/mcp/tools`, background loops |
 | **#7c** | `v0.3` | B | `1fddb4e` | Thin `v0.3` dogfood controls in `apps/web` (1-tap Approvals + inline consent, Schedules, Connected MCP Tools, Open/Strict Local presets, updated live-relay copy; `90.47 kB` gzip) |
-| **#6d** | `v0.3` | B | *(merged)* | Read-only async IMAP Mail Poller (`EXAMINE` + `BODY.PEEK`, `tokio-rustls` + loopback Proton Bridge opt-in, `Password`/`XOAuth2`, bounded `UID` windows & sparse-gap cursor advance) |
+| **#6d** | `v0.3` | B | `9465ada` | Read-only async IMAP Mail Poller (`EXAMINE` + `BODY.PEEK`, `tokio-rustls` + loopback Proton Bridge opt-in, `Password`/`XOAuth2`, bounded `UID` windows & sparse-gap cursor advance) |
+| **#7b** | `v0.3` | B | *(merged)* | 2-Lane Voice Memo Ingest (`POST /api/v1/audio/memo` loopback + E2EE RPC, pure-Rust WAV/PCM/Ogg framing, `<=2 MiB`/`<=10 min` RAM-only `Zeroizing` decode, `429` admission cap & cancel-safe queue) |

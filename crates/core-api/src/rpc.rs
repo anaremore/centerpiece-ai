@@ -15,7 +15,10 @@
 //! is being produced, which is how chat streams. Only an end means that a response is complete.
 //!
 //! The device numbers its requests in increasing order and never uses a number twice. A reset from the
-//! device cancels a request; parts of its answer may still arrive. Request bodies are always JSON.
+//! device cancels a request; parts of its answer may still arrive. Request bodies are JSON and at most
+//! 256 KiB, with one exception: a `POST` to [`AUDIO_MEMO_PATH`] carries a voice memo of up to
+//! [`MAX_AUDIO_MEMO_BYTES`], typed by [`RequestHead::content_type`] and attributed by
+//! [`RequestHead::audio_source`]. At most [`MAX_CONCURRENT_MEMOS`] of those may be open at once.
 //!
 //! Being inside a session is what authorises a request: the handshake proved which paired device it is
 //! from, and the session stops working when that device is revoked. Loopback checks (`Host`, `Origin`,
@@ -31,7 +34,7 @@ use std::{
 };
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes, HttpBody},
     http::{header, HeaderValue, Method, Request, StatusCode, Uri},
     response::{IntoResponse, Response},
     Router,
@@ -50,13 +53,15 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
 use tracing::debug;
+use zeroize::Zeroizing;
 
 use crate::{
+    audio::AUDIO_SOURCE_HEADER,
     auth::RemoteDevice,
     devices::device_uuid,
     error::ApiError,
     relay::{Ws, PING_EVERY, SILENCE_LIMIT},
-    MAX_BODY_BYTES,
+    AUDIO_MEMO_PATH, MAX_AUDIO_MEMO_BYTES, MAX_BODY_BYTES,
 };
 
 /// Largest payload of one message. Leaves ample room in a 64 KiB frame.
@@ -66,6 +71,10 @@ const _: () = assert!(PREFIX_LEN + MAX_CHUNK_LEN <= core_e2ee::MAX_PLAINTEXT_LEN
 
 /// Requests a device may have in progress at once. Further ones are answered with 429.
 pub const MAX_CONCURRENT_REQUESTS: usize = 16;
+/// Voice memo uploads a device may have in progress at once, each buffering up to
+/// [`MAX_AUDIO_MEMO_BYTES`]. Further ones are answered with 429.
+pub const MAX_CONCURRENT_MEMOS: usize = 2;
+const MAX_HEADER_VALUE_LEN: usize = 256;
 /// Answers being sent at once, refusals included. A device that exceeds this is disconnected.
 const MAX_ANSWERS: usize = 4 * MAX_CONCURRENT_REQUESTS;
 /// Messages waiting to be encrypted and sent. Producers wait when it is full.
@@ -134,13 +143,42 @@ impl<'a> Frame<'a> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestHead {
     /// `GET`, `POST` or `PUT`.
     pub method: String,
     /// Path below `/api/v1/`, with an optional query.
     pub path: String,
+    /// `Content-Type` of a voice memo. Only for `POST` [`AUDIO_MEMO_PATH`]; other bodies are JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// `X-Audio-Source` of a voice memo. Only for `POST` [`AUDIO_MEMO_PATH`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_source: Option<String>,
+}
+
+impl RequestHead {
+    /// Whether this is a voice memo upload, the one request allowed a large, non-JSON body.
+    fn is_memo(&self) -> bool {
+        self.method == "POST" && self.path == AUDIO_MEMO_PATH
+    }
+
+    /// Largest body this request may have.
+    fn body_limit(&self) -> usize {
+        if self.is_memo() {
+            MAX_AUDIO_MEMO_BYTES
+        } else {
+            MAX_BODY_BYTES
+        }
+    }
+}
+
+fn header_value(value: &str) -> Result<HeaderValue, ApiError> {
+    if value.len() > MAX_HEADER_VALUE_LEN {
+        return Err(ApiError::invalid("header value is too long"));
+    }
+    HeaderValue::from_str(value).map_err(|_| ApiError::invalid("malformed header value"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +191,13 @@ pub struct ResponseHead {
 ///
 /// The router matches paths literally. Escapes, dots and empty segments have no use in this API, so
 /// they are refused rather than relied on to be interpreted the same way everywhere.
-fn to_http(head: &RequestHead, body: Vec<u8>) -> Result<Request<Body>, ApiError> {
+fn to_http(head: &RequestHead, body: Zeroizing<Vec<u8>>) -> Result<Request<Body>, ApiError> {
+    let memo = head.is_memo();
+    if !memo && (head.content_type.is_some() || head.audio_source.is_some()) {
+        return Err(ApiError::invalid(
+            "content_type and audio_source are only for voice memos",
+        ));
+    }
     let method = match head.method.as_str() {
         "GET" => Method::GET,
         "POST" => Method::POST,
@@ -184,16 +228,61 @@ fn to_http(head: &RequestHead, body: Vec<u8>) -> Result<Request<Body>, ApiError>
         .parse()
         .map_err(|_| ApiError::not_found("endpoint"))?;
     let has_body = !body.is_empty();
-    let mut request = Request::new(Body::from(body));
+    let content_type = match &head.content_type {
+        Some(content_type) => Some(header_value(content_type)?),
+        None if has_body && !memo => Some(HeaderValue::from_static("application/json")),
+        None => None,
+    };
+    let audio_source = head.audio_source.as_deref().map(header_value).transpose()?;
+    let mut request = Request::new(Body::new(WipedBody(Some(body))));
     *request.method_mut() = method;
     *request.uri_mut() = uri;
-    if has_body {
-        request.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
+    if let Some(content_type) = content_type {
+        request
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type);
+    }
+    if let Some(audio_source) = audio_source {
+        request
+            .headers_mut()
+            .insert(AUDIO_SOURCE_HEADER, audio_source);
     }
     Ok(request)
+}
+
+/// A request body that is wiped if it is dropped unread, as when a request is refused, revoked or
+/// cancelled before its handler reads it. Once read, the bytes are handed on whole and without a
+/// copy, and the reader is responsible for them (see `audio::take_body`).
+struct WipedBody(Option<Zeroizing<Vec<u8>>>);
+
+impl HttpBody for WipedBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let frame = self
+            .0
+            .take()
+            .filter(|body| !body.is_empty())
+            .map(|mut body| {
+                Ok(http_body::Frame::data(Bytes::from(std::mem::take(
+                    &mut *body,
+                ))))
+            });
+        std::task::Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.as_ref().is_none_or(|body| body.is_empty())
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let len = self.0.as_ref().map_or(0, |body| body.len());
+        http_body::SizeHint::with_exact(len as u64)
+    }
 }
 
 /// Why a connection ended without a clean close.
@@ -210,8 +299,12 @@ enum Broken {
 
 struct Incoming {
     head: RequestHead,
-    body: Vec<u8>,
+    /// Wiped if the request is dropped before it is dispatched.
+    body: Zeroizing<Vec<u8>>,
+    limit: usize,
     slot: OwnedSemaphorePermit,
+    /// Held by voice memo uploads until they are answered.
+    memo_slot: Option<OwnedSemaphorePermit>,
 }
 
 enum Progress {
@@ -225,6 +318,7 @@ struct Requests {
     device: RevocationToken,
     out: mpsc::Sender<Vec<u8>>,
     slots: Arc<Semaphore>,
+    memo_slots: Arc<Semaphore>,
     answers: JoinSet<()>,
     open: HashMap<u32, Progress>,
     last_id: Option<u32>,
@@ -237,6 +331,7 @@ impl Requests {
             device,
             out,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            memo_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MEMOS)),
             answers: JoinSet::new(),
             open: HashMap::new(),
             last_id: None,
@@ -265,7 +360,7 @@ impl Requests {
             }
             (Kind::End, Progress::Receiving(request)) => self.dispatch(id, request),
             (_, Progress::Receiving(mut request)) => {
-                if request.body.len() + payload.len() > MAX_BODY_BYTES {
+                if request.body.len() + payload.len() > request.limit {
                     let refusal = ApiError::new(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "invalid_request",
@@ -294,30 +389,57 @@ impl Requests {
         if self.answers.len() >= MAX_ANSWERS {
             return Err(Broken::Protocol("too many unread answers"));
         }
-        let Ok(head) = serde_json::from_slice(head) else {
+        let Ok(head) = serde_json::from_slice::<RequestHead>(head) else {
             self.refuse(id, ApiError::invalid("malformed request head"));
             return Ok(());
         };
-        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
-            let refusal = ApiError::new(
+        let too_many = || {
+            ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_requests",
                 "Too many requests at once.",
-            );
-            self.refuse(id, refusal);
+            )
+        };
+        let memo_slot = if head.is_memo() {
+            let Ok(memo_slot) = Arc::clone(&self.memo_slots).try_acquire_owned() else {
+                self.refuse(id, too_many());
+                return Ok(());
+            };
+            Some(memo_slot)
+        } else {
+            None
+        };
+        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
+            self.refuse(id, too_many());
             return Ok(());
+        };
+        let limit = head.body_limit();
+        // A memo's buffer is reserved whole, so growing it never leaves copies of audio behind.
+        // `MAX_CONCURRENT_MEMOS` bounds what that reserves.
+        let body = if memo_slot.is_some() {
+            Vec::with_capacity(limit)
+        } else {
+            Vec::new()
         };
         let request = Incoming {
             head,
-            body: Vec::new(),
+            body: Zeroizing::new(body),
+            limit,
             slot,
+            memo_slot,
         };
         self.open.insert(id, Progress::Receiving(request));
         Ok(())
     }
 
     fn dispatch(&mut self, id: u32, request: Incoming) {
-        let Incoming { head, body, slot } = request;
+        let Incoming {
+            head,
+            body,
+            slot,
+            memo_slot,
+            ..
+        } = request;
         let mut request = match to_http(&head, body) {
             Ok(request) => request,
             Err(refusal) => return self.refuse(id, refusal),
@@ -326,6 +448,7 @@ impl Requests {
         let caller = RemoteDevice(device_uuid(&device.device_id()));
         request.extensions_mut().insert(caller);
         let response = async move {
+            let _memo_slot = memo_slot;
             // Checked again because this may run a moment after the request was decrypted.
             if device.is_revoked() {
                 return StatusCode::FORBIDDEN.into_response();
@@ -471,7 +594,11 @@ async fn read_frames(
         };
         let event = lock(session).open(&frame)?;
         match event {
-            Event::Data(message) => requests.handle(&message)?,
+            Event::Data(message) => {
+                // Decrypted request bodies are user data, such as voice memos.
+                let message = Zeroizing::new(message);
+                requests.handle(&message)?;
+            }
             Event::Close => {
                 requests.drain().await;
                 return Ok(());
@@ -523,8 +650,9 @@ mod tests {
         let head = RequestHead {
             method: method.to_owned(),
             path: path.to_owned(),
+            ..RequestHead::default()
         };
-        let refused = to_http(&head, Vec::new()).err()?;
+        let refused = to_http(&head, Zeroizing::default()).err()?;
         Some(refused.into_response().status())
     }
 
@@ -555,6 +683,53 @@ mod tests {
         ] {
             assert_eq!(Frame::decode(message), None);
         }
+    }
+
+    #[test]
+    fn only_memo_uploads_get_a_large_body_and_audio_headers() {
+        let memo = RequestHead {
+            method: "POST".to_owned(),
+            path: AUDIO_MEMO_PATH.to_owned(),
+            content_type: Some("audio/wav".to_owned()),
+            audio_source: Some("meeting_feed".to_owned()),
+        };
+        assert_eq!(memo.body_limit(), MAX_AUDIO_MEMO_BYTES);
+        let request = to_http(&memo, Zeroizing::new(vec![1, 2])).expect("memo");
+        assert_eq!(request.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert_eq!(request.headers()[AUDIO_SOURCE_HEADER], "meeting_feed");
+
+        // A memo without a content type is not passed off as JSON.
+        let untyped = RequestHead {
+            content_type: None,
+            ..memo.clone()
+        };
+        let request = to_http(&untyped, Zeroizing::new(vec![1, 2])).expect("memo");
+        assert!(request.headers().get(header::CONTENT_TYPE).is_none());
+
+        for (method, path) in [
+            ("POST", "/api/v1/tasks"),
+            ("GET", AUDIO_MEMO_PATH),
+            ("POST", "/api/v1/audio/memo?x=1"),
+        ] {
+            let other = RequestHead {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                ..RequestHead::default()
+            };
+            assert_eq!(other.body_limit(), MAX_BODY_BYTES, "{path}");
+            let typed = RequestHead {
+                content_type: Some("audio/wav".to_owned()),
+                ..other
+            };
+            let refused = to_http(&typed, Zeroizing::default()).expect_err("not a memo");
+            assert_eq!(refused.into_response().status(), StatusCode::BAD_REQUEST);
+        }
+
+        let smuggled = RequestHead {
+            content_type: Some("audio/wav\r\nx-evil: 1".to_owned()),
+            ..memo
+        };
+        assert!(to_http(&smuggled, Zeroizing::default()).is_err());
     }
 
     #[test]
