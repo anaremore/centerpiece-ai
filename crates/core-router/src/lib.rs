@@ -20,11 +20,12 @@ pub use config::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     BackendCapabilities, CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalPriority,
     LocalProviderConfig, ResponseFormat, RouteTarget, RouterConfig, ToolDefinition,
+    MAX_LOCAL_MODEL_TAG_LEN,
 };
 pub use error::{CliFailureKind, RouterError, RouterResult};
 pub use local_models::{
     is_local_model_installed, list_local_models, local_models_client, pick_installed_local_model,
-    LocalModelInfo, LOCAL_MODELS_TIMEOUT, MAX_LOCAL_MODELS_BODY_BYTES,
+    verify_local_model, LocalModelInfo, LOCAL_MODELS_TIMEOUT, MAX_LOCAL_MODELS_BODY_BYTES,
 };
 pub use prompt::{
     build_three_zone_prompt, default_static_system_prompt, sanitize_context_data,
@@ -32,7 +33,7 @@ pub use prompt::{
     MAX_LOCAL_TOOLS, TRAILING_GUARDRAIL_INSTRUCTION,
 };
 pub use providers::{
-    dispatch_cloud, dispatch_cloud_anthropic, dispatch_cloud_openai, dispatch_local,
+    dispatch_cloud, dispatch_cloud_anthropic, dispatch_cloud_openai, dispatch_local, BackendSwitch,
     ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics, MAX_SSE_LINE_BYTES,
 };
 pub use router::{

@@ -189,8 +189,17 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           case "error":
             failure = event.data.message;
             break;
-          case "done":
+          case "done": {
+            // Failover may have moved the turn to another model after `start`.
+            const model = event.data.model;
+            if (model) {
+              setTurn(
+                (current) =>
+                  current?.start ? { ...current, start: { ...current.start, model } } : current,
+              );
+            }
             break;
+          }
         }
       }
     } catch (cause) {
@@ -240,6 +249,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   }
 
   const cloudModel = pulse.data?.cloud_model ?? null;
+  const cloudModels = pulse.data?.cloud_models ?? [];
   const lastModel = messages.findLast((message) => message.role === "assistant")?.model_used;
 
   return (
@@ -299,6 +309,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             start={turn?.start}
             lastModel={lastModel}
             cloudModel={cloudModel}
+            cloudModels={cloudModels}
             target={target}
           />
         </header>
@@ -454,16 +465,21 @@ function PrivacyPill({
   start,
   lastModel,
   cloudModel,
+  cloudModels,
   target,
 }: {
   locked: boolean;
   start?: TurnStart;
   lastModel?: string | null;
   cloudModel: string | null;
+  /** Any of these answering means the cloud answered, whichever profile it was. */
+  cloudModels: string[];
   target: RouteTarget;
 }) {
   const model = start?.model ?? lastModel;
-  const cloud = start ? start.backend === "cloud" : Boolean(lastModel) && lastModel === cloudModel;
+  const cloud = start
+    ? start.backend === "cloud"
+    : Boolean(lastModel) && (lastModel === cloudModel || cloudModels.includes(lastModel ?? ""));
   let pill: ReactNode;
   if (locked) {
     pill = (

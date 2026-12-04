@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use axum::{
     extract::State,
     http::{header, StatusCode},
@@ -20,8 +21,12 @@ use axum::{
     Json, Router,
 };
 use core_api::{AccessPolicy, AppState, DeviceService, PairingConfig};
-use core_router::{LocalBackendKind, LocalProviderConfig, ModelRouter, RouterConfig};
+use core_router::{
+    CloudBackendInfo, CloudDispatcher, LocalBackendKind, LocalProviderConfig, ModelRouter,
+    PreparedRequest, ProviderStream, RouterConfig, RouterError, RouterResult,
+};
 use core_store::{SqliteStore, StoreKey, ThreadStore};
+use core_types::CloudCleared;
 use reqwest::Method;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -55,6 +60,9 @@ impl Ollama {
             {"name": "qwen3:8b", "size": 5_225_388_164_u64},
             {"name": "gpt-oss:120b-cloud", "size": 384},
             {"name": "llama3.2:3b", "size": 2_019_393_189_u64},
+            // Run by Ollama on someone else's servers, although its name does not say so.
+            {"name": "deepseek-v3.1:671b", "remote_host": "https://ollama.com:443",
+             "remote_model": "deepseek-v3.1:671b", "size": 384},
         ]}))
     }
 
@@ -104,6 +112,18 @@ struct Daemon {
 
 impl Daemon {
     async fn start(local_url: &str) -> Self {
+        Self::start_with(local_url, "qwen3:8b").await
+    }
+
+    async fn start_with(local_url: &str, default_model: &str) -> Self {
+        Self::start_full(local_url, default_model, None).await
+    }
+
+    async fn start_full(
+        local_url: &str,
+        default_model: &str,
+        cloud: Option<Arc<dyn CloudDispatcher>>,
+    ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let store = Arc::new(
             SqliteStore::open(dir.path().join("t.db"), StoreKey::from_bytes([9; 32]))
@@ -113,7 +133,7 @@ impl Daemon {
             local: LocalProviderConfig {
                 backend: LocalBackendKind::Ollama,
                 base_url: local_url.to_owned(),
-                model: "qwen3:8b".to_owned(),
+                model: default_model.to_owned(),
                 ..LocalProviderConfig::default()
             },
             cloud: None,
@@ -126,6 +146,10 @@ impl Daemon {
             Arc::clone(&store) as _,
         )
         .expect("router");
+        let router = match cloud {
+            Some(cloud) => router.with_cloud_dispatcher(cloud),
+            None => router,
+        };
         let devices = DeviceService::load(
             Arc::clone(&store),
             PairingConfig {
@@ -142,7 +166,6 @@ impl Daemon {
             Arc::new(router),
             Arc::new(devices),
             AccessPolicy::new(TOKEN, addr).expect("token"),
-            None,
         );
         tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
         Self {
@@ -328,15 +351,49 @@ async fn cloud_passthrough_or_malformed_local_models_are_refused_before_anything
 }
 
 #[tokio::test]
-async fn a_model_that_is_not_installed_gets_an_actionable_error() {
-    let (url, _ollama) = Ollama::spawn().await;
+async fn a_remote_ollama_model_is_refused_although_its_name_has_no_cloud_tag() {
+    let (url, ollama) = Ollama::spawn().await;
     let daemon = Daemon::start(&url).await;
     let thread = daemon.new_thread().await;
+    // Remote, or not installed at all: neither may be chosen as a local model.
+    for model in ["deepseek-v3.1:671b", "deepseek-v3.1:671b ", "mistral:7b"] {
+        let (status, events) = daemon
+            .chat(&json!({
+                "thread_id": thread, "message": "hi", "target": "force_local",
+                "local_model": model,
+            }))
+            .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{model:?}");
+        assert!(events.is_empty(), "{model:?}: no stream was started");
+    }
+    assert_eq!(ollama.hits(), 0, "no prompt reached any model");
+    let messages = daemon
+        .store
+        .list_messages(thread, None)
+        .await
+        .expect("messages");
+    assert!(messages.is_empty());
+
+    // Not listed: the picker never offers it.
+    let body: Value = daemon
+        .request(Method::GET, "/api/v1/models/local")
+        .send()
+        .await
+        .expect("models")
+        .json()
+        .await
+        .expect("json");
+    assert!(!body.to_string().contains("deepseek"), "{body}");
+}
+
+#[tokio::test]
+async fn a_model_that_is_not_installed_gets_an_actionable_error() {
+    let (url, _ollama) = Ollama::spawn().await;
+    // A default model that was removed after the daemon started: only the server can tell.
+    let daemon = Daemon::start_with(&url, "missing:1b").await;
+    let thread = daemon.new_thread().await;
     let (_, events) = daemon
-        .chat(&json!({
-            "thread_id": thread, "message": "hi", "target": "force_local",
-            "local_model": "missing:1b",
-        }))
+        .chat(&json!({ "thread_id": thread, "message": "hi", "target": "force_local" }))
         .await;
     let (name, data) = events.last().expect("an event");
     assert_eq!(name, "error");
@@ -346,4 +403,68 @@ async fn a_model_that_is_not_installed_gets_an_actionable_error() {
         "local model 'missing:1b' was not found on the local server (check installed models)"
     );
     assert!(!data.to_string().contains("try pulling"));
+}
+
+/// A cloud backend with two accounts, the first of which can be put aside like a failover
+/// profile that hit its limit.
+struct TwoAccounts {
+    first_limited: Mutex<bool>,
+}
+
+#[async_trait]
+impl CloudDispatcher for TwoAccounts {
+    fn info(&self) -> CloudBackendInfo {
+        let limited = *self.first_limited.lock().expect("lock");
+        CloudBackendInfo {
+            provider_kind: if limited { "codex_cli" } else { "claude_cli" },
+            model: if limited { "gpt-5" } else { "sonnet" }.to_owned(),
+            input_cost_per_million_usd: 0.0,
+            output_cost_per_million_usd: 0.0,
+            supports_tools: false,
+        }
+    }
+
+    fn models(&self) -> Vec<String> {
+        vec!["sonnet".to_owned(), "gpt-5".to_owned()]
+    }
+
+    fn preflight(&self) -> RouterResult<()> {
+        Ok(())
+    }
+
+    async fn dispatch(&self, _: CloudCleared<PreparedRequest>) -> RouterResult<ProviderStream> {
+        Err(RouterError::CloudNotConfigured)
+    }
+}
+
+#[tokio::test]
+async fn pulse_names_the_cloud_model_in_use_now_and_every_one_that_may_answer() {
+    let (url, _ollama) = Ollama::spawn().await;
+    let cloud = Arc::new(TwoAccounts {
+        first_limited: Mutex::new(false),
+    });
+    let daemon = Daemon::start_full(&url, "qwen3:8b", Some(Arc::clone(&cloud) as _)).await;
+    let pulse = |daemon: &Daemon| {
+        let request = daemon.request(Method::GET, "/api/v1/pulse");
+        async move {
+            let body: Value = request
+                .send()
+                .await
+                .expect("pulse")
+                .json()
+                .await
+                .expect("json");
+            body
+        }
+    };
+
+    let body = pulse(&daemon).await;
+    assert_eq!(body["cloud_model"], "sonnet");
+    assert_eq!(body["cloud_models"], json!(["sonnet", "gpt-5"]));
+
+    // The first account is put aside while the daemon runs: the next turn goes elsewhere.
+    *cloud.first_limited.lock().expect("lock") = true;
+    let body = pulse(&daemon).await;
+    assert_eq!(body["cloud_model"], "gpt-5");
+    assert_eq!(body["cloud_models"], json!(["sonnet", "gpt-5"]));
 }

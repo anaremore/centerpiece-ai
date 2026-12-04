@@ -46,6 +46,8 @@ export interface Pulse {
   insights: Insight[];
   active_devices: number;
   cloud_model: string | null;
+  /** Every model a cloud answer may come from (several with failover profiles). */
+  cloud_models: string[];
 }
 
 export interface Thread {
@@ -279,7 +281,7 @@ export type ChatEvent =
   | { type: "reasoning"; data: { text: string } }
   | { type: "consent_required"; data: ConsentQuestion }
   | { type: "approval_required"; data: ApprovalQuestion }
-  | { type: "done"; data: { message_id: string } }
+  | { type: "done"; data: { message_id: string; model?: string } }
   | { type: "error"; data: { code: string; message: string } };
 
 export class ApiError extends Error {

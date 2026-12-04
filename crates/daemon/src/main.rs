@@ -192,7 +192,15 @@ async fn cloud_cli(choice: CloudCli) -> anyhow::Result<Option<Arc<dyn CloudDispa
                     (profile, version)
                 });
             }
-            while let Some(Ok((profile, version))) = probes.join_next().await {
+            // A probe that panicked or was cancelled stops only its own report, not the others'.
+            while let Some(joined) = probes.join_next().await {
+                let (profile, version) = match joined {
+                    Ok(probed) => probed,
+                    Err(err) => {
+                        warn!(error = %err, "a CLI profile probe did not finish");
+                        continue;
+                    }
+                };
                 let kind = profile.info().provider_kind;
                 let label = profile.label();
                 match version {
@@ -308,7 +316,6 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     if let Some(cli) = cli {
         router = router.with_cloud_dispatcher(cli);
     }
-    let cloud_model = router.cloud_info().map(|cloud| cloud.model);
 
     let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
     let mut webhooks = WebhookIngestEngine::new(Arc::clone(&sink));
@@ -331,7 +338,6 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         Arc::new(router),
         Arc::new(devices),
         access,
-        cloud_model,
     )
     .with_webhooks(webhooks);
     // Lane-2 voice memos need a local speech-to-text server that the owner runs (ADR-006: weights

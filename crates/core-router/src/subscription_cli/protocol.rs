@@ -318,13 +318,22 @@ pub(super) fn classify_failure(cli_output: &str) -> (CliFailureKind, &'static st
     }
 }
 
-/// `429` as a number of its own, not as part of a longer one such as a token count.
+/// `429` as an HTTP status: a number of its own (not inside a token count, a hex request id or an
+/// identifier) that closely follows a word naming it as a status.
 fn has_status_429(text: &str) -> bool {
+    const CONTEXT: [&str; 5] = ["status", "http", "error", "code", "api"];
+    const CONTEXT_WINDOW: usize = 24;
     let bytes = text.as_bytes();
+    let part_of_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     text.match_indices("429").any(|(at, _)| {
         let before = at.checked_sub(1).map(|i| bytes[i]);
         let after = bytes.get(at + 3).copied();
-        !before.is_some_and(|b| b.is_ascii_digit()) && !after.is_some_and(|b| b.is_ascii_digit())
+        if before.is_some_and(part_of_word) || after.is_some_and(part_of_word) {
+            return false;
+        }
+        let start = at.saturating_sub(CONTEXT_WINDOW);
+        let window = String::from_utf8_lossy(&bytes[start..at]);
+        CONTEXT.iter().any(|word| window.contains(word))
     })
 }
 
@@ -631,6 +640,13 @@ mod tests {
             ("401 Unauthorized", NotAuthenticated),
             ("unknown option '--restricted'", FailedTurn),
             ("used 14290 tokens", FailedTurn),
+            ("HTTP/1.1 429", RateLimited),
+            ("error code: 429", RateLimited),
+            ("request a429f failed", FailedTurn),
+            ("request req_8429 failed", FailedTurn),
+            ("trace 429-ab12 failed", FailedTurn),
+            ("retrying in 429 ms", FailedTurn),
+            ("line 429: segfault", FailedTurn),
             ("segfault", FailedTurn),
             ("", FailedTurn),
         ] {

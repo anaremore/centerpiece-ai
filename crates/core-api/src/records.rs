@@ -86,7 +86,8 @@ pub async fn pulse(State(state): State<AppState>) -> Result<impl IntoResponse, A
     Ok(Json(json!({
         "insights": insights,
         "active_devices": state.devices.active_devices(),
-        "cloud_model": state.cloud_model,
+        "cloud_model": state.cloud_model(),
+        "cloud_models": state.cloud_models(),
     })))
 }
 

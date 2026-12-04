@@ -115,6 +115,21 @@ fn harness(config: LocalProviderConfig) -> Harness {
     }
 }
 
+/// Another router over the same store, with a different local configuration.
+fn harness_with_store(config: LocalProviderConfig, harness: &Harness) -> ModelRouter {
+    ModelRouter::new(
+        RouterConfig {
+            local: config,
+            cloud: None,
+            ..Default::default()
+        },
+        PrivacyPolicy::default(),
+        harness.store.clone(),
+        harness.store.clone(),
+    )
+    .expect("router")
+}
+
 impl Harness {
     async fn request(&self) -> RouteRequest {
         let now = Utc::now();
@@ -172,7 +187,8 @@ async fn reasoning_streams_as_progress_and_is_not_stored() {
 
 #[tokio::test]
 async fn a_turn_can_pick_another_installed_model_but_never_a_cloud_tag() {
-    let (url, mock) = thinking_server(json!({"models": []})).await;
+    let tags = json!({"models": [{"name": "qwen3:8b"}, {"name": "llama3.2:3b"}]});
+    let (url, mock) = thinking_server(tags).await;
     let harness = harness(local(&url, LocalBackendKind::Ollama));
 
     let mut request = harness.request().await;
@@ -210,7 +226,127 @@ async fn a_turn_can_pick_another_installed_model_but_never_a_cloud_tag() {
             Err(RouterError::CloudPassthroughModelRejected { .. })
         ));
     }
-    assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        mock.bodies.lock().await.len(),
+        2,
+        "only the two good turns ran"
+    );
+}
+
+/// Ollama marks models it runs on someone else's servers with `remote_host` / `remote_model`,
+/// whatever they are called. Such a model is a cloud model and is never used as a local one.
+const TAGS_WITH_REMOTE_MODELS: &str = r#"{"models": [
+    {"name": "qwen3:8b"},
+    {"name": "llama3.2:3b"},
+    {"name": "deepseek-v3.1:671b", "remote_host": "https://ollama.com:443", "remote_model": "deepseek-v3.1:671b"},
+    {"name": "glm-4.6", "model": "glm-4.6", "remote_model": "glm-4.6"}
+]}"#;
+
+#[tokio::test]
+async fn a_model_ollama_runs_remotely_is_refused_before_anything_is_stored() {
+    let tags: Value = serde_json::from_str(TAGS_WITH_REMOTE_MODELS).expect("tags");
+    let (url, mock) = thinking_server(tags).await;
+    let harness = harness(local(&url, LocalBackendKind::Ollama));
+
+    // Chosen for a turn: remote ones (with or without `:latest`) and ones that are not installed.
+    for model in [
+        "deepseek-v3.1:671b",
+        "glm-4.6",
+        "glm-4.6:latest",
+        "mistral:7b",
+    ] {
+        let mut request = harness.request().await;
+        let thread_id = request.thread_id;
+        request.local_model = Some(model.to_owned());
+        let result = harness.router.route_stream(request).await;
+        assert!(
+            matches!(
+                result,
+                Err(RouterError::CloudPassthroughModelRejected { .. })
+            ),
+            "{model}"
+        );
+        let stored = harness
+            .store
+            .list_messages(thread_id, None)
+            .await
+            .expect("messages");
+        assert!(stored.is_empty(), "{model}: nothing stored");
+    }
+    // The installed one still works.
+    let mut request = harness.request().await;
+    request.local_model = Some("llama3.2:3b".to_owned());
+    harness
+        .router
+        .route_stream(request)
+        .await
+        .expect("installed model")
+        .collect_and_persist()
+        .await
+        .expect("reply");
+    let bodies = mock.bodies.lock().await;
+    assert_eq!(
+        bodies.len(),
+        1,
+        "only the installed model was ever sent a prompt"
+    );
+    assert_eq!(bodies[0]["model"], "llama3.2:3b");
+    drop(bodies);
+
+    // Configured as the default, a remote model is refused too.
+    let mut config = local(&url, LocalBackendKind::Ollama);
+    config.model = "deepseek-v3.1:671b".to_owned();
+    let remote_default = harness_with_store(config, &harness);
+    let request = harness.request().await;
+    assert!(matches!(
+        remote_default.route_stream(request).await,
+        Err(RouterError::CloudPassthroughModelRejected { .. })
+    ));
+    assert_eq!(mock.bodies.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_chosen_model_is_refused_when_ollama_cannot_be_asked_about_it() {
+    // Answers chats, but has no model list.
+    let mock = Mock::default();
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}
+
+data: [DONE]
+
+";
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                move |State(mock): State<Mock>, Json(body): Json<Value>| async move {
+                    mock.bodies.lock().await.push(body);
+                    ([("content-type", "text/event-stream")], sse)
+                },
+            ),
+        )
+        .with_state(mock.clone());
+    let url = serve(app).await;
+    let harness = harness(local(&url, LocalBackendKind::Ollama));
+
+    let mut request = harness.request().await;
+    request.local_model = Some("llama3.2:3b".to_owned());
+    assert!(matches!(
+        harness.router.route_stream(request).await,
+        Err(RouterError::CloudPassthroughModelRejected { .. })
+    ));
+    assert!(mock.bodies.lock().await.is_empty());
+
+    // The configured model was checked when the daemon started, so it keeps working.
+    let request = harness.request().await;
+    harness
+        .router
+        .route_stream(request)
+        .await
+        .expect("default model")
+        .collect_and_persist()
+        .await
+        .expect("reply");
+    assert_eq!(mock.bodies.lock().await.len(), 1);
 }
 
 #[tokio::test]

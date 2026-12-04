@@ -605,6 +605,12 @@ async fn a_rate_limited_profile_fails_over_to_the_next_account_with_its_own_prof
             collected.deltas
         );
         assert_eq!((limited.spawn_count(), healthy.spawn_count()), (1, 1));
+        let labels: Vec<&str> = collected
+            .switches
+            .iter()
+            .map(|s| s.profile.as_str())
+            .collect();
+        assert_eq!(labels, ["work"], "{provider:?}: the switch is announced");
 
         // Each account ran with its own profile directory, under the CLI's own variable.
         let var = provider.profile_env_var();
@@ -623,6 +629,8 @@ async fn a_rate_limited_profile_fails_over_to_the_next_account_with_its_own_prof
         let collected = collect(failover.dispatch(cleared("again")).await.expect("start")).await;
         collected.result.expect("second turn");
         assert_eq!((limited.spawn_count(), healthy.spawn_count()), (1, 2));
+        // That turn was announced with the second account from the start: nothing switched.
+        assert!(collected.switches.is_empty());
     }
 }
 
@@ -683,6 +691,154 @@ async fn a_signed_out_profile_does_not_fail_over() {
         .error();
     assert!(error.contains("may not be signed in"), "{error}");
     assert_eq!(healthy.spawn_count(), 0);
+}
+
+async fn audit_details(store: &SqliteStore, outcome: &str) -> Vec<Value> {
+    store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit events")
+        .iter()
+        .filter(|event| event.outcome == outcome)
+        .map(|event| serde_json::from_str(&event.detail_json).expect("detail JSON"))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_router_audits_a_failover_and_stores_the_model_that_really_answered() {
+    let limited = FakeCli::new(Claude, "rate-limited");
+    let healthy = FakeCli::new(Gemini, "reply");
+    let (dir_a, dir_b) = (
+        TempDir::new().expect("dir a"),
+        TempDir::new().expect("dir b"),
+    );
+    let first = profile(&limited, "a", dir_a.path());
+    let second = profile(&healthy, "b", dir_b.path());
+    let (first_info, second_info) = (first.info(), second.info());
+    assert_ne!(
+        first_info.model, second_info.model,
+        "the test must tell them apart"
+    );
+    let failover = FailoverCloudDispatcher::new(vec![first, second]).expect("profiles");
+    let harness = Harness::new(&limited).await;
+    let request = harness
+        .request(DomainTag::Public, RouteTarget::ForceCloud)
+        .await;
+    let thread_id = request.thread_id;
+    let Harness {
+        _dir: _keep,
+        store,
+        router,
+    } = harness;
+    let router = router.with_cloud_dispatcher(Arc::new(failover));
+
+    let turn = router
+        .route_stream(request)
+        .await
+        .expect("routed")
+        .collect_and_persist()
+        .await
+        .expect("reply from the second account");
+    assert_eq!(turn.decision.model, second_info.model);
+
+    let stored = store
+        .list_messages(thread_id, None)
+        .await
+        .expect("messages");
+    let answer = stored.last().expect("answer stored");
+    assert_eq!(
+        answer.model_used.as_deref(),
+        Some(second_info.model.as_str())
+    );
+
+    // The routing decision named the first profile; the failover event names the one that
+    // really received the prompt, and points back at that decision.
+    let routed = audit_details(&store, "routed_cloud").await;
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0]["provider_kind"], first_info.provider_kind);
+    let switched = audit_details(&store, "cloud_failover").await;
+    assert_eq!(switched.len(), 1, "{switched:?}");
+    let event = &switched[0];
+    assert_eq!(event["provider_kind"], second_info.provider_kind);
+    assert_eq!(event["model"], second_info.model.as_str());
+    assert_eq!(event["profile"], "b");
+    assert_eq!(event["previous_model"], first_info.model.as_str());
+    assert_eq!(event["thread_id"], json!(thread_id));
+    assert_eq!(event["request_id"], routed[0]["request_id"]);
+    assert!(
+        !event.to_string().contains("hello"),
+        "no prompt text in the audit trail"
+    );
+}
+
+#[tokio::test]
+async fn while_every_profile_cools_down_a_turn_stores_and_audits_nothing() {
+    let first = FakeCli::new(Claude, "rate-limited");
+    let second = FakeCli::new(Gemini, "rate-limited");
+    let (dir_a, dir_b) = (
+        TempDir::new().expect("dir a"),
+        TempDir::new().expect("dir b"),
+    );
+    let failover = FailoverCloudDispatcher::new(vec![
+        profile(&first, "a", dir_a.path()),
+        profile(&second, "b", dir_b.path()),
+    ])
+    .expect("profiles")
+    .with_cooldown(Duration::from_secs(600));
+    let harness = Harness::new(&first).await;
+
+    // The first turn tries both accounts and puts both aside.
+    let request = harness
+        .request(DomainTag::Public, RouteTarget::ForceCloud)
+        .await;
+    let Harness {
+        _dir: _keep,
+        store,
+        router,
+    } = harness;
+    let router = router.with_cloud_dispatcher(Arc::new(failover));
+    if let Ok(stream) = router.route_stream(request).await {
+        assert!(stream.collect_and_persist().await.is_err());
+    }
+    assert_eq!((first.spawn_count(), second.spawn_count()), (1, 1));
+    let routed_before = audit_details(&store, "routed_cloud").await.len();
+
+    // The next one is refused before anything is stored or audited.
+    let now = Utc::now();
+    let thread = ChatThread {
+        id: Uuid::new_v4(),
+        title: "t".to_owned(),
+        taint_domains: BTreeSet::new(),
+        trust: TrustTaint::TrustedUser,
+        locked_local: false,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_thread(&thread).await.expect("thread");
+    let mut request = RouteRequest::new(
+        thread.id,
+        "hello",
+        [DomainTag::Public],
+        TrustTaint::TrustedUser,
+    );
+    request.target = RouteTarget::ForceCloud;
+    let Err(error) = router.route_stream(request).await else {
+        panic!("every profile is cooling down");
+    };
+    assert!(error.is_rate_limited(), "{error}");
+    assert!(error
+        .to_string()
+        .contains("all configured subscription CLI profiles are rate-limited"));
+    assert!(store
+        .list_messages(thread.id, None)
+        .await
+        .expect("messages")
+        .is_empty());
+    assert_eq!(
+        audit_details(&store, "routed_cloud").await.len(),
+        routed_before
+    );
+    assert_eq!((first.spawn_count(), second.spawn_count()), (1, 1));
 }
 
 #[tokio::test]

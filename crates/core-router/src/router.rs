@@ -22,10 +22,12 @@ use crate::config::{
     ResponseFormat, RouteTarget, RouterConfig, ToolDefinition,
 };
 use crate::error::{RouterError, RouterResult};
-use crate::local_models::{list_local_models, local_models_client, LocalModelInfo};
+use crate::local_models::{
+    list_local_models, local_models_client, verify_local_model, LocalModelInfo,
+};
 use crate::prompt::{build_three_zone_prompt, BuildPromptParams, RetrievedContext};
 use crate::providers::{
-    dispatch_local, ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics,
+    dispatch_local, BackendSwitch, ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics,
 };
 
 /// Server-authoritative clock abstraction for consent grant expiry and audit timestamps.
@@ -180,6 +182,8 @@ pub struct RoutedStream {
     pub decision: RoutingDecision,
     stream: ProviderStream,
     threads: Arc<dyn ThreadStore>,
+    /// Where a mid-turn backend switch is recorded.
+    audit: Arc<dyn AuditStore>,
     now: DateTime<Utc>,
     accumulated_text: String,
     accumulated_tool_calls: Vec<ToolCallDelta>,
@@ -188,10 +192,48 @@ pub struct RoutedStream {
 }
 
 impl RoutedStream {
+    /// Audits a failover to another backend and makes the decision (and so the stored
+    /// `model_used`) name the backend that really received the prompt.
+    async fn record_switch(&mut self, switch: BackendSwitch) -> RouterResult<()> {
+        let detail = json!({
+            "request_id": self.decision.request_id,
+            "thread_id": self.decision.thread_id,
+            "backend": "cloud",
+            "provider_kind": switch.provider_kind,
+            "model": switch.model,
+            "profile": switch.profile,
+            "previous_model": self.decision.model,
+            "routed_audit_event_id": self.decision.audit_event_id,
+        });
+        let event = AuditEvent {
+            id: Uuid::new_v4(),
+            event_type: "router_decision".to_owned(),
+            actor: format!("{SLUG}-router"),
+            domains: self.decision.domains.clone(),
+            trust: self.decision.trust,
+            outcome: "cloud_failover".to_owned(),
+            detail_json: serde_json::to_string(&detail)
+                .map_err(|err| RouterError::Serialization(err.to_string()))?,
+            created_at: self.now,
+        };
+        self.audit.append_audit_event(&event).await?;
+        self.decision.model = switch.model;
+        Ok(())
+    }
+
     /// Pulls the next SSE `StreamChunk` from the provider while accumulating text,
     /// tool call deltas, and usage metrics for subsequent persistence.
+    ///
+    /// A backend switch is audited here and never handed to the caller; if it cannot be
+    /// audited the turn fails rather than continuing unrecorded.
     pub async fn next_chunk(&mut self) -> Option<RouterResult<StreamChunk>> {
-        let item = self.stream.next().await?;
+        let mut item = self.stream.next().await?;
+        while let Ok(StreamChunk::BackendSwitched(switch)) = item {
+            if let Err(err) = self.record_switch(switch).await {
+                return Some(Err(err));
+            }
+            item = self.stream.next().await?;
+        }
         if let Ok(ref chunk) = item {
             match chunk {
                 StreamChunk::TextDelta(delta) => self.accumulated_text.push_str(delta),
@@ -212,7 +254,7 @@ impl RoutedStream {
                         self.usage.prompt_n = u.prompt_n;
                     }
                 }
-                StreamChunk::Done => {}
+                StreamChunk::Done | StreamChunk::BackendSwitched(_) => {}
             }
         }
         Some(item)
@@ -407,10 +449,31 @@ impl ModelRouter {
         self.cloud.as_ref().map(|cloud| cloud.info())
     }
 
+    /// Every model a cloud turn may be answered by (several with failover profiles).
+    #[must_use]
+    pub fn cloud_models(&self) -> Vec<String> {
+        self.cloud
+            .as_ref()
+            .map_or_else(Vec::new, |cloud| cloud.models())
+    }
+
     /// The local inference endpoint in use.
     #[must_use]
     pub const fn local_config(&self) -> &LocalProviderConfig {
         &self.config.local
+    }
+
+    /// Checks a client's choice of local model (or, with `None`, the configured one) the way a
+    /// local turn will, before anything is stored. See [`verify_local_model`].
+    pub async fn verify_local_model(&self, local_model: Option<&str>) -> RouterResult<()> {
+        let model = local_model.unwrap_or(&self.config.local.model);
+        verify_local_model(
+            &self.models_http,
+            &self.config.local,
+            model,
+            local_model.is_some(),
+        )
+        .await
     }
 
     /// Asks the local server which models it has. Never fails: an unreachable server gives an
@@ -661,6 +724,7 @@ impl ModelRouter {
                             },
                             stream,
                             threads: Arc::clone(&self.threads),
+                            audit: Arc::clone(&self.audit),
                             now,
                             accumulated_text: String::new(),
                             accumulated_tool_calls: Vec::new(),
@@ -825,7 +889,21 @@ impl ModelRouter {
             return Err(err);
         }
 
-        if let Err(err) = validate_local_model_tag(&model) {
+        // Syntax first, then (Ollama) the server's own list: a cloud model can hide behind a name
+        // without `cloud` in it. A model the client chose must be verifiably local.
+        let well_formed = validate_local_model_tag(&model).is_ok();
+        let verified = if well_formed {
+            verify_local_model(
+                &self.models_http,
+                &self.config.local,
+                &model,
+                req.local_model.is_some(),
+            )
+            .await
+        } else {
+            validate_local_model_tag(&model)
+        };
+        if let Err(err) = verified {
             self.record_audit(
                 request_id,
                 req.thread_id,
@@ -835,8 +913,12 @@ impl ModelRouter {
                 json!({
                     "request_id": request_id,
                     "thread_id": req.thread_id,
-                    "reason": "cloud_passthrough_model_tag",
-                    "model": model,
+                    "reason": if well_formed {
+                        "unverified_local_model"
+                    } else {
+                        "cloud_passthrough_model_tag"
+                    },
+                    "model": if well_formed { model.as_str() } else { "<invalid>" },
                 }),
                 now,
             )
@@ -909,6 +991,7 @@ impl ModelRouter {
             },
             stream,
             threads: Arc::clone(&self.threads),
+            audit: Arc::clone(&self.audit),
             now,
             accumulated_text: String::new(),
             accumulated_tool_calls: Vec::new(),

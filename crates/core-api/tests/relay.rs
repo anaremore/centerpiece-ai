@@ -162,7 +162,6 @@ impl Daemon {
             Arc::new(router),
             Arc::new(devices),
             AccessPolicy::new(TOKEN, addr).expect("token"),
-            None,
         )
         .with_audio(audio);
         let relay_client = RelayClient::spawn(state.clone());

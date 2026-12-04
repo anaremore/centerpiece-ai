@@ -44,6 +44,16 @@ pub struct ToolCallDelta {
     pub arguments_delta: Option<String>,
 }
 
+/// A failover dispatcher moved the turn to another backend before anything was shown. Consumed by
+/// `RoutedStream`, which audits it and records the backend that really answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendSwitch {
+    pub provider_kind: &'static str,
+    pub model: String,
+    /// The configured profile label.
+    pub profile: String,
+}
+
 /// A single event emitted by a streaming LLM provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamChunk {
@@ -51,6 +61,8 @@ pub enum StreamChunk {
     /// What a thinking model writes before its answer (`delta.reasoning` or
     /// `delta.reasoning_content`). Shown as progress, never stored as part of the answer.
     ReasoningDelta(String),
+    /// See [`BackendSwitch`]. Never reaches a `RoutedStream` caller.
+    BackendSwitched(BackendSwitch),
     ToolCallDelta(ToolCallDelta),
     Usage(UsageMetrics),
     Done,

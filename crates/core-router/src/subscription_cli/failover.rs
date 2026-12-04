@@ -18,7 +18,7 @@ use super::SubscriptionCliCloudDispatcher;
 use crate::cloud::{CloudBackendInfo, CloudDispatcher};
 use crate::error::{CliFailureKind, RouterError, RouterResult};
 use crate::prompt::PreparedRequest;
-use crate::providers::{ProviderStream, StreamChunk};
+use crate::providers::{BackendSwitch, ProviderStream, StreamChunk};
 
 /// How long a profile that hit a usage limit is skipped. Kept in memory only.
 pub const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(5 * 60);
@@ -27,6 +27,13 @@ pub const MAX_CLI_PROFILES: usize = 8;
 
 const ALL_RATE_LIMITED: &str = "all configured subscription CLI profiles are rate-limited";
 
+fn all_rate_limited() -> RouterError {
+    RouterError::SubscriptionCliFailed {
+        kind: CliFailureKind::RateLimited,
+        message: ALL_RATE_LIMITED.to_owned(),
+    }
+}
+
 struct Profile {
     label: String,
     dispatcher: Arc<dyn CloudDispatcher>,
@@ -34,6 +41,15 @@ struct Profile {
 }
 
 impl Profile {
+    fn switch(&self) -> StreamChunk {
+        let info = self.dispatcher.info();
+        StreamChunk::BackendSwitched(BackendSwitch {
+            provider_kind: info.provider_kind,
+            model: info.model,
+            profile: self.label.clone(),
+        })
+    }
+
     fn is_cooling(&self, now: Instant) -> bool {
         self.cooling_until
             .lock()
@@ -121,13 +137,17 @@ impl FailoverCloudDispatcher {
         self.profiles.iter().map(|profile| profile.label.as_str())
     }
 
-    /// The profile the next turn starts with: the first one that is not cooling down.
-    fn preferred(&self) -> &Profile {
+    /// Index of the profile the next turn starts with: the first one not cooling down.
+    fn available(&self) -> Option<usize> {
         let now = Instant::now();
         self.profiles
             .iter()
-            .find(|profile| !profile.is_cooling(now))
-            .unwrap_or(&self.profiles[0])
+            .position(|profile| !profile.is_cooling(now))
+    }
+
+    /// The profile the next turn starts with, or the first one if all are cooling down.
+    fn preferred(&self) -> &Profile {
+        &self.profiles[self.available().unwrap_or(0)]
     }
 }
 
@@ -139,8 +159,24 @@ impl CloudDispatcher for FailoverCloudDispatcher {
         self.preferred().dispatcher.info()
     }
 
+    fn models(&self) -> Vec<String> {
+        let mut models: Vec<String> = Vec::new();
+        for profile in self.profiles.iter() {
+            let model = profile.dispatcher.info().model;
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        models
+    }
+
+    /// Refuses when every profile is cooling down, so that the router stores and audits nothing
+    /// for a turn that cannot be answered.
     fn preflight(&self) -> RouterResult<()> {
-        self.preferred().dispatcher.preflight()
+        match self.available() {
+            Some(index) => self.profiles[index].dispatcher.preflight(),
+            None => Err(all_rate_limited()),
+        }
     }
 
     async fn dispatch(
@@ -149,7 +185,13 @@ impl CloudDispatcher for FailoverCloudDispatcher {
     ) -> RouterResult<ProviderStream> {
         // The router has done this already; other callers of this public sink may not have.
         let _ = cleared.scrub_hard_pii();
+        // What `info` named when the router decided, unless it changed since.
+        let announced = self.available();
         let (index, current) = start_from(&self.profiles, 0, &cleared, self.cooldown).await?;
+        let mut pending = VecDeque::new();
+        if announced != Some(index) {
+            pending.push_back(self.profiles[index].switch());
+        }
         let attempt = Attempt {
             profiles: Arc::clone(&self.profiles),
             cooldown: self.cooldown,
@@ -157,7 +199,7 @@ impl CloudDispatcher for FailoverCloudDispatcher {
             current,
             request: Some(cleared),
             held: Vec::new(),
-            pending: VecDeque::new(),
+            pending,
             done: false,
         };
         Ok(ProviderStream::new(
@@ -185,10 +227,7 @@ async fn start_from(
             Err(err) => return Err(err),
         }
     }
-    Err(RouterError::SubscriptionCliFailed {
-        kind: CliFailureKind::RateLimited,
-        message: ALL_RATE_LIMITED.to_owned(),
-    })
+    Err(all_rate_limited())
 }
 
 /// One turn, possibly moving from profile to profile until something is shown.
@@ -236,6 +275,7 @@ impl Attempt {
                                     );
                                     self.index = index;
                                     self.current = stream;
+                                    self.pending.push_back(self.profiles[index].switch());
                                     continue;
                                 }
                                 Err(err) => {
@@ -311,6 +351,14 @@ mod tests {
             message: "the CLI reported a failed turn (a usage limit may have been reached)"
                 .to_owned(),
         }
+    }
+
+    fn switched(model: &str, profile: &str) -> StreamChunk {
+        StreamChunk::BackendSwitched(BackendSwitch {
+            provider_kind: "claude_cli",
+            model: model.to_owned(),
+            profile: profile.to_owned(),
+        })
     }
 
     fn usage(tokens: u64) -> StreamChunk {
@@ -423,10 +471,12 @@ mod tests {
 
         let (chunks, error) = run(&dispatcher).await;
         assert!(error.is_none(), "{error:?}");
-        // The first profile's usage is dropped with its attempt.
+        // The first profile's usage is dropped with its attempt, and the switch is announced
+        // (for the audit trail) before the answer.
         assert_eq!(
             chunks,
             [
+                switched("second", "p1"),
                 StreamChunk::TextDelta("from second".to_owned()),
                 usage(2),
                 StreamChunk::Done
@@ -434,10 +484,12 @@ mod tests {
         );
         assert_eq!((first.calls(), second.calls()), (1, 1));
 
-        // Cooling down: the next turn starts with the second profile and says so.
+        // Cooling down: the next turn starts with the second profile and says so up front, so
+        // there is no switch to announce.
         assert_eq!(dispatcher.info().model, "second");
-        let (_, error) = run(&dispatcher).await;
+        let (chunks, error) = run(&dispatcher).await;
         assert!(error.is_none());
+        assert_eq!(chunks[0], StreamChunk::TextDelta("from second".to_owned()));
         assert_eq!((first.calls(), second.calls()), (1, 2));
     }
 
@@ -447,7 +499,32 @@ mod tests {
         let second = Mock::new(Script::Reply("ok"), "second");
         let (chunks, error) = run(&failover(&[&first, &second])).await;
         assert!(error.is_none());
-        assert_eq!(chunks[0], StreamChunk::TextDelta("ok".to_owned()));
+        assert_eq!(chunks[0], switched("second", "p1"));
+        assert_eq!(chunks[1], StreamChunk::TextDelta("ok".to_owned()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preflight_refuses_while_every_profile_cools_down() {
+        let first = Mock::new(Script::LimitedAtStart, "first");
+        let second = Mock::new(Script::LimitedAtStart, "second");
+        let dispatcher = failover(&[&first, &second]).with_cooldown(Duration::from_secs(60));
+        assert!(dispatcher.preflight().is_ok());
+
+        let _ = run(&dispatcher).await;
+        let error = dispatcher.preflight().expect_err("nothing can answer");
+        assert!(error.is_rate_limited());
+        assert!(error.to_string().contains(ALL_RATE_LIMITED));
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(dispatcher.preflight().is_ok());
+    }
+
+    #[test]
+    fn every_profile_model_is_listed_once() {
+        let a = Mock::new(Script::Reply("x"), "sonnet");
+        let b = Mock::new(Script::Reply("x"), "gpt-5");
+        let c = Mock::new(Script::Reply("x"), "sonnet");
+        assert_eq!(failover(&[&a, &b, &c]).models(), ["sonnet", "gpt-5"]);
     }
 
     #[tokio::test]

@@ -33,8 +33,6 @@ use crate::{
 
 /// Memories added to a turn that asks for them.
 const MAX_RETRIEVED_MEMORIES: usize = 4;
-/// Longest local model name a request may choose.
-const MAX_LOCAL_MODEL_LEN: usize = 256;
 
 /// There is deliberately no field for a consent grant, a trust level or a cloud model: those are
 /// decided here. Unknown fields are refused.
@@ -76,7 +74,7 @@ pub async fn chat(
         return Err(ApiError::invalid("message must not be empty"));
     }
     if let Some(model) = &body.local_model {
-        check_local_model(model)?;
+        check_local_model(&state, model).await?;
     }
     let request = match &body.consent_token {
         Some(token) => {
@@ -157,18 +155,25 @@ async fn build_request(state: &AppState, body: &ChatRequest) -> Result<RouteRequ
     Ok(request)
 }
 
-/// The name goes into a request to the local server and into audit records, so it is kept plain.
-fn check_local_model(model: &str) -> Result<(), ApiError> {
-    let model = model.trim();
-    if model.is_empty() || model.len() > MAX_LOCAL_MODEL_LEN || model.chars().any(char::is_control)
-    {
-        return Err(ApiError::invalid(
-            "local_model must be the name of an installed local model",
-        ));
-    }
+/// A chosen local model must be well formed (`validate_local_model_tag`) and, for Ollama, listed by
+/// the server as a model of its own. Ollama can serve a cloud model under a name without `cloud` in
+/// it, so a name alone proves nothing. Checked before anything is stored or sent.
+async fn check_local_model(state: &AppState, model: &str) -> Result<(), ApiError> {
     validate_local_model_tag(model).map_err(|_| {
-        ApiError::invalid("local_model must not be a cloud-passthrough tag (:cloud or -cloud)")
-    })
+        ApiError::invalid(
+            "local_model must be a plain model name, not a cloud-passthrough tag (:cloud or -cloud)",
+        )
+    })?;
+    state
+        .router
+        .verify_local_model(Some(model.trim()))
+        .await
+        .map_err(|_| {
+            ApiError::invalid(
+                "local_model is not a local model installed on the local server (or the server \
+                 cannot be asked)",
+            )
+        })
 }
 
 pub fn memory_context(entry: MemoryEntry) -> RetrievedContext {
@@ -263,7 +268,7 @@ async fn run_turn(
                     "trust": trust,
                     "preview_summary": preview_summary,
                     "est_cost_usd": est_cost_usd,
-                    "cloud_model": state.cloud_model,
+                    "cloud_model": state.cloud_model(),
                 }),
             )
         }
@@ -395,7 +400,11 @@ async fn relay(mut stream: RoutedStream, events: &mpsc::Sender<Event>) -> Relaye
                 let thinking = event("reasoning", json!({ "text": text }));
                 gone = events.send(thinking).await.is_err();
             }
-            Some(Ok(StreamChunk::ToolCallDelta(_) | StreamChunk::Usage(_))) => {}
+            Some(Ok(
+                StreamChunk::ToolCallDelta(_)
+                | StreamChunk::Usage(_)
+                | StreamChunk::BackendSwitched(_),
+            )) => {}
             Some(Ok(StreamChunk::Done)) | None => break,
             Some(Err(err)) => {
                 failure = Some(router_error(&err));
@@ -423,6 +432,8 @@ async fn relay(mut stream: RoutedStream, events: &mpsc::Sender<Event>) -> Relaye
                 "done",
                 json!({
                     "message_id": message_id,
+                    // The model that answered, which failover may have changed since `start`.
+                    "model": stream.decision.model,
                     "prompt_tokens": usage.prompt_tokens,
                     "completion_tokens": usage.completion_tokens,
                 }),
