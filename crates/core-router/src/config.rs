@@ -144,7 +144,7 @@ impl CloudProviderConfig {
 pub struct RouterConfig {
     pub local: LocalProviderConfig,
     pub cloud: Option<CloudProviderConfig>,
-    /// HTTP request timeout in seconds.
+    /// Per-read HTTP timeout in seconds (applied as `read_timeout`, NOT whole-stream timeout).
     pub request_timeout_secs: u64,
 }
 
@@ -215,11 +215,19 @@ pub struct ToolDefinition {
     pub parameters: serde_json::Value,
 }
 
+fn is_strict_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(ip) => *ip == Ipv4Addr::LOCALHOST,
+        Host::Ipv6(ip) => *ip == Ipv6Addr::LOCALHOST,
+    }
+}
+
 /// Validates that a local inference endpoint URL is strictly loopback (`127.0.0.1`, `localhost`,
 /// or `::1`) unless `allow_non_loopback` is explicitly enabled.
 ///
 /// Rejects sneaky hosts like `http://localhost.evil.com`, embedded userinfo (`http://localhost@evil.com`),
-/// and non-HTTP(S) schemes.
+/// query strings (`?`), fragments (`#`), and non-HTTP(S) schemes.
 pub fn validate_local_endpoint(base_url: &str, allow_non_loopback: bool) -> RouterResult<Url> {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
@@ -247,33 +255,75 @@ pub fn validate_local_endpoint(base_url: &str, allow_non_loopback: bool) -> Rout
         });
     }
 
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(RouterError::InvalidLocalEndpoint {
+            reason: "query parameters and fragments are not allowed in local endpoint URLs"
+                .to_owned(),
+        });
+    }
+
     let Some(host) = parsed.host() else {
         return Err(RouterError::InvalidLocalEndpoint {
             reason: "local endpoint URL has no host".to_owned(),
         });
     };
 
-    if !allow_non_loopback {
-        let is_strict_loopback = match host {
-            Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
-            Host::Ipv4(ip) => ip == Ipv4Addr::LOCALHOST,
-            Host::Ipv6(ip) => ip == Ipv6Addr::LOCALHOST,
-        };
-
-        if !is_strict_loopback {
-            return Err(RouterError::InvalidLocalEndpoint {
-                reason: format!(
-                    "host '{host}' is not loopback (only 127.0.0.1, localhost, or ::1 permitted unless allow_non_loopback=true)"
-                ),
-            });
-        }
+    if !allow_non_loopback && !is_strict_loopback_host(&host) {
+        return Err(RouterError::InvalidLocalEndpoint {
+            reason: format!(
+                "host '{host}' is not loopback (only 127.0.0.1, localhost, or ::1 permitted unless allow_non_loopback=true)"
+            ),
+        });
     }
 
     Ok(parsed)
 }
 
-/// Rejects cloud-passthrough local model tags (e.g. `:cloud`, `-cloud`) so a "local"
-/// Ollama/proxy route can never silently forward `LocalOnly` prompts to a remote cloud API.
+/// Validates a cloud provider `base_url`:
+/// - Requires `https://` unless the host is strict loopback (`127.0.0.1`, `::1`, `localhost`),
+///   in which case `http://` is permitted for local test mock servers.
+/// - Rejects embedded userinfo, `?query`, `#fragment`, and non-HTTP(S) schemes.
+pub fn validate_cloud_endpoint(base_url: &str) -> RouterResult<Url> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err(RouterError::Http("cloud base_url is empty".to_owned()));
+    }
+
+    let parsed =
+        Url::parse(trimmed).map_err(|err| RouterError::Http(format!("malformed cloud URL: {err}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(RouterError::Http(
+            "userinfo credentials are not allowed in cloud endpoint URLs".to_owned(),
+        ));
+    }
+
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(RouterError::Http(
+            "query parameters and fragments are not allowed in cloud endpoint URLs".to_owned(),
+        ));
+    }
+
+    let Some(host) = parsed.host() else {
+        return Err(RouterError::Http(
+            "cloud endpoint URL has no host".to_owned(),
+        ));
+    };
+
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_strict_loopback_host(&host) => Ok(parsed),
+        "http" => Err(RouterError::Http(format!(
+            "cloud endpoint host '{host}' must use https:// (plaintext http:// is only allowed for loopback)"
+        ))),
+        scheme => Err(RouterError::Http(format!(
+            "unsupported cloud URL scheme '{scheme}'; only https:// allowed"
+        ))),
+    }
+}
+
+/// Rejects cloud-passthrough local model tags by splitting on `:`, `-`, `_`, `/`, and whitespace
+/// and rejecting any case-insensitive token segment equal to `"cloud"`.
 pub fn validate_local_model_tag(model: &str) -> RouterResult<()> {
     let trimmed = model.trim();
     if trimmed.is_empty() {
@@ -282,14 +332,11 @@ pub fn validate_local_model_tag(model: &str) -> RouterResult<()> {
         });
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "cloud"
-        || lower.ends_with(":cloud")
-        || lower.contains("-cloud")
-        || lower.contains(":cloud:")
-        || lower.contains(":cloud/")
-        || lower.contains("/cloud:")
-    {
+    let has_cloud_segment = trimmed
+        .split(|c: char| matches!(c, ':' | '-' | '_' | '/') || c.is_whitespace())
+        .any(|seg| seg.eq_ignore_ascii_case("cloud"));
+
+    if has_cloud_segment {
         return Err(RouterError::CloudPassthroughModelRejected {
             model: trimmed.to_owned(),
         });
@@ -310,7 +357,7 @@ mod tests {
         assert!(validate_local_endpoint("http://[::1]:8080", false).is_ok());
         assert!(validate_local_endpoint("https://127.0.0.1:8443", false).is_ok());
 
-        // Sneaky & remote bypass attempts
+        // Sneaky, query/fragment, & remote bypass attempts
         for bad in [
             "http://localhost.evil.com:8080",
             "http://evil-localhost:8080",
@@ -320,6 +367,8 @@ mod tests {
             "http://192.168.1.50:11434",
             "http://127.0.0.2:8080",
             "http://[::ffff:127.0.0.1]:8080",
+            "http://127.0.0.1:8080?key=1",
+            "http://127.0.0.1:8080#frag",
             "file:///etc/passwd",
             "",
         ] {
@@ -329,13 +378,39 @@ mod tests {
             );
         }
 
-        // Explicit opt-in permits non-loopback HTTP(S), still rejects non-HTTP schemes
+        // Explicit opt-in permits non-loopback HTTP(S), still rejects non-HTTP schemes & query/fragment
         assert!(validate_local_endpoint("http://10.0.0.5:8080", true).is_ok());
+        assert!(validate_local_endpoint("http://10.0.0.5:8080?x=1", true).is_err());
         assert!(validate_local_endpoint("file:///etc/passwd", true).is_err());
     }
 
     #[test]
-    fn local_model_tag_rejects_cloud_passthrough() {
+    fn cloud_endpoint_requires_https_except_loopback_and_rejects_query_or_fragment() {
+        assert!(validate_cloud_endpoint("https://api.anthropic.com").is_ok());
+        assert!(validate_cloud_endpoint("https://api.openai.com/v1").is_ok());
+        assert!(validate_cloud_endpoint("http://127.0.0.1:9999").is_ok());
+        assert!(validate_cloud_endpoint("http://localhost:9999").is_ok());
+        assert!(validate_cloud_endpoint("http://[::1]:9999").is_ok());
+
+        for bad in [
+            "http://api.openai.com",
+            "http://10.0.0.5:8080",
+            "http://localhost.evil.com",
+            "https://api.openai.com/v1?foo=bar",
+            "https://api.openai.com/v1#frag",
+            "https://user:pass@api.openai.com",
+            "ftp://api.openai.com",
+            "",
+        ] {
+            assert!(
+                validate_cloud_endpoint(bad).is_err(),
+                "expected cloud URL '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn local_model_tag_rejects_all_cloud_token_segments() {
         assert!(validate_local_model_tag("qwen3.5:9b").is_ok());
         assert!(validate_local_model_tag("gemma4:26b-a4b-q4_k_m").is_ok());
         assert!(validate_local_model_tag("llama3.3:70b-instruct").is_ok());
@@ -346,6 +421,11 @@ mod tests {
             "qwen3:CLOUD",
             "gpt-oss:120b-cloud",
             "model-cloud:latest",
+            "cloud/qwen3",
+            "cloud:latest",
+            "qwen3:cloud-preview",
+            "qwen3_cloud",
+            "provider/cloud",
             "cloud",
             "  ",
         ] {

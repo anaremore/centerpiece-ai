@@ -1,19 +1,28 @@
+use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use bytes::Bytes;
 use core_types::{ChatRole, CloudCleared};
 use eventsource_stream::Eventsource;
 use futures_util::stream::{self, Stream, StreamExt};
+use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::config::{
-    validate_local_endpoint, validate_local_model_tag, CloudProviderConfig, CloudProviderKind,
-    LocalBackendKind, LocalProviderConfig, ResponseFormat,
+    validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
+    CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalProviderConfig, ResponseFormat,
 };
 use crate::error::{RouterError, RouterResult};
 use crate::prompt::PreparedRequest;
+
+/// Hard per-line byte cap for incoming SSE streams (`1 MiB`) to prevent OOM from
+/// a misbehaving or malicious server sending an unbounded newline-free chunk.
+pub const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 /// Token and KV-cache telemetry emitted by local (`llama-server` / Ollama) or cloud providers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +80,122 @@ impl Stream for ProviderStream {
     }
 }
 
+/// Byte-stream wrapper placed BEFORE `eventsource_stream::Eventsource` that:
+/// 1. Strips a leading UTF-8 BOM (`\xEF\xBB\xBF`), even if split across chunks
+///    (prevents `eventsource-stream 0.2.3` slice panic on BOM-prefixed responses).
+/// 2. Enforces `MAX_SSE_LINE_BYTES` per line so unbounded chunks cannot OOM the daemon.
+/// 3. Strips URLs from `reqwest::Error` via `without_url()`.
+struct SanitizedByteStream<S> {
+    inner: Pin<Box<S>>,
+    bom_buf: Option<Vec<u8>>,
+    current_line_bytes: usize,
+    max_line_bytes: usize,
+    terminated: bool,
+}
+
+impl<S> SanitizedByteStream<S> {
+    fn new(inner: S, max_line_bytes: usize) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            bom_buf: Some(Vec::with_capacity(3)),
+            current_line_bytes: 0,
+            max_line_bytes,
+            terminated: false,
+        }
+    }
+
+    fn check_line_cap(&mut self, data: &[u8]) -> Result<(), io::Error> {
+        for &b in data {
+            if b == b'\n' || b == b'\r' {
+                self.current_line_bytes = 0;
+            } else {
+                self.current_line_bytes += 1;
+                if self.current_line_bytes > self.max_line_bytes {
+                    self.terminated = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "SSE line exceeded maximum allowed size of {} bytes",
+                            self.max_line_bytes
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S> Stream for SanitizedByteStream<S>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send,
+{
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.terminated {
+            return Poll::Ready(None);
+        }
+
+        loop {
+            match self.inner.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    // Flush any partial non-BOM prefix buffered before EOF.
+                    if let Some(buf) = self.bom_buf.take() {
+                        if !buf.is_empty() {
+                            if let Err(err) = self.check_line_cap(&buf) {
+                                return Poll::Ready(Some(Err(err)));
+                            }
+                            return Poll::Ready(Some(Ok(Bytes::from(buf))));
+                        }
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    self.terminated = true;
+                    return Poll::Ready(Some(Err(io::Error::other(err.without_url().to_string()))));
+                }
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+
+                    let out = if let Some(mut buf) = self.bom_buf.take() {
+                        let need = 3usize.saturating_sub(buf.len());
+                        let take = need.min(chunk.len());
+                        buf.extend_from_slice(&chunk[..take]);
+
+                        if !UTF8_BOM.starts_with(&buf) {
+                            // Definitely not a BOM: emit buffered bytes + rest of chunk.
+                            buf.extend_from_slice(&chunk[take..]);
+                            Bytes::from(buf)
+                        } else if buf.len() < 3 {
+                            // Still matches BOM prefix; wait for more bytes.
+                            self.bom_buf = Some(buf);
+                            continue;
+                        } else {
+                            // Exact 3-byte UTF-8 BOM matched and stripped!
+                            let rest = chunk.slice(take..);
+                            if rest.is_empty() {
+                                continue;
+                            }
+                            rest
+                        }
+                    } else {
+                        chunk
+                    };
+
+                    if let Err(err) = self.check_line_cap(&out) {
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                    return Poll::Ready(Some(Ok(out)));
+                }
+            }
+        }
+    }
+}
+
 /// Dispatches a verified local request to `llama-server` or Ollama via OpenAI-compatible SSE.
 ///
 /// Enforces loopback URL validation and `:cloud` / `-cloud` model tag rejection BEFORE
@@ -115,7 +240,7 @@ pub async fn dispatch_local(
         .json(&body)
         .send()
         .await
-        .map_err(|err| RouterError::Http(format!("local request failed: {err}")))?;
+        .map_err(|err| RouterError::Http(format!("local request failed: {}", err.without_url())))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -166,17 +291,24 @@ pub async fn dispatch_cloud_openai(
     config: &CloudProviderConfig,
     cleared: CloudCleared<PreparedRequest>,
 ) -> RouterResult<ProviderStream> {
+    let base_url = validate_cloud_endpoint(&config.base_url)?;
     let request = cleared.into_inner();
-    let endpoint = openai_chat_completions_url(&config.base_url);
+    let endpoint = openai_chat_completions_url(base_url.as_str());
     let body = build_openai_request_body(&request);
+
+    let mut auth_val = HeaderValue::from_str(&format!("Bearer {}", config.api_key.as_str()))
+        .map_err(|_| RouterError::Http("invalid cloud API key header characters".to_owned()))?;
+    auth_val.set_sensitive(true);
 
     let response = client
         .post(&endpoint)
-        .bearer_auth(config.api_key.as_str())
+        .header(AUTHORIZATION, auth_val)
         .json(&body)
         .send()
         .await
-        .map_err(|err| RouterError::Http(format!("cloud OpenAI request failed: {err}")))?;
+        .map_err(|err| {
+            RouterError::Http(format!("cloud OpenAI request failed: {}", err.without_url()))
+        })?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -195,18 +327,28 @@ pub async fn dispatch_cloud_anthropic(
     config: &CloudProviderConfig,
     cleared: CloudCleared<PreparedRequest>,
 ) -> RouterResult<ProviderStream> {
+    let base_url = validate_cloud_endpoint(&config.base_url)?;
     let request = cleared.into_inner();
-    let endpoint = anthropic_messages_url(&config.base_url);
+    let endpoint = anthropic_messages_url(base_url.as_str());
     let body = build_anthropic_request_body(&request);
+
+    let mut api_key_val = HeaderValue::from_str(config.api_key.as_str())
+        .map_err(|_| RouterError::Http("invalid Anthropic API key header characters".to_owned()))?;
+    api_key_val.set_sensitive(true);
 
     let response = client
         .post(&endpoint)
-        .header("x-api-key", config.api_key.as_str())
+        .header("x-api-key", api_key_val)
         .header("anthropic-version", "2023-06-01")
         .json(&body)
         .send()
         .await
-        .map_err(|err| RouterError::Http(format!("cloud Anthropic request failed: {err}")))?;
+        .map_err(|err| {
+            RouterError::Http(format!(
+                "cloud Anthropic request failed: {}",
+                err.without_url()
+            ))
+        })?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -340,13 +482,12 @@ pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
         map.insert("tools".to_owned(), Value::Array(tools));
     }
 
-    if let ResponseFormat::JsonSchema { name, schema } = &request.response_format {
+    if let ResponseFormat::JsonSchema { schema, .. } = &request.response_format {
         map.insert(
             "output_config".to_owned(),
             json!({
                 "format": {
                     "type": "json_schema",
-                    "name": name,
                     "schema": schema,
                 }
             }),
@@ -364,7 +505,8 @@ fn parse_openai_sse_stream(
     response: reqwest::Response,
     permit: Option<OwnedSemaphorePermit>,
 ) -> ProviderStream {
-    let sse = response.bytes_stream().eventsource();
+    let sanitized = SanitizedByteStream::new(response.bytes_stream(), MAX_SSE_LINE_BYTES);
+    let sse = sanitized.eventsource();
     let chunk_stream = sse.flat_map(|event_res| {
         let items: Vec<RouterResult<StreamChunk>> = match event_res {
             Err(err) => vec![Err(RouterError::ProviderStream(format!(
@@ -396,6 +538,15 @@ fn parse_openai_sse_payload(data: &str) -> Vec<RouterResult<StreamChunk>> {
             )))];
         }
     };
+
+    if let Some(err_val) = val.get("error") {
+        let msg = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err_val.as_str())
+            .unwrap_or("upstream OpenAI-compatible stream error");
+        return vec![Err(RouterError::ProviderStream(msg.to_owned()))];
+    }
 
     let mut out = Vec::new();
 
@@ -469,7 +620,8 @@ fn parse_openai_sse_payload(data: &str) -> Vec<RouterResult<StreamChunk>> {
 }
 
 fn parse_anthropic_sse_stream(response: reqwest::Response) -> ProviderStream {
-    let sse = response.bytes_stream().eventsource();
+    let sanitized = SanitizedByteStream::new(response.bytes_stream(), MAX_SSE_LINE_BYTES);
+    let sse = sanitized.eventsource();
     let chunk_stream = sse.flat_map(|event_res| {
         let items: Vec<RouterResult<StreamChunk>> = match event_res {
             Err(err) => vec![Err(RouterError::ProviderStream(format!(

@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -13,16 +13,33 @@ use core_types::{
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
 use crate::config::{
-    validate_local_endpoint, validate_local_model_tag, LocalPriority, ResponseFormat, RouteTarget,
-    RouterConfig, ToolDefinition,
+    validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag, LocalPriority,
+    ResponseFormat, RouteTarget, RouterConfig, ToolDefinition,
 };
 use crate::error::{RouterError, RouterResult};
 use crate::prompt::{build_three_zone_prompt, BuildPromptParams, RetrievedContext};
-use crate::providers::{dispatch_cloud, dispatch_local, ProviderStream, StreamChunk, UsageMetrics};
+use crate::providers::{
+    dispatch_cloud, dispatch_local, ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics,
+};
+
+/// Server-authoritative clock abstraction for consent grant expiry and audit timestamps.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// Default wall-clock implementation backed by `Utc::now()`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
 
 /// Resolved execution backend for a routed request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +63,9 @@ pub struct RoutingDecision {
 }
 
 /// Input to `ModelRouter::route_stream`.
+///
+/// Requires explicit `input_domains` and `input_trust` (no silent `Public` default)
+/// and never accepts a client-supplied clock timestamp.
 #[derive(Clone)]
 pub struct RouteRequest {
     pub thread_id: Uuid,
@@ -59,7 +79,6 @@ pub struct RouteRequest {
     pub target: RouteTarget,
     pub priority: LocalPriority,
     pub consent_grant: Option<CloudConsentGrant>,
-    pub now: Option<DateTime<Utc>>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
 }
@@ -82,14 +101,21 @@ impl fmt::Debug for RouteRequest {
 }
 
 impl RouteRequest {
-    /// Creates a standard interactive `Public` / `TrustedUser` chat request in `RouteTarget::Auto`.
+    /// Creates a chat request with explicit `input_domains` and `input_trust`.
+    ///
+    /// Passing an empty `input_domains` iterator fails closed to `LocalOnly`.
     #[must_use]
-    pub fn new(thread_id: Uuid, user_message: impl Into<String>) -> Self {
+    pub fn new(
+        thread_id: Uuid,
+        user_message: impl Into<String>,
+        input_domains: impl IntoIterator<Item = DomainTag>,
+        input_trust: TrustTaint,
+    ) -> Self {
         Self {
             thread_id,
             user_message: user_message.into(),
-            input_domains: BTreeSet::from([DomainTag::Public]),
-            input_trust: TrustTaint::TrustedUser,
+            input_domains: input_domains.into_iter().collect(),
+            input_trust,
             retrieved_memories: Vec::new(),
             system_prompt: None,
             tools: Vec::new(),
@@ -97,7 +123,6 @@ impl RouteRequest {
             target: RouteTarget::Auto,
             priority: LocalPriority::Interactive,
             consent_grant: None,
-            now: None,
             temperature: None,
             max_tokens: None,
         }
@@ -109,6 +134,7 @@ impl RouteRequest {
 pub struct CompletedTurn {
     pub decision: RoutingDecision,
     pub content: String,
+    pub tool_calls: Vec<ToolCallDelta>,
     pub usage: UsageMetrics,
     pub assistant_message_id: Uuid,
 }
@@ -118,6 +144,7 @@ impl fmt::Debug for CompletedTurn {
         f.debug_struct("CompletedTurn")
             .field("decision", &self.decision)
             .field("content", &"[REDACTED]")
+            .field("tool_calls_len", &self.tool_calls.len())
             .field("usage", &self.usage)
             .field("assistant_message_id", &self.assistant_message_id)
             .finish()
@@ -125,64 +152,116 @@ impl fmt::Debug for CompletedTurn {
 }
 
 /// Active streaming response returned by `ModelRouter::route_stream`.
+///
+/// Accumulates streamed assistant text, tool calls, and usage metrics on every
+/// `next_chunk()` call so SSE callers can persist the completed reply via `persist_turn().await`.
 pub struct RoutedStream {
     pub decision: RoutingDecision,
     stream: ProviderStream,
     threads: Arc<dyn ThreadStore>,
     now: DateTime<Utc>,
+    accumulated_text: String,
+    accumulated_tool_calls: Vec<ToolCallDelta>,
+    usage: UsageMetrics,
+    persisted_message_id: Option<Uuid>,
 }
 
 impl RoutedStream {
-    /// Pulls the next SSE `StreamChunk` from the provider.
+    /// Pulls the next SSE `StreamChunk` from the provider while accumulating text,
+    /// tool call deltas, and usage metrics for subsequent persistence.
     pub async fn next_chunk(&mut self) -> Option<RouterResult<StreamChunk>> {
-        self.stream.next().await
-    }
-
-    /// Consumes the stream to completion, concatenates all `TextDelta` chunks,
-    /// and persists the assistant reply to `ThreadStore::append_message`.
-    pub async fn collect_and_persist(mut self) -> RouterResult<CompletedTurn> {
-        let mut content = String::new();
-        let mut usage = UsageMetrics::default();
-
-        while let Some(chunk_res) = self.stream.next().await {
-            match chunk_res? {
-                StreamChunk::TextDelta(delta) => content.push_str(&delta),
-                StreamChunk::ToolCallDelta(_) => {}
+        let item = self.stream.next().await?;
+        if let Ok(ref chunk) = item {
+            match chunk {
+                StreamChunk::TextDelta(delta) => self.accumulated_text.push_str(delta),
+                StreamChunk::ToolCallDelta(tc) => self.accumulated_tool_calls.push(tc.clone()),
                 StreamChunk::Usage(u) => {
                     if u.prompt_tokens.is_some() {
-                        usage.prompt_tokens = u.prompt_tokens;
+                        self.usage.prompt_tokens = u.prompt_tokens;
                     }
                     if u.completion_tokens.is_some() {
-                        usage.completion_tokens = u.completion_tokens;
+                        self.usage.completion_tokens = u.completion_tokens;
                     }
                     if u.cache_n.is_some() {
-                        usage.cache_n = u.cache_n;
+                        self.usage.cache_n = u.cache_n;
                     }
                     if u.prompt_n.is_some() {
-                        usage.prompt_n = u.prompt_n;
+                        self.usage.prompt_n = u.prompt_n;
                     }
                 }
-                StreamChunk::Done => break,
+                StreamChunk::Done => {}
             }
         }
+        Some(item)
+    }
+
+    /// Returns the assistant text accumulated so far from `next_chunk()`.
+    #[must_use]
+    pub fn accumulated_text(&self) -> &str {
+        &self.accumulated_text
+    }
+
+    /// Returns the tool call deltas accumulated so far from `next_chunk()`.
+    #[must_use]
+    pub fn accumulated_tool_calls(&self) -> &[ToolCallDelta] {
+        &self.accumulated_tool_calls
+    }
+
+    /// Returns the token / KV-cache usage metrics observed so far.
+    #[must_use]
+    pub const fn usage(&self) -> &UsageMetrics {
+        &self.usage
+    }
+
+    /// Persists the accumulated assistant reply to `ThreadStore::append_message`.
+    ///
+    /// Idempotent: calling `persist_turn()` more than once returns the previously
+    /// persisted assistant message ID without inserting duplicate rows.
+    pub async fn persist_turn(&mut self) -> RouterResult<Uuid> {
+        if let Some(existing_id) = self.persisted_message_id {
+            return Ok(existing_id);
+        }
+
+        let content = if !self.accumulated_text.is_empty() || self.accumulated_tool_calls.is_empty()
+        {
+            self.accumulated_text.clone()
+        } else {
+            serde_json::to_string(&self.accumulated_tool_calls)
+                .map_err(|err| RouterError::Serialization(err.to_string()))?
+        };
 
         let assistant_message_id = Uuid::new_v4();
         let msg = ChatMessage {
             id: assistant_message_id,
             thread_id: self.decision.thread_id,
             role: ChatRole::Assistant,
-            content: content.clone(),
+            content,
             domains: self.decision.domains.clone(),
             trust: self.decision.trust,
             model_used: Some(self.decision.model.clone()),
             created_at: self.now,
         };
         self.threads.append_message(&msg).await?;
+        self.persisted_message_id = Some(assistant_message_id);
+        Ok(assistant_message_id)
+    }
+
+    /// Consumes the stream to completion, concatenates all `TextDelta` chunks,
+    /// and persists the assistant reply via `persist_turn()`.
+    pub async fn collect_and_persist(mut self) -> RouterResult<CompletedTurn> {
+        while let Some(chunk_res) = self.next_chunk().await {
+            if matches!(chunk_res?, StreamChunk::Done) {
+                break;
+            }
+        }
+
+        let assistant_message_id = self.persist_turn().await?;
 
         Ok(CompletedTurn {
             decision: self.decision,
-            content,
-            usage,
+            content: self.accumulated_text,
+            tool_calls: self.accumulated_tool_calls,
+            usage: self.usage,
             assistant_message_id,
         })
     }
@@ -192,9 +271,11 @@ impl RoutedStream {
 ///
 /// Enforces:
 /// 1. Compile-time `TaintedContext<PreparedRequest>` -> `CloudCleared<PreparedRequest>` gate.
-/// 2. Live-editable `RwLock<PrivacyPolicy>` + server-authoritative `ChatThread` taint locking.
-/// 3. Verified local loopback endpoints & `:cloud`/`-cloud` tag rejection.
-/// 4. 3-Zone Prefix-Stable Sandwich prompt construction & `<context_data>` escape defense.
+/// 2. Live-editable `RwLock<PrivacyPolicy>` + server-authoritative `ChatThread` taint locking
+///    serialized per `thread_id`.
+/// 3. Verified local loopback endpoints (`no_proxy`, `Policy::none()` redirects) & strict
+///    cloud-passthrough tag rejection.
+/// 4. 3-Zone Prefix-Stable Sandwich prompt construction & complete angle-bracket escape defense.
 /// 5. Local priority semaphore (`Interactive` preempts `Background`) + `llama-server` `id_slot`.
 /// 6. Immutable redacted `AuditEvent` logging on every decision.
 pub struct ModelRouter {
@@ -202,24 +283,62 @@ pub struct ModelRouter {
     policy: Arc<RwLock<PrivacyPolicy>>,
     threads: Arc<dyn ThreadStore>,
     audit: Arc<dyn AuditStore>,
-    http: reqwest::Client,
+    clock: Arc<dyn Clock>,
+    local_http: reqwest::Client,
+    cloud_http: reqwest::Client,
     local_semaphore: Arc<Semaphore>,
     interactive_waiters: Arc<AtomicUsize>,
     interactive_notify: Arc<Notify>,
+    thread_locks: Arc<std::sync::Mutex<HashMap<Uuid, Weak<Mutex<()>>>>>,
 }
 
 impl ModelRouter {
-    /// Creates a new `ModelRouter` backed by `ThreadStore` and `AuditStore`.
+    /// Creates a new `ModelRouter` using the system UTC clock (`SystemClock`).
     pub fn new(
         config: RouterConfig,
         policy: PrivacyPolicy,
         threads: Arc<dyn ThreadStore>,
         audit: Arc<dyn AuditStore>,
     ) -> RouterResult<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.request_timeout_secs.max(5)))
+        Self::with_clock(config, policy, threads, audit, Arc::new(SystemClock))
+    }
+
+    /// Creates a new `ModelRouter` with an injected server-authoritative `Clock`
+    /// (for deterministic expiry & timestamp tests).
+    pub fn with_clock(
+        config: RouterConfig,
+        policy: PrivacyPolicy,
+        threads: Arc<dyn ThreadStore>,
+        audit: Arc<dyn AuditStore>,
+        clock: Arc<dyn Clock>,
+    ) -> RouterResult<Self> {
+        let read_timeout = Duration::from_secs(config.request_timeout_secs.max(5));
+        let connect_timeout = Duration::from_secs(10);
+
+        let local_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
             .build()
-            .map_err(|err| RouterError::Http(format!("failed to build HTTP client: {err}")))?;
+            .map_err(|err| {
+                RouterError::Http(format!(
+                    "failed to build local HTTP client: {}",
+                    err.without_url()
+                ))
+            })?;
+
+        let cloud_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .build()
+            .map_err(|err| {
+                RouterError::Http(format!(
+                    "failed to build cloud HTTP client: {}",
+                    err.without_url()
+                ))
+            })?;
 
         let concurrency = config.local.max_concurrency.max(1);
 
@@ -228,10 +347,13 @@ impl ModelRouter {
             policy: Arc::new(RwLock::new(policy)),
             threads,
             audit,
-            http,
+            clock,
+            local_http,
+            cloud_http,
             local_semaphore: Arc::new(Semaphore::new(concurrency)),
             interactive_waiters: Arc::new(AtomicUsize::new(0)),
             interactive_notify: Arc::new(Notify::new()),
+            thread_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -250,11 +372,30 @@ impl ModelRouter {
         self.policy.write().await.set_policy(domain, domain_policy);
     }
 
+    fn lock_for_thread(&self, thread_id: Uuid) -> Arc<Mutex<()>> {
+        let mut map = self
+            .thread_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&thread_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(thread_id, Arc::downgrade(&lock));
+        lock
+    }
+
     /// Evaluates privacy policy, server-authoritative thread state, and guardrails, then
     /// dispatches to either the verified local backend or a `CloudCleared` cloud backend.
+    ///
+    /// Serializes concurrent calls on the same `thread_id` across the thread-taint load,
+    /// policy decision, and `append_message` / `update_thread_taint` critical section.
     pub async fn route_stream(&self, req: RouteRequest) -> RouterResult<RoutedStream> {
         let request_id = Uuid::new_v4();
-        let now = req.now.unwrap_or_else(Utc::now);
+        let thread_lock = self.lock_for_thread(req.thread_id);
+        let thread_guard = thread_lock.lock().await;
+        let now = self.clock.now();
 
         // 1. Load server-authoritative thread state and chronological history.
         let thread = self
@@ -283,7 +424,7 @@ impl ModelRouter {
             || merged_domains.is_empty()
             || policy.contains_local_only(&merged_domains);
 
-        // 3. Evaluate route target & privacy gate.
+        // 3. Evaluate route target & privacy gate while holding `thread_guard`.
         match req.target {
             RouteTarget::ForceLocal => {
                 self.execute_local(
@@ -296,6 +437,7 @@ impl ModelRouter {
                     now,
                     "routed_local",
                     "caller_forced_local",
+                    thread_guard,
                 )
                 .await
             }
@@ -329,6 +471,7 @@ impl ModelRouter {
                             now,
                             "routed_local",
                             "no_cloud_provider_configured",
+                            thread_guard,
                         )
                         .await;
                 };
@@ -370,7 +513,10 @@ impl ModelRouter {
                 // Compile-time privacy gate: ONLY `Ok(CloudCleared<PreparedRequest>)` can reach cloud.
                 match tainted.try_into_cloud_payload_at(&policy, req.consent_grant.as_ref(), now) {
                     Ok(cleared) => {
-                        // Persist user message and monotonic thread taint before cloud dispatch.
+                        // Validate cloud endpoint BEFORE persisting or making any network call.
+                        validate_cloud_endpoint(&cloud_cfg.base_url)?;
+
+                        // Persist user message and monotonic thread taint before releasing lock.
                         self.persist_user_turn(
                             &req,
                             &merged_domains,
@@ -402,7 +548,10 @@ impl ModelRouter {
                             )
                             .await?;
 
-                        let stream = dispatch_cloud(&self.http, cloud_cfg, cleared).await?;
+                        // Release per-thread critical-section lock before streaming HTTP I/O.
+                        drop(thread_guard);
+
+                        let stream = dispatch_cloud(&self.cloud_http, cloud_cfg, cleared).await?;
                         Ok(RoutedStream {
                             decision: RoutingDecision {
                                 request_id,
@@ -417,6 +566,10 @@ impl ModelRouter {
                             stream,
                             threads: Arc::clone(&self.threads),
                             now,
+                            accumulated_text: String::new(),
+                            accumulated_tool_calls: Vec::new(),
+                            usage: UsageMetrics::default(),
+                            persisted_message_id: None,
                         })
                     }
                     Err(CloudGateError::ConsentRequired { domains, trust }) => {
@@ -470,6 +623,7 @@ impl ModelRouter {
                                 now,
                                 "routed_local",
                                 "local_only_policy_or_thread_lock",
+                                thread_guard,
                             )
                             .await
                         } else {
@@ -506,6 +660,7 @@ impl ModelRouter {
                                 now,
                                 "routed_local",
                                 "background_cloud_disabled",
+                                thread_guard,
                             )
                             .await
                         } else {
@@ -546,6 +701,7 @@ impl ModelRouter {
         now: DateTime<Utc>,
         outcome: &str,
         reason: &str,
+        thread_guard: tokio::sync::MutexGuard<'_, ()>,
     ) -> RouterResult<RoutedStream> {
         // Validate local endpoint & model tag BEFORE persisting or making any network call.
         if let Err(err) = validate_local_endpoint(
@@ -605,7 +761,7 @@ impl ModelRouter {
 
         let est_input_tokens = local_prepared.estimated_input_tokens();
 
-        // Persist user message and server-authoritative thread taint/lock before local dispatch.
+        // Persist user message and server-authoritative thread taint/lock before releasing lock.
         self.persist_user_turn(req, &merged_domains, merged_trust, should_lock_local, now)
             .await?;
 
@@ -633,8 +789,12 @@ impl ModelRouter {
             )
             .await?;
 
+        // Release per-thread critical-section lock before acquiring GPU permit & streaming HTTP I/O.
+        drop(thread_guard);
+
         let permit = self.acquire_local_permit(req.priority).await?;
-        let stream = dispatch_local(&self.http, &self.config.local, local_prepared, permit).await?;
+        let stream =
+            dispatch_local(&self.local_http, &self.config.local, local_prepared, permit).await?;
 
         Ok(RoutedStream {
             decision: RoutingDecision {
@@ -650,6 +810,10 @@ impl ModelRouter {
             stream,
             threads: Arc::clone(&self.threads),
             now,
+            accumulated_text: String::new(),
+            accumulated_tool_calls: Vec::new(),
+            usage: UsageMetrics::default(),
+            persisted_message_id: None,
         })
     }
 
