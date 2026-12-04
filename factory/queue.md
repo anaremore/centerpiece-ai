@@ -7,13 +7,6 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now (`v0.3` — Hub-of-Hubs Context & Gated MCP)
 
-### Issue #6a — Hub-of-Hubs Ingestion Foundation (`crates/core-connectors`: Drop-Folder + Scoped Webhooks)
-- **Risk Tier:** **B** (Local filesystem hygiene, webhook auth, CSV/Markdown parsing, taint enforcement)
-- **Status:** `in-review` (Round 1 fixes `ef252ce` — 13/13 tests passing — in Claude Opus re-check)
-- **Scope:**
-  - Read-only Local Drop-Folder & Markdown/CSV Watcher compatible with Dropbox, iCloud Drive, OneDrive, Obsidian, Logseq, and Syncthing (OS placeholder stub detection before `canonicalize`, temp/conflict ignores, subfolder case-insensitive `DomainTag` rules, RFC 4180 CSV parser, SHA-256 content dedup, iterative bounded walk).
-  - Scoped Webhook / Push Ingest engine (constant-time SHA-256 token auth >= 32 chars, `8 MiB` cap, server-pinned `DomainTag` + `UntrustedExternal`, presets for Shortcuts/Share Sheet, Health Auto Export, Home Assistant).
-
 ### Issue #6b — Gated MCP Host (`crates/core-mcp`)
 - **Risk Tier:** **A** (Outbound cloud MCP gate, write-approval enforcement, child-process isolation)
 - **Status:** `in-review` (`0f058f7` — 37/37 tests Windows + WSL; dual Tier A reviews running; claims `MIGRATION_V3` for `provenance_enc` on `pending_approvals`)
@@ -66,7 +59,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Completed (`v0.1` & `v0.2` — 9 Crates, 302 Tests Green)
+## Completed (`v0.1`, `v0.2` & `v0.3` In Progress — 10 Crates, 318 Tests Green)
 
 | Issue | Milestone | Tier | Commit | Summary |
 |---|---|---|---|---|
@@ -79,3 +72,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#5b** | `v0.2` | B | `4056803` | `core-audio` (`ZeroizeOnDrop` pre-allocated RAM PCM, `<=10s` pause-cut segmenter, deterministic tidying, multi-source `TrustTaint` + `±5s` dedup) |
 | **#5c** | `v0.2` | B | `0f267a0` | Local-First Recurring Scheduler (`MIGRATION_V2` encrypted `scheduled_jobs` + `job_runs`, DST-safe triggers, sleep/wake misfire policies, CAS claim) |
 | **#3b** | `v0.2` | A | `b3cf039` | Locked-down Subscription CLI Cloud Drivers (`claude`, `codex`, `gemini`) behind `CloudCleared<T>` (argv-only, zero shell, Codex catalog lockdown) |
+| **#6a** | `v0.3` | B | *(merged)* | `core-connectors` (Dropbox/iCloud/Obsidian-safe Local Drop-Folder & RFC 4180 CSV/Markdown Watcher + Scoped Webhook Ingest) |

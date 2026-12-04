@@ -8,6 +8,7 @@ members = [
     "crates/core-store",
     "crates/core-router",
     "crates/core-audio",
+    "crates/core-connectors",
     "crates/core-heartbeat",
     "crates/core-api",
     "crates/daemon",

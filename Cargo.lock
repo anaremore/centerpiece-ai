@@ -461,6 +461,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-connectors"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "core-store",
+ "core-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "core-e2ee"
 version = "0.1.0"
 dependencies = [
