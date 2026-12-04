@@ -487,7 +487,7 @@ function Devices({ onChange }: { onChange: () => void }) {
   );
 }
 
-function QrCard({ offer }: { offer: QrOffer }) {
+export function QrCard({ offer }: { offer: QrOffer }) {
   const left = useSecondsLeft(offer.expires_at);
   const copy = useAction();
   if (left === 0) return <p className="text-muted">The QR code has expired.</p>;

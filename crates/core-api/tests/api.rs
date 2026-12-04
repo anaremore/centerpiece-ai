@@ -282,7 +282,7 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 29] = [
+const PRIVATE_ROUTES: [(Method, &str); 36] = [
     (Method::GET, "/api/v1/pulse"),
     (Method::GET, "/api/v1/models/local"),
     (Method::GET, "/api/v1/threads"),
@@ -312,6 +312,13 @@ const PRIVATE_ROUTES: [(Method, &str); 29] = [
     (Method::POST, "/api/v1/devices/x/revoke"),
     (Method::POST, "/api/v1/devices/revoke-all"),
     (Method::POST, "/api/v1/audio/memo"),
+    (Method::GET, "/api/v1/setup/status"),
+    (Method::GET, "/api/v1/setup/discovery"),
+    (Method::POST, "/api/v1/setup/complete"),
+    (Method::PUT, "/api/v1/setup/settings"),
+    (Method::GET, "/api/v1/setup/ollama/pull"),
+    (Method::POST, "/api/v1/setup/ollama/pull"),
+    (Method::POST, "/api/v1/connectors/simplefin/claim"),
 ];
 
 #[tokio::test]

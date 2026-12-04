@@ -28,6 +28,12 @@ impl ApiError {
         }
     }
 
+    /// The machine-readable code, such as `invalid_request`.
+    #[cfg(test)]
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
     }

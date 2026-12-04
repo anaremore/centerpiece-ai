@@ -345,7 +345,9 @@ impl RoutedStream {
 /// 6. Deterministic removal of credentials and hard PII from every cloud-bound prompt.
 /// 7. Immutable redacted `AuditEvent` logging on every decision.
 pub struct ModelRouter {
-    config: RouterConfig,
+    /// The local endpoint in use. Replaced live by [`Self::update_local_config`] (ADR-014); every turn
+    /// takes one snapshot at its start, so a turn never mixes two endpoints.
+    local: std::sync::RwLock<LocalProviderConfig>,
     policy: Arc<RwLock<PrivacyPolicy>>,
     threads: Arc<dyn ThreadStore>,
     audit: Arc<dyn AuditStore>,
@@ -353,7 +355,8 @@ pub struct ModelRouter {
     local_http: reqwest::Client,
     /// For the model list: same isolation as `local_http`, with a short deadline.
     models_http: reqwest::Client,
-    cloud: Option<Arc<dyn CloudDispatcher>>,
+    /// Replaced live by [`Self::set_cloud_dispatcher`]; each turn takes one snapshot.
+    cloud: std::sync::RwLock<Option<Arc<dyn CloudDispatcher>>>,
     local_semaphore: Arc<Semaphore>,
     interactive_waiters: Arc<AtomicUsize>,
     interactive_notify: Arc<Notify>,
@@ -416,14 +419,14 @@ impl ModelRouter {
         let models_http = local_models_client()?;
 
         Ok(Self {
-            config,
+            local: std::sync::RwLock::new(config.local),
             policy: Arc::new(RwLock::new(policy)),
             threads,
             audit,
             clock,
             local_http,
             models_http,
-            cloud,
+            cloud: std::sync::RwLock::new(cloud),
             local_semaphore: Arc::new(Semaphore::new(concurrency)),
             interactive_waiters: Arc::new(AtomicUsize::new(0)),
             interactive_notify: Arc::new(Notify::new()),
@@ -438,54 +441,80 @@ impl ModelRouter {
     /// never silently retried over the API-key provider, because that would spend money the user
     /// did not agree to.
     #[must_use]
-    pub fn with_cloud_dispatcher(mut self, dispatcher: Arc<dyn CloudDispatcher>) -> Self {
-        self.cloud = Some(dispatcher);
+    pub fn with_cloud_dispatcher(self, dispatcher: Arc<dyn CloudDispatcher>) -> Self {
+        self.set_cloud_dispatcher(Some(dispatcher));
         self
+    }
+
+    /// Replaces the cloud backend live (ADR-014 settings), or removes it with `None`. Turns already
+    /// running keep the backend they started with.
+    pub fn set_cloud_dispatcher(&self, dispatcher: Option<Arc<dyn CloudDispatcher>>) {
+        *self
+            .cloud
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = dispatcher;
+    }
+
+    fn cloud(&self) -> Option<Arc<dyn CloudDispatcher>> {
+        self.cloud
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Describes the cloud backend in use, if there is one.
     #[must_use]
     pub fn cloud_info(&self) -> Option<CloudBackendInfo> {
-        self.cloud.as_ref().map(|cloud| cloud.info())
+        self.cloud().map(|cloud| cloud.info())
     }
 
     /// Every model a cloud turn may be answered by (several with failover profiles).
     #[must_use]
     pub fn cloud_models(&self) -> Vec<String> {
-        self.cloud
-            .as_ref()
-            .map_or_else(Vec::new, |cloud| cloud.models())
+        self.cloud().map_or_else(Vec::new, |cloud| cloud.models())
     }
 
-    /// The local inference endpoint in use.
+    /// A snapshot of the local inference endpoint in use.
     #[must_use]
-    pub const fn local_config(&self) -> &LocalProviderConfig {
-        &self.config.local
+    pub fn local_config(&self) -> LocalProviderConfig {
+        self.local
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the local endpoint live (ADR-014 settings). The endpoint must be loopback unless
+    /// `local.allow_non_loopback` is set, and the model tag must not be a cloud passthrough; nothing
+    /// changes otherwise. Turns already running keep the endpoint they started with.
+    pub fn update_local_config(&self, local: LocalProviderConfig) -> RouterResult<()> {
+        validate_local_endpoint(&local.base_url, local.allow_non_loopback)?;
+        validate_local_model_tag(&local.model)?;
+        *self
+            .local
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = local;
+        Ok(())
     }
 
     /// Checks a client's choice of local model (or, with `None`, the configured one) the way a
     /// local turn will, before anything is stored. See [`verify_local_model`].
     pub async fn verify_local_model(&self, local_model: Option<&str>) -> RouterResult<()> {
-        let model = local_model.unwrap_or(&self.config.local.model);
-        verify_local_model(
-            &self.models_http,
-            &self.config.local,
-            model,
-            local_model.is_some(),
-        )
-        .await
+        let local = self.local_config();
+        let model = local_model.unwrap_or(&local.model);
+        verify_local_model(&self.models_http, &local, model, local_model.is_some()).await
     }
 
     /// Asks the local server which models it has. Never fails: an unreachable server gives an
     /// empty list with `reachable: false`.
     pub async fn local_models(&self) -> LocalModelsReport {
-        let listed = list_local_models(&self.models_http, &self.config.local).await;
+        let local = self.local_config();
+        let listed = list_local_models(&self.models_http, &local).await;
         if let Err(err) = &listed {
             tracing::debug!(error = %err, "local model list unavailable");
         }
         LocalModelsReport {
             reachable: listed.is_ok(),
-            default_model: self.config.local.model.clone(),
+            default_model: local.model,
             models: listed.unwrap_or_default(),
         }
     }
@@ -589,7 +618,8 @@ impl ModelRouter {
                 .await
             }
             RouteTarget::ForceCloud | RouteTarget::Auto => {
-                let Some(cloud) = self.cloud.as_ref() else {
+                let cloud = self.cloud();
+                let Some(cloud) = cloud.as_ref() else {
                     if req.target == RouteTarget::ForceCloud {
                         self.record_audit(
                             request_id,
@@ -870,15 +900,14 @@ impl ModelRouter {
         reason: &str,
         thread_guard: tokio::sync::MutexGuard<'_, ()>,
     ) -> RouterResult<RoutedStream> {
+        // One snapshot for the whole turn, even if the settings change while it runs.
+        let local = self.local_config();
         let model = req
             .local_model
             .clone()
-            .unwrap_or_else(|| self.config.local.model.clone());
+            .unwrap_or_else(|| local.model.clone());
         // Validate local endpoint & model tag BEFORE persisting or making any network call.
-        if let Err(err) = validate_local_endpoint(
-            &self.config.local.base_url,
-            self.config.local.allow_non_loopback,
-        ) {
+        if let Err(err) = validate_local_endpoint(&local.base_url, local.allow_non_loopback) {
             self.record_audit(
                 request_id,
                 req.thread_id,
@@ -902,7 +931,7 @@ impl ModelRouter {
         let verified = if well_formed {
             verify_local_model(
                 &self.models_http,
-                &self.config.local,
+                &local,
                 &model,
                 req.local_model.is_some(),
             )
@@ -965,7 +994,7 @@ impl ModelRouter {
                     "request_id": request_id,
                     "thread_id": req.thread_id,
                     "backend": "local",
-                    "local_backend": self.config.local.backend,
+                    "local_backend": local.backend,
                     "model": model,
                     "priority": req.priority,
                     "id_slot": req.priority.llama_slot_id(),
@@ -983,7 +1012,7 @@ impl ModelRouter {
 
         let permit = self.acquire_local_permit(req.priority).await?;
         let stream =
-            dispatch_local(&self.local_http, &self.config.local, local_prepared, permit).await?;
+            dispatch_local(&self.local_http, &local, local_prepared, permit).await?;
 
         Ok(RoutedStream {
             decision: RoutingDecision {

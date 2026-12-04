@@ -16,6 +16,7 @@ mod auth;
 mod chat;
 mod consent;
 mod devices;
+mod discovery;
 mod error;
 mod ingest;
 mod jobs;
@@ -25,11 +26,13 @@ mod relay;
 pub mod rpc;
 mod schedules;
 mod session;
+mod setup;
+mod simplefin_claim;
 mod tools;
 
 use std::sync::{
     atomic::{AtomicI64, Ordering},
-    Arc,
+    Arc, RwLock as StdRwLock,
 };
 
 use axum::{
@@ -57,6 +60,18 @@ pub use consent::CONSENT_TTL_SECS;
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
 pub use records::{initial_policy, load_policy};
 pub use relay::RelayClient;
+pub use discovery::{
+    discover, recommended_models, Discovery, DiscoveryTargets, Hardware, CLI_PROBE_TIMEOUT,
+    HARDWARE_PROBE_TIMEOUT, HTTP_PROBE_TIMEOUT,
+};
+pub use setup::{
+    load_vault_settings, AudioFactory, CliProfileSetting, CliProvider, ManagedByConfig,
+    SetupOptions, VaultSettings, VAULT_SETTINGS_KEY,
+};
+pub use simplefin_claim::{
+    claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
+    HttpsSimplefinClaimer, SimplefinClaimer,
+};
 pub use session::{is_secret_shaped, LAUNCH_TICKET_TTL, MAX_LAUNCH_TICKETS, SESSION_TTL_DAYS};
 
 use consent::ConsentStore;
@@ -91,8 +106,11 @@ pub struct AppState {
     scheduler: Arc<SchedulerEngine>,
     /// Unix time of the last chat message, or of the start.
     last_active: Arc<AtomicI64>,
-    /// Local speech-to-text for voice memos. `None`: `/audio/memo` answers `503`.
-    audio: Option<AudioMemoService>,
+    /// Local speech-to-text for voice memos. `None`: `/audio/memo` answers `503`. Replaced live
+    /// by the setup routes.
+    audio: Arc<StdRwLock<Option<AudioMemoService>>>,
+    /// First-run setup and live settings (ADR-014).
+    setup: Arc<setup::SetupContext>,
     /// Launch tickets of `#launch=` links, in RAM only.
     launch_tickets: Arc<LaunchTickets>,
     /// Redacted push notifications for new insights. Shares the router's live privacy policy.
@@ -140,7 +158,8 @@ impl AppState {
             consolidator,
             scheduler,
             last_active: Arc::new(AtomicI64::new(Utc::now().timestamp())),
-            audio: None,
+            audio: Arc::default(),
+            setup: Arc::new(SetupOptions::default().into()),
             launch_tickets: Arc::default(),
             push: None,
         }
@@ -197,9 +216,31 @@ impl AppState {
 
     /// Transcribes voice memos uploaded to `/api/v1/audio/memo`. There is no default engine.
     #[must_use]
-    pub fn with_audio(mut self, audio: AudioMemoService) -> Self {
-        self.audio = Some(audio);
+    pub fn with_audio(self, audio: AudioMemoService) -> Self {
+        self.set_audio_service(Some(audio));
         self
+    }
+
+    /// What the setup routes need: which settings `config.toml` pins, where discovery looks, how to
+    /// start speech-to-text and how to claim SimpleFIN tokens. Without it, nothing is pinned.
+    #[must_use]
+    pub fn with_setup(mut self, options: SetupOptions) -> Self {
+        self.setup = Arc::new(options.into());
+        self
+    }
+
+    fn audio_service(&self) -> Option<AudioMemoService> {
+        self.audio
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_audio_service(&self, audio: Option<AudioMemoService>) {
+        *self
+            .audio
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = audio;
     }
 
     /// The host to register MCP servers with.
@@ -332,6 +373,19 @@ pub fn app(state: AppState) -> Router {
         .route("/schedules", post(schedules::save))
         .route("/schedules/:id", delete(schedules::delete))
         .route("/auth/session", get(session::current))
+        // First-run setup and live settings: for the browser on this machine only (ADR-014).
+        .route("/setup/status", get(setup::status))
+        .route("/setup/discovery", get(discovery::discovery))
+        .route("/setup/complete", post(setup::complete))
+        .route("/setup/settings", put(setup::put_settings))
+        .route(
+            "/setup/ollama/pull",
+            get(setup::pull_status).post(setup::pull),
+        )
+        .route(
+            "/connectors/simplefin/claim",
+            post(simplefin_claim::claim),
+        )
         .route("/auth/logout", post(session::logout))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
@@ -430,6 +484,41 @@ mod tests {
         )
         .expect("policy");
         AppState::new(store, Arc::new(router), Arc::new(devices), access)
+    }
+
+    /// Issue #9e: setup, discovery, live settings, model downloads and the SimpleFIN claim are for
+    /// the browser on this machine only. None of them exists for paired devices.
+    #[tokio::test]
+    async fn the_remote_api_has_no_setup_routes() {
+        let remote = remote_app(state().await);
+        for (method, path) in [
+            (Method::GET, "/api/v1/setup/status"),
+            (Method::GET, "/api/v1/setup/discovery"),
+            (Method::POST, "/api/v1/setup/complete"),
+            (Method::PUT, "/api/v1/setup/settings"),
+            (Method::GET, "/api/v1/setup/ollama/pull"),
+            (Method::POST, "/api/v1/setup/ollama/pull"),
+            (Method::POST, "/api/v1/connectors/simplefin/claim"),
+        ] {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .expect("request");
+            let response = remote.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        // The same requests reach the setup routes locally (and stop there at the token check).
+        let local = app(state().await);
+        let request = Request::builder()
+            .uri("/api/v1/setup/status")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(header::AUTHORIZATION, "Bearer 0123456789abcdef0123456789abcdef")
+            .body(Body::empty())
+            .expect("request");
+        let response = local.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     /// Paired devices can neither mint launch tickets nor start or end browser sessions.

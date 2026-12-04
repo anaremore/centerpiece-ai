@@ -197,6 +197,8 @@ pub struct Integrations {
     pub jmap: Vec<ScheduledPull<JmapSessionConfig>>,
     pub imap: Vec<ScheduledPull<ImapConfig>>,
     pub mcp_servers: Vec<McpServer>,
+    /// Every source slug in the file, which the vault's sources must not reuse.
+    pub slugs: BTreeSet<String>,
 }
 
 pub struct McpServer {
@@ -240,9 +242,11 @@ impl Integrations {
             // The host would replace the first one, and what was approved for it with it.
             ensure!(ids.insert(id), "two MCP servers have the id {id:?}");
         }
+        let slugs = slugs.into_iter().cloned().collect();
         // Finds invalid ids before anything starts.
         let mut registry = ToolRegistry::default();
         Ok(Self {
+            slugs,
             webhooks: webhooks
                 .iter()
                 .map(|section| {
@@ -315,6 +319,27 @@ fn caldav(section: &CaldavSection) -> anyhow::Result<ScheduledPull<CaldavConfig>
     Ok(ScheduledPull {
         config,
         poll_secs: section.poll_secs,
+    })
+}
+
+/// SimpleFIN sources whose Access URL the web app claimed into the vault (Issue #9e), except those
+/// whose slug the file already uses. Polled like `[[daemon.simplefin]]` with the default period.
+pub fn vault_simplefin(
+    slug: &str,
+    access_url: &str,
+) -> anyhow::Result<ScheduledPull<SimplefinConfig>> {
+    let source = IngestSourceConfig {
+        slug: slug.to_owned(),
+        display_name: slug.to_owned(),
+        domain: DomainTag::Finance,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: true,
+    };
+    let config = SimplefinConfig::new(source, access_url)?;
+    config.validate()?;
+    Ok(ScheduledPull {
+        config,
+        poll_secs: default_simplefin_poll_secs(),
     })
 }
 

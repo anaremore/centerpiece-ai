@@ -357,7 +357,7 @@ pub async fn initial_policy(store: &SqliteStore, config: &AppConfig) -> StoreRes
     }
 }
 
-async fn save_policy(store: &SqliteStore, policy: &PrivacyPolicy) -> StoreResult<()> {
+pub(crate) async fn save_policy(store: &SqliteStore, policy: &PrivacyPolicy) -> StoreResult<()> {
     store
         .put_secret(POLICY_KEY, &serde_json::to_vec(policy)?)
         .await

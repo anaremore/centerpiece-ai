@@ -1,0 +1,578 @@
+//! Issue #9e (ADR-014): first-run setup, discovery, live vault settings, opt-in model downloads and
+//! the SimpleFIN claim, over real HTTP on a loopback port.
+
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use axum::{
+    extract::State,
+    http::header,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use base64ct::{Base64, Encoding};
+use core_api::{
+    load_vault_settings, simplefin_vault_key, AccessPolicy, AppState, ClaimError, DeviceService,
+    DiscoveryTargets, ManagedByConfig, PairingConfig, SetupOptions, SimplefinClaimer,
+    VAULT_SETTINGS_KEY,
+};
+use core_router::{LocalBackendKind, LocalProviderConfig, ModelRouter, RouterConfig};
+use core_store::{AuditFilter, AuditStore, SecretVaultStore, SqliteStore, StoreKey};
+use core_types::PrivacyPolicy;
+use reqwest::{Method, RequestBuilder, StatusCode};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use url::Url;
+use zeroize::Zeroizing;
+
+const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
+const ACCESS_URL: &str = "https://user-x:SECRET-PASSWORD-9e@bridge.example/simplefin";
+
+/// A local Ollama: model list, chat and `/api/pull`.
+#[derive(Clone, Default)]
+struct MockOllama {
+    chats: Arc<AtomicUsize>,
+    pulls: Arc<Mutex<Vec<Value>>>,
+    url: String,
+}
+
+impl MockOllama {
+    async fn spawn(tags: Value) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let mock = Self {
+            url: format!("http://{}", listener.local_addr().expect("addr")),
+            ..Self::default()
+        };
+        let app = Router::new()
+            .route("/api/tags", get(move || async move { Json(tags.clone()) }))
+            .route("/v1/chat/completions", post(Self::chat))
+            .route("/api/pull", post(Self::pull))
+            .with_state(mock.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        mock
+    }
+
+    async fn chat(State(mock): State<Self>) -> impl IntoResponse {
+        mock.chats.fetch_add(1, Ordering::SeqCst);
+        let chunk = json!({ "choices": [{ "delta": { "content": "hi" } }] });
+        (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+        )
+    }
+
+    async fn pull(State(mock): State<Self>, Json(body): Json<Value>) -> impl IntoResponse {
+        mock.pulls.lock().expect("lock").push(body);
+        let lines = [
+            json!({"status": "pulling manifest"}),
+            json!({"status": "downloading", "total": 100, "completed": 40}),
+            json!({"status": "downloading", "total": 100, "completed": 100}),
+            json!({"status": "success"}),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        ([(header::CONTENT_TYPE, "application/x-ndjson")], text)
+    }
+
+    fn chats(&self) -> usize {
+        self.chats.load(Ordering::SeqCst)
+    }
+}
+
+/// Answers every claim with [`ACCESS_URL`], or fails, and remembers the claim URLs.
+#[derive(Default)]
+struct MockClaimer {
+    claimed: Mutex<Vec<String>>,
+    fail: bool,
+}
+
+#[async_trait]
+impl SimplefinClaimer for MockClaimer {
+    async fn claim(&self, claim_url: &Url) -> Result<Zeroizing<String>, ClaimError> {
+        self.claimed
+            .lock()
+            .expect("lock")
+            .push(claim_url.to_string());
+        if self.fail {
+            Err(ClaimError::Refused)
+        } else {
+            Ok(Zeroizing::new(ACCESS_URL.to_owned()))
+        }
+    }
+}
+
+struct Daemon {
+    addr: SocketAddr,
+    http: reqwest::Client,
+    store: Arc<SqliteStore>,
+    router: Arc<ModelRouter>,
+    claimer: Arc<MockClaimer>,
+    _dir: TempDir,
+}
+
+const INSTALLED: &str = "qwen2.5:7b";
+
+fn tags() -> Value {
+    json!({"models": [
+        {"name": INSTALLED, "size": 4_700_000_000_u64},
+        {"name": "llama3.2:3b"},
+        {"name": "gpt-oss:120b-cloud"},
+        {"name": "sneaky:671b", "remote_host": "https://ollama.com:443"},
+    ]})
+}
+
+impl Daemon {
+    async fn start(managed: ManagedByConfig, ollama: &MockOllama, fail_claims: bool) -> Self {
+        let dir = TempDir::new().expect("dir");
+        let store = Arc::new(
+            SqliteStore::open(dir.path().join("t.db"), StoreKey::from_bytes([9; 32]))
+                .expect("store"),
+        );
+        Self::start_on(managed, ollama, fail_claims, store, dir).await
+    }
+
+    async fn start_on(
+        managed: ManagedByConfig,
+        ollama: &MockOllama,
+        fail_claims: bool,
+        store: Arc<SqliteStore>,
+        dir: TempDir,
+    ) -> Self {
+        let router = ModelRouter::new(
+            RouterConfig {
+                local: LocalProviderConfig {
+                    backend: LocalBackendKind::Ollama,
+                    base_url: "http://127.0.0.1:9".to_owned(),
+                    model: "qwen3:8b".to_owned(),
+                    ..LocalProviderConfig::default()
+                },
+                ..RouterConfig::default()
+            },
+            PrivacyPolicy::default(),
+            Arc::clone(&store) as _,
+            Arc::clone(&store) as _,
+        )
+        .expect("router");
+        let router = Arc::new(router);
+        let devices = DeviceService::load(
+            Arc::clone(&store),
+            PairingConfig {
+                app_url: "https://app.example".to_owned(),
+                relay_url: None,
+            },
+        )
+        .await
+        .expect("devices");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let claimer = Arc::new(MockClaimer {
+            fail: fail_claims,
+            ..MockClaimer::default()
+        });
+        let targets = DiscoveryTargets {
+            ollama_url: ollama.url.clone(),
+            ..DiscoveryTargets::offline()
+        };
+        let state = AppState::new(
+            Arc::clone(&store),
+            Arc::clone(&router),
+            Arc::new(devices),
+            AccessPolicy::new(TOKEN, addr).expect("policy"),
+        )
+        .with_setup(SetupOptions {
+            managed,
+            targets,
+            audio_factory: None,
+            simplefin: Arc::clone(&claimer) as _,
+        });
+        tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
+        Self {
+            addr,
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client"),
+            store,
+            router,
+            claimer,
+            _dir: dir,
+        }
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http
+            .request(method, format!("http://{}/api/v1{path}", self.addr))
+            .bearer_auth(TOKEN)
+            .timeout(Duration::from_secs(20))
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, String) {
+        let mut request = self.request(method, path);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("response");
+        let status = response.status();
+        (status, response.text().await.expect("text"))
+    }
+
+    async fn ok(&self, method: Method, path: &str, body: Option<Value>) -> Value {
+        let (status, text) = self.call(method, path, body).await;
+        assert!(status.is_success(), "{status}: {text}");
+        serde_json::from_str(&text).expect("json")
+    }
+
+    async fn audit(&self) -> String {
+        let events = self
+            .store
+            .query_audit_events(&AuditFilter::default())
+            .await
+            .expect("audit");
+        serde_json::to_string(&events).expect("json")
+    }
+}
+
+#[tokio::test]
+async fn setup_saves_validates_and_applies_settings_live() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+
+    let status = daemon.ok(Method::GET, "/setup/status", None).await;
+    assert_eq!(status["completed"], false);
+    assert_eq!(status["managed_by_config"]["local_model"], false);
+    assert_eq!(status["relay_configured"], false);
+
+    // Refused before anything is saved or applied.
+    let profile_dir = std::env::temp_dir().join(".claude-work");
+    for (bad, code) in [
+        (json!({"local_llm_base_url": "http://192.168.1.10:11434"}), 400),
+        (json!({"local_llm_model": "gpt-oss:120b-cloud"}), 400),
+        (json!({"local_llm_model": "qwen3:cloud"}), 400),
+        // Listed by Ollama as running remotely, under a name without "cloud" in it.
+        (
+            json!({"local_llm_base_url": ollama.url, "local_llm_model": "sneaky:671b"}),
+            400,
+        ),
+        (
+            json!({"cloud_cli_profiles": [{"provider": "claude", "config_dir": ".claude-work"}]}),
+            400,
+        ),
+        (
+            json!({"cloud_cli_profiles": [{"provider": "claude", "config_dir": profile_dir.join("..").join("x")}]}),
+            400,
+        ),
+        (json!({"api_key": "sk-secret"}), 422),
+    ] {
+        let (status, text) = daemon
+            .call(Method::POST, "/setup/complete", Some(bad.clone()))
+            .await;
+        assert_eq!(status.as_u16(), code, "{bad}: {text}");
+        assert!(!text.contains("sk-secret"));
+    }
+    assert!(daemon
+        .store
+        .get_secret(VAULT_SETTINGS_KEY)
+        .await
+        .expect("vault")
+        .is_none());
+    assert_eq!(daemon.router.local_config().base_url, "http://127.0.0.1:9");
+
+    let saved = daemon
+        .ok(
+            Method::POST,
+            "/setup/complete",
+            Some(json!({
+                "local_llm_backend": "ollama",
+                "local_llm_base_url": ollama.url,
+                "local_llm_model": INSTALLED,
+                "cloud_cli_profiles": [
+                    {"provider": "claude", "label": "work", "config_dir": profile_dir},
+                    {"provider": "codex"},
+                ],
+                "privacy_preset": "strict_local",
+                "audio_tts_base_url": "http://127.0.0.1:8880",
+            })),
+        )
+        .await;
+    assert_eq!(saved["completed"], true);
+
+    // Live: the router uses the new endpoint and failover profiles without a restart.
+    let local = daemon.router.local_config();
+    assert_eq!(local.base_url, ollama.url);
+    assert_eq!(local.model, INSTALLED);
+    assert_eq!(daemon.router.cloud_models().len(), 2);
+    assert_eq!(
+        daemon.router.policy().await,
+        PrivacyPolicy::from_preset(core_types::PrivacyPreset::StrictLocal)
+    );
+    let thread = daemon
+        .ok(Method::POST, "/threads", Some(json!({"title": "t"})))
+        .await;
+    let chat = daemon
+        .request(Method::POST, "/chat")
+        .json(&json!({"thread_id": thread["id"], "message": "hi", "target": "force_local"}))
+        .send()
+        .await
+        .expect("chat");
+    assert_eq!(chat.status(), StatusCode::OK);
+    let text = chat.text().await.expect("stream");
+    assert!(text.contains("event: done"), "{text}");
+    assert_eq!(ollama.chats(), 1);
+
+    // Persisted in the vault, and reported back.
+    let vault = load_vault_settings(&daemon.store)
+        .await
+        .expect("load")
+        .expect("saved");
+    assert!(vault.completed);
+    assert_eq!(vault.local_llm_model.as_deref(), Some(INSTALLED));
+    assert_eq!(vault.cloud_cli_profiles.as_ref().map(Vec::len), Some(2));
+    let status = daemon.ok(Method::GET, "/setup/status", None).await;
+    assert_eq!(status["completed"], true);
+    assert_eq!(status["effective"]["local_llm_model"], INSTALLED);
+
+    // Metadata only: field names, never paths or URLs.
+    let audit = daemon.audit().await;
+    assert!(audit.contains("setup_settings"));
+    assert!(!audit.contains(".claude-work"), "{audit}");
+    assert!(!audit.contains(&ollama.url), "{audit}");
+
+    // A later partial update keeps the rest; an empty string clears.
+    daemon
+        .ok(
+            Method::PUT,
+            "/setup/settings",
+            Some(json!({"audio_tts_base_url": "", "cloud_cli_profiles": []})),
+        )
+        .await;
+    let vault = load_vault_settings(&daemon.store)
+        .await
+        .expect("load")
+        .expect("saved");
+    assert_eq!(vault.audio_tts_base_url, None);
+    assert_eq!(vault.local_llm_model.as_deref(), Some(INSTALLED));
+    assert!(daemon.router.cloud_models().is_empty());
+}
+
+#[tokio::test]
+async fn settings_pinned_in_config_toml_win_over_the_wizard() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let managed = ManagedByConfig {
+        local_model: true,
+        privacy: true,
+        ..ManagedByConfig::default()
+    };
+    let daemon = Daemon::start(managed, &ollama, false).await;
+    let status = daemon.ok(Method::GET, "/setup/status", None).await;
+    assert_eq!(status["managed_by_config"]["local_model"], true);
+    assert_eq!(status["managed_by_config"]["privacy"], true);
+    assert_eq!(status["managed_by_config"]["cloud"], false);
+
+    for pinned in [
+        json!({"local_llm_model": INSTALLED}),
+        json!({"local_llm_base_url": ollama.url}),
+        json!({"privacy_preset": "open_default"}),
+    ] {
+        let (status, text) = daemon
+            .call(Method::POST, "/setup/complete", Some(pinned))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains("managed_by_config"));
+    }
+    assert_eq!(daemon.router.local_config().model, "qwen3:8b");
+    assert_eq!(daemon.router.policy().await, PrivacyPolicy::default());
+
+    // Skipping is always possible, and remembered.
+    daemon
+        .ok(Method::POST, "/setup/complete", Some(json!({})))
+        .await;
+    let status = daemon.ok(Method::GET, "/setup/status", None).await;
+    assert_eq!(status["completed"], true);
+}
+
+#[tokio::test]
+async fn completed_setup_survives_a_restart_on_the_same_store() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let dir = TempDir::new().expect("dir");
+    let open = || {
+        Arc::new(
+            SqliteStore::open(dir.path().join("t.db"), StoreKey::from_bytes([9; 32]))
+                .expect("store"),
+        )
+    };
+    {
+        let first = Daemon::start_on(
+            ManagedByConfig::default(),
+            &ollama,
+            false,
+            open(),
+            TempDir::new().expect("dir"),
+        )
+        .await;
+        first
+            .ok(
+                Method::POST,
+                "/setup/complete",
+                Some(json!({"local_llm_model": INSTALLED})),
+            )
+            .await;
+        first.store.checkpoint_wal().await.expect("checkpoint");
+    }
+    let second = Daemon::start_on(
+        ManagedByConfig::default(),
+        &ollama,
+        false,
+        open(),
+        TempDir::new().expect("dir"),
+    )
+    .await;
+    let status = second.ok(Method::GET, "/setup/status", None).await;
+    assert_eq!(status["completed"], true);
+    assert_eq!(status["settings"]["local_llm_model"], INSTALLED);
+}
+
+#[tokio::test]
+async fn discovery_lists_only_local_models_and_recommends_one() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    let found = daemon.ok(Method::GET, "/setup/discovery", None).await;
+    let servers = found["local_servers"].as_array().expect("servers");
+    let ollama_entry = servers
+        .iter()
+        .find(|server| server["kind"] == "ollama")
+        .expect("ollama");
+    assert_eq!(ollama_entry["reachable"], true);
+    let names: Vec<&str> = ollama_entry["models"]
+        .as_array()
+        .expect("models")
+        .iter()
+        .filter_map(|model| model["name"].as_str())
+        .collect();
+    assert_eq!(names, [INSTALLED, "llama3.2:3b"]);
+    assert!(servers
+        .iter()
+        .filter(|server| server["kind"] != "ollama")
+        .all(|server| server["reachable"] == false));
+    // Unknown hardware recommends small models; the installed one of them is preselected.
+    assert_eq!(found["recommendation"]["models"], json!(["qwen2.5:3b", INSTALLED]));
+    assert_eq!(found["recommendation"]["installed_pick"], INSTALLED);
+    assert_eq!(found["recommendation"]["installed_on"], "ollama");
+}
+
+#[tokio::test]
+async fn models_are_installed_only_on_request_and_never_cloud_tags() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    let idle = daemon.ok(Method::GET, "/setup/ollama/pull", None).await;
+    assert_eq!(idle["pull"], Value::Null);
+
+    for bad in ["gpt-oss:120b-cloud", "kimi:cloud", "", "a b"] {
+        let (status, _) = daemon
+            .call(Method::POST, "/setup/ollama/pull", Some(json!({"model": bad})))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert!(ollama.pulls.lock().expect("lock").is_empty());
+
+    let (status, _) = daemon
+        .call(
+            Method::POST,
+            "/setup/ollama/pull",
+            Some(json!({"model": "qwen2.5:14b"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let mut last = Value::Null;
+    for _ in 0..100 {
+        last = daemon.ok(Method::GET, "/setup/ollama/pull", None).await;
+        if last["pull"]["state"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(last["pull"]["state"], "done", "{last}");
+    assert_eq!(last["pull"]["completed_bytes"], 100);
+    assert_eq!(
+        *ollama.pulls.lock().expect("lock"),
+        [json!({"model": "qwen2.5:14b", "stream": true})]
+    );
+}
+
+#[tokio::test]
+async fn simplefin_claim_stores_the_access_url_and_never_returns_it() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    let claim_url = "https://bridge.example/simplefin/claim/one-time";
+    let token = Base64::encode_string(claim_url.as_bytes());
+
+    for (bad, code) in [
+        (json!({"setup_token": "not base64 !!"}), 400),
+        (
+            json!({"setup_token": Base64::encode_string(b"http://bridge.example/claim")}),
+            400,
+        ),
+        (json!({"setup_token": token, "slug": "../x"}), 400),
+        (json!({"setup_token": token, "access_url": "x"}), 422),
+    ] {
+        let (status, _) = daemon
+            .call(Method::POST, "/connectors/simplefin/claim", Some(bad.clone()))
+            .await;
+        assert_eq!(status.as_u16(), code, "{bad}");
+    }
+    assert!(daemon.claimer.claimed.lock().expect("lock").is_empty());
+
+    let (status, text) = daemon
+        .call(
+            Method::POST,
+            "/connectors/simplefin/claim",
+            Some(json!({"setup_token": token, "slug": "bank"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert!(!text.contains("SECRET-PASSWORD-9e") && !text.contains("bridge.example"), "{text}");
+    assert_eq!(
+        *daemon.claimer.claimed.lock().expect("lock"),
+        [claim_url.to_owned()]
+    );
+    let stored = daemon
+        .store
+        .get_secret(&simplefin_vault_key("bank"))
+        .await
+        .expect("vault")
+        .expect("stored");
+    assert_eq!(&stored[..], ACCESS_URL.as_bytes());
+    let audit = daemon.audit().await;
+    assert!(audit.contains("simplefin_claim"));
+    assert!(!audit.contains("SECRET-PASSWORD-9e") && !audit.contains("one-time"));
+    // Nothing else hands it out either.
+    for path in ["/setup/status", "/connectors/status", "/audit"] {
+        let (_, text) = daemon.call(Method::GET, path, None).await;
+        assert!(!text.contains("SECRET-PASSWORD-9e"), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_simplefin_claim_stores_nothing() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, true).await;
+    let token = Base64::encode_string(b"https://bridge.example/claim/used");
+    let (status, text) = daemon
+        .call(
+            Method::POST,
+            "/connectors/simplefin/claim",
+            Some(json!({"setup_token": token})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(!text.contains("bridge.example"), "{text}");
+    let keys = daemon.store.list_secret_keys().await.expect("keys");
+    assert!(!keys.iter().any(|key| key.contains("simplefin")), "{keys:?}");
+}
