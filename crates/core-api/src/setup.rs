@@ -247,6 +247,13 @@ pub async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, 
     let settings = load_vault_settings(&state.store).await?.unwrap_or_default();
     let local = state.router.local_config();
     let policy = state.router.policy().await;
+    let simplefin_connected = state.setup.taken_slugs.contains("simplefin")
+        || state
+            .store
+            .list_secret_keys()
+            .await?
+            .iter()
+            .any(|key| crate::simplefin_claim::simplefin_slug_of_vault_key(key).is_some());
     Ok(Json(json!({
         "completed": settings.completed,
         "active_preset": active_preset(&policy),
@@ -260,6 +267,7 @@ pub async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, 
             audio_stt: state.audio_service().is_some(),
         },
         "relay_configured": state.devices.relay_url().is_some(),
+        "simplefin_connected": simplefin_connected,
     })))
 }
 

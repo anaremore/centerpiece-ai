@@ -663,11 +663,14 @@ async fn a_simplefin_claim_for_a_taken_slug_keeps_the_token_unused() {
     let ollama = MockOllama::spawn(tags()).await;
     let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
     let token = Base64::encode_string(b"https://bridge.example/claim/once");
+    let status = daemon.ok(Method::GET, "/setup/status", None).await;
+    assert_eq!(status["simplefin_connected"], false);
+
     let (status, text) = daemon
         .call(
             Method::POST,
             "/connectors/simplefin/claim",
-            Some(json!({"setup_token": token, "slug": "from-config"})),
+            Some(json!({"setup_token": token, "slug": "from-config", "replace": true})),
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{text}");
@@ -678,6 +681,9 @@ async fn a_simplefin_claim_for_a_taken_slug_keeps_the_token_unused() {
             Some(json!({"setup_token": token, "slug": "bank"})),
         )
         .await;
+    let status = daemon.ok(Method::GET, "/setup/status", None).await;
+    assert_eq!(status["simplefin_connected"], true);
+
     let (status, _) = daemon
         .call(
             Method::POST,
@@ -687,4 +693,14 @@ async fn a_simplefin_claim_for_a_taken_slug_keeps_the_token_unused() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(daemon.claimer.claimed.lock().expect("lock").len(), 1);
+
+    // Explicit replace: true overwrites a vault-stored connection (never a config.toml one).
+    daemon
+        .ok(
+            Method::POST,
+            "/connectors/simplefin/claim",
+            Some(json!({"setup_token": token, "slug": "bank", "replace": true})),
+        )
+        .await;
+    assert_eq!(daemon.claimer.claimed.lock().expect("lock").len(), 2);
 }

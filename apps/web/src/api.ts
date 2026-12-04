@@ -296,6 +296,7 @@ export interface SetupStatus {
     audio_stt: boolean;
   };
   relay_configured: boolean;
+  simplefin_connected?: boolean;
 }
 
 export interface Discovery {
@@ -737,9 +738,10 @@ export const api = {
   pullModel: (model: string) =>
     json<{ pull: PullStatus | null }>("POST", "/setup/ollama/pull", { model }),
   pullStatus: () => json<{ pull: PullStatus | null }>("GET", "/setup/ollama/pull"),
-  claimSimplefin: (setup_token: string) =>
+  claimSimplefin: (setup_token: string, replace = false) =>
     json<{ stored: boolean; slug: string }>("POST", "/connectors/simplefin/claim", {
       setup_token,
+      ...(replace ? { replace: true } : {}),
     }),
 };
 

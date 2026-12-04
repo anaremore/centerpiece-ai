@@ -242,6 +242,8 @@ fn valid_slug(slug: &str) -> bool {
 pub struct ClaimRequest {
     setup_token: String,
     slug: Option<String>,
+    #[serde(default)]
+    replace: bool,
 }
 
 pub async fn claim(
@@ -249,7 +251,11 @@ pub async fn claim(
     actor: Actor,
     ApiJson(request): ApiJson<ClaimRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let ClaimRequest { setup_token, slug } = request;
+    let ClaimRequest {
+        setup_token,
+        slug,
+        replace,
+    } = request;
     let setup_token = Zeroizing::new(setup_token);
     let request_slug = slug;
     let slug = request_slug.as_deref().unwrap_or(DEFAULT_SLUG).trim().to_owned();
@@ -259,17 +265,23 @@ pub async fn claim(
         ));
     }
     // Checked before the one-time token is used up.
-    let taken = state.setup.taken_slugs.contains(&slug)
-        || state
-            .store
-            .get_secret(&simplefin_vault_key(&slug))
-            .await?
-            .is_some();
-    if taken {
+    if state.setup.taken_slugs.contains(&slug) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "slug_taken",
-            "A source with this slug already exists; choose another one.",
+            "This SimpleFIN source is configured in config.toml; change it there.",
+        ));
+    }
+    let in_vault = state
+        .store
+        .get_secret(&simplefin_vault_key(&slug))
+        .await?
+        .is_some();
+    if in_vault && !replace {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "slug_taken",
+            "SimpleFIN is already connected. Choose Replace connection to use a new Setup Token.",
         ));
     }
     let claim_url = claim_url_of_token(&setup_token)

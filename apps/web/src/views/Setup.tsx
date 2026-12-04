@@ -178,7 +178,7 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
               managed={managed.privacy}
             />
           )}
-          {step === 2 && <ConnectStep />}
+          {step === 2 && <ConnectStep simplefinConnected={Boolean(status.simplefin_connected)} />}
           {step === 3 && <PairStep relay={status.relay_configured} />}
         </section>
 
@@ -573,10 +573,12 @@ function PrivacyStep(props: {
   );
 }
 
-function ConnectStep() {
+function ConnectStep({ simplefinConnected }: { simplefinConnected: boolean }) {
   const [token, setToken] = useState("");
   const [stored, setStored] = useState<string>();
+  const [replacing, setReplacing] = useState(false);
   const claim = useAction();
+  const alreadyConnected = simplefinConnected && !stored;
   return (
     <>
       <h2 className="font-medium">Connect your data (optional)</h2>
@@ -587,40 +589,58 @@ function ConnectStep() {
       </ul>
       <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
         <p className="font-medium">Bank accounts with SimpleFIN</p>
-        <p className="text-muted">
-          Paste a SimpleFIN Setup Token. It is exchanged once; the resulting access key stays
-          encrypted on this machine and is never shown again.
-        </p>
         {stored ? (
           <p role="status">
             <Check aria-hidden className="inline size-4" /> Saved as “{stored}”. Syncing starts at
             the next daemon start.
           </p>
-        ) : (
-          <form
-            className="flex flex-wrap gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void claim.run(async () => {
-                const result = await api.claimSimplefin(token.trim());
-                setToken("");
-                setStored(result.slug);
-              });
-            }}
-          >
-            <Input
-              className="min-w-0 flex-1 font-mono"
-              aria-label="SimpleFIN Setup Token"
-              autoComplete="off"
-              spellCheck={false}
-              value={token}
-              onChange={(event) => setToken(event.target.value)}
-              placeholder="Setup Token"
-            />
-            <Button type="submit" disabled={claim.busy || token.trim() === ""}>
-              Connect
+        ) : alreadyConnected && !replacing ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p role="status">
+              <Check aria-hidden className="inline size-4" /> Already connected via SimpleFIN.
+            </p>
+            <Button look="ghost" onClick={() => setReplacing(true)}>
+              Replace connection
             </Button>
-          </form>
+          </div>
+        ) : (
+          <>
+            <p className="text-muted">
+              {replacing
+                ? "Paste a new SimpleFIN Setup Token to replace your saved connection. Your current connection stays intact if the new token fails."
+                : "Paste a SimpleFIN Setup Token. It is exchanged once; the resulting access key stays encrypted on this machine and is never shown again."}
+            </p>
+            <form
+              className="flex flex-wrap gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void claim.run(async () => {
+                  const result = await api.claimSimplefin(token.trim(), replacing);
+                  setToken("");
+                  setReplacing(false);
+                  setStored(result.slug);
+                });
+              }}
+            >
+              <Input
+                className="min-w-0 flex-1 font-mono"
+                aria-label="SimpleFIN Setup Token"
+                autoComplete="off"
+                spellCheck={false}
+                value={token}
+                onChange={(event) => setToken(event.target.value)}
+                placeholder="Setup Token"
+              />
+              <Button type="submit" disabled={claim.busy || token.trim() === ""}>
+                {replacing ? "Replace" : "Connect"}
+              </Button>
+              {replacing && (
+                <Button look="ghost" disabled={claim.busy} onClick={() => setReplacing(false)}>
+                  Cancel
+                </Button>
+              )}
+            </form>
+          </>
         )}
         <ErrorNote>{claim.error}</ErrorNote>
       </div>
