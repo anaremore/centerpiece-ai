@@ -7,16 +7,22 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now (`v0.3.5` Live Wiring & Dogfooding)
 
-*(Issues `#9a` and `#9b` are merged and green; ready to dispatch `#9c` or `#9d` next.)*
+### Issue #9d — Multi-Account Subscription CLI Failover, Local Model Auto-Detection & Actionable Chat Errors (`crates/core-router`, `crates/core-api`, `crates/daemon`, `apps/web`)
+- **Risk Tier:** **A** (Outbound subscription CLI profile routing, env isolation, rate-limit failover — 2 fresh cross-provider reviewers, merges alone)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
+- **Scope:**
+  - Multi-profile `[[daemon.cloud_cli_profiles]]` (`provider`, optional `label`, optional `model`, optional `path`, optional `config_dir` mapped to `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `GEMINI_CLI_HOME`), safe failure classification (`rate_limited` / `not_authenticated` / `failed_turn`), and automatic failover to the next profile on `rate_limited`.
+  - Local model auto-detection via loopback Ollama `/api/tags` & OpenAI-compatible `/v1/models` (`GET /api/v1/models/local`, auto-selecting an installed model if `local_llm_model` is unset, warning in `check-config` if missing, and a clean local model selector in `Chat.tsx`).
+  - Stream `delta.reasoning` progress (`reasoning_delta` SSE event) so thinking models like `qwen3` show live thinking progress instead of looking frozen, plus actionable safe error messages (model not found in Ollama / CLI rate-limited / signed out).
 
 ---
 
 ## Up Next
 
-- **Issue #9c (Tier A — Outbound Push, Persistent Token & Headless `pair`):** Wire `[daemon.push]` (`PushDispatcher` with atomic `PrivacyPolicy` sync across `ModelRouter` + `PushDispatcher`), persist `<data_dir>/bootstrap.token` across restarts (`--rotate-token` opt-in), and add `centerpieced pair [--pin | --qr]`.
-- **Issue #9d (Tier A — Multi-Account Subscription CLI Failover, Local Model Auto-Detection & Actionable Chat Errors):** Support multiple configured subscription CLI profiles (`[[daemon.cloud_cli_profiles]]` with per-profile `config_dir` / `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `GEMINI_CLI_HOME`), auto-failover on rate-limit, auto-detect installed local models via Ollama `/api/tags` & OpenAI-compatible `/v1/models` (`GET /api/v1/models/local` + auto-select when unconfigured + Chat model picker), stream `delta.reasoning` progress so thinking models never look frozen, and surface actionable errors (model not found / CLI rate-limited / signed out) in Chat & `check-config`.
-- **Issue #10a (Tier A — `v0.4` Prereq #1: WASM `core-e2ee` Client & Multiplexed Relay Transport):** Minimal `wasm-bindgen` wrapper around `core-e2ee` + `RelayRpcTransport` (`Head|Body|End|Reset`) + `/pair#relay=...` fragment handling in `apps/web` over pluggable `DeviceKeyStore`.
-- **Issue #10b (Tier A — `v0.4` Prereq #2: E2EE Companion Ingest, Device Metadata, Panic Forget & Approval Auth):** `POST /api/v1/companion/ingest`, device rename/platform metadata, `POST /api/v1/privacy/forget-recent` (`15m`/`1h`), and `VaultCipher`-authenticated `pending_approvals.status` on non-SQLCipher Windows builds.
+- **Issue #9c (Tier A — Phase 1A Seamless Auth, Outbound Push & Headless CLI — ADR-014):** Dual-stack `127.0.0.1` + `[::1]` bind with `302 -> http://localhost:<port>`, zero-paste `#launch=<60s-ticket>` auto-open (`<daemon> open`) + 30-day `HttpOnly; SameSite=Strict` cookie (`__<slug>_session_<port>`) + `X-CP-CSRF: 1` + `local_sessions` revocation table (replacing raw token in `localStorage`), persistent `<data_dir>/bootstrap.token` (`--rotate-token`), `centerpieced pair [--pin | --qr]`, and `[daemon.push]` (`PushDispatcher` with atomic `PrivacyPolicy` sync).
+- **Issue #9e (Tier A/B — Phase 1B `< 45s` First-Run Setup Wizard & 3-Layer Live Vault Config — ADR-014):** `GET /api/v1/setup/discovery` (Ollama/LM Studio/STT + signed-in CLI profile folders), `POST /api/v1/setup/complete`, 3-layer config precedence (`config.toml` -> `SecretVaultStore` hot-reload -> auto-discovery), and Guided Connector Cards (SimpleFIN setup-token auto-claim, MCP `tools/list` effect toggles, Proton Bridge preset).
+- **Issue #10a (Tier A — `v0.4` Prereq #1: WASM `core-e2ee` Client & Multiplexed Relay Transport):** Minimal `wasm-bindgen` wrapper around `core-e2ee` + `RelayRpcTransport` (`Head|Body|End|Reset`) + `/pair#relay=...` fragment handling in `apps/web` over pluggable `DeviceKeyStore` (WebCrypto `AES-GCM-256` IndexedDB + Capacitor Keychain/Keystore).
+- **Issue #10b (Tier A — `v0.4` Prereq #2: E2EE Companion Ingest, Device Metadata, Panic Forget, Passkeys & Recovery Kit):** `POST /api/v1/companion/ingest`, device rename/platform metadata, `POST /api/v1/privacy/forget-recent` (`15m`/`1h`), `VaultCipher`-authenticated `pending_approvals.status`, plus `webauthn-rs 0.6` `localhost` Passkeys (Windows Hello/Touch ID/YubiKey), 24-char Argon2id Recovery Kit, and OS Keyring `master.key`.
 
 ---
 
