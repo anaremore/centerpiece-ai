@@ -9,8 +9,10 @@ rust-version.workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -18,8 +20,10 @@ subtle = { version = "2.6", default-features = false }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+url = "2.5"
 uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 tempfile = "3.13"

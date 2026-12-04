@@ -246,6 +246,15 @@ CREATE INDEX IF NOT EXISTS idx_job_runs_job_started
 /// `ADD COLUMN` is not idempotent, so this one runs only if it is not recorded yet.
 const MIGRATION_V3: &str = "ALTER TABLE pending_approvals ADD COLUMN provenance_enc BLOB;";
 
+const MIGRATION_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS sync_cursors (
+    source_slug TEXT PRIMARY KEY,
+    cursor_enc BLOB NOT NULL,
+    last_synced_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -270,6 +279,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![3_i64, &now],
+        )?;
+    }
+    let has_v4: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 4)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v4 {
+        tx.execute_batch(MIGRATION_V4)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![4_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -304,5 +325,23 @@ mod tests {
             )
             .expect("old row");
         assert_eq!(provenance, None);
+
+        let v4_applied: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 4)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("v4 recorded");
+        assert!(v4_applied);
+
+        let sync_cursors_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_cursors')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sync_cursors table exists");
+        assert!(sync_cursors_exists);
     }
 }

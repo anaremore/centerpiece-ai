@@ -5,7 +5,7 @@ use core_store::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore,
     RawCaptureFilter, RawCaptureStore, ScheduledJobStore, SecretVaultStore, SqliteStore, StoreKey,
-    TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
+    SyncCursor, SyncCursorStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
     ApprovalProvenance, ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DomainTag,
@@ -1496,4 +1496,151 @@ async fn approval_is_claimed_for_execution_at_most_once_and_only_while_approved(
         .expect("deny"));
     assert!(!claim(denied.id, now).await.expect("claim denied"));
     assert!(!claim(Uuid::new_v4(), now).await.expect("claim unknown"));
+}
+
+#[tokio::test]
+async fn sync_cursors_crud_aad_binding_and_at_rest_encryption() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("sync_cursors_at_rest.db");
+    let key = StoreKey::generate();
+    let store = SqliteStore::open(&db_path, key.clone()).expect("open sqlite");
+
+    let t0 = Utc::now();
+    let cursor_sentinel = "SYNC_CURSOR_SECRET_TOKEN_ETAG_9X4K2";
+    let updated_sentinel = "SYNC_CURSOR_UPDATED_UIDNEXT_7M2P9";
+
+    let cursor = SyncCursor {
+        source_slug: "fastmail-inbox".to_owned(),
+        cursor: format!(r#"{{"state":"{cursor_sentinel}"}}"#),
+        last_synced_at: t0,
+        updated_at: t0,
+    };
+
+    // Debug must redact cursor payload.
+    let debug_str = format!("{cursor:?}");
+    assert!(
+        !debug_str.contains(cursor_sentinel),
+        "SyncCursor Debug leaked cursor payload"
+    );
+
+    assert!(store
+        .get_sync_cursor("fastmail-inbox")
+        .await
+        .expect("get missing")
+        .is_none());
+
+    store
+        .upsert_sync_cursor(&cursor)
+        .await
+        .expect("upsert initial");
+
+    let loaded = store
+        .get_sync_cursor("fastmail-inbox")
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(loaded, cursor);
+
+    // Update existing cursor
+    let t1 = t0 + Duration::minutes(5);
+    let updated = SyncCursor {
+        source_slug: "fastmail-inbox".to_owned(),
+        cursor: format!(r#"{{"state":"{updated_sentinel}"}}"#),
+        last_synced_at: t1,
+        updated_at: t1,
+    };
+    store
+        .upsert_sync_cursor(&updated)
+        .await
+        .expect("upsert updated");
+
+    let loaded2 = store
+        .get_sync_cursor("fastmail-inbox")
+        .await
+        .expect("get updated")
+        .expect("exists");
+    assert_eq!(loaded2, updated);
+
+    // Scan live WAL + DB BEFORE checkpointing and verify zero plaintext leaks.
+    let wal_path = db_path.with_extension("db-wal");
+    let shm_path = db_path.with_extension("db-shm");
+    assert!(wal_path.exists(), "expected WAL file to exist");
+    let sentinels = [cursor_sentinel, updated_sentinel];
+    for path in [&db_path, &wal_path, &shm_path] {
+        if !path.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(path).expect("read raw pre-checkpoint file");
+        for sentinel in sentinels {
+            let needle = sentinel.as_bytes();
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "found plaintext sentinel '{sentinel}' in pre-checkpoint file {}",
+                path.display()
+            );
+        }
+    }
+
+    // Checkpoint WAL, close store, and verify post-checkpoint disk bytes too.
+    store.checkpoint_wal().await.expect("checkpoint");
+    drop(store);
+
+    for path in [&db_path, &wal_path, &shm_path] {
+        if !path.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(path).expect("read raw post-checkpoint file");
+        for sentinel in sentinels {
+            let needle = sentinel.as_bytes();
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "found plaintext sentinel '{sentinel}' in raw file {}",
+                path.display()
+            );
+        }
+    }
+
+    // Verify AAD binding: copying cursor_enc to a different source_slug must fail decryption.
+    #[cfg(not(feature = "sqlcipher"))]
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("raw open");
+        let blob: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT cursor_enc FROM sync_cursors WHERE source_slug = 'fastmail-inbox'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("select raw blob");
+        raw_conn
+            .execute(
+                "INSERT INTO sync_cursors (source_slug, cursor_enc, last_synced_at, updated_at)
+                 VALUES ('swapped-slug', ?1, ?2, ?2)",
+                rusqlite::params![blob, t1.to_rfc3339()],
+            )
+            .expect("insert swapped row");
+    }
+
+    let reopened = SqliteStore::open(&db_path, key).expect("reopen");
+    #[cfg(not(feature = "sqlcipher"))]
+    {
+        assert!(
+            reopened.get_sync_cursor("swapped-slug").await.is_err(),
+            "AAD mismatch across source_slug must fail decryption"
+        );
+    }
+
+    // Delete works and is idempotent.
+    assert!(reopened
+        .delete_sync_cursor("fastmail-inbox")
+        .await
+        .expect("delete"));
+    assert!(!reopened
+        .delete_sync_cursor("fastmail-inbox")
+        .await
+        .expect("delete again"));
+    assert!(reopened
+        .get_sync_cursor("fastmail-inbox")
+        .await
+        .expect("get deleted")
+        .is_none());
 }

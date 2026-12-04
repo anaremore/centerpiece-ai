@@ -16,22 +16,15 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Up Next (Sequenced by Carbon Plan Audit: `#8` -> `#7` -> `#6c` / `#7b`)
+## Up Next (Sequenced by Carbon Plan Audit: `#8` -> `#7` -> `#7b` / `#6d`)
 
 ### Issue #7 — Daemon & API Wiring (`crates/core-api` + `crates/daemon`)
 - **Risk Tier:** **A** (Turns all finished `v0.2` + `v0.3` crates into a live, dogfoodable `centerpieced`)
-- **Status:** `queued`
+- **Status:** `queued` (launches immediately after `#8` merges)
 - **Scope:**
   - Wire `SubscriptionCliCloudDispatcher` auto-probe (`claude` / `codex` / `gemini`) into `centerpieced` startup (`ADR-012`), without requiring `CLOUD_API_KEY`; gate MCP tool attachment on `CloudBackendInfo::supports_tools` (running MCP tool turns locally or via API-key cloud since subscription CLIs are strictly zero-tool).
   - Mount `POST /api/v1/ingest/:source_slug` **outside** the global `256 KiB` / `require_same_origin` / bootstrap-bearer middleware (with its own `8 MiB` cap and uniform `401` per-source token auth) and start the drop-folder watcher lifecycle.
-  - Run `HeartbeatEngine` + `SchedulerEngine` background tick loop in `centerpieced`, add `tracing` targets for `core_heartbeat`, `core_audio`, `core_connectors`, and `core_mcp`, and expose `/api/v1/schedules` + `/api/v1/approvals` (1-tap approve/reject/execute for `core-mcp`).
-
-### Issue #6c — Core Protocol Connectors (`crates/core-store` `MIGRATION_V4` + `crates/core-connectors`)
-- **Risk Tier:** **B** (External HTTP/IMAP/JMAP parsers, cursor storage, `UntrustedExternal` taint)
-- **Status:** `queued`
-- **Scope:**
-  - Add `MIGRATION_V4` (`sync_cursors` table in `core-store`) for incremental `ETag`/`UIDNEXT`/SimpleFIN cursors.
-  - **CalDAV + `.ics` Poller** (Google, Outlook, iCloud, Proton Calendar), **SimpleFIN Bridge Poller** (`GET /accounts` → `LedgerTransaction`), and **JMAP + IMAP Poller** (Gmail, Outlook/M365, iCloud, Fastmail, Proton Bridge, Stalwart → `RawCapture`), plugged into `#7`'s live `SchedulerEngine` + `IngestSink`.
+  - Run `HeartbeatEngine` + `SchedulerEngine` background tick loop in `centerpieced`, add `tracing` targets for `core_heartbeat`, `core_audio`, `core_connectors`, and `core_mcp`, and expose `/api/v1/schedules` + `/api/v1/approvals` (1-tap approve/reject/execute for `core-mcp`, using `McpHost::approval_text` for scheduler proposals).
 
 ### Issue #7b — 2-Lane Voice Memo Ingest & Optional `ort` ONNX Adapter (`crates/core-audio` + `crates/core-api`)
 - **Risk Tier:** **B** (Opus audio decode in RAM, chunked E2EE upload, opt-in local ONNX adapter)
@@ -39,6 +32,10 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 - **Scope:**
   - Add `POST /api/v1/audio/memo` (chunked `16–24 kbps` Opus decode in RAM → `core-audio` `AudioPipeline`, extending `rpc.rs` for chunked binary memos over E2EE relay; quick phone notes remain zero-compute via OS keyboard dictation).
   - Add opt-in, user-provisioned `ort` Silero VAD + Parakeet TDT adapter (never auto-downloading multi-GB weights without explicit user action).
+
+### Issue #6d — IMAP Mail Poller (Follow-Up)
+- **Risk Tier:** **B** (`async-imap` for Gmail, Outlook/M365, iCloud, Proton Bridge; deferred from `#6c` which shipped `.ics` + SimpleFIN + JMAP)
+- **Status:** `queued`
 
 ---
 
@@ -50,7 +47,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Completed (`v0.1`, `v0.2` & `v0.3` In Progress — 11 Crates, 369 Tests Green)
+## Completed (`v0.1`, `v0.2` & `v0.3` In Progress — 11 Crates, 385 Tests Green)
 
 | Issue | Milestone | Tier | Commit | Summary |
 |---|---|---|---|---|
@@ -64,4 +61,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#5c** | `v0.2` | B | `0f267a0` | Local-First Recurring Scheduler (`MIGRATION_V2` encrypted `scheduled_jobs` + `job_runs`, DST-safe triggers, sleep/wake misfire policies, CAS claim) |
 | **#3b** | `v0.2` | A | `b3cf039` | Locked-down Subscription CLI Cloud Drivers (`claude`, `codex`, `gemini`) behind `CloudCleared<T>` (argv-only, zero shell, Codex catalog lockdown) |
 | **#6a** | `v0.3` | B | `b3c346e` | `core-connectors` (Dropbox/iCloud/Obsidian-safe Local Drop-Folder & RFC 4180 CSV/Markdown Watcher + Scoped Webhook Ingest) |
-| **#6b** | `v0.3` | A | *(merged)* | `core-mcp` (Gated MCP Host: `<=4` tools/turn, 1-tap `pending_approvals` + server fingerprint + `MIGRATION_V3` provenance, `LocalStdio` & `CloudCleared` Streamable HTTP) |
+| **#6b** | `v0.3` | A | `0cf9d87` | `core-mcp` (Gated MCP Host: `<=4` tools/turn, 1-tap `pending_approvals` + server fingerprint + `MIGRATION_V3` provenance, `LocalStdio` & `CloudCleared` Streamable HTTP) |
+| **#6c** | `v0.3` | B | *(merged)* | `MIGRATION_V4` encrypted `sync_cursors` + `.ics` (`chrono-tz` TZID/RRULE/ETag), SimpleFIN Bridge (7d lookback), and JMAP Mail (`hasMoreChanges` + backfill) |

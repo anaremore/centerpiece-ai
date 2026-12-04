@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -7,10 +8,35 @@ use core_types::{
     LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight, RawCapture,
     ScheduledJob, TaskItem, TaskStatus, TrustTaint,
 };
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::StoreResult;
+
+/// Per-source synchronization cursor persisted in `sync_cursors`.
+///
+/// The `cursor` field is encrypted at rest in `cursor_enc` via `VaultCipher` with AAD
+/// `sync_cursors:cursor:{source_slug}` so sync tokens, `ETag`s, and `UIDNEXT` values
+/// never appear in plaintext on disk.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCursor {
+    pub source_slug: String,
+    pub cursor: String,
+    pub last_synced_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for SyncCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncCursor")
+            .field("source_slug", &self.source_slug)
+            .field("cursor", &"[REDACTED]")
+            .field("last_synced_at", &self.last_synced_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
 
 /// Filter parameters for querying `tasks` (pushed into SQL `WHERE`).
 #[derive(Debug, Clone, Default)]
@@ -279,4 +305,11 @@ pub trait ScheduledJobStore: Send + Sync {
     async fn record_job_run(&self, run: &JobRun) -> StoreResult<()>;
     /// Returns recent `JobRun` records for `job_id`, newest first.
     async fn list_job_runs(&self, job_id: Uuid, limit: usize) -> StoreResult<Vec<JobRun>>;
+}
+
+#[async_trait]
+pub trait SyncCursorStore: Send + Sync {
+    async fn get_sync_cursor(&self, source_slug: &str) -> StoreResult<Option<SyncCursor>>;
+    async fn upsert_sync_cursor(&self, cursor: &SyncCursor) -> StoreResult<()>;
+    async fn delete_sync_cursor(&self, source_slug: &str) -> StoreResult<bool>;
 }
