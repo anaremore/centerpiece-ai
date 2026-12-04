@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 # Workspace crates are added incrementally per factory/queue.md (starting with Issue #1: core-e2ee & relayd).
-members = []
+members = ["crates/core-e2ee", "crates/relayd"]
 
 [workspace.package]
 version = "0.1.0"

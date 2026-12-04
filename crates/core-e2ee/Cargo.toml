@@ -1,0 +1,26 @@
+[package]
+name = "core-e2ee"
+description = "Zero-IO hybrid post-quantum E2EE pairing, handshake and framing (native + wasm32)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# ml-kem 0.3 (the first line that validates peer encapsulation keys) needs 1.87.
+rust-version = "1.87"
+
+# No dependency here may pull in an OS RNG, clock, socket or async runtime: callers pass an RNG and
+# the current unix time into every operation that needs one.
+[dependencies]
+base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = "0.12"
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "hazmat", "zeroize"] }
+rand_core = { version = "0.6", default-features = false }
+sha2 = { workspace = true }
+spake2 = { version = "0.4", default-features = false }
+thiserror = { workspace = true }
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["zeroize"] }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+rand_chacha = { version = "0.3", default-features = false }
