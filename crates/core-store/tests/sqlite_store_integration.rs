@@ -8,8 +8,8 @@ use core_store::{
     TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
-    ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DomainTag, HealthMetric,
-    InsightSeverity, JobAction, JobRun, JobRunOutcome, LedgerTransaction, MemoryEntry,
+    ApprovalProvenance, ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DomainTag,
+    HealthMetric, InsightSeverity, JobAction, JobRun, JobRunOutcome, LedgerTransaction, MemoryEntry,
     MisfirePolicy, PairedDevice, PendingApproval, ProactiveInsight, RawCapture, ScheduledJob,
     TaskItem, TaskStatus, TriggerSpec, TrustTaint,
 };
@@ -573,6 +573,7 @@ async fn devices_tasks_approvals_and_audit_stores_work_end_to_end() {
         requested_at: now,
         decided_at: None,
         expires_at: now + Duration::minutes(10),
+        provenance: None,
     };
     store
         .create_approval(&approval)
@@ -713,6 +714,7 @@ async fn expired_approval_cannot_be_approved_and_pending_status_rejected() {
         requested_at: now - Duration::minutes(20),
         decided_at: None,
         expires_at: now - Duration::seconds(1),
+        provenance: None,
     };
     store
         .create_approval(&expired)
@@ -1031,6 +1033,7 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
         "SENTINEL_APPROVAL_ARGS_1122",
         "SENTINEL_APPROVAL_DIFF_3344",
         "SENTINEL_AUDIT_DETAIL_5566",
+        "SENTINEL_APPROVAL_PROVENANCE_6604",
     ];
 
     // 1. Memory (title + content)
@@ -1166,7 +1169,7 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
         .await
         .expect("put secret");
 
-    // 9. Pending approval (arguments + human_diff)
+    // 9. Pending approval (arguments + human_diff + provenance)
     store
         .create_approval(&PendingApproval {
             id: Uuid::new_v4(),
@@ -1178,6 +1181,14 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
             requested_at: now,
             decided_at: None,
             expires_at: now + Duration::minutes(10),
+            provenance: Some(ApprovalProvenance {
+                domains: BTreeSet::from([DomainTag::Health]),
+                trust: TrustTaint::TrustedUser,
+                is_background: false,
+                force_local_only: false,
+                thread_id: None,
+                server_fingerprint: Some(sentinels[19].to_owned()),
+            }),
         })
         .await
         .expect("create approval");
@@ -1423,4 +1434,66 @@ async fn scheduled_jobs_crud_due_queries_and_at_rest_encryption() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn approval_is_claimed_for_execution_at_most_once_and_only_while_approved() {
+    let store = SqliteStore::open_in_memory(StoreKey::generate()).expect("open");
+    let now = Utc::now();
+    let approval = || PendingApproval {
+        id: Uuid::new_v4(),
+        tool_name: "set_budget".to_owned(),
+        server_name: "budget".to_owned(),
+        arguments_json: "{}".to_owned(),
+        human_diff: "Set budget".to_owned(),
+        status: ApprovalStatus::Pending,
+        requested_at: now,
+        decided_at: None,
+        expires_at: now + Duration::minutes(10),
+        provenance: Some(ApprovalProvenance {
+            domains: BTreeSet::from([DomainTag::Finance]),
+            trust: TrustTaint::UntrustedExternal,
+            is_background: true,
+            force_local_only: true,
+            thread_id: Some(Uuid::new_v4()),
+            server_fingerprint: Some("fingerprint".to_owned()),
+        }),
+    };
+
+    let item = approval();
+    store.create_approval(&item).await.expect("create");
+    let loaded = store.get_approval(item.id).await.expect("get");
+    assert_eq!(
+        loaded.expect("exists").provenance,
+        item.provenance,
+        "provenance survives the round trip"
+    );
+
+    let claim = |id, at| store.claim_approval_for_execution(id, at);
+    assert!(!claim(item.id, now).await.expect("claim pending"));
+    // Only the claim itself may set `Executed`.
+    assert!(store
+        .decide_approval(item.id, ApprovalStatus::Executed, now)
+        .await
+        .is_err());
+    assert!(store
+        .decide_approval(item.id, ApprovalStatus::Approved, now)
+        .await
+        .expect("approve"));
+    assert!(!claim(item.id, item.expires_at).await.expect("claim expired"));
+    assert!(claim(item.id, now).await.expect("first claim"));
+    assert!(!claim(item.id, now).await.expect("second claim"));
+    assert!(!store
+        .decide_approval(item.id, ApprovalStatus::Approved, now)
+        .await
+        .expect("re-approve"));
+
+    let denied = approval();
+    store.create_approval(&denied).await.expect("create");
+    assert!(store
+        .decide_approval(denied.id, ApprovalStatus::Denied, now)
+        .await
+        .expect("deny"));
+    assert!(!claim(denied.id, now).await.expect("claim denied"));
+    assert!(!claim(Uuid::new_v4(), now).await.expect("claim unknown"));
 }

@@ -29,8 +29,9 @@ Short, durable records of *why* core bets were made so future agents and contrib
 - **Why:** Runs ~6x faster than CPU Whisper, keeps GPU VRAM 100% free for the local LLM, cuts WER from 17% to ~5.4% via 10s pause segmentation, and eliminates disk-forensics liability and rewrite hallucinations.
 
 ## ADR-007: Two-Tier Plugin Boundary (Native Rust Ingest + Gated MCP)
-- **Decision:** Keep cursor-driven background ingestion native in Rust (`core-connectors`) and use MCP (`core-mcp` / `rmcp`) strictly for on-demand chat queries and Approval-Gated actions, capped at `<= 4` tools per local model turn.
+- **Decision:** Keep cursor-driven background ingestion native in Rust (`core-connectors`) and use MCP (`core-mcp`) strictly for on-demand chat queries and Approval-Gated actions, capped at `<= 4` tools per local model turn.
 - **Why:** Community MCP servers are great for long-tail integrations (`actual-budget-mcp`, `ha-mcp`), but MCP is not a stateful sync protocol and dumping 40+ tool schemas into a 9B–27B model destroys accuracy.
+- **Implementation note (Issue #6b):** `core-mcp` has its own small client for `initialize`, `tools/list` and `tools/call` instead of using `rmcp`. It needs no other part of the protocol, announces no capabilities to servers, and has to bound every read, send stored arguments unchanged and never repeat a call.
 
 ## ADR-008: PWA + Capacitor Mobile Companion (Over Tauri v2 Mobile)
 - **Decision:** Serve the Vite/React PWA directly for web/desktop and use Capacitor for the `v0.4` iOS/Android companion, storing device E2EE keys and offline queues in native Keychain/Keystore.

@@ -1,0 +1,29 @@
+[package]
+name = "core-mcp"
+description = "Gated MCP host: effect classification, approval queue, per-turn tool cap, and bounded stdio and HTTP transports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+core-store = { path = "../core-store" }
+core-types = { path = "../core-types" }
+futures-util.workspace = true
+process-wrap = { version = "9.1.1", default-features = false, features = ["job-object", "kill-on-drop", "process-group", "tokio1"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url = "2.5"
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile = "3.13"

@@ -154,6 +154,11 @@ pub trait ApprovalStore: Send + Sync {
         status: ApprovalStatus,
         decided_at: DateTime<Utc>,
     ) -> StoreResult<bool>;
+    /// Atomically moves an `Approved`, unexpired approval to `Executed`.
+    ///
+    /// Returns `true` for exactly one caller per approval. Only that caller may run the action.
+    async fn claim_approval_for_execution(&self, id: Uuid, now: DateTime<Utc>)
+        -> StoreResult<bool>;
 }
 
 #[async_trait]

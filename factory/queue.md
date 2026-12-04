@@ -5,27 +5,18 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3` — Hub-of-Hubs Context & Gated MCP)
-
-### Issue #6b — Gated MCP Host (`crates/core-mcp`)
-- **Risk Tier:** **A** (Outbound cloud MCP gate, write-approval enforcement, child-process isolation)
-- **Status:** `in-review` (`0f058f7` — 37/37 tests Windows + WSL; dual Tier A reviews running; claims `MIGRATION_V3` for `provenance_enc` on `pending_approvals`)
-- **Scope:**
-  - `EffectClass::{ReadOnly, LowRiskLocal, Mutating}` defaulting to `Mutating`; `<= 4` tools per local LLM turn (`ADR-007`).
-  - `LocalStdio` argv-only JSON-RPC 2.0 transport (unlocks `hue-mcp`, `ha-mcp`, `actual-budget-mcp`, read-only GitHub/Linear/Notion — explicitly excluding repo-write/shell/worktree IDE presets) + `RemoteCloud` compile-time `CloudCleared<McpToolCall>` gate.
-  - 1-Tap `ApprovalStore` (`pending_approvals`) enforcement for all `Mutating` / unattended actions + verbatim replay-protected `execute_approved`.
-- **Merge Rule:** Tier A — merges alone on green `main` after 2 cross-provider reviews + re-check.
-
----
-
-## Up Next (Sequenced by Carbon Plan Audit: `#6a` -> `#6b` -> `#8` -> `#7` -> `#6c` / `#7b`)
+## Active Now (`v0.3` — Privacy Presets, Daemon Wiring & Protocol Connectors)
 
 ### Issue #8 — Privacy Presets & Hard-PII Secret Scrubber (`crates/core-types` + `crates/core-router`)
 - **Risk Tier:** **A** (Outbound privacy presets & deterministic credential/PII scrubbing)
-- **Status:** `queued` (runs right before `#7` so subscription CLIs go live in `centerpieced` with Open-Except-Extreme-PII + Strict Local + scrubber already active)
+- **Status:** `in-progress` (Claude Opus 5.5 implementing in isolated worktree; runs right before `#7` so subscription CLIs go live in `centerpieced` with Open-Except-Extreme-PII + Strict Local + scrubber already active)
 - **Scope:**
   - Explicit named presets (`OpenDefault`, `BalancedAsk`, `StrictLocal`) keeping `PrivacyPolicy::default()` test-compatible and respecting `#[serde(deny_unknown_fields)]`: `OpenDefault` keeps everyday productivity frictionless while protecting extreme PII (`Health`/`Finance`/`Vision`/raw `Audio` + `background_allow_cloud = false`), with a 1-click **Strict Local** toggle (including tightening-only remote support).
   - Microsecond deterministic hard-PII / secret scrubber (`sk-...`, `ghp_...`, bearer tokens, PEM blocks, SSNs, tightly bounded Luhn PANs so timestamps/IDs are never corrupted) on outbound cloud payloads.
+
+---
+
+## Up Next (Sequenced by Carbon Plan Audit: `#8` -> `#7` -> `#6c` / `#7b`)
 
 ### Issue #7 — Daemon & API Wiring (`crates/core-api` + `crates/daemon`)
 - **Risk Tier:** **A** (Turns all finished `v0.2` + `v0.3` crates into a live, dogfoodable `centerpieced`)
@@ -59,7 +50,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Completed (`v0.1`, `v0.2` & `v0.3` In Progress — 10 Crates, 318 Tests Green)
+## Completed (`v0.1`, `v0.2` & `v0.3` In Progress — 11 Crates, 369 Tests Green)
 
 | Issue | Milestone | Tier | Commit | Summary |
 |---|---|---|---|---|
@@ -72,4 +63,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#5b** | `v0.2` | B | `4056803` | `core-audio` (`ZeroizeOnDrop` pre-allocated RAM PCM, `<=10s` pause-cut segmenter, deterministic tidying, multi-source `TrustTaint` + `±5s` dedup) |
 | **#5c** | `v0.2` | B | `0f267a0` | Local-First Recurring Scheduler (`MIGRATION_V2` encrypted `scheduled_jobs` + `job_runs`, DST-safe triggers, sleep/wake misfire policies, CAS claim) |
 | **#3b** | `v0.2` | A | `b3cf039` | Locked-down Subscription CLI Cloud Drivers (`claude`, `codex`, `gemini`) behind `CloudCleared<T>` (argv-only, zero shell, Codex catalog lockdown) |
-| **#6a** | `v0.3` | B | *(merged)* | `core-connectors` (Dropbox/iCloud/Obsidian-safe Local Drop-Folder & RFC 4180 CSV/Markdown Watcher + Scoped Webhook Ingest) |
+| **#6a** | `v0.3` | B | `b3c346e` | `core-connectors` (Dropbox/iCloud/Obsidian-safe Local Drop-Folder & RFC 4180 CSV/Markdown Watcher + Scoped Webhook Ingest) |
+| **#6b** | `v0.3` | A | *(merged)* | `core-mcp` (Gated MCP Host: `<=4` tools/turn, 1-tap `pending_approvals` + server fingerprint + `MIGRATION_V3` provenance, `LocalStdio` & `CloudCleared` Streamable HTTP) |

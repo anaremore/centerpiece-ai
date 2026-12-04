@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::privacy::{DomainTag, TrustTaint};
+use crate::privacy::{DomainTag, TaintedContext, TrustTaint};
 
 /// A paired client device authorized to connect to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +216,8 @@ pub enum ApprovalStatus {
     Approved,
     Denied,
     Expired,
+    /// Approved and then claimed for its single execution. Set only by the store's execution claim.
+    Executed,
 }
 
 impl ApprovalStatus {
@@ -226,6 +228,7 @@ impl ApprovalStatus {
             Self::Approved => "approved",
             Self::Denied => "denied",
             Self::Expired => "expired",
+            Self::Executed => "executed",
         }
     }
 }
@@ -249,7 +252,57 @@ impl FromStr for ApprovalStatus {
             "approved" => Ok(Self::Approved),
             "denied" => Ok(Self::Denied),
             "expired" => Ok(Self::Expired),
+            "executed" => Ok(Self::Executed),
             other => Err(ParseApprovalStatusError(other.to_owned())),
+        }
+    }
+}
+
+/// Privacy and trust metadata of the context that proposed an approval.
+///
+/// Persisted so that an action executed long after it was proposed passes the same
+/// `TaintedContext` -> `CloudCleared` gate as one executed immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalProvenance {
+    pub domains: BTreeSet<DomainTag>,
+    pub trust: TrustTaint,
+    pub is_background: bool,
+    pub force_local_only: bool,
+    pub thread_id: Option<Uuid>,
+    /// Identifies the exact server the user is asked about, so that an approval cannot be
+    /// executed on another one that was later registered under the same name.
+    #[serde(default)]
+    pub server_fingerprint: Option<String>,
+}
+
+impl ApprovalProvenance {
+    /// Captures the metadata of `context`, without a server.
+    #[must_use]
+    pub fn capture<T>(context: &TaintedContext<T>) -> Self {
+        Self {
+            domains: context.domains().clone(),
+            trust: context.trust(),
+            is_background: context.is_background(),
+            force_local_only: context.is_force_local_only(),
+            thread_id: context.thread_id(),
+            server_fingerprint: None,
+        }
+    }
+
+    /// Wraps `payload` in a context that carries this metadata again.
+    #[must_use]
+    pub fn restore<T>(&self, payload: T) -> TaintedContext<T> {
+        let mut context =
+            TaintedContext::new_multi(payload, self.domains.iter().copied(), self.trust);
+        if self.is_background {
+            context = context.as_background();
+        }
+        if self.force_local_only {
+            context = context.force_local();
+        }
+        match self.thread_id {
+            Some(thread_id) => context.with_thread_id(thread_id),
+            None => context,
         }
     }
 }
@@ -266,6 +319,10 @@ pub struct PendingApproval {
     pub requested_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
+    /// Where the arguments came from. `None` means unknown, which must be treated as
+    /// untrusted, local-only data.
+    #[serde(default)]
+    pub provenance: Option<ApprovalProvenance>,
 }
 
 impl fmt::Debug for PendingApproval {
@@ -280,6 +337,7 @@ impl fmt::Debug for PendingApproval {
             .field("requested_at", &self.requested_at)
             .field("decided_at", &self.decided_at)
             .field("expires_at", &self.expires_at)
+            .field("provenance", &self.provenance)
             .finish()
     }
 }
@@ -828,6 +886,7 @@ mod tests {
             requested_at: now,
             decided_at: None,
             expires_at: now,
+            provenance: None,
         };
         assert!(!format!("{appr:?}").contains(sentinel));
 

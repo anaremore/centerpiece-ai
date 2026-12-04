@@ -529,6 +529,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "core-store",
+ "core-types",
+ "futures-util",
+ "process-wrap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "core-router"
 version = "0.1.0"
 dependencies = [
