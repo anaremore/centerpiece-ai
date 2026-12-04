@@ -1,0 +1,76 @@
+@import "tailwindcss";
+@import "@fontsource-variable/geist/wght.css";
+@import "@fontsource-variable/geist-mono/wght.css";
+
+/* Colour carries one meaning here: where data may go. Green stays on this machine, blue leaves it,
+   amber asks first. Everything else is neutral. */
+:root {
+  color-scheme: dark;
+  --bg: #0d100f;
+  --panel: #141817;
+  --raised: #1d2221;
+  --line: #2a312f;
+  --text: #e8ece9;
+  --muted: #9ca7a2;
+  --local: #7ed4a6;
+  --cloud: #8db7fb;
+  --ask: #e8b96c;
+  --danger: #f28b80;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f5f7f5;
+    --panel: #ffffff;
+    --raised: #e9eeea;
+    --line: #d3dbd6;
+    --text: #141a17;
+    --muted: #55615b;
+    --local: #14693f;
+    --cloud: #1f55b0;
+    --ask: #80510a;
+    --danger: #b1362b;
+  }
+}
+
+@theme inline {
+  --font-sans: "Geist Variable", system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-text: var(--text);
+  --color-muted: var(--muted);
+  --color-local: var(--local);
+  --color-cloud: var(--cloud);
+  --color-ask: var(--ask);
+  --color-danger: var(--danger);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-bg font-sans text-sm text-text antialiased;
+  }
+  button:not(:disabled),
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 2px solid var(--text);
+    outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

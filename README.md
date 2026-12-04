@@ -30,6 +30,20 @@ Today you have to choose between cloud AI assistants that want your entire priva
 
 ---
 
+## Run It From Source
+Needs Rust, Node.js 22+ and, for answers, a local model server (Ollama on `127.0.0.1:11434` by default).
+
+```sh
+(cd apps/web && npm ci && npm run build)      # first: the daemon embeds the result
+cargo run --release -p daemon -- serve --local-relay
+```
+
+The daemon prints its address and the file that holds the access token for the web app. Add
+`--features sqlcipher` for page-level database encryption; production builds must have it.
+`serve --help` and `check-config` cover the rest. For UI work, run `npm run dev` in `apps/web` next to the daemon.
+
+---
+
 ## Documentation
 - [Architecture Blueprint](docs/ARCHITECTURE.md)
 - [Architecture Decision Records (ADRs)](docs/DECISIONS.md)

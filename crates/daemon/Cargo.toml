@@ -1,0 +1,40 @@
+[package]
+name = "daemon"
+description = "The single-binary daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Cargo cannot read brand.toml; scripts/rename.sh keeps this name in step with `daemon_name`.
+[[bin]]
+name = "centerpieced"
+path = "src/main.rs"
+
+[features]
+default = []
+# Page-level database encryption. Production builds must enable it.
+sqlcipher = ["core-store/sqlcipher"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+clap.workspace = true
+core-api = { path = "../core-api" }
+core-e2ee = { path = "../core-e2ee" }
+core-router = { path = "../core-router" }
+core-store = { path = "../core-store" }
+core-types = { path = "../core-types" }
+rand = "0.8"
+relayd = { path = "../relayd" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3.13"

@@ -1,0 +1,362 @@
+use std::collections::BTreeSet;
+
+use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use chrono::{DateTime, Utc};
+use core_store::{
+    AuditFilter, AuditStore, InsightFilter, InsightStore, MemoryFilter, MemoryStore,
+    SecretVaultStore, SqliteStore, StoreResult, TaskFilter, TaskStore, ThreadStore,
+};
+use core_types::{
+    AuditEvent, BrandInfo, ChatThread, DomainPolicy, DomainTag, MemoryEntry, PrivacyPolicy,
+    TaskItem, TaskStatus, TrustTaint,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{
+    error::{ApiError, ApiJson, ApiPath, ApiQuery},
+    to_completion, AppState,
+};
+
+/// Vault key of the saved privacy policy.
+const POLICY_KEY: &str = "privacy_policy";
+const MAX_LIMIT: usize = 500;
+const DEFAULT_LIMIT: usize = 100;
+const MAX_TITLE_CHARS: usize = 200;
+
+/// An event caused by the user of this daemon.
+pub fn audit_event(event_type: &str, outcome: &str, detail: serde_json::Value) -> AuditEvent {
+    AuditEvent {
+        id: Uuid::new_v4(),
+        event_type: event_type.to_owned(),
+        actor: "local-user".to_owned(),
+        domains: BTreeSet::new(),
+        trust: TrustTaint::TrustedUser,
+        outcome: outcome.to_owned(),
+        detail_json: detail.to_string(),
+        created_at: Utc::now(),
+    }
+}
+
+fn clamp(limit: Option<usize>) -> usize {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
+}
+
+fn valid_title(raw: &str) -> Result<String, ApiError> {
+    let title = raw.trim();
+    if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
+        return Err(ApiError::invalid(format!(
+            "title must have 1 to {MAX_TITLE_CHARS} characters"
+        )));
+    }
+    Ok(title.to_owned())
+}
+
+pub async fn health() -> impl IntoResponse {
+    Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+pub async fn brand() -> impl IntoResponse {
+    Json(BrandInfo::current())
+}
+
+pub async fn pulse(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let insights = state
+        .store
+        .list_insights(&InsightFilter {
+            limit: Some(DEFAULT_LIMIT),
+            ..InsightFilter::default()
+        })
+        .await?;
+    Ok(Json(json!({
+        "insights": insights,
+        "active_devices": state.devices.active_devices(),
+        "cloud_model": state.cloud_model,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct Limit {
+    limit: Option<usize>,
+}
+
+pub async fn list_threads(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<Limit>,
+) -> Result<impl IntoResponse, ApiError> {
+    let threads = state.store.list_threads(clamp(query.limit)).await?;
+    Ok(Json(json!({ "threads": threads })))
+}
+
+/// New threads always start without taint; only the router adds to it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewThread {
+    title: String,
+}
+
+pub async fn create_thread(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<NewThread>,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = Utc::now();
+    let thread = ChatThread {
+        id: Uuid::new_v4(),
+        title: valid_title(&body.title)?,
+        taint_domains: BTreeSet::new(),
+        trust: TrustTaint::TrustedUser,
+        locked_local: false,
+        created_at: now,
+        updated_at: now,
+    };
+    state.store.create_thread(&thread).await?;
+    Ok((StatusCode::CREATED, Json(thread)))
+}
+
+/// The most recent messages, oldest of them first.
+pub async fn list_messages(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<Limit>,
+) -> Result<impl IntoResponse, ApiError> {
+    let thread = state
+        .store
+        .get_thread(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("thread"))?;
+    let messages = state
+        .store
+        .list_messages(id, Some(clamp(query.limit)))
+        .await?;
+    Ok(Json(json!({ "thread": thread, "messages": messages })))
+}
+
+#[derive(Deserialize)]
+pub struct TaskQuery {
+    status: Option<TaskStatus>,
+    domain: Option<DomainTag>,
+    limit: Option<usize>,
+}
+
+pub async fn list_tasks(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<TaskQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tasks = state
+        .store
+        .list_tasks(&TaskFilter {
+            status: query.status,
+            domain: query.domain,
+            limit: Some(clamp(query.limit)),
+            ..TaskFilter::default()
+        })
+        .await?;
+    Ok(Json(json!({ "tasks": tasks })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewTask {
+    title: String,
+    notes: Option<String>,
+    #[serde(default)]
+    priority: u8,
+    due_at: Option<DateTime<Utc>>,
+    domain: Option<DomainTag>,
+}
+
+pub async fn create_task(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<NewTask>,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = Utc::now();
+    let task = TaskItem {
+        id: Uuid::new_v4(),
+        title: valid_title(&body.title)?,
+        notes: body.notes.filter(|notes| !notes.trim().is_empty()),
+        status: TaskStatus::Open,
+        priority: body.priority,
+        due_at: body.due_at,
+        domain: body.domain.unwrap_or(DomainTag::Tasks),
+        trust: TrustTaint::TrustedUser,
+        source_ref: None,
+        created_at: now,
+        updated_at: now,
+    };
+    state.store.upsert_task(&task).await?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewStatus {
+    status: TaskStatus,
+}
+
+pub async fn set_task_status(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<NewStatus>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut task = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("task"))?;
+    task.status = body.status;
+    task.updated_at = Utc::now();
+    state.store.upsert_task(&task).await?;
+    Ok(Json(task))
+}
+
+/// A memory without its embedding, which is large and of no use to a client.
+#[derive(Serialize)]
+pub struct MemoryView {
+    id: Uuid,
+    title: String,
+    content: String,
+    domain: DomainTag,
+    trust: TrustTaint,
+    source_refs: Vec<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<MemoryEntry> for MemoryView {
+    fn from(entry: MemoryEntry) -> Self {
+        Self {
+            id: entry.id,
+            title: entry.title,
+            content: entry.content,
+            domain: entry.domain,
+            trust: entry.trust,
+            source_refs: entry.source_refs,
+            created_at: entry.created_at,
+            updated_at: entry.updated_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct MemoryQuery {
+    q: Option<String>,
+    domain: Option<DomainTag>,
+    limit: Option<usize>,
+}
+
+/// Best matches first with `q`, newest first without.
+pub async fn search_memory(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<MemoryQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let filter = MemoryFilter {
+        domain: query.domain,
+        limit: Some(clamp(query.limit)),
+        ..MemoryFilter::default()
+    };
+    let memories: Vec<MemoryView> = match query.q.as_deref().map(str::trim) {
+        Some(q) if !q.is_empty() => {
+            let hits = state.store.search_memories_fts(q, &filter).await?;
+            hits.into_iter().map(|hit| hit.entry.into()).collect()
+        }
+        _ => {
+            let entries = state.store.list_memories(&filter).await?;
+            entries.into_iter().map(Into::into).collect()
+        }
+    };
+    Ok(Json(json!({ "memories": memories })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewMemory {
+    title: String,
+    content: String,
+    domain: Option<DomainTag>,
+}
+
+pub async fn create_memory(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<NewMemory>,
+) -> Result<impl IntoResponse, ApiError> {
+    if body.content.trim().is_empty() {
+        return Err(ApiError::invalid("content must not be empty"));
+    }
+    let now = Utc::now();
+    let entry = MemoryEntry {
+        id: Uuid::new_v4(),
+        title: valid_title(&body.title)?,
+        content: body.content,
+        domain: body.domain.unwrap_or(DomainTag::Notes),
+        trust: TrustTaint::TrustedUser,
+        source_refs: Vec::new(),
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    };
+    state.store.upsert_memory(&entry).await?;
+    Ok((StatusCode::CREATED, Json(MemoryView::from(entry))))
+}
+
+/// The policy the user last saved, if any.
+pub async fn load_policy(store: &SqliteStore) -> StoreResult<Option<PrivacyPolicy>> {
+    match store.get_secret(POLICY_KEY).await? {
+        Some(json) => Ok(Some(serde_json::from_slice(&json)?)),
+        None => Ok(None),
+    }
+}
+
+pub async fn get_policy(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.router.policy().await)
+}
+
+/// Replaces the whole policy. Domains left out become `local_only`.
+pub async fn put_policy(
+    State(state): State<AppState>,
+    ApiJson(mut policy): ApiJson<PrivacyPolicy>,
+) -> Result<impl IntoResponse, ApiError> {
+    let budget = policy.monthly_cloud_budget_usd;
+    if !budget.is_finite() || budget < 0.0 {
+        return Err(ApiError::invalid(
+            "monthly_cloud_budget_usd must be zero or more",
+        ));
+    }
+    for domain in DomainTag::ALL {
+        policy
+            .domain_policies
+            .entry(domain)
+            .or_insert(DomainPolicy::LocalOnly);
+    }
+    to_completion(async move {
+        let _ordered = state.policy_write.lock().await;
+        let json = serde_json::to_vec(&policy).map_err(ApiError::internal)?;
+        state.store.put_secret(POLICY_KEY, &json).await?;
+        state.router.update_policy(policy.clone()).await;
+        let event = audit_event("privacy_policy", "updated", json!(policy));
+        state.store.append_audit_event(&event).await?;
+        Ok(Json(policy))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    event_type: Option<String>,
+    limit: Option<usize>,
+}
+
+pub async fn list_audit(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<AuditQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let events = state
+        .store
+        .query_audit_events(&AuditFilter {
+            event_type: query.event_type,
+            limit: Some(clamp(query.limit)),
+            ..AuditFilter::default()
+        })
+        .await?;
+    Ok(Json(json!({ "events": events })))
+}

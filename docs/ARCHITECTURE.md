@@ -62,7 +62,13 @@ Core design invariants:
 - **Default Zero-VPS Relay:** Out of the box, `centerpieced` establishes an outbound WSS connection (port 443) to a lightweight, stateless, zero-knowledge hosted relay (`relay.<domain>`). Users never need a VPS, port forwarding, or VPN. Power users can override `relay_url` or set `connect.mode = "lan_only"` / `"tailscale"`.
 - **Immutable Remote PWA Origin (Anti-JS-MITM):** `relayd` **never** serves HTML or JavaScript. Remote web clients load from an immutable, SRI-pinned static origin (or packaged Capacitor/desktop bundle) with strict CSP.
 - **LAN Fast-Path:** When on the same network, direct connections use WebRTC DataChannels (signaled over the E2EE relay so `https://` PWAs avoid browser Mixed Content / `crypto.subtle` Secure Context errors) or Tailscale/pinned TLS — always carrying the `core-e2ee` envelope inside.
-- **Loopback (`127.0.0.1`) Protection:** Even local browser access on `127.0.0.1` enforces strict `Origin` and `Sec-Fetch-Site` validation plus a local bootstrap token / loopback pairing session to prevent localhost drive-by and DNS-rebinding hijacks.
+- **Loopback (`127.0.0.1`) Protection:** Even local browser access on `127.0.0.1` enforces strict `Origin` and `Sec-Fetch-Site` validation plus a local bootstrap token / loopback pairing session to prevent localhost drive-by and DNS-rebinding hijacks. `core-api` implements this as (`crates/core-api/src/auth.rs`):
+  1. `Host` must be a loopback name with the listener's port, on every request (DNS rebinding).
+  2. On `/api/*`, `Origin` and `Sec-Fetch-Site` must say same-origin where present. Other ports on the same machine are refused too, and there are no CORS headers.
+  3. On `/api/*` except `/health` and `/brand`, a bearer token of at least 32 characters, compared in constant time by digest. It is never a cookie and never accepted in a URL.
+  4. The daemon refuses to bind a non-loopback address. Other machines use the E2EE relay path.
+- **Bootstrap token:** Read from `<PREFIX>_BOOTSTRAP_TOKEN` or `daemon.bootstrap_token_file`. Otherwise a random 32-byte token is created at every start and written to the owner-only file `bootstrap.token` in the data directory. It is never printed or logged.
+- **Not implemented yet:** `core-api` issues QR and PIN offers and revokes devices, but no relay client waits in the offers' rooms, so a device cannot complete pairing or connect remotely with this version.
 
 ### 3.2 Cryptographic Protocol (`core-e2ee`)
 
@@ -93,7 +99,7 @@ The exact wire format, key schedule, caller obligations and known limits are spe
 
 - **Encrypted SQLite (SQLCipher AES-256):** All persistent state (memories, transcripts, health, finance, chat threads, audit log) is encrypted at rest using 256-bit symmetric encryption (quantum-resistant).
 - **Local Secrets Vault:** Cloud API keys, IMAP credentials, SimpleFIN tokens, and daemon static keys are stored encrypted — never plaintext in `config.toml`.
-- **Key Management:** Master key unlocked automatically via OS-native hardware/keychain (**Linux TPM2 / `systemd-creds`**, macOS Keychain, Windows DPAPI) with an optional **Argon2id** recovery passphrase. On mobile (iOS/Android), client E2EE keys and the offline encrypted outbox live in **native iOS Keychain / Android Keystore** (never solely in WebView IndexedDB).
+- **Key Management:** Master key unlocked automatically via OS-native hardware/keychain (**Linux TPM2 / `systemd-creds`**, macOS Keychain, Windows DPAPI) with an optional **Argon2id** recovery passphrase. *Current state:* the daemon reads the key from an owner-only file (`daemon.master_key_file`, by default `master.key` in the configuration directory, apart from the database), which can be a `systemd-creds` credential. Keychain, DPAPI and passphrase unlocking are still to come; until then the key file protects copies of the database, not a stolen unlocked disk. On mobile (iOS/Android), client E2EE keys and the offline encrypted outbox live in **native iOS Keychain / Android Keystore** (never solely in WebView IndexedDB).
 
 ---
 
@@ -105,7 +111,7 @@ Data classification is strictly **two-axis** and decoupled from user policy:
    `Audio | Health | Finance | Email | Calendar | Notes | Tasks | SmartHome | Activity | Public | Vision`
 2. **Axis 2 — User-Configurable `DomainPolicy` (where it may go):**
    - `LocalOnly` — Never leaves the device. Defaults: **Audio, Health, Finance, Activity, Vision**.
-   - `AskBeforeCloud` — Local by default; if cloud is requested, returns `ConsentRequired` so the UI displays an inline **`[Keep Local]` / `[Allow Cloud Once (~$X.XXX)]`** card. Defaults: **Email, Calendar, Notes, Tasks, SmartHome**.
+   - `AskBeforeCloud` — Local by default; if cloud is requested, returns `ConsentRequired` so the UI displays an inline **`[Keep Local]` / `[Allow Cloud Once (~$X.XXX)]`** card. `core-api` keeps the pending request and hands the client only a single-use token, valid for 120 s and for that exact message; redeeming it is the only way a `CloudConsentGrant` comes into being (ADR-011). Defaults: **Email, Calendar, Notes, Tasks, SmartHome**.
    - `CloudAllowed` — May route to configured cloud subscriptions. Default: **Public**.
    - **Background Guard:** `background_allow_cloud = false` by default (always-on audio, heartbeat briefings, and consolidation never spend cloud tokens unless explicitly enabled per job with a `monthly_cloud_budget_usd` cap).
 3. **Axis 3 — Orthogonal `TrustTaint` (prompt-injection defense):**

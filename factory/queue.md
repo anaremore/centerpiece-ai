@@ -46,11 +46,18 @@ File-based source of truth for active issues, risk tiers, and merge order.
   - Immutable `AuditEvent` logging + mock-server integration tests proving tainted payloads hit cloud `0` times.
 
 ### Issue #4 — Thin Axum Daemon & Embedded PWA Shell (`core-api` + `daemon` + `apps/web`)
-- **Risk Tier:** **B** (Product vertical slice; loopback `Origin`/`Sec-Fetch-Site` + auth middleware reviewed at Tier A rigor)
-- **Status:** `in_progress`
+- **Risk Tier:** **B** (Product vertical slice; loopback `Origin`/`Host`/`Sec-Fetch-Site` + auth + consent tokens reviewed at Tier A rigor)
+- **Status:** `merged` (Cross-provider Gemini Carbon approval; 161/161 workspace tests + clippy + Vite build green)
 - **Scope:**
-  - `crates/core-api` + `crates/daemon` (`centerpieced`): Axum HTTP/SSE/WS server, `Origin`/`Sec-Fetch-Site` + bootstrap/device auth on `127.0.0.1`, `/api/v1/brand`, E2EE relay client integration, `rust-embed` PWA.
-  - `apps/web`: Vite + React + TypeScript + Tailwind PWA (`Pulse`, `Chat` with inline `[Keep Local]` / `[Allow Cloud Once]` consent card, `Tasks & Memory`, `Privacy & Devices` with QR/6-digit pairing & one-click revoke).
+  - `crates/core-api` + `crates/daemon` (`centerpieced`): Axum HTTP/SSE server, `Host`/`Origin`/`Sec-Fetch-Site` + constant-time Bearer auth on `127.0.0.1`, strict CSP (`connect-src 'self'`), server-minted thread-bound consent tokens, `/api/v1/brand`, `rust-embed` PWA.
+  - `apps/web`: Vite + React + TypeScript + Tailwind PWA (`Pulse`, `Chat` with inline `[Keep Local]` / `[Allow Cloud Once]` consent card, `Tasks & Memory`, `Privacy & Devices` with QR + `<nameplate>-<pin>` pairing & Revoke All).
+
+### Issue #4b — Live Daemon-to-Relay E2EE WSS Client Loop (`daemon` + `core-api`)
+- **Risk Tier:** **A** (Remote E2EE transport, live revocation enforcement, RPC multiplexing)
+- **Status:** `ready`
+- **Scope:**
+  - Connect `centerpieced` outbound to `relayd` over WSS for active QR/PIN pairing rooms and hourly-rotated per-device reconnect rooms (`core-e2ee`).
+  - Route decrypted E2EE RPC frames cleanly into `core-api` handlers, drop live sockets in `<100ms` on device revocation, and verify end-to-end locally with `--local-relay` + headless E2EE client tests.
 
 ---
 
