@@ -87,7 +87,7 @@ impl FromStr for ChatRole {
 }
 
 /// A single message persisted in a `ChatThread`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: Uuid,
     pub thread_id: Uuid,
@@ -97,6 +97,21 @@ pub struct ChatMessage {
     pub trust: TrustTaint,
     pub model_used: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for ChatMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatMessage")
+            .field("id", &self.id)
+            .field("thread_id", &self.thread_id)
+            .field("role", &self.role)
+            .field("content", &"[REDACTED]")
+            .field("domains", &self.domains)
+            .field("trust", &self.trust)
+            .field("model_used", &self.model_used)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 /// Lifecycle state of a `TaskItem`.
@@ -208,7 +223,7 @@ impl FromStr for ApprovalStatus {
 }
 
 /// Persisted approval request for a mutating tool execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApproval {
     pub id: Uuid,
     pub tool_name: String,
@@ -221,8 +236,24 @@ pub struct PendingApproval {
     pub expires_at: DateTime<Utc>,
 }
 
+impl fmt::Debug for PendingApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingApproval")
+            .field("id", &self.id)
+            .field("tool_name", &self.tool_name)
+            .field("server_name", &self.server_name)
+            .field("arguments_json", &"[REDACTED]")
+            .field("human_diff", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("requested_at", &self.requested_at)
+            .field("decided_at", &self.decided_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// Stage-2 ephemeral raw capture (voice utterance, screen OCR, notification, activity).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawCapture {
     pub id: Uuid,
     pub source: String,
@@ -235,8 +266,27 @@ pub struct RawCapture {
     pub consolidated: bool,
 }
 
+impl fmt::Debug for RawCapture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawCapture")
+            .field("id", &self.id)
+            .field("source", &self.source)
+            .field("content", &"[REDACTED]")
+            .field("domain", &self.domain)
+            .field("trust", &self.trust)
+            .field(
+                "metadata_json",
+                &self.metadata_json.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("captured_at", &self.captured_at)
+            .field("expires_at", &self.expires_at)
+            .field("consolidated", &self.consolidated)
+            .finish()
+    }
+}
+
 /// Stage-3 consolidated episodic memory entry with optional float32 embedding.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: Uuid,
     pub title: String,
@@ -247,6 +297,22 @@ pub struct MemoryEntry {
     pub embedding: Option<Vec<f32>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for MemoryEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryEntry")
+            .field("id", &self.id)
+            .field("title", &"[REDACTED]")
+            .field("content", &"[REDACTED]")
+            .field("domain", &self.domain)
+            .field("trust", &self.trust)
+            .field("source_refs_len", &self.source_refs.len())
+            .field("embedding_dims", &self.embedding.as_ref().map(Vec::len))
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Time-series health measurement (e.g. heart_rate, steps, sleep_minutes).
@@ -321,7 +387,7 @@ impl FromStr for InsightSeverity {
 }
 
 /// Proactive insight emitted by the deterministic heartbeat engine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProactiveInsight {
     pub id: Uuid,
     pub fingerprint: String,
@@ -336,8 +402,25 @@ pub struct ProactiveInsight {
     pub created_at: DateTime<Utc>,
 }
 
+impl fmt::Debug for ProactiveInsight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProactiveInsight")
+            .field("id", &self.id)
+            .field("fingerprint", &self.fingerprint)
+            .field("title", &"[REDACTED]")
+            .field("body", &"[REDACTED]")
+            .field("redacted_summary", &self.redacted_summary)
+            .field("domain", &self.domain)
+            .field("trust", &self.trust)
+            .field("severity", &self.severity)
+            .field("acknowledged", &self.acknowledged)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
 /// Immutable security/privacy audit log record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub id: Uuid,
     pub event_type: String,
@@ -347,4 +430,107 @@ pub struct AuditEvent {
     pub outcome: String,
     pub detail_json: String,
     pub created_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for AuditEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditEvent")
+            .field("id", &self.id)
+            .field("event_type", &self.event_type)
+            .field("actor", &self.actor)
+            .field("domains", &self.domains)
+            .field("trust", &self.trust)
+            .field("outcome", &self.outcome)
+            .field("detail_json", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_models_redact_plaintext_in_debug() {
+        let now = Utc::now();
+        let sentinel = "SENSITIVE_PLAINTEXT_SENTINEL_42";
+
+        let msg = ChatMessage {
+            id: Uuid::new_v4(),
+            thread_id: Uuid::new_v4(),
+            role: ChatRole::User,
+            content: sentinel.to_owned(),
+            domains: BTreeSet::from([DomainTag::Health]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: now,
+        };
+        assert!(!format!("{msg:?}").contains(sentinel));
+
+        let mem = MemoryEntry {
+            id: Uuid::new_v4(),
+            title: sentinel.to_owned(),
+            content: sentinel.to_owned(),
+            domain: DomainTag::Notes,
+            trust: TrustTaint::TrustedUser,
+            source_refs: vec![],
+            embedding: None,
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(!format!("{mem:?}").contains(sentinel));
+
+        let cap = RawCapture {
+            id: Uuid::new_v4(),
+            source: "screen_ocr".to_owned(),
+            content: sentinel.to_owned(),
+            domain: DomainTag::Vision,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(sentinel.to_owned()),
+            captured_at: now,
+            expires_at: now,
+            consolidated: false,
+        };
+        assert!(!format!("{cap:?}").contains(sentinel));
+
+        let appr = PendingApproval {
+            id: Uuid::new_v4(),
+            tool_name: "send".to_owned(),
+            server_name: "mcp".to_owned(),
+            arguments_json: sentinel.to_owned(),
+            human_diff: sentinel.to_owned(),
+            status: ApprovalStatus::Pending,
+            requested_at: now,
+            decided_at: None,
+            expires_at: now,
+        };
+        assert!(!format!("{appr:?}").contains(sentinel));
+
+        let ins = ProactiveInsight {
+            id: Uuid::new_v4(),
+            fingerprint: "fp".to_owned(),
+            title: sentinel.to_owned(),
+            body: sentinel.to_owned(),
+            redacted_summary: "safe".to_owned(),
+            domain: DomainTag::Finance,
+            trust: TrustTaint::TrustedUser,
+            severity: InsightSeverity::Info,
+            acknowledged: false,
+            created_at: now,
+        };
+        assert!(!format!("{ins:?}").contains(sentinel));
+
+        let evt = AuditEvent {
+            id: Uuid::new_v4(),
+            event_type: "gate".to_owned(),
+            actor: "router".to_owned(),
+            domains: BTreeSet::from([DomainTag::Finance]),
+            trust: TrustTaint::TrustedUser,
+            outcome: "blocked".to_owned(),
+            detail_json: sentinel.to_owned(),
+            created_at: now,
+        };
+        assert!(!format!("{evt:?}").contains(sentinel));
+    }
 }

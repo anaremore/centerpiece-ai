@@ -224,9 +224,10 @@ impl FromStr for TrustTaint {
 
 /// Explicit, time-bounded user consent grant for `AskBeforeCloud` domains.
 ///
+/// Server-constructed only (intentionally does not implement `Deserialize`).
 /// Note: A `CloudConsentGrant` NEVER overrides `DomainPolicy::LocalOnly` or
 /// `TaintedContext::force_local_only`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CloudConsentGrant {
     pub grant_id: Uuid,
     pub allowed_domains: BTreeSet<DomainTag>,
@@ -238,6 +239,10 @@ pub struct CloudConsentGrant {
 
 impl CloudConsentGrant {
     /// Creates a new consent grant covering the specified domains until `expires_at`.
+    ///
+    /// Fails closed: `allow_untrusted_context` defaults to `false`; callers must
+    /// explicitly opt in via `.allow_untrusted()` when permitting untrusted external
+    /// context (e.g. email bodies, web clips) to be sent to a cloud model.
     #[must_use]
     pub fn new(
         allowed_domains: impl IntoIterator<Item = DomainTag>,
@@ -247,11 +252,25 @@ impl CloudConsentGrant {
         Self {
             grant_id: Uuid::new_v4(),
             allowed_domains: allowed_domains.into_iter().collect(),
-            allow_untrusted_context: true,
+            allow_untrusted_context: false,
             granted_at,
             expires_at,
             thread_id: None,
         }
+    }
+
+    /// Explicitly permits untrusted external context under this consent grant.
+    #[must_use]
+    pub const fn allow_untrusted(mut self) -> Self {
+        self.allow_untrusted_context = true;
+        self
+    }
+
+    /// Scopes this consent grant to a single `ChatThread`.
+    #[must_use]
+    pub const fn for_thread(mut self, thread_id: Uuid) -> Self {
+        self.thread_id = Some(thread_id);
+        self
     }
 
     /// Returns whether the grant is valid at `now`.
@@ -279,13 +298,27 @@ pub enum CloudGateError {
 ///
 /// Fields are intentionally private so callers cannot strip domains, downgrade
 /// `UntrustedExternal` taint back to `TrustedUser`, or unset `force_local_only`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TaintedContext<T> {
     payload: T,
     domains: BTreeSet<DomainTag>,
     trust: TrustTaint,
     is_background: bool,
     force_local_only: bool,
+    thread_id: Option<Uuid>,
+}
+
+impl<T> fmt::Debug for TaintedContext<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaintedContext")
+            .field("payload", &"[REDACTED]")
+            .field("domains", &self.domains)
+            .field("trust", &self.trust)
+            .field("is_background", &self.is_background)
+            .field("force_local_only", &self.force_local_only)
+            .field("thread_id", &self.thread_id)
+            .finish()
+    }
 }
 
 impl<T> TaintedContext<T> {
@@ -300,6 +333,7 @@ impl<T> TaintedContext<T> {
             trust,
             is_background: false,
             force_local_only: false,
+            thread_id: None,
         }
     }
 
@@ -321,7 +355,15 @@ impl<T> TaintedContext<T> {
             trust,
             is_background: false,
             force_local_only,
+            thread_id: None,
         }
+    }
+
+    /// Binds this context to a specific `ChatThread` for consent-grant scoping.
+    #[must_use]
+    pub const fn with_thread_id(mut self, thread_id: Uuid) -> Self {
+        self.thread_id = Some(thread_id);
+        self
     }
 
     /// Monotonically adds a domain tag.
@@ -360,11 +402,18 @@ impl<T> TaintedContext<T> {
     }
 
     /// Propagates all domains, untrusted taint, background flag, and local lock from `other`.
+    ///
+    /// If `self` and `other` belong to different threads, fails closed by locking local-only.
     pub fn merge_taint_from<U>(&mut self, other: &TaintedContext<U>) {
         self.domains.extend(other.domains.iter().copied());
         self.trust = self.trust.combine(other.trust);
         self.is_background = self.is_background || other.is_background;
         self.force_local_only = self.force_local_only || other.force_local_only;
+        match (self.thread_id, other.thread_id) {
+            (None, Some(tid)) => self.thread_id = Some(tid),
+            (Some(a), Some(b)) if a != b => self.force_local_only = true,
+            _ => {}
+        }
     }
 
     /// Transforms the inner payload while preserving all privacy and trust metadata.
@@ -376,6 +425,7 @@ impl<T> TaintedContext<T> {
             trust: self.trust,
             is_background: self.is_background,
             force_local_only: self.force_local_only,
+            thread_id: self.thread_id,
         }
     }
 
@@ -397,6 +447,11 @@ impl<T> TaintedContext<T> {
     #[must_use]
     pub const fn is_force_local_only(&self) -> bool {
         self.force_local_only
+    }
+
+    #[must_use]
+    pub const fn thread_id(&self) -> Option<Uuid> {
+        self.thread_id
     }
 
     /// Borrows the inner payload for verified local-only processing.
@@ -453,7 +508,7 @@ impl<T> TaintedContext<T> {
             return Err(CloudGateError::BlockedBackgroundPolicy);
         }
 
-        // 3. AskBeforeCloud domains require a valid, unexpired, covering consent grant.
+        // 3. AskBeforeCloud domains require a valid, unexpired, covering, thread-matching consent grant.
         let ask_domains: BTreeSet<DomainTag> = self
             .domains
             .iter()
@@ -463,7 +518,12 @@ impl<T> TaintedContext<T> {
 
         if !ask_domains.is_empty() {
             let consent_ok = consent.is_some_and(|grant| {
+                let thread_matches = match grant.thread_id {
+                    Some(grant_tid) => self.thread_id == Some(grant_tid),
+                    None => true,
+                };
                 grant.is_valid_at(now)
+                    && thread_matches
                     && ask_domains.is_subset(&grant.allowed_domains)
                     && (!self.trust.is_untrusted() || grant.allow_untrusted_context)
             });
@@ -488,11 +548,21 @@ impl<T> TaintedContext<T> {
 /// be transmitted to an outbound cloud sink (cloud LLM, non-loopback push relay, cloud MCP).
 ///
 /// Cannot be constructed outside `TaintedContext::try_into_cloud_payload*`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CloudCleared<T> {
     payload: T,
     domains: BTreeSet<DomainTag>,
     trust: TrustTaint,
+}
+
+impl<T> fmt::Debug for CloudCleared<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudCleared")
+            .field("payload", &"[REDACTED]")
+            .field("domains", &self.domains)
+            .field("trust", &self.trust)
+            .finish()
+    }
 }
 
 impl<T> CloudCleared<T> {
@@ -514,16 +584,6 @@ impl<T> CloudCleared<T> {
     #[must_use]
     pub const fn trust(&self) -> TrustTaint {
         self.trust
-    }
-
-    /// Maps the cleared payload while preserving its cleared domain and trust metadata.
-    #[must_use]
-    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> CloudCleared<U> {
-        CloudCleared {
-            payload: f(self.payload),
-            domains: self.domains,
-            trust: self.trust,
-        }
     }
 }
 
@@ -650,18 +710,85 @@ mod tests {
             Err(CloudGateError::ConsentRequired { .. })
         ));
 
-        // Matching unexpired grant -> Cleared with preserved UntrustedExternal taint
-        let valid_grant = CloudConsentGrant::new(
+        // Default grant has allow_untrusted_context = false -> must block UntrustedExternal
+        let default_grant = CloudConsentGrant::new(
             [DomainTag::Email],
             now - Duration::seconds(10),
             now + Duration::minutes(5),
         );
+        assert!(!default_grant.allow_untrusted_context);
+        assert!(matches!(
+            ctx.clone()
+                .try_into_cloud_payload_at(&policy, Some(&default_grant), now),
+            Err(CloudGateError::ConsentRequired {
+                trust: TrustTaint::UntrustedExternal,
+                ..
+            })
+        ));
+
+        // Explicit .allow_untrusted() grant -> Cleared with preserved UntrustedExternal taint
+        let valid_grant = default_grant.allow_untrusted();
         let cleared = ctx
             .try_into_cloud_payload_at(&policy, Some(&valid_grant), now)
-            .expect("matching valid grant must clear AskBeforeCloud");
+            .expect("matching valid grant with allow_untrusted must clear AskBeforeCloud");
         assert_eq!(cleared.as_ref(), &"draft email");
         assert_eq!(cleared.trust(), TrustTaint::UntrustedExternal);
         assert!(cleared.domains().contains(&DomainTag::Email));
+    }
+
+    #[test]
+    fn consent_grant_enforces_thread_id_scope() {
+        let policy = PrivacyPolicy::default();
+        let now = Utc::now();
+        let thread_a = Uuid::new_v4();
+        let thread_b = Uuid::new_v4();
+
+        let grant = CloudConsentGrant::new(
+            [DomainTag::Notes],
+            now - Duration::seconds(5),
+            now + Duration::minutes(5),
+        )
+        .for_thread(thread_a);
+
+        // Missing thread_id on context -> rejected
+        let no_tid = TaintedContext::new("note text", DomainTag::Notes, TrustTaint::TrustedUser);
+        assert!(matches!(
+            no_tid.try_into_cloud_payload_at(&policy, Some(&grant), now),
+            Err(CloudGateError::ConsentRequired { .. })
+        ));
+
+        // Mismatched thread_id -> rejected
+        let wrong_tid = TaintedContext::new("note text", DomainTag::Notes, TrustTaint::TrustedUser)
+            .with_thread_id(thread_b);
+        assert!(matches!(
+            wrong_tid.try_into_cloud_payload_at(&policy, Some(&grant), now),
+            Err(CloudGateError::ConsentRequired { .. })
+        ));
+
+        // Matching thread_id -> cleared
+        let right_tid = TaintedContext::new("note text", DomainTag::Notes, TrustTaint::TrustedUser)
+            .with_thread_id(thread_a);
+        let cleared = right_tid
+            .try_into_cloud_payload_at(&policy, Some(&grant), now)
+            .expect("matching thread_id should clear");
+        assert_eq!(cleared.payload(), &"note text");
+    }
+
+    #[test]
+    fn debug_redacts_tainted_and_cleared_payloads() {
+        let policy = PrivacyPolicy::default();
+        let secret = "MY_SUPER_SECRET_PAYLOAD_999";
+        let ctx = TaintedContext::new(secret, DomainTag::Public, TrustTaint::TrustedUser);
+        let ctx_dbg = format!("{ctx:?}");
+        assert!(!ctx_dbg.contains(secret));
+        assert!(ctx_dbg.contains("[REDACTED]"));
+
+        let cleared = ctx
+            .try_into_cloud_payload(&policy, None)
+            .expect("public clears");
+        let cleared_dbg = format!("{cleared:?}");
+        assert!(!cleared_dbg.contains(secret));
+        assert!(cleared_dbg.contains("[REDACTED]"));
     }
 
     #[test]

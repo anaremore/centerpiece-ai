@@ -1,15 +1,15 @@
 use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{StoreError, StoreResult};
 
-const CIPHER_MAGIC: &[u8; 4] = b"CPV1";
-const NONCE_LEN: usize = 12;
+const CIPHER_MAGIC: &[u8; 4] = b"CPV2";
+const XNONCE_LEN: usize = 24;
 
 /// 256-bit master encryption key for at-rest column & vault encryption.
 ///
@@ -39,6 +39,20 @@ impl StoreKey {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.bytes
     }
+
+    /// Formats the key as a SQLCipher raw-key pragma (`PRAGMA key = "x'<64-hex>'";`)
+    /// inside a `Zeroizing<String>`.
+    #[must_use]
+    pub fn to_sqlcipher_key_pragma(&self) -> Zeroizing<String> {
+        let mut s = String::with_capacity(80);
+        s.push_str("PRAGMA key = \"x'");
+        for b in self.bytes {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+        }
+        s.push_str("'\";");
+        Zeroizing::new(s)
+    }
 }
 
 impl fmt::Debug for StoreKey {
@@ -47,9 +61,9 @@ impl fmt::Debug for StoreKey {
     }
 }
 
-/// Application-layer AEAD cipher (`ChaCha20-Poly1305`) for encrypting sensitive
-/// database columns and local secrets vault entries with per-value random nonces
-/// and row/column-bound Associated Authenticated Data (AAD).
+/// Application-layer AEAD cipher (`XChaCha20-Poly1305`, 192-bit nonces) for encrypting
+/// sensitive database columns and local secrets vault entries with per-value random nonces
+/// and magic + sibling-metadata Associated Authenticated Data (AAD).
 #[derive(Clone)]
 pub struct VaultCipher {
     key: StoreKey,
@@ -69,24 +83,38 @@ impl VaultCipher {
         Self { key }
     }
 
-    /// Encrypts `plaintext` bytes with `aad` (`"{table}:{column}:{row_id}"`).
+    #[must_use]
+    pub fn key(&self) -> &StoreKey {
+        &self.key
+    }
+
+    fn build_aad(aad: &str) -> Vec<u8> {
+        let mut full = Vec::with_capacity(CIPHER_MAGIC.len() + 1 + aad.len());
+        full.extend_from_slice(CIPHER_MAGIC);
+        full.push(b':');
+        full.extend_from_slice(aad.as_bytes());
+        full
+    }
+
+    /// Encrypts `plaintext` bytes with `CIPHER_MAGIC` + sibling-metadata `aad`.
     pub fn encrypt_bytes(&self, aad: &str, plaintext: &[u8]) -> StoreResult<Vec<u8>> {
-        let cipher = ChaCha20Poly1305::new(self.key.as_bytes().into());
-        let mut nonce_bytes = [0u8; NONCE_LEN];
+        let cipher = XChaCha20Poly1305::new(self.key.as_bytes().into());
+        let mut nonce_bytes = [0u8; XNONCE_LEN];
         OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = XNonce::from_slice(&nonce_bytes);
+        let full_aad = Self::build_aad(aad);
 
         let ciphertext = cipher
             .encrypt(
                 nonce,
                 Payload {
                     msg: plaintext,
-                    aad: aad.as_bytes(),
+                    aad: &full_aad,
                 },
             )
             .map_err(|_| StoreError::Crypto("AEAD encryption failed".to_owned()))?;
 
-        let mut out = Vec::with_capacity(CIPHER_MAGIC.len() + NONCE_LEN + ciphertext.len());
+        let mut out = Vec::with_capacity(CIPHER_MAGIC.len() + XNONCE_LEN + ciphertext.len());
         out.extend_from_slice(CIPHER_MAGIC);
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ciphertext);
@@ -94,8 +122,8 @@ impl VaultCipher {
     }
 
     /// Decrypts a blob produced by `encrypt_bytes`, verifying both authentication tag and `aad`.
-    pub fn decrypt_bytes(&self, aad: &str, blob: &[u8]) -> StoreResult<Vec<u8>> {
-        let header_len = CIPHER_MAGIC.len() + NONCE_LEN;
+    pub fn decrypt_bytes(&self, aad: &str, blob: &[u8]) -> StoreResult<Zeroizing<Vec<u8>>> {
+        let header_len = CIPHER_MAGIC.len() + XNONCE_LEN;
         if blob.len() < header_len {
             return Err(StoreError::Crypto(
                 "ciphertext truncated below header length".to_owned(),
@@ -107,31 +135,38 @@ impl VaultCipher {
             ));
         }
 
-        let nonce = Nonce::from_slice(&blob[CIPHER_MAGIC.len()..header_len]);
+        let nonce = XNonce::from_slice(&blob[CIPHER_MAGIC.len()..header_len]);
         let ciphertext = &blob[header_len..];
-        let cipher = ChaCha20Poly1305::new(self.key.as_bytes().into());
+        let full_aad = Self::build_aad(aad);
+        let cipher = XChaCha20Poly1305::new(self.key.as_bytes().into());
 
-        cipher
+        let plaintext = cipher
             .decrypt(
                 nonce,
                 Payload {
                     msg: ciphertext,
-                    aad: aad.as_bytes(),
+                    aad: &full_aad,
                 },
             )
-            .map_err(|_| StoreError::Crypto("AEAD authentication failed (wrong key or tampered data)".to_owned()))
+            .map_err(|_| {
+                StoreError::Crypto(
+                    "AEAD authentication failed (wrong key or tampered data)".to_owned(),
+                )
+            })?;
+        Ok(Zeroizing::new(plaintext))
     }
 
-    /// Encrypts a UTF-8 string with row/column-bound AAD.
+    /// Encrypts a UTF-8 string with `CIPHER_MAGIC` + sibling-metadata `aad`.
     pub fn encrypt_str(&self, aad: &str, plaintext: &str) -> StoreResult<Vec<u8>> {
         self.encrypt_bytes(aad, plaintext.as_bytes())
     }
 
-    /// Decrypts a UTF-8 string with row/column-bound AAD.
+    /// Decrypts a UTF-8 string with `CIPHER_MAGIC` + sibling-metadata `aad`.
     pub fn decrypt_str(&self, aad: &str, blob: &[u8]) -> StoreResult<String> {
         let bytes = self.decrypt_bytes(aad, blob)?;
-        String::from_utf8(bytes)
-            .map_err(|err| StoreError::InvalidData(format!("decrypted bytes not valid UTF-8: {err}")))
+        String::from_utf8(bytes.to_vec()).map_err(|err| {
+            StoreError::InvalidData(format!("decrypted bytes not valid UTF-8: {err}"))
+        })
     }
 }
 
@@ -145,32 +180,45 @@ mod tests {
         let cipher = VaultCipher::new(key);
 
         let ct = cipher
-            .encrypt_str("chat_messages:content:row-1", "top secret note")
+            .encrypt_str(
+                "memories:content:row-1:health:trusted_user",
+                "top secret note",
+            )
             .expect("encrypt");
+        assert_eq!(&ct[..4], b"CPV2");
         assert!(!ct.windows(6).any(|w| w == b"secret"));
 
         let pt = cipher
-            .decrypt_str("chat_messages:content:row-1", &ct)
+            .decrypt_str("memories:content:row-1:health:trusted_user", &ct)
             .expect("decrypt");
         assert_eq!(pt, "top secret note");
 
-        // Swapping AAD to another row must fail authentication
+        // Swapping domain or trust metadata in AAD must fail authentication
         assert!(cipher
-            .decrypt_str("chat_messages:content:row-2", &ct)
+            .decrypt_str("memories:content:row-1:public:trusted_user", &ct)
+            .is_err());
+        assert!(cipher
+            .decrypt_str("memories:content:row-1:health:untrusted_external", &ct)
             .is_err());
 
         // Wrong key must fail authentication
         let other = VaultCipher::new(StoreKey::generate());
         assert!(other
-            .decrypt_str("chat_messages:content:row-1", &ct)
+            .decrypt_str("memories:content:row-1:health:trusted_user", &ct)
             .is_err());
 
-        // Bit-flip must fail authentication
+        // Bit-flip in header magic or ciphertext must fail authentication
+        let mut bad_magic = ct.clone();
+        bad_magic[3] = b'1';
+        assert!(cipher
+            .decrypt_str("memories:content:row-1:health:trusted_user", &bad_magic)
+            .is_err());
+
         let mut tampered = ct.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
         assert!(cipher
-            .decrypt_str("chat_messages:content:row-1", &tampered)
+            .decrypt_str("memories:content:row-1:health:trusted_user", &tampered)
             .is_err());
     }
 
@@ -179,5 +227,8 @@ mod tests {
         let key = StoreKey::from_bytes([0xAB; 32]);
         let dbg = format!("{key:?}");
         assert_eq!(dbg, "StoreKey([REDACTED])");
+        let pragma = key.to_sqlcipher_key_pragma();
+        assert!(pragma.starts_with("PRAGMA key = \"x'abab"));
+        assert!(pragma.ends_with("'\";"));
     }
 }

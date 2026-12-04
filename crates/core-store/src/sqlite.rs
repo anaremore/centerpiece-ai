@@ -1,20 +1,23 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use core_types::{
     ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DomainTag, HealthMetric,
-    InsightSeverity, LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval,
+    InsightSeverity, LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, PrivacyPolicy,
     ProactiveInsight, RawCapture, TaskItem, TaskStatus, TrustTaint,
 };
 use r2d2::{CustomizeConnection, Pool};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row};
+use rusqlite::{
+    params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior,
+};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::crypto::{StoreKey, VaultCipher};
 use crate::error::{StoreError, StoreResult};
@@ -29,13 +32,24 @@ use crate::traits::{
 const RRF_K: f64 = 60.0;
 
 #[derive(Debug)]
-struct ReaderCustomizer;
+struct ReaderCustomizer {
+    #[cfg(feature = "sqlcipher")]
+    key: StoreKey,
+}
 
 impl CustomizeConnection<Connection, rusqlite::Error> for ReaderCustomizer {
     fn on_acquire(&self, conn: &mut Connection) -> Result<(), rusqlite::Error> {
+        #[cfg(feature = "sqlcipher")]
+        {
+            let pragma = self.key.to_sqlcipher_key_pragma();
+            conn.execute_batch(&pragma)?;
+            let _count: i64 =
+                conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get(0))?;
+        }
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
+             PRAGMA secure_delete = ON;
              PRAGMA query_only = ON;",
         )?;
         Ok(())
@@ -43,7 +57,7 @@ impl CustomizeConnection<Connection, rusqlite::Error> for ReaderCustomizer {
 }
 
 /// Embedded SQLite store with WAL mode, serialized writer, pooled concurrent readers,
-/// FTS5 + float32 vector hybrid RRF search, and `ChaCha20-Poly1305` column/vault encryption.
+/// FTS5 + float32 vector hybrid RRF search, and `XChaCha20-Poly1305` column/vault encryption.
 #[derive(Clone, Debug)]
 pub struct SqliteStore {
     writer: Arc<Mutex<Connection>>,
@@ -67,18 +81,30 @@ impl SqliteStore {
         }
 
         let mut writer = Connection::open(path)?;
+        #[cfg(feature = "sqlcipher")]
+        {
+            let pragma = key.to_sqlcipher_key_pragma();
+            writer.execute_batch(&pragma)?;
+            let _count: i64 =
+                writer.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get(0))?;
+        }
         writer.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
+             PRAGMA secure_delete = ON;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;",
         )?;
         apply_migrations(&mut writer)?;
 
         let manager = SqliteConnectionManager::file(path);
+        let customizer = ReaderCustomizer {
+            #[cfg(feature = "sqlcipher")]
+            key: key.clone(),
+        };
         let readers = Pool::builder()
             .max_size(8)
-            .connection_customizer(Box::new(ReaderCustomizer))
+            .connection_customizer(Box::new(customizer))
             .build(manager)?;
 
         Ok(Self {
@@ -99,16 +125,26 @@ impl SqliteStore {
             | OpenFlags::SQLITE_OPEN_URI;
 
         let mut writer = Connection::open_with_flags(&uri, flags)?;
+        #[cfg(feature = "sqlcipher")]
+        {
+            let pragma = key.to_sqlcipher_key_pragma();
+            writer.execute_batch(&pragma)?;
+        }
         writer.execute_batch(
             "PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA busy_timeout = 5000;
+             PRAGMA secure_delete = ON;",
         )?;
         apply_migrations(&mut writer)?;
 
         let manager = SqliteConnectionManager::file(&uri).with_flags(flags);
+        let customizer = ReaderCustomizer {
+            #[cfg(feature = "sqlcipher")]
+            key: key.clone(),
+        };
         let readers = Pool::builder()
             .max_size(4)
-            .connection_customizer(Box::new(ReaderCustomizer))
+            .connection_customizer(Box::new(customizer))
             .build(manager)?;
 
         Ok(Self {
@@ -135,9 +171,7 @@ impl SqliteStore {
         let writer = Arc::clone(&self.writer);
         let cipher = self.cipher.clone();
         tokio::task::spawn_blocking(move || {
-            let mut guard = writer
-                .lock()
-                .map_err(|_| StoreError::InvalidData("writer mutex poisoned".to_owned()))?;
+            let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
             f(&mut guard, &cipher)
         })
         .await?
@@ -156,6 +190,24 @@ impl SqliteStore {
         })
         .await?
     }
+}
+
+fn limit_to_i64(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn fmt_ts(ts: DateTime<Utc>) -> String {
@@ -236,20 +288,23 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
+/// Replaces non-alphanumeric/non-underscore separators with spaces and quotes each token
+/// so punctuated queries (`self-hosted`, `2026-12-03`, `bob@example.com`) match properly
+/// while blocking FTS5 operator injection.
 fn sanitize_fts_query(query: &str) -> String {
-    query
-        .split_whitespace()
-        .filter_map(|tok| {
-            let cleaned: String = tok
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '\'')
-                .collect();
-            if cleaned.is_empty() {
-                None
+    let normalized: String = query
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
             } else {
-                Some(format!("\"{cleaned}\""))
+                ' '
             }
         })
+        .collect();
+    normalized
+        .split_whitespace()
+        .map(|tok| format!("\"{tok}\""))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -265,7 +320,7 @@ fn read_memory_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<MemoryEnt
     let created_at_str: String = row.get(7)?;
     let updated_at_str: String = row.get(8)?;
 
-    let aad = format!("memories:content:{id_str}");
+    let aad = format!("memories:content:{id_str}:{domain_str}:{trust_str}");
     let content = cipher.decrypt_str(&aad, &content_enc)?;
     let source_refs: Vec<String> = serde_json::from_str(&source_refs_json)?;
     let embedding = match emb_blob {
@@ -532,7 +587,7 @@ impl ThreadStore for SqliteStore {
                 "SELECT id, title, taint_domains_json, trust, locked_local, created_at, updated_at
                  FROM chat_threads ORDER BY updated_at DESC LIMIT ?1",
             )?;
-            let mut rows = stmt.query(params![limit as i64])?;
+            let mut rows = stmt.query(params![limit_to_i64(limit)])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 out.push(read_thread_row(row)?);
@@ -552,7 +607,7 @@ impl ThreadStore for SqliteStore {
     ) -> StoreResult<ChatThread> {
         let domains = domains.clone();
         self.with_writer(move |conn, _| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = {
                 let mut stmt = tx.prepare(
                     "SELECT id, title, taint_domains_json, trust, locked_local, created_at, updated_at
@@ -605,18 +660,47 @@ impl ThreadStore for SqliteStore {
         let message = message.clone();
         self.with_writer(move |conn, cipher| {
             let id_str = message.id.to_string();
-            let aad = format!("chat_messages:content:{id_str}");
+            let thread_id_str = message.thread_id.to_string();
+            let aad = format!(
+                "chat_messages:content:{id_str}:{thread_id_str}:{}",
+                message.trust.as_str()
+            );
             let content_enc = cipher.encrypt_str(&aad, &message.content)?;
             let domains_json = serialize_domains(&message.domains)?;
 
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, title, taint_domains_json, trust, locked_local, created_at, updated_at
+                     FROM chat_threads WHERE id = ?1",
+                )?;
+                let mut rows = stmt.query(params![&thread_id_str])?;
+                match rows.next()? {
+                    Some(row) => read_thread_row(row)?,
+                    None => {
+                        return Err(StoreError::NotFound(format!(
+                            "chat_thread {}",
+                            message.thread_id
+                        )));
+                    }
+                }
+            };
+
+            let mut merged_domains = existing.taint_domains;
+            merged_domains.extend(message.domains.iter().copied());
+            let merged_trust = existing.trust.combine(message.trust);
+            let default_policy = PrivacyPolicy::default();
+            let merged_locked =
+                existing.locked_local || default_policy.contains_local_only(&merged_domains);
+            let merged_domains_json = serialize_domains(&merged_domains)?;
+
             tx.execute(
                 "INSERT INTO chat_messages
                     (id, thread_id, role, content_enc, domains_json, trust, model_used, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     id_str,
-                    message.thread_id.to_string(),
+                    &thread_id_str,
                     message.role.as_str(),
                     content_enc,
                     domains_json,
@@ -626,8 +710,16 @@ impl ThreadStore for SqliteStore {
                 ],
             )?;
             tx.execute(
-                "UPDATE chat_threads SET updated_at = ?1 WHERE id = ?2",
-                params![fmt_ts(message.created_at), message.thread_id.to_string()],
+                "UPDATE chat_threads
+                 SET taint_domains_json = ?1, trust = ?2, locked_local = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![
+                    merged_domains_json,
+                    merged_trust.as_str(),
+                    i64::from(merged_locked),
+                    fmt_ts(message.created_at),
+                    &thread_id_str,
+                ],
             )?;
             tx.commit()?;
             Ok(())
@@ -641,16 +733,28 @@ impl ThreadStore for SqliteStore {
         limit: Option<usize>,
     ) -> StoreResult<Vec<ChatMessage>> {
         self.with_reader(move |conn, cipher| {
-            let mut sql = String::from(
-                "SELECT id, thread_id, role, content_enc, domains_json, trust, model_used, created_at
-                 FROM chat_messages WHERE thread_id = ? ORDER BY created_at ASC",
-            );
-            let mut p: Vec<Value> = vec![Value::Text(thread_id.to_string())];
-            if let Some(lim) = limit {
-                sql.push_str(" LIMIT ?");
-                p.push(Value::Integer(lim as i64));
-            }
-            let mut stmt = conn.prepare(&sql)?;
+            // When `limit` is specified, fetch the N most recent messages and reverse
+            // so callers always receive messages in chronological (ASC) order.
+            let (sql, p, needs_reverse) = if let Some(lim) = limit {
+                (
+                    "SELECT id, thread_id, role, content_enc, domains_json, trust, model_used, created_at
+                     FROM chat_messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    vec![
+                        Value::Text(thread_id.to_string()),
+                        Value::Integer(limit_to_i64(lim)),
+                    ],
+                    true,
+                )
+            } else {
+                (
+                    "SELECT id, thread_id, role, content_enc, domains_json, trust, model_used, created_at
+                     FROM chat_messages WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC",
+                    vec![Value::Text(thread_id.to_string())],
+                    false,
+                )
+            };
+
+            let mut stmt = conn.prepare(sql)?;
             let mut rows = stmt.query(params_from_iter(p.iter()))?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
@@ -663,7 +767,7 @@ impl ThreadStore for SqliteStore {
                 let model_used: Option<String> = row.get(6)?;
                 let created_at_str: String = row.get(7)?;
 
-                let aad = format!("chat_messages:content:{id_str}");
+                let aad = format!("chat_messages:content:{id_str}:{thread_id_str}:{trust_str}");
                 let content = cipher.decrypt_str(&aad, &content_enc)?;
                 out.push(ChatMessage {
                     id: parse_uuid(&id_str)?,
@@ -677,6 +781,9 @@ impl ThreadStore for SqliteStore {
                     created_at: parse_ts(&created_at_str)?,
                 });
             }
+            if needs_reverse {
+                out.reverse();
+            }
             Ok(out)
         })
         .await
@@ -689,14 +796,43 @@ impl TaskStore for SqliteStore {
         let task = task.clone();
         self.with_writer(move |conn, cipher| {
             let id_str = task.id.to_string();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT domain, trust FROM tasks WHERE id = ?1",
+                    params![&id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            let effective_trust = if let Some((existing_domain_s, existing_trust_s)) = existing {
+                let existing_domain = parse_domain(&existing_domain_s)?;
+                if existing_domain != task.domain {
+                    return Err(StoreError::InvalidData(format!(
+                        "refusing to change immutable task domain from {existing_domain} to {}",
+                        task.domain
+                    )));
+                }
+                let existing_trust = parse_trust(&existing_trust_s)?;
+                existing_trust.combine(task.trust)
+            } else {
+                task.trust
+            };
+
             let notes_enc = match &task.notes {
                 Some(notes) => {
-                    let aad = format!("tasks:notes:{id_str}");
+                    let aad = format!(
+                        "tasks:notes:{id_str}:{}:{}",
+                        task.domain.as_str(),
+                        effective_trust.as_str()
+                    );
                     Some(cipher.encrypt_str(&aad, notes)?)
                 }
                 None => None,
             };
-            conn.execute(
+
+            tx.execute(
                 "INSERT INTO tasks
                     (id, title, notes_enc, status, priority, due_at, domain, trust, source_ref, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -706,7 +842,6 @@ impl TaskStore for SqliteStore {
                     status = excluded.status,
                     priority = excluded.priority,
                     due_at = excluded.due_at,
-                    domain = excluded.domain,
                     trust = excluded.trust,
                     source_ref = excluded.source_ref,
                     updated_at = excluded.updated_at",
@@ -718,12 +853,13 @@ impl TaskStore for SqliteStore {
                     i64::from(task.priority),
                     task.due_at.map(fmt_ts),
                     task.domain.as_str(),
-                    task.trust.as_str(),
+                    effective_trust.as_str(),
                     task.source_ref,
                     fmt_ts(task.created_at),
                     fmt_ts(task.updated_at),
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -777,7 +913,7 @@ impl TaskStore for SqliteStore {
             sql.push_str(" ORDER BY priority DESC, created_at ASC");
             if let Some(limit) = filter.limit {
                 sql.push_str(" LIMIT ?");
-                p.push(Value::Integer(limit as i64));
+                p.push(Value::Integer(limit_to_i64(limit)));
             }
 
             let mut stmt = conn.prepare(&sql)?;
@@ -793,7 +929,8 @@ impl TaskStore for SqliteStore {
 
     async fn delete_task(&self, id: Uuid) -> StoreResult<bool> {
         self.with_writer(move |conn, _| {
-            let changed = conn.execute("DELETE FROM tasks WHERE id = ?1", params![id.to_string()])?;
+            let changed =
+                conn.execute("DELETE FROM tasks WHERE id = ?1", params![id.to_string()])?;
             Ok(changed > 0)
         })
         .await
@@ -815,7 +952,7 @@ fn read_task_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<TaskItem> {
 
     let notes = match notes_enc {
         Some(blob) => {
-            let aad = format!("tasks:notes:{id_str}");
+            let aad = format!("tasks:notes:{id_str}:{domain_str}:{trust_str}");
             Some(cipher.decrypt_str(&aad, &blob)?)
         }
         None => None,
@@ -845,11 +982,17 @@ impl ApprovalStore for SqliteStore {
         self.with_writer(move |conn, cipher| {
             let id_str = approval.id.to_string();
             let args_enc = cipher.encrypt_str(
-                &format!("pending_approvals:arguments:{id_str}"),
+                &format!(
+                    "pending_approvals:arguments:{id_str}:{}:{}",
+                    approval.tool_name, approval.server_name
+                ),
                 &approval.arguments_json,
             )?;
             let diff_enc = cipher.encrypt_str(
-                &format!("pending_approvals:human_diff:{id_str}"),
+                &format!(
+                    "pending_approvals:human_diff:{id_str}:{}:{}",
+                    approval.tool_name, approval.server_name
+                ),
                 &approval.human_diff,
             )?;
             conn.execute(
@@ -903,7 +1046,7 @@ impl ApprovalStore for SqliteStore {
             sql.push_str(" ORDER BY requested_at DESC");
             if let Some(limit) = filter.limit {
                 sql.push_str(" LIMIT ?");
-                p.push(Value::Integer(limit as i64));
+                p.push(Value::Integer(limit_to_i64(limit)));
             }
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(params_from_iter(p.iter()))?;
@@ -922,12 +1065,26 @@ impl ApprovalStore for SqliteStore {
         status: ApprovalStatus,
         decided_at: DateTime<Utc>,
     ) -> StoreResult<bool> {
+        if status == ApprovalStatus::Pending {
+            return Err(StoreError::InvalidData(
+                "cannot decide approval with Pending status".to_owned(),
+            ));
+        }
         self.with_writer(move |conn, _| {
-            let changed = conn.execute(
-                "UPDATE pending_approvals SET status = ?1, decided_at = ?2
-                 WHERE id = ?3 AND status = 'pending'",
-                params![status.as_str(), fmt_ts(decided_at), id.to_string()],
-            )?;
+            let decided_ts = fmt_ts(decided_at);
+            let changed = if status == ApprovalStatus::Approved {
+                conn.execute(
+                    "UPDATE pending_approvals SET status = ?1, decided_at = ?2
+                     WHERE id = ?3 AND status = 'pending' AND expires_at > ?4",
+                    params![status.as_str(), &decided_ts, id.to_string(), &decided_ts],
+                )?
+            } else {
+                conn.execute(
+                    "UPDATE pending_approvals SET status = ?1, decided_at = ?2
+                     WHERE id = ?3 AND status = 'pending'",
+                    params![status.as_str(), &decided_ts, id.to_string()],
+                )?
+            };
             Ok(changed > 0)
         })
         .await
@@ -945,10 +1102,14 @@ fn read_approval_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Pending
     let decided_at_str: Option<String> = row.get(7)?;
     let expires_at_str: String = row.get(8)?;
 
-    let arguments_json =
-        cipher.decrypt_str(&format!("pending_approvals:arguments:{id_str}"), &args_enc)?;
-    let human_diff =
-        cipher.decrypt_str(&format!("pending_approvals:human_diff:{id_str}"), &diff_enc)?;
+    let arguments_json = cipher.decrypt_str(
+        &format!("pending_approvals:arguments:{id_str}:{tool_name}:{server_name}"),
+        &args_enc,
+    )?;
+    let human_diff = cipher.decrypt_str(
+        &format!("pending_approvals:human_diff:{id_str}:{tool_name}:{server_name}"),
+        &diff_enc,
+    )?;
 
     Ok(PendingApproval {
         id: parse_uuid(&id_str)?,
@@ -970,12 +1131,40 @@ impl MemoryStore for SqliteStore {
         let entry = entry.clone();
         self.with_writer(move |conn, cipher| {
             let id_str = entry.id.to_string();
-            let content_enc =
-                cipher.encrypt_str(&format!("memories:content:{id_str}"), &entry.content)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT domain, trust FROM memories WHERE id = ?1",
+                    params![&id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            let effective_trust = if let Some((existing_domain_s, existing_trust_s)) = existing {
+                let existing_domain = parse_domain(&existing_domain_s)?;
+                if existing_domain != entry.domain {
+                    return Err(StoreError::InvalidData(format!(
+                        "refusing to change immutable memory domain from {existing_domain} to {}",
+                        entry.domain
+                    )));
+                }
+                let existing_trust = parse_trust(&existing_trust_s)?;
+                existing_trust.combine(entry.trust)
+            } else {
+                entry.trust
+            };
+
+            let aad = format!(
+                "memories:content:{id_str}:{}:{}",
+                entry.domain.as_str(),
+                effective_trust.as_str()
+            );
+            let content_enc = cipher.encrypt_str(&aad, &entry.content)?;
             let source_refs_json = serde_json::to_string(&entry.source_refs)?;
             let emb_blob = entry.embedding.as_deref().map(encode_embedding);
 
-            conn.execute(
+            tx.execute(
                 "INSERT INTO memories
                     (id, title, fts_body, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -983,7 +1172,6 @@ impl MemoryStore for SqliteStore {
                     title = excluded.title,
                     fts_body = excluded.fts_body,
                     content_enc = excluded.content_enc,
-                    domain = excluded.domain,
                     trust = excluded.trust,
                     source_refs_json = excluded.source_refs_json,
                     embedding = excluded.embedding,
@@ -994,13 +1182,14 @@ impl MemoryStore for SqliteStore {
                     entry.content,
                     content_enc,
                     entry.domain.as_str(),
-                    entry.trust.as_str(),
+                    effective_trust.as_str(),
                     source_refs_json,
                     emb_blob,
                     fmt_ts(entry.created_at),
                     fmt_ts(entry.updated_at),
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -1023,7 +1212,8 @@ impl MemoryStore for SqliteStore {
 
     async fn delete_memory(&self, id: Uuid) -> StoreResult<bool> {
         self.with_writer(move |conn, _| {
-            let changed = conn.execute("DELETE FROM memories WHERE id = ?1", params![id.to_string()])?;
+            let changed =
+                conn.execute("DELETE FROM memories WHERE id = ?1", params![id.to_string()])?;
             Ok(changed > 0)
         })
         .await
@@ -1062,7 +1252,7 @@ impl MemoryStore for SqliteStore {
             sql.push_str(" ORDER BY created_at DESC");
             if let Some(limit) = filter.limit {
                 sql.push_str(" LIMIT ?");
-                p.push(Value::Integer(limit as i64));
+                p.push(Value::Integer(limit_to_i64(limit)));
             }
 
             let mut stmt = conn.prepare(&sql)?;
@@ -1115,7 +1305,7 @@ impl MemoryStore for SqliteStore {
             sql.push_str(" ORDER BY rank_score ASC");
             let limit = filter.limit.unwrap_or(20);
             sql.push_str(" LIMIT ?");
-            p.push(Value::Integer(limit as i64));
+            p.push(Value::Integer(limit_to_i64(limit)));
 
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(params_from_iter(p.iter()))?;
@@ -1147,6 +1337,7 @@ impl MemoryStore for SqliteStore {
         let query_vec = query_embedding.map(<[f32]>::to_vec);
         let filter = filter.clone();
         let limit = filter.limit.unwrap_or(20);
+        let top_k = limit.saturating_mul(3).max(50);
 
         self.with_reader(move |conn, cipher| {
             let mut entries_by_id: HashMap<Uuid, MemoryEntry> = HashMap::new();
@@ -1179,7 +1370,7 @@ impl MemoryStore for SqliteStore {
                     p.push(Value::Text(fmt_ts(until)));
                 }
                 sql.push_str(" ORDER BY rank_score ASC LIMIT ?");
-                p.push(Value::Integer((limit.saturating_mul(3).max(50)) as i64));
+                p.push(Value::Integer(limit_to_i64(top_k)));
 
                 let mut stmt = conn.prepare(&sql)?;
                 let mut rows = stmt.query(params_from_iter(p.iter()))?;
@@ -1192,11 +1383,11 @@ impl MemoryStore for SqliteStore {
                 }
             }
 
-            // 2. Float32 cosine-similarity vector leg (filtered in SQL WHERE first)
+            // 2. Float32 cosine-similarity vector leg:
+            //    Score (id, embedding) first and decrypt ONLY the top-K winners.
             if let Some(qvec) = query_vec.as_deref() {
                 let mut sql = String::from(
-                    "SELECT id, title, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at
-                     FROM memories WHERE embedding IS NOT NULL",
+                    "SELECT id, embedding FROM memories WHERE embedding IS NOT NULL",
                 );
                 let mut p: Vec<Value> = Vec::new();
                 if let Some(domain) = filter.domain {
@@ -1218,20 +1409,32 @@ impl MemoryStore for SqliteStore {
 
                 let mut stmt = conn.prepare(&sql)?;
                 let mut rows = stmt.query(params_from_iter(p.iter()))?;
-                let mut scored: Vec<(Uuid, f64, MemoryEntry)> = Vec::new();
+                let mut scored: Vec<(Uuid, f64)> = Vec::new();
                 while let Some(row) = rows.next()? {
-                    let entry = read_memory_row(row, cipher)?;
-                    if let Some(emb) = entry.embedding.as_deref() {
-                        let sim = cosine_similarity(qvec, emb);
-                        if sim > 0.0 {
-                            scored.push((entry.id, sim, entry));
-                        }
+                    let id_str: String = row.get(0)?;
+                    let emb_blob: Vec<u8> = row.get(1)?;
+                    let emb = decode_embedding(&emb_blob)?;
+                    let sim = cosine_similarity(qvec, &emb);
+                    if sim > 0.0 {
+                        scored.push((parse_uuid(&id_str)?, sim));
                     }
                 }
                 scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-                for (idx, (id, _sim, entry)) in scored.into_iter().enumerate() {
+                scored.truncate(top_k);
+
+                let mut fetch_stmt = conn.prepare(
+                    "SELECT id, title, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at
+                     FROM memories WHERE id = ?1",
+                )?;
+                for (idx, (id, _sim)) in scored.into_iter().enumerate() {
                     vector_ranks.insert(id, idx + 1);
-                    entries_by_id.entry(id).or_insert(entry);
+                    if let std::collections::hash_map::Entry::Vacant(slot) = entries_by_id.entry(id)
+                    {
+                        let mut r = fetch_stmt.query(params![id.to_string()])?;
+                        if let Some(row) = r.next()? {
+                            slot.insert(read_memory_row(row, cipher)?);
+                        }
+                    }
                 }
             }
 
@@ -1271,12 +1474,17 @@ impl RawCaptureStore for SqliteStore {
         let capture = capture.clone();
         self.with_writer(move |conn, cipher| {
             let id_str = capture.id.to_string();
-            let content_enc =
-                cipher.encrypt_str(&format!("raw_captures:content:{id_str}"), &capture.content)?;
+            let domain_s = capture.domain.as_str();
+            let trust_s = capture.trust.as_str();
+            let content_enc = cipher.encrypt_str(
+                &format!("raw_captures:content:{id_str}:{domain_s}:{trust_s}"),
+                &capture.content,
+            )?;
             let metadata_enc = match &capture.metadata_json {
-                Some(meta) => Some(
-                    cipher.encrypt_str(&format!("raw_captures:metadata:{id_str}"), meta)?,
-                ),
+                Some(meta) => Some(cipher.encrypt_str(
+                    &format!("raw_captures:metadata:{id_str}:{domain_s}:{trust_s}"),
+                    meta,
+                )?),
                 None => None,
             };
 
@@ -1288,8 +1496,8 @@ impl RawCaptureStore for SqliteStore {
                     id_str,
                     capture.source,
                     content_enc,
-                    capture.domain.as_str(),
-                    capture.trust.as_str(),
+                    domain_s,
+                    trust_s,
                     metadata_enc,
                     fmt_ts(capture.captured_at),
                     fmt_ts(capture.expires_at),
@@ -1303,45 +1511,41 @@ impl RawCaptureStore for SqliteStore {
 
     async fn list_raw_captures(&self, filter: &RawCaptureFilter) -> StoreResult<Vec<RawCapture>> {
         let filter = filter.clone();
+        let now = Utc::now();
         self.with_reader(move |conn, cipher| {
             let mut sql = String::from(
                 "SELECT id, source, content_enc, domain, trust, metadata_enc, captured_at, expires_at, consolidated
-                 FROM raw_captures",
+                 FROM raw_captures WHERE expires_at > ?",
             );
-            let mut clauses: Vec<&str> = Vec::new();
-            let mut p: Vec<Value> = Vec::new();
+            let mut p: Vec<Value> = vec![Value::Text(fmt_ts(now))];
 
             if let Some(source) = filter.source {
-                clauses.push("source = ?");
+                sql.push_str(" AND source = ?");
                 p.push(Value::Text(source));
             }
             if let Some(domain) = filter.domain {
-                clauses.push("domain = ?");
+                sql.push_str(" AND domain = ?");
                 p.push(Value::Text(domain.as_str().to_owned()));
             }
             if let Some(trust) = filter.trust {
-                clauses.push("trust = ?");
+                sql.push_str(" AND trust = ?");
                 p.push(Value::Text(trust.as_str().to_owned()));
             }
             if filter.unconsolidated_only {
-                clauses.push("consolidated = 0");
+                sql.push_str(" AND consolidated = 0");
             }
             if let Some(since) = filter.since {
-                clauses.push("captured_at >= ?");
+                sql.push_str(" AND captured_at >= ?");
                 p.push(Value::Text(fmt_ts(since)));
             }
             if let Some(until) = filter.until {
-                clauses.push("captured_at <= ?");
+                sql.push_str(" AND captured_at <= ?");
                 p.push(Value::Text(fmt_ts(until)));
-            }
-            if !clauses.is_empty() {
-                sql.push_str(" WHERE ");
-                sql.push_str(&clauses.join(" AND "));
             }
             sql.push_str(" ORDER BY captured_at ASC");
             if let Some(limit) = filter.limit {
                 sql.push_str(" LIMIT ?");
-                p.push(Value::Integer(limit as i64));
+                p.push(Value::Integer(limit_to_i64(limit)));
             }
 
             let mut stmt = conn.prepare(&sql)?;
@@ -1358,12 +1562,15 @@ impl RawCaptureStore for SqliteStore {
                 let expires_at_str: String = row.get(7)?;
                 let consolidated_int: i64 = row.get(8)?;
 
-                let content =
-                    cipher.decrypt_str(&format!("raw_captures:content:{id_str}"), &content_enc)?;
+                let content = cipher.decrypt_str(
+                    &format!("raw_captures:content:{id_str}:{domain_str}:{trust_str}"),
+                    &content_enc,
+                )?;
                 let metadata_json = match metadata_enc {
-                    Some(blob) => Some(
-                        cipher.decrypt_str(&format!("raw_captures:metadata:{id_str}"), &blob)?,
-                    ),
+                    Some(blob) => Some(cipher.decrypt_str(
+                        &format!("raw_captures:metadata:{id_str}:{domain_str}:{trust_str}"),
+                        &blob,
+                    )?),
                     None => None,
                 };
                 out.push(RawCapture {
@@ -1389,7 +1596,7 @@ impl RawCaptureStore for SqliteStore {
             return Ok(0);
         }
         self.with_writer(move |conn, _| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut total = 0_u64;
             {
                 let mut stmt =
@@ -1455,7 +1662,7 @@ impl TimeSeriesStore for SqliteStore {
     async fn insert_health_metrics_batch(&self, metrics: &[HealthMetric]) -> StoreResult<usize> {
         let metrics = metrics.to_vec();
         self.with_writer(move |conn, _| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let count = metrics.len();
             {
                 let mut stmt = tx.prepare(
@@ -1526,7 +1733,7 @@ impl TimeSeriesStore for SqliteStore {
             sql.push_str(" ORDER BY recorded_at DESC");
             if let Some(limit) = filter.limit {
                 sql.push_str(" LIMIT ?");
-                p.push(Value::Integer(limit as i64));
+                p.push(Value::Integer(limit_to_i64(limit)));
             }
 
             let mut stmt = conn.prepare(&sql)?;
@@ -1565,9 +1772,15 @@ impl LedgerStore for SqliteStore {
         self.with_writer(move |conn, cipher| {
             let id_str = tx_item.id.to_string();
             let memo_enc = match &tx_item.memo {
-                Some(memo) => {
-                    Some(cipher.encrypt_str(&format!("ledger_transactions:memo:{id_str}"), memo)?)
-                }
+                Some(memo) => Some(cipher.encrypt_str(
+                    &format!(
+                        "ledger_transactions:memo:{id_str}:{}:{}:{}",
+                        tx_item.account,
+                        tx_item.domain.as_str(),
+                        tx_item.trust.as_str()
+                    ),
+                    memo,
+                )?),
                 None => None,
             };
             conn.execute(
@@ -1595,7 +1808,7 @@ impl LedgerStore for SqliteStore {
     async fn insert_transactions_batch(&self, txs: &[LedgerTransaction]) -> StoreResult<usize> {
         let txs = txs.to_vec();
         self.with_writer(move |conn, cipher| {
-            let db_tx = conn.transaction()?;
+            let db_tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let count = txs.len();
             {
                 let mut stmt = db_tx.prepare(
@@ -1607,7 +1820,12 @@ impl LedgerStore for SqliteStore {
                     let id_str = item.id.to_string();
                     let memo_enc = match &item.memo {
                         Some(memo) => Some(cipher.encrypt_str(
-                            &format!("ledger_transactions:memo:{id_str}"),
+                            &format!(
+                                "ledger_transactions:memo:{id_str}:{}:{}:{}",
+                                item.account,
+                                item.domain.as_str(),
+                                item.trust.as_str()
+                            ),
                             memo,
                         )?),
                         None => None,
@@ -1651,8 +1869,8 @@ impl LedgerStore for SqliteStore {
                 p.push(Value::Text(category));
             }
             if let Some(merchant_sub) = filter.merchant_contains {
-                clauses.push("merchant LIKE ?");
-                p.push(Value::Text(format!("%{merchant_sub}%")));
+                clauses.push("merchant LIKE ? ESCAPE '\\'");
+                p.push(Value::Text(format!("%{}%", escape_like(&merchant_sub))));
             }
             if let Some(domain) = filter.domain {
                 clauses.push("domain = ?");
@@ -1677,7 +1895,7 @@ impl LedgerStore for SqliteStore {
             sql.push_str(" ORDER BY transacted_at DESC");
             if let Some(limit) = filter.limit {
                 sql.push_str(" LIMIT ?");
-                p.push(Value::Integer(limit as i64));
+                p.push(Value::Integer(limit_to_i64(limit)));
             }
 
             let mut stmt = conn.prepare(&sql)?;
@@ -1696,9 +1914,12 @@ impl LedgerStore for SqliteStore {
                 let trust_str: String = row.get(9)?;
 
                 let memo = match memo_enc {
-                    Some(blob) => Some(
-                        cipher.decrypt_str(&format!("ledger_transactions:memo:{id_str}"), &blob)?,
-                    ),
+                    Some(blob) => Some(cipher.decrypt_str(
+                        &format!(
+                            "ledger_transactions:memo:{id_str}:{account}:{domain_str}:{trust_str}"
+                        ),
+                        &blob,
+                    )?),
                     None => None,
                 };
                 out.push(LedgerTransaction {
@@ -1726,8 +1947,14 @@ impl InsightStore for SqliteStore {
         let insight = insight.clone();
         self.with_writer(move |conn, cipher| {
             let id_str = insight.id.to_string();
-            let body_enc =
-                cipher.encrypt_str(&format!("proactive_insights:body:{id_str}"), &insight.body)?;
+            let body_enc = cipher.encrypt_str(
+                &format!(
+                    "proactive_insights:body:{id_str}:{}:{}",
+                    insight.domain.as_str(),
+                    insight.trust.as_str()
+                ),
+                &insight.body,
+            )?;
             conn.execute(
                 "INSERT INTO proactive_insights
                     (id, fingerprint, title, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at)
@@ -1778,7 +2005,7 @@ impl InsightStore for SqliteStore {
             sql.push_str(" ORDER BY created_at DESC");
             if let Some(limit) = filter.limit {
                 sql.push_str(" LIMIT ?");
-                p.push(Value::Integer(limit as i64));
+                p.push(Value::Integer(limit_to_i64(limit)));
             }
 
             let mut stmt = conn.prepare(&sql)?;
@@ -1796,8 +2023,10 @@ impl InsightStore for SqliteStore {
                 let ack_int: i64 = row.get(8)?;
                 let created_at_str: String = row.get(9)?;
 
-                let body =
-                    cipher.decrypt_str(&format!("proactive_insights:body:{id_str}"), &body_enc)?;
+                let body = cipher.decrypt_str(
+                    &format!("proactive_insights:body:{id_str}:{domain_str}:{trust_str}"),
+                    &body_enc,
+                )?;
                 out.push(ProactiveInsight {
                     id: parse_uuid(&id_str)?,
                     fingerprint,
@@ -1834,9 +2063,12 @@ impl InsightStore for SqliteStore {
         now: DateTime<Utc>,
         cooldown: Duration,
     ) -> StoreResult<bool> {
+        let next_cooldown = now
+            .checked_add_signed(cooldown)
+            .ok_or_else(|| StoreError::InvalidData("cooldown duration overflow".to_owned()))?;
         let fingerprint = fingerprint.to_owned();
         self.with_writer(move |conn, _| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing_cooldown: Option<String> = tx
                 .query_row(
                     "SELECT cooldown_until FROM insight_fingerprints WHERE fingerprint = ?1",
@@ -1857,7 +2089,6 @@ impl InsightStore for SqliteStore {
                 }
             }
 
-            let next_cooldown = now + cooldown;
             tx.execute(
                 "INSERT INTO insight_fingerprints (fingerprint, first_seen_at, last_seen_at, cooldown_until, hit_count)
                  VALUES (?1, ?2, ?2, ?3, 1)
@@ -1902,8 +2133,14 @@ impl AuditStore for SqliteStore {
         let event = event.clone();
         self.with_writer(move |conn, cipher| {
             let id_str = event.id.to_string();
-            let detail_enc =
-                cipher.encrypt_str(&format!("audit_events:detail:{id_str}"), &event.detail_json)?;
+            let detail_enc = cipher.encrypt_str(
+                &format!(
+                    "audit_events:detail:{id_str}:{}:{}",
+                    event.event_type,
+                    event.trust.as_str()
+                ),
+                &event.detail_json,
+            )?;
             let domains_json = serialize_domains(&event.domains)?;
             conn.execute(
                 "INSERT INTO audit_events
@@ -1964,7 +2201,7 @@ impl AuditStore for SqliteStore {
             sql.push_str(" ORDER BY created_at DESC");
             if let Some(limit) = filter.limit {
                 sql.push_str(" LIMIT ?");
-                p.push(Value::Integer(limit as i64));
+                p.push(Value::Integer(limit_to_i64(limit)));
             }
 
             let mut stmt = conn.prepare(&sql)?;
@@ -1980,8 +2217,10 @@ impl AuditStore for SqliteStore {
                 let detail_enc: Vec<u8> = row.get(6)?;
                 let created_at_str: String = row.get(7)?;
 
-                let detail_json =
-                    cipher.decrypt_str(&format!("audit_events:detail:{id_str}"), &detail_enc)?;
+                let detail_json = cipher.decrypt_str(
+                    &format!("audit_events:detail:{id_str}:{event_type}:{trust_str}"),
+                    &detail_enc,
+                )?;
                 out.push(AuditEvent {
                     id: parse_uuid(&id_str)?,
                     event_type,
@@ -2019,7 +2258,7 @@ impl SecretVaultStore for SqliteStore {
         .await
     }
 
-    async fn get_secret(&self, key: &str) -> StoreResult<Option<Vec<u8>>> {
+    async fn get_secret(&self, key: &str) -> StoreResult<Option<Zeroizing<Vec<u8>>>> {
         let key = key.to_owned();
         self.with_reader(move |conn, cipher| {
             let blob: Option<Vec<u8>> = conn

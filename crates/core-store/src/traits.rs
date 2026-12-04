@@ -8,6 +8,7 @@ use core_types::{
     TaskItem, TaskStatus, TrustTaint,
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::error::StoreResult;
 
@@ -234,7 +235,7 @@ pub trait AuditStore: Send + Sync {
 #[async_trait]
 pub trait SecretVaultStore: Send + Sync {
     async fn put_secret(&self, key: &str, value: &[u8]) -> StoreResult<()>;
-    async fn get_secret(&self, key: &str) -> StoreResult<Option<Vec<u8>>>;
+    async fn get_secret(&self, key: &str) -> StoreResult<Option<Zeroizing<Vec<u8>>>>;
     async fn delete_secret(&self, key: &str) -> StoreResult<bool>;
     async fn list_secret_keys(&self) -> StoreResult<Vec<String>>;
 }

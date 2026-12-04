@@ -35,7 +35,7 @@ async fn wal_mode_and_encrypted_at_rest_roundtrip() {
         .await
         .expect("get_secret")
         .expect("secret exists");
-    assert_eq!(loaded, b"sk-super-secret-token-12345");
+    assert_eq!(loaded.as_slice(), b"sk-super-secret-token-12345");
 
     // Verify raw SQLite blob does not contain plaintext
     let raw_conn = rusqlite::Connection::open(&db_path).expect("raw open");
@@ -600,4 +600,376 @@ async fn devices_tasks_approvals_and_audit_stores_work_end_to_end() {
         .expect("query audit");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].detail_json, evt.detail_json);
+}
+
+#[tokio::test]
+async fn upsert_refuses_domain_downgrade_and_merges_trust_monotonically_with_aad_binding() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("immutable_domain.db");
+    let key = StoreKey::generate();
+    let store = SqliteStore::open(&db_path, key).expect("open");
+    let now = Utc::now();
+
+    // 1. Memory: initial UntrustedExternal in Health
+    let mem_id = Uuid::new_v4();
+    let mut mem = MemoryEntry {
+        id: mem_id,
+        title: "Lab result".to_owned(),
+        content: "Cholesterol normal".to_owned(),
+        domain: DomainTag::Health,
+        trust: TrustTaint::UntrustedExternal,
+        source_refs: vec![],
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    };
+    store.upsert_memory(&mem).await.expect("initial insert");
+
+    // Attempt to downgrade domain from Health -> Public must fail
+    let mut downgraded_domain = mem.clone();
+    downgraded_domain.domain = DomainTag::Public;
+    assert!(store.upsert_memory(&downgraded_domain).await.is_err());
+
+    // Attempt to downgrade trust from UntrustedExternal -> TrustedUser keeps UntrustedExternal
+    mem.trust = TrustTaint::TrustedUser;
+    mem.content = "Cholesterol normal (updated)".to_owned();
+    store.upsert_memory(&mem).await.expect("update same domain");
+    let loaded = store
+        .get_memory(mem_id)
+        .await
+        .expect("get_memory")
+        .expect("exists");
+    assert_eq!(loaded.domain, DomainTag::Health);
+    assert_eq!(loaded.trust, TrustTaint::UntrustedExternal);
+    assert_eq!(loaded.content, "Cholesterol normal (updated)");
+
+    // 2. Task: same immutability & monotonic trust guarantees
+    let task_id = Uuid::new_v4();
+    let mut task = TaskItem {
+        id: task_id,
+        title: "Review invoice".to_owned(),
+        notes: Some("Invoice #901".to_owned()),
+        status: TaskStatus::Open,
+        priority: 1,
+        due_at: None,
+        domain: DomainTag::Finance,
+        trust: TrustTaint::UntrustedExternal,
+        source_ref: None,
+        created_at: now,
+        updated_at: now,
+    };
+    store.upsert_task(&task).await.expect("insert task");
+
+    let mut bad_task = task.clone();
+    bad_task.domain = DomainTag::Public;
+    assert!(store.upsert_task(&bad_task).await.is_err());
+
+    task.trust = TrustTaint::TrustedUser;
+    store.upsert_task(&task).await.expect("update task");
+    let loaded_task = store.get_task(task_id).await.expect("get").expect("exists");
+    assert_eq!(loaded_task.trust, TrustTaint::UntrustedExternal);
+
+    // 3. Direct DB tampering of domain column must break AAD authentication on read
+    let raw_conn = rusqlite::Connection::open(&db_path).expect("raw open");
+    raw_conn
+        .execute(
+            "UPDATE memories SET domain = 'public' WHERE id = ?1",
+            rusqlite::params![mem_id.to_string()],
+        )
+        .expect("tamper domain");
+    assert!(store.get_memory(mem_id).await.is_err());
+}
+
+#[tokio::test]
+async fn expired_approval_cannot_be_approved_and_pending_status_rejected() {
+    let store = SqliteStore::open_in_memory(StoreKey::generate()).expect("open");
+    let now = Utc::now();
+
+    let expired = PendingApproval {
+        id: Uuid::new_v4(),
+        tool_name: "delete_file".to_owned(),
+        server_name: "fs-mcp".to_owned(),
+        arguments_json: "{}".to_owned(),
+        human_diff: "Delete foo.txt".to_owned(),
+        status: ApprovalStatus::Pending,
+        requested_at: now - Duration::minutes(20),
+        decided_at: None,
+        expires_at: now - Duration::seconds(1),
+    };
+    store
+        .create_approval(&expired)
+        .await
+        .expect("create approval");
+
+    // Passing Pending to decide_approval must error
+    assert!(store
+        .decide_approval(expired.id, ApprovalStatus::Pending, now)
+        .await
+        .is_err());
+
+    // Approving an expired approval must return Ok(false) and leave it unapproved
+    let approved = store
+        .decide_approval(expired.id, ApprovalStatus::Approved, now)
+        .await
+        .expect("decide expired");
+    assert!(!approved);
+
+    let loaded = store
+        .get_approval(expired.id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(loaded.status, ApprovalStatus::Pending);
+}
+
+#[tokio::test]
+async fn fingerprint_duration_max_returns_error_without_poisoning_writer() {
+    let store = SqliteStore::open_in_memory(StoreKey::generate()).expect("open");
+    let now = Utc::now();
+
+    // Duration::MAX overflows DateTime<Utc> + Duration -> must return Err cleanly
+    let err = store
+        .check_and_record_fingerprint("overflow_fp", now, Duration::MAX)
+        .await;
+    assert!(err.is_err());
+
+    // Subsequent normal writes must still succeed (mutex was not poisoned)
+    assert!(store
+        .check_and_record_fingerprint("normal_fp", now, Duration::minutes(10))
+        .await
+        .expect("normal fingerprint works after overflow error"));
+}
+
+#[tokio::test]
+async fn append_message_atomically_taints_thread_and_list_messages_returns_newest_n() {
+    let store = SqliteStore::open_in_memory(StoreKey::generate()).expect("open");
+    let base = Utc::now();
+    let thread_id = Uuid::new_v4();
+
+    let thread = ChatThread {
+        id: thread_id,
+        title: "Atomic taint thread".to_owned(),
+        taint_domains: BTreeSet::from([DomainTag::Public]),
+        trust: TrustTaint::TrustedUser,
+        locked_local: false,
+        created_at: base,
+        updated_at: base,
+    };
+    store.create_thread(&thread).await.expect("create");
+
+    // Append 5 messages; message #3 touches Health (LocalOnly) + UntrustedExternal
+    for i in 1..=5_i64 {
+        let (domains, trust) = if i == 3 {
+            (BTreeSet::from([DomainTag::Health]), TrustTaint::UntrustedExternal)
+        } else {
+            (BTreeSet::from([DomainTag::Public]), TrustTaint::TrustedUser)
+        };
+        store
+            .append_message(&ChatMessage {
+                id: Uuid::new_v4(),
+                thread_id,
+                role: ChatRole::User,
+                content: format!("message-{i}"),
+                domains,
+                trust,
+                model_used: None,
+                created_at: base + Duration::seconds(i),
+            })
+            .await
+            .expect("append");
+    }
+
+    // Thread must now be atomically locked_local with Health domain and UntrustedExternal trust
+    let updated = store
+        .get_thread(thread_id)
+        .await
+        .expect("get_thread")
+        .expect("exists");
+    assert!(updated.locked_local);
+    assert!(updated.taint_domains.contains(&DomainTag::Health));
+    assert_eq!(updated.trust, TrustTaint::UntrustedExternal);
+
+    // list_messages(Some(3)) must return the 3 NEWEST messages in chronological order
+    let newest_three = store
+        .list_messages(thread_id, Some(3))
+        .await
+        .expect("list newest 3");
+    let contents: Vec<&str> = newest_three.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(contents, vec!["message-3", "message-4", "message-5"]);
+}
+
+#[tokio::test]
+async fn punctuated_and_hostile_fts5_queries_and_like_escaping() {
+    let store = SqliteStore::open_in_memory(StoreKey::generate()).expect("open");
+    let now = Utc::now();
+
+    let mem = MemoryEntry {
+        id: Uuid::new_v4(),
+        title: "Self-hosted deployment 2026-12-03".to_owned(),
+        content: "Contact bob@example.com about self-hosted setup on 2026-12-03.".to_owned(),
+        domain: DomainTag::Notes,
+        trust: TrustTaint::TrustedUser,
+        source_refs: vec![],
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    };
+    store.upsert_memory(&mem).await.expect("upsert");
+
+    for q in ["self-hosted", "2026-12-03", "bob@example.com"] {
+        let hits = store
+            .search_memories_fts(q, &MemoryFilter::default())
+            .await
+            .expect("punctuated fts query should succeed");
+        assert_eq!(hits.len(), 1, "expected 1 hit for query '{q}'");
+    }
+
+    // Hostile FTS5 operator injection syntax must not error
+    let hostile = store
+        .search_memories_fts(
+            "\"unclosed OR NOT title:* (foo) -bar ^baz",
+            &MemoryFilter::default(),
+        )
+        .await
+        .expect("hostile fts query must not fail");
+    assert!(hostile.is_empty());
+
+    // LIKE wildcard escaping in LedgerFilter::merchant_contains
+    store
+        .insert_transaction(&LedgerTransaction {
+            id: Uuid::new_v4(),
+            account: "checking".to_owned(),
+            merchant: "100% Organic_Market".to_owned(),
+            amount_cents: -4500,
+            currency: "USD".to_owned(),
+            category: None,
+            memo: None,
+            transacted_at: now,
+            domain: DomainTag::Finance,
+            trust: TrustTaint::TrustedUser,
+        })
+        .await
+        .expect("insert 1");
+    store
+        .insert_transaction(&LedgerTransaction {
+            id: Uuid::new_v4(),
+            account: "checking".to_owned(),
+            merchant: "1000 OrganicXMarket".to_owned(),
+            amount_cents: -4500,
+            currency: "USD".to_owned(),
+            category: None,
+            memo: None,
+            transacted_at: now,
+            domain: DomainTag::Finance,
+            trust: TrustTaint::TrustedUser,
+        })
+        .await
+        .expect("insert 2");
+
+    let exact = store
+        .query_transactions(&LedgerFilter {
+            merchant_contains: Some("100% Organic_Market".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("query escaped like");
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].merchant, "100% Organic_Market");
+}
+
+#[tokio::test]
+async fn list_raw_captures_filters_expired_rows_automatically() {
+    let store = SqliteStore::open_in_memory(StoreKey::generate()).expect("open");
+    let now = Utc::now();
+
+    let expired = RawCapture {
+        id: Uuid::new_v4(),
+        source: "audio_vad".to_owned(),
+        content: "already expired".to_owned(),
+        domain: DomainTag::Audio,
+        trust: TrustTaint::TrustedUser,
+        metadata_json: None,
+        captured_at: now - Duration::hours(72),
+        expires_at: now - Duration::seconds(5),
+        consolidated: false,
+    };
+    let active = RawCapture {
+        id: Uuid::new_v4(),
+        source: "audio_vad".to_owned(),
+        content: "still active".to_owned(),
+        domain: DomainTag::Audio,
+        trust: TrustTaint::TrustedUser,
+        metadata_json: None,
+        captured_at: now - Duration::minutes(1),
+        expires_at: now + Duration::hours(24),
+        consolidated: false,
+    };
+    store.insert_raw_capture(&expired).await.expect("insert 1");
+    store.insert_raw_capture(&active).await.expect("insert 2");
+
+    // Without calling purge_expired_raw_captures, expired row is still excluded
+    let listed = store
+        .list_raw_captures(&RawCaptureFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, active.id);
+}
+
+#[tokio::test]
+async fn file_backed_concurrent_wal_readers_and_writers() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("concurrent_wal.db");
+    let store = SqliteStore::open(&db_path, StoreKey::generate()).expect("open");
+    assert_eq!(store.journal_mode().await.expect("wal").to_lowercase(), "wal");
+
+    let mut handles = Vec::new();
+    for w in 0..4_i64 {
+        let s = store.clone();
+        handles.push(tokio::spawn(async move {
+            let base = Utc::now();
+            for i in 0..25_i64 {
+                s.insert_health_metric(&HealthMetric {
+                    id: Uuid::new_v4(),
+                    metric_type: "hr".to_owned(),
+                    value: (w * 100 + i) as f64,
+                    unit: "bpm".to_owned(),
+                    source: format!("worker-{w}"),
+                    recorded_at: base + Duration::milliseconds(i),
+                    domain: DomainTag::Health,
+                    trust: TrustTaint::TrustedUser,
+                })
+                .await
+                .expect("concurrent insert");
+            }
+        }));
+    }
+    for _ in 0..4 {
+        let s = store.clone();
+        handles.push(tokio::spawn(async move {
+            for _ in 0..25 {
+                let _ = s
+                    .query_health_metrics(&HealthMetricFilter {
+                        metric_type: Some("hr".to_owned()),
+                        limit: Some(10),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("concurrent read");
+            }
+        }));
+    }
+
+    for h in handles {
+        h.await.expect("task join");
+    }
+
+    let total = store
+        .query_health_metrics(&HealthMetricFilter {
+            metric_type: Some("hr".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("final count");
+    assert_eq!(total.len(), 100);
 }
