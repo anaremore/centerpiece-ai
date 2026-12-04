@@ -51,6 +51,11 @@ Short, durable records of *why* core bets were made so future agents and contrib
 ## ADR-012: Local Authenticated Subscription CLIs First for Cloud Models
 - **Decision:** Prefer invoking the user's already-authenticated local subscription CLIs (`claude`, `codex`, `gemini`) behind `CloudCleared<T>` in locked-down, no-tools, stdin-to-stdout mode (argv-only spawn, no shell, empty scratch working directory, bounded timeout/output) as the default cloud backend in `core-router`, keeping raw API-key HTTP dispatchers as an optional advanced fallback.
 - **Why:** Eliminates per-token API billing and tedious API-key provisioning for everyday users who already hold Claude/ChatGPT/Gemini subscriptions, while preserving the exact same compile-time `TaintedContext<T>` → `CloudCleared<T>` privacy gate and zero-tool isolation.
+- **Implementation notes (Issue #3b, measured against Claude Code 2.1.336, Codex 0.160.1 and Gemini CLI 0.72.0 with a local mock API):**
+  - Disabling tools is not enough. `claude -p --tools ""` still expands `@path` in the prompt and uploads that file, and Codex still injects `~/.codex/skills` files for `$name`. The prompt is therefore JSON-encoded with `@` and `$` written as `@` and `$`.
+  - `codex --sandbox read-only` still lets the model run commands that can read the user's files, so its shell and other tool features are disabled one by one.
+  - There is no setting for extra CLI arguments or environment variables, because either could undo the lockdown.
+  - A CLI failure is reported, never retried over the API-key provider, because that would spend money the user did not agree to.
 
 ## ADR-013: Hub-of-Hubs Ingestion & Local-First Recurring Scheduler
 - **Decision:** Cover >90% of personal devices and services via 6 open-protocol/aggregator hubs (Scoped Webhooks/Share Sheet, Local Drop-Folder/Markdown Watcher compatible with Dropbox/iCloud/OneDrive/Syncthing, CalDAV/`.ics`, SimpleFIN, JMAP/IMAP, plus Home Assistant + OS Health buses + Gated MCP) rather than per-vendor cloud OAuth silos. Pair ingestion with a timezone/DST-safe SQLite recurring scheduler (`core-heartbeat`) supporting interval, wall-clock, one-shot, and idle triggers with laptop sleep/wake misfire policies (`coalesce_once`, `skip_if_stale`, `catch_up`) and approval-only unattended mutations.

@@ -61,7 +61,7 @@ pub struct ProviderStream {
 }
 
 impl ProviderStream {
-    fn new(
+    pub(crate) fn new(
         inner: Pin<Box<dyn Stream<Item = RouterResult<StreamChunk>> + Send>>,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Self {

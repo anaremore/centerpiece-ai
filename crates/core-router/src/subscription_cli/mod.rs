@@ -1,0 +1,329 @@
+//! Cloud backends that run the user's already signed-in subscription CLI (ADR-012).
+//!
+//! `claude`, `codex` and `gemini` are coding agents: by default they read files, run commands and
+//! load the user's hooks and MCP servers. Here they are only a transport for text, and the prompt
+//! can contain untrusted text. The defenses are layered:
+//!
+//! 1. `command` — fixed argv with every tool switched off, resolved to a real executable and
+//!    never run through a shell, with an allowlisted environment and an empty working directory.
+//! 2. `protocol` — the prompt is encoded so the CLIs' own `@file` and `$skill` expansion cannot
+//!    fire, and any sign of tool use in the output aborts the turn.
+//! 3. `process` — the prompt travels over stdin only, output is bounded, the whole process tree
+//!    is killed on timeout, on drop and after every turn, and nothing the CLI prints is copied
+//!    into an error.
+
+mod command;
+mod process;
+mod protocol;
+
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use core_types::CloudCleared;
+
+use crate::cloud::{CloudBackendInfo, CloudDispatcher};
+use crate::error::{RouterError, RouterResult};
+use crate::prompt::PreparedRequest;
+use crate::providers::ProviderStream;
+
+/// Largest encoded prompt handed to a CLI. Checked before anything is spawned.
+pub const MAX_CLI_PROMPT_BYTES: usize = 1024 * 1024;
+/// Largest reply accepted from a CLI.
+pub const MAX_CLI_REPLY_BYTES: usize = 1024 * 1024;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Node-based CLIs can take several seconds to print a version on a cold start.
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_MODEL_LEN: usize = 128;
+
+/// A supported subscription CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubscriptionCliProvider {
+    /// Claude Code (`claude`).
+    Claude,
+    /// Codex CLI (`codex`).
+    Codex,
+    /// Gemini CLI (`gemini`).
+    Gemini,
+}
+
+impl SubscriptionCliProvider {
+    /// Executable name looked up on `PATH` when no path is configured.
+    #[must_use]
+    pub const fn default_executable(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::Claude => "claude_cli",
+            Self::Codex => "codex_cli",
+            Self::Gemini => "gemini_cli",
+        }
+    }
+}
+
+/// Configuration for a [`SubscriptionCliCloudDispatcher`].
+///
+/// There is deliberately no way to pass extra CLI arguments or environment variables: either
+/// would let configuration undo the lockdown.
+#[derive(Debug, Clone)]
+pub struct SubscriptionCliConfig {
+    provider: SubscriptionCliProvider,
+    executable: PathBuf,
+    model: Option<String>,
+    timeout: Duration,
+    probe_timeout: Duration,
+}
+
+impl SubscriptionCliConfig {
+    #[must_use]
+    pub fn new(provider: SubscriptionCliProvider) -> Self {
+        Self {
+            provider,
+            executable: PathBuf::from(provider.default_executable()),
+            model: None,
+            timeout: DEFAULT_TIMEOUT,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+        }
+    }
+
+    /// Overrides the executable with a bare name (looked up on `PATH`) or an absolute path.
+    #[must_use]
+    pub fn with_executable(mut self, executable: impl Into<PathBuf>) -> Self {
+        self.executable = executable.into();
+        self
+    }
+
+    /// Selects a model. When unset, the CLI uses its own default.
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Wall-clock limit for a whole turn, including time spent waiting for a slow reader.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Wall-clock limit for [`SubscriptionCliCloudDispatcher::probe_available`].
+    #[must_use]
+    pub const fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
+    }
+}
+
+/// Runs a subscription CLI as a text-only cloud backend.
+///
+/// Raw strings, `PreparedRequest` and `TaintedContext` are all rejected at compile time:
+///
+/// ```compile_fail,E0308
+/// use core_router::{CloudDispatcher, PreparedRequest, SubscriptionCliCloudDispatcher};
+/// use core_types::TaintedContext;
+///
+/// async fn cannot_send_tainted(
+///     cli: &SubscriptionCliCloudDispatcher,
+///     tainted: TaintedContext<PreparedRequest>,
+/// ) {
+///     let _ = cli.dispatch(tainted).await;
+/// }
+/// ```
+///
+/// Temperature, max tokens and router-supplied tools have no equivalent in these CLIs. The first
+/// two are ignored; a request carrying tools is refused.
+#[derive(Debug, Clone)]
+pub struct SubscriptionCliCloudDispatcher {
+    config: SubscriptionCliConfig,
+}
+
+impl SubscriptionCliCloudDispatcher {
+    /// Validates the configuration. Does not check that the CLI is installed; see
+    /// [`Self::probe_available`].
+    pub fn new(config: SubscriptionCliConfig) -> RouterResult<Self> {
+        if let Some(model) = &config.model {
+            validate_model(model)?;
+        }
+        validate_executable(&config.executable)?;
+        Ok(Self { config })
+    }
+
+    /// Checks that the CLI is installed and answers `--version`, and returns that version.
+    ///
+    /// No user data is involved. Being signed in is not checked, because the CLIs offer no uniform
+    /// way to ask without making a model call.
+    pub async fn probe_available(&self) -> RouterResult<String> {
+        let program = command::resolve(self.config.provider, &self.config.executable)?;
+        process::probe_version(self.config.provider, &program, self.config.probe_timeout).await
+    }
+}
+
+#[async_trait]
+impl CloudDispatcher for SubscriptionCliCloudDispatcher {
+    fn info(&self) -> CloudBackendInfo {
+        let provider = self.config.provider;
+        CloudBackendInfo {
+            provider_kind: provider.kind(),
+            model: self
+                .config
+                .model
+                .clone()
+                .unwrap_or_else(|| format!("{}-cli-default", provider.default_executable())),
+            input_cost_per_million_usd: 0.0,
+            output_cost_per_million_usd: 0.0,
+            supports_tools: false,
+        }
+    }
+
+    fn preflight(&self) -> RouterResult<()> {
+        command::resolve(self.config.provider, &self.config.executable).map(|_| ())
+    }
+
+    async fn dispatch(
+        &self,
+        cleared: CloudCleared<PreparedRequest>,
+    ) -> RouterResult<ProviderStream> {
+        let request = cleared.into_inner();
+        if !request.tools.is_empty() {
+            return Err(RouterError::SubscriptionCli(
+                "subscription CLIs are text-only and cannot be given tools".to_owned(),
+            ));
+        }
+        let payload = protocol::encode_prompt(&request)?;
+        let program = command::resolve(self.config.provider, &self.config.executable)?;
+        process::start_turn(
+            self.config.provider,
+            &program,
+            self.config.model.as_deref(),
+            payload,
+            self.config.timeout,
+        )
+    }
+}
+
+/// Allows only characters that appear in real model ids, starting with a letter or digit, so a
+/// model can never be read as a flag.
+fn validate_model(model: &str) -> RouterResult<()> {
+    let ok = model.len() <= MAX_MODEL_LEN
+        && model.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/@-[]".contains(c));
+    if ok {
+        Ok(())
+    } else {
+        Err(RouterError::InvalidCliConfig(
+            "model must start with a letter or digit and contain no spaces or special characters"
+                .to_owned(),
+        ))
+    }
+}
+
+/// Accepts a plain file name or an absolute path. A relative path would be resolved against
+/// whatever directory the process happens to be in.
+fn validate_executable(executable: &Path) -> RouterResult<()> {
+    let invalid = |reason: &str| Err(RouterError::InvalidCliConfig(reason.to_owned()));
+
+    let text = executable.to_string_lossy();
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return invalid("executable is empty or contains control characters");
+    }
+    if executable.is_absolute() {
+        return Ok(());
+    }
+    let mut components = executable.components();
+    let is_bare_name = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(name)), None) if name == OsStr::new(text.as_ref())
+    );
+    if !is_bare_name {
+        return invalid("executable must be a bare name or an absolute path");
+    }
+    if text.starts_with('-') || text.chars().any(char::is_whitespace) {
+        return invalid("executable name must not start with '-' or contain whitespace");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLAUDE: SubscriptionCliProvider = SubscriptionCliProvider::Claude;
+
+    #[test]
+    fn model_ids_cannot_inject_flags() {
+        let build = |model: &str| {
+            SubscriptionCliCloudDispatcher::new(
+                SubscriptionCliConfig::new(CLAUDE).with_model(model),
+            )
+        };
+        for good in [
+            "opus",
+            "claude-opus-5-5",
+            "opus[1m]",
+            "gpt-5.1",
+            "models/gemini-2.5-pro",
+        ] {
+            assert!(build(good).is_ok(), "expected {good:?} to be accepted");
+        }
+        for bad in [
+            "",
+            "-",
+            "--dangerously-skip-permissions",
+            "-opus",
+            " --yolo",
+            "opus --yolo",
+            "opus\t",
+            "opus\n--yolo",
+            "opus\0",
+            "opus\"&calc",
+            "\u{2010}opus",
+        ] {
+            assert!(
+                matches!(build(bad), Err(RouterError::InvalidCliConfig(_))),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert!(build(&"a".repeat(MAX_MODEL_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn executables_must_be_bare_names_or_absolute_paths() {
+        let build = |exe: &str| {
+            SubscriptionCliCloudDispatcher::new(
+                SubscriptionCliConfig::new(CLAUDE).with_executable(exe),
+            )
+        };
+        let absolute = std::env::temp_dir().join("dir with spaces").join("claude");
+        assert!(build("claude").is_ok());
+        assert!(build(&absolute.to_string_lossy()).is_ok());
+
+        for bad in [
+            "",
+            "--version",
+            "./claude",
+            "../claude",
+            "bin/claude",
+            "claude --yolo",
+            "claude\n",
+            "claude\0",
+            ".",
+            "..",
+        ] {
+            assert!(
+                matches!(build(bad), Err(RouterError::InvalidCliConfig(_))),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+}

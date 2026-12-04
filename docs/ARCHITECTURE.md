@@ -128,6 +128,12 @@ Data classification is strictly **two-axis** and decoupled from user policy:
 
 Applying real-world local-inference lessons from Chord:
 - **Direct Model Calls:** Talk directly to local Ollama / `llama-server` and cloud OpenAI/Anthropic/Gemini SSE endpoints (~900 token overhead instead of 3,000–7,700 token coding-agent harnesses).
+- **Cloud Backends (`CloudDispatcher`, ADR-012):** One trait whose only input is `CloudCleared<PreparedRequest>`. `SubscriptionCliCloudDispatcher` runs the user's signed-in `claude` / `codex` / `gemini` as a text-only child process (no shell, prompt over stdin, allowlisted environment, empty working directory, tools off, whole process tree killed on timeout or drop). `HttpCloudDispatcher` is the API-key fallback. Known limits of the CLI backends:
+  - They are text-only: router tools are not offered, and `temperature` / `max_tokens` are ignored. Codex streams whole messages, not tokens.
+  - A CLI version that does not know a lockdown flag fails instead of running without it.
+  - Codex still sends the user's own `~/.codex/AGENTS.md`, and Gemini its `~/.gemini/GEMINI.md`, to that same provider. Gemini also still runs hooks the user configured in `~/.gemini/settings.json`, which can see the prompt. We found no flag that turns these off.
+  - Gemini writes each session to `~/.gemini/tmp` in plain text. The driver deletes it after the turn, but not if the daemon itself is killed or the machine loses power mid-turn.
+  - Proxy variables are not passed on, so the CLIs need direct internet access.
 - **Verified Local Endpoints:** Refuse non-loopback `local.base_url` (unless explicitly opted in) and block cloud-passthrough model tags (e.g. `:cloud` / `-cloud`).
 - **Server-Authoritative Thread Locking:** `chat_threads` in SQLite records `taint_tags` and `locked_local`. A conversation that touched `LocalOnly` data never silently continues in a cloud provider; switching to Cloud starts a fresh clean thread unless the user explicitly grants consent.
 - **Prompt Ordering & Injection Boundary:** Retrieved context is wrapped in `<context_data trust="...">` inside a `User` block (never `ChatRole::System`), and the critical behavioral/anti-injection instruction is placed **last** so 4B–32B local models follow it reliably.

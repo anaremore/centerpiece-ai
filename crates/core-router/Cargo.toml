@@ -13,9 +13,11 @@ core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
 eventsource-stream = "0.2"
 futures-util.workspace = true
+process-wrap = { version = "9.1.1", default-features = false, features = ["job-object", "kill-on-drop", "process-group", "tokio1"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3.13"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -26,4 +28,12 @@ zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-tempfile = "3.13"
+
+# Test-only stand-in for `claude` / `codex` / `gemini`. A bin target (rather than a shell or
+# Python script) so the adversarial tests run unchanged on Windows; never shipped.
+[[bin]]
+name = "fake-subscription-cli"
+path = "tests/support/fake_cli.rs"
+test = false
+bench = false
+doc = false

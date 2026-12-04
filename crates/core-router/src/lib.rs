@@ -6,12 +6,15 @@
 //! prompt assembly with `<context_data>` escape defense, direct SSE streaming, and
 //! immutable redacted `AuditEvent` logging.
 
+pub mod cloud;
 pub mod config;
 pub mod error;
 pub mod prompt;
 pub mod providers;
 pub mod router;
+pub mod subscription_cli;
 
+pub use cloud::{CloudBackendInfo, CloudDispatcher, HttpCloudDispatcher};
 pub use config::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     BackendCapabilities, CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalPriority,
@@ -30,4 +33,8 @@ pub use providers::{
 pub use router::{
     Clock, CompletedTurn, ModelRouter, RouteRequest, RoutedStream, RoutingDecision,
     SelectedBackend, SystemClock,
+};
+pub use subscription_cli::{
+    SubscriptionCliCloudDispatcher, SubscriptionCliConfig, SubscriptionCliProvider,
+    MAX_CLI_PROMPT_BYTES, MAX_CLI_REPLY_BYTES,
 };
