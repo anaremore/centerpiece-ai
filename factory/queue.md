@@ -81,7 +81,7 @@ File-based source of truth for active issues, risk tiers, and merge order.
 
 ### Issue #5b — CPU ONNX Speech-to-Text Pipeline (`core-audio`)
 - **Risk Tier:** **B** (Local audio pipeline, RAM-only hygiene, taint & overlap deduplication)
-- **Status:** `in-progress`
+- **Status:** `merged` (Cross-provider Claude Opus review + 2 re-checks `APPROVE_WITH_NOTES`; 232/232 workspace tests + clippy green; capture-adapter note: WASAPI/OS loopback adapters must emit silence frames or call `flush_source` on idle)
 - **Scope:**
   - Create `crates/core-audio` implementing the `ADR-006` speech pipeline:
     - Ephemeral RAM-only PCM audio ring/segment buffers (`ZeroizeOnDrop`, never written to disk).
