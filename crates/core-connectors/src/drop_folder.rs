@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use core_types::{DomainTag, LedgerTransaction, MemoryEntry, TrustTaint};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 use crate::error::ConnectorError;
 use crate::ingest::{
@@ -17,6 +19,16 @@ use crate::webhook::parse_flexible_timestamp;
 
 /// Default debounce window for event-driven filesystem notifications (500 ms).
 pub const DEFAULT_DEBOUNCE_WINDOW: Duration = Duration::from_millis(500);
+
+/// Default maximum directory nesting depth during an iterative scan.
+pub const DEFAULT_MAX_WALK_DEPTH: usize = 32;
+
+/// Default maximum number of files inspected in a single scan pass.
+pub const DEFAULT_MAX_FILES_PER_SCAN: usize = 10_000;
+
+/// Number of `IngestItem`s buffered per chunk between the blocking filesystem walker
+/// and the async `IngestSink`.
+pub const PERSIST_CHUNK_SIZE: usize = 256;
 
 /// Windows file attribute flags indicating an online-only cloud placeholder stub
 /// (OneDrive Files On-Demand, iCloud Drive for Windows, Dropbox Smart Sync).
@@ -52,8 +64,9 @@ pub const fn is_macos_placeholder_flags(st_flags: u32) -> bool {
 /// Pluggable detector for online-only cloud placeholder stubs (OneDrive, iCloud Drive,
 /// Dropbox Smart Sync, Google Drive).
 ///
-/// Called on `symlink_metadata` **before** opening or reading a file so cloud-only stubs
-/// are skipped without triggering hydration downloads.
+/// Called on `symlink_metadata` **before** canonicalizing, walking, opening, or reading
+/// a path so cloud-only stubs and offline directories are skipped without triggering
+/// hydration downloads.
 pub trait PlaceholderDetector: Send + Sync {
     fn is_placeholder(&self, path: &Path, metadata: &fs::Metadata) -> bool;
 }
@@ -92,6 +105,74 @@ pub struct SubfolderRule {
     pub trust: TrustTaint,
 }
 
+impl SubfolderRule {
+    /// Constructs and validates a `SubfolderRule`, normalizing `./` and slash spelling
+    /// and rejecting empty, absolute, or `..`-traversing prefixes.
+    pub fn new(
+        relative_prefix: impl Into<PathBuf>,
+        domain: DomainTag,
+        trust: TrustTaint,
+    ) -> Result<Self, ConnectorError> {
+        let raw = relative_prefix.into();
+        let normalized_parts = normalize_subfolder_prefix(&raw)?;
+        let normalized_path: PathBuf = normalized_parts.iter().collect();
+        Ok(Self {
+            relative_prefix: normalized_path,
+            domain,
+            trust,
+        })
+    }
+
+    fn normalized_components(&self) -> Result<Vec<String>, ConnectorError> {
+        normalize_subfolder_prefix(&self.relative_prefix)
+    }
+}
+
+/// Validates and normalizes a subfolder rule prefix into lowercase path components.
+///
+/// Rejects empty prefixes, absolute paths (leading `/`, `\`, or Windows drive letters),
+/// and any `..` traversal component. Strips leading `./` and redundant slashes.
+pub fn normalize_subfolder_prefix(path: &Path) -> Result<Vec<String>, ConnectorError> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| ConnectorError::InvalidConfig("subfolder rule must be valid UTF-8".to_owned()))?
+        .trim();
+
+    if raw.is_empty() {
+        return Err(ConnectorError::InvalidConfig(
+            "subfolder rule prefix must not be empty".to_owned(),
+        ));
+    }
+    if raw.starts_with('/')
+        || raw.starts_with('\\')
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
+    {
+        return Err(ConnectorError::InvalidConfig(format!(
+            "subfolder rule prefix '{raw}' must be relative, not absolute"
+        )));
+    }
+
+    let mut parts = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(ConnectorError::InvalidConfig(format!(
+                "subfolder rule prefix '{raw}' must not contain '..'"
+            )));
+        }
+        parts.push(seg.to_lowercase());
+    }
+
+    if parts.is_empty() {
+        return Err(ConnectorError::InvalidConfig(format!(
+            "subfolder rule prefix '{raw}' resolves to empty path"
+        )));
+    }
+    Ok(parts)
+}
+
 /// Configuration for a read-only local drop-folder & Markdown vault watcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DropFolderConfig {
@@ -99,8 +180,16 @@ pub struct DropFolderConfig {
     pub root: PathBuf,
     #[serde(default)]
     pub subfolder_rules: Vec<SubfolderRule>,
+    /// Optional stable account name for bank CSVs that omit an `account` column.
+    /// Defaults to `source.slug` when `None`.
+    #[serde(default)]
+    pub default_account: Option<String>,
     /// Hard per-file size cap in bytes (default: 8 MiB).
     pub max_file_bytes: u64,
+    /// Maximum directory recursion depth (default: 32).
+    pub max_walk_depth: usize,
+    /// Maximum number of files visited in a single scan (default: 10,000).
+    pub max_files_per_scan: usize,
     /// Debounce window in milliseconds for event-driven notifications.
     pub debounce_ms: u64,
     /// Read-only guarantee (always `true` by default; watcher never mutates user files).
@@ -108,30 +197,39 @@ pub struct DropFolderConfig {
 }
 
 impl DropFolderConfig {
-    pub fn new(source: IngestSourceConfig, root: impl Into<PathBuf>) -> Result<Self, ConnectorError> {
+    pub fn new(
+        source: IngestSourceConfig,
+        root: impl Into<PathBuf>,
+    ) -> Result<Self, ConnectorError> {
         source.validate()?;
         Ok(Self {
             source,
             root: root.into(),
             subfolder_rules: Vec::new(),
+            default_account: None,
             max_file_bytes: DEFAULT_MAX_PAYLOAD_BYTES as u64,
+            max_walk_depth: DEFAULT_MAX_WALK_DEPTH,
+            max_files_per_scan: DEFAULT_MAX_FILES_PER_SCAN,
             debounce_ms: DEFAULT_DEBOUNCE_WINDOW.as_millis() as u64,
             read_only: true,
         })
     }
 
-    #[must_use]
+    /// Adds a validated, normalized subfolder-scoped `(DomainTag, TrustTaint)` rule.
     pub fn with_subfolder_rule(
         mut self,
         relative_prefix: impl Into<PathBuf>,
         domain: DomainTag,
         trust: TrustTaint,
-    ) -> Self {
-        self.subfolder_rules.push(SubfolderRule {
-            relative_prefix: relative_prefix.into(),
-            domain,
-            trust,
-        });
+    ) -> Result<Self, ConnectorError> {
+        let rule = SubfolderRule::new(relative_prefix, domain, trust)?;
+        self.subfolder_rules.push(rule);
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn with_default_account(mut self, account: impl Into<String>) -> Self {
+        self.default_account = Some(account.into());
         self
     }
 
@@ -142,19 +240,64 @@ impl DropFolderConfig {
     }
 
     #[must_use]
+    pub const fn with_max_walk_depth(mut self, max_walk_depth: usize) -> Self {
+        self.max_walk_depth = max_walk_depth;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_files_per_scan(mut self, max_files_per_scan: usize) -> Self {
+        self.max_files_per_scan = max_files_per_scan;
+        self
+    }
+
+    #[must_use]
     pub const fn with_debounce_window(mut self, window: Duration) -> Self {
         self.debounce_ms = window.as_millis() as u64;
         self
     }
 
+    /// Validates the full configuration including all subfolder rules.
+    pub fn validate(&self) -> Result<(), ConnectorError> {
+        self.source.validate()?;
+        if self.max_file_bytes == 0 {
+            return Err(ConnectorError::InvalidConfig(
+                "max_file_bytes must be > 0".to_owned(),
+            ));
+        }
+        if self.max_files_per_scan == 0 {
+            return Err(ConnectorError::InvalidConfig(
+                "max_files_per_scan must be > 0".to_owned(),
+            ));
+        }
+        for rule in &self.subfolder_rules {
+            let _ = rule.normalized_components()?;
+        }
+        Ok(())
+    }
+
     /// Resolves `(DomainTag, TrustTaint)` for a file's path relative to `root`, using
-    /// longest-prefix matching across `subfolder_rules` and falling back to `source`.
+    /// case-insensitive longest-prefix matching across normalized `subfolder_rules`
+    /// and falling back to `source`.
     #[must_use]
     pub fn resolve_scope(&self, rel_path: &Path) -> (DomainTag, TrustTaint) {
+        let rel_components: Vec<String> = rel_path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => s.to_str().map(str::to_lowercase),
+                _ => None,
+            })
+            .collect();
+
         let mut best_match: Option<(usize, DomainTag, TrustTaint)> = None;
         for rule in &self.subfolder_rules {
-            if rel_path.starts_with(&rule.relative_prefix) {
-                let depth = rule.relative_prefix.components().count();
+            let Ok(rule_parts) = rule.normalized_components() else {
+                continue;
+            };
+            if rel_components.len() >= rule_parts.len()
+                && rel_components[..rule_parts.len()] == rule_parts[..]
+            {
+                let depth = rule_parts.len();
                 if best_match.is_none_or(|(best_depth, _, _)| depth > best_depth) {
                     best_match = Some((depth, rule.domain, rule.trust));
                 }
@@ -164,6 +307,15 @@ impl DropFolderConfig {
             Some((_, domain, trust)) => (domain, trust),
             None => (self.source.domain, self.source.trust),
         }
+    }
+
+    #[must_use]
+    fn effective_default_account(&self) -> &str {
+        self.default_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.source.slug)
     }
 }
 
@@ -222,27 +374,30 @@ pub fn is_ignored_path(path: &Path) -> bool {
     false
 }
 
+#[derive(Default)]
+struct DebounceState {
+    last_processed: HashMap<PathBuf, Instant>,
+    /// Paths whose write arrived inside an active debounce window and must be
+    /// processed on the trailing edge so the final write is never silently lost.
+    pending_dirty: BTreeSet<PathBuf>,
+}
+
 /// Read-only local drop-folder and Markdown vault watcher.
 pub struct DropFolderWatcher<S: IngestStore> {
-    config: DropFolderConfig,
+    config: Arc<DropFolderConfig>,
     sink: Arc<IngestSink<S>>,
     placeholder_detector: Arc<dyn PlaceholderDetector>,
-    debounce_state: Mutex<HashMap<PathBuf, Instant>>,
+    debounce_state: Mutex<DebounceState>,
 }
 
 impl<S: IngestStore> DropFolderWatcher<S> {
     pub fn new(config: DropFolderConfig, sink: Arc<IngestSink<S>>) -> Result<Self, ConnectorError> {
-        config.source.validate()?;
-        if config.max_file_bytes == 0 {
-            return Err(ConnectorError::InvalidConfig(
-                "max_file_bytes must be > 0".to_owned(),
-            ));
-        }
+        config.validate()?;
         Ok(Self {
-            config,
+            config: Arc::new(config),
             sink,
             placeholder_detector: Arc::new(OsPlaceholderDetector),
-            debounce_state: Mutex::new(HashMap::new()),
+            debounce_state: Mutex::new(DebounceState::default()),
         })
     }
 
@@ -259,8 +414,8 @@ impl<S: IngestStore> DropFolderWatcher<S> {
         &self.config
     }
 
-    /// Performs a full read-only recursive scan of `config.root` and persists all
-    /// newly discovered or changed supported files idempotently.
+    /// Performs a full read-only iterative scan of `config.root` on a blocking worker
+    /// thread and persists discovered items in bounded chunks.
     pub async fn scan_once(&self) -> Result<IngestStats, ConnectorError> {
         self.scan_once_at(Utc::now()).await
     }
@@ -273,30 +428,50 @@ impl<S: IngestStore> DropFolderWatcher<S> {
             ));
         }
 
-        let canonical_root = fs::canonicalize(&self.config.root)?;
-        let mut stats = IngestStats::default();
-        let mut items = Vec::new();
+        let config = Arc::clone(&self.config);
+        let detector = Arc::clone(&self.placeholder_detector);
+        let (tx, mut rx) = mpsc::channel::<Vec<IngestItem>>(4);
 
-        self.walk_dir(
-            &canonical_root,
-            &canonical_root,
-            now,
-            &mut items,
-            &mut stats,
-        );
+        let walk_handle = tokio::task::spawn_blocking(move || -> Result<IngestStats, ConnectorError> {
+            let canonical_root = fs::canonicalize(&config.root)?;
+            let mut stats = IngestStats::default();
+            let mut chunk = Vec::with_capacity(PERSIST_CHUNK_SIZE);
+            walk_iterative(
+                &config,
+                detector.as_ref(),
+                &canonical_root,
+                now,
+                &mut chunk,
+                &tx,
+                &mut stats,
+            );
+            if !chunk.is_empty() {
+                let _ = tx.blocking_send(chunk);
+            }
+            Ok(stats)
+        });
 
-        let persist_stats = self
-            .sink
-            .persist_batch(IngestBatch::new(self.config.source.slug.clone(), items))
-            .await;
-        stats.merge(persist_stats);
-        Ok(stats)
+        let mut aggregate = IngestStats::default();
+        while let Some(chunk) = rx.recv().await {
+            let batch_stats = self
+                .sink
+                .persist_batch(IngestBatch::new(self.config.source.slug.clone(), chunk))
+                .await;
+            aggregate.merge(batch_stats);
+        }
+
+        let walk_stats = walk_handle
+            .await
+            .map_err(|e| ConnectorError::Io(std::io::Error::other(e.to_string())))??;
+        aggregate.merge(walk_stats);
+        Ok(aggregate)
     }
 
-    /// Processes a batch of changed file paths with per-path debouncing.
+    /// Processes a batch of changed file paths with trailing-edge debounce.
     ///
-    /// Paths that were already processed within `config.debounce_ms` of `now_instant`
-    /// are coalesced (skipped until the debounce window elapses).
+    /// Paths arriving within `config.debounce_ms` of their previous processing are
+    /// recorded in `pending_dirty` (never silently dropped) and automatically flushed
+    /// once the debounce window elapses (or via `flush_pending`).
     pub async fn scan_changed_paths(
         &self,
         paths: &[PathBuf],
@@ -309,57 +484,175 @@ impl<S: IngestStore> DropFolderWatcher<S> {
             ));
         }
 
-        let canonical_root = fs::canonicalize(&self.config.root)?;
         let window = Duration::from_millis(self.config.debounce_ms);
-        let mut stats = IngestStats::default();
-        let mut items = Vec::new();
-
-        for path in paths {
-            if self.is_debounced(path, now_instant, window) {
-                continue;
-            }
-            self.process_entry(path, &canonical_root, now_utc, &mut items, &mut stats);
+        let to_process = self.collect_ready_paths(paths, now_instant, window, false);
+        if to_process.is_empty() {
+            return Ok(IngestStats::default());
         }
 
-        let persist_stats = self
-            .sink
-            .persist_batch(IngestBatch::new(self.config.source.slug.clone(), items))
-            .await;
-        stats.merge(persist_stats);
-        Ok(stats)
+        self.process_paths_chunked(to_process, now_utc).await
     }
 
-    fn is_debounced(&self, path: &Path, now: Instant, window: Duration) -> bool {
-        if window.is_zero() {
-            return false;
-        }
-        let Ok(mut map) = self.debounce_state.lock() else {
-            return false;
-        };
-        if let Some(&last) = map.get(path) {
-            if now.saturating_duration_since(last) < window {
-                return true;
-            }
-        }
-        map.insert(path.to_path_buf(), now);
-        false
-    }
-
-    fn walk_dir(
+    /// Flushes all pending debounced paths immediately (trailing-edge flush).
+    pub async fn flush_pending(
         &self,
-        dir: &Path,
-        canonical_root: &Path,
-        now: DateTime<Utc>,
-        items: &mut Vec<IngestItem>,
-        stats: &mut IngestStats,
-    ) {
-        let entries = match fs::read_dir(dir) {
+        now_instant: Instant,
+        now_utc: DateTime<Utc>,
+    ) -> Result<IngestStats, ConnectorError> {
+        if !self.config.source.enabled {
+            return Err(ConnectorError::SourceDisabled(
+                self.config.source.slug.clone(),
+            ));
+        }
+
+        let window = Duration::from_millis(self.config.debounce_ms);
+        let to_process = self.collect_ready_paths(&[], now_instant, window, true);
+        if to_process.is_empty() {
+            return Ok(IngestStats::default());
+        }
+
+        self.process_paths_chunked(to_process, now_utc).await
+    }
+
+    fn collect_ready_paths(
+        &self,
+        incoming: &[PathBuf],
+        now: Instant,
+        window: Duration,
+        force_flush: bool,
+    ) -> Vec<PathBuf> {
+        let Ok(mut state) = self.debounce_state.lock() else {
+            return incoming.to_vec();
+        };
+
+        let mut ready = BTreeSet::new();
+
+        // 1. Check incoming paths against debounce window.
+        for path in incoming {
+            let within_window = !window.is_zero()
+                && state
+                    .last_processed
+                    .get(path)
+                    .is_some_and(|&last| now.saturating_duration_since(last) < window);
+
+            if within_window && !force_flush {
+                // Coalesce now, but record as pending dirty so the final write is never lost.
+                state.pending_dirty.insert(path.clone());
+            } else {
+                state.pending_dirty.remove(path);
+                state.last_processed.insert(path.clone(), now);
+                ready.insert(path.clone());
+            }
+        }
+
+        // 2. Drain any previously deferred dirty paths whose debounce window has elapsed
+        //    (or all of them when `force_flush` is true).
+        let due_pending: Vec<PathBuf> = state
+            .pending_dirty
+            .iter()
+            .filter(|p| {
+                force_flush
+                    || window.is_zero()
+                    || state
+                        .last_processed
+                        .get(*p)
+                        .is_none_or(|&last| now.saturating_duration_since(last) >= window)
+            })
+            .cloned()
+            .collect();
+
+        for path in due_pending {
+            state.pending_dirty.remove(&path);
+            state.last_processed.insert(path.clone(), now);
+            ready.insert(path);
+        }
+
+        ready.into_iter().collect()
+    }
+
+    async fn process_paths_chunked(
+        &self,
+        paths: Vec<PathBuf>,
+        now_utc: DateTime<Utc>,
+    ) -> Result<IngestStats, ConnectorError> {
+        let config = Arc::clone(&self.config);
+        let detector = Arc::clone(&self.placeholder_detector);
+        let (tx, mut rx) = mpsc::channel::<Vec<IngestItem>>(4);
+
+        let handle = tokio::task::spawn_blocking(move || -> Result<IngestStats, ConnectorError> {
+            let canonical_root = fs::canonicalize(&config.root)?;
+            let mut stats = IngestStats::default();
+            let mut chunk = Vec::with_capacity(PERSIST_CHUNK_SIZE);
+            for path in &paths {
+                process_file_entry(
+                    &config,
+                    detector.as_ref(),
+                    path,
+                    &canonical_root,
+                    now_utc,
+                    &mut chunk,
+                    &tx,
+                    &mut stats,
+                );
+            }
+            if !chunk.is_empty() {
+                let _ = tx.blocking_send(chunk);
+            }
+            Ok(stats)
+        });
+
+        let mut aggregate = IngestStats::default();
+        while let Some(chunk) = rx.recv().await {
+            let batch_stats = self
+                .sink
+                .persist_batch(IngestBatch::new(self.config.source.slug.clone(), chunk))
+                .await;
+            aggregate.merge(batch_stats);
+        }
+
+        let work_stats = handle
+            .await
+            .map_err(|e| ConnectorError::Io(std::io::Error::other(e.to_string())))??;
+        aggregate.merge(work_stats);
+        Ok(aggregate)
+    }
+}
+
+fn push_item_chunked(
+    item: IngestItem,
+    chunk: &mut Vec<IngestItem>,
+    tx: &mpsc::Sender<Vec<IngestItem>>,
+) {
+    chunk.push(item);
+    if chunk.len() >= PERSIST_CHUNK_SIZE {
+        let full = std::mem::replace(chunk, Vec::with_capacity(PERSIST_CHUNK_SIZE));
+        let _ = tx.blocking_send(full);
+    }
+}
+
+/// Iterative directory walker enforcing `max_walk_depth`, `max_files_per_scan`,
+/// pre-canonicalization placeholder detection (on both files and directories),
+/// and symlink-escape protection.
+fn walk_iterative(
+    config: &DropFolderConfig,
+    detector: &dyn PlaceholderDetector,
+    canonical_root: &Path,
+    now: DateTime<Utc>,
+    chunk: &mut Vec<IngestItem>,
+    tx: &mpsc::Sender<Vec<IngestItem>>,
+    stats: &mut IngestStats,
+) {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.to_path_buf(), 0)];
+    let mut files_visited: usize = 0;
+
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) => {
                 stats
                     .errors
                     .push(format!("failed to read dir '{}': {err}", dir.display()));
-                return;
+                continue;
             }
         };
 
@@ -370,8 +663,10 @@ impl<S: IngestStore> DropFolderWatcher<S> {
                 Err(err) => stats.errors.push(format!("dir entry error: {err}")),
             }
         }
-        // Sort for deterministic scan order across filesystems.
+        // Sort for deterministic traversal order across filesystems.
         child_paths.sort();
+
+        let mut subdirs_to_visit: Vec<PathBuf> = Vec::new();
 
         for path in child_paths {
             let rel = path.strip_prefix(canonical_root).unwrap_or(&path);
@@ -379,6 +674,7 @@ impl<S: IngestStore> DropFolderWatcher<S> {
                 continue;
             }
 
+            // 1. Inspect `symlink_metadata` FIRST (never follows symlinks or opens files).
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(err) => {
@@ -389,15 +685,38 @@ impl<S: IngestStore> DropFolderWatcher<S> {
                 }
             };
 
+            // 2. Placeholder check BEFORE `fs::canonicalize`, `read_dir`, or `File::open`
+            //    on BOTH directories and files so offline cloud stubs never hydrate.
+            if detector.is_placeholder(&path, &meta) {
+                stats.items_skipped_placeholder += 1;
+                continue;
+            }
+
             if meta.file_type().is_symlink() {
-                // Verify symlink target does not escape canonical_root before doing anything.
                 match fs::canonicalize(&path) {
                     Ok(target) if target.starts_with(canonical_root) => {
                         // Never recurse into symlinked directories to prevent cycles.
                         if target.is_dir() {
                             continue;
                         }
-                        self.process_entry(&path, canonical_root, now, items, stats);
+                        if files_visited >= config.max_files_per_scan {
+                            stats.errors.push(format!(
+                                "scan file limit ({}) reached; remaining files skipped",
+                                config.max_files_per_scan
+                            ));
+                            return;
+                        }
+                        files_visited += 1;
+                        process_file_entry(
+                            config,
+                            detector,
+                            &path,
+                            canonical_root,
+                            now,
+                            chunk,
+                            tx,
+                            stats,
+                        );
                     }
                     _ => {
                         stats
@@ -409,177 +728,232 @@ impl<S: IngestStore> DropFolderWatcher<S> {
             }
 
             if meta.is_dir() {
-                self.walk_dir(&path, canonical_root, now, items, stats);
+                if depth >= config.max_walk_depth {
+                    stats.errors.push(format!(
+                        "max directory depth ({}) exceeded at '{}'",
+                        config.max_walk_depth,
+                        rel.display()
+                    ));
+                    continue;
+                }
+                subdirs_to_visit.push(path);
             } else if meta.is_file() {
-                self.process_entry(&path, canonical_root, now, items, stats);
+                if files_visited >= config.max_files_per_scan {
+                    stats.errors.push(format!(
+                        "scan file limit ({}) reached; remaining files skipped",
+                        config.max_files_per_scan
+                    ));
+                    return;
+                }
+                files_visited += 1;
+                process_file_entry(
+                    config,
+                    detector,
+                    &path,
+                    canonical_root,
+                    now,
+                    chunk,
+                    tx,
+                    stats,
+                );
             }
         }
+
+        // Push subdirectories in reverse sorted order so stack pop visits them in sorted order.
+        for subdir in subdirs_to_visit.into_iter().rev() {
+            stack.push((subdir, depth + 1));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_file_entry(
+    config: &DropFolderConfig,
+    detector: &dyn PlaceholderDetector,
+    path: &Path,
+    canonical_root: &Path,
+    now: DateTime<Utc>,
+    chunk: &mut Vec<IngestItem>,
+    tx: &mpsc::Sender<Vec<IngestItem>>,
+    stats: &mut IngestStats,
+) {
+    // 1. Check `symlink_metadata` and placeholder BEFORE calling `fs::canonicalize` or opening.
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            stats
+                .errors
+                .push(format!("metadata error for '{}': {err}", path.display()));
+            return;
+        }
+    };
+
+    if detector.is_placeholder(path, &meta) {
+        stats.items_skipped_placeholder += 1;
+        return;
     }
 
-    fn process_entry(
-        &self,
-        path: &Path,
-        canonical_root: &Path,
-        now: DateTime<Utc>,
-        items: &mut Vec<IngestItem>,
-        stats: &mut IngestStats,
-    ) {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
+    // 2. Symlink-escape check BEFORE opening or reading any bytes.
+    let canonical_path = match fs::canonicalize(path) {
+        Ok(p) if p.starts_with(canonical_root) => p,
+        _ => {
+            stats
+                .errors
+                .push(ConnectorError::SymlinkEscape(path.to_path_buf()).to_string());
+            return;
+        }
+    };
+
+    let rel_path = canonical_path
+        .strip_prefix(canonical_root)
+        .unwrap_or(&canonical_path);
+
+    if is_ignored_path(rel_path) {
+        return;
+    }
+
+    let target_meta = if meta.file_type().is_symlink() {
+        match fs::metadata(&canonical_path) {
+            Ok(m) => {
+                if detector.is_placeholder(&canonical_path, &m) {
+                    stats.items_skipped_placeholder += 1;
+                    return;
+                }
+                m
+            }
             Err(err) => {
                 stats
                     .errors
                     .push(format!("metadata error for '{}': {err}", path.display()));
                 return;
             }
-        };
+        }
+    } else {
+        meta
+    };
 
-        // 1. Symlink-escape check BEFORE opening or reading any bytes.
-        let canonical_path = match fs::canonicalize(path) {
-            Ok(p) if p.starts_with(canonical_root) => p,
-            _ => {
-                stats
-                    .errors
-                    .push(ConnectorError::SymlinkEscape(path.to_path_buf()).to_string());
-                return;
+    if !target_meta.is_file() {
+        return;
+    }
+
+    // 3. Only parse supported extensions (.md, .txt, .csv).
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let Some(ext) = ext else {
+        return;
+    };
+    if !matches!(ext.as_str(), "md" | "txt" | "csv") {
+        return;
+    }
+
+    // 4. Hard per-file size cap checked on metadata AND enforced via `File::take(max + 1)`.
+    if target_meta.len() > config.max_file_bytes {
+        stats.errors.push(
+            ConnectorError::FileTooLarge {
+                path: path.to_path_buf(),
+                size: target_meta.len(),
+                max_bytes: config.max_file_bytes,
             }
-        };
+            .to_string(),
+        );
+        return;
+    }
 
-        let rel_path = canonical_path
-            .strip_prefix(canonical_root)
-            .unwrap_or(&canonical_path);
-
-        if is_ignored_path(rel_path) {
+    let bytes = match read_file_bounded(&canonical_path, config.max_file_bytes) {
+        Ok(b) => b,
+        Err(err) => {
+            stats.errors.push(err.to_string());
             return;
         }
+    };
 
-        // 2. Placeholder check BEFORE opening or reading so cloud-only stubs never hydrate.
-        let target_meta = if meta.file_type().is_symlink() {
-            match fs::metadata(&canonical_path) {
-                Ok(m) => m,
-                Err(err) => {
-                    stats
-                        .errors
-                        .push(format!("metadata error for '{}': {err}", path.display()));
-                    return;
-                }
+    let rel_str = normalize_rel_path(rel_path);
+    let (domain, trust) = config.resolve_scope(rel_path);
+
+    match ext.as_str() {
+        "md" | "txt" => match String::from_utf8(bytes) {
+            Ok(text) => {
+                let parsed = parse_markdown_note(&text, path);
+                // Fail-closed: any external URL anywhere in frontmatter OR malformed/unclosed
+                // frontmatter monotonically taints the note `UntrustedExternal`.
+                let effective_trust = if parsed.has_external_source() {
+                    trust.combine(TrustTaint::UntrustedExternal)
+                } else {
+                    trust
+                };
+
+                let canonical_content = format!("{rel_str}\0{text}");
+                let dedup_key = compute_dedup_key(
+                    &config.source.slug,
+                    "drop_folder:memory",
+                    canonical_content.as_bytes(),
+                );
+                let entry = MemoryEntry {
+                    id: deterministic_uuid(&dedup_key),
+                    title: parsed.title,
+                    content: parsed.body,
+                    domain,
+                    trust: effective_trust,
+                    source_refs: vec![format!("drop_folder:{}:{}", config.source.slug, rel_str)],
+                    embedding: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                push_item_chunked(
+                    IngestItem::new(dedup_key, IngestRecord::Memory(entry)),
+                    chunk,
+                    tx,
+                );
             }
-        } else {
-            meta
-        };
-
-        if self.placeholder_detector.is_placeholder(path, &target_meta) {
-            stats.items_skipped_placeholder += 1;
-            return;
-        }
-
-        // 3. Only parse supported extensions (.md, .txt, .csv).
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
-        let Some(ext) = ext else {
-            return;
-        };
-        if !matches!(ext.as_str(), "md" | "txt" | "csv") {
-            return;
-        }
-
-        // 4. Hard per-file size cap BEFORE reading into RAM.
-        if target_meta.len() > self.config.max_file_bytes {
-            stats.errors.push(
-                ConnectorError::FileTooLarge {
-                    path: path.to_path_buf(),
-                    size: target_meta.len(),
-                    max_bytes: self.config.max_file_bytes,
-                }
-                .to_string(),
-            );
-            return;
-        }
-
-        let bytes = match fs::read(&canonical_path) {
-            Ok(b) => b,
             Err(err) => {
                 stats
                     .errors
-                    .push(format!("failed to read '{}': {err}", path.display()));
-                return;
+                    .push(format!("non-UTF-8 text file '{rel_str}': {err}"));
             }
-        };
-
-        // Re-check size after read in case the file grew concurrently.
-        if bytes.len() as u64 > self.config.max_file_bytes {
-            stats.errors.push(
-                ConnectorError::FileTooLarge {
-                    path: path.to_path_buf(),
-                    size: bytes.len() as u64,
-                    max_bytes: self.config.max_file_bytes,
+        },
+        "csv" => match String::from_utf8(bytes) {
+            Ok(text) => match parse_bank_csv(
+                &config.source.slug,
+                config.effective_default_account(),
+                &text,
+            ) {
+                Ok(parsed) => {
+                    stats.errors.extend(parsed.errors);
+                    for item in parsed.items {
+                        push_item_chunked(item, chunk, tx);
+                    }
                 }
-                .to_string(),
-            );
-            return;
-        }
-
-        let rel_str = normalize_rel_path(rel_path);
-        let (domain, trust) = self.config.resolve_scope(rel_path);
-
-        match ext.as_str() {
-            "md" | "txt" => match String::from_utf8(bytes) {
-                Ok(text) => {
-                    let parsed = parse_markdown_note(&text, path);
-                    // Web clippings (external HTTP(S) `source` in YAML frontmatter) are
-                    // monotonically tainted `UntrustedExternal`.
-                    let effective_trust = if parsed.has_external_source() {
-                        trust.combine(TrustTaint::UntrustedExternal)
-                    } else {
-                        trust
-                    };
-
-                    let canonical_content = format!("{rel_str}\0{text}");
-                    let dedup_key = compute_dedup_key(
-                        &self.config.source.slug,
-                        "drop_folder:memory",
-                        canonical_content.as_bytes(),
-                    );
-                    let entry = MemoryEntry {
-                        id: deterministic_uuid(&dedup_key),
-                        title: parsed.title,
-                        content: parsed.body,
-                        domain,
-                        trust: effective_trust,
-                        source_refs: vec![format!(
-                            "drop_folder:{}:{}",
-                            self.config.source.slug, rel_str
-                        )],
-                        embedding: None,
-                        created_at: now,
-                        updated_at: now,
-                    };
-                    items.push(IngestItem::new(dedup_key, IngestRecord::Memory(entry)));
-                }
-                Err(err) => {
-                    stats
-                        .errors
-                        .push(format!("non-UTF-8 text file '{}': {err}", rel_str));
-                }
+                Err(err) => stats
+                    .errors
+                    .push(format!("CSV parse error in '{rel_str}': {err}")),
             },
-            "csv" => match String::from_utf8(bytes) {
-                Ok(text) => match parse_bank_csv(&self.config.source.slug, &rel_str, &text) {
-                    Ok(csv_items) => items.extend(csv_items),
-                    Err(err) => stats
-                        .errors
-                        .push(format!("CSV parse error in '{}': {err}", rel_str)),
-                },
-                Err(err) => {
-                    stats
-                        .errors
-                        .push(format!("non-UTF-8 CSV file '{}': {err}", rel_str));
-                }
-            },
-            _ => {}
-        }
+            Err(err) => {
+                stats
+                    .errors
+                    .push(format!("non-UTF-8 CSV file '{rel_str}': {err}"));
+            }
+        },
+        _ => {}
     }
+}
+
+/// Reads at most `max_bytes + 1` bytes from `path` using `File::take`, preventing
+/// unbounded memory allocation if a file grows concurrently after `metadata()`.
+fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ConnectorError> {
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(ConnectorError::FileTooLarge {
+            path: path.to_path_buf(),
+            size: buf.len() as u64,
+            max_bytes,
+        });
+    }
+    Ok(buf)
 }
 
 fn normalize_rel_path(rel_path: &Path) -> String {
@@ -594,7 +968,7 @@ fn normalize_rel_path(rel_path: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic Markdown / Frontmatter Parser
+// Deterministic Markdown / Frontmatter Parser (Fail-Closed External Taint)
 // ---------------------------------------------------------------------------
 
 /// Parsed Markdown or plain-text note with optional YAML frontmatter metadata.
@@ -604,22 +978,18 @@ pub struct ParsedMarkdownNote {
     pub body: String,
     pub frontmatter: BTreeMap<String, String>,
     pub tags: Vec<String>,
+    /// True if `http://` or `https://` appeared anywhere in the raw YAML frontmatter block.
+    pub frontmatter_has_url: bool,
+    /// True if an opening `---` frontmatter fence was present without a closing fence.
+    pub frontmatter_malformed: bool,
 }
 
 impl ParsedMarkdownNote {
-    /// Returns `true` if frontmatter declares an external `source` / `url` starting with
-    /// `http://` or `https://` (indicating a web clipping that must be `UntrustedExternal`).
+    /// Fail-closed check: returns `true` if `http://` or `https://` appears anywhere
+    /// in the frontmatter block (case-insensitive) OR if frontmatter is malformed/unclosed.
     #[must_use]
-    pub fn has_external_source(&self) -> bool {
-        for key in ["source", "url", "source_url"] {
-            if let Some(val) = self.frontmatter.get(key) {
-                let lower = val.trim().to_ascii_lowercase();
-                if lower.starts_with("http://") || lower.starts_with("https://") {
-                    return true;
-                }
-            }
-        }
-        false
+    pub const fn has_external_source(&self) -> bool {
+        self.frontmatter_has_url || self.frontmatter_malformed
     }
 }
 
@@ -628,7 +998,8 @@ impl ParsedMarkdownNote {
 #[must_use]
 pub fn parse_markdown_note(raw: &str, path: &Path) -> ParsedMarkdownNote {
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let (frontmatter, tags, body) = extract_yaml_frontmatter(text);
+    let (frontmatter, tags, body, frontmatter_has_url, frontmatter_malformed) =
+        extract_yaml_frontmatter(text);
 
     let title = frontmatter
         .get("title")
@@ -647,20 +1018,37 @@ pub fn parse_markdown_note(raw: &str, path: &Path) -> ParsedMarkdownNote {
         body: body.trim().to_owned(),
         frontmatter,
         tags,
+        frontmatter_has_url,
+        frontmatter_malformed,
     }
 }
 
-fn extract_yaml_frontmatter(text: &str) -> (BTreeMap<String, String>, Vec<String>, &str) {
+fn extract_yaml_frontmatter(
+    text: &str,
+) -> (BTreeMap<String, String>, Vec<String>, &str, bool, bool) {
     let mut frontmatter = BTreeMap::new();
     let mut tags = Vec::new();
 
-    let Some(rest) = text
-        .strip_prefix("---\r\n")
-        .or_else(|| text.strip_prefix("---\n"))
-    else {
-        return (frontmatter, tags, text);
+    // Skip leading blank lines before checking for an opening `---` fence.
+    let mut scan_offset = 0usize;
+    let mut after_open_fence: Option<usize> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+        if trimmed.is_empty() {
+            scan_offset += line.len();
+            continue;
+        }
+        if trimmed == "---" {
+            after_open_fence = Some(scan_offset + line.len());
+        }
+        break;
+    }
+
+    let Some(yaml_start) = after_open_fence else {
+        return (frontmatter, tags, text, false, false);
     };
 
+    let rest = &text[yaml_start..];
     let mut offset = 0usize;
     let mut closing_end: Option<(usize, usize)> = None;
     for line in rest.split_inclusive('\n') {
@@ -673,13 +1061,18 @@ fn extract_yaml_frontmatter(text: &str) -> (BTreeMap<String, String>, Vec<String
     }
 
     let Some((yaml_end, body_start)) = closing_end else {
-        return (frontmatter, tags, text);
+        // Opening `---` without a closing fence: fail closed as malformed frontmatter!
+        let has_url = contains_http_scheme_case_insensitive(rest);
+        return (frontmatter, tags, text, has_url, true);
     };
 
     let yaml_block = &rest[..yaml_end];
     let body = &rest[body_start..];
-    let mut in_tags_list = false;
+    // Fail-closed URL check: any `http://` or `https://` anywhere in the raw YAML block
+    // (lists, folded scalars, quoted keys, arbitrary key names, etc.) taints the note.
+    let has_url = contains_http_scheme_case_insensitive(yaml_block);
 
+    let mut in_tags_list = false;
     for raw_line in yaml_block.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -697,7 +1090,7 @@ fn extract_yaml_frontmatter(text: &str) -> (BTreeMap<String, String>, Vec<String
         }
 
         if let Some((key, val)) = trimmed.split_once(':') {
-            let key_clean = key.trim().to_ascii_lowercase();
+            let key_clean = unquote_yaml(key).to_ascii_lowercase();
             let val_clean = val.trim();
             if key_clean == "tags" {
                 if val_clean.is_empty() {
@@ -723,7 +1116,12 @@ fn extract_yaml_frontmatter(text: &str) -> (BTreeMap<String, String>, Vec<String
         }
     }
 
-    (frontmatter, tags, body)
+    (frontmatter, tags, body, has_url, false)
+}
+
+fn contains_http_scheme_case_insensitive(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("http://") || lower.contains("https://")
 }
 
 fn unquote_yaml(raw: &str) -> String {
@@ -752,25 +1150,37 @@ fn extract_first_heading(body: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic Bank CSV Parser (`date,description,amount`)
+// Deterministic RFC 4180 Bank CSV Parser (`date,description,amount`)
 // ---------------------------------------------------------------------------
 
-/// Parses a simple bank CSV statement (`date,description,amount`, plus optional
-/// `account`, `currency`, `category`, `memo` columns) into idempotent
-/// `LedgerTransaction` `IngestItem`s pinned to `DomainTag::Finance` and
-/// `TrustTaint::UntrustedExternal`.
+/// Output of `parse_bank_csv`, separating valid parsed items from per-row errors.
+#[derive(Debug, Default)]
+pub struct CsvParseOutput {
+    pub items: Vec<IngestItem>,
+    pub errors: Vec<String>,
+}
+
+/// Parses a bank CSV statement (`date,description,amount`, plus optional
+/// `account`, `currency`, `category`, `memo` columns) using a full-document RFC 4180
+/// tokenizer (preserving newlines inside quoted fields and rejecting unterminated quotes).
+///
+/// Each `LedgerTransaction` is pinned to `DomainTag::Finance` + `TrustTaint::UntrustedExternal`
+/// and keyed deterministically on `(source_slug, date, normalized_description, amount_cents,
+/// currency, occurrence_index)` so prepending new rows to a newest-first bank export never
+/// duplicates previously ingested transactions.
 pub fn parse_bank_csv(
     source_slug: &str,
-    rel_path: &str,
+    default_account: &str,
     csv_text: &str,
-) -> Result<Vec<IngestItem>, ConnectorError> {
+) -> Result<CsvParseOutput, ConnectorError> {
     let text = csv_text.strip_prefix('\u{feff}').unwrap_or(csv_text);
-    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let records = parse_csv_records(text)?;
+    let mut iter = records.into_iter();
 
-    let Some(header_line) = lines.next() else {
-        return Ok(Vec::new());
+    let Some(header_row) = iter.next() else {
+        return Ok(CsvParseOutput::default());
     };
-    let headers: Vec<String> = parse_csv_row(header_line)
+    let headers: Vec<String> = header_row
         .into_iter()
         .map(|h| h.trim().to_ascii_lowercase())
         .collect();
@@ -778,7 +1188,9 @@ pub fn parse_bank_csv(
     let date_idx = headers
         .iter()
         .position(|h| matches!(h.as_str(), "date" | "posted_date" | "transaction_date"))
-        .ok_or_else(|| ConnectorError::ParseError("CSV missing required 'date' column".to_owned()))?;
+        .ok_or_else(|| {
+            ConnectorError::ParseError("CSV missing required 'date' column".to_owned())
+        })?;
     let desc_idx = headers
         .iter()
         .position(|h| matches!(h.as_str(), "description" | "merchant" | "payee"))
@@ -797,15 +1209,10 @@ pub fn parse_bank_csv(
     let category_idx = headers.iter().position(|h| h == "category");
     let memo_idx = headers.iter().position(|h| h == "memo" || h == "notes");
 
-    let default_account = Path::new(rel_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("csv_import")
-        .to_owned();
+    let mut output = CsvParseOutput::default();
+    let mut occurrence_counts: HashMap<(String, String, i64, String), usize> = HashMap::new();
 
-    let mut items = Vec::new();
-    for (row_idx, line) in lines.enumerate() {
-        let cols = parse_csv_row(line);
+    for (row_num, cols) in iter.enumerate() {
         let date_raw = cols.get(date_idx).map(String::as_str).unwrap_or("").trim();
         let desc_raw = cols.get(desc_idx).map(String::as_str).unwrap_or("").trim();
         let amount_raw = cols
@@ -818,14 +1225,31 @@ pub fn parse_bank_csv(
             continue;
         }
 
-        let transacted_at: DateTime<Utc> = parse_flexible_timestamp(date_raw)?;
-        let amount_cents = parse_amount_cents(amount_raw)?;
+        let transacted_at: DateTime<Utc> = match parse_flexible_timestamp(date_raw) {
+            Ok(ts) => ts,
+            Err(err) => {
+                output
+                    .errors
+                    .push(format!("CSV row {} invalid date: {err}", row_num + 2));
+                continue;
+            }
+        };
+        let amount_cents = match parse_amount_cents(amount_raw) {
+            Ok(cents) => cents,
+            Err(err) => {
+                output
+                    .errors
+                    .push(format!("CSV row {} invalid amount: {err}", row_num + 2));
+                continue;
+            }
+        };
+
         let account = account_idx
             .and_then(|i| cols.get(i))
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| default_account.clone());
+            .unwrap_or_else(|| default_account.to_owned());
         let currency = currency_idx
             .and_then(|i| cols.get(i))
             .map(|s| s.trim().to_ascii_uppercase())
@@ -840,9 +1264,23 @@ pub fn parse_bank_csv(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
+        let normalized_desc: String = desc_raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let date_iso = transacted_at.to_rfc3339();
+        let occ_key = (
+            date_iso.clone(),
+            normalized_desc.clone(),
+            amount_cents,
+            currency.clone(),
+        );
+        let occ = occurrence_counts.entry(occ_key).or_insert(0);
+        let occurrence_idx = *occ;
+        *occ += 1;
+
         let canonical = format!(
-            "{rel_path}\0{row_idx}\0{}\0{account}\0{desc_raw}\0{amount_cents}\0{currency}",
-            transacted_at.to_rfc3339()
+            "{date_iso}\0{normalized_desc}\0{amount_cents}\0{currency}\0{occurrence_idx}"
         );
         let dedup_key = compute_dedup_key(
             source_slug,
@@ -853,62 +1291,124 @@ pub fn parse_bank_csv(
         let tx = LedgerTransaction {
             id: deterministic_uuid(&dedup_key),
             account,
-            merchant: desc_raw.to_owned(),
+            merchant: normalized_desc,
             amount_cents,
             currency,
             category,
             memo,
             transacted_at,
-            // Bank CSV rows are always DomainTag::Finance + UntrustedExternal
-            // (merchant/memo strings are external attacker-controllable text).
+            // Bank CSV rows are always DomainTag::Finance + UntrustedExternal.
             domain: DomainTag::Finance,
             trust: TrustTaint::UntrustedExternal,
         };
-        items.push(IngestItem::new(
+        output.items.push(IngestItem::new(
             dedup_key,
             IngestRecord::LedgerTransaction(tx),
         ));
     }
 
-    Ok(items)
+    Ok(output)
 }
 
-/// Parses a single RFC-4180 CSV line supporting quoted fields and `""` escapes.
-fn parse_csv_row(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
+/// Full-document RFC 4180 CSV tokenizer.
+///
+/// Properly handles multi-line quoted fields (never splits on raw newlines before parsing
+/// quotes), unescapes `""` inside quoted fields, and rejects unterminated quotes or
+/// stray characters after a closing quote.
+pub fn parse_csv_records(text: &str) -> Result<Vec<Vec<String>>, ConnectorError> {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut current_row: Vec<String> = Vec::new();
+    let mut current_field = String::new();
     let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+    let mut field_was_quoted = false;
+    let mut chars = text.chars().peekable();
 
     while let Some(ch) = chars.next() {
         if in_quotes {
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    current.push('"');
+                    current_field.push('"');
                 } else {
                     in_quotes = false;
+                    // After a closing quote, the next character must be `,`, `\r`, `\n`, or EOF.
+                    if let Some(&next) = chars.peek() {
+                        if !matches!(next, ',' | '\r' | '\n') {
+                            return Err(ConnectorError::ParseError(format!(
+                                "unexpected character '{next}' after closing CSV quote"
+                            )));
+                        }
+                    }
                 }
             } else {
-                current.push(ch);
+                current_field.push(ch);
             }
         } else {
             match ch {
                 ',' => {
-                    fields.push(std::mem::take(&mut current));
+                    current_row.push(std::mem::take(&mut current_field));
+                    field_was_quoted = false;
                 }
-                '"' if current.is_empty() => {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    current_row.push(std::mem::take(&mut current_field));
+                    if !is_blank_csv_row(&current_row, field_was_quoted) {
+                        records.push(std::mem::take(&mut current_row));
+                    } else {
+                        current_row.clear();
+                    }
+                    field_was_quoted = false;
+                }
+                '\n' => {
+                    current_row.push(std::mem::take(&mut current_field));
+                    if !is_blank_csv_row(&current_row, field_was_quoted) {
+                        records.push(std::mem::take(&mut current_row));
+                    } else {
+                        current_row.clear();
+                    }
+                    field_was_quoted = false;
+                }
+                '"' if current_field.is_empty() && !field_was_quoted => {
                     in_quotes = true;
+                    field_was_quoted = true;
                 }
-                other => current.push(other),
+                '"' => {
+                    return Err(ConnectorError::ParseError(
+                        "unexpected quote character inside unquoted CSV field".to_owned(),
+                    ));
+                }
+                other => current_field.push(other),
             }
         }
     }
-    fields.push(current);
-    fields
+
+    if in_quotes {
+        return Err(ConnectorError::ParseError(
+            "unterminated quoted CSV field".to_owned(),
+        ));
+    }
+
+    if !current_row.is_empty() || !current_field.is_empty() || field_was_quoted {
+        current_row.push(current_field);
+        if !is_blank_csv_row(&current_row, field_was_quoted) {
+            records.push(current_row);
+        }
+    }
+
+    Ok(records)
+}
+
+fn is_blank_csv_row(row: &[String], last_field_quoted: bool) -> bool {
+    row.len() == 1 && row[0].trim().is_empty() && !last_field_quoted
 }
 
 /// Parses a currency amount string into exact integer cents without floating-point rounding.
+///
+/// Supports `$1,234.56`, `-84.25`, `$-5.00`, `-$5.00`, `(12.34)`, `(-5.00)`, `($5.00)`,
+/// and `+50`. Strictly validates thousands-comma grouping and rejects > 2 decimal digits,
+/// European comma decimals (`1.234,56`, `12,34`), or bare `.`.
 pub(crate) fn parse_amount_cents(raw: &str) -> Result<i64, ConnectorError> {
     let mut s = raw.trim();
     if s.is_empty() {
@@ -920,54 +1420,97 @@ pub(crate) fn parse_amount_cents(raw: &str) -> Result<i64, ConnectorError> {
         negative = true;
         s = s[1..s.len() - 1].trim();
     }
+
+    // Allow currency symbol either before or after the sign (e.g. `$-5.00` or `-$5.00`).
+    s = strip_leading_currency_symbol(s);
     if let Some(rest) = s.strip_prefix('-') {
-        negative = !negative;
+        // Accounting parens plus leading `-` (e.g. `(-5.00)`) stays negative, never flips positive.
+        negative = true;
         s = rest.trim();
     } else if let Some(rest) = s.strip_prefix('+') {
+        if negative {
+            return Err(ConnectorError::ParseError(format!(
+                "conflicting signs in amount: '{raw}'"
+            )));
+        }
         s = rest.trim();
     }
+    s = strip_leading_currency_symbol(s);
 
-    let cleaned: String = s
-        .chars()
-        .filter(|&c| !matches!(c, '$' | '€' | '£' | ',' | ' '))
-        .collect();
-
-    if cleaned.is_empty() {
+    if s.is_empty() {
         return Err(ConnectorError::ParseError(format!(
             "invalid amount: '{raw}'"
         )));
     }
 
-    let (whole_str, frac_str) = match cleaned.split_once('.') {
+    // Reject multiple decimal points.
+    if s.matches('.').count() > 1 {
+        return Err(ConnectorError::ParseError(format!(
+            "invalid amount: '{raw}'"
+        )));
+    }
+
+    let (whole_raw, frac_raw) = match s.split_once('.') {
         Some((w, f)) => (w, f),
-        None => (cleaned.as_str(), ""),
+        None => (s, ""),
     };
 
-    if (!whole_str.is_empty() && !whole_str.bytes().all(|b| b.is_ascii_digit()))
-        || !frac_str.bytes().all(|b| b.is_ascii_digit())
-    {
+    if whole_raw.is_empty() && frac_raw.is_empty() {
         return Err(ConnectorError::ParseError(format!(
             "invalid amount: '{raw}'"
         )));
     }
 
-    let whole: i64 = if whole_str.is_empty() {
+    // Fractional part must be 0..=2 ASCII digits (no commas, no silent truncation of 1.999).
+    if frac_raw.len() > 2 || !frac_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConnectorError::ParseError(format!(
+            "invalid decimal fraction in amount: '{raw}'"
+        )));
+    }
+
+    // Validate whole-dollar part and strict thousands-comma grouping if commas are present.
+    let whole_digits = if whole_raw.contains(',') {
+        let groups: Vec<&str> = whole_raw.split(',').collect();
+        if groups.len() < 2
+            || groups[0].is_empty()
+            || groups[0].len() > 3
+            || !groups[0].bytes().all(|b| b.is_ascii_digit())
+            || groups[1..]
+                .iter()
+                .any(|g| g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(ConnectorError::ParseError(format!(
+                "invalid comma grouping in amount: '{raw}'"
+            )));
+        }
+        groups.concat()
+    } else {
+        if !whole_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ConnectorError::ParseError(format!(
+                "invalid amount: '{raw}'"
+            )));
+        }
+        whole_raw.to_owned()
+    };
+
+    let whole: i64 = if whole_digits.is_empty() {
         0
     } else {
-        whole_str
+        whole_digits
             .parse::<i64>()
             .map_err(|_| ConnectorError::ParseError(format!("amount overflow: '{raw}'")))?
     };
 
-    let frac_cents: i64 = match frac_str.len() {
+    let frac_cents: i64 = match frac_raw.len() {
         0 => 0,
         1 => {
-            let d = frac_str.as_bytes()[0] - b'0';
+            let d = frac_raw.as_bytes()[0] - b'0';
             i64::from(d) * 10
         }
-        _ => frac_str[..2]
+        2 => frac_raw
             .parse::<i64>()
             .map_err(|_| ConnectorError::ParseError(format!("invalid fraction: '{raw}'")))?,
+        _ => unreachable!(),
     };
 
     let total = whole
@@ -982,6 +1525,16 @@ pub(crate) fn parse_amount_cents(raw: &str) -> Result<i64, ConnectorError> {
     } else {
         Ok(total)
     }
+}
+
+fn strip_leading_currency_symbol(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix('€'))
+        .or_else(|| trimmed.strip_prefix('£'))
+        .map(str::trim_start)
+        .unwrap_or(trimmed)
 }
 
 #[cfg(test)]
@@ -1007,12 +1560,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_amount_cents_handles_common_bank_formats() {
+    fn parse_amount_cents_handles_valid_and_rejects_malformed() {
         assert_eq!(parse_amount_cents("-84.25").unwrap(), -8425);
         assert_eq!(parse_amount_cents("$1,234.56").unwrap(), 123_456);
         assert_eq!(parse_amount_cents("(12.34)").unwrap(), -1234);
+        assert_eq!(parse_amount_cents("(-5.00)").unwrap(), -500);
+        assert_eq!(parse_amount_cents("$-5.00").unwrap(), -500);
+        assert_eq!(parse_amount_cents("-$5.00").unwrap(), -500);
         assert_eq!(parse_amount_cents("+50").unwrap(), 5000);
         assert_eq!(parse_amount_cents("9.5").unwrap(), 950);
+
+        // Must reject ambiguous/malformed inputs
+        assert!(parse_amount_cents("1.234,56").is_err());
+        assert!(parse_amount_cents("12,34").is_err());
+        assert!(parse_amount_cents(".").is_err());
+        assert!(parse_amount_cents("1.999").is_err());
         assert!(parse_amount_cents("not-a-number").is_err());
     }
 }

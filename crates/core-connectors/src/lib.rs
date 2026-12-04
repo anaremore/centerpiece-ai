@@ -11,8 +11,10 @@ pub mod ingest;
 pub mod webhook;
 
 pub use drop_folder::{
-    is_ignored_path, parse_bank_csv, parse_markdown_note, DropFolderConfig, DropFolderWatcher,
+    is_ignored_path, normalize_subfolder_prefix, parse_bank_csv, parse_csv_records,
+    parse_markdown_note, CsvParseOutput, DropFolderConfig, DropFolderWatcher,
     OsPlaceholderDetector, ParsedMarkdownNote, PlaceholderDetector, SubfolderRule,
+    DEFAULT_MAX_FILES_PER_SCAN, DEFAULT_MAX_WALK_DEPTH,
 };
 pub use error::ConnectorError;
 pub use ingest::{
@@ -20,5 +22,6 @@ pub use ingest::{
     IngestSourceConfig, IngestStats, IngestStore, DEFAULT_MAX_PAYLOAD_BYTES,
 };
 pub use webhook::{
-    extract_bearer_token, WebhookIngestEngine, WebhookPreset, WebhookSourceConfig, WebhookTokenHash,
+    extract_bearer_token, WebhookIngestEngine, WebhookPreset, WebhookSourceConfig,
+    WebhookTokenHash, MAX_WEBHOOK_ITEMS, MIN_WEBHOOK_TOKEN_LEN,
 };

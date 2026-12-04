@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
-use core_types::{DomainTag, HealthMetric, RawCapture, TrustTaint};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Utc};
+use core_types::{
+    DomainTag, HealthMetric, RawCapture, TrustTaint, MAX_SCHEDULER_YEAR, MIN_SCHEDULER_YEAR,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -18,6 +20,12 @@ use crate::ingest::{
 /// Default TTL for webhook-ingested `RawCapture` rows (7 days).
 pub const DEFAULT_RAW_CAPTURE_TTL_HOURS: u32 = 168;
 
+/// Minimum required plaintext webhook token length in bytes (256 bits of ASCII / high-entropy token).
+pub const MIN_WEBHOOK_TOKEN_LEN: usize = 32;
+
+/// Hard cap on the number of items a single webhook delivery may produce.
+pub const MAX_WEBHOOK_ITEMS: usize = 10_000;
+
 /// SHA-256 digest of a scoped per-source webhook token.
 ///
 /// Plaintext tokens are never stored; verification uses constant-time comparison
@@ -26,12 +34,15 @@ pub const DEFAULT_RAW_CAPTURE_TTL_HOURS: u32 = 168;
 pub struct WebhookTokenHash([u8; 32]);
 
 impl WebhookTokenHash {
-    /// Hashes a plaintext token with SHA-256. Rejects empty or whitespace-only tokens.
+    /// Hashes a plaintext token with SHA-256.
+    ///
+    /// Rejects empty, whitespace-padded, or weak tokens shorter than
+    /// `MIN_WEBHOOK_TOKEN_LEN` (32 bytes).
     pub fn from_plaintext(token: &str) -> Result<Self, ConnectorError> {
-        if token.trim().is_empty() {
-            return Err(ConnectorError::InvalidConfig(
-                "webhook token must not be empty".to_owned(),
-            ));
+        if token.trim().len() != token.len() || token.len() < MIN_WEBHOOK_TOKEN_LEN {
+            return Err(ConnectorError::InvalidConfig(format!(
+                "webhook token must be at least {MIN_WEBHOOK_TOKEN_LEN} bytes with no leading/trailing whitespace"
+            )));
         }
         Ok(Self(sha256_bytes(token.as_bytes())))
     }
@@ -111,11 +122,13 @@ pub struct WebhookSourceConfig {
     pub preset: WebhookPreset,
     pub token_hash: WebhookTokenHash,
     pub max_payload_bytes: usize,
+    pub max_items: usize,
     pub raw_capture_ttl_hours: u32,
 }
 
 impl WebhookSourceConfig {
-    /// Creates a new webhook source config with the default 8 MiB payload cap and 7-day capture TTL.
+    /// Creates a new webhook source config with the default 8 MiB payload cap,
+    /// 10,000-item cap, and 7-day capture TTL.
     pub fn new(
         source: IngestSourceConfig,
         preset: WebhookPreset,
@@ -127,6 +140,7 @@ impl WebhookSourceConfig {
             preset,
             token_hash,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+            max_items: MAX_WEBHOOK_ITEMS,
             raw_capture_ttl_hours: DEFAULT_RAW_CAPTURE_TTL_HOURS,
         })
     }
@@ -134,6 +148,12 @@ impl WebhookSourceConfig {
     #[must_use]
     pub const fn with_max_payload_bytes(mut self, max_payload_bytes: usize) -> Self {
         self.max_payload_bytes = max_payload_bytes;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_items(mut self, max_items: usize) -> Self {
+        self.max_items = max_items;
         self
     }
 
@@ -167,6 +187,11 @@ impl<S: IngestStore> WebhookIngestEngine<S> {
                 "max_payload_bytes must be > 0".to_owned(),
             ));
         }
+        if config.max_items == 0 || config.max_items > MAX_WEBHOOK_ITEMS {
+            return Err(ConnectorError::InvalidConfig(format!(
+                "max_items must be in 1..={MAX_WEBHOOK_ITEMS}"
+            )));
+        }
         self.sources.insert(config.source.slug.clone(), config);
         Ok(())
     }
@@ -183,7 +208,8 @@ impl<S: IngestStore> WebhookIngestEngine<S> {
     }
 
     /// Verifies the scoped token in constant time, enforces the payload size cap, parses
-    /// `raw_body` with server-pinned `DomainTag` and `TrustTaint`, and persists idempotently.
+    /// `raw_body` with server-pinned `DomainTag` and `TrustTaint::UntrustedExternal`, and
+    /// persists idempotently.
     pub async fn ingest(
         &self,
         slug: &str,
@@ -228,17 +254,33 @@ impl<S: IngestStore> WebhookIngestEngine<S> {
 }
 
 /// Parses a webhook payload according to `config.preset`, strictly enforcing server-pinned
-/// `DomainTag` and `TrustTaint` (caller-supplied `domain`/`trust` JSON fields are ignored).
+/// `DomainTag` and `TrustTaint::UntrustedExternal` (caller-supplied `domain`/`trust` JSON
+/// fields are ignored, and all webhook inputs are monotonically tainted `UntrustedExternal`).
 pub fn parse_webhook_payload(
     config: &WebhookSourceConfig,
     raw_body: &[u8],
     now: DateTime<Utc>,
 ) -> Result<IngestBatch, ConnectorError> {
+    validate_timestamp_bounds(now)?;
     match config.preset {
         WebhookPreset::GenericNote => parse_generic_note(config, raw_body, now),
         WebhookPreset::HealthExport => parse_health_export(config, raw_body, now),
         WebhookPreset::HomeAssistantEvent => parse_home_assistant_event(config, raw_body, now),
     }
+}
+
+/// Computes `expires_at` from receipt time (`now`) using checked arithmetic and
+/// validates the resulting timestamp stays within `1970..=9999`.
+fn compute_expires_at(
+    now: DateTime<Utc>,
+    ttl_hours: u32,
+) -> Result<DateTime<Utc>, ConnectorError> {
+    let ttl = Duration::hours(i64::from(ttl_hours));
+    let expires_at = now
+        .checked_add_signed(ttl)
+        .ok_or_else(|| ConnectorError::ParseError("TTL calculation overflowed".to_owned()))?;
+    validate_timestamp_bounds(expires_at)?;
+    Ok(expires_at)
 }
 
 // ---------------------------------------------------------------------------
@@ -276,9 +318,15 @@ fn parse_generic_note(
         None => None,
     };
     let captured_at = parsed_ts.unwrap_or(now);
-    let expires_at = captured_at + Duration::hours(i64::from(config.raw_capture_ttl_hours));
+    // Compute expiry from receipt time (`now`), never from caller-controlled `captured_at`.
+    let expires_at = compute_expires_at(now, config.raw_capture_ttl_hours)?;
 
-    let content = match payload.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let content = match payload
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(title) => format!("# {title}\n\n{text}"),
         None => text.to_owned(),
     };
@@ -288,7 +336,12 @@ fn parse_generic_note(
         "preset".to_owned(),
         serde_json::Value::String("generic_note".to_owned()),
     );
-    if let Some(title) = payload.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(title) = payload
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         metadata.insert(
             "title".to_owned(),
             serde_json::Value::String(title.to_owned()),
@@ -327,9 +380,9 @@ fn parse_generic_note(
         id: deterministic_uuid(&dedup_key),
         source: format!("webhook:{}", config.source.slug),
         content,
-        // Strictly server-pinned domain and trust: payload cannot override.
+        // Strictly server-pinned domain; every webhook preset is monotonically UntrustedExternal.
         domain: config.source.domain,
-        trust: config.source.trust,
+        trust: config.source.trust.combine(TrustTaint::UntrustedExternal),
         metadata_json,
         captured_at,
         expires_at,
@@ -420,8 +473,18 @@ fn parse_health_export(
         ));
     }
 
+    let max_items = config.max_items.min(MAX_WEBHOOK_ITEMS);
+    let total_points = all_metrics
+        .iter()
+        .fold(0usize, |acc, m| acc.saturating_add(m.data.len()));
+    if total_points > max_items {
+        return Err(ConnectorError::ParseError(format!(
+            "HealthExport payload contains {total_points} metric points, exceeding cap of {max_items}"
+        )));
+    }
+
     let source_label = format!("webhook:{}", config.source.slug);
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(total_points);
 
     for metric in all_metrics {
         let metric_type = normalize_metric_name(&metric.name);
@@ -464,9 +527,9 @@ fn parse_health_export(
                 unit: unit.clone(),
                 source: source_label.clone(),
                 recorded_at,
-                // HealthExport always pins DomainTag::Health (LocalOnly by default).
+                // HealthExport always pins DomainTag::Health and UntrustedExternal.
                 domain: DomainTag::Health,
-                trust: config.source.trust,
+                trust: config.source.trust.combine(TrustTaint::UntrustedExternal),
             };
             items.push(IngestItem::new(dedup_key, IngestRecord::HealthMetric(row)));
         }
@@ -528,7 +591,8 @@ fn parse_home_assistant_event(
         None => None,
     };
     let captured_at = parsed_ts.unwrap_or(now);
-    let expires_at = captured_at + Duration::hours(i64::from(config.raw_capture_ttl_hours));
+    // Compute expiry from receipt time (`now`), never from caller-controlled `changed_at`.
+    let expires_at = compute_expires_at(now, config.raw_capture_ttl_hours)?;
 
     let content = format!("{entity_id}: {state}");
 
@@ -583,35 +647,45 @@ fn parse_home_assistant_event(
 }
 
 // ---------------------------------------------------------------------------
-// Timestamp parsing helper
+// Timestamp parsing & bounds validation
 // ---------------------------------------------------------------------------
+
+pub(crate) fn validate_timestamp_bounds(dt: DateTime<Utc>) -> Result<DateTime<Utc>, ConnectorError> {
+    let year = dt.year();
+    if !(MIN_SCHEDULER_YEAR..=MAX_SCHEDULER_YEAR).contains(&year) {
+        return Err(ConnectorError::ParseError(format!(
+            "timestamp year {year} out of supported range {MIN_SCHEDULER_YEAR}..={MAX_SCHEDULER_YEAR}"
+        )));
+    }
+    Ok(dt)
+}
 
 pub(crate) fn parse_flexible_timestamp(raw: &str) -> Result<DateTime<Utc>, ConnectorError> {
     let s = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(dt.with_timezone(&Utc));
+        return validate_timestamp_bounds(dt.with_timezone(&Utc));
     }
     // Health Auto Export format: "2026-01-15 08:00:00 -0600" or "2026-01-15 08:00:00 +0000"
     if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z") {
-        return Ok(dt.with_timezone(&Utc));
+        return validate_timestamp_bounds(dt.with_timezone(&Utc));
     }
     if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f %z") {
-        return Ok(dt.with_timezone(&Utc));
+        return validate_timestamp_bounds(dt.with_timezone(&Utc));
     }
     if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return Ok(ndt.and_utc());
+        return validate_timestamp_bounds(ndt.and_utc());
     }
     if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Ok(ndt.and_utc());
+        return validate_timestamp_bounds(ndt.and_utc());
     }
     if let Ok(nd) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
-            return Ok(ndt.and_utc());
+            return validate_timestamp_bounds(ndt.and_utc());
         }
     }
     if let Ok(nd) = NaiveDate::parse_from_str(s, "%m/%d/%Y") {
         if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
-            return Ok(ndt.and_utc());
+            return validate_timestamp_bounds(ndt.and_utc());
         }
     }
     Err(ConnectorError::ParseError(format!(
