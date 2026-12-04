@@ -196,6 +196,19 @@ impl<S: IngestStore> WebhookIngestEngine<S> {
         Ok(())
     }
 
+    /// Whether `presented_token` may deliver to `slug`. The answer, and the work done for it, are
+    /// the same for an unknown slug, a disabled source and a wrong token, so a caller without a
+    /// valid token cannot find out which sources exist.
+    #[must_use]
+    pub fn authorize(&self, slug: &str, presented_token: &str) -> bool {
+        const NOBODY: WebhookTokenHash = WebhookTokenHash([0; 32]);
+        let source = self.sources.get(slug).filter(|s| s.source.enabled);
+        let is_match = source
+            .map_or(&NOBODY, |s| &s.token_hash)
+            .verify(presented_token);
+        is_match && source.is_some()
+    }
+
     /// Verifies the scoped bearer token from an `Authorization` header and ingests `raw_body`.
     pub async fn ingest_with_auth_header(
         &self,

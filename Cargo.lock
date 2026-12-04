@@ -412,10 +412,14 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 name = "core-api"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64ct",
  "chrono",
+ "core-connectors",
  "core-e2ee",
+ "core-heartbeat",
+ "core-mcp",
  "core-router",
  "core-store",
  "core-types",
@@ -704,7 +708,9 @@ dependencies = [
  "base64ct",
  "clap",
  "core-api",
+ "core-connectors",
  "core-e2ee",
+ "core-mcp",
  "core-router",
  "core-store",
  "core-types",

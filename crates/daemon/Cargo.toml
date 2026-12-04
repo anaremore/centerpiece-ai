@@ -22,6 +22,8 @@ axum.workspace = true
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
 clap.workspace = true
 core-api = { path = "../core-api" }
+core-connectors = { path = "../core-connectors" }
+core-mcp = { path = "../core-mcp" }
 core-router = { path = "../core-router" }
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }

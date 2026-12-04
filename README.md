@@ -40,7 +40,32 @@ cargo run --release -p daemon -- serve --local-relay
 
 The daemon prints its address and the file that holds the access token for the web app. Add
 `--features sqlcipher` for page-level database encryption; production builds must have it.
-`serve --help` and `check-config` cover the rest. For UI work, run `npm run dev` in `apps/web` next to the daemon.
+`serve --help` and `check-config` cover the rest.
+
+Everything else is optional and set up in `config.toml`. Secrets stay in files of their own:
+
+```toml
+[daemon]
+cloud_cli_provider = "auto"        # or claude, codex, gemini: uses your signed-in CLI, no API key
+
+[[daemon.webhooks]]                # POST /api/v1/ingest/share with the token in this file
+slug = "share"
+preset = "generic_note"            # or health_export, home_assistant_event
+token_file = "/path/to/share.token"
+
+[[daemon.drop_folders]]            # read-only
+slug = "vault"
+path = "/path/to/notes"
+
+[[daemon.mcp_servers]]
+id = "home"
+domain = "smart_home"
+program = "/path/to/server"
+keeps_data_local = true            # leave out if it talks to a cloud service
+tool_effects = { read_state = "read_only" }   # all others need your approval
+```
+
+ For UI work, run `npm run dev` in `apps/web` next to the daemon.
 
 ---
 

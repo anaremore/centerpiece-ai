@@ -242,7 +242,7 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 18] = [
+const PRIVATE_ROUTES: [(Method, &str); 27] = [
     (Method::GET, "/api/v1/pulse"),
     (Method::GET, "/api/v1/threads"),
     (Method::POST, "/api/v1/threads"),
@@ -255,6 +255,15 @@ const PRIVATE_ROUTES: [(Method, &str); 18] = [
     (Method::POST, "/api/v1/memory"),
     (Method::GET, "/api/v1/privacy/policy"),
     (Method::PUT, "/api/v1/privacy/policy"),
+    (Method::POST, "/api/v1/privacy/strict-local"),
+    (Method::GET, "/api/v1/schedules"),
+    (Method::POST, "/api/v1/schedules"),
+    (Method::DELETE, "/api/v1/schedules/x"),
+    (Method::GET, "/api/v1/schedules/x/runs"),
+    (Method::GET, "/api/v1/approvals"),
+    (Method::POST, "/api/v1/approvals/x/decide"),
+    (Method::POST, "/api/v1/approvals/x/execute"),
+    (Method::GET, "/api/v1/mcp/tools"),
     (Method::GET, "/api/v1/audit"),
     (Method::GET, "/api/v1/devices"),
     (Method::POST, "/api/v1/devices/pair/qr"),

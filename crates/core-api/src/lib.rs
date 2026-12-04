@@ -2,30 +2,45 @@
 //!
 //! Every request must carry a `Host` this daemon answers to, which defeats DNS rebinding. Every
 //! `/api/*` request must also be same-origin, and all but `/api/v1/health` and `/api/v1/brand` need
-//! the bearer token. See [`AccessPolicy`].
+//! the bearer token. See [`AccessPolicy`]. Only webhook deliveries are different: they need the token of
+//! their own source.
 //!
 //! Paired devices reach the same API through [`RelayClient`], authenticated by their end-to-end
 //! encrypted session instead. See [`rpc`].
 #![forbid(unsafe_code)]
 
+mod approvals;
 mod assets;
 mod auth;
 mod chat;
 mod consent;
 mod devices;
 mod error;
+mod ingest;
+mod jobs;
 mod records;
 mod relay;
 pub mod rpc;
+mod schedules;
+mod tools;
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicI64, Ordering},
+    Arc,
+};
 
 use axum::{
     extract::DefaultBodyLimit,
     middleware,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Router,
 };
+use chrono::{Duration, Utc};
+use core_connectors::{IngestSink, WebhookIngestEngine, DEFAULT_MAX_PAYLOAD_BYTES};
+use core_heartbeat::{
+    Consolidator, ConsolidatorConfig, HeartbeatEngine, RuleRegistry, SchedulerEngine,
+};
+use core_mcp::McpHost;
 use core_router::ModelRouter;
 use core_store::SqliteStore;
 use core_types::CloudConsentGrant;
@@ -35,7 +50,7 @@ pub use assets::CONTENT_SECURITY_POLICY;
 pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
 pub use consent::CONSENT_TTL_SECS;
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
-pub use records::load_policy;
+pub use records::{initial_policy, load_policy};
 pub use relay::RelayClient;
 
 use consent::ConsentStore;
@@ -43,6 +58,10 @@ use error::ApiError;
 
 /// Largest accepted request body.
 const MAX_BODY_BYTES: usize = 256 * 1024;
+/// Largest accepted webhook delivery. Health exports are big.
+const MAX_INGEST_BYTES: usize = DEFAULT_MAX_PAYLOAD_BYTES;
+/// Without a chat message for this long, the machine counts as idle.
+const IDLE_AFTER: Duration = Duration::minutes(10);
 
 /// Everything the handlers share.
 #[derive(Clone)]
@@ -55,6 +74,13 @@ pub struct AppState {
     consents: Arc<ConsentStore>,
     /// Keeps the stored and the live privacy policy in the same order.
     policy_write: Arc<Mutex<()>>,
+    mcp: McpHost,
+    webhooks: Arc<WebhookIngestEngine<SqliteStore>>,
+    heartbeat: Arc<HeartbeatEngine>,
+    consolidator: Arc<Consolidator>,
+    scheduler: Arc<SchedulerEngine>,
+    /// Unix time of the last chat message, or of the start.
+    last_active: Arc<AtomicI64>,
 }
 
 impl AppState {
@@ -66,6 +92,25 @@ impl AppState {
         access: AccessPolicy,
         cloud_model: Option<String>,
     ) -> Self {
+        let mcp = McpHost::new(Arc::clone(&store));
+        let heartbeat = Arc::new(HeartbeatEngine::with_store(
+            Arc::clone(&store),
+            RuleRegistry::with_builtin_defaults(),
+            None,
+        ));
+        let consolidator = Arc::new(Consolidator::with_store(
+            Arc::clone(&store),
+            ConsolidatorConfig::default(),
+        ));
+        let runner = jobs::JobRunner {
+            store: Arc::clone(&store),
+            router: Arc::clone(&router),
+            mcp: mcp.clone(),
+            heartbeat: Arc::clone(&heartbeat),
+            consolidator: Arc::clone(&consolidator),
+        };
+        let scheduler = SchedulerEngine::with_store(Arc::clone(&store), Arc::new(runner));
+        let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
         Self {
             store,
             router,
@@ -74,7 +119,49 @@ impl AppState {
             cloud_model,
             consents: Arc::default(),
             policy_write: Arc::default(),
+            mcp,
+            webhooks: Arc::new(WebhookIngestEngine::new(sink)),
+            heartbeat,
+            consolidator,
+            scheduler: Arc::new(scheduler),
+            last_active: Arc::new(AtomicI64::new(Utc::now().timestamp())),
         }
+    }
+
+    /// Accepts deliveries for the sources registered with `webhooks`. There are none otherwise.
+    #[must_use]
+    pub fn with_webhooks(mut self, webhooks: WebhookIngestEngine<SqliteStore>) -> Self {
+        self.webhooks = Arc::new(webhooks);
+        self
+    }
+
+    /// The host to register MCP servers with.
+    pub fn mcp(&self) -> &McpHost {
+        &self.mcp
+    }
+
+    /// To be ticked by the daemon, like [`Self::scheduler`].
+    pub fn heartbeat(&self) -> &HeartbeatEngine {
+        &self.heartbeat
+    }
+
+    pub fn consolidator(&self) -> &Consolidator {
+        &self.consolidator
+    }
+
+    pub fn scheduler(&self) -> &SchedulerEngine {
+        &self.scheduler
+    }
+
+    /// Whether heavy maintenance would disturb nobody. Only knows about chats with this daemon.
+    pub fn is_idle(&self) -> bool {
+        let last_active = self.last_active.load(Ordering::Relaxed);
+        Utc::now().timestamp() - last_active >= IDLE_AFTER.num_seconds()
+    }
+
+    fn touch(&self) {
+        self.last_active
+            .store(Utc::now().timestamp(), Ordering::Relaxed);
     }
 }
 
@@ -98,6 +185,13 @@ fn user_routes() -> Router<AppState> {
             get(records::search_memory).post(records::create_memory),
         )
         .route("/privacy/policy", get(records::get_policy))
+        .route("/privacy/strict-local", post(records::tighten_policy))
+        .route("/approvals", get(approvals::list))
+        .route("/approvals/:id/decide", post(approvals::decide))
+        .route("/approvals/:id/execute", post(approvals::execute))
+        .route("/mcp/tools", get(approvals::list_tools))
+        .route("/schedules", get(schedules::list))
+        .route("/schedules/:id/runs", get(schedules::runs))
         .route("/audit", get(records::list_audit))
         .route("/devices", get(devices::list))
         .route("/devices/:id/revoke", post(devices::revoke))
@@ -107,8 +201,9 @@ fn user_routes() -> Router<AppState> {
 /// The API as paired devices see it, to be served only inside their encrypted sessions.
 ///
 /// It has no web app, and lacks what a stolen phone could use to do harm that outlasts its revocation:
-/// starting a pairing, which would admit another device, and changing the privacy policy, which would
-/// open local data to the cloud.
+/// starting a pairing, which would admit another device, loosening the privacy policy, which would open
+/// local data to the cloud, and creating schedules, which would go on running. Webhooks have tokens of
+/// their own and no use for a device's session.
 fn remote_app(state: AppState) -> Router {
     let api = user_routes()
         .route("/health", get(records::health))
@@ -126,6 +221,8 @@ pub fn app(state: AppState) -> Router {
         .route("/devices/pair/qr", post(devices::pair_qr))
         .route("/devices/pair/pin", post(devices::pair_pin))
         .route("/privacy/policy", put(records::put_policy))
+        .route("/schedules", post(schedules::save))
+        .route("/schedules/:id", delete(schedules::delete))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
         .layer(middleware::from_fn_with_state(
@@ -141,10 +238,16 @@ pub fn app(state: AppState) -> Router {
             state.clone(),
             auth::require_same_origin,
         ));
+    // Apart from the others, because the senders are no browsers and have tokens of their own. See
+    // `ingest`.
+    let webhooks = Router::new()
+        .route("/api/v1/ingest/:source_slug", post(ingest::receive))
+        .layer(DefaultBodyLimit::max(MAX_INGEST_BYTES));
     Router::new()
         .nest("/api", api)
         .fallback(assets::serve)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .merge(webhooks)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_known_host,

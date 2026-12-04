@@ -31,6 +31,9 @@ pub struct WeakToken;
 ///    ports on this machine are only same-*site* and are refused as well.
 /// 3. The bearer token matches (`/api/*` except health and brand). It is never a cookie, so a browser
 ///    does not attach it on its own.
+///
+/// Webhook deliveries (`/api/v1/ingest/*`) pass the first check only, and then need the token of their
+/// own source, which is good for nothing else.
 pub struct AccessPolicy {
     token_digest: [u8; 32],
     hosts: Vec<String>,
@@ -102,6 +105,8 @@ pub struct RemoteDevice(pub Uuid);
 pub enum Actor {
     LocalUser,
     Device(Uuid),
+    /// A setting in the configuration file, applied when the daemon starts.
+    ConfigFile,
 }
 
 impl fmt::Display for Actor {
@@ -109,6 +114,7 @@ impl fmt::Display for Actor {
         match self {
             Self::LocalUser => f.write_str("local-user"),
             Self::Device(id) => write!(f, "device:{id}"),
+            Self::ConfigFile => f.write_str("config-file"),
         }
     }
 }
@@ -166,15 +172,20 @@ pub async fn require_bearer(
     request: Request,
     next: Next,
 ) -> Response {
-    let token = single(request.headers(), &header::AUTHORIZATION)
-        .ok()
-        .flatten()
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token);
-    if token.is_some_and(|token| state.access.accepts_token(token)) {
+    if bearer_token(request.headers()).is_some_and(|token| state.access.accepts_token(token)) {
         return next.run(request).await;
     }
+    unauthorized()
+}
+
+pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = single(headers, &header::AUTHORIZATION)
+        .ok()??
+        .split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
+}
+
+pub fn unauthorized() -> Response {
     let mut response = ApiError::new(
         StatusCode::UNAUTHORIZED,
         "unauthorized",

@@ -7,11 +7,12 @@ use core_store::{
     SecretVaultStore, SqliteStore, StoreResult, TaskFilter, TaskStore, ThreadStore,
 };
 use core_types::{
-    AuditEvent, BrandInfo, ChatThread, DomainPolicy, DomainTag, MemoryEntry, PrivacyPolicy,
+    AppConfig, AuditEvent, BrandInfo, ChatThread, DomainPolicy, DomainTag, MemoryEntry, PrivacyPolicy, PrivacyPreset,
     TaskItem, TaskStatus, TrustTaint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -45,11 +46,11 @@ pub fn audit_event(
     }
 }
 
-fn clamp(limit: Option<usize>) -> usize {
+pub fn clamp(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
-fn valid_title(raw: &str) -> Result<String, ApiError> {
+pub fn valid_title(raw: &str) -> Result<String, ApiError> {
     let title = raw.trim();
     if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
         return Err(ApiError::invalid(format!(
@@ -84,7 +85,7 @@ pub async fn pulse(State(state): State<AppState>) -> Result<impl IntoResponse, A
 
 #[derive(Deserialize)]
 pub struct Limit {
-    limit: Option<usize>,
+    pub limit: Option<usize>,
 }
 
 pub async fn list_threads(
@@ -313,6 +314,44 @@ pub async fn load_policy(store: &SqliteStore) -> StoreResult<Option<PrivacyPolic
     }
 }
 
+/// The policy to start with: the saved one, or else the one from the configuration file.
+///
+/// `preset = "strict_local"` in the file also tightens a saved policy, for good. No other preset
+/// changes a saved policy, because that could loosen it.
+pub async fn initial_policy(store: &SqliteStore, config: &AppConfig) -> StoreResult<PrivacyPolicy> {
+    let Some(saved) = load_policy(store).await? else {
+        return Ok(config.privacy.clone());
+    };
+    match config.preset {
+        Some(PrivacyPreset::StrictLocal) => {
+            let strict = saved.tightened_to_strict_local();
+            if strict != saved {
+                warn!("the configuration file asks for strict_local; tightening the saved privacy policy");
+                save_policy(store, &strict).await?;
+                let event = audit_event(
+                    Actor::ConfigFile,
+                    "privacy_policy",
+                    "tightened",
+                    json!(strict),
+                );
+                store.append_audit_event(&event).await?;
+            }
+            Ok(strict)
+        }
+        Some(preset) if !saved.matches_preset(preset) => {
+            info!(?preset, "the saved privacy policy differs from the preset in the configuration file and stays in effect");
+            Ok(saved)
+        }
+        _ => Ok(saved),
+    }
+}
+
+async fn save_policy(store: &SqliteStore, policy: &PrivacyPolicy) -> StoreResult<()> {
+    store
+        .put_secret(POLICY_KEY, &serde_json::to_vec(policy)?)
+        .await
+}
+
 pub async fn get_policy(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.router.policy().await)
 }
@@ -337,10 +376,28 @@ pub async fn put_policy(
     }
     to_completion(async move {
         let _ordered = state.policy_write.lock().await;
-        let json = serde_json::to_vec(&policy).map_err(ApiError::internal)?;
-        state.store.put_secret(POLICY_KEY, &json).await?;
+        save_policy(&state.store, &policy).await?;
         state.router.update_policy(policy.clone()).await;
         let event = audit_event(actor, "privacy_policy", "updated", json!(policy));
+        state.store.append_audit_event(&event).await?;
+        Ok(Json(policy))
+    })
+    .await
+}
+
+/// Makes the policy at least as strict as the `strict_local` preset. Unlike [`put_policy`] this is also
+/// for devices: whoever holds one can only close things with it.
+pub async fn tighten_policy(
+    State(state): State<AppState>,
+    actor: Actor,
+) -> Result<impl IntoResponse, ApiError> {
+    to_completion(async move {
+        let _ordered = state.policy_write.lock().await;
+        let policy = state.router.policy().await.tightened_to_strict_local();
+        // First, so that it is in effect even if it cannot be saved.
+        state.router.update_policy(policy.clone()).await;
+        save_policy(&state.store, &policy).await?;
+        let event = audit_event(actor, "privacy_policy", "tightened", json!(policy));
         state.store.append_audit_event(&event).await?;
         Ok(Json(policy))
     })
