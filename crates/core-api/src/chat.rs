@@ -261,8 +261,11 @@ fn router_error(err: &RouterError) -> Event {
         RouterError::CloudNotConfigured => "cloud_not_configured",
         RouterError::ThreadNotFound(_) => "not_found",
         RouterError::InvalidLocalEndpoint { .. }
-        | RouterError::CloudPassthroughModelRejected { .. } => "model_misconfigured",
-        RouterError::Http(_) | RouterError::ProviderStream(_) => "model_unavailable",
+        | RouterError::CloudPassthroughModelRejected { .. }
+        | RouterError::InvalidCliConfig(_) => "model_misconfigured",
+        RouterError::Http(_)
+        | RouterError::ProviderStream(_)
+        | RouterError::SubscriptionCli(_) => "model_unavailable",
         RouterError::ConsentRequired { .. }
         | RouterError::Store(_)
         | RouterError::Serialization(_) => {

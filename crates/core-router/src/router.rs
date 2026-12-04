@@ -16,14 +16,15 @@ use serde_json::json;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
+use crate::cloud::{CloudDispatcher, HttpCloudDispatcher};
 use crate::config::{
-    validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag, LocalPriority,
-    ResponseFormat, RouteTarget, RouterConfig, ToolDefinition,
+    validate_local_endpoint, validate_local_model_tag, LocalPriority, ResponseFormat, RouteTarget,
+    RouterConfig, ToolDefinition,
 };
 use crate::error::{RouterError, RouterResult};
 use crate::prompt::{build_three_zone_prompt, BuildPromptParams, RetrievedContext};
 use crate::providers::{
-    dispatch_cloud, dispatch_local, ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics,
+    dispatch_local, ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics,
 };
 
 /// Server-authoritative clock abstraction for consent grant expiry and audit timestamps.
@@ -285,7 +286,7 @@ pub struct ModelRouter {
     audit: Arc<dyn AuditStore>,
     clock: Arc<dyn Clock>,
     local_http: reqwest::Client,
-    cloud_http: reqwest::Client,
+    cloud: Option<Arc<dyn CloudDispatcher>>,
     local_semaphore: Arc<Semaphore>,
     interactive_waiters: Arc<AtomicUsize>,
     interactive_notify: Arc<Notify>,
@@ -340,6 +341,10 @@ impl ModelRouter {
                 ))
             })?;
 
+        let cloud = config.cloud.clone().map(|cfg| {
+            Arc::new(HttpCloudDispatcher::new(cloud_http, cfg)) as Arc<dyn CloudDispatcher>
+        });
+
         let concurrency = config.local.max_concurrency.max(1);
 
         Ok(Self {
@@ -349,12 +354,24 @@ impl ModelRouter {
             audit,
             clock,
             local_http,
-            cloud_http,
+            cloud,
             local_semaphore: Arc::new(Semaphore::new(concurrency)),
             interactive_waiters: Arc::new(AtomicUsize::new(0)),
             interactive_notify: Arc::new(Notify::new()),
             thread_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Uses `dispatcher` as the cloud backend instead of the HTTP API-key provider in
+    /// `RouterConfig::cloud` (ADR-012: subscription CLIs first).
+    ///
+    /// The choice is fixed for the router's lifetime. A CLI failure is reported to the caller and
+    /// never silently retried over the API-key provider, because that would spend money the user
+    /// did not agree to.
+    #[must_use]
+    pub fn with_cloud_dispatcher(mut self, dispatcher: Arc<dyn CloudDispatcher>) -> Self {
+        self.cloud = Some(dispatcher);
+        self
     }
 
     /// Returns a snapshot of the live `PrivacyPolicy`.
@@ -442,7 +459,7 @@ impl ModelRouter {
                 .await
             }
             RouteTarget::ForceCloud | RouteTarget::Auto => {
-                let Some(cloud_cfg) = self.config.cloud.as_ref() else {
+                let Some(cloud) = self.cloud.as_ref() else {
                     if req.target == RouteTarget::ForceCloud {
                         self.record_audit(
                             request_id,
@@ -476,14 +493,28 @@ impl ModelRouter {
                         .await;
                 };
 
+                let cloud_info = cloud.info();
+                let cloud_tools: &[ToolDefinition] = if cloud_info.supports_tools {
+                    &req.tools
+                } else {
+                    if !req.tools.is_empty() {
+                        tracing::warn!(
+                            requested_tools = req.tools.len(),
+                            provider_kind = cloud_info.provider_kind,
+                            "cloud backend is text-only; not offering tools for this turn"
+                        );
+                    }
+                    &[]
+                };
+
                 // Build cloud PreparedRequest and wrap in TaintedContext BEFORE evaluation.
                 let cloud_prepared = build_three_zone_prompt(BuildPromptParams {
-                    model: cloud_cfg.model.clone(),
+                    model: cloud_info.model.clone(),
                     system_prompt: req.system_prompt.as_deref(),
                     history: &history,
                     retrieved_memories: &req.retrieved_memories,
                     user_message: &req.user_message,
-                    tools: &req.tools,
+                    tools: cloud_tools,
                     is_local: false,
                     response_format: req.response_format.clone(),
                     temperature: req.temperature,
@@ -496,8 +527,8 @@ impl ModelRouter {
                 let est_cost_usd = estimate_cost_usd(
                     est_input_tokens,
                     req.max_tokens.unwrap_or(1024) as usize,
-                    cloud_cfg.input_cost_per_million_usd,
-                    cloud_cfg.output_cost_per_million_usd,
+                    cloud_info.input_cost_per_million_usd,
+                    cloud_info.output_cost_per_million_usd,
                 );
 
                 let mut tainted =
@@ -513,8 +544,8 @@ impl ModelRouter {
                 // Compile-time privacy gate: ONLY `Ok(CloudCleared<PreparedRequest>)` can reach cloud.
                 match tainted.try_into_cloud_payload_at(&policy, req.consent_grant.as_ref(), now) {
                     Ok(cleared) => {
-                        // Validate cloud endpoint BEFORE persisting or making any network call.
-                        validate_cloud_endpoint(&cloud_cfg.base_url)?;
+                        // Validate the backend BEFORE persisting, spawning, or any network call.
+                        cloud.preflight()?;
 
                         // Persist user message and monotonic thread taint before releasing lock.
                         self.persist_user_turn(
@@ -537,8 +568,8 @@ impl ModelRouter {
                                     "request_id": request_id,
                                     "thread_id": req.thread_id,
                                     "backend": "cloud",
-                                    "provider_kind": cloud_cfg.kind,
-                                    "model": cloud_cfg.model,
+                                    "provider_kind": cloud_info.provider_kind,
+                                    "model": cloud_info.model,
                                     "est_input_tokens": est_input_tokens,
                                     "est_cost_usd": est_cost_usd,
                                     "consent_grant_id": req.consent_grant.as_ref().map(|g| g.grant_id),
@@ -548,16 +579,16 @@ impl ModelRouter {
                             )
                             .await?;
 
-                        // Release per-thread critical-section lock before streaming HTTP I/O.
+                        // Release per-thread critical-section lock before streaming I/O.
                         drop(thread_guard);
 
-                        let stream = dispatch_cloud(&self.cloud_http, cloud_cfg, cleared).await?;
+                        let stream = cloud.dispatch(cleared).await?;
                         Ok(RoutedStream {
                             decision: RoutingDecision {
                                 request_id,
                                 thread_id: req.thread_id,
                                 backend: SelectedBackend::Cloud,
-                                model: cloud_cfg.model.clone(),
+                                model: cloud_info.model,
                                 domains: merged_domains,
                                 trust: merged_trust,
                                 locked_local: force_local_locked,

@@ -46,6 +46,15 @@ pub enum RouterError {
     #[error("cloud provider is not configured")]
     CloudNotConfigured,
 
+    /// A subscription CLI backend was configured with an unsafe model or executable.
+    #[error("invalid subscription CLI configuration: {0}")]
+    InvalidCliConfig(String),
+
+    /// A subscription CLI is missing, not signed in, or failed. Carries only fixed wording and
+    /// exit codes: CLI output can echo the prompt, so it is never copied in here.
+    #[error("subscription CLI error: {0}")]
+    SubscriptionCli(String),
+
     /// Target chat thread was not found in `ThreadStore`.
     #[error("chat thread not found: {0}")]
     ThreadNotFound(Uuid),

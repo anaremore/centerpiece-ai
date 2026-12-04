@@ -73,7 +73,7 @@ File-based source of truth for active issues, risk tiers, and merge order.
 
 ### Issue #3b — Subscription CLI Cloud Drivers First (`core-router`)
 - **Risk Tier:** **A** (Outbound cloud boundary, child-process isolation, argument/prompt injection defense)
-- **Status:** `in-progress`
+- **Status:** `merged` (2 cross-provider Tier A approvals: Gemini Carbon `APPROVE_WITH_NOTES` + Claude Opus re-check `APPROVE_WITH_NOTES`; 302/302 workspace tests + clippy green — **`v0.2` CORE COMPLETE**)
 - **Scope:**
   - Add locked-down local subscription CLI cloud drivers (`claude`, `codex`, `gemini`) behind `CloudCleared<T>` (`ADR-012`), keeping existing HTTP API-key dispatchers as optional fallback.
   - Strictly argv-only `tokio::process::Command` (never shell), disabled tools/MCP/file/web flags, empty temp working directory, stripped sensitive env vars, stdin prompt delivery, bounded stdout/stderr + timeout, streaming line/chunk output, and availability probing (`--version`).

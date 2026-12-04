@@ -1,0 +1,736 @@
+//! Executable resolution, locked-down argv, child environment, and the scratch directory.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{fs, io};
+
+use serde_json::json;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+use super::SubscriptionCliProvider;
+use crate::error::{RouterError, RouterResult};
+
+/// Replaces the CLIs' own coding-agent system prompts where they allow it. Constant on purpose:
+/// application instructions travel over stdin with the rest of the prompt.
+const BACKEND_SYSTEM_PROMPT: &str = "You are a text-only assistant behind another application. You have no tools and cannot read files. Follow the instructions and conversation supplied in the user message.";
+
+/// Codex features that expose tools, run commands, or load user extensions. `--disable` rejects
+/// names it does not know, so a Codex version this list does not fit fails instead of running
+/// with tools on.
+const CODEX_DISABLED_FEATURES: &[&str] = &[
+    "shell_tool",
+    "unified_exec",
+    "shell_snapshot",
+    "view_image",
+    "image_generation",
+    "multi_agent",
+    "multi_agent_v2",
+    "goals",
+    "hooks",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "browser_use",
+    "browser_use_external",
+    "in_app_browser",
+    "computer_use",
+    "skill_search",
+    "tool_suggest",
+    "sleep_tool",
+];
+
+/// Codex settings that remove web search and instructions picked up from disk.
+const CODEX_CONFIG_OVERRIDES: &[&str] = &[
+    "web_search=\"disabled\"",
+    "project_doc_max_bytes=0",
+    "skills.include_instructions=false",
+    "skills.bundled.enabled=false",
+    "include_environment_context=false",
+    "include_permissions_instructions=false",
+];
+
+/// Describes the one model a Codex turn may use.
+///
+/// Codex ships metadata for each model it knows, and that metadata can add tools back regardless
+/// of `--disable`: a JavaScript `exec`, `apply_patch` and sub-agents. A catalog passed with
+/// `model_catalog_json` replaces the built-in one. Codex exits if it is missing or malformed.
+fn codex_model_catalog(model: &str) -> String {
+    json!({ "models": [{
+        "slug": model,
+        "display_name": model,
+        "description": null,
+        "base_instructions": BACKEND_SYSTEM_PROMPT,
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": 0,
+        "availability_nux": null,
+        "upgrade": null,
+        // Tools. Anything not listed here is absent, and so off.
+        "shell_type": "disabled",
+        "apply_patch_tool_type": null,
+        "tool_mode": "direct",
+        "experimental_supported_tools": [],
+        "supports_search_tool": false,
+        "supports_parallel_tool_calls": false,
+        // Leaves reasoning and verbosity at the server's defaults for the model.
+        "default_reasoning_level": null,
+        "supported_reasoning_levels": [],
+        "supports_reasoning_summaries": false,
+        "support_verbosity": false,
+        "default_verbosity": null,
+        // Only used to trim history, and a turn here is a single message of at most 1 MiB.
+        "context_window": 272_000,
+        "truncation_policy": { "mode": "bytes", "limit": 10_000 },
+    }] })
+    .to_string()
+}
+
+const GEMINI_DENY_ALL_POLICY: &str =
+    "[[rule]]\ntoolName = \"*\"\ndecision = \"deny\"\npriority = 999\n";
+
+const DROP_REMOVE_ATTEMPTS: u32 = 20;
+const DROP_REMOVE_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The only variables a CLI inherits: enough to start, and to find its own stored sign-in.
+/// Everything else the daemon holds (API keys, database keys, proxies, `NODE_OPTIONS`) stays out.
+const INHERITED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "USERPROFILE",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+];
+
+impl SubscriptionCliProvider {
+    /// Relocated sign-in directory, if the user moved it.
+    const fn config_dir_env(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Self::Codex => Some("CODEX_HOME"),
+            Self::Gemini => None,
+        }
+    }
+
+    #[cfg(windows)]
+    const fn npm_package(self) -> &'static str {
+        match self {
+            Self::Claude => "@anthropic-ai/claude-code",
+            Self::Codex => "@openai/codex",
+            Self::Gemini => "@google/gemini-cli",
+        }
+    }
+}
+
+/// A program that can be started directly, without a shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedProgram {
+    pub(super) program: PathBuf,
+    /// Script for `program` to run when the CLI is a Node script rather than a native binary.
+    pub(super) script: Option<PathBuf>,
+}
+
+/// Finds the CLI without relying on the OS search rules, so neither the working directory nor a
+/// relative `PATH` entry can supply it.
+pub(super) fn resolve(
+    provider: SubscriptionCliProvider,
+    executable: &Path,
+) -> RouterResult<ResolvedProgram> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    resolve_in(provider, executable, &path)
+}
+
+fn resolve_in(
+    provider: SubscriptionCliProvider,
+    executable: &Path,
+    path: &OsStr,
+) -> RouterResult<ResolvedProgram> {
+    let candidates: Vec<PathBuf> = if executable.is_absolute() {
+        vec![executable.to_path_buf()]
+    } else {
+        std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(executable))
+            .collect()
+    };
+    candidates
+        .iter()
+        .find_map(|candidate| resolve_candidate(provider, candidate, path))
+        .ok_or_else(|| {
+            RouterError::SubscriptionCli(format!(
+                "the {} CLI was not found, or cannot be started without a shell",
+                provider.default_executable()
+            ))
+        })
+}
+
+#[cfg(not(windows))]
+fn resolve_candidate(
+    _provider: SubscriptionCliProvider,
+    candidate: &Path,
+    _path: &OsStr,
+) -> Option<ResolvedProgram> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = fs::metadata(candidate).ok()?;
+    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then(|| ResolvedProgram {
+        program: candidate.to_path_buf(),
+        script: None,
+    })
+}
+
+/// Only `.exe` files are started directly. Windows runs `.cmd` and `.bat` files through `cmd.exe`,
+/// so for an npm install the `.cmd` file is used only to locate the package, and its script is
+/// run with `node.exe`.
+#[cfg(windows)]
+fn resolve_candidate(
+    provider: SubscriptionCliProvider,
+    candidate: &Path,
+    path: &OsStr,
+) -> Option<ResolvedProgram> {
+    let has_ext = |file: &Path, ext: &str| {
+        file.extension()
+            .is_some_and(|found| found.eq_ignore_ascii_case(ext))
+    };
+    let with_ext = |ext: &str| {
+        if has_ext(candidate, ext) {
+            return candidate.to_path_buf();
+        }
+        let mut name = candidate.as_os_str().to_owned();
+        name.push(".");
+        name.push(ext);
+        PathBuf::from(name)
+    };
+
+    let exe = with_ext("exe");
+    if exe.is_file() {
+        return Some(ResolvedProgram {
+            program: exe,
+            script: None,
+        });
+    }
+
+    let shim = with_ext("cmd");
+    if !shim.is_file() {
+        return None;
+    }
+    let dir = shim.parent()?;
+    let entry = npm_entry_point(
+        &dir.join("node_modules").join(provider.npm_package()),
+        provider.default_executable(),
+    )?;
+    if has_ext(&entry, "exe") {
+        return Some(ResolvedProgram {
+            program: entry,
+            script: None,
+        });
+    }
+    let node = std::iter::once(dir.to_path_buf())
+        .chain(std::env::split_paths(path).filter(|dir| dir.is_absolute()))
+        .map(|dir| dir.join("node.exe"))
+        .find(|node| node.is_file())?;
+    Some(ResolvedProgram {
+        program: node,
+        script: Some(entry),
+    })
+}
+
+/// Reads the package's declared `bin` entry, refusing one that points outside the package.
+#[cfg(windows)]
+fn npm_entry_point(package_dir: &Path, bin_name: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(package_dir.join("package.json")).ok()?).ok()?;
+    let bin = manifest.get("bin")?;
+    let relative = Path::new(bin.as_str().or_else(|| bin.get(bin_name)?.as_str())?);
+    let stays_inside = relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+    let entry = package_dir.join(relative);
+    (stays_inside && entry.is_file()).then_some(entry)
+}
+
+/// Builds the full argv. Nothing here depends on the prompt; `model` has been validated.
+pub(super) fn arguments(
+    provider: SubscriptionCliProvider,
+    model: Option<&str>,
+    scratch: &Scratch,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let mut push = |items: &[&str]| args.extend(items.iter().map(OsString::from));
+    match provider {
+        SubscriptionCliProvider::Claude => {
+            push(&["-p", "--tools", "", "--strict-mcp-config"]);
+            // Skips user hooks, CLAUDE.md and plugins, and confines file access to the empty cwd.
+            push(&["--setting-sources", "", "--restricted"]);
+            push(&["--disable-slash-commands", "--no-session-persistence"]);
+            push(&["--output-format", "stream-json", "--verbose"]);
+            push(&["--include-partial-messages"]);
+            push(&["--system-prompt", BACKEND_SYSTEM_PROMPT]);
+        }
+        SubscriptionCliProvider::Codex => {
+            push(&["exec", "--json", "--sandbox", "read-only"]);
+            push(&["--skip-git-repo-check", "--ephemeral"]);
+            push(&["--ignore-user-config", "--ignore-rules"]);
+            for feature in CODEX_DISABLED_FEATURES {
+                push(&["--disable", feature]);
+            }
+            for setting in CODEX_CONFIG_OVERRIDES {
+                push(&["-c", setting]);
+            }
+            // A JSON string is also a valid TOML string, which is what `-c` expects.
+            let catalog = json!(scratch.codex_catalog().to_string_lossy());
+            push(&["-c", &format!("model_catalog_json={catalog}")]);
+        }
+        SubscriptionCliProvider::Gemini => {
+            push(&["--output-format", "stream-json"]);
+            push(&["--approval-mode", "default"]);
+            push(&["--extensions", "none"]);
+            push(&["--allowed-mcp-server-names", "none"]);
+            // Gemini refuses to run headless in a folder it has not seen. This one is empty.
+            push(&["--skip-trust"]);
+        }
+    }
+    if let Some(model) = model {
+        push(&["--model", model]);
+    }
+    match provider {
+        SubscriptionCliProvider::Claude => {}
+        SubscriptionCliProvider::Codex => push(&["-"]),
+        SubscriptionCliProvider::Gemini => {
+            args.push("--admin-policy".into());
+            args.push(scratch.gemini_policy().into());
+        }
+    }
+    args
+}
+
+/// Builds the complete child environment from the parent's.
+pub(super) fn environment(
+    provider: SubscriptionCliProvider,
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
+    scratch: &Scratch,
+) -> Vec<(OsString, OsString)> {
+    let allowed = |name: &OsStr| {
+        INHERITED_ENV
+            .iter()
+            .copied()
+            .chain(provider.config_dir_env())
+            .any(|allowed| {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case(allowed)
+                } else {
+                    name == allowed
+                }
+            })
+    };
+    let mut env: Vec<(OsString, OsString)> = parent
+        .into_iter()
+        .filter(|(name, _)| allowed(name))
+        .collect();
+
+    let mut set = |name: &str, value: OsString| env.push((name.into(), value));
+    set("NO_COLOR", "1".into());
+    match provider {
+        SubscriptionCliProvider::Claude => {
+            // `claude` expands `@path` in a prompt even with every tool disabled.
+            set("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1".into());
+            set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into());
+        }
+        SubscriptionCliProvider::Codex => {}
+        SubscriptionCliProvider::Gemini => {
+            set("GEMINI_SYSTEM_MD", scratch.gemini_system_prompt().into());
+            // These override the user's settings, which may log prompts and replies.
+            set("GEMINI_TELEMETRY_ENABLED", "false".into());
+            set("GEMINI_TELEMETRY_LOG_PROMPTS", "false".into());
+        }
+    }
+    env
+}
+
+/// A private temporary directory holding the empty working directory for one CLI run.
+pub(super) struct Scratch {
+    root: TempDir,
+    /// Random name of the working directory. Gemini files its transcripts under this name.
+    work_name: String,
+    /// Gemini's state directory, where this run may leave a transcript.
+    gemini_state: Option<PathBuf>,
+}
+
+impl Scratch {
+    pub(super) fn create(
+        provider: SubscriptionCliProvider,
+        model: Option<&str>,
+    ) -> io::Result<Self> {
+        let is_gemini = provider == SubscriptionCliProvider::Gemini;
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let scratch = Self {
+            root: tempfile::Builder::new().prefix("cli-").tempdir()?,
+            work_name: Uuid::new_v4().simple().to_string(),
+            gemini_state: std::env::var_os(home)
+                .filter(|_| is_gemini)
+                .map(|home| Path::new(&home).join(".gemini")),
+        };
+        fs::create_dir(scratch.work_dir())?;
+        // These files go next to the working directory, which stays empty.
+        match provider {
+            SubscriptionCliProvider::Claude => {}
+            SubscriptionCliProvider::Codex => {
+                if let Some(model) = model {
+                    fs::write(scratch.codex_catalog(), codex_model_catalog(model))?;
+                }
+            }
+            SubscriptionCliProvider::Gemini => {
+                fs::write(scratch.gemini_policy(), GEMINI_DENY_ALL_POLICY)?;
+                fs::write(scratch.gemini_system_prompt(), BACKEND_SYSTEM_PROMPT)?;
+                // Gemini loads the first `.env` it finds in or above the working directory, and
+                // then in the home directory. It could set an API key or redirect the prompt to
+                // another server. An empty one here ends the search.
+                fs::write(scratch.root.path().join(".env"), "")?;
+            }
+        }
+        Ok(scratch)
+    }
+
+    pub(super) fn work_dir(&self) -> PathBuf {
+        self.root.path().join(&self.work_name)
+    }
+
+    fn codex_catalog(&self) -> PathBuf {
+        self.root.path().join("models.json")
+    }
+
+    fn gemini_policy(&self) -> PathBuf {
+        self.root.path().join("deny-all.toml")
+    }
+
+    fn gemini_system_prompt(&self) -> PathBuf {
+        self.root.path().join("system.md")
+    }
+
+    /// Removes everything the run left on disk. Returns `false` if something is still in use.
+    pub(super) fn try_remove(&self) -> bool {
+        let gone = |path: &Path| match fs::remove_dir_all(path) {
+            Ok(()) => true,
+            Err(err) => err.kind() == io::ErrorKind::NotFound,
+        };
+        let mut all_gone = gone(self.root.path());
+        // Gemini has no flag to keep a session off disk: it writes the full prompt in plain text
+        // to `~/.gemini/tmp/<cwd name>`. The name is our own random one, so nothing else matches.
+        if let Some(state) = &self.gemini_state {
+            for parent in ["tmp", "history"] {
+                all_gone &= gone(&state.join(parent).join(&self.work_name));
+            }
+        }
+        all_gone
+    }
+}
+
+/// Normally there is nothing left to do here. When the runtime is shut down in the middle of a
+/// turn, the CLI has only just been killed, and Windows keeps its directory in use for a moment.
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for _ in 0..DROP_REMOVE_ATTEMPTS {
+            if self.try_remove() {
+                return;
+            }
+            std::thread::sleep(DROP_REMOVE_INTERVAL);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [SubscriptionCliProvider; 3] = [
+        SubscriptionCliProvider::Claude,
+        SubscriptionCliProvider::Codex,
+        SubscriptionCliProvider::Gemini,
+    ];
+
+    fn args_for(provider: SubscriptionCliProvider, model: Option<&str>) -> Vec<String> {
+        let scratch = Scratch::create(provider, model).expect("scratch");
+        arguments(provider, model, &scratch)
+            .into_iter()
+            .map(|arg| arg.into_string().expect("utf-8 argument"))
+            .collect()
+    }
+
+    fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+        args.windows(2).any(|pair| pair == [flag, value])
+    }
+
+    fn has_all(args: &[String], flags: &[&str]) -> bool {
+        flags.iter().all(|flag| args.iter().any(|arg| arg == flag))
+    }
+
+    #[test]
+    fn every_provider_runs_headless_with_tools_off() {
+        let claude = args_for(SubscriptionCliProvider::Claude, Some("opus"));
+        assert_eq!(claude[0], "-p");
+        assert!(has_pair(&claude, "--tools", ""));
+        assert!(has_pair(&claude, "--setting-sources", ""));
+        assert!(has_pair(&claude, "--model", "opus"));
+        assert!(has_all(
+            &claude,
+            &[
+                "--strict-mcp-config",
+                "--restricted",
+                "--no-session-persistence",
+                "--disable-slash-commands",
+            ]
+        ));
+
+        let codex = args_for(SubscriptionCliProvider::Codex, Some("gpt-5.1"));
+        assert_eq!(codex[0], "exec");
+        assert_eq!(codex.last().map(String::as_str), Some("-"));
+        assert!(has_pair(&codex, "--sandbox", "read-only"));
+        assert!(has_pair(&codex, "--model", "gpt-5.1"));
+        // `--sandbox read-only` still lets shell commands read any file, so the shell must go too.
+        for feature in [
+            "shell_tool",
+            "unified_exec",
+            "view_image",
+            "hooks",
+            "multi_agent",
+            "multi_agent_v2",
+        ] {
+            assert!(has_pair(&codex, "--disable", feature), "missing {feature}");
+        }
+        assert!(has_all(
+            &codex,
+            &[
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--ignore-user-config"
+            ]
+        ));
+
+        let gemini = args_for(SubscriptionCliProvider::Gemini, Some("gemini-2.5-pro"));
+        assert!(has_pair(&gemini, "--approval-mode", "default"));
+        assert!(has_pair(&gemini, "--extensions", "none"));
+        assert!(has_pair(&gemini, "--allowed-mcp-server-names", "none"));
+        assert!(has_pair(&gemini, "--model", "gemini-2.5-pro"));
+        assert!(has_all(&gemini, &["--admin-policy"]));
+
+        for provider in ALL {
+            let args = args_for(provider, None);
+            assert!(!args.iter().any(|arg| arg == "--model"
+                || arg.contains("yolo")
+                || arg.contains("dangerously")));
+        }
+    }
+
+    #[test]
+    fn codex_gets_a_catalog_without_tools_for_exactly_its_model() {
+        let codex = SubscriptionCliProvider::Codex;
+        let scratch = Scratch::create(codex, Some("gpt-5.5")).expect("scratch");
+        let path = scratch.codex_catalog();
+        assert_eq!(path.parent(), scratch.work_dir().parent());
+
+        // The flag has to survive Codex's TOML parser, backslashes included.
+        let args = arguments(codex, Some("gpt-5.5"), &scratch);
+        let value = args
+            .iter()
+            .filter_map(|arg| arg.to_str()?.strip_prefix("model_catalog_json="))
+            .next()
+            .expect("catalog flag");
+        let value: String = serde_json::from_str(value).expect("quoted path");
+        assert_eq!(Path::new(&value), path);
+
+        let catalog: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).expect("catalog")).expect("catalog JSON");
+        let models = catalog["models"].as_array().expect("models");
+        assert_eq!(models.len(), 1);
+        let model = models[0].as_object().expect("model");
+        assert_eq!(model["slug"], "gpt-5.5");
+        assert_eq!(model["shell_type"], "disabled");
+        assert_eq!(model["apply_patch_tool_type"], json!(null));
+        assert_eq!(model["tool_mode"], "direct");
+        assert_eq!(model["experimental_supported_tools"], json!([]));
+        assert_eq!(model["supports_search_tool"], false);
+        assert!(!model.contains_key("multi_agent_version"));
+    }
+
+    #[test]
+    fn gemini_finds_an_empty_env_file_before_anyone_elses() {
+        let scratch = Scratch::create(SubscriptionCliProvider::Gemini, None).expect("scratch");
+        let guard = scratch.work_dir().parent().expect("root").join(".env");
+        assert_eq!(fs::read(guard).expect("guard file"), b"");
+        assert_eq!(
+            fs::read_dir(scratch.work_dir()).expect("work dir").count(),
+            0
+        );
+    }
+
+    #[test]
+    fn environment_is_an_allowlist() {
+        let parent = [
+            ("PATH", "/bin"),
+            ("HOME", "/home/u"),
+            ("CODEX_HOME", "/codex"),
+            ("CLAUDE_CONFIG_DIR", "/claude"),
+            ("OPENAI_API_KEY", "leak"),
+            ("ANTHROPIC_API_KEY", "leak"),
+            ("ANTHROPIC_BASE_URL", "leak"),
+            ("GH_TOKEN", "leak"),
+            ("DATABASE_URL", "leak"),
+            ("NODE_OPTIONS", "--require=leak"),
+            ("GEMINI_TELEMETRY_ENABLED", "leak"),
+            ("SOMETHING_UNRECOGNIZED", "leak"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+
+        for provider in ALL {
+            let scratch = Scratch::create(provider, None).expect("scratch");
+            let env = environment(provider, parent.clone(), &scratch);
+            assert!(!env
+                .iter()
+                .any(|(_, value)| value.to_string_lossy().contains("leak")));
+
+            let has = |name: &str| env.iter().any(|(found, _)| found == name);
+            let is_claude = provider == SubscriptionCliProvider::Claude;
+            assert!(has("PATH") && has("HOME"));
+            assert_eq!(
+                has("CODEX_HOME"),
+                provider == SubscriptionCliProvider::Codex
+            );
+            assert_eq!(has("CLAUDE_CONFIG_DIR"), is_claude);
+            assert_eq!(has("CLAUDE_CODE_DISABLE_ATTACHMENTS"), is_claude);
+            for name in ["GEMINI_TELEMETRY_ENABLED", "GEMINI_TELEMETRY_LOG_PROMPTS"] {
+                let is_off = env.iter().any(|(n, value)| n == name && value == "false");
+                assert_eq!(
+                    is_off,
+                    provider == SubscriptionCliProvider::Gemini,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn working_directory_is_empty_and_everything_is_removed() {
+        for provider in ALL {
+            let scratch = Scratch::create(provider, Some("m")).expect("scratch");
+            let work = scratch.work_dir();
+            assert_eq!(fs::read_dir(&work).expect("read work dir").count(), 0);
+            drop(scratch);
+            assert!(!work.parent().expect("scratch root").exists());
+        }
+    }
+
+    #[test]
+    fn gemini_transcripts_of_this_run_only_are_removed() {
+        let state = TempDir::new().expect("gemini state dir");
+        let mut scratch = Scratch::create(SubscriptionCliProvider::Gemini, None).expect("scratch");
+        scratch.gemini_state = Some(state.path().to_path_buf());
+
+        let ours = state.path().join("tmp").join(&scratch.work_name);
+        let theirs = state.path().join("tmp").join("my-project");
+        for dir in [&ours, &theirs] {
+            fs::create_dir_all(dir.join("chats")).expect("mkdir");
+            fs::write(dir.join("chats").join("session.jsonl"), "prompt").expect("write");
+        }
+        assert!(scratch.try_remove());
+        assert!(!ours.exists());
+        assert!(theirs.join("chats").join("session.jsonl").exists());
+    }
+
+    #[test]
+    fn relative_path_entries_never_supply_the_executable() {
+        // Unit tests run in the package root, so `src/../<name>` style lookups would succeed here
+        // if relative PATH entries were honored.
+        let dir = tempfile::Builder::new()
+            .prefix("relative-path-")
+            .tempdir_in(".")
+            .expect("tempdir in cwd");
+        let name = if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        };
+        let file = dir.path().join(name);
+        fs::write(&file, "").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let absolute = std::path::absolute(dir.path()).expect("absolute path");
+        let relative = Path::new(dir.path().file_name().expect("dir name"));
+
+        let lookup = |entry: &Path| {
+            resolve_in(
+                SubscriptionCliProvider::Claude,
+                Path::new("claude"),
+                entry.as_os_str(),
+            )
+        };
+        assert!(lookup(&absolute).is_ok());
+        assert!(lookup(relative).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_files_are_never_executed_but_npm_installs_resolve_to_node() {
+        let dir = TempDir::new().expect("tempdir");
+        for shim in ["codex.cmd", "codex.bat"] {
+            fs::write(dir.path().join(shim), "@echo off\r\n").expect("write shim");
+        }
+        let resolve = |name: &str| {
+            resolve_in(
+                SubscriptionCliProvider::Codex,
+                &dir.path().join(name),
+                OsStr::new(""),
+            )
+        };
+
+        // A lone batch file would need cmd.exe, so it is refused however it is spelled.
+        for name in ["codex", "codex.cmd", "codex.CMD", "codex.bat", "codex.bat."] {
+            assert!(resolve(name).is_err(), "{name} must not resolve");
+        }
+
+        let package = dir.path().join("node_modules").join("@openai/codex");
+        fs::create_dir_all(package.join("bin")).expect("mkdir");
+        fs::write(package.join("bin/codex.js"), "").expect("write script");
+        fs::write(dir.path().join("node.exe"), "").expect("write node");
+        fs::write(dir.path().join("outside.js"), "").expect("write outside");
+
+        let manifest = package.join("package.json");
+        fs::write(&manifest, r#"{"bin":{"codex":"bin/codex.js"}}"#).expect("write manifest");
+        let resolved = resolve("codex").expect("npm install resolves");
+        assert_eq!(resolved.program, dir.path().join("node.exe"));
+        assert_eq!(resolved.script, Some(package.join("bin/codex.js")));
+
+        fs::write(&manifest, r#"{"bin":{"codex":"../../../outside.js"}}"#).expect("write manifest");
+        assert!(resolve("codex").is_err());
+    }
+}
