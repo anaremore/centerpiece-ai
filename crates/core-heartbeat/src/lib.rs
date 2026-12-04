@@ -1,0 +1,28 @@
+//! Deterministic-first proactive heartbeat engine, 3-stage local memory consolidation,
+//! and privacy-gated `ntfy` push dispatcher (`core-heartbeat`).
+//!
+//! Architecture invariants:
+//! - Data-driven `Trigger -> Guard -> Insight` rule registry (`HeartbeatRule`) shared by
+//!   v0.2 system-seeded rules and future v0.5 user-built `AutomationSpec` blueprints.
+//! - Mandatory deduplication via `InsightStore::check_and_record_fingerprint` with cooldowns.
+//! - Local-only Stage-3 consolidation (`raw_captures` -> `memories` + `tasks`) with
+//!   monotonic `TrustTaint::UntrustedExternal` propagation.
+//! - Compile-time `TaintedContext` -> `CloudCleared` outbound push gate with automatic
+//!   redaction to `insight.redacted_summary` and immutable `AuditEvent` logging.
+
+pub mod consolidator;
+pub mod engine;
+pub mod error;
+pub mod push;
+pub mod rules;
+
+pub use consolidator::{
+    extract_action_phrases, ConsolidationReport, Consolidator, ConsolidatorConfig,
+};
+pub use engine::{HeartbeatEngine, HeartbeatTickReport};
+pub use error::{HeartbeatError, HeartbeatResult};
+pub use push::{validate_ntfy_endpoint, NtfyConfig, PushDispatchReport, PushDispatcher};
+pub use rules::{
+    HeartbeatRule, LowSleepRecoveryRule, OverdueTasksRule, RuleCandidate, RuleContext,
+    RuleRegistry, RuleSpec, RuleTrigger, SpendingAnomalyRule,
+};
