@@ -48,29 +48,59 @@ impl World {
 
     /// Runs QR pairing, passing each of the four messages through `tamper` with its index.
     fn qr(&mut self, mut tamper: impl FnMut(usize, &mut Vec<u8>)) -> Result<Established> {
-        let offer = QrOffer::issue(NOW, &mut self.rng);
+        let offer = QrOffer::issue(&self.registry, NOW, &mut self.rng);
         let (client, mut m1) =
             ClientHandshake::pair_qr(&self.invite(&offer), NOW, &mut self.rng).unwrap();
         tamper(1, &mut m1);
-        let (daemon, m2) = DaemonHandshake::pair_qr(&offer, &self.daemon, &m1, NOW, &mut self.rng)?;
+        let (daemon, m2) = DaemonHandshake::pair_qr(
+            &offer,
+            &self.registry,
+            &self.daemon,
+            &m1,
+            NOW,
+            &mut self.rng,
+        )?;
         self.complete(client, daemon, m2, tamper)
     }
 
     fn pin(&mut self, mut tamper: impl FnMut(usize, &mut Vec<u8>)) -> Result<Established> {
-        let mut offer = PinOffer::issue(NOW, &mut self.rng);
-        let code = offer.code().unwrap().clone();
-        let (client, mut m1) = ClientHandshake::pair_pin(offer.room(), &code, &mut self.rng);
+        let mut offer = PinOffer::issue(&self.registry, NOW, &mut self.rng);
+        let code = typed(&offer);
+        let (client, mut m1) =
+            ClientHandshake::pair_pin(&offer.rooms()[0], pin_of(&code), &mut self.rng);
         tamper(1, &mut m1);
-        let (daemon, m2) =
-            DaemonHandshake::pair_pin(&mut offer, &self.daemon, &m1, NOW, &mut self.rng)?;
+        let (daemon, m2) = answer_pin(
+            &mut offer,
+            &self.registry,
+            &self.daemon,
+            &m1,
+            NOW,
+            &mut self.rng,
+        )?;
         self.complete(client, daemon, m2, tamper)
     }
 
     fn reconnect(&mut self, paired: &PairedDaemon) -> Result<Established> {
+        self.reconnect_through(paired, untouched)
+    }
+
+    fn reconnect_through(
+        &mut self,
+        paired: &PairedDaemon,
+        mut tamper: impl FnMut(usize, &mut Vec<u8>),
+    ) -> Result<Established> {
         let room = paired.routing_secret.rooms(NOW)[0];
-        let (client, m1) = ClientHandshake::reconnect(paired, &room, &mut self.rng);
-        let (daemon, m2) = DaemonHandshake::reconnect(&room, &self.daemon, &m1, &mut self.rng)?;
-        self.complete(client, daemon, m2, |_, _| {})
+        let (client, mut m1) = ClientHandshake::reconnect(paired, &room, &mut self.rng);
+        tamper(1, &mut m1);
+        let (daemon, m2) = DaemonHandshake::reconnect(
+            &room,
+            &self.registry,
+            &self.daemon,
+            &m1,
+            NOW,
+            &mut self.rng,
+        )?;
+        self.complete(client, daemon, m2, tamper)
     }
 
     fn complete(
@@ -161,18 +191,21 @@ fn wire_format_is_frozen() {
     let mut qr = world.qr(&mut record).unwrap();
     world.device = Identity::generate(&mut world.rng);
     let mut pin = world.pin(&mut record).unwrap();
-    for established in [&mut qr, &mut pin] {
+    let mut again = world
+        .reconnect_through(pin.paired.as_ref().unwrap(), &mut record)
+        .unwrap();
+    for established in [&mut qr, &mut pin, &mut again] {
         record(5, &mut established.client.seal(b"hello", NOW).unwrap());
         record(6, &mut established.daemon.close(NOW).unwrap());
     }
     assert_eq!(
         lengths,
-        [1220, 1236, 116, 52, 1253, 1269, 116, 52, 49, 44, 49, 44]
+        [1220, 1236, 116, 52, 1253, 1269, 116, 52, 1220, 1236, 116, 20, 49, 44, 49, 44, 49, 44]
     );
     let digest: String = wire.finalize().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(
         digest,
-        "482326ec74a54af6fd4c919816c69db86385da4f323d1435380f37d3d7740cce"
+        "e7f78c25dccbc0ff8a51bbd9678f6338c4664e6aa556a3f0d844c334e7aad694"
     );
 }
 
@@ -231,11 +264,13 @@ fn unknown_version_or_suite_is_refused_not_negotiated() {
 #[test]
 fn qr_with_known_psk_still_pins_the_daemon_key() {
     let mut world = World::new(4);
-    let offer = QrOffer::issue(NOW, &mut world.rng);
+    let offer = QrOffer::issue(&world.registry, NOW, &mut world.rng);
     let invite = world.invite(&offer);
     let mallory = Identity::generate(&mut world.rng);
     let (client, m1) = ClientHandshake::pair_qr(&invite, NOW, &mut world.rng).unwrap();
-    let (_, m2) = DaemonHandshake::pair_qr(&offer, &mallory, &m1, NOW, &mut world.rng).unwrap();
+    let (_, m2) =
+        DaemonHandshake::pair_qr(&offer, &world.registry, &mallory, &m1, NOW, &mut world.rng)
+            .unwrap();
     assert_eq!(
         client.respond(&m2, &world.device).err(),
         Some(Error::AuthenticationFailed)
@@ -245,7 +280,7 @@ fn qr_with_known_psk_still_pins_the_daemon_key() {
 #[test]
 fn qr_without_psk_cannot_pair_and_does_not_burn_the_offer() {
     let mut world = World::new(5);
-    let offer = QrOffer::issue(NOW, &mut world.rng);
+    let offer = QrOffer::issue(&world.registry, NOW, &mut world.rng);
     let pk = world.daemon.public_key();
     let url = offer
         .url("https://app.example", "wss://relay.example", &pk)
@@ -256,8 +291,15 @@ fn qr_without_psk_cannot_pair_and_does_not_burn_the_offer() {
     let invite = QrInvite::parse(&forged, NOW).unwrap();
 
     let (client, m1) = ClientHandshake::pair_qr(&invite, NOW, &mut world.rng).unwrap();
-    let (daemon, m2) =
-        DaemonHandshake::pair_qr(&offer, &world.daemon, &m1, NOW, &mut world.rng).unwrap();
+    let (daemon, m2) = DaemonHandshake::pair_qr(
+        &offer,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
     assert!(client.respond(&m2, &world.device).is_err());
     let junk = [[1, 1, 3, 1].as_slice(), &[0; 112]].concat();
     let result = daemon.finish(&junk, &mut world.registry, NOW, &mut world.rng);
@@ -266,20 +308,34 @@ fn qr_without_psk_cannot_pair_and_does_not_burn_the_offer() {
 
     let (client, m1) =
         ClientHandshake::pair_qr(&world.invite(&offer), NOW, &mut world.rng).unwrap();
-    let (daemon, m2) =
-        DaemonHandshake::pair_qr(&offer, &world.daemon, &m1, NOW, &mut world.rng).unwrap();
+    let (daemon, m2) = DaemonHandshake::pair_qr(
+        &offer,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
     world.complete(client, daemon, m2, untouched).unwrap();
 }
 
 #[test]
 fn qr_offer_is_single_use_even_for_parallel_handshakes() {
     let mut world = World::new(6);
-    let offer = QrOffer::issue(NOW, &mut world.rng);
+    let offer = QrOffer::issue(&world.registry, NOW, &mut world.rng);
     let start = |world: &mut World| {
         let invite = world.invite(&offer);
         let (client, m1) = ClientHandshake::pair_qr(&invite, NOW, &mut world.rng).unwrap();
-        let (daemon, m2) =
-            DaemonHandshake::pair_qr(&offer, &world.daemon, &m1, NOW, &mut world.rng).unwrap();
+        let (daemon, m2) = DaemonHandshake::pair_qr(
+            &offer,
+            &world.registry,
+            &world.daemon,
+            &m1,
+            NOW,
+            &mut world.rng,
+        )
+        .unwrap();
         (client, daemon, m2)
     };
     let (c1, d1, m1) = start(&mut world);
@@ -292,47 +348,104 @@ fn qr_offer_is_single_use_even_for_parallel_handshakes() {
     assert_eq!(world.registry.records().count(), 1);
 
     let (_, hello) = ClientHandshake::pair_qr(&world.invite(&offer), NOW, &mut world.rng).unwrap();
-    let again = DaemonHandshake::pair_qr(&offer, &world.daemon, &hello, NOW, &mut world.rng);
+    let again = DaemonHandshake::pair_qr(
+        &offer,
+        &world.registry,
+        &world.daemon,
+        &hello,
+        NOW,
+        &mut world.rng,
+    );
     assert_eq!(again.err(), Some(Error::PairingConsumed));
 }
 
 #[test]
 fn offers_expire_at_the_start_and_at_the_end_of_a_handshake() {
     let mut world = World::new(7);
-    let qr = QrOffer::issue(NOW, &mut world.rng);
+    let qr = QrOffer::issue(&world.registry, NOW, &mut world.rng);
     let (client, m1) = ClientHandshake::pair_qr(&world.invite(&qr), NOW, &mut world.rng).unwrap();
     let rng = &mut world.rng;
-    let late = DaemonHandshake::pair_qr(&qr, &world.daemon, &m1, NOW + QR_TTL_SECS, rng);
+    let late = DaemonHandshake::pair_qr(
+        &qr,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW + QR_TTL_SECS,
+        rng,
+    );
     assert_eq!(late.err(), Some(Error::PairingExpired));
-    let (daemon, m2) =
-        DaemonHandshake::pair_qr(&qr, &world.daemon, &m1, NOW + QR_TTL_SECS - 1, rng).unwrap();
+    let (daemon, m2) = DaemonHandshake::pair_qr(
+        &qr,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW + QR_TTL_SECS - 1,
+        rng,
+    )
+    .unwrap();
     let (_, m3) = client.respond(&m2, &world.device).unwrap();
     let late = daemon.finish(&m3, &mut world.registry, NOW + QR_TTL_SECS, rng);
     assert_eq!(late.err(), Some(Error::PairingExpired));
 
-    let mut pin = PinOffer::issue(NOW, rng);
-    let code = pin.code().unwrap().clone();
-    let (_, m1) = ClientHandshake::pair_pin(pin.room(), &code, rng);
-    let late = DaemonHandshake::pair_pin(&mut pin, &world.daemon, &m1, NOW + PIN_TTL_SECS, rng);
+    let mut pin = PinOffer::issue(&world.registry, NOW, rng);
+    let code = typed(&pin);
+    let (_, m1) = ClientHandshake::pair_pin(&pin.rooms()[0], pin_of(&code), rng);
+    let late = answer_pin(
+        &mut pin,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW + PIN_TTL_SECS,
+        rng,
+    );
     assert_eq!(late.err(), Some(Error::PairingExpired));
-    assert!(pin.code().is_none());
+    assert!(pin.display_code().is_none());
     assert_eq!(world.registry.records().count(), 0);
 }
 
-fn wrong(code: &PinCode) -> PinCode {
-    let number: u32 = code.as_str().parse().unwrap();
+/// The daemon's answer to a hello received in the first of the offer's two rooms.
+fn answer_pin(
+    offer: &mut PinOffer,
+    registry: &DeviceRegistry,
+    daemon: &Identity,
+    hello: &[u8],
+    now: u64,
+    rng: &mut ChaCha20Rng,
+) -> Result<(DaemonHandshake, Vec<u8>)> {
+    let room = offer.rooms()[0];
+    DaemonHandshake::pair_pin(offer, &room, registry, daemon, hello, now, rng)
+}
+
+/// The text a user would type, from which tests can derive any number of attempts.
+fn typed(offer: &PinOffer) -> String {
+    offer.display_code().unwrap().to_string()
+}
+
+fn pin_of(code: &str) -> PinCode {
+    code.parse::<ManualCode>().unwrap().pin
+}
+
+fn wrong(code: &str) -> PinCode {
+    let number: u32 = code[5..].parse().unwrap();
     format!("{:06}", (number + 1) % 1_000_000).parse().unwrap()
 }
 
 #[test]
 fn pin_is_burned_by_the_first_wrong_guess() {
     let mut world = World::new(8);
-    let mut offer = PinOffer::issue(NOW, &mut world.rng);
-    let code = offer.code().unwrap().clone();
+    let mut offer = PinOffer::issue(&world.registry, NOW, &mut world.rng);
+    let code = typed(&offer);
 
-    let (guesser, m1) = ClientHandshake::pair_pin(offer.room(), &wrong(&code), &mut world.rng);
-    let (daemon, m2) =
-        DaemonHandshake::pair_pin(&mut offer, &world.daemon, &m1, NOW, &mut world.rng).unwrap();
+    let (guesser, m1) = ClientHandshake::pair_pin(&offer.rooms()[0], wrong(&code), &mut world.rng);
+    let (daemon, m2) = answer_pin(
+        &mut offer,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
     let mallory = Identity::generate(&mut world.rng);
     assert_eq!(
         guesser.respond(&m2, &mallory).err(),
@@ -344,8 +457,15 @@ fn pin_is_burned_by_the_first_wrong_guess() {
     assert_eq!(result.err(), Some(Error::AuthenticationFailed));
 
     // Even the right code is now useless.
-    let (_, m1) = ClientHandshake::pair_pin(offer.room(), &code, &mut world.rng);
-    let second = DaemonHandshake::pair_pin(&mut offer, &world.daemon, &m1, NOW, &mut world.rng);
+    let (_, m1) = ClientHandshake::pair_pin(&offer.rooms()[0], pin_of(&code), &mut world.rng);
+    let second = answer_pin(
+        &mut offer,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    );
     assert_eq!(second.err(), Some(Error::PairingConsumed));
     assert_eq!(world.registry.records().count(), 0);
 }
@@ -356,19 +476,32 @@ fn pin_is_burned_by_the_first_wrong_guess() {
 fn pin_is_burned_by_an_abandoned_or_malformed_attempt() {
     let mut world = World::new(9);
     for malformed in [false, true] {
-        let mut offer = PinOffer::issue(NOW, &mut world.rng);
-        let code = offer.code().unwrap().clone();
-        let (_, mut hello) = ClientHandshake::pair_pin(offer.room(), &code, &mut world.rng);
+        let mut offer = PinOffer::issue(&world.registry, NOW, &mut world.rng);
+        let code = typed(&offer);
+        let (_, mut hello) =
+            ClientHandshake::pair_pin(&offer.rooms()[0], pin_of(&code), &mut world.rng);
         let good = hello.clone();
         if malformed {
             hello.pop();
         }
-        let first =
-            DaemonHandshake::pair_pin(&mut offer, &world.daemon, &hello, NOW, &mut world.rng);
+        let first = answer_pin(
+            &mut offer,
+            &world.registry,
+            &world.daemon,
+            &hello,
+            NOW,
+            &mut world.rng,
+        );
         assert_eq!(first.is_err(), malformed);
         drop(first);
-        let second =
-            DaemonHandshake::pair_pin(&mut offer, &world.daemon, &good, NOW, &mut world.rng);
+        let second = answer_pin(
+            &mut offer,
+            &world.registry,
+            &world.daemon,
+            &good,
+            NOW,
+            &mut world.rng,
+        );
         assert_eq!(second.err(), Some(Error::PairingConsumed));
     }
 }
@@ -376,12 +509,19 @@ fn pin_is_burned_by_an_abandoned_or_malformed_attempt() {
 #[test]
 fn pin_code_is_bound_to_its_room() {
     let mut world = World::new(10);
-    let mut offer = PinOffer::issue(NOW, &mut world.rng);
-    let code = offer.code().unwrap().clone();
+    let mut offer = PinOffer::issue(&world.registry, NOW, &mut world.rng);
+    let code = typed(&offer);
     let elsewhere = RoomId::random(&mut world.rng);
-    let (client, m1) = ClientHandshake::pair_pin(&elsewhere, &code, &mut world.rng);
-    let (_, m2) =
-        DaemonHandshake::pair_pin(&mut offer, &world.daemon, &m1, NOW, &mut world.rng).unwrap();
+    let (client, m1) = ClientHandshake::pair_pin(&elsewhere, pin_of(&code), &mut world.rng);
+    let (_, m2) = answer_pin(
+        &mut offer,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
     assert!(client.respond(&m2, &world.device).is_err());
 }
 
@@ -389,25 +529,40 @@ fn pin_code_is_bound_to_its_room() {
 #[test]
 fn pin_man_in_the_middle_fails_on_both_sides() {
     let mut world = World::new(11);
-    let mut real = PinOffer::issue(NOW, &mut world.rng);
-    let code = real.code().unwrap().clone();
+    let mut real = PinOffer::issue(&world.registry, NOW, &mut world.rng);
+    let code = typed(&real);
     let mallory = Identity::generate(&mut world.rng);
 
-    let (client, hello) = ClientHandshake::pair_pin(real.room(), &code, &mut world.rng);
+    let (client, hello) =
+        ClientHandshake::pair_pin(&real.rooms()[0], pin_of(&code), &mut world.rng);
     // Towards the device: an offer of Mallory's own, necessarily with another code or room.
-    let mut fake = PinOffer::issue(NOW, &mut world.rng);
-    let (_, m2) =
-        DaemonHandshake::pair_pin(&mut fake, &mallory, &hello, NOW, &mut world.rng).unwrap();
+    let mut fake = PinOffer::issue(&world.registry, NOW, &mut world.rng);
+    let (_, m2) = answer_pin(
+        &mut fake,
+        &world.registry,
+        &mallory,
+        &hello,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
     assert!(client.respond(&m2, &world.device).is_err());
     // Towards the daemon: the device's SPAKE2 message with Mallory's ephemeral keys around it.
     let (mallory_client, mut m1) =
-        ClientHandshake::pair_pin(real.room(), &wrong(&code), &mut world.rng);
+        ClientHandshake::pair_pin(&real.rooms()[0], wrong(&code), &mut world.rng);
     let spake_at = m1.len() - 33;
     m1[spake_at..].copy_from_slice(&hello[spake_at..]);
-    let (_, m2) =
-        DaemonHandshake::pair_pin(&mut real, &world.daemon, &m1, NOW, &mut world.rng).unwrap();
+    let (_, m2) = answer_pin(
+        &mut real,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
     assert!(mallory_client.respond(&m2, &mallory).is_err());
-    assert!(real.code().is_none());
+    assert!(real.display_code().is_none());
 }
 
 #[test]
@@ -419,27 +574,44 @@ fn reconnect_requires_both_pinned_identities() {
     // Someone else answering in the daemon's place.
     let mallory = Identity::generate(&mut world.rng);
     let (client, m1) = ClientHandshake::reconnect(&paired, &room, &mut world.rng);
-    let (_, m2) = DaemonHandshake::reconnect(&room, &mallory, &m1, &mut world.rng).unwrap();
+    let (_, m2) =
+        DaemonHandshake::reconnect(&room, &world.registry, &mallory, &m1, NOW, &mut world.rng)
+            .unwrap();
     assert!(client.respond(&m2, &world.device).is_err());
 
     // An unpaired device that somehow learned everything the paired one stores except its key.
     let device = std::mem::replace(&mut world.device, mallory);
-    assert_eq!(world.reconnect(&paired).unwrap_err(), Error::UnknownDevice);
+    let refused = world.reconnect(&paired).unwrap_err();
+    assert_eq!(refused, Error::AuthenticationFailed);
 
     // A recorded finish message replayed into a new handshake.
     world.device = device;
     let mut recorded = Vec::new();
     let (client, m1) = ClientHandshake::reconnect(&paired, &room, &mut world.rng);
-    let (daemon, m2) =
-        DaemonHandshake::reconnect(&room, &world.daemon, &m1, &mut world.rng).unwrap();
+    let (daemon, m2) = DaemonHandshake::reconnect(
+        &room,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
     let save = |index: usize, bytes: &mut Vec<u8>| {
         if index == 3 {
             recorded = bytes.clone();
         }
     };
     world.complete(client, daemon, m2, save).unwrap();
-    let (daemon, _) =
-        DaemonHandshake::reconnect(&room, &world.daemon, &m1, &mut world.rng).unwrap();
+    let (daemon, _) = DaemonHandshake::reconnect(
+        &room,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
     let replay = daemon.finish(&recorded, &mut world.registry, NOW, &mut world.rng);
     assert_eq!(replay.err(), Some(Error::AuthenticationFailed));
 }
@@ -451,12 +623,175 @@ fn handshakes_cannot_be_moved_between_rooms() {
     let paired = world.qr(untouched).unwrap().paired.unwrap();
     let [current, previous] = paired.routing_secret.rooms(NOW);
     let (client, m1) = ClientHandshake::reconnect(&paired, &current, &mut world.rng);
-    let (_, m2) =
-        DaemonHandshake::reconnect(&previous, &world.daemon, &m1, &mut world.rng).unwrap();
+    let (_, m2) = DaemonHandshake::reconnect(
+        &previous,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
     assert_eq!(
         client.respond(&m2, &world.device).err(),
         Some(Error::AuthenticationFailed)
     );
+}
+
+/// Someone who knows the daemon's public key and one of its rooms, like a relay shown an old
+/// QR code, but not the device's routing secret.
+#[test]
+fn daemon_key_and_room_are_not_enough_to_recognise_a_daemon() {
+    let mut world = World::new(23);
+    let paired = world.qr(untouched).unwrap().paired.unwrap();
+    let room = paired.routing_secret.rooms(NOW)[0];
+    let probe = PairedDaemon {
+        daemon_pk: paired.daemon_pk,
+        routing_secret: RoutingSecret::generate(&mut world.rng),
+    };
+    let (client, m1) = ClientHandshake::reconnect(&probe, &room, &mut world.rng);
+    let (_, m2) = DaemonHandshake::reconnect(
+        &room,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
+    let opened = client.respond(&m2, &world.device);
+    assert_eq!(opened.err(), Some(Error::AuthenticationFailed));
+}
+
+#[test]
+fn a_device_is_accepted_only_in_its_own_room() {
+    let mut world = World::new(24);
+    let a = world.qr(untouched).unwrap().paired.unwrap();
+    let device_a = std::mem::replace(&mut world.device, Identity::generate(&mut world.rng));
+    let b = world.qr(untouched).unwrap().paired.unwrap();
+    let device_b = std::mem::replace(&mut world.device, device_a);
+    let room_b = b.routing_secret.rooms(NOW)[0];
+
+    // Device A with its own credentials in B's room cannot read the daemon's answer.
+    let (client, m1) = ClientHandshake::reconnect(&a, &room_b, &mut world.rng);
+    let rng = &mut world.rng;
+    let (_, m2) =
+        DaemonHandshake::reconnect(&room_b, &world.registry, &world.daemon, &m1, NOW, rng).unwrap();
+    let opened = client.respond(&m2, &world.device);
+    assert_eq!(opened.err(), Some(Error::AuthenticationFailed));
+    // Even with B's routing secret, A's otherwise valid identity is refused there.
+    assert_eq!(
+        world.reconnect(&b).unwrap_err(),
+        Error::AuthenticationFailed
+    );
+    world.reconnect(&a).unwrap().assert_works();
+    world.device = device_b;
+    world.reconnect(&b).unwrap().assert_works();
+}
+
+#[test]
+fn daemon_does_not_answer_in_rooms_that_are_not_current() {
+    let mut world = World::new(25);
+    let paired = world.qr(untouched).unwrap().paired.unwrap();
+    let room = paired.routing_secret.rooms(NOW)[0];
+    let (_, m1) = ClientHandshake::reconnect(&paired, &room, &mut world.rng);
+    for (now, ok) in [
+        (NOW, true),
+        (NOW + ROOM_BUCKET_SECS, true),
+        (NOW + 2 * ROOM_BUCKET_SECS, false),
+    ] {
+        let rng = &mut world.rng;
+        let answer =
+            DaemonHandshake::reconnect(&room, &world.registry, &world.daemon, &m1, now, rng);
+        assert_eq!(answer.err(), (!ok).then_some(Error::UnknownRoom));
+    }
+}
+
+#[test]
+fn pin_offer_answers_in_both_of_its_rooms_but_only_once() {
+    let mut world = World::new(26);
+    for index in [0, 1] {
+        world.device = Identity::generate(&mut world.rng);
+        let mut offer = PinOffer::issue(&world.registry, NOW, &mut world.rng);
+        let code = typed(&offer);
+        let rooms = *offer.rooms();
+        let rng = &mut world.rng;
+        let (client, m1) = ClientHandshake::pair_pin(&rooms[index], pin_of(&code), rng);
+        let room = &rooms[index];
+        let (daemon, m2) = DaemonHandshake::pair_pin(
+            &mut offer,
+            room,
+            &world.registry,
+            &world.daemon,
+            &m1,
+            NOW,
+            rng,
+        )
+        .unwrap();
+        let other = &rooms[1 - index];
+        let (_, m1) = ClientHandshake::pair_pin(other, pin_of(&code), rng);
+        let second = DaemonHandshake::pair_pin(
+            &mut offer,
+            other,
+            &world.registry,
+            &world.daemon,
+            &m1,
+            NOW,
+            rng,
+        );
+        assert_eq!(second.err(), Some(Error::PairingConsumed));
+        world
+            .complete(client, daemon, m2, untouched)
+            .unwrap()
+            .assert_works();
+    }
+}
+
+#[test]
+fn revoke_all_cancels_outstanding_offers() {
+    let mut world = World::new(27);
+    let qr = QrOffer::issue(&world.registry, NOW, &mut world.rng);
+    let mut pin = PinOffer::issue(&world.registry, NOW, &mut world.rng);
+    let (_, qr_hello) = ClientHandshake::pair_qr(&world.invite(&qr), NOW, &mut world.rng).unwrap();
+    let room = pin.rooms()[0];
+    let (_, pin_hello) = ClientHandshake::pair_pin(&room, pin_of(&typed(&pin)), &mut world.rng);
+    // There is nothing to revoke yet, but the offers must still die.
+    assert_eq!(world.registry.revoke_all(NOW), 0);
+
+    let (registry, daemon, rng) = (&world.registry, &world.daemon, &mut world.rng);
+    let result = DaemonHandshake::pair_qr(&qr, registry, daemon, &qr_hello, NOW, rng);
+    assert_eq!(result.err(), Some(Error::PairingCancelled));
+    let result = DaemonHandshake::pair_pin(&mut pin, &room, registry, daemon, &pin_hello, NOW, rng);
+    assert_eq!(result.err(), Some(Error::PairingCancelled));
+    assert!(pin.display_code().is_none());
+
+    world.qr(untouched).expect("new offers work");
+}
+
+#[test]
+fn revoke_all_cancels_pairings_in_flight() {
+    let mut world = World::new(28);
+    let qr = QrOffer::issue(&world.registry, NOW, &mut world.rng);
+    let (qr_client, m1) =
+        ClientHandshake::pair_qr(&world.invite(&qr), NOW, &mut world.rng).unwrap();
+    let (registry, daemon, rng) = (&world.registry, &world.daemon, &mut world.rng);
+    let (qr_daemon, qr_m2) =
+        DaemonHandshake::pair_qr(&qr, registry, daemon, &m1, NOW, rng).unwrap();
+    let mut pin = PinOffer::issue(registry, NOW, rng);
+    let room = pin.rooms()[0];
+    let (pin_client, m1) = ClientHandshake::pair_pin(&room, pin_of(&typed(&pin)), rng);
+    let (pin_daemon, pin_m2) =
+        DaemonHandshake::pair_pin(&mut pin, &room, registry, daemon, &m1, NOW, rng).unwrap();
+
+    world.registry.revoke_all(NOW);
+    for (client, daemon, m2) in [
+        (qr_client, qr_daemon, qr_m2),
+        (pin_client, pin_daemon, pin_m2),
+    ] {
+        let result = world.complete(client, daemon, m2, untouched);
+        assert_eq!(result.unwrap_err(), Error::PairingCancelled);
+    }
+    assert_eq!(world.registry.records().count(), 0);
 }
 
 #[derive(Default)]
@@ -501,7 +836,7 @@ fn revocation_aborts_live_sessions_and_blocks_the_device_for_good() {
     // Also after a daemon restart, and also by pairing the same key again.
     let saved: Vec<_> = world.registry.records().cloned().collect();
     world.registry = DeviceRegistry::from_records(saved).unwrap();
-    assert_eq!(world.reconnect(&paired).unwrap_err(), Error::DeviceRevoked);
+    assert_eq!(world.reconnect(&paired).unwrap_err(), Error::UnknownRoom);
     assert_eq!(world.qr(untouched).unwrap_err(), Error::DeviceRevoked);
 }
 
@@ -512,8 +847,15 @@ fn revocation_during_a_handshake_wins() {
     let paired = world.qr(untouched).unwrap().paired.unwrap();
     let room = paired.routing_secret.rooms(NOW)[0];
     let (client, m1) = ClientHandshake::reconnect(&paired, &room, &mut world.rng);
-    let (daemon, m2) =
-        DaemonHandshake::reconnect(&room, &world.daemon, &m1, &mut world.rng).unwrap();
+    let (daemon, m2) = DaemonHandshake::reconnect(
+        &room,
+        &world.registry,
+        &world.daemon,
+        &m1,
+        NOW,
+        &mut world.rng,
+    )
+    .unwrap();
     assert_eq!(world.registry.revoke_all(NOW), 1);
     let result = world.complete(client, daemon, m2, untouched);
     assert_eq!(result.unwrap_err(), Error::DeviceRevoked);
@@ -631,7 +973,15 @@ fn random_input_never_panics_or_authenticates() {
         if junk.len() > 4 && junk[0] & 1 == 0 {
             junk[..4].copy_from_slice(&[1, 1, 1, 3]);
         }
-        assert!(DaemonHandshake::reconnect(&room, &world.daemon, &junk, &mut world.rng).is_err());
+        assert!(DaemonHandshake::reconnect(
+            &room,
+            &world.registry,
+            &world.daemon,
+            &junk,
+            NOW,
+            &mut world.rng
+        )
+        .is_err());
         let text = String::from_utf8_lossy(&junk);
         assert!(QrInvite::parse(&text, NOW).is_err());
         assert!(QrInvite::parse(&format!("https://a/pair#{text}"), NOW).is_err());

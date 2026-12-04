@@ -58,14 +58,13 @@ async fn relay_sees_and_logs_no_plaintext_secrets_or_identities() {
     served.await.unwrap().unwrap();
 
     let (offer, code) = daemon.offer_pin();
-    let room = offer.room();
     let served = daemon.serve(offer).await;
     let mut laptop = Device::new(11);
-    let (mut connection, laptop_pairing) = laptop.pair_pin(evil.url(), &room, &code).await.unwrap();
+    let (mut connection, laptop_pairing) = laptop.pair_pin(evil.url(), &code).await.unwrap();
     connection.round_trip(question).await;
     connection.close_cleanly().await;
     served.await.unwrap().unwrap();
-    secrets.push(code.as_str().as_bytes().to_vec());
+    secrets.push(code.split_once('-').unwrap().1.as_bytes().to_vec());
 
     let room = phone_pairing.routing_secret.rooms(NOW)[0];
     let rooms = [room];

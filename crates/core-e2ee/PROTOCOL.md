@@ -33,13 +33,21 @@ there is nothing to negotiate and so nothing to downgrade.
 
 ## 3. Rooms
 
-- **Pairing:** a random 32-byte id, created with the offer.
-- **Reconnect:** `HKDF(ikm = routing_secret, info = "relay-room" || u64(now / 3600))`, empty salt.
+With `hour = u64(now / 3600)` and an empty HKDF salt:
+
+- **QR pairing:** a random 32-byte id, created with the offer.
+- **Code pairing:** `HKDF(ikm = nameplate, info = "core-e2ee/v1 pin-room" || hour)`, where `nameplate`
+  is its 4 ASCII digits.
+- **Reconnect:** `HKDF(ikm = routing_secret, info = "relay-room" || hour)`.
 
 Each device gets its own random `routing_secret` when it pairs. The daemon waits in the rooms for
 hours `t` and `t - 1`; the device tries its own `t`, then `t - 1`. They meet if their clocks fall in
-the same or adjacent hours. Revoking a device deletes its secret, which retires its rooms without
-affecting other devices.
+the same or adjacent hours. Code pairing works the same way, with the daemon's two rooms fixed when
+the offer is issued. Revoking a device deletes its secret, which retires its rooms without affecting
+other devices.
+
+A room belongs to one device. The daemon answers a reconnect only in a room that an active device owns
+at that moment, and admits only that device there.
 
 ## 4. Pairing offers
 
@@ -50,12 +58,24 @@ parameters. Plain `ws://` is accepted only for `127.0.0.1`, `[::1]` and `localho
 120 s by the daemon's clock and is spent by the first handshake that proves knowledge of `psk`.
 Devices accept an `exp` up to 150 s ahead, to tolerate a clock that runs 30 s slow.
 
-**6-digit code.** The SPAKE2 password is `room_id || code`, with identities `core-e2ee/v1 client` and
-`core-e2ee/v1 daemon`. The code lasts 90 s and is burned **when an attempt starts**, before the daemon
-sends anything derived from it. This is stricter than burning on the first failed confirmation: it
-also covers a guesser who reads the daemon's confirmation and hangs up, and parallel guesses.
+**Manual code.** The user types `<nameplate>-<pin>`, for example `4821-739204`.
 
-A device whose attempt fails must ask the user for a new code, not retry the old one.
+- The 4-digit **nameplate** is public. It only locates the room. There are 10^4 of them, so anyone, the
+  relay included, can compute every nameplate's room.
+- The 6-digit **PIN** is the secret. Its digits are drawn independently of the nameplate, so knowing the
+  nameplate or the room reveals 0 bits of it: the relay still faces 10^6 equally likely values.
+
+The SPAKE2 password is `room_id || pin`, with identities `core-e2ee/v1 client` and
+`core-e2ee/v1 daemon`. The PIN lasts 90 s and is burned **when an attempt starts**, in either room and
+before the daemon sends anything derived from it. This is stricter than burning on the first failed
+confirmation: it also covers a guesser who reads the daemon's confirmation and hangs up, and parallel
+guesses.
+
+On the device, starting an attempt consumes the PIN. If it fails, the user must ask for a new code.
+
+**Cancellation.** The registry counts calls to `revoke_all`. An offer, and any handshake started from
+it, is valid only while that count is what it was when the offer was issued. "Revoke all" therefore
+also stops a pairing that is displayed, scanned or half finished. Revoking a single device does not.
 
 ## 5. Handshake
 
@@ -79,7 +99,9 @@ then appended as it is sent or opened. `T` below is the hash at that moment.
 **Keys.**
 
 ```
-auth     = psk (QR) | SPAKE2 output (code) | 32 zero bytes (reconnect)
+auth     = psk                                                    QR
+         | SPAKE2 output                                          code
+         | HKDF(routing_secret, "core-e2ee/v1 reconnect")         reconnect
 prk      = HKDF-Extract(salt = T, ikm = mlkem_secret || x25519_secret || auth)
 key(n)   = HKDF-Expand(prk, "core-e2ee/v1 handshake" || n)        seals message n, nonce 0, AAD = T
 traffic  = HKDF-Expand(prk, "core-e2ee/v1 traffic" || T)          after message 4
@@ -88,8 +110,14 @@ traffic  = HKDF-Expand(prk, "core-e2ee/v1 traffic" || T)          after message 
 **Signatures** cover `"core-e2ee/v1 identity proof" || n || T || own public key`.
 
 **Order of checks.** The device reveals its identity only after authenticating the daemon against the
-pinned key (QR, reconnect) or the code. The daemon then checks, in order: seal, signature, offer
-expiry, single use, registry. All-zero X25519 results and ML-KEM keys that fail the FIPS 203 check are
+pinned key (QR, reconnect) or the code. The daemon then checks seal and signature, and after that: for
+a pairing, cancellation, expiry, single use and that the key is new; for a reconnect, that the device
+owns the room and is not revoked.
+
+**Unlinkability.** Message 2 opens only for someone who holds the mode's `auth` secret. Knowing the
+daemon's public key and a room is therefore not enough to find out whether that daemon is in it.
+
+All-zero X25519 results and ML-KEM keys that fail the FIPS 203 check are
 refused.
 
 ## 6. Transport
@@ -123,8 +151,11 @@ key exchange on every reconnect does.
 - Call `Session::on_transport_eof()` when the transport ends, and treat its error as data loss.
 - Persist a newly paired device before sending message 4, and persist revocations before reporting
   success.
-- Issue a new 6-digit code only when the user asks. Automatic renewal would hand the relay a guess
-  every 90 s.
+- Issue a new manual code only when the user asks. Automatic renewal would hand out a guess every 90 s.
+- For a manual code, wait in both of the offer's rooms. If the relay reports one as occupied, another
+  daemon is using the nameplate: issue a new offer.
+- Reopen reconnect rooms when the hour changes; the daemon refuses handshakes in older ones.
+- Issue offers from the registry that will finish the handshake, and drop them when it is reloaded.
 - Put a deadline on handshakes.
 
 ## 8. Known limits
@@ -136,7 +167,12 @@ key exchange on every reconnect does.
   and the session keys also depend on the X25519 and ML-KEM secrets. `hkdf` likewise leaves
   intermediate hash state on the stack.
 - The RustCrypto `spake2` and `ml-kem` crates state that they have had no independent audit.
-- How a person conveys the room next to a 6-digit code is not defined here: `pair_pin` needs the full
-  32-byte room id.
-- **Build with stable Rust.** RUSTSEC-2026-0620 affects the AVX-512 backend of `curve25519-dalek` 4.1.3,
-  which that version only compiles on nightly. The fix is in 5.1, but `spake2` 0.4 requires version 4.
+- Because nameplates can be enumerated, any stranger, not just the relay, can find a waiting daemon and
+  start an attempt. That burns the code, so it can deny manual pairing, and it is one guess with a
+  10^-6 chance. QR pairing has neither problem.
+- Two daemons that draw the same nameplate in the same hour collide at the relay. The second one has to
+  issue a new offer.
+- **RUSTSEC-2026-0620: build with stable Rust.** The advisory covers wrong results from the AVX-512
+  backend of `curve25519-dalek` 4.1.3. According to the advisory, that version uses the backend only on
+  nightly, so stable builds are unaffected. The fix is in 5.1, which `spake2` 0.4 cannot use because it
+  requires version 4. Revisit when `spake2` moves on.

@@ -43,13 +43,9 @@ async fn pairing_messaging_close_and_reconnect_work_end_to_end() {
     assert_eq!(served.await.unwrap(), Ok(()));
 
     let (offer, code) = daemon.offer_pin();
-    let room = offer.room();
     let served = daemon.serve(offer).await;
     let mut laptop = Device::new(2);
-    let (mut connection, laptop_pairing) = laptop
-        .pair_pin(&relay.ws_url(), &room, &code)
-        .await
-        .unwrap();
+    let (mut connection, laptop_pairing) = laptop.pair_pin(&relay.ws_url(), &code).await.unwrap();
     assert_eq!(laptop_pairing.daemon_pk, daemon.identity.public_key());
     connection.round_trip(b"hello from the laptop").await;
     connection.close_cleanly().await;
@@ -110,12 +106,8 @@ async fn swapping_ephemeral_keys_breaks_every_handshake() {
                 }
                 "pin" => {
                     let (offer, code) = daemon.offer_pin();
-                    let room = offer.room();
                     let served = daemon.serve(offer).await;
-                    (
-                        served,
-                        victim.pair_pin(evil.url(), &room, &code).await.err(),
-                    )
+                    (served, victim.pair_pin(evil.url(), &code).await.err())
                 }
                 _ => {
                     let room = pairing.routing_secret.rooms(NOW)[0];
@@ -142,37 +134,37 @@ async fn full_man_in_the_middle_fails_for_qr_and_pin() {
         let (offer, code) = if use_pin {
             daemon.offer_pin()
         } else {
-            (daemon.offer_qr(), "000000".parse().unwrap())
+            (daemon.offer_qr(), "0000-000000".to_owned())
         };
         let room = offer.room();
         // Everything the relay knows about the offer: its room. The secrets are guesses.
-        let wrong_code = if code.as_str() == "123456" {
-            "654321"
-        } else {
-            "123456"
-        };
-        let wrong_code: PinCode = wrong_code.parse().unwrap();
+        let guess = wrong_pin(&code);
         let mut towards_daemon = None;
         let evil = EvilRelay::start(
             &relay,
             Box::new(move |direction, index, frame| {
                 let rng = &mut mallory.rng;
+                let registry = DeviceRegistry::new();
                 match (direction, index) {
                     (ClientToDaemon, 0) if use_pin => {
-                        let mut fake = PinOffer::issue(NOW, rng);
+                        let mut fake = PinOffer::issue(&registry, NOW, rng);
                         let identity = &mallory.identity;
-                        let (_, to_device) =
-                            DaemonHandshake::pair_pin(&mut fake, identity, &frame, NOW, rng)
-                                .unwrap();
-                        let (state, to_daemon) = ClientHandshake::pair_pin(&room, &wrong_code, rng);
+                        let fake_room = fake.rooms()[0];
+                        let (_, to_device) = DaemonHandshake::pair_pin(
+                            &mut fake, &fake_room, &registry, identity, &frame, NOW, rng,
+                        )
+                        .unwrap();
+                        let guess: ManualCode = guess.parse().unwrap();
+                        let (state, to_daemon) = ClientHandshake::pair_pin(&room, guess.pin, rng);
                         towards_daemon = Some(state);
                         vec![Reflect(to_device), Forward(to_daemon)]
                     }
                     (ClientToDaemon, 0) => {
-                        let fake = QrOffer::issue(NOW, rng);
+                        let fake = QrOffer::issue(&registry, NOW, rng);
                         let identity = &mallory.identity;
                         let (_, to_device) =
-                            DaemonHandshake::pair_qr(&fake, identity, &frame, NOW, rng).unwrap();
+                            DaemonHandshake::pair_qr(&fake, &registry, identity, &frame, NOW, rng)
+                                .unwrap();
                         vec![Reflect(to_device), Forward(frame)]
                     }
                     (DaemonToClient, 0) => {
@@ -192,7 +184,7 @@ async fn full_man_in_the_middle_fails_for_qr_and_pin() {
         let mut victim = Device::new(6);
         let result = if use_pin {
             let served = daemon.serve(offer).await;
-            let attempt = victim.pair_pin(evil.url(), &room, &code).await.err();
+            let attempt = victim.pair_pin(evil.url(), &code).await.err();
             (attempt, served)
         } else {
             let url = qr_url(&daemon, &offer, evil.url());
@@ -214,18 +206,10 @@ async fn second_pin_guess_fails_even_if_it_is_right() {
     let relay = relay().await;
     let daemon = Daemon::new(&relay);
     let (offer, code) = daemon.offer_pin();
-    let room = offer.room();
-    let wrong = if code.as_str() == "123456" {
-        "654321"
-    } else {
-        "123456"
-    };
 
     let served = daemon.serve(offer.clone()).await;
     let mut guesser = Device::new(7);
-    let first = guesser
-        .pair_pin(&relay.ws_url(), &room, &wrong.parse().unwrap())
-        .await;
+    let first = guesser.pair_pin(&relay.ws_url(), &wrong_pin(&code)).await;
     assert_eq!(
         first.err(),
         Some(Failure::Protocol(Error::AuthenticationFailed))
@@ -233,7 +217,7 @@ async fn second_pin_guess_fails_even_if_it_is_right() {
     assert!(served.await.unwrap().is_err());
 
     let served = daemon.serve(offer).await;
-    let second = guesser.pair_pin(&relay.ws_url(), &room, &code).await;
+    let second = guesser.pair_pin(&relay.ws_url(), &code).await;
     assert_eq!(second.err(), Some(Failure::Disconnected));
     assert_eq!(
         served.await.unwrap(),
@@ -390,5 +374,57 @@ async fn revocation_drops_the_live_session_within_100ms_and_blocks_reconnect() {
     let served = daemon.serve(Auth::Reconnect(room)).await;
     let refused = device.reconnect(&relay.ws_url(), &pairing).await;
     assert_eq!(refused.err(), Some(Failure::Disconnected));
-    assert_eq!(served.await.unwrap(), revoked);
+    let unknown = Err(Failure::Protocol(Error::UnknownRoom));
+    assert_eq!(served.await.unwrap(), unknown);
+}
+
+#[tokio::test]
+async fn revoke_all_cancels_an_outstanding_qr_code() {
+    let relay = relay().await;
+    let daemon = Daemon::new(&relay);
+    let offer = daemon.offer_qr();
+    let url = qr_url(&daemon, &offer, &relay.ws_url());
+    let served = daemon.serve(offer).await;
+    daemon.registry.lock().unwrap().revoke_all(NOW);
+
+    let attempt = Device::new(12).pair_qr(&url).await;
+    assert_eq!(attempt.err(), Some(Failure::Disconnected));
+    let cancelled = Err(Failure::Protocol(Error::PairingCancelled));
+    assert_eq!(served.await.unwrap(), cancelled);
+    assert_eq!(daemon.registry.lock().unwrap().records().count(), 0);
+}
+
+/// The relay holds the device's finish message back until the user has hit the panic button.
+#[tokio::test]
+async fn revoke_all_between_messages_2_and_3_stops_the_pairing() {
+    let relay = relay().await;
+    let daemon = Daemon::new(&relay);
+    for use_pin in [false, true] {
+        let target = daemon.clone();
+        let evil = EvilRelay::start(
+            &relay,
+            Box::new(move |direction, index, frame| {
+                if (direction, index) == (ClientToDaemon, 1) {
+                    target.registry.lock().unwrap().revoke_all(NOW);
+                }
+                vec![Forward(frame)]
+            }),
+        )
+        .await;
+        let mut device = Device::new(13);
+        let (served, attempt) = if use_pin {
+            let (offer, code) = daemon.offer_pin();
+            let served = daemon.serve(offer).await;
+            (served, device.pair_pin(evil.url(), &code).await.err())
+        } else {
+            let offer = daemon.offer_qr();
+            let url = qr_url(&daemon, &offer, evil.url());
+            let served = daemon.serve(offer).await;
+            (served, device.pair_qr(&url).await.err())
+        };
+        assert_eq!(attempt, Some(Failure::Disconnected));
+        let cancelled = Err(Failure::Protocol(Error::PairingCancelled));
+        assert_eq!(served.await.unwrap(), cancelled);
+        assert_eq!(daemon.registry.lock().unwrap().records().count(), 0);
+    }
 }

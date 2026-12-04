@@ -115,7 +115,11 @@ pub async fn spawn_local_with(config: RelayConfig) -> io::Result<RelayHandle> {
 }
 
 /// Starts a relay on an already bound listener, on the current Tokio runtime.
-pub fn spawn(listener: TcpListener, config: RelayConfig) -> io::Result<RelayHandle> {
+pub fn spawn(listener: TcpListener, mut config: RelayConfig) -> io::Result<RelayHandle> {
+    // Peers are compared in canonical form, where an IPv4-mapped IPv6 address is plain IPv4.
+    for proxy in &mut config.trusted_proxies {
+        *proxy = proxy.to_canonical();
+    }
     let addr = listener.local_addr()?;
     let (stop, stopped) = watch::channel(());
     let relay = Arc::new(Relay {
@@ -204,11 +208,12 @@ async fn accept_loop(listener: TcpListener, relay: Arc<Relay>) {
     }
 }
 
-/// Runs the HTTP phase of a connection. An upgraded WebSocket continues in its own task, so one
-/// deadline covers slow headers, idle keep-alive and repeated requests.
+/// Runs the HTTP phase of a connection: one request, after which the connection is either closed or
+/// an upgraded WebSocket that continues in its own task. The deadline covers slow requests.
 async fn serve_http(stream: TcpStream, router: Router, deadline: Duration) {
     let _ = stream.set_nodelay(true);
     let connection = hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
         .with_upgrades();
     let _ = timeout(deadline, connection).await;

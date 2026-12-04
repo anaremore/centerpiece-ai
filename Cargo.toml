@@ -7,7 +7,7 @@ members = ["crates/core-e2ee", "crates/relayd"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.80"
+rust-version = "1.87"
 
 [workspace.dependencies]
 anyhow = "1.0"

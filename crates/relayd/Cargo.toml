@@ -4,7 +4,7 @@ description = "Stateless zero-knowledge WebSocket relay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version = "1.87"
+rust-version.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }

@@ -56,6 +56,14 @@ pub(crate) fn decode32(s: &str) -> Result<Secret> {
     }
 }
 
+/// `HKDF-SHA256(ikm, label || utc_hour_bucket)` for the current and the previous hour.
+pub(crate) fn hourly_rooms(ikm: &[u8], label: &[u8], now: u64) -> [RoomId; 2] {
+    let prk = crypto::extract(&[], ikm);
+    let room = |hour: u64| RoomId(*crypto::expand(&prk, &[label, &hour.to_be_bytes()]));
+    let hour = now / ROOM_BUCKET_SECS;
+    [room(hour), room(hour.saturating_sub(1))]
+}
+
 /// Per-device secret from which both ends derive the rotating rooms they reconnect in.
 ///
 /// Each device gets its own, so revoking one device retires its rooms without touching others.
@@ -75,22 +83,19 @@ impl RoutingSecret {
         &self.0
     }
 
-    /// Room for one UTC hour: `HKDF-SHA256(routing_secret, "relay-room" || utc_hour_bucket)`.
-    fn room(&self, bucket: u64) -> RoomId {
-        let prk = crypto::extract(&[], self.0.as_slice());
-        RoomId(*crypto::expand(
-            &prk,
-            &[b"relay-room", &bucket.to_be_bytes()],
-        ))
-    }
-
     /// Rooms for the current and the previous hour, current first.
     ///
     /// The daemon waits in both; the device tries them in order. The two therefore meet as long as
     /// their clocks put them in the same or adjacent hours.
     pub fn rooms(&self, now: u64) -> [RoomId; 2] {
-        let bucket = now / ROOM_BUCKET_SECS;
-        [self.room(bucket), self.room(bucket.saturating_sub(1))]
+        hourly_rooms(self.0.as_slice(), b"relay-room", now)
+    }
+
+    /// Secret mixed into reconnect handshakes, so that knowing a room and the daemon's public key
+    /// is not enough to get an intelligible answer from the daemon.
+    pub(crate) fn reconnect_secret(&self) -> Secret {
+        let prk = crypto::extract(&[], self.0.as_slice());
+        crypto::expand(&prk, &[b"core-e2ee/v1 reconnect"])
     }
 }
 

@@ -4,8 +4,7 @@ description = "Zero-IO hybrid post-quantum E2EE pairing, handshake and framing (
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-# ml-kem 0.3 (the first line that validates peer encapsulation keys) needs 1.87.
-rust-version = "1.87"
+rust-version.workspace = true
 
 # No dependency here may pull in an OS RNG, clock, socket or async runtime: callers pass an RNG and
 # the current unix time into every operation that needs one.

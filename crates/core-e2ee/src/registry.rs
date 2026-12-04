@@ -34,6 +34,7 @@ struct Entry {
 #[derive(Default)]
 pub struct DeviceRegistry {
     devices: BTreeMap<DeviceId, Entry>,
+    generation: u64,
 }
 
 impl DeviceRegistry {
@@ -81,13 +82,32 @@ impl DeviceRegistry {
         Ok(entry.revoke(now))
     }
 
-    /// Panic button: revokes every device. Returns how many were active.
+    /// Panic button: revokes every device and cancels every pairing offer and unfinished pairing.
+    /// Returns how many devices were active.
     pub fn revoke_all(&mut self, now: u64) -> usize {
+        self.generation += 1;
         self.devices
             .values_mut()
             .map(|entry| entry.revoke(now))
             .filter(|revoked| *revoked)
             .count()
+    }
+
+    /// Counts calls to [`revoke_all`](Self::revoke_all). Offers are valid only in the generation
+    /// they were issued in, and only for this registry instance: after a restart, issue new ones.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The active device that currently owns a room.
+    pub(crate) fn room_owner(&self, room: &RoomId, now: u64) -> Option<(DeviceId, &RoutingSecret)> {
+        self.records().find_map(|record| {
+            let secret = record.routing_secret.as_ref()?;
+            secret
+                .rooms(now)
+                .contains(room)
+                .then_some((record.device_id, secret))
+        })
     }
 
     pub(crate) fn register(

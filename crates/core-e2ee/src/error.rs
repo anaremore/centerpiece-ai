@@ -3,8 +3,8 @@
 pub enum Error {
     #[error("invalid pairing URL: {0}")]
     InvalidPairingUrl(&'static str),
-    #[error("a pairing code is exactly six digits")]
-    InvalidPin,
+    #[error("a pairing code looks like 4821-739204")]
+    InvalidPairingCode,
     #[error("invalid encoding")]
     InvalidEncoding,
     #[error("malformed or unexpected message")]
@@ -18,6 +18,11 @@ pub enum Error {
     PairingExpired,
     #[error("pairing offer already used")]
     PairingConsumed,
+    /// `revoke_all` ran after the offer was issued.
+    #[error("pairing was cancelled")]
+    PairingCancelled,
+    #[error("no active device or offer uses this room")]
+    UnknownRoom,
     #[error("device is not paired")]
     UnknownDevice,
     #[error("device key is already registered")]

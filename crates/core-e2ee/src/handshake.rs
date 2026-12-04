@@ -1,7 +1,7 @@
 //! Four-message handshake shared by QR pairing, PIN pairing and reconnects.
 //!
 //! The modes differ only in the extra secret mixed into the key schedule (`psk`, SPAKE2 output, or
-//! none) and in how the device is authorised. Every state is consumed by its next step, so a failed
+//! one derived from the device's routing secret) and in how the device is authorised. Every state is consumed by its next step, so a failed
 //! or repeated message can never be retried against the same ephemeral keys.
 
 use std::sync::{
@@ -16,8 +16,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     crypto::{self, KemSecretKey, Secret, Transcript, KEM_CT_LEN, KEM_EK_LEN, TAG_LEN, X25519_LEN},
-    DeviceRegistry, Direction, Error, Identity, IdentityPublicKey, PinCode, PinOffer, QrInvite,
-    QrOffer, Result, RevocationToken, RoomId, RoutingSecret, Session, PROTOCOL_VERSION, SUITE_ID,
+    DeviceId, DeviceRegistry, Direction, Error, Identity, IdentityPublicKey, PinCode, PinOffer,
+    QrInvite, QrOffer, Result, RevocationToken, RoomId, RoutingSecret, Session, PROTOCOL_VERSION,
+    SUITE_ID,
 };
 
 const MSG_CLIENT_HELLO: u8 = 1;
@@ -190,9 +191,8 @@ pub struct PairedDaemon {
 }
 
 enum ClientAuth {
-    Psk(Secret),
+    Shared(Secret),
     Spake(Spake2<Ed25519Group>),
-    None,
 }
 
 /// Device side, after sending its hello.
@@ -214,20 +214,21 @@ impl ClientHandshake {
         rng: &mut (impl CryptoRng + RngCore),
     ) -> Result<(Self, Vec<u8>)> {
         invite.ensure_fresh(now)?;
-        let auth = ClientAuth::Psk(invite.psk.clone());
+        let auth = ClientAuth::Shared(invite.psk.clone());
         let pinned = Some(*invite.daemon_pk());
         Ok(Self::start(Mode::Qr, invite.room(), pinned, auth, &[], rng))
     }
 
-    /// Starts PIN pairing. If it fails for any reason, the user must request a new code: entering
-    /// the same one again would give an attacker in the middle another guess.
+    /// Starts PIN pairing in one of [`Nameplate::rooms`](crate::Nameplate::rooms), whichever the
+    /// relay knows. Consumes the PIN: if the attempt fails for any reason, the user must request a
+    /// new code, because using the same one again would give an attacker in the middle another guess.
     pub fn pair_pin(
         room: &RoomId,
-        code: &PinCode,
+        pin: PinCode,
         rng: &mut (impl CryptoRng + RngCore),
     ) -> (Self, Vec<u8>) {
         let (client_id, daemon_id) = spake_ids();
-        let password = Password::new(code.password(room).as_slice());
+        let password = Password::new(pin.password(room).as_slice());
         let (spake, message) =
             Spake2::start_a_with_rng(&password, &client_id, &daemon_id, &mut *rng);
         let auth = ClientAuth::Spake(spake);
@@ -241,7 +242,8 @@ impl ClientHandshake {
         rng: &mut (impl CryptoRng + RngCore),
     ) -> (Self, Vec<u8>) {
         let pinned = Some(daemon.daemon_pk);
-        Self::start(Mode::Reconnect, room, pinned, ClientAuth::None, &[], rng)
+        let auth = ClientAuth::Shared(daemon.routing_secret.reconnect_secret());
+        Self::start(Mode::Reconnect, room, pinned, auth, &[], rng)
     }
 
     fn start(
@@ -287,9 +289,8 @@ impl ClientHandshake {
         let kem = crypto::kem_decapsulate(&self.kem, kem_ciphertext)?;
         let dh = crypto::x25519(self.dh, dh_public)?;
         let auth = match self.auth {
-            ClientAuth::Psk(psk) => psk,
+            ClientAuth::Shared(secret) => secret,
             ClientAuth::Spake(state) => spake_finish(state, spake_message)?,
-            ClientAuth::None => Secret::default(),
         };
         let mut transcript = self.transcript;
         transcript.absorb(clear);
@@ -333,84 +334,105 @@ impl ClientAwaitAccept {
     }
 }
 
-/// Limits that still apply when a pairing handshake completes.
+/// Whom a handshake may admit, decided when it starts and enforced when it completes.
+enum Grant {
+    Pairing(PairingGrant),
+    /// Only the device that owns the room.
+    Reconnect(DeviceId),
+}
+
 struct PairingGrant {
+    generation: u64,
     expires_at: u64,
     /// Single-use marker of a QR offer. A PIN offer was already burned at the start.
     spent: Option<Arc<AtomicBool>>,
 }
 
+impl PairingGrant {
+    fn redeem(self, registry: &DeviceRegistry, now: u64) -> Result<()> {
+        if self.generation != registry.generation() {
+            return Err(Error::PairingCancelled);
+        }
+        if now >= self.expires_at {
+            return Err(Error::PairingExpired);
+        }
+        if self
+            .spent
+            .is_some_and(|spent| spent.swap(true, Ordering::SeqCst))
+        {
+            return Err(Error::PairingConsumed);
+        }
+        Ok(())
+    }
+}
+
 /// Daemon side, after answering a device's hello.
 pub struct DaemonHandshake {
     schedule: Schedule,
-    pairing: Option<PairingGrant>,
+    grant: Grant,
 }
 
 impl DaemonHandshake {
     /// Answers a QR pairing hello.
     pub fn pair_qr(
         offer: &QrOffer,
+        registry: &DeviceRegistry,
         daemon: &Identity,
         client_hello: &[u8],
         now: u64,
         rng: &mut (impl CryptoRng + RngCore),
     ) -> Result<(Self, Vec<u8>)> {
-        offer.ensure_usable(now)?;
+        offer.ensure_usable(registry, now)?;
         let hello = ClientHello::parse(Mode::Qr, client_hello)?;
-        let grant = PairingGrant {
+        let grant = Grant::Pairing(PairingGrant {
+            generation: offer.generation,
             expires_at: offer.expires_at,
             spent: Some(Arc::clone(&offer.spent)),
-        };
-        Self::answer(
-            hello,
-            offer.room(),
-            daemon,
-            &offer.psk,
-            &[],
-            Some(grant),
-            rng,
-        )
+        });
+        Self::answer(hello, offer.room(), daemon, &offer.psk, &[], grant, rng)
     }
 
-    /// Answers a PIN pairing hello, burning the code whatever the outcome.
+    /// Answers a PIN pairing hello received in one of the offer's rooms, burning the code whatever
+    /// the outcome.
     pub fn pair_pin(
         offer: &mut PinOffer,
+        room: &RoomId,
+        registry: &DeviceRegistry,
         daemon: &Identity,
         client_hello: &[u8],
         now: u64,
         rng: &mut (impl CryptoRng + RngCore),
     ) -> Result<(Self, Vec<u8>)> {
-        let code = offer.burn(now)?;
+        let pin = offer.burn(room, registry, now)?;
         let hello = ClientHello::parse(Mode::Pin, client_hello)?;
         let (client_id, daemon_id) = spake_ids();
-        let password = Password::new(code.password(offer.room()).as_slice());
+        let password = Password::new(pin.password(room).as_slice());
         let (spake, message) =
             Spake2::start_b_with_rng(&password, &client_id, &daemon_id, &mut *rng);
         let auth = spake_finish(spake, hello.spake_message)?;
-        let grant = PairingGrant {
+        let grant = Grant::Pairing(PairingGrant {
+            generation: offer.generation,
             expires_at: offer.expires_at,
             spent: None,
-        };
-        Self::answer(
-            hello,
-            offer.room(),
-            daemon,
-            &auth,
-            &message,
-            Some(grant),
-            rng,
-        )
+        });
+        Self::answer(hello, room, daemon, &auth, &message, grant, rng)
     }
 
-    /// Answers a reconnect hello received in one of the device's current rooms.
+    /// Answers a reconnect hello received in one of [`DeviceRegistry::listen_rooms`]. Only the
+    /// active device that owns the room at `now` can complete it.
     pub fn reconnect(
         room: &RoomId,
+        registry: &DeviceRegistry,
         daemon: &Identity,
         client_hello: &[u8],
+        now: u64,
         rng: &mut (impl CryptoRng + RngCore),
     ) -> Result<(Self, Vec<u8>)> {
+        let (owner, secret) = registry.room_owner(room, now).ok_or(Error::UnknownRoom)?;
         let hello = ClientHello::parse(Mode::Reconnect, client_hello)?;
-        Self::answer(hello, room, daemon, &Secret::default(), &[], None, rng)
+        let auth = secret.reconnect_secret();
+        let grant = Grant::Reconnect(owner);
+        Self::answer(hello, room, daemon, &auth, &[], grant, rng)
     }
 
     fn answer(
@@ -419,7 +441,7 @@ impl DaemonHandshake {
         daemon: &Identity,
         auth: &Secret,
         spake_message: &[u8],
-        pairing: Option<PairingGrant>,
+        grant: Grant,
         rng: &mut (impl CryptoRng + RngCore),
     ) -> Result<(Self, Vec<u8>)> {
         let mode = hello.mode;
@@ -436,7 +458,7 @@ impl DaemonHandshake {
         transcript.absorb(&frame[HEADER_LEN..]);
         let mut schedule = Schedule::new(mode, transcript, &kem, &dh, auth);
         let frame = schedule.seal_proof(MSG_DAEMON_HELLO, frame, daemon);
-        Ok((Self { schedule, pairing }, frame))
+        Ok((Self { schedule, grant }, frame))
     }
 
     /// Verifies the device and checks it against the registry, registering it if this is a pairing.
@@ -455,19 +477,17 @@ impl DaemonHandshake {
         let device_pk = self.schedule.open_proof(MSG_CLIENT_FINISH, proof)?;
 
         let mut payload = Zeroizing::new(Vec::new());
-        if let Some(grant) = self.pairing {
-            if now >= grant.expires_at {
-                return Err(Error::PairingExpired);
+        match self.grant {
+            Grant::Pairing(grant) => {
+                grant.redeem(registry, now)?;
+                let routing_secret = RoutingSecret::generate(rng);
+                *payload = routing_secret.expose().to_vec();
+                registry.register(device_pk, routing_secret, now)?;
             }
-            if grant
-                .spent
-                .is_some_and(|spent| spent.swap(true, Ordering::SeqCst))
-            {
-                return Err(Error::PairingConsumed);
+            Grant::Reconnect(owner) if owner != DeviceId::from(&device_pk) => {
+                return Err(Error::AuthenticationFailed);
             }
-            let routing_secret = RoutingSecret::generate(rng);
-            *payload = routing_secret.expose().to_vec();
-            registry.register(device_pk, routing_secret, now)?;
+            Grant::Reconnect(_) => {}
         }
         let token = registry.authorize(&device_pk)?;
         let header = mode.header(MSG_DAEMON_ACCEPT).to_vec();
@@ -539,13 +559,14 @@ mod tests {
 
         // As the device.
         let (client, m1) = ClientHandshake::reconnect(&known, &room, &mut rng);
-        let (server, m2) = DaemonHandshake::reconnect(&room, &daemon, &m1, &mut rng).unwrap();
+        let (server, m2) =
+            DaemonHandshake::reconnect(&room, &registry, &daemon, &m1, NOW, &mut rng).unwrap();
         let (kem_at, proof_at) = (HEADER_LEN + X25519_LEN, m2.len() - PROOF_LEN);
         let kem = crypto::kem_decapsulate(&client.kem, &m2[kem_at..proof_at]).unwrap();
         let dh = crypto::x25519(client.dh, &m2[HEADER_LEN..kem_at]).unwrap();
         let mut transcript = client.transcript;
         transcript.absorb(&m2[HEADER_LEN..proof_at]);
-        let auth = Secret::default();
+        let auth = known.routing_secret.reconnect_secret();
         let mut schedule = Schedule::new(Mode::Reconnect, transcript, &kem, &dh, &auth);
         schedule
             .open_proof(MSG_DAEMON_HELLO, &m2[proof_at..])
@@ -593,16 +614,20 @@ mod tests {
     fn low_order_and_out_of_range_public_keys_are_refused() {
         let mut rng = ChaCha20Rng::seed_from_u64(2);
         let daemon = Identity::generate(&mut rng);
-        let room = RoomId::random(&mut rng);
+        let secret = RoutingSecret::generate(&mut rng);
+        let mut registry = DeviceRegistry::new();
+        let device_pk = Identity::generate(&mut rng).public_key();
+        registry.register(device_pk, secret.clone(), NOW).unwrap();
         let known = PairedDaemon {
             daemon_pk: daemon.public_key(),
-            routing_secret: RoutingSecret::generate(&mut rng),
+            routing_secret: secret,
         };
+        let room = known.routing_secret.rooms(NOW)[0];
         let (_, hello) = ClientHandshake::reconnect(&known, &room, &mut rng);
         for (range, byte) in [(4..36, 0), (36..40, 0xff)] {
             let mut bad = hello.clone();
             bad[range].fill(byte);
-            let result = DaemonHandshake::reconnect(&room, &daemon, &bad, &mut rng);
+            let result = DaemonHandshake::reconnect(&room, &registry, &daemon, &bad, NOW, &mut rng);
             assert_eq!(result.err(), Some(Error::Malformed));
         }
     }

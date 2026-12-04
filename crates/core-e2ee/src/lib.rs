@@ -26,7 +26,7 @@ mod session;
 pub use error::{Error, Result};
 pub use handshake::{ClientAwaitAccept, ClientHandshake, DaemonHandshake, PairedDaemon};
 pub use identity::{DeviceId, Identity, IdentityPublicKey};
-pub use pairing::{PinCode, PinOffer, QrInvite, QrOffer};
+pub use pairing::{ManualCode, Nameplate, PinCode, PinOffer, QrInvite, QrOffer};
 pub use registry::{DeviceRecord, DeviceRegistry, RevocationToken, Revoked};
 pub use room::{RoomId, RoutingSecret, ROOM_BUCKET_SECS};
 pub use session::{Direction, Event, Session};

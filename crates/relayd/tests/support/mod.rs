@@ -77,7 +77,7 @@ impl Auth {
     pub fn room(&self) -> RoomId {
         match self {
             Auth::Qr(offer) => *offer.room(),
-            Auth::Pin(offer) => *offer.lock().unwrap().room(),
+            Auth::Pin(offer) => offer.lock().unwrap().rooms()[0],
             Auth::Reconnect(room) => *room,
         }
     }
@@ -102,15 +102,17 @@ impl Daemon {
     }
 
     pub fn offer_qr(&self) -> Auth {
-        Auth::Qr(Arc::new(QrOffer::issue(
-            NOW,
-            &mut *self.rng.lock().unwrap(),
-        )))
+        let registry = self.registry.lock().unwrap();
+        let rng = &mut *self.rng.lock().unwrap();
+        Auth::Qr(Arc::new(QrOffer::issue(&registry, NOW, rng)))
     }
 
-    pub fn offer_pin(&self) -> (Auth, PinCode) {
-        let offer = PinOffer::issue(NOW, &mut *self.rng.lock().unwrap());
-        let code = offer.code().unwrap().clone();
+    /// The offer and the code as shown to the user.
+    pub fn offer_pin(&self) -> (Auth, String) {
+        let registry = self.registry.lock().unwrap();
+        let rng = &mut *self.rng.lock().unwrap();
+        let offer = PinOffer::issue(&registry, NOW, rng);
+        let code = offer.display_code().unwrap().to_string();
         (Auth::Pin(Arc::new(Mutex::new(offer))), code)
     }
 
@@ -134,18 +136,21 @@ impl Daemon {
 
     async fn connection(&self, ws: &mut Ws, auth: Auth) -> Result<(), Failure> {
         let hello = recv(ws).await.ok_or(Failure::Disconnected)?;
+        let room = auth.room();
         let (handshake, reply) = {
+            let registry = &*self.registry.lock().unwrap();
+            let identity = &self.identity;
             let rng = &mut *self.rng.lock().unwrap();
             match &auth {
                 Auth::Qr(offer) => {
-                    DaemonHandshake::pair_qr(offer, &self.identity, &hello, NOW, rng)?
+                    DaemonHandshake::pair_qr(offer, registry, identity, &hello, NOW, rng)?
                 }
                 Auth::Pin(offer) => {
                     let offer = &mut *offer.lock().unwrap();
-                    DaemonHandshake::pair_pin(offer, &self.identity, &hello, NOW, rng)?
+                    DaemonHandshake::pair_pin(offer, &room, registry, identity, &hello, NOW, rng)?
                 }
-                Auth::Reconnect(room) => {
-                    DaemonHandshake::reconnect(room, &self.identity, &hello, rng)?
+                Auth::Reconnect(_) => {
+                    DaemonHandshake::reconnect(&room, registry, identity, &hello, NOW, rng)?
                 }
             }
         };
@@ -209,14 +214,16 @@ impl Device {
         Ok((connection, paired.expect("pairing returns credentials")))
     }
 
+    /// Pairs with nothing but the code the user typed and the default relay.
     pub async fn pair_pin(
         &mut self,
         relay: &str,
-        room: &RoomId,
-        code: &PinCode,
+        typed: &str,
     ) -> Result<(Connection, PairedDaemon), Failure> {
-        let (handshake, hello) = ClientHandshake::pair_pin(room, code, &mut self.rng);
-        let (connection, paired) = self.establish(relay, room, handshake, hello).await?;
+        let code: ManualCode = typed.parse()?;
+        let room = code.nameplate.rooms(NOW)[0];
+        let (handshake, hello) = ClientHandshake::pair_pin(&room, code.pin, &mut self.rng);
+        let (connection, paired) = self.establish(relay, &room, handshake, hello).await?;
         Ok((connection, paired.expect("pairing returns credentials")))
     }
 
@@ -400,4 +407,11 @@ pub fn qr_url(daemon: &Daemon, offer: &Auth, relay: &str) -> String {
         .url("https://app.example", relay, &pk)
         .unwrap()
         .to_string()
+}
+
+/// The same nameplate with a different PIN.
+pub fn wrong_pin(typed: &str) -> String {
+    let (nameplate, pin) = typed.split_once('-').unwrap();
+    let pin = if pin == "123456" { "654321" } else { "123456" };
+    format!("{nameplate}-{pin}")
 }

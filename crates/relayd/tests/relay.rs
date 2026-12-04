@@ -258,6 +258,26 @@ async fn slow_requests_are_cut_off() {
     assert!(end.is_ok(), "the relay kept waiting for headers");
 }
 
+/// Otherwise anyone could hold on to one of the limited connection slots with a health check.
+#[tokio::test]
+async fn plain_requests_free_their_connection_immediately() {
+    let config = RelayConfig {
+        max_connections: 1,
+        upgrade_timeout: Duration::from_secs(60),
+        ..RelayConfig::default()
+    };
+    let relay = spawn_local_with(config).await.unwrap();
+    for path in ["/healthz", "/nothing-here"] {
+        let mut stream = TcpStream::connect(relay.addr()).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: relay\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let end = timeout(SOON, stream.read_to_end(&mut response)).await;
+        assert!(end.is_ok(), "{path} was kept alive");
+        assert!(response.starts_with(b"HTTP/1.1 "), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn nothing_but_empty_responses_is_served_over_http() {
     let relay = relay().await;
@@ -323,7 +343,8 @@ async fn forwarded_addresses_count_only_from_a_trusted_proxy() {
     assert!(dial_forwarded(&direct, 2, "192.0.2.2").await.is_err());
 
     let proxied = spawn_local_with(RelayConfig {
-        trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
+        // The same address as 127.0.0.1, as a dual-stack proxy setup might write it.
+        trusted_proxies: vec!["::ffff:127.0.0.1".parse().unwrap()],
         ..config
     })
     .await
