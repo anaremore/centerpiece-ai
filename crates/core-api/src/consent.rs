@@ -9,11 +9,57 @@ use core_router::RouteRequest;
 use core_types::{CloudConsentGrant, DomainTag, TrustTaint};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 /// How long the user has to answer a consent question.
 pub const CONSENT_TTL_SECS: i64 = 120;
 /// Unanswered questions kept at once; the oldest is dropped first.
 const MAX_PENDING: usize = 32;
+
+/// How long a redeemed consent may take to be used.
+const GRANT_TTL_SECS: i64 = 60;
+
+/// Values that can be taken out once, with a random token, until they expire.
+struct OneTime<T>(Mutex<Entries<T>>);
+
+/// Expiry and value by the hash of the token.
+type Entries<T> = HashMap<[u8; 32], (DateTime<Utc>, T)>;
+
+impl<T> Default for OneTime<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T> OneTime<T> {
+    fn put(&self, value: T, now: DateTime<Utc>) -> (String, DateTime<Utc>) {
+        let mut secret = zeroize::Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(secret.as_mut());
+        let token = Base64UrlUnpadded::encode_string(secret.as_ref());
+        let expires_at = now + Duration::seconds(CONSENT_TTL_SECS);
+
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.retain(|_, (expires_at, _)| now < *expires_at);
+        if pending.len() >= MAX_PENDING {
+            let oldest = pending.iter().min_by_key(|(_, (expires_at, _))| *expires_at);
+            if let Some(key) = oldest.map(|(key, _)| *key) {
+                pending.remove(&key);
+            }
+        }
+        pending.insert(Sha256::digest(&token).into(), (expires_at, value));
+        (token, expires_at)
+    }
+
+    fn take(&self, token: &str, now: DateTime<Utc>) -> Option<T> {
+        let key: [u8; 32] = Sha256::digest(token).into();
+        let (expires_at, value) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key)?;
+        (now < expires_at).then_some(value)
+    }
+}
 
 /// Consent questions waiting for an answer.
 ///
@@ -21,20 +67,40 @@ const MAX_PENDING: usize = 32;
 /// domains and trust level the user was asked about, stays here. Redeeming it yields that request
 /// and a grant for nothing beyond it.
 #[derive(Default)]
-pub struct ConsentStore(Mutex<HashMap<[u8; 32], Pending>>);
+pub struct ConsentStore {
+    turns: OneTime<Pending>,
+    approvals: OneTime<(Uuid, Scope)>,
+}
+
+/// What the user was asked about.
+struct Scope {
+    domains: BTreeSet<DomainTag>,
+    trust: TrustTaint,
+}
+
+impl Scope {
+    fn grant(self, now: DateTime<Utc>) -> CloudConsentGrant {
+        let expires_at = now + Duration::seconds(GRANT_TTL_SECS);
+        let grant = CloudConsentGrant::new(self.domains, now, expires_at);
+        if self.trust.is_untrusted() {
+            // The question said so.
+            grant.allow_untrusted()
+        } else {
+            grant
+        }
+    }
+}
 
 struct Pending {
     request: RouteRequest,
     use_memory: bool,
     thread_updated_at: DateTime<Utc>,
-    domains: BTreeSet<DomainTag>,
-    trust: TrustTaint,
-    expires_at: DateTime<Utc>,
+    scope: Scope,
 }
 
 /// What the client says it is getting consent for. It has to match the question.
 pub struct Claim<'a> {
-    pub thread_id: uuid::Uuid,
+    pub thread_id: Uuid,
     pub message: &'a str,
     pub domains: &'a BTreeSet<DomainTag>,
     pub use_memory: bool,
@@ -52,31 +118,36 @@ impl ConsentStore {
         trust: TrustTaint,
         now: DateTime<Utc>,
     ) -> (String, DateTime<Utc>) {
-        let mut secret = zeroize::Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(secret.as_mut());
-        let token = Base64UrlUnpadded::encode_string(secret.as_ref());
-        let expires_at = now + Duration::seconds(CONSENT_TTL_SECS);
+        let pending = Pending {
+            request,
+            use_memory,
+            thread_updated_at,
+            scope: Scope { domains, trust },
+        };
+        self.turns.put(pending, now)
+    }
 
-        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        pending.retain(|_, p| now < p.expires_at);
-        if pending.len() >= MAX_PENDING {
-            let oldest = pending.iter().min_by_key(|(_, p)| p.expires_at);
-            if let Some(key) = oldest.map(|(key, _)| *key) {
-                pending.remove(&key);
-            }
-        }
-        pending.insert(
-            Sha256::digest(&token).into(),
-            Pending {
-                request,
-                use_memory,
-                thread_updated_at,
-                domains,
-                trust,
-                expires_at,
-            },
-        );
-        (token, expires_at)
+    /// Records a question about sending the approved call `approval_id` to a cloud service.
+    pub fn ask_for_approval(
+        &self,
+        approval_id: Uuid,
+        domains: BTreeSet<DomainTag>,
+        trust: TrustTaint,
+        now: DateTime<Utc>,
+    ) -> (String, DateTime<Utc>) {
+        self.approvals
+            .put((approval_id, Scope { domains, trust }), now)
+    }
+
+    /// Spends a token from [`Self::ask_for_approval`]. Any attempt uses it up.
+    pub fn redeem_for_approval(
+        &self,
+        token: &str,
+        approval_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Option<CloudConsentGrant> {
+        let (asked_about, scope) = self.approvals.take(token, now)?;
+        (asked_about == approval_id).then(|| scope.grant(now))
     }
 
     /// Spends a token. Any attempt uses it up, also one whose claim does not match.
@@ -86,35 +157,21 @@ impl ConsentStore {
         claim: &Claim<'_>,
         now: DateTime<Utc>,
     ) -> Option<RouteRequest> {
-        let key: [u8; 32] = Sha256::digest(token).into();
-        let pending = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key)?;
         let Pending {
             mut request,
             use_memory,
             thread_updated_at,
-            domains,
-            trust,
-            expires_at,
-        } = pending;
+            scope,
+        } = self.turns.take(token, now)?;
         let matches = request.thread_id == claim.thread_id
             && request.user_message == claim.message
             && request.input_domains == *claim.domains
             && use_memory == claim.use_memory
             && thread_updated_at == claim.thread_updated_at;
-        if now >= expires_at || !matches {
+        if !matches {
             return None;
         }
-        let mut grant = CloudConsentGrant::new(domains, now, now + Duration::seconds(60))
-            .for_thread(request.thread_id);
-        if trust.is_untrusted() {
-            // The question said so.
-            grant = grant.allow_untrusted();
-        }
-        request.consent_grant = Some(grant);
+        request.consent_grant = Some(scope.grant(now).for_thread(request.thread_id));
         Some(request)
     }
 }
@@ -122,7 +179,6 @@ impl ConsentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
 
     fn request() -> RouteRequest {
         RouteRequest::new(
@@ -192,6 +248,31 @@ mod tests {
     }
 
     #[test]
+    fn consent_for_an_approval_is_for_that_one_only() {
+        let now = Utc::now();
+        let store = ConsentStore::default();
+        let (id, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let ask = || {
+            let domains = BTreeSet::from([DomainTag::Notes]);
+            let trust = TrustTaint::UntrustedExternal;
+            store.ask_for_approval(id, domains, trust, now).0
+        };
+
+        let token = ask();
+        assert!(store.redeem_for_approval(&token, other, now).is_none());
+        assert!(store.redeem_for_approval(&token, id, now).is_none());
+
+        let token = ask();
+        let grant = store.redeem_for_approval(&token, id, now).expect("grant");
+        assert_eq!(grant.allowed_domains, BTreeSet::from([DomainTag::Notes]));
+        assert!(grant.allow_untrusted_context);
+        assert!(store.redeem_for_approval(&token, id, now).is_none());
+        // A token for a chat turn is not one for an approval.
+        let token = self::ask(&store, TrustTaint::TrustedUser, now);
+        assert!(store.redeem_for_approval(&token, id, now).is_none());
+    }
+
+    #[test]
     fn pending_questions_are_bounded() {
         let now = Utc::now();
         let store = ConsentStore::default();
@@ -200,7 +281,7 @@ mod tests {
             let later = now + Duration::milliseconds(i as i64);
             ask(&store, TrustTaint::TrustedUser, later);
         }
-        assert_eq!(store.0.lock().expect("lock").len(), MAX_PENDING);
+        assert_eq!(store.turns.0.lock().expect("lock").len(), MAX_PENDING);
         assert!(redeem(&store, &first, "hello", now).is_none());
     }
 }

@@ -1254,3 +1254,63 @@ async fn n1_run_timeout_aborts_stuck_job_and_runs_healthy_job_behind_it() {
     assert_eq!(healthy_runs.len(), 1);
     assert_eq!(healthy_runs[0].outcome, JobRunOutcome::Succeeded);
 }
+
+/// Sets its flag when the future holding it is dropped, which is what an abort does.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn aborting_a_tick_aborts_the_job_it_is_running() {
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::generate()).expect("open"));
+    let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Arc::new(tokio::sync::Notify::new());
+
+    let (dropped_cb, started_cb) = (dropped.clone(), started.clone());
+    let executor = Arc::new(CallbackExecutor {
+        f: move |_job: ScheduledJob, _ctx: JobExecutionContext| {
+            let flag = DropFlag(dropped_cb.clone());
+            let started = started_cb.clone();
+            async move {
+                let _flag = flag;
+                started.notify_one();
+                std::future::pending::<()>().await;
+                Ok(JobExecutionOutput::default())
+            }
+        },
+    });
+    let engine = Arc::new(SchedulerEngine::with_store_and_clock(
+        store.clone(),
+        executor,
+        clock.clone(),
+    ));
+    let job = ScheduledJob::new(
+        "Forever",
+        TriggerSpec::Interval { every_secs: 3600 },
+        JobAction::MorningBriefing,
+        t0,
+    );
+    engine.schedule_job(job).await.expect("schedule");
+    clock.advance(Duration::hours(1));
+
+    let ticking = engine.clone();
+    let tick = tokio::spawn(async move { ticking.tick_with_idle(false).await });
+    started.notified().await;
+    tick.abort();
+    assert!(tick.await.expect_err("aborted").is_cancelled());
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the job kept running after its tick was aborted"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}

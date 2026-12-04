@@ -7,10 +7,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
 chrono.workspace = true
+core-connectors = { path = "../core-connectors" }
 core-e2ee = { path = "../core-e2ee" }
+core-heartbeat = { path = "../core-heartbeat" }
+core-mcp = { path = "../core-mcp" }
 core-router = { path = "../core-router" }
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }

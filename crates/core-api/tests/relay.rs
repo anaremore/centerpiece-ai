@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use async_trait::async_trait;
 use axum::{
     extract::{ws::WebSocketUpgrade, Path, State},
     http::header,
@@ -27,9 +28,15 @@ use core_api::{
 use core_e2ee::{
     ClientHandshake, Error, Event, Identity, ManualCode, PairedDaemon, QrInvite, RoomId, Session,
 };
+use core_mcp::{
+    GateContext, LocalMcpTransport, McpHost, McpInvokeOutcome, McpResult, McpServerConfig,
+    McpToolCall, McpToolOutput, ToolDescriptor,
+};
 use core_router::{LocalProviderConfig, ModelRouter, RouterConfig};
 use core_store::{DeviceStore, MemoryStore, SecretVaultStore, SqliteStore, StoreKey};
-use core_types::{DomainTag, MemoryEntry, TrustTaint};
+use core_types::{
+    DomainTag, MemoryEntry, PrivacyPolicy, PrivacyPreset, TaintedContext, TrustTaint,
+};
 use futures_util::{SinkExt, StreamExt};
 use rand::rngs::OsRng;
 use reqwest::{Method, StatusCode};
@@ -74,6 +81,7 @@ struct Daemon {
     http: reqwest::Client,
     store: Arc<SqliteStore>,
     relay_client: Option<RelayClient>,
+    mcp: McpHost,
     time: Time,
 }
 
@@ -122,6 +130,7 @@ impl Daemon {
             None,
         );
         let relay_client = RelayClient::spawn(state.clone());
+        let mcp = state.mcp().clone();
         assert!(relay_client.is_some());
         tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
         let http = reqwest::Client::builder().no_proxy().build();
@@ -130,6 +139,7 @@ impl Daemon {
             http: http.expect("client"),
             store,
             relay_client,
+            mcp,
             time,
         }
     }
@@ -1014,5 +1024,162 @@ async fn no_offers_once_the_relay_client_has_stopped() {
         let pairing = &daemon.ok(Method::GET, "devices").await["pairing"];
         assert_eq!(pairing["qr_open"], false);
         assert_eq!(pairing["pin_open"], false);
+    }
+}
+
+impl Daemon {
+    async fn actors(&self, event_type: &str) -> Vec<(String, String)> {
+        let path = format!("audit?event_type={event_type}");
+        let audit = self.ok(Method::GET, &path).await;
+        let events = audit["events"].as_array().expect("events");
+        let text = |value: &Value| value.as_str().expect("text").to_owned();
+        events
+            .iter()
+            .map(|event| (text(&event["actor"]), text(&event["outcome"])))
+            .collect()
+    }
+
+    async fn post_locally(&self, path: &str, body: &Value) -> Value {
+        let request = self
+            .http
+            .post(format!("http://{}/api/v1/{path}", self.addr))
+            .bearer_auth(TOKEN)
+            .json(body);
+        let response = request.send().await.expect("response");
+        assert!(response.status().is_success(), "{}", response.status());
+        response.json().await.expect("JSON")
+    }
+}
+
+/// A lost phone is a reason to close everything from the other one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_can_tighten_the_privacy_policy_but_not_loosen_it() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (_, mut remote) = daemon.pair().await;
+    let before = daemon.ok(Method::GET, "privacy/policy").await;
+
+    let path = "/api/v1/privacy/strict-local";
+    let answer = remote.request("POST", path, Value::Null).await;
+    assert_eq!(answer.status(), 200);
+    let strict = answer.json();
+    assert_ne!(strict, before);
+    let policy: PrivacyPolicy = serde_json::from_value(strict.clone()).expect("policy");
+    assert!(policy.matches_preset(PrivacyPreset::StrictLocal));
+    assert_eq!(daemon.ok(Method::GET, "privacy/policy").await, strict);
+    let saved = core_api::load_policy(&daemon.store).await.expect("load");
+    assert_eq!(saved, Some(policy));
+
+    let answer = remote.request("PUT", "/api/v1/privacy/policy", before).await;
+    assert_eq!(answer.status(), 405);
+    assert_eq!(daemon.ok(Method::GET, "privacy/policy").await, strict);
+    let device = format!("device:{}", daemon.device_id().await);
+    let expected = [(device, "tightened".to_owned())];
+    assert_eq!(daemon.actors("privacy_policy").await, expected);
+}
+
+/// A job would go on running after the device that created it was revoked.
+#[tokio::test(flavor = "multi_thread")]
+async fn schedules_are_read_only_for_devices() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (_, mut remote) = daemon.pair().await;
+    let new = json!({
+        "name": "Sweep",
+        "trigger": { "kind": "interval", "every_secs": 3600 },
+        "action": { "kind": "heartbeat_sweep" },
+    });
+    let path = "/api/v1/schedules";
+    let refused = remote.request("POST", path, new.clone()).await;
+    assert_eq!(refused.status(), 405);
+    assert_eq!(remote.get(path).await, json!({ "schedules": [] }));
+
+    let job = daemon.post_locally("schedules", &new).await;
+    let job_path = format!("{path}/{}", job["id"].as_str().expect("id"));
+    let refused = remote.request("DELETE", &job_path, Value::Null).await;
+    assert!([404, 405].contains(&refused.status()));
+    // Nor by replacing it.
+    let mut other = new;
+    other["id"] = job["id"].clone();
+    assert_eq!(remote.request("POST", path, other).await.status(), 405);
+    let listed = remote.get(path).await;
+    assert_eq!(listed, json!({ "schedules": [job] }));
+    let runs = remote.get(&format!("{job_path}/runs")).await;
+    assert_eq!(runs, json!({ "runs": [] }));
+    // Deliveries have their own tokens and no business here.
+    let refused = remote.request("POST", "/api/v1/ingest/notes", json!({})).await;
+    assert_eq!(refused.status(), 404);
+}
+
+struct Door;
+
+#[async_trait]
+impl LocalMcpTransport for Door {
+    fn fingerprint(&self) -> String {
+        "door".to_owned()
+    }
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+        Ok(vec![ToolDescriptor {
+            name: "unlock".to_owned(),
+            description: "Unlocks the door".to_owned(),
+            input_schema: json!({ "type": "object" }),
+        }])
+    }
+    async fn call_tool(&self, _: &McpToolCall) -> McpResult<McpToolOutput> {
+        Ok(McpToolOutput {
+            content: vec![json!({ "type": "text", "text": "unlocked" })],
+            structured_content: None,
+            is_error: false,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_can_approve_and_execute_a_waiting_call() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let config = McpServerConfig::new("door", DomainTag::SmartHome);
+    daemon
+        .mcp
+        .register_local(config, Arc::new(Door))
+        .expect("server");
+    daemon.mcp.refresh_tools("door").await.expect("tools");
+    let call = McpToolCall::new("door", "unlock", &serde_json::Map::new()).expect("call");
+    let call = TaintedContext::new(call, DomainTag::SmartHome, TrustTaint::TrustedUser);
+    let policy = PrivacyPolicy::default();
+    let gate = GateContext {
+        policy: &policy,
+        consent: None,
+        is_unattended: false,
+    };
+    let outcome = daemon.mcp.invoke(call, gate).await.expect("invoke");
+    let McpInvokeOutcome::ApprovalRequired { approval_id, .. } = outcome else {
+        panic!("ran without approval");
+    };
+
+    let (_, mut remote) = daemon.pair().await;
+    let tools = remote.get("/api/v1/mcp/tools").await;
+    assert_eq!(tools["tools"][0]["effect"], "mutating");
+    let listed = remote.get("/api/v1/approvals").await;
+    assert_eq!(listed["approvals"][0]["id"], json!(approval_id));
+    let path = format!("/api/v1/approvals/{approval_id}");
+    let execute = format!("{path}/execute");
+    let early = remote.request("POST", &execute, Value::Null).await;
+    assert_eq!(early.status(), 409);
+    let decision = json!({ "decision": "approved" });
+    let decided = remote
+        .request("POST", &format!("{path}/decide"), decision)
+        .await;
+    assert_eq!(decided.status(), 200);
+    let done = remote.request("POST", &execute, Value::Null).await;
+    assert_eq!((done.status(), &done.json()["text"]), (200, &json!("unlocked")));
+    let replay = remote.request("POST", &execute, Value::Null).await;
+    assert_eq!(replay.status(), 409);
+
+    let device = format!("device:{}", daemon.device_id().await);
+    let actors = daemon.actors("approval").await;
+    assert!(actors.iter().all(|(actor, _)| *actor == device), "{actors:?}");
+    for outcome in ["approved", "executed", "refused"] {
+        assert!(actors.iter().any(|(_, o)| o == outcome), "{outcome}");
     }
 }

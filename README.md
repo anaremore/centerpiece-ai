@@ -24,7 +24,7 @@ Today you have to choose between cloud AI assistants that want your entire priva
 |---|---|---|
 | **v0.1** | **Complete** (`201` workspace tests green, `0` clippy warnings) | **Private Brain + Zero-VPS E2EE Remote Connect** — `core-e2ee` (Hybrid PQ + SPAKE2 + QR) + `relayd` + `EvilRelay` adversarial test gate, encrypted SQLite FTS5 store, decoupled Privacy Engine, direct local/cloud Router with inline consent, live daemon-to-relay E2EE WSS RPC client (`<100ms` revocation), and embedded Web PWA. *100% locally testable without a phone or VPS.* |
 | **v0.2** | **Complete** (`302` workspace tests green, `0` clippy warnings) | **Subscription Cloud CLIs, Always-On Ears & Proactive Pulse** — Locked-down local authenticated subscription CLIs (`claude`, `codex`, `gemini`) behind `CloudCleared<T>`, CPU ONNX Silero VAD + Parakeet TDT/Nemotron speech (`core-audio`), 3-stage ephemeral-to-consolidated memory, deduplicated Heartbeat + redacted push + local-first recurring scheduler (`MIGRATION_V2`). |
-| **v0.3** | *In Progress* (`core-connectors`, `core-mcp`, Privacy Presets & Hard-PII Scrubber merged — `416` workspace tests green across 11 crates; Daemon & API Wiring in flight) | **Hub-of-Hubs Context & Approval-Gated Actions** — Scoped Webhooks/Share Sheet, Dropbox/iCloud/Obsidian-safe Local Drop-Folder Watcher, `.ics`/CalDAV, SimpleFIN, JMAP/IMAP, Gated MCP Host (`<= 4` tools/turn + 1-Tap Approval Queue), Privacy Presets & Hard-PII Scrubber. |
+| **v0.3** | **Complete** (`440` workspace tests green across 11 crates, `0` clippy warnings — live & dogfoodable end-to-end) | **Hub-of-Hubs Context, Gated MCP & Live Daemon Wiring** — Scoped Webhooks (`POST /api/v1/ingest/:source_slug`), Dropbox/iCloud/Obsidian-safe Local Drop-Folder Watcher, `.ics`/SimpleFIN/JMAP pollers (`MIGRATION_V4`), Gated MCP Host (`<= 4` tools/turn + 1-Tap `/api/v1/approvals`), Privacy Presets (`OpenDefault` / `StrictLocal`) + Hard-PII Scrubber, and Subscription CLI / Scheduler / Heartbeat wired live in `centerpieced`. |
 | **v0.4** | *Planned* | **Mobile Companion (iOS & Android via Capacitor)** — Native Keychain/Keystore E2EE outbox, Share Sheet, HealthKit / Health Connect, Geofencing, Action-Button Voice Notes, Android Notification Ingest. |
 | **v0.5** | *Planned* | **Malleable / Generative Personal UI** — Create custom dashboards and views simply by telling Centerpiece (typed declarative view specs + strictly sandboxed widgets synced across web & mobile). |
 
@@ -40,7 +40,32 @@ cargo run --release -p daemon -- serve --local-relay
 
 The daemon prints its address and the file that holds the access token for the web app. Add
 `--features sqlcipher` for page-level database encryption; production builds must have it.
-`serve --help` and `check-config` cover the rest. For UI work, run `npm run dev` in `apps/web` next to the daemon.
+`serve --help` and `check-config` cover the rest.
+
+Everything else is optional and set up in `config.toml`. Secrets stay in files of their own:
+
+```toml
+[daemon]
+cloud_cli_provider = "auto"        # or claude, codex, gemini: uses your signed-in CLI, no API key
+
+[[daemon.webhooks]]                # POST /api/v1/ingest/share with the token in this file
+slug = "share"
+preset = "generic_note"            # or health_export, home_assistant_event
+token_file = "/path/to/share.token"
+
+[[daemon.drop_folders]]            # read-only
+slug = "vault"
+path = "/path/to/notes"
+
+[[daemon.mcp_servers]]
+id = "home"
+domain = "smart_home"
+program = "/path/to/server"
+keeps_data_local = true            # leave out if it talks to a cloud service
+tool_effects = { read_state = "read_only" }   # all others need your approval
+```
+
+ For UI work, run `npm run dev` in `apps/web` next to the daemon.
 
 ---
 

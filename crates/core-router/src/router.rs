@@ -16,7 +16,7 @@ use serde_json::json;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
-use crate::cloud::{CloudDispatcher, HttpCloudDispatcher};
+use crate::cloud::{CloudBackendInfo, CloudDispatcher, HttpCloudDispatcher};
 use crate::config::{
     validate_local_endpoint, validate_local_model_tag, LocalPriority, ResponseFormat, RouteTarget,
     RouterConfig, ToolDefinition,
@@ -82,6 +82,9 @@ pub struct RouteRequest {
     pub consent_grant: Option<CloudConsentGrant>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    /// `user_message` was already stored by an earlier request of the same turn, for example the
+    /// one whose tool results this request carries. It is not stored again. Taint still is.
+    pub continues_turn: bool,
 }
 
 impl fmt::Debug for RouteRequest {
@@ -126,6 +129,7 @@ impl RouteRequest {
             consent_grant: None,
             temperature: None,
             max_tokens: None,
+            continues_turn: false,
         }
     }
 }
@@ -375,6 +379,12 @@ impl ModelRouter {
         self
     }
 
+    /// Describes the cloud backend in use, if there is one.
+    #[must_use]
+    pub fn cloud_info(&self) -> Option<CloudBackendInfo> {
+        self.cloud.as_ref().map(|cloud| cloud.info())
+    }
+
     /// Returns a snapshot of the live `PrivacyPolicy`.
     pub async fn policy(&self) -> PrivacyPolicy {
         self.policy.read().await.clone()
@@ -435,6 +445,13 @@ impl ModelRouter {
         for mem in &req.retrieved_memories {
             merged_domains.insert(mem.domain);
             merged_trust = merged_trust.combine(mem.trust);
+        }
+
+        // A follow-up's user message is already stored, and the prompt adds it again. Strict chat
+        // templates refuse two user messages in a row. Its taint was counted above.
+        let mut history = history;
+        if req.continues_turn && history.last().is_some_and(|m| m.role == ChatRole::User) {
+            history.pop();
         }
 
         let policy = self.policy.read().await.clone();
@@ -916,17 +933,19 @@ impl ModelRouter {
         should_lock_local: bool,
         now: DateTime<Utc>,
     ) -> RouterResult<()> {
-        let user_msg = ChatMessage {
-            id: Uuid::new_v4(),
-            thread_id: req.thread_id,
-            role: ChatRole::User,
-            content: req.user_message.clone(),
-            domains: merged_domains.clone(),
-            trust: merged_trust,
-            model_used: None,
-            created_at: now,
-        };
-        self.threads.append_message(&user_msg).await?;
+        if !req.continues_turn {
+            let user_msg = ChatMessage {
+                id: Uuid::new_v4(),
+                thread_id: req.thread_id,
+                role: ChatRole::User,
+                content: req.user_message.clone(),
+                domains: merged_domains.clone(),
+                trust: merged_trust,
+                model_used: None,
+                created_at: now,
+            };
+            self.threads.append_message(&user_msg).await?;
+        }
         // Ensure live PrivacyPolicy local-only lock is reflected authoritatively on the thread.
         self.threads
             .update_thread_taint(

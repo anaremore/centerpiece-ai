@@ -214,6 +214,26 @@ impl McpHost {
             .with_servers(|servers| servers.registry.select_tools_for_turn(request, wanted))
     }
 
+    /// All tools of all servers.
+    #[must_use]
+    pub fn tools(&self) -> Vec<RegisteredTool> {
+        self.inner
+            .with_servers(|servers| servers.registry.tools().cloned().collect())
+    }
+
+    /// Domain of everything a server returns.
+    #[must_use]
+    pub fn domain(&self, server_id: &str) -> Option<DomainTag> {
+        self.inner
+            .with_servers(|servers| servers.registry.domain(server_id))
+    }
+
+    #[must_use]
+    pub fn locality(&self, server_id: &str) -> Option<McpServerLocality> {
+        self.inner
+            .with_servers(|servers| servers.registry.locality(server_id))
+    }
+
     /// The text an approval for `call` must show. Whoever writes a `PendingApproval` without
     /// [`Self::invoke`], such as a scheduled job, has to use it as `human_diff`, because
     /// [`Self::execute_approved`] refuses any other.

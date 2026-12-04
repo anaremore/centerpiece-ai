@@ -2,20 +2,26 @@ use std::{
     env, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use anyhow::{ensure, Context};
+use anyhow::{bail, ensure, Context};
 use core_api::PairingConfig;
 use core_router::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalProviderConfig, RouterConfig,
+    SubscriptionCliCloudDispatcher, SubscriptionCliConfig, SubscriptionCliProvider,
 };
 use core_types::{env_var_name, AppConfig, DEFAULT_DOMAIN, SLUG};
 use serde::Deserialize;
 use toml::{Table, Value};
 use zeroize::Zeroizing;
 
-use crate::secrets::read_secret;
+use crate::{
+    background::Periods,
+    integrations::{DropFolderSection, Integrations, McpServerSection, WebhookSection},
+    secrets::read_secret,
+};
 
 /// Validated settings from `config.toml` and the environment.
 ///
@@ -29,6 +35,28 @@ pub struct Config {
     /// `None` means: make one up at every start.
     pub token: Option<Zeroizing<String>>,
     pub router: RouterConfig,
+    pub cloud_cli: CloudCli,
+    pub integrations: Integrations,
+}
+
+/// Which subscription CLI to use as the cloud model (ADR-012). It takes precedence over
+/// `[daemon.cloud]`.
+pub enum CloudCli {
+    Off,
+    /// Use this one, even if it does not seem to be installed. Falling back to an API key would spend
+    /// money without being asked.
+    Fixed(Box<SubscriptionCliCloudDispatcher>),
+    /// Use the first one that is installed, or else `[daemon.cloud]`.
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudCliChoice {
+    Claude,
+    Codex,
+    Gemini,
+    Auto,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,6 +71,17 @@ pub struct DaemonSection {
     pub bootstrap_token_file: Option<PathBuf>,
     pub local_llm_backend: LocalBackendKind,
     pub cloud: Option<CloudSection>,
+    /// Signed-in CLI to use as the cloud model. Needs no API key.
+    pub cloud_cli_provider: Option<CloudCliChoice>,
+    pub cloud_cli_model: Option<String>,
+    /// Name or absolute path of the CLI, if it is not found otherwise.
+    pub cloud_cli_path: Option<PathBuf>,
+    /// How often to look for due jobs and to check the heartbeat rules.
+    pub tick_secs: u64,
+    pub drop_folder_scan_secs: u64,
+    pub webhooks: Vec<WebhookSection>,
+    pub drop_folders: Vec<DropFolderSection>,
+    pub mcp_servers: Vec<McpServerSection>,
 }
 
 impl Default for DaemonSection {
@@ -54,6 +93,14 @@ impl Default for DaemonSection {
             // Matches the default URL in `AppConfig`.
             local_llm_backend: LocalBackendKind::Ollama,
             cloud: None,
+            cloud_cli_provider: None,
+            cloud_cli_model: None,
+            cloud_cli_path: None,
+            tick_secs: 30,
+            drop_folder_scan_secs: 300,
+            webhooks: Vec::new(),
+            drop_folders: Vec::new(),
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -151,6 +198,19 @@ impl Config {
             Some(cloud) => Some(cloud_provider(cloud, &env)?),
             None => None,
         };
+        let cloud_cli = cloud_cli(&daemon)?;
+        for (name, secs) in [
+            ("tick_secs", daemon.tick_secs),
+            ("drop_folder_scan_secs", daemon.drop_folder_scan_secs),
+        ] {
+            ensure!((1..=3600).contains(&secs), "{name} must be 1 to 3600");
+        }
+        let integrations = Integrations::new(
+            &daemon.webhooks,
+            &daemon.drop_folders,
+            &daemon.mcp_servers,
+            app.raw_capture_ttl_hours,
+        )?;
         let router = RouterConfig {
             local: LocalProviderConfig {
                 backend: daemon.local_llm_backend,
@@ -174,7 +234,16 @@ impl Config {
             data_dir,
             token,
             router,
+            cloud_cli,
+            integrations,
         })
+    }
+
+    pub fn periods(&self) -> Periods {
+        Periods {
+            tick: Duration::from_secs(self.daemon.tick_secs),
+            drop_folder_scan: Duration::from_secs(self.daemon.drop_folder_scan_secs),
+        }
     }
 
     pub fn database(&self) -> PathBuf {
@@ -193,6 +262,32 @@ impl Config {
     pub fn generated_token_file(&self) -> PathBuf {
         self.data_dir.join("bootstrap.token")
     }
+}
+
+fn cloud_cli(daemon: &DaemonSection) -> anyhow::Result<CloudCli> {
+    let provider = match daemon.cloud_cli_provider {
+        Some(CloudCliChoice::Claude) => SubscriptionCliProvider::Claude,
+        Some(CloudCliChoice::Codex) => SubscriptionCliProvider::Codex,
+        Some(CloudCliChoice::Gemini) => SubscriptionCliProvider::Gemini,
+        choice => {
+            if daemon.cloud_cli_model.is_some() || daemon.cloud_cli_path.is_some() {
+                bail!("cloud_cli_model and cloud_cli_path need a cloud_cli_provider other than auto");
+            }
+            return Ok(match choice {
+                Some(_) => CloudCli::Auto,
+                None => CloudCli::Off,
+            });
+        }
+    };
+    let mut config = SubscriptionCliConfig::new(provider);
+    if let Some(model) = &daemon.cloud_cli_model {
+        config = config.with_model(model);
+    }
+    if let Some(path) = &daemon.cloud_cli_path {
+        config = config.with_executable(path);
+    }
+    let dispatcher = SubscriptionCliCloudDispatcher::new(config)?;
+    Ok(CloudCli::Fixed(Box::new(dispatcher)))
 }
 
 fn cloud_provider(
@@ -233,7 +328,7 @@ pub fn check_master_key(path: &Path) -> anyhow::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use core_types::{PrivacyPolicy, PrivacyPreset};
+    use core_types::{PrivacyPolicy, PrivacyPreset, TrustTaint};
 
     use super::*;
 
@@ -274,6 +369,68 @@ mod tests {
             assert!(parse(text).is_err(), "{text}");
         }
         assert!(parse("relay_url = \"wss://relay.example\"").is_ok());
+    }
+
+    #[test]
+    fn a_subscription_cli_needs_no_api_key() {
+        let config = parse("[daemon]\ncloud_cli_provider = \"claude\"\ncloud_cli_model = \"opus\"")
+            .expect("fixed");
+        assert!(matches!(config.cloud_cli, CloudCli::Fixed(_)));
+        assert!(config.router.cloud.is_none());
+        let config = parse("[daemon]\ncloud_cli_provider = \"auto\"").expect("auto");
+        assert!(matches!(config.cloud_cli, CloudCli::Auto));
+        assert!(matches!(parse("").expect("off").cloud_cli, CloudCli::Off));
+        for text in [
+            "cloud_cli_provider = \"other\"",
+            "cloud_cli_model = \"opus\"",
+            "cloud_cli_provider = \"auto\"\ncloud_cli_model = \"opus\"",
+            "cloud_cli_provider = \"claude\"\ncloud_cli_model = \"--flag\"",
+            "cloud_cli_provider = \"claude\"\ncloud_cli_path = \"relative/claude\"",
+        ] {
+            assert!(parse(&format!("[daemon]\n{text}")).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn sources_and_servers_are_checked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = dir.path().join("token");
+        fs::write(&token, "0123456789abcdef0123456789abcdef").expect("token");
+        let token = format!("token_file = {:?}", token.display().to_string());
+        let path = format!("path = {:?}", dir.path().display().to_string());
+        let webhook = format!(
+            "[[daemon.webhooks]]\nslug = \"s\"\npreset = \"generic_note\"\n{token}\n"
+        );
+        let folder = format!("[[daemon.drop_folders]]\nslug = \"f\"\n{path}\n");
+        let server = "[[daemon.mcp_servers]]\nid = \"home\"\ndomain = \"public\"\n";
+        let program = format!("home-mcp{}", env::consts::EXE_SUFFIX);
+        let program = dir.path().join(program).display().to_string();
+        let program = format!("{server}program = {program:?}\n");
+        let effects = "[daemon.mcp_servers.tool_effects]\nread = \"read_only\"";
+
+        let config = parse(&format!("{webhook}{folder}{program}{effects}")).expect("valid");
+        let found = config.integrations;
+        let untrusted = TrustTaint::UntrustedExternal;
+        assert_eq!(found.webhooks[0].source.trust, untrusted);
+        assert_eq!(found.drop_folders[0].source.trust, untrusted);
+        assert_eq!(found.mcp_servers[0].id(), "home");
+
+        for text in [
+            format!("{webhook}{webhook}"),
+            format!("{webhook}trust = \"trusted_user\""),
+            webhook.replace("token_file", "token"),
+            format!("{folder}{folder}"),
+            "[[daemon.drop_folders]]\nslug = \"f\"\npath = \"relative\"".to_owned(),
+            format!("{program}{program}"),
+            server.to_owned(),
+            format!("{program}url = \"https://mcp.example\""),
+            format!("{server}url = \"http://mcp.example\""),
+            format!("{server}url = \"https://mcp.example\"\nkeeps_data_local = true"),
+            "[daemon]\ntick_secs = 0".to_owned(),
+        ] {
+            assert!(parse(&text).is_err(), "{text}");
+        }
+        assert!(parse(&format!("{server}url = \"https://mcp.example\"")).is_ok());
     }
 
     #[test]

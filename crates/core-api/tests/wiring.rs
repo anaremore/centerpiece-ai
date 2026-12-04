@@ -1,0 +1,844 @@
+//! Webhooks, schedules, tools and approvals over real HTTP, with a scripted model and mock MCP servers.
+
+use std::{
+    collections::VecDeque,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use axum::{extract::State, http::header, response::IntoResponse, routing::post, Router};
+use core_api::{initial_policy, AccessPolicy, AppState, DeviceService, PairingConfig};
+use core_connectors::{
+    IngestSink, IngestSourceConfig, WebhookIngestEngine, WebhookPreset, WebhookSourceConfig,
+    WebhookTokenHash,
+};
+use core_mcp::{
+    EffectClass, LocalMcpTransport, McpResult, McpServerConfig, McpToolCall, McpToolOutput,
+    RemoteMcpTransport, ToolDescriptor,
+};
+use core_router::{
+    CloudProviderConfig, CloudProviderKind, LocalProviderConfig, ModelRouter, RouterConfig,
+};
+use core_store::{
+    AuditFilter, AuditStore, RawCaptureFilter, RawCaptureStore, SecretVaultStore, SqliteStore,
+    StoreKey,
+};
+use core_types::{
+    AppConfig, CloudCleared, DomainPolicy, DomainTag, PrivacyPolicy, PrivacyPreset, TrustTaint,
+};
+use reqwest::{header::HeaderMap, Method, RequestBuilder, StatusCode};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
+const NOTES_TOKEN: &str = "notes-token-0123456789-0123456789-01234567";
+const OFF_TOKEN: &str = "off-token-0123456789-0123456789-0123456789";
+
+/// Answers with one scripted `delta` after the other, and with plain text when they are used up.
+#[derive(Clone, Default)]
+struct Llm {
+    script: Arc<Mutex<VecDeque<Value>>>,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Llm {
+    async fn spawn(&self) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let app = Router::new()
+            .route("/v1/chat/completions", post(Self::complete))
+            .with_state(self.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    }
+
+    async fn complete(State(llm): State<Self>, body: String) -> impl IntoResponse {
+        let body = serde_json::from_str(&body).expect("request");
+        llm.requests.lock().expect("lock").push(body);
+        let next = llm.script.lock().expect("lock").pop_front();
+        let delta = next.unwrap_or_else(|| json!({ "content": "plain answer" }));
+        let chunk = json!({ "choices": [{ "delta": delta }] });
+        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        ([(header::CONTENT_TYPE, "text/event-stream")], sse)
+    }
+
+    fn will_call(&self, tool: &str, arguments: &Value) {
+        let call = json!({ "tool_calls": [{
+            "index": 0,
+            "id": "call-1",
+            "function": { "name": tool, "arguments": arguments.to_string() },
+        }] });
+        self.script.lock().expect("lock").push_back(call);
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().expect("lock").clone()
+    }
+}
+
+fn offered(request: &Value) -> Vec<&str> {
+    let tools = request["tools"].as_array().into_iter().flatten();
+    tools
+        .map(|tool| tool["function"]["name"].as_str().expect("name"))
+        .collect()
+}
+
+#[derive(Clone, Default)]
+struct Server(Arc<Mutex<Vec<String>>>);
+
+impl Server {
+    fn tools() -> McpResult<Vec<ToolDescriptor>> {
+        Ok(["read_lamp", "paint_lamp"]
+            .map(|name| ToolDescriptor {
+                name: name.to_owned(),
+                description: "Does something with a lamp".to_owned(),
+                input_schema: json!({ "type": "object" }),
+            })
+            .into())
+    }
+
+    fn answer(&self, call: &McpToolCall) -> McpResult<McpToolOutput> {
+        let call = format!("{} {}", call.tool_name(), call.arguments_json());
+        self.0.lock().expect("lock").push(call);
+        Ok(McpToolOutput {
+            content: vec![json!({ "type": "text", "text": "the lamp is green" })],
+            structured_content: None,
+            is_error: false,
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.0.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait]
+impl LocalMcpTransport for Server {
+    fn fingerprint(&self) -> String {
+        "server".to_owned()
+    }
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+        Self::tools()
+    }
+    async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput> {
+        self.answer(call)
+    }
+}
+
+struct Remote(Server);
+
+#[async_trait]
+impl RemoteMcpTransport for Remote {
+    fn fingerprint(&self) -> String {
+        "remote".to_owned()
+    }
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+        Server::tools()
+    }
+    async fn call_tool(&self, call: CloudCleared<McpToolCall>) -> McpResult<McpToolOutput> {
+        self.0.answer(call.payload())
+    }
+}
+
+/// Has the local MCP server `home` (smart home) and the webhook sources `notes` and `off`.
+struct Daemon {
+    addr: SocketAddr,
+    http: reqwest::Client,
+    store: Arc<SqliteStore>,
+    state: AppState,
+    local: Llm,
+    cloud: Llm,
+    home: Server,
+    _dir: TempDir,
+}
+
+impl Daemon {
+    async fn start() -> Self {
+        Self::with_policy(PrivacyPolicy::default()).await
+    }
+
+    async fn with_policy(policy: PrivacyPolicy) -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let key = StoreKey::from_bytes([7; 32]);
+        let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
+        let (local, cloud) = (Llm::default(), Llm::default());
+        let config = RouterConfig {
+            local: LocalProviderConfig {
+                base_url: local.spawn().await,
+                ..LocalProviderConfig::default()
+            },
+            cloud: Some(CloudProviderConfig::new(
+                CloudProviderKind::OpenAiCompatible,
+                cloud.spawn().await,
+                "cloud-model",
+                "cloud-key",
+            )),
+            ..RouterConfig::default()
+        };
+        let router = ModelRouter::new(
+            config,
+            policy,
+            Arc::clone(&store) as _,
+            Arc::clone(&store) as _,
+        )
+        .expect("router");
+        let pairing = PairingConfig {
+            app_url: "https://app.example".to_owned(),
+            relay_url: None,
+        };
+        let devices = DeviceService::load(Arc::clone(&store), pairing).await;
+
+        let mut webhooks = WebhookIngestEngine::new(Arc::new(IngestSink::new(Arc::clone(&store))));
+        for (slug, token, enabled) in [("notes", NOTES_TOKEN, true), ("off", OFF_TOKEN, false)] {
+            let source = IngestSourceConfig {
+                slug: slug.to_owned(),
+                display_name: slug.to_owned(),
+                domain: DomainTag::Notes,
+                trust: TrustTaint::UntrustedExternal,
+                enabled,
+            };
+            let token = WebhookTokenHash::from_plaintext(token).expect("token");
+            let source = WebhookSourceConfig::new(source, WebhookPreset::GenericNote, token);
+            webhooks
+                .register_source(source.expect("source"))
+                .expect("register");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let state = AppState::new(
+            Arc::clone(&store),
+            Arc::new(router),
+            Arc::new(devices.expect("devices")),
+            AccessPolicy::new(TOKEN, addr).expect("token"),
+            Some("cloud-model".to_owned()),
+        )
+        .with_webhooks(webhooks);
+        let home = Server::default();
+        let config = McpServerConfig::new("home", DomainTag::SmartHome)
+            .with_effect("read_lamp", EffectClass::ReadOnly);
+        let host = state.mcp();
+        host.register_local(config, Arc::new(home.clone()))
+            .expect("home");
+        assert_eq!(host.refresh_tools("home").await.expect("tools"), 2);
+
+        let app = core_api::app(state.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Self {
+            addr,
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client"),
+            store,
+            state,
+            local,
+            cloud,
+            home,
+            _dir: dir,
+        }
+    }
+
+    async fn add_remote_server(&self) -> Server {
+        let server = Server::default();
+        let config = McpServerConfig::new("web", DomainTag::Public);
+        let host = self.state.mcp();
+        host.register_remote(config, Arc::new(Remote(server.clone())))
+            .expect("web");
+        host.refresh_tools("web").await.expect("tools");
+        server
+    }
+
+    /// Without the token of the web app.
+    fn anonymous(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http
+            .request(method, format!("http://{}/api/v1/{path}", self.addr))
+            .timeout(Duration::from_secs(20))
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut request = self.anonymous(method, path).bearer_auth(TOKEN);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("response");
+        let status = response.status();
+        let text = response.text().await.expect("body");
+        let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        (status, body)
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let (status, body) = self.call(Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        body
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        self.call(Method::POST, path, Some(body)).await
+    }
+
+    /// Presents `token` to the webhook source `slug`.
+    async fn deliver(
+        &self,
+        slug: &str,
+        token: Option<&str>,
+        body: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut request = self.anonymous(Method::POST, &format!("ingest/{slug}"));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.body(body).send().await.expect("response");
+        let (status, mut headers) = (response.status(), response.headers().clone());
+        headers.remove(header::DATE.as_str());
+        (status, headers, response.text().await.expect("body"))
+    }
+
+    /// Sends a message in a new thread. Returns the events and the thread.
+    async fn chat(&self, message: &str, target: &str) -> (Vec<(String, Value)>, String) {
+        let (_, thread) = self.post("threads", json!({ "title": "Chat" })).await;
+        let id = thread["id"].as_str().expect("id").to_owned();
+        let body = json!({ "thread_id": id, "message": message, "target": target });
+        let (status, stream) = self.post("chat", body).await;
+        assert_eq!(status, StatusCode::OK, "{stream}");
+        let stream = stream.as_str().expect("stream");
+        let events = stream
+            .split("\n\n")
+            .filter_map(|block| {
+                let (event, data) = block.split_once('\n')?;
+                let data = serde_json::from_str(data.strip_prefix("data: ")?);
+                let event = event.strip_prefix("event: ")?;
+                Some((event.to_owned(), data.expect("event data")))
+            })
+            .collect();
+        (events, id)
+    }
+
+    async fn messages(&self, thread: &str) -> Vec<String> {
+        let messages = self.get(&format!("threads/{thread}/messages")).await;
+        let messages = messages["messages"].as_array().expect("messages").clone();
+        messages
+            .iter()
+            .map(|message| message["content"].as_str().expect("content").to_owned())
+            .collect()
+    }
+
+    /// Lets the model ask for the lamp to be painted. Returns the approval it waits for.
+    async fn queue_call(&self, tool: &str) -> String {
+        self.local.will_call(tool, &json!({ "color": "red" }));
+        let (events, _) = self.chat("Paint the lamp red", "force_local").await;
+        let waiting = events.iter().find(|(name, _)| name == "approval_required");
+        let (_, data) = waiting.unwrap_or_else(|| panic!("{events:?}"));
+        data["approval_id"].as_str().expect("id").to_owned()
+    }
+
+    async fn captures(&self) -> Vec<core_types::RawCapture> {
+        self.store
+            .list_raw_captures(&RawCaptureFilter::default())
+            .await
+            .expect("captures")
+    }
+
+    /// `(actor, outcome)`, oldest first.
+    async fn audit(&self, event_type: &str) -> Vec<(String, String)> {
+        let filter = AuditFilter {
+            event_type: Some(event_type.to_owned()),
+            ..AuditFilter::default()
+        };
+        let mut events = self.store.query_audit_events(&filter).await.expect("audit");
+        events.sort_by_key(|event| event.created_at);
+        events.into_iter().map(|e| (e.actor, e.outcome)).collect()
+    }
+}
+
+fn note(len: usize) -> Vec<u8> {
+    json!({ "title": "Shared", "text": "x".repeat(len) })
+        .to_string()
+        .into_bytes()
+}
+
+#[tokio::test]
+async fn webhooks_accept_large_deliveries_with_the_token_of_their_source() {
+    let daemon = Daemon::start().await;
+    // More than the rest of the API accepts, without the web app's token or an `Origin`.
+    let (status, _, body) = daemon
+        .deliver("notes", Some(NOTES_TOKEN), note(400 * 1024))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let captures = daemon.captures().await;
+    assert_eq!(captures.len(), 1);
+    assert_eq!(captures[0].trust, TrustTaint::UntrustedExternal);
+    assert_eq!(captures[0].domain, DomainTag::Notes);
+
+    // Repeating a delivery is harmless.
+    let (status, _, body) = daemon
+        .deliver("notes", Some(NOTES_TOKEN), note(400 * 1024))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).expect("JSON");
+    assert_eq!(body["items_skipped_duplicate"], 1);
+    assert_eq!(daemon.captures().await.len(), 1);
+
+    let (status, ..) = daemon
+        .deliver("notes", Some(NOTES_TOKEN), b"not json".to_vec())
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, ..) = daemon
+        .deliver("notes", Some(NOTES_TOKEN), note(8 * 1024 * 1024))
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(daemon.captures().await.len(), 1);
+}
+
+#[tokio::test]
+async fn webhook_refusals_do_not_tell_which_sources_exist() {
+    let daemon = Daemon::start().await;
+    let refused = daemon.deliver("notes", None, note(1)).await;
+    assert_eq!(refused.0, StatusCode::UNAUTHORIZED);
+    for (slug, token) in [
+        ("notes", OFF_TOKEN),
+        // The web app's token is not one for a source, and the other way round.
+        ("notes", TOKEN),
+        ("off", OFF_TOKEN),
+        ("off", NOTES_TOKEN),
+        ("unknown", NOTES_TOKEN),
+        ("no%20such%ffslug", NOTES_TOKEN),
+    ] {
+        let answer = daemon.deliver(slug, Some(token), note(1)).await;
+        assert_eq!(answer, refused, "{slug} {token}");
+        // Invalid and oversized bodies make no difference either.
+        let answer = daemon
+            .deliver(slug, Some(token), b"not json".to_vec())
+            .await;
+        assert_eq!(answer, refused, "{slug} {token}");
+    }
+    assert!(daemon.captures().await.is_empty());
+
+    let tasks = daemon
+        .anonymous(Method::GET, "tasks")
+        .bearer_auth(NOTES_TOKEN);
+    let tasks = tasks.send().await.expect("response");
+    assert_eq!(tasks.status(), StatusCode::UNAUTHORIZED);
+    let rebound = daemon
+        .anonymous(Method::POST, "ingest/notes")
+        .bearer_auth(NOTES_TOKEN)
+        .header("host", "evil.example")
+        .body(note(1));
+    let rebound = rebound.send().await.expect("response");
+    assert_eq!(rebound.status(), StatusCode::FORBIDDEN);
+}
+
+/// The body of a stranger is not waited for.
+#[tokio::test]
+async fn webhook_tokens_are_checked_before_the_body_arrives() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let daemon = Daemon::start().await;
+    let mut socket = tokio::net::TcpStream::connect(daemon.addr)
+        .await
+        .expect("connect");
+    let head = format!(
+        "POST /api/v1/ingest/notes HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {OFF_TOKEN}\r\n\
+         content-length: 8000000\r\n\r\n",
+        daemon.addr
+    );
+    socket.write_all(head.as_bytes()).await.expect("send");
+    let mut answer = [0; 12];
+    tokio::time::timeout(Duration::from_secs(10), socket.read_exact(&mut answer))
+        .await
+        .expect("answers without the body")
+        .expect("read");
+    assert_eq!(&answer, b"HTTP/1.1 401");
+}
+
+#[tokio::test]
+async fn schedules_are_created_replaced_run_and_deleted() {
+    let daemon = Daemon::start().await;
+    let new = json!({
+        "name": "Sweep",
+        "trigger": { "kind": "interval", "every_secs": 3600 },
+        "action": { "kind": "heartbeat_sweep" },
+    });
+    let (status, job) = daemon.post("schedules", new.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{job}");
+    let id = job["id"].as_str().expect("id").to_owned();
+    assert_eq!(job["mutating_actions_require_approval"], true);
+    assert_eq!(job["allow_cloud"], false);
+
+    let mut due = new.clone();
+    due["id"] = json!(id);
+    due["name"] = json!("Sweep once");
+    due["trigger"] = json!({ "kind": "once", "run_at": chrono::Utc::now() });
+    let (status, replaced) = daemon.post("schedules", due).await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["created_at"], job["created_at"]);
+    let listed = daemon.get("schedules").await;
+    assert_eq!(listed["schedules"].as_array().expect("list").len(), 1);
+    assert_eq!(listed["schedules"][0]["name"], "Sweep once");
+
+    let runs = format!("schedules/{id}/runs");
+    assert_eq!(daemon.get(&runs).await["runs"], json!([]));
+    let report = daemon.state.scheduler().tick_with_idle(false).await;
+    assert_eq!(report.expect("tick").runs_recorded.len(), 1);
+    let found = daemon.get(&runs).await;
+    assert_eq!(found["runs"][0]["outcome"], "succeeded", "{found}");
+
+    for (key, value) in [
+        ("trigger", json!({ "kind": "interval", "every_secs": 1 })),
+        (
+            "trigger",
+            json!({ "kind": "wall_clock", "hour": 25, "minute": 0, "weekdays": [], "timezone": "UTC" }),
+        ),
+        (
+            "action",
+            json!({ "kind": "custom_prompt", "prompt": " ", "domains": [] }),
+        ),
+        // Nothing may run a mutating tool unattended.
+        ("mutating_actions_require_approval", json!(false)),
+        ("name", json!("")),
+    ] {
+        let mut bad = new.clone();
+        bad[key] = value;
+        let (status, body) = daemon.post("schedules", bad).await;
+        assert!(status.is_client_error(), "{key}: {status} {body}");
+    }
+
+    let path = format!("schedules/{id}");
+    let (status, _) = daemon.call(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = daemon.call(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = daemon.call(Method::GET, &runs, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(daemon.get("schedules").await["schedules"], json!([]));
+    let by_user = |outcome: &str| ("local-user".to_owned(), outcome.to_owned());
+    let expected = ["created", "updated", "deleted"].map(by_user);
+    assert_eq!(daemon.audit("schedule").await, expected);
+}
+
+#[tokio::test]
+async fn a_mutating_tool_runs_once_and_only_after_approval() {
+    let daemon = Daemon::start().await;
+    let tools = daemon.get("mcp/tools").await;
+    let effect = |name: &str| {
+        let tools = tools["tools"].as_array().expect("tools");
+        let tool = tools.iter().find(|tool| tool["name"] == name);
+        tool.expect("tool")["effect"].clone()
+    };
+    assert_eq!(effect("read_lamp"), "read_only");
+    // Nobody has classified this one.
+    assert_eq!(effect("paint_lamp"), "mutating");
+
+    let id = daemon.queue_call("home__paint_lamp").await;
+    let listed = daemon.get("approvals?status=pending").await;
+    assert_eq!(listed["approvals"][0]["id"], json!(id));
+    let shown = listed["approvals"][0]["human_diff"].as_str().expect("text");
+    assert!(shown.contains("red"), "{shown}");
+
+    let (decide, execute) = (
+        format!("approvals/{id}/decide"),
+        format!("approvals/{id}/execute"),
+    );
+    let (status, body) = daemon.call(Method::POST, &execute, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(daemon.home.calls().is_empty());
+
+    for bad in ["executed", "pending", "yes"] {
+        let (status, _) = daemon.post(&decide, json!({ "decision": bad })).await;
+        assert!(status.is_client_error());
+    }
+    let (status, body) = daemon
+        .post(&decide, json!({ "decision": "approved" }))
+        .await;
+    assert_eq!(
+        (status, &body["status"]),
+        (StatusCode::OK, &json!("approved"))
+    );
+    // Deciding is not executing, and is final.
+    assert!(daemon.home.calls().is_empty());
+    let (status, _) = daemon
+        .post(&decide, json!({ "decision": "rejected" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // At the same time, as with an impatient double tap.
+    let (first, second) = tokio::join!(
+        daemon.call(Method::POST, &execute, None),
+        daemon.call(Method::POST, &execute, None)
+    );
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let done = if first.0 == StatusCode::OK {
+        first.1
+    } else {
+        second.1
+    };
+    assert_eq!(done["text"], "the lamp is green");
+    assert_eq!(done["trust"], "untrusted_external");
+    let (status, _) = daemon.call(Method::POST, &execute, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(daemon.home.calls(), [r#"paint_lamp {"color":"red"}"#]);
+    let listed = daemon.get("approvals").await;
+    assert_eq!(listed["approvals"][0]["status"], "executed");
+
+    let audit = daemon.audit("approval").await;
+    assert!(audit.iter().all(|(actor, _)| actor == "local-user"));
+    let count = |outcome: &str| audit.iter().filter(|(_, o)| o == outcome).count();
+    assert_eq!((count("approved"), count("executed")), (1, 1));
+    assert_eq!(count("refused"), 3);
+}
+
+#[tokio::test]
+async fn rejected_and_unknown_approvals_do_not_run() {
+    let daemon = Daemon::start().await;
+    let id = daemon.queue_call("home__paint_lamp").await;
+    let decision = json!({ "decision": "rejected" });
+    let (status, _) = daemon
+        .post(&format!("approvals/{id}/decide"), decision.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let execute = format!("approvals/{id}/execute");
+    let (status, _) = daemon.call(Method::POST, &execute, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let unknown = Uuid::new_v4();
+    let (status, _) = daemon
+        .post(&format!("approvals/{unknown}/decide"), decision)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let execute = format!("approvals/{unknown}/execute");
+    let (status, _) = daemon.call(Method::POST, &execute, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(daemon.home.calls().is_empty());
+}
+
+/// An approval says that the call is right, not that its data may leave the machine.
+#[tokio::test]
+async fn approved_calls_to_cloud_services_still_need_consent() {
+    let daemon = Daemon::start().await;
+    let web = daemon.add_remote_server().await;
+    let id = daemon.queue_call("web__paint_lamp").await;
+    let (_, body) = daemon
+        .post(
+            &format!("approvals/{id}/decide"),
+            json!({ "decision": "approved" }),
+        )
+        .await;
+    assert_eq!(body["domains"], json!(["notes"]));
+
+    let execute = format!("approvals/{id}/execute");
+    let (status, question) = daemon.call(Method::POST, &execute, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(question["error"]["code"], "consent_required", "{question}");
+    let with = |token: &Value| json!({ "consent_token": token });
+    let (status, _) = daemon.post(&execute, with(&json!("invented"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = daemon.post(&execute, json!({ "consent_grant": {} })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(web.calls().is_empty());
+
+    // Consent does not outweigh a policy that was tightened in the meantime.
+    let policy = daemon.get("privacy/policy").await;
+    let (status, _) = daemon
+        .call(Method::POST, "privacy/strict-local", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = &question["consent_token"];
+    let (status, body) = daemon.post(&execute, with(token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(web.calls().is_empty());
+    let (status, _) = daemon
+        .call(Method::PUT, "privacy/policy", Some(policy))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, question) = daemon.call(Method::POST, &execute, None).await;
+    let token = &question["consent_token"];
+    let (status, body) = daemon.post(&execute, with(token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(web.calls().len(), 1);
+    let (status, _) = daemon.post(&execute, with(token)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(web.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn results_of_reading_tools_go_to_the_local_model_only() {
+    let daemon = Daemon::start().await;
+    daemon.local.will_call("home__read_lamp", &json!({}));
+    let (events, thread) = daemon.chat("Read the lamp", "force_local").await;
+    let names: Vec<_> = events.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["start", "start", "delta", "done"]);
+    assert_eq!(daemon.home.calls(), ["read_lamp {}"]);
+
+    let requests = daemon.local.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(offered(&requests[0]).contains(&"home__read_lamp"));
+    assert!(offered(&requests[1]).is_empty());
+    assert!(requests[1].to_string().contains("the lamp is green"));
+    assert!(daemon.cloud.requests().is_empty());
+    // The question is stored once, and the thread now carries what the tool returned.
+    assert_eq!(
+        daemon.messages(&thread).await,
+        ["Read the lamp", "plain answer"]
+    );
+    assert_eq!(events[1].1["domains"], json!(["notes", "smart_home"]));
+    assert_eq!(events[1].1["trust"], "untrusted_external");
+}
+
+#[tokio::test]
+async fn cloud_models_see_only_tools_of_open_domains_and_cannot_invent_others() {
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Notes, DomainPolicy::CloudAllowed);
+    policy.set_policy(DomainTag::SmartHome, DomainPolicy::AskBeforeCloud);
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    let daemon = Daemon::with_policy(policy).await;
+    let web = daemon.add_remote_server().await;
+
+    daemon.cloud.will_call("home__read_lamp", &json!({}));
+    let (events, _) = daemon.chat("Read the lamp", "force_cloud").await;
+    assert_eq!(events[0].1["backend"], "cloud", "{events:?}");
+    let requests = daemon.cloud.requests();
+    assert_eq!(requests.len(), 1);
+    let tools = offered(&requests[0]);
+    assert!(!tools.is_empty());
+    assert!(
+        tools.iter().all(|name| name.starts_with("web__")),
+        "{tools:?}"
+    );
+    assert!(daemon.home.calls().is_empty() && web.calls().is_empty());
+}
+
+/// Nobody is there when a job runs, so it can only propose. What it proposes has to be executable.
+#[tokio::test]
+async fn jobs_queue_mutating_calls_that_can_be_approved_and_executed() {
+    let daemon = Daemon::start().await;
+    let color = json!({ "color": "red" });
+    daemon.local.will_call("home__paint_lamp", &color);
+    let job = json!({
+        "name": "Paint",
+        "trigger": { "kind": "once", "run_at": chrono::Utc::now() },
+        "action": { "kind": "custom_prompt", "prompt": "Paint the lamp", "domains": ["notes"] },
+    });
+    let (status, job) = daemon.post("schedules", job).await;
+    assert_eq!(status, StatusCode::CREATED, "{job}");
+    let report = daemon.state.scheduler().tick_with_idle(false).await;
+    let runs = report.expect("tick").runs_recorded;
+    assert_eq!(runs[0].approval_ids.len(), 1, "{runs:?}");
+    assert!(daemon.home.calls().is_empty());
+    assert!(daemon.cloud.requests().is_empty());
+
+    let id = runs[0].approval_ids[0];
+    let (status, _) = daemon
+        .post(
+            &format!("approvals/{id}/decide"),
+            json!({ "decision": "approved" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let execute = format!("approvals/{id}/execute");
+    let (status, body) = daemon.call(Method::POST, &execute, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(daemon.home.calls(), [r#"paint_lamp {"color":"red"}"#]);
+}
+
+#[tokio::test]
+async fn a_preset_in_the_file_tightens_a_saved_policy_but_never_loosens_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let key = StoreKey::from_bytes([7; 32]);
+    let store = SqliteStore::open(dir.path().join("test.db"), key).expect("store");
+    let config = |preset| AppConfig {
+        preset: Some(preset),
+        privacy: PrivacyPolicy::from_preset(preset),
+        ..AppConfig::default()
+    };
+    let open = config(PrivacyPreset::OpenDefault);
+    let strict = config(PrivacyPreset::StrictLocal);
+
+    // Nothing is saved yet.
+    let policy = initial_policy(&store, &open).await.expect("policy");
+    assert_eq!(policy, open.privacy);
+
+    let mut saved = PrivacyPolicy::from_preset(PrivacyPreset::BalancedAsk);
+    saved.set_policy(DomainTag::Public, DomainPolicy::LocalOnly);
+    let json = serde_json::to_vec(&saved).expect("JSON");
+    store
+        .put_secret("privacy_policy", &json)
+        .await
+        .expect("save");
+    let policy = initial_policy(&store, &open).await.expect("policy");
+    assert_eq!(policy, saved);
+
+    let policy = initial_policy(&store, &strict).await.expect("policy");
+    assert_eq!(policy, saved.tightened_to_strict_local());
+    assert_ne!(policy, saved);
+    // Public stays closed, although the preset would ask.
+    assert_eq!(
+        policy.policy_for(DomainTag::Public),
+        DomainPolicy::LocalOnly
+    );
+    // For good, and recorded once.
+    let again = initial_policy(&store, &strict).await.expect("policy");
+    assert_eq!(again, policy);
+    let after = initial_policy(&store, &open).await.expect("policy");
+    assert_eq!(after, policy);
+    let events = store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].actor, "config-file");
+}
+
+/// The policy can get stricter while the user decides. What was offered before no longer counts.
+#[tokio::test]
+async fn tools_are_offered_again_under_the_policy_in_force_when_consent_is_given() {
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Notes, DomainPolicy::AskBeforeCloud);
+    policy.set_policy(DomainTag::SmartHome, DomainPolicy::CloudAllowed);
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    let daemon = Daemon::with_policy(policy.clone()).await;
+    let _web = daemon.add_remote_server().await;
+
+    let (_, thread) = daemon.post("threads", json!({ "title": "Chat" })).await;
+    let body = json!({
+        "thread_id": thread["id"],
+        "message": "Read the lamp",
+        "target": "force_cloud",
+        "domains": ["notes"],
+    });
+    let (status, stream) = daemon.post("chat", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    let stream = stream.as_str().expect("stream");
+    let data = stream
+        .split("\n\n")
+        .find(|block| block.starts_with("event: consent_required"))
+        .and_then(|block| block.split_once("data: "))
+        .unwrap_or_else(|| panic!("{stream}"))
+        .1;
+    let question: Value = serde_json::from_str(data).expect("event data");
+    assert!(daemon.cloud.requests().is_empty());
+
+    policy.set_policy(DomainTag::SmartHome, DomainPolicy::LocalOnly);
+    let policy = serde_json::to_value(&policy).expect("JSON");
+    let (status, _) = daemon.call(Method::PUT, "privacy/policy", Some(policy)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut body = body;
+    body["consent_token"] = question["consent_token"].clone();
+    let (status, stream) = daemon.post("chat", body).await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    let requests = daemon.cloud.requests();
+    assert_eq!(requests.len(), 1, "{stream}");
+    let tools = offered(&requests[0]);
+    assert!(!tools.is_empty(), "{stream}");
+    assert!(
+        tools.iter().all(|name| name.starts_with("web__")),
+        "{tools:?}"
+    );
+}

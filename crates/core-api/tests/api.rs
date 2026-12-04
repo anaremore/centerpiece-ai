@@ -242,7 +242,7 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 18] = [
+const PRIVATE_ROUTES: [(Method, &str); 27] = [
     (Method::GET, "/api/v1/pulse"),
     (Method::GET, "/api/v1/threads"),
     (Method::POST, "/api/v1/threads"),
@@ -255,6 +255,15 @@ const PRIVATE_ROUTES: [(Method, &str); 18] = [
     (Method::POST, "/api/v1/memory"),
     (Method::GET, "/api/v1/privacy/policy"),
     (Method::PUT, "/api/v1/privacy/policy"),
+    (Method::POST, "/api/v1/privacy/strict-local"),
+    (Method::GET, "/api/v1/schedules"),
+    (Method::POST, "/api/v1/schedules"),
+    (Method::DELETE, "/api/v1/schedules/x"),
+    (Method::GET, "/api/v1/schedules/x/runs"),
+    (Method::GET, "/api/v1/approvals"),
+    (Method::POST, "/api/v1/approvals/x/decide"),
+    (Method::POST, "/api/v1/approvals/x/execute"),
+    (Method::GET, "/api/v1/mcp/tools"),
     (Method::GET, "/api/v1/audit"),
     (Method::GET, "/api/v1/devices"),
     (Method::POST, "/api/v1/devices/pair/qr"),
@@ -510,6 +519,21 @@ async fn tasks_and_memories_round_trip() {
     assert_eq!(found["memories"][0]["title"], "Garden plan");
     let health = daemon.get("/api/v1/memory?domain=health&q=tomatoes").await;
     assert_eq!(health["memories"][0]["title"], "Blood pressure");
+
+    // A misspelt filter would otherwise list everything.
+    let thread = daemon.new_thread().await;
+    let messages = format!("/api/v1/threads/{}/messages?limits=1", thread.as_str().expect("id"));
+    for path in [
+        "/api/v1/memory?query=garden",
+        "/api/v1/tasks?state=done",
+        "/api/v1/threads?max=1",
+        messages.as_str(),
+        "/api/v1/audit?type=chat",
+        "/api/v1/approvals?state=pending",
+    ] {
+        let response = send(daemon.request(Method::GET, path)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
 
     for (path, data, status) in [
         ("/api/v1/tasks", json!({ "title": "  " }), StatusCode::BAD_REQUEST),

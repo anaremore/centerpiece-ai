@@ -1574,3 +1574,75 @@ fn debug_output_of_requests_hides_schemas_and_tool_details() {
     assert!(format!("{tool:?}").contains("lookup"));
     assert_eq!(format!("{:?}", ResponseFormat::Text), "Text");
 }
+
+/// Strict chat templates (llama-server Jinja) refuse two user messages in a row. The follow-up of a
+/// turn that used tools carries the user message the turn already stored.
+#[tokio::test]
+async fn follow_ups_of_a_turn_do_not_repeat_its_user_message() {
+    let (_dir, store) = open_test_store().await;
+    let thread_id = create_clean_thread(&store).await;
+    let (local_url, local_mock) = spawn_mock_openai_server(&["It is red now."]).await;
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: local_url,
+            model: "qwen3.5:9b".to_owned(),
+            ..Default::default()
+        },
+        cloud: None,
+        request_timeout_secs: 30,
+    };
+    let router = ModelRouter::new(config, PrivacyPolicy::default(), store.clone(), store.clone())
+        .expect("create router");
+
+    let message = "Paint the lamp red";
+    // The request that asked for the tool stored the user message and no reply.
+    store
+        .append_message(&ChatMessage {
+            id: Uuid::new_v4(),
+            thread_id,
+            role: ChatRole::User,
+            content: message.to_owned(),
+            domains: BTreeSet::from([DomainTag::SmartHome]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("append");
+
+    let mut next = RouteRequest::new(
+        thread_id,
+        message,
+        [DomainTag::SmartHome],
+        TrustTaint::TrustedUser,
+    );
+    next.target = RouteTarget::ForceLocal;
+    next.continues_turn = true;
+    next.retrieved_memories.push(RetrievedContext {
+        content: "lamp: red".to_owned(),
+        domain: DomainTag::SmartHome,
+        trust: TrustTaint::UntrustedExternal,
+        source_ref: Some("home__paint_lamp".to_owned()),
+    });
+    router
+        .route_stream(next)
+        .await
+        .expect("route")
+        .collect_and_persist()
+        .await
+        .expect("collect");
+
+    let bodies = local_mock.captured_bodies.lock().await;
+    let roles: Vec<&str> = bodies[0]["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| m["role"].as_str().expect("role"))
+        .collect();
+    assert!(
+        !roles.windows(2).any(|pair| pair == ["user", "user"]),
+        "{roles:?}"
+    );
+    assert_eq!(roles.iter().filter(|role| **role == "user").count(), 1, "{roles:?}");
+}

@@ -1,22 +1,29 @@
 //! The daemon: one process that owns the encrypted store, the model router and the local web app.
 #![forbid(unsafe_code)]
 
+mod background;
 mod config;
+mod integrations;
 mod secrets;
 
-use std::{process::ExitCode, sync::Arc};
+use std::{future::Future, io::Read, process::ExitCode, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use core_api::{AccessPolicy, AppState, DeviceService, PairingConfig, RelayClient};
-use core_router::ModelRouter;
+use core_connectors::{IngestSink, WebhookIngestEngine};
+use core_router::{
+    CloudDispatcher, ModelRouter, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
+    SubscriptionCliProvider,
+};
 use core_store::SqliteStore;
 use core_types::{env_var_name, BrandInfo, APP_NAME, DAEMON_NAME, TAGLINE};
 use tokio::net::TcpListener;
-use tracing::{info, level_filters::LevelFilter};
+use tracing::{info, level_filters::LevelFilter, warn};
 use tracing_subscriber::{filter::Targets, prelude::*};
 
-use config::{check_master_key, Config, Overrides};
+use background::Background;
+use config::{check_master_key, CloudCli, Config, Overrides};
 
 #[derive(Parser)]
 #[command(name = DAEMON_NAME, about = TAGLINE, version)]
@@ -42,11 +49,14 @@ struct ServeArgs {
     /// Also run a relay on this machine and use it for pairing, for testing without a hosted one.
     #[arg(long)]
     local_relay: bool,
+    /// Also stop when standard input is closed, for a parent process that cannot send signals.
+    #[arg(long)]
+    stop_on_stdin_close: bool,
 }
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
-        Command::Serve(args) => serve(&args),
+        Command::Serve(args) => run(serve(&args)),
         Command::PrintBrand => print_brand(),
         Command::CheckConfig(overrides) => check_config(&overrides),
     };
@@ -57,6 +67,14 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run(serve: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(serve);
+    // Reading a large folder, for example, cannot be cancelled and is not worth waiting for.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
 }
 
 fn print_brand() -> anyhow::Result<()> {
@@ -77,19 +95,75 @@ fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
     println!("  database    {}", config.database().display());
     println!("  master key  {} ({key})", key_file.display());
     println!("  local model {}", config.router.local.model);
-    let cloud = config.router.cloud.as_ref();
-    println!("  cloud model {}", cloud.map_or("none", |c| &c.model));
+    let api = config.router.cloud.as_ref().map(|c| c.model.as_str());
+    let cloud = match &config.cloud_cli {
+        CloudCli::Off => api.unwrap_or("none").to_owned(),
+        CloudCli::Fixed(cli) => {
+            let info = cli.info();
+            format!("{} ({})", info.model, info.provider_kind)
+        }
+        CloudCli::Auto => format!(
+            "the first CLI installed at start, or else {}",
+            api.unwrap_or("none")
+        ),
+    };
+    println!("  cloud model {cloud}");
     println!(
         "  relay       {}",
         config.app.relay_url.as_deref().unwrap_or("none")
     );
+    let integrations = &config.integrations;
+    println!("  webhooks    {}", integrations.webhooks.len());
+    println!("  folders     {}", integrations.drop_folders.len());
+    println!("  MCP servers {}", integrations.mcp_servers.len());
     Ok(())
 }
 
-#[tokio::main]
+/// Finds the CLI to use as the cloud model. Nothing is sent to a model for that.
+async fn cloud_cli(choice: CloudCli) -> anyhow::Result<Option<SubscriptionCliCloudDispatcher>> {
+    let (cli, version) = match choice {
+        CloudCli::Off => return Ok(None),
+        CloudCli::Fixed(cli) => {
+            let version = cli.probe_available().await;
+            (*cli, version)
+        }
+        CloudCli::Auto => {
+            let new = |provider| {
+                SubscriptionCliCloudDispatcher::new(SubscriptionCliConfig::new(provider))
+            };
+            let claude = new(SubscriptionCliProvider::Claude)?;
+            let codex = new(SubscriptionCliProvider::Codex)?;
+            let gemini = new(SubscriptionCliProvider::Gemini)?;
+            let versions = tokio::join!(
+                claude.probe_available(),
+                codex.probe_available(),
+                gemini.probe_available()
+            );
+            let found = [
+                (claude, versions.0),
+                (codex, versions.1),
+                (gemini, versions.2),
+            ]
+            .into_iter()
+            .find(|(_, version)| version.is_ok());
+            let Some(found) = found else {
+                warn!("no subscription CLI is installed");
+                return Ok(None);
+            };
+            found
+        }
+    };
+    let kind = cli.info().provider_kind;
+    match version {
+        Ok(version) => info!(%kind, %version, "using a subscription CLI as cloud model"),
+        Err(err) => warn!(%kind, error = %err, "the configured CLI does not answer"),
+    }
+    Ok(Some(cli))
+}
+
 async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     init_logging()?;
-    let config = Config::load(&args.overrides)?;
+    let mut config = Config::load(&args.overrides)?;
 
     // First of all, so that a second instance fails here and leaves the first one's files alone.
     let listener = TcpListener::bind(config.bind)
@@ -119,17 +193,29 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     .await
     .context("cannot load paired devices")?;
 
-    let policy = core_api::load_policy(&store)
+    let policy = core_api::initial_policy(&store, &config.app)
         .await
-        .context("cannot read the saved privacy policy")?
-        .unwrap_or_else(|| config.app.privacy.clone());
-    let cloud_model = config.router.cloud.as_ref().map(|c| c.model.clone());
-    let router = ModelRouter::new(
+        .context("cannot load the privacy policy")?;
+    let cli = cloud_cli(std::mem::replace(&mut config.cloud_cli, CloudCli::Off)).await?;
+    if cli.is_some() {
+        config.router.cloud = None;
+    }
+    let mut router = ModelRouter::new(
         config.router.clone(),
         policy,
         Arc::clone(&store) as _,
         Arc::clone(&store) as _,
     )?;
+    if let Some(cli) = cli {
+        router = router.with_cloud_dispatcher(Arc::new(cli));
+    }
+    let cloud_model = router.cloud_info().map(|cloud| cloud.model);
+
+    let mut webhooks = WebhookIngestEngine::new(Arc::new(IngestSink::new(Arc::clone(&store))));
+    let integrations = std::mem::take(&mut config.integrations);
+    for source in integrations.webhooks {
+        webhooks.register_source(source)?;
+    }
 
     let (token, token_source) = match &config.token {
         Some(token) => (token.clone(), "as configured".to_owned()),
@@ -146,8 +232,19 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         Arc::new(devices),
         access,
         cloud_model,
-    );
+    )
+    .with_webhooks(webhooks);
+    for server in &integrations.mcp_servers {
+        server.register(state.mcp())?;
+    }
 
+    let background = Background::spawn(
+        &state,
+        &store,
+        integrations.drop_folders,
+        integrations.mcp_servers,
+        &config.periods(),
+    )?;
     let remote = RelayClient::spawn(state.clone());
 
     // The token itself stays out of terminals, scrollback and service logs.
@@ -155,8 +252,10 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     tokio::select! {
         served = async { axum::serve(listener, core_api::app(state)).await } => served?,
         stopped = stop_requested() => stopped?,
+        () = stdin_closed(), if args.stop_on_stdin_close => {}
     }
     info!("stopping");
+    background.shutdown().await;
     if let Some(remote) = remote {
         remote.shutdown().await;
     }
@@ -175,18 +274,38 @@ fn init_logging() -> anyhow::Result<()> {
             .with_context(|| format!("{variable} must be off, error, warn, info, debug or trace"))?,
         Err(_) => LevelFilter::INFO,
     };
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(log_targets(level))
+        .init();
+    Ok(())
+}
+
+fn log_targets(level: LevelFilter) -> Targets {
     let targets = [
         module_path!(),
         "core_api",
+        "core_audio",
+        "core_connectors",
+        "core_heartbeat",
+        "core_mcp",
         "core_router",
         "core_store",
         "relayd",
     ];
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
-        .with(Targets::new().with_targets(targets.map(|target| (target, level))))
-        .init();
-    Ok(())
+    Targets::new().with_targets(targets.map(|target| (target, level)))
+}
+
+/// Reads on a thread of its own, because a blocked read would keep the runtime from shutting down.
+async fn stdin_closed() {
+    let (closed, wait) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let mut buffer = [0; 256];
+        let mut stdin = std::io::stdin().lock();
+        while !matches!(stdin.read(&mut buffer), Ok(0) | Err(_)) {}
+        drop(closed);
+    });
+    let _ = wait.await;
 }
 
 #[cfg(unix)]
@@ -203,4 +322,27 @@ async fn stop_requested() -> std::io::Result<()> {
 #[cfg(not(unix))]
 async fn stop_requested() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::Level;
+
+    use super::*;
+
+    #[test]
+    fn only_own_crates_may_log() {
+        let targets = log_targets(LevelFilter::INFO);
+        for own in [
+            concat!(module_path!(), "::background"),
+            "core_heartbeat::scheduler",
+            "core_audio::engine",
+            "core_connectors::webhook",
+            "core_mcp::gate",
+        ] {
+            assert!(targets.would_enable(own, &Level::INFO), "{own}");
+            assert!(!targets.would_enable(own, &Level::DEBUG), "{own}");
+        }
+        assert!(!targets.would_enable("hyper::proto", &Level::ERROR));
+    }
 }

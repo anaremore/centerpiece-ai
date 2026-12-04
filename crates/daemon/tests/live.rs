@@ -1,0 +1,228 @@
+//! Starts the real binary with a subscription CLI as its only cloud model, and checks that everything
+//! it does on its own runs, and ends when the daemon is told to stop.
+
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use core_types::{env_var_name, DAEMON_NAME};
+use reqwest::{Method, StatusCode};
+use serde_json::{json, Value};
+
+const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
+const NOTES_TOKEN: &str = "notes-token-0123456789-0123456789-01234567";
+const PATIENCE: Duration = Duration::from_secs(30);
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// See `serve.rs`.
+fn binary() -> PathBuf {
+    let test = env::current_exe().expect("test executable");
+    let dir = test.parent().and_then(|deps| deps.parent());
+    dir.expect("target directory")
+        .join(format!("{DAEMON_NAME}{}", env::consts::EXE_SUFFIX))
+}
+
+/// Compiles the stand-in that the router's own tests use. It only needs `std`.
+fn fake_claude(dir: &Path) -> PathBuf {
+    fs::create_dir(dir).expect("directory");
+    let program = dir.join(format!("claude{}", env::consts::EXE_SUFFIX));
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../core-router/tests/support/fake_cli.rs");
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = Command::new(rustc)
+        .args(["--edition=2021", "--crate-name=fake_cli", "-o"])
+        .arg(&program)
+        .arg(source)
+        .status()
+        .expect("run rustc");
+    assert!(compiled.success());
+    fs::write(dir.join("scenario"), "reply").expect("scenario");
+    program
+}
+
+struct Api {
+    url: String,
+    http: reqwest::Client,
+}
+
+impl Api {
+    async fn call(&self, method: Method, path: &str, body: Value) -> (StatusCode, String) {
+        let request = self
+            .http
+            .request(method, format!("{}/api/v1/{path}", self.url))
+            .bearer_auth(TOKEN)
+            .timeout(PATIENCE);
+        let request = if body.is_null() {
+            request
+        } else {
+            request.json(&body)
+        };
+        let response = request.send().await.expect("response");
+        (response.status(), response.text().await.expect("body"))
+    }
+
+    async fn json(&self, method: Method, path: &str, body: Value) -> Value {
+        let (status, text) = self.call(method, path, body).await;
+        assert!(status.is_success(), "{path}: {status} {text}");
+        serde_json::from_str(&text).expect("JSON")
+    }
+
+    /// Asks again until the answer contains `text`.
+    async fn eventually(&self, path: &str, text: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let (_, answer) = self.call(Method::GET, path, Value::Null).await;
+            if answer.contains(text) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no {text:?} in {path}: {answer}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_subscription_cli_and_the_background_work_need_no_api_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| dir.path().join(name);
+    let quoted = |path: PathBuf| format!("{:?}", path.display().to_string());
+    let cli = fake_claude(&path("cli"));
+    fs::create_dir(path("vault")).expect("folder");
+    fs::write(path("vault").join("Plans.md"), "# Plans\n\nFly a kite\n").expect("note");
+    fs::write(path("notes.token"), NOTES_TOKEN).expect("token");
+    let config = format!(
+        "[daemon]\n\
+         master_key_file = {key}\n\
+         cloud_cli_provider = \"claude\"\n\
+         cloud_cli_path = {cli}\n\
+         tick_secs = 1\n\
+         [[daemon.webhooks]]\n\
+         slug = \"share\"\n\
+         preset = \"generic_note\"\n\
+         token_file = {token}\n\
+         [[daemon.drop_folders]]\n\
+         slug = \"vault\"\n\
+         path = {vault}\n",
+        key = quoted(path("config").join("master.key")),
+        cli = quoted(cli.clone()),
+        token = quoted(path("notes.token")),
+        vault = quoted(path("vault")),
+    );
+    fs::write(path("config.toml"), config).expect("config");
+
+    let mut daemon = Command::new(binary())
+        .args(["serve", "--local-relay", "--stop-on-stdin-close"])
+        .args(["--bind", "127.0.0.1:0"])
+        .arg("--config")
+        .arg(path("config.toml"))
+        .arg("--data-dir")
+        .arg(path("data"))
+        .env(env_var_name("BOOTSTRAP_TOKEN"), TOKEN)
+        .env_remove(env_var_name("CLOUD_API_KEY"))
+        .env_remove(env_var_name("LOG"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(Running)
+        .expect("start the daemon");
+    let mut stderr = daemon.0.stderr.take().expect("stderr");
+    let log = std::thread::spawn(move || {
+        let mut log = String::new();
+        stderr.read_to_string(&mut log).expect("log");
+        log
+    });
+    let mut stdout = BufReader::new(daemon.0.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("greeting");
+    let url = line.split_whitespace().find(|w| w.starts_with("http://"));
+    let api = Api {
+        url: url
+            .unwrap_or_else(|| panic!("no address in {line:?}"))
+            .to_owned(),
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client"),
+    };
+
+    // The heartbeat finds an overdue task.
+    let due = "2020-01-01T00:00:00Z";
+    let task = json!({ "title": "Water the plants", "due_at": due });
+    api.json(Method::POST, "tasks", task).await;
+    api.eventually("pulse", "Water the plants").await;
+
+    // The scheduler runs a due job.
+    let job = json!({
+        "name": "Once",
+        "trigger": { "kind": "once", "run_at": "2020-01-01T00:00:00Z" },
+        "action": { "kind": "consolidate_memories" },
+    });
+    let job = api.json(Method::POST, "schedules", job).await;
+    let runs = format!("schedules/{}/runs", job["id"].as_str().expect("id"));
+    api.eventually(&runs, "succeeded").await;
+
+    // The folder is read without being asked.
+    api.eventually("memory?q=kite", "Fly a kite").await;
+    let other = api.json(Method::GET, "memory?q=zeppelin", Value::Null).await;
+    assert_eq!(other["memories"], json!([]), "{other}");
+
+    let delivery = api
+        .http
+        .post(format!("{}/api/v1/ingest/share", api.url))
+        .bearer_auth(NOTES_TOKEN)
+        .json(&json!({ "text": "Shared from the phone" }))
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(delivery.status(), StatusCode::OK);
+
+    // The CLI answers as the cloud model, after the same question as for any other.
+    let thread = api
+        .json(Method::POST, "threads", json!({ "title": "Chat" }))
+        .await;
+    let mut message = json!({
+        "thread_id": thread["id"],
+        "message": "Hello",
+        "target": "force_cloud",
+    });
+    let (_, events) = api.call(Method::POST, "chat", message.clone()).await;
+    assert!(events.starts_with("event: consent_required"), "{events}");
+    let question = events.split_once("data: ").expect("data").1;
+    let question: Value = serde_json::from_str(question.trim()).expect("JSON");
+    message["consent_token"] = question["consent_token"].clone();
+    let (_, events) = api.call(Method::POST, "chat", message).await;
+    for part in ["Hello ", "from ", "the CLI", "event: done"] {
+        assert!(events.contains(part), "{events}");
+    }
+
+    drop(daemon.0.stdin.take());
+    let deadline = Instant::now() + PATIENCE;
+    let status = loop {
+        if let Some(status) = daemon.0.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let log = log.join().expect("log");
+    assert!(status.success(), "{status}\n{log}");
+    assert!(log.contains("using a subscription CLI"), "{log}");
+    assert!(log.contains("stopping"), "{log}");
+    assert!(!log.contains("did not finish in time"), "{log}");
+    for private in ["Water the plants", "kite", "Shared from", "Plans.md", TOKEN] {
+        assert!(!log.contains(private), "{private:?} in {log}");
+    }
+}

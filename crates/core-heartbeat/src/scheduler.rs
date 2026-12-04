@@ -51,6 +51,15 @@ impl fmt::Debug for ProposedMutation {
     }
 }
 
+/// Aborts a spawned task when dropped. Aborting a finished task does nothing.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Output returned by a `JobExecutor` for a single scheduled job slot.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct JobExecutionOutput {
@@ -787,6 +796,8 @@ impl SchedulerEngine {
         let job_owned = job.clone();
         let handle = tokio::spawn(async move { executor.execute(&job_owned, &ctx).await });
         let abort_handle = handle.abort_handle();
+        // If this future is dropped (shutdown gave up waiting), the job must not go on alone.
+        let _abort_on_drop = AbortOnDrop(abort_handle.clone());
 
         let exec_result: Result<HeartbeatResult<JobExecutionOutput>, String> =
             match tokio::time::timeout(self.run_timeout, handle).await {
