@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{bail, ensure, Context};
 use core_api::PairingConfig;
+use core_audio::{EnergyVad, LocalHttpAsrConfig, MAX_CAPTURE_TTL_DAYS};
 use core_router::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalProviderConfig, RouterConfig,
@@ -40,6 +41,16 @@ pub struct Config {
     pub router: RouterConfig,
     pub cloud_cli: CloudCli,
     pub integrations: Integrations,
+    /// Local speech-to-text for voice memos. `None` leaves them off (`503 audio_unavailable`).
+    pub audio: Option<AudioSettings>,
+}
+
+/// Validated `[daemon.audio]`.
+#[derive(Debug, Clone)]
+pub struct AudioSettings {
+    pub asr: LocalHttpAsrConfig,
+    pub vad: EnergyVad,
+    pub capture_ttl_hours: u32,
 }
 
 /// Which subscription CLI to use as the cloud model (ADR-012). It takes precedence over
@@ -89,6 +100,8 @@ pub struct DaemonSection {
     pub jmap: Vec<JmapSection>,
     pub imap: Vec<ImapSection>,
     pub mcp_servers: Vec<McpServerSection>,
+    /// Local speech-to-text server for voice memos. Off unless present.
+    pub audio: Option<AudioSection>,
 }
 
 impl Default for DaemonSection {
@@ -112,7 +125,50 @@ impl Default for DaemonSection {
             jmap: Vec::new(),
             imap: Vec::new(),
             mcp_servers: Vec::new(),
+            audio: None,
         }
+    }
+}
+
+/// `[daemon.audio]`: an OpenAI-compatible `/v1/audio/transcriptions` server on this machine, such as
+/// `whisper-server`, `speaches`, `parakeet-mlx` or `LocalAI`. The owner installs and starts it, with
+/// weights of their choosing; the daemon downloads nothing.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSection {
+    /// Base URL without `/v1`, such as `http://127.0.0.1:8080`. Must be loopback.
+    pub stt_base_url: String,
+    #[serde(default = "default_stt_model")]
+    pub model: String,
+    /// RMS level above which a frame counts as speech, `(0, 1]`.
+    pub vad_rms_threshold: Option<f32>,
+    /// How long transcripts wait for consolidation. Defaults to `raw_capture_ttl_hours`.
+    pub capture_ttl_hours: Option<u32>,
+}
+
+fn default_stt_model() -> String {
+    "whisper-1".to_owned()
+}
+
+impl AudioSection {
+    fn settings(&self, default_ttl_hours: u32) -> anyhow::Result<AudioSettings> {
+        let asr = LocalHttpAsrConfig::new(self.stt_base_url.trim(), self.model.trim());
+        asr.validate()?;
+        let vad = match self.vad_rms_threshold {
+            Some(threshold) => EnergyVad::new(threshold)?,
+            None => EnergyVad::default(),
+        };
+        let capture_ttl_hours = self.capture_ttl_hours.unwrap_or(default_ttl_hours);
+        let max_hours = u32::try_from(MAX_CAPTURE_TTL_DAYS * 24).unwrap_or(u32::MAX);
+        ensure!(
+            (1..=max_hours).contains(&capture_ttl_hours),
+            "capture_ttl_hours must be 1 to {max_hours}"
+        );
+        Ok(AudioSettings {
+            asr,
+            vad,
+            capture_ttl_hours,
+        })
     }
 }
 
@@ -226,6 +282,12 @@ impl Config {
             &daemon.mcp_servers,
             app.raw_capture_ttl_hours,
         )?;
+        let audio = daemon
+            .audio
+            .as_ref()
+            .map(|audio| audio.settings(app.raw_capture_ttl_hours))
+            .transpose()
+            .context("in [daemon.audio]")?;
         let router = RouterConfig {
             local: LocalProviderConfig {
                 backend: daemon.local_llm_backend,
@@ -251,6 +313,7 @@ impl Config {
             router,
             cloud_cli,
             integrations,
+            audio,
         })
     }
 
@@ -446,6 +509,79 @@ mod tests {
             assert!(parse(&text).is_err(), "{text}");
         }
         assert!(parse(&format!("{server}url = \"https://mcp.example\"")).is_ok());
+    }
+
+    #[test]
+    fn local_speech_to_text_is_off_unless_configured() {
+        assert!(parse("").expect("defaults").audio.is_none());
+        let config = parse(
+            "[daemon.audio]
+stt_base_url = \"http://127.0.0.1:8080\"",
+        )
+        .expect("minimal");
+        let audio = config.audio.expect("audio");
+        assert_eq!(audio.asr.base_url, "http://127.0.0.1:8080");
+        assert_eq!(audio.asr.model, "whisper-1");
+        assert_eq!(audio.capture_ttl_hours, config.app.raw_capture_ttl_hours);
+        assert_eq!(audio.vad, EnergyVad::default());
+
+        let config = parse(
+            "raw_capture_ttl_hours = 12
+[daemon.audio]
+stt_base_url = \"http://[::1]:9000\"
+             model = \"large-v3-turbo\"
+vad_rms_threshold = 0.05",
+        )
+        .expect("full");
+        let audio = config.audio.expect("audio");
+        assert_eq!(audio.asr.model, "large-v3-turbo");
+        assert_eq!(audio.capture_ttl_hours, 12);
+        assert!((audio.vad.rms_threshold() - 0.05).abs() < f32::EPSILON);
+        let config = parse(
+            "[daemon.audio]
+stt_base_url = \"http://localhost:9000\"
+capture_ttl_hours = 6",
+        )
+        .expect("ttl");
+        assert_eq!(config.audio.expect("audio").capture_ttl_hours, 6);
+    }
+
+    #[test]
+    fn speech_to_text_must_stay_on_this_machine() {
+        for body in [
+            "stt_base_url = \"http://192.168.1.20:8080\"",
+            "stt_base_url = \"http://stt.example:8080\"",
+            "stt_base_url = \"https://127.0.0.1:8443\"",
+            "stt_base_url = \"http://localhost@evil.example\"",
+            "stt_base_url = \"http://127.0.0.1:8080?x=1\"",
+            "stt_base_url = \"\"",
+            "model = \"whisper-1\"",
+            "stt_base_url = \"http://127.0.0.1:8080\"
+model = \"\"",
+            "stt_base_url = \"http://127.0.0.1:8080\"
+vad_rms_threshold = 0.0",
+            "stt_base_url = \"http://127.0.0.1:8080\"
+vad_rms_threshold = -0.1",
+            "stt_base_url = \"http://127.0.0.1:8080\"
+vad_rms_threshold = nan",
+            "stt_base_url = \"http://127.0.0.1:8080\"
+vad_rms_threshold = inf",
+            "stt_base_url = \"http://127.0.0.1:8080\"
+capture_ttl_hours = 0",
+            "stt_base_url = \"http://127.0.0.1:8080\"
+capture_ttl_hours = 100000",
+            "stt_base_url = \"http://127.0.0.1:8080\"
+api_key = \"x\"",
+        ] {
+            assert!(
+                parse(&format!(
+                    "[daemon.audio]
+{body}"
+                ))
+                .is_err(),
+                "{body}"
+            );
+        }
     }
 
     #[test]

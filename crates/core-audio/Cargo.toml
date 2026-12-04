@@ -7,14 +7,19 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bytes.workspace = true
 chrono.workspace = true
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
 # Pure-Rust Ogg framing (RustAudio) for Ogg/Opus memos; no C toolchain needed.
 ogg = "0.9"
+# Plain-HTTP client for a local OpenAI-compatible STT server (Issue #9b). No TLS feature: the
+# server must be on loopback, and leaving TLS out keeps this crate free of C build steps.
+reqwest = { version = "0.12", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { version = "1.40", features = ["rt", "sync"] }
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

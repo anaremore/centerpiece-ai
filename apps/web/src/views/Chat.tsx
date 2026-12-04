@@ -1,8 +1,9 @@
-import { ArrowUp, Cloud, HardDrive, Lock, Plus, Square } from "lucide-react";
+import { ArrowUp, Cloud, HardDrive, Lock, Mic, Plus, ShieldAlert, Square } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import {
   api,
   ApiError,
+  type ApprovalQuestion,
   type ChatRequest,
   type ConsentQuestion,
   type Domain,
@@ -11,6 +12,7 @@ import {
   streamChat,
   type Thread,
   type TurnStart,
+  type VoiceMemoResult,
 } from "../api";
 import { Badge, Button, DomainSelect, ErrorNote, Select } from "../components/ui";
 import { message as errorMessage, useResource, useSecondsLeft } from "../hooks";
@@ -27,7 +29,13 @@ interface Turn {
   question?: ConsentQuestion;
 }
 
-export function Chat({ active }: { active: boolean }) {
+/** The last voice memo sent from this view. */
+type MemoState =
+  | { kind: "uploading"; name: string }
+  | { kind: "done"; name: string; result: VoiceMemoResult }
+  | { kind: "failed"; name: string; message: string };
+
+export function Chat({ active, openApprovals }: { active: boolean; openApprovals: () => void }) {
   const threads = useResource(api.threads);
   // For the name of the cloud model, which tells cloud answers from local ones.
   const pulse = useResource(api.pulse);
@@ -35,6 +43,9 @@ export function Chat({ active }: { active: boolean }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [turn, setTurn] = useState<Turn>();
   const [error, setError] = useState<string>();
+  // Tool calls of the latest turn that wait for a decision in Pulse.
+  const [approvals, setApprovals] = useState<ApprovalQuestion[]>([]);
+  const [memo, setMemo] = useState<MemoState>();
 
   const [draft, setDraft] = useState("");
   const [domain, setDomain] = useState<Domain>(PERSONAL);
@@ -53,6 +64,7 @@ export function Chat({ active }: { active: boolean }) {
     shown.current = new AbortController();
     setTurn(undefined);
     setError(undefined);
+    setApprovals([]);
     return shown.current.signal;
   }
 
@@ -125,6 +137,7 @@ export function Chat({ active }: { active: boolean }) {
     const signal = shown.current.signal;
     let failure: string | undefined;
     setError(undefined);
+    setApprovals([]);
     setTurn({ request, answer: "" });
     try {
       for await (const event of streamChat(request, signal)) {
@@ -142,6 +155,9 @@ export function Chat({ active }: { active: boolean }) {
             setTurn({ request, answer: "", question: event.data });
             void threads.reload();
             return;
+          case "approval_required":
+            setApprovals((current) => [...current, event.data]);
+            break;
           case "error":
             failure = event.data.message;
             break;
@@ -171,6 +187,20 @@ export function Chat({ active }: { active: boolean }) {
     await new Promise((resolve) => setTimeout(resolve, 300));
     await refresh(id, signal);
     void threads.reload();
+  }
+
+  async function sendMemo(file: File) {
+    setMemo({ kind: "uploading", name: file.name });
+    try {
+      const result = await api.uploadVoiceMemo(file);
+      setMemo({ kind: "done", name: file.name, result });
+    } catch (cause) {
+      const message =
+        cause instanceof ApiError && cause.code === "audio_unavailable"
+          ? "Voice memos need a local speech-to-text server. Add [daemon.audio] to the daemon's config.toml."
+          : errorMessage(cause);
+      setMemo({ kind: "failed", name: file.name, message });
+    }
   }
 
   function answerConsent({ request, question }: Turn, allow: boolean) {
@@ -279,6 +309,8 @@ export function Chat({ active }: { active: boolean }) {
               )}
             </>
           )}
+          {approvals.length > 0 && <ApprovalNotice approvals={approvals} onOpen={openApprovals} />}
+          {memo && <MemoNote memo={memo} onClose={() => setMemo(undefined)} />}
           <ErrorNote>{error}</ErrorNote>
         </Transcript>
 
@@ -312,6 +344,7 @@ export function Chat({ active }: { active: boolean }) {
             />
             Use memories
           </label>
+          <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />
         </Composer>
       </section>
     </div>
@@ -522,5 +555,98 @@ function Composer({
         </div>
       </div>
     </form>
+  );
+}
+
+function ApprovalNotice({
+  approvals,
+  onOpen,
+}: {
+  approvals: ApprovalQuestion[];
+  onOpen: () => void;
+}) {
+  const only = approvals.length === 1 ? approvals[0] : undefined;
+  return (
+    <section
+      aria-label="Waiting for approval"
+      className="flex flex-wrap items-center gap-3 rounded-xl border border-ask/50 bg-panel p-3"
+    >
+      <ShieldAlert aria-hidden className="size-4 shrink-0 text-ask" />
+      <p className="min-w-0 grow">
+        {only
+          ? `${only.tool_name} on ${only.server_name} waits for your approval.`
+          : `${approvals.length} tool calls wait for your approval.`}
+      </p>
+      <Button onClick={onOpen}>Open Pending Approvals</Button>
+    </section>
+  );
+}
+
+/** Picks a WAV file and hands it over. */
+function MemoButton({ busy, onFile }: { busy: boolean; onFile: (file: File) => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <input
+        ref={input}
+        type="file"
+        accept="audio/wav,audio/x-wav,.wav"
+        hidden
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file) onFile(file);
+        }}
+      />
+      <Button
+        look="ghost"
+        aria-label="Transcribe a voice memo (WAV)"
+        title="Transcribe a voice memo (WAV, up to 2 MiB) on this machine"
+        disabled={busy}
+        onClick={() => input.current?.click()}
+      >
+        <Mic aria-hidden className="size-4" />
+      </Button>
+    </>
+  );
+}
+
+function MemoNote({ memo, onClose }: { memo: MemoState; onClose: () => void }) {
+  let body: ReactNode;
+  if (memo.kind === "uploading") {
+    body = <p className="text-muted motion-safe:animate-pulse">Transcribing {memo.name}…</p>;
+  } else if (memo.kind === "failed") {
+    body = <p className="text-danger">{memo.message}</p>;
+  } else {
+    const { result } = memo;
+    const seconds = (result.decoded_duration_ms / 1000).toFixed(1);
+    body = (
+      <>
+        <p className="text-muted">
+          {seconds} s, {result.captures_persisted} capture
+          {result.captures_persisted === 1 ? "" : "s"} saved
+          {result.asr_errors > 0 ? `, ${result.asr_errors} segment(s) failed` : ""}
+        </p>
+        <p className="mt-1 whitespace-pre-wrap wrap-anywhere">
+          {result.transcript || <span className="text-muted">No speech found.</span>}
+        </p>
+      </>
+    );
+  }
+  return (
+    <section aria-label="Voice memo" className="rounded-xl border border-line bg-panel p-3">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="flex items-center gap-2 font-medium">
+          <Mic aria-hidden className="size-4 text-local" />
+          Voice memo
+        </h2>
+        {memo.kind !== "uploading" && (
+          <Button look="ghost" onClick={onClose}>
+            Dismiss
+          </Button>
+        )}
+      </div>
+      <div className="mt-1">{body}</div>
+    </section>
   );
 }

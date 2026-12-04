@@ -453,10 +453,12 @@ name = "core-audio"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
  "core-store",
  "core-types",
  "ogg",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -711,8 +713,10 @@ dependencies = [
  "anyhow",
  "axum",
  "base64ct",
+ "chrono",
  "clap",
  "core-api",
+ "core-audio",
  "core-connectors",
  "core-e2ee",
  "core-mcp",

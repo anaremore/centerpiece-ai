@@ -21,9 +21,18 @@
 //!   raw 16 kHz PCM, Ogg/Opus with a pluggable codec) into `<= 10s` chunks without touching disk,
 //!   capped at [`MAX_AUDIO_MEMO_BYTES`] in and [`MAX_DECODED_DURATION_SECS`] out, and
 //!   [`AudioPipeline::ingest_memo`] runs them through the same pipeline as live audio.
+//! - **Local STT over loopback HTTP (Issue #9b):** [`LocalHttpAsrEngine`] encodes each segment as an
+//!   in-RAM WAV and posts it to an OpenAI-compatible `/v1/audio/transcriptions` server on this
+//!   machine (`whisper-server`, `speaches`, `parakeet-mlx`, `LocalAI`). Loopback-only, no proxy, no
+//!   redirects, bounded time and answer size; no C toolchain and no model download.
+
+// Production code has no `unsafe`. One test-only check in `buffer.rs` reads freed-to-zero memory
+// with `read_volatile` to prove the buffer is wiped on drop.
+#![cfg_attr(not(test), forbid(unsafe_code))]
 
 pub mod buffer;
 pub mod error;
+pub mod http_asr;
 pub mod memo;
 pub mod pipeline;
 pub mod segmenter;
@@ -35,6 +44,11 @@ pub use buffer::{
     HARD_MAX_SEGMENT_MS, HARD_MAX_SEGMENT_SAMPLES, TARGET_SAMPLE_RATE_HZ,
 };
 pub use error::{AudioError, AudioResult};
+pub use http_asr::{
+    encode_wav_pcm16, validate_stt_endpoint, LocalHttpAsrConfig, LocalHttpAsrEngine,
+    DEFAULT_STT_TIMEOUT, MAX_SEGMENT_WAV_BYTES, MAX_STT_RESPONSE_BYTES, MAX_STT_TIMEOUT,
+    TRANSCRIPTIONS_PATH,
+};
 pub use memo::{
     builtin_decoder, AudioMemoDecoder, AudioMemoFormat, MemoChunkReader, MemoIngestSummary,
     OggOpusDecoder, OpusDecoderFactory, OpusPacketDecoder, RawPcm16Decoder, WavPcmDecoder,

@@ -91,7 +91,7 @@ function Shell({ name }: { name: string }) {
       <main className="min-h-0 min-w-0 flex-1">
         {chatOpened && (
           <div hidden={view !== "chat"} className="h-full">
-            <Chat active={view === "chat"} />
+            <Chat active={view === "chat"} openApprovals={() => open("pulse")} />
           </div>
         )}
         {view !== "chat" && (

@@ -18,7 +18,10 @@ use core_api::{
     load_policy, routing_secret_key, AccessPolicy, AppState, AudioMemoService, DeviceService,
     PairingConfig, CONTENT_SECURITY_POLICY, MAX_AUDIO_MEMO_BYTES,
 };
-use core_audio::{AudioPipelineConfig, EnergyVad, FixtureAsrEngine};
+use core_audio::{
+    AsrEngine, AudioPipelineConfig, EnergyVad, FixtureAsrEngine, LocalHttpAsrConfig,
+    LocalHttpAsrEngine,
+};
 use core_e2ee::{ManualCode, QrInvite};
 use core_router::{
     CloudProviderConfig, CloudProviderKind, LocalProviderConfig, ModelRouter, RouterConfig,
@@ -102,7 +105,7 @@ impl Daemon {
         relay_url: Option<&str>,
         seed: impl FnOnce(Arc<SqliteStore>) -> F,
     ) -> Self {
-        Self::start_full(relay_url, seed, None).await
+        Self::start_full(relay_url, seed, None::<Arc<FixtureAsrEngine>>).await
     }
 
     /// With local speech-to-text answering every segment with `transcript`.
@@ -111,10 +114,15 @@ impl Daemon {
         Self::start_full(Some(RELAY), |_| async {}, Some(asr)).await
     }
 
-    async fn start_full<F: std::future::Future<Output = ()>>(
+    /// With voice memos transcribed by `asr`.
+    async fn start_with_asr<A: AsrEngine + 'static>(asr: A) -> Self {
+        Self::start_full(Some(RELAY), |_| async {}, Some(Arc::new(asr))).await
+    }
+
+    async fn start_full<F: std::future::Future<Output = ()>, A: AsrEngine + 'static>(
         relay_url: Option<&str>,
         seed: impl FnOnce(Arc<SqliteStore>) -> F,
-        asr: Option<Arc<FixtureAsrEngine>>,
+        asr: Option<Arc<A>>,
     ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let key = StoreKey::from_bytes([7; 32]);
@@ -1243,4 +1251,171 @@ async fn voice_memos_without_speech_to_text_are_unavailable() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let error: Value = response.json().await.expect("JSON");
     assert_eq!(error["error"]["code"], "audio_unavailable");
+}
+
+/// Content type and body of each request a [`MockStt`] received.
+type SttRequests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// OpenAI-compatible `/v1/audio/transcriptions` server, as `whisper-server` or `speaches` serve it.
+#[derive(Clone)]
+struct MockStt {
+    status: StatusCode,
+    reply: Value,
+    hits: Arc<AtomicUsize>,
+    requests: SttRequests,
+    url: String,
+}
+
+impl MockStt {
+    async fn spawn(status: StatusCode, reply: Value) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let mock = Self {
+            status,
+            reply,
+            hits: Arc::default(),
+            requests: Arc::default(),
+            url: format!("http://{}", listener.local_addr().expect("address")),
+        };
+        let app = Router::new()
+            .route("/v1/audio/transcriptions", post(Self::transcribe))
+            .with_state(mock.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        mock
+    }
+
+    async fn transcribe(
+        State(mock): State<Self>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> impl IntoResponse {
+        mock.hits.fetch_add(1, Ordering::SeqCst);
+        let content_type = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        mock.requests
+            .lock()
+            .expect("lock")
+            .push((content_type, body.to_vec()));
+        (
+            axum::http::StatusCode::from_u16(mock.status.as_u16()).expect("status"),
+            axum::Json(mock.reply.clone()),
+        )
+    }
+
+    fn engine(&self) -> LocalHttpAsrEngine {
+        LocalHttpAsrEngine::new(&LocalHttpAsrConfig::new(&self.url, "whisper-1")).expect("engine")
+    }
+}
+
+const STT_TRANSCRIPT: &str = "call the dentist about the crown on thursday";
+
+#[tokio::test]
+async fn voice_memos_are_transcribed_by_a_local_stt_server() {
+    let stt = MockStt::spawn(StatusCode::OK, json!({ "text": STT_TRANSCRIPT })).await;
+    let daemon = Daemon::start_with_asr(stt.engine()).await;
+    // 12.8 s of tone: one hard cut at 10 s, so two segments.
+    let result = body(
+        daemon
+            .request(Method::POST, "/api/v1/audio/memo")
+            .header("content-type", "audio/wav")
+            .body(wav_memo(12.8)),
+    )
+    .await;
+    assert_eq!(result["asr_errors"], 0);
+    let segments = result["segments_transcribed"].as_u64().expect("segments");
+    assert_eq!(segments, 2);
+    assert_eq!(stt.hits.load(Ordering::SeqCst) as u64, segments);
+    assert!(result["transcript"]
+        .as_str()
+        .expect("transcript")
+        .contains("dentist"));
+
+    // Each request was one in-memory WAV segment of at most 10 s in a multipart form.
+    for (content_type, request) in stt.requests.lock().expect("lock").iter() {
+        assert!(content_type.starts_with("multipart/form-data; boundary="));
+        let start = request
+            .windows(4)
+            .position(|window| window == b"RIFF")
+            .expect("WAV in the form");
+        let wav = &request[start..];
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+        let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+        assert!(data_len > 0 && data_len <= 10 * 16_000 * 2, "{data_len}");
+    }
+
+    let captures = daemon
+        .store
+        .list_raw_captures(&RawCaptureFilter::default())
+        .await
+        .expect("captures");
+    let ids = result["capture_ids"].as_array().expect("ids");
+    assert!(!ids.is_empty());
+    assert_eq!(captures.len(), ids.len());
+    for capture in &captures {
+        assert_eq!(capture.domain, DomainTag::Audio);
+        assert_eq!(capture.trust, TrustTaint::TrustedUser);
+        assert!(capture.content.to_lowercase().contains("dentist"));
+        let metadata = capture.metadata_json.as_deref().unwrap_or_default();
+        assert!(metadata.contains("whisper-1"), "{metadata}");
+    }
+
+    let events = daemon
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    let memo_events: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "audio_memo")
+        .collect();
+    assert_eq!(memo_events.len(), 1);
+    assert_eq!(memo_events[0].outcome, "ingested");
+    for event in &events {
+        let text = event.detail_json.to_lowercase();
+        assert!(
+            !text.contains("dentist") && !text.contains("crown"),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failing_stt_server_stores_nothing_and_leaks_nothing() {
+    let secret = "internal error near 'my bank pin is 9921'";
+    let stt = MockStt::spawn(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "error": secret }),
+    )
+    .await;
+    let daemon = Daemon::start_with_asr(stt.engine()).await;
+    let response = send(
+        daemon
+            .request(Method::POST, "/api/v1/audio/memo")
+            .header("content-type", "audio/wav")
+            .body(wav_memo(2.0)),
+    )
+    .await;
+    let text = response.text().await.expect("body");
+    assert!(!text.contains("9921"), "{text}");
+    let result: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(result["captures_persisted"], 0);
+    assert_eq!(result["asr_errors"], 1);
+    assert_eq!(stt.hits.load(Ordering::SeqCst), 1);
+    let captures = daemon
+        .store
+        .list_raw_captures(&RawCaptureFilter::default())
+        .await
+        .expect("captures");
+    assert!(captures.is_empty());
+    let events = daemon
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    assert!(events
+        .iter()
+        .all(|event| !event.detail_json.contains("9921")));
 }
