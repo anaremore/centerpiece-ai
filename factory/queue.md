@@ -7,14 +7,26 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now (`v0.3.6` Seamless Onboarding & Native Desktop Quick-Chat)
 
-*(Issue `#9c` is merged and green; ready to dispatch `#9e` First-Run Setup Wizard + Live Vault Config and `#11a` Tauri v2 Desktop Tray + `Alt+Space` `<QuickChat />` Spotlight + `cpal` Push-to-Talk.)*
+### Issue #9e — Phase 1B `< 45s` First-Run Setup Wizard & 3-Layer Live Vault Config (`crates/core-api`, `crates/daemon`, `apps/web`)
+- **Risk Tier:** **A** (Setup completion lock, `SecretVaultStore` credential writes, loopback discovery probes — 2 fresh cross-provider reviewers, merges alone)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
+- **Scope (ADR-014 Phase 1B):**
+  - `GET /api/v1/setup/status` & `GET /api/v1/setup/discovery` (parallel loopback-only read-only probes for Ollama `:11434`, LM Studio `:1234`, `llama-server`/STT/TTS `:8080`/`:8000`/`:8880`/`:5000`, and signed-in `claude`/`codex`/`gemini` + `~/.claude*`/`~/.codex*`/`~/.gemini*` profile folders — never reading OAuth secrets).
+  - `POST /api/v1/setup/complete` (loopback-only, locks onboarding state once completed; persists chosen local model, cloud CLI profile(s), privacy preset, and optional `[daemon.audio]` STT/TTS URLs into `SecretVaultStore` with live `ModelRouter` hot-reload).
+  - 3-Layer Config Precedence (`config.toml` read-only override -> encrypted SQLite `SecretVaultStore` live UI settings -> auto-discovery) + clean 4-step `< 45s` Setup Wizard in `apps/web` + Guided Connector Settings Card (including SimpleFIN Setup Token auto-claim).
+
+### Issue #11a — Native Desktop Tray, Start at Login, `Alt+Space` `<QuickChat />` Spotlight & `cpal` Push-to-Talk (`crates/core-api`, `apps/web`, `apps/desktop-agent`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Google Neon implementing in isolated worktree)
+- **Scope:**
+  - Add `POST /api/v1/audio/transcribe` in `core-api` (ephemeral RAM-only `Zeroizing` STT sharing `AudioMemoService` semaphores & `LocalHttpAsrEngine`, skipping `raw_captures` staging so quick voice chat questions stay clean).
+  - Extract compact `<QuickChat />` surface in `apps/web` behind a thin `ApiTransport` (`fetch` in browser vs. Tauri IPC in desktop-agent, keeping zero-CORS `core-api` intact).
+  - Create Tauri v2 `apps/desktop-agent` (`#![forbid(unsafe_code)]`, `brand.toml` driven, 1 pre-warmed hidden frameless Spotlight WebView `< 15ms` reveal, supervising `centerpieced serve --stop-on-stdin-close --no-open`, Start at Login, Tray menu with Open Control Plane via `#launch=` + Strict Local panic toggle, `Alt+Space` global shortcut, and open-on-press/drop-on-release `cpal` + `rtrb` RAM-only 16 kHz PCM16 Push-to-Talk).
 
 ---
 
 ## Up Next
 
-- **Issue #9e (Tier A/B — Phase 1B `< 45s` First-Run Setup Wizard & 3-Layer Live Vault Config — ADR-014):** `GET /api/v1/setup/discovery` (Ollama/LM Studio/STT/TTS loopback probes + signed-in CLI profile folders), `POST /api/v1/setup/complete`, 3-layer config precedence (`config.toml` -> `SecretVaultStore` hot-reload -> auto-discovery), and Guided Connector Cards (SimpleFIN setup-token auto-claim, MCP `tools/list` effect toggles, Proton Bridge preset).
-- **Issue #11a (Tier B — Native Desktop Tray, Auto-Start, `Alt+Space` `<QuickChat />` Spotlight & `cpal` Push-to-Talk):** Tauri v2 `apps/desktop-agent` (`#![forbid(unsafe_code)]`, 1 warm hidden OS WebView `< 15ms` reveal, supervising `centerpieced serve --stop-on-stdin-close`, Start at Login, `#launch=` Control Plane link, Tauri IPC transport keeping zero-CORS `core-api`), compact `<QuickChat />` in `apps/web`, `POST /api/v1/audio/transcribe` (ephemeral RAM-only STT without polluting `raw_captures`), and open-on-press/drop-on-release `cpal` + `rtrb` 16 kHz PCM16 Push-to-Talk.
 - **Issue #11b (Tier B — Local Spoken TTS Replies & `< 5ms` Barge-In):** Pure-Rust loopback `LocalHttpTtsEngine` (`POST /v1/audio/speech` for `Kokoro-FastAPI`/`speaches`/`Piper`, zero C deps), `POST /api/v1/audio/speech`, `SentenceChunker` + `strip_markdown_for_speech`, and sentence-pipelined `rodio` playback with instant barge-in in `apps/desktop-agent`.
 - **Issue #10a (Tier A — `v0.4` Prereq #1: WASM `core-e2ee` Client & Multiplexed Relay Transport):** Minimal `wasm-bindgen` wrapper around `core-e2ee` + `RelayRpcTransport` (`Head|Body|End|Reset`) + `/pair#relay=...` fragment handling in `apps/web` over pluggable `DeviceKeyStore` (WebCrypto `AES-GCM-256` IndexedDB + Capacitor Keychain/Keystore).
 - **Issue #10b (Tier A — `v0.4` Prereq #2: E2EE Companion Ingest, Device Metadata & Role, Panic Forget, Passkeys & Recovery Kit):** `POST /api/v1/companion/ingest`, device rename/platform/`role` (`companion | voice_satellite` seam for future Echo-like satellites), `POST /api/v1/privacy/forget-recent` (`15m`/`1h`), `VaultCipher`-authenticated `pending_approvals.status`, plus `webauthn-rs 0.6` `localhost` Passkeys (Windows Hello/Touch ID/YubiKey), 24-char Argon2id Recovery Kit, and OS Keyring `master.key`.
