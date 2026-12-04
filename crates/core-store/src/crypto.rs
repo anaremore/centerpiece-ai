@@ -4,6 +4,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{StoreError, StoreResult};
@@ -167,6 +168,26 @@ impl VaultCipher {
         String::from_utf8(bytes.to_vec()).map_err(|err| {
             StoreError::InvalidData(format!("decrypted bytes not valid UTF-8: {err}"))
         })
+    }
+
+    /// Computes a deterministic keyed blind index (`SHA-256(key || 0x00 || context || 0x00 || value)`)
+    /// so exact-match SQL `WHERE` filters (e.g. `account`, `source`) can use SQLite indexes
+    /// without storing plaintext values on disk.
+    #[must_use]
+    pub fn blind_index(&self, context: &str, value: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.key.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(context.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(value.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
     }
 }
 

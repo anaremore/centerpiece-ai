@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS paired_devices (
 
 CREATE TABLE IF NOT EXISTS chat_threads (
     id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
+    title_enc BLOB NOT NULL,
     taint_domains_json TEXT NOT NULL,
     trust TEXT NOT NULL,
     locked_local INTEGER NOT NULL DEFAULT 0,
@@ -43,7 +43,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_thread_created
 
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
+    title_enc BLOB NOT NULL,
     notes_enc BLOB,
     status TEXT NOT NULL,
     priority INTEGER NOT NULL,
@@ -88,7 +88,8 @@ CREATE INDEX IF NOT EXISTS idx_raw_captures_domain_trust ON raw_captures(domain,
 
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
+    title_enc BLOB NOT NULL,
+    fts_title TEXT NOT NULL,
     fts_body TEXT NOT NULL,
     content_enc BLOB NOT NULL,
     domain TEXT NOT NULL,
@@ -102,7 +103,7 @@ CREATE INDEX IF NOT EXISTS idx_memories_domain_trust_created
     ON memories(domain, trust, created_at);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-    title,
+    fts_title,
     fts_body,
     content='memories',
     content_rowid='rowid',
@@ -110,41 +111,46 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-    INSERT INTO memories_fts(rowid, title, fts_body)
-    VALUES (new.rowid, new.title, new.fts_body);
+    INSERT INTO memories_fts(rowid, fts_title, fts_body)
+    VALUES (new.rowid, new.fts_title, new.fts_body);
 END;
 
 CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, title, fts_body)
-    VALUES ('delete', old.rowid, old.title, old.fts_body);
+    INSERT INTO memories_fts(memories_fts, rowid, fts_title, fts_body)
+    VALUES ('delete', old.rowid, old.fts_title, old.fts_body);
 END;
 
 CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, title, fts_body)
-    VALUES ('delete', old.rowid, old.title, old.fts_body);
-    INSERT INTO memories_fts(rowid, title, fts_body)
-    VALUES (new.rowid, new.title, new.fts_body);
+    INSERT INTO memories_fts(memories_fts, rowid, fts_title, fts_body)
+    VALUES ('delete', old.rowid, old.fts_title, old.fts_body);
+    INSERT INTO memories_fts(rowid, fts_title, fts_body)
+    VALUES (new.rowid, new.fts_title, new.fts_body);
 END;
 
 CREATE TABLE IF NOT EXISTS health_metrics (
     id TEXT PRIMARY KEY,
     metric_type TEXT NOT NULL,
     value REAL NOT NULL,
-    unit TEXT NOT NULL,
-    source TEXT NOT NULL,
+    unit_enc BLOB NOT NULL,
+    source_hash TEXT NOT NULL,
+    source_enc BLOB NOT NULL,
     recorded_at TEXT NOT NULL,
     domain TEXT NOT NULL,
     trust TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_health_metrics_type_recorded
     ON health_metrics(metric_type, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_health_metrics_source_recorded
+    ON health_metrics(source_hash, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_health_metrics_domain_trust_recorded
     ON health_metrics(domain, trust, recorded_at);
 
 CREATE TABLE IF NOT EXISTS ledger_transactions (
     id TEXT PRIMARY KEY,
-    account TEXT NOT NULL,
-    merchant TEXT NOT NULL,
+    account_hash TEXT NOT NULL,
+    account_enc BLOB NOT NULL,
+    merchant_plain TEXT NOT NULL,
+    merchant_enc BLOB NOT NULL,
     amount_cents INTEGER NOT NULL,
     currency TEXT NOT NULL,
     category TEXT,
@@ -154,14 +160,14 @@ CREATE TABLE IF NOT EXISTS ledger_transactions (
     trust TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_account_transacted
-    ON ledger_transactions(account, transacted_at);
+    ON ledger_transactions(account_hash, transacted_at);
 CREATE INDEX IF NOT EXISTS idx_ledger_domain_trust_transacted
     ON ledger_transactions(domain, trust, transacted_at);
 
 CREATE TABLE IF NOT EXISTS proactive_insights (
     id TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL,
-    title TEXT NOT NULL,
+    title_enc BLOB NOT NULL,
     body_enc BLOB NOT NULL,
     redacted_summary TEXT NOT NULL,
     domain TEXT NOT NULL,

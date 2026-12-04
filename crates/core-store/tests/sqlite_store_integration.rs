@@ -37,22 +37,34 @@ async fn wal_mode_and_encrypted_at_rest_roundtrip() {
         .expect("secret exists");
     assert_eq!(loaded.as_slice(), b"sk-super-secret-token-12345");
 
-    // Verify raw SQLite blob does not contain plaintext
-    let raw_conn = rusqlite::Connection::open(&db_path).expect("raw open");
-    let raw_blob: Vec<u8> = raw_conn
-        .query_row(
-            "SELECT value_enc FROM secrets_vault WHERE key = 'openai_api_key'",
-            [],
-            |r| r.get(0),
-        )
-        .expect("raw select");
-    assert!(!raw_blob
-        .windows(b"super-secret".len())
-        .any(|w| w == b"super-secret"));
+    // Verify raw SQLite blob does not contain plaintext (without sqlcipher, inspect column directly;
+    // with sqlcipher, unkeyed raw open cannot even read the table).
+    #[cfg(not(feature = "sqlcipher"))]
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("raw open");
+        let raw_blob: Vec<u8> = raw_conn
+            .query_row(
+                "SELECT value_enc FROM secrets_vault WHERE key = 'openai_api_key'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("raw select");
+        assert!(!raw_blob
+            .windows(b"super-secret".len())
+            .any(|w| w == b"super-secret"));
+    }
 
-    // Opening with a different StoreKey must fail decryption
-    let wrong_store = SqliteStore::open(&db_path, StoreKey::generate()).expect("reopen wrong key");
-    assert!(wrong_store.get_secret("openai_api_key").await.is_err());
+    // Opening with a different StoreKey must fail (immediately at open under sqlcipher,
+    // or at AEAD decryption without sqlcipher).
+    match SqliteStore::open(&db_path, StoreKey::generate()) {
+        Ok(wrong_store) => {
+            assert!(wrong_store.get_secret("openai_api_key").await.is_err());
+        }
+        Err(_) => {
+            #[cfg(not(feature = "sqlcipher"))]
+            panic!("expected SqliteStore::open to succeed without sqlcipher and fail on decrypt");
+        }
+    }
 }
 
 #[tokio::test]
@@ -607,7 +619,7 @@ async fn upsert_refuses_domain_downgrade_and_merges_trust_monotonically_with_aad
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("immutable_domain.db");
     let key = StoreKey::generate();
-    let store = SqliteStore::open(&db_path, key).expect("open");
+    let store = SqliteStore::open(&db_path, key.clone()).expect("open");
     let now = Utc::now();
 
     // 1. Memory: initial UntrustedExternal in Health
@@ -671,6 +683,10 @@ async fn upsert_refuses_domain_downgrade_and_merges_trust_monotonically_with_aad
 
     // 3. Direct DB tampering of domain column must break AAD authentication on read
     let raw_conn = rusqlite::Connection::open(&db_path).expect("raw open");
+    #[cfg(feature = "sqlcipher")]
+    raw_conn
+        .execute_batch(&key.to_sqlcipher_key_pragma())
+        .expect("key raw_conn");
     raw_conn
         .execute(
             "UPDATE memories SET domain = 'public' WHERE id = ?1",
@@ -972,4 +988,199 @@ async fn file_backed_concurrent_wal_readers_and_writers() {
         .await
         .expect("final count");
     assert_eq!(total.len(), 100);
+}
+
+#[tokio::test]
+async fn raw_disk_files_contain_zero_plaintext_sentinels() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("zero_plaintext.db");
+    let key = StoreKey::generate();
+    let store = SqliteStore::open(&db_path, key).expect("open");
+    let now = Utc::now();
+
+    let sentinels = [
+        "SENTINEL_MEM_TITLE_8192",
+        "SENTINEL_MEM_CONTENT_9371",
+        "SENTINEL_THREAD_TITLE_4410",
+        "SENTINEL_MSG_CONTENT_5529",
+        "SENTINEL_TASK_TITLE_6638",
+        "SENTINEL_TASK_NOTES_7747",
+        "SENTINEL_INSIGHT_TITLE_1182",
+        "SENTINEL_INSIGHT_BODY_2293",
+        "SENTINEL_LEDGER_ACCOUNT_3304",
+        "SENTINEL_LEDGER_MERCHANT_4415",
+        "SENTINEL_LEDGER_MEMO_5526",
+        "SENTINEL_HEALTH_SOURCE_6637",
+        "SENTINEL_HEALTH_UNIT_7748",
+        "SENTINEL_RAW_CAPTURE_CONTENT_8859",
+        "SENTINEL_RAW_CAPTURE_META_9960",
+        "SENTINEL_VAULT_SECRET_0071",
+    ];
+
+    // 1. Memory (title + content)
+    store
+        .upsert_memory(&MemoryEntry {
+            id: Uuid::new_v4(),
+            title: sentinels[0].to_owned(),
+            content: sentinels[1].to_owned(),
+            domain: DomainTag::Notes,
+            trust: TrustTaint::TrustedUser,
+            source_refs: vec![],
+            embedding: Some(vec![0.5, 0.5]),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("upsert memory");
+
+    // 2. Chat thread (title) + message (content)
+    let thread_id = Uuid::new_v4();
+    store
+        .create_thread(&ChatThread {
+            id: thread_id,
+            title: sentinels[2].to_owned(),
+            taint_domains: BTreeSet::from([DomainTag::Health]),
+            trust: TrustTaint::TrustedUser,
+            locked_local: true,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("create thread");
+    store
+        .append_message(&ChatMessage {
+            id: Uuid::new_v4(),
+            thread_id,
+            role: ChatRole::User,
+            content: sentinels[3].to_owned(),
+            domains: BTreeSet::from([DomainTag::Health]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: now,
+        })
+        .await
+        .expect("append message");
+
+    // 3. Task (title + notes)
+    store
+        .upsert_task(&TaskItem {
+            id: Uuid::new_v4(),
+            title: sentinels[4].to_owned(),
+            notes: Some(sentinels[5].to_owned()),
+            status: TaskStatus::Open,
+            priority: 1,
+            due_at: None,
+            domain: DomainTag::Tasks,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("upsert task");
+
+    // 4. Proactive insight (title + body)
+    store
+        .insert_insight(&ProactiveInsight {
+            id: Uuid::new_v4(),
+            fingerprint: "fp_sentinel".to_owned(),
+            title: sentinels[6].to_owned(),
+            body: sentinels[7].to_owned(),
+            redacted_summary: "New alert".to_owned(),
+            domain: DomainTag::Finance,
+            trust: TrustTaint::TrustedUser,
+            severity: InsightSeverity::Warning,
+            acknowledged: false,
+            created_at: now,
+        })
+        .await
+        .expect("insert insight");
+
+    // 5. Ledger transaction (account + merchant + memo)
+    store
+        .insert_transaction(&LedgerTransaction {
+            id: Uuid::new_v4(),
+            account: sentinels[8].to_owned(),
+            merchant: sentinels[9].to_owned(),
+            amount_cents: -9900,
+            currency: "USD".to_owned(),
+            category: Some("misc".to_owned()),
+            memo: Some(sentinels[10].to_owned()),
+            transacted_at: now,
+            domain: DomainTag::Finance,
+            trust: TrustTaint::TrustedUser,
+        })
+        .await
+        .expect("insert transaction");
+
+    // 6. Health metric (source + unit)
+    store
+        .insert_health_metric(&HealthMetric {
+            id: Uuid::new_v4(),
+            metric_type: "hr".to_owned(),
+            value: 64.0,
+            unit: sentinels[12].to_owned(),
+            source: sentinels[11].to_owned(),
+            recorded_at: now,
+            domain: DomainTag::Health,
+            trust: TrustTaint::TrustedUser,
+        })
+        .await
+        .expect("insert health metric");
+
+    // 7. Raw capture (content + metadata)
+    store
+        .insert_raw_capture(&RawCapture {
+            id: Uuid::new_v4(),
+            source: "screen_ocr".to_owned(),
+            content: sentinels[13].to_owned(),
+            domain: DomainTag::Vision,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(sentinels[14].to_owned()),
+            captured_at: now,
+            expires_at: now + Duration::hours(24),
+            consolidated: false,
+        })
+        .await
+        .expect("insert raw capture");
+
+    // 8. Secrets vault
+    store
+        .put_secret("sentinel_key", sentinels[15].as_bytes())
+        .await
+        .expect("put secret");
+
+    // Force WAL checkpoint and close connections before scanning disk bytes
+    store.checkpoint_wal().await.expect("checkpoint_wal");
+    drop(store);
+
+    let wal_path = db_path.with_extension("db-wal");
+    let shm_path = db_path.with_extension("db-shm");
+
+    for path in [&db_path, &wal_path, &shm_path] {
+        if !path.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(path).expect("read raw db artifact");
+        for sentinel in sentinels {
+            let needle = sentinel.as_bytes();
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "found plaintext sentinel '{sentinel}' in raw file {}",
+                path.display()
+            );
+        }
+    }
+
+    // Under SQLCipher, an unkeyed connection must also fail to read sqlite_master.
+    #[cfg(feature = "sqlcipher")]
+    {
+        let unkeyed = rusqlite::Connection::open(&db_path).expect("raw open");
+        let res: Result<i64, _> =
+            unkeyed.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get(0));
+        assert!(
+            res.is_err(),
+            "unkeyed connection must fail to query SQLCipher database"
+        );
+    }
 }
