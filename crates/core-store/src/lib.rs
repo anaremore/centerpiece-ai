@@ -11,5 +11,6 @@ pub use traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit,
     MemoryStore, RawCaptureFilter, RawCaptureStore, ScheduledJobStore, SecretVaultStore,
-    SyncCursor, SyncCursorStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
+    SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter, TaskStore, ThreadStore,
+    TimeSeriesStore,
 };

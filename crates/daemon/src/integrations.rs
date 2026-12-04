@@ -11,8 +11,9 @@ use std::{
 
 use anyhow::{bail, ensure, Context};
 use core_connectors::{
-    DropFolderConfig, IngestSourceConfig, SubfolderRule, WebhookPreset, WebhookSourceConfig,
-    WebhookTokenHash,
+    CaldavConfig, DropFolderConfig, ImapAuth, ImapConfig, IngestSourceConfig, JmapSessionConfig,
+    SimplefinConfig, SubfolderRule, WebhookPreset, WebhookSourceConfig, WebhookTokenHash,
+    DEFAULT_IMAPS_PORT,
 };
 use core_mcp::{
     CloudBackedStdio, EffectClass, HttpServerConfig, HttpTransport, McpHost, McpResult,
@@ -22,6 +23,8 @@ use core_types::{DomainTag, TrustTaint};
 use serde::Deserialize;
 
 use crate::secrets::read_secret;
+
+const MAX_PULL_POLL_SECS: u64 = 86_400;
 
 const fn yes() -> bool {
     true
@@ -33,6 +36,30 @@ const fn notes() -> DomainTag {
 
 const fn untrusted() -> TrustTaint {
     TrustTaint::UntrustedExternal
+}
+
+const fn default_caldav_poll_secs() -> u64 {
+    900
+}
+
+const fn default_simplefin_poll_secs() -> u64 {
+    14_400
+}
+
+const fn default_jmap_poll_secs() -> u64 {
+    300
+}
+
+const fn default_imap_poll_secs() -> u64 {
+    300
+}
+
+const fn default_imap_port() -> u16 {
+    DEFAULT_IMAPS_PORT
+}
+
+fn default_imap_mailbox() -> String {
+    "INBOX".to_owned()
 }
 
 /// `[[daemon.webhooks]]`: accepts deliveries at `/api/v1/ingest/<slug>`.
@@ -93,11 +120,82 @@ pub struct McpServerSection {
     keywords: Vec<String>,
 }
 
+/// `[[daemon.caldav]]`: polls a CalDAV / `.ics` feed. Private `.ics` URLs carry capability tokens
+/// so they are always read from a file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaldavSection {
+    slug: String,
+    ics_url_file: PathBuf,
+    bearer_token_file: Option<PathBuf>,
+    #[serde(default = "default_caldav_poll_secs")]
+    poll_secs: u64,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+/// `[[daemon.simplefin]]`: polls a SimpleFIN Bridge account feed. Access URLs carry Basic Auth
+/// credentials so they are always read from a file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimplefinSection {
+    slug: String,
+    access_url_file: PathBuf,
+    #[serde(default = "default_simplefin_poll_secs")]
+    poll_secs: u64,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+/// `[[daemon.jmap]]`: polls a JMAP (`RFC 8620`/`8621`) mail server via session discovery.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JmapSection {
+    slug: String,
+    session_url: String,
+    token_file: PathBuf,
+    #[serde(default = "default_jmap_poll_secs")]
+    poll_secs: u64,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+/// `[[daemon.imap]]`: polls an IMAP mailbox read-only (`EXAMINE` + `BODY.PEEK`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapSection {
+    slug: String,
+    host: String,
+    #[serde(default = "default_imap_port")]
+    port: u16,
+    username: String,
+    #[serde(default = "default_imap_mailbox")]
+    mailbox: String,
+    password_file: Option<PathBuf>,
+    xoauth2_token_file: Option<PathBuf>,
+    #[serde(default)]
+    allow_insecure_loopback: bool,
+    #[serde(default = "default_imap_poll_secs")]
+    poll_secs: u64,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+/// Validated pull-connector config paired with its configured poll interval.
+pub struct ScheduledPull<T> {
+    pub config: T,
+    pub poll_secs: u64,
+}
+
 /// The validated settings.
 #[derive(Default)]
 pub struct Integrations {
     pub webhooks: Vec<WebhookSourceConfig>,
     pub drop_folders: Vec<DropFolderConfig>,
+    pub caldav: Vec<ScheduledPull<CaldavConfig>>,
+    pub simplefin: Vec<ScheduledPull<SimplefinConfig>>,
+    pub jmap: Vec<ScheduledPull<JmapSessionConfig>>,
+    pub imap: Vec<ScheduledPull<ImapConfig>>,
     pub mcp_servers: Vec<McpServer>,
 }
 
@@ -113,15 +211,28 @@ enum Transport {
 }
 
 impl Integrations {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         webhooks: &[WebhookSection],
         drop_folders: &[DropFolderSection],
+        caldav_sections: &[CaldavSection],
+        simplefin_sections: &[SimplefinSection],
+        jmap_sections: &[JmapSection],
+        imap_sections: &[ImapSection],
         mcp_servers: &[McpServerSection],
         raw_capture_ttl_hours: u32,
     ) -> anyhow::Result<Self> {
         let mut slugs = BTreeSet::new();
-        for slug in (webhooks.iter().map(|s| &s.slug)).chain(drop_folders.iter().map(|s| &s.slug)) {
-            // Records are recognised by slug and content.
+        for slug in webhooks
+            .iter()
+            .map(|s| &s.slug)
+            .chain(drop_folders.iter().map(|s| &s.slug))
+            .chain(caldav_sections.iter().map(|s| &s.slug))
+            .chain(simplefin_sections.iter().map(|s| &s.slug))
+            .chain(jmap_sections.iter().map(|s| &s.slug))
+            .chain(imap_sections.iter().map(|s| &s.slug))
+        {
+            // `sync_cursors.source_slug` is a PRIMARY KEY and dedup keys scope by `source_slug`.
             ensure!(slugs.insert(slug), "two sources have the slug {slug:?}");
         }
         let mut ids = BTreeSet::new();
@@ -146,6 +257,26 @@ impl Integrations {
                         .with_context(|| format!("in drop folder {:?}", section.slug))
                 })
                 .collect::<Result<_, _>>()?,
+            caldav: caldav_sections
+                .iter()
+                .map(|section| {
+                    caldav(section).with_context(|| format!("in caldav {:?}", section.slug))
+                })
+                .collect::<Result<_, _>>()?,
+            simplefin: simplefin_sections
+                .iter()
+                .map(|section| {
+                    simplefin(section).with_context(|| format!("in simplefin {:?}", section.slug))
+                })
+                .collect::<Result<_, _>>()?,
+            jmap: jmap_sections
+                .iter()
+                .map(|section| jmap(section).with_context(|| format!("in jmap {:?}", section.slug)))
+                .collect::<Result<_, _>>()?,
+            imap: imap_sections
+                .iter()
+                .map(|section| imap(section).with_context(|| format!("in imap {:?}", section.slug)))
+                .collect::<Result<_, _>>()?,
             mcp_servers: mcp_servers
                 .iter()
                 .map(|section| {
@@ -155,6 +286,104 @@ impl Integrations {
                 .collect::<Result<_, _>>()?,
         })
     }
+}
+
+fn validate_poll_secs(poll_secs: u64) -> anyhow::Result<()> {
+    ensure!(
+        (1..=MAX_PULL_POLL_SECS).contains(&poll_secs),
+        "poll_secs must be 1 to {MAX_PULL_POLL_SECS}"
+    );
+    Ok(())
+}
+
+fn caldav(section: &CaldavSection) -> anyhow::Result<ScheduledPull<CaldavConfig>> {
+    validate_poll_secs(section.poll_secs)?;
+    let source = IngestSourceConfig {
+        slug: section.slug.clone(),
+        display_name: section.slug.clone(),
+        domain: DomainTag::Calendar,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: section.enabled,
+    };
+    let ics_url = read_secret(&section.ics_url_file)?;
+    let mut config = CaldavConfig::new(source, ics_url.as_str())?;
+    if let Some(token_file) = &section.bearer_token_file {
+        let token = read_secret(token_file)?;
+        config = config.with_bearer_token(token.as_str());
+    }
+    config.validate()?;
+    Ok(ScheduledPull {
+        config,
+        poll_secs: section.poll_secs,
+    })
+}
+
+fn simplefin(section: &SimplefinSection) -> anyhow::Result<ScheduledPull<SimplefinConfig>> {
+    validate_poll_secs(section.poll_secs)?;
+    let source = IngestSourceConfig {
+        slug: section.slug.clone(),
+        display_name: section.slug.clone(),
+        domain: DomainTag::Finance,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: section.enabled,
+    };
+    let access_url = read_secret(&section.access_url_file)?;
+    let config = SimplefinConfig::new(source, access_url.as_str())?;
+    config.validate()?;
+    Ok(ScheduledPull {
+        config,
+        poll_secs: section.poll_secs,
+    })
+}
+
+fn jmap(section: &JmapSection) -> anyhow::Result<ScheduledPull<JmapSessionConfig>> {
+    validate_poll_secs(section.poll_secs)?;
+    let source = IngestSourceConfig {
+        slug: section.slug.clone(),
+        display_name: section.slug.clone(),
+        domain: DomainTag::Email,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: section.enabled,
+    };
+    let token = read_secret(&section.token_file)?;
+    let config = JmapSessionConfig::new(source, &section.session_url, token.as_str())?;
+    config.validate()?;
+    Ok(ScheduledPull {
+        config,
+        poll_secs: section.poll_secs,
+    })
+}
+
+fn imap(section: &ImapSection) -> anyhow::Result<ScheduledPull<ImapConfig>> {
+    validate_poll_secs(section.poll_secs)?;
+    let source = IngestSourceConfig {
+        slug: section.slug.clone(),
+        display_name: section.slug.clone(),
+        domain: DomainTag::Email,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: section.enabled,
+    };
+    let auth = match (&section.password_file, &section.xoauth2_token_file) {
+        (Some(password_file), None) => ImapAuth::Password {
+            username: section.username.clone(),
+            password: read_secret(password_file)?,
+        },
+        (None, Some(token_file)) => ImapAuth::XOAuth2 {
+            username: section.username.clone(),
+            access_token: read_secret(token_file)?,
+        },
+        (Some(_), Some(_)) => {
+            bail!("set either password_file or xoauth2_token_file, not both")
+        }
+        (None, None) => bail!("set either password_file or xoauth2_token_file"),
+    };
+    let config = ImapConfig::new(source, &section.host, section.port, &section.mailbox, auth)?
+        .with_allow_insecure_loopback(section.allow_insecure_loopback);
+    config.validate()?;
+    Ok(ScheduledPull {
+        config,
+        poll_secs: section.poll_secs,
+    })
 }
 
 fn webhook(section: &WebhookSection, ttl_hours: u32) -> anyhow::Result<WebhookSourceConfig> {

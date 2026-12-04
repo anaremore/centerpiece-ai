@@ -842,3 +842,185 @@ async fn tools_are_offered_again_under_the_policy_in_force_when_consent_is_given
         "{tools:?}"
     );
 }
+
+#[tokio::test]
+async fn dogfood_read_and_insight_acknowledge_endpoints_work_and_enforce_bounds() {
+    use chrono::Utc;
+    use core_store::{
+        InsightStore, LedgerStore, SyncCursor, SyncCursorStore, TimeSeriesStore,
+    };
+    use core_types::{HealthMetric, InsightSeverity, LedgerTransaction, ProactiveInsight};
+
+    let daemon = Daemon::start().await;
+    let now = Utc::now();
+
+    // 1. Sync cursor status returns metadata only — never raw/encrypted cursor blobs.
+    daemon
+        .store
+        .upsert_sync_cursor(&SyncCursor {
+            source_slug: "cal-personal".to_owned(),
+            cursor: r#"{"etag":"SUPER_SECRET_ETAG_TOKEN_999"}"#.to_owned(),
+            last_synced_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("upsert cursor");
+
+    let (status, body) = daemon.call(Method::GET, "connectors/status", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let raw_json = body.to_string();
+    assert!(!raw_json.contains("SUPER_SECRET_ETAG_TOKEN_999"), "{raw_json}");
+    let connectors = body["connectors"].as_array().expect("connectors array");
+    assert_eq!(connectors.len(), 1);
+    assert_eq!(connectors[0]["source_slug"], "cal-personal");
+    assert!(connectors[0]["last_synced_at"].is_string());
+    assert!(connectors[0]["updated_at"].is_string());
+    assert!(connectors[0].get("cursor").is_none());
+
+    // 2. Insight acknowledge marks acknowledged, writes metadata-only audit event, and 404s on repeat/missing.
+    let insight_id = Uuid::new_v4();
+    daemon
+        .store
+        .insert_insight(&ProactiveInsight {
+            id: insight_id,
+            title: "SENSITIVE_INSIGHT_TITLE".to_owned(),
+            body: "SENSITIVE_INSIGHT_BODY".to_owned(),
+            redacted_summary: "Calendar notice".to_owned(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            severity: InsightSeverity::Info,
+            fingerprint: format!("fp-{insight_id}"),
+            acknowledged: false,
+            created_at: now,
+        })
+        .await
+        .expect("insert insight");
+
+    let (status, body) = daemon
+        .post(&format!("insights/{insight_id}/acknowledge"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], insight_id.to_string());
+    assert_eq!(body["acknowledged"], true);
+
+    // Repeat acknowledge on same insight is idempotent (200 OK, no duplicate audit event).
+    let (status, body) = daemon
+        .post(&format!("insights/{insight_id}/acknowledge"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], insight_id.to_string());
+    assert_eq!(body["acknowledged"], true);
+
+    // Missing insight ID returns 404.
+    let (status, _) = daemon
+        .post(&format!("insights/{}/acknowledge", Uuid::new_v4()), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // `/pulse` returns only unacknowledged insights (the acknowledged insight is excluded).
+    let (status, pulse_body) = daemon.call(Method::GET, "pulse", None).await;
+    assert_eq!(status, StatusCode::OK, "{pulse_body}");
+    let pulse_insights = pulse_body["insights"].as_array().expect("pulse insights");
+    assert!(
+        pulse_insights
+            .iter()
+            .all(|i| i["id"] != insight_id.to_string()),
+        "acknowledged insight must not appear in /pulse"
+    );
+
+    // Metadata-only audit event recorded (never contains insight title/body).
+    let events = daemon
+        .store
+        .query_audit_events(&AuditFilter {
+            event_type: Some("insight_acknowledged".to_owned()),
+            ..AuditFilter::default()
+        })
+        .await
+        .expect("audit");
+    assert_eq!(events.len(), 1);
+    assert!(events[0].detail_json.contains(&insight_id.to_string()));
+    assert!(!events[0].detail_json.contains("SENSITIVE_INSIGHT_TITLE"));
+    assert!(!events[0].detail_json.contains("SENSITIVE_INSIGHT_BODY"));
+
+    // 3. Finance transactions: bounded <= 200, filterable, rejects unknown query fields.
+    for i in 0..205 {
+        daemon
+            .store
+            .insert_transaction(&LedgerTransaction {
+                id: Uuid::new_v4(),
+                account: if i % 2 == 0 { "checking" } else { "savings" }.to_owned(),
+                merchant: format!("Coffee Shop {i}"),
+                amount_cents: -450,
+                currency: "USD".to_owned(),
+                category: Some("dining".to_owned()),
+                memo: None,
+                transacted_at: now,
+                domain: DomainTag::Finance,
+                trust: TrustTaint::UntrustedExternal,
+            })
+            .await
+            .expect("insert tx");
+    }
+
+    let (status, body) = daemon
+        .call(Method::GET, "finance/transactions?limit=500", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let txs = body["transactions"].as_array().expect("transactions");
+    assert_eq!(txs.len(), 200, "limit must be capped at 200");
+
+    let (status, body) = daemon
+        .call(
+            Method::GET,
+            "finance/transactions?account=checking&limit=5",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let txs = body["transactions"].as_array().expect("transactions");
+    assert_eq!(txs.len(), 5);
+    assert!(txs.iter().all(|t| t["account"] == "checking"));
+
+    let (status, _) = daemon
+        .call(Method::GET, "finance/transactions?unknown_field=1", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 4. Health metrics: bounded <= 200, filterable, rejects unknown query fields.
+    for i in 0..205 {
+        daemon
+            .store
+            .insert_health_metric(&HealthMetric {
+                id: Uuid::new_v4(),
+                metric_type: if i % 2 == 0 { "steps" } else { "hrv" }.to_owned(),
+                value: 100.0 + i as f64,
+                unit: "count".to_owned(),
+                recorded_at: now,
+                source: "watch".to_owned(),
+                domain: DomainTag::Health,
+                trust: TrustTaint::UntrustedExternal,
+            })
+            .await
+            .expect("insert metric");
+    }
+
+    let (status, body) = daemon
+        .call(Method::GET, "health/metrics?limit=999", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let metrics = body["metrics"].as_array().expect("metrics");
+    assert_eq!(metrics.len(), 200, "limit must be capped at 200");
+
+    let (status, body) = daemon
+        .call(Method::GET, "health/metrics?metric_type=steps&limit=3", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let metrics = body["metrics"].as_array().expect("metrics");
+    assert_eq!(metrics.len(), 3);
+    assert!(metrics.iter().all(|m| m["metric_type"] == "steps"));
+
+    let (status, _) = daemon
+        .call(Method::GET, "health/metrics?bogus=true", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

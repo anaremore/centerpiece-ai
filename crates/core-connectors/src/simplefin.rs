@@ -89,6 +89,12 @@ impl SimplefinConfig {
         self.max_items_per_poll = max_items.clamp(1, MAX_ITEMS_PER_POLL);
         self
     }
+
+    pub fn validate(&self) -> Result<(), ConnectorError> {
+        self.source.validate()?;
+        let _ = parse_simplefin_access_url(self.access_url.as_str())?;
+        Ok(())
+    }
 }
 
 struct ParsedAccessUrl {

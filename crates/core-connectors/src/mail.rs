@@ -45,6 +45,8 @@ const JMAP_CAPABILITIES: [&str; 2] = [
     "urn:ietf:params:jmap:core",
     "urn:ietf:params:jmap:mail",
 ];
+const JMAP_MAIL_CAPABILITY: &str = "urn:ietf:params:jmap:mail";
+const MAX_JMAP_SESSION_BYTES: usize = 256 * 1024;
 
 const EMAIL_GET_PROPERTIES: [&str; 8] = [
     "id",
@@ -128,6 +130,212 @@ impl JmapMailConfig {
     pub const fn with_max_payload_bytes(mut self, max_payload_bytes: usize) -> Self {
         self.max_payload_bytes = max_payload_bytes;
         self
+    }
+}
+
+/// Session-discovery configuration for JMAP (`RFC 8620` §2).
+///
+/// Resolves `apiUrl` and `primaryAccounts["urn:ietf:params:jmap:mail"]` lazily on first poll so
+/// configuration validation never performs network I/O.
+#[derive(Clone)]
+pub struct JmapSessionConfig {
+    pub source: IngestSourceConfig,
+    pub session_url: String,
+    pub bearer_token: Zeroizing<String>,
+    pub max_messages_per_poll: usize,
+    pub timeout: Duration,
+    pub max_payload_bytes: usize,
+}
+
+impl fmt::Debug for JmapSessionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JmapSessionConfig")
+            .field("source", &self.source)
+            .field("session_url", &redact_url_origin(&self.session_url))
+            .field("bearer_token", &"[REDACTED]")
+            .field("max_messages_per_poll", &self.max_messages_per_poll)
+            .field("timeout", &self.timeout)
+            .field("max_payload_bytes", &self.max_payload_bytes)
+            .finish()
+    }
+}
+
+impl JmapSessionConfig {
+    pub fn new(
+        source: IngestSourceConfig,
+        session_url: impl Into<String>,
+        bearer_token: impl Into<String>,
+    ) -> Result<Self, ConnectorError> {
+        let cfg = Self {
+            source,
+            session_url: session_url.into(),
+            bearer_token: Zeroizing::new(bearer_token.into()),
+            max_messages_per_poll: MAX_JMAP_BATCH_SIZE,
+            timeout: DEFAULT_HTTP_TIMEOUT,
+            max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), ConnectorError> {
+        self.source.validate()?;
+        let _ = validate_connector_url(&self.session_url, false)?;
+        let _ = build_bearer_header(self.bearer_token.as_str())?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn with_max_messages_per_poll(mut self, max_messages: usize) -> Self {
+        self.max_messages_per_poll = max_messages.clamp(1, MAX_JMAP_BATCH_SIZE);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_payload_bytes(mut self, max_payload_bytes: usize) -> Self {
+        self.max_payload_bytes = max_payload_bytes;
+        self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JmapSessionDocument {
+    #[serde(rename = "apiUrl")]
+    api_url: String,
+    #[serde(rename = "primaryAccounts", default)]
+    primary_accounts: std::collections::BTreeMap<String, String>,
+}
+
+/// Parses a JMAP session document and validates that `apiUrl` uses an allowed transport and stays
+/// on the same host as `session_url` (preventing bearer token exfiltration or SSRF to arbitrary
+/// hosts/internal IPs).
+fn parse_and_validate_jmap_session(
+    session_url: &Url,
+    body: &[u8],
+) -> Result<(String, String), ConnectorError> {
+    let doc: JmapSessionDocument = serde_json::from_slice(body).map_err(|_| {
+        ConnectorError::ParseError("invalid JMAP session document JSON".to_owned())
+    })?;
+
+    let (parsed_api_url, _) = validate_connector_url(&doc.api_url, false)?;
+    if parsed_api_url.host() != session_url.host() {
+        return Err(ConnectorError::InvalidConfig(
+            "JMAP session apiUrl must stay on the same host as session_url".to_owned(),
+        ));
+    }
+
+    let account_id = doc
+        .primary_accounts
+        .get(JMAP_MAIL_CAPABILITY)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ConnectorError::ParseError("JMAP session missing primary mail account".to_owned())
+        })?
+        .to_owned();
+
+    Ok((doc.api_url, account_id))
+}
+
+/// JMAP mail poller that discovers `apiUrl` and primary mail `accountId` from a JMAP session URL.
+pub struct JmapSessionPoller<S: IngestStore + SyncCursorStore> {
+    config: JmapSessionConfig,
+    session_url: Url,
+    client: reqwest::Client,
+    auth_header: HeaderValue,
+    sink: Arc<IngestSink<S>>,
+    resolved: tokio::sync::Mutex<Option<Arc<JmapMailPoller<S>>>>,
+}
+
+impl<S: IngestStore + SyncCursorStore> fmt::Debug for JmapSessionPoller<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JmapSessionPoller")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl<S: IngestStore + SyncCursorStore> JmapSessionPoller<S> {
+    pub fn new(
+        config: JmapSessionConfig,
+        sink: Arc<IngestSink<S>>,
+    ) -> Result<Self, ConnectorError> {
+        config.validate()?;
+        let (session_url, session_is_loopback) =
+            validate_connector_url(&config.session_url, false)?;
+        let auth_header = build_bearer_header(config.bearer_token.as_str())?;
+        let client = build_http_client(session_is_loopback, config.timeout)?;
+        Ok(Self {
+            config,
+            session_url,
+            client,
+            auth_header,
+            sink,
+            resolved: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub async fn poll(&self) -> Result<IngestStats, ConnectorError> {
+        if !self.config.source.enabled {
+            return Err(ConnectorError::SourceDisabled(
+                self.config.source.slug.clone(),
+            ));
+        }
+        let poller = self.resolve_poller().await?;
+        poller.poll().await
+    }
+
+    async fn resolve_poller(&self) -> Result<Arc<JmapMailPoller<S>>, ConnectorError> {
+        if let Some(existing) = self.resolved.lock().await.as_ref().cloned() {
+            return Ok(existing);
+        }
+
+        let response = self
+            .client
+            .get(self.session_url.clone())
+            .header(AUTHORIZATION, self.auth_header.clone())
+            .header(ACCEPT, HeaderValue::from_static("application/json"))
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error("JMAP session request failed", err))?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(ConnectorError::Unauthorized);
+        }
+        if !status.is_success() {
+            return Err(ConnectorError::Http(format!(
+                "JMAP session endpoint returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+
+        let body = read_bounded_body(response, MAX_JMAP_SESSION_BYTES).await?;
+        let (api_url, account_id) = parse_and_validate_jmap_session(&self.session_url, &body)?;
+
+        let mail_cfg = JmapMailConfig::new(
+            self.config.source.clone(),
+            api_url,
+            account_id,
+            self.config.bearer_token.as_str(),
+        )?
+        .with_max_messages_per_poll(self.config.max_messages_per_poll)
+        .with_timeout(self.config.timeout)
+        .with_max_payload_bytes(self.config.max_payload_bytes);
+
+        let poller = Arc::new(JmapMailPoller::new(mail_cfg, Arc::clone(&self.sink))?);
+        let mut guard = self.resolved.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        *guard = Some(Arc::clone(&poller));
+        Ok(poller)
     }
 }
 
@@ -915,5 +1123,58 @@ mod tests {
         assert!(!dbg.contains("leakme"));
         assert!(dbg.contains("https://api.fastmail.com/[REDACTED]"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn jmap_session_validation_requires_same_host_and_valid_document() {
+        let remote_session =
+            Url::parse("https://api.fastmail.com/jmap/session").expect("remote session url");
+        let loopback_session =
+            Url::parse("http://127.0.0.1:8080/jmap/session").expect("loopback session url");
+
+        // Same-host HTTPS passes.
+        let ok_remote = br#"{
+            "apiUrl": "https://api.fastmail.com/jmap/api/",
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": "u123" }
+        }"#;
+        let (api_url, acct) =
+            parse_and_validate_jmap_session(&remote_session, ok_remote).expect("same-host ok");
+        assert_eq!(api_url, "https://api.fastmail.com/jmap/api/");
+        assert_eq!(acct, "u123");
+
+        // Same-host loopback HTTP passes.
+        let ok_loopback = br#"{
+            "apiUrl": "http://127.0.0.1:8080/jmap/api/",
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": "acct-1" }
+        }"#;
+        assert!(parse_and_validate_jmap_session(&loopback_session, ok_loopback).is_ok());
+
+        // Cross-host apiUrl (including internal/alternate loopback IPs) rejected.
+        for bad_api in [
+            "https://evil.example.com/jmap/api/",
+            "https://127.0.0.2/jmap/api/",
+            "https://[::ffff:127.0.0.1]/jmap/api/",
+            "https://169.254.169.254/latest/meta-data/",
+            // Plain http:// on remote host rejected.
+            "http://api.fastmail.com/jmap/api/",
+        ] {
+            let body = format!(
+                r#"{{"apiUrl":"{bad_api}","primaryAccounts":{{"urn:ietf:params:jmap:mail":"u123"}}}}"#
+            );
+            assert!(
+                parse_and_validate_jmap_session(&remote_session, body.as_bytes()).is_err(),
+                "must reject apiUrl {bad_api}"
+            );
+        }
+
+        // Missing primary mail account rejected.
+        let missing_acct = br#"{
+            "apiUrl": "https://api.fastmail.com/jmap/api/",
+            "primaryAccounts": {}
+        }"#;
+        assert!(parse_and_validate_jmap_session(&remote_session, missing_acct).is_err());
+
+        // Malformed JSON rejected.
+        assert!(parse_and_validate_jmap_session(&remote_session, b"{not json").is_err());
     }
 }

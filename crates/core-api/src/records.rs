@@ -3,8 +3,9 @@ use std::collections::BTreeSet;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::{DateTime, Utc};
 use core_store::{
-    AuditFilter, AuditStore, InsightFilter, InsightStore, MemoryFilter, MemoryStore,
-    SecretVaultStore, SqliteStore, StoreResult, TaskFilter, TaskStore, ThreadStore,
+    AuditFilter, AuditStore, HealthMetricFilter, InsightFilter, InsightStore, LedgerFilter,
+    LedgerStore, MemoryFilter, MemoryStore, SecretVaultStore, SqliteStore, StoreResult,
+    SyncCursorStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
     AppConfig, AuditEvent, BrandInfo, ChatThread, DomainPolicy, DomainTag, MemoryEntry, PrivacyPolicy, PrivacyPreset,
@@ -24,6 +25,7 @@ use crate::{
 /// Vault key of the saved privacy policy.
 const POLICY_KEY: &str = "privacy_policy";
 const MAX_LIMIT: usize = 500;
+const MAX_DOGFOOD_LIMIT: usize = 200;
 const DEFAULT_LIMIT: usize = 100;
 const MAX_TITLE_CHARS: usize = 200;
 
@@ -50,6 +52,10 @@ pub fn clamp(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
+pub fn clamp_dogfood(limit: Option<usize>) -> usize {
+    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_DOGFOOD_LIMIT)
+}
+
 pub fn valid_title(raw: &str) -> Result<String, ApiError> {
     let title = raw.trim();
     if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
@@ -72,6 +78,7 @@ pub async fn pulse(State(state): State<AppState>) -> Result<impl IntoResponse, A
     let insights = state
         .store
         .list_insights(&InsightFilter {
+            unacknowledged_only: true,
             limit: Some(DEFAULT_LIMIT),
             ..InsightFilter::default()
         })
@@ -427,4 +434,94 @@ pub async fn list_audit(
         })
         .await?;
     Ok(Json(json!({ "events": events })))
+}
+
+/// Metadata-only sync cursor status for every connector that has synced at least once.
+/// Never exposes raw or encrypted cursor blobs, tokens, or URLs.
+pub async fn connector_status(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let connectors = state.store.list_sync_cursor_statuses().await?;
+    Ok(Json(json!({ "connectors": connectors })))
+}
+
+/// Marks a proactive insight acknowledged (idempotent) and writes a metadata-only audit event on
+/// first transition. Returns `404` only if the insight ID does not exist.
+pub async fn acknowledge_insight(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    to_completion(async move {
+        let Some(transitioned) = state.store.acknowledge_insight_idempotent(id).await? else {
+            return Err(ApiError::not_found("insight"));
+        };
+        if transitioned {
+            let event = audit_event(
+                actor,
+                "insight_acknowledged",
+                "acknowledged",
+                json!({ "insight_id": id }),
+            );
+            state.store.append_audit_event(&event).await?;
+        }
+        Ok(Json(json!({ "id": id, "acknowledged": true })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinanceTransactionQuery {
+    account: Option<String>,
+    category: Option<String>,
+    merchant_contains: Option<String>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    limit: Option<usize>,
+}
+
+pub async fn list_finance_transactions(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<FinanceTransactionQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let transactions = state
+        .store
+        .query_transactions(&LedgerFilter {
+            account: query.account,
+            category: query.category,
+            merchant_contains: query.merchant_contains,
+            since: query.since,
+            until: query.until,
+            limit: Some(clamp_dogfood(query.limit)),
+            ..LedgerFilter::default()
+        })
+        .await?;
+    Ok(Json(json!({ "transactions": transactions })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthMetricQuery {
+    metric_type: Option<String>,
+    source: Option<String>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    limit: Option<usize>,
+}
+
+pub async fn list_health_metrics(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<HealthMetricQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let metrics = state
+        .store
+        .query_health_metrics(&HealthMetricFilter {
+            metric_type: query.metric_type,
+            source: query.source,
+            since: query.since,
+            until: query.until,
+            limit: Some(clamp_dogfood(query.limit)),
+            ..HealthMetricFilter::default()
+        })
+        .await?;
+    Ok(Json(json!({ "metrics": metrics })))
 }

@@ -28,7 +28,8 @@ use crate::traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit,
     MemoryStore, RawCaptureFilter, RawCaptureStore, ScheduledJobStore, SecretVaultStore,
-    SyncCursor, SyncCursorStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
+    SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter, TaskStore, ThreadStore,
+    TimeSeriesStore,
 };
 
 const RRF_K: f64 = 60.0;
@@ -2396,6 +2397,28 @@ impl InsightStore for SqliteStore {
         .await
     }
 
+    async fn acknowledge_insight_idempotent(&self, id: Uuid) -> StoreResult<Option<bool>> {
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "UPDATE proactive_insights SET acknowledged = 1 WHERE id = ?1 AND acknowledged = 0",
+                params![id.to_string()],
+            )?;
+            if changed > 0 {
+                return Ok(Some(true));
+            }
+            let exists = conn
+                .query_row(
+                    "SELECT 1 FROM proactive_insights WHERE id = ?1",
+                    params![id.to_string()],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            Ok(if exists { Some(false) } else { None })
+        })
+        .await
+    }
+
     async fn check_and_record_fingerprint(
         &self,
         fingerprint: &str,
@@ -3124,6 +3147,34 @@ impl SyncCursorStore for SqliteStore {
                 params![source_slug],
             )?;
             Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn list_sync_cursor_statuses(&self) -> StoreResult<Vec<SyncCursorStatus>> {
+        self.with_reader(move |conn, _| {
+            let mut stmt = conn.prepare(
+                "SELECT source_slug, last_synced_at, updated_at
+                 FROM sync_cursors
+                 ORDER BY source_slug ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (source_slug, last_synced_str, updated_str) = row?;
+                out.push(SyncCursorStatus {
+                    source_slug,
+                    last_synced_at: parse_ts(&last_synced_str)?,
+                    updated_at: parse_ts(&updated_str)?,
+                });
+            }
+            Ok(out)
         })
         .await
     }
