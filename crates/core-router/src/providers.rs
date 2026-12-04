@@ -48,6 +48,9 @@ pub struct ToolCallDelta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamChunk {
     TextDelta(String),
+    /// What a thinking model writes before its answer (`delta.reasoning` or
+    /// `delta.reasoning_content`). Shown as progress, never stored as part of the answer.
+    ReasoningDelta(String),
     ToolCallDelta(ToolCallDelta),
     Usage(UsageMetrics),
     Done,
@@ -254,6 +257,13 @@ pub async fn dispatch_local(
 
     if !response.status().is_success() {
         let status = response.status();
+        // Ollama answers 404 for a model that is not installed. The body is not read: the model
+        // name is the only detail worth giving, and it is ours.
+        if status == reqwest::StatusCode::NOT_FOUND && config.backend == LocalBackendKind::Ollama {
+            return Err(RouterError::LocalModelNotFound {
+                model: request.model.clone(),
+            });
+        }
         return Err(RouterError::Http(format!(
             "local provider returned HTTP {status}"
         )));
@@ -567,6 +577,14 @@ fn parse_openai_sse_payload(data: &str) -> Vec<RouterResult<StreamChunk>> {
     if let Some(choices) = val.get("choices").and_then(Value::as_array) {
         if let Some(choice) = choices.first() {
             if let Some(delta) = choice.get("delta") {
+                // Ollama uses `reasoning`, llama-server and vLLM `reasoning_content`.
+                let reasoning = ["reasoning", "reasoning_content"]
+                    .into_iter()
+                    .find_map(|key| delta.get(key).and_then(Value::as_str))
+                    .filter(|text| !text.is_empty());
+                if let Some(text) = reasoning {
+                    out.push(Ok(StreamChunk::ReasoningDelta(text.to_owned())));
+                }
                 if let Some(text) = delta.get("content").and_then(Value::as_str) {
                     if !text.is_empty() {
                         out.push(Ok(StreamChunk::TextDelta(text.to_owned())));
@@ -760,5 +778,39 @@ fn parse_anthropic_sse_payload(event_name: &str, data: &str) -> Vec<RouterResult
             vec![Err(RouterError::ProviderStream(msg.to_owned()))]
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunks(data: &str) -> Vec<StreamChunk> {
+        parse_openai_sse_payload(data)
+            .into_iter()
+            .map(|item| item.expect("chunk"))
+            .collect()
+    }
+
+    #[test]
+    fn reasoning_is_kept_apart_from_the_answer() {
+        for key in ["reasoning", "reasoning_content"] {
+            let data = json!({"choices": [{"delta": {key: "Let me think", "content": ""}}]});
+            assert_eq!(
+                chunks(&data.to_string()),
+                [StreamChunk::ReasoningDelta("Let me think".to_owned())],
+                "{key}"
+            );
+        }
+        let both = json!({"choices": [{"delta": {"reasoning": "hmm", "content": "Answer"}}]});
+        assert_eq!(
+            chunks(&both.to_string()),
+            [
+                StreamChunk::ReasoningDelta("hmm".to_owned()),
+                StreamChunk::TextDelta("Answer".to_owned())
+            ]
+        );
+        let empty = json!({"choices": [{"delta": {"reasoning": "", "reasoning_content": null}}]});
+        assert!(chunks(&empty.to_string()).is_empty());
     }
 }

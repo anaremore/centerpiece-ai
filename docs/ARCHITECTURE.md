@@ -150,7 +150,29 @@ Applying real-world local-inference lessons from Chord:
   - Codex still sends the user's own `~/.codex/AGENTS.md`, and Gemini its `~/.gemini/GEMINI.md`, to that same provider. Gemini also still runs hooks the user configured in `~/.gemini/settings.json`, which can see the prompt. We found no flag that turns these off.
   - Gemini writes each session to `~/.gemini/tmp` in plain text. The driver deletes it after the turn, but not if the daemon itself is killed or the machine loses power mid-turn.
   - Proxy variables are not passed on, so the CLIs need direct internet access.
+- **Several CLI accounts (`FailoverCloudDispatcher`, Issue #9d):** Instead of `cloud_cli_provider`, `config.toml` may list accounts in the order they are tried (setting both is refused):
+  ```toml
+  [[daemon.cloud_cli_profiles]]
+  provider = "claude"            # claude | codex | gemini
+  label = "personal"             # optional; default "<provider>-<position>"
+  [[daemon.cloud_cli_profiles]]
+  provider = "claude"
+  label = "work"
+  config_dir = "/home/me/.claude-work"   # absolute; becomes CLAUDE_CONFIG_DIR / CODEX_HOME / GEMINI_CLI_HOME
+  model = "opus"                 # optional, as cloud_cli_model
+  path = "/usr/local/bin/claude" # optional, as cloud_cli_path
+  ```
+  - Each profile is a normal `SubscriptionCliCloudDispatcher`, with the same lockdown. `config_dir` replaces any inherited value of the profile variable; without it, a relocation in the daemon's own environment is passed on, as before. For Gemini, the transcript cleanup follows `GEMINI_CLI_HOME`.
+  - CLI failures are classified from fixed markers into `RateLimited` (`429`, "usage limit", "quota", "rate limit", "limit reached", `RESOURCE_EXHAUSTED`, ...), `NotAuthenticated` and `FailedTurn` (`RouterError::SubscriptionCliFailed { kind, .. }`). The CLI's own words are never kept; the chat gets `rate_limited`, `cli_not_signed_in` or `model_unavailable`.
+  - A turn moves to the next profile only on `RateLimited` before anything visible (text, reasoning, tool call) arrived; usage counted by the abandoned attempt is dropped. A limited profile is skipped for 5 minutes (in memory). If every profile is limited or cooling down, nothing is started and the error is "all configured subscription CLI profiles are rate-limited".
+  - *Limits:* the turn's audit event and `start` event name the profile the turn *started* with; after a failover the answer comes from the next one. A hostile prompt that the CLI echoes in an error could contain a limit marker and trigger a failover; the same cleared prompt then goes to another of the owner's own profiles, nowhere else. `check-config` lists profiles and labels; at start each is probed with `--version` only.
 - **Verified Local Endpoints:** Refuse non-loopback `local.base_url` (unless explicitly opted in) and block cloud-passthrough model tags (e.g. `:cloud` / `-cloud`).
+- **Local model discovery and choice (Issue #9d):** `list_local_models` asks Ollama's `GET /api/tags` or the OpenAI-compatible `GET /v1/models` of `llama-server`, on the verified local endpoint only, through a client with `.no_proxy()`, no redirects, a 3 s deadline and a 256 KiB answer cap. Cloud-passthrough tags and Ollama entries with `remote_host` / `remote_model` are never listed.
+  - `GET /api/v1/models/local` (token required, also over the relay) returns `{ reachable, default_model, models: [{ name, size_bytes }] }`, and `reachable: false` with an empty list when the server is offline, never an error.
+  - `POST /api/v1/chat` takes an optional `local_model` for that turn. It is refused with `400` if empty, longer than 256 bytes, has control characters, or is a cloud-passthrough tag, before anything is stored or sent. It only matters if the turn stays local; it is recorded as the turn's model.
+  - Without `local_llm_model` in `config.toml`, the daemon asks the local server at start; if the default is not installed, it uses an installed chat model (same family first, embedding models skipped) and logs which. Nothing is downloaded. `check-config` reports the same and warns, listing installed models, when a model named in the file is missing. An offline server never fails either.
+  - Ollama's `404` for a chat turn becomes `RouterError::LocalModelNotFound` ("local model '<model>' was not found on the local server (check installed models)", chat code `model_not_found`). The answer body is not read.
+- **Reasoning progress (Issue #9d):** `delta.reasoning` (Ollama) and `delta.reasoning_content` (`llama-server`, vLLM) become `StreamChunk::ReasoningDelta`, sent to the chat as SSE `event: reasoning` (`{ text }`). It is never added to the stored answer. The web app shows a live "Thinking..." line with the latest words, collapsible to the full text.
 - **Server-Authoritative Thread Locking:** `chat_threads` in SQLite records `taint_tags` and `locked_local`. A conversation that touched `LocalOnly` data never silently continues in a cloud provider; switching to Cloud starts a fresh clean thread unless the user explicitly grants consent.
 - **Prompt Ordering & Injection Boundary:** Retrieved context is wrapped in `<context_data trust="...">` inside a `User` block (never `ChatRole::System`), and the critical behavioral/anti-injection instruction is placed **last** so 4B–32B local models follow it reliably.
 

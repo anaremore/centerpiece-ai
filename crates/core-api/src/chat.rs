@@ -11,8 +11,8 @@ use axum::{
 use chrono::Utc;
 use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
 use core_router::{
-    RetrievedContext, RouteRequest, RouteTarget, RoutedStream, RouterError, RoutingDecision,
-    StreamChunk, ToolCallDelta, ToolDefinition,
+    validate_local_model_tag, CliFailureKind, RetrievedContext, RouteRequest, RouteTarget,
+    RoutedStream, RouterError, RoutingDecision, StreamChunk, ToolCallDelta, ToolDefinition,
 };
 use core_store::{MemoryFilter, MemoryStore, ThreadStore};
 use core_types::{
@@ -33,9 +33,11 @@ use crate::{
 
 /// Memories added to a turn that asks for them.
 const MAX_RETRIEVED_MEMORIES: usize = 4;
+/// Longest local model name a request may choose.
+const MAX_LOCAL_MODEL_LEN: usize = 256;
 
-/// There is deliberately no field for a consent grant, a trust level or a model: those are decided
-/// here. Unknown fields are refused.
+/// There is deliberately no field for a consent grant, a trust level or a cloud model: those are
+/// decided here. Unknown fields are refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatRequest {
@@ -51,13 +53,17 @@ pub struct ChatRequest {
     use_memory: bool,
     /// Answers an earlier `consent_required` event for this same message with "allow once".
     consent_token: Option<String>,
+    /// An installed local model to use for this turn instead of the configured one. Only applies
+    /// when the turn stays local; cloud-passthrough tags (`:cloud`, `-cloud`) are refused.
+    local_model: Option<String>,
 }
 
 fn personal() -> BTreeSet<DomainTag> {
     BTreeSet::from([DomainTag::Notes])
 }
 
-/// Streams one turn as server-sent events: `start`, any number of `delta`, then `done`. An `error` can
+/// Streams one turn as server-sent events: `start`, any number of `reasoning` (a thinking model's
+/// progress, never stored) and `delta`, then `done`. An `error` can
 /// end the stream at any point. A lone `consent_required` means that nothing was sent or stored yet.
 ///
 /// If the model uses a tool, there is an `approval_required` for each call that waits for the user, and
@@ -68,6 +74,9 @@ pub async fn chat(
 ) -> Result<impl IntoResponse, ApiError> {
     if body.message.trim().is_empty() {
         return Err(ApiError::invalid("message must not be empty"));
+    }
+    if let Some(model) = &body.local_model {
+        check_local_model(model)?;
     }
     let request = match &body.consent_token {
         Some(token) => {
@@ -144,7 +153,22 @@ async fn build_request(state: &AppState, body: &ChatRequest) -> Result<RouteRequ
             .collect();
     }
     request.tools = offered_tools(state, body).await;
+    request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
     Ok(request)
+}
+
+/// The name goes into a request to the local server and into audit records, so it is kept plain.
+fn check_local_model(model: &str) -> Result<(), ApiError> {
+    let model = model.trim();
+    if model.is_empty() || model.len() > MAX_LOCAL_MODEL_LEN || model.chars().any(char::is_control)
+    {
+        return Err(ApiError::invalid(
+            "local_model must be the name of an installed local model",
+        ));
+    }
+    validate_local_model_tag(model).map_err(|_| {
+        ApiError::invalid("local_model must not be a cloud-passthrough tag (:cloud or -cloud)")
+    })
 }
 
 pub fn memory_context(entry: MemoryEntry) -> RetrievedContext {
@@ -366,6 +390,11 @@ async fn relay(mut stream: RoutedStream, events: &mpsc::Sender<Event>) -> Relaye
                 let delta = event("delta", json!({ "text": text }));
                 gone = events.send(delta).await.is_err();
             }
+            // Shown as progress while a thinking model works. Not part of the stored answer.
+            Some(Ok(StreamChunk::ReasoningDelta(text))) => {
+                let thinking = event("reasoning", json!({ "text": text }));
+                gone = events.send(thinking).await.is_err();
+            }
             Some(Ok(StreamChunk::ToolCallDelta(_) | StreamChunk::Usage(_))) => {}
             Some(Ok(StreamChunk::Done)) | None => break,
             Some(Err(err)) => {
@@ -412,6 +441,12 @@ fn router_error(err: &RouterError) -> Event {
         RouterError::InvalidLocalEndpoint { .. }
         | RouterError::CloudPassthroughModelRejected { .. }
         | RouterError::InvalidCliConfig(_) => "model_misconfigured",
+        RouterError::LocalModelNotFound { .. } => "model_not_found",
+        RouterError::SubscriptionCliFailed { kind, .. } => match kind {
+            CliFailureKind::RateLimited => "rate_limited",
+            CliFailureKind::NotAuthenticated => "cli_not_signed_in",
+            CliFailureKind::FailedTurn => "model_unavailable",
+        },
         RouterError::Http(_)
         | RouterError::ProviderStream(_)
         | RouterError::SubscriptionCli(_) => "model_unavailable",

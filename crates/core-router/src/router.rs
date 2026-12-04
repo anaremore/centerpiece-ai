@@ -18,10 +18,11 @@ use uuid::Uuid;
 
 use crate::cloud::{CloudBackendInfo, CloudDispatcher, HttpCloudDispatcher};
 use crate::config::{
-    validate_local_endpoint, validate_local_model_tag, LocalPriority, ResponseFormat, RouteTarget,
-    RouterConfig, ToolDefinition,
+    validate_local_endpoint, validate_local_model_tag, LocalPriority, LocalProviderConfig,
+    ResponseFormat, RouteTarget, RouterConfig, ToolDefinition,
 };
 use crate::error::{RouterError, RouterResult};
+use crate::local_models::{list_local_models, local_models_client, LocalModelInfo};
 use crate::prompt::{build_three_zone_prompt, BuildPromptParams, RetrievedContext};
 use crate::providers::{
     dispatch_local, ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics,
@@ -85,6 +86,9 @@ pub struct RouteRequest {
     /// `user_message` was already stored by an earlier request of the same turn, for example the
     /// one whose tool results this request carries. It is not stored again. Taint still is.
     pub continues_turn: bool,
+    /// Installed local model to use for this turn instead of the configured one. Checked like the
+    /// configured one (`validate_local_model_tag`). Has no effect on a cloud turn.
+    pub local_model: Option<String>,
 }
 
 impl fmt::Debug for RouteRequest {
@@ -100,6 +104,7 @@ impl fmt::Debug for RouteRequest {
             .field("target", &self.target)
             .field("priority", &self.priority)
             .field("has_consent_grant", &self.consent_grant.is_some())
+            .field("local_model", &self.local_model)
             .finish()
     }
 }
@@ -130,8 +135,19 @@ impl RouteRequest {
             temperature: None,
             max_tokens: None,
             continues_turn: false,
+            local_model: None,
         }
     }
+}
+
+/// What `GET /api/v1/models/local` shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalModelsReport {
+    /// Whether the local server answered with a usable list.
+    pub reachable: bool,
+    /// The model used when a turn names none.
+    pub default_model: String,
+    pub models: Vec<LocalModelInfo>,
 }
 
 /// Collected response from consuming a `RoutedStream` to completion.
@@ -179,6 +195,8 @@ impl RoutedStream {
         if let Ok(ref chunk) = item {
             match chunk {
                 StreamChunk::TextDelta(delta) => self.accumulated_text.push_str(delta),
+                // Progress only: the stored answer is the answer, not the model's thinking.
+                StreamChunk::ReasoningDelta(_) => {}
                 StreamChunk::ToolCallDelta(tc) => self.accumulated_tool_calls.push(tc.clone()),
                 StreamChunk::Usage(u) => {
                     if u.prompt_tokens.is_some() {
@@ -291,6 +309,8 @@ pub struct ModelRouter {
     audit: Arc<dyn AuditStore>,
     clock: Arc<dyn Clock>,
     local_http: reqwest::Client,
+    /// For the model list: same isolation as `local_http`, with a short deadline.
+    models_http: reqwest::Client,
     cloud: Option<Arc<dyn CloudDispatcher>>,
     local_semaphore: Arc<Semaphore>,
     interactive_waiters: Arc<AtomicUsize>,
@@ -351,6 +371,7 @@ impl ModelRouter {
         });
 
         let concurrency = config.local.max_concurrency.max(1);
+        let models_http = local_models_client()?;
 
         Ok(Self {
             config,
@@ -359,6 +380,7 @@ impl ModelRouter {
             audit,
             clock,
             local_http,
+            models_http,
             cloud,
             local_semaphore: Arc::new(Semaphore::new(concurrency)),
             interactive_waiters: Arc::new(AtomicUsize::new(0)),
@@ -383,6 +405,26 @@ impl ModelRouter {
     #[must_use]
     pub fn cloud_info(&self) -> Option<CloudBackendInfo> {
         self.cloud.as_ref().map(|cloud| cloud.info())
+    }
+
+    /// The local inference endpoint in use.
+    #[must_use]
+    pub const fn local_config(&self) -> &LocalProviderConfig {
+        &self.config.local
+    }
+
+    /// Asks the local server which models it has. Never fails: an unreachable server gives an
+    /// empty list with `reachable: false`.
+    pub async fn local_models(&self) -> LocalModelsReport {
+        let listed = list_local_models(&self.models_http, &self.config.local).await;
+        if let Err(err) = &listed {
+            tracing::debug!(error = %err, "local model list unavailable");
+        }
+        LocalModelsReport {
+            reachable: listed.is_ok(),
+            default_model: self.config.local.model.clone(),
+            models: listed.unwrap_or_default(),
+        }
     }
 
     /// Returns a snapshot of the live `PrivacyPolicy`.
@@ -757,6 +799,10 @@ impl ModelRouter {
         reason: &str,
         thread_guard: tokio::sync::MutexGuard<'_, ()>,
     ) -> RouterResult<RoutedStream> {
+        let model = req
+            .local_model
+            .clone()
+            .unwrap_or_else(|| self.config.local.model.clone());
         // Validate local endpoint & model tag BEFORE persisting or making any network call.
         if let Err(err) = validate_local_endpoint(
             &self.config.local.base_url,
@@ -779,7 +825,7 @@ impl ModelRouter {
             return Err(err);
         }
 
-        if let Err(err) = validate_local_model_tag(&self.config.local.model) {
+        if let Err(err) = validate_local_model_tag(&model) {
             self.record_audit(
                 request_id,
                 req.thread_id,
@@ -790,7 +836,7 @@ impl ModelRouter {
                     "request_id": request_id,
                     "thread_id": req.thread_id,
                     "reason": "cloud_passthrough_model_tag",
-                    "model": self.config.local.model,
+                    "model": model,
                 }),
                 now,
             )
@@ -799,7 +845,7 @@ impl ModelRouter {
         }
 
         let local_prepared = build_three_zone_prompt(BuildPromptParams {
-            model: self.config.local.model.clone(),
+            model: model.clone(),
             system_prompt: req.system_prompt.as_deref(),
             history,
             retrieved_memories: &req.retrieved_memories,
@@ -831,7 +877,7 @@ impl ModelRouter {
                     "thread_id": req.thread_id,
                     "backend": "local",
                     "local_backend": self.config.local.backend,
-                    "model": self.config.local.model,
+                    "model": model,
                     "priority": req.priority,
                     "id_slot": req.priority.llama_slot_id(),
                     "locked_local": should_lock_local,
@@ -855,7 +901,7 @@ impl ModelRouter {
                 request_id,
                 thread_id: req.thread_id,
                 backend: SelectedBackend::Local,
-                model: self.config.local.model.clone(),
+                model,
                 domains: merged_domains,
                 trust: merged_trust,
                 locked_local: should_lock_local,

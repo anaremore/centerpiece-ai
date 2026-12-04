@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io;
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use zeroize::Zeroizing;
 
 use super::command::{arguments, environment, ResolvedProgram, Scratch};
-use super::protocol::{failure_hint, CliEvent, OutputParser};
+use super::protocol::{classify_failure, CliEvent, OutputParser};
 use super::SubscriptionCliProvider;
 use crate::error::{RouterError, RouterResult};
 use crate::providers::{ProviderStream, StreamChunk, UsageMetrics, MAX_SSE_LINE_BYTES};
@@ -90,6 +91,7 @@ impl process_wrap::tokio::CommandWrapper for NoWindow {
 fn spawn(
     provider: SubscriptionCliProvider,
     program: &ResolvedProgram,
+    config_dir: Option<&Path>,
     scratch: &Scratch,
     configure: impl FnOnce(&mut Command),
 ) -> RouterResult<ProcessTree> {
@@ -98,7 +100,12 @@ fn spawn(
         .args(&program.script)
         .current_dir(scratch.work_dir())
         .env_clear()
-        .envs(environment(provider, std::env::vars_os(), scratch))
+        .envs(environment(
+            provider,
+            std::env::vars_os(),
+            config_dir,
+            scratch,
+        ))
         .stdout(Stdio::piped());
     configure(&mut command);
 
@@ -123,8 +130,12 @@ fn cli_error(provider: SubscriptionCliProvider, what: &str) -> RouterError {
     RouterError::SubscriptionCli(format!("{}: {what}", provider.default_executable()))
 }
 
-fn create_scratch(provider: SubscriptionCliProvider, model: Option<&str>) -> RouterResult<Scratch> {
-    Scratch::create(provider, model)
+fn create_scratch(
+    provider: SubscriptionCliProvider,
+    model: Option<&str>,
+    config_dir: Option<&Path>,
+) -> RouterResult<Scratch> {
+    Scratch::create(provider, model, config_dir)
         .map_err(|err| io_error(provider, "could not create a working directory", &err))
 }
 
@@ -143,10 +154,11 @@ async fn remove_scratch(scratch: &Scratch) {
 pub(super) async fn probe_version(
     provider: SubscriptionCliProvider,
     program: &ResolvedProgram,
+    config_dir: Option<&Path>,
     limit: Duration,
 ) -> RouterResult<String> {
-    let scratch = create_scratch(provider, None)?;
-    let mut tree = spawn(provider, program, &scratch, |command| {
+    let scratch = create_scratch(provider, None, config_dir)?;
+    let mut tree = spawn(provider, program, config_dir, &scratch, |command| {
         command
             .arg("--version")
             .stdin(Stdio::null())
@@ -192,11 +204,12 @@ pub(super) fn start_turn(
     provider: SubscriptionCliProvider,
     program: &ResolvedProgram,
     model: Option<&str>,
+    config_dir: Option<&Path>,
     payload: Zeroizing<Vec<u8>>,
     limit: Duration,
 ) -> RouterResult<ProviderStream> {
-    let scratch = create_scratch(provider, model)?;
-    let mut tree = spawn(provider, program, &scratch, |command| {
+    let scratch = create_scratch(provider, model, config_dir)?;
+    let mut tree = spawn(provider, program, config_dir, &scratch, |command| {
         command
             .args(arguments(provider, model, &scratch))
             .stdin(Stdio::piped())
@@ -316,11 +329,14 @@ impl Turn {
                 };
                 // Bounded, because a leftover process may hold the pipe open.
                 let _ = timeout(STDERR_GRACE, drain_stderr(&mut stderr, &mut stderr_head)).await;
-                let hint = failure_hint(&String::from_utf8_lossy(&stderr_head));
-                Err(cli_error(
-                    provider,
-                    &format!("ended before completing its reply ({status}){hint}"),
-                ))
+                let (kind, hint) = classify_failure(&String::from_utf8_lossy(&stderr_head));
+                Err(RouterError::SubscriptionCliFailed {
+                    kind,
+                    message: format!(
+                        "{}: ended before completing its reply ({status}){hint}",
+                        provider.default_executable()
+                    ),
+                })
             }
         }
     }

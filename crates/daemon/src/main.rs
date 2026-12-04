@@ -16,8 +16,8 @@ use core_api::{
 use core_audio::{AudioPipelineConfig, LocalHttpAsrEngine};
 use core_connectors::{IngestSink, WebhookIngestEngine};
 use core_router::{
-    CloudDispatcher, ModelRouter, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
-    SubscriptionCliProvider,
+    CloudDispatcher, FailoverCloudDispatcher, ModelRouter, SubscriptionCliCloudDispatcher,
+    SubscriptionCliConfig, SubscriptionCliProvider,
 };
 use core_store::SqliteStore;
 use core_types::{env_var_name, BrandInfo, APP_NAME, DAEMON_NAME, TAGLINE};
@@ -26,7 +26,10 @@ use tracing::{info, level_filters::LevelFilter, warn};
 use tracing_subscriber::{filter::Targets, prelude::*};
 
 use background::{Background, PullPollers};
-use config::{check_master_key, AudioSettings, CloudCli, Config, Overrides};
+use config::{
+    check_local_model, check_master_key, AudioSettings, CloudCli, Config, LocalModelCheck,
+    Overrides,
+};
 
 #[derive(Parser)]
 #[command(name = DAEMON_NAME, about = TAGLINE, version)]
@@ -98,6 +101,29 @@ fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
     println!("  database    {}", config.database().display());
     println!("  master key  {} ({key})", key_file.display());
     println!("  local model {}", config.router.local.model);
+    // Read-only, loopback only, 3 s. An offline server never makes the check fail.
+    let local = tokio::runtime::Runtime::new()?.block_on(check_local_model(
+        &config.router.local,
+        config.local_model_explicit,
+    ));
+    match local {
+        LocalModelCheck::Installed => println!("              installed on the local server"),
+        LocalModelCheck::Unreachable => {
+            println!("              local server not reachable; model not checked");
+        }
+        LocalModelCheck::Replaced { picked } => println!(
+            "              not installed; {picked} will be used at start \
+             (set local_llm_model to choose)"
+        ),
+        LocalModelCheck::Missing { installed } if installed.is_empty() => {
+            println!("warning: the local server has no usable models installed")
+        }
+        LocalModelCheck::Missing { installed } => println!(
+            "warning: local model {} is not installed on the local server. Installed: {}",
+            config.router.local.model,
+            installed.join(", ")
+        ),
+    }
     let api = config.router.cloud.as_ref().map(|c| c.model.as_str());
     let cloud = match &config.cloud_cli {
         CloudCli::Off => api.unwrap_or("none").to_owned(),
@@ -109,6 +135,25 @@ fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
             "the first CLI installed at start, or else {}",
             api.unwrap_or("none")
         ),
+        CloudCli::Profiles(profiles) => {
+            let list: Vec<String> = profiles
+                .iter()
+                .map(|profile| {
+                    let info = profile.info();
+                    format!(
+                        "{} ({}, {})",
+                        profile.label(),
+                        info.model,
+                        info.provider_kind
+                    )
+                })
+                .collect();
+            format!(
+                "{} subscription CLI profile(s) in failover order: {}",
+                profiles.len(),
+                list.join(", ")
+            )
+        }
     };
     println!("  cloud model {cloud}");
     println!(
@@ -135,9 +180,29 @@ fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
 }
 
 /// Finds the CLI to use as the cloud model. Nothing is sent to a model for that.
-async fn cloud_cli(choice: CloudCli) -> anyhow::Result<Option<SubscriptionCliCloudDispatcher>> {
+async fn cloud_cli(choice: CloudCli) -> anyhow::Result<Option<Arc<dyn CloudDispatcher>>> {
     let (cli, version) = match choice {
         CloudCli::Off => return Ok(None),
+        CloudCli::Profiles(profiles) => {
+            // In parallel: each probe may take seconds on a cold start.
+            let mut probes = tokio::task::JoinSet::new();
+            for profile in profiles.iter().cloned() {
+                probes.spawn(async move {
+                    let version = profile.probe_available().await;
+                    (profile, version)
+                });
+            }
+            while let Some(Ok((profile, version))) = probes.join_next().await {
+                let kind = profile.info().provider_kind;
+                let label = profile.label();
+                match version {
+                    Ok(version) => info!(%label, %kind, %version, "subscription CLI profile ready"),
+                    Err(err) => warn!(%label, %kind, error = %err, "a CLI profile does not answer"),
+                }
+            }
+            let failover = FailoverCloudDispatcher::new(profiles)?;
+            return Ok(Some(Arc::new(failover)));
+        }
         CloudCli::Fixed(cli) => {
             let version = cli.probe_available().await;
             (*cli, version)
@@ -173,7 +238,7 @@ async fn cloud_cli(choice: CloudCli) -> anyhow::Result<Option<SubscriptionCliClo
         Ok(version) => info!(%kind, %version, "using a subscription CLI as cloud model"),
         Err(err) => warn!(%kind, error = %err, "the configured CLI does not answer"),
     }
-    Ok(Some(cli))
+    Ok(Some(Arc::new(cli)))
 }
 
 async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
@@ -208,6 +273,25 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     .await
     .context("cannot load paired devices")?;
 
+    // Without `local_llm_model` in the file, a default that is not installed gives way to one that
+    // is. Nothing is downloaded.
+    match check_local_model(&config.router.local, config.local_model_explicit).await {
+        LocalModelCheck::Replaced { picked } => {
+            info!(
+                configured = %config.router.local.model,
+                picked = %picked,
+                "the default local model is not installed; using an installed one"
+            );
+            config.router.local.model = picked;
+        }
+        LocalModelCheck::Missing { installed } => warn!(
+            model = %config.router.local.model,
+            installed = installed.len(),
+            "the local model is not installed on the local server"
+        ),
+        LocalModelCheck::Installed | LocalModelCheck::Unreachable => {}
+    }
+
     let policy = core_api::initial_policy(&store, &config.app)
         .await
         .context("cannot load the privacy policy")?;
@@ -222,7 +306,7 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         Arc::clone(&store) as _,
     )?;
     if let Some(cli) = cli {
-        router = router.with_cloud_dispatcher(Arc::new(cli));
+        router = router.with_cloud_dispatcher(cli);
     }
     let cloud_model = router.cloud_info().map(|cloud| cloud.model);
 

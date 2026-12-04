@@ -19,6 +19,7 @@ mod devices;
 mod error;
 mod ingest;
 mod jobs;
+mod models;
 mod records;
 mod relay;
 pub mod rpc;
@@ -201,6 +202,7 @@ fn user_routes() -> Router<AppState> {
         )
         .route("/threads/:id/messages", get(records::list_messages))
         .route("/chat", post(chat::chat))
+        .route("/models/local", get(models::local))
         .route(
             "/tasks",
             get(records::list_tasks).post(records::create_task),

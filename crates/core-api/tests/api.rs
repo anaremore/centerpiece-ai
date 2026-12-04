@@ -276,8 +276,9 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 28] = [
+const PRIVATE_ROUTES: [(Method, &str); 29] = [
     (Method::GET, "/api/v1/pulse"),
+    (Method::GET, "/api/v1/models/local"),
     (Method::GET, "/api/v1/threads"),
     (Method::POST, "/api/v1/threads"),
     (Method::GET, "/api/v1/threads/x/messages"),

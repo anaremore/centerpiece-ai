@@ -238,6 +238,15 @@ export interface ChatRequest {
   target: RouteTarget;
   use_memory: boolean;
   consent_token?: string;
+  /** An installed local model for this turn instead of the daemon's default. */
+  local_model?: string;
+}
+
+/** What `GET /models/local` reports about the local inference server. */
+export interface LocalModels {
+  reachable: boolean;
+  default_model: string;
+  models: { name: string; size_bytes: number | null }[];
 }
 
 export interface TurnStart {
@@ -267,6 +276,7 @@ export interface ApprovalQuestion {
 export type ChatEvent =
   | { type: "start"; data: TurnStart }
   | { type: "delta"; data: { text: string } }
+  | { type: "reasoning"; data: { text: string } }
   | { type: "consent_required"; data: ConsentQuestion }
   | { type: "approval_required"; data: ApprovalQuestion }
   | { type: "done"; data: { message_id: string } }
@@ -407,6 +417,7 @@ function query(params: Record<string, string | number | undefined>): string {
 export const api = {
   brand: () => json<Brand>("GET", "/brand"),
   pulse: () => json<Pulse>("GET", "/pulse"),
+  localModels: () => json<LocalModels>("GET", "/models/local"),
   acknowledgeInsight: (id: string) =>
     json<{ id: string; acknowledged: boolean }>("POST", `/insights/${id}/acknowledge`),
   threads: async () => (await json<{ threads: Thread[] }>("GET", "/threads")).threads,

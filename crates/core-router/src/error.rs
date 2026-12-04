@@ -5,6 +5,19 @@ use core_types::{DomainTag, TrustTaint};
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Why a subscription CLI turn failed, decided from fixed markers in the CLI's output.
+///
+/// Only the category is kept: the output itself can quote the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliFailureKind {
+    /// A rate, usage or quota limit of the account was reached (`429`, "usage limit", ...).
+    RateLimited,
+    /// The CLI is not signed in, or its sign-in was refused.
+    NotAuthenticated,
+    /// Any other failure.
+    FailedTurn,
+}
+
 /// Result alias for router operations.
 pub type RouterResult<T> = Result<T, RouterError>;
 
@@ -55,6 +68,17 @@ pub enum RouterError {
     #[error("subscription CLI error: {0}")]
     SubscriptionCli(String),
 
+    /// A subscription CLI turn failed. `message` is fixed wording plus at most an exit status.
+    #[error("subscription CLI error: {message}")]
+    SubscriptionCliFailed {
+        kind: CliFailureKind,
+        message: String,
+    },
+
+    /// The local server does not have the requested model installed (HTTP 404 from Ollama).
+    #[error("local model '{model}' was not found on the local server (check installed models)")]
+    LocalModelNotFound { model: String },
+
     /// Target chat thread was not found in `ThreadStore`.
     #[error("chat thread not found: {0}")]
     ThreadNotFound(Uuid),
@@ -74,4 +98,18 @@ pub enum RouterError {
     /// JSON serialization/deserialization error.
     #[error("serialization error: {0}")]
     Serialization(String),
+}
+
+impl RouterError {
+    /// Whether this is a subscription CLI turn that hit an account limit.
+    #[must_use]
+    pub const fn is_rate_limited(&self) -> bool {
+        matches!(
+            self,
+            Self::SubscriptionCliFailed {
+                kind: CliFailureKind::RateLimited,
+                ..
+            }
+        )
+    }
 }

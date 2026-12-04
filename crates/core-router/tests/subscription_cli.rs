@@ -10,10 +10,10 @@ use axum::routing::post;
 use axum::Router;
 use chrono::Utc;
 use core_router::{
-    CloudDispatcher, CloudProviderConfig, CloudProviderKind, LocalProviderConfig, ModelRouter,
-    ResponseFormat, RetrievedContext, RouteRequest, RouteTarget, RouterConfig, RouterError,
-    SelectedBackend, StreamChunk, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
-    SubscriptionCliProvider, ToolDefinition,
+    CloudDispatcher, CloudProviderConfig, CloudProviderKind, FailoverCloudDispatcher,
+    LocalProviderConfig, ModelRouter, ResponseFormat, RetrievedContext, RouteRequest, RouteTarget,
+    RouterConfig, RouterError, SelectedBackend, StreamChunk, SubscriptionCliCloudDispatcher,
+    SubscriptionCliConfig, SubscriptionCliProvider, ToolDefinition,
 };
 use core_store::{AuditFilter, AuditStore, SqliteStore, StoreKey, ThreadStore};
 use core_types::{ChatThread, DomainTag, PrivacyPolicy, TrustTaint};
@@ -572,4 +572,159 @@ async fn probe_fails_for_missing_broken_and_hanging_clis() {
     let started = Instant::now();
     assert!(dispatcher.probe_available().await.is_err());
     assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+// --- Multi-account failover (Issue #9d) -------------------------------------------------------
+
+fn profile(cli: &FakeCli, label: &str, dir: &std::path::Path) -> SubscriptionCliCloudDispatcher {
+    SubscriptionCliCloudDispatcher::new(cli.config().with_label(label).with_config_dir(dir))
+        .expect("valid profile")
+}
+
+#[tokio::test]
+async fn a_rate_limited_profile_fails_over_to_the_next_account_with_its_own_profile_dir() {
+    for provider in ALL_PROVIDERS {
+        let limited = FakeCli::new(provider, "rate-limited");
+        let healthy = FakeCli::new(provider, "reply");
+        let (dir_a, dir_b) = (
+            TempDir::new().expect("dir a"),
+            TempDir::new().expect("dir b"),
+        );
+        let failover = FailoverCloudDispatcher::new(vec![
+            profile(&limited, "personal", dir_a.path()),
+            profile(&healthy, "work", dir_b.path()),
+        ])
+        .expect("profiles");
+        assert_eq!(failover.labels().collect::<Vec<_>>(), ["personal", "work"]);
+
+        let collected = collect(failover.dispatch(cleared("hi")).await.expect("start")).await;
+        collected.result.expect("the second account answers");
+        assert!(
+            collected.deltas.concat().ends_with("the CLI"),
+            "{provider:?}: {:?}",
+            collected.deltas
+        );
+        assert_eq!((limited.spawn_count(), healthy.spawn_count()), (1, 1));
+
+        // Each account ran with its own profile directory, under the CLI's own variable.
+        let var = provider.profile_env_var();
+        for (cli, dir) in [(&limited, &dir_a), (&healthy, &dir_b)] {
+            let env = &cli.record()["env"];
+            assert_eq!(
+                env[var],
+                json!(dir.path().to_string_lossy()),
+                "{provider:?} {var}"
+            );
+        }
+        // Both saw the same prompt.
+        assert_eq!(limited.record()["stdin"], healthy.record()["stdin"]);
+
+        // The limited account cools down: the next turn does not start it again.
+        let collected = collect(failover.dispatch(cleared("again")).await.expect("start")).await;
+        collected.result.expect("second turn");
+        assert_eq!((limited.spawn_count(), healthy.spawn_count()), (1, 2));
+    }
+}
+
+#[tokio::test]
+async fn when_every_profile_is_rate_limited_the_error_says_so_and_cooldown_ends() {
+    let first = FakeCli::new(Claude, "rate-limited");
+    let second = FakeCli::new(Codex, "rate-limited");
+    let (dir_a, dir_b) = (
+        TempDir::new().expect("dir a"),
+        TempDir::new().expect("dir b"),
+    );
+    let failover = FailoverCloudDispatcher::new(vec![
+        profile(&first, "a", dir_a.path()),
+        profile(&second, "b", dir_b.path()),
+    ])
+    .expect("profiles")
+    .with_cooldown(Duration::from_secs(4));
+
+    let collected = collect(failover.dispatch(cleared("hi")).await.expect("start")).await;
+    assert!(collected.deltas.is_empty());
+    let error = collected.result.expect_err("all limited");
+    assert!(error.is_rate_limited());
+    assert_eq!(
+        error.to_string(),
+        "subscription CLI error: all configured subscription CLI profiles are rate-limited"
+    );
+    assert_eq!((first.spawn_count(), second.spawn_count()), (1, 1));
+
+    // Cooling down: refused without starting anything.
+    let Err(error) = failover.dispatch(cleared("hi")).await else {
+        panic!("still cooling down");
+    };
+    assert!(error.is_rate_limited());
+    assert_eq!((first.spawn_count(), second.spawn_count()), (1, 1));
+
+    // After the cooldown, both are tried again in order.
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    let collected = collect(failover.dispatch(cleared("hi")).await.expect("start")).await;
+    assert!(collected.result.is_err());
+    assert_eq!((first.spawn_count(), second.spawn_count()), (2, 2));
+}
+
+#[tokio::test]
+async fn a_signed_out_profile_does_not_fail_over() {
+    let signed_out = FakeCli::new(Gemini, "not-signed-in");
+    let healthy = FakeCli::new(Gemini, "reply");
+    let (dir_a, dir_b) = (
+        TempDir::new().expect("dir a"),
+        TempDir::new().expect("dir b"),
+    );
+    let failover = FailoverCloudDispatcher::new(vec![
+        profile(&signed_out, "a", dir_a.path()),
+        profile(&healthy, "b", dir_b.path()),
+    ])
+    .expect("profiles");
+    let error = collect(failover.dispatch(cleared("hi")).await.expect("start"))
+        .await
+        .error();
+    assert!(error.contains("may not be signed in"), "{error}");
+    assert_eq!(healthy.spawn_count(), 0);
+}
+
+#[tokio::test]
+async fn the_router_routes_through_failover_and_stores_only_the_answer() {
+    let limited = FakeCli::new(Claude, "rate-limited");
+    let healthy = FakeCli::new(Claude, "reply");
+    let (dir_a, dir_b) = (
+        TempDir::new().expect("dir a"),
+        TempDir::new().expect("dir b"),
+    );
+    let failover = FailoverCloudDispatcher::new(vec![
+        profile(&limited, "a", dir_a.path()),
+        profile(&healthy, "b", dir_b.path()),
+    ])
+    .expect("profiles");
+    let harness = Harness::new(&limited).await;
+    let request = harness
+        .request(DomainTag::Public, RouteTarget::ForceCloud)
+        .await;
+    let thread_id = request.thread_id;
+    let Harness {
+        _dir: _keep,
+        store,
+        router,
+    } = harness;
+    let router = router.with_cloud_dispatcher(Arc::new(failover));
+
+    let turn = router
+        .route_stream(request)
+        .await
+        .expect("routed")
+        .collect_and_persist()
+        .await
+        .expect("reply from the second account");
+    assert_eq!(turn.decision.backend, SelectedBackend::Cloud);
+    assert_eq!(turn.content, "Hello from the CLI");
+    let messages = store
+        .list_messages(thread_id, None)
+        .await
+        .expect("messages");
+    assert_eq!(
+        messages.last().map(|m| m.content.as_str()),
+        Some("Hello from the CLI")
+    );
 }

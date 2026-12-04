@@ -139,6 +139,107 @@ fn check_config_reports_and_validates_local_speech_to_text() {
     }
 }
 
+/// Writes `top` (top-level keys) and `daemon` (keys of `[daemon]` and its sub-tables).
+fn write_full_config(dir: &std::path::Path, top: &str, daemon: &str) -> PathBuf {
+    let config = dir.join("config.toml");
+    let key = dir.join("config").join("master.key");
+    let text = format!(
+        "{top}\n[daemon]\nmaster_key_file = {:?}\n{daemon}",
+        key.display().to_string()
+    );
+    std::fs::write(&config, text).expect("config");
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_config_lists_cli_profiles_and_checks_installed_local_models() {
+    use axum::{routing::get, Json, Router};
+
+    let app = Router::new().route(
+        "/api/tags",
+        get(|| async {
+            Json(serde_json::json!({"models": [
+                {"name": "qwen3:8b"},
+                {"name": "gpt-oss:120b-cloud"},
+                {"name": "llama3.2:3b"},
+            ]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let ollama = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        format!("http://{}", listener.local_addr().expect("addr"))
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let work = dir.path().join("claude-work");
+    let profiles = format!(
+        "[[daemon.cloud_cli_profiles]]\nprovider = \"claude\"\nlabel = \"personal\"\n\
+         [[daemon.cloud_cli_profiles]]\nprovider = \"claude\"\nlabel = \"work\"\nconfig_dir = {:?}\n",
+        work.display().to_string()
+    );
+    let run = |top: String, daemon: &str| {
+        let config = write_full_config(dir.path(), &top, daemon);
+        let output = check_config(&config);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    // Named in the file but not installed: a warning that lists what is, cloud tags left out.
+    let stdout = run(
+        format!("local_llm_base_url = {ollama:?}\nlocal_llm_model = \"qwen2.5:14b\""),
+        &profiles,
+    );
+    assert!(
+        stdout.contains(
+            "warning: local model qwen2.5:14b is not installed on the local server. \
+             Installed: qwen3:8b, llama3.2:3b"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "cloud model 2 subscription CLI profile(s) in failover order: \
+             personal (claude-cli-default, claude_cli), work (claude-cli-default, claude_cli)"
+        ),
+        "{stdout}"
+    );
+
+    // The default is not installed and the file names none: an installed one will be used.
+    let stdout = run(format!("local_llm_base_url = {ollama:?}"), "");
+    assert!(
+        stdout.contains("not installed; qwen3:8b will be used at start"),
+        "{stdout}"
+    );
+
+    let stdout = run(
+        format!("local_llm_base_url = {ollama:?}\nlocal_llm_model = \"llama3.2:3b\""),
+        "",
+    );
+    assert!(stdout.contains("installed on the local server"), "{stdout}");
+
+    // An offline server never fails the check.
+    let stdout = run(format!("local_llm_base_url = {closed:?}"), "");
+    assert!(stdout.contains("local server not reachable"), "{stdout}");
+
+    // Both ways of choosing a CLI at once are refused.
+    let config = write_full_config(
+        dir.path(),
+        "",
+        &format!("cloud_cli_provider = \"claude\"\n{profiles}"),
+    );
+    let output = check_config(&config);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("not both"),
+        "{output:?}"
+    );
+}
+
 /// 16 kHz mono 16-bit WAV of `secs` seconds of a 330 Hz tone.
 fn wav_memo(secs: f32) -> Vec<u8> {
     let frames = (secs * 16_000.0) as usize;
