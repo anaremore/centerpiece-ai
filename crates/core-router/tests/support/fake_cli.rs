@@ -3,15 +3,15 @@
 //! The driver scrubs the environment and fixes the argv, so the tests steer this program through
 //! files next to the executable: it reads `scenario` and writes `spawns`, `record.json` and
 //! `heartbeat`. It answers in the format of the CLI whose name it was given.
+//!
+//! `tests/support/mod.rs` compiles this file with plain `rustc`, so it can only use `std`.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{exit, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-
-use serde_json::{json, Value};
 
 /// Upper bound on "hanging", so that a failing test cannot leave processes behind for long.
 const HANG: Duration = Duration::from_secs(60);
@@ -85,6 +85,11 @@ fn main() {
             finish(&provider);
             exit(9);
         }
+        "early-failure" => {
+            start(&provider);
+            say(&provider, "half a rep");
+            exit(9);
+        }
         "truncated" => {
             start(&provider);
             say(&provider, "half a rep");
@@ -103,9 +108,7 @@ fn main() {
             exit(41);
         }
         "tools-enabled" => {
-            emit(
-                &json!({"type": "system", "subtype": "init", "tools": ["Bash"], "mcp_servers": []}),
-            );
+            emit(r#"{"type":"system","subtype":"init","tools":["Bash"],"mcp_servers":[]}"#);
             say(&provider, "should never be seen");
             finish(&provider);
             sleep(HANG);
@@ -134,26 +137,58 @@ fn beat(dir: &Path) {
 
 fn record(dir: &Path, args: &[String], stdin: &[u8]) {
     let cwd = std::env::current_dir().expect("cwd");
-    let cwd_entries: Vec<PathBuf> = fs::read_dir(&cwd)
-        .expect("read cwd")
-        .map(|entry| entry.expect("entry").path())
+    let names = |dir: &Path| -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into())
+            .collect()
+    };
+    let scratch = cwd.parent().expect("scratch dir");
+    // Files next to the working directory. For the version check and Claude there are none.
+    let scratch_files = object(names(scratch).into_iter().filter_map(|name| {
+        let content = fs::read_to_string(scratch.join(&name)).ok()?;
+        Some((name, content))
+    }));
+    let env = object(std::env::vars_os().map(|(name, value)| {
+        (
+            name.to_string_lossy().into_owned(),
+            value.to_string_lossy().into_owned(),
+        )
+    }));
+    let record = format!(
+        r#"{{"args":{},"stdin":{},"cwd":{},"cwd_entries":{},"scratch_files":{scratch_files},"env":{env}}}"#,
+        array(args),
+        quote(&String::from_utf8_lossy(stdin)),
+        quote(&cwd.to_string_lossy()),
+        array(&names(&cwd)),
+    );
+    fs::write(dir.join("record.json"), record).expect("write record");
+}
+
+/// Encodes a JSON string.
+fn quote(text: &str) -> String {
+    let mut out = String::from('"');
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn array(items: &[String]) -> String {
+    let items: Vec<String> = items.iter().map(|item| quote(item)).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn object(entries: impl Iterator<Item = (String, String)>) -> String {
+    let entries: Vec<String> = entries
+        .map(|(name, value)| format!("{}:{}", quote(&name), quote(&value)))
         .collect();
-    let env: serde_json::Map<String, Value> = std::env::vars_os()
-        .map(|(name, value)| {
-            (
-                name.to_string_lossy().into_owned(),
-                value.to_string_lossy().into(),
-            )
-        })
-        .collect();
-    let record = json!({
-        "args": args,
-        "stdin": String::from_utf8_lossy(stdin),
-        "cwd": cwd,
-        "cwd_entries": cwd_entries,
-        "env": env,
-    });
-    fs::write(dir.join("record.json"), record.to_string()).expect("write record");
+    format!("{{{}}}", entries.join(","))
 }
 
 fn append(path: &Path, bytes: &[u8]) {
@@ -165,38 +200,41 @@ fn append(path: &Path, bytes: &[u8]) {
         .expect("append");
 }
 
-fn emit(line: &Value) {
+fn emit(line: &str) {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{line}").expect("write stdout");
     stdout.flush().expect("flush stdout");
 }
 
 fn start(provider: &str) {
-    emit(&match provider {
-        "claude" => json!({"type": "system", "subtype": "init", "tools": [], "mcp_servers": []}),
-        "codex" => json!({"type": "thread.started", "thread_id": "t"}),
-        _ => json!({"type": "init", "session_id": "s", "model": "m"}),
+    emit(match provider {
+        "claude" => r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}"#,
+        "codex" => r#"{"type":"thread.started","thread_id":"t"}"#,
+        _ => r#"{"type":"init","session_id":"s","model":"m"}"#,
     });
 }
 
 fn say(provider: &str, text: &str) {
+    let text = quote(text);
     emit(&match provider {
-        "claude" => json!({"type": "stream_event", "event": {"type": "content_block_delta",
-                           "index": 0, "delta": {"type": "text_delta", "text": text}}}),
-        "codex" => json!({"type": "item.completed",
-                          "item": {"id": "i", "type": "agent_message", "text": text}}),
-        _ => json!({"type": "message", "role": "assistant", "content": text, "delta": true}),
+        "claude" => format!(
+            r#"{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":{text}}}}}}}"#
+        ),
+        "codex" => format!(
+            r#"{{"type":"item.completed","item":{{"id":"i","type":"agent_message","text":{text}}}}}"#
+        ),
+        _ => format!(r#"{{"type":"message","role":"assistant","content":{text},"delta":true}}"#),
     });
 }
 
 fn finish(provider: &str) {
-    emit(&match provider {
-        "claude" => json!({"type": "result", "subtype": "success", "is_error": false,
-                           "result": "ignored because text was streamed",
-                           "usage": {"input_tokens": 11, "output_tokens": 5}}),
-        "codex" => json!({"type": "turn.completed",
-                          "usage": {"input_tokens": 11, "output_tokens": 5}}),
-        _ => json!({"type": "result", "status": "success",
-                    "stats": {"input_tokens": 11, "output_tokens": 5}}),
+    emit(match provider {
+        "claude" => {
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ignored because text was streamed","usage":{"input_tokens":11,"output_tokens":5}}"#
+        }
+        "codex" => r#"{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":5}}"#,
+        _ => {
+            r#"{"type":"result","status":"success","stats":{"input_tokens":11,"output_tokens":5}}"#
+        }
     });
 }

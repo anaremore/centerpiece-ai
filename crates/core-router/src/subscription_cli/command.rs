@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{fs, io};
 
+use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -25,6 +26,7 @@ const CODEX_DISABLED_FEATURES: &[&str] = &[
     "view_image",
     "image_generation",
     "multi_agent",
+    "multi_agent_v2",
     "goals",
     "hooks",
     "apps",
@@ -48,6 +50,42 @@ const CODEX_CONFIG_OVERRIDES: &[&str] = &[
     "include_environment_context=false",
     "include_permissions_instructions=false",
 ];
+
+/// Describes the one model a Codex turn may use.
+///
+/// Codex ships metadata for each model it knows, and that metadata can add tools back regardless
+/// of `--disable`: a JavaScript `exec`, `apply_patch` and sub-agents. A catalog passed with
+/// `model_catalog_json` replaces the built-in one. Codex exits if it is missing or malformed.
+fn codex_model_catalog(model: &str) -> String {
+    json!({ "models": [{
+        "slug": model,
+        "display_name": model,
+        "description": null,
+        "base_instructions": BACKEND_SYSTEM_PROMPT,
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": 0,
+        "availability_nux": null,
+        "upgrade": null,
+        // Tools. Anything not listed here is absent, and so off.
+        "shell_type": "disabled",
+        "apply_patch_tool_type": null,
+        "tool_mode": "direct",
+        "experimental_supported_tools": [],
+        "supports_search_tool": false,
+        "supports_parallel_tool_calls": false,
+        // Leaves reasoning and verbosity at the server's defaults for the model.
+        "default_reasoning_level": null,
+        "supported_reasoning_levels": [],
+        "supports_reasoning_summaries": false,
+        "support_verbosity": false,
+        "default_verbosity": null,
+        // Only used to trim history, and a turn here is a single message of at most 1 MiB.
+        "context_window": 272_000,
+        "truncation_policy": { "mode": "bytes", "limit": 10_000 },
+    }] })
+    .to_string()
+}
 
 const GEMINI_DENY_ALL_POLICY: &str =
     "[[rule]]\ntoolName = \"*\"\ndecision = \"deny\"\npriority = 999\n";
@@ -267,6 +305,9 @@ pub(super) fn arguments(
             for setting in CODEX_CONFIG_OVERRIDES {
                 push(&["-c", setting]);
             }
+            // A JSON string is also a valid TOML string, which is what `-c` expects.
+            let catalog = json!(scratch.codex_catalog().to_string_lossy());
+            push(&["-c", &format!("model_catalog_json={catalog}")]);
         }
         SubscriptionCliProvider::Gemini => {
             push(&["--output-format", "stream-json"]);
@@ -326,6 +367,9 @@ pub(super) fn environment(
         SubscriptionCliProvider::Codex => {}
         SubscriptionCliProvider::Gemini => {
             set("GEMINI_SYSTEM_MD", scratch.gemini_system_prompt().into());
+            // These override the user's settings, which may log prompts and replies.
+            set("GEMINI_TELEMETRY_ENABLED", "false".into());
+            set("GEMINI_TELEMETRY_LOG_PROMPTS", "false".into());
         }
     }
     env
@@ -341,7 +385,10 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    pub(super) fn create(provider: SubscriptionCliProvider) -> io::Result<Self> {
+    pub(super) fn create(
+        provider: SubscriptionCliProvider,
+        model: Option<&str>,
+    ) -> io::Result<Self> {
         let is_gemini = provider == SubscriptionCliProvider::Gemini;
         let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let scratch = Self {
@@ -352,16 +399,32 @@ impl Scratch {
                 .map(|home| Path::new(&home).join(".gemini")),
         };
         fs::create_dir(scratch.work_dir())?;
-        if is_gemini {
-            // Outside the working directory, which stays empty.
-            fs::write(scratch.gemini_policy(), GEMINI_DENY_ALL_POLICY)?;
-            fs::write(scratch.gemini_system_prompt(), BACKEND_SYSTEM_PROMPT)?;
+        // These files go next to the working directory, which stays empty.
+        match provider {
+            SubscriptionCliProvider::Claude => {}
+            SubscriptionCliProvider::Codex => {
+                if let Some(model) = model {
+                    fs::write(scratch.codex_catalog(), codex_model_catalog(model))?;
+                }
+            }
+            SubscriptionCliProvider::Gemini => {
+                fs::write(scratch.gemini_policy(), GEMINI_DENY_ALL_POLICY)?;
+                fs::write(scratch.gemini_system_prompt(), BACKEND_SYSTEM_PROMPT)?;
+                // Gemini loads the first `.env` it finds in or above the working directory, and
+                // then in the home directory. It could set an API key or redirect the prompt to
+                // another server. An empty one here ends the search.
+                fs::write(scratch.root.path().join(".env"), "")?;
+            }
         }
         Ok(scratch)
     }
 
     pub(super) fn work_dir(&self) -> PathBuf {
         self.root.path().join(&self.work_name)
+    }
+
+    fn codex_catalog(&self) -> PathBuf {
+        self.root.path().join("models.json")
     }
 
     fn gemini_policy(&self) -> PathBuf {
@@ -414,7 +477,7 @@ mod tests {
     ];
 
     fn args_for(provider: SubscriptionCliProvider, model: Option<&str>) -> Vec<String> {
-        let scratch = Scratch::create(provider).expect("scratch");
+        let scratch = Scratch::create(provider, model).expect("scratch");
         arguments(provider, model, &scratch)
             .into_iter()
             .map(|arg| arg.into_string().expect("utf-8 argument"))
@@ -452,7 +515,14 @@ mod tests {
         assert!(has_pair(&codex, "--sandbox", "read-only"));
         assert!(has_pair(&codex, "--model", "gpt-5.1"));
         // `--sandbox read-only` still lets shell commands read any file, so the shell must go too.
-        for feature in ["shell_tool", "unified_exec", "view_image", "hooks"] {
+        for feature in [
+            "shell_tool",
+            "unified_exec",
+            "view_image",
+            "hooks",
+            "multi_agent",
+            "multi_agent_v2",
+        ] {
             assert!(has_pair(&codex, "--disable", feature), "missing {feature}");
         }
         assert!(has_all(
@@ -480,6 +550,48 @@ mod tests {
     }
 
     #[test]
+    fn codex_gets_a_catalog_without_tools_for_exactly_its_model() {
+        let codex = SubscriptionCliProvider::Codex;
+        let scratch = Scratch::create(codex, Some("gpt-5.5")).expect("scratch");
+        let path = scratch.codex_catalog();
+        assert_eq!(path.parent(), scratch.work_dir().parent());
+
+        // The flag has to survive Codex's TOML parser, backslashes included.
+        let args = arguments(codex, Some("gpt-5.5"), &scratch);
+        let value = args
+            .iter()
+            .filter_map(|arg| arg.to_str()?.strip_prefix("model_catalog_json="))
+            .next()
+            .expect("catalog flag");
+        let value: String = serde_json::from_str(value).expect("quoted path");
+        assert_eq!(Path::new(&value), path);
+
+        let catalog: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).expect("catalog")).expect("catalog JSON");
+        let models = catalog["models"].as_array().expect("models");
+        assert_eq!(models.len(), 1);
+        let model = models[0].as_object().expect("model");
+        assert_eq!(model["slug"], "gpt-5.5");
+        assert_eq!(model["shell_type"], "disabled");
+        assert_eq!(model["apply_patch_tool_type"], json!(null));
+        assert_eq!(model["tool_mode"], "direct");
+        assert_eq!(model["experimental_supported_tools"], json!([]));
+        assert_eq!(model["supports_search_tool"], false);
+        assert!(!model.contains_key("multi_agent_version"));
+    }
+
+    #[test]
+    fn gemini_finds_an_empty_env_file_before_anyone_elses() {
+        let scratch = Scratch::create(SubscriptionCliProvider::Gemini, None).expect("scratch");
+        let guard = scratch.work_dir().parent().expect("root").join(".env");
+        assert_eq!(fs::read(guard).expect("guard file"), b"");
+        assert_eq!(
+            fs::read_dir(scratch.work_dir()).expect("work dir").count(),
+            0
+        );
+    }
+
+    #[test]
     fn environment_is_an_allowlist() {
         let parent = [
             ("PATH", "/bin"),
@@ -492,12 +604,13 @@ mod tests {
             ("GH_TOKEN", "leak"),
             ("DATABASE_URL", "leak"),
             ("NODE_OPTIONS", "--require=leak"),
+            ("GEMINI_TELEMETRY_ENABLED", "leak"),
             ("SOMETHING_UNRECOGNIZED", "leak"),
         ]
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
 
         for provider in ALL {
-            let scratch = Scratch::create(provider).expect("scratch");
+            let scratch = Scratch::create(provider, None).expect("scratch");
             let env = environment(provider, parent.clone(), &scratch);
             assert!(!env
                 .iter()
@@ -512,13 +625,21 @@ mod tests {
             );
             assert_eq!(has("CLAUDE_CONFIG_DIR"), is_claude);
             assert_eq!(has("CLAUDE_CODE_DISABLE_ATTACHMENTS"), is_claude);
+            for name in ["GEMINI_TELEMETRY_ENABLED", "GEMINI_TELEMETRY_LOG_PROMPTS"] {
+                let is_off = env.iter().any(|(n, value)| n == name && value == "false");
+                assert_eq!(
+                    is_off,
+                    provider == SubscriptionCliProvider::Gemini,
+                    "{name}"
+                );
+            }
         }
     }
 
     #[test]
     fn working_directory_is_empty_and_everything_is_removed() {
         for provider in ALL {
-            let scratch = Scratch::create(provider).expect("scratch");
+            let scratch = Scratch::create(provider, Some("m")).expect("scratch");
             let work = scratch.work_dir();
             assert_eq!(fs::read_dir(&work).expect("read work dir").count(), 0);
             drop(scratch);
@@ -529,7 +650,7 @@ mod tests {
     #[test]
     fn gemini_transcripts_of_this_run_only_are_removed() {
         let state = TempDir::new().expect("gemini state dir");
-        let mut scratch = Scratch::create(SubscriptionCliProvider::Gemini).expect("scratch");
+        let mut scratch = Scratch::create(SubscriptionCliProvider::Gemini, None).expect("scratch");
         scratch.gemini_state = Some(state.path().to_path_buf());
 
         let ours = state.path().join("tmp").join(&scratch.work_name);

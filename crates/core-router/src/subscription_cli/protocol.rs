@@ -216,6 +216,9 @@ impl OutputParser {
                     return Err(turn_failed(str_at(event, "/error/message")));
                 }
                 let stats = &event["stats"];
+                if stats["tool_calls"].as_u64().unwrap_or(0) > 0 {
+                    return Err(tool_use_error());
+                }
                 return Ok(vec![CliEvent::Finished(UsageMetrics {
                     prompt_tokens: stats["input_tokens"].as_u64(),
                     completion_tokens: stats["output_tokens"].as_u64(),
@@ -525,6 +528,10 @@ mod tests {
             (
                 Gemini,
                 vec![json!({"type": "tool_use", "tool_name": "read_file"})],
+            ),
+            (
+                Gemini,
+                vec![json!({"type": "result", "status": "success", "stats": {"tool_calls": 1}})],
             ),
         ];
         for (provider, lines) in cases {

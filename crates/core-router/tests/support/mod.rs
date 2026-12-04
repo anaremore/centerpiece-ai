@@ -1,7 +1,12 @@
 #![allow(dead_code)] // Each test binary uses a different part of this module.
 
+use std::collections::hash_map::DefaultHasher;
+use std::env::consts::EXE_SUFFIX;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use core_router::{
@@ -20,6 +25,46 @@ pub const ALL_PROVIDERS: [SubscriptionCliProvider; 3] = [
     SubscriptionCliProvider::Gemini,
 ];
 
+/// Compiles the fake CLI on first use. It is not a Cargo target, because Cargo would then also
+/// build it into `target/release` next to the real programs.
+fn fake_cli_binary() -> &'static Path {
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY.get_or_init(|| {
+        let mut hasher = DefaultHasher::new();
+        include_str!("fake_cli.rs").hash(&mut hasher);
+        let name = format!("fake-cli-{:016x}{EXE_SUFFIX}", hasher.finish());
+        let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let binary = target_dir.join(&name);
+        if binary.exists() {
+            return binary;
+        }
+
+        // Built elsewhere and then moved, so that another test process never sees half a file.
+        let build_dir = TempDir::new_in(target_dir).expect("build dir");
+        let unfinished = build_dir.path().join(&name);
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let output = Command::new(rustc)
+            .args([
+                "--edition=2021",
+                "-Dwarnings",
+                "--crate-name=fake_cli",
+                "-o",
+            ])
+            .arg(&unfinished)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake_cli.rs"))
+            .output()
+            .expect("run rustc");
+        assert!(
+            output.status.success(),
+            "could not compile the fake CLI: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let moved = fs::rename(&unfinished, &binary);
+        assert!(moved.is_ok() || binary.exists(), "{moved:?}");
+        binary
+    })
+}
+
 /// A private install of the fake CLI under the provider's real name.
 pub struct FakeCli {
     dir: TempDir,
@@ -32,7 +77,7 @@ impl FakeCli {
         let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("fake CLI dir");
         let fake = Self { dir, provider };
         // Linking instead of copying avoids "text file busy" when tests fork concurrently.
-        let source = env!("CARGO_BIN_EXE_fake-subscription-cli");
+        let source = fake_cli_binary();
         if fs::hard_link(source, fake.executable()).is_err() {
             fs::copy(source, fake.executable()).expect("copy fake CLI");
         }
@@ -46,7 +91,7 @@ impl FakeCli {
 
     pub fn executable(&self) -> PathBuf {
         let name = self.provider.default_executable();
-        self.path(&format!("{name}{}", std::env::consts::EXE_SUFFIX))
+        self.path(&format!("{name}{EXE_SUFFIX}"))
     }
 
     pub fn config(&self) -> SubscriptionCliConfig {
@@ -70,7 +115,7 @@ impl FakeCli {
         fs::read(self.path("spawns")).map_or(0, |bytes| bytes.len())
     }
 
-    /// What the CLI saw: `args`, `stdin`, `cwd`, `cwd_entries` and `env`.
+    /// What the CLI saw: `args`, `stdin`, `cwd`, `cwd_entries`, `scratch_files` and `env`.
     pub fn record(&self) -> Value {
         let raw = fs::read(self.path("record.json")).expect("record");
         serde_json::from_slice(&raw).expect("record JSON")

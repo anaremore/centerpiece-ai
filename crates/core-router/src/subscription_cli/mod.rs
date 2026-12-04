@@ -60,6 +60,15 @@ impl SubscriptionCliProvider {
         }
     }
 
+    /// Model used when none is configured. Codex needs one up front, because the catalog that
+    /// switches off its tools describes a single model. This is the default of Codex 0.160.1.
+    const fn default_model(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some("gpt-6.1-sol"),
+            Self::Claude | Self::Gemini => None,
+        }
+    }
+
     const fn kind(self) -> &'static str {
         match self {
             Self::Claude => "claude_cli",
@@ -101,11 +110,16 @@ impl SubscriptionCliConfig {
         self
     }
 
-    /// Selects a model. When unset, the CLI uses its own default.
+    /// Selects a model. When unset, Claude and Gemini use their own default, and Codex uses the
+    /// one that was its default when this driver was written.
     #[must_use]
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self
+    }
+
+    fn effective_model(&self) -> Option<&str> {
+        self.model.as_deref().or(self.provider.default_model())
     }
 
     /// Wall-clock limit for a whole turn, including time spent waiting for a slow reader.
@@ -173,11 +187,10 @@ impl CloudDispatcher for SubscriptionCliCloudDispatcher {
         let provider = self.config.provider;
         CloudBackendInfo {
             provider_kind: provider.kind(),
-            model: self
-                .config
-                .model
-                .clone()
-                .unwrap_or_else(|| format!("{}-cli-default", provider.default_executable())),
+            model: self.config.effective_model().map_or_else(
+                || format!("{}-cli-default", provider.default_executable()),
+                str::to_owned,
+            ),
             input_cost_per_million_usd: 0.0,
             output_cost_per_million_usd: 0.0,
             supports_tools: false,
@@ -203,7 +216,7 @@ impl CloudDispatcher for SubscriptionCliCloudDispatcher {
         process::start_turn(
             self.config.provider,
             &program,
-            self.config.model.as_deref(),
+            self.config.effective_model(),
             payload,
             self.config.timeout,
         )
@@ -236,6 +249,13 @@ fn validate_executable(executable: &Path) -> RouterResult<()> {
     let text = executable.to_string_lossy();
     if text.is_empty() || text.chars().any(char::is_control) {
         return invalid("executable is empty or contains control characters");
+    }
+    // Checked on the text, because `Path::components` silently drops most `.` segments.
+    let has_dot_segment = text
+        .split(std::path::is_separator)
+        .any(|segment| segment == "." || segment == "..");
+    if has_dot_segment || executable.file_name().is_none() {
+        return invalid("executable must name a file and not contain '.' or '..' segments");
     }
     if executable.is_absolute() {
         return Ok(());
@@ -307,6 +327,25 @@ mod tests {
         let absolute = std::env::temp_dir().join("dir with spaces").join("claude");
         assert!(build("claude").is_ok());
         assert!(build(&absolute.to_string_lossy()).is_ok());
+
+        let dir = std::env::temp_dir();
+        let root = dir.ancestors().last().expect("root");
+        let bad_absolute = [
+            dir.join("..").join("claude"),
+            dir.join(".").join("claude"),
+            dir.join(".."),
+            root.to_path_buf(),
+        ];
+        for bad in bad_absolute {
+            assert!(bad.is_absolute());
+            assert!(
+                matches!(
+                    build(&bad.to_string_lossy()),
+                    Err(RouterError::InvalidCliConfig(_))
+                ),
+                "expected {bad:?} to be rejected"
+            );
+        }
 
         for bad in [
             "",

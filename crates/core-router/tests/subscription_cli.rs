@@ -233,9 +233,9 @@ async fn hostile_prompts_travel_over_stdin_and_never_reach_argv() {
 
         // The argv is the same whatever the prompt says, apart from the random scratch path.
         let normalized = |record: &Value| {
-            record["args"]
-                .to_string()
-                .replace(&json!(scratch_dir(record)).to_string().replace('"', ""), "")
+            let scratch = scratch_dir(record);
+            let random_name = scratch.file_name().expect("name").to_string_lossy();
+            record["args"].to_string().replace(&*random_name, "")
         };
         let benign = run("hi").await;
         assert_eq!(normalized(&record), normalized(&benign), "{provider:?}");
@@ -326,11 +326,63 @@ async fn a_cli_that_lingers_after_finishing_is_stopped_and_the_reply_kept() {
 #[tokio::test]
 async fn incomplete_or_failed_turns_never_end_in_done() {
     for provider in ALL_PROVIDERS {
-        for scenario in ["truncated", "late-failure"] {
+        for scenario in ["truncated", "early-failure", "late-failure"] {
+            // Covered by the next test.
+            if provider == Gemini && scenario == "late-failure" {
+                continue;
+            }
             let cli = FakeCli::new(provider, scenario);
             let collected = collect(cli.send("hi").await).await;
             assert!(collected.result.is_err(), "{provider:?} {scenario}");
         }
+    }
+}
+
+#[tokio::test]
+async fn gemini_may_crash_after_reporting_success_but_not_before() {
+    let cli = FakeCli::new(Gemini, "late-failure");
+    let collected = collect(cli.send("hi").await).await;
+    collected.result.expect("the reply was complete");
+    assert_eq!(collected.deltas, ["done"]);
+    assert_eq!(collected.usage.expect("usage").completion_tokens, Some(5));
+
+    let cli = FakeCli::new(Gemini, "early-failure");
+    let error = collect(cli.send("hi").await).await.error();
+    assert!(error.contains("before completing its reply"), "{error}");
+}
+
+#[tokio::test]
+async fn codex_always_runs_a_named_model_from_a_catalog_without_tools() {
+    for (configured, expected) in [(None, "gpt-6.1-sol"), (Some("gpt-5.5"), "gpt-5.5")] {
+        let cli = FakeCli::new(Codex, "reply");
+        let mut config = cli.config();
+        if let Some(model) = configured {
+            config = config.with_model(model);
+        }
+        let dispatcher = SubscriptionCliCloudDispatcher::new(config).expect("valid config");
+        assert_eq!(dispatcher.info().model, expected);
+        let stream = dispatcher.dispatch(cleared("hi")).await.expect("start");
+        collect(stream).await.result.expect("turn succeeds");
+
+        let record = cli.record();
+        let args: Vec<&str> = record["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let has_pair = |pair: [&str; 2]| args.windows(2).any(|found| found == pair);
+        assert!(has_pair(["--model", expected]));
+        assert!(has_pair(["--disable", "multi_agent_v2"]));
+
+        // As the child saw it: present next to an empty working directory.
+        let catalog = record["scratch_files"]["models.json"]
+            .as_str()
+            .expect("catalog");
+        let catalog: Value = serde_json::from_str(catalog).expect("catalog JSON");
+        assert_eq!(catalog["models"][0]["slug"], expected);
+        assert_eq!(catalog["models"][0]["shell_type"], "disabled");
+        assert_eq!(record["cwd_entries"], json!([]));
     }
 }
 

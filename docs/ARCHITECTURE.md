@@ -131,6 +131,8 @@ Applying real-world local-inference lessons from Chord:
 - **Cloud Backends (`CloudDispatcher`, ADR-012):** One trait whose only input is `CloudCleared<PreparedRequest>`. `SubscriptionCliCloudDispatcher` runs the user's signed-in `claude` / `codex` / `gemini` as a text-only child process (no shell, prompt over stdin, allowlisted environment, empty working directory, tools off, whole process tree killed on timeout or drop). `HttpCloudDispatcher` is the API-key fallback. Known limits of the CLI backends:
   - They are text-only: router tools are not offered, and `temperature` / `max_tokens` are ignored. Codex streams whole messages, not tokens.
   - A CLI version that does not know a lockdown flag fails instead of running without it.
+  - Codex always gets an explicit model, `gpt-6.1-sol` unless one is configured. If the account has no access to it, the turn fails until another model is configured.
+  - Gemini does not read any `.env` file, including `~/.env` and `~/.gemini/.env`. Its stored sign-in is used instead.
   - Codex still sends the user's own `~/.codex/AGENTS.md`, and Gemini its `~/.gemini/GEMINI.md`, to that same provider. Gemini also still runs hooks the user configured in `~/.gemini/settings.json`, which can see the prompt. We found no flag that turns these off.
   - Gemini writes each session to `~/.gemini/tmp` in plain text. The driver deletes it after the turn, but not if the daemon itself is killed or the machine loses power mid-turn.
   - Proxy variables are not passed on, so the CLIs need direct internet access.

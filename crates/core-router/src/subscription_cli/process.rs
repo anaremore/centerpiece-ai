@@ -123,8 +123,8 @@ fn cli_error(provider: SubscriptionCliProvider, what: &str) -> RouterError {
     RouterError::SubscriptionCli(format!("{}: {what}", provider.default_executable()))
 }
 
-fn create_scratch(provider: SubscriptionCliProvider) -> RouterResult<Scratch> {
-    Scratch::create(provider)
+fn create_scratch(provider: SubscriptionCliProvider, model: Option<&str>) -> RouterResult<Scratch> {
+    Scratch::create(provider, model)
         .map_err(|err| io_error(provider, "could not create a working directory", &err))
 }
 
@@ -145,7 +145,7 @@ pub(super) async fn probe_version(
     program: &ResolvedProgram,
     limit: Duration,
 ) -> RouterResult<String> {
-    let scratch = create_scratch(provider)?;
+    let scratch = create_scratch(provider, None)?;
     let mut tree = spawn(provider, program, &scratch, |command| {
         command
             .arg("--version")
@@ -195,7 +195,7 @@ pub(super) fn start_turn(
     payload: Zeroizing<Vec<u8>>,
     limit: Duration,
 ) -> RouterResult<ProviderStream> {
-    let scratch = create_scratch(provider)?;
+    let scratch = create_scratch(provider, model)?;
     let mut tree = spawn(provider, program, &scratch, |command| {
         command
             .args(arguments(provider, model, &scratch))
@@ -265,7 +265,7 @@ impl Turn {
     }
 
     /// Delivers the prompt and forwards the reply. Succeeds only if the whole prompt was accepted,
-    /// the CLI reported a finished turn, and it did not then exit with an error.
+    /// the CLI reported a finished turn, and (except for Gemini) it did not then exit with an error.
     async fn exchange(
         &mut self,
         stdin: ChildStdin,
@@ -302,6 +302,9 @@ impl Turn {
                     // Still running after a finished turn: it gets killed, and the reply stands.
                     Err(_) => Ok(usage),
                     Ok(Ok(status)) if status.success() => Ok(usage),
+                    // Gemini on Windows with Node 24 sometimes crashes while shutting down, after
+                    // it has reported success. The reply is complete by then.
+                    Ok(Ok(_)) if provider == SubscriptionCliProvider::Gemini => Ok(usage),
                     Ok(_) => Err(cli_error(provider, "failed after replying")),
                 }
             }

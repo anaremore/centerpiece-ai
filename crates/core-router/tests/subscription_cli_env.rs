@@ -2,6 +2,7 @@
 
 mod support;
 
+use core_router::SubscriptionCliProvider;
 use core_types::ENV_PREFIX;
 use serde_json::json;
 use support::{collect, scratch_dir, FakeCli, ALL_PROVIDERS};
@@ -43,6 +44,11 @@ fn the_cli_gets_an_empty_directory_and_none_of_the_daemon_secrets() {
         }
 
         assert_eq!(record["cwd_entries"], json!([]), "{provider:?}");
+        if provider == SubscriptionCliProvider::Gemini {
+            assert_eq!(record["scratch_files"][".env"], "");
+            assert_eq!(env["GEMINI_TELEMETRY_ENABLED"], "false");
+            assert_eq!(env["GEMINI_TELEMETRY_LOG_PROMPTS"], "false");
+        }
         let cwd = record["cwd"].as_str().expect("cwd");
         assert_ne!(
             std::path::Path::new(cwd),
