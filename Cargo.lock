@@ -427,6 +427,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-audio"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "core-store",
+ "core-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "core-e2ee"
 version = "0.1.0"
 dependencies = [
