@@ -54,13 +54,44 @@ File-based source of truth for active issues, risk tiers, and merge order.
 
 ### Issue #4b — Live Daemon-to-Relay E2EE WSS Client Loop (`daemon` + `core-api`)
 - **Risk Tier:** **A** (Remote E2EE transport, live revocation enforcement, RPC multiplexing)
-- **Status:** `ready`
+- **Status:** `in-polish` (0 Blockers from both Claude Opus 5.5 + Gemini 4 Carbon Tier A reviews; 3 Should-Fix polish items in flight)
 - **Scope:**
   - Connect `centerpieced` outbound to `relayd` over WSS for active QR/PIN pairing rooms and hourly-rotated per-device reconnect rooms (`core-e2ee`).
   - Route decrypted E2EE RPC frames cleanly into `core-api` handlers, drop live sockets in `<100ms` on device revocation, and verify end-to-end locally with `--local-relay` + headless E2EE client tests.
 
 ---
 
+## Active Milestone: `v0.2` — Subscription Cloud CLIs, Local Speech & Proactive Brain
+
+### Issue #5a — Proactive Heartbeat, Stage-3 Consolidation & Redacted Push (`core-heartbeat`)
+- **Risk Tier:** **B** (with Tier A push privacy rigor)
+- **Status:** `merged` (`b1dda3f` — Cross-provider Claude Opus review + re-check; 175/175 workspace tests + clippy green)
+- **Scope:**
+  - Data-driven `Trigger -> Guard -> Insight` rule engine with `spec.id`-namespaced `insight_fingerprints` deduplication and per-rule cooldowns.
+  - Deterministic Stage-3 `raw_captures` → `memories`/`tasks` consolidation with monotonic `UntrustedExternal` taint propagation.
+  - `TaintedContext`-gated redacted `ntfy` push dispatcher with loopback `.no_proxy()` and non-redirecting cloud client.
+
+### Issue #3b — Subscription CLI Cloud Drivers First (`core-router`)
+- **Risk Tier:** **A** (Outbound cloud boundary, child-process isolation, argument/prompt injection defense)
+- **Status:** `in-progress`
+- **Scope:**
+  - Add locked-down local subscription CLI cloud drivers (`claude`, `codex`, `gemini`) behind `CloudCleared<T>` (`ADR-012`), keeping existing HTTP API-key dispatchers as optional fallback.
+  - Strictly argv-only `tokio::process::Command` (never shell), disabled tools/MCP/file/web flags, empty temp working directory, stripped sensitive env vars, stdin prompt delivery, bounded stdout/stderr + timeout, streaming line/chunk output, and availability probing (`--version`).
+  - Adversarial & regression tests with a fake CLI test binary verifying `LocalOnly` payloads never spawn the child process, prompt flags (`--...`) cannot inject CLI arguments, and timeouts kill the child process cleanly.
+
+### Issue #5b — CPU ONNX Speech-to-Text Pipeline (`core-audio`)
+- **Risk Tier:** **B** (Local audio pipeline, RAM-only hygiene, taint & overlap deduplication)
+- **Status:** `in-progress`
+- **Scope:**
+  - Create `crates/core-audio` implementing the `ADR-006` speech pipeline:
+    - Ephemeral RAM-only PCM audio ring/segment buffers (`ZeroizeOnDrop`, never written to disk).
+    - Pluggable `VadEngine` + `AsrEngine` traits (ready for Silero VAD + Parakeet TDT / Nemotron ONNX runtimes without downloading multi-GB weights in CI).
+    - Strict `<= 10s` pause-cut segmentation rule, deterministic rule-based text tidying (no LLM rewriting), multi-source `TrustTaint` tagging (`UserMic` vs `SystemLoopback`/`Meeting`), and `±5s` overlap deduplication into `raw_captures` (`DomainTag::Audio`).
+    - Deterministic synthetic PCM & transcript tests verifying zero disk writes, `<=10s` chunking, and overlap dedup.
+
+---
+
 ## Upcoming Milestones
-- **Issue #5 (`v0.2`, Tier B):** CPU ONNX Speech (`core-audio`: Silero VAD + Parakeet TDT/Nemotron, `<=10s` pause cuts, ephemeral RAM, rule tidying) + 3-Stage Ephemeral-to-Consolidated Memory + Deduplicated Heartbeat & Redacted Push.
-- **Issue #6 (`v0.3`, Tier A/B):** Tier 1 Native Connectors (Markdown, IMAP/JMAP, CalDAV, SimpleFIN, Health webhook) + Tier 2 Gated MCP Host (`core-mcp`, `<=4` tools/turn + 1-Tap Approval Queue).
+- **Issue #4c (`v0.2`, Tier B):** Flagship PWA UI + 4-Piece Performance Spine (`apps/web`: warm neutral dark/light palette, `rAF` `StreamStore`, SWR/optimistic hooks, setup wizard, `<120 KiB` gzip budget).
+- **Issue #5c (`v0.2`, Tier B):** Local-First Recurring Scheduler (`core-heartbeat` + `core-store`: timezone/DST-safe interval/wall-clock/one-shot/idle `scheduled_jobs`, laptop sleep/wake misfire policies `coalesce_once | skip_if_stale | catch_up`, approval-only unattended actions).
+- **Issue #6 (`v0.3`, Tier A/B):** Hub-of-Hubs Ingestion (`core-connectors`: Scoped Webhooks, Dropbox/iCloud/Obsidian-safe Local Drop-Folder Watcher, CalDAV/`.ics`, SimpleFIN, JMAP/IMAP) + Gated MCP Host (`core-mcp` via `rmcp`, `<=4` tools/turn + 1-Tap Approval Queue).
