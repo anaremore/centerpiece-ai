@@ -269,10 +269,14 @@ pub struct ApprovalProvenance {
     pub is_background: bool,
     pub force_local_only: bool,
     pub thread_id: Option<Uuid>,
+    /// Identifies the exact server the user is asked about, so that an approval cannot be
+    /// executed on another one that was later registered under the same name.
+    #[serde(default)]
+    pub server_fingerprint: Option<String>,
 }
 
 impl ApprovalProvenance {
-    /// Captures the metadata of `context`.
+    /// Captures the metadata of `context`, without a server.
     #[must_use]
     pub fn capture<T>(context: &TaintedContext<T>) -> Self {
         Self {
@@ -281,6 +285,7 @@ impl ApprovalProvenance {
             is_background: context.is_background(),
             force_local_only: context.is_force_local_only(),
             thread_id: context.thread_id(),
+            server_fingerprint: None,
         }
     }
 

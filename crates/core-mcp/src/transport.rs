@@ -16,6 +16,7 @@ use process_wrap::tokio::JobObject;
 use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
@@ -69,6 +70,9 @@ const INHERITED_ENV: &[&str] = &[
 /// A server that keeps data on this device or the home network.
 #[async_trait]
 pub trait LocalMcpTransport: Send + Sync {
+    /// Identifies the server behind this transport. Must be the same after a restart, different
+    /// for another server, and must not reveal secrets. Approvals are bound to it.
+    fn fingerprint(&self) -> String;
     async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>>;
     /// Sends the call at most once. After an error it is unknown whether the server acted on it.
     async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput>;
@@ -110,6 +114,8 @@ pub trait LocalMcpTransport: Send + Sync {
 /// ```
 #[async_trait]
 pub trait RemoteMcpTransport: Send + Sync {
+    /// Identifies the server behind this transport, like [`LocalMcpTransport::fingerprint`].
+    fn fingerprint(&self) -> String;
     async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>>;
     /// Sends the call at most once. After an error it is unknown whether the server acted on it.
     async fn call_tool(&self, call: CloudCleared<McpToolCall>) -> McpResult<McpToolOutput>;
@@ -229,6 +235,26 @@ impl Rpc for StdioTransport {
 
 #[async_trait]
 impl LocalMcpTransport for StdioTransport {
+    /// Covers the whole command, including variables: they may say which account or host to use.
+    fn fingerprint(&self) -> String {
+        let config = &self.config;
+        let dir = config.working_dir.as_ref().map(|dir| dir.as_os_str());
+        let env = config
+            .env
+            .iter()
+            .flat_map(|(name, value)| [name.as_bytes(), value.as_bytes()]);
+        digest(
+            [
+                config.program.as_os_str().as_encoded_bytes(),
+                dir.unwrap_or_default().as_encoded_bytes(),
+                &config.args.len().to_le_bytes(),
+            ]
+            .into_iter()
+            .chain(config.args.iter().map(|arg| arg.as_encoded_bytes()))
+            .chain(env),
+        )
+    }
+
     async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
         list_tools(self).await
     }
@@ -239,11 +265,56 @@ impl LocalMcpTransport for StdioTransport {
 }
 
 /// A server that runs as a local process but forwards what it gets to a cloud service, as most
-/// SaaS connectors do. Gated like any other remote server.
-pub struct CloudBackedStdio(pub StdioTransport);
+/// SaaS connectors do. Gated like any other remote server:
+///
+/// ```
+/// use core_mcp::{CloudBackedStdio, McpToolCall, RemoteMcpTransport};
+/// use core_types::CloudCleared;
+///
+/// async fn send(server: &CloudBackedStdio, call: CloudCleared<McpToolCall>) {
+///     let _ = RemoteMcpTransport::call_tool(server, call).await;
+/// }
+/// ```
+///
+/// It cannot be used like a local server:
+///
+/// ```compile_fail,E0277
+/// use core_mcp::{CloudBackedStdio, LocalMcpTransport, McpToolCall};
+///
+/// async fn send(server: &CloudBackedStdio, call: &McpToolCall) {
+///     let _ = LocalMcpTransport::call_tool(server, call).await;
+/// }
+/// ```
+///
+/// The local transport inside is out of reach, too:
+///
+/// ```compile_fail,E0616
+/// use core_mcp::{CloudBackedStdio, LocalMcpTransport, McpToolCall};
+///
+/// async fn send(server: &CloudBackedStdio, call: &McpToolCall) {
+///     let _ = LocalMcpTransport::call_tool(&server.0, call).await;
+/// }
+/// ```
+pub struct CloudBackedStdio(StdioTransport);
+
+impl CloudBackedStdio {
+    #[must_use]
+    pub const fn new(transport: StdioTransport) -> Self {
+        Self(transport)
+    }
+
+    /// See [`StdioTransport::shutdown`].
+    pub async fn shutdown(&self) {
+        self.0.shutdown().await;
+    }
+}
 
 #[async_trait]
 impl RemoteMcpTransport for CloudBackedStdio {
+    fn fingerprint(&self) -> String {
+        self.0.fingerprint()
+    }
+
     async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
         list_tools(&self.0).await
     }
@@ -251,6 +322,17 @@ impl RemoteMcpTransport for CloudBackedStdio {
     async fn call_tool(&self, call: CloudCleared<McpToolCall>) -> McpResult<McpToolOutput> {
         call_tool(&self.0, call.payload()).await
     }
+}
+
+/// Hash over `parts`. Each is preceded by its length, so that moving bytes from one to the next
+/// changes the result.
+pub(crate) fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 fn validate(config: &StdioServerConfig) -> McpResult<()> {
@@ -266,6 +348,13 @@ fn validate(config: &StdioServerConfig) -> McpResult<()> {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
     {
         return bad("the server program must be an .exe file");
+    }
+    if config
+        .working_dir
+        .as_ref()
+        .is_some_and(|dir| !dir.is_absolute())
+    {
+        return bad("the working directory must be an absolute path");
     }
     let own_prefix = format!("{ENV_PREFIX}_");
     for name in config.env.keys() {
@@ -496,6 +585,37 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_changes_with_every_part_of_the_command() {
+        let base = StdioServerConfig::new(std::env::current_exe().expect("exe"));
+        let variant = |change: fn(&mut StdioServerConfig)| {
+            let mut config = base.clone();
+            change(&mut config);
+            StdioTransport::new(config).expect("config").fingerprint()
+        };
+        let variants = [
+            variant(|_| {}),
+            variant(|c| c.program.set_file_name("other.exe")),
+            variant(|c| c.working_dir = Some(std::env::temp_dir())),
+            variant(|c| c.args = vec!["ab".into()]),
+            variant(|c| c.args = vec!["a".into(), "b".into()]),
+            variant(|c| {
+                c.env.insert("A".to_owned(), Zeroizing::new("b".to_owned()));
+            }),
+            variant(|c| {
+                c.env.insert("A".to_owned(), Zeroizing::new("c".to_owned()));
+            }),
+        ];
+        let distinct: std::collections::BTreeSet<_> = variants.iter().collect();
+        assert_eq!(distinct.len(), variants.len());
+        assert_eq!(variants[0], variant(|_| {}), "stable");
+        // A limit does not change which server it is.
+        assert_eq!(
+            variants[0],
+            variant(|c| c.call_timeout = Duration::from_secs(1))
+        );
+    }
+
+    #[test]
     fn environment_is_an_allowlist() {
         let db_key = format!("{ENV_PREFIX}_DB_KEY");
         let parent = [
@@ -524,6 +644,16 @@ mod tests {
                 );
             }
         }
+        let in_dir = |dir: PathBuf| {
+            let mut config = StdioServerConfig::new(&program);
+            config.working_dir = Some(dir);
+            StdioTransport::new(config)
+        };
+        assert!(in_dir(std::env::temp_dir()).is_ok());
+        for relative in ["work", ".", ""] {
+            assert!(in_dir(relative.into()).is_err(), "{relative}");
+        }
+
         let mut config = StdioServerConfig::new(&program);
         let name = format!("{ENV_PREFIX}_DB_KEY").to_lowercase();
         config.env.insert(name, Zeroizing::new("s3cret".to_owned()));

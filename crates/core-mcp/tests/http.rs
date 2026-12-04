@@ -42,6 +42,10 @@ async fn handle(State(seen): State<Seen>, headers: HeaderMap, Json(body): Json<V
                 (StatusCode::TEMPORARY_REDIRECT, [("location", "/stolen")]).into_response()
             }
             "expired" => StatusCode::NOT_FOUND.into_response(),
+            "expired_slowly" => {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                StatusCode::NOT_FOUND.into_response()
+            }
             "huge_json" => Json(answer(json!("x".repeat(MAX_MESSAGE_BYTES)))).into_response(),
             "endless_sse" => {
                 let chunks = stream::repeat_with(|| Ok::<_, std::io::Error>("data: x".repeat(999)));
@@ -157,4 +161,52 @@ async fn misbehaving_servers_are_cut_off_and_calls_are_never_repeated() {
     for tool in ["redirect", "expired", "hang"] {
         assert_eq!(count("name", tool), 1, "{tool}");
     }
+}
+
+#[tokio::test]
+async fn request_ids_are_never_reused() {
+    let (transport, seen) = start().await;
+    transport.list_tools().await.expect("tools");
+    for _ in 0..3 {
+        transport.call_tool(cleared("search")).await.expect("call");
+    }
+    // A new session continues the count.
+    assert!(transport.call_tool(cleared("expired")).await.is_err());
+    let (first, second) = tokio::join!(
+        transport.call_tool(cleared("search")),
+        transport.call_tool(cleared("search"))
+    );
+    assert!(first.is_ok() && second.is_ok());
+
+    let seen = seen.lock().expect("seen");
+    let mut ids: Vec<u64> = seen
+        .iter()
+        .filter(|(_, body)| body["method"] != "notifications/initialized")
+        .map(|(_, body)| body["id"].as_u64().expect("id"))
+        .collect();
+    // Only the two concurrent requests at the end may arrive in either order.
+    assert!(ids[..ids.len() - 2].is_sorted(), "{ids:?}");
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=9).collect::<Vec<u64>>());
+}
+
+#[tokio::test]
+async fn a_late_expiry_notice_does_not_end_the_next_session() {
+    let (transport, seen) = start().await;
+    transport.list_tools().await.expect("first session");
+    let (late, ()) = tokio::join!(transport.call_tool(cleared("expired_slowly")), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(transport.call_tool(cleared("expired")).await.is_err());
+        let result = transport.call_tool(cleared("search")).await;
+        result.expect("second session");
+    });
+    assert!(late.is_err());
+    let result = transport.call_tool(cleared("search")).await;
+    result.expect("still the second session");
+
+    let seen = seen.lock().expect("seen");
+    let sessions = seen
+        .iter()
+        .filter(|(_, body)| body["method"] == "initialize");
+    assert_eq!(sessions.count(), 2);
 }

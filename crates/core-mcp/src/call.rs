@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::de::{Deserializer as _, Error as _, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
@@ -42,19 +43,21 @@ impl McpToolCall {
         Self::with_json(server_id.into(), tool_name.into(), arguments_json)
     }
 
-    /// Rebuilds a call from an approval row. The text is kept as it is, unless it spans several
-    /// lines: stdio messages are line-delimited, so it then has to be written on one line.
+    /// Rebuilds a call from an approval row. The text is kept as it is, except that line breaks
+    /// become spaces, because stdio messages are line-delimited.
     pub(crate) fn from_stored(
         server_id: String,
         tool_name: String,
         arguments_json: String,
     ) -> McpResult<Self> {
-        let arguments: Map<String, Value> = serde_json::from_str(&arguments_json)
-            .map_err(|_| McpError::InvalidArguments("not a JSON object"))?;
-        if arguments_json.contains(['\n', '\r']) {
-            return Self::new(server_id, tool_name, &arguments);
-        }
-        Self::with_json(server_id, tool_name, arguments_json)
+        let call = Self::with_json(server_id, tool_name, arguments_json)?;
+        parse_arguments(&call.arguments_json)?;
+        // In valid JSON, line breaks only occur between tokens. Inside strings they are escaped.
+        let arguments_json = call.arguments_json.replace(['\n', '\r'], " ");
+        Ok(Self {
+            arguments_json,
+            ..call
+        })
     }
 
     fn with_json(server_id: String, tool_name: String, arguments_json: String) -> McpResult<Self> {
@@ -86,8 +89,7 @@ impl McpToolCall {
     /// What the user is asked to approve. Built only from the call itself, never from text a
     /// model or server wrote about it, and never shortened.
     pub(crate) fn human_diff(&self, destination: &str) -> McpResult<String> {
-        let arguments: BTreeMap<String, Box<RawValue>> = serde_json::from_str(&self.arguments_json)
-            .map_err(|_| McpError::InvalidArguments("not a JSON object"))?;
+        let arguments = parse_arguments(&self.arguments_json)?;
         let mut text = format!(
             "Run \"{}\" on \"{}\" ({destination})",
             self.tool_name, self.server_id
@@ -101,6 +103,36 @@ impl McpToolCall {
         }
         Ok(reveal_invisible(&text))
     }
+}
+
+/// Splits an arguments object into its members without interpreting their values. Refuses a name
+/// that occurs twice, because the server may use another one of the values than we show.
+fn parse_arguments(text: &str) -> McpResult<BTreeMap<String, Box<RawValue>>> {
+    struct Members;
+
+    impl<'de> Visitor<'de> for Members {
+        type Value = BTreeMap<String, Box<RawValue>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object with unique names")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut members = BTreeMap::new();
+            while let Some((name, value)) = map.next_entry()? {
+                if members.insert(name, value).is_some() {
+                    return Err(A::Error::custom("duplicate name"));
+                }
+            }
+            Ok(members)
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    deserializer
+        .deserialize_map(Members)
+        .and_then(|members| deserializer.end().map(|()| members))
+        .map_err(|_| McpError::InvalidArguments("not a JSON object with unique names"))
 }
 
 /// Replaces characters that are invisible or reorder the text around them, because they could
@@ -179,18 +211,45 @@ mod tests {
     }
 
     #[test]
-    fn stored_arguments_are_kept_verbatim_unless_they_would_break_line_framing() {
+    fn stored_arguments_are_kept_verbatim_except_for_line_breaks() {
         // Re-serializing would change the spacing, the order and the precision here.
         let text = r#"{"b": 1.00000000000000000001, "a": 2}"#;
         let stored = |text: &str| McpToolCall::from_stored("s".into(), "t".into(), text.into());
         assert_eq!(stored(text).expect("call").arguments_json(), text);
 
-        let multi_line = stored("{\n\"a\":\r\n\"x\\ny\"}").expect("call");
-        assert_eq!(multi_line.arguments_json(), r#"{"a":"x\ny"}"#);
+        // The number is too long for any number type and must not be rounded.
+        let multi_line =
+            stored("{\n\"id\": 12345678901234567890123,\r\n\"a\": \"x\\ny\"}").expect("call");
+        assert_eq!(
+            multi_line.arguments_json(),
+            r#"{ "id": 12345678901234567890123,  "a": "x\ny"}"#
+        );
+        let diff = multi_line.human_diff("this device").expect("diff");
+        assert!(diff.contains("\"id\": 12345678901234567890123"), "{diff}");
 
-        for bad in ["", "[]", "null", "{}}", "{} {}"] {
+        for bad in [
+            "",
+            "[]",
+            "null",
+            "{}}",
+            "{} {}",
+            "{\"a\": \"line\nbreak\"}",
+            r#"{"amount": 1, "amount": 1000}"#,
+            r#"{"amount": 1, "\u0061mount": 1000}"#,
+        ] {
             assert!(stored(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn stored_arguments_are_measured_before_they_are_parsed() {
+        // Not JSON, so the error tells which check came first.
+        let result =
+            McpToolCall::from_stored("s".into(), "t".into(), "[".repeat(MAX_ARGUMENT_BYTES + 1));
+        assert!(matches!(
+            result,
+            Err(McpError::InvalidArguments("too large"))
+        ));
     }
 
     #[test]

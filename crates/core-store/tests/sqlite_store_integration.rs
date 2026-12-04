@@ -1033,6 +1033,7 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
         "SENTINEL_APPROVAL_ARGS_1122",
         "SENTINEL_APPROVAL_DIFF_3344",
         "SENTINEL_AUDIT_DETAIL_5566",
+        "SENTINEL_APPROVAL_PROVENANCE_6604",
     ];
 
     // 1. Memory (title + content)
@@ -1168,7 +1169,7 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
         .await
         .expect("put secret");
 
-    // 9. Pending approval (arguments + human_diff)
+    // 9. Pending approval (arguments + human_diff + provenance)
     store
         .create_approval(&PendingApproval {
             id: Uuid::new_v4(),
@@ -1180,7 +1181,14 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
             requested_at: now,
             decided_at: None,
             expires_at: now + Duration::minutes(10),
-            provenance: None,
+            provenance: Some(ApprovalProvenance {
+                domains: BTreeSet::from([DomainTag::Health]),
+                trust: TrustTaint::TrustedUser,
+                is_background: false,
+                force_local_only: false,
+                thread_id: None,
+                server_fingerprint: Some(sentinels[19].to_owned()),
+            }),
         })
         .await
         .expect("create approval");
@@ -1448,6 +1456,7 @@ async fn approval_is_claimed_for_execution_at_most_once_and_only_while_approved(
             is_background: true,
             force_local_only: true,
             thread_id: Some(Uuid::new_v4()),
+            server_fingerprint: Some("fingerprint".to_owned()),
         }),
     };
 

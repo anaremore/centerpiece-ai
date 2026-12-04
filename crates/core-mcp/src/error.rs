@@ -31,6 +31,10 @@ pub enum McpError {
     /// The approval was not executed in time. Nothing was sent.
     #[error("approval {0} has expired")]
     ApprovalExpired(Uuid),
+    /// The text on the approval card is not what the stored call says, or the server was changed
+    /// since. Nothing was sent.
+    #[error("approval {0} does not match the call or server it would be executed on")]
+    ApprovalMismatch(Uuid),
     /// The server may or may not have acted on the request.
     #[error("MCP server did not answer in time")]
     Timeout,

@@ -3,6 +3,8 @@
 //! The older two-endpoint HTTP+SSE transport of protocol version 2024-11-05 is not supported.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,7 +24,7 @@ use crate::protocol::{
     list_tools, negotiated_version, Incoming, Reply, Rpc, MAX_EXCHANGE_BYTES, MAX_MESSAGE_BYTES,
 };
 use crate::registry::ToolDescriptor;
-use crate::transport::RemoteMcpTransport;
+use crate::transport::{digest, RemoteMcpTransport};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -51,8 +53,14 @@ impl HttpServerConfig {
 
 impl fmt::Debug for HttpServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Some services put an access token into the path or query.
+        let url = Url::parse(self.url.trim()).ok().and_then(|url| {
+            let port = url.port().map(|port| format!(":{port}"));
+            let port = port.unwrap_or_default();
+            Some(format!("{}://{}{port}", url.scheme(), url.host()?))
+        });
         f.debug_struct("HttpServerConfig")
-            .field("url", &self.url)
+            .field("url", &url.as_deref().unwrap_or("[INVALID]"))
             .field(
                 "bearer_token",
                 &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
@@ -62,7 +70,6 @@ impl fmt::Debug for HttpServerConfig {
     }
 }
 
-#[derive(Clone)]
 struct Session {
     version: &'static str,
     id: Option<HeaderValue>,
@@ -74,7 +81,10 @@ pub struct HttpTransport {
     client: reqwest::Client,
     url: Url,
     authorization: Option<HeaderValue>,
-    session: Mutex<Option<Session>>,
+    fingerprint: String,
+    session: Mutex<Option<Arc<Session>>>,
+    /// Ids must be unique within a session. These are never reused at all.
+    next_id: AtomicU64,
 }
 
 impl HttpTransport {
@@ -102,27 +112,36 @@ impl HttpTransport {
         let client = builder
             .build()
             .map_err(|err| connection_error("could not create an HTTP client", err))?;
+        let token = config.bearer_token.as_ref().map_or("", |token| token);
+        let fingerprint = digest([url.as_str().as_bytes(), token.as_bytes()]);
         Ok(Self {
             client,
             url,
             authorization,
+            fingerprint,
             session: Mutex::new(None),
+            next_id: AtomicU64::new(1),
         })
     }
 
-    async fn session(&self) -> McpResult<Session> {
+    fn new_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn session(&self) -> McpResult<Arc<Session>> {
         let mut slot = self.session.lock().await;
         if let Some(session) = &*slot {
-            return Ok(session.clone());
+            return Ok(Arc::clone(session));
         }
-        let body = encode_request(0, "initialize", &initialize_params()?)?;
+        let request_id = self.new_id();
+        let body = encode_request(request_id, "initialize", &initialize_params()?)?;
         let response = accepted(self.post(body, None).await?)?;
         let id = response.headers().get(SESSION_HEADER).cloned();
-        let version = negotiated_version(read_reply(response, 0).await?)?;
-        let session = Session { version, id };
+        let version = negotiated_version(read_reply(response, request_id).await?)?;
+        let session = Arc::new(Session { version, id });
         let body = encode(&initialized_notification())?;
         accepted(self.post(body, Some(&session)).await?)?;
-        *slot = Some(session.clone());
+        *slot = Some(Arc::clone(&session));
         Ok(session)
     }
 
@@ -153,20 +172,28 @@ impl HttpTransport {
 impl Rpc for HttpTransport {
     async fn request(&self, method: &'static str, params: Box<RawValue>) -> McpResult<Reply> {
         let session = self.session().await?;
-        // Every answer arrives on its own connection, so one id is enough.
-        let body = encode_request(1, method, &params)?;
+        let id = self.new_id();
+        let body = encode_request(id, method, &params)?;
         let response = self.post(body, Some(&session)).await?;
         if response.status() == StatusCode::NOT_FOUND {
             // The session has ended. The next request starts a new one. This one is not repeated,
             // because a misbehaving server may already have acted on it.
-            *self.session.lock().await = None;
+            let mut slot = self.session.lock().await;
+            // Another request may have noticed first, and already started a new one.
+            if slot.as_ref().is_some_and(|now| Arc::ptr_eq(now, &session)) {
+                *slot = None;
+            }
         }
-        read_reply(accepted(response)?, 1).await
+        read_reply(accepted(response)?, id).await
     }
 }
 
 #[async_trait]
 impl RemoteMcpTransport for HttpTransport {
+    fn fingerprint(&self) -> String {
+        self.fingerprint.clone()
+    }
+
     async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
         list_tools(self).await
     }
@@ -325,6 +352,35 @@ mod tests {
             // The last event was never finished.
             assert_eq!(found, [serde_json::json!({"a": 1}), 2.into()], "{size}");
         }
+    }
+
+    #[test]
+    fn debug_shows_only_where_the_server_is() {
+        let shown = |url: &str| format!("{:?}", HttpServerConfig::new(url));
+        let text = shown("https://us3r:pw@mcp.example.com:8443/s/t0ken?key=k3y#fr4g");
+        assert!(text.contains("\"https://mcp.example.com:8443\""), "{text}");
+        for secret in ["us3r", "pw", "t0ken", "k3y", "fr4g"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(shown("https://[::1]/x").contains("\"https://[::1]\""));
+        for invalid in ["not a url/t0ken", "mcp.example.com/t0ken", "data:t0ken"] {
+            assert!(!shown(invalid).contains("t0ken"), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_changes_with_url_and_token() {
+        let fingerprint = |url: &str, token: Option<&str>| {
+            let mut config = HttpServerConfig::new(url);
+            config.bearer_token = token.map(|token| Zeroizing::new(token.to_owned()));
+            HttpTransport::new(&config).expect("config").fingerprint()
+        };
+        let base = fingerprint("https://a.example/x", Some("t"));
+        assert_eq!(base, fingerprint("https://a.example/x", Some("t")));
+        assert_ne!(base, fingerprint("https://b.example/x", Some("t")));
+        assert_ne!(base, fingerprint("https://a.example/y", Some("t")));
+        assert_ne!(base, fingerprint("https://a.example/x", Some("u")));
+        assert_ne!(base, fingerprint("https://a.example/x", None));
     }
 
     #[test]

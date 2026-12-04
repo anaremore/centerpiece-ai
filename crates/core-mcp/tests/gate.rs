@@ -60,11 +60,14 @@ impl Mock {
     }
 }
 
-struct LocalMock(Arc<Mock>);
-struct RemoteMock(Arc<Mock>);
+struct LocalMock(Arc<Mock>, &'static str);
+struct RemoteMock(Arc<Mock>, &'static str);
 
 #[async_trait]
 impl LocalMcpTransport for LocalMock {
+    fn fingerprint(&self) -> String {
+        self.1.to_owned()
+    }
     async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
         Ok(self.0.tools())
     }
@@ -77,6 +80,9 @@ impl LocalMcpTransport for LocalMock {
 
 #[async_trait]
 impl RemoteMcpTransport for RemoteMock {
+    fn fingerprint(&self) -> String {
+        self.1.to_owned()
+    }
     async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
         Ok(self.0.tools())
     }
@@ -108,9 +114,9 @@ async fn fixture() -> Fixture {
         .with_effect("change_it", EffectClass::Mutating);
     let web = McpServerConfig::new("web", DomainTag::Public)
         .with_effect("read_it", EffectClass::ReadOnly);
-    host.register_local(home, Arc::new(LocalMock(Arc::clone(&local))))
+    host.register_local(home, Arc::new(LocalMock(Arc::clone(&local), "program-a")))
         .expect("home");
-    host.register_remote(web, Arc::new(RemoteMock(Arc::clone(&remote))))
+    host.register_remote(web, Arc::new(RemoteMock(Arc::clone(&remote), "url-a")))
         .expect("web");
     for server in ["home", "web"] {
         assert_eq!(host.refresh_tools(server).await.expect("tools"), 4);
@@ -221,6 +227,7 @@ async fn mutating_and_unclassified_tools_never_run_directly() {
         assert!(approval.expires_at > Utc::now());
         assert_eq!(fx.audit(Some(id)).await, ["approval_required"]);
     }
+    assert!(fx.audit(None).await.is_empty());
     assert!(fx.local.calls().is_empty() && fx.remote.calls().is_empty());
 }
 
@@ -502,7 +509,10 @@ async fn approvals_of_unknown_origin_stay_on_this_device() {
         tool_name: "change_it".to_owned(),
         server_name: server.to_owned(),
         arguments_json: "{\"a\": 1}".to_owned(),
-        human_diff: "Change it".to_owned(),
+        human_diff: fx
+            .host
+            .approval_text(&call(server, "change_it", json!({"a": 1})))
+            .expect("text"),
         status: ApprovalStatus::Pending,
         requested_at: Utc::now(),
         decided_at: None,
@@ -548,7 +558,7 @@ async fn unknown_tools_and_removed_servers_are_refused() {
 #[tokio::test]
 async fn a_local_turn_sees_at_most_four_tools() {
     let fx = fixture().await;
-    let third = Arc::new(LocalMock(Arc::clone(&fx.local)));
+    let third = Arc::new(LocalMock(Arc::clone(&fx.local), "third"));
     fx.host
         .register_local(McpServerConfig::new("third", DomainTag::Public), third)
         .expect("third");
@@ -557,4 +567,104 @@ async fn a_local_turn_sees_at_most_four_tools() {
     let tools = fx.host.select_tools_for_turn("turn on the light", 12);
     assert_eq!(tools.len(), MAX_TOOLS_PER_LOCAL_TURN);
     assert_eq!(MAX_TOOLS_PER_LOCAL_TURN, 4);
+}
+
+#[tokio::test]
+async fn an_approval_card_that_shows_something_else_is_never_executed() {
+    let fx = fixture().await;
+    let request = from_user(
+        call("home", "change_it", json!({"amount": 1000})),
+        DomainTag::Finance,
+    );
+    let original = fx.approval(fx.queue(request).await).await;
+    let honest = original.human_diff.clone();
+    for shown in [
+        honest.replace("1000", "1"),
+        honest.replace("this device", "remote service"),
+        format!("{honest}\n"),
+        String::new(),
+    ] {
+        // Once with and once without a known origin.
+        for provenance in [original.provenance.clone(), None] {
+            let mut forged = original.clone();
+            forged.id = Uuid::new_v4();
+            forged.human_diff.clone_from(&shown);
+            forged.provenance = provenance;
+            fx.store.create_approval(&forged).await.expect("create");
+            fx.decide(forged.id, ApprovalStatus::Approved).await;
+            let result = fx.execute(forged.id).await;
+            assert!(
+                matches!(result, Err(McpError::ApprovalMismatch(_))),
+                "{shown}: {result:?}"
+            );
+            // Refused before it was claimed.
+            let status = fx.approval(forged.id).await.status;
+            assert_eq!(status, ApprovalStatus::Approved);
+            assert_eq!(fx.audit(Some(forged.id)).await, ["blocked"]);
+        }
+    }
+    assert!(fx.local.calls().is_empty());
+
+    fx.decide(original.id, ApprovalStatus::Approved).await;
+    fx.execute(original.id).await.expect("the honest one runs");
+}
+
+#[tokio::test]
+async fn an_approval_is_only_valid_for_the_server_it_was_given_for() {
+    let fx = fixture().await;
+    let bank = |domain| McpServerConfig::new("bank", domain);
+    let local = |identity| Arc::new(LocalMock(Arc::clone(&fx.local), identity));
+    let remote = |identity| Arc::new(RemoteMock(Arc::clone(&fx.remote), identity));
+    fx.host
+        .register_local(bank(DomainTag::Public), local("program-a"))
+        .expect("bank");
+    fx.host.refresh_tools("bank").await.expect("tools");
+    // Public data, so that the privacy gate would let it pass to a remote server.
+    let request = from_user(call("bank", "change_it", json!({})), DomainTag::Public);
+    let id = fx.queue(request).await;
+    fx.decide(id, ApprovalStatus::Approved).await;
+
+    for replacement in ["remote", "other program", "other domain"] {
+        assert!(fx.host.remove_server("bank"));
+        match replacement {
+            "remote" => fx
+                .host
+                .register_remote(bank(DomainTag::Public), remote("program-a")),
+            "other program" => fx
+                .host
+                .register_local(bank(DomainTag::Public), local("program-b")),
+            _ => fx
+                .host
+                .register_local(bank(DomainTag::Finance), local("program-a")),
+        }
+        .expect("replacement");
+        fx.host.refresh_tools("bank").await.expect("tools");
+        let result = fx.execute(id).await;
+        assert!(
+            matches!(result, Err(McpError::ApprovalMismatch(_))),
+            "{replacement}: {result:?}"
+        );
+    }
+    assert!(fx.local.calls().is_empty() && fx.remote.calls().is_empty());
+
+    // The same server again, as after a restart of the daemon.
+    fx.host
+        .register_local(bank(DomainTag::Public), local("program-a"))
+        .expect("bank");
+    fx.host.refresh_tools("bank").await.expect("tools");
+    fx.execute(id).await.expect("same server");
+    assert_eq!(fx.local.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn queuing_a_call_that_still_needs_consent_is_not_audited_as_blocked() {
+    let fx = fixture().await;
+    let request = |tool| from_user(call("web", tool, json!({})), DomainTag::Notes);
+    let id = fx.queue(request("change_it")).await;
+    assert!(fx.audit(None).await.is_empty());
+    assert_eq!(fx.audit(Some(id)).await, ["approval_required"]);
+
+    // Without an approval to wait for, missing consent does block the call.
+    assert!(fx.invoke(request("read_it")).await.is_err());
+    assert_eq!(fx.audit(None).await, ["blocked"]);
 }

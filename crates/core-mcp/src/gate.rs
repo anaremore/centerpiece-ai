@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use core_store::{ApprovalStore, AuditStore};
 use core_types::{
     ApprovalProvenance, ApprovalStatus, AuditEvent, CloudCleared, CloudConsentGrant,
-    CloudGateError, PendingApproval, PrivacyPolicy, TaintedContext, TrustTaint, SLUG,
+    CloudGateError, DomainTag, PendingApproval, PrivacyPolicy, TaintedContext, TrustTaint, SLUG,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -18,7 +18,7 @@ use crate::error::{McpError, McpResult};
 use crate::registry::{
     EffectClass, McpServerConfig, McpServerLocality, RegisteredTool, ToolDescriptor, ToolRegistry,
 };
-use crate::transport::{LocalMcpTransport, RemoteMcpTransport};
+use crate::transport::{digest, LocalMcpTransport, RemoteMcpTransport};
 
 /// How long an approval can be granted and executed, unless configured otherwise.
 pub const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(60 * 60);
@@ -50,6 +50,46 @@ pub enum McpInvokeOutcome {
 enum Transport {
     Local(Arc<dyn LocalMcpTransport>),
     Remote(Arc<dyn RemoteMcpTransport>),
+}
+
+impl Transport {
+    const fn locality(&self) -> McpServerLocality {
+        match self {
+            Self::Local(_) => McpServerLocality::LocalStdio,
+            Self::Remote(_) => McpServerLocality::RemoteCloud,
+        }
+    }
+}
+
+/// Everything about the tool and server a call is for, read at one moment. A server that is
+/// replaced while the call is processed therefore cannot mix with the old one.
+struct Target {
+    tool: RegisteredTool,
+    domain: DomainTag,
+    transport: Transport,
+}
+
+impl Target {
+    fn human_diff(&self, call: &McpToolCall) -> McpResult<String> {
+        call.human_diff(match self.transport.locality() {
+            McpServerLocality::LocalStdio => "this device",
+            McpServerLocality::RemoteCloud => "remote service",
+        })
+    }
+
+    /// Changes if the server is replaced by another one with the same id.
+    fn fingerprint(&self) -> String {
+        let transport = match &self.transport {
+            Transport::Local(transport) => transport.fingerprint(),
+            Transport::Remote(transport) => transport.fingerprint(),
+        };
+        digest([
+            self.tool.server_id.as_bytes(),
+            self.transport.locality().as_str().as_bytes(),
+            self.domain.as_str().as_bytes(),
+            transport.as_bytes(),
+        ])
+    }
 }
 
 /// A call that may be sent now. A remote one can only be built from a `CloudCleared` call.
@@ -140,7 +180,8 @@ impl McpHost {
         })
     }
 
-    /// Removes a server. Its open approvals can no longer be executed.
+    /// Removes a server. Its open approvals cannot be executed, unless exactly the same server is
+    /// registered again.
     pub fn remove_server(&self, server_id: &str) -> bool {
         self.inner.with_servers_mut(|servers| {
             servers.transports.remove(server_id);
@@ -173,6 +214,13 @@ impl McpHost {
             .with_servers(|servers| servers.registry.select_tools_for_turn(request, wanted))
     }
 
+    /// The text an approval for `call` must show. Whoever writes a `PendingApproval` without
+    /// [`Self::invoke`], such as a scheduled job, has to use it as `human_diff`, because
+    /// [`Self::execute_approved`] refuses any other.
+    pub fn approval_text(&self, call: &McpToolCall) -> McpResult<String> {
+        self.inner.resolve(call)?.human_diff(call)
+    }
+
     /// Runs a call that only reads, and queues everything else for approval.
     ///
     /// A `LowRiskLocal` call also runs directly if a person is waiting for it and nothing
@@ -187,11 +235,11 @@ impl McpHost {
         } else {
             call
         };
-        let (tool, transport) = self.inner.resolve(call.as_local_ref())?;
-        let runs_directly = match tool.effect {
+        let target = self.inner.resolve(call.as_local_ref())?;
+        let runs_directly = match target.tool.effect {
             EffectClass::ReadOnly => true,
             EffectClass::LowRiskLocal => {
-                matches!(transport, Transport::Local(_))
+                matches!(target.transport, Transport::Local(_))
                     && !call.is_background()
                     && call.trust() == TrustTaint::TrustedUser
             }
@@ -200,35 +248,35 @@ impl McpHost {
 
         if runs_directly {
             let taint = ApprovalProvenance::capture(&call);
-            let dispatch = self.inner.clear(call, transport, &gate, None).await?;
-            let output = self.inner.run(dispatch, &taint, None).await?;
+            let dispatch = match clear(call, &target, &gate) {
+                Ok(dispatch) => dispatch,
+                Err(err) => return Err(self.inner.blocked(&target, &taint, None, err).await),
+            };
+            let output = self.inner.run(dispatch, target, &taint, None).await?;
             return Ok(McpInvokeOutcome::Completed { output });
         }
 
-        if let Transport::Remote(_) = transport {
-            // Do not ask the user to approve what the policy forbids anyway. Missing consent is
-            // different: it can still be given when the approval is executed.
-            match self.inner.clear(call.clone(), transport, &gate, None).await {
-                Ok(_) | Err(McpError::CloudGate(CloudGateError::ConsentRequired { .. })) => {}
-                Err(err) => return Err(err),
+        // Do not ask the user to approve what the policy forbids anyway. Missing consent is
+        // different: it can still be given when the approval is executed.
+        match clear(call.clone(), &target, &gate) {
+            Ok(_) | Err(CloudGateError::ConsentRequired { .. }) => {}
+            Err(err) => {
+                let taint = ApprovalProvenance::capture(&call);
+                return Err(self.inner.blocked(&target, &taint, None, err).await);
             }
         }
-        self.queue(&call, &tool).await
+        self.queue(&call, &target).await
     }
 
     async fn queue(
         &self,
         call: &TaintedContext<McpToolCall>,
-        tool: &RegisteredTool,
+        target: &Target,
     ) -> McpResult<McpInvokeOutcome> {
         let request = call.as_local_ref();
-        let locality = self
-            .inner
-            .with_servers(|servers| servers.registry.locality(request.server_id()))
-            .ok_or(McpError::UnknownServer)?;
-        let destination = match locality {
-            McpServerLocality::LocalStdio => "this device",
-            McpServerLocality::RemoteCloud => "remote service",
+        let taint = ApprovalProvenance {
+            server_fingerprint: Some(target.fingerprint()),
+            ..ApprovalProvenance::capture(call)
         };
         let now = Utc::now();
         let expires_at = TimeDelta::from_std(self.approval_ttl)
@@ -240,22 +288,21 @@ impl McpHost {
             tool_name: request.tool_name().to_owned(),
             server_name: request.server_id().to_owned(),
             arguments_json: request.arguments_json().to_owned(),
-            human_diff: request.human_diff(destination)?,
+            human_diff: target.human_diff(request)?,
             status: ApprovalStatus::Pending,
             requested_at: now,
             decided_at: None,
             expires_at,
-            provenance: Some(ApprovalProvenance::capture(call)),
+            provenance: Some(taint.clone()),
         };
         self.inner.approvals.create_approval(&approval).await?;
         self.inner
             .record(
-                &approval.server_name,
-                &approval.tool_name,
-                &ApprovalProvenance::capture(call),
+                &target.tool,
+                &taint,
                 Some(approval.id),
                 "approval_required",
-                tool.effect.as_str(),
+                target.tool.effect.as_str(),
             )
             .await?;
         Ok(McpInvokeOutcome::ApprovalRequired {
@@ -270,7 +317,8 @@ impl McpHost {
     /// answer, it is unknown whether it acted, and a new approval is needed to try again. The
     /// call runs to its end even if the returned future is dropped.
     ///
-    /// Remote servers pass the privacy gate again, with the taint stored in the approval and the
+    /// Refuses an approval whose `human_diff` is not what the stored call says, or whose server
+    /// was replaced since. Calls to remote servers pass the privacy gate again, with the taint stored in the approval and the
     /// policy of now. If that fails, nothing was sent and the approval remains usable.
     pub async fn execute_approved(
         &self,
@@ -286,6 +334,7 @@ impl McpHost {
             .ok_or(McpError::ApprovalNotFound(approval_id))?;
         ensure_executable(&approval)?;
 
+        let is_bound = approval.provenance.is_some();
         // Written by something that does not know the origin of the arguments: assume the worst.
         let taint = approval.provenance.unwrap_or_else(|| ApprovalProvenance {
             domains: [].into(),
@@ -293,22 +342,43 @@ impl McpHost {
             is_background: true,
             force_local_only: true,
             thread_id: None,
+            server_fingerprint: None,
         });
-        let call = taint.restore(McpToolCall::from_stored(
+        let call = McpToolCall::from_stored(
             approval.server_name,
             approval.tool_name,
             approval.arguments_json,
-        )?);
-        let (_, transport) = self.inner.resolve(call.as_local_ref())?;
+        )?;
+        let target = self.inner.resolve(&call)?;
+        let is_same_server =
+            !is_bound || taint.server_fingerprint.as_ref() == Some(&target.fingerprint());
+        if !is_same_server || target.human_diff(&call)? != approval.human_diff {
+            self.inner
+                .record(
+                    &target.tool,
+                    &taint,
+                    Some(approval_id),
+                    "blocked",
+                    "approval_mismatch",
+                )
+                .await?;
+            return Err(McpError::ApprovalMismatch(approval_id));
+        }
         let gate = GateContext {
             policy,
             consent,
             is_unattended: false,
         };
-        let dispatch = self
-            .inner
-            .clear(call, transport, &gate, Some(approval_id))
-            .await?;
+        let dispatch = match clear(taint.restore(call), &target, &gate) {
+            Ok(dispatch) => dispatch,
+            Err(err) => {
+                let blocked = self
+                    .inner
+                    .blocked(&target, &taint, Some(approval_id), err)
+                    .await;
+                return Err(blocked);
+            }
+        };
 
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
@@ -325,7 +395,7 @@ impl McpHost {
                 ensure_executable(&current)?;
                 return Err(McpError::ApprovalExpired(approval_id));
             }
-            inner.run(dispatch, &taint, Some(approval_id)).await
+            inner.run(dispatch, target, &taint, Some(approval_id)).await
         })
         .await
         .map_err(|_| McpError::Internal("the tool call was aborted".to_owned()))?
@@ -346,6 +416,21 @@ fn ensure_executable(approval: &PendingApproval) -> McpResult<()> {
     Ok(())
 }
 
+/// Passes a call for a remote server through the privacy gate.
+fn clear(
+    call: TaintedContext<McpToolCall>,
+    target: &Target,
+    gate: &GateContext<'_>,
+) -> Result<Dispatch, CloudGateError> {
+    Ok(match &target.transport {
+        Transport::Local(transport) => Dispatch::Local(Arc::clone(transport), call),
+        Transport::Remote(transport) => Dispatch::Remote(
+            Arc::clone(transport),
+            call.try_into_cloud_payload(gate.policy, gate.consent)?,
+        ),
+    })
+}
+
 impl Inner {
     fn with_servers<T>(&self, f: impl FnOnce(&Servers) -> T) -> T {
         f(&self.servers.read().unwrap_or_else(PoisonError::into_inner))
@@ -355,51 +440,38 @@ impl Inner {
         f(&mut self.servers.write().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn resolve(&self, call: &McpToolCall) -> McpResult<(RegisteredTool, Transport)> {
+    fn resolve(&self, call: &McpToolCall) -> McpResult<Target> {
         self.with_servers(|servers| {
             let tool = servers.registry.tool(call.server_id(), call.tool_name())?;
-            let transport = servers
-                .transports
-                .get(call.server_id())
-                .ok_or(McpError::UnknownServer)?;
-            Ok((tool.clone(), transport.clone()))
+            let domain = servers.registry.domain(call.server_id());
+            let transport = servers.transports.get(call.server_id());
+            Ok(Target {
+                tool: tool.clone(),
+                domain: domain.ok_or(McpError::UnknownServer)?,
+                transport: transport.ok_or(McpError::UnknownServer)?.clone(),
+            })
         })
     }
 
-    /// Passes a call for a remote server through the privacy gate. Refusals are audited.
-    async fn clear(
+    /// Audits a call that the privacy gate has refused for good, and returns the error for it.
+    async fn blocked(
         &self,
-        call: TaintedContext<McpToolCall>,
-        transport: Transport,
-        gate: &GateContext<'_>,
+        target: &Target,
+        taint: &ApprovalProvenance,
         approval_id: Option<Uuid>,
-    ) -> McpResult<Dispatch> {
-        let transport = match transport {
-            Transport::Local(transport) => return Ok(Dispatch::Local(transport, call)),
-            Transport::Remote(transport) => transport,
+        err: CloudGateError,
+    ) -> McpError {
+        let reason = match &err {
+            CloudGateError::BlockedLocalOnly { .. } => "local_only",
+            CloudGateError::BlockedBackgroundPolicy => "background",
+            CloudGateError::ConsentRequired { .. } => "consent_required",
         };
-        let taint = ApprovalProvenance::capture(&call);
-        let server_id = call.as_local_ref().server_id().to_owned();
-        let tool_name = call.as_local_ref().tool_name().to_owned();
-        match call.try_into_cloud_payload(gate.policy, gate.consent) {
-            Ok(cleared) => Ok(Dispatch::Remote(transport, cleared)),
-            Err(err) => {
-                let reason = match &err {
-                    CloudGateError::BlockedLocalOnly { .. } => "local_only",
-                    CloudGateError::BlockedBackgroundPolicy => "background",
-                    CloudGateError::ConsentRequired { .. } => "consent_required",
-                };
-                self.record(
-                    &server_id,
-                    &tool_name,
-                    &taint,
-                    approval_id,
-                    "blocked",
-                    reason,
-                )
-                .await?;
-                Err(err.into())
-            }
+        match self
+            .record(&target.tool, taint, approval_id, "blocked", reason)
+            .await
+        {
+            Ok(()) => err.into(),
+            Err(store_err) => store_err,
         }
     }
 
@@ -407,25 +479,16 @@ impl Inner {
     async fn run(
         &self,
         dispatch: Dispatch,
+        target: Target,
         taint: &ApprovalProvenance,
         approval_id: Option<Uuid>,
     ) -> McpResult<TaintedContext<McpToolOutput>> {
-        let (call, locality) = match &dispatch {
-            Dispatch::Local(_, call) => (call.as_local_ref(), McpServerLocality::LocalStdio),
-            Dispatch::Remote(_, call) => (call.payload(), McpServerLocality::RemoteCloud),
-        };
-        let server_id = call.server_id().to_owned();
-        let tool_name = call.tool_name().to_owned();
-        let domain = self
-            .with_servers(|servers| servers.registry.domain(&server_id))
-            .ok_or(McpError::UnknownServer)?;
         self.record(
-            &server_id,
-            &tool_name,
+            &target.tool,
             taint,
             approval_id,
             "dispatched",
-            locality.as_str(),
+            target.transport.locality().as_str(),
         )
         .await?;
 
@@ -441,23 +504,22 @@ impl Inner {
             Err(_) => ("failed", "transport_error"),
         };
         if let Err(err) = self
-            .record(&server_id, &tool_name, taint, approval_id, outcome, detail)
+            .record(&target.tool, taint, approval_id, outcome, detail)
             .await
         {
             // The call has already run. Reporting it as failed would invite a second attempt.
-            tracing::error!(%err, server_id, "could not record the outcome of an MCP call");
+            tracing::error!(%err, server_id = target.tool.server_id, "could not record the outcome of an MCP call");
         }
 
         // The output may repeat the arguments, so it also inherits where they came from.
-        let mut output = TaintedContext::new(result?, domain, TrustTaint::UntrustedExternal);
+        let mut output = TaintedContext::new(result?, target.domain, TrustTaint::UntrustedExternal);
         output.merge_taint_from(&taint.restore(()));
         Ok(output)
     }
 
     async fn record(
         &self,
-        server_id: &str,
-        tool_name: &str,
+        tool: &RegisteredTool,
         taint: &ApprovalProvenance,
         approval_id: Option<Uuid>,
         outcome: &str,
@@ -471,8 +533,8 @@ impl Inner {
             trust: taint.trust,
             outcome: outcome.to_owned(),
             detail_json: json!({
-                "server_id": server_id,
-                "tool_name": tool_name,
+                "server_id": tool.server_id,
+                "tool_name": tool.name,
                 "approval_id": approval_id,
                 "background": taint.is_background,
                 "detail": detail,

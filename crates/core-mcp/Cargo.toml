@@ -16,6 +16,7 @@ process-wrap = { version = "9.1.1", default-features = false, features = ["job-o
 reqwest.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
