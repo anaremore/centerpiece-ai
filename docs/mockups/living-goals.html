@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Centerpiece UI Spec — Living Goals &amp; Proposals (#12d)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground, #f4f4f5);
+    background: var(--background, #09090b);
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 20px;
+  }
+  .card {
+    max-width: 720px;
+    margin: 0 auto;
+    background: var(--card, #18181b);
+    border: 1px solid var(--border, #27272a);
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+  }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .muted { opacity: 0.7; font-size: 12px; }
+  .mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    border: 1px solid var(--border, #27272a);
+    background: var(--secondary, #27272a);
+  }
+  .pill.accent { background: var(--accent-surface, rgba(59,130,246,0.14)); border-color: var(--accent, #3b82f6); }
+  .pill.ok { border-color: var(--success, #22c55e); }
+  .btn {
+    appearance: none;
+    background: var(--secondary, #27272a);
+    color: var(--foreground, #f4f4f5);
+    border: 1px solid var(--border, #3f3f46);
+    border-radius: var(--radius, 7px);
+    padding: 5px 10px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .btn.primary {
+    background: var(--primary, #3b82f6);
+    color: var(--primary-foreground, #fff);
+    border-color: var(--primary, #3b82f6);
+  }
+  .goal-list { display: flex; flex-direction: column; gap: 10px; }
+  .goal-row {
+    background: var(--secondary, #27272a);
+    border: 1px solid var(--border, #3f3f46);
+    border-radius: var(--radius, 8px);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .goal-row.proposal {
+    border-style: dashed;
+    border-color: var(--accent, #3b82f6);
+    background: var(--accent-surface, rgba(59,130,246,0.12));
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="between" style="margin-bottom:10px;">
+      <div>
+        <strong>Living Profile &amp; Active Goals</strong>
+        <div class="muted">Injected only on matching domains · Untrusted emails/webhooks can never propose goals</div>
+      </div>
+      <button class="btn primary">+ Add Goal</button>
+    </div>
+
+    <div class="goal-list">
+      <div class="goal-row proposal">
+        <div class="between">
+          <div class="row">
+            <span class="pill accent">Proposed from Chat</span>
+            <span class="pill">Finance</span>
+            <strong>Keep dining out under $400/mo</strong>
+          </div>
+          <div class="row">
+            <button class="btn primary">Approve</button>
+            <button class="btn">Dismiss</button>
+          </div>
+        </div>
+        <div class="muted">Observed across 3 direct chats this week · Will only load on Finance turns (never leaks to Public/Work)</div>
+      </div>
+
+      <div class="goal-row">
+        <div class="between">
+          <div class="row">
+            <span class="pill ok">Active</span>
+            <span class="pill">Health</span>
+            <strong>Run 3×/week before 8 AM</strong>
+          </div>
+          <span class="muted mono">priority: high</span>
+        </div>
+        <div class="muted">Last checked: Today · Used to flag late-evening meetings that conflict with morning runs</div>
+      </div>
+
+      <div class="goal-row">
+        <div class="between">
+          <div class="row">
+            <span class="pill ok">Active</span>
+            <span class="pill">Work</span>
+            <strong>Protect 2h deep-work blocks Tue/Thu mornings</strong>
+          </div>
+          <span class="muted mono">priority: med</span>
+        </div>
+        <div class="muted">Source: Explicit user preference · Byte-stable prompt prefix keeps local KV-cache warm</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
