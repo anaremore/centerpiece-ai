@@ -20,8 +20,10 @@ sqlcipher = ["core-store/sqlcipher"]
 anyhow.workspace = true
 axum.workspace = true
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+chrono.workspace = true
 clap.workspace = true
 core-api = { path = "../core-api" }
+core-audio = { path = "../core-audio" }
 core-connectors = { path = "../core-connectors" }
 core-mcp = { path = "../core-mcp" }
 core-router = { path = "../core-router" }

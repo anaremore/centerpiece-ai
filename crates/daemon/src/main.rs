@@ -10,7 +10,10 @@ use std::{future::Future, io::Read, process::ExitCode, sync::Arc, time::Duration
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
-use core_api::{AccessPolicy, AppState, DeviceService, PairingConfig, RelayClient};
+use core_api::{
+    AccessPolicy, AppState, AudioMemoService, DeviceService, PairingConfig, RelayClient,
+};
+use core_audio::{AudioPipelineConfig, LocalHttpAsrEngine};
 use core_connectors::{IngestSink, WebhookIngestEngine};
 use core_router::{
     CloudDispatcher, ModelRouter, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
@@ -23,7 +26,7 @@ use tracing::{info, level_filters::LevelFilter, warn};
 use tracing_subscriber::{filter::Targets, prelude::*};
 
 use background::Background;
-use config::{check_master_key, CloudCli, Config, Overrides};
+use config::{check_master_key, AudioSettings, CloudCli, Config, Overrides};
 
 #[derive(Parser)]
 #[command(name = DAEMON_NAME, about = TAGLINE, version)]
@@ -116,6 +119,14 @@ fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
     println!("  webhooks    {}", integrations.webhooks.len());
     println!("  folders     {}", integrations.drop_folders.len());
     println!("  MCP servers {}", integrations.mcp_servers.len());
+    let stt = match &config.audio {
+        Some(audio) => format!(
+            "configured ({}, model {})",
+            audio.asr.base_url, audio.asr.model
+        ),
+        None => "off".to_owned(),
+    };
+    println!("  audio STT   {stt}");
     Ok(())
 }
 
@@ -234,10 +245,24 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         cloud_model,
     )
     .with_webhooks(webhooks);
-    // No local ASR engine ships yet (ADR-006: weights are provisioned by the owner, never
-    // downloaded), so Lane-2 voice memos answer `503 audio_unavailable` until one is configured.
-    // Lane-1 dictation through the phone keyboard works regardless.
-    info!("voice memo transcription is off: no local speech-to-text engine is configured");
+    // Lane-2 voice memos need a local speech-to-text server that the owner runs (ADR-006: weights
+    // are provisioned by the owner, never downloaded). Without `[daemon.audio]` they answer
+    // `503 audio_unavailable`. Lane-1 dictation through the phone keyboard works regardless.
+    let state = match &config.audio {
+        Some(audio) => {
+            let service = audio_service(audio, &store)?;
+            info!(
+                endpoint = %audio.asr.base_url,
+                model = %audio.asr.model,
+                "voice memos are transcribed by the local speech-to-text server"
+            );
+            state.with_audio(service)
+        }
+        None => {
+            info!("voice memo transcription is off: [daemon.audio] is not configured");
+            state
+        }
+    };
     for server in &integrations.mcp_servers {
         server.register(state.mcp())?;
     }
@@ -266,6 +291,26 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     drop(relay);
     store.checkpoint_wal().await?;
     Ok(())
+}
+
+/// Voice memos through `EnergyVad` and the configured loopback speech-to-text server. Nothing is
+/// sent until a memo arrives.
+fn audio_service(
+    audio: &AudioSettings,
+    store: &Arc<SqliteStore>,
+) -> anyhow::Result<AudioMemoService> {
+    let asr = LocalHttpAsrEngine::new(&audio.asr).context("cannot start speech-to-text")?;
+    let pipeline = AudioPipelineConfig {
+        capture_ttl: chrono::Duration::hours(i64::from(audio.capture_ttl_hours)),
+        ..AudioPipelineConfig::default()
+    };
+    Ok(AudioMemoService::new(
+        pipeline,
+        audio.vad.clone(),
+        Arc::new(asr),
+        Arc::clone(store) as _,
+        None,
+    )?)
 }
 
 /// Only the project's own crates may log. HTTP and WebSocket libraries print headers and payloads at

@@ -256,10 +256,19 @@ export interface ConsentQuestion {
   cloud_model: string | null;
 }
 
+/** A tool call that waits in Pulse's Pending Approvals. */
+export interface ApprovalQuestion {
+  approval_id: string;
+  expires_at: string;
+  server_name: string;
+  tool_name: string;
+}
+
 export type ChatEvent =
   | { type: "start"; data: TurnStart }
   | { type: "delta"; data: { text: string } }
   | { type: "consent_required"; data: ConsentQuestion }
+  | { type: "approval_required"; data: ApprovalQuestion }
   | { type: "done"; data: { message_id: string } }
   | { type: "error"; data: { code: string; message: string } };
 
@@ -342,6 +351,47 @@ async function executeApproval(
   );
 }
 
+/** Same limit as the daemon's `MAX_AUDIO_MEMO_BYTES`. */
+export const MAX_VOICE_MEMO_BYTES = 2 * 1024 * 1024;
+
+export interface VoiceMemoResult {
+  decoded_duration_ms: number;
+  segments_transcribed: number;
+  asr_errors: number;
+  captures_persisted: number;
+  capture_ids: string[];
+  transcript: string;
+}
+
+/** Uploads a 16-bit PCM WAV memo to be transcribed by the daemon's local speech-to-text. */
+async function uploadVoiceMemo(file: File): Promise<VoiceMemoResult> {
+  if (file.size === 0) throw new ApiError("invalid_audio", "The file is empty.");
+  if (file.size > MAX_VOICE_MEMO_BYTES) {
+    throw new ApiError("too_large", "Voice memos can be at most 2 MiB (about a minute of WAV).");
+  }
+  const token = getToken();
+  const headers = new Headers({ "content-type": "audio/wav" });
+  if (token) headers.set("authorization", `Bearer ${token}`);
+  let response: Response;
+  try {
+    response = await fetch("/api/v1/audio/memo", { method: "POST", headers, body: file });
+  } catch {
+    throw new ApiError("unreachable", "The daemon is not answering. Check that it is running.");
+  }
+  if (response.status === 401) signOut(token);
+  if (!response.ok) {
+    const error = await response.json().then(
+      (payload) => payload?.error,
+      () => undefined,
+    );
+    throw new ApiError(
+      error?.code ?? "http",
+      error?.message ?? `The daemon answered with status ${response.status}.`,
+    );
+  }
+  return response.json();
+}
+
 async function json<T>(method: string, path: string, body?: unknown): Promise<T> {
   return (await send(method, path, body)).json();
 }
@@ -393,6 +443,7 @@ export const api = {
   pairPin: () => json<PinOffer>("POST", "/devices/pair/pin"),
   revoke: (id: string) => json<{ revoked: boolean }>("POST", `/devices/${id}/revoke`),
   revokeAll: () => json<{ revoked: number }>("POST", "/devices/revoke-all"),
+  uploadVoiceMemo,
 };
 
 /** Runs one chat turn. Aborting it stops the model; the daemon keeps what was written so far. */

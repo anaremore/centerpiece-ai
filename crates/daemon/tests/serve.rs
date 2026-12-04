@@ -81,3 +81,164 @@ async fn local_relay_makes_the_daemon_reachable_for_pairing() {
         .await
         .expect("the daemon waits in the offer's room");
 }
+
+/// Writes a config file with a master key path inside `dir` and `extra` appended to `[daemon]`.
+fn write_config(dir: &std::path::Path, extra: &str) -> PathBuf {
+    let config = dir.join("config.toml");
+    let key = dir.join("config").join("master.key");
+    let text = format!(
+        "[daemon]\nmaster_key_file = {:?}\n{extra}",
+        key.display().to_string()
+    );
+    std::fs::write(&config, text).expect("config");
+    config
+}
+
+fn check_config(config: &std::path::Path) -> std::process::Output {
+    Command::new(binary())
+        .arg("check-config")
+        .arg("--config")
+        .arg(config)
+        .output()
+        .expect("run check-config")
+}
+
+#[test]
+fn check_config_reports_and_validates_local_speech_to_text() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let off = check_config(&write_config(dir.path(), ""));
+    assert!(off.status.success(), "{off:?}");
+    let stdout = String::from_utf8_lossy(&off.stdout);
+    assert!(stdout.contains("audio STT   off"), "{stdout}");
+
+    let on = write_config(
+        dir.path(),
+        "[daemon.audio]\nstt_base_url = \"http://127.0.0.1:8080\"\nmodel = \"large-v3-turbo\"\n",
+    );
+    let on = check_config(&on);
+    assert!(on.status.success(), "{on:?}");
+    let stdout = String::from_utf8_lossy(&on.stdout);
+    assert!(
+        stdout.contains("audio STT   configured (http://127.0.0.1:8080, model large-v3-turbo)"),
+        "{stdout}"
+    );
+
+    for bad in [
+        "stt_base_url = \"http://192.168.1.20:8080\"",
+        "stt_base_url = \"https://stt.example\"",
+        "stt_base_url = \"http://127.0.0.1:8080\"\nvad_rms_threshold = 0.0",
+        "stt_base_url = \"http://127.0.0.1:8080\"\nunknown = 1",
+    ] {
+        let config = write_config(dir.path(), &format!("[daemon.audio]\n{bad}\n"));
+        let output = check_config(&config);
+        assert!(!output.status.success(), "{bad}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Unknown keys are reported by serde as "in `audio`", the rest as "in [daemon.audio]".
+        assert!(stderr.contains("audio"), "{bad}: {stderr}");
+    }
+}
+
+/// 16 kHz mono 16-bit WAV of `secs` seconds of a 330 Hz tone.
+fn wav_memo(secs: f32) -> Vec<u8> {
+    let frames = (secs * 16_000.0) as usize;
+    let data_len = (frames * 2) as u32;
+    let mut out = Vec::with_capacity(44 + frames * 2);
+    out.extend(b"RIFF");
+    out.extend((36 + data_len).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16_u32.to_le_bytes());
+    out.extend(1_u16.to_le_bytes());
+    out.extend(1_u16.to_le_bytes());
+    out.extend(16_000_u32.to_le_bytes());
+    out.extend(32_000_u32.to_le_bytes());
+    out.extend(2_u16.to_le_bytes());
+    out.extend(16_u16.to_le_bytes());
+    out.extend(b"data");
+    out.extend(data_len.to_le_bytes());
+    for i in 0..frames {
+        let t = i as f32 / 16_000.0;
+        let sample = ((2.0 * std::f32::consts::PI * 330.0 * t).sin() * 11_000.0) as i16;
+        out.extend(sample.to_le_bytes());
+    }
+    out
+}
+
+async fn post_memo(config: &std::path::Path, data: &std::path::Path) -> reqwest::Response {
+    let mut daemon = Command::new(binary())
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .arg("--config")
+        .arg(config)
+        .arg("--data-dir")
+        .arg(data)
+        .env(env_var_name("BOOTSTRAP_TOKEN"), TOKEN)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map(Running)
+        .expect("start the daemon");
+    let mut line = String::new();
+    BufReader::new(daemon.0.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("greeting");
+    let url = line.split_whitespace().find(|w| w.starts_with("http://"));
+    let url = url.unwrap_or_else(|| panic!("no address in {line:?}"));
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client")
+        .post(format!("{url}/api/v1/audio/memo"))
+        .bearer_auth(TOKEN)
+        .header("content-type", "audio/wav")
+        .body(wav_memo(2.0))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .expect("response");
+    drop(daemon);
+    response
+}
+
+#[tokio::test]
+async fn configured_speech_to_text_transcribes_voice_memos() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let stt_url = format!("http://{}", listener.local_addr().expect("address"));
+    let counter = Arc::clone(&hits);
+    let app = axum::Router::new().route(
+        "/v1/audio/transcriptions",
+        axum::routing::post(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { axum::Json(serde_json::json!({ "text": "pick up the dry cleaning" })) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_config(
+        dir.path(),
+        &format!("[daemon.audio]\nstt_base_url = {stt_url:?}\n"),
+    );
+    let response = post_memo(&config, &dir.path().join("data")).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    let result: serde_json::Value = response.json().await.expect("JSON");
+    assert_eq!(result["captures_persisted"], 1);
+    assert!(result["transcript"]
+        .as_str()
+        .expect("transcript")
+        .contains("dry cleaning"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Without [daemon.audio], memos stay off.
+    let other = tempfile::tempdir().expect("tempdir");
+    let config = write_config(other.path(), "");
+    let response = post_memo(&config, &other.path().join("data")).await;
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
