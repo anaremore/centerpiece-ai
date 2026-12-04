@@ -31,6 +31,9 @@ pub enum HeartbeatError {
 
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("invalid schedule: {0}")]
+    InvalidSchedule(String),
 }
 
 /// Convenience result alias for `core-heartbeat`.

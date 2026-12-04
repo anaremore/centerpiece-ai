@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use core_types::{
-    ApprovalStatus, AuditEvent, ChatMessage, ChatThread, DomainTag, HealthMetric,
+    ApprovalStatus, AuditEvent, ChatMessage, ChatThread, DomainTag, HealthMetric, JobRun,
     LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight, RawCapture,
-    TaskItem, TaskStatus, TrustTaint,
+    ScheduledJob, TaskItem, TaskStatus, TrustTaint,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -238,4 +238,40 @@ pub trait SecretVaultStore: Send + Sync {
     async fn get_secret(&self, key: &str) -> StoreResult<Option<Zeroizing<Vec<u8>>>>;
     async fn delete_secret(&self, key: &str) -> StoreResult<bool>;
     async fn list_secret_keys(&self) -> StoreResult<Vec<String>>;
+}
+
+#[async_trait]
+pub trait ScheduledJobStore: Send + Sync {
+    async fn upsert_scheduled_job(&self, job: &ScheduledJob) -> StoreResult<()>;
+    async fn get_scheduled_job(&self, id: Uuid) -> StoreResult<Option<ScheduledJob>>;
+    async fn list_scheduled_jobs(&self, enabled_only: bool) -> StoreResult<Vec<ScheduledJob>>;
+    async fn delete_scheduled_job(&self, id: Uuid) -> StoreResult<bool>;
+    /// Returns all enabled scheduled jobs whose `next_run_at` is `<= now`, ordered by `next_run_at ASC`.
+    async fn list_due_jobs(&self, now: DateTime<Utc>) -> StoreResult<Vec<ScheduledJob>>;
+    /// Returns only the IDs of enabled jobs whose `next_run_at <= now`, ordered by `next_run_at ASC`,
+    /// without decoding encrypted/JSON columns so one corrupt row never aborts healthy due jobs.
+    async fn list_due_job_ids(&self, now: DateTime<Utc>) -> StoreResult<Vec<Uuid>>;
+    /// Atomically claims a due slot by advancing `next_run_at` (and optionally disabling one-shot
+    /// jobs) only when `enabled = 1 AND next_run_at = expected_next_run_at`.
+    /// Never inserts, never re-enables, and never modifies safety or action columns.
+    async fn claim_scheduled_job_slot(
+        &self,
+        id: Uuid,
+        expected_next_run_at: DateTime<Utc>,
+        new_next_run_at: Option<DateTime<Utc>>,
+        disable_after_claim: bool,
+        updated_at: DateTime<Utc>,
+    ) -> StoreResult<bool>;
+    /// Updates only `last_run_at`, `last_outcome_enc`, and `updated_at` for an existing job.
+    /// Returns `Ok(false)` without inserting if the job was deleted mid-run.
+    async fn record_scheduled_job_outcome(
+        &self,
+        id: Uuid,
+        last_run_at: DateTime<Utc>,
+        last_outcome: &str,
+        updated_at: DateTime<Utc>,
+    ) -> StoreResult<bool>;
+    async fn record_job_run(&self, run: &JobRun) -> StoreResult<()>;
+    /// Returns recent `JobRun` records for `job_id`, newest first.
+    async fn list_job_runs(&self, job_id: Uuid, limit: usize) -> StoreResult<Vec<JobRun>>;
 }

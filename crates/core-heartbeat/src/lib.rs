@@ -15,6 +15,7 @@ pub mod engine;
 pub mod error;
 pub mod push;
 pub mod rules;
+pub mod scheduler;
 
 pub use consolidator::{
     deterministic_memory_id, deterministic_task_id, extract_action_phrases, ConsolidationReport,
@@ -27,4 +28,10 @@ pub use rules::{
     clamp_duration, safe_duration_from_i64, safe_duration_from_u64, HeartbeatRule,
     LowSleepRecoveryRule, OverdueTasksRule, RuleCandidate, RuleContext, RuleRegistry, RuleSpec,
     RuleTrigger, SpendingAnomalyRule, MAX_SAFE_SECONDS,
+};
+pub use scheduler::{
+    advance_next_run_after, compute_initial_next_run, next_wall_clock_after,
+    validate_misfire_policy, validate_timestamp, validate_trigger, JobExecutionContext,
+    JobExecutionOutput, JobExecutor, ProposedMutation, SchedulerEngine, SchedulerTickReport,
+    DEFAULT_RUN_TIMEOUT_SECS, MAX_CATCHUP_RUNS_HARD_CAP,
 };

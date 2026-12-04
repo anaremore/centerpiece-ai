@@ -93,5 +93,5 @@ File-based source of truth for active issues, risk tiers, and merge order.
 
 ## Upcoming Milestones
 - **Issue #4c (`v0.2`, Tier B):** Flagship PWA UI + 4-Piece Performance Spine (`apps/web`: warm neutral dark/light palette, `rAF` `StreamStore`, SWR/optimistic hooks, setup wizard, `<120 KiB` gzip budget).
-- **Issue #5c (`v0.2`, Tier B):** Local-First Recurring Scheduler (`core-heartbeat` + `core-store`: timezone/DST-safe interval/wall-clock/one-shot/idle `scheduled_jobs`, laptop sleep/wake misfire policies `coalesce_once | skip_if_stale | catch_up`, approval-only unattended actions).
+- **Issue #5c (`v0.2`, Tier B):** **MERGED** — Local-First Recurring Scheduler (`core-heartbeat` + `core-store` `MIGRATION_V2`: encrypted `scheduled_jobs` + `job_runs`, DST-safe wall-clock/interval/one-shot/idle triggers, laptop sleep/wake misfire policies `coalesce_once | skip_if_stale | catch_up`, claim-before-execute CAS, approval-only unattended mutations).
 - **Issue #6 (`v0.3`, Tier A/B):** Hub-of-Hubs Ingestion (`core-connectors`: Scoped Webhooks, Dropbox/iCloud/Obsidian-safe Local Drop-Folder Watcher, CalDAV/`.ics`, SimpleFIN, JMAP/IMAP) + Gated MCP Host (`core-mcp` via `rmcp`, `<=4` tools/turn + 1-Tap Approval Queue).

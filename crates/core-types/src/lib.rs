@@ -11,8 +11,10 @@ pub use brand::{
 pub use config::AppConfig;
 pub use models::{
     ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, HealthMetric, InsightSeverity,
-    LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight, RawCapture,
-    TaskItem, TaskStatus,
+    JobAction, JobRun, JobRunOutcome, JobStatus, LedgerTransaction, MemoryEntry, MisfirePolicy,
+    PairedDevice, ParseJobRunOutcomeError, PendingApproval, ProactiveInsight, RawCapture,
+    ScheduledJob, TaskItem, TaskStatus, TriggerSpec, MAX_SCHEDULER_YEAR,
+    MIN_SCHEDULER_INTERVAL_SECS, MIN_SCHEDULER_YEAR,
 };
 pub use privacy::{
     CloudCleared, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag, ParseDomainTagError,
