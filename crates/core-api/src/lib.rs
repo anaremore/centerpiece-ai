@@ -3,6 +3,9 @@
 //! Every request must carry a `Host` this daemon answers to, which defeats DNS rebinding. Every
 //! `/api/*` request must also be same-origin, and all but `/api/v1/health` and `/api/v1/brand` need
 //! the bearer token. See [`AccessPolicy`].
+//!
+//! Paired devices reach the same API through [`RelayClient`], authenticated by their end-to-end
+//! encrypted session instead. See [`rpc`].
 #![forbid(unsafe_code)]
 
 mod assets;
@@ -12,6 +15,8 @@ mod consent;
 mod devices;
 mod error;
 mod records;
+mod relay;
+pub mod rpc;
 
 use std::sync::Arc;
 
@@ -29,8 +34,9 @@ use tokio::sync::Mutex;
 pub use assets::CONTENT_SECURITY_POLICY;
 pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
 pub use consent::CONSENT_TTL_SECS;
-pub use devices::{routing_secret_key, DeviceService, DeviceServiceError, PairingConfig};
+pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
 pub use records::load_policy;
+pub use relay::RelayClient;
 
 use consent::ConsentStore;
 use error::ApiError;
@@ -72,9 +78,9 @@ impl AppState {
     }
 }
 
-/// Builds the complete application: API, access guards and web app.
-pub fn app(state: AppState) -> Router {
-    let private = Router::new()
+/// Endpoints for the user, wherever the request comes from. The caller adds the access control.
+fn user_routes() -> Router<AppState> {
+    Router::new()
         .route("/pulse", get(records::pulse))
         .route(
             "/threads",
@@ -97,10 +103,30 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/audit", get(records::list_audit))
         .route("/devices", get(devices::list))
-        .route("/devices/pair/qr", post(devices::pair_qr))
-        .route("/devices/pair/pin", post(devices::pair_pin))
         .route("/devices/:id/revoke", post(devices::revoke))
         .route("/devices/revoke-all", post(devices::revoke_all))
+}
+
+/// The API as paired devices see it, to be served only inside their encrypted sessions.
+///
+/// It has no web app and cannot start a pairing: otherwise a stolen phone could admit another device
+/// that stays connected after the phone itself is revoked.
+fn remote_app(state: AppState) -> Router {
+    let api = user_routes()
+        .route("/health", get(records::health))
+        .route("/brand", get(records::brand));
+    Router::new()
+        .nest("/api/v1", api)
+        .fallback(|| async { ApiError::not_found("endpoint") })
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(state)
+}
+
+/// Builds the complete application: API, access guards and web app.
+pub fn app(state: AppState) -> Router {
+    let private = user_routes()
+        .route("/devices/pair/qr", post(devices::pair_qr))
+        .route("/devices/pair/pin", post(devices::pair_pin))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
         .layer(middleware::from_fn_with_state(

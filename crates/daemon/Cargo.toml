@@ -37,4 +37,6 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+reqwest.workspace = true
 tempfile = "3.13"
+tokio-tungstenite = "0.24"

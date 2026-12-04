@@ -1,0 +1,871 @@
+//! Remote access end to end: the real application and relay client, a real `relayd`, and a headless
+//! device built on `core-e2ee`. Everything runs on `127.0.0.1`.
+
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use axum::{
+    extract::{ws::WebSocketUpgrade, Path, State},
+    http::header,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Router,
+};
+use chrono::{DateTime, Utc};
+use core_api::{
+    routing_secret_key,
+    rpc::{Frame, Kind, RequestHead, ResponseHead, MAX_CHUNK_LEN, MAX_CONCURRENT_REQUESTS},
+    AccessPolicy, AppState, DeviceService, PairingConfig, RelayClient,
+};
+use core_e2ee::{
+    ClientHandshake, Error, Event, Identity, ManualCode, PairedDaemon, QrInvite, RoomId, Session,
+};
+use core_router::{LocalProviderConfig, ModelRouter, RouterConfig};
+use core_store::{DeviceStore, MemoryStore, SecretVaultStore, SqliteStore, StoreKey};
+use core_types::{DomainTag, MemoryEntry, TrustTaint};
+use futures_util::{SinkExt, StreamExt};
+use rand::rngs::OsRng;
+use reqwest::{Method, StatusCode};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{self, Message},
+    MaybeTlsStream, WebSocketStream,
+};
+use uuid::Uuid;
+
+const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
+const PATIENCE: Duration = Duration::from_secs(10);
+const CUT_OFF_LIMIT: Duration = Duration::from_millis(100);
+/// The start of an hour.
+const START: i64 = 1_800_000_000;
+const HOUR: i64 = 3600;
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Shared by the daemon and the devices.
+#[derive(Clone)]
+struct Time(Arc<AtomicI64>);
+
+impl Time {
+    fn now(&self) -> u64 {
+        self.0.load(Ordering::SeqCst).try_into().expect("time")
+    }
+
+    fn advance(&self, secs: i64) {
+        self.0.fetch_add(secs, Ordering::SeqCst);
+    }
+}
+
+struct Daemon {
+    addr: SocketAddr,
+    http: reqwest::Client,
+    store: Arc<SqliteStore>,
+    relay_client: Option<RelayClient>,
+    time: Time,
+}
+
+impl Daemon {
+    async fn start(relay_url: &str) -> (Self, TempDir) {
+        let dir = TempDir::new().expect("tempdir");
+        let key = StoreKey::from_bytes([7; 32]);
+        let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
+        let time = Time(Arc::new(AtomicI64::new(START + 600)));
+        (Self::on_store(store, relay_url, time).await, dir)
+    }
+
+    async fn on_store(store: Arc<SqliteStore>, relay_url: &str, time: Time) -> Self {
+        let config = RouterConfig {
+            local: LocalProviderConfig {
+                base_url: mock_llm().await,
+                ..LocalProviderConfig::default()
+            },
+            ..RouterConfig::default()
+        };
+        let router = ModelRouter::new(
+            config,
+            Default::default(),
+            Arc::clone(&store) as _,
+            Arc::clone(&store) as _,
+        )
+        .expect("router");
+        let pairing = PairingConfig {
+            app_url: "https://app.example".to_owned(),
+            relay_url: Some(relay_url.to_owned()),
+        };
+        let clock = time.clone();
+        let clock = Arc::new(move || {
+            DateTime::<Utc>::from_timestamp(clock.0.load(Ordering::SeqCst), 0).expect("time")
+        });
+        let devices = DeviceService::load_with_clock(Arc::clone(&store), pairing, clock)
+            .await
+            .expect("devices");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let state = AppState::new(
+            Arc::clone(&store),
+            Arc::new(router),
+            Arc::new(devices),
+            AccessPolicy::new(TOKEN, addr).expect("token"),
+            None,
+        );
+        let relay_client = RelayClient::spawn(state.clone());
+        assert!(relay_client.is_some());
+        tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
+        let http = reqwest::Client::builder().no_proxy().build();
+        Self {
+            addr,
+            http: http.expect("client"),
+            store,
+            relay_client,
+            time,
+        }
+    }
+
+    /// Over loopback, like the local web app.
+    async fn local(&self, method: Method, path: &str) -> (StatusCode, Value) {
+        let response = self
+            .http
+            .request(method, format!("http://{}/api/v1/{path}", self.addr))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .expect("response");
+        let status = response.status();
+        (status, response.json().await.expect("JSON"))
+    }
+
+    async fn ok(&self, method: Method, path: &str) -> Value {
+        let (status, body) = self.local(method, path).await;
+        assert!(status.is_success(), "{path}: {status} {body}");
+        body
+    }
+
+    async fn qr_url(&self) -> String {
+        let offer = self.ok(Method::POST, "devices/pair/qr").await;
+        offer["url"].as_str().expect("url").to_owned()
+    }
+
+    async fn pin_code(&self) -> String {
+        let offer = self.ok(Method::POST, "devices/pair/pin").await;
+        offer["code"].as_str().expect("code").to_owned()
+    }
+
+    async fn pair(&self) -> (Phone, Remote) {
+        let mut phone = Phone::new(&self.time);
+        let remote = phone.pair_qr(&self.qr_url().await).await.expect("pairing");
+        (phone, remote)
+    }
+
+    /// The only device there is.
+    async fn device_id(&self) -> Uuid {
+        let devices = self.store.list_devices(true).await.expect("devices");
+        assert_eq!(devices.len(), 1);
+        devices[0].id
+    }
+
+    async fn stop(&mut self) {
+        let client = self.relay_client.take().expect("running");
+        client.shutdown().await;
+    }
+}
+
+async fn mock_llm() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let reply = || async {
+        let chunk = json!({ "choices": [{ "delta": { "content": "remote hello" } }] });
+        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        ([(header::CONTENT_TYPE, "text/event-stream")], sse)
+    };
+    let app = Router::new().route("/v1/chat/completions", post(reply));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+/// Joins the first of `rooms` that the daemon is waiting in. Retries for `patience`, as the daemon needs
+/// a moment to open rooms.
+async fn join(relay: &str, rooms: &[RoomId], patience: Duration) -> Option<(RoomId, Ws)> {
+    let deadline = Instant::now() + patience;
+    loop {
+        for room in rooms {
+            match connect_async(format!("{relay}/v1/room/{room}/client")).await {
+                Ok((ws, _)) => return Some((*room, ws)),
+                Err(tungstenite::Error::Http(_)) => {}
+                Err(err) => panic!("relay unreachable: {err}"),
+            }
+        }
+        if Instant::now() > deadline {
+            return None;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn receive(ws: &mut Ws) -> Option<Vec<u8>> {
+    let next = async {
+        loop {
+            match ws.next().await? {
+                Ok(Message::Binary(frame)) => return Some(frame),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    };
+    timeout(PATIENCE, next).await.expect("silence")
+}
+
+struct Phone {
+    identity: Identity,
+    paired: Option<PairedDaemon>,
+    relay: String,
+    time: Time,
+}
+
+impl Phone {
+    fn new(time: &Time) -> Self {
+        Self {
+            identity: Identity::generate(&mut OsRng),
+            paired: None,
+            relay: String::new(),
+            time: time.clone(),
+        }
+    }
+
+    async fn pair_qr(&mut self, url: &str) -> Option<Remote> {
+        let now = self.time.now();
+        let invite = QrInvite::parse(url, now).expect("invite");
+        self.relay = invite.relay_url().to_owned();
+        let (handshake, hello) =
+            ClientHandshake::pair_qr(&invite, now, &mut OsRng).expect("fresh invite");
+        let (_, ws) = join(&self.relay, &[*invite.room()], Duration::ZERO).await?;
+        self.handshake(ws, handshake, hello).await
+    }
+
+    async fn pair_pin(&mut self, relay: &str, typed: &str) -> Option<Remote> {
+        self.relay = relay.to_owned();
+        let code: ManualCode = typed.parse().expect("code");
+        let rooms = code.nameplate.rooms(self.time.now());
+        let (room, ws) = join(relay, &rooms, Duration::ZERO).await?;
+        let (handshake, hello) = ClientHandshake::pair_pin(&room, code.pin, &mut OsRng);
+        self.handshake(ws, handshake, hello).await
+    }
+
+    async fn reconnect(&mut self, patience: Duration) -> Option<Remote> {
+        let paired = self.paired.clone().expect("paired");
+        let rooms = paired.routing_secret.rooms(self.time.now());
+        let (room, ws) = join(&self.relay, &rooms, patience).await?;
+        let (handshake, hello) = ClientHandshake::reconnect(&paired, &room, &mut OsRng);
+        self.handshake(ws, handshake, hello).await
+    }
+
+    async fn handshake(
+        &mut self,
+        mut ws: Ws,
+        handshake: ClientHandshake,
+        hello: Vec<u8>,
+    ) -> Option<Remote> {
+        ws.send(Message::Binary(hello)).await.ok()?;
+        let reply = receive(&mut ws).await?;
+        let (handshake, finish) = handshake.respond(&reply, &self.identity).ok()?;
+        ws.send(Message::Binary(finish)).await.ok()?;
+        let accept = receive(&mut ws).await?;
+        let (session, paired) = handshake.finish(&accept, self.time.now()).expect("accept");
+        self.paired = paired.or(self.paired.take());
+        Some(Remote {
+            ws,
+            session,
+            time: self.time.clone(),
+            next_id: 0,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct Answer {
+    head: Option<ResponseHead>,
+    body: Vec<u8>,
+    chunks: usize,
+    end: Option<Kind>,
+}
+
+impl Answer {
+    fn status(&self) -> u16 {
+        assert_eq!(self.end, Some(Kind::End));
+        self.head.as_ref().expect("head").status
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("JSON")
+    }
+}
+
+/// An established connection of a device.
+struct Remote {
+    ws: Ws,
+    session: Session,
+    time: Time,
+    next_id: u32,
+}
+
+impl Remote {
+    async fn send(&mut self, message: &[u8]) {
+        let frame = self.session.seal(message, self.time.now()).expect("seal");
+        // A failure shows as the end of the connection when receiving.
+        let _ = self.ws.send(Message::Binary(frame)).await;
+    }
+
+    async fn begin(&mut self, method: &str, path: &str) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let head = RequestHead {
+            method: method.to_owned(),
+            path: path.to_owned(),
+        };
+        let head = serde_json::to_vec(&head).expect("JSON");
+        self.send(&Frame::new(Kind::Head, id, &head).encode()).await;
+        id
+    }
+
+    async fn start(&mut self, method: &str, path: &str, body: &[u8]) -> u32 {
+        let id = self.begin(method, path).await;
+        for chunk in body.chunks(MAX_CHUNK_LEN) {
+            self.send(&Frame::new(Kind::Body, id, chunk).encode()).await;
+        }
+        self.send(&Frame::new(Kind::End, id, &[]).encode()).await;
+        id
+    }
+
+    async fn event(&mut self) -> Result<Event, Error> {
+        match receive(&mut self.ws).await {
+            Some(frame) => self.session.open(&frame),
+            None => Err(self.session.on_transport_eof().expect_err("closed early")),
+        }
+    }
+
+    /// Collects answers until `count` of them have ended.
+    async fn answers(&mut self, count: usize) -> HashMap<u32, Answer> {
+        let mut answers = HashMap::<u32, Answer>::new();
+        while answers.values().filter(|a| a.end.is_some()).count() < count {
+            let Event::Data(message) = self.event().await.expect("frame") else {
+                panic!("closed early");
+            };
+            let Frame { kind, id, payload } = Frame::decode(&message).expect("frame");
+            let answer = answers.entry(id).or_default();
+            assert!(answer.end.is_none());
+            match kind {
+                Kind::Head => {
+                    assert!(answer.head.is_none());
+                    answer.head = Some(serde_json::from_slice(payload).expect("head"));
+                }
+                Kind::Body => {
+                    assert!(answer.head.is_some());
+                    answer.body.extend(payload);
+                    answer.chunks += 1;
+                }
+                Kind::End | Kind::Reset => answer.end = Some(kind),
+            }
+        }
+        answers
+    }
+
+    async fn request(&mut self, method: &str, path: &str, body: Value) -> Answer {
+        let body = match body {
+            Value::Null => Vec::new(),
+            body => body.to_string().into_bytes(),
+        };
+        let id = self.start(method, path, &body).await;
+        self.answers(1).await.remove(&id).expect("answer")
+    }
+
+    async fn get(&mut self, path: &str) -> Value {
+        let answer = self.request("GET", path, Value::Null).await;
+        assert_eq!(answer.status(), 200, "{path}");
+        answer.json()
+    }
+
+    /// Waits for the connection to end and returns how. Skips data that was on its way.
+    async fn ending(&mut self) -> Result<(), Error> {
+        loop {
+            match self.event().await {
+                Ok(Event::Data(_)) => {}
+                Ok(Event::Close) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn close_cleanly(mut self) {
+        let frame = self.session.close(self.time.now()).expect("close");
+        self.ws.send(Message::Binary(frame)).await.expect("send");
+        assert_eq!(self.event().await, Ok(Event::Close));
+        assert_eq!(receive(&mut self.ws).await, None);
+        assert_eq!(self.session.on_transport_eof(), Ok(()));
+    }
+}
+
+async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qr_pairing_then_requests_then_reconnect() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (mut daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let url = daemon.qr_url().await;
+    let mut phone = Phone::new(&daemon.time);
+    let mut remote = phone.pair_qr(&url).await.expect("pairing");
+
+    // Saved before the device was told, and listed for the user.
+    let id = daemon.device_id().await;
+    let key = routing_secret_key(id);
+    let secret = daemon.store.get_secret(&key).await.expect("vault");
+    let paired = phone.paired.as_ref().expect("paired");
+    assert_eq!(&secret.expect("secret")[..], paired.routing_secret.expose());
+    let listed = daemon.ok(Method::GET, "devices").await;
+    assert_eq!(listed["devices"][0]["id"], json!(id));
+    assert_eq!(listed["pairing"]["qr_open"], false);
+
+    let brand = remote.get("/api/v1/brand").await;
+    assert_eq!(brand, daemon.ok(Method::GET, "brand").await);
+    let task = json!({ "title": "From the phone" });
+    let created = remote.request("POST", "/api/v1/tasks", task).await;
+    assert_eq!(created.status(), 201);
+    let head = created.head.as_ref().expect("head");
+    assert_eq!(head.content_type.as_deref(), Some("application/json"));
+    let tasks = remote.get("/api/v1/tasks").await;
+    assert_eq!(tasks["tasks"][0]["id"], created.json()["id"]);
+    remote.close_cleanly().await;
+
+    // The offer is spent.
+    assert!(Phone::new(&daemon.time).pair_qr(&url).await.is_none());
+
+    let mut remote = phone.reconnect(PATIENCE).await.expect("reconnect");
+    assert_eq!(remote.get("/api/v1/tasks").await, tasks);
+
+    // A stop is announced, and the device is still known after the restart.
+    daemon.stop().await;
+    assert_eq!(remote.ending().await, Ok(()));
+    eventually("all rooms are left", || relay.open_rooms() == 0).await;
+    let store = Arc::clone(&daemon.store);
+    let restarted = Daemon::on_store(store, &relay.ws_url(), daemon.time.clone()).await;
+    let mut remote = phone.reconnect(PATIENCE).await.expect("after restart");
+    assert_eq!(remote.get("/api/v1/tasks").await, tasks);
+    assert_eq!(restarted.device_id().await, id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pin_pairing() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let code = daemon.pin_code().await;
+    assert_eq!(relay.open_rooms(), 2);
+    let mut phone = Phone::new(&daemon.time);
+    let mut remote = phone
+        .pair_pin(&relay.ws_url(), &code)
+        .await
+        .expect("pairing");
+    assert!(remote.get("/api/v1/brand").await.is_object());
+    remote.close_cleanly().await;
+    assert!(phone.reconnect(PATIENCE).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_pin_burns_the_code_and_closes_both_rooms() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let code = daemon.pin_code().await;
+    let (nameplate, pin) = code.split_once('-').expect("code");
+    let wrong = if pin == "123456" { "654321" } else { "123456" };
+    let mut phone = Phone::new(&daemon.time);
+    let guess = format!("{nameplate}-{wrong}");
+    assert!(phone.pair_pin(&relay.ws_url(), &guess).await.is_none());
+
+    eventually("both rooms are left", || relay.open_rooms() == 0).await;
+    assert!(phone.pair_pin(&relay.ws_url(), &code).await.is_none());
+    let listed = daemon.ok(Method::GET, "devices").await;
+    assert_eq!(listed["pairing"]["pin_open"], false);
+    assert_eq!(listed["devices"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_a_device_drops_its_live_session_at_once() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (mut phone, mut remote) = daemon.pair().await;
+    remote.get("/api/v1/brand").await;
+    let path = format!("devices/{}/revoke", daemon.device_id().await);
+
+    let started = Instant::now();
+    let (revoked, ending) = tokio::join!(daemon.ok(Method::POST, &path), async {
+        let ending = remote.ending().await;
+        (ending, started.elapsed())
+    });
+    let (ending, elapsed) = ending;
+    assert_eq!(revoked, json!({ "revoked": true }));
+    assert_eq!(ending, Err(Error::Truncated));
+    println!("session dropped {elapsed:?} after the request was sent");
+    assert!(elapsed < CUT_OFF_LIMIT, "{elapsed:?}");
+
+    eventually("its rooms are closed", || relay.open_rooms() == 0).await;
+    assert!(phone.reconnect(Duration::from_secs(2)).await.is_none());
+}
+
+/// The daemon is stuck in a write when the revocation comes, and the device never gets the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn revocation_reaches_a_session_whose_device_does_not_read() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (mut daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let total = 24 * 1024 * 1024;
+    fill_memory(&daemon.store, 24, total / 24).await;
+    let (_, mut remote) = daemon.pair().await;
+    remote.start("GET", "/api/v1/memory?limit=500", &[]).await;
+    assert!(matches!(remote.event().await, Ok(Event::Data(_))));
+    sleep(Duration::from_secs(1)).await;
+
+    let path = format!("devices/{}/revoke", daemon.device_id().await);
+    let started = Instant::now();
+    daemon.ok(Method::POST, &path).await;
+    // Stopping waits for sessions. One that is still stuck would hold it up for seconds.
+    daemon.stop().await;
+    assert!(started.elapsed() < CUT_OFF_LIMIT, "{:?}", started.elapsed());
+    let mut received = 0;
+    let ending = loop {
+        match remote.event().await {
+            Ok(Event::Data(data)) => received += data.len(),
+            Ok(Event::Close) => panic!("a revoked session was closed politely"),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(ending, Error::Truncated);
+    assert!(received < total, "{received} of {total}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_all_cancels_open_pairings_and_sessions() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (mut phone, mut remote) = daemon.pair().await;
+    let code = daemon.pin_code().await;
+    let url = daemon.qr_url().await;
+
+    // One more device is in the middle of pairing.
+    let invite = QrInvite::parse(&url, daemon.time.now()).expect("invite");
+    let (handshake, hello) =
+        ClientHandshake::pair_qr(&invite, daemon.time.now(), &mut OsRng).expect("fresh");
+    let room = [*invite.room()];
+    let (_, mut ws) = join(&relay.ws_url(), &room, PATIENCE).await.expect("room");
+    ws.send(Message::Binary(hello)).await.expect("send");
+    let reply = receive(&mut ws).await.expect("reply");
+
+    let started = Instant::now();
+    let revoked = daemon.ok(Method::POST, "devices/revoke-all").await;
+    assert_eq!(revoked, json!({ "revoked": 1 }));
+    assert_eq!(remote.ending().await, Err(Error::Truncated));
+    assert!(started.elapsed() < CUT_OFF_LIMIT, "{:?}", started.elapsed());
+
+    let late = Identity::generate(&mut OsRng);
+    let (_, finish) = handshake.respond(&reply, &late).expect("reply");
+    let _ = ws.send(Message::Binary(finish)).await;
+    assert_eq!(receive(&mut ws).await, None);
+
+    eventually("every room is closed", || relay.open_rooms() == 0).await;
+    let mut other = Phone::new(&daemon.time);
+    assert!(other.pair_qr(&url).await.is_none());
+    assert!(other.pair_pin(&relay.ws_url(), &code).await.is_none());
+    assert!(phone.reconnect(Duration::from_secs(2)).await.is_none());
+    daemon.device_id().await; // no second one
+
+    // Pairing anew still works.
+    assert!(other.pair_qr(&daemon.qr_url().await).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rooms_rotate_with_the_hour_and_sessions_survive_it() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (mut phone, pairing_session) = daemon.pair().await;
+    pairing_session.close_cleanly().await;
+    let secret = phone
+        .paired
+        .as_ref()
+        .expect("paired")
+        .routing_secret
+        .clone();
+    let first_room = secret.rooms(daemon.time.now())[0];
+    let mut remote = phone.reconnect(PATIENCE).await.expect("connect");
+
+    for _ in 0..2 {
+        daemon.time.advance(HOUR);
+        let room = secret.rooms(daemon.time.now())[0];
+        assert_ne!(room, first_room);
+        let joined = join(&relay.ws_url(), &[room], PATIENCE).await;
+        drop(joined.expect("the new hour's room is open"));
+        // Also makes both sides change keys.
+        remote.get("/api/v1/brand").await;
+    }
+    // The room of two hours ago is not reopened once its session is over.
+    remote.close_cleanly().await;
+    eventually("two rooms are left", || relay.open_rooms() == 2).await;
+    let old = join(&relay.ws_url(), &[first_room], Duration::from_secs(2)).await;
+    assert!(old.is_none());
+    assert!(phone.reconnect(PATIENCE).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_offers_leave_their_rooms() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    daemon.qr_url().await;
+    daemon.pin_code().await;
+    assert_eq!(relay.open_rooms(), 3);
+    daemon.time.advance(90);
+    eventually("the PIN rooms are closed", || relay.open_rooms() == 1).await;
+    daemon.time.advance(30);
+    eventually("the QR room is closed", || relay.open_rooms() == 0).await;
+}
+
+async fn fill_memory(store: &SqliteStore, entries: usize, len: usize) {
+    for n in 0..entries {
+        let entry = MemoryEntry {
+            id: Uuid::new_v4(),
+            title: format!("Memory {n}"),
+            content: "x".repeat(len),
+            domain: DomainTag::Notes,
+            trust: TrustTaint::TrustedUser,
+            source_refs: Vec::new(),
+            embedding: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.upsert_memory(&entry).await.expect("memory");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_parallel_and_streamed_answers() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (_, mut remote) = daemon.pair().await;
+
+    // Several chunks in each direction.
+    let content = "y".repeat(3 * MAX_CHUNK_LEN);
+    let memory = json!({ "title": "Long", "content": content });
+    let created = remote.request("POST", "/api/v1/memory", memory).await;
+    assert_eq!(created.status(), 201);
+    let list = remote
+        .request("GET", "/api/v1/memory?limit=500", Value::Null)
+        .await;
+    assert!(list.chunks >= 4, "{}", list.chunks);
+    assert_eq!(list.json()["memories"][0]["content"], json!(content));
+
+    let ids: HashSet<u32> = {
+        let mut ids = HashSet::new();
+        for n in 0..MAX_CONCURRENT_REQUESTS {
+            let path = if n % 2 == 0 { "memory" } else { "brand" };
+            ids.insert(remote.start("GET", &format!("/api/v1/{path}"), &[]).await);
+        }
+        ids
+    };
+    let answers = remote.answers(ids.len()).await;
+    assert_eq!(answers.keys().copied().collect::<HashSet<_>>(), ids);
+    assert!(answers.values().all(|answer| answer.status() == 200));
+
+    let thread = json!({ "title": "Chat" });
+    let thread = remote.request("POST", "/api/v1/threads", thread).await;
+    let turn = json!({ "thread_id": thread.json()["id"], "message": "hi" });
+    let chat = remote.request("POST", "/api/v1/chat", turn).await;
+    assert_eq!(chat.status(), 200);
+    let content_type = chat.head.as_ref().and_then(|h| h.content_type.as_deref());
+    assert_eq!(content_type, Some("text/event-stream"));
+    let text = String::from_utf8(chat.body).expect("text");
+    assert!(
+        text.contains("remote hello") && text.contains("event: done"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_requests_stay_within_the_api_and_its_limits() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (_, mut remote) = daemon.pair().await;
+
+    for (method, path, status) in [
+        ("GET", "/", 404),
+        ("GET", "/index.html", 404),
+        ("GET", "/api/v1/../../index.html", 404),
+        ("GET", "/api/v1/unknown", 404),
+        // New devices are admitted at the machine itself, not by other devices.
+        ("POST", "/api/v1/devices/pair/qr", 404),
+        ("POST", "/api/v1/devices/pair/pin", 404),
+        ("DELETE", "/api/v1/tasks", 405),
+        ("PUT", "/api/v1/tasks", 405),
+    ] {
+        let answer = remote.request(method, path, Value::Null).await;
+        assert_eq!(answer.status(), status, "{method} {path}");
+    }
+    assert_eq!(
+        daemon.ok(Method::GET, "devices").await["pairing"]["qr_open"],
+        false
+    );
+
+    // Refused as soon as it is too large; the rest of the body is skipped.
+    let huge = json!({ "title": "x", "content": "y".repeat(600 * 1024) });
+    let answer = remote.request("POST", "/api/v1/memory", huge).await;
+    assert_eq!(answer.status(), 413);
+
+    let head = Frame::new(Kind::Head, remote.next_id, b"{}").encode();
+    remote.next_id += 1;
+    remote.send(&head).await;
+    let refused = remote.answers(1).await;
+    assert_eq!(refused.values().next().expect("answer").status(), 400);
+
+    // Unfinished requests take up room until they are reset.
+    let mut unfinished = Vec::new();
+    for _ in 0..MAX_CONCURRENT_REQUESTS {
+        unfinished.push(remote.begin("POST", "/api/v1/tasks").await);
+    }
+    let answer = remote.request("GET", "/api/v1/brand", Value::Null).await;
+    assert_eq!(answer.status(), 429);
+    let reset = Frame::new(Kind::Reset, unfinished[0], &[]).encode();
+    remote.send(&reset).await;
+    remote.get("/api/v1/brand").await;
+    let tasks = daemon.ok(Method::GET, "tasks").await;
+    assert_eq!(tasks["tasks"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn breaking_the_rules_ends_the_session_but_not_the_pairing() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (mut phone, remote) = daemon.pair().await;
+    remote.close_cleanly().await;
+    let head = br#"{"method":"GET","path":"/api/v1/brand"}"#;
+    for violation in [
+        vec![9, 0, 0, 0, 1],
+        vec![],
+        // A body without a request, and a number that was used before.
+        Frame::new(Kind::Body, 7, b"x").encode(),
+        Frame::new(Kind::Head, 0, head).encode(),
+    ] {
+        let mut remote = phone.reconnect(PATIENCE).await.expect("connect");
+        remote.get("/api/v1/brand").await;
+        remote.send(&violation).await;
+        assert_eq!(
+            remote.ending().await,
+            Err(Error::Truncated),
+            "{violation:?}"
+        );
+    }
+    // Tampering, here by the relay.
+    let mut remote = phone.reconnect(PATIENCE).await.expect("connect");
+    let mut frame = remote.session.seal(head, daemon.time.now()).expect("seal");
+    *frame.last_mut().expect("tag") ^= 1;
+    remote.ws.send(Message::Binary(frame)).await.expect("send");
+    assert_eq!(remote.ending().await, Err(Error::Truncated));
+    assert!(phone.reconnect(PATIENCE).await.is_some());
+}
+
+/// Garbage from whoever else finds the room must not use up the offer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_qr_offer_survives_junk() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let url = daemon.qr_url().await;
+    let room = *QrInvite::parse(&url, daemon.time.now())
+        .expect("invite")
+        .room();
+    for _ in 0..3 {
+        let (_, mut ws) = join(&relay.ws_url(), &[room], PATIENCE)
+            .await
+            .expect("room");
+        ws.send(Message::Binary(vec![9; 1220])).await.expect("send");
+        assert_eq!(receive(&mut ws).await, None);
+    }
+    drop(
+        join(&relay.ws_url(), &[room], PATIENCE)
+            .await
+            .expect("reopened"),
+    );
+    let deadline = Instant::now() + PATIENCE;
+    let mut phone = Phone::new(&daemon.time);
+    while phone.pair_qr(&url).await.is_none() {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_reports_an_unreachable_relay() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("ws://{}", listener.local_addr().expect("address"));
+    drop(listener);
+    let (daemon, _dir) = Daemon::start(&url).await;
+    for path in ["devices/pair/qr", "devices/pair/pin"] {
+        let (status, body) = daemon.local(Method::POST, path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "relay_unavailable");
+    }
+    let pairing = &daemon.ok(Method::GET, "devices").await["pairing"];
+    assert_eq!(
+        (&pairing["qr_open"], &pairing["pin_open"]),
+        (&json!(false), &json!(false))
+    );
+}
+
+/// A relay on which the first room that is asked for belongs to another daemon.
+#[derive(Clone, Default)]
+struct BusyRelay(Arc<Mutex<Vec<String>>>);
+
+impl BusyRelay {
+    async fn spawn(&self) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ws://{}", listener.local_addr().expect("address"));
+        let app = Router::new()
+            .route("/v1/room/:room/daemon", get(Self::join))
+            .with_state(self.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    }
+
+    async fn join(
+        State(relay): State<Self>,
+        Path(room): Path<String>,
+        upgrade: WebSocketUpgrade,
+    ) -> Response {
+        let mut asked = relay.0.lock().expect("lock");
+        asked.push(room);
+        if asked.last() == asked.first() {
+            return axum::http::StatusCode::CONFLICT.into_response();
+        }
+        upgrade.on_upgrade(|mut ws| async move { while ws.recv().await.is_some() {} })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_occupied_nameplate_is_replaced_before_the_user_sees_it() {
+    let relay = BusyRelay::default();
+    let (daemon, _dir) = Daemon::start(&relay.spawn().await).await;
+    let code: ManualCode = daemon.pin_code().await.parse().expect("code");
+    let rooms = code.nameplate.rooms(daemon.time.now());
+    let asked = relay.0.lock().expect("lock").clone();
+    assert!(rooms.iter().all(|room| asked.contains(&room.to_string())));
+    assert!(rooms.iter().all(|room| asked[0] != room.to_string()));
+}
