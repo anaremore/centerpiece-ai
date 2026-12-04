@@ -184,6 +184,7 @@ impl fmt::Display for PrivacyPreset {
 
 /// User-configurable privacy policy map and global cloud budget / background guards.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrivacyPolicy {
     pub domain_policies: BTreeMap<DomainTag, DomainPolicy>,
     pub background_allow_cloud: bool,
@@ -719,7 +720,8 @@ impl<T> CloudCleared<T> {
 impl<T: HardPiiScrub> CloudCleared<T> {
     /// Removes hard secrets and PII from the payload just before it is sent.
     ///
-    /// The only way to change a payload after clearance, because it only takes data away.
+    /// The only way to change a payload after clearance, because it only takes data away. Repeating
+    /// it is harmless.
     pub fn scrub_hard_pii(&mut self) -> Vec<RedactionKind> {
         self.payload.scrub_hard_pii()
     }

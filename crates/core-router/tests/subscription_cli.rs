@@ -228,6 +228,27 @@ async fn secrets_are_scrubbed_before_the_cli_sees_them() {
 }
 
 #[tokio::test]
+async fn a_cli_called_without_the_router_gets_no_secrets_either() {
+    let key_body = "Zx9Qw3Er7Ty1Ui5Op2As8Df4Gh6Jk0LzXcVbNm12";
+    for provider in ALL_PROVIDERS {
+        let cli = FakeCli::new(provider, "reply");
+        let mut request = prepared(&format!("Use sk-proj-{key_body}"));
+        request.system_prompt = "Card 4111111111111111".to_owned();
+        let stream = cli
+            .dispatcher()
+            .dispatch(clear(request))
+            .await
+            .expect("start turn");
+        assert!(collect(stream).await.result.is_ok());
+
+        let record = cli.record().to_string();
+        assert!(record.contains("Use [REDACTED:API_KEY]"));
+        assert!(record.contains("Card [REDACTED:CARD_NUMBER]"));
+        assert!(!record.contains(key_body) && !record.contains("4111111111111111"));
+    }
+}
+
+#[tokio::test]
 async fn missing_cli_fails_before_the_turn_is_persisted() {
     let cli = FakeCli::new(Claude, "reply");
     let harness = Harness::new(&cli).await;

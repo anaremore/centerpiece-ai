@@ -10,15 +10,16 @@ use axum::routing::post;
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use core_router::{
-    Clock, CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalPriority,
-    LocalProviderConfig, ModelRouter, ResponseFormat, RetrievedContext, RouteRequest, RouteTarget,
+    dispatch_cloud_anthropic, dispatch_cloud_openai, Clock, CloudProviderConfig, CloudProviderKind,
+    LocalBackendKind, LocalPriority, LocalProviderConfig, ModelRouter, PreparedRequest,
+    PromptMessage, ResponseFormat, RetrievedContext, RouteRequest, RouteTarget,
     RouterConfig, RouterError, SelectedBackend, StreamChunk, ToolDefinition, MAX_LOCAL_TOOLS,
     MAX_SSE_LINE_BYTES, TRAILING_GUARDRAIL_INSTRUCTION,
 };
 use core_store::{AuditFilter, AuditStore, SqliteStore, StoreKey, StoreResult, ThreadStore};
 use core_types::{
-    ChatMessage, ChatThread, CloudConsentGrant, DomainPolicy, DomainTag, PrivacyPolicy,
-    PrivacyPreset, TrustTaint, APP_NAME, SLUG,
+    ChatMessage, ChatRole, ChatThread, CloudConsentGrant, DomainPolicy, DomainTag, PrivacyPolicy,
+    PrivacyPreset, TaintedContext, TrustTaint, APP_NAME, SLUG,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -1489,4 +1490,87 @@ async fn secrets_are_scrubbed_from_cloud_turns_and_kept_in_local_ones() {
         ));
         assert!(redactions.contains(&json!({"count": 1, "kinds": {"ssn": 1}})));
     }
+}
+
+fn unscrubbed_request() -> PreparedRequest {
+    let text = format!("Use sk-proj-{KEY_BODY}, card {CARD}");
+    PreparedRequest {
+        model: "m".to_owned(),
+        system_prompt: text.clone(),
+        messages: vec![PromptMessage {
+            role: ChatRole::User,
+            content: text.clone(),
+        }],
+        tools: vec![ToolDefinition {
+            name: "lookup".to_owned(),
+            description: text.clone(),
+            parameters: json!({"description": text}),
+        }],
+        response_format: ResponseFormat::JsonSchema {
+            name: format!("sk-proj-{KEY_BODY}"),
+            schema: json!({"description": text}),
+        },
+        temperature: None,
+        max_tokens: None,
+        priority: LocalPriority::Interactive,
+    }
+}
+
+#[tokio::test]
+async fn cloud_sinks_called_without_the_router_send_no_secrets_either() {
+    let client = reqwest::Client::new();
+    for kind in [
+        CloudProviderKind::OpenAiCompatible,
+        CloudProviderKind::Anthropic,
+    ] {
+        let cleared = TaintedContext::new(
+            unscrubbed_request(),
+            DomainTag::Public,
+            TrustTaint::TrustedUser,
+        )
+        .try_into_cloud_payload(&PrivacyPolicy::default(), None)
+        .expect("public data is cleared");
+        let mock = match kind {
+            CloudProviderKind::OpenAiCompatible => {
+                let (url, mock) = spawn_mock_openai_server(&["ok"]).await;
+                let config = CloudProviderConfig::new(kind, url, "m", "test-key");
+                let sent = dispatch_cloud_openai(&client, &config, cleared).await;
+                assert!(sent.is_ok());
+                mock
+            }
+            CloudProviderKind::Anthropic => {
+                let (url, mock) = spawn_mock_anthropic_server(&["ok"]).await;
+                let config = CloudProviderConfig::new(kind, url, "m", "test-key");
+                let sent = dispatch_cloud_anthropic(&client, &config, cleared).await;
+                assert!(sent.is_ok());
+                mock
+            }
+        };
+        let body = mock.captured_bodies.lock().await[0].to_string();
+        assert!(body.contains("Use [REDACTED:API_KEY], card [REDACTED:CARD_NUMBER]"));
+        assert!(!body.contains(KEY_BODY) && !body.contains(CARD), "{kind:?}");
+    }
+}
+
+#[test]
+fn debug_output_of_requests_hides_schemas_and_tool_details() {
+    let prepared = unscrubbed_request();
+    let mut req = RouteRequest::new(
+        Uuid::new_v4(),
+        "hi",
+        [DomainTag::Public],
+        TrustTaint::TrustedUser,
+    );
+    req.response_format = prepared.response_format.clone();
+    let tool = &prepared.tools[0];
+    for debug in [
+        format!("{req:?}"),
+        format!("{prepared:?}"),
+        format!("{:?}", prepared.response_format),
+        format!("{tool:?}"),
+    ] {
+        assert!(!debug.contains(KEY_BODY) && !debug.contains(CARD), "{debug}");
+    }
+    assert!(format!("{tool:?}").contains("lookup"));
+    assert_eq!(format!("{:?}", ResponseFormat::Text), "Text");
 }

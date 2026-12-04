@@ -86,7 +86,11 @@ impl TryFrom<AppConfigFile> for AppConfig {
                     "`preset = \"{preset}\"` contradicts the `privacy` section; remove one of them"
                 ));
             }
-            (Some(_), Some(privacy)) => privacy,
+            // Spells out domains that the file leaves out, so that saving writes a complete policy.
+            (Some(preset), Some(privacy)) => PrivacyPolicy {
+                monthly_cloud_budget_usd: privacy.monthly_cloud_budget_usd,
+                ..PrivacyPolicy::from_preset(preset)
+            },
         };
         Ok(Self {
             bind_addr: file.bind_addr,
@@ -134,6 +138,40 @@ mod tests {
 
             let saved = serde_json::to_value(&config).expect("serialize");
             assert_eq!(load(saved).expect("reload"), config);
+        }
+    }
+
+    #[test]
+    fn a_partial_policy_that_agrees_with_the_preset_is_completed() {
+        // Domains that are missing are `LocalOnly`, as in the preset.
+        let config = load(json!({
+            "preset": "strict_local",
+            "privacy": {
+                "domain_policies": {"public": "ask_before_cloud"},
+                "background_allow_cloud": false,
+                "monthly_cloud_budget_usd": 2.5,
+            },
+        }))
+        .expect("agrees with the preset");
+        let strict = PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal);
+        assert_eq!(config.privacy.domain_policies, strict.domain_policies);
+        assert_eq!(config.privacy.monthly_cloud_budget_usd, 2.5);
+        let saved = serde_json::to_value(&config).expect("serialize");
+        let saved = saved["privacy"]["domain_policies"]
+            .as_object()
+            .map(|d| d.len());
+        assert_eq!(saved, Some(DomainTag::ALL.len()));
+    }
+
+    #[test]
+    fn misplaced_or_mistyped_keys_in_the_privacy_section_are_refused() {
+        let privacy = serde_json::to_value(PrivacyPolicy::default()).expect("serialize");
+        assert!(load(json!({"privacy": privacy})).is_ok());
+        for key in ["preset", "backgrond_allow_cloud"] {
+            let mut privacy = privacy.clone();
+            privacy[key] = json!("strict_local");
+            let err = load(json!({"privacy": privacy})).expect_err(key);
+            assert!(err.to_string().contains(key), "{err}");
         }
     }
 

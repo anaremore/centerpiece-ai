@@ -11,7 +11,7 @@
 //!
 //! Known limits: secrets without a recognisable format (passwords, AWS *secret* keys, bare JWTs),
 //! secrets broken up by the writer (zero-width characters, line wraps, words instead of digits),
-//! and the second half of a PEM block whose `BEGIN` line is missing.
+//! SSNs without dashes that are not close behind a label, and the second half of a PEM block whose `BEGIN` line is missing.
 
 use std::fmt;
 
@@ -230,6 +230,12 @@ impl Segment {
     }
 }
 
+fn starts_with_ignore_case(bytes: &[u8], pos: usize, prefix: &[u8]) -> bool {
+    bytes
+        .get(pos..pos + prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
 /// Whether the byte before `pos` is the letter of a literal `\n`, `\r` or `\t`, as found in JSON
 /// or source code quoted inside a message.
 fn after_escaped_whitespace(bytes: &[u8], pos: usize) -> bool {
@@ -237,7 +243,7 @@ fn after_escaped_whitespace(bytes: &[u8], pos: usize) -> bool {
 }
 
 /// Whether a key may start at `pos`: not in the middle of a word, but right after `\n`, `%3D` or
-/// `"` is fine.
+/// a JSON escape such as `\u0022` is fine.
 fn is_key_start(bytes: &[u8], pos: usize) -> bool {
     let hex = |from: usize| bytes[from..pos].iter().all(u8::is_ascii_hexdigit);
     pos == 0
@@ -328,24 +334,43 @@ fn api_key_at(bytes: &[u8], pos: usize, run: &mut TokenRun) -> Option<usize> {
     Some(end)
 }
 
-/// Returns the range of the credential in `Bearer <credential>`, leaving the word itself alone.
+/// Returns the end of the decoration between `Bearer` and its credential, as in `"bearer": "..."`,
+/// `Bearer **...**`, `Bearer%20...` or JSON inside JSON. `None` if there is none.
+fn bearer_separators_end(bytes: &[u8], from: usize) -> Option<usize> {
+    const MAX_SEPARATORS: usize = 12;
+    let mut pos = from;
+    for _ in 0..MAX_SEPARATORS {
+        let rest = &bytes[pos..];
+        pos += match rest.first() {
+            Some(b':' | b'=' | b'"' | b'\'' | b'`' | b'\\' | b'*' | b'<') => 1,
+            Some(byte) if byte.is_ascii_whitespace() => 1,
+            Some(b'%') if rest.starts_with(b"%20") => 3,
+            Some(b'&') if rest.starts_with(b"&lt;") => 4,
+            _ => break,
+        };
+    }
+    (pos > from).then_some(pos)
+}
+
+/// Returns the range of the credential in `Bearer <credential>` or `bearer_token=<credential>`,
+/// leaving the words themselves alone.
 fn bearer_token_at(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     const WORD: &[u8] = b"bearer";
+    const SUFFIX: &[u8] = b"token";
     let after_word = pos + WORD.len();
     if !bytes.get(pos..after_word)?.eq_ignore_ascii_case(WORD) || !is_key_start(bytes, pos) {
         return None;
     }
-    // Also `"bearer": "<credential>"`.
-    let separators = bytes[after_word..]
-        .iter()
-        .take(8)
-        .take_while(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b'"' | b'\'' | b'`'))
-        .count();
-    if separators == 0 {
-        return None;
-    }
+    let joined = matches!(bytes.get(after_word), Some(b' ' | b'_' | b'-'));
+    let suffix_start = after_word + usize::from(joined);
+    let suffix_end = suffix_start + SUFFIX.len();
+    let start = bytes
+        .get(suffix_start..suffix_end)
+        .filter(|word| word.eq_ignore_ascii_case(SUFFIX))
+        .and_then(|_| bearer_separators_end(bytes, suffix_end))
+        // The credential itself may start with "token".
+        .or_else(|| bearer_separators_end(bytes, after_word))?;
 
-    let start = after_word + separators;
     let mut end = start;
     let mut segment = Segment::default();
     let mut looks_random = false;
@@ -400,17 +425,39 @@ fn private_key_marker_end(bytes: &[u8], pos: usize, opening: &[u8]) -> Option<us
     (is_private && bytes[label_end..].starts_with(b"-----")).then_some(label_end + 5)
 }
 
+/// Whether a tag that the router uses to separate prompt sections starts at `pos`, in any spelling
+/// that a model might still take for one.
+fn is_prompt_delimiter(bytes: &[u8], pos: usize) -> bool {
+    let skip_whitespace = |mut at: usize| {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        at
+    };
+    if bytes.get(pos) != Some(&b'<') {
+        return false;
+    }
+    let mut name = skip_whitespace(pos + 1);
+    if bytes.get(name) == Some(&b'/') {
+        name = skip_whitespace(name + 1);
+    }
+    [b"context_data", b"user_request"]
+        .iter()
+        .any(|tag| starts_with_ignore_case(bytes, name, *tag))
+}
+
 /// Returns the end of the private key block that starts at `pos`.
 ///
-/// A block never extends over a `<`. PEM has none, while the router separates context from
-/// different sources with tags, and text from one source must not be able to swallow them.
+/// A block never extends over a prompt delimiter: the router separates context from different
+/// sources with tags, and text from one source must not be able to swallow them. Other markup may
+/// be part of a key, as in `Comment: Name <mail>` or `<br>` at the end of each line.
 fn private_key_at(bytes: &[u8], pos: usize) -> Option<usize> {
     const BEGIN: &[u8] = b"-----BEGIN ";
     const END: &[u8] = b"-----END ";
 
     let body = private_key_marker_end(bytes, pos, BEGIN)?;
     let mut limit = body;
-    while limit < bytes.len() && bytes[limit] != b'<' {
+    while limit < bytes.len() && !is_prompt_delimiter(bytes, limit) {
         if bytes[limit] == b'-' {
             let rest = &bytes[limit..];
             if rest.starts_with(END) {
@@ -457,19 +504,24 @@ fn unterminated_key_end(bytes: &[u8], body: usize, limit: usize) -> Option<usize
             .count();
         let word = &bytes[pos..pos + word_len];
         let word_end = pos + word_len;
+        // `"..." +` in source code, `&gt;` in quoted mail and `<br/>` in web pages.
+        let name = word.strip_prefix(b"/").unwrap_or(word);
+        let name = name.strip_suffix(b"/").unwrap_or(name);
+        let is_decoration = [&b""[..], b"+", b"lt", b"gt", b"br", b"p", b"div"]
+            .iter()
+            .any(|markup| name.eq_ignore_ascii_case(markup));
+        if is_decoration {
+            pos = word_end;
+            continue;
+        }
         if word_len >= 40 || (word_len >= 20 && word.iter().any(u8::is_ascii_digit)) {
             key_end = Some(word_end);
         } else if key_end.is_some() {
-            // `"..." +` in source code and `&gt;` in quoted mail.
-            if !matches!(word, b"+" | b"gt") {
-                // The last line is shorter than the others.
-                if word.contains(&b'=')
-                    || bytes[word_end..limit].iter().all(u8::is_ascii_whitespace)
-                {
-                    key_end = Some(word_end);
-                }
-                break;
+            // The last line is shorter than the others.
+            if word.contains(&b'=') || bytes[word_end..limit].iter().all(u8::is_ascii_whitespace) {
+                key_end = Some(word_end);
             }
+            break;
         } else {
             header_words += 1;
             if header_words > MAX_HEADER_WORDS {
@@ -486,10 +538,32 @@ fn unterminated_key_end(bytes: &[u8], body: usize, limit: usize) -> Option<usize
 /// Number of digits from `pos`, counting up to 20.
 fn digit_run(bytes: &[u8], pos: usize) -> usize {
     let mut len = 0;
-    while len < 20 && bytes.get(pos + len).is_some_and(u8::is_ascii_digit) {
+    while len < 20 && pos + len < bytes.len() && bytes[pos + len].is_ascii_digit() {
         len += 1;
     }
     len
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Separator {
+    Space,
+    Dash,
+}
+
+/// Returns the separator between digit groups at `pos` and its length in bytes. Word processors
+/// and web pages replace the ASCII ones with no-break spaces, no-break hyphens and en dashes.
+fn separator_at(bytes: &[u8], pos: usize) -> Option<(Separator, usize)> {
+    match *bytes.get(pos)? {
+        b' ' => Some((Separator::Space, 1)),
+        b'-' => Some((Separator::Dash, 1)),
+        // U+00A0
+        0xC2 if bytes.get(pos + 1) == Some(&0xA0) => Some((Separator::Space, 2)),
+        // U+2010 to U+2013
+        0xE2 if matches!(bytes.get(pos + 1..pos + 3), Some([0x80, 0x90..=0x93])) => {
+            Some((Separator::Dash, 3))
+        }
+        _ => None,
+    }
 }
 
 fn number_at(bytes: &[u8], pos: usize) -> Option<(usize, usize, RedactionKind)> {
@@ -497,7 +571,7 @@ fn number_at(bytes: &[u8], pos: usize) -> Option<(usize, usize, RedactionKind)> 
         return None;
     }
     match digit_run(bytes, pos) {
-        3 => ssn_end(bytes, pos).map(|end| (pos, end, RedactionKind::Ssn)),
+        len @ (3 | 9) => ssn_end(bytes, pos, len).map(|end| (pos, end, RedactionKind::Ssn)),
         len @ (4 | 13..=19) => {
             card_end(bytes, pos, len).map(|end| (pos, end, RedactionKind::CardNumber))
         }
@@ -505,43 +579,132 @@ fn number_at(bytes: &[u8], pos: usize) -> Option<(usize, usize, RedactionKind)> 
     }
 }
 
-/// Returns the end of the SSN at `pos`: `XXX-XX-XXXX` with numbers that the SSA can have issued.
+/// How a number is introduced by `SSN` or `social security`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SsnLabel {
+    /// Only punctuation in between, as in `SSN-123-45-6789`.
+    Adjacent,
+    /// Words in between, as in `social security number is 123456789`.
+    Nearby,
+}
+
+/// Looks for a label in the few bytes before `pos`, up to the previous number.
+fn ssn_label_before(bytes: &[u8], pos: usize) -> Option<SsnLabel> {
+    const MAX_DISTANCE: usize = 48;
+    const PLACEHOLDER: &[u8] = b"[REDACTED:";
+
+    let mut start = pos;
+    while start > pos.saturating_sub(MAX_DISTANCE) && !bytes[start - 1].is_ascii_digit() {
+        start -= 1;
+        // The label before a placeholder belonged to the number that was there, and the one in
+        // `[REDACTED:SSN]` is ours. Otherwise scrubbing twice would remove unrelated numbers.
+        if bytes[start..].starts_with(PLACEHOLDER) || bytes[..start].ends_with(PLACEHOLDER) {
+            return None;
+        }
+        if let Some(end) = ssn_label_end(bytes, start).filter(|end| *end <= pos) {
+            let has_words = bytes[end..pos].iter().any(u8::is_ascii_alphabetic);
+            return Some(if has_words {
+                SsnLabel::Nearby
+            } else {
+                SsnLabel::Adjacent
+            });
+        }
+    }
+    None
+}
+
+/// Returns the end of the label that starts at `pos`. Not in the middle of a word ("className"),
+/// but `employeeSSN` and `ssnNumber` count.
+fn ssn_label_end(bytes: &[u8], pos: usize) -> Option<usize> {
+    if !matches!(bytes[pos], b's' | b'S') {
+        return None;
+    }
+    let starts_word = pos == 0
+        || !bytes[pos - 1].is_ascii_alphabetic()
+        || (bytes[pos - 1].is_ascii_lowercase() && bytes[pos] == b'S')
+        || after_escaped_whitespace(bytes, pos);
+    if !starts_word {
+        return None;
+    }
+    if starts_with_ignore_case(bytes, pos, b"ssn") {
+        let mut end = pos + 3;
+        if matches!(bytes.get(end), Some(b's' | b'S')) {
+            end += 1;
+        }
+        let ends_word = match bytes.get(end) {
+            Some(next) if next.is_ascii_uppercase() => bytes[end - 1].is_ascii_lowercase(),
+            Some(next) => !next.is_ascii_lowercase(),
+            None => true,
+        };
+        return ends_word.then_some(end);
+    }
+    if starts_with_ignore_case(bytes, pos, b"social") {
+        let mut second = pos + 6;
+        if let Some((_, len)) = separator_at(bytes, second) {
+            second += len;
+        } else if matches!(bytes.get(second), Some(b'_' | b'\n')) {
+            second += 1;
+        }
+        return starts_with_ignore_case(bytes, second, b"security").then_some(second + 8);
+    }
+    None
+}
+
+/// Returns the end of the SSN at `pos`, whose first `run` bytes are digits. Only numbers that the
+/// SSA can have issued count.
 ///
-/// There is no checksum, so anything that looks like part of a longer identifier is left alone.
-fn ssn_end(bytes: &[u8], pos: usize) -> Option<usize> {
-    let end = pos + 11;
-    let ssn = bytes.get(pos..end)?;
-    let well_formed = ssn[3] == b'-'
-        && ssn[6] == b'-'
-        && digit_run(bytes, pos + 4) == 2
-        && digit_run(bytes, pos + 7) == 4;
-    if !well_formed
-        || matches!(&ssn[..3], b"000" | b"666")
-        || ssn[0] == b'9'
-        || &ssn[4..6] == b"00"
-        || &ssn[7..] == b"0000"
+/// There is no checksum, so `XXX-XX-XXXX` is left alone if it looks like part of a longer
+/// identifier, and `XXX XX XXXX` and `XXXXXXXXX` only count after a label.
+fn ssn_end(bytes: &[u8], pos: usize, run: usize) -> Option<usize> {
+    let (group, serial, dashed) = if run == 9 {
+        (pos + 3, pos + 5, false)
+    } else {
+        let (first, first_len) = separator_at(bytes, pos + 3)?;
+        let group = pos + 3 + first_len;
+        if digit_run(bytes, group) != 2 {
+            return None;
+        }
+        let (second, second_len) = separator_at(bytes, group + 2)?;
+        let serial = group + 2 + second_len;
+        if first != second || digit_run(bytes, serial) != 4 {
+            return None;
+        }
+        (group, serial, first == Separator::Dash)
+    };
+    let end = serial + 4;
+    if matches!(&bytes[pos..pos + 3], b"000" | b"666")
+        || bytes[pos] == b'9'
+        || &bytes[group..group + 2] == b"00"
+        || &bytes[serial..end] == b"0000"
     {
         return None;
     }
 
-    let before = |back: usize| pos.checked_sub(back).map(|at| bytes[at]);
-    let starts_here = after_escaped_whitespace(bytes, pos)
-        || match before(1) {
-            Some(b'_' | b'+') => false,
-            Some(b'-') => !before(2).is_some_and(|b| b.is_ascii_alphanumeric()),
-            Some(b'.') => !before(2).is_some_and(|b| b.is_ascii_digit()),
-            Some(byte) => !byte.is_ascii_alphanumeric(),
-            None => true,
-        };
     let after = bytes.get(end + 1);
     let ends_here = match bytes.get(end) {
-        Some(b'_') => false,
         Some(b'-') => !after.is_some_and(u8::is_ascii_alphanumeric),
         Some(b'.') => !after.is_some_and(u8::is_ascii_digit),
         Some(byte) => !byte.is_ascii_alphanumeric(),
         None => true,
     };
-    (starts_here && ends_here).then_some(end)
+    if !ends_here {
+        return None;
+    }
+    let label = ssn_label_before(bytes, pos);
+    if !dashed && label.is_none() {
+        return None;
+    }
+    let before = |back: usize| pos.checked_sub(back).map(|at| bytes[at]);
+    let starts_here = label == Some(SsnLabel::Adjacent)
+        || after_escaped_whitespace(bytes, pos)
+        || match before(1) {
+            Some(b'+') => false,
+            Some(b'-') => !before(2).is_some_and(|b| b.is_ascii_alphanumeric()),
+            Some(b'.') => !before(2).is_some_and(|b| b.is_ascii_digit()),
+            Some(byte) => !byte.is_ascii_alphanumeric(),
+            None => true,
+        };
+    starts_here.then_some(end)
 }
 
 /// Returns the end of the payment card number at `pos`, whose first `run` bytes are digits.
@@ -562,13 +725,10 @@ fn card_end(bytes: &[u8], pos: usize, run: usize) -> Option<usize> {
         for (digit, byte) in digits.iter_mut().zip(&bytes[pos..pos + run]) {
             *digit = byte - b'0';
         }
-        return is_card(bytes, pos + run, &digits[..run]).then_some(pos + run);
+        return is_card(bytes, pos + run, &digits[..run], false).then_some(pos + run);
     }
 
-    let separator = *bytes.get(pos + run)?;
-    if !matches!(separator, b' ' | b'-') {
-        return None;
-    }
+    let (separator, _) = separator_at(bytes, pos + run)?;
     // Read the groups as printed on cards (4-4-4-4, 4-4-4-4-3, 4-4-4-3 and 4-6-5) and remember the
     // longest number that is valid.
     let mut digits = [0_u8; 19];
@@ -577,17 +737,17 @@ fn card_end(bytes: &[u8], pos: usize, run: usize) -> Option<usize> {
     let mut card = None;
     for group in 0..5 {
         if group > 0 {
-            if bytes.get(end) != Some(&separator) {
-                break;
+            match separator_at(bytes, end) {
+                Some((found, len)) if found == separator => end += len,
+                _ => break,
             }
-            end += 1;
         }
         let start = len;
-        while let Some(byte) = bytes.get(end).filter(|b| b.is_ascii_digit()) {
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
             if len == digits.len() {
                 return card;
             }
-            digits[len] = byte - b'0';
+            digits[len] = bytes[end] - b'0';
             len += 1;
             end += 1;
         }
@@ -600,7 +760,8 @@ fn card_end(bytes: &[u8], pos: usize, run: usize) -> Option<usize> {
             (4, 3) if len == 19 => true,
             _ => break,
         };
-        if complete && is_card(bytes, end, &digits[..len]) {
+        let in_dashed_fours = separator == Separator::Dash && len == 16;
+        if complete && is_card(bytes, end, &digits[..len], in_dashed_fours) {
             card = Some(end);
         }
     }
@@ -608,21 +769,57 @@ fn card_end(bytes: &[u8], pos: usize, run: usize) -> Option<usize> {
 }
 
 /// Whether `digits`, which end at `end`, are a valid card number and not part of a longer number.
-fn is_card(bytes: &[u8], end: usize, digits: &[u8]) -> bool {
+fn is_card(bytes: &[u8], end: usize, digits: &[u8], in_dashed_fours: bool) -> bool {
+    let continues = bytes.get(end + 1).is_some_and(u8::is_ascii_digit);
     let ends_here = match bytes.get(end) {
-        Some(b'-' | b'.' | b'_') => !bytes.get(end + 1).is_some_and(u8::is_ascii_digit),
+        Some(b'-') if continues => has_card_suffix(bytes, end, in_dashed_fours),
+        Some(b'.' | b'_') => !continues,
         Some(byte) => !byte.is_ascii_alphanumeric(),
         None => true,
     };
     ends_here && has_card_issuer(digits) && passes_luhn(digits)
 }
 
+/// Whether the `-` at `pos` is followed by a security code (`-123`, `-1234`), an expiry date
+/// (`-12/27`, `-1227`) or both, and nothing else that belongs to the number.
+///
+/// After `1234-1234-1234-1234`, four more digits are a fifth group of a longer identifier.
+fn has_card_suffix(bytes: &[u8], mut pos: usize, in_dashed_fours: bool) -> bool {
+    for _ in 0..2 {
+        let start = pos + 1;
+        let end = match digit_run(bytes, start) {
+            3 => start + 3,
+            4 if !in_dashed_fours => start + 4,
+            2 if bytes.get(start + 2) == Some(&b'/') => {
+                let is_month = matches!(
+                    (bytes[start], bytes[start + 1]),
+                    (b'0', b'1'..=b'9') | (b'1', b'0'..=b'2')
+                );
+                let year = digit_run(bytes, start + 3);
+                if !is_month || !matches!(year, 2 | 4) {
+                    return false;
+                }
+                start + 3 + year
+            }
+            _ => return false,
+        };
+        let continues = bytes.get(end + 1).is_some_and(u8::is_ascii_digit);
+        match bytes.get(end) {
+            Some(b'-') if continues => pos = end,
+            Some(b'.' | b'_') if continues => return false,
+            Some(byte) => return !byte.is_ascii_alphanumeric(),
+            None => return true,
+        }
+    }
+    false
+}
+
 /// Whether the leading digits and the length belong to Visa, Mastercard, Amex or Discover.
 fn has_card_issuer(digits: &[u8]) -> bool {
-    let prefix = digits
-        .iter()
-        .take(4)
-        .fold(0_u16, |number, digit| number * 10 + u16::from(*digit));
+    let [a, b, c, d, ..] = *digits else {
+        return false;
+    };
+    let prefix = u16::from(a) * 1000 + u16::from(b) * 100 + u16::from(c) * 10 + u16::from(d);
     match prefix {
         4000..=4999 => matches!(digits.len(), 13 | 16 | 19),
         5100..=5599 | 2221..=2720 => digits.len() == 16,
@@ -633,11 +830,18 @@ fn has_card_issuer(digits: &[u8]) -> bool {
 }
 
 fn passes_luhn(digits: &[u8]) -> bool {
-    let mut sum = 0_u32;
+    const DOUBLED: [u8; 10] = [0, 2, 4, 6, 8, 1, 3, 5, 7, 9];
+    let mut sum = 0_u8; // At most 19 * 9.
+    let mut index = digits.len();
     let mut doubled = false;
-    for &digit in digits.iter().rev() {
-        let value = u32::from(digit) << u32::from(doubled);
-        sum += if value > 9 { value - 9 } else { value };
+    while index > 0 {
+        index -= 1;
+        let digit = digits[index];
+        sum += if doubled {
+            DOUBLED[usize::from(digit)]
+        } else {
+            digit
+        };
         doubled = !doubled;
     }
     sum.is_multiple_of(10)
@@ -971,6 +1175,195 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn assert_scrubbed(text: &str, expected: &str) {
+        let once = scrub_hard_pii(text).scrubbed;
+        assert_eq!(once, expected);
+        // Cloud sinks scrub again what the router has scrubbed already.
+        assert_eq!(scrub_hard_pii(&once).scrubbed, expected);
+    }
+
+    #[test]
+    fn private_keys_with_markup_are_redacted() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCMIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+        let (begin, end) = (
+            marker("BEGIN", "PGP PRIVATE KEY BLOCK"),
+            marker("END", "PGP PRIVATE KEY BLOCK"),
+        );
+        let headers = "Version: GnuPG v2\nComment: Alice Lovelace <alice@example.com>";
+        let pgp = format!("{begin}\n{headers}\n\n{body}\n{body}\n=aB3d\n{end}");
+        assert_redacted(&pgp, PrivateKey);
+
+        let (begin, end) = (
+            marker("BEGIN", "RSA PRIVATE KEY"),
+            marker("END", "RSA PRIVATE KEY"),
+        );
+        for br in ["<br>", "<br/>", "<BR />\n", "&lt;br&gt;", "</div><div>"] {
+            let html = format!("{begin}{br}{body}{br}{body}{br}");
+            assert_redacted(&format!("{html}{end}"), PrivateKey);
+            // Truncated.
+            let scrubbed = scrub_hard_pii(&html).scrubbed;
+            assert!(!scrubbed.contains("MIIE"), "{br}: {scrubbed}");
+        }
+
+        // The router's own tags still end a block, however they are spelled.
+        for tag in [
+            "<context_data domain=\"notes\">",
+            "</context_data>",
+            "<user_request>",
+            "< / USER_REQUEST >",
+        ] {
+            assert_scrubbed(
+                &format!("{begin}<br>{body}\n{tag}\n{end}"),
+                &format!("[REDACTED:PRIVATE_KEY]\n{tag}\n{end}"),
+            );
+        }
+    }
+
+    #[test]
+    fn labelled_ssns_are_redacted_in_any_format() {
+        for (before, after) in [
+            ("SSN: ", ""),
+            ("ssn ", "."),
+            ("SSN#", ", born 1980"),
+            ("\"ssn\":\"", "\"}"),
+            ("{\"ssn\":", "}"),
+            ("employeeSSN=", "&x=1"),
+            ("My social security number is ", "."),
+            ("Social Security No. ", "\nnext"),
+            ("social_security_number: ", ""),
+            ("socialSecurityNumber: ", ""),
+            ("line\\nssn: ", "\\n"),
+        ] {
+            for ssn in [
+                "123 45 6789",
+                "123456789",
+                "123-45-6789",
+                "123\u{a0}45\u{a0}6789",
+            ] {
+                assert_scrubbed(
+                    &format!("{before}{ssn}{after}"),
+                    &format!("{before}[REDACTED:SSN]{after}"),
+                );
+            }
+        }
+        for text in [
+            "123 45 6789",
+            "123456789",
+            "order 123456789",
+            "className 123456789",
+            "classnames: 123 45 6789",
+            "missn 123456789",
+            // Impossible numbers stay, labelled or not.
+            "SSN: 000456789",
+            "SSN: 987 65 4321",
+            "SSN: 123450000",
+            "SSN: 1234567890",
+            "SSN: 12345678",
+            // Too far away, or the label belongs to another number.
+            "The SSN is stored in the vault, as everyone in the team knows. Order 123456789",
+            "SSN 12, order 123456789",
+        ] {
+            assert_untouched(text);
+        }
+        assert_scrubbed(
+            "SSN 123-45-6789 order 234567890",
+            "SSN [REDACTED:SSN] order 234567890",
+        );
+    }
+
+    #[test]
+    fn ssns_in_file_names_and_with_typographic_dashes_are_redacted() {
+        for (text, expected) in [
+            ("w2_123-45-6789.pdf", "w2_[REDACTED:SSN].pdf"),
+            ("w2_123-45-6789_2025.pdf", "w2_[REDACTED:SSN]_2025.pdf"),
+            ("SSN-123-45-6789", "SSN-[REDACTED:SSN]"),
+            ("SSN_123-45-6789", "SSN_[REDACTED:SSN]"),
+            ("SSN123-45-6789", "SSN[REDACTED:SSN]"),
+            ("is 123\u{2013}45\u{2013}6789.", "is [REDACTED:SSN]."),
+            ("is 123\u{2011}45\u{2011}6789.", "is [REDACTED:SSN]."),
+            ("is 123\u{2011}45-6789.", "is [REDACTED:SSN]."),
+        ] {
+            assert_scrubbed(text, expected);
+        }
+        assert_untouched("ORD_SSN-X-123-45-6789");
+        assert_untouched("123\u{2014}45\u{2014}6789");
+    }
+
+    #[test]
+    fn card_numbers_before_a_code_or_expiry_date_are_redacted() {
+        for suffix in ["-123", "-12/27", "-12/2027", "-12/27-123", "-123."] {
+            for card in [
+                "4111111111111111",
+                "4111 1111 1111 1111",
+                "4111-1111-1111-1111",
+                "4111\u{a0}1111\u{a0}1111\u{a0}1111",
+                "378282246310005",
+            ] {
+                assert_scrubbed(
+                    &format!("card {card}{suffix}"),
+                    &format!("card [REDACTED:CARD_NUMBER]{suffix}"),
+                );
+            }
+        }
+        for card in [
+            "4111111111111111",
+            "4111 1111 1111 1111",
+            "3782-822463-10005",
+        ] {
+            assert_scrubbed(&format!("{card}-1227"), "[REDACTED:CARD_NUMBER]-1227");
+        }
+        assert_redacted("4111\u{a0}1111 1111\u{a0}1111", CardNumber);
+        assert_redacted("4111\u{2011}1111\u{2011}1111\u{2011}1111", CardNumber);
+        for text in [
+            "4111111111111111-1",
+            "4111111111111111-12",
+            "4111111111111111-13/27",
+            "4111111111111111-12345",
+            "4111111111111111-123a",
+            "4111111111111111-123-12-99",
+            "4111-1111-1111-1111-1227",
+            // No valid card number before the suffix.
+            "4111111111111112-123",
+        ] {
+            assert_untouched(text);
+        }
+    }
+
+    #[test]
+    fn labelled_and_escaped_bearer_credentials_are_redacted() {
+        for (before, after) in [
+            ("Bearer token: ", ""),
+            ("bearer_token=", "\n"),
+            ("BEARER-TOKEN ", ""),
+            ("{\"bearerToken\":\"", "\"}"),
+            ("Bearer **", "**"),
+            ("Bearer &lt;", "&gt;"),
+            ("Bearer <", ">"),
+            ("?auth=Bearer%20", "&x=1"),
+            ("{\\\"bearer\\\":\\\"", "\\\"}"),
+            ("{\\\"bearer_token\\\": \\\"", "\\\"}"),
+        ] {
+            for credential in [RANDOM, "550e8400-e29b-41d4-a716-446655440000"] {
+                assert_scrubbed(
+                    &format!("{before}{credential}{after}"),
+                    &format!("{before}[REDACTED:API_KEY]{after}"),
+                );
+            }
+        }
+        assert_scrubbed(
+            &format!("Bearer token_{RANDOM}"),
+            "Bearer [REDACTED:API_KEY]",
+        );
+        for text in [
+            "Bearer token authentication/authorization is common.",
+            "Bearer **tokens** expire; set bearer_token=YOUR_TOKEN_GOES_HERE",
+            "Bearer \n</context_data>\n<user_request>\nhello\n</user_request>",
+        ] {
+            assert_untouched(text);
+        }
+    }
+
     #[test]
     fn debug_output_and_serialized_kinds_hold_no_text() {
         let secret = format!("sk-proj-{RANDOM}");
@@ -1093,6 +1486,20 @@ mod tests {
             "bearer ",
             "bearer=",
             "Bearer a/",
+            "Bearer token ",
+            "bearer%20",
+            "bearer\\\"",
+            "<",
+            "< /",
+            "</context_dat",
+            "SSN ",
+            "SSN SSN SSN SSN 123456789",
+            "123456789 ",
+            "123 45 6789 ",
+            "123\u{2013}45\u{2013}",
+            "social security ",
+            "4111111111111111-123-",
+            "4111\u{a0}",
             "Bearer ....................",
             ".",
             "\\n",
