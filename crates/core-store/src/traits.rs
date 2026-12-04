@@ -1,0 +1,240 @@
+use std::collections::BTreeSet;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use core_types::{
+    ApprovalStatus, AuditEvent, ChatMessage, ChatThread, DomainTag, HealthMetric,
+    LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight, RawCapture,
+    TaskItem, TaskStatus, TrustTaint,
+};
+use uuid::Uuid;
+
+use crate::error::StoreResult;
+
+/// Filter parameters for querying `tasks` (pushed into SQL `WHERE`).
+#[derive(Debug, Clone, Default)]
+pub struct TaskFilter {
+    pub status: Option<TaskStatus>,
+    pub domain: Option<DomainTag>,
+    pub trust: Option<TrustTaint>,
+    pub due_before: Option<DateTime<Utc>>,
+    pub limit: Option<usize>,
+}
+
+/// Filter parameters for querying `pending_approvals` (pushed into SQL `WHERE`).
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalFilter {
+    pub status: Option<ApprovalStatus>,
+    pub limit: Option<usize>,
+}
+
+/// Filter parameters for querying `memories` (pushed into SQL `WHERE`).
+#[derive(Debug, Clone, Default)]
+pub struct MemoryFilter {
+    pub domain: Option<DomainTag>,
+    pub trust: Option<TrustTaint>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub limit: Option<usize>,
+}
+
+/// Ranked search result from FTS5 BM25 and/or hybrid RRF vector search.
+#[derive(Debug, Clone)]
+pub struct MemorySearchHit {
+    pub entry: MemoryEntry,
+    pub score: f64,
+    pub bm25_rank: Option<usize>,
+    pub vector_rank: Option<usize>,
+}
+
+/// Filter parameters for querying `raw_captures` (pushed into SQL `WHERE`).
+#[derive(Debug, Clone, Default)]
+pub struct RawCaptureFilter {
+    pub source: Option<String>,
+    pub domain: Option<DomainTag>,
+    pub trust: Option<TrustTaint>,
+    pub unconsolidated_only: bool,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub limit: Option<usize>,
+}
+
+/// Filter parameters for querying `health_metrics` (ALL pushed into SQL `WHERE`).
+#[derive(Debug, Clone, Default)]
+pub struct HealthMetricFilter {
+    pub metric_type: Option<String>,
+    pub source: Option<String>,
+    pub domain: Option<DomainTag>,
+    pub trust: Option<TrustTaint>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub limit: Option<usize>,
+}
+
+/// Filter parameters for querying `ledger_transactions` (ALL pushed into SQL `WHERE`).
+#[derive(Debug, Clone, Default)]
+pub struct LedgerFilter {
+    pub account: Option<String>,
+    pub category: Option<String>,
+    pub merchant_contains: Option<String>,
+    pub domain: Option<DomainTag>,
+    pub trust: Option<TrustTaint>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub limit: Option<usize>,
+}
+
+/// Filter parameters for querying `proactive_insights` (pushed into SQL `WHERE`).
+#[derive(Debug, Clone, Default)]
+pub struct InsightFilter {
+    pub domain: Option<DomainTag>,
+    pub unacknowledged_only: bool,
+    pub since: Option<DateTime<Utc>>,
+    pub limit: Option<usize>,
+}
+
+/// Filter parameters for querying `audit_events` (pushed into SQL `WHERE`).
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    pub event_type: Option<String>,
+    pub domain: Option<DomainTag>,
+    pub trust: Option<TrustTaint>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub limit: Option<usize>,
+}
+
+#[async_trait]
+pub trait DeviceStore: Send + Sync {
+    async fn upsert_device(&self, device: &PairedDevice) -> StoreResult<()>;
+    async fn get_device(&self, id: Uuid) -> StoreResult<Option<PairedDevice>>;
+    async fn get_device_by_public_key(&self, public_key: &str) -> StoreResult<Option<PairedDevice>>;
+    async fn list_devices(&self, include_revoked: bool) -> StoreResult<Vec<PairedDevice>>;
+    async fn revoke_device(&self, id: Uuid, revoked_at: DateTime<Utc>) -> StoreResult<bool>;
+    async fn revoke_all_devices(&self, revoked_at: DateTime<Utc>) -> StoreResult<u64>;
+    async fn touch_device_seen(&self, id: Uuid, seen_at: DateTime<Utc>) -> StoreResult<()>;
+}
+
+#[async_trait]
+pub trait ThreadStore: Send + Sync {
+    async fn create_thread(&self, thread: &ChatThread) -> StoreResult<()>;
+    async fn get_thread(&self, id: Uuid) -> StoreResult<Option<ChatThread>>;
+    async fn list_threads(&self, limit: usize) -> StoreResult<Vec<ChatThread>>;
+    /// Monotonically adds domains and trust taint to a thread, and optionally locks it local-only.
+    /// Once `locked_local` is `true`, it can never be unlocked back to `false`.
+    async fn update_thread_taint(
+        &self,
+        id: Uuid,
+        domains: &BTreeSet<DomainTag>,
+        trust: TrustTaint,
+        lock_local: bool,
+        updated_at: DateTime<Utc>,
+    ) -> StoreResult<ChatThread>;
+    async fn append_message(&self, message: &ChatMessage) -> StoreResult<()>;
+    async fn list_messages(&self, thread_id: Uuid, limit: Option<usize>) -> StoreResult<Vec<ChatMessage>>;
+}
+
+#[async_trait]
+pub trait TaskStore: Send + Sync {
+    async fn upsert_task(&self, task: &TaskItem) -> StoreResult<()>;
+    async fn get_task(&self, id: Uuid) -> StoreResult<Option<TaskItem>>;
+    async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<TaskItem>>;
+    async fn delete_task(&self, id: Uuid) -> StoreResult<bool>;
+}
+
+#[async_trait]
+pub trait ApprovalStore: Send + Sync {
+    async fn create_approval(&self, approval: &PendingApproval) -> StoreResult<()>;
+    async fn get_approval(&self, id: Uuid) -> StoreResult<Option<PendingApproval>>;
+    async fn list_approvals(&self, filter: &ApprovalFilter) -> StoreResult<Vec<PendingApproval>>;
+    async fn decide_approval(
+        &self,
+        id: Uuid,
+        status: ApprovalStatus,
+        decided_at: DateTime<Utc>,
+    ) -> StoreResult<bool>;
+}
+
+#[async_trait]
+pub trait MemoryStore: Send + Sync {
+    async fn upsert_memory(&self, entry: &MemoryEntry) -> StoreResult<()>;
+    async fn get_memory(&self, id: Uuid) -> StoreResult<Option<MemoryEntry>>;
+    async fn delete_memory(&self, id: Uuid) -> StoreResult<bool>;
+    async fn list_memories(&self, filter: &MemoryFilter) -> StoreResult<Vec<MemoryEntry>>;
+    /// Full-text search backed by SQLite FTS5 BM25 ranking with SQL `WHERE` filtering.
+    async fn search_memories_fts(
+        &self,
+        query: &str,
+        filter: &MemoryFilter,
+    ) -> StoreResult<Vec<MemorySearchHit>>;
+    /// Hybrid FTS5 BM25 + float32 cosine-similarity vector search fused via Reciprocal Rank Fusion (RRF).
+    async fn search_memories_hybrid(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        filter: &MemoryFilter,
+    ) -> StoreResult<Vec<MemorySearchHit>>;
+}
+
+#[async_trait]
+pub trait RawCaptureStore: Send + Sync {
+    async fn insert_raw_capture(&self, capture: &RawCapture) -> StoreResult<()>;
+    async fn list_raw_captures(&self, filter: &RawCaptureFilter) -> StoreResult<Vec<RawCapture>>;
+    async fn mark_consolidated(&self, ids: &[Uuid]) -> StoreResult<u64>;
+    /// Purges all raw captures whose `expires_at <= now`.
+    async fn purge_expired_raw_captures(&self, now: DateTime<Utc>) -> StoreResult<u64>;
+    /// Panic "Forget Last 15m / 1h" control: deletes all raw captures with `captured_at >= since`.
+    async fn purge_since(&self, since: DateTime<Utc>) -> StoreResult<u64>;
+}
+
+#[async_trait]
+pub trait TimeSeriesStore: Send + Sync {
+    async fn insert_health_metric(&self, metric: &HealthMetric) -> StoreResult<()>;
+    async fn insert_health_metrics_batch(&self, metrics: &[HealthMetric]) -> StoreResult<usize>;
+    async fn query_health_metrics(
+        &self,
+        filter: &HealthMetricFilter,
+    ) -> StoreResult<Vec<HealthMetric>>;
+}
+
+#[async_trait]
+pub trait LedgerStore: Send + Sync {
+    async fn insert_transaction(&self, tx: &LedgerTransaction) -> StoreResult<()>;
+    async fn insert_transactions_batch(&self, txs: &[LedgerTransaction]) -> StoreResult<usize>;
+    async fn query_transactions(&self, filter: &LedgerFilter) -> StoreResult<Vec<LedgerTransaction>>;
+}
+
+#[async_trait]
+pub trait InsightStore: Send + Sync {
+    async fn insert_insight(&self, insight: &ProactiveInsight) -> StoreResult<()>;
+    async fn list_insights(&self, filter: &InsightFilter) -> StoreResult<Vec<ProactiveInsight>>;
+    async fn acknowledge_insight(&self, id: Uuid) -> StoreResult<bool>;
+    /// Atomically checks whether `fingerprint` is in cooldown at `now`.
+    /// Returns `Ok(true)` if the insight is allowed to fire (and records/updates its cooldown),
+    /// or `Ok(false)` if deduplicated within an active cooldown window.
+    async fn check_and_record_fingerprint(
+        &self,
+        fingerprint: &str,
+        now: DateTime<Utc>,
+        cooldown: Duration,
+    ) -> StoreResult<bool>;
+    async fn is_fingerprint_in_cooldown(
+        &self,
+        fingerprint: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool>;
+}
+
+#[async_trait]
+pub trait AuditStore: Send + Sync {
+    async fn append_audit_event(&self, event: &AuditEvent) -> StoreResult<()>;
+    async fn query_audit_events(&self, filter: &AuditFilter) -> StoreResult<Vec<AuditEvent>>;
+}
+
+#[async_trait]
+pub trait SecretVaultStore: Send + Sync {
+    async fn put_secret(&self, key: &str, value: &[u8]) -> StoreResult<()>;
+    async fn get_secret(&self, key: &str) -> StoreResult<Option<Vec<u8>>>;
+    async fn delete_secret(&self, key: &str) -> StoreResult<bool>;
+    async fn list_secret_keys(&self) -> StoreResult<Vec<String>>;
+}

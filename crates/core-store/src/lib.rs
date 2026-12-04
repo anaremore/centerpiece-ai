@@ -1,0 +1,15 @@
+pub mod crypto;
+pub mod error;
+pub mod schema;
+pub mod sqlite;
+pub mod traits;
+
+pub use crypto::{StoreKey, VaultCipher};
+pub use error::{StoreError, StoreResult};
+pub use sqlite::SqliteStore;
+pub use traits::{
+    ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
+    InsightFilter, InsightStore, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit,
+    MemoryStore, RawCaptureFilter, RawCaptureStore, SecretVaultStore, TaskFilter, TaskStore,
+    ThreadStore, TimeSeriesStore,
+};
