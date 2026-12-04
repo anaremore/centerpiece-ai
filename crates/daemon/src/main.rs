@@ -234,6 +234,10 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         cloud_model,
     )
     .with_webhooks(webhooks);
+    // No local ASR engine ships yet (ADR-006: weights are provisioned by the owner, never
+    // downloaded), so Lane-2 voice memos answer `503 audio_unavailable` until one is configured.
+    // Lane-1 dictation through the phone keyboard works regardless.
+    info!("voice memo transcription is off: no local speech-to-text engine is configured");
     for server in &integrations.mcp_servers {
         server.register(state.mcp())?;
     }

@@ -11,6 +11,7 @@
 
 mod approvals;
 mod assets;
+mod audio;
 mod auth;
 mod chat;
 mod consent;
@@ -47,6 +48,7 @@ use core_types::CloudConsentGrant;
 use tokio::sync::Mutex;
 
 pub use assets::CONTENT_SECURITY_POLICY;
+pub use audio::{AudioMemoService, AUDIO_SOURCE_HEADER};
 pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
 pub use consent::CONSENT_TTL_SECS;
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
@@ -56,8 +58,12 @@ pub use relay::RelayClient;
 use consent::ConsentStore;
 use error::ApiError;
 
-/// Largest accepted request body.
+/// Largest accepted request body, except for voice memos.
 const MAX_BODY_BYTES: usize = 256 * 1024;
+/// Largest accepted voice memo upload.
+pub use core_audio::MAX_AUDIO_MEMO_BYTES;
+/// Path of the voice memo route, the only one that takes a body larger than 256 KiB.
+pub const AUDIO_MEMO_PATH: &str = "/api/v1/audio/memo";
 /// Largest accepted webhook delivery. Health exports are big.
 const MAX_INGEST_BYTES: usize = DEFAULT_MAX_PAYLOAD_BYTES;
 /// Without a chat message for this long, the machine counts as idle.
@@ -81,6 +87,8 @@ pub struct AppState {
     scheduler: Arc<SchedulerEngine>,
     /// Unix time of the last chat message, or of the start.
     last_active: Arc<AtomicI64>,
+    /// Local speech-to-text for voice memos. `None`: `/audio/memo` answers `503`.
+    audio: Option<AudioMemoService>,
 }
 
 impl AppState {
@@ -125,6 +133,7 @@ impl AppState {
             consolidator,
             scheduler: Arc::new(scheduler),
             last_active: Arc::new(AtomicI64::new(Utc::now().timestamp())),
+            audio: None,
         }
     }
 
@@ -132,6 +141,13 @@ impl AppState {
     #[must_use]
     pub fn with_webhooks(mut self, webhooks: WebhookIngestEngine<SqliteStore>) -> Self {
         self.webhooks = Arc::new(webhooks);
+        self
+    }
+
+    /// Transcribes voice memos uploaded to `/api/v1/audio/memo`. There is no default engine.
+    #[must_use]
+    pub fn with_audio(mut self, audio: AudioMemoService) -> Self {
+        self.audio = Some(audio);
         self
     }
 
@@ -186,6 +202,11 @@ fn user_routes() -> Router<AppState> {
         )
         .route("/privacy/policy", get(records::get_policy))
         .route("/privacy/strict-local", post(records::tighten_policy))
+        // The one route with a larger body: its limit replaces the general one set further out.
+        .route(
+            "/audio/memo",
+            post(audio::memo).layer(DefaultBodyLimit::max(MAX_AUDIO_MEMO_BYTES)),
+        )
         .route("/approvals", get(approvals::list))
         .route("/approvals/:id/decide", post(approvals::decide))
         .route("/approvals/:id/execute", post(approvals::execute))

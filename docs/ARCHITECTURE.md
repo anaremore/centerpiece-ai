@@ -76,6 +76,7 @@ Core design invariants:
   - `POST /api/v1/privacy/strict-local` works remotely, because it can only tighten (`tightened_to_strict_local()`). Undoing it needs the machine itself.
   - Deciding and executing approvals works remotely, so that a phone can answer. A stolen, unlocked phone can therefore approve what is already waiting until it is revoked.
   - Changes made by a paired device appear in the audit log with the actor `device:<uuid>`, local ones with `local-user`.
+  - **Voice memos (`POST /api/v1/audio/memo`, Issue #7b)** are the one request with a body over 256 KiB: up to 2 MiB (`MAX_AUDIO_MEMO_BYTES`), and not JSON. Over RPC the head carries the optional `content_type` and `audio_source` fields, which are refused on every other path; at most `MAX_CONCURRENT_MEMOS = 2` memo uploads may be open per connection (each reserves its 2 MiB buffer up front, zeroized on drop). Every other RPC request and every other loopback route keeps the 256 KiB cap. See §8.1.
   - `core-api` itself refuses a relay URL that is not `wss://`, except `ws://` to this machine.
   - A new device is saved (secret first, then the record) before it is told that it is paired. Saving and revoking are serialised, so a device revoked while it pairs does not come back after a restart.
   - A pairing request returns once the daemon is in the offer's rooms, or fails with `relay_unavailable`. If another daemon occupies the nameplate, a new code is drawn before the user sees one, but never after someone has tried the old one.
@@ -200,6 +201,17 @@ Applying real-world local-inference lessons from Chord:
   1. **Edge Gate:** Silero VAD (<=10s pause cuts, ephemeral RAM audio, rule-based tidying) for audio; perceptual hash (`dHash`) delta + idle pause for screen OCR.
   2. **Ephemeral Staging (`raw_captures` / `utterances_ephemeral`, `LocalOnly`, 24–72h TTL):** Deterministic non-LLM sessionizer & dedup; excluded from direct chat retrieval by default.
   3. **Consolidated Memory (`memories` + `tasks`):** Periodic local pass distills sessionized spans into concise provenance-linked episodic memories and actionable tasks, then expires raw noise.
+
+### 8.1 Two-Lane Voice Memos (Issue #7b)
+
+- **Lane 1 — quick dictation (< ~30 s):** zero daemon compute. The phone's OS keyboard dictation types into the normal chat, capture and webhook routes.
+- **Lane 2 — long brain-dumps or strict privacy:** the phone or desktop uploads the memo to `POST /api/v1/audio/memo` (loopback: bearer + same-origin like every private route; remote: inside the E2EE session, audit actor `device:<uuid>`).
+  - `Content-Type` is required: `audio/wav` (16-bit PCM, mono/stereo downmixed, 8–48 kHz resampled to 16 kHz), `audio/l16; rate=16000` (big-endian per RFC 2586, or `; endianness=little-endian`), or `audio/ogg` (Opus). Anything else is `415`.
+  - `X-Audio-Source: user_mic | meeting_feed` (default `user_mic`, anything else `400`) sets the captures' trust: `TrustedUser` or `UntrustedExternal`.
+  - `core-audio::memo` decodes entirely in RAM from the borrowed upload into `<= 10 s` `EphemeralPcmBuffer` chunks (no disk writes, intermediate buffers `Zeroizing`). Caps: 2 MiB in, 10 minutes (`MAX_DECODED_DURATION_SECS`) out. The duration a header declares is checked before anything is decoded, and the samples actually produced are capped again, so a lying WAV header or a stream of tiny Opus packets cannot balloon (decompression bomb). Declared sizes never size an allocation.
+  - Each memo runs through its own `AudioPipeline` (segmenter → ASR → tidy → `raw_captures`, `DomainTag::Audio`), one memo at a time, on a blocking thread. The response returns the capture IDs and the tidied transcript; the `audio_memo` audit event holds counts only, never transcript text.
+  - The daemon ships no ASR engine yet (weights are owner-provisioned, `ADR-006`), so without `AppState::with_audio` the route answers `503 audio_unavailable`.
+  - *Limits:* Ogg framing is parsed in pure Rust (`ogg` crate), but there is no pure-Rust Opus codec mature enough to trust, so Opus decoding is a pluggable `OpusPacketDecoder`; without one, `audio/ogg` is `415` and Windows MSVC builds need no `cmake`/`libopus`. WAV downsampling uses a box filter, not a polyphase anti-alias filter. Copies of the upload inside the HTTP stack (hyper/axum buffers) are outside our zeroization; ours are wiped. If an Opus memo fails to decode part-way, captures already persisted stay and the request reports the error.
 
 ---
 

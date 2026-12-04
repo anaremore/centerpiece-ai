@@ -17,9 +17,14 @@
 //!   speech within `±5s`, propagates `UntrustedExternal` across partial speaker bleed, and
 //!   persists accepted transcripts into `core_store::RawCaptureStore` (`DomainTag::Audio`) for
 //!   Stage-3 consolidation.
+//! - **In-RAM voice memos (Lane 2, Issue #7b):** [`memo`] decodes bounded uploads (16-bit PCM WAV,
+//!   raw 16 kHz PCM, Ogg/Opus with a pluggable codec) into `<= 10s` chunks without touching disk,
+//!   capped at [`MAX_AUDIO_MEMO_BYTES`] in and [`MAX_DECODED_DURATION_SECS`] out, and
+//!   [`AudioPipeline::ingest_memo`] runs them through the same pipeline as live audio.
 
 pub mod buffer;
 pub mod error;
+pub mod memo;
 pub mod pipeline;
 pub mod segmenter;
 pub mod tidy;
@@ -30,6 +35,11 @@ pub use buffer::{
     HARD_MAX_SEGMENT_MS, HARD_MAX_SEGMENT_SAMPLES, TARGET_SAMPLE_RATE_HZ,
 };
 pub use error::{AudioError, AudioResult};
+pub use memo::{
+    builtin_decoder, AudioMemoDecoder, AudioMemoFormat, MemoChunkReader, MemoIngestSummary,
+    OggOpusDecoder, OpusDecoderFactory, OpusPacketDecoder, RawPcm16Decoder, WavPcmDecoder,
+    MAX_AUDIO_MEMO_BYTES, MAX_DECODED_DURATION_SECS, MAX_DECODED_SAMPLES,
+};
 pub use pipeline::{
     normalized_token_containment, normalized_token_jaccard, AudioPipeline, AudioPipelineConfig,
     AudioSource, DedupDecision, IngestStats, OverlapDedupConfig, OverlapDeduplicator,

@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::buffer::{samples_to_duration_ms, HARD_MAX_SEGMENT_MS, TARGET_SAMPLE_RATE_HZ};
 use crate::error::{AudioError, AudioResult};
+use crate::memo::{AudioMemoDecoder, MemoIngestSummary};
 use crate::segmenter::{AudioSegment, PauseCutSegmenter, SegmenterConfig};
 use crate::tidy::tidy_transcript;
 use crate::traits::{AsrEngine, VadEngine};
@@ -667,6 +668,8 @@ pub struct AudioPipeline<V: VadEngine, A: AsrEngine> {
     store: Arc<dyn RawCaptureStore>,
     dedup: OverlapDeduplicator,
     segmenters: BTreeMap<AudioSource, PauseCutSegmenter<V>>,
+    /// While [`Self::ingest_memo`] runs: id and text of every capture it persisted.
+    receipts: Option<Vec<(Uuid, String)>>,
 }
 
 impl<V: VadEngine + Clone + 'static, A: AsrEngine> AudioPipeline<V, A> {
@@ -708,6 +711,7 @@ impl<V: VadEngine, A: AsrEngine> AudioPipeline<V, A> {
             store,
             dedup,
             segmenters: BTreeMap::new(),
+            receipts: None,
         })
     }
 
@@ -750,6 +754,65 @@ impl<V: VadEngine, A: AsrEngine> AudioPipeline<V, A> {
             normalized.push(f32::from(s) / 32_768.0);
         }
         self.ingest_pcm(source, &normalized, started_at).await
+    }
+
+    /// Decodes an uploaded voice memo in RAM and runs it through the pipeline as `source`, as if it
+    /// had been recorded live starting at `started_at`.
+    ///
+    /// The memo is validated by `decoder` before anything is transcribed, then fed in `<= 10s`
+    /// [`crate::EphemeralPcmBuffer`] chunks (each zeroized once ingested), and finally every source is
+    /// flushed and all staged utterances are persisted. The summary lists every capture persisted
+    /// during the call; use a pipeline of its own per memo to get only the memo's captures.
+    ///
+    /// If decoding fails part-way (a corrupt Opus packet, say), captures already persisted stay and
+    /// the error is returned.
+    pub async fn ingest_memo(
+        &mut self,
+        decoder: &dyn AudioMemoDecoder,
+        memo: &[u8],
+        source: AudioSource,
+        started_at: DateTime<Utc>,
+    ) -> AudioResult<MemoIngestSummary> {
+        let mut reader = decoder.open(memo)?;
+        self.receipts = Some(Vec::new());
+        let result = self
+            .ingest_memo_chunks(reader.as_mut(), source, started_at)
+            .await;
+        let receipts = self.receipts.take().unwrap_or_default();
+        let (decoded_samples, stats) = result?;
+        let (capture_ids, transcripts) = receipts.into_iter().unzip();
+        Ok(MemoIngestSummary {
+            format: decoder.format(),
+            source,
+            decoded_duration_ms: samples_to_duration_ms(decoded_samples, TARGET_SAMPLE_RATE_HZ),
+            segments_transcribed: stats.segments_emitted.saturating_sub(stats.asr_errors),
+            asr_errors: stats.asr_errors,
+            captures_persisted: stats.captures_persisted,
+            capture_ids,
+            transcripts,
+        })
+    }
+
+    async fn ingest_memo_chunks(
+        &mut self,
+        reader: &mut (dyn crate::memo::MemoChunkReader + '_),
+        source: AudioSource,
+        started_at: DateTime<Utc>,
+    ) -> AudioResult<(usize, IngestStats)> {
+        let mut total = IngestStats::default();
+        let mut decoded = 0_usize;
+        while let Some(chunk) = reader.next_chunk()? {
+            // Timestamps come from the sample count, so consecutive chunks are exactly contiguous.
+            let offset_ms = samples_to_duration_ms(decoded, TARGET_SAMPLE_RATE_HZ);
+            let at = started_at + Duration::milliseconds(offset_ms as i64);
+            decoded += chunk.len();
+            let stats = self.ingest_pcm(source, chunk.as_f32_slice(), at).await?;
+            drop(chunk);
+            add_stats(&mut total, &stats);
+        }
+        let flushed = self.flush_all().await?;
+        add_stats(&mut total, &flushed);
+        Ok((decoded, total))
     }
 
     /// Flushes any active buffered segment for `source`, transcribes it, and commits any ready
@@ -911,6 +974,9 @@ impl<V: VadEngine, A: AsrEngine> AudioPipeline<V, A> {
             let capture = staged_to_raw_capture(&item, capture_ttl);
             match store.insert_raw_capture(&capture).await {
                 Ok(()) => {
+                    if let Some(receipts) = self.receipts.as_mut() {
+                        receipts.push((item.id, item.text.clone()));
+                    }
                     self.dedup.record_committed(&item);
                     count += 1;
                 }
@@ -927,6 +993,15 @@ impl<V: VadEngine, A: AsrEngine> AudioPipeline<V, A> {
 
         Ok(count)
     }
+}
+
+fn add_stats(total: &mut IngestStats, more: &IngestStats) {
+    total.segments_emitted += more.segments_emitted;
+    total.asr_errors += more.asr_errors;
+    total.dropped_noise_transcripts += more.dropped_noise_transcripts;
+    total.utterances_staged += more.utterances_staged;
+    total.utterances_deduplicated += more.utterances_deduplicated;
+    total.captures_persisted += more.captures_persisted;
 }
 
 fn staged_to_raw_capture(item: &StagedUtterance, capture_ttl: Duration) -> RawCapture {

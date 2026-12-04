@@ -24,6 +24,18 @@ pub enum AudioError {
     #[error("ASR engine error: {0}")]
     AsrError(String),
 
+    #[error("audio memo is malformed: {0}")]
+    MalformedMemo(String),
+
+    #[error("audio memo format is not supported: {0}")]
+    UnsupportedMemoFormat(String),
+
+    #[error("audio memo is too large: max {max_bytes} bytes, got {got}")]
+    MemoTooLarge { max_bytes: usize, got: usize },
+
+    #[error("audio memo is too long: max {max_secs} s, declared or decoded {declared_ms} ms")]
+    MemoTooLong { max_secs: u64, declared_ms: u64 },
+
     #[error("store error: {0}")]
     Store(#[from] StoreError),
 }

@@ -15,16 +15,17 @@ use axum::{extract::State, http::header, response::IntoResponse, routing::post, 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use chrono::Utc;
 use core_api::{
-    load_policy, routing_secret_key, AccessPolicy, AppState, DeviceService, PairingConfig,
-    CONTENT_SECURITY_POLICY,
+    load_policy, routing_secret_key, AccessPolicy, AppState, AudioMemoService, DeviceService,
+    PairingConfig, CONTENT_SECURITY_POLICY, MAX_AUDIO_MEMO_BYTES,
 };
+use core_audio::{AudioPipelineConfig, EnergyVad, FixtureAsrEngine};
 use core_e2ee::{ManualCode, QrInvite};
 use core_router::{
     CloudProviderConfig, CloudProviderKind, LocalProviderConfig, ModelRouter, RouterConfig,
 };
 use core_store::{
-    AuditFilter, AuditStore, DeviceStore, InsightStore, MemoryStore, SecretVaultStore, SqliteStore,
-    StoreKey, ThreadStore,
+    AuditFilter, AuditStore, DeviceStore, InsightStore, MemoryStore, RawCaptureFilter,
+    RawCaptureStore, SecretVaultStore, SqliteStore, StoreKey, ThreadStore,
 };
 use core_types::{
     DomainPolicy, DomainTag, InsightSeverity, MemoryEntry, PairedDevice, ProactiveInsight,
@@ -101,6 +102,20 @@ impl Daemon {
         relay_url: Option<&str>,
         seed: impl FnOnce(Arc<SqliteStore>) -> F,
     ) -> Self {
+        Self::start_full(relay_url, seed, None).await
+    }
+
+    /// With local speech-to-text answering every segment with `transcript`.
+    async fn start_with_audio(transcript: &str) -> Self {
+        let asr = Arc::new(FixtureAsrEngine::fixed(transcript));
+        Self::start_full(Some(RELAY), |_| async {}, Some(asr)).await
+    }
+
+    async fn start_full<F: std::future::Future<Output = ()>>(
+        relay_url: Option<&str>,
+        seed: impl FnOnce(Arc<SqliteStore>) -> F,
+        asr: Option<Arc<FixtureAsrEngine>>,
+    ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let key = StoreKey::from_bytes([7; 32]);
         let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
@@ -143,13 +158,24 @@ impl Daemon {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("address");
-        let state = AppState::new(
+        let mut state = AppState::new(
             Arc::clone(&store),
             Arc::new(router),
             Arc::clone(&devices),
             AccessPolicy::new(TOKEN, addr).expect("token"),
             Some(CLOUD_MODEL.to_owned()),
         );
+        if let Some(asr) = asr {
+            let audio = AudioMemoService::new(
+                AudioPipelineConfig::default(),
+                EnergyVad::default(),
+                asr,
+                Arc::clone(&store) as _,
+                None,
+            )
+            .expect("audio");
+            state = state.with_audio(audio);
+        }
         tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
         Self {
             addr,
@@ -242,7 +268,7 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 27] = [
+const PRIVATE_ROUTES: [(Method, &str); 28] = [
     (Method::GET, "/api/v1/pulse"),
     (Method::GET, "/api/v1/threads"),
     (Method::POST, "/api/v1/threads"),
@@ -270,6 +296,7 @@ const PRIVATE_ROUTES: [(Method, &str); 27] = [
     (Method::POST, "/api/v1/devices/pair/pin"),
     (Method::POST, "/api/v1/devices/x/revoke"),
     (Method::POST, "/api/v1/devices/revoke-all"),
+    (Method::POST, "/api/v1/audio/memo"),
 ];
 
 #[tokio::test]
@@ -988,4 +1015,232 @@ async fn oversized_and_malformed_bodies_are_refused() {
         .body(r#"{"title":"x"}"#);
     let response = send(form).await;
     assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+/// 16 kHz mono 16-bit WAV of `secs` seconds of a 330 Hz tone.
+fn wav_memo(secs: f32) -> Vec<u8> {
+    let frames = (secs * 16_000.0) as usize;
+    let data_len = (frames * 2) as u32;
+    let mut out = Vec::with_capacity(44 + frames * 2);
+    out.extend(b"RIFF");
+    out.extend((36 + data_len).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16_u32.to_le_bytes());
+    out.extend(1_u16.to_le_bytes());
+    out.extend(1_u16.to_le_bytes());
+    out.extend(16_000_u32.to_le_bytes());
+    out.extend(32_000_u32.to_le_bytes());
+    out.extend(2_u16.to_le_bytes());
+    out.extend(16_u16.to_le_bytes());
+    out.extend(b"data");
+    out.extend(data_len.to_le_bytes());
+    for i in 0..frames {
+        let t = i as f32 / 16_000.0;
+        let sample = ((2.0 * std::f32::consts::PI * 330.0 * t).sin() * 11_000.0) as i16;
+        out.extend(sample.to_le_bytes());
+    }
+    out
+}
+
+/// Sends a memo request by hand and returns the status code. With `declared_len > 0` only the head
+/// is sent; otherwise `body` is sent chunked.
+async fn raw_memo_status(
+    daemon: &Daemon,
+    token: Option<&str>,
+    declared_len: usize,
+    body: &[u8],
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut socket = tokio::net::TcpStream::connect(daemon.addr)
+        .await
+        .expect("connect");
+    let auth = token
+        .map(|token| format!("authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let length = if declared_len > 0 {
+        format!("content-length: {declared_len}\r\n")
+    } else {
+        "transfer-encoding: chunked\r\n".to_owned()
+    };
+    let head = format!(
+        "POST /api/v1/audio/memo HTTP/1.1\r\nhost: {}\r\ncontent-type: audio/wav\r\n{auth}{length}\r\n",
+        daemon.addr
+    );
+    socket.write_all(head.as_bytes()).await.expect("send");
+    let (mut reader, mut writer) = socket.into_split();
+    let body = body.to_vec();
+    // Written while the answer is read: the daemon answers once the limit is passed, and stops
+    // reading, so write errors are expected.
+    let writing = tokio::spawn(async move {
+        if declared_len == 0 {
+            for chunk in body.chunks(64 * 1024) {
+                let size = format!("{:x}\r\n", chunk.len());
+                let framed = [size.as_bytes(), chunk, b"\r\n"].concat();
+                if writer.write_all(&framed).await.is_err() {
+                    return;
+                }
+            }
+            let _ = writer.write_all(b"0\r\n\r\n").await;
+        }
+        // Keeps the connection open until the answer is in.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+    let mut answer = [0; 12];
+    tokio::time::timeout(Duration::from_secs(10), reader.read_exact(&mut answer))
+        .await
+        .expect("answers")
+        .expect("read");
+    writing.abort();
+    String::from_utf8_lossy(&answer[9..12]).into_owned()
+}
+
+const MEMO_TRANSCRIPT: &str = "remember to renew the passport before march";
+
+#[tokio::test]
+async fn voice_memos_larger_than_json_bodies_are_transcribed_and_audited() {
+    let daemon = Daemon::start_with_audio(MEMO_TRANSCRIPT).await;
+    // 12.8 s of 16 kHz WAV, about 400 KiB: over the 256 KiB limit of every other route.
+    let memo = wav_memo(12.8);
+    assert!(memo.len() > 256 * 1024 && memo.len() < MAX_AUDIO_MEMO_BYTES);
+
+    // Refused before the body is read.
+    let status = raw_memo_status(&daemon, None, memo.len(), &[]).await;
+    assert_eq!(status, "401");
+
+    let result = body(
+        daemon
+            .request(Method::POST, "/api/v1/audio/memo")
+            .header("content-type", "audio/wav")
+            .body(memo),
+    )
+    .await;
+    assert_eq!(result["format"], "wav_pcm16");
+    assert_eq!(result["source"], "audio_user_mic");
+    assert_eq!(result["decoded_duration_ms"], 12_800);
+    assert!(result["transcript"]
+        .as_str()
+        .expect("transcript")
+        .contains("passport"));
+    let ids = result["capture_ids"].as_array().expect("ids");
+    assert!(!ids.is_empty());
+    assert_eq!(result["captures_persisted"], ids.len());
+
+    let captures = daemon
+        .store
+        .list_raw_captures(&RawCaptureFilter::default())
+        .await
+        .expect("captures");
+    assert_eq!(captures.len(), ids.len());
+    for capture in &captures {
+        assert_eq!(capture.domain, DomainTag::Audio);
+        assert_eq!(capture.trust, TrustTaint::TrustedUser);
+        assert!(ids.contains(&json!(capture.id)));
+    }
+
+    let events = daemon
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    let memo_events: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "audio_memo")
+        .collect();
+    assert_eq!(memo_events.len(), 1);
+    let event = memo_events[0];
+    assert_eq!(event.actor, "local-user");
+    assert_eq!(event.outcome, "ingested");
+    assert!(event.domains.contains(&DomainTag::Audio));
+    assert!(
+        !event.detail_json.contains("passport"),
+        "{}",
+        event.detail_json
+    );
+    let detail: Value = serde_json::from_str(&event.detail_json).expect("detail");
+    assert_eq!(detail["captures_persisted"], ids.len());
+}
+
+#[tokio::test]
+async fn voice_memos_are_bounded_and_typed() {
+    let daemon = Daemon::start_with_audio(MEMO_TRANSCRIPT).await;
+    let post = |content_type: &str, data: Vec<u8>| {
+        daemon
+            .request(Method::POST, "/api/v1/audio/memo")
+            .header("content-type", content_type)
+            .body(data)
+    };
+
+    // A declared length over the limit is refused before the body is read.
+    let status = raw_memo_status(&daemon, Some(TOKEN), MAX_AUDIO_MEMO_BYTES + 1, &[]).await;
+    assert_eq!(status, "413");
+    // Without a declared length, the limit is enforced while reading.
+    let status = raw_memo_status(
+        &daemon,
+        Some(TOKEN),
+        0,
+        &vec![0; MAX_AUDIO_MEMO_BYTES + 1024],
+    )
+    .await;
+    assert_eq!(status, "413");
+    // Exactly at the limit is accepted (bytes after the WAV data chunk are ignored).
+    let mut at_limit = wav_memo(0.1);
+    at_limit.resize(MAX_AUDIO_MEMO_BYTES, 0);
+    let response = send(post("audio/wav", at_limit)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    for content_type in ["application/json", "audio/mpeg", "audio/l16", "text/plain"] {
+        let response = send(post(content_type, wav_memo(0.5))).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type}"
+        );
+    }
+    // No Opus codec in this daemon.
+    let response = send(post("audio/ogg", b"OggS".to_vec())).await;
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let response = send(post("audio/wav", b"RIFF....AVI junk".to_vec())).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let bad_source = post("audio/wav", wav_memo(0.5)).header("x-audio-source", "system_loopback");
+    assert_eq!(send(bad_source).await.status(), StatusCode::BAD_REQUEST);
+
+    let meeting = post("audio/wav", wav_memo(2.0)).header("x-audio-source", "meeting_feed");
+    let result = body(meeting).await;
+    assert_eq!(result["trust"], json!(TrustTaint::UntrustedExternal));
+    let captures = daemon
+        .store
+        .list_raw_captures(&RawCaptureFilter::default())
+        .await
+        .expect("captures");
+    let ids = result["capture_ids"].as_array().expect("ids");
+    assert_eq!(ids.len(), 1);
+    let capture = captures
+        .iter()
+        .find(|capture| ids.contains(&json!(capture.id)))
+        .expect("capture");
+    assert_eq!(capture.trust, TrustTaint::UntrustedExternal);
+    assert_eq!(capture.source, "audio_meeting_feed");
+
+    // The larger limit is this route's alone.
+    let huge = json!({ "title": "x".repeat(300 * 1024) });
+    let response = send(daemon.request(Method::POST, "/api/v1/tasks").json(&huge)).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn voice_memos_without_speech_to_text_are_unavailable() {
+    let daemon = Daemon::start().await;
+    let response = send(
+        daemon
+            .request(Method::POST, "/api/v1/audio/memo")
+            .header("content-type", "audio/wav")
+            .body(wav_memo(1.0)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let error: Value = response.json().await.expect("JSON");
+    assert_eq!(error["error"]["code"], "audio_unavailable");
 }

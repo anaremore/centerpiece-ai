@@ -10,6 +10,8 @@ rust-version.workspace = true
 chrono.workspace = true
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
+# Pure-Rust Ogg framing (RustAudio) for Ogg/Opus memos; no C toolchain needed.
+ogg = "0.9"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

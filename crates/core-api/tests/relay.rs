@@ -22,9 +22,14 @@ use axum::{
 use chrono::{DateTime, Utc};
 use core_api::{
     routing_secret_key,
-    rpc::{Frame, Kind, RequestHead, ResponseHead, MAX_CHUNK_LEN, MAX_CONCURRENT_REQUESTS},
-    AccessPolicy, AppState, DeviceService, DeviceServiceError, PairingConfig, RelayClient,
+    rpc::{
+        Frame, Kind, RequestHead, ResponseHead, MAX_CHUNK_LEN, MAX_CONCURRENT_MEMOS,
+        MAX_CONCURRENT_REQUESTS,
+    },
+    AccessPolicy, AppState, AudioMemoService, DeviceService, DeviceServiceError, PairingConfig,
+    RelayClient, MAX_AUDIO_MEMO_BYTES,
 };
+use core_audio::{AudioPipelineConfig, EnergyVad, FixtureAsrEngine};
 use core_e2ee::{
     ClientHandshake, Error, Event, Identity, ManualCode, PairedDaemon, QrInvite, RoomId, Session,
 };
@@ -33,7 +38,10 @@ use core_mcp::{
     McpToolCall, McpToolOutput, ToolDescriptor,
 };
 use core_router::{LocalProviderConfig, ModelRouter, RouterConfig};
-use core_store::{DeviceStore, MemoryStore, SecretVaultStore, SqliteStore, StoreKey};
+use core_store::{
+    AuditFilter, AuditStore, DeviceStore, MemoryStore, RawCaptureFilter, RawCaptureStore,
+    SecretVaultStore, SqliteStore, StoreKey,
+};
 use core_types::{
     DomainTag, MemoryEntry, PrivacyPolicy, PrivacyPreset, TaintedContext, TrustTaint,
 };
@@ -122,13 +130,22 @@ impl Daemon {
             .expect("devices");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("address");
+        let audio = AudioMemoService::new(
+            AudioPipelineConfig::default(),
+            EnergyVad::default(),
+            Arc::new(FixtureAsrEngine::fixed(MEMO_TRANSCRIPT)),
+            Arc::clone(&store) as _,
+            None,
+        )
+        .expect("audio");
         let state = AppState::new(
             Arc::clone(&store),
             Arc::new(router),
             Arc::new(devices),
             AccessPolicy::new(TOKEN, addr).expect("token"),
             None,
-        );
+        )
+        .with_audio(audio);
         let relay_client = RelayClient::spawn(state.clone());
         let mcp = state.mcp().clone();
         assert!(relay_client.is_some());
@@ -338,15 +355,30 @@ impl Remote {
     }
 
     async fn begin(&mut self, method: &str, path: &str) -> u32 {
-        let id = self.next_id;
-        self.next_id += 1;
         let head = RequestHead {
             method: method.to_owned(),
             path: path.to_owned(),
+            ..RequestHead::default()
         };
-        let head = serde_json::to_vec(&head).expect("JSON");
+        self.begin_with(&head).await
+    }
+
+    async fn begin_with(&mut self, head: &RequestHead) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let head = serde_json::to_vec(head).expect("JSON");
         self.send(&Frame::new(Kind::Head, id, &head).encode()).await;
         id
+    }
+
+    /// Sends a whole request with `head`.
+    async fn upload(&mut self, head: &RequestHead, body: &[u8]) -> Answer {
+        let id = self.begin_with(head).await;
+        for chunk in body.chunks(MAX_CHUNK_LEN) {
+            self.send(&Frame::new(Kind::Body, id, chunk).encode()).await;
+        }
+        self.send(&Frame::new(Kind::End, id, &[]).encode()).await;
+        self.answers(1).await.remove(&id).expect("answer")
     }
 
     async fn start(&mut self, method: &str, path: &str, body: &[u8]) -> u32 {
@@ -1182,4 +1214,137 @@ async fn a_device_can_approve_and_execute_a_waiting_call() {
     for outcome in ["approved", "executed", "refused"] {
         assert!(actors.iter().any(|(_, o)| o == outcome), "{outcome}");
     }
+}
+
+const MEMO_TRANSCRIPT: &str = "pick up the dry cleaning on thursday";
+
+/// 16 kHz mono 16-bit WAV of `secs` seconds of a 330 Hz tone.
+fn wav_memo(secs: f32) -> Vec<u8> {
+    let frames = (secs * 16_000.0) as usize;
+    let data_len = (frames * 2) as u32;
+    let mut out = Vec::with_capacity(44 + frames * 2);
+    out.extend(b"RIFF");
+    out.extend((36 + data_len).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16_u32.to_le_bytes());
+    out.extend(1_u16.to_le_bytes());
+    out.extend(1_u16.to_le_bytes());
+    out.extend(16_000_u32.to_le_bytes());
+    out.extend(32_000_u32.to_le_bytes());
+    out.extend(2_u16.to_le_bytes());
+    out.extend(16_u16.to_le_bytes());
+    out.extend(b"data");
+    out.extend(data_len.to_le_bytes());
+    for i in 0..frames {
+        let t = i as f32 / 16_000.0;
+        let sample = ((2.0 * std::f32::consts::PI * 330.0 * t).sin() * 11_000.0) as i16;
+        out.extend(sample.to_le_bytes());
+    }
+    out
+}
+
+fn memo_head(content_type: &str, audio_source: Option<&str>) -> RequestHead {
+    RequestHead {
+        method: "POST".to_owned(),
+        path: "/api/v1/audio/memo".to_owned(),
+        content_type: Some(content_type.to_owned()),
+        audio_source: audio_source.map(str::to_owned),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_uploads_a_voice_memo_but_json_bodies_stay_small() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (_, mut remote) = daemon.pair().await;
+    let device = daemon.device_id().await;
+
+    // About 400 KiB: over the 256 KiB limit of JSON requests.
+    let memo = wav_memo(12.8);
+    assert!(memo.len() > 256 * 1024);
+    let answer = remote
+        .upload(&memo_head("audio/wav", Some("user_mic")), &memo)
+        .await;
+    assert_eq!(
+        answer.status(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let result = answer.json();
+    assert_eq!(result["decoded_duration_ms"], 12_800);
+    let ids = result["capture_ids"].as_array().expect("ids").clone();
+    assert!(!ids.is_empty());
+    assert!(result["transcript"]
+        .as_str()
+        .expect("transcript")
+        .contains("dry cleaning"));
+
+    let captures = daemon
+        .store
+        .list_raw_captures(&RawCaptureFilter::default())
+        .await
+        .expect("captures");
+    assert_eq!(captures.len(), ids.len());
+    assert!(captures
+        .iter()
+        .all(|c| c.domain == DomainTag::Audio && c.trust == TrustTaint::TrustedUser));
+
+    let events = daemon
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    let event = events
+        .iter()
+        .find(|event| event.event_type == "audio_memo")
+        .expect("audio_memo event");
+    assert_eq!(event.actor, format!("device:{device}"));
+    assert_eq!(event.outcome, "ingested");
+    assert!(!event.detail_json.contains("dry cleaning"));
+
+    // Every other route keeps the 256 KiB limit, even for the same device right after.
+    let huge = json!({ "title": "y".repeat(300 * 1024) });
+    let answer = remote.request("POST", "/api/v1/tasks", huge).await;
+    assert_eq!(answer.status(), 413);
+    // Audio headers are refused anywhere but the memo route.
+    let smuggled = RequestHead {
+        path: "/api/v1/tasks".to_owned(),
+        ..memo_head("audio/wav", None)
+    };
+    let answer = remote.upload(&smuggled, &wav_memo(0.5)).await;
+    assert_eq!(answer.status(), 400);
+    // A memo without its content type is not taken for JSON or audio.
+    let untyped = RequestHead {
+        content_type: None,
+        ..memo_head("audio/wav", None)
+    };
+    let answer = remote.upload(&untyped, &wav_memo(0.5)).await;
+    assert_eq!(answer.status(), 415);
+    let answer = remote
+        .upload(
+            &memo_head("audio/wav", Some("system_loopback")),
+            &wav_memo(0.5),
+        )
+        .await;
+    assert_eq!(answer.status(), 400);
+
+    // Memos have their own, larger limit.
+    let mut oversized = wav_memo(1.0);
+    oversized.resize(MAX_AUDIO_MEMO_BYTES + 1, 0);
+    let answer = remote
+        .upload(&memo_head("audio/wav", None), &oversized)
+        .await;
+    assert_eq!(answer.status(), 413);
+
+    // Few memo uploads may be open at once, as each may buffer 2 MiB.
+    for _ in 0..MAX_CONCURRENT_MEMOS {
+        remote.begin_with(&memo_head("audio/wav", None)).await;
+    }
+    let answer = remote
+        .upload(&memo_head("audio/wav", None), &wav_memo(0.5))
+        .await;
+    assert_eq!(answer.status(), 429);
+    // Other requests are not held up by them.
+    remote.get("/api/v1/brand").await;
 }
