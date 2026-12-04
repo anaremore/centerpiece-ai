@@ -19,6 +19,11 @@ export type DomainPolicy = "local_only" | "ask_before_cloud" | "cloud_allowed";
 export type Trust = "trusted_user" | "untrusted_external";
 export type TaskStatus = "open" | "in_progress" | "done" | "cancelled";
 export type RouteTarget = "auto" | "force_local" | "force_cloud";
+export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "executed";
+export type ApprovalDecision = "approved" | "rejected";
+export type EffectClass = "read_only" | "low_risk_local" | "mutating";
+export type McpServerLocality = "local_stdio" | "remote_cloud";
+export type JobRunOutcome = "succeeded" | "failed" | "skipped_stale" | "approval_queued";
 
 export interface Brand {
   display_name: string;
@@ -123,6 +128,109 @@ export interface PinOffer {
   expires_at: string;
 }
 
+export interface Approval {
+  id: string;
+  server_name: string;
+  tool_name: string;
+  human_diff: string;
+  status: ApprovalStatus;
+  requested_at: string;
+  decided_at: string | null;
+  expires_at: string;
+  domains: Domain[] | null;
+  trust: Trust;
+}
+
+export interface ApprovalConsentRequired {
+  kind: "consent_required";
+  message: string;
+  consent_token: string;
+  expires_at: string;
+  domains: Domain[];
+  trust: Trust;
+}
+
+export interface ApprovalExecuted {
+  kind: "executed";
+  status: "executed";
+  is_error: boolean;
+  text: string;
+  structured_content: unknown;
+  domains: Domain[];
+  trust: Trust;
+}
+
+export type ApprovalExecutionResult = ApprovalExecuted | ApprovalConsentRequired;
+
+export interface McpTool {
+  server_id: string;
+  name: string;
+  description: string;
+  effect: EffectClass;
+  domain: Domain | null;
+  locality: McpServerLocality | null;
+}
+
+export type TriggerSpec =
+  | { kind: "interval"; every_secs: number }
+  | { kind: "wall_clock"; hour: number; minute: number; weekdays: number[]; timezone: string }
+  | { kind: "once"; run_at: string }
+  | { kind: "idle_maintenance"; min_interval_secs: number };
+
+export type MisfirePolicy =
+  | { kind: "coalesce_once" }
+  | { kind: "skip_if_stale"; max_staleness_secs: number }
+  | { kind: "catch_up"; max_catchup_runs: number };
+
+export type JobAction =
+  | { kind: "heartbeat_sweep" }
+  | { kind: "consolidate_memories" }
+  | { kind: "morning_briefing" }
+  | { kind: "weekly_review" }
+  | { kind: "custom_prompt"; prompt: string; domains: Domain[] };
+
+export interface JobStatus {
+  enabled: boolean;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  last_outcome: string | null;
+}
+
+export interface ScheduledJob {
+  id: string;
+  name: string;
+  trigger: TriggerSpec;
+  misfire_policy: MisfirePolicy;
+  action: JobAction;
+  status: JobStatus;
+  allow_cloud: boolean;
+  mutating_actions_require_approval: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NewSchedule {
+  id?: string;
+  name: string;
+  trigger: TriggerSpec;
+  misfire_policy?: MisfirePolicy;
+  action: JobAction;
+  enabled?: boolean;
+  allow_cloud?: boolean;
+}
+
+export interface JobRun {
+  id: string;
+  job_id: string;
+  scheduled_for: string;
+  started_at: string;
+  finished_at: string;
+  outcome: JobRunOutcome;
+  summary: string | null;
+  error: string | null;
+  approval_ids: string[];
+}
+
 export interface ChatRequest {
   thread_id: string;
   message: string;
@@ -164,7 +272,7 @@ export class ApiError extends Error {
   }
 }
 
-async function send(method: string, path: string, body?: unknown, signal?: AbortSignal) {
+async function rawSend(method: string, path: string, body?: unknown, signal?: AbortSignal) {
   const token = getToken();
   const headers = new Headers();
   if (token) headers.set("authorization", `Bearer ${token}`);
@@ -182,9 +290,14 @@ async function send(method: string, path: string, body?: unknown, signal?: Abort
     throw new ApiError("unreachable", "The daemon is not answering. Check that it is running.");
   }
   if (response.status === 401) signOut(token);
+  return response;
+}
+
+async function send(method: string, path: string, body?: unknown, signal?: AbortSignal) {
+  const response = await rawSend(method, path, body, signal);
   if (!response.ok) {
     const error = await response.json().then(
-      (json) => json?.error,
+      (payload) => payload?.error,
       () => undefined,
     );
     throw new ApiError(
@@ -193,6 +306,40 @@ async function send(method: string, path: string, body?: unknown, signal?: Abort
     );
   }
   return response;
+}
+
+async function executeApproval(
+  id: string,
+  consentToken?: string,
+): Promise<ApprovalExecutionResult> {
+  const body = consentToken ? { consent_token: consentToken } : undefined;
+  const response = await rawSend("POST", `/approvals/${id}/execute`, body);
+  if (response.ok) {
+    const data = (await response.json()) as Omit<ApprovalExecuted, "kind">;
+    return { kind: "executed", ...data };
+  }
+  const payload = await response.json().then(
+    (data) => data,
+    () => undefined,
+  );
+  if (
+    response.status === 409 &&
+    payload?.error?.code === "consent_required" &&
+    typeof payload?.consent_token === "string"
+  ) {
+    return {
+      kind: "consent_required",
+      message: payload.error.message ?? "This call sends data to a cloud service.",
+      consent_token: payload.consent_token,
+      expires_at: payload.expires_at,
+      domains: Array.isArray(payload.domains) ? payload.domains : [],
+      trust: payload.trust ?? "untrusted_external",
+    };
+  }
+  throw new ApiError(
+    payload?.error?.code ?? "http",
+    payload?.error?.message ?? `The daemon answered with status ${response.status}.`,
+  );
 }
 
 async function json<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -225,6 +372,20 @@ export const api = {
     json<Memory>("POST", "/memory", memory),
   policy: () => json<PrivacyPolicy>("GET", "/privacy/policy"),
   savePolicy: (policy: PrivacyPolicy) => json<PrivacyPolicy>("PUT", "/privacy/policy", policy),
+  tightenStrictLocal: () => json<PrivacyPolicy>("POST", "/privacy/strict-local"),
+  listApprovals: async (status?: ApprovalStatus, limit?: number) =>
+    (await json<{ approvals: Approval[] }>("GET", `/approvals${query({ status, limit })}`))
+      .approvals,
+  decideApproval: (id: string, decision: ApprovalDecision) =>
+    json<Approval>("POST", `/approvals/${id}/decide`, { decision }),
+  executeApproval,
+  listSchedules: async () =>
+    (await json<{ schedules: ScheduledJob[] }>("GET", "/schedules")).schedules,
+  createSchedule: (body: NewSchedule) => json<ScheduledJob>("POST", "/schedules", body),
+  deleteSchedule: (id: string) => json<{ deleted: boolean }>("DELETE", `/schedules/${id}`),
+  listScheduleRuns: async (id: string, limit?: number) =>
+    (await json<{ runs: JobRun[] }>("GET", `/schedules/${id}/runs${query({ limit })}`)).runs,
+  listMcpTools: async () => (await json<{ tools: McpTool[] }>("GET", "/mcp/tools")).tools,
   audit: async (event_type?: string) =>
     (await json<{ events: AuditEvent[] }>("GET", `/audit${query({ event_type })}`)).events,
   devices: () => json<Devices>("GET", "/devices"),

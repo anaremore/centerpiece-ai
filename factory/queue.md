@@ -5,16 +5,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3` Dogfood Controls, IMAP & 2-Lane Voice Memo)
-
-### Issue #7c — Thin `v0.3` Dogfood Controls in Existing PWA (`apps/web`)
-- **Risk Tier:** **B** (Frontend wiring to live `v0.3` APIs — no premature UIX redesign)
-- **Status:** `in-progress` (Google Neon implementing in isolated worktree)
-- **Scope:**
-  - Add compact **1-Tap Approvals** section on `Pulse` (`GET /api/v1/approvals`, `POST .../decide`, `POST .../execute` with inline cloud consent prompt when needed).
-  - Add clean **Schedules** list/create/delete panel (`GET/POST/DELETE /api/v1/schedules` + run history) and read-only **Connected Tools** list (`GET /api/v1/mcp/tools`).
-  - Add **Open Default / Strict Local** preset controls (`POST /api/v1/privacy/strict-local` + preset apply) and fix the outdated `v0.1` pairing copy on `Privacy & Devices` to reflect live E2EE relay.
-  - Stay under `< 120 KiB` gzip JS budget and verify `npm run build`.
+## Active Now (`v0.3` IMAP & 2-Lane Voice Memo)
 
 ### Issue #6d — IMAP Mail Poller (`crates/core-connectors`)
 - **Risk Tier:** **B** (External IMAP parser, TLS/Proton Bridge loopback hygiene, `UIDVALIDITY`/`UIDNEXT` cursors, `UntrustedExternal` taint)
@@ -61,4 +52,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#6b** | `v0.3` | A | `0cf9d87` | `core-mcp` (Gated MCP Host: `<=4` tools/turn, 1-tap `pending_approvals` + server fingerprint + `MIGRATION_V3` provenance, `LocalStdio` & `CloudCleared` Streamable HTTP) |
 | **#6c** | `v0.3` | B | `88b929e` | `MIGRATION_V4` encrypted `sync_cursors` + `.ics` (`chrono-tz` TZID/RRULE/ETag), SimpleFIN Bridge (7d lookback), and JMAP Mail (`hasMoreChanges` + backfill) |
 | **#8** | `v0.3` | A | `16ea0fd` | Privacy Presets (`OpenDefault` / `BalancedAsk` / `StrictLocal`, `tightened_to_strict_local`) + zero-dep linear-time Hard-PII & Secret Scrubber at every cloud sink |
-| **#7** | `v0.3` | A | *(merged)* | Live `centerpieced` & `core-api` wiring: Subscription CLI boot, `POST /api/v1/ingest/:slug`, remote `strict-local`, `/schedules`, 1-tap `/approvals` + `/mcp/tools`, background loops |
+| **#7** | `v0.3` | A | `d468e74` | Live `centerpieced` & `core-api` wiring: Subscription CLI boot, `POST /api/v1/ingest/:slug`, remote `strict-local`, `/schedules`, 1-tap `/approvals` + `/mcp/tools`, background loops |
+| **#7c** | `v0.3` | B | *(merged)* | Thin `v0.3` dogfood controls in `apps/web` (1-tap Approvals + inline consent, Schedules, Connected MCP Tools, Open/Strict Local presets, updated live-relay copy; `90.47 kB` gzip) |
