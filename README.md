@@ -65,7 +65,22 @@ keeps_data_local = true            # leave out if it talks to a cloud service
 tool_effects = { read_state = "read_only" }   # all others need your approval
 ```
 
- For UI work, run `npm run dev` in `apps/web` next to the daemon.
+For UI work, run `npm run dev` in `apps/web` next to the daemon.
+
+---
+
+## Screenshots (`v0.3` Live Dogfood Walkthrough)
+
+Captured directly against a live `centerpieced serve --local-relay` instance:
+
+### 1. Pulse Dashboard & Local Privacy Status
+![Pulse Dashboard](docs/screenshots/02-pulse.png)
+
+### 2. Encrypted Tasks & Memory (Domain-Tagged + FTS5 Search)
+![Tasks and Memory](docs/screenshots/03-tasks-and-memory.png)
+
+### 3. Domain Privacy Controls, Live Post-Quantum E2EE QR Pairing & Immutable Audit Log
+![Privacy, Live E2EE QR Pairing, and Audit Log](docs/screenshots/04-privacy-pairing-audit.png)
 
 ---
 
