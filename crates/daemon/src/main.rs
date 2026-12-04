@@ -4,11 +4,19 @@
 mod background;
 mod config;
 mod integrations;
+mod launch;
 mod secrets;
 
-use std::{future::Future, io::Read, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    future::{Future, IntoFuture},
+    io::Read,
+    net::{Ipv4Addr, Ipv6Addr},
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 
-use anyhow::Context;
+use anyhow::{ensure, Context};
 use clap::{Args, Parser, Subcommand};
 use core_api::{
     AccessPolicy, AppState, AudioMemoService, DeviceService, PairingConfig, RelayClient,
@@ -30,6 +38,7 @@ use config::{
     check_local_model, check_master_key, AudioSettings, CloudCli, Config, LocalModelCheck,
     Overrides,
 };
+use launch::LocalClient;
 
 #[derive(Parser)]
 #[command(name = DAEMON_NAME, about = TAGLINE, version)]
@@ -46,6 +55,32 @@ enum Command {
     PrintBrand,
     /// Check the configuration without changing or starting anything.
     CheckConfig(Overrides),
+    /// Open the web app of the running daemon in the browser, signed in, with a one-time link.
+    Open(OpenArgs),
+    /// Start pairing a device with the running daemon, for machines without a browser.
+    Pair(PairArgs),
+}
+
+#[derive(Args)]
+struct OpenArgs {
+    #[command(flatten)]
+    overrides: Overrides,
+    /// Print the one-time link (valid for 60 seconds) instead of opening it, for example to open it
+    /// on another machine through an SSH port forward.
+    #[arg(long)]
+    print_url: bool,
+}
+
+#[derive(Args)]
+struct PairArgs {
+    #[command(flatten)]
+    overrides: Overrides,
+    /// Print a pairing link for the device to open or scan (the default).
+    #[arg(long, conflicts_with = "pin")]
+    qr: bool,
+    /// Print a short code to type on the device instead.
+    #[arg(long)]
+    pin: bool,
 }
 
 #[derive(Args)]
@@ -58,6 +93,12 @@ struct ServeArgs {
     /// Also stop when standard input is closed, for a parent process that cannot send signals.
     #[arg(long)]
     stop_on_stdin_close: bool,
+    /// Do not open the web app in the browser at start.
+    #[arg(long)]
+    no_open: bool,
+    /// Replace the generated access token in `<data_dir>/bootstrap.token` and sign out every browser.
+    #[arg(long)]
+    rotate_token: bool,
 }
 
 fn main() -> ExitCode {
@@ -65,6 +106,8 @@ fn main() -> ExitCode {
         Command::Serve(args) => run(serve(&args)),
         Command::PrintBrand => print_brand(),
         Command::CheckConfig(overrides) => check_config(&overrides),
+        Command::Open(args) => run(open_app(&args)),
+        Command::Pair(args) => run(pair(&args)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -176,7 +219,78 @@ fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
         None => "off".to_owned(),
     };
     println!("  audio STT   {stt}");
+    // The topic is all that protects a topic on a public server, so it is not printed.
+    let push = match &config.push {
+        Some(push) if push.trusted_local_sink => {
+            format!(
+                "configured ({}, trusted local sink, unredacted)",
+                push.base_url
+            )
+        }
+        Some(push) => format!(
+            "configured ({}, redacted unless the privacy policy clears it)",
+            push.base_url
+        ),
+        None => "off".to_owned(),
+    };
+    println!("  push        {push}");
+    let token = match &config.token {
+        Some(_) => "as configured".to_owned(),
+        None => format!("{}", config.generated_token_file().display()),
+    };
+    println!("  token       {token}");
     Ok(())
+}
+
+/// The bootstrap token for talking to the running daemon. Never created here: only `serve` does.
+fn client_token(config: &Config) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    match &config.token {
+        Some(token) => Ok(token.clone()),
+        None => secrets::read_secret(&config.generated_token_file())
+            .context("no access token yet; start the daemon with `serve` first"),
+    }
+}
+
+async fn open_app(args: &OpenArgs) -> anyhow::Result<()> {
+    let config = Config::load(&args.overrides)?;
+    let client = LocalClient::new(config.bind, client_token(&config)?)?;
+    let url = client.launch_url(config.bind.port()).await?;
+    if args.print_url {
+        // Deliberately on stdout: the user asked for it. It works once, for 60 seconds.
+        println!("{}", url.as_str());
+        return Ok(());
+    }
+    // `main` prints the error once; it never contains the link.
+    launch::open_browser(&url).with_context(|| {
+        format!("run `{DAEMON_NAME} open --print-url` to get a link instead")
+    })?;
+    println!("Opened {APP_NAME} in the browser.");
+    Ok(())
+}
+
+async fn pair(args: &PairArgs) -> anyhow::Result<()> {
+    let config = Config::load(&args.overrides)?;
+    let client = LocalClient::new(config.bind, client_token(&config)?)?;
+    if args.pin {
+        let offer = client.post("/api/v1/devices/pair/pin").await?;
+        let code = offer["code"].as_str().context("the daemon sent no code")?;
+        println!("Pairing code: {code}");
+        println!(
+            "Type it on the device. Valid until {}.",
+            text(&offer["expires_at"])
+        );
+    } else {
+        let offer = client.post("/api/v1/devices/pair/qr").await?;
+        let url = offer["url"].as_str().context("the daemon sent no link")?;
+        println!("Pairing link (open it on the device, or turn it into a QR code to scan):");
+        println!("{url}");
+        println!("Valid until {}.", text(&offer["expires_at"]));
+    }
+    Ok(())
+}
+
+fn text(value: &serde_json::Value) -> &str {
+    value.as_str().unwrap_or("unknown")
 }
 
 /// Finds the CLI to use as the cloud model. Nothing is sent to a model for that.
@@ -258,6 +372,13 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {}", config.bind))?;
     let addr = listener.local_addr()?;
+    // Browsers may try `localhost` on `::1` first. Without a listener there, they wait for a timeout
+    // before falling back to `127.0.0.1` on some systems.
+    let listener_v6 = if addr.ip() == Ipv4Addr::LOCALHOST {
+        bind_ipv6_loopback(addr.port()).await?
+    } else {
+        None
+    };
 
     let key = secrets::open_master_key(&config.master_key_file(), &config.database())?;
     let store = Arc::new(SqliteStore::open(config.database(), key).context("cannot open database")?);
@@ -324,14 +445,27 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         webhooks.register_source(source)?;
     }
 
+    ensure!(
+        !(args.rotate_token && config.token.is_some()),
+        "--rotate-token only replaces the generated token; this one comes from the configuration"
+    );
     let (token, token_source) = match &config.token {
         Some(token) => (token.clone(), "as configured".to_owned()),
         None => {
-            let (token, file) = (secrets::random_secret(), config.generated_token_file());
-            secrets::replace_secret(&file, &token)?;
+            let file = config.generated_token_file();
+            let (token, _) = secrets::open_bootstrap_token(&file, args.rotate_token)?;
             (token, format!("in {}", file.display()))
         }
     };
+    // Whoever had an earlier token may have started browser sessions with it, whether the token was
+    // rotated, replaced in the file or the environment, or its file deleted.
+    let revoked = secrets::revoke_sessions_of_other_tokens(&*store, &token).await?;
+    if revoked > 0 {
+        info!(
+            revoked,
+            "the access token changed; every browser has to sign in again"
+        );
+    }
     let access = AccessPolicy::new(&token, addr)?;
     let state = AppState::new(
         Arc::clone(&store),
@@ -340,6 +474,21 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         access,
     )
     .with_webhooks(webhooks);
+    // Before anything else takes a copy of the state: it replaces the heartbeat.
+    let state = match config.push.take() {
+        Some(push) => {
+            let trusted = push.trusted_local_sink;
+            let state = state
+                .with_push(push)
+                .context("cannot set up push notifications")?;
+            info!(
+                trusted_local_sink = trusted,
+                "push notifications for new insights are on"
+            );
+            state
+        }
+        None => state,
+    };
     // Lane-2 voice memos need a local speech-to-text server that the owner runs (ADR-006: weights
     // are provisioned by the owner, never downloaded). Without `[daemon.audio]` they answer
     // `503 audio_unavailable`. Lane-1 dictation through the phone keyboard works regardless.
@@ -378,9 +527,32 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     let remote = RelayClient::spawn(state.clone());
 
     // The token itself stays out of terminals, scrollback and service logs.
-    println!("{APP_NAME} is running at http://{addr} (access token [redacted], {token_source})");
+    let port = addr.port();
+    println!(
+        "{APP_NAME} is running at http://localhost:{port} (API on http://{addr}, access token \
+         [redacted], {token_source})"
+    );
+    if !args.no_open && launch::interactive_desktop() {
+        let ticket = state.mint_launch_ticket();
+        match launch::LaunchUrl::new(port, &ticket).map(|url| launch::open_browser(&url)) {
+            Some(Ok(())) => info!("opened the web app in the browser"),
+            Some(Err(err)) => warn!(error = %err, "use `open --print-url` instead"),
+            None => warn!("cannot build the launch link"),
+        }
+    }
+    let app = core_api::app(state);
+    let served = async {
+        match listener_v6 {
+            Some(listener_v6) => tokio::try_join!(
+                axum::serve(listener, app.clone()).into_future(),
+                axum::serve(listener_v6, app).into_future(),
+            )
+            .map(|_| ()),
+            None => axum::serve(listener, app).await,
+        }
+    };
     tokio::select! {
-        served = async { axum::serve(listener, core_api::app(state)).await } => served?,
+        served = served => served?,
         stopped = stop_requested() => stopped?,
         () = stdin_closed(), if args.stop_on_stdin_close => {}
     }
@@ -392,6 +564,49 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     drop(relay);
     store.checkpoint_wal().await?;
     Ok(())
+}
+
+/// The `[::1]` twin of the `127.0.0.1` listener, or `None` where this machine has no IPv6 loopback.
+///
+/// Any other failure stops the start. If something else held `[::1]:<port>`, browsers would send
+/// `http://localhost:<port>`, and with it launch tickets and session cookies, to that process.
+async fn bind_ipv6_loopback(port: u16) -> anyhow::Result<Option<TcpListener>> {
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+        Ok(listener) => Ok(Some(listener)),
+        Err(err) if ipv6_unavailable(&err) => {
+            info!(error = %err, "IPv6 loopback is unavailable; listening on IPv4 only");
+            Ok(None)
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "cannot listen on [::1]:{port}; another program may be using it, and browsers \
+                 would reach it at http://localhost:{port}"
+            )
+        }),
+    }
+}
+
+/// Whether a bind error means that the machine has no IPv6 loopback, as opposed to the address
+/// being taken or forbidden.
+fn ipv6_unavailable(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+
+    if matches!(
+        err.kind(),
+        ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    // EAFNOSUPPORT / EPROTONOSUPPORT (Linux 97 / 93, BSD and macOS 47 / 43) and their Winsock
+    // counterparts WSAEAFNOSUPPORT / WSAEPROTONOSUPPORT.
+    let codes: &[i32] = if cfg!(windows) {
+        &[10047, 10043]
+    } else if cfg!(target_os = "linux") {
+        &[97, 93]
+    } else {
+        &[47, 43]
+    };
+    err.raw_os_error().is_some_and(|code| codes.contains(&code))
 }
 
 /// Voice memos through `EnergyVad` and the configured loopback speech-to-text server. Nothing is
@@ -479,6 +694,26 @@ mod tests {
     use tracing::Level;
 
     use super::*;
+
+    #[test]
+    fn only_a_missing_ipv6_loopback_allows_ipv4_only() {
+        use std::io::{Error, ErrorKind};
+
+        for missing in [
+            Error::from(ErrorKind::AddrNotAvailable),
+            Error::from(ErrorKind::Unsupported),
+            Error::from_raw_os_error(if cfg!(windows) { 10047 } else if cfg!(target_os = "linux") { 97 } else { 47 }),
+        ] {
+            assert!(ipv6_unavailable(&missing), "{missing}");
+        }
+        for fatal in [
+            Error::from(ErrorKind::AddrInUse),
+            Error::from(ErrorKind::PermissionDenied),
+            Error::from(ErrorKind::Other),
+        ] {
+            assert!(!ipv6_unavailable(&fatal), "{fatal}");
+        }
+    }
 
     #[test]
     fn only_own_crates_may_log() {

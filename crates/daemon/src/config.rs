@@ -8,6 +8,7 @@ use std::{
 use anyhow::{bail, ensure, Context};
 use core_api::PairingConfig;
 use core_audio::{EnergyVad, LocalHttpAsrConfig, MAX_CAPTURE_TTL_DAYS};
+use core_heartbeat::{validate_ntfy_endpoint, NtfyConfig};
 use core_router::{
     is_local_model_installed, list_local_models, local_models_client, pick_installed_local_model,
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
@@ -38,7 +39,7 @@ pub struct Config {
     pub daemon: DaemonSection,
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
-    /// `None` means: make one up at every start.
+    /// `None` means: use the generated `<data_dir>/bootstrap.token`.
     pub token: Option<Zeroizing<String>>,
     pub router: RouterConfig,
     /// Whether `local_llm_model` is in the file. If not, a missing default may be replaced by an
@@ -48,6 +49,8 @@ pub struct Config {
     pub integrations: Integrations,
     /// Local speech-to-text for voice memos. `None` leaves them off (`503 audio_unavailable`).
     pub audio: Option<AudioSettings>,
+    /// Redacted push notifications for new insights. `None` sends none.
+    pub push: Option<NtfyConfig>,
 }
 
 /// Validated `[daemon.audio]`.
@@ -122,8 +125,9 @@ pub struct DaemonSection {
     pub app_url: String,
     /// File with the database master key. Created on first start if this is not set.
     pub master_key_file: Option<PathBuf>,
-    /// File with the web app's access token. A new token is made up at every start if neither this
-    /// nor the `BOOTSTRAP_TOKEN` variable is set.
+    /// File with the access token for scripts and the CLI. Without this or the `BOOTSTRAP_TOKEN`
+    /// variable, one is generated once into `<data_dir>/bootstrap.token` and kept across restarts
+    /// (`serve --rotate-token` replaces it).
     pub bootstrap_token_file: Option<PathBuf>,
     pub local_llm_backend: LocalBackendKind,
     pub cloud: Option<CloudSection>,
@@ -146,6 +150,8 @@ pub struct DaemonSection {
     pub mcp_servers: Vec<McpServerSection>,
     /// Local speech-to-text server for voice memos. Off unless present.
     pub audio: Option<AudioSection>,
+    /// `ntfy` server for push notifications about new insights. Off unless present.
+    pub push: Option<PushSection>,
 }
 
 impl Default for DaemonSection {
@@ -171,7 +177,46 @@ impl Default for DaemonSection {
             imap: Vec::new(),
             mcp_servers: Vec::new(),
             audio: None,
+            push: None,
         }
+    }
+}
+
+/// `[daemon.push]`: an `ntfy` server for push notifications about new insights.
+///
+/// Every notification passes the `TaintedContext -> CloudCleared` gate against the live privacy
+/// policy; one that does not clear is sent as a redacted alert without its title or body. Only
+/// `trusted_local_sink = true` on a loopback server skips the gate, for an `ntfy` that forwards
+/// nowhere.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushSection {
+    /// `https://` for any other host, `http://` allowed on loopback only.
+    pub base_url: String,
+    /// On public servers the topic name is all that protects it, so it is never printed.
+    pub topic: String,
+    /// File with the bearer token of a protected topic.
+    pub token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub trusted_local_sink: bool,
+}
+
+impl PushSection {
+    fn settings(&self) -> anyhow::Result<NtfyConfig> {
+        let (base_url, topic) = (self.base_url.trim(), self.topic.trim());
+        let (_, loopback) = validate_ntfy_endpoint(base_url, topic)?;
+        ensure!(
+            loopback || !self.trusted_local_sink,
+            "trusted_local_sink is only allowed for an ntfy server on this machine"
+        );
+        let mut config = NtfyConfig::new(base_url, topic);
+        if let Some(path) = &self.token_file {
+            config = config.with_bearer_token(read_secret(path)?.as_str());
+        }
+        if self.trusted_local_sink {
+            config = config.with_trusted_local_sink();
+        }
+        Ok(config)
     }
 }
 
@@ -334,6 +379,12 @@ impl Config {
             .map(|audio| audio.settings(app.raw_capture_ttl_hours))
             .transpose()
             .context("in [daemon.audio]")?;
+        let push = daemon
+            .push
+            .as_ref()
+            .map(PushSection::settings)
+            .transpose()
+            .context("in [daemon.push]")?;
         let router = RouterConfig {
             local: LocalProviderConfig {
                 backend: daemon.local_llm_backend,
@@ -361,6 +412,7 @@ impl Config {
             cloud_cli,
             integrations,
             audio,
+            push,
         })
     }
 
@@ -383,7 +435,7 @@ impl Config {
             .unwrap_or_else(|| core_types::config_dir().join("master.key"))
     }
 
-    /// Where a made-up access token is left for the user.
+    /// Where the generated access token is kept for the user, `<daemon> open` and scripts.
     pub fn generated_token_file(&self) -> PathBuf {
         self.data_dir.join("bootstrap.token")
     }
@@ -552,6 +604,71 @@ mod tests {
         assert!(config.router.cloud.is_none());
         assert!(config.token.is_none());
         assert!(!config.app.privacy.background_allow_cloud);
+    }
+
+    #[test]
+    fn push_is_off_by_default_and_validated_when_on() {
+        assert!(parse("").expect("defaults").push.is_none());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = dir.path().join("ntfy.token");
+        fs::write(
+            &token,
+            "tk_push_secret
+",
+        )
+        .expect("token");
+        let token = format!("token_file = {:?}", token.display().to_string());
+        let config = parse(&format!(
+            "[daemon.push]
+base_url = \"https://ntfy.sh\"
+topic = \"alerts_1\"
+{token}
+"
+        ))
+        .expect("push");
+        let push = config.push.expect("configured");
+        assert_eq!(push.base_url, "https://ntfy.sh");
+        assert!(!push.trusted_local_sink);
+        assert_eq!(
+            push.bearer_token.as_deref().map(String::as_str),
+            Some("tk_push_secret")
+        );
+        assert!(!format!("{push:?}").contains("tk_push_secret"));
+
+        let local = parse(
+            "[daemon.push]
+base_url = \"http://127.0.0.1:8090\"
+topic = \"t\"
+trusted_local_sink = true
+",
+        )
+        .expect("trusted local");
+        assert!(local.push.expect("configured").trusted_local_sink);
+
+        for bad in [
+            "base_url = \"http://ntfy.sh\"
+topic = \"t\"",
+            "base_url = \"https://ntfy.sh\"
+topic = \"a/b\"",
+            "base_url = \"https://ntfy.sh\"
+topic = \"t\"
+trusted_local_sink = true",
+            "base_url = \"https://ntfy.sh\"
+topic = \"t\"
+token = \"inline\"",
+            "base_url = \"https://ntfy.sh\"",
+        ] {
+            assert!(
+                parse(&format!(
+                    "[daemon.push]
+{bad}
+"
+                ))
+                .is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

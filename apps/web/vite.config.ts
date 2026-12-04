@@ -45,7 +45,8 @@ function brandedManifest(): Plugin {
   };
 }
 
-const daemon = process.env.DAEMON_URL ?? "http://127.0.0.1:8420";
+// `localhost`, not `127.0.0.1`: the daemon accepts its session cookie on its canonical origin only.
+const daemon = process.env.DAEMON_URL ?? "http://localhost:8420";
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), brandedManifest()],

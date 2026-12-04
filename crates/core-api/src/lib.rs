@@ -24,6 +24,7 @@ mod records;
 mod relay;
 pub mod rpc;
 mod schedules;
+mod session;
 mod tools;
 
 use std::sync::{
@@ -40,7 +41,8 @@ use axum::{
 use chrono::{Duration, Utc};
 use core_connectors::{IngestSink, WebhookIngestEngine, DEFAULT_MAX_PAYLOAD_BYTES};
 use core_heartbeat::{
-    Consolidator, ConsolidatorConfig, HeartbeatEngine, RuleRegistry, SchedulerEngine,
+    Consolidator, ConsolidatorConfig, HeartbeatEngine, HeartbeatResult, NtfyConfig, PushDispatcher,
+    RuleRegistry, SchedulerEngine,
 };
 use core_mcp::McpHost;
 use core_router::ModelRouter;
@@ -55,9 +57,11 @@ pub use consent::CONSENT_TTL_SECS;
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
 pub use records::{initial_policy, load_policy};
 pub use relay::RelayClient;
+pub use session::{is_secret_shaped, LAUNCH_TICKET_TTL, MAX_LAUNCH_TICKETS, SESSION_TTL_DAYS};
 
 use consent::ConsentStore;
 use error::ApiError;
+use session::LaunchTickets;
 
 /// Largest accepted request body, except for voice memos.
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -89,6 +93,10 @@ pub struct AppState {
     last_active: Arc<AtomicI64>,
     /// Local speech-to-text for voice memos. `None`: `/audio/memo` answers `503`.
     audio: Option<AudioMemoService>,
+    /// Launch tickets of `#launch=` links, in RAM only.
+    launch_tickets: Arc<LaunchTickets>,
+    /// Redacted push notifications for new insights. Shares the router's live privacy policy.
+    push: Option<Arc<PushDispatcher>>,
 }
 
 impl AppState {
@@ -112,23 +120,12 @@ impl AppState {
         access: AccessPolicy,
     ) -> Self {
         let mcp = McpHost::new(Arc::clone(&store));
-        let heartbeat = Arc::new(HeartbeatEngine::with_store(
-            Arc::clone(&store),
-            RuleRegistry::with_builtin_defaults(),
-            None,
-        ));
         let consolidator = Arc::new(Consolidator::with_store(
             Arc::clone(&store),
             ConsolidatorConfig::default(),
         ));
-        let runner = jobs::JobRunner {
-            store: Arc::clone(&store),
-            router: Arc::clone(&router),
-            mcp: mcp.clone(),
-            heartbeat: Arc::clone(&heartbeat),
-            consolidator: Arc::clone(&consolidator),
-        };
-        let scheduler = SchedulerEngine::with_store(Arc::clone(&store), Arc::new(runner));
+        let (heartbeat, scheduler) =
+            heartbeat_and_scheduler(&store, &router, &mcp, &consolidator, None);
         let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
         Self {
             store,
@@ -141,10 +138,54 @@ impl AppState {
             webhooks: Arc::new(WebhookIngestEngine::new(sink)),
             heartbeat,
             consolidator,
-            scheduler: Arc::new(scheduler),
+            scheduler,
             last_active: Arc::new(AtomicI64::new(Utc::now().timestamp())),
             audio: None,
+            launch_tickets: Arc::default(),
+            push: None,
         }
+    }
+
+    /// Sends a redacted push notification for every new insight, through `config`.
+    ///
+    /// The dispatcher reads the very policy the router uses, not a copy, so a tightened policy
+    /// (`PUT /privacy/policy`, `POST /privacy/strict-local`) applies to the next push at once.
+    /// Call it before the background loops start, because it replaces the heartbeat and scheduler.
+    pub fn with_push(mut self, config: NtfyConfig) -> HeartbeatResult<Self> {
+        let push = Arc::new(PushDispatcher::new(
+            config,
+            self.router.shared_policy(),
+            Arc::clone(&self.store) as _,
+        )?);
+        let (heartbeat, scheduler) = heartbeat_and_scheduler(
+            &self.store,
+            &self.router,
+            &self.mcp,
+            &self.consolidator,
+            Some(Arc::clone(&push)),
+        );
+        self.heartbeat = heartbeat;
+        self.scheduler = scheduler;
+        self.push = Some(push);
+        Ok(self)
+    }
+
+    /// The push dispatcher, if [`Self::with_push`] configured one.
+    pub fn push(&self) -> Option<&Arc<PushDispatcher>> {
+        self.push.as_ref()
+    }
+
+    /// Mints a launch ticket for a `#launch=` link, as `POST /api/v1/auth/launch-ticket` does. For the
+    /// daemon itself, which opens the browser at start.
+    pub fn mint_launch_ticket(&self) -> zeroize::Zeroizing<String> {
+        self.launch_tickets.mint()
+    }
+
+    /// Launch tickets that expire after `ttl` instead of a minute. For tests.
+    #[must_use]
+    pub fn with_launch_ticket_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.launch_tickets = Arc::new(LaunchTickets::with_ttl(ttl));
+        self
     }
 
     /// Accepts deliveries for the sources registered with `webhooks`. There are none otherwise.
@@ -189,6 +230,30 @@ impl AppState {
         self.last_active
             .store(Utc::now().timestamp(), Ordering::Relaxed);
     }
+}
+
+/// The heartbeat (with `push`, if any) and the scheduler whose jobs tick it.
+fn heartbeat_and_scheduler(
+    store: &Arc<SqliteStore>,
+    router: &Arc<ModelRouter>,
+    mcp: &McpHost,
+    consolidator: &Arc<Consolidator>,
+    push: Option<Arc<PushDispatcher>>,
+) -> (Arc<HeartbeatEngine>, Arc<SchedulerEngine>) {
+    let heartbeat = Arc::new(HeartbeatEngine::with_store(
+        Arc::clone(store),
+        RuleRegistry::with_builtin_defaults(),
+        push,
+    ));
+    let runner = jobs::JobRunner {
+        store: Arc::clone(store),
+        router: Arc::clone(router),
+        mcp: mcp.clone(),
+        heartbeat: Arc::clone(&heartbeat),
+        consolidator: Arc::clone(consolidator),
+    };
+    let scheduler = SchedulerEngine::with_store(Arc::clone(store), Arc::new(runner));
+    (heartbeat, Arc::new(scheduler))
 }
 
 /// Endpoints for the user, wherever the request comes from. The caller adds the access control.
@@ -245,7 +310,8 @@ fn user_routes() -> Router<AppState> {
 /// It has no web app, and lacks what a stolen phone could use to do harm that outlasts its revocation:
 /// starting a pairing, which would admit another device, loosening the privacy policy, which would open
 /// local data to the cloud, and creating schedules, which would go on running. Webhooks have tokens of
-/// their own and no use for a device's session.
+/// their own and no use for a device's session. Nor are there `/auth/*` routes: a device can neither
+/// mint launch tickets nor start or end browser sessions, and nothing here reads cookies.
 fn remote_app(state: AppState) -> Router {
     let api = user_routes()
         .route("/health", get(records::health))
@@ -265,15 +331,26 @@ pub fn app(state: AppState) -> Router {
         .route("/privacy/policy", put(records::put_policy))
         .route("/schedules", post(schedules::save))
         .route("/schedules/:id", delete(schedules::delete))
+        .route("/auth/session", get(session::current))
+        .route("/auth/logout", post(session::logout))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            auth::require_bearer,
+            auth::require_auth,
         ));
+    // Only with the bootstrap token: whoever can mint tickets can start sessions.
+    let launch_ticket = post(session::launch_ticket).layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth::require_bearer,
+    ));
     let api = Router::new()
         .route("/v1/health", get(records::health))
         .route("/v1/brand", get(records::brand))
+        .route("/v1/auth/launch-ticket", launch_ticket)
+        // These check themselves that the request comes from the web app on `localhost`.
+        .route("/v1/auth/claim-ticket", post(session::claim_ticket))
+        .route("/v1/auth/token-session", post(session::token_session))
         .nest("/v1", private)
         .fallback(|| async { ApiError::not_found("endpoint") })
         .layer(middleware::from_fn_with_state(
@@ -316,3 +393,68 @@ struct IsDeserialize;
 impl<T> NotDeserialize<()> for T {}
 impl<T: serde::de::DeserializeOwned> NotDeserialize<IsDeserialize> for T {}
 const _: () = <CloudConsentGrant as NotDeserialize<_>>::OK;
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{header, Method, Request, StatusCode},
+    };
+    use core_router::RouterConfig;
+    use core_store::StoreKey;
+    use core_types::PrivacyPolicy;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn state() -> AppState {
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([3; 32])).expect("store"));
+        let router = ModelRouter::new(
+            RouterConfig::default(),
+            PrivacyPolicy::default(),
+            Arc::clone(&store) as _,
+            Arc::clone(&store) as _,
+        )
+        .expect("router");
+        let pairing = PairingConfig {
+            app_url: "https://app.example".to_owned(),
+            relay_url: None,
+        };
+        let devices = DeviceService::load(Arc::clone(&store), pairing)
+            .await
+            .expect("devices");
+        let access = AccessPolicy::new(
+            "0123456789abcdef0123456789abcdef",
+            "127.0.0.1:8420".parse().expect("address"),
+        )
+        .expect("policy");
+        AppState::new(store, Arc::new(router), Arc::new(devices), access)
+    }
+
+    /// Paired devices can neither mint launch tickets nor start or end browser sessions.
+    #[tokio::test]
+    async fn the_remote_api_has_no_auth_routes() {
+        let remote = remote_app(state().await);
+        for path in [
+            "/api/v1/auth/launch-ticket",
+            "/api/v1/auth/claim-ticket",
+            "/api/v1/auth/token-session",
+            "/api/v1/auth/logout",
+            "/api/v1/auth/session",
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"ticket":"x"}"#))
+                .expect("request");
+            let response = remote.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert!(
+                response.headers().get(header::SET_COOKIE).is_none(),
+                "{path}"
+            );
+        }
+    }
+}

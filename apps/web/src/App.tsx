@@ -38,10 +38,11 @@ function useView() {
 
 export function App() {
   const brand = useDaemonBrand();
-  const { token, rejected } = useSession();
+  const { status, rejected, epoch } = useSession();
   return (
     <BrandContext value={brand}>
-      {token ? <Shell key={token} name={brand.display_name} /> : <SignIn rejected={rejected} />}
+      {status === "signed_in" && <Shell key={epoch} name={brand.display_name} />}
+      {status === "signed_out" && <SignIn rejected={rejected} />}
     </BrandContext>
   );
 }
@@ -81,7 +82,7 @@ function Shell({ name }: { name: string }) {
         ))}
         <button
           type="button"
-          onClick={() => signOut()}
+          onClick={() => void signOut()}
           className="mt-auto hidden min-h-10 items-center gap-2.5 rounded-lg px-2.5 text-muted transition-colors hover:bg-raised hover:text-text md:flex"
         >
           <LogOut aria-hidden className="size-4" />

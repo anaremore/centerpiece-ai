@@ -1,17 +1,33 @@
 import { type FormEvent, useState } from "react";
 import { useBrand } from "./brand";
 import { Button, ErrorNote, Input } from "./components/ui";
-import { signIn } from "./session";
+import { signInWithToken } from "./session";
 
-/** Shown without a token and after the daemon turned one down. */
+/** Shown without a session and after the daemon turned one down. */
 export function SignIn({ rejected }: { rejected: boolean }) {
   const brand = useBrand();
   const [token, setToken] = useState("");
-  const [remember, setRemember] = useState(false);
+  const [refused, setRefused] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
-  function submit(event: FormEvent) {
+  async function submit(event: FormEvent) {
     event.preventDefault();
-    if (token.trim()) signIn(token.trim(), remember);
+    const pasted = token.trim();
+    if (!pasted) return;
+    setBusy(true);
+    setFailure(null);
+    setRefused(false);
+    try {
+      // The token is traded for a session cookie and not kept by this page.
+      const accepted = await signInWithToken(pasted);
+      setRefused(!accepted);
+      if (accepted) setToken("");
+    } catch (error) {
+      setFailure(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -21,15 +37,20 @@ export function SignIn({ rejected }: { rejected: boolean }) {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Unlock {brand.display_name}</h1>
           <p className="mt-1 text-muted">
-            Enter the access token of this machine. When <code className="font-mono">{brand.daemon_name}</code>{" "}
-            starts, it prints where to find it.
+            Run <code className="font-mono">{brand.daemon_name} open</code> on this machine to sign in
+            with one click. Or paste the access token from the{" "}
+            <code className="font-mono">bootstrap.token</code> file that{" "}
+            <code className="font-mono">{brand.daemon_name}</code> names when it starts.
           </p>
         </div>
-        {rejected && (
+        {(refused || rejected) && (
           <ErrorNote>
-            The daemon did not accept that token. Unless you configured one, it changes at every start.
+            {refused
+              ? "The daemon did not accept that token."
+              : "This browser's session has ended. Sign in again."}
           </ErrorNote>
         )}
+        {failure && <ErrorNote>{failure}</ErrorNote>}
         <label className="flex flex-col gap-1.5">
           Access token
           <Input
@@ -42,16 +63,7 @@ export function SignIn({ rejected }: { rejected: boolean }) {
             onChange={(event) => setToken(event.target.value)}
           />
         </label>
-        <label className="flex items-center gap-2 text-muted">
-          <input
-            type="checkbox"
-            className="size-4 accent-local"
-            checked={remember}
-            onChange={(event) => setRemember(event.target.checked)}
-          />
-          Remember it in this browser
-        </label>
-        <Button type="submit" look="primary" disabled={!token.trim()}>
+        <Button type="submit" look="primary" disabled={!token.trim() || busy}>
           Unlock
         </Button>
       </form>

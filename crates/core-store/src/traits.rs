@@ -14,6 +14,31 @@ use zeroize::Zeroizing;
 
 use crate::error::StoreResult;
 
+/// A browser session of the local web app, kept in `local_sessions` (ADR-014).
+///
+/// The cookie value is never stored: the store only knows its SHA-256, given to
+/// [`LocalSessionStore::create_local_session`] and looked up with
+/// [`LocalSessionStore::lookup_local_session_by_hash`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSession {
+    pub id: Uuid,
+    /// How the session was started, such as `launch-ticket` or `pasted-token`. Never secret.
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+    /// Moves forward while the session is used (rolling expiry).
+    pub expires_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl LocalSession {
+    /// Not revoked and not expired at `now`.
+    #[must_use]
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+        self.revoked_at.is_none() && now < self.expires_at
+    }
+}
+
 /// Per-source synchronization cursor persisted in `sync_cursors`.
 ///
 /// The `cursor` field is encrypted at rest in `cursor_enc` via `VaultCipher` with AAD
@@ -327,4 +352,33 @@ pub trait SyncCursorStore: Send + Sync {
     async fn delete_sync_cursor(&self, source_slug: &str) -> StoreResult<bool>;
     /// Lists metadata-only sync statuses for all persisted cursors, ordered by `source_slug`.
     async fn list_sync_cursor_statuses(&self) -> StoreResult<Vec<SyncCursorStatus>>;
+}
+
+#[async_trait]
+pub trait LocalSessionStore: Send + Sync {
+    /// Stores a new session under the SHA-256 of its cookie value. Fails if the hash exists.
+    async fn create_local_session(
+        &self,
+        session: &LocalSession,
+        token_hash: &[u8; 32],
+    ) -> StoreResult<()>;
+    /// The session with this hash, only if it is still active at `now`.
+    async fn lookup_local_session_by_hash(
+        &self,
+        token_hash: &[u8; 32],
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<LocalSession>>;
+    /// Records use and moves the expiry. Never revives a revoked session; `Ok(false)` then.
+    async fn touch_local_session(
+        &self,
+        id: Uuid,
+        seen_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> StoreResult<bool>;
+    /// `Ok(false)` if the session does not exist or was already revoked.
+    async fn revoke_local_session(&self, id: Uuid, revoked_at: DateTime<Utc>) -> StoreResult<bool>;
+    /// Revokes every session not yet revoked and returns how many.
+    async fn revoke_all_local_sessions(&self, revoked_at: DateTime<Utc>) -> StoreResult<u64>;
+    /// Newest first.
+    async fn list_local_sessions(&self, include_revoked: bool) -> StoreResult<Vec<LocalSession>>;
 }

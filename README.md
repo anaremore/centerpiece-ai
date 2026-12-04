@@ -38,7 +38,11 @@ Needs Rust, Node.js 22+ and, for answers, a local model server (Ollama on `127.0
 cargo run --release -p daemon -- serve --local-relay
 ```
 
-The daemon prints its address and the file that holds the access token for the web app. Add
+The daemon opens the web app at `http://localhost:8420`, already signed in through a one-time
+`#launch=` link (`--no-open` to skip). Later, `<daemon> open` does the same, `open --print-url` prints
+the link for a browser behind an SSH port forward, and `pair --pin` / `pair --qr` start pairing a
+phone without a browser. The access token for scripts stays in `bootstrap.token` in the data
+directory across restarts (`serve --rotate-token` replaces it and signs out every browser). Add
 `--features sqlcipher` for page-level database encryption; production builds must have it.
 `serve --help` and `check-config` cover the rest.
 

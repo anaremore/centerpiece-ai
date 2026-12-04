@@ -8,7 +8,8 @@ use std::{
 
 use anyhow::{bail, ensure, Context};
 use base64ct::{Base64UrlUnpadded, Encoding};
-use core_store::StoreKey;
+use core_store::{LocalSessionStore, SecretVaultStore, StoreKey};
+use sha2::{Digest, Sha256};
 use rand::{rngs::OsRng, RngCore};
 use zeroize::Zeroizing;
 
@@ -82,9 +83,134 @@ pub fn open_master_key(path: &Path, database: &Path) -> anyhow::Result<StoreKey>
     read_master_key(path)
 }
 
+/// Whether the bootstrap token file was kept or written anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenOrigin {
+    Reused,
+    Created,
+    Rotated,
+}
+
+/// Reads the generated bootstrap token, or creates it if it is missing or unusable. It stays the
+/// same across restarts, so that scripts and `<daemon> open` keep working; `rotate` replaces it.
+pub fn open_bootstrap_token(
+    path: &Path,
+    rotate: bool,
+) -> anyhow::Result<(Zeroizing<String>, TokenOrigin)> {
+    if !rotate {
+        match fs::read_to_string(path) {
+            Ok(raw) => {
+                let raw = Zeroizing::new(raw);
+                let token = raw.trim();
+                if usable_token(token) {
+                    return Ok((Zeroizing::new(token.to_owned()), TokenOrigin::Reused));
+                }
+                // Empty, short or garbled: a new one is safer than refusing to start.
+                tracing::warn!(file = %path.display(), "the bootstrap token file is unusable; replacing it");
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("cannot read {}", path.display()));
+            }
+        }
+    }
+    let token = random_secret();
+    replace_secret(path, &token)?;
+    let origin = if rotate {
+        TokenOrigin::Rotated
+    } else {
+        TokenOrigin::Created
+    };
+    Ok((token, origin))
+}
+
+/// Vault key of the SHA-256 of the bootstrap token the browser sessions were started under.
+const SESSION_TOKEN_DIGEST_KEY: &str = "bootstrap_token_digest";
+
+/// Revokes every browser session if `token` is not the token of the previous start (or none was
+/// recorded), then records it. Returns how many sessions ended. Revoking comes first, so that a
+/// failure is retried at the next start.
+pub async fn revoke_sessions_of_other_tokens<S>(store: &S, token: &str) -> anyhow::Result<u64>
+where
+    S: SecretVaultStore + LocalSessionStore,
+{
+    let digest = Sha256::digest(token.as_bytes());
+    let previous = store.get_secret(SESSION_TOKEN_DIGEST_KEY).await?;
+    if previous.as_deref().map(Vec::as_slice) == Some(digest.as_slice()) {
+        return Ok(0);
+    }
+    let revoked = store.revoke_all_local_sessions(chrono::Utc::now()).await?;
+    store.put_secret(SESSION_TOKEN_DIGEST_KEY, &digest).await?;
+    Ok(revoked)
+}
+
+fn usable_token(token: &str) -> bool {
+    token.len() >= core_api::MIN_TOKEN_LEN && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_token_survives_restarts_until_rotated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data/bootstrap.token");
+
+        let (first, origin) = open_bootstrap_token(&path, false).expect("create");
+        assert_eq!(origin, TokenOrigin::Created);
+        assert!(usable_token(&first));
+        let (again, origin) = open_bootstrap_token(&path, false).expect("reuse");
+        assert_eq!(origin, TokenOrigin::Reused);
+        assert_eq!(*again, *first);
+
+        let (rotated, origin) = open_bootstrap_token(&path, true).expect("rotate");
+        assert_eq!(origin, TokenOrigin::Rotated);
+        assert_ne!(*rotated, *first);
+        assert_eq!(*read_secret(&path).expect("read"), *rotated);
+        let (after, _) = open_bootstrap_token(&path, false).expect("reuse rotated");
+        assert_eq!(*after, *rotated);
+
+        // A damaged or empty file is replaced instead of weakening the daemon or stopping it.
+        for damaged in ["short", "", "  \n"] {
+            fs::write(&path, damaged).expect("damage");
+            let (fixed, origin) = open_bootstrap_token(&path, false).expect("replace");
+            assert_eq!(origin, TokenOrigin::Created, "{damaged:?}");
+            assert!(usable_token(&fixed));
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_end_whenever_the_token_changes() {
+        use core_store::{LocalSession, SqliteStore};
+
+        let store = SqliteStore::open_in_memory(StoreKey::from_bytes([9; 32])).expect("store");
+        let add = |n: u8| {
+            let now = chrono::Utc::now();
+            let session = LocalSession {
+                id: uuid::Uuid::new_v4(),
+                label: "launch-ticket".to_owned(),
+                created_at: now,
+                expires_at: now + chrono::Duration::days(30),
+                last_seen_at: now,
+                revoked_at: None,
+            };
+            let store = &store;
+            async move { store.create_local_session(&session, &[n; 32]).await.expect("session") }
+        };
+        let active = || async { store.list_local_sessions(false).await.expect("list").len() };
+
+        // First start: nothing recorded yet, so sessions of unknown origin end.
+        add(1).await;
+        assert_eq!(revoke_sessions_of_other_tokens(&store, "token-a").await.expect("first"), 1);
+        add(2).await;
+        // Same token: sessions stay.
+        assert_eq!(revoke_sessions_of_other_tokens(&store, "token-a").await.expect("same"), 0);
+        assert_eq!(active().await, 1);
+        // Another token, from wherever: they end.
+        assert_eq!(revoke_sessions_of_other_tokens(&store, "token-b").await.expect("other"), 1);
+        assert_eq!(active().await, 0);
+    }
 
     #[test]
     fn master_key_is_created_once_and_never_replaced_under_a_database() {

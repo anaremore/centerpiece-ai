@@ -1644,3 +1644,122 @@ async fn sync_cursors_crud_aad_binding_and_at_rest_encryption() {
         .expect("get deleted")
         .is_none());
 }
+
+#[tokio::test]
+async fn local_sessions_keep_only_the_hash_and_end_on_revocation_or_expiry() {
+    use core_store::{LocalSession, LocalSessionStore};
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("sessions.db");
+    let store = SqliteStore::open(&db_path, StoreKey::generate()).expect("open");
+    let now = Utc::now();
+    let session = |label: &str| LocalSession {
+        id: Uuid::new_v4(),
+        label: label.to_owned(),
+        created_at: now,
+        expires_at: now + Duration::days(30),
+        last_seen_at: now,
+        revoked_at: None,
+    };
+    let (first, second) = (session("launch-ticket"), session("pasted-token"));
+    let (hash_a, hash_b) = ([0xa1_u8; 32], [0xb2_u8; 32]);
+    store
+        .create_local_session(&first, &hash_a)
+        .await
+        .expect("first");
+    store
+        .create_local_session(&second, &hash_b)
+        .await
+        .expect("second");
+    // The same hash can never name two sessions.
+    assert!(store
+        .create_local_session(&session("dup"), &hash_a)
+        .await
+        .is_err());
+
+    let found = store
+        .lookup_local_session_by_hash(&hash_a, now)
+        .await
+        .expect("lookup")
+        .expect("active");
+    assert_eq!(found, first);
+    assert!(store
+        .lookup_local_session_by_hash(&[0; 32], now)
+        .await
+        .expect("lookup")
+        .is_none());
+    // Expired sessions are not found, and touching moves the expiry.
+    let later = now + Duration::days(31);
+    assert!(store
+        .lookup_local_session_by_hash(&hash_a, later)
+        .await
+        .expect("lookup")
+        .is_none());
+    assert!(store
+        .touch_local_session(
+            first.id,
+            now + Duration::days(29),
+            later + Duration::days(1)
+        )
+        .await
+        .expect("touch"));
+    assert!(store
+        .lookup_local_session_by_hash(&hash_a, later)
+        .await
+        .expect("lookup")
+        .is_some());
+
+    // Revocation is immediate and cannot be undone by a touch.
+    assert!(store
+        .revoke_local_session(first.id, now)
+        .await
+        .expect("revoke"));
+    assert!(!store
+        .revoke_local_session(first.id, now)
+        .await
+        .expect("again"));
+    assert!(store
+        .lookup_local_session_by_hash(&hash_a, now)
+        .await
+        .expect("lookup")
+        .is_none());
+    assert!(!store
+        .touch_local_session(first.id, now, later)
+        .await
+        .expect("touch revoked"));
+    assert!(store
+        .lookup_local_session_by_hash(&hash_a, now)
+        .await
+        .expect("lookup")
+        .is_none());
+
+    assert_eq!(
+        store.list_local_sessions(false).await.expect("list").len(),
+        1
+    );
+    assert_eq!(store.revoke_all_local_sessions(now).await.expect("all"), 1);
+    assert!(store
+        .lookup_local_session_by_hash(&hash_b, now)
+        .await
+        .expect("lookup")
+        .is_none());
+    let all = store.list_local_sessions(true).await.expect("list all");
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|s| s.revoked_at.is_some()));
+    store.checkpoint_wal().await.expect("checkpoint");
+    drop(store);
+
+    // Only the 32-byte digest reaches the disk. (A SQLCipher build cannot be opened without the key.)
+    if cfg!(feature = "sqlcipher") {
+        return;
+    }
+    let conn = rusqlite::Connection::open(&db_path).expect("raw open");
+    let hash: Vec<u8> = conn
+        .query_row(
+            "SELECT token_hash FROM local_sessions WHERE id = ?1",
+            [first.id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("row");
+    assert_eq!(hash, hash_a.to_vec());
+}

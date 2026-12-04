@@ -495,6 +495,13 @@ impl ModelRouter {
         self.policy.read().await.clone()
     }
 
+    /// The live `PrivacyPolicy` itself, for other outbound sinks (such as push notifications) that
+    /// must follow every change the moment the router does.
+    #[must_use]
+    pub fn shared_policy(&self) -> Arc<RwLock<PrivacyPolicy>> {
+        Arc::clone(&self.policy)
+    }
+
     /// Replaces the live `PrivacyPolicy`.
     pub async fn update_policy(&self, policy: PrivacyPolicy) {
         *self.policy.write().await = policy;

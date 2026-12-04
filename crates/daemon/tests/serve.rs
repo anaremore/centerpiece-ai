@@ -343,3 +343,320 @@ async fn configured_speech_to_text_transcribes_voice_memos() {
     assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+/// Starts `serve` on a free port with the generated token, and waits for its greeting.
+fn serve_generated_token(
+    config: &std::path::Path,
+    data: &std::path::Path,
+    extra: &[&str],
+) -> (Running, u16) {
+    serve_with(config, data, extra, None, 0)
+}
+
+/// Starts `serve` on a free port, with `env_token` as `BOOTSTRAP_TOKEN` or else the generated one.
+fn serve_with(
+    config: &std::path::Path,
+    data: &std::path::Path,
+    extra: &[&str],
+    env_token: Option<&str>,
+    port: u16,
+) -> (Running, u16) {
+    let mut command = Command::new(binary());
+    command
+        .args(["serve", "--no-open", "--bind", &format!("127.0.0.1:{port}")])
+        .args(extra)
+        .arg("--config")
+        .arg(config)
+        .arg("--data-dir")
+        .arg(data)
+        .env_remove(env_var_name("BOOTSTRAP_TOKEN"));
+    if let Some(token) = env_token {
+        command.env(env_var_name("BOOTSTRAP_TOKEN"), token);
+    }
+    let mut daemon = command
+        .stdout(Stdio::piped())
+        .spawn()
+        .map(Running)
+        .expect("start the daemon");
+    let mut line = String::new();
+    BufReader::new(daemon.0.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("greeting");
+    // The token itself is never printed.
+    if let Ok(token) = std::fs::read_to_string(data.join("bootstrap.token")) {
+        assert!(!line.contains(token.trim()), "{line}");
+    }
+    let port = line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("http://localhost:"))
+        .and_then(|rest| {
+            rest.trim_end_matches(|c: char| !c.is_ascii_digit())
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no port in {line:?}"));
+    (daemon, port)
+}
+
+fn cli(
+    config: &std::path::Path,
+    data: &std::path::Path,
+    args: &[&str],
+    port: u16,
+) -> std::process::Output {
+    Command::new(binary())
+        .args(args)
+        .args(["--bind", &format!("127.0.0.1:{port}")])
+        .arg("--config")
+        .arg(config)
+        .arg("--data-dir")
+        .arg(data)
+        .env_remove(env_var_name("BOOTSTRAP_TOKEN"))
+        .output()
+        .expect("run the CLI")
+}
+
+async fn status_with_token(port: u16, token: &str) -> reqwest::StatusCode {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client")
+        .get(format!("http://127.0.0.1:{port}/api/v1/tasks"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .expect("response")
+        .status()
+}
+
+#[tokio::test]
+async fn the_generated_token_survives_restarts_and_drives_open_and_pair() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_config(dir.path(), "");
+    let data = dir.path().join("data");
+    let token_file = data.join("bootstrap.token");
+
+    let (first_run, port) = serve_generated_token(&config, &data, &["--local-relay"]);
+    let token = std::fs::read_to_string(&token_file).expect("token file");
+    assert!(token.len() >= 32);
+    assert_eq!(
+        status_with_token(port, &token).await,
+        reqwest::StatusCode::OK
+    );
+
+    // A one-time link for a browser elsewhere, and pairing without a browser at all.
+    let open = cli(&config, &data, &["open", "--print-url"], port);
+    assert!(open.status.success(), "{open:?}");
+    let url = String::from_utf8(open.stdout).expect("utf-8");
+    let ticket = url
+        .trim()
+        .strip_prefix(&format!("http://localhost:{port}/#launch="))
+        .unwrap_or_else(|| panic!("{url}"));
+    assert!(core_api::is_secret_shaped(ticket), "{ticket}");
+    assert!(!url.contains(token.trim()));
+
+    let pin = cli(&config, &data, &["pair", "--pin"], port);
+    assert!(pin.status.success(), "{pin:?}");
+    assert!(String::from_utf8_lossy(&pin.stdout).contains("Pairing code: "));
+    let qr = cli(&config, &data, &["pair"], port);
+    assert!(qr.status.success(), "{qr:?}");
+    let qr = String::from_utf8_lossy(&qr.stdout).into_owned();
+    assert!(qr.lines().any(|line| line.starts_with("https://")), "{qr}");
+    drop(first_run);
+
+    let (second_run, port) = serve_generated_token(&config, &data, &[]);
+    assert_eq!(std::fs::read_to_string(&token_file).expect("token"), token);
+    assert_eq!(
+        status_with_token(port, &token).await,
+        reqwest::StatusCode::OK
+    );
+    drop(second_run);
+
+    let (rotated_run, port) = serve_generated_token(&config, &data, &["--rotate-token"]);
+    let rotated = std::fs::read_to_string(&token_file).expect("token");
+    assert_ne!(rotated, token);
+    assert_eq!(
+        status_with_token(port, &token).await,
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status_with_token(port, &rotated).await,
+        reqwest::StatusCode::OK
+    );
+    drop(rotated_run);
+
+    // `open` against a daemon that does not run fails without printing the token.
+    let offline = cli(&config, &data, &["open", "--print-url"], port);
+    assert!(!offline.status.success());
+    let stderr = String::from_utf8_lossy(&offline.stderr);
+    assert!(!stderr.contains(rotated.trim()), "{stderr}");
+}
+
+#[test]
+fn check_config_reports_push_without_its_topic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let off = check_config(&write_config(dir.path(), ""));
+    assert!(off.status.success(), "{off:?}");
+    assert!(String::from_utf8_lossy(&off.stdout).contains("push        off"));
+
+    let on = write_config(
+        dir.path(),
+        "[daemon.push]\nbase_url = \"https://ntfy.sh\"\ntopic = \"secret_topic_42\"\n",
+    );
+    let on = check_config(&on);
+    assert!(on.status.success(), "{on:?}");
+    let stdout = String::from_utf8_lossy(&on.stdout);
+    assert!(
+        stdout.contains("push        configured (https://ntfy.sh, redacted"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("secret_topic_42"), "{stdout}");
+}
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("client")
+}
+
+/// Signs a browser in the way the web app does, and returns its `name=value` cookie.
+async fn browser_session(port: u16, token: &str) -> String {
+    let base = format!("http://127.0.0.1:{port}/api/v1/auth");
+    let ticket: serde_json::Value = http()
+        .post(format!("{base}/launch-ticket"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("mint")
+        .json()
+        .await
+        .expect("ticket");
+    let claimed = http()
+        .post(format!("{base}/claim-ticket"))
+        .header("host", format!("localhost:{port}"))
+        .header("origin", format!("http://localhost:{port}"))
+        .header("sec-fetch-site", "same-origin")
+        .header("x-cp-csrf", "1")
+        .json(&serde_json::json!({ "ticket": ticket["ticket"] }))
+        .send()
+        .await
+        .expect("claim");
+    assert!(claimed.status().is_success(), "{}", claimed.status());
+    let cookie = claimed.headers()["set-cookie"].to_str().expect("cookie");
+    cookie.split(';').next().expect("pair").to_owned()
+}
+
+async fn browser_status(port: u16, cookie: &str) -> reqwest::StatusCode {
+    http()
+        .get(format!("http://127.0.0.1:{port}/api/v1/auth/session"))
+        .header("host", format!("localhost:{port}"))
+        .header("sec-fetch-site", "same-origin")
+        .header("x-cp-csrf", "1")
+        .header("cookie", cookie)
+        .send()
+        .await
+        .expect("response")
+        .status()
+}
+
+#[tokio::test]
+async fn browser_sessions_end_whenever_the_access_token_changes() {
+    use reqwest::StatusCode;
+
+    const OTHER: &str = "env-token-0123456789-0123456789-0123456789";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_config(dir.path(), "");
+    let data = dir.path().join("data");
+    let token_file = data.join("bootstrap.token");
+    let file_token = || std::fs::read_to_string(&token_file).expect("token file");
+    // One port throughout: the cookie's name contains it.
+    let fixed = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        probe.local_addr().expect("address").port()
+    };
+    let serve_with = |extra: &[&str], env: Option<&str>| serve_with(&config, &data, extra, env, fixed);
+
+    let (run, port) = serve_with(&[], None);
+    let first = browser_session(port, &file_token()).await;
+    assert_eq!(browser_status(port, &first).await, StatusCode::OK);
+    drop(run);
+
+    // Same token: the browser stays signed in across a restart.
+    let (run, port) = serve_with(&[], None);
+    assert_eq!(browser_status(port, &first).await, StatusCode::OK);
+    drop(run);
+
+    // A token from the environment instead.
+    let (run, port) = serve_with(&[], Some(OTHER));
+    assert_eq!(browser_status(port, &first).await, StatusCode::UNAUTHORIZED);
+    let from_env = browser_session(port, OTHER).await;
+    drop(run);
+
+    // Back to the file.
+    let (run, port) = serve_with(&[], None);
+    assert_eq!(browser_status(port, &from_env).await, StatusCode::UNAUTHORIZED);
+    let before_rotation = browser_session(port, &file_token()).await;
+    drop(run);
+
+    // `--rotate-token`.
+    let (run, port) = serve_with(&["--rotate-token"], None);
+    assert_eq!(browser_status(port, &before_rotation).await, StatusCode::UNAUTHORIZED);
+    let before_deletion = browser_session(port, &file_token()).await;
+    drop(run);
+
+    // The token file deleted, so a new one is made.
+    std::fs::remove_file(&token_file).expect("delete the token");
+    let (run, port) = serve_with(&[], None);
+    assert_eq!(browser_status(port, &before_deletion).await, StatusCode::UNAUTHORIZED);
+    drop(run);
+}
+
+/// If another program holds `[::1]:<port>`, browsers would take `http://localhost:<port>` (and the
+/// launch ticket in it) there. The daemon must not start on `127.0.0.1` alone then.
+#[test]
+fn serve_refuses_to_start_when_another_program_holds_the_ipv6_loopback_port() {
+    let Ok(squatter) = std::net::TcpListener::bind("[::1]:0") else {
+        eprintln!("skipped: this machine has no IPv6 loopback");
+        return;
+    };
+    let port = squatter.local_addr().expect("address").port();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_config(dir.path(), "");
+    let mut daemon = Command::new(binary())
+        .args(["serve", "--no-open", "--bind", &format!("127.0.0.1:{port}")])
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .env(env_var_name("BOOTSTRAP_TOKEN"), TOKEN)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(Running)
+        .expect("start the daemon");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = daemon.0.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon started although [::1]:{port} is taken"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success());
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut daemon.0.stderr.take().expect("stderr"), &mut stderr)
+        .expect("stderr");
+    assert!(stderr.contains(&format!("[::1]:{port}")), "{stderr}");
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut daemon.0.stdout.take().expect("stdout"), &mut stdout)
+        .expect("stdout");
+    assert!(!stdout.contains("is running"), "{stdout}");
+    drop(squatter);
+}

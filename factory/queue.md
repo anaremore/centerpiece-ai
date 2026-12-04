@@ -5,16 +5,9 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3.5` Seamless Auth & Live Wiring)
+## Active Now (`v0.3.6` Seamless Onboarding & Native Desktop Quick-Chat)
 
-### Issue #9c — Phase 1A Seamless Zero-Paste Auth, Outbound Push & Headless CLI (`crates/core-store`, `crates/core-api`, `crates/core-heartbeat`, `crates/daemon`, `apps/web`)
-- **Risk Tier:** **A** (Local browser session cookies, `#launch=` ticket exchange, `localhost` CSRF/cross-port isolation, `PushDispatcher` outbound sink — 2 fresh cross-provider reviewers, merges alone)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
-- **Scope (ADR-014 Phase 1A):**
-  - Dual-stack `127.0.0.1` + `[::1]` bind on default loopback with `302 -> http://localhost:<port>` on browser `GET /`.
-  - Zero-paste `#launch=<60s-single-use-ticket>` auto-open on interactive boot & `<daemon> open [--print-url]`, scrubbing `location.hash` and exchanging via `POST /api/v1/auth/claim-ticket` for a 30-day `HttpOnly; SameSite=Strict; Path=/api` cookie (`__<slug>_session_<port>`) guarded by `Sec-Fetch-Site: same-origin` + `Origin` + `X-CP-CSRF: 1` + `local_sessions` revocation table (removing raw bearer token storage in `localStorage`).
-  - Persist `<data_dir>/bootstrap.token` across restarts for CLI/scripts (`--rotate-token` to rotate) and add `<daemon> pair [--pin | --qr]` for headless SSH pairing.
-  - Wire optional `[daemon.push]` (`PushDispatcher` for redacted `ntfy` push) with atomic `PrivacyPolicy` sync across both `ModelRouter` and `PushDispatcher`.
+*(Issue `#9c` is merged and green; ready to dispatch `#9e` First-Run Setup Wizard + Live Vault Config and `#11a` Tauri v2 Desktop Tray + `Alt+Space` `<QuickChat />` Spotlight + `cpal` Push-to-Talk.)*
 
 ---
 
@@ -59,4 +52,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#7b** | `v0.3` | B | `468d00f` | 2-Lane Voice Memo Ingest (`POST /api/v1/audio/memo` loopback + E2EE RPC, pure-Rust WAV/PCM/Ogg framing, `<=2 MiB`/`<=10 min` RAM-only `Zeroizing` decode, `429` admission cap & cancel-safe queue) |
 | **#9a** | `v0.3.5` | B | `316c93b` | Live pull-connector wiring (`caldav`/`simplefin`/`jmap`/`imap`, file-only secrets, same-host JMAP session guard, global slug uniqueness, `<3s` shutdown) + `/connectors/status`, idempotent `/insights/:id/acknowledge`, `/finance/transactions`, `/health/metrics` |
 | **#9b** | `v0.3.5` | B | `44bfce4` | Zero-C `LocalHttpAsrEngine` (loopback-only RAM WAV to `/v1/audio/transcriptions`) + `[daemon.audio]` wiring + `approval_required` SSE & WAV upload in `Chat.tsx` (`91.75 kB` gzip JS) |
-| **#9d** | `v0.3.5` | A | *(merged)* | Multi-account subscription CLI failover (`[[daemon.cloud_cli_profiles]]`, `cloud_failover` audit, cooldown preflight), fail-closed Ollama `remote_host` guard & `/api/v1/models/local` auto-detect/picker, `event: reasoning` stream (`92.53 kB` gzip JS) |
+| **#9d** | `v0.3.5` | A | `2c58ad2` | Multi-account subscription CLI failover (`[[daemon.cloud_cli_profiles]]`, `cloud_failover` audit, cooldown preflight), fail-closed Ollama `remote_host` guard & `/api/v1/models/local` auto-detect/picker, `event: reasoning` stream (`92.53 kB` gzip JS) |
+| **#9c** | `v0.3.5` | A | *(merged)* | Phase 1A Seamless Zero-Paste Auth (`ADR-014`): fail-closed dual-stack `localhost`, `#launch=` auto-open (`open`/`pair` CLI), `MIGRATION_V5` `local_sessions` + 30-day `HttpOnly` cookie (`X-CP-CSRF: 1`), persistent token + digest revocation, `[daemon.push]` atomic policy sync (`92.96 kB` gzip JS) |
