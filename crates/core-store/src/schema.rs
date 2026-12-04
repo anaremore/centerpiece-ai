@@ -243,7 +243,10 @@ CREATE INDEX IF NOT EXISTS idx_job_runs_job_started
     ON job_runs(job_id, started_at DESC);
 "#;
 
-/// Applies all idempotent SQLite schema migrations.
+/// `ADD COLUMN` is not idempotent, so this one runs only if it is not recorded yet.
+const MIGRATION_V3: &str = "ALTER TABLE pending_approvals ADD COLUMN provenance_enc BLOB;";
+
+/// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
     let now = chrono::Utc::now().to_rfc3339();
@@ -257,6 +260,49 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
         rusqlite::params![2_i64, &now],
     )?;
+    let has_v3: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 3)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v3 {
+        tx.execute_batch(MIGRATION_V3)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![3_i64, &now],
+        )?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_2_database_is_upgraded_once_and_keeps_its_approvals() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(MIGRATION_V1).expect("v1");
+        conn.execute_batch(MIGRATION_V2).expect("v2");
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ''), (2, '');
+             INSERT INTO pending_approvals
+                (id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, expires_at)
+             VALUES ('old', 't', 's', x'00', x'00', 'pending', '', '');",
+        )
+        .expect("v2 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen");
+
+        let provenance: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT provenance_enc FROM pending_approvals WHERE id = 'old'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("old row");
+        assert_eq!(provenance, None);
+    }
 }

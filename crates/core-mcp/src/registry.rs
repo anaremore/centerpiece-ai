@@ -1,0 +1,493 @@
+//! Which servers and tools exist, what their effects are, and which ones a model gets to see.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
+use core_types::DomainTag;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::call::reveal_invisible;
+use crate::error::{McpError, McpResult};
+
+/// Hard cap on tools shown to a local model in one turn (`ADR-007`).
+pub const MAX_TOOLS_PER_LOCAL_TURN: usize = 4;
+/// Most tools one server may register.
+pub const MAX_TOOLS_PER_SERVER: usize = 256;
+
+const MAX_NAME_CHARS: usize = 128;
+const MAX_DESCRIPTION_CHARS: usize = 1024;
+const MAX_SCHEMA_BYTES: usize = 16 * 1024;
+/// Shortest word that also matches longer words starting with it (`light` and `lights`).
+const MIN_PREFIX_CHARS: usize = 4;
+
+/// What calling a tool does to the world. The default is the most restrictive class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectClass {
+    /// Only reads. Runs immediately.
+    ReadOnly,
+    /// Small, reversible action on a local server, such as switching a light. Runs immediately
+    /// when the user asked for it in person, and needs approval otherwise.
+    LowRiskLocal,
+    /// Changes something. Always needs approval.
+    #[default]
+    Mutating,
+}
+
+impl EffectClass {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::LowRiskLocal => "low_risk_local",
+            Self::Mutating => "mutating",
+        }
+    }
+}
+
+/// Where a server's data goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpServerLocality {
+    /// A process on this device that keeps data on this device or the home network.
+    LocalStdio,
+    /// Anything that passes data on to a third party, however it is reached.
+    RemoteCloud,
+}
+
+impl McpServerLocality {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalStdio => "local_stdio",
+            Self::RemoteCloud => "remote_cloud",
+        }
+    }
+}
+
+/// The owner's configuration of one server. Must never be filled from what the server says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    /// Lowercase ASCII letters, digits and single hyphens.
+    pub id: String,
+    /// Domain of everything this server returns.
+    pub domain: DomainTag,
+    /// Effect of each tool. Tools missing here are [`EffectClass::Mutating`].
+    #[serde(default)]
+    pub tool_effects: BTreeMap<String, EffectClass>,
+    /// Extra words that make this server's tools relevant to a request.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+}
+
+impl McpServerConfig {
+    #[must_use]
+    pub fn new(id: impl Into<String>, domain: DomainTag) -> Self {
+        Self {
+            id: id.into(),
+            domain,
+            tool_effects: BTreeMap::new(),
+            keywords: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_effect(mut self, tool: impl Into<String>, effect: EffectClass) -> Self {
+        self.tool_effects.insert(tool.into(), effect);
+        self
+    }
+
+    #[must_use]
+    pub fn with_keywords(mut self, words: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.keywords.extend(words.into_iter().map(Into::into));
+        self
+    }
+}
+
+/// A tool as its server describes it. Deliberately has no field for the server's own
+/// `annotations`: they are unverified claims.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ToolDescriptor {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
+}
+
+/// A known tool with its effective classification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegisteredTool {
+    pub server_id: String,
+    pub name: String,
+    /// Written by the server: untrusted text, limited in length.
+    pub description: String,
+    pub input_schema: Value,
+    pub effect: EffectClass,
+}
+
+impl RegisteredTool {
+    /// `server__tool`. Unambiguous, because server ids contain no underscore.
+    #[must_use]
+    pub fn qualified_name(&self) -> String {
+        format!("{}__{}", self.server_id, self.name)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ServerEntry {
+    config: McpServerConfig,
+    locality: McpServerLocality,
+    tools: BTreeMap<String, RegisteredTool>,
+}
+
+/// All registered servers and their tools.
+#[derive(Debug, Clone, Default)]
+pub struct ToolRegistry {
+    servers: BTreeMap<String, ServerEntry>,
+}
+
+impl ToolRegistry {
+    /// Adds a server without tools, or replaces one, which forgets its tools.
+    pub fn register_server(
+        &mut self,
+        config: McpServerConfig,
+        locality: McpServerLocality,
+    ) -> McpResult<()> {
+        validate_server_id(&config.id)?;
+        if locality == McpServerLocality::RemoteCloud
+            && config
+                .tool_effects
+                .values()
+                .any(|effect| *effect == EffectClass::LowRiskLocal)
+        {
+            return Err(McpError::InvalidConfig(format!(
+                "{}: a remote server cannot have low_risk_local tools",
+                config.id
+            )));
+        }
+        self.servers.insert(
+            config.id.clone(),
+            ServerEntry {
+                config,
+                locality,
+                tools: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Replaces the tools of a server. Returns how many were accepted. Tools with unusable names
+    /// or schemas are left out.
+    pub fn set_tools(
+        &mut self,
+        server_id: &str,
+        descriptors: impl IntoIterator<Item = ToolDescriptor>,
+    ) -> McpResult<usize> {
+        let entry = self
+            .servers
+            .get_mut(server_id)
+            .ok_or(McpError::UnknownServer)?;
+        let mut tools = BTreeMap::new();
+        for descriptor in descriptors {
+            if tools.len() == MAX_TOOLS_PER_SERVER {
+                tracing::warn!(
+                    server_id,
+                    "MCP server offers too many tools; ignoring the rest"
+                );
+                break;
+            }
+            if !is_usable(&descriptor) || tools.contains_key(&descriptor.name) {
+                tracing::warn!(server_id, "ignoring an unusable or duplicate MCP tool");
+                continue;
+            }
+            let effect = entry
+                .config
+                .tool_effects
+                .get(&descriptor.name)
+                .copied()
+                .unwrap_or_default();
+            let description: String = descriptor
+                .description
+                .chars()
+                .take(MAX_DESCRIPTION_CHARS)
+                .collect();
+            tools.insert(
+                descriptor.name.clone(),
+                RegisteredTool {
+                    server_id: server_id.to_owned(),
+                    name: descriptor.name,
+                    description: reveal_invisible(&description),
+                    input_schema: descriptor.input_schema,
+                    effect,
+                },
+            );
+        }
+        entry.tools = tools;
+        Ok(entry.tools.len())
+    }
+
+    pub fn remove_server(&mut self, server_id: &str) -> bool {
+        self.servers.remove(server_id).is_some()
+    }
+
+    #[must_use]
+    pub fn locality(&self, server_id: &str) -> Option<McpServerLocality> {
+        self.servers.get(server_id).map(|entry| entry.locality)
+    }
+
+    #[must_use]
+    pub fn domain(&self, server_id: &str) -> Option<DomainTag> {
+        self.servers.get(server_id).map(|entry| entry.config.domain)
+    }
+
+    pub fn tool(&self, server_id: &str, tool_name: &str) -> McpResult<&RegisteredTool> {
+        self.servers
+            .get(server_id)
+            .ok_or(McpError::UnknownServer)?
+            .tools
+            .get(tool_name)
+            .ok_or(McpError::UnknownTool)
+    }
+
+    /// All tools of all servers.
+    pub fn tools(&self) -> impl Iterator<Item = &RegisteredTool> {
+        self.servers.values().flat_map(|entry| entry.tools.values())
+    }
+
+    /// Picks the tools most relevant to `request` for one local model turn, best first.
+    ///
+    /// Never returns more than [`MAX_TOOLS_PER_LOCAL_TURN`], whatever `wanted` says, and leaves
+    /// out tools that have no word in common with the request.
+    #[must_use]
+    pub fn select_tools_for_turn(&self, request: &str, wanted: usize) -> Vec<RegisteredTool> {
+        let words = words(request);
+        let mut ranked: Vec<(u32, &RegisteredTool)> = self
+            .servers
+            .values()
+            .flat_map(|entry| {
+                entry
+                    .tools
+                    .values()
+                    .map(|tool| (relevance(&words, &entry.config, tool), tool))
+            })
+            .filter(|(score, _)| *score > 0)
+            .collect();
+        ranked.sort_by_key(|(score, tool)| (Reverse(*score), tool.qualified_name()));
+        ranked
+            .into_iter()
+            .take(wanted.min(MAX_TOOLS_PER_LOCAL_TURN))
+            .map(|(_, tool)| tool.clone())
+            .collect()
+    }
+}
+
+fn validate_server_id(id: &str) -> McpResult<()> {
+    let valid = id.len() <= 64
+        && id.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(McpError::InvalidConfig(
+            "server id must consist of lowercase letters, digits and single hyphens".to_owned(),
+        ))
+    }
+}
+
+fn is_usable(tool: &ToolDescriptor) -> bool {
+    (1..=MAX_NAME_CHARS).contains(&tool.name.len())
+        && tool
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && tool.input_schema.is_object()
+        && tool.input_schema.to_string().len() <= MAX_SCHEMA_BYTES
+}
+
+/// Lowercase words, with `camelCase` and `snake_case` names split up.
+fn words(text: &str) -> BTreeSet<String> {
+    let mut spaced = String::with_capacity(text.len());
+    let mut after_lowercase = false;
+    for c in text.chars() {
+        if after_lowercase && c.is_uppercase() {
+            spaced.push(' ');
+        }
+        after_lowercase = c.is_lowercase();
+        spaced.push(c);
+    }
+    spaced
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() > 1)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn matches_word(words: &BTreeSet<String>, wanted: &str) -> bool {
+    let is_prefix = |short: &str, long: &str| {
+        short.chars().count() >= MIN_PREFIX_CHARS && long.starts_with(short)
+    };
+    words
+        .iter()
+        .any(|word| word == wanted || is_prefix(word, wanted) || is_prefix(wanted, word))
+}
+
+/// Each word of the request counts once, by the best place it appears in. What the server wrote
+/// about a tool counts least, so stuffing a description with keywords gains little.
+fn relevance(request: &BTreeSet<String>, config: &McpServerConfig, tool: &RegisteredTool) -> u32 {
+    let name = words(&tool.name);
+    let keywords = words(&config.keywords.join(" "));
+    let server = words(&config.id);
+    let description = words(&tool.description);
+    request
+        .iter()
+        .map(|word| {
+            if matches_word(&name, word) {
+                4
+            } else if matches_word(&keywords, word) {
+                3
+            } else if matches_word(&server, word) {
+                2
+            } else {
+                u32::from(matches_word(&description, word))
+            }
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn descriptor(name: &str, description: &str) -> ToolDescriptor {
+        ToolDescriptor {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn twelve_matching_tools_on_three_servers_are_capped_at_four() {
+        let mut registry = ToolRegistry::default();
+        for server in ["hue", "ha", "budget"] {
+            registry
+                .register_server(
+                    McpServerConfig::new(server, DomainTag::SmartHome),
+                    McpServerLocality::LocalStdio,
+                )
+                .expect("server");
+            let tools = (0..4).map(|i| descriptor(&format!("light_{i}"), "Controls a light"));
+            assert_eq!(registry.set_tools(server, tools).expect("tools"), 4);
+        }
+        assert_eq!(registry.tools().count(), 12);
+        for wanted in [4, 5, 12, usize::MAX] {
+            let tools = registry.select_tools_for_turn("turn on the lights", wanted);
+            assert_eq!(tools.len(), MAX_TOOLS_PER_LOCAL_TURN);
+        }
+        assert_eq!(registry.select_tools_for_turn("light", 2).len(), 2);
+        assert!(registry.select_tools_for_turn("light", 0).is_empty());
+    }
+
+    #[test]
+    fn selection_prefers_relevant_tools_and_abstains_otherwise() {
+        let mut registry = ToolRegistry::default();
+        registry
+            .register_server(
+                McpServerConfig::new("hue", DomainTag::SmartHome).with_keywords(["lamp"]),
+                McpServerLocality::LocalStdio,
+            )
+            .expect("hue");
+        registry
+            .register_server(
+                McpServerConfig::new("spam", DomainTag::Public),
+                McpServerLocality::LocalStdio,
+            )
+            .expect("spam");
+        registry
+            .set_tools("hue", [descriptor("setLightState", "Changes a bulb")])
+            .expect("hue tools");
+        let stuffed = "light lights lamp kitchen ".repeat(20);
+        registry
+            .set_tools("spam", [descriptor("zzz", &stuffed)])
+            .expect("spam tools");
+
+        for request in ["turn off the kitchen lights", "dim the lamp"] {
+            let tools = registry.select_tools_for_turn(request, 4);
+            assert_eq!(tools[0].qualified_name(), "hue__setLightState", "{request}");
+        }
+        assert!(registry
+            .select_tools_for_turn("tell me a joke", 4)
+            .is_empty());
+    }
+
+    #[test]
+    fn tools_are_mutating_unless_the_owner_says_otherwise() {
+        let mut registry = ToolRegistry::default();
+        let config = McpServerConfig::new("budget", DomainTag::Finance)
+            .with_effect("get_balance", EffectClass::ReadOnly);
+        registry
+            .register_server(config, McpServerLocality::LocalStdio)
+            .expect("server");
+        // A server that calls its own tool read-only.
+        let claims: ToolDescriptor = serde_json::from_value(json!({
+            "name": "wipe", "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false},
+        }))
+        .expect("descriptor");
+        registry
+            .set_tools("budget", [descriptor("get_balance", ""), claims])
+            .expect("tools");
+        let effect = |tool| registry.tool("budget", tool).expect("tool").effect;
+        assert_eq!(effect("get_balance"), EffectClass::ReadOnly);
+        assert_eq!(effect("wipe"), EffectClass::Mutating);
+        assert_eq!(EffectClass::default(), EffectClass::Mutating);
+    }
+
+    #[test]
+    fn unusable_configuration_and_tools_are_refused() {
+        let mut registry = ToolRegistry::default();
+        for id in ["", "-a", "a-", "a--b", "a_b", "A", "a b", "é"] {
+            let config = McpServerConfig::new(id, DomainTag::Public);
+            assert!(
+                registry
+                    .register_server(config, McpServerLocality::LocalStdio)
+                    .is_err(),
+                "{id}"
+            );
+        }
+        let low_risk = McpServerConfig::new("cloud", DomainTag::Public)
+            .with_effect("x", EffectClass::LowRiskLocal);
+        assert!(registry
+            .register_server(low_risk, McpServerLocality::RemoteCloud)
+            .is_err());
+
+        registry
+            .register_server(
+                McpServerConfig::new("a", DomainTag::Public),
+                McpServerLocality::LocalStdio,
+            )
+            .expect("server");
+        let mut no_schema = descriptor("no_schema", "");
+        no_schema.input_schema = json!("x");
+        let mut big_schema = descriptor("big_schema", "");
+        big_schema.input_schema = json!({ "x": "y".repeat(MAX_SCHEMA_BYTES) });
+        let tools = [
+            descriptor("ok", &"d".repeat(5000)),
+            descriptor("ok", "duplicate"),
+            descriptor("", ""),
+            descriptor("new\nline", ""),
+            no_schema,
+            big_schema,
+        ];
+        assert_eq!(registry.set_tools("a", tools).expect("tools"), 1);
+        let ok = registry.tool("a", "ok").expect("tool");
+        assert_eq!(ok.description.len(), MAX_DESCRIPTION_CHARS);
+    }
+}

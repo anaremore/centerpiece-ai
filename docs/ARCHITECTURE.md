@@ -147,10 +147,21 @@ Applying real-world local-inference lessons from Chord:
 - **Tier 1 — Native Rust Sync & Webhooks (`core-connectors`):**
   - Stateful, cursor-driven background ingestion stays native in Rust: CPU ONNX Audio (Silero VAD + Parakeet TDT / Nemotron via `parakeet-rs`/`transcribe-rs`), Markdown/Obsidian watcher, IMAP/JMAP + CalDAV incremental sync (`UIDNEXT` / `sync-token`), SimpleFIN / CSV finance, and `/api/v1/ingest/{health,activity,sensor}` webhooks.
   - Zero LLM tokens spent syncing; deterministic provenance & `DomainTag`/`TrustTaint` applied at ingestion.
-- **Tier 2 — Gated MCP Host (`core-mcp`, via `rmcp`):**
+- **Tier 2 — Gated MCP Host (`core-mcp`):**
   - External community MCP servers (`actual-budget-mcp`, `ha-mcp`, custom FastMCP modules) run **only** for on-demand chat queries and user-approved actions.
   - **Local Tool Budget:** Route intent first and expose **<= 4 relevant tools** per local 4B–32B model turn.
-  - **Approval Queue:** Every tool declares `EffectClass { ReadOnly | Mutating }`. All `Mutating` calls are intercepted in Rust, persisted to `pending_approvals` with a human-readable diff, and require explicit 1-tap approval in the Web/Mobile UI before execution.
+  - **Effect Classes:** `EffectClass { ReadOnly | LowRiskLocal | Mutating }` comes only from the owner's configuration. Tools it does not name are `Mutating`. What a server says about itself (`readOnlyHint`) is ignored. `LowRiskLocal` exists only on local servers, and runs without approval only if a person is waiting for it and no untrusted content was involved.
+  - **Approval Queue:** All other calls are intercepted in Rust, persisted to `pending_approvals` with a diff built from the actual arguments, and require explicit 1-tap approval in the Web/Mobile UI before execution.
+    - `execute_approved` takes only the approval's id and runs the stored call. An atomic `approved -> executed` claim comes before the call, so it runs at most once. A call that fails after that needs a new approval, because the server may have acted on it.
+    - The approval also stores where its arguments came from (domains, trust, background, thread). A remote call passes the cloud gate at execution, under the policy of that moment. Approval does not replace cloud consent. Approvals without stored origin, such as those of the scheduler, run only on local servers.
+  - **Servers:** Local servers are child processes over stdio (absolute program path, no shell, allowlisted environment, 1 MiB per message, whole process tree killed on timeout). Remote servers use Streamable HTTP and accept only `CloudCleared<McpToolCall>`. A local process that forwards data to a cloud service must be registered as remote (`CloudBackedStdio`).
+  - **Output:** Everything a server returns, including its error messages, is `UntrustedExternal` and carries the server's domain plus the domains of the arguments.
+  - *Limits:*
+    - The host cannot tell whether a local server secretly uses the network, or whether a tool the owner classified as `ReadOnly` really only reads.
+    - A server can change what a tool does, or its description, after the owner classified it. Descriptions are shortened but still reach the model.
+    - Tools are chosen by words they share with the request, so a request in other words needs `keywords` in the server's configuration.
+    - On Windows, `.cmd` launchers such as `npx.cmd` are refused, because they run through `cmd.exe`. Configure `node.exe` with the script instead.
+    - Without the `sqlcipher` build, the status column of an approval is not authenticated. Whoever can write to the database file can approve.
 
 ---
 

@@ -1091,10 +1091,23 @@ impl ApprovalStore for SqliteStore {
                 ),
                 &approval.human_diff,
             )?;
+            let provenance_enc = approval
+                .provenance
+                .as_ref()
+                .map(|provenance| {
+                    cipher.encrypt_str(
+                        &format!(
+                            "pending_approvals:provenance:{id_str}:{}:{}",
+                            approval.tool_name, approval.server_name
+                        ),
+                        &serde_json::to_string(provenance)?,
+                    )
+                })
+                .transpose()?;
             conn.execute(
                 "INSERT INTO pending_approvals
-                    (id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, decided_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    (id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, decided_at, expires_at, provenance_enc)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     id_str,
                     approval.tool_name,
@@ -1105,6 +1118,7 @@ impl ApprovalStore for SqliteStore {
                     fmt_ts(approval.requested_at),
                     approval.decided_at.map(fmt_ts),
                     fmt_ts(approval.expires_at),
+                    provenance_enc,
                 ],
             )?;
             Ok(())
@@ -1115,7 +1129,7 @@ impl ApprovalStore for SqliteStore {
     async fn get_approval(&self, id: Uuid) -> StoreResult<Option<PendingApproval>> {
         self.with_reader(move |conn, cipher| {
             let mut stmt = conn.prepare(
-                "SELECT id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, decided_at, expires_at
+                "SELECT id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, decided_at, expires_at, provenance_enc
                  FROM pending_approvals WHERE id = ?1",
             )?;
             let mut rows = stmt.query(params![id.to_string()])?;
@@ -1131,7 +1145,7 @@ impl ApprovalStore for SqliteStore {
         let filter = filter.clone();
         self.with_reader(move |conn, cipher| {
             let mut sql = String::from(
-                "SELECT id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, decided_at, expires_at
+                "SELECT id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, decided_at, expires_at, provenance_enc
                  FROM pending_approvals",
             );
             let mut p: Vec<Value> = Vec::new();
@@ -1161,10 +1175,10 @@ impl ApprovalStore for SqliteStore {
         status: ApprovalStatus,
         decided_at: DateTime<Utc>,
     ) -> StoreResult<bool> {
-        if status == ApprovalStatus::Pending {
-            return Err(StoreError::InvalidData(
-                "cannot decide approval with Pending status".to_owned(),
-            ));
+        if matches!(status, ApprovalStatus::Pending | ApprovalStatus::Executed) {
+            return Err(StoreError::InvalidData(format!(
+                "cannot decide approval with status {status}"
+            )));
         }
         self.with_writer(move |conn, _| {
             let decided_ts = fmt_ts(decided_at);
@@ -1185,6 +1199,22 @@ impl ApprovalStore for SqliteStore {
         })
         .await
     }
+
+    async fn claim_approval_for_execution(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "UPDATE pending_approvals SET status = 'executed'
+                 WHERE id = ?1 AND status = 'approved' AND expires_at > ?2",
+                params![id.to_string(), fmt_ts(now)],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
 }
 
 fn read_approval_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<PendingApproval> {
@@ -1197,6 +1227,7 @@ fn read_approval_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Pending
     let requested_at_str: String = row.get(6)?;
     let decided_at_str: Option<String> = row.get(7)?;
     let expires_at_str: String = row.get(8)?;
+    let provenance_enc: Option<Vec<u8>> = row.get(9)?;
 
     let arguments_json = cipher.decrypt_str(
         &format!("pending_approvals:arguments:{id_str}:{tool_name}:{server_name}"),
@@ -1206,6 +1237,15 @@ fn read_approval_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Pending
         &format!("pending_approvals:human_diff:{id_str}:{tool_name}:{server_name}"),
         &diff_enc,
     )?;
+    let provenance = provenance_enc
+        .map(|enc| -> StoreResult<_> {
+            let json = cipher.decrypt_str(
+                &format!("pending_approvals:provenance:{id_str}:{tool_name}:{server_name}"),
+                &enc,
+            )?;
+            Ok(serde_json::from_str(&json)?)
+        })
+        .transpose()?;
 
     Ok(PendingApproval {
         id: parse_uuid(&id_str)?,
@@ -1218,6 +1258,7 @@ fn read_approval_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Pending
         requested_at: parse_ts(&requested_at_str)?,
         decided_at: decided_at_str.as_deref().map(parse_ts).transpose()?,
         expires_at: parse_ts(&expires_at_str)?,
+        provenance,
     })
 }
 

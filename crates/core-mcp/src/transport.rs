@@ -1,0 +1,533 @@
+//! Transport traits, and the client for MCP servers that run as a child process (stdio).
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use core_types::{CloudCleared, ENV_PREFIX};
+#[cfg(windows)]
+use process_wrap::tokio::JobObject;
+#[cfg(unix)]
+use process_wrap::tokio::ProcessGroup;
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use serde_json::value::RawValue;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+use crate::call::{McpToolCall, McpToolOutput};
+use crate::error::{McpError, McpResult};
+use crate::protocol::{
+    call_tool, encode, encode_request, initialize_params, initialized_notification, interpret,
+    list_tools, negotiated_version, Incoming, Reply, Rpc, MAX_EXCHANGE_BYTES, MAX_MESSAGE_BYTES,
+};
+use crate::registry::ToolDescriptor;
+
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a server gets to exit by itself after its stdin was closed.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// How long a killed process gets to be reaped.
+const REAP_LIMIT: Duration = Duration::from_secs(5);
+
+/// The only variables a server inherits. Everything else, including the daemon's own secrets,
+/// has to be configured for that server explicitly.
+const INHERITED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "USERPROFILE",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+];
+
+/// A server that keeps data on this device or the home network.
+#[async_trait]
+pub trait LocalMcpTransport: Send + Sync {
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>>;
+    /// Sends the call at most once. After an error it is unknown whether the server acted on it.
+    async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput>;
+}
+
+/// A server that passes data on to a third party.
+///
+/// **Compile-time privacy gate:** a call can only be sent as `CloudCleared<McpToolCall>`, which
+/// only `TaintedContext::try_into_cloud_payload` can create.
+///
+/// ```
+/// use core_mcp::{McpToolCall, RemoteMcpTransport};
+/// use core_types::CloudCleared;
+///
+/// async fn send(remote: &dyn RemoteMcpTransport, call: CloudCleared<McpToolCall>) {
+///     let _ = remote.call_tool(call).await;
+/// }
+/// ```
+///
+/// The same code with an uncleared call does not compile:
+///
+/// ```compile_fail,E0308
+/// use core_mcp::{McpToolCall, RemoteMcpTransport};
+/// use core_types::TaintedContext;
+///
+/// async fn send(remote: &dyn RemoteMcpTransport, call: TaintedContext<McpToolCall>) {
+///     let _ = remote.call_tool(call).await;
+/// }
+/// ```
+///
+/// Neither does it with a bare one:
+///
+/// ```compile_fail,E0308
+/// use core_mcp::{McpToolCall, RemoteMcpTransport};
+///
+/// async fn send(remote: &dyn RemoteMcpTransport, call: McpToolCall) {
+///     let _ = remote.call_tool(call).await;
+/// }
+/// ```
+#[async_trait]
+pub trait RemoteMcpTransport: Send + Sync {
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>>;
+    /// Sends the call at most once. After an error it is unknown whether the server acted on it.
+    async fn call_tool(&self, call: CloudCleared<McpToolCall>) -> McpResult<McpToolOutput>;
+}
+
+/// How to start a local MCP server process.
+#[derive(Clone)]
+pub struct StdioServerConfig {
+    /// Absolute path of a real executable. Scripts need their interpreter here.
+    pub program: PathBuf,
+    /// Passed as they are. No shell is involved.
+    pub args: Vec<OsString>,
+    /// Extra variables, such as the server's own access token.
+    pub env: BTreeMap<String, Zeroizing<String>>,
+    /// Defaults to the directory of `program`.
+    pub working_dir: Option<PathBuf>,
+    /// Limit for starting the process and the MCP handshake.
+    pub startup_timeout: Duration,
+    /// Limit for each request after that.
+    pub call_timeout: Duration,
+}
+
+impl StdioServerConfig {
+    #[must_use]
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: None,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            call_timeout: DEFAULT_CALL_TIMEOUT,
+        }
+    }
+}
+
+impl fmt::Debug for StdioServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Arguments and values of variables may contain access tokens.
+        f.debug_struct("StdioServerConfig")
+            .field("program", &self.program)
+            .field("args", &self.args.len())
+            .field("env", &self.env.keys())
+            .field("working_dir", &self.working_dir)
+            .field("startup_timeout", &self.startup_timeout)
+            .field("call_timeout", &self.call_timeout)
+            .finish()
+    }
+}
+
+/// MCP client for one child process.
+///
+/// The process starts with the first request and is kept for later ones. Requests run one at a
+/// time. After a timeout, a protocol violation or a dropped request the whole process tree is
+/// killed, and the next request starts a new one. A request is never sent twice.
+pub struct StdioTransport {
+    config: StdioServerConfig,
+    /// Taken out while a request runs, so that a dropped request also drops the process.
+    session: Mutex<Option<Session>>,
+}
+
+impl StdioTransport {
+    pub fn new(config: StdioServerConfig) -> McpResult<Self> {
+        validate(&config)?;
+        Ok(Self {
+            config,
+            session: Mutex::new(None),
+        })
+    }
+
+    /// Closes the server's stdin, and kills what is still running shortly after.
+    pub async fn shutdown(&self) {
+        let session = self.session.lock().await.take();
+        if let Some(session) = session {
+            session.shut_down().await;
+        }
+    }
+
+    async fn start(&self) -> McpResult<Session> {
+        let mut session = Session::spawn(&self.config)?;
+        match timeout(self.config.startup_timeout, session.initialize()).await {
+            Ok(Ok(())) => Ok(session),
+            Ok(Err(err)) => {
+                session.tree.kill_and_reap().await;
+                Err(err)
+            }
+            Err(_) => {
+                session.tree.kill_and_reap().await;
+                Err(McpError::Timeout)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Rpc for StdioTransport {
+    async fn request(&self, method: &'static str, params: Box<RawValue>) -> McpResult<Reply> {
+        let mut slot = self.session.lock().await;
+        let running = slot
+            .take()
+            .and_then(|mut session| session.is_running().then_some(session));
+        let mut session = match running {
+            Some(session) => session,
+            None => self.start().await?,
+        };
+        let outcome = timeout(self.config.call_timeout, session.request(method, &params))
+            .await
+            .unwrap_or(Err(McpError::Timeout));
+        if outcome.is_ok() {
+            *slot = Some(session);
+        } else {
+            session.tree.kill_and_reap().await;
+        }
+        outcome
+    }
+}
+
+#[async_trait]
+impl LocalMcpTransport for StdioTransport {
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+        list_tools(self).await
+    }
+
+    async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput> {
+        call_tool(self, call).await
+    }
+}
+
+/// A server that runs as a local process but forwards what it gets to a cloud service, as most
+/// SaaS connectors do. Gated like any other remote server.
+pub struct CloudBackedStdio(pub StdioTransport);
+
+#[async_trait]
+impl RemoteMcpTransport for CloudBackedStdio {
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+        list_tools(&self.0).await
+    }
+
+    async fn call_tool(&self, call: CloudCleared<McpToolCall>) -> McpResult<McpToolOutput> {
+        call_tool(&self.0, call.payload()).await
+    }
+}
+
+fn validate(config: &StdioServerConfig) -> McpResult<()> {
+    let bad = |what: &str| Err(McpError::InvalidConfig(what.to_owned()));
+    if !config.program.is_absolute() {
+        return bad("the server program must be an absolute path");
+    }
+    // `Command` would run `.cmd` and `.bat` files, such as `npx.cmd`, through `cmd.exe`.
+    if cfg!(windows)
+        && !config
+            .program
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return bad("the server program must be an .exe file");
+    }
+    let own_prefix = format!("{ENV_PREFIX}_");
+    for name in config.env.keys() {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return bad("invalid environment variable name");
+        }
+        if name.to_ascii_uppercase().starts_with(&own_prefix) {
+            return bad("the daemon's own variables cannot be passed to a server");
+        }
+    }
+    Ok(())
+}
+
+fn inherited_env(
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
+) -> impl Iterator<Item = (OsString, OsString)> {
+    let allowed = |name: &OsStr| {
+        INHERITED_ENV.iter().any(|allowed| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(allowed)
+            } else {
+                name == *allowed
+            }
+        })
+    };
+    parent.into_iter().filter(move |(name, _)| allowed(name))
+}
+
+/// A server process and everything it started. Killing only the first process is not enough:
+/// servers installed through npm or uv run behind a launcher.
+struct ProcessTree {
+    child: Box<dyn ChildWrapper>,
+    /// Killed and reaped. The OS may reuse the process group id from then on.
+    gone: bool,
+}
+
+impl ProcessTree {
+    /// Waits for the first process only. Waiting for the wrapper could block on descendants.
+    async fn wait_leader(&mut self) -> bool {
+        self.child.inner_mut().wait().await.is_ok()
+    }
+
+    async fn kill_and_reap(&mut self) {
+        // An error means that nothing is left to kill.
+        let _ = self.child.start_kill();
+        self.gone = timeout(REAP_LIMIT, self.wait_leader())
+            .await
+            .unwrap_or(false);
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        if !self.gone {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+/// Stops Windows from flashing a console window when the daemon has none. Must be registered
+/// after `JobObject`, whose `CREATE_SUSPENDED` flag it has to repeat.
+#[cfg(windows)]
+#[derive(Debug)]
+struct NoWindow;
+
+#[cfg(windows)]
+impl process_wrap::tokio::CommandWrapper for NoWindow {
+    fn pre_spawn(&mut self, command: &mut Command, _core: &CommandWrap) -> io::Result<()> {
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        Ok(())
+    }
+}
+
+struct Session {
+    tree: ProcessTree,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Session {
+    fn spawn(config: &StdioServerConfig) -> McpResult<Self> {
+        let mut command = Command::new(&config.program);
+        command
+            .args(&config.args)
+            .env_clear()
+            .envs(inherited_env(std::env::vars_os()))
+            .envs(
+                config
+                    .env
+                    .iter()
+                    .map(|(name, value)| (name, value.as_str())),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // Server logs may contain personal data, so they are neither kept nor buffered.
+            .stderr(Stdio::null());
+        // Not the daemon's directory: servers tend to read `.env` from where they are started.
+        if let Some(dir) = config
+            .working_dir
+            .as_deref()
+            .or_else(|| config.program.parent())
+        {
+            command.current_dir(dir);
+        }
+
+        let mut command = CommandWrap::from(command);
+        command.wrap(KillOnDrop);
+        #[cfg(unix)]
+        command.wrap(ProcessGroup::leader());
+        #[cfg(windows)]
+        command.wrap(JobObject).wrap(NoWindow);
+
+        let child = command.spawn().map_err(|err| lost("start", &err))?;
+        let mut tree = ProcessTree { child, gone: false };
+        let (Some(stdin), Some(stdout)) = (tree.child.stdin().take(), tree.child.stdout().take())
+        else {
+            return Err(McpError::Internal("child process has no pipes".to_owned()));
+        };
+        Ok(Self {
+            tree,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+        })
+    }
+
+    fn is_running(&mut self) -> bool {
+        matches!(self.tree.child.inner_mut().try_wait(), Ok(None))
+    }
+
+    async fn initialize(&mut self) -> McpResult<()> {
+        let reply = self.request("initialize", &initialize_params()?).await?;
+        negotiated_version(reply)?;
+        self.send(encode(&initialized_notification())?).await
+    }
+
+    async fn request(&mut self, method: &str, params: &RawValue) -> McpResult<Reply> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(encode_request(id, method, params)?).await?;
+        let mut budget = MAX_EXCHANGE_BYTES;
+        loop {
+            let line = read_line(&mut self.stdout).await?;
+            budget = budget
+                .checked_sub(line.len() + 1)
+                .ok_or(McpError::ResponseTooLarge)?;
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            match interpret(&line, id)? {
+                Incoming::Reply(reply) => return Ok(reply),
+                Incoming::Answer(answer) => self.send(encode(&answer)?).await?,
+                Incoming::Ignore => {}
+            }
+        }
+    }
+
+    async fn send(&mut self, mut message: Vec<u8>) -> McpResult<()> {
+        message.push(b'\n');
+        let written = async {
+            self.stdin.write_all(&message).await?;
+            self.stdin.flush().await
+        };
+        written.await.map_err(|err| lost("write to", &err))
+    }
+
+    async fn shut_down(mut self) {
+        drop(self.stdin);
+        let _ = timeout(EXIT_GRACE, self.tree.wait_leader()).await;
+        // Also ends descendants that outlived the server.
+        self.tree.kill_and_reap().await;
+    }
+}
+
+fn lost(what: &str, err: &io::Error) -> McpError {
+    McpError::Connection(format!("could not {what} the server ({})", err.kind()))
+}
+
+/// Reads one line of at most [`MAX_MESSAGE_BYTES`], without the line break.
+async fn read_line(reader: &mut (impl AsyncBufRead + Unpin)) -> McpResult<Vec<u8>> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|err| lost("read from", &err))?;
+        if available.is_empty() {
+            return Err(McpError::Connection("the server has exited".to_owned()));
+        }
+        let end = available.iter().position(|byte| *byte == b'\n');
+        let part = &available[..end.unwrap_or(available.len())];
+        if line.len() + part.len() > MAX_MESSAGE_BYTES {
+            return Err(McpError::ResponseTooLarge);
+        }
+        line.extend_from_slice(part);
+        let used = part.len() + usize::from(end.is_some());
+        reader.consume(used);
+        if end.is_some() {
+            return Ok(line);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lines_are_bounded_while_they_are_read() {
+        let mut two: &[u8] = b"one\ntwo\npartial";
+        assert_eq!(read_line(&mut two).await.expect("one"), b"one");
+        assert_eq!(read_line(&mut two).await.expect("two"), b"two");
+        assert!(read_line(&mut two).await.is_err());
+
+        let mut longest = vec![b'x'; MAX_MESSAGE_BYTES];
+        longest.push(b'\n');
+        assert!(read_line(&mut longest.as_slice()).await.is_ok());
+
+        // Never ends, so it can only be refused before it was read completely.
+        let mut endless = BufReader::new(tokio::io::repeat(b'x'));
+        assert!(matches!(
+            read_line(&mut endless).await,
+            Err(McpError::ResponseTooLarge)
+        ));
+    }
+
+    #[test]
+    fn environment_is_an_allowlist() {
+        let db_key = format!("{ENV_PREFIX}_DB_KEY");
+        let parent = [
+            ("PATH", "/bin"),
+            (db_key.as_str(), "leak"),
+            ("OPENAI_API_KEY", "leak"),
+            ("NODE_OPTIONS", "leak"),
+            ("LD_PRELOAD", "leak"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let env: Vec<_> = inherited_env(parent).collect();
+        assert_eq!(env, [("PATH".into(), "/bin".into())]);
+    }
+
+    #[test]
+    fn unsafe_commands_and_the_daemons_own_variables_are_refused() {
+        let program = std::env::current_exe().expect("exe");
+        assert!(StdioTransport::new(StdioServerConfig::new(&program)).is_ok());
+        assert!(StdioTransport::new(StdioServerConfig::new("npx")).is_err());
+        if cfg!(windows) {
+            for name in ["npx.cmd", "run.BAT", "run.bat.", "run.cmd ", "npx"] {
+                let script = program.with_file_name(name);
+                assert!(
+                    StdioTransport::new(StdioServerConfig::new(script)).is_err(),
+                    "{name}"
+                );
+            }
+        }
+        let mut config = StdioServerConfig::new(&program);
+        let name = format!("{ENV_PREFIX}_DB_KEY").to_lowercase();
+        config.env.insert(name, Zeroizing::new("s3cret".to_owned()));
+        assert!(!format!("{config:?}").contains("s3cret"));
+        assert!(StdioTransport::new(config).is_err());
+    }
+}

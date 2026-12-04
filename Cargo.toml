@@ -9,6 +9,7 @@ members = [
     "crates/core-router",
     "crates/core-audio",
     "crates/core-heartbeat",
+    "crates/core-mcp",
     "crates/core-api",
     "crates/daemon",
 ]

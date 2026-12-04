@@ -840,6 +840,8 @@ impl SchedulerEngine {
                                     requested_at: finished_at,
                                     decided_at: None,
                                     expires_at: finished_at + safe_duration_from_u64(ttl),
+                                    // Job executors do not report taint, so it is unknown.
+                                    provenance: None,
                                 };
                                 if let Err(err) = approval_store.create_approval(&approval).await {
                                     queue_error = Some(err.to_string());
