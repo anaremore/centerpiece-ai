@@ -299,9 +299,11 @@ pub async fn dispatch_cloud(
 pub async fn dispatch_cloud_openai(
     client: &reqwest::Client,
     config: &CloudProviderConfig,
-    cleared: CloudCleared<PreparedRequest>,
+    mut cleared: CloudCleared<PreparedRequest>,
 ) -> RouterResult<ProviderStream> {
     let base_url = validate_cloud_endpoint(&config.base_url)?;
+    // The router has done this already; other callers of this public sink may not have.
+    let _ = cleared.scrub_hard_pii();
     let request = cleared.into_inner();
     let endpoint = openai_chat_completions_url(base_url.as_str());
     let body = build_openai_request_body(&request);
@@ -335,9 +337,11 @@ pub async fn dispatch_cloud_openai(
 pub async fn dispatch_cloud_anthropic(
     client: &reqwest::Client,
     config: &CloudProviderConfig,
-    cleared: CloudCleared<PreparedRequest>,
+    mut cleared: CloudCleared<PreparedRequest>,
 ) -> RouterResult<ProviderStream> {
     let base_url = validate_cloud_endpoint(&config.base_url)?;
+    // The router has done this already; other callers of this public sink may not have.
+    let _ = cleared.scrub_hard_pii();
     let request = cleared.into_inner();
     let endpoint = anthropic_messages_url(base_url.as_str());
     let body = build_anthropic_request_body(&request);

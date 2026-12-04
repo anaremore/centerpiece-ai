@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::scrub::{HardPiiScrub, RedactionKind};
+
 /// Axis 1: Immutable data domain describing what the data is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,8 +105,86 @@ pub enum DomainPolicy {
     CloudAllowed,
 }
 
+impl DomainPolicy {
+    /// Returns whichever of the two policies lets less data leave the device.
+    #[must_use]
+    pub const fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::LocalOnly, _) | (_, Self::LocalOnly) => Self::LocalOnly,
+            (Self::AskBeforeCloud, _) | (_, Self::AskBeforeCloud) => Self::AskBeforeCloud,
+            (Self::CloudAllowed, Self::CloudAllowed) => Self::CloudAllowed,
+        }
+    }
+}
+
+/// Named starting points for a [`PrivacyPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyPreset {
+    /// Low friction: everyday domains may use the cloud without asking. Health, finance, vision
+    /// and audio stay on the device.
+    OpenDefault,
+    /// Same as `PrivacyPolicy::default()`: asks before personal data leaves the device.
+    BalancedAsk,
+    /// Maximum privacy: no personal domain ever leaves the device, and public data only with
+    /// consent.
+    StrictLocal,
+}
+
+impl PrivacyPreset {
+    /// All presets, from the most open to the strictest.
+    pub const ALL: [Self; 3] = [Self::OpenDefault, Self::BalancedAsk, Self::StrictLocal];
+
+    /// Stable snake_case identifier, equal to the serialized form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenDefault => "open_default",
+            Self::BalancedAsk => "balanced_ask",
+            Self::StrictLocal => "strict_local",
+        }
+    }
+
+    /// The policy this preset assigns to `domain`.
+    ///
+    /// There is no wildcard arm on purpose: a new `DomainTag` must be classified for each preset.
+    #[must_use]
+    pub const fn policy_for(self, domain: DomainTag) -> DomainPolicy {
+        use DomainPolicy::{AskBeforeCloud, CloudAllowed, LocalOnly};
+        match domain {
+            DomainTag::Audio | DomainTag::Health | DomainTag::Finance | DomainTag::Vision => {
+                LocalOnly
+            }
+            DomainTag::Activity => match self {
+                Self::OpenDefault => CloudAllowed,
+                Self::BalancedAsk | Self::StrictLocal => LocalOnly,
+            },
+            DomainTag::Email
+            | DomainTag::Calendar
+            | DomainTag::Notes
+            | DomainTag::Tasks
+            | DomainTag::SmartHome => match self {
+                Self::OpenDefault => CloudAllowed,
+                Self::BalancedAsk => AskBeforeCloud,
+                Self::StrictLocal => LocalOnly,
+            },
+            DomainTag::Public => match self {
+                Self::OpenDefault | Self::BalancedAsk => CloudAllowed,
+                Self::StrictLocal => AskBeforeCloud,
+            },
+        }
+    }
+}
+
+impl fmt::Display for PrivacyPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// User-configurable privacy policy map and global cloud budget / background guards.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrivacyPolicy {
     pub domain_policies: BTreeMap<DomainTag, DomainPolicy>,
     pub background_allow_cloud: bool,
@@ -140,6 +220,49 @@ impl Default for PrivacyPolicy {
 }
 
 impl PrivacyPolicy {
+    /// Builds the complete policy of a named preset. No preset allows background cloud use, and
+    /// all use the default cloud budget.
+    #[must_use]
+    pub fn from_preset(preset: PrivacyPreset) -> Self {
+        Self {
+            domain_policies: DomainTag::ALL
+                .into_iter()
+                .map(|domain| (domain, preset.policy_for(domain)))
+                .collect(),
+            background_allow_cloud: false,
+            monthly_cloud_budget_usd: Self::default().monthly_cloud_budget_usd,
+        }
+    }
+
+    /// Whether this policy lets exactly the same data leave the device as `preset`. The budget is
+    /// not part of a preset.
+    #[must_use]
+    pub fn matches_preset(&self, preset: PrivacyPreset) -> bool {
+        !self.background_allow_cloud
+            && DomainTag::ALL
+                .into_iter()
+                .all(|domain| self.policy_for(domain) == preset.policy_for(domain))
+    }
+
+    /// Returns this policy with every setting at least as strict as [`PrivacyPreset::StrictLocal`].
+    ///
+    /// Only ever tightens: a domain that is already stricter, or missing and therefore
+    /// `LocalOnly`, stays so, and the cloud budget is unchanged.
+    #[must_use]
+    pub fn tightened_to_strict_local(&self) -> Self {
+        Self {
+            domain_policies: DomainTag::ALL
+                .into_iter()
+                .map(|domain| {
+                    let strict = PrivacyPreset::StrictLocal.policy_for(domain);
+                    (domain, self.policy_for(domain).stricter(strict))
+                })
+                .collect(),
+            background_allow_cloud: false,
+            monthly_cloud_budget_usd: self.monthly_cloud_budget_usd,
+        }
+    }
+
     /// Looks up the policy for `domain`. Fails closed to `DomainPolicy::LocalOnly`
     /// if a domain is missing from the map.
     #[must_use]
@@ -594,6 +717,16 @@ impl<T> CloudCleared<T> {
     }
 }
 
+impl<T: HardPiiScrub> CloudCleared<T> {
+    /// Removes hard secrets and PII from the payload just before it is sent.
+    ///
+    /// The only way to change a payload after clearance, because it only takes data away. Repeating
+    /// it is harmless.
+    pub fn scrub_hard_pii(&mut self) -> Vec<RedactionKind> {
+        self.payload.scrub_hard_pii()
+    }
+}
+
 impl<T> AsRef<T> for CloudCleared<T> {
     fn as_ref(&self) -> &T {
         &self.payload
@@ -628,6 +761,83 @@ mod tests {
         }
         assert_eq!(policy.policy_for(DomainTag::Public), DomainPolicy::CloudAllowed);
         assert!(!policy.background_allow_cloud);
+    }
+
+    #[test]
+    fn presets_assign_the_documented_policy_to_every_domain() {
+        use DomainPolicy::{AskBeforeCloud as Ask, CloudAllowed as Cloud, LocalOnly as Local};
+        let matrix = [
+            // Domain, OpenDefault, BalancedAsk, StrictLocal
+            (DomainTag::Audio, Local, Local, Local),
+            (DomainTag::Health, Local, Local, Local),
+            (DomainTag::Finance, Local, Local, Local),
+            (DomainTag::Vision, Local, Local, Local),
+            (DomainTag::Activity, Cloud, Local, Local),
+            (DomainTag::Email, Cloud, Ask, Local),
+            (DomainTag::Calendar, Cloud, Ask, Local),
+            (DomainTag::Notes, Cloud, Ask, Local),
+            (DomainTag::Tasks, Cloud, Ask, Local),
+            (DomainTag::SmartHome, Cloud, Ask, Local),
+            (DomainTag::Public, Cloud, Cloud, Ask),
+        ];
+        assert_eq!(matrix.len(), DomainTag::ALL.len());
+        let [open, balanced, strict] = PrivacyPreset::ALL.map(PrivacyPolicy::from_preset);
+        for (domain, in_open, in_balanced, in_strict) in matrix {
+            assert_eq!(open.policy_for(domain), in_open, "{domain}");
+            assert_eq!(balanced.policy_for(domain), in_balanced, "{domain}");
+            assert_eq!(strict.policy_for(domain), in_strict, "{domain}");
+        }
+        assert_eq!(balanced, PrivacyPolicy::default());
+
+        for (preset, policy) in PrivacyPreset::ALL.into_iter().zip([open, balanced, strict]) {
+            assert!(!policy.background_allow_cloud);
+            assert_eq!(policy.domain_policies.len(), DomainTag::ALL.len());
+            for other in PrivacyPreset::ALL {
+                assert_eq!(policy.matches_preset(other), other == preset);
+            }
+            assert_eq!(
+                serde_json::to_value(preset).expect("serialize"),
+                preset.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn tightening_to_strict_local_never_loosens_anything() {
+        use DomainPolicy::{AskBeforeCloud, CloudAllowed, LocalOnly};
+        let openness = |policy| match policy {
+            LocalOnly => 0,
+            AskBeforeCloud => 1,
+            CloudAllowed => 2,
+        };
+        for domain in DomainTag::ALL {
+            for setting in [None, Some(LocalOnly), Some(AskBeforeCloud), Some(CloudAllowed)] {
+                for background_allow_cloud in [false, true] {
+                    let mut before = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+                    before.background_allow_cloud = background_allow_cloud;
+                    before.monthly_cloud_budget_usd = 3.5;
+                    match setting {
+                        Some(policy) => before.set_policy(domain, policy),
+                        None => {
+                            before.domain_policies.remove(&domain);
+                        }
+                    }
+
+                    let after = before.tightened_to_strict_local();
+                    for d in DomainTag::ALL {
+                        let limit = openness(PrivacyPreset::StrictLocal.policy_for(d));
+                        assert_eq!(
+                            openness(after.policy_for(d)),
+                            openness(before.policy_for(d)).min(limit),
+                            "{d}"
+                        );
+                    }
+                    assert!(!after.background_allow_cloud);
+                    assert_eq!(after.monthly_cloud_budget_usd, 3.5);
+                    assert_eq!(after.tightened_to_strict_local(), after);
+                }
+            }
+        }
     }
 
     #[test]

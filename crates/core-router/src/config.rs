@@ -196,7 +196,7 @@ impl LocalPriority {
 }
 
 /// Structured output format supported by both local (`llama-server` / Ollama) and cloud models.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseFormat {
     #[default]
@@ -207,12 +207,35 @@ pub enum ResponseFormat {
     },
 }
 
+impl fmt::Debug for ResponseFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text => f.write_str("Text"),
+            Self::JsonSchema { .. } => f
+                .debug_struct("JsonSchema")
+                .field("name", &"[REDACTED]")
+                .field("schema", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
 /// Tool schema exposed in Zone 1 (sorted alphabetically; capped at `<= 4` for local models).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub parameters: serde_json::Value,
+}
+
+impl fmt::Debug for ToolDefinition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolDefinition")
+            .field("name", &self.name)
+            .field("description", &"[REDACTED]")
+            .field("parameters", &"[REDACTED]")
+            .finish()
+    }
 }
 
 fn is_strict_loopback_host(host: &Host<&str>) -> bool {

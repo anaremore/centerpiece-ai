@@ -5,26 +5,19 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3` — Privacy Presets, Daemon Wiring & Protocol Connectors)
-
-### Issue #8 — Privacy Presets & Hard-PII Secret Scrubber (`crates/core-types` + `crates/core-router`)
-- **Risk Tier:** **A** (Outbound privacy presets & deterministic credential/PII scrubbing)
-- **Status:** `in-progress` (Claude Opus 5.5 implementing in isolated worktree; runs right before `#7` so subscription CLIs go live in `centerpieced` with Open-Except-Extreme-PII + Strict Local + scrubber already active)
-- **Scope:**
-  - Explicit named presets (`OpenDefault`, `BalancedAsk`, `StrictLocal`) keeping `PrivacyPolicy::default()` test-compatible and respecting `#[serde(deny_unknown_fields)]`: `OpenDefault` keeps everyday productivity frictionless while protecting extreme PII (`Health`/`Finance`/`Vision`/raw `Audio` + `background_allow_cloud = false`), with a 1-click **Strict Local** toggle (including tightening-only remote support).
-  - Microsecond deterministic hard-PII / secret scrubber (`sk-...`, `ghp_...`, bearer tokens, PEM blocks, SSNs, tightly bounded Luhn PANs so timestamps/IDs are never corrupted) on outbound cloud payloads.
-
----
-
-## Up Next (Sequenced by Carbon Plan Audit: `#8` -> `#7` -> `#7b` / `#6d`)
+## Active Now (`v0.3` — Live Daemon & API Wiring)
 
 ### Issue #7 — Daemon & API Wiring (`crates/core-api` + `crates/daemon`)
-- **Risk Tier:** **A** (Turns all finished `v0.2` + `v0.3` crates into a live, dogfoodable `centerpieced`)
-- **Status:** `queued` (launches immediately after `#8` merges)
+- **Risk Tier:** **A** (Turns all 11 finished `v0.1`–`v0.3` crates into a live, dogfoodable `centerpieced`)
+- **Status:** `in-progress` (Claude Opus 5.5 implementing in isolated worktree)
 - **Scope:**
   - Wire `SubscriptionCliCloudDispatcher` auto-probe (`claude` / `codex` / `gemini`) into `centerpieced` startup (`ADR-012`), without requiring `CLOUD_API_KEY`; gate MCP tool attachment on `CloudBackendInfo::supports_tools` (running MCP tool turns locally or via API-key cloud since subscription CLIs are strictly zero-tool).
   - Mount `POST /api/v1/ingest/:source_slug` **outside** the global `256 KiB` / `require_same_origin` / bootstrap-bearer middleware (with its own `8 MiB` cap and uniform `401` per-source token auth) and start the drop-folder watcher lifecycle.
-  - Run `HeartbeatEngine` + `SchedulerEngine` background tick loop in `centerpieced`, add `tracing` targets for `core_heartbeat`, `core_audio`, `core_connectors`, and `core_mcp`, and expose `/api/v1/schedules` + `/api/v1/approvals` (1-tap approve/reject/execute for `core-mcp`, using `McpHost::approval_text` for scheduler proposals).
+  - Run `HeartbeatEngine` + `SchedulerEngine` background tick loop in `centerpieced`, add `tracing` targets for `core_heartbeat`, `core_audio`, `core_connectors`, and `core_mcp`, and expose `/api/v1/schedules`, `/api/v1/approvals` (1-tap approve/reject/execute for `core-mcp`, using `McpHost::approval_text` for scheduler proposals), and tightening-only `POST /api/v1/privacy/strict-local` (safe from remote paired phones!).
+
+---
+
+## Up Next (`v0.3` Polish & Voice)
 
 ### Issue #7b — 2-Lane Voice Memo Ingest & Optional `ort` ONNX Adapter (`crates/core-audio` + `crates/core-api`)
 - **Risk Tier:** **B** (Opus audio decode in RAM, chunked E2EE upload, opt-in local ONNX adapter)
@@ -47,7 +40,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Completed (`v0.1`, `v0.2` & `v0.3` In Progress — 11 Crates, 385 Tests Green)
+## Completed (`v0.1`, `v0.2` & `v0.3` In Progress — 11 Crates, 416 Tests Green)
 
 | Issue | Milestone | Tier | Commit | Summary |
 |---|---|---|---|---|
@@ -62,4 +55,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#3b** | `v0.2` | A | `b3cf039` | Locked-down Subscription CLI Cloud Drivers (`claude`, `codex`, `gemini`) behind `CloudCleared<T>` (argv-only, zero shell, Codex catalog lockdown) |
 | **#6a** | `v0.3` | B | `b3c346e` | `core-connectors` (Dropbox/iCloud/Obsidian-safe Local Drop-Folder & RFC 4180 CSV/Markdown Watcher + Scoped Webhook Ingest) |
 | **#6b** | `v0.3` | A | `0cf9d87` | `core-mcp` (Gated MCP Host: `<=4` tools/turn, 1-tap `pending_approvals` + server fingerprint + `MIGRATION_V3` provenance, `LocalStdio` & `CloudCleared` Streamable HTTP) |
-| **#6c** | `v0.3` | B | *(merged)* | `MIGRATION_V4` encrypted `sync_cursors` + `.ics` (`chrono-tz` TZID/RRULE/ETag), SimpleFIN Bridge (7d lookback), and JMAP Mail (`hasMoreChanges` + backfill) |
+| **#6c** | `v0.3` | B | `88b929e` | `MIGRATION_V4` encrypted `sync_cursors` + `.ics` (`chrono-tz` TZID/RRULE/ETag), SimpleFIN Bridge (7d lookback), and JMAP Mail (`hasMoreChanges` + backfill) |
+| **#8** | `v0.3` | A | *(merged)* | Privacy Presets (`OpenDefault` / `BalancedAsk` / `StrictLocal`, `tightened_to_strict_local`) + zero-dep linear-time Hard-PII & Secret Scrubber at every cloud sink |

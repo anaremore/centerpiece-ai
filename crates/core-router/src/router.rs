@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use core_store::{AuditStore, ThreadStore};
 use core_types::{
     AuditEvent, ChatMessage, ChatRole, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag,
-    PrivacyPolicy, TaintedContext, TrustTaint, SLUG,
+    PrivacyPolicy, RedactionKind, TaintedContext, TrustTaint, SLUG,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -278,7 +278,8 @@ impl RoutedStream {
 ///    cloud-passthrough tag rejection.
 /// 4. 3-Zone Prefix-Stable Sandwich prompt construction & complete angle-bracket escape defense.
 /// 5. Local priority semaphore (`Interactive` preempts `Background`) + `llama-server` `id_slot`.
-/// 6. Immutable redacted `AuditEvent` logging on every decision.
+/// 6. Deterministic removal of credentials and hard PII from every cloud-bound prompt.
+/// 7. Immutable redacted `AuditEvent` logging on every decision.
 pub struct ModelRouter {
     config: RouterConfig,
     policy: Arc<RwLock<PrivacyPolicy>>,
@@ -543,9 +544,13 @@ impl ModelRouter {
 
                 // Compile-time privacy gate: ONLY `Ok(CloudCleared<PreparedRequest>)` can reach cloud.
                 match tainted.try_into_cloud_payload_at(&policy, req.consent_grant.as_ref(), now) {
-                    Ok(cleared) => {
+                    Ok(mut cleared) => {
                         // Validate the backend BEFORE persisting, spawning, or any network call.
                         cloud.preflight()?;
+
+                        // Strip credentials and hard PII for every cloud backend alike. Only the
+                        // outbound copy changes, never the stored turn or a local prompt.
+                        let redactions = cleared.scrub_hard_pii();
 
                         // Persist user message and monotonic thread taint before releasing lock.
                         self.persist_user_turn(
@@ -574,6 +579,7 @@ impl ModelRouter {
                                     "est_cost_usd": est_cost_usd,
                                     "consent_grant_id": req.consent_grant.as_ref().map(|g| g.grant_id),
                                     "memory_count": req.retrieved_memories.len(),
+                                    "redactions": redaction_summary(&redactions),
                                 }),
                                 now,
                             )
@@ -961,6 +967,15 @@ impl ModelRouter {
         self.audit.append_audit_event(&event).await?;
         Ok(id)
     }
+}
+
+/// Audit metadata on what was scrubbed: how many of each kind, never the text.
+fn redaction_summary(redactions: &[RedactionKind]) -> serde_json::Value {
+    let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for kind in redactions {
+        *kinds.entry(kind.as_str()).or_default() += 1;
+    }
+    json!({ "count": redactions.len(), "kinds": kinds })
 }
 
 fn estimate_cost_usd(

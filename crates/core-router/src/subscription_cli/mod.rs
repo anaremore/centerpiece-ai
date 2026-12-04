@@ -203,8 +203,10 @@ impl CloudDispatcher for SubscriptionCliCloudDispatcher {
 
     async fn dispatch(
         &self,
-        cleared: CloudCleared<PreparedRequest>,
+        mut cleared: CloudCleared<PreparedRequest>,
     ) -> RouterResult<ProviderStream> {
+        // The router has done this already; other callers of this public sink may not have.
+        let _ = cleared.scrub_hard_pii();
         let request = cleared.into_inner();
         if !request.tools.is_empty() {
             return Err(RouterError::SubscriptionCli(
