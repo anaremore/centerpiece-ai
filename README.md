@@ -73,13 +73,13 @@ For UI work, run `npm run dev` in `apps/web` next to the daemon.
 
 Captured directly against a live `centerpieced serve --local-relay` instance:
 
-### 1. Pulse Dashboard & Local Privacy Status
+### 1. Pulse Dashboard, 1-Tap Approvals, Schedules & Connected MCP Tools
 ![Pulse Dashboard](docs/screenshots/02-pulse.png)
 
 ### 2. Encrypted Tasks & Memory (Domain-Tagged + FTS5 Search)
 ![Tasks and Memory](docs/screenshots/03-tasks-and-memory.png)
 
-### 3. Domain Privacy Controls, Live Post-Quantum E2EE QR Pairing & Immutable Audit Log
+### 3. Domain Privacy Controls & Live Post-Quantum E2EE QR Pairing
 ![Privacy, Live E2EE QR Pairing, and Audit Log](docs/screenshots/04-privacy-pairing-audit.png)
 
 ---
