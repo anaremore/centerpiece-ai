@@ -237,8 +237,10 @@ export interface JobRun {
 export interface ChatRequest {
   thread_id: string;
   message: string;
-  domains: Domain[];
+  /** Left out: the daemon decides what the message is about. */
+  domains?: Domain[];
   target: RouteTarget;
+  /** Search saved memories and records for this turn. The daemon's default is on. */
   use_memory: boolean;
   consent_token?: string;
   /** An installed local model for this turn instead of the daemon's default. */
@@ -340,6 +342,10 @@ export interface TurnStart {
   backend: "local" | "cloud";
   model: string;
   locked_local: boolean;
+  /** Everything the turn touches: the message, the thread and the records retrieved for it. */
+  domains: Domain[];
+  /** Saved memories and records the daemon added to this turn. */
+  retrieved_count: number;
 }
 
 export interface ConsentQuestion {
@@ -350,6 +356,8 @@ export interface ConsentQuestion {
   preview_summary: string;
   est_cost_usd: number;
   cloud_model: string | null;
+  /** Saved memories and records that would go along with the message. */
+  retrieved_count: number;
 }
 
 /** A tool call that waits in Pulse's Pending Approvals. */

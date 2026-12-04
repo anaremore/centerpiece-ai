@@ -196,6 +196,7 @@ async fn a_subscription_cli_and_the_background_work_need_no_api_key() {
     let mut message = json!({
         "thread_id": thread["id"],
         "message": "Hello",
+        "domains": ["notes"],
         "target": "force_cloud",
     });
     let (_, events) = api.call(Method::POST, "chat", message.clone()).await;
@@ -225,4 +226,93 @@ async fn a_subscription_cli_and_the_background_work_need_no_api_key() {
     for private in ["Water the plants", "kite", "Shared from", "Plans.md", TOKEN] {
         assert!(!log.contains(private), "{private:?} in {log}");
     }
+}
+
+/// Issue #12a: under `open_default`, a health question sent without any chosen domain is
+/// classified `health` (`LocalOnly`) and the subscription CLI is never started. Fails if an
+/// automatic turn falls back to `public`.
+#[tokio::test]
+async fn an_automatic_health_turn_never_starts_the_cloud_cli() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| dir.path().join(name);
+    let quoted = |path: PathBuf| format!("{:?}", path.display().to_string());
+    let cli = fake_claude(&path("cli"));
+    let config = format!(
+        "preset = \"open_default\"
+         local_llm_base_url = \"http://127.0.0.1:9\"
+         [daemon]
+         master_key_file = {key}
+         cloud_cli_provider = \"claude\"
+         cloud_cli_path = {cli}
+",
+        key = quoted(path("config").join("master.key")),
+        cli = quoted(cli),
+    );
+    fs::write(path("config.toml"), config).expect("config");
+
+    let mut daemon = Command::new(binary())
+        .args(["serve", "--local-relay", "--stop-on-stdin-close"])
+        .args(["--bind", "127.0.0.1:0"])
+        .arg("--config")
+        .arg(path("config.toml"))
+        .arg("--data-dir")
+        .arg(path("data"))
+        .env(env_var_name("BOOTSTRAP_TOKEN"), TOKEN)
+        .env_remove(env_var_name("CLOUD_API_KEY"))
+        .env_remove(env_var_name("LOG"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(Running)
+        .expect("start the daemon");
+    let mut stdout = BufReader::new(daemon.0.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("greeting");
+    let url = line.split_whitespace().find(|w| w.starts_with("http://"));
+    let api = Api {
+        url: url
+            .unwrap_or_else(|| panic!("no address in {line:?}"))
+            .to_owned(),
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client"),
+    };
+
+    // The daemon runs `claude --version` once at start; that is the only start allowed.
+    let spawns = || fs::read(path("cli").join("spawns")).map_or(0, |bytes| bytes.len());
+    let started_for_version = spawns();
+    let thread = api
+        .json(Method::POST, "threads", json!({ "title": "Chat" }))
+        .await;
+    let message = json!({
+        "thread_id": thread["id"],
+        "message": "My A1C is 6.4%, is metformin common?",
+    });
+    let (status, events) = api.call(Method::POST, "chat", message).await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    assert!(!events.contains("consent_required"), "{events}");
+    assert!(!events.contains("\"backend\":\"cloud\""), "{events}");
+    // No local model answers at that address, so the turn ends in an error, locally.
+    assert!(events.contains("event: error"), "{events}");
+    assert_eq!(
+        spawns(),
+        started_for_version,
+        "the CLI must not start for this turn"
+    );
+    if started_for_version > 0 {
+        let record: Value =
+            serde_json::from_slice(&fs::read(path("cli").join("record.json")).expect("record"))
+                .expect("record JSON");
+        assert_eq!(record["args"], json!(["--version"]), "{record}");
+    }
+    let threads = api.json(Method::GET, "threads", Value::Null).await;
+    assert_eq!(
+        threads["threads"][0]["taint_domains"],
+        json!(["health"]),
+        "{threads}"
+    );
+
+    drop(daemon.0.stdin.take());
 }

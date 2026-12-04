@@ -1,4 +1,7 @@
+#![forbid(unsafe_code)]
+
 pub mod brand;
+pub mod classify;
 pub mod config;
 pub mod models;
 pub mod privacy;
@@ -9,6 +12,7 @@ pub use brand::{
     env_var_name, BrandInfo, APP_NAME, BUNDLE_ID, CLI_ALIAS, DAEMON_NAME, DEFAULT_DOMAIN,
     ENV_PREFIX, SLUG, TAGLINE,
 };
+pub use classify::{classify_prompt, ClassificationResult};
 pub use config::AppConfig;
 pub use models::{
     ApprovalProvenance, ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread,

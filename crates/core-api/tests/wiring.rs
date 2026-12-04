@@ -302,7 +302,14 @@ impl Daemon {
     async fn chat(&self, message: &str, target: &str) -> (Vec<(String, Value)>, String) {
         let (_, thread) = self.post("threads", json!({ "title": "Chat" })).await;
         let id = thread["id"].as_str().expect("id").to_owned();
-        let body = json!({ "thread_id": id, "message": message, "target": target });
+        // These turns are about the user's own things, which used to be the default; since
+        // automatic classification (#12a) that is said explicitly.
+        let body = json!({
+            "thread_id": id,
+            "message": message,
+            "target": target,
+            "domains": ["notes"],
+        });
         let (status, stream) = self.post("chat", body).await;
         assert_eq!(status, StatusCode::OK, "{stream}");
         let stream = stream.as_str().expect("stream");

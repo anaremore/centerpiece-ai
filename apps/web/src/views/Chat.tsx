@@ -1,6 +1,7 @@
 import {
   ArrowUp,
   Brain,
+  ChevronDown,
   Cloud,
   HardDrive,
   Lock,
@@ -17,20 +18,21 @@ import {
   type ChatRequest,
   type ConsentQuestion,
   type Domain,
+  DOMAINS,
+  type DomainPolicy,
   type LocalModels,
   type Message,
+  type PrivacyPolicy,
   type RouteTarget,
   streamChat,
   type Thread,
   type TurnStart,
   type VoiceMemoResult,
 } from "../api";
-import { Badge, Button, DomainSelect, ErrorNote, Select } from "../components/ui";
+import { previewTopic } from "../classify";
+import { Badge, Button, ErrorNote, Select, type Tone, toneText } from "../components/ui";
 import { message as errorMessage, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel } from "../labels";
-
-/** What a message is taken to be about unless the user says otherwise. */
-const PERSONAL: Domain = "notes";
 
 /** A message that has been sent and is not part of the stored conversation yet. */
 export interface Turn {
@@ -54,6 +56,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const pulse = useResource(api.pulse);
   // Installed local models, so a turn can use another one than the daemon's default.
   const localModels = useResource(api.localModels);
+  // For the topic chip's guess at where a message would go.
+  const policy = useResource(api.policy);
   const [thread, setThread] = useState<Thread>();
   const [messages, setMessages] = useState<Message[]>([]);
   const [turn, setTurn] = useState<Turn>();
@@ -63,9 +67,10 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const [memo, setMemo] = useState<MemoState>();
 
   const [draft, setDraft] = useState("");
-  const [domain, setDomain] = useState<Domain>(PERSONAL);
+  /** The user's choice for the next message only. `undefined`: the daemon decides. */
+  const [override, setOverride] = useState<Domain>();
   const [target, setTarget] = useState<RouteTarget>("auto");
-  const [useMemory, setUseMemory] = useState(false);
+  const [useMemory, setUseMemory] = useState(true);
   /** "" stands for the daemon's default local model. */
   const [localModel, setLocalModel] = useState("");
 
@@ -115,7 +120,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   function takeBack(request: ChatRequest) {
     setTurn(undefined);
     setDraft(request.message);
-    setDomain(request.domains[0] ?? PERSONAL);
+    setOverride(request.domains?.[0]);
   }
 
   async function submit() {
@@ -125,14 +130,14 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     const request: ChatRequest = {
       thread_id: thread?.id ?? "",
       message: text,
-      domains: [domain],
+      domains: override ? [override] : undefined,
       target: thread?.locked_local ? "force_local" : target,
       use_memory: useMemory,
       local_model: localModel || undefined,
     };
     setDraft("");
     // A choice like "Public" is about one message and must not cover the next one by accident.
-    setDomain(PERSONAL);
+    setOverride(undefined);
     setError(undefined);
     setTurn({ request, answer: "" });
     if (!thread) {
@@ -364,7 +369,16 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}
           waiting={Boolean(turn)}
         >
-          <DomainSelect label="What this message is about" value={domain} onChange={setDomain} />
+          <TopicPill
+            draft={draft}
+            start={turn?.start}
+            override={override}
+            onOverride={setOverride}
+            useMemory={useMemory}
+            onUseMemory={setUseMemory}
+            policy={policy.data}
+            local={Boolean(thread?.locked_local) || target === "force_local" || !cloudModel}
+          />
           <Select
             aria-label="Model"
             title={thread?.locked_local ? "This chat contains local-only data." : undefined}
@@ -384,18 +398,148 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             onChange={setLocalModel}
             hidden={target === "force_cloud" && !thread?.locked_local}
           />
-          <label className="flex items-center gap-2 text-muted">
+          <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />
+        </Composer>
+      </section>
+    </div>
+  );
+}
+
+const routeTone: Record<DomainPolicy, Tone> = {
+  local_only: "local",
+  ask_before_cloud: "ask",
+  cloud_allowed: "cloud",
+};
+const routeLabel: Record<DomainPolicy, string> = {
+  local_only: "Local",
+  ask_before_cloud: "Ask",
+  cloud_allowed: "Cloud",
+};
+const strictness: DomainPolicy[] = ["cloud_allowed", "ask_before_cloud", "local_only"];
+
+/**
+ * A quiet chip with what the message seems to be about and where it would go, e.g.
+ * `Public · Cloud`. Opens a small menu to choose the topic for this message only, or to turn off
+ * the search of saved memories and records. Once a turn starts it shows the daemon's decision.
+ */
+function TopicPill({
+  draft,
+  start,
+  override,
+  onOverride,
+  useMemory,
+  onUseMemory,
+  policy,
+  local,
+}: {
+  draft: string;
+  start?: TurnStart;
+  override?: Domain;
+  onOverride: (domain?: Domain) => void;
+  useMemory: boolean;
+  onUseMemory: (on: boolean) => void;
+  policy?: PrivacyPolicy;
+  /** The turn cannot go to the cloud whatever it is about. */
+  local: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: PointerEvent) => {
+      if (!box.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const guess = previewTopic(draft);
+  if (!start && !override && !draft.trim() && !open) return null;
+
+  const domains = start?.domains ?? (override ? [override] : guess.domains);
+  let route: DomainPolicy;
+  if (start) {
+    route = start.backend === "cloud" ? "cloud_allowed" : "local_only";
+  } else if (local) {
+    route = "local_only";
+  } else {
+    // A missing entry is local only, as on the daemon.
+    const policies = domains.map((d) => policy?.domain_policies[d] ?? "local_only");
+    route = strictness[Math.max(...policies.map((p) => strictness.indexOf(p)))] ?? "local_only";
+  }
+  const personal = !start && !override && guess.personal;
+  const shown = domains.filter((d) => d !== "public" || domains.length === 1);
+  const topic = personal
+    ? "Personal"
+    : shown.slice(0, 2).map((d) => domainLabel[d]).join(" + ") +
+      (shown.length > 2 ? ` +${shown.length - 2}` : "");
+  const records = start?.retrieved_count
+    ? ` (${start.retrieved_count} record${start.retrieved_count === 1 ? "" : "s"})`
+    : "";
+
+  return (
+    <div ref={box} className="relative">
+      <button
+        type="button"
+        aria-haspopup="true"
+        aria-expanded={open}
+        title={
+          start
+            ? "Where this message went, as decided on this machine"
+            : "A guess while you type. This machine decides when you send, also from saved records."
+        }
+        onClick={() => setOpen((value) => !value)}
+        className={`inline-flex min-h-8 items-center gap-1 rounded-lg bg-raised px-2 text-xs font-medium whitespace-nowrap ${toneText[routeTone[route]]}`}
+      >
+        {topic}
+        <span className="text-muted">·</span>
+        {routeLabel[route]}
+        {records && <span className="font-normal text-muted">{records}</span>}
+        {override && <span className="sr-only">(chosen by you)</span>}
+        <ChevronDown aria-hidden className="size-3.5" />
+      </button>
+      {open && (
+        <div
+          role="group"
+          aria-label="Topic of this message"
+          className="absolute bottom-full left-0 z-10 mb-2 flex w-60 flex-col gap-0.5 rounded-xl border border-line bg-panel p-2 text-sm shadow-lg"
+        >
+          {[undefined, ...DOMAINS].map((choice) => (
+            <label
+              key={choice ?? "auto"}
+              className="flex min-h-8 cursor-pointer items-center gap-2 rounded-md px-2 hover:bg-raised"
+            >
+              <input
+                type="radio"
+                name="topic"
+                className="accent-local"
+                checked={override === choice}
+                onChange={() => {
+                  onOverride(choice);
+                  setOpen(false);
+                }}
+              />
+              {choice ? domainLabel[choice] : "Auto (decided on this machine)"}
+            </label>
+          ))}
+          <label className="mt-1 flex min-h-8 cursor-pointer items-center gap-2 border-t border-line px-2 pt-2 text-muted">
             <input
               type="checkbox"
               className="size-4 accent-local"
               checked={useMemory}
-              onChange={(event) => setUseMemory(event.target.checked)}
+              onChange={(event) => onUseMemory(event.target.checked)}
             />
-            Use memories
+            Search saved memories &amp; records
           </label>
-          <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />
-        </Composer>
-      </section>
+        </div>
+      )}
     </div>
   );
 }
@@ -584,6 +728,12 @@ export function ConsentCard({
           </strong>
           , which your settings keep here unless you agree. Nothing has been sent yet.
         </p>
+        {question.retrieved_count > 0 && (
+          <p className="mt-1 text-muted">
+            {question.retrieved_count} saved record{question.retrieved_count === 1 ? "" : "s"} from
+            this machine would go along with it.
+          </p>
+        )}
         {question.trust === "untrusted_external" && (
           <p className="mt-1 text-ask">It also contains text from external sources.</p>
         )}

@@ -232,6 +232,15 @@ pub trait MemoryStore: Send + Sync {
         query: &str,
         filter: &MemoryFilter,
     ) -> StoreResult<Vec<MemorySearchHit>>;
+    /// Turn-context retrieval: BM25 `OR` over the salient tokens of `query`
+    /// (`crate::salient::salient_tokens`), keeping only memories that contain at least
+    /// `crate::salient::min_overlap` of them as whole words. Filters apply as in
+    /// [`Self::search_memories_fts`], which stays strict (all words) for `/memory?q=`.
+    async fn search_memories_salient(
+        &self,
+        query: &str,
+        filter: &MemoryFilter,
+    ) -> StoreResult<Vec<MemorySearchHit>>;
     /// Hybrid FTS5 BM25 + float32 cosine-similarity vector search fused via Reciprocal Rank Fusion (RRF).
     async fn search_memories_hybrid(
         &self,
@@ -260,13 +269,26 @@ pub trait TimeSeriesStore: Send + Sync {
         &self,
         filter: &HealthMetricFilter,
     ) -> StoreResult<Vec<HealthMetric>>;
+    /// The distinct `metric_type`s stored, sorted, at most 256.
+    async fn list_health_metric_types(&self) -> StoreResult<Vec<String>>;
 }
 
 #[async_trait]
 pub trait LedgerStore: Send + Sync {
     async fn insert_transaction(&self, tx: &LedgerTransaction) -> StoreResult<()>;
     async fn insert_transactions_batch(&self, txs: &[LedgerTransaction]) -> StoreResult<usize>;
-    async fn query_transactions(&self, filter: &LedgerFilter) -> StoreResult<Vec<LedgerTransaction>>;
+    async fn query_transactions(
+        &self,
+        filter: &LedgerFilter,
+    ) -> StoreResult<Vec<LedgerTransaction>>;
+    /// Recent transactions whose merchant or category contains one of `tokens` (lowercase
+    /// salient tokens) as a whole word, newest first, at most `limit`. Only the newest
+    /// [`crate::salient::LEDGER_SCAN_LIMIT`] rows are considered.
+    async fn search_transactions_salient(
+        &self,
+        tokens: &[String],
+        limit: usize,
+    ) -> StoreResult<Vec<LedgerTransaction>>;
 }
 
 #[async_trait]
