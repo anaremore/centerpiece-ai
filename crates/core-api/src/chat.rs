@@ -88,7 +88,7 @@ pub async fn chat(
                 use_memory: body.use_memory,
                 thread_updated_at: thread.updated_at,
             };
-            state
+            let mut request = state
                 .consents
                 .redeem(token, &claim, Utc::now())
                 .ok_or_else(|| {
@@ -97,7 +97,14 @@ pub async fn chat(
                         "consent_invalid",
                         "This permission has expired, was already used, or the thread changed since you were asked.",
                     )
-                })?
+                })?;
+            // The policy may have become stricter while the user was deciding.
+            let policy = state.router.policy().await;
+            request.tools.retain(|tool| {
+                tools::server_domain(&state.mcp, &tool.name)
+                    .is_some_and(|d| policy.policy_for(d) == DomainPolicy::CloudAllowed)
+            });
+            request
         }
         None => build_request(&state, &body).await?,
     };

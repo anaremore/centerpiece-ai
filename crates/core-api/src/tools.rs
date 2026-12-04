@@ -5,7 +5,7 @@
 
 use core_mcp::{McpError, McpHost, McpResult, McpToolCall, McpToolOutput, RegisteredTool};
 use core_router::{RetrievedContext, RouteRequest, RouteTarget, ToolCallDelta, ToolDefinition};
-use core_types::TaintedContext;
+use core_types::{DomainTag, TaintedContext};
 use serde_json::{Map, Value};
 
 /// Most tools offered for one turn. Small models get lost with more.
@@ -33,6 +33,12 @@ pub fn offer(
         })
         .filter(|tool| tool.name.len() <= MAX_NAME_LEN && !tool.name.contains('.'))
         .collect()
+}
+
+/// The domain of the server behind an offered tool, named `server__tool`.
+pub fn server_domain(mcp: &McpHost, qualified_name: &str) -> Option<DomainTag> {
+    let (server, _) = qualified_name.split_once("__")?;
+    mcp.domain(server)
 }
 
 /// Puts streamed calls together. Accepts only tools that were offered.

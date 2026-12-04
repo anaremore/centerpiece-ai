@@ -447,6 +447,13 @@ impl ModelRouter {
             merged_trust = merged_trust.combine(mem.trust);
         }
 
+        // A follow-up's user message is already stored, and the prompt adds it again. Strict chat
+        // templates refuse two user messages in a row. Its taint was counted above.
+        let mut history = history;
+        if req.continues_turn && history.last().is_some_and(|m| m.role == ChatRole::User) {
+            history.pop();
+        }
+
         let policy = self.policy.read().await.clone();
         let force_local_locked = thread.locked_local
             || merged_domains.is_empty()

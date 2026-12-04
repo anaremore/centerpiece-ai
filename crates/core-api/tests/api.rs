@@ -520,6 +520,21 @@ async fn tasks_and_memories_round_trip() {
     let health = daemon.get("/api/v1/memory?domain=health&q=tomatoes").await;
     assert_eq!(health["memories"][0]["title"], "Blood pressure");
 
+    // A misspelt filter would otherwise list everything.
+    let thread = daemon.new_thread().await;
+    let messages = format!("/api/v1/threads/{}/messages?limits=1", thread.as_str().expect("id"));
+    for path in [
+        "/api/v1/memory?query=garden",
+        "/api/v1/tasks?state=done",
+        "/api/v1/threads?max=1",
+        messages.as_str(),
+        "/api/v1/audit?type=chat",
+        "/api/v1/approvals?state=pending",
+    ] {
+        let response = send(daemon.request(Method::GET, path)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+
     for (path, data, status) in [
         ("/api/v1/tasks", json!({ "title": "  " }), StatusCode::BAD_REQUEST),
         // Trust is decided by the daemon, not by the client.

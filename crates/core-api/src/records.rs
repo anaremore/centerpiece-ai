@@ -84,6 +84,7 @@ pub async fn pulse(State(state): State<AppState>) -> Result<impl IntoResponse, A
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limit {
     pub limit: Option<usize>,
 }
@@ -140,6 +141,7 @@ pub async fn list_messages(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskQuery {
     status: Option<TaskStatus>,
     domain: Option<DomainTag>,
@@ -246,6 +248,7 @@ impl From<MemoryEntry> for MemoryView {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryQuery {
     q: Option<String>,
     domain: Option<DomainTag>,
@@ -405,6 +408,7 @@ pub async fn tighten_policy(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditQuery {
     event_type: Option<String>,
     limit: Option<usize>,

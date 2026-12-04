@@ -73,6 +73,7 @@ impl ApprovalView {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalQuery {
     status: Option<ApprovalStatus>,
     limit: Option<usize>,

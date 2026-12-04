@@ -175,7 +175,9 @@ async fn a_subscription_cli_and_the_background_work_need_no_api_key() {
     api.eventually(&runs, "succeeded").await;
 
     // The folder is read without being asked.
-    api.eventually("memory?query=kite", "Fly a kite").await;
+    api.eventually("memory?q=kite", "Fly a kite").await;
+    let other = api.json(Method::GET, "memory?q=zeppelin", Value::Null).await;
+    assert_eq!(other["memories"], json!([]), "{other}");
 
     let delivery = api
         .http

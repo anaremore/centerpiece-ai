@@ -794,3 +794,51 @@ async fn a_preset_in_the_file_tightens_a_saved_policy_but_never_loosens_it() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].actor, "config-file");
 }
+
+/// The policy can get stricter while the user decides. What was offered before no longer counts.
+#[tokio::test]
+async fn tools_are_offered_again_under_the_policy_in_force_when_consent_is_given() {
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Notes, DomainPolicy::AskBeforeCloud);
+    policy.set_policy(DomainTag::SmartHome, DomainPolicy::CloudAllowed);
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    let daemon = Daemon::with_policy(policy.clone()).await;
+    let _web = daemon.add_remote_server().await;
+
+    let (_, thread) = daemon.post("threads", json!({ "title": "Chat" })).await;
+    let body = json!({
+        "thread_id": thread["id"],
+        "message": "Read the lamp",
+        "target": "force_cloud",
+        "domains": ["notes"],
+    });
+    let (status, stream) = daemon.post("chat", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    let stream = stream.as_str().expect("stream");
+    let data = stream
+        .split("\n\n")
+        .find(|block| block.starts_with("event: consent_required"))
+        .and_then(|block| block.split_once("data: "))
+        .unwrap_or_else(|| panic!("{stream}"))
+        .1;
+    let question: Value = serde_json::from_str(data).expect("event data");
+    assert!(daemon.cloud.requests().is_empty());
+
+    policy.set_policy(DomainTag::SmartHome, DomainPolicy::LocalOnly);
+    let policy = serde_json::to_value(&policy).expect("JSON");
+    let (status, _) = daemon.call(Method::PUT, "privacy/policy", Some(policy)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut body = body;
+    body["consent_token"] = question["consent_token"].clone();
+    let (status, stream) = daemon.post("chat", body).await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    let requests = daemon.cloud.requests();
+    assert_eq!(requests.len(), 1, "{stream}");
+    let tools = offered(&requests[0]);
+    assert!(!tools.is_empty(), "{stream}");
+    assert!(
+        tools.iter().all(|name| name.starts_with("web__")),
+        "{tools:?}"
+    );
+}
