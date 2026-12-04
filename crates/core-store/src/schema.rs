@@ -1,0 +1,222 @@
+use rusqlite::Connection;
+
+use crate::error::StoreResult;
+
+const MIGRATION_V1: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paired_devices (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    device_public_key TEXT NOT NULL UNIQUE,
+    platform TEXT NOT NULL,
+    paired_at TEXT NOT NULL,
+    last_seen_at TEXT,
+    revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS chat_threads (
+    id TEXT PRIMARY KEY,
+    title_enc BLOB NOT NULL,
+    taint_domains_json TEXT NOT NULL,
+    trust TEXT NOT NULL,
+    locked_local INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content_enc BLOB NOT NULL,
+    domains_json TEXT NOT NULL,
+    trust TEXT NOT NULL,
+    model_used TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_thread_created
+    ON chat_messages(thread_id, created_at);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    title_enc BLOB NOT NULL,
+    notes_enc BLOB,
+    status TEXT NOT NULL,
+    priority INTEGER NOT NULL,
+    due_at TEXT,
+    domain TEXT NOT NULL,
+    trust TEXT NOT NULL,
+    source_ref TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_due ON tasks(status, due_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_domain_trust ON tasks(domain, trust);
+
+CREATE TABLE IF NOT EXISTS pending_approvals (
+    id TEXT PRIMARY KEY,
+    tool_name TEXT NOT NULL,
+    server_name TEXT NOT NULL,
+    arguments_enc BLOB NOT NULL,
+    human_diff_enc BLOB NOT NULL,
+    status TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    decided_at TEXT,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_approvals_status_exp
+    ON pending_approvals(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS raw_captures (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    content_enc BLOB NOT NULL,
+    domain TEXT NOT NULL,
+    trust TEXT NOT NULL,
+    metadata_enc BLOB,
+    captured_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    consolidated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_raw_captures_captured_at ON raw_captures(captured_at);
+CREATE INDEX IF NOT EXISTS idx_raw_captures_expires_at ON raw_captures(expires_at);
+CREATE INDEX IF NOT EXISTS idx_raw_captures_domain_trust ON raw_captures(domain, trust);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    title_enc BLOB NOT NULL,
+    fts_title TEXT NOT NULL,
+    fts_body TEXT NOT NULL,
+    content_enc BLOB NOT NULL,
+    domain TEXT NOT NULL,
+    trust TEXT NOT NULL,
+    source_refs_json TEXT NOT NULL,
+    embedding BLOB,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_domain_trust_created
+    ON memories(domain, trust, created_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    fts_title,
+    fts_body,
+    content='memories',
+    content_rowid='rowid',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, fts_title, fts_body)
+    VALUES (new.rowid, new.fts_title, new.fts_body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, fts_title, fts_body)
+    VALUES ('delete', old.rowid, old.fts_title, old.fts_body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, fts_title, fts_body)
+    VALUES ('delete', old.rowid, old.fts_title, old.fts_body);
+    INSERT INTO memories_fts(rowid, fts_title, fts_body)
+    VALUES (new.rowid, new.fts_title, new.fts_body);
+END;
+
+CREATE TABLE IF NOT EXISTS health_metrics (
+    id TEXT PRIMARY KEY,
+    metric_type TEXT NOT NULL,
+    value REAL NOT NULL,
+    unit_enc BLOB NOT NULL,
+    source_hash TEXT NOT NULL,
+    source_enc BLOB NOT NULL,
+    recorded_at TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    trust TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_health_metrics_type_recorded
+    ON health_metrics(metric_type, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_health_metrics_source_recorded
+    ON health_metrics(source_hash, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_health_metrics_domain_trust_recorded
+    ON health_metrics(domain, trust, recorded_at);
+
+CREATE TABLE IF NOT EXISTS ledger_transactions (
+    id TEXT PRIMARY KEY,
+    account_hash TEXT NOT NULL,
+    account_enc BLOB NOT NULL,
+    merchant_plain TEXT NOT NULL,
+    merchant_enc BLOB NOT NULL,
+    amount_cents INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    category TEXT,
+    memo_enc BLOB,
+    transacted_at TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    trust TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_account_transacted
+    ON ledger_transactions(account_hash, transacted_at);
+CREATE INDEX IF NOT EXISTS idx_ledger_domain_trust_transacted
+    ON ledger_transactions(domain, trust, transacted_at);
+
+CREATE TABLE IF NOT EXISTS proactive_insights (
+    id TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    title_enc BLOB NOT NULL,
+    body_enc BLOB NOT NULL,
+    redacted_summary TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    trust TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    acknowledged INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_proactive_insights_domain_created
+    ON proactive_insights(domain, created_at);
+
+CREATE TABLE IF NOT EXISTS insight_fingerprints (
+    fingerprint TEXT PRIMARY KEY,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    cooldown_until TEXT NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    domains_json TEXT NOT NULL,
+    trust TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail_enc BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_events_type_created
+    ON audit_events(event_type, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_events_trust_created
+    ON audit_events(trust, created_at);
+
+CREATE TABLE IF NOT EXISTS secrets_vault (
+    key TEXT PRIMARY KEY,
+    value_enc BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;
+
+/// Applies all idempotent SQLite schema migrations.
+pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(MIGRATION_V1)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        rusqlite::params![1_i64, chrono::Utc::now().to_rfc3339()],
+    )?;
+    tx.commit()?;
+    Ok(())
+}

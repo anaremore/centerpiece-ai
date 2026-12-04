@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-linux-sqlcipher:
+    name: Rust (Linux + SQLCipher AES-256 + FTS5)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (with core-store/sqlcipher)
+        run: cargo clippy --workspace --all-targets --locked --features core-store/sqlcipher -- -D warnings
+      - name: Test (with core-store/sqlcipher)
+        run: cargo test --workspace --locked --features core-store/sqlcipher
+
+  rust-windows:
+    name: Rust (Windows MSVC default)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test (default features)
+        run: cargo test --workspace --locked

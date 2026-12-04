@@ -1,0 +1,20 @@
+pub mod brand;
+pub mod config;
+pub mod models;
+pub mod privacy;
+
+pub use brand::{
+    config_dir, config_dir_with_env, config_file_path, data_dir, data_dir_with_env, database_path,
+    env_var_name, BrandInfo, APP_NAME, BUNDLE_ID, CLI_ALIAS, DAEMON_NAME, DEFAULT_DOMAIN,
+    ENV_PREFIX, SLUG, TAGLINE,
+};
+pub use config::AppConfig;
+pub use models::{
+    ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, HealthMetric, InsightSeverity,
+    LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight, RawCapture,
+    TaskItem, TaskStatus,
+};
+pub use privacy::{
+    CloudCleared, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag, ParseDomainTagError,
+    ParseTrustTaintError, PrivacyPolicy, TaintedContext, TrustTaint,
+};
