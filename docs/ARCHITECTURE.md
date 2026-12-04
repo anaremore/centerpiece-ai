@@ -65,22 +65,25 @@ Core design invariants:
 - **Loopback (`127.0.0.1`) Protection:** Even local browser access on `127.0.0.1` enforces strict `Origin` and `Sec-Fetch-Site` validation plus a local bootstrap token / loopback pairing session to prevent localhost drive-by and DNS-rebinding hijacks.
 
 ### 3.2 Cryptographic Protocol (`core-e2ee`)
+
+The exact wire format, key schedule, caller obligations and known limits are specified in [`crates/core-e2ee/PROTOCOL.md`](../crates/core-e2ee/PROTOCOL.md).
+
 - **Zero Cipher-Suite Negotiation:** Hardcode `protocol_version = 1` with a single audited suite compiled into a zero-IO Rust crate targeting both native (`centerpieced`, CLI test client) and `wasm32-unknown-unknown` (PWA/Capacitor) for byte-identical framing:
   - **Hybrid Post-Quantum Key Exchange:** `X25519 + ML-KEM-768` (FIPS 203) combined via HKDF-SHA256 so session confidentiality holds even if either classical curves or lattice math weakens.
   - **AEAD & Signatures:** `ChaCha20-Poly1305` (256-bit key, quantum-resistant), `Ed25519` device/daemon identity keys, `SPAKE2` for manual code pairing, `zeroize` on all secret memory.
   - **Crypto-Agility:** Explicit `suite_id` in frame headers allows clean future upgrades without negotiation downgrades.
 - **Two MITM-Proof Pairing Modes:**
   1. **QR Code Pairing (256-bit Entropy):** QR encodes `https://<app>/pair#relay=<wss>&room=<id>&daemon_pk=<b64url>&psk=<32B_b64url>&exp=<ts>`. All secrets live in the **URL fragment (`#`)**, never query parameters (`?`), so HTTP servers, CDNs, and `Referer` headers never see them. Single-use `psk` (`TTL <= 120s`) binds `daemon_pk` and newly generated `device_pk`.
-  2. **6-Digit Manual Code Pairing (`SPAKE2` Mandatory):** Runs `SPAKE2` keyed by `<room_id> + <6-digit-code>` with **strict single-attempt burn** and `90s` TTL. `centerpieced` invalidates the code on the **first** failed key-confirmation MAC, capping online guessing at $10^{-6}$ and giving a malicious `relayd` zero offline brute-force oracle.
+  2. **Manual Code Pairing (`SPAKE2` Mandatory):** The user types `<nameplate>-<pin>`, e.g. `4821-739204`. The 4-digit nameplate is public and only locates the relay room; the 6-digit PIN is drawn independently of it, so `relayd` learns nothing about the PIN. Runs `SPAKE2` keyed by `<room_id> + <6-digit-pin>` with **strict single-attempt burn** and `90s` TTL. `centerpieced` burns the PIN **when the first attempt starts**, before it sends anything derived from it, capping online guessing at $10^{-6}$ and giving a malicious `relayd` zero offline brute-force oracle.
 - **Per-Connection Forward Secrecy & Replay Protection:**
   - Every reconnect executes a fresh ephemeral hybrid handshake authenticated by pinned static keys (`daemon_pk`, `device_pk`). Rekey symmetric keys every $2^{16}$ frames or `60 min`.
   - Distinct directional keys (`k_c2d`, `k_d2c`) derived from the handshake transcript prevent relay reflection attacks.
   - Strictly monotonic 64-bit sequence counter (`seq = 0, 1, 2...`); any out-of-order or replayed `seq` on ordered WSS immediately aborts the session.
   - AEAD Associated Data authenticates `version || suite_id || session_id || direction || seq || frame_type`. Clean EOF requires an encrypted `CLOSE` frame so `relayd` cannot silently truncate streams.
 - **Relay Blindness, Abuse Caps & Instant Revocation:**
-  - `relayd` routes on rotating HKDF blinded room IDs (`HKDF-SHA256(routing_secret, "relay-room" || utc_hour_bucket)`, accepting `t` and `t - 1`) — never raw `daemon_pk`.
+  - `relayd` routes on rotating HKDF blinded room IDs (`HKDF-SHA256(routing_secret, "relay-room" || utc_hour_bucket)`, accepting `t` and `t - 1`) — never raw `daemon_pk`. Every device has its **own** `routing_secret`: it is accepted only in its own rooms, and the secret also keys its reconnect handshakes, so `daemon_pk` alone cannot be used to probe for a daemon.
   - `relayd` enforces `64 KiB` max frame size, per-IP connection/room/bandwidth limits, idle eviction, and zero payload persistence.
-  - Revoking a device in `paired_devices` drops live sessions in `<100ms`, rejects `device_pk` during handshake, rotates routing secrets, and exposes a one-click **"Revoke All / Disconnect Remote"** panic control.
+  - Revoking a device in `paired_devices` drops live sessions in `<100ms`, rejects `device_pk` during handshake, deletes that device's routing secret (other devices are unaffected), and exposes a one-click **"Revoke All / Disconnect Remote"** panic control that also cancels outstanding and in-flight pairings.
 - **Local Adversarial Test Harness (`EvilRelay` — `v0.1` Merge Gate):**
   - Runs 100% locally on `127.0.0.1:0` with deterministic clock/RNG (zero internet or physical phone needed). Must deterministically verify failure on: (1) pubkey-swap MITM on QR & SPAKE2, (2) 2nd PIN guess after single-attempt burn, (3) frame replay, reflection, reorder, bit-flip, and unauthenticated EOF truncation, (4) `<100ms` mid-stream revocation, and (5) zero plaintext in `relayd` buffers/logs.
 

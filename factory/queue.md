@@ -9,7 +9,7 @@ File-based source of truth for active issues, risk tiers, and merge order.
 
 ### Issue #1 — Zero-VPS E2EE Remote Connect (`core-e2ee` + `relayd` + `EvilRelay` Harness)
 - **Risk Tier:** **A** (Cryptography, pairing, remote transport, device revocation)
-- **Status:** `ready`
+- **Status:** `merged` (2 cross-provider Tier A approvals, 83/83 E2EE + relayd tests + wasm32 check green)
 - **Scope:**
   - Create zero-IO `crates/core-e2ee` (compiling to native + `wasm32-unknown-unknown`):
     - Hardcoded `protocol_version = 1`, `suite_id = 1` (no cipher-suite negotiation).

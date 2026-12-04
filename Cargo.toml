@@ -2,6 +2,8 @@
 resolver = "2"
 # Workspace crates are added incrementally per factory/queue.md.
 members = [
+    "crates/core-e2ee",
+    "crates/relayd",
     "crates/core-types",
     "crates/core-store",
 ]
@@ -10,7 +12,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.80"
+rust-version = "1.87"
 
 [workspace.dependencies]
 anyhow = "1.0"
