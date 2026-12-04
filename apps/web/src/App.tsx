@@ -1,4 +1,12 @@
-import { Activity, ListTodo, LogOut, MessageSquare, ShieldCheck } from "lucide-react";
+import {
+  Activity,
+  ListTodo,
+  LogOut,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  ShieldCheck,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type SetupStatus } from "./api";
 import { BrandContext, useDaemonBrand } from "./brand";
@@ -84,11 +92,40 @@ function useSetup() {
   return { status, done: () => setStatus((old) => old && { ...old, completed: true }) };
 }
 
+function readBool(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
 function Shell({ name }: { name: string }) {
   const [view, open] = useView();
   // Chat stays mounted once opened, so that an answer keeps streaming while the user looks elsewhere.
   const [chatOpened, setChatOpened] = useState(view === "chat");
   if (view === "chat" && !chatOpened) setChatOpened(true);
+  const [navCollapsed, setNavCollapsed] = useState(() => readBool("cp.nav_collapsed"));
+  const toggleNav = () =>
+    setNavCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("cp.nav_collapsed", next ? "1" : "0");
+      } catch {
+        // Private browsing or quota errors are harmless here.
+      }
+      return next;
+    });
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "b") {
+        event.preventDefault();
+        toggleNav();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const setup = useSetup();
 
   return (
@@ -104,36 +141,58 @@ function Shell({ name }: { name: string }) {
       )}
       <nav
         aria-label="Main"
-        className="order-last flex shrink-0 border-t border-line bg-panel pb-[env(safe-area-inset-bottom)] md:order-first md:w-56 md:flex-col md:gap-1 md:border-t-0 md:border-r md:p-3"
+        className={`order-last flex shrink-0 border-t border-line bg-panel pb-[env(safe-area-inset-bottom)] transition-[width] duration-150 md:order-first md:flex-col md:gap-1 md:border-t-0 md:border-r md:p-2 ${navCollapsed ? "md:w-14" : "md:w-56 md:p-3"}`}
       >
-        <div className="hidden items-center gap-2.5 px-2 pt-1 pb-5 md:flex">
-          <img src="/icon.svg" alt="" className="size-7" />
-          <span className="truncate font-semibold">{name}</span>
+        <div
+          className={`hidden items-center pt-1 pb-4 md:flex ${navCollapsed ? "justify-center" : "justify-between gap-2 px-2"}`}
+        >
+          {!navCollapsed && (
+            <div className="flex min-w-0 items-center gap-2.5">
+              <img src="/icon.svg" alt="" className="size-7 shrink-0" />
+              <span className="truncate font-semibold">{name}</span>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={toggleNav}
+            aria-label={navCollapsed ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)"}
+            title={navCollapsed ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)"}
+            className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text"
+          >
+            {navCollapsed ? (
+              <PanelLeftOpen aria-hidden className="size-4" />
+            ) : (
+              <PanelLeftClose aria-hidden className="size-4" />
+            )}
+          </button>
         </div>
         {VIEWS.map(({ id, label, short, icon: Icon }) => (
           <a
             key={id}
             href={`/${id}`}
             aria-current={view === id ? "page" : undefined}
+            title={navCollapsed ? label : undefined}
             onClick={(event) => {
               if (event.ctrlKey || event.metaKey || event.shiftKey) return;
               event.preventDefault();
               open(id);
             }}
-            className="flex min-h-14 min-w-0 flex-1 flex-col items-center justify-center gap-1 px-1 text-center text-xs text-muted transition-colors hover:text-text aria-[current]:text-text md:min-h-10 md:flex-none md:flex-row md:justify-start md:gap-2.5 md:rounded-lg md:px-2.5 md:text-sm md:aria-[current]:bg-raised"
+            className={`flex min-h-14 min-w-0 flex-1 flex-col items-center justify-center gap-1 px-1 text-center text-xs text-muted transition-colors hover:text-text aria-[current]:text-text md:min-h-10 md:flex-none md:flex-row md:rounded-lg md:text-sm md:aria-[current]:bg-raised ${navCollapsed ? "md:justify-center md:px-0" : "md:justify-start md:gap-2.5 md:px-2.5"}`}
           >
             <Icon aria-hidden className="size-5 shrink-0 md:size-4" />
             <span className="md:hidden">{short}</span>
-            <span className="truncate max-md:hidden">{label}</span>
+            {!navCollapsed && <span className="truncate max-md:hidden">{label}</span>}
           </a>
         ))}
         <button
           type="button"
           onClick={() => void signOut()}
-          className="mt-auto hidden min-h-10 items-center gap-2.5 rounded-lg px-2.5 text-muted transition-colors hover:bg-raised hover:text-text md:flex"
+          title={navCollapsed ? "Lock this browser" : undefined}
+          aria-label="Lock this browser"
+          className={`mt-auto hidden min-h-10 items-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:flex ${navCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5"}`}
         >
-          <LogOut aria-hidden className="size-4" />
-          Lock this browser
+          <LogOut aria-hidden className="size-4 shrink-0" />
+          {!navCollapsed && <span className="truncate">Lock this browser</span>}
         </button>
       </nav>
       <main className="min-h-0 min-w-0 flex-1">

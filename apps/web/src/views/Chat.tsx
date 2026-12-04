@@ -6,6 +6,8 @@ import {
   HardDrive,
   Lock,
   Mic,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   ShieldAlert,
   Square,
@@ -73,6 +75,23 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const [useMemory, setUseMemory] = useState(true);
   /** "" stands for the daemon's default local model. */
   const [localModel, setLocalModel] = useState("");
+  const [threadsHidden, setThreadsHidden] = useState(() => {
+    try {
+      return localStorage.getItem("cp.threads_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleThreads = () =>
+    setThreadsHidden((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("cp.threads_collapsed", next ? "1" : "0");
+      } catch {
+        // Ignore storage errors in private mode.
+      }
+      return next;
+    });
 
   // Stands for what is on screen. Anything that belongs to an earlier one is dropped on arrival.
   const shown = useRef(new AbortController());
@@ -259,7 +278,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
 
   return (
     <div className="flex h-full flex-col md:flex-row">
-      <aside className="flex shrink-0 items-center gap-2 border-b border-line p-3 md:w-60 md:flex-col md:items-stretch md:border-r md:border-b-0">
+      <aside
+        className={`flex shrink-0 items-center gap-2 border-b border-line p-3 md:w-60 md:flex-col md:items-stretch md:border-r md:border-b-0 ${threadsHidden ? "md:hidden" : ""}`}
+      >
         <Button onClick={startClean}>
           <Plus aria-hidden className="size-4" />
           New clean chat
@@ -308,7 +329,33 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
 
       <section aria-label="Conversation" className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex min-h-13 items-center justify-between gap-3 border-b border-line px-4 py-2">
-          <h1 className="min-w-0 truncate font-medium">{thread?.title ?? "New chat"}</h1>
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleThreads}
+              aria-label={threadsHidden ? "Show chat list" : "Hide chat list"}
+              title={threadsHidden ? "Show chat list" : "Hide chat list"}
+              className="hidden size-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:flex"
+            >
+              {threadsHidden ? (
+                <PanelLeftOpen aria-hidden className="size-4" />
+              ) : (
+                <PanelLeftClose aria-hidden className="size-4" />
+              )}
+            </button>
+            {threadsHidden && (
+              <button
+                type="button"
+                onClick={startClean}
+                aria-label="New clean chat"
+                title="New clean chat"
+                className="hidden size-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:flex"
+              >
+                <Plus aria-hidden className="size-4" />
+              </button>
+            )}
+            <h1 className="min-w-0 truncate font-medium">{thread?.title ?? "New chat"}</h1>
+          </div>
           <PrivacyPill
             locked={turn?.start?.locked_local || thread?.locked_local || false}
             start={turn?.start}
