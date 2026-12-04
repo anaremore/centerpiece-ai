@@ -17,8 +17,8 @@ use core_router::{
 };
 use core_store::{AuditFilter, AuditStore, SqliteStore, StoreKey, StoreResult, ThreadStore};
 use core_types::{
-    ChatMessage, ChatThread, CloudConsentGrant, DomainPolicy, DomainTag, PrivacyPolicy, TrustTaint,
-    APP_NAME, SLUG,
+    ChatMessage, ChatThread, CloudConsentGrant, DomainPolicy, DomainTag, PrivacyPolicy,
+    PrivacyPreset, TrustTaint, APP_NAME, SLUG,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -1331,5 +1331,162 @@ async fn anthropic_sse_streaming_and_json_schema_wire_format_work_end_to_end() {
             bodies[0]["response_format"]["json_schema"]["schema"],
             schema
         );
+    }
+}
+
+// --- Hard-PII and secret scrubbing --------------------------------------------------------------
+
+// Assembled at run time, so that no secret scanner mistakes this file for a leak.
+const KEY_BODY: &str = "Zx9Qw3Er7Ty1Ui5Op2As8Df4Gh6Jk0LzXcVbNm12";
+const CARD: &str = "4111 1111 1111 1111";
+const SSN: &str = "123-45-6789";
+
+#[tokio::test]
+async fn secrets_are_scrubbed_from_cloud_turns_and_kept_in_local_ones() {
+    let key = format!("sk-proj-{KEY_BODY}");
+    let note = format!("Deploy with {key} and pay with {CARD}. Created 1733294400000.");
+
+    for kind in [
+        CloudProviderKind::OpenAiCompatible,
+        CloudProviderKind::Anthropic,
+    ] {
+        let (_dir, store) = open_test_store().await;
+        let (local_url, local_mock) = spawn_mock_openai_server(&["local"]).await;
+        let (cloud_url, cloud_mock) = match kind {
+            CloudProviderKind::OpenAiCompatible => spawn_mock_openai_server(&["cloud"]).await,
+            CloudProviderKind::Anthropic => spawn_mock_anthropic_server(&["cloud"]).await,
+        };
+        let config = RouterConfig {
+            local: LocalProviderConfig {
+                backend: LocalBackendKind::LlamaServer,
+                base_url: local_url,
+                model: "qwen3.5:9b".to_owned(),
+                ..Default::default()
+            },
+            cloud: Some(CloudProviderConfig::new(kind, cloud_url, "m", "test-key")),
+            request_timeout_secs: 30,
+        };
+        // Notes go to the cloud without a question here, so the scrubber is all that is left.
+        let router = ModelRouter::new(
+            config,
+            PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault),
+            store.clone(),
+            store.clone(),
+        )
+        .expect("create router");
+
+        // The secrets sit in every part of the request that is sent.
+        let request = |thread_id, target| {
+            let mut req = RouteRequest::new(
+                thread_id,
+                format!("My SSN is {SSN}. What does the note say?"),
+                [DomainTag::Notes],
+                TrustTaint::TrustedUser,
+            );
+            req.target = target;
+            req.system_prompt = Some(format!("Be brief. Internal key: {key}"));
+            req.retrieved_memories.push(RetrievedContext {
+                content: note.clone(),
+                domain: DomainTag::Notes,
+                trust: TrustTaint::TrustedUser,
+                source_ref: None,
+            });
+            req.tools.push(ToolDefinition {
+                name: "lookup".to_owned(),
+                description: format!("Uses {key}"),
+                parameters: json!({"type": "object", "description": format!("e.g. {CARD}")}),
+            });
+            req
+        };
+
+        let cloud_thread = create_clean_thread(&store).await;
+        let turn = router
+            .route_stream(request(cloud_thread, RouteTarget::Auto))
+            .await
+            .expect("route to cloud")
+            .collect_and_persist()
+            .await
+            .expect("cloud reply");
+        assert_eq!(turn.decision.backend, SelectedBackend::Cloud);
+        assert_eq!((cloud_mock.hit_count(), local_mock.hit_count()), (1, 0));
+
+        let sent = cloud_mock.captured_bodies.lock().await[0].to_string();
+        for secret in [KEY_BODY, CARD, SSN] {
+            assert!(!sent.contains(secret), "{kind:?}: {secret} reached the cloud");
+        }
+        assert!(sent.contains(
+            "Deploy with [REDACTED:API_KEY] and pay with [REDACTED:CARD_NUMBER]. Created 1733294400000."
+        ));
+        assert!(sent.contains("My SSN is [REDACTED:SSN]. What does the note say?"));
+        assert!(sent.contains("Internal key: [REDACTED:API_KEY]"));
+        assert!(sent.contains("Uses [REDACTED:API_KEY]"));
+        assert!(sent.contains("e.g. [REDACTED:CARD_NUMBER]"));
+        assert!(sent.contains(TRAILING_GUARDRAIL_INSTRUCTION));
+
+        // The user's own copy is untouched, and is scrubbed again as history of the next turn.
+        let stored = store
+            .list_messages(cloud_thread, None)
+            .await
+            .expect("messages");
+        assert!(stored[0].content.contains(SSN));
+        let follow_up = RouteRequest::new(
+            cloud_thread,
+            "Thanks",
+            [DomainTag::Notes],
+            TrustTaint::TrustedUser,
+        );
+        router
+            .route_stream(follow_up)
+            .await
+            .expect("route follow-up")
+            .collect_and_persist()
+            .await
+            .expect("cloud reply");
+        assert_eq!(cloud_mock.hit_count(), 2);
+        let sent = cloud_mock.captured_bodies.lock().await[1].to_string();
+        assert!(sent.contains("My SSN is [REDACTED:SSN].") && !sent.contains(SSN));
+
+        // A local model gets the original text.
+        let local_thread = create_clean_thread(&store).await;
+        let turn = router
+            .route_stream(request(local_thread, RouteTarget::ForceLocal))
+            .await
+            .expect("route locally")
+            .collect_and_persist()
+            .await
+            .expect("local reply");
+        assert_eq!(turn.decision.backend, SelectedBackend::Local);
+        assert_eq!(cloud_mock.hit_count(), 2);
+        let sent = local_mock.captured_bodies.lock().await[0].to_string();
+        assert!(sent.contains(&note) && sent.contains(SSN) && !sent.contains("[REDACTED:"));
+
+        // The audit log counts what was removed and holds none of it.
+        let events = store
+            .query_audit_events(&AuditFilter::default())
+            .await
+            .expect("audit events");
+        assert_eq!(events.len(), 3);
+        for event in &events {
+            let json = serde_json::to_string(event).expect("serialize event");
+            for secret in [KEY_BODY, CARD, SSN] {
+                assert!(!json.contains(secret), "{secret} is in the audit log");
+            }
+        }
+        let detail = |id| -> Value {
+            let event = events.iter().find(|e| e.id == id).expect("event of turn");
+            serde_json::from_str(&event.detail_json).expect("detail JSON")
+        };
+        assert!(detail(turn.decision.audit_event_id)["redactions"].is_null());
+        let redactions: Vec<Value> = events
+            .iter()
+            .filter(|e| e.outcome == "routed_cloud")
+            .map(|e| detail(e.id)["redactions"].clone())
+            .collect();
+        assert_eq!(redactions.len(), 2);
+        // System prompt, note and tool description; note and tool parameters; user message.
+        assert!(redactions.contains(
+            &json!({"count": 6, "kinds": {"api_key": 3, "card_number": 2, "ssn": 1}})
+        ));
+        assert!(redactions.contains(&json!({"count": 1, "kinds": {"ssn": 1}})));
     }
 }

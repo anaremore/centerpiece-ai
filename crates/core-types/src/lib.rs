@@ -2,6 +2,7 @@ pub mod brand;
 pub mod config;
 pub mod models;
 pub mod privacy;
+pub mod scrub;
 
 pub use brand::{
     config_dir, config_dir_with_env, config_file_path, data_dir, data_dir_with_env, database_path,
@@ -18,5 +19,6 @@ pub use models::{
 };
 pub use privacy::{
     CloudCleared, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag, ParseDomainTagError,
-    ParseTrustTaintError, PrivacyPolicy, TaintedContext, TrustTaint,
+    ParseTrustTaintError, PrivacyPolicy, PrivacyPreset, TaintedContext, TrustTaint,
 };
+pub use scrub::{scrub_hard_pii, HardPiiScrub, RedactionKind, ScrubResult};

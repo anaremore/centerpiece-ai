@@ -11,9 +11,9 @@ use axum::Router;
 use chrono::Utc;
 use core_router::{
     CloudDispatcher, CloudProviderConfig, CloudProviderKind, LocalProviderConfig, ModelRouter,
-    RetrievedContext, RouteRequest, RouteTarget, RouterConfig, RouterError, SelectedBackend,
-    StreamChunk, SubscriptionCliCloudDispatcher, SubscriptionCliConfig, SubscriptionCliProvider,
-    ToolDefinition,
+    ResponseFormat, RetrievedContext, RouteRequest, RouteTarget, RouterConfig, RouterError,
+    SelectedBackend, StreamChunk, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
+    SubscriptionCliProvider, ToolDefinition,
 };
 use core_store::{AuditFilter, AuditStore, SqliteStore, StoreKey, ThreadStore};
 use core_types::{ChatThread, DomainTag, PrivacyPolicy, TrustTaint};
@@ -184,6 +184,47 @@ async fn local_only_data_never_spawns_the_cli() {
         .collect();
     assert_eq!(cloud.len(), 1);
     assert_eq!(cloud[0]["provider_kind"], "claude_cli");
+}
+
+#[tokio::test]
+async fn secrets_are_scrubbed_before_the_cli_sees_them() {
+    // Assembled at run time, so that no secret scanner mistakes this file for a leak.
+    let key_body = "Zx9Qw3Er7Ty1Ui5Op2As8Df4Gh6Jk0LzXcVbNm12";
+    let cli = FakeCli::new(Claude, "reply");
+    let harness = Harness::new(&cli).await;
+
+    let mut request = harness.request(DomainTag::Public, RouteTarget::Auto).await;
+    request.user_message = format!("Use sk-proj-{key_body} and card 4111111111111111");
+    request.response_format = ResponseFormat::JsonSchema {
+        name: "reply".to_owned(),
+        schema: json!({"description": format!("ghp_{key_body}")}),
+    };
+    let turn = harness
+        .router
+        .route_stream(request)
+        .await
+        .expect("routed to the CLI")
+        .collect_and_persist()
+        .await
+        .expect("CLI reply");
+    assert_eq!(turn.decision.backend, SelectedBackend::Cloud);
+
+    let record = cli.record().to_string();
+    assert!(record.contains("Use [REDACTED:API_KEY] and card [REDACTED:CARD_NUMBER]"));
+    assert!(!record.contains(key_body) && !record.contains("4111111111111111"));
+
+    let events = harness
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit events");
+    assert_eq!(events.len(), 1);
+    let detail: Value = serde_json::from_str(&events[0].detail_json).expect("detail JSON");
+    assert_eq!(
+        detail["redactions"],
+        json!({"count": 3, "kinds": {"api_key": 2, "card_number": 1}})
+    );
+    assert!(!events[0].detail_json.contains(key_body));
 }
 
 #[tokio::test]

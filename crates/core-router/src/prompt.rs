@@ -1,7 +1,9 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
-use core_types::{ChatMessage, ChatRole, DomainTag, TrustTaint, APP_NAME};
+use core_types::{
+    ChatMessage, ChatRole, DomainTag, HardPiiScrub, RedactionKind, TrustTaint, APP_NAME,
+};
 
 use crate::config::{LocalPriority, ResponseFormat, ToolDefinition};
 
@@ -98,6 +100,45 @@ impl PreparedRequest {
                 .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len())
                 .sum::<usize>();
         (total_chars / 4).max(1)
+    }
+}
+
+impl HardPiiScrub for PreparedRequest {
+    /// Covers everything that a cloud backend serializes except `model`, which is a setting.
+    fn scrub_hard_pii(&mut self) -> Vec<RedactionKind> {
+        // Destructured so that a new field cannot be forgotten here.
+        let Self {
+            model: _,
+            system_prompt,
+            messages,
+            tools,
+            response_format,
+            temperature: _,
+            max_tokens: _,
+            priority: _,
+        } = self;
+
+        // `messages[0]` usually repeats the system prompt; count its secrets once.
+        let repeated = messages
+            .first()
+            .is_some_and(|m| m.role == ChatRole::System && m.content == *system_prompt);
+        let mut redactions = system_prompt.scrub_hard_pii();
+        if repeated {
+            redactions.clear();
+        }
+        for message in messages {
+            redactions.extend(message.content.scrub_hard_pii());
+        }
+        for tool in tools {
+            redactions.extend(tool.name.scrub_hard_pii());
+            redactions.extend(tool.description.scrub_hard_pii());
+            redactions.extend(tool.parameters.scrub_hard_pii());
+        }
+        if let ResponseFormat::JsonSchema { name, schema } = response_format {
+            redactions.extend(name.scrub_hard_pii());
+            redactions.extend(schema.scrub_hard_pii());
+        }
+        redactions
     }
 }
 

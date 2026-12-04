@@ -233,6 +233,8 @@ pub fn check_master_key(path: &Path) -> anyhow::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use core_types::{PrivacyPolicy, PrivacyPreset};
+
     use super::*;
 
     fn parse(text: &str) -> anyhow::Result<Config> {
@@ -246,6 +248,14 @@ mod tests {
         assert!(config.router.cloud.is_none());
         assert!(config.token.is_none());
         assert!(!config.app.privacy.background_allow_cloud);
+    }
+
+    #[test]
+    fn a_privacy_preset_takes_effect() {
+        let config = parse("preset = \"strict_local\"\n[daemon]").expect("preset");
+        let strict = PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal);
+        assert_eq!(config.app.privacy, strict);
+        assert!(parse("preset = \"strict\"").is_err());
     }
 
     #[test]
