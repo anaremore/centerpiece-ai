@@ -41,8 +41,8 @@ pub use ingest::{
     IngestSourceConfig, IngestStats, IngestStore, DEFAULT_MAX_PAYLOAD_BYTES,
 };
 pub use mail::{
-    JmapMailConfig, JmapMailPoller, MAX_JMAP_BACKFILL_PAGES, MAX_JMAP_BATCH_SIZE,
-    MAX_JMAP_CHANGES_PAGES,
+    JmapMailConfig, JmapMailPoller, JmapSessionConfig, JmapSessionPoller, MAX_JMAP_BACKFILL_PAGES,
+    MAX_JMAP_BATCH_SIZE, MAX_JMAP_CHANGES_PAGES,
 };
 pub use simplefin::{SimplefinConfig, SimplefinPoller, SIMPLEFIN_LOOKBACK_SECS};
 pub use webhook::{

@@ -19,7 +19,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     background::Periods,
-    integrations::{DropFolderSection, Integrations, McpServerSection, WebhookSection},
+    integrations::{
+        CaldavSection, DropFolderSection, ImapSection, Integrations, JmapSection, McpServerSection,
+        SimplefinSection, WebhookSection,
+    },
     secrets::read_secret,
 };
 
@@ -81,6 +84,10 @@ pub struct DaemonSection {
     pub drop_folder_scan_secs: u64,
     pub webhooks: Vec<WebhookSection>,
     pub drop_folders: Vec<DropFolderSection>,
+    pub caldav: Vec<CaldavSection>,
+    pub simplefin: Vec<SimplefinSection>,
+    pub jmap: Vec<JmapSection>,
+    pub imap: Vec<ImapSection>,
     pub mcp_servers: Vec<McpServerSection>,
 }
 
@@ -100,6 +107,10 @@ impl Default for DaemonSection {
             drop_folder_scan_secs: 300,
             webhooks: Vec::new(),
             drop_folders: Vec::new(),
+            caldav: Vec::new(),
+            simplefin: Vec::new(),
+            jmap: Vec::new(),
+            imap: Vec::new(),
             mcp_servers: Vec::new(),
         }
     }
@@ -208,6 +219,10 @@ impl Config {
         let integrations = Integrations::new(
             &daemon.webhooks,
             &daemon.drop_folders,
+            &daemon.caldav,
+            &daemon.simplefin,
+            &daemon.jmap,
+            &daemon.imap,
             &daemon.mcp_servers,
             app.raw_capture_ttl_hours,
         )?;
@@ -451,5 +466,162 @@ mod tests {
         let cloud = config.router.cloud.expect("cloud");
         assert_eq!(cloud.api_key.as_str(), "test-key");
         assert!(load("short").is_err());
+    }
+
+    #[test]
+    fn pull_connectors_are_validated_and_enforce_global_slug_uniqueness() {
+        use core_types::DomainTag;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write_file = |name: &str, content: &str| {
+            let p = dir.path().join(name);
+            fs::write(&p, content).expect("write");
+            format!("{:?}", p.display().to_string())
+        };
+
+        let ics_url_file = write_file("cal.url", "https://cal.example.com/secret-cap-token.ics\n");
+        let bearer_file = write_file("cal.bearer", "cal-bearer-secret\n");
+        let sf_url_file = write_file(
+            "sf.url",
+            "https://user-secret:pass-secret@bridge.simplefin.org/simplefin\n",
+        );
+        let jmap_token_file = write_file("jmap.token", "jmap-bearer-secret\n");
+        let imap_pass_file = write_file("imap.pass", "imap-password-secret\n");
+        let imap_oauth_file = write_file("imap.oauth", "imap-xoauth2-secret\n");
+        let wh_token_file = write_file("wh.token", "0123456789abcdef0123456789abcdef\n");
+        let folder_path = format!("{:?}", dir.path().display().to_string());
+
+        let valid = format!(
+            "[[daemon.webhooks]]\n\
+             slug = \"wh\"\n\
+             preset = \"generic_note\"\n\
+             token_file = {wh_token_file}\n\
+             [[daemon.drop_folders]]\n\
+             slug = \"df\"\n\
+             path = {folder_path}\n\
+             [[daemon.caldav]]\n\
+             slug = \"cal\"\n\
+             ics_url_file = {ics_url_file}\n\
+             bearer_token_file = {bearer_file}\n\
+             [[daemon.simplefin]]\n\
+             slug = \"fin\"\n\
+             access_url_file = {sf_url_file}\n\
+             [[daemon.jmap]]\n\
+             slug = \"mail-jmap\"\n\
+             session_url = \"https://api.fastmail.com/jmap/session\"\n\
+             token_file = {jmap_token_file}\n\
+             [[daemon.imap]]\n\
+             slug = \"mail-imap\"\n\
+             host = \"127.0.0.1\"\n\
+             port = 1143\n\
+             username = \"alice@example.com\"\n\
+             password_file = {imap_pass_file}\n\
+             allow_insecure_loopback = true\n\
+             [[daemon.imap]]\n\
+             slug = \"mail-imap-oauth\"\n\
+             host = \"imap.example.com\"\n\
+             username = \"bob@example.com\"\n\
+             xoauth2_token_file = {imap_oauth_file}\n"
+        );
+
+        let config = parse(&valid).expect("valid pull connectors");
+        let found = config.integrations;
+        assert_eq!(found.caldav.len(), 1);
+        assert_eq!(found.caldav[0].poll_secs, 900);
+        assert_eq!(found.caldav[0].config.source.domain, DomainTag::Calendar);
+        assert_eq!(
+            found.caldav[0].config.source.trust,
+            TrustTaint::UntrustedExternal
+        );
+
+        assert_eq!(found.simplefin.len(), 1);
+        assert_eq!(found.simplefin[0].poll_secs, 14_400);
+        assert_eq!(found.simplefin[0].config.source.domain, DomainTag::Finance);
+        assert_eq!(
+            found.simplefin[0].config.source.trust,
+            TrustTaint::UntrustedExternal
+        );
+
+        assert_eq!(found.jmap.len(), 1);
+        assert_eq!(found.jmap[0].poll_secs, 300);
+        assert_eq!(found.jmap[0].config.source.domain, DomainTag::Email);
+        assert_eq!(
+            found.jmap[0].config.source.trust,
+            TrustTaint::UntrustedExternal
+        );
+
+        assert_eq!(found.imap.len(), 2);
+        assert_eq!(found.imap[0].poll_secs, 300);
+        assert_eq!(found.imap[0].config.mailbox, "INBOX");
+        assert_eq!(found.imap[1].config.port, 993);
+        assert_eq!(found.imap[1].config.source.domain, DomainTag::Email);
+        assert_eq!(
+            found.imap[1].config.source.trust,
+            TrustTaint::UntrustedExternal
+        );
+
+        // Inline secrets, invalid auth combinations, non-loopback insecure IMAP, bad poll_secs,
+        // and cross-type duplicate slugs must all be rejected.
+        for bad in [
+            // Inline URLs / tokens rejected by deny_unknown_fields
+            "[[daemon.caldav]]\nslug = \"c\"\nics_url = \"https://cal.example.com/a.ics\"\n"
+                .to_owned(),
+            format!(
+                "[[daemon.caldav]]\nslug = \"c\"\nics_url_file = {ics_url_file}\nbearer_token = \"inline\"\n"
+            ),
+            "[[daemon.simplefin]]\nslug = \"s\"\naccess_url = \"https://u:p@bridge.simplefin.org\"\n"
+                .to_owned(),
+            "[[daemon.jmap]]\nslug = \"j\"\nsession_url = \"https://api.fastmail.com/jmap/session\"\ntoken = \"inline\"\n"
+                .to_owned(),
+            "[[daemon.imap]]\nslug = \"i\"\nhost = \"imap.example.com\"\nusername = \"a\"\npassword = \"inline\"\n"
+                .to_owned(),
+            // Fixed domain/trust cannot be overridden
+            format!(
+                "[[daemon.caldav]]\nslug = \"c\"\nics_url_file = {ics_url_file}\ndomain = \"notes\"\n"
+            ),
+            // IMAP auth mutually exclusive & required
+            "[[daemon.imap]]\nslug = \"i\"\nhost = \"imap.example.com\"\nusername = \"a\"\n"
+                .to_owned(),
+            format!(
+                "[[daemon.imap]]\nslug = \"i\"\nhost = \"imap.example.com\"\nusername = \"a\"\npassword_file = {imap_pass_file}\nxoauth2_token_file = {imap_oauth_file}\n"
+            ),
+            // allow_insecure_loopback forbidden on non-loopback host
+            format!(
+                "[[daemon.imap]]\nslug = \"i\"\nhost = \"imap.example.com\"\nusername = \"a\"\npassword_file = {imap_pass_file}\nallow_insecure_loopback = true\n"
+            ),
+            // poll_secs bounds
+            format!(
+                "[[daemon.caldav]]\nslug = \"c\"\nics_url_file = {ics_url_file}\npoll_secs = 0\n"
+            ),
+            format!(
+                "[[daemon.simplefin]]\nslug = \"s\"\naccess_url_file = {sf_url_file}\npoll_secs = 86401\n"
+            ),
+            // Cross-type duplicate slugs
+            format!(
+                "[[daemon.webhooks]]\nslug = \"dup\"\npreset = \"generic_note\"\ntoken_file = {wh_token_file}\n\
+                 [[daemon.caldav]]\nslug = \"dup\"\nics_url_file = {ics_url_file}\n"
+            ),
+            format!(
+                "[[daemon.drop_folders]]\nslug = \"dup\"\npath = {folder_path}\n\
+                 [[daemon.simplefin]]\nslug = \"dup\"\naccess_url_file = {sf_url_file}\n"
+            ),
+            format!(
+                "[[daemon.jmap]]\nslug = \"dup\"\nsession_url = \"https://api.fastmail.com/jmap/session\"\ntoken_file = {jmap_token_file}\n\
+                 [[daemon.imap]]\nslug = \"dup\"\nhost = \"imap.example.com\"\nusername = \"a\"\npassword_file = {imap_pass_file}\n"
+            ),
+        ] {
+            assert!(parse(&bad).is_err(), "expected error for:\n{bad}");
+        }
+
+        // Error messages from bad secret URL files must never echo the secret URL/credentials.
+        let bad_sf_file = write_file("bad_sf.url", "http://my-user:super-secret-pass@remote.example/sf\n");
+        let err = parse(&format!(
+            "[[daemon.simplefin]]\nslug = \"bad-sf\"\naccess_url_file = {bad_sf_file}\n"
+        ))
+        .err()
+        .expect("must reject non-https remote simplefin url");
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("super-secret-pass"), "leaked secret in: {msg}");
+        assert!(!msg.contains("my-user"), "leaked user in: {msg}");
     }
 }

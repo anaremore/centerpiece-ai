@@ -357,6 +357,8 @@ function query(params: Record<string, string | number | undefined>): string {
 export const api = {
   brand: () => json<Brand>("GET", "/brand"),
   pulse: () => json<Pulse>("GET", "/pulse"),
+  acknowledgeInsight: (id: string) =>
+    json<{ id: string; acknowledged: boolean }>("POST", `/insights/${id}/acknowledge`),
   threads: async () => (await json<{ threads: Thread[] }>("GET", "/threads")).threads,
   createThread: (title: string) => json<Thread>("POST", "/threads", { title }),
   messages: (thread: string) =>

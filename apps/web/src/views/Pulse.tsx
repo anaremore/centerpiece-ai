@@ -96,6 +96,7 @@ function defaultTimezone(): string {
 
 export function Pulse({ open }: { open: (view: ViewId) => void }) {
   const pulse = useResource(api.pulse);
+  const insightAction = useAction();
   const tasks = useResource(() => api.tasks({ status: "open", limit: COUNT_LIMIT }));
   const memories = useResource(() => api.memories({ limit: COUNT_LIMIT }));
   const policy = useResource(api.policy);
@@ -103,11 +104,24 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
   const policies = policy.data?.domain_policies;
   const local = DOMAINS.filter((domain) => policies?.[domain] === "local_only").length;
   const cloudModel = pulse.data?.cloud_model;
+  const activeInsights = pulse.data?.insights.filter((insight) => !insight.acknowledged);
+
+  function dismissInsight(id: string) {
+    void insightAction.run(async () => {
+      try {
+        await api.acknowledgeInsight(id);
+      } finally {
+        await pulse.reload();
+      }
+    });
+  }
 
   return (
     <>
       <h1 className="text-2xl font-semibold tracking-tight">Pulse</h1>
-      <ErrorNote>{pulse.error ?? tasks.error ?? memories.error ?? policy.error}</ErrorNote>
+      <ErrorNote>
+        {insightAction.error ?? pulse.error ?? tasks.error ?? memories.error ?? policy.error}
+      </ErrorNote>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <MetricCard
           label="Privacy mode"
@@ -132,7 +146,7 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
       <Section title="Insights">
         <Timeline
           label="Insights"
-          items={pulse.data?.insights.map((insight) => ({
+          items={activeInsights?.map((insight) => ({
             id: insight.id,
             title: insight.title,
             body: insight.body,
@@ -143,6 +157,16 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
                 <DomainBadge domain={insight.domain} />
                 <TrustBadge trust={insight.trust} />
               </>
+            ),
+            actions: (
+              <Button
+                look="ghost"
+                disabled={insightAction.busy}
+                onClick={() => dismissInsight(insight.id)}
+              >
+                <Check aria-hidden className="size-3.5" />
+                Dismiss
+              </Button>
             ),
           }))}
           empty="Nothing needs your attention. Briefings and reminders will show up here."

@@ -38,6 +38,14 @@ impl fmt::Debug for SyncCursor {
     }
 }
 
+/// Metadata-only status view of a `sync_cursors` row. Never carries the encrypted cursor blob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCursorStatus {
+    pub source_slug: String,
+    pub last_synced_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Filter parameters for querying `tasks` (pushed into SQL `WHERE`).
 #[derive(Debug, Clone, Default)]
 pub struct TaskFilter {
@@ -312,4 +320,6 @@ pub trait SyncCursorStore: Send + Sync {
     async fn get_sync_cursor(&self, source_slug: &str) -> StoreResult<Option<SyncCursor>>;
     async fn upsert_sync_cursor(&self, cursor: &SyncCursor) -> StoreResult<()>;
     async fn delete_sync_cursor(&self, source_slug: &str) -> StoreResult<bool>;
+    /// Lists metadata-only sync statuses for all persisted cursors, ordered by `source_slug`.
+    async fn list_sync_cursor_statuses(&self) -> StoreResult<Vec<SyncCursorStatus>>;
 }

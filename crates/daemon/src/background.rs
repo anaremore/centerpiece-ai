@@ -3,7 +3,11 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use core_api::AppState;
-use core_connectors::{DropFolderConfig, DropFolderWatcher, IngestSink};
+use core_connectors::{
+    CaldavConfig, CaldavPoller, ConnectorError, DropFolderConfig, DropFolderWatcher, ImapConfig,
+    ImapPoller, IngestSink, IngestStats, JmapSessionConfig, JmapSessionPoller, SimplefinConfig,
+    SimplefinPoller,
+};
 use core_mcp::McpHost;
 use core_store::SqliteStore;
 use tokio::{
@@ -13,7 +17,7 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-use crate::integrations::McpServer;
+use crate::integrations::{McpServer, ScheduledPull};
 
 /// How long running work may take to finish after the request to stop.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,12 +39,38 @@ pub struct Periods {
     pub drop_folder_scan: Duration,
 }
 
+pub struct PullPollers {
+    pub caldav: Vec<ScheduledPull<CaldavConfig>>,
+    pub simplefin: Vec<ScheduledPull<SimplefinConfig>>,
+    pub jmap: Vec<ScheduledPull<JmapSessionConfig>>,
+    pub imap: Vec<ScheduledPull<ImapConfig>>,
+}
+
+enum PullPoller {
+    Caldav(CaldavPoller<SqliteStore>),
+    Simplefin(SimplefinPoller<SqliteStore>),
+    Jmap(JmapSessionPoller<SqliteStore>),
+    Imap(ImapPoller<SqliteStore>),
+}
+
+impl PullPoller {
+    async fn poll(&self) -> Result<IngestStats, ConnectorError> {
+        match self {
+            Self::Caldav(poller) => poller.poll().await,
+            Self::Simplefin(poller) => poller.poll().await,
+            Self::Jmap(poller) => poller.poll().await,
+            Self::Imap(poller) => poller.poll().await,
+        }
+    }
+}
+
 impl Background {
     /// `mcp_servers` must already be registered with the host of `state`.
     pub fn spawn(
         state: &AppState,
-        store: &Arc<SqliteStore>,
+        sink: Arc<IngestSink<SqliteStore>>,
         drop_folders: Vec<DropFolderConfig>,
+        pull_pollers: PullPollers,
         mcp_servers: Vec<McpServer>,
         periods: &Periods,
     ) -> anyhow::Result<Self> {
@@ -61,13 +91,58 @@ impl Background {
             consolidate(consolidator.clone())
         }));
 
-        let sink = Arc::new(IngestSink::new(Arc::clone(store)));
         for folder in drop_folders.into_iter().filter(|f| f.source.enabled) {
             let watcher = Arc::new(DropFolderWatcher::new(folder, Arc::clone(&sink))?);
             let period = periods.drop_folder_scan;
             tasks.spawn(every(stopped.clone(), period, move || {
                 scan(Arc::clone(&watcher))
             }));
+        }
+
+        for item in pull_pollers.caldav.into_iter().filter(|c| c.config.source.enabled) {
+            let slug = item.config.source.slug.clone();
+            let poller = PullPoller::Caldav(CaldavPoller::new(item.config, Arc::clone(&sink))?);
+            tasks.spawn(poll_loop(
+                stopped.clone(),
+                slug,
+                Duration::from_secs(item.poll_secs),
+                poller,
+            ));
+        }
+        for item in pull_pollers
+            .simplefin
+            .into_iter()
+            .filter(|c| c.config.source.enabled)
+        {
+            let slug = item.config.source.slug.clone();
+            let poller =
+                PullPoller::Simplefin(SimplefinPoller::new(item.config, Arc::clone(&sink))?);
+            tasks.spawn(poll_loop(
+                stopped.clone(),
+                slug,
+                Duration::from_secs(item.poll_secs),
+                poller,
+            ));
+        }
+        for item in pull_pollers.jmap.into_iter().filter(|c| c.config.source.enabled) {
+            let slug = item.config.source.slug.clone();
+            let poller = PullPoller::Jmap(JmapSessionPoller::new(item.config, Arc::clone(&sink))?);
+            tasks.spawn(poll_loop(
+                stopped.clone(),
+                slug,
+                Duration::from_secs(item.poll_secs),
+                poller,
+            ));
+        }
+        for item in pull_pollers.imap.into_iter().filter(|c| c.config.source.enabled) {
+            let slug = item.config.source.slug.clone();
+            let poller = PullPoller::Imap(ImapPoller::new(item.config, Arc::clone(&sink))?);
+            tasks.spawn(poll_loop(
+                stopped.clone(),
+                slug,
+                Duration::from_secs(item.poll_secs),
+                poller,
+            ));
         }
 
         for server in &mcp_servers {
@@ -172,6 +247,53 @@ async fn scan(watcher: Arc<DropFolderWatcher<SqliteStore>>) {
             }
         }
         Err(_) => warn!(%source, "drop folder could not be read"),
+    }
+}
+
+async fn poll_loop(
+    mut stop: watch::Receiver<bool>,
+    slug: String,
+    period: Duration,
+    poller: PullPoller,
+) {
+    loop {
+        let outcome = tokio::select! {
+            res = poller.poll() => res,
+            _ = stop.wait_for(|stop| *stop) => return,
+        };
+        match outcome {
+            Ok(stats) => {
+                if stats.items_ingested > 0 {
+                    info!(
+                        source = %slug,
+                        ingested = stats.items_ingested,
+                        error_count = stats.errors.len(),
+                        "pull connector synced"
+                    );
+                } else if !stats.errors.is_empty() {
+                    warn!(
+                        source = %slug,
+                        ingested = stats.items_ingested,
+                        error_count = stats.errors.len(),
+                        "pull connector synced with item errors"
+                    );
+                } else {
+                    debug!(
+                        source = %slug,
+                        ingested = stats.items_ingested,
+                        error_count = stats.errors.len(),
+                        "pull connector synced"
+                    );
+                }
+            }
+            Err(_) => {
+                // Never log error payloads that may contain remote content or credentials.
+                warn!(source = %slug, "pull connector poll failed");
+            }
+        }
+        if stopped_within(&mut stop, period).await {
+            return;
+        }
     }
 }
 

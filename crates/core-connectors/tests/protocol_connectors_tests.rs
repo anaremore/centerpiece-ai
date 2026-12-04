@@ -1732,3 +1732,97 @@ async fn sf_a_simplefin_future_clamp_64_error_cap_scope_hash_resets_and_ics_bom(
     let jmap_stats = jmap_poller.poll().await.expect("jmap poll with reset");
     assert!(jmap_stats.errors.is_empty());
 }
+
+#[tokio::test]
+async fn jmap_session_poller_discovers_api_url_and_polls_messages() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use core_connectors::{JmapSessionConfig, JmapSessionPoller};
+
+    let session_hits = Arc::new(AtomicUsize::new(0));
+    let session_hits_clone = Arc::clone(&session_hits);
+    let api_url_slot = Arc::new(tokio::sync::RwLock::new(String::new()));
+    let api_url_for_session = Arc::clone(&api_url_slot);
+
+    let app = Router::new()
+        .route(
+            "/jmap/session",
+            get(move |headers: axum::http::HeaderMap| {
+                let hits = Arc::clone(&session_hits_clone);
+                let api_url_slot = Arc::clone(&api_url_for_session);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    if auth != Some("Bearer session-tok") {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
+                    }
+                    let api_url = api_url_slot.read().await.clone();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "apiUrl": api_url,
+                            "primaryAccounts": {
+                                "urn:ietf:params:jmap:mail": "acct-primary"
+                            }
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/jmap/api",
+            post(|| async {
+                Json(json!({
+                    "methodResponses": [
+                        ["Email/query", {
+                            "accountId": "acct-primary",
+                            "queryState": "q1",
+                            "ids": ["m1"]
+                        }, "c0"],
+                        ["Email/get", {
+                            "accountId": "acct-primary",
+                            "state": "state-1",
+                            "list": [{
+                                "id": "m1",
+                                "threadId": "t1",
+                                "subject": "Hello via Session Discovery",
+                                "from": [{"name": "Alice", "email": "alice@example.com"}],
+                                "to": [{"name": "Bob", "email": "bob@example.com"}],
+                                "receivedAt": "2026-12-04T12:00:00Z",
+                                "preview": "Discovered cleanly",
+                                "hasAttachment": false
+                            }]
+                        }, "c1"]
+                    ]
+                }))
+            }),
+        );
+
+    let base_url = spawn_mock_server(app).await;
+    *api_url_slot.write().await = format!("{base_url}/jmap/api");
+
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::generate()).expect("store"));
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let source = IngestSourceConfig {
+        slug: "jmap-session-test".to_owned(),
+        display_name: "JMAP Session Test".to_owned(),
+        domain: DomainTag::Email,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: true,
+    };
+    let cfg = JmapSessionConfig::new(source, format!("{base_url}/jmap/session"), "session-tok")
+        .expect("cfg");
+    let poller = JmapSessionPoller::new(cfg, sink).expect("poller");
+
+    let stats = poller.poll().await.expect("poll 1");
+    assert_eq!(stats.items_ingested, 1);
+    assert!(stats.errors.is_empty());
+    assert_eq!(session_hits.load(Ordering::SeqCst), 1);
+
+    // Cursor was persisted and appears in list_sync_cursor_statuses.
+    let statuses = store.list_sync_cursor_statuses().await.expect("statuses");
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].source_slug, "jmap-session-test");
+}

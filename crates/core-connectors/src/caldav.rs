@@ -129,6 +129,21 @@ impl CaldavConfig {
         self.max_items_per_poll = max_items.clamp(1, MAX_ITEMS_PER_POLL);
         self
     }
+
+    pub fn validate(&self) -> Result<(), ConnectorError> {
+        self.source.validate()?;
+        let _ = validate_connector_url(self.ics_url.as_str(), false)?;
+        match &self.auth {
+            CaldavAuth::None => {}
+            CaldavAuth::Bearer(token) => {
+                let _ = build_bearer_header(token.as_str())?;
+            }
+            CaldavAuth::Basic { username, password } => {
+                let _ = build_basic_auth_header(username.as_str(), password.as_str())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Parsed RFC 5545 `VEVENT`.

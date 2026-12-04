@@ -10,6 +10,7 @@ export interface TimelineItem {
   at: string;
   tone?: Tone;
   badges?: ReactNode;
+  actions?: ReactNode;
 }
 
 /** Dated entries in the order given. */
@@ -49,7 +50,12 @@ export function Timeline({
                 {item.body}
               </p>
             )}
-            {item.badges && <div className="mt-2 flex flex-wrap gap-1.5">{item.badges}</div>}
+            {(item.badges || item.actions) && (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                {item.badges && <div className="flex flex-wrap gap-1.5">{item.badges}</div>}
+                {item.actions && <div className="flex flex-wrap gap-1.5">{item.actions}</div>}
+              </div>
+            )}
           </div>
         </li>
       ))}

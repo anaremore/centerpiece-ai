@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tracing::{info, level_filters::LevelFilter, warn};
 use tracing_subscriber::{filter::Targets, prelude::*};
 
-use background::Background;
+use background::{Background, PullPollers};
 use config::{check_master_key, CloudCli, Config, Overrides};
 
 #[derive(Parser)]
@@ -115,6 +115,10 @@ fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
     let integrations = &config.integrations;
     println!("  webhooks    {}", integrations.webhooks.len());
     println!("  folders     {}", integrations.drop_folders.len());
+    println!("  caldav      {}", integrations.caldav.len());
+    println!("  simplefin   {}", integrations.simplefin.len());
+    println!("  jmap        {}", integrations.jmap.len());
+    println!("  imap        {}", integrations.imap.len());
     println!("  MCP servers {}", integrations.mcp_servers.len());
     Ok(())
 }
@@ -211,7 +215,8 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     }
     let cloud_model = router.cloud_info().map(|cloud| cloud.model);
 
-    let mut webhooks = WebhookIngestEngine::new(Arc::new(IngestSink::new(Arc::clone(&store))));
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let mut webhooks = WebhookIngestEngine::new(Arc::clone(&sink));
     let integrations = std::mem::take(&mut config.integrations);
     for source in integrations.webhooks {
         webhooks.register_source(source)?;
@@ -244,8 +249,14 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
 
     let background = Background::spawn(
         &state,
-        &store,
+        sink,
         integrations.drop_folders,
+        PullPollers {
+            caldav: integrations.caldav,
+            simplefin: integrations.simplefin,
+            jmap: integrations.jmap,
+            imap: integrations.imap,
+        },
         integrations.mcp_servers,
         &config.periods(),
     )?;

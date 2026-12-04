@@ -186,6 +186,16 @@ fn user_routes() -> Router<AppState> {
     Router::new()
         .route("/pulse", get(records::pulse))
         .route(
+            "/insights/:id/acknowledge",
+            post(records::acknowledge_insight),
+        )
+        .route("/connectors/status", get(records::connector_status))
+        .route(
+            "/finance/transactions",
+            get(records::list_finance_transactions),
+        )
+        .route("/health/metrics", get(records::list_health_metrics))
+        .route(
             "/threads",
             get(records::list_threads).post(records::create_thread),
         )
