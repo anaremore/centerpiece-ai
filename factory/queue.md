@@ -36,7 +36,7 @@ File-based source of truth for active issues, risk tiers, and merge order.
 
 ### Issue #3 — Privacy-Enforcing Model Router (`core-router`)
 - **Risk Tier:** **A** (Outbound LLM privacy boundary, prompt injection defense)
-- **Status:** `in_progress`
+- **Status:** `merged` (2 cross-provider Tier A approvals; 134/134 workspace tests + clippy green)
 - **Scope:**
   - Direct SSE streaming to local Ollama/`llama-server` and cloud OpenAI/Anthropic/Gemini.
   - Loopback-only local URL check + `:cloud`/`-cloud` tag rejection.
@@ -47,7 +47,7 @@ File-based source of truth for active issues, risk tiers, and merge order.
 
 ### Issue #4 — Thin Axum Daemon & Embedded PWA Shell (`core-api` + `daemon` + `apps/web`)
 - **Risk Tier:** **B** (Product vertical slice; loopback `Origin`/`Sec-Fetch-Site` + auth middleware reviewed at Tier A rigor)
-- **Status:** `queued` (after #3)
+- **Status:** `in_progress`
 - **Scope:**
   - `crates/core-api` + `crates/daemon` (`centerpieced`): Axum HTTP/SSE/WS server, `Origin`/`Sec-Fetch-Site` + bootstrap/device auth on `127.0.0.1`, `/api/v1/brand`, E2EE relay client integration, `rust-embed` PWA.
   - `apps/web`: Vite + React + TypeScript + Tailwind PWA (`Pulse`, `Chat` with inline `[Keep Local]` / `[Allow Cloud Once]` consent card, `Tasks & Memory`, `Privacy & Devices` with QR/6-digit pairing & one-click revoke).

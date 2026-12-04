@@ -6,6 +6,7 @@ members = [
     "crates/relayd",
     "crates/core-types",
     "crates/core-store",
+    "crates/core-router",
 ]
 
 [workspace.package]

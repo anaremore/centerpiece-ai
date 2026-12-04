@@ -276,7 +276,7 @@ fn encode_embedding(emb: &[f32]) -> Vec<u8> {
 }
 
 fn decode_embedding(bytes: &[u8]) -> StoreResult<Vec<f32>> {
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(StoreError::InvalidData(format!(
             "embedding byte length {} is not a multiple of 4",
             bytes.len()

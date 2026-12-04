@@ -22,7 +22,7 @@ Today you have to choose between cloud AI assistants that want your entire priva
 
 | Release | Status | Theme & Capabilities |
 |---|---|---|
-| **v0.1** | *In Progress* (`core-e2ee`, `relayd`, `core-types`, `core-store` merged — 115 tests green; `core-router` in review) | **Private Brain + Zero-VPS E2EE Remote Connect** — `core-e2ee` (Hybrid PQ + SPAKE2 + QR) + `relayd` + local `EvilRelay` adversarial test gate, encrypted SQLite FTS5 store, decoupled Privacy Engine, direct local/cloud Router with inline consent, embedded Web PWA. *100% locally testable without a phone or VPS.* |
+| **v0.1** | *In Progress* (`core-e2ee`, `relayd`, `core-types`, `core-store`, `core-router` merged — 134 tests green; `core-api` + `daemon` + `apps/web` PWA in flight) | **Private Brain + Zero-VPS E2EE Remote Connect** — `core-e2ee` (Hybrid PQ + SPAKE2 + QR) + `relayd` + local `EvilRelay` adversarial test gate, encrypted SQLite FTS5 store, decoupled Privacy Engine, direct local/cloud Router with inline consent, embedded Web PWA. *100% locally testable without a phone or VPS.* |
 | **v0.2** | *Planned* | **Always-On Ears, Proactive Pulse & PC Context** — CPU ONNX Silero VAD + Parakeet TDT/Nemotron speech, 3-stage ephemeral-to-consolidated memory, deduplicated Heartbeat + redacted push, PC Companion activity & quick-capture. |
 | **v0.3** | *Planned* | **Life Context & Approval-Gated Actions** — Native IMAP/JMAP, CalDAV, SimpleFIN/CSV, Health webhook, Gated MCP Host (`<= 4` tools/turn + 1-Tap Approval Queue), First-Run Web Setup Wizard. |
 | **v0.4** | *Planned* | **Mobile Companion (iOS & Android via Capacitor)** — Native Keychain/Keystore E2EE outbox, Share Sheet, HealthKit / Health Connect, Geofencing, Action-Button Voice Notes, Android Notification Ingest. |

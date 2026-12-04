@@ -1,0 +1,944 @@
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use core_store::{AuditStore, ThreadStore};
+use core_types::{
+    AuditEvent, ChatMessage, ChatRole, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag,
+    PrivacyPolicy, TaintedContext, TrustTaint, SLUG,
+};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
+use uuid::Uuid;
+
+use crate::config::{
+    validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag, LocalPriority,
+    ResponseFormat, RouteTarget, RouterConfig, ToolDefinition,
+};
+use crate::error::{RouterError, RouterResult};
+use crate::prompt::{build_three_zone_prompt, BuildPromptParams, RetrievedContext};
+use crate::providers::{
+    dispatch_cloud, dispatch_local, ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics,
+};
+
+/// Server-authoritative clock abstraction for consent grant expiry and audit timestamps.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// Default wall-clock implementation backed by `Utc::now()`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+/// Resolved execution backend for a routed request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedBackend {
+    Local,
+    Cloud,
+}
+
+/// Metadata describing the privacy & routing decision made for a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingDecision {
+    pub request_id: Uuid,
+    pub thread_id: Uuid,
+    pub backend: SelectedBackend,
+    pub model: String,
+    pub domains: BTreeSet<DomainTag>,
+    pub trust: TrustTaint,
+    pub locked_local: bool,
+    pub audit_event_id: Uuid,
+}
+
+/// Input to `ModelRouter::route_stream`.
+///
+/// Requires explicit `input_domains` and `input_trust` (no silent `Public` default)
+/// and never accepts a client-supplied clock timestamp.
+#[derive(Clone)]
+pub struct RouteRequest {
+    pub thread_id: Uuid,
+    pub user_message: String,
+    pub input_domains: BTreeSet<DomainTag>,
+    pub input_trust: TrustTaint,
+    pub retrieved_memories: Vec<RetrievedContext>,
+    pub system_prompt: Option<String>,
+    pub tools: Vec<ToolDefinition>,
+    pub response_format: ResponseFormat,
+    pub target: RouteTarget,
+    pub priority: LocalPriority,
+    pub consent_grant: Option<CloudConsentGrant>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+}
+
+impl fmt::Debug for RouteRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouteRequest")
+            .field("thread_id", &self.thread_id)
+            .field("user_message", &"[REDACTED]")
+            .field("input_domains", &self.input_domains)
+            .field("input_trust", &self.input_trust)
+            .field("retrieved_memories_len", &self.retrieved_memories.len())
+            .field("tools_len", &self.tools.len())
+            .field("response_format", &self.response_format)
+            .field("target", &self.target)
+            .field("priority", &self.priority)
+            .field("has_consent_grant", &self.consent_grant.is_some())
+            .finish()
+    }
+}
+
+impl RouteRequest {
+    /// Creates a chat request with explicit `input_domains` and `input_trust`.
+    ///
+    /// Passing an empty `input_domains` iterator fails closed to `LocalOnly`.
+    #[must_use]
+    pub fn new(
+        thread_id: Uuid,
+        user_message: impl Into<String>,
+        input_domains: impl IntoIterator<Item = DomainTag>,
+        input_trust: TrustTaint,
+    ) -> Self {
+        Self {
+            thread_id,
+            user_message: user_message.into(),
+            input_domains: input_domains.into_iter().collect(),
+            input_trust,
+            retrieved_memories: Vec::new(),
+            system_prompt: None,
+            tools: Vec::new(),
+            response_format: ResponseFormat::Text,
+            target: RouteTarget::Auto,
+            priority: LocalPriority::Interactive,
+            consent_grant: None,
+            temperature: None,
+            max_tokens: None,
+        }
+    }
+}
+
+/// Collected response from consuming a `RoutedStream` to completion.
+#[derive(Clone)]
+pub struct CompletedTurn {
+    pub decision: RoutingDecision,
+    pub content: String,
+    pub tool_calls: Vec<ToolCallDelta>,
+    pub usage: UsageMetrics,
+    pub assistant_message_id: Uuid,
+}
+
+impl fmt::Debug for CompletedTurn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletedTurn")
+            .field("decision", &self.decision)
+            .field("content", &"[REDACTED]")
+            .field("tool_calls_len", &self.tool_calls.len())
+            .field("usage", &self.usage)
+            .field("assistant_message_id", &self.assistant_message_id)
+            .finish()
+    }
+}
+
+/// Active streaming response returned by `ModelRouter::route_stream`.
+///
+/// Accumulates streamed assistant text, tool calls, and usage metrics on every
+/// `next_chunk()` call so SSE callers can persist the completed reply via `persist_turn().await`.
+pub struct RoutedStream {
+    pub decision: RoutingDecision,
+    stream: ProviderStream,
+    threads: Arc<dyn ThreadStore>,
+    now: DateTime<Utc>,
+    accumulated_text: String,
+    accumulated_tool_calls: Vec<ToolCallDelta>,
+    usage: UsageMetrics,
+    persisted_message_id: Option<Uuid>,
+}
+
+impl RoutedStream {
+    /// Pulls the next SSE `StreamChunk` from the provider while accumulating text,
+    /// tool call deltas, and usage metrics for subsequent persistence.
+    pub async fn next_chunk(&mut self) -> Option<RouterResult<StreamChunk>> {
+        let item = self.stream.next().await?;
+        if let Ok(ref chunk) = item {
+            match chunk {
+                StreamChunk::TextDelta(delta) => self.accumulated_text.push_str(delta),
+                StreamChunk::ToolCallDelta(tc) => self.accumulated_tool_calls.push(tc.clone()),
+                StreamChunk::Usage(u) => {
+                    if u.prompt_tokens.is_some() {
+                        self.usage.prompt_tokens = u.prompt_tokens;
+                    }
+                    if u.completion_tokens.is_some() {
+                        self.usage.completion_tokens = u.completion_tokens;
+                    }
+                    if u.cache_n.is_some() {
+                        self.usage.cache_n = u.cache_n;
+                    }
+                    if u.prompt_n.is_some() {
+                        self.usage.prompt_n = u.prompt_n;
+                    }
+                }
+                StreamChunk::Done => {}
+            }
+        }
+        Some(item)
+    }
+
+    /// Returns the assistant text accumulated so far from `next_chunk()`.
+    #[must_use]
+    pub fn accumulated_text(&self) -> &str {
+        &self.accumulated_text
+    }
+
+    /// Returns the tool call deltas accumulated so far from `next_chunk()`.
+    #[must_use]
+    pub fn accumulated_tool_calls(&self) -> &[ToolCallDelta] {
+        &self.accumulated_tool_calls
+    }
+
+    /// Returns the token / KV-cache usage metrics observed so far.
+    #[must_use]
+    pub const fn usage(&self) -> &UsageMetrics {
+        &self.usage
+    }
+
+    /// Persists the accumulated assistant reply to `ThreadStore::append_message`.
+    ///
+    /// Idempotent: calling `persist_turn()` more than once returns the previously
+    /// persisted assistant message ID without inserting duplicate rows.
+    pub async fn persist_turn(&mut self) -> RouterResult<Uuid> {
+        if let Some(existing_id) = self.persisted_message_id {
+            return Ok(existing_id);
+        }
+
+        let content = if !self.accumulated_text.is_empty() || self.accumulated_tool_calls.is_empty()
+        {
+            self.accumulated_text.clone()
+        } else {
+            serde_json::to_string(&self.accumulated_tool_calls)
+                .map_err(|err| RouterError::Serialization(err.to_string()))?
+        };
+
+        let assistant_message_id = Uuid::new_v4();
+        let msg = ChatMessage {
+            id: assistant_message_id,
+            thread_id: self.decision.thread_id,
+            role: ChatRole::Assistant,
+            content,
+            domains: self.decision.domains.clone(),
+            trust: self.decision.trust,
+            model_used: Some(self.decision.model.clone()),
+            created_at: self.now,
+        };
+        self.threads.append_message(&msg).await?;
+        self.persisted_message_id = Some(assistant_message_id);
+        Ok(assistant_message_id)
+    }
+
+    /// Consumes the stream to completion, concatenates all `TextDelta` chunks,
+    /// and persists the assistant reply via `persist_turn()`.
+    pub async fn collect_and_persist(mut self) -> RouterResult<CompletedTurn> {
+        while let Some(chunk_res) = self.next_chunk().await {
+            if matches!(chunk_res?, StreamChunk::Done) {
+                break;
+            }
+        }
+
+        let assistant_message_id = self.persist_turn().await?;
+
+        Ok(CompletedTurn {
+            decision: self.decision,
+            content: self.accumulated_text,
+            tool_calls: self.accumulated_tool_calls,
+            usage: self.usage,
+            assistant_message_id,
+        })
+    }
+}
+
+/// Privacy-enforcing hybrid model router (`core-router`).
+///
+/// Enforces:
+/// 1. Compile-time `TaintedContext<PreparedRequest>` -> `CloudCleared<PreparedRequest>` gate.
+/// 2. Live-editable `RwLock<PrivacyPolicy>` + server-authoritative `ChatThread` taint locking
+///    serialized per `thread_id`.
+/// 3. Verified local loopback endpoints (`no_proxy`, `Policy::none()` redirects) & strict
+///    cloud-passthrough tag rejection.
+/// 4. 3-Zone Prefix-Stable Sandwich prompt construction & complete angle-bracket escape defense.
+/// 5. Local priority semaphore (`Interactive` preempts `Background`) + `llama-server` `id_slot`.
+/// 6. Immutable redacted `AuditEvent` logging on every decision.
+pub struct ModelRouter {
+    config: RouterConfig,
+    policy: Arc<RwLock<PrivacyPolicy>>,
+    threads: Arc<dyn ThreadStore>,
+    audit: Arc<dyn AuditStore>,
+    clock: Arc<dyn Clock>,
+    local_http: reqwest::Client,
+    cloud_http: reqwest::Client,
+    local_semaphore: Arc<Semaphore>,
+    interactive_waiters: Arc<AtomicUsize>,
+    interactive_notify: Arc<Notify>,
+    thread_locks: Arc<std::sync::Mutex<HashMap<Uuid, Weak<Mutex<()>>>>>,
+}
+
+impl ModelRouter {
+    /// Creates a new `ModelRouter` using the system UTC clock (`SystemClock`).
+    pub fn new(
+        config: RouterConfig,
+        policy: PrivacyPolicy,
+        threads: Arc<dyn ThreadStore>,
+        audit: Arc<dyn AuditStore>,
+    ) -> RouterResult<Self> {
+        Self::with_clock(config, policy, threads, audit, Arc::new(SystemClock))
+    }
+
+    /// Creates a new `ModelRouter` with an injected server-authoritative `Clock`
+    /// (for deterministic expiry & timestamp tests).
+    pub fn with_clock(
+        config: RouterConfig,
+        policy: PrivacyPolicy,
+        threads: Arc<dyn ThreadStore>,
+        audit: Arc<dyn AuditStore>,
+        clock: Arc<dyn Clock>,
+    ) -> RouterResult<Self> {
+        let read_timeout = Duration::from_secs(config.request_timeout_secs.max(5));
+        let connect_timeout = Duration::from_secs(10);
+
+        let local_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .build()
+            .map_err(|err| {
+                RouterError::Http(format!(
+                    "failed to build local HTTP client: {}",
+                    err.without_url()
+                ))
+            })?;
+
+        let cloud_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .build()
+            .map_err(|err| {
+                RouterError::Http(format!(
+                    "failed to build cloud HTTP client: {}",
+                    err.without_url()
+                ))
+            })?;
+
+        let concurrency = config.local.max_concurrency.max(1);
+
+        Ok(Self {
+            config,
+            policy: Arc::new(RwLock::new(policy)),
+            threads,
+            audit,
+            clock,
+            local_http,
+            cloud_http,
+            local_semaphore: Arc::new(Semaphore::new(concurrency)),
+            interactive_waiters: Arc::new(AtomicUsize::new(0)),
+            interactive_notify: Arc::new(Notify::new()),
+            thread_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Returns a snapshot of the live `PrivacyPolicy`.
+    pub async fn policy(&self) -> PrivacyPolicy {
+        self.policy.read().await.clone()
+    }
+
+    /// Replaces the live `PrivacyPolicy`.
+    pub async fn update_policy(&self, policy: PrivacyPolicy) {
+        *self.policy.write().await = policy;
+    }
+
+    /// Updates a single domain's policy live without restarting the router.
+    pub async fn set_domain_policy(&self, domain: DomainTag, domain_policy: DomainPolicy) {
+        self.policy.write().await.set_policy(domain, domain_policy);
+    }
+
+    fn lock_for_thread(&self, thread_id: Uuid) -> Arc<Mutex<()>> {
+        let mut map = self
+            .thread_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&thread_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(thread_id, Arc::downgrade(&lock));
+        lock
+    }
+
+    /// Evaluates privacy policy, server-authoritative thread state, and guardrails, then
+    /// dispatches to either the verified local backend or a `CloudCleared` cloud backend.
+    ///
+    /// Serializes concurrent calls on the same `thread_id` across the thread-taint load,
+    /// policy decision, and `append_message` / `update_thread_taint` critical section.
+    pub async fn route_stream(&self, req: RouteRequest) -> RouterResult<RoutedStream> {
+        let request_id = Uuid::new_v4();
+        let thread_lock = self.lock_for_thread(req.thread_id);
+        let thread_guard = thread_lock.lock().await;
+        let now = self.clock.now();
+
+        // 1. Load server-authoritative thread state and chronological history.
+        let thread = self
+            .threads
+            .get_thread(req.thread_id)
+            .await?
+            .ok_or(RouterError::ThreadNotFound(req.thread_id))?;
+        let history = self.threads.list_messages(req.thread_id, None).await?;
+
+        // 2. Compute monotonic merged taint across input, thread, history, and retrieved memories.
+        let mut merged_domains = req.input_domains.clone();
+        merged_domains.extend(thread.taint_domains.iter().copied());
+        let mut merged_trust = req.input_trust.combine(thread.trust);
+
+        for msg in &history {
+            merged_domains.extend(msg.domains.iter().copied());
+            merged_trust = merged_trust.combine(msg.trust);
+        }
+        for mem in &req.retrieved_memories {
+            merged_domains.insert(mem.domain);
+            merged_trust = merged_trust.combine(mem.trust);
+        }
+
+        let policy = self.policy.read().await.clone();
+        let force_local_locked = thread.locked_local
+            || merged_domains.is_empty()
+            || policy.contains_local_only(&merged_domains);
+
+        // 3. Evaluate route target & privacy gate while holding `thread_guard`.
+        match req.target {
+            RouteTarget::ForceLocal => {
+                self.execute_local(
+                    request_id,
+                    &req,
+                    &history,
+                    merged_domains,
+                    merged_trust,
+                    force_local_locked,
+                    now,
+                    "routed_local",
+                    "caller_forced_local",
+                    thread_guard,
+                )
+                .await
+            }
+            RouteTarget::ForceCloud | RouteTarget::Auto => {
+                let Some(cloud_cfg) = self.config.cloud.as_ref() else {
+                    if req.target == RouteTarget::ForceCloud {
+                        self.record_audit(
+                            request_id,
+                            req.thread_id,
+                            &merged_domains,
+                            merged_trust,
+                            "privacy_blocked",
+                            json!({
+                                "request_id": request_id,
+                                "thread_id": req.thread_id,
+                                "reason": "cloud_not_configured",
+                            }),
+                            now,
+                        )
+                        .await?;
+                        return Err(RouterError::CloudNotConfigured);
+                    }
+                    return self
+                        .execute_local(
+                            request_id,
+                            &req,
+                            &history,
+                            merged_domains,
+                            merged_trust,
+                            force_local_locked,
+                            now,
+                            "routed_local",
+                            "no_cloud_provider_configured",
+                            thread_guard,
+                        )
+                        .await;
+                };
+
+                // Build cloud PreparedRequest and wrap in TaintedContext BEFORE evaluation.
+                let cloud_prepared = build_three_zone_prompt(BuildPromptParams {
+                    model: cloud_cfg.model.clone(),
+                    system_prompt: req.system_prompt.as_deref(),
+                    history: &history,
+                    retrieved_memories: &req.retrieved_memories,
+                    user_message: &req.user_message,
+                    tools: &req.tools,
+                    is_local: false,
+                    response_format: req.response_format.clone(),
+                    temperature: req.temperature,
+                    max_tokens: req.max_tokens,
+                    priority: req.priority,
+                    now,
+                });
+
+                let est_input_tokens = cloud_prepared.estimated_input_tokens();
+                let est_cost_usd = estimate_cost_usd(
+                    est_input_tokens,
+                    req.max_tokens.unwrap_or(1024) as usize,
+                    cloud_cfg.input_cost_per_million_usd,
+                    cloud_cfg.output_cost_per_million_usd,
+                );
+
+                let mut tainted =
+                    TaintedContext::new_multi(cloud_prepared, merged_domains.clone(), merged_trust)
+                        .with_thread_id(req.thread_id);
+                if thread.locked_local {
+                    tainted = tainted.force_local();
+                }
+                if req.priority == LocalPriority::Background {
+                    tainted = tainted.as_background();
+                }
+
+                // Compile-time privacy gate: ONLY `Ok(CloudCleared<PreparedRequest>)` can reach cloud.
+                match tainted.try_into_cloud_payload_at(&policy, req.consent_grant.as_ref(), now) {
+                    Ok(cleared) => {
+                        // Validate cloud endpoint BEFORE persisting or making any network call.
+                        validate_cloud_endpoint(&cloud_cfg.base_url)?;
+
+                        // Persist user message and monotonic thread taint before releasing lock.
+                        self.persist_user_turn(
+                            &req,
+                            &merged_domains,
+                            merged_trust,
+                            force_local_locked,
+                            now,
+                        )
+                        .await?;
+
+                        let audit_event_id = self
+                            .record_audit(
+                                request_id,
+                                req.thread_id,
+                                &merged_domains,
+                                merged_trust,
+                                "routed_cloud",
+                                json!({
+                                    "request_id": request_id,
+                                    "thread_id": req.thread_id,
+                                    "backend": "cloud",
+                                    "provider_kind": cloud_cfg.kind,
+                                    "model": cloud_cfg.model,
+                                    "est_input_tokens": est_input_tokens,
+                                    "est_cost_usd": est_cost_usd,
+                                    "consent_grant_id": req.consent_grant.as_ref().map(|g| g.grant_id),
+                                    "memory_count": req.retrieved_memories.len(),
+                                }),
+                                now,
+                            )
+                            .await?;
+
+                        // Release per-thread critical-section lock before streaming HTTP I/O.
+                        drop(thread_guard);
+
+                        let stream = dispatch_cloud(&self.cloud_http, cloud_cfg, cleared).await?;
+                        Ok(RoutedStream {
+                            decision: RoutingDecision {
+                                request_id,
+                                thread_id: req.thread_id,
+                                backend: SelectedBackend::Cloud,
+                                model: cloud_cfg.model.clone(),
+                                domains: merged_domains,
+                                trust: merged_trust,
+                                locked_local: force_local_locked,
+                                audit_event_id,
+                            },
+                            stream,
+                            threads: Arc::clone(&self.threads),
+                            now,
+                            accumulated_text: String::new(),
+                            accumulated_tool_calls: Vec::new(),
+                            usage: UsageMetrics::default(),
+                            persisted_message_id: None,
+                        })
+                    }
+                    Err(CloudGateError::ConsentRequired { domains, trust }) => {
+                        let domain_list: Vec<&str> =
+                            domains.iter().map(|d| d.as_str()).collect();
+                        let preview_summary = format!(
+                            "Cloud request for thread {} touching domains [{}] ({} retrieved context item(s), ~{} est. input tokens)",
+                            req.thread_id,
+                            domain_list.join(", "),
+                            req.retrieved_memories.len(),
+                            est_input_tokens,
+                        );
+
+                        self.record_audit(
+                            request_id,
+                            req.thread_id,
+                            &merged_domains,
+                            merged_trust,
+                            "consent_required",
+                            json!({
+                                "request_id": request_id,
+                                "thread_id": req.thread_id,
+                                "ask_domains": domain_list,
+                                "trust": trust.as_str(),
+                                "est_input_tokens": est_input_tokens,
+                                "est_cost_usd": est_cost_usd,
+                                "memory_count": req.retrieved_memories.len(),
+                            }),
+                            now,
+                        )
+                        .await?;
+
+                        Err(RouterError::ConsentRequired {
+                            request_id,
+                            thread_id: req.thread_id,
+                            domains,
+                            trust,
+                            preview_summary,
+                            est_cost_usd,
+                        })
+                    }
+                    Err(CloudGateError::BlockedLocalOnly { domains }) => {
+                        if req.target == RouteTarget::Auto {
+                            self.execute_local(
+                                request_id,
+                                &req,
+                                &history,
+                                merged_domains,
+                                merged_trust,
+                                true,
+                                now,
+                                "routed_local",
+                                "local_only_policy_or_thread_lock",
+                                thread_guard,
+                            )
+                            .await
+                        } else {
+                            self.record_audit(
+                                request_id,
+                                req.thread_id,
+                                &merged_domains,
+                                merged_trust,
+                                "privacy_blocked",
+                                json!({
+                                    "request_id": request_id,
+                                    "thread_id": req.thread_id,
+                                    "reason": "local_only_policy_or_thread_lock",
+                                    "locked_local": force_local_locked,
+                                }),
+                                now,
+                            )
+                            .await?;
+                            Err(RouterError::PrivacyBlocked {
+                                reason: "local_only_policy_or_thread_lock".to_owned(),
+                                domains,
+                            })
+                        }
+                    }
+                    Err(CloudGateError::BlockedBackgroundPolicy) => {
+                        if req.target == RouteTarget::Auto {
+                            self.execute_local(
+                                request_id,
+                                &req,
+                                &history,
+                                merged_domains,
+                                merged_trust,
+                                force_local_locked,
+                                now,
+                                "routed_local",
+                                "background_cloud_disabled",
+                                thread_guard,
+                            )
+                            .await
+                        } else {
+                            self.record_audit(
+                                request_id,
+                                req.thread_id,
+                                &merged_domains,
+                                merged_trust,
+                                "privacy_blocked",
+                                json!({
+                                    "request_id": request_id,
+                                    "thread_id": req.thread_id,
+                                    "reason": "background_cloud_disabled",
+                                }),
+                                now,
+                            )
+                            .await?;
+                            Err(RouterError::PrivacyBlocked {
+                                reason: "background_cloud_disabled".to_owned(),
+                                domains: merged_domains,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_local(
+        &self,
+        request_id: Uuid,
+        req: &RouteRequest,
+        history: &[ChatMessage],
+        merged_domains: BTreeSet<DomainTag>,
+        merged_trust: TrustTaint,
+        should_lock_local: bool,
+        now: DateTime<Utc>,
+        outcome: &str,
+        reason: &str,
+        thread_guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> RouterResult<RoutedStream> {
+        // Validate local endpoint & model tag BEFORE persisting or making any network call.
+        if let Err(err) = validate_local_endpoint(
+            &self.config.local.base_url,
+            self.config.local.allow_non_loopback,
+        ) {
+            self.record_audit(
+                request_id,
+                req.thread_id,
+                &merged_domains,
+                merged_trust,
+                "guardrail_rejected",
+                json!({
+                    "request_id": request_id,
+                    "thread_id": req.thread_id,
+                    "reason": "invalid_local_endpoint",
+                }),
+                now,
+            )
+            .await?;
+            return Err(err);
+        }
+
+        if let Err(err) = validate_local_model_tag(&self.config.local.model) {
+            self.record_audit(
+                request_id,
+                req.thread_id,
+                &merged_domains,
+                merged_trust,
+                "guardrail_rejected",
+                json!({
+                    "request_id": request_id,
+                    "thread_id": req.thread_id,
+                    "reason": "cloud_passthrough_model_tag",
+                    "model": self.config.local.model,
+                }),
+                now,
+            )
+            .await?;
+            return Err(err);
+        }
+
+        let local_prepared = build_three_zone_prompt(BuildPromptParams {
+            model: self.config.local.model.clone(),
+            system_prompt: req.system_prompt.as_deref(),
+            history,
+            retrieved_memories: &req.retrieved_memories,
+            user_message: &req.user_message,
+            tools: &req.tools,
+            is_local: true,
+            response_format: req.response_format.clone(),
+            temperature: req.temperature,
+            max_tokens: req.max_tokens,
+            priority: req.priority,
+            now,
+        });
+
+        let est_input_tokens = local_prepared.estimated_input_tokens();
+
+        // Persist user message and server-authoritative thread taint/lock before releasing lock.
+        self.persist_user_turn(req, &merged_domains, merged_trust, should_lock_local, now)
+            .await?;
+
+        let audit_event_id = self
+            .record_audit(
+                request_id,
+                req.thread_id,
+                &merged_domains,
+                merged_trust,
+                outcome,
+                json!({
+                    "request_id": request_id,
+                    "thread_id": req.thread_id,
+                    "backend": "local",
+                    "local_backend": self.config.local.backend,
+                    "model": self.config.local.model,
+                    "priority": req.priority,
+                    "id_slot": req.priority.llama_slot_id(),
+                    "locked_local": should_lock_local,
+                    "reason": reason,
+                    "est_input_tokens": est_input_tokens,
+                    "memory_count": req.retrieved_memories.len(),
+                }),
+                now,
+            )
+            .await?;
+
+        // Release per-thread critical-section lock before acquiring GPU permit & streaming HTTP I/O.
+        drop(thread_guard);
+
+        let permit = self.acquire_local_permit(req.priority).await?;
+        let stream =
+            dispatch_local(&self.local_http, &self.config.local, local_prepared, permit).await?;
+
+        Ok(RoutedStream {
+            decision: RoutingDecision {
+                request_id,
+                thread_id: req.thread_id,
+                backend: SelectedBackend::Local,
+                model: self.config.local.model.clone(),
+                domains: merged_domains,
+                trust: merged_trust,
+                locked_local: should_lock_local,
+                audit_event_id,
+            },
+            stream,
+            threads: Arc::clone(&self.threads),
+            now,
+            accumulated_text: String::new(),
+            accumulated_tool_calls: Vec::new(),
+            usage: UsageMetrics::default(),
+            persisted_message_id: None,
+        })
+    }
+
+    async fn acquire_local_permit(
+        &self,
+        priority: LocalPriority,
+    ) -> RouterResult<OwnedSemaphorePermit> {
+        match priority {
+            LocalPriority::Interactive => {
+                struct InteractiveWaiterGuard {
+                    waiters: Arc<AtomicUsize>,
+                    notify: Arc<Notify>,
+                }
+                impl Drop for InteractiveWaiterGuard {
+                    fn drop(&mut self) {
+                        if self.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
+                            self.notify.notify_waiters();
+                        }
+                    }
+                }
+
+                self.interactive_waiters.fetch_add(1, Ordering::SeqCst);
+                let _guard = InteractiveWaiterGuard {
+                    waiters: Arc::clone(&self.interactive_waiters),
+                    notify: Arc::clone(&self.interactive_notify),
+                };
+                Arc::clone(&self.local_semaphore)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| {
+                        RouterError::ProviderStream("local concurrency semaphore closed".to_owned())
+                    })
+            }
+            LocalPriority::Background => loop {
+                loop {
+                    let notified = self.interactive_notify.notified();
+                    if self.interactive_waiters.load(Ordering::SeqCst) == 0 {
+                        break;
+                    }
+                    notified.await;
+                }
+                let permit = Arc::clone(&self.local_semaphore)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| {
+                        RouterError::ProviderStream("local concurrency semaphore closed".to_owned())
+                    })?;
+                if self.interactive_waiters.load(Ordering::SeqCst) == 0 {
+                    return Ok(permit);
+                }
+                // Yield the permit to waiting interactive chat turns.
+                drop(permit);
+                tokio::task::yield_now().await;
+            },
+        }
+    }
+
+    async fn persist_user_turn(
+        &self,
+        req: &RouteRequest,
+        merged_domains: &BTreeSet<DomainTag>,
+        merged_trust: TrustTaint,
+        should_lock_local: bool,
+        now: DateTime<Utc>,
+    ) -> RouterResult<()> {
+        let user_msg = ChatMessage {
+            id: Uuid::new_v4(),
+            thread_id: req.thread_id,
+            role: ChatRole::User,
+            content: req.user_message.clone(),
+            domains: merged_domains.clone(),
+            trust: merged_trust,
+            model_used: None,
+            created_at: now,
+        };
+        self.threads.append_message(&user_msg).await?;
+        // Ensure live PrivacyPolicy local-only lock is reflected authoritatively on the thread.
+        self.threads
+            .update_thread_taint(
+                req.thread_id,
+                merged_domains,
+                merged_trust,
+                should_lock_local,
+                now,
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_audit(
+        &self,
+        _request_id: Uuid,
+        _thread_id: Uuid,
+        domains: &BTreeSet<DomainTag>,
+        trust: TrustTaint,
+        outcome: &str,
+        detail: serde_json::Value,
+        now: DateTime<Utc>,
+    ) -> RouterResult<Uuid> {
+        let id = Uuid::new_v4();
+        let detail_json = serde_json::to_string(&detail)
+            .map_err(|err| RouterError::Serialization(err.to_string()))?;
+        let event = AuditEvent {
+            id,
+            event_type: "router_decision".to_owned(),
+            actor: format!("{SLUG}-router"),
+            domains: domains.clone(),
+            trust,
+            outcome: outcome.to_owned(),
+            detail_json,
+            created_at: now,
+        };
+        self.audit.append_audit_event(&event).await?;
+        Ok(id)
+    }
+}
+
+fn estimate_cost_usd(
+    est_input_tokens: usize,
+    est_output_tokens: usize,
+    input_cost_per_million: f64,
+    output_cost_per_million: f64,
+) -> f64 {
+    let input_cost = (est_input_tokens as f64 / 1_000_000.0) * input_cost_per_million;
+    let output_cost = (est_output_tokens as f64 / 1_000_000.0) * output_cost_per_million;
+    ((input_cost + output_cost) * 10_000.0).round() / 10_000.0
+}
