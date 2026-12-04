@@ -25,10 +25,42 @@ const FILLER_TOKENS: &[&str] = &[
     "uh", "uhh", "uhhh", "um", "umm", "ummm", "erm", "ah", "ahh", "hmm", "hm", "mhm",
 ];
 
-/// Number words that must never be collapsed as stutter repetitions (e.g. `"five five five"`).
+/// Number words that must never be collapsed as stutter repetitions (e.g. `"five five five"`,
+/// `"fifty fifty"`, `"twenty twenty"`).
 const NUMBER_WORDS: &[&str] = &[
-    "zero", "oh", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-    "eleven", "twelve", "hundred", "thousand", "million", "billion",
+    "zero",
+    "oh",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+    "thirty",
+    "forty",
+    "fifty",
+    "sixty",
+    "seventy",
+    "eighty",
+    "ninety",
+    "hundred",
+    "thousand",
+    "million",
+    "billion",
 ];
 
 /// Deterministic, zero-LLM rule-based transcript tidying (`ADR-006`).
@@ -132,9 +164,7 @@ pub fn tidy_transcript(raw: &str) -> Option<String> {
 }
 
 fn is_number_token(lower_core: &str) -> bool {
-    lower_core.chars().all(|c| c.is_ascii_digit() || c == '.')
-        && lower_core.chars().any(|c| c.is_ascii_digit())
-        || NUMBER_WORDS.contains(&lower_core)
+    lower_core.chars().any(|c| c.is_ascii_digit()) || NUMBER_WORDS.contains(&lower_core)
 }
 
 fn strip_noise_markers(input: &str) -> String {
@@ -245,7 +275,7 @@ mod tests {
 
     #[test]
     fn preserves_numbers_abbreviations_emails_and_sentence_boundary_repeats() {
-        // Digits and number words must never be collapsed.
+        // Digits, formatted numbers, teens/tens, and number words must never be collapsed.
         assert_eq!(
             tidy_transcript("dial 5 5 5 now"),
             Some("Dial 5 5 5 now.".to_owned())
@@ -253,6 +283,18 @@ mod tests {
         assert_eq!(
             tidy_transcript("code is five five five"),
             Some("Code is five five five.".to_owned())
+        );
+        assert_eq!(
+            tidy_transcript("split it fifty fifty"),
+            Some("Split it fifty fifty.".to_owned())
+        );
+        assert_eq!(
+            tidy_transcript("back in twenty twenty"),
+            Some("Back in twenty twenty.".to_owned())
+        );
+        assert_eq!(
+            tidy_transcript("counts are 1,000 1,000 today"),
+            Some("Counts are 1,000 1,000 today.".to_owned())
         );
 
         // Sentence-boundary repeated words must never be collapsed.

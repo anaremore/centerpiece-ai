@@ -177,6 +177,16 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
         self.skipped_vad_errors
     }
 
+    /// Returns the `(started_at, last_frame_end)` interval of the currently open speech segment,
+    /// if any. Used by [`crate::AudioPipeline`] to avoid prematurely committing overlapping
+    /// `TrustedUser` captures while an untrusted source is still mid-utterance.
+    #[must_use]
+    pub fn active_interval(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        self.active
+            .as_ref()
+            .map(|state| (state.started_at, state.last_frame_end))
+    }
+
     /// Feeds an arbitrary-length 16 kHz mono `f32` PCM slice starting at `started_at`.
     ///
     /// Slices PCM into `config.frame_samples` frames, retaining any sub-frame tail in an

@@ -292,18 +292,17 @@ impl OverlapDeduplicator {
     /// Submits a tidied utterance for cross-source `±window` taint propagation and deduplication.
     pub fn submit(&mut self, input: UtteranceInput) -> DedupDecision {
         let incoming_end = input.ended_at.max(input.started_at);
+        let incoming_tokens = normalized_tokens(&input.text);
         let mut effective_incoming_trust = input.source.trust_taint();
 
-        // 1. Scan ALL cross-source pending entries within the interval overlap window:
-        //    - Propagate UntrustedExternal via containment/Jaccard to ALL matching pending rows.
-        //    - Track the best Jaccard match for deduplication merging.
+        // 1. Scan ALL overlapping pending entries:
+        //    - Taint propagation NEVER skips already-merged rows (even if `observed_sources`
+        //      already contains `input.source`).
+        //    - Deduplication/merging ONLY applies to cross-source rows (`!same_source_present`).
         let mut best_merge_idx: Option<(usize, f64)> = None;
+        let mut overlapping_untrusted_union: BTreeSet<String> = BTreeSet::new();
 
         for (idx, staged) in self.pending.iter_mut().enumerate() {
-            // Same-source utterances must never dedup against themselves (preserves user corrections).
-            if staged.observed_sources.contains(&input.source) {
-                continue;
-            }
             if !intervals_overlap_within(
                 staged.started_at,
                 staged.ended_at,
@@ -314,6 +313,7 @@ impl OverlapDeduplicator {
                 continue;
             }
 
+            let same_source_present = staged.observed_sources.contains(&input.source);
             let jaccard = normalized_token_jaccard(&staged.text, &input.text);
             let containment = normalized_token_containment(&staged.text, &input.text);
 
@@ -328,11 +328,129 @@ impl OverlapDeduplicator {
                 }
             }
 
-            if jaccard >= self.config.jaccard_threshold {
+            if staged.trust == TrustTaint::UntrustedExternal {
+                overlapping_untrusted_union.extend(normalized_tokens(&staged.text));
+            }
+
+            // Same-source utterances must never dedup against themselves (preserves user corrections).
+            if !same_source_present && jaccard >= self.config.jaccard_threshold {
                 let is_better = best_merge_idx.is_none_or(|(_, best_j)| jaccard > best_j);
                 if is_better {
                     best_merge_idx = Some((idx, jaccard));
                 }
+            }
+        }
+
+        // 2. Also scan recently committed overlapping rows for taint propagation (never skipping
+        //    already-merged rows) and cross-source dedup.
+        let mut committed_dedup_id: Option<Uuid> = None;
+        for committed in &self.recent_committed {
+            if !intervals_overlap_within(
+                committed.started_at,
+                committed.ended_at,
+                input.started_at,
+                incoming_end,
+                self.config.window,
+            ) {
+                continue;
+            }
+
+            let same_source_present = committed.observed_sources.contains(&input.source);
+            let jaccard = normalized_token_jaccard(&committed.text, &input.text);
+            let containment = normalized_token_containment(&committed.text, &input.text);
+
+            if (containment >= self.config.containment_taint_threshold
+                || jaccard >= self.config.jaccard_threshold)
+                && committed.trust == TrustTaint::UntrustedExternal
+            {
+                effective_incoming_trust = TrustTaint::UntrustedExternal;
+            }
+
+            if committed.trust == TrustTaint::UntrustedExternal {
+                overlapping_untrusted_union.extend(normalized_tokens(&committed.text));
+            }
+
+            if !same_source_present
+                && committed_dedup_id.is_none()
+                && jaccard >= self.config.jaccard_threshold
+                && (committed.trust == TrustTaint::UntrustedExternal
+                    || effective_incoming_trust == TrustTaint::TrustedUser)
+            {
+                committed_dedup_id = Some(committed.id);
+            }
+        }
+
+        // 3. Union-token containment check:
+        //    - If incoming is TrustedUser, check whether its tokens are contained in the combined
+        //      token union of ALL overlapping untrusted rows (pending + committed), catching
+        //      bleed spanning multiple hard-cut untrusted segments.
+        if effective_incoming_trust == TrustTaint::TrustedUser && !incoming_tokens.is_empty() {
+            let covered = incoming_tokens
+                .intersection(&overlapping_untrusted_union)
+                .count();
+            let union_containment = (covered as f64) / (incoming_tokens.len() as f64);
+            if union_containment >= self.config.containment_taint_threshold {
+                effective_incoming_trust = TrustTaint::UntrustedExternal;
+            }
+        }
+
+        //    - Symmetrically, if incoming is UntrustedExternal, re-check every still-TrustedUser
+        //      pending row that overlaps it against the combined union of all untrusted rows
+        //      (including this incoming untrusted utterance) overlapping that TrustedUser row.
+        if effective_incoming_trust == TrustTaint::UntrustedExternal {
+            let mut taint_indices = Vec::new();
+            for (idx, candidate) in self.pending.iter().enumerate() {
+                if candidate.trust != TrustTaint::TrustedUser {
+                    continue;
+                }
+                if !intervals_overlap_within(
+                    candidate.started_at,
+                    candidate.ended_at,
+                    input.started_at,
+                    incoming_end,
+                    self.config.window,
+                ) {
+                    continue;
+                }
+                let cand_tokens = normalized_tokens(&candidate.text);
+                if cand_tokens.is_empty() {
+                    continue;
+                }
+                let mut union_for_cand: BTreeSet<String> = incoming_tokens.clone();
+                for other in &self.pending {
+                    if other.trust == TrustTaint::UntrustedExternal
+                        && intervals_overlap_within(
+                            candidate.started_at,
+                            candidate.ended_at,
+                            other.started_at,
+                            other.ended_at,
+                            self.config.window,
+                        )
+                    {
+                        union_for_cand.extend(normalized_tokens(&other.text));
+                    }
+                }
+                for committed in &self.recent_committed {
+                    if committed.trust == TrustTaint::UntrustedExternal
+                        && intervals_overlap_within(
+                            candidate.started_at,
+                            candidate.ended_at,
+                            committed.started_at,
+                            committed.ended_at,
+                            self.config.window,
+                        )
+                    {
+                        union_for_cand.extend(normalized_tokens(&committed.text));
+                    }
+                }
+                let covered = cand_tokens.intersection(&union_for_cand).count();
+                let union_containment = (covered as f64) / (cand_tokens.len() as f64);
+                if union_containment >= self.config.containment_taint_threshold {
+                    taint_indices.push(idx);
+                }
+            }
+            for idx in taint_indices {
+                self.pending[idx].trust = TrustTaint::UntrustedExternal;
             }
         }
 
@@ -358,42 +476,11 @@ impl OverlapDeduplicator {
             };
         }
 
-        // 2. Check recently committed cross-source utterances (catches late duplicates after early flush).
-        for committed in &self.recent_committed {
-            if committed.observed_sources.contains(&input.source) {
-                continue;
-            }
-            if !intervals_overlap_within(
-                committed.started_at,
-                committed.ended_at,
-                input.started_at,
-                incoming_end,
-                self.config.window,
-            ) {
-                continue;
-            }
-
-            let jaccard = normalized_token_jaccard(&committed.text, &input.text);
-            let containment = normalized_token_containment(&committed.text, &input.text);
-
-            if (containment >= self.config.containment_taint_threshold
-                || jaccard >= self.config.jaccard_threshold)
-                && committed.trust == TrustTaint::UntrustedExternal
-            {
-                effective_incoming_trust = TrustTaint::UntrustedExternal;
-            }
-
-            if jaccard >= self.config.jaccard_threshold
-                && (committed.trust == TrustTaint::UntrustedExternal
-                    || effective_incoming_trust == TrustTaint::TrustedUser)
-            {
-                return DedupDecision::DroppedDuplicateOfCommitted {
-                    canonical_id: committed.id,
-                };
-            }
+        if let Some(canonical_id) = committed_dedup_id {
+            return DedupDecision::DroppedDuplicateOfCommitted { canonical_id };
         }
 
-        // 3. Stage as a new canonical candidate.
+        // 4. Stage as a new canonical candidate.
         let id = Uuid::new_v4();
         let mut observed_sources = BTreeSet::new();
         observed_sources.insert(input.source);
@@ -424,12 +511,43 @@ impl OverlapDeduplicator {
     /// Callers MUST invoke [`Self::record_committed`] for each item once durably persisted,
     /// or [`Self::requeue`] if persistence fails.
     pub fn take_ready(&mut self, now: DateTime<Utc>) -> Vec<StagedUtterance> {
+        self.take_ready_with_untrusted_state(now, &[], Duration::zero())
+    }
+
+    /// Takes ready staged utterances while holding `TrustedUser` rows if either:
+    /// (a) any active untrusted segmenter has an open interval overlapping `[started_at, ended_at]`
+    ///     within `±window`, OR
+    /// (b) `now - ended_at <= window + extra_untrusted_hold` (accounting for a max-length
+    ///     untrusted segment + silence pause that may still be in flight).
+    pub fn take_ready_with_untrusted_state(
+        &mut self,
+        now: DateTime<Utc>,
+        open_untrusted_intervals: &[(DateTime<Utc>, DateTime<Utc>)],
+        extra_untrusted_hold: Duration,
+    ) -> Vec<StagedUtterance> {
         let mut ready = Vec::new();
         let pending = std::mem::take(&mut self.pending);
         let mut remaining = Vec::with_capacity(pending.len());
+        let trusted_horizon = self.config.window + extra_untrusted_hold;
 
         for item in pending {
-            if now - item.ended_at > self.config.window {
+            let can_commit = if item.trust == TrustTaint::TrustedUser {
+                let overlaps_open_untrusted =
+                    open_untrusted_intervals.iter().any(|&(u_start, u_end)| {
+                        intervals_overlap_within(
+                            item.started_at,
+                            item.ended_at,
+                            u_start,
+                            u_end,
+                            self.config.window,
+                        )
+                    });
+                !overlaps_open_untrusted && (now - item.ended_at > trusted_horizon)
+            } else {
+                now - item.ended_at > self.config.window
+            };
+
+            if can_commit {
                 ready.push(item);
             } else {
                 remaining.push(item);
@@ -651,9 +769,34 @@ impl<V: VadEngine, A: AsrEngine> AudioPipeline<V, A> {
         Ok(stats)
     }
 
-    /// Commits all staged utterances whose end-anchored `±5s` overlap horizon has elapsed as of `now`.
+    /// Commits all staged utterances whose end-anchored overlap horizon has elapsed as of `now`,
+    /// while holding `TrustedUser` rows if any active untrusted segmenter has an overlapping open
+    /// segment or within the extended untrusted-segment horizon.
     pub async fn flush_ready(&mut self, now: DateTime<Utc>) -> AudioResult<usize> {
-        let ready = self.dedup.take_ready(now);
+        let has_untrusted_sources = self
+            .segmenters
+            .keys()
+            .any(|src| src.trust_taint() == TrustTaint::UntrustedExternal);
+        let open_untrusted_intervals: Vec<(DateTime<Utc>, DateTime<Utc>)> = self
+            .segmenters
+            .iter()
+            .filter(|(src, _)| src.trust_taint() == TrustTaint::UntrustedExternal)
+            .filter_map(|(_, seg)| seg.active_interval())
+            .collect();
+        let extra_untrusted_hold = if has_untrusted_sources {
+            Duration::milliseconds(
+                (self.config.segmenter.max_segment_ms + self.config.segmenter.silence_pause_ms)
+                    as i64,
+            )
+        } else {
+            Duration::zero()
+        };
+
+        let ready = self.dedup.take_ready_with_untrusted_state(
+            now,
+            &open_untrusted_intervals,
+            extra_untrusted_hold,
+        );
         self.persist_staged(ready).await
     }
 
