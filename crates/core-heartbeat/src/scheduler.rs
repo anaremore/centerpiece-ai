@@ -480,6 +480,15 @@ impl SchedulerEngine {
             .as_ref()
             .is_some_and(|prev| !prev.status.enabled && job.status.enabled);
 
+        if let Some(prev) = existing.as_ref() {
+            // Preserve scheduler-owned runtime history so stale client snapshots never clobber it.
+            job.status.last_run_at = prev.status.last_run_at;
+            job.status.last_outcome = prev.status.last_outcome.clone();
+            if !trigger_changed && !re_enabled {
+                job.status.next_run_at = prev.status.next_run_at;
+            }
+        }
+
         if job.status.enabled && (job.status.next_run_at.is_none() || trigger_changed || re_enabled)
         {
             job.status.next_run_at = compute_initial_next_run(&job.trigger, now)?;
@@ -674,10 +683,26 @@ impl SchedulerEngine {
                     };
 
                     for slot in slots {
+                        // Re-read the live job before each CatchUp slot so mid-catchup disables,
+                        // deletions, trigger edits, or allow_cloud revocations take effect immediately.
+                        let live = match self.jobs.get_scheduled_job(job.id).await {
+                            Ok(Some(live)) => live,
+                            Ok(None) => break,
+                            Err(err) => {
+                                errors.push((job.id, err.to_string()));
+                                break;
+                            }
+                        };
+                        if (!disable_after_claim && !live.status.enabled)
+                            || live.trigger != job.trigger
+                        {
+                            break;
+                        }
+
                         let slot_now = self.clock.now();
                         let still_exists = self
                             .execute_single_slot(
-                                &job,
+                                &live,
                                 slot,
                                 slot_now,
                                 &mut runs_recorded,
@@ -775,9 +800,13 @@ impl SchedulerEngine {
                 }
                 Err(_) => {
                     abort_handle.abort();
+                    let timeout_desc = if self.run_timeout.as_secs() == 0 {
+                        format!("{}ms", self.run_timeout.as_millis())
+                    } else {
+                        format!("{}s", self.run_timeout.as_secs())
+                    };
                     Err(format!(
-                        "scheduled job executor timed out after {}s",
-                        self.run_timeout.as_secs()
+                        "scheduled job executor timed out after {timeout_desc}"
                     ))
                 }
             };

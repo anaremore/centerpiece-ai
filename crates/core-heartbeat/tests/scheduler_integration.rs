@@ -1036,3 +1036,221 @@ async fn n1_catch_up_zero_and_out_of_range_timestamps_are_rejected() {
     bad_next_run.status.next_run_at = Some(Utc.with_ymd_and_hms(10_000, 1, 1, 0, 0, 0).unwrap());
     assert!(engine.schedule_job(bad_next_run).await.is_err());
 }
+
+#[tokio::test]
+async fn sf_a_catchup_revoking_allow_cloud_in_slot_1_takes_effect_for_slots_2_to_5() {
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::generate()).expect("open"));
+    let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+
+    let seen_cloud_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let store_cb = store.clone();
+    let flags_cb = seen_cloud_flags.clone();
+    let executor = Arc::new(CallbackExecutor {
+        f: move |job: ScheduledJob, ctx: JobExecutionContext| {
+            let store = store_cb.clone();
+            let flags = flags_cb.clone();
+            async move {
+                let is_first = {
+                    let mut guard = flags.lock().expect("lock");
+                    guard.push(ctx.allow_cloud);
+                    guard.len() == 1
+                };
+                if is_first {
+                    let mut live = store
+                        .get_scheduled_job(job.id)
+                        .await
+                        .expect("get")
+                        .expect("exists");
+                    live.allow_cloud = false;
+                    store.upsert_scheduled_job(&live).await.expect("revoke cloud");
+                }
+                Ok(JobExecutionOutput::default())
+            }
+        },
+    });
+
+    let engine = SchedulerEngine::with_store_and_clock(store.clone(), executor, clock.clone());
+    let mut job = ScheduledJob::new(
+        "CatchUp Cloud Revoke",
+        TriggerSpec::Interval { every_secs: 3600 },
+        JobAction::MorningBriefing,
+        t0,
+    );
+    job.allow_cloud = true;
+    job.misfire_policy = MisfirePolicy::CatchUp {
+        max_catchup_runs: 5,
+    };
+    let _scheduled = engine.schedule_job(job).await.expect("schedule");
+
+    // 5 missed hourly slots: 11:00, 12:00, 13:00, 14:00, 15:00
+    clock.set(Utc.with_ymd_and_hms(2026, 6, 1, 15, 30, 0).unwrap());
+    let report = engine.tick().await.expect("tick");
+    assert!(report.errors.is_empty());
+    assert_eq!(report.runs_recorded.len(), 5);
+    assert_eq!(
+        *seen_cloud_flags.lock().expect("lock"),
+        vec![true, false, false, false, false],
+        "slot 1 sees allow_cloud=true; slots 2..=5 must see allow_cloud=false after mid-catchup revocation"
+    );
+}
+
+#[tokio::test]
+async fn sf_a_catchup_disabling_job_in_slot_1_stops_remaining_slots() {
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::generate()).expect("open"));
+    let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+
+    let exec_count = Arc::new(Mutex::new(0_usize));
+    let store_cb = store.clone();
+    let count_cb = exec_count.clone();
+    let executor = Arc::new(CallbackExecutor {
+        f: move |job: ScheduledJob, _ctx: JobExecutionContext| {
+            let store = store_cb.clone();
+            let count = count_cb.clone();
+            async move {
+                *count.lock().expect("lock") += 1;
+                let mut live = store
+                    .get_scheduled_job(job.id)
+                    .await
+                    .expect("get")
+                    .expect("exists");
+                live.status.enabled = false;
+                store.upsert_scheduled_job(&live).await.expect("disable");
+                Ok(JobExecutionOutput::default())
+            }
+        },
+    });
+
+    let engine = SchedulerEngine::with_store_and_clock(store.clone(), executor, clock.clone());
+    let mut job = ScheduledJob::new(
+        "CatchUp Disable Mid-Loop",
+        TriggerSpec::Interval { every_secs: 3600 },
+        JobAction::ConsolidateMemories,
+        t0,
+    );
+    job.misfire_policy = MisfirePolicy::CatchUp {
+        max_catchup_runs: 5,
+    };
+    let _scheduled = engine.schedule_job(job).await.expect("schedule");
+
+    // 5 missed hourly slots
+    clock.set(Utc.with_ymd_and_hms(2026, 6, 1, 15, 30, 0).unwrap());
+    let report = engine.tick().await.expect("tick");
+    assert!(report.errors.is_empty());
+    assert_eq!(
+        *exec_count.lock().expect("lock"),
+        1,
+        "disabling in slot 1 must stop slots 2..=5"
+    );
+    assert_eq!(report.runs_recorded.len(), 1);
+}
+
+#[tokio::test]
+async fn sf_b_schedule_job_preserves_runtime_status_when_trigger_unchanged() {
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::generate()).expect("open"));
+    let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+    let executor = Arc::new(RecordingExecutor::default());
+    let engine = SchedulerEngine::with_store_and_clock(store.clone(), executor.clone(), clock.clone());
+
+    let job = ScheduledJob::new(
+        "Original Name",
+        TriggerSpec::Interval { every_secs: 3600 },
+        JobAction::HeartbeatSweep,
+        t0,
+    );
+    // Client loads stale copy with next_run_at = 11:00, last_run_at = None, last_outcome = None
+    let mut stale_copy = engine.schedule_job(job).await.expect("schedule");
+    assert_eq!(
+        stale_copy.status.next_run_at,
+        Some(Utc.with_ymd_and_hms(2026, 6, 1, 11, 0, 0).unwrap())
+    );
+
+    // Tick fires 11:00 -> advances DB next_run_at to 12:00 and records last_run_at/last_outcome
+    let t_fire = Utc.with_ymd_and_hms(2026, 6, 1, 11, 0, 0).unwrap();
+    clock.set(t_fire);
+    let r1 = engine.tick().await.expect("tick 1");
+    assert_eq!(r1.runs_recorded.len(), 1);
+    assert_eq!(executor.calls().len(), 1);
+
+    // Client renames its stale copy and saves via schedule_job (trigger unchanged)
+    clock.set(Utc.with_ymd_and_hms(2026, 6, 1, 11, 5, 0).unwrap());
+    stale_copy.name = "Renamed Job".to_owned();
+    let saved = engine.schedule_job(stale_copy).await.expect("save rename");
+    assert_eq!(saved.name, "Renamed Job");
+    assert_eq!(
+        saved.status.next_run_at,
+        Some(Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap()),
+        "stale next_run_at must not overwrite advanced 12:00 slot"
+    );
+    assert_eq!(saved.status.last_run_at, Some(t_fire));
+    assert_eq!(saved.status.last_outcome.as_deref(), Some("succeeded"));
+
+    // Next tick at 11:05 must NOT re-fire the already-executed 11:00 slot
+    let r2 = engine.tick().await.expect("tick 2");
+    assert_eq!(r2.runs_recorded.len(), 0);
+    assert_eq!(executor.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn n1_run_timeout_aborts_stuck_job_and_runs_healthy_job_behind_it() {
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::generate()).expect("open"));
+    let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let clock = Arc::new(ManualClock::new(t0));
+
+    let mut stuck_job = ScheduledJob::new(
+        "Stuck Job",
+        TriggerSpec::Interval { every_secs: 3600 },
+        JobAction::HeartbeatSweep,
+        t0,
+    );
+    stuck_job.status.next_run_at = Some(t0 + Duration::minutes(5));
+
+    let mut healthy_job = ScheduledJob::new(
+        "Healthy Behind Timeout",
+        TriggerSpec::Interval { every_secs: 3600 },
+        JobAction::MorningBriefing,
+        t0,
+    );
+    healthy_job.status.next_run_at = Some(t0 + Duration::minutes(10));
+
+    store.upsert_scheduled_job(&stuck_job).await.expect("upsert stuck");
+    store.upsert_scheduled_job(&healthy_job).await.expect("upsert healthy");
+
+    let stuck_id = stuck_job.id;
+    let healthy_id = healthy_job.id;
+    let executor = Arc::new(CallbackExecutor {
+        f: move |job: ScheduledJob, _ctx: JobExecutionContext| async move {
+            if job.id == stuck_id {
+                std::future::pending::<()>().await;
+            }
+            Ok(JobExecutionOutput {
+                summary: Some("healthy completed".to_owned()),
+                proposed_mutations: vec![],
+            })
+        },
+    });
+
+    let engine = SchedulerEngine::with_store_and_clock(store.clone(), executor, clock.clone())
+        .with_run_timeout(std::time::Duration::from_millis(50));
+
+    clock.set(t0 + Duration::minutes(20));
+    let report = engine.tick().await.expect("tick");
+    assert_eq!(report.runs_recorded.len(), 2);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].0, stuck_id);
+    assert!(
+        report.errors[0].1.contains("50ms"),
+        "expected sub-second timeout formatted in ms, got: {}",
+        report.errors[0].1
+    );
+
+    let stuck_runs = store.list_job_runs(stuck_id, 5).await.expect("stuck runs");
+    assert_eq!(stuck_runs.len(), 1);
+    assert_eq!(stuck_runs[0].outcome, JobRunOutcome::Failed);
+
+    let healthy_runs = store.list_job_runs(healthy_id, 5).await.expect("healthy runs");
+    assert_eq!(healthy_runs.len(), 1);
+    assert_eq!(healthy_runs[0].outcome, JobRunOutcome::Succeeded);
+}
