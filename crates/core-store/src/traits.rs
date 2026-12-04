@@ -249,6 +249,11 @@ pub trait InsightStore: Send + Sync {
     async fn insert_insight(&self, insight: &ProactiveInsight) -> StoreResult<()>;
     async fn list_insights(&self, filter: &InsightFilter) -> StoreResult<Vec<ProactiveInsight>>;
     async fn acknowledge_insight(&self, id: Uuid) -> StoreResult<bool>;
+    /// Atomically acknowledges an insight if it exists.
+    ///
+    /// Returns `Ok(None)` when no insight with `id` exists, `Ok(Some(true))` when it transitioned
+    /// from unacknowledged to acknowledged, and `Ok(Some(false))` when it was already acknowledged.
+    async fn acknowledge_insight_idempotent(&self, id: Uuid) -> StoreResult<Option<bool>>;
     /// Atomically checks whether `fingerprint` is in cooldown at `now`.
     /// Returns `Ok(true)` if the insight is allowed to fire (and records/updates its cooldown),
     /// or `Ok(false)` if deduplicated within an active cooldown window.

@@ -212,11 +212,41 @@ struct JmapSessionDocument {
     primary_accounts: std::collections::BTreeMap<String, String>,
 }
 
+/// Parses a JMAP session document and validates that `apiUrl` uses an allowed transport and stays
+/// on the same host as `session_url` (preventing bearer token exfiltration or SSRF to arbitrary
+/// hosts/internal IPs).
+fn parse_and_validate_jmap_session(
+    session_url: &Url,
+    body: &[u8],
+) -> Result<(String, String), ConnectorError> {
+    let doc: JmapSessionDocument = serde_json::from_slice(body).map_err(|_| {
+        ConnectorError::ParseError("invalid JMAP session document JSON".to_owned())
+    })?;
+
+    let (parsed_api_url, _) = validate_connector_url(&doc.api_url, false)?;
+    if parsed_api_url.host() != session_url.host() {
+        return Err(ConnectorError::InvalidConfig(
+            "JMAP session apiUrl must stay on the same host as session_url".to_owned(),
+        ));
+    }
+
+    let account_id = doc
+        .primary_accounts
+        .get(JMAP_MAIL_CAPABILITY)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ConnectorError::ParseError("JMAP session missing primary mail account".to_owned())
+        })?
+        .to_owned();
+
+    Ok((doc.api_url, account_id))
+}
+
 /// JMAP mail poller that discovers `apiUrl` and primary mail `accountId` from a JMAP session URL.
 pub struct JmapSessionPoller<S: IngestStore + SyncCursorStore> {
     config: JmapSessionConfig,
     session_url: Url,
-    session_is_loopback: bool,
     client: reqwest::Client,
     auth_header: HeaderValue,
     sink: Arc<IngestSink<S>>,
@@ -244,7 +274,6 @@ impl<S: IngestStore + SyncCursorStore> JmapSessionPoller<S> {
         Ok(Self {
             config,
             session_url,
-            session_is_loopback,
             client,
             auth_header,
             sink,
@@ -288,32 +317,11 @@ impl<S: IngestStore + SyncCursorStore> JmapSessionPoller<S> {
         }
 
         let body = read_bounded_body(response, MAX_JMAP_SESSION_BYTES).await?;
-        let doc: JmapSessionDocument = serde_json::from_slice(&body).map_err(|_| {
-            ConnectorError::ParseError("invalid JMAP session document JSON".to_owned())
-        })?;
-
-        let (_, api_is_loopback) = validate_connector_url(&doc.api_url, false)?;
-        if !self.session_is_loopback && api_is_loopback {
-            return Err(ConnectorError::InvalidConfig(
-                "remote JMAP session may not redirect apiUrl to loopback".to_owned(),
-            ));
-        }
-
-        let account_id = doc
-            .primary_accounts
-            .get(JMAP_MAIL_CAPABILITY)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ConnectorError::ParseError(
-                    "JMAP session missing primary mail account".to_owned(),
-                )
-            })?
-            .to_owned();
+        let (api_url, account_id) = parse_and_validate_jmap_session(&self.session_url, &body)?;
 
         let mail_cfg = JmapMailConfig::new(
             self.config.source.clone(),
-            doc.api_url,
+            api_url,
             account_id,
             self.config.bearer_token.as_str(),
         )?
@@ -1115,5 +1123,58 @@ mod tests {
         assert!(!dbg.contains("leakme"));
         assert!(dbg.contains("https://api.fastmail.com/[REDACTED]"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn jmap_session_validation_requires_same_host_and_valid_document() {
+        let remote_session =
+            Url::parse("https://api.fastmail.com/jmap/session").expect("remote session url");
+        let loopback_session =
+            Url::parse("http://127.0.0.1:8080/jmap/session").expect("loopback session url");
+
+        // Same-host HTTPS passes.
+        let ok_remote = br#"{
+            "apiUrl": "https://api.fastmail.com/jmap/api/",
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": "u123" }
+        }"#;
+        let (api_url, acct) =
+            parse_and_validate_jmap_session(&remote_session, ok_remote).expect("same-host ok");
+        assert_eq!(api_url, "https://api.fastmail.com/jmap/api/");
+        assert_eq!(acct, "u123");
+
+        // Same-host loopback HTTP passes.
+        let ok_loopback = br#"{
+            "apiUrl": "http://127.0.0.1:8080/jmap/api/",
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": "acct-1" }
+        }"#;
+        assert!(parse_and_validate_jmap_session(&loopback_session, ok_loopback).is_ok());
+
+        // Cross-host apiUrl (including internal/alternate loopback IPs) rejected.
+        for bad_api in [
+            "https://evil.example.com/jmap/api/",
+            "https://127.0.0.2/jmap/api/",
+            "https://[::ffff:127.0.0.1]/jmap/api/",
+            "https://169.254.169.254/latest/meta-data/",
+            // Plain http:// on remote host rejected.
+            "http://api.fastmail.com/jmap/api/",
+        ] {
+            let body = format!(
+                r#"{{"apiUrl":"{bad_api}","primaryAccounts":{{"urn:ietf:params:jmap:mail":"u123"}}}}"#
+            );
+            assert!(
+                parse_and_validate_jmap_session(&remote_session, body.as_bytes()).is_err(),
+                "must reject apiUrl {bad_api}"
+            );
+        }
+
+        // Missing primary mail account rejected.
+        let missing_acct = br#"{
+            "apiUrl": "https://api.fastmail.com/jmap/api/",
+            "primaryAccounts": {}
+        }"#;
+        assert!(parse_and_validate_jmap_session(&remote_session, missing_acct).is_err());
+
+        // Malformed JSON rejected.
+        assert!(parse_and_validate_jmap_session(&remote_session, b"{not json").is_err());
     }
 }

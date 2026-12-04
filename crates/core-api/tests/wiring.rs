@@ -903,15 +903,30 @@ async fn dogfood_read_and_insight_acknowledge_endpoints_work_and_enforce_bounds(
     assert_eq!(body["id"], insight_id.to_string());
     assert_eq!(body["acknowledged"], true);
 
-    // Second acknowledge on same insight or missing insight returns 404.
-    let (status, _) = daemon
+    // Repeat acknowledge on same insight is idempotent (200 OK, no duplicate audit event).
+    let (status, body) = daemon
         .post(&format!("insights/{insight_id}/acknowledge"), json!({}))
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], insight_id.to_string());
+    assert_eq!(body["acknowledged"], true);
+
+    // Missing insight ID returns 404.
     let (status, _) = daemon
         .post(&format!("insights/{}/acknowledge", Uuid::new_v4()), json!({}))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // `/pulse` returns only unacknowledged insights (the acknowledged insight is excluded).
+    let (status, pulse_body) = daemon.call(Method::GET, "pulse", None).await;
+    assert_eq!(status, StatusCode::OK, "{pulse_body}");
+    let pulse_insights = pulse_body["insights"].as_array().expect("pulse insights");
+    assert!(
+        pulse_insights
+            .iter()
+            .all(|i| i["id"] != insight_id.to_string()),
+        "acknowledged insight must not appear in /pulse"
+    );
 
     // Metadata-only audit event recorded (never contains insight title/body).
     let events = daemon

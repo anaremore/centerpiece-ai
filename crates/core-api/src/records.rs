@@ -78,6 +78,7 @@ pub async fn pulse(State(state): State<AppState>) -> Result<impl IntoResponse, A
     let insights = state
         .store
         .list_insights(&InsightFilter {
+            unacknowledged_only: true,
             limit: Some(DEFAULT_LIMIT),
             ..InsightFilter::default()
         })
@@ -442,24 +443,26 @@ pub async fn connector_status(State(state): State<AppState>) -> Result<impl Into
     Ok(Json(json!({ "connectors": connectors })))
 }
 
-/// Marks a proactive insight acknowledged and writes a metadata-only audit event.
+/// Marks a proactive insight acknowledged (idempotent) and writes a metadata-only audit event on
+/// first transition. Returns `404` only if the insight ID does not exist.
 pub async fn acknowledge_insight(
     State(state): State<AppState>,
     actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     to_completion(async move {
-        let updated = state.store.acknowledge_insight(id).await?;
-        if !updated {
+        let Some(transitioned) = state.store.acknowledge_insight_idempotent(id).await? else {
             return Err(ApiError::not_found("insight"));
+        };
+        if transitioned {
+            let event = audit_event(
+                actor,
+                "insight_acknowledged",
+                "acknowledged",
+                json!({ "insight_id": id }),
+            );
+            state.store.append_audit_event(&event).await?;
         }
-        let event = audit_event(
-            actor,
-            "insight_acknowledged",
-            "acknowledged",
-            json!({ "insight_id": id }),
-        );
-        state.store.append_audit_event(&event).await?;
         Ok(Json(json!({ "id": id, "acknowledged": true })))
     })
     .await

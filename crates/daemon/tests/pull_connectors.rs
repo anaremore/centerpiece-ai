@@ -322,8 +322,8 @@ async fn live_pull_connector_polls_persists_cursor_and_shuts_down_under_5s_witho
     let shutdown_elapsed = shutdown_start.elapsed();
     assert!(exit.success(), "daemon did not exit cleanly: {exit:?}");
     assert!(
-        shutdown_elapsed < Duration::from_secs(5),
-        "shutdown took {:?} (must be <5s even with hanging poller)",
+        shutdown_elapsed < Duration::from_secs(3),
+        "shutdown took {:?} (must be <3s even with hanging poller)",
         shutdown_elapsed
     );
 

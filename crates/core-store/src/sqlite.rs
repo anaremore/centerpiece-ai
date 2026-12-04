@@ -2397,6 +2397,28 @@ impl InsightStore for SqliteStore {
         .await
     }
 
+    async fn acknowledge_insight_idempotent(&self, id: Uuid) -> StoreResult<Option<bool>> {
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "UPDATE proactive_insights SET acknowledged = 1 WHERE id = ?1 AND acknowledged = 0",
+                params![id.to_string()],
+            )?;
+            if changed > 0 {
+                return Ok(Some(true));
+            }
+            let exists = conn
+                .query_row(
+                    "SELECT 1 FROM proactive_insights WHERE id = ?1",
+                    params![id.to_string()],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            Ok(if exists { Some(false) } else { None })
+        })
+        .await
+    }
+
     async fn check_and_record_fingerprint(
         &self,
         fingerprint: &str,
