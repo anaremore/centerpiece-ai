@@ -1,0 +1,371 @@
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use serde::{Deserialize, Serialize};
+use url::{Host, Url};
+use zeroize::Zeroizing;
+
+use crate::error::{RouterError, RouterResult};
+
+/// Local inference runtime backend flavor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalBackendKind {
+    /// `llama.cpp` `llama-server` (supports `id_slot`, `cache_prompt: true`, GBNF `json_schema`).
+    LlamaServer,
+    /// Ollama OpenAI-compatible server (sends fixed `keep_alive` and constant `options.num_ctx`).
+    Ollama,
+}
+
+/// Capabilities descriptor for local backends (keeps `mistral.rs` pluggable later).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    pub supports_slot_pinning: bool,
+    pub supports_cache_prompt: bool,
+    pub supports_json_schema: bool,
+    pub requires_fixed_num_ctx: bool,
+}
+
+impl LocalBackendKind {
+    #[must_use]
+    pub const fn capabilities(self) -> BackendCapabilities {
+        match self {
+            Self::LlamaServer => BackendCapabilities {
+                supports_slot_pinning: true,
+                supports_cache_prompt: true,
+                supports_json_schema: true,
+                requires_fixed_num_ctx: false,
+            },
+            Self::Ollama => BackendCapabilities {
+                supports_slot_pinning: false,
+                supports_cache_prompt: false,
+                supports_json_schema: true,
+                requires_fixed_num_ctx: true,
+            },
+        }
+    }
+}
+
+/// Local inference endpoint configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalProviderConfig {
+    pub backend: LocalBackendKind,
+    pub base_url: String,
+    pub model: String,
+    /// Must remain `false` unless the user explicitly opts into a non-loopback LAN/Tailscale host.
+    pub allow_non_loopback: bool,
+    /// Maximum concurrent in-flight local requests (default `1` for zero GPU prefill contention).
+    pub max_concurrency: usize,
+    /// Constant Ollama `keep_alive` value (e.g. `"-1"` or `"30m"`).
+    pub ollama_keep_alive: String,
+    /// Constant Ollama `options.num_ctx` value to prevent model reload & KV cache eviction.
+    pub ollama_num_ctx: u32,
+}
+
+impl Default for LocalProviderConfig {
+    fn default() -> Self {
+        Self {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: "http://127.0.0.1:8080".to_owned(),
+            model: "qwen3.5:9b".to_owned(),
+            allow_non_loopback: false,
+            max_concurrency: 1,
+            ollama_keep_alive: "-1".to_owned(),
+            ollama_num_ctx: 32_768,
+        }
+    }
+}
+
+/// Supported cloud LLM wire protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudProviderKind {
+    /// OpenAI Chat Completions SSE (`/v1/chat/completions`, also used by Gemini OpenAI-compat).
+    OpenAiCompatible,
+    /// Anthropic Messages API SSE (`/v1/messages`).
+    Anthropic,
+}
+
+/// Cloud provider endpoint & credentials configuration.
+///
+/// `api_key` is zeroized on drop and redacted from `Debug` output.
+#[derive(Clone)]
+pub struct CloudProviderConfig {
+    pub kind: CloudProviderKind,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Zeroizing<String>,
+    /// Approximate USD per 1M input tokens (used for `ConsentRequired::est_cost_usd`).
+    pub input_cost_per_million_usd: f64,
+    /// Approximate USD per 1M output tokens (used for `ConsentRequired::est_cost_usd`).
+    pub output_cost_per_million_usd: f64,
+}
+
+impl fmt::Debug for CloudProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudProviderConfig")
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &"[REDACTED]")
+            .field(
+                "input_cost_per_million_usd",
+                &self.input_cost_per_million_usd,
+            )
+            .field(
+                "output_cost_per_million_usd",
+                &self.output_cost_per_million_usd,
+            )
+            .finish()
+    }
+}
+
+impl CloudProviderConfig {
+    #[must_use]
+    pub fn new(
+        kind: CloudProviderKind,
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key: Zeroizing::new(api_key.into()),
+            input_cost_per_million_usd: 3.0,
+            output_cost_per_million_usd: 15.0,
+        }
+    }
+}
+
+/// Top-level router configuration.
+#[derive(Debug, Clone)]
+pub struct RouterConfig {
+    pub local: LocalProviderConfig,
+    pub cloud: Option<CloudProviderConfig>,
+    /// HTTP request timeout in seconds.
+    pub request_timeout_secs: u64,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            local: LocalProviderConfig::default(),
+            cloud: None,
+            request_timeout_secs: 120,
+        }
+    }
+}
+
+/// Caller routing preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteTarget {
+    /// Prefer cloud when configured and permitted by privacy policy; automatically fall back
+    /// to local when `LocalOnly` or `background_allow_cloud = false` blocks cloud.
+    /// Returns `RouterError::ConsentRequired` when `AskBeforeCloud` needs approval.
+    #[default]
+    Auto,
+    /// Always execute locally (never touches cloud).
+    ForceLocal,
+    /// Require cloud execution; returns `RouterError::PrivacyBlocked` if blocked by policy.
+    ForceCloud,
+}
+
+/// Priority class for local inference scheduling and `llama-server` slot pinning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalPriority {
+    /// Interactive user chat (`id_slot = 0`, preempts background queue).
+    #[default]
+    Interactive,
+    /// Background consolidation / heartbeat (`id_slot = 1`, yields to interactive turns).
+    Background,
+}
+
+impl LocalPriority {
+    /// `llama-server` KV slot index (`0` = interactive chat, `1` = background).
+    #[must_use]
+    pub const fn llama_slot_id(self) -> u32 {
+        match self {
+            Self::Interactive => 0,
+            Self::Background => 1,
+        }
+    }
+}
+
+/// Structured output format supported by both local (`llama-server` / Ollama) and cloud models.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    #[default]
+    Text,
+    JsonSchema {
+        name: String,
+        schema: serde_json::Value,
+    },
+}
+
+/// Tool schema exposed in Zone 1 (sorted alphabetically; capped at `<= 4` for local models).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+/// Validates that a local inference endpoint URL is strictly loopback (`127.0.0.1`, `localhost`,
+/// or `::1`) unless `allow_non_loopback` is explicitly enabled.
+///
+/// Rejects sneaky hosts like `http://localhost.evil.com`, embedded userinfo (`http://localhost@evil.com`),
+/// and non-HTTP(S) schemes.
+pub fn validate_local_endpoint(base_url: &str, allow_non_loopback: bool) -> RouterResult<Url> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err(RouterError::InvalidLocalEndpoint {
+            reason: "local base_url is empty".to_owned(),
+        });
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|err| RouterError::InvalidLocalEndpoint {
+        reason: format!("malformed URL: {err}"),
+    })?;
+
+    match parsed.scheme() {
+        "http" | "https" => {}
+        scheme => {
+            return Err(RouterError::InvalidLocalEndpoint {
+                reason: format!("unsupported scheme '{scheme}'; only http/https allowed"),
+            });
+        }
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(RouterError::InvalidLocalEndpoint {
+            reason: "userinfo credentials are not allowed in local endpoint URLs".to_owned(),
+        });
+    }
+
+    let Some(host) = parsed.host() else {
+        return Err(RouterError::InvalidLocalEndpoint {
+            reason: "local endpoint URL has no host".to_owned(),
+        });
+    };
+
+    if !allow_non_loopback {
+        let is_strict_loopback = match host {
+            Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+            Host::Ipv4(ip) => ip == Ipv4Addr::LOCALHOST,
+            Host::Ipv6(ip) => ip == Ipv6Addr::LOCALHOST,
+        };
+
+        if !is_strict_loopback {
+            return Err(RouterError::InvalidLocalEndpoint {
+                reason: format!(
+                    "host '{host}' is not loopback (only 127.0.0.1, localhost, or ::1 permitted unless allow_non_loopback=true)"
+                ),
+            });
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// Rejects cloud-passthrough local model tags (e.g. `:cloud`, `-cloud`) so a "local"
+/// Ollama/proxy route can never silently forward `LocalOnly` prompts to a remote cloud API.
+pub fn validate_local_model_tag(model: &str) -> RouterResult<()> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err(RouterError::CloudPassthroughModelRejected {
+            model: "<empty>".to_owned(),
+        });
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "cloud"
+        || lower.ends_with(":cloud")
+        || lower.contains("-cloud")
+        || lower.contains(":cloud:")
+        || lower.contains(":cloud/")
+        || lower.contains("/cloud:")
+    {
+        return Err(RouterError::CloudPassthroughModelRejected {
+            model: trimmed.to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_validation_accepts_strict_loopback_and_rejects_bypasses() {
+        assert!(validate_local_endpoint("http://127.0.0.1:8080", false).is_ok());
+        assert!(validate_local_endpoint("http://localhost:11434", false).is_ok());
+        assert!(validate_local_endpoint("http://LOCALHOST:11434/v1", false).is_ok());
+        assert!(validate_local_endpoint("http://[::1]:8080", false).is_ok());
+        assert!(validate_local_endpoint("https://127.0.0.1:8443", false).is_ok());
+
+        // Sneaky & remote bypass attempts
+        for bad in [
+            "http://localhost.evil.com:8080",
+            "http://evil-localhost:8080",
+            "http://127.0.0.1.evil.com:8080",
+            "http://localhost@10.0.0.5:8080",
+            "http://10.0.0.5:8080",
+            "http://192.168.1.50:11434",
+            "http://127.0.0.2:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(
+                validate_local_endpoint(bad, false).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+
+        // Explicit opt-in permits non-loopback HTTP(S), still rejects non-HTTP schemes
+        assert!(validate_local_endpoint("http://10.0.0.5:8080", true).is_ok());
+        assert!(validate_local_endpoint("file:///etc/passwd", true).is_err());
+    }
+
+    #[test]
+    fn local_model_tag_rejects_cloud_passthrough() {
+        assert!(validate_local_model_tag("qwen3.5:9b").is_ok());
+        assert!(validate_local_model_tag("gemma4:26b-a4b-q4_k_m").is_ok());
+        assert!(validate_local_model_tag("llama3.3:70b-instruct").is_ok());
+
+        for bad in [
+            "deepseek-v3.1:671b-cloud",
+            "qwen3:cloud",
+            "qwen3:CLOUD",
+            "gpt-oss:120b-cloud",
+            "model-cloud:latest",
+            "cloud",
+            "  ",
+        ] {
+            assert!(
+                validate_local_model_tag(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn cloud_config_debug_redacts_api_key() {
+        let cfg = CloudProviderConfig::new(
+            CloudProviderKind::Anthropic,
+            "https://api.anthropic.com",
+            "claude-sonnet-4-20250514",
+            "sk-ant-super-secret-999",
+        );
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("sk-ant-super-secret-999"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+}
