@@ -13,8 +13,11 @@
 //!    into an error.
 
 mod command;
+mod failover;
 mod process;
 mod protocol;
+
+pub use failover::{FailoverCloudDispatcher, DEFAULT_RATE_LIMIT_COOLDOWN, MAX_CLI_PROFILES};
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -37,6 +40,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Node-based CLIs can take several seconds to print a version on a cold start.
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MODEL_LEN: usize = 128;
+const MAX_LABEL_LEN: usize = 64;
 
 /// A supported subscription CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -69,6 +73,13 @@ impl SubscriptionCliProvider {
         }
     }
 
+    /// Variable that the profile directory of [`SubscriptionCliConfig::with_config_dir`] is
+    /// passed in: `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `GEMINI_CLI_HOME`.
+    #[must_use]
+    pub const fn profile_env_var(self) -> &'static str {
+        self.config_dir_env()
+    }
+
     const fn kind(self) -> &'static str {
         match self {
             Self::Claude => "claude_cli",
@@ -87,6 +98,8 @@ pub struct SubscriptionCliConfig {
     provider: SubscriptionCliProvider,
     executable: PathBuf,
     model: Option<String>,
+    config_dir: Option<PathBuf>,
+    label: Option<String>,
     timeout: Duration,
     probe_timeout: Duration,
 }
@@ -98,9 +111,27 @@ impl SubscriptionCliConfig {
             provider,
             executable: PathBuf::from(provider.default_executable()),
             model: None,
+            config_dir: None,
+            label: None,
             timeout: DEFAULT_TIMEOUT,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
         }
+    }
+
+    /// Runs the CLI with its own sign-in and settings directory, so that a second account of the
+    /// same CLI can be used. Passed as [`SubscriptionCliProvider::profile_env_var`]; must be an
+    /// absolute path. Nothing else about the environment changes.
+    #[must_use]
+    pub fn with_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.config_dir = Some(dir.into());
+        self
+    }
+
+    /// Name of this profile in logs and in `check-config`. Never sent to the CLI.
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
     }
 
     /// Overrides the executable with a bare name (looked up on `PATH`) or an absolute path.
@@ -168,7 +199,27 @@ impl SubscriptionCliCloudDispatcher {
             validate_model(model)?;
         }
         validate_executable(&config.executable)?;
+        if let Some(dir) = &config.config_dir {
+            validate_config_dir(dir)?;
+        }
+        if let Some(label) = &config.label {
+            validate_label(label)?;
+        }
         Ok(Self { config })
+    }
+
+    /// The configured label, or the CLI's name.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        self.config
+            .label
+            .as_deref()
+            .unwrap_or(self.config.provider.default_executable())
+    }
+
+    #[must_use]
+    pub const fn provider(&self) -> SubscriptionCliProvider {
+        self.config.provider
     }
 
     /// Checks that the CLI is installed and answers `--version`, and returns that version.
@@ -177,7 +228,13 @@ impl SubscriptionCliCloudDispatcher {
     /// way to ask without making a model call.
     pub async fn probe_available(&self) -> RouterResult<String> {
         let program = command::resolve(self.config.provider, &self.config.executable)?;
-        process::probe_version(self.config.provider, &program, self.config.probe_timeout).await
+        process::probe_version(
+            self.config.provider,
+            &program,
+            self.config.config_dir.as_deref(),
+            self.config.probe_timeout,
+        )
+        .await
     }
 }
 
@@ -219,6 +276,7 @@ impl CloudDispatcher for SubscriptionCliCloudDispatcher {
             self.config.provider,
             &program,
             self.config.effective_model(),
+            self.config.config_dir.as_deref(),
             payload,
             self.config.timeout,
         )
@@ -240,6 +298,37 @@ fn validate_model(model: &str) -> RouterResult<()> {
             "model must start with a letter or digit and contain no spaces or special characters"
                 .to_owned(),
         ))
+    }
+}
+
+/// A profile directory is used as given, so it must not depend on the working directory.
+fn validate_config_dir(dir: &Path) -> RouterResult<()> {
+    let text = dir.to_string_lossy();
+    let has_dot_segment = text
+        .split(std::path::is_separator)
+        .any(|segment| segment == "." || segment == "..");
+    if dir.is_absolute() && !has_dot_segment && !text.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(RouterError::InvalidCliConfig(
+            "config_dir must be an absolute path without '.' or '..' segments".to_owned(),
+        ))
+    }
+}
+
+/// Labels show up in logs, so they stay short and printable.
+fn validate_label(label: &str) -> RouterResult<()> {
+    let ok = !label.trim().is_empty()
+        && label.len() <= MAX_LABEL_LEN
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " ._-@+".contains(c));
+    if ok {
+        Ok(())
+    } else {
+        Err(RouterError::InvalidCliConfig(format!(
+            "label must be 1 to {MAX_LABEL_LEN} letters, digits, spaces or ._-@+"
+        )))
     }
 }
 
@@ -317,6 +406,42 @@ mod tests {
             );
         }
         assert!(build(&"a".repeat(MAX_MODEL_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn profile_directories_must_be_absolute_and_labels_printable() {
+        let build = |config: SubscriptionCliConfig| SubscriptionCliCloudDispatcher::new(config);
+        let absolute = std::env::temp_dir().join("claude-work");
+        let ok = build(
+            SubscriptionCliConfig::new(CLAUDE)
+                .with_config_dir(&absolute)
+                .with_label("work"),
+        )
+        .expect("valid profile");
+        assert_eq!(ok.label(), "work");
+        assert_eq!(
+            build(SubscriptionCliConfig::new(CLAUDE))
+                .expect("default")
+                .label(),
+            "claude"
+        );
+        for bad in [
+            PathBuf::from("relative/dir"),
+            absolute.join("..").join("x"),
+            PathBuf::from(format!("{}\n", absolute.display())),
+        ] {
+            assert!(matches!(
+                build(SubscriptionCliConfig::new(CLAUDE).with_config_dir(bad)),
+                Err(RouterError::InvalidCliConfig(_))
+            ));
+        }
+        let long = "l".repeat(MAX_LABEL_LEN + 1);
+        for bad in ["", "   ", "a\nb", "x\u{1b}[31m", long.as_str()] {
+            assert!(matches!(
+                build(SubscriptionCliConfig::new(CLAUDE).with_label(bad)),
+                Err(RouterError::InvalidCliConfig(_))
+            ));
+        }
     }
 
     #[test]

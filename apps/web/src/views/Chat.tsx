@@ -1,4 +1,14 @@
-import { ArrowUp, Cloud, HardDrive, Lock, Mic, Plus, ShieldAlert, Square } from "lucide-react";
+import {
+  ArrowUp,
+  Brain,
+  Cloud,
+  HardDrive,
+  Lock,
+  Mic,
+  Plus,
+  ShieldAlert,
+  Square,
+} from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import {
   api,
@@ -7,6 +17,7 @@ import {
   type ChatRequest,
   type ConsentQuestion,
   type Domain,
+  type LocalModels,
   type Message,
   type RouteTarget,
   streamChat,
@@ -25,6 +36,8 @@ const PERSONAL: Domain = "notes";
 interface Turn {
   request: ChatRequest;
   answer: string;
+  /** What a thinking model writes before its answer. Shown as progress, never stored. */
+  reasoning?: string;
   start?: TurnStart;
   question?: ConsentQuestion;
 }
@@ -39,6 +52,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const threads = useResource(api.threads);
   // For the name of the cloud model, which tells cloud answers from local ones.
   const pulse = useResource(api.pulse);
+  // Installed local models, so a turn can use another one than the daemon's default.
+  const localModels = useResource(api.localModels);
   const [thread, setThread] = useState<Thread>();
   const [messages, setMessages] = useState<Message[]>([]);
   const [turn, setTurn] = useState<Turn>();
@@ -51,6 +66,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const [domain, setDomain] = useState<Domain>(PERSONAL);
   const [target, setTarget] = useState<RouteTarget>("auto");
   const [useMemory, setUseMemory] = useState(false);
+  /** "" stands for the daemon's default local model. */
+  const [localModel, setLocalModel] = useState("");
 
   // Stands for what is on screen. Anything that belongs to an earlier one is dropped on arrival.
   const shown = useRef(new AbortController());
@@ -111,6 +128,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       domains: [domain],
       target: thread?.locked_local ? "force_local" : target,
       use_memory: useMemory,
+      local_model: localModel || undefined,
     };
     setDraft("");
     // A choice like "Public" is about one message and must not cover the next one by accident.
@@ -151,6 +169,16 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
               (current) => current && { ...current, answer: current.answer + event.data.text },
             );
             break;
+          case "reasoning":
+            setTurn(
+              (current) =>
+                current && {
+                  ...current,
+                  // Only the tail is ever shown, so the rest need not be kept.
+                  reasoning: ((current.reasoning ?? "") + event.data.text).slice(-4000),
+                },
+            );
+            break;
           case "consent_required":
             setTurn({ request, answer: "", question: event.data });
             void threads.reload();
@@ -161,8 +189,17 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           case "error":
             failure = event.data.message;
             break;
-          case "done":
+          case "done": {
+            // Failover may have moved the turn to another model after `start`.
+            const model = event.data.model;
+            if (model) {
+              setTurn(
+                (current) =>
+                  current?.start ? { ...current, start: { ...current.start, model } } : current,
+              );
+            }
             break;
+          }
         }
       }
     } catch (cause) {
@@ -212,6 +249,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   }
 
   const cloudModel = pulse.data?.cloud_model ?? null;
+  const cloudModels = pulse.data?.cloud_models ?? [];
   const lastModel = messages.findLast((message) => message.role === "assistant")?.model_used;
 
   return (
@@ -271,6 +309,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             start={turn?.start}
             lastModel={lastModel}
             cloudModel={cloudModel}
+            cloudModels={cloudModels}
             target={target}
           />
         </header>
@@ -302,9 +341,13 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                 />
               ) : (
                 <Bubble note={turn.start?.model}>
-                  {turn.answer || (
-                    <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
+                  {turn.reasoning && (
+                    <Reasoning text={turn.reasoning} thinking={!turn.answer} />
                   )}
+                  {turn.answer ||
+                    (!turn.reasoning && (
+                      <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
+                    ))}
                 </Bubble>
               )}
             </>
@@ -335,6 +378,12 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
               Cloud model
             </option>
           </Select>
+          <LocalModelSelect
+            models={localModels.data}
+            value={localModel}
+            onChange={setLocalModel}
+            hidden={target === "force_cloud" && !thread?.locked_local}
+          />
           <label className="flex items-center gap-2 text-muted">
             <input
               type="checkbox"
@@ -351,22 +400,86 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   );
 }
 
+/** Lets a turn use another installed local model. Hidden while there is nothing to choose. */
+function LocalModelSelect({
+  models,
+  value,
+  onChange,
+  hidden,
+}: {
+  models?: LocalModels;
+  value: string;
+  onChange: (model: string) => void;
+  hidden: boolean;
+}) {
+  const choices = models?.models.filter((model) => model.name !== models.default_model) ?? [];
+  if (hidden || !models?.reachable || choices.length === 0) return null;
+  return (
+    <Select
+      aria-label="Local model"
+      title="Model on this machine, for answers that stay local"
+      className="max-w-44"
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+    >
+      <option value="">{models.default_model} (default)</option>
+      {choices.map((model) => (
+        <option key={model.name} value={model.name}>
+          {model.name}
+          {model.size_bytes ? ` · ${(model.size_bytes / 1e9).toFixed(1)} GB` : ""}
+        </option>
+      ))}
+    </Select>
+  );
+}
+
+/** A thinking model's progress: a live line while it thinks, a collapsed note once it answers. */
+function Reasoning({ text, thinking }: { text: string; thinking: boolean }) {
+  return (
+    <details className="group mb-2 text-sm text-muted">
+      <summary className="cursor-pointer list-none select-none">
+        <span className="flex items-center gap-1.5">
+          <Brain aria-hidden className="size-3.5" />
+          <span className={thinking ? "motion-safe:animate-pulse" : ""}>
+            {thinking ? "Thinking…" : "Thought it over"}
+          </span>
+          <span className="text-xs underline group-open:hidden">show</span>
+        </span>
+        {/* The latest words, so a long think never looks frozen. */}
+        {thinking && (
+          <span aria-hidden className="mt-0.5 block truncate text-xs group-open:hidden">
+            {text.slice(-160)}
+          </span>
+        )}
+      </summary>
+      <p className="mt-1 max-h-40 overflow-y-auto border-l-2 border-line pl-3 text-xs whitespace-pre-wrap">
+        {text}
+      </p>
+    </details>
+  );
+}
+
 /** Says where this conversation is processed, as decided by the daemon. */
 function PrivacyPill({
   locked,
   start,
   lastModel,
   cloudModel,
+  cloudModels,
   target,
 }: {
   locked: boolean;
   start?: TurnStart;
   lastModel?: string | null;
   cloudModel: string | null;
+  /** Any of these answering means the cloud answered, whichever profile it was. */
+  cloudModels: string[];
   target: RouteTarget;
 }) {
   const model = start?.model ?? lastModel;
-  const cloud = start ? start.backend === "cloud" : Boolean(lastModel) && lastModel === cloudModel;
+  const cloud = start
+    ? start.backend === "cloud"
+    : Boolean(lastModel) && (lastModel === cloudModel || cloudModels.includes(lastModel ?? ""));
   let pill: ReactNode;
   if (locked) {
     pill = (

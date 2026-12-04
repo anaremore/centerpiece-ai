@@ -19,6 +19,7 @@ mod devices;
 mod error;
 mod ingest;
 mod jobs;
+mod models;
 mod records;
 mod relay;
 pub mod rpc;
@@ -76,7 +77,6 @@ pub struct AppState {
     router: Arc<ModelRouter>,
     devices: Arc<DeviceService>,
     access: Arc<AccessPolicy>,
-    cloud_model: Option<String>,
     consents: Arc<ConsentStore>,
     /// Keeps the stored and the live privacy policy in the same order.
     policy_write: Arc<Mutex<()>>,
@@ -92,13 +92,24 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// `cloud_model` is the configured cloud model, shown to the user before they consent to it.
+    /// The cloud model a turn would go to now, shown before the user consents. Asked of the
+    /// router each time, because with failover profiles it changes while the daemon runs.
+    fn cloud_model(&self) -> Option<String> {
+        self.router.cloud_info().map(|cloud| cloud.model)
+    }
+
+    /// Every model a cloud answer may come from, so a client can tell cloud answers apart.
+    fn cloud_models(&self) -> Vec<String> {
+        self.router.cloud_models()
+    }
+}
+
+impl AppState {
     pub fn new(
         store: Arc<SqliteStore>,
         router: Arc<ModelRouter>,
         devices: Arc<DeviceService>,
         access: AccessPolicy,
-        cloud_model: Option<String>,
     ) -> Self {
         let mcp = McpHost::new(Arc::clone(&store));
         let heartbeat = Arc::new(HeartbeatEngine::with_store(
@@ -124,7 +135,6 @@ impl AppState {
             router,
             devices,
             access: Arc::new(access),
-            cloud_model,
             consents: Arc::default(),
             policy_write: Arc::default(),
             mcp,
@@ -201,6 +211,7 @@ fn user_routes() -> Router<AppState> {
         )
         .route("/threads/:id/messages", get(records::list_messages))
         .route("/chat", post(chat::chat))
+        .route("/models/local", get(models::local))
         .route(
             "/tasks",
             get(records::list_tasks).post(records::create_task),

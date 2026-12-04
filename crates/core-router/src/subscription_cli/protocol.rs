@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 use super::{SubscriptionCliProvider, MAX_CLI_PROMPT_BYTES, MAX_CLI_REPLY_BYTES};
 use crate::config::ResponseFormat;
-use crate::error::{RouterError, RouterResult};
+use crate::error::{CliFailureKind, RouterError, RouterResult};
 use crate::prompt::{PreparedRequest, TRAILING_GUARDRAIL_INSTRUCTION};
 use crate::providers::UsageMetrics;
 
@@ -259,18 +259,38 @@ fn tool_use_error() -> RouterError {
 }
 
 fn turn_failed(cli_message: &str) -> RouterError {
-    RouterError::SubscriptionCli(format!(
-        "the CLI reported a failed turn{}",
-        failure_hint(cli_message)
-    ))
+    let (kind, hint) = classify_failure(cli_message);
+    RouterError::SubscriptionCliFailed {
+        kind,
+        message: format!("the CLI reported a failed turn{hint}"),
+    }
 }
 
-/// Maps CLI output to fixed wording. The output itself can quote the prompt, so it never goes into
-/// an error, a log, or the audit trail.
-pub(super) fn failure_hint(cli_output: &str) -> &'static str {
+/// Maps CLI output to a category and fixed wording. The output itself can quote the prompt, so it
+/// never goes into an error, a log, or the audit trail.
+///
+/// Limits come first: their messages often also mention signing in or upgrading the plan.
+pub(super) fn classify_failure(cli_output: &str) -> (CliFailureKind, &'static str) {
     let lower = cli_output.to_ascii_lowercase();
     let mentions = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
     if mentions(&[
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "usage limit",
+        "hit your limit",
+        "limit reached",
+        "quota",
+        "too many requests",
+        "resource_exhausted",
+        "resource exhausted",
+    ]) || has_status_429(&lower)
+    {
+        (
+            CliFailureKind::RateLimited,
+            " (a usage limit may have been reached)",
+        )
+    } else if mentions(&[
         "not logged in",
         "/login",
         "codex login",
@@ -279,19 +299,42 @@ pub(super) fn failure_hint(cli_output: &str) -> &'static str {
         "authenticat",
         "auth method",
     ]) {
-        " (it may not be signed in)"
-    } else if mentions(&["rate limit", "usage limit", "quota", "too many requests"]) {
-        " (a usage limit may have been reached)"
+        (
+            CliFailureKind::NotAuthenticated,
+            " (it may not be signed in)",
+        )
     } else if mentions(&[
         "unknown option",
         "unknown argument",
         "unexpected argument",
         "unknown feature",
     ]) {
-        " (its version may not support the required lockdown options)"
+        (
+            CliFailureKind::FailedTurn,
+            " (its version may not support the required lockdown options)",
+        )
     } else {
-        ""
+        (CliFailureKind::FailedTurn, "")
     }
+}
+
+/// `429` as an HTTP status: a number of its own (not inside a token count, a hex request id or an
+/// identifier) that closely follows a word naming it as a status.
+fn has_status_429(text: &str) -> bool {
+    const CONTEXT: [&str; 5] = ["status", "http", "error", "code", "api"];
+    const CONTEXT_WINDOW: usize = 24;
+    let bytes = text.as_bytes();
+    let part_of_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    text.match_indices("429").any(|(at, _)| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(at + 3).copied();
+        if before.is_some_and(part_of_word) || after.is_some_and(part_of_word) {
+            return false;
+        }
+        let start = at.saturating_sub(CONTEXT_WINDOW);
+        let window = String::from_utf8_lossy(&bytes[start..at]);
+        CONTEXT.iter().any(|word| window.contains(word))
+    })
 }
 
 #[cfg(test)]
@@ -574,6 +617,56 @@ mod tests {
         .expect_err("must fail")
         .to_string();
         assert!(message.contains("signed in"));
+    }
+
+    #[test]
+    fn failures_are_classified_into_fixed_categories() {
+        use CliFailureKind::{FailedTurn, NotAuthenticated, RateLimited};
+        for (output, expected) in [
+            ("Claude AI usage limit reached|1767225600", RateLimited),
+            ("You've hit your limit \u{b7} resets 3pm", RateLimited),
+            (
+                "You've hit your usage limit. Upgrade to Pro or try again later.",
+                RateLimited,
+            ),
+            ("[API Error: 429 Too Many Requests]", RateLimited),
+            ("status 429", RateLimited),
+            (
+                "RESOURCE_EXHAUSTED: Quota exceeded for quota metric",
+                RateLimited,
+            ),
+            ("rate_limit_error", RateLimited),
+            ("Not logged in \u{b7} Please run /login", NotAuthenticated),
+            ("401 Unauthorized", NotAuthenticated),
+            ("unknown option '--restricted'", FailedTurn),
+            ("used 14290 tokens", FailedTurn),
+            ("HTTP/1.1 429", RateLimited),
+            ("error code: 429", RateLimited),
+            ("request a429f failed", FailedTurn),
+            ("request req_8429 failed", FailedTurn),
+            ("trace 429-ab12 failed", FailedTurn),
+            ("retrying in 429 ms", FailedTurn),
+            ("line 429: segfault", FailedTurn),
+            ("segfault", FailedTurn),
+            ("", FailedTurn),
+        ] {
+            assert_eq!(classify_failure(output).0, expected, "{output:?}");
+        }
+
+        // As the errors the dispatcher reports, still without the CLI's own words.
+        let limited = parse(
+            Codex,
+            &[json!({"type": "turn.failed", "error": {"message": "PROMPT_SENTINEL usage limit"}})],
+        )
+        .expect_err("must fail");
+        assert!(limited.is_rate_limited());
+        assert!(!limited.to_string().contains("PROMPT_SENTINEL"));
+        let other = parse(
+            Gemini,
+            &[json!({"type": "result", "status": "error", "error": {"message": "boom"}})],
+        )
+        .expect_err("must fail");
+        assert!(!other.is_rate_limited());
     }
 
     #[test]

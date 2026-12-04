@@ -129,12 +129,13 @@ const INHERITED_ENV: &[&str] = &[
 ];
 
 impl SubscriptionCliProvider {
-    /// Relocated sign-in directory, if the user moved it.
-    const fn config_dir_env(self) -> Option<&'static str> {
+    /// Variable that relocates the CLI's sign-in and settings, so that several accounts can be
+    /// used side by side. Gemini keeps its state in `.gemini` below the directory it names.
+    pub(super) const fn config_dir_env(self) -> &'static str {
         match self {
-            Self::Claude => Some("CLAUDE_CONFIG_DIR"),
-            Self::Codex => Some("CODEX_HOME"),
-            Self::Gemini => None,
+            Self::Claude => "CLAUDE_CONFIG_DIR",
+            Self::Codex => "CODEX_HOME",
+            Self::Gemini => "GEMINI_CLI_HOME",
         }
     }
 
@@ -333,16 +334,21 @@ pub(super) fn arguments(
 }
 
 /// Builds the complete child environment from the parent's.
+///
+/// With `config_dir`, the profile directory is that one, whatever the parent's environment says.
+/// Without it, a relocation the user made in the daemon's environment is passed on.
 pub(super) fn environment(
     provider: SubscriptionCliProvider,
     parent: impl IntoIterator<Item = (OsString, OsString)>,
+    config_dir: Option<&Path>,
     scratch: &Scratch,
 ) -> Vec<(OsString, OsString)> {
+    let inherit_profile = config_dir.is_none().then_some(provider.config_dir_env());
     let allowed = |name: &OsStr| {
         INHERITED_ENV
             .iter()
             .copied()
-            .chain(provider.config_dir_env())
+            .chain(inherit_profile)
             .any(|allowed| {
                 if cfg!(windows) {
                     name.eq_ignore_ascii_case(allowed)
@@ -358,6 +364,9 @@ pub(super) fn environment(
 
     let mut set = |name: &str, value: OsString| env.push((name.into(), value));
     set("NO_COLOR", "1".into());
+    if let Some(dir) = config_dir {
+        set(provider.config_dir_env(), dir.into());
+    }
     match provider {
         SubscriptionCliProvider::Claude => {
             // `claude` expands `@path` in a prompt even with every tool disabled.
@@ -388,15 +397,24 @@ impl Scratch {
     pub(super) fn create(
         provider: SubscriptionCliProvider,
         model: Option<&str>,
+        config_dir: Option<&Path>,
     ) -> io::Result<Self> {
         let is_gemini = provider == SubscriptionCliProvider::Gemini;
         let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        // The same order Gemini uses to find its home: the profile, a relocation, the user's home.
+        let gemini_home = config_dir.map(Path::to_path_buf).or_else(|| {
+            [provider.config_dir_env(), home]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .find(|value| !value.is_empty())
+                .map(PathBuf::from)
+        });
         let scratch = Self {
             root: tempfile::Builder::new().prefix("cli-").tempdir()?,
             work_name: Uuid::new_v4().simple().to_string(),
-            gemini_state: std::env::var_os(home)
+            gemini_state: gemini_home
                 .filter(|_| is_gemini)
-                .map(|home| Path::new(&home).join(".gemini")),
+                .map(|home| home.join(".gemini")),
         };
         fs::create_dir(scratch.work_dir())?;
         // These files go next to the working directory, which stays empty.
@@ -477,7 +495,7 @@ mod tests {
     ];
 
     fn args_for(provider: SubscriptionCliProvider, model: Option<&str>) -> Vec<String> {
-        let scratch = Scratch::create(provider, model).expect("scratch");
+        let scratch = Scratch::create(provider, model, None).expect("scratch");
         arguments(provider, model, &scratch)
             .into_iter()
             .map(|arg| arg.into_string().expect("utf-8 argument"))
@@ -552,7 +570,7 @@ mod tests {
     #[test]
     fn codex_gets_a_catalog_without_tools_for_exactly_its_model() {
         let codex = SubscriptionCliProvider::Codex;
-        let scratch = Scratch::create(codex, Some("gpt-5.5")).expect("scratch");
+        let scratch = Scratch::create(codex, Some("gpt-5.5"), None).expect("scratch");
         let path = scratch.codex_catalog();
         assert_eq!(path.parent(), scratch.work_dir().parent());
 
@@ -582,7 +600,8 @@ mod tests {
 
     #[test]
     fn gemini_finds_an_empty_env_file_before_anyone_elses() {
-        let scratch = Scratch::create(SubscriptionCliProvider::Gemini, None).expect("scratch");
+        let scratch =
+            Scratch::create(SubscriptionCliProvider::Gemini, None, None).expect("scratch");
         let guard = scratch.work_dir().parent().expect("root").join(".env");
         assert_eq!(fs::read(guard).expect("guard file"), b"");
         assert_eq!(
@@ -598,6 +617,7 @@ mod tests {
             ("HOME", "/home/u"),
             ("CODEX_HOME", "/codex"),
             ("CLAUDE_CONFIG_DIR", "/claude"),
+            ("GEMINI_CLI_HOME", "/gemini"),
             ("OPENAI_API_KEY", "leak"),
             ("ANTHROPIC_API_KEY", "leak"),
             ("ANTHROPIC_BASE_URL", "leak"),
@@ -610,8 +630,8 @@ mod tests {
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
 
         for provider in ALL {
-            let scratch = Scratch::create(provider, None).expect("scratch");
-            let env = environment(provider, parent.clone(), &scratch);
+            let scratch = Scratch::create(provider, None, None).expect("scratch");
+            let env = environment(provider, parent.clone(), None, &scratch);
             assert!(!env
                 .iter()
                 .any(|(_, value)| value.to_string_lossy().contains("leak")));
@@ -624,6 +644,10 @@ mod tests {
                 provider == SubscriptionCliProvider::Codex
             );
             assert_eq!(has("CLAUDE_CONFIG_DIR"), is_claude);
+            assert_eq!(
+                has("GEMINI_CLI_HOME"),
+                provider == SubscriptionCliProvider::Gemini
+            );
             assert_eq!(has("CLAUDE_CODE_DISABLE_ATTACHMENTS"), is_claude);
             for name in ["GEMINI_TELEMETRY_ENABLED", "GEMINI_TELEMETRY_LOG_PROMPTS"] {
                 let is_off = env.iter().any(|(n, value)| n == name && value == "false");
@@ -637,9 +661,33 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_directory_replaces_any_inherited_one() {
+        let profile = std::env::temp_dir().join("profile-b");
+        for (provider, name) in [
+            (SubscriptionCliProvider::Claude, "CLAUDE_CONFIG_DIR"),
+            (SubscriptionCliProvider::Codex, "CODEX_HOME"),
+            (SubscriptionCliProvider::Gemini, "GEMINI_CLI_HOME"),
+        ] {
+            let parent = [("PATH", "/bin"), (name, "/inherited-profile")]
+                .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+            let scratch = Scratch::create(provider, None, Some(&profile)).expect("scratch");
+            let env = environment(provider, parent, Some(&profile), &scratch);
+            let values: Vec<&OsString> = env
+                .iter()
+                .filter(|(found, _)| found == name)
+                .map(|(_, value)| value)
+                .collect();
+            assert_eq!(values, [profile.as_os_str()], "{provider:?}");
+            if provider == SubscriptionCliProvider::Gemini {
+                assert_eq!(scratch.gemini_state, Some(profile.join(".gemini")));
+            }
+        }
+    }
+
+    #[test]
     fn working_directory_is_empty_and_everything_is_removed() {
         for provider in ALL {
-            let scratch = Scratch::create(provider, Some("m")).expect("scratch");
+            let scratch = Scratch::create(provider, Some("m"), None).expect("scratch");
             let work = scratch.work_dir();
             assert_eq!(fs::read_dir(&work).expect("read work dir").count(), 0);
             drop(scratch);
@@ -650,7 +698,8 @@ mod tests {
     #[test]
     fn gemini_transcripts_of_this_run_only_are_removed() {
         let state = TempDir::new().expect("gemini state dir");
-        let mut scratch = Scratch::create(SubscriptionCliProvider::Gemini, None).expect("scratch");
+        let mut scratch =
+            Scratch::create(SubscriptionCliProvider::Gemini, None, None).expect("scratch");
         scratch.gemini_state = Some(state.path().to_path_buf());
 
         let ours = state.path().join("tmp").join(&scratch.work_name);

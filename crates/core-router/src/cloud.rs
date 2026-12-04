@@ -28,6 +28,11 @@ pub struct CloudBackendInfo {
 pub trait CloudDispatcher: Send + Sync {
     fn info(&self) -> CloudBackendInfo;
 
+    /// Every model a turn may end up with, for telling cloud answers from local ones.
+    fn models(&self) -> Vec<String> {
+        vec![self.info().model]
+    }
+
     /// Cheap check that the backend is usable, made before the turn is persisted. Sees no prompt
     /// data, and must not spawn a process or touch the network.
     fn preflight(&self) -> RouterResult<()>;

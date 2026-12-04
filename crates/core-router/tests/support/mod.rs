@@ -10,9 +10,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use core_router::{
-    CloudDispatcher, LocalPriority, PreparedRequest, PromptMessage, ProviderStream, ResponseFormat,
-    RouterResult, StreamChunk, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
-    SubscriptionCliProvider, UsageMetrics,
+    BackendSwitch, CloudDispatcher, LocalPriority, PreparedRequest, PromptMessage, ProviderStream,
+    ResponseFormat, RouterResult, StreamChunk, SubscriptionCliCloudDispatcher,
+    SubscriptionCliConfig, SubscriptionCliProvider, UsageMetrics,
 };
 use core_types::{ChatRole, CloudCleared, DomainTag, PrivacyPolicy, TaintedContext, TrustTaint};
 use futures_util::StreamExt;
@@ -181,6 +181,8 @@ pub fn cleared(prompt: &str) -> CloudCleared<PreparedRequest> {
 pub struct Collected {
     pub deltas: Vec<String>,
     pub usage: Option<UsageMetrics>,
+    /// Failover notices, in order.
+    pub switches: Vec<BackendSwitch>,
     pub result: RouterResult<()>,
 }
 
@@ -196,10 +198,12 @@ impl Collected {
 pub async fn collect(mut stream: ProviderStream) -> Collected {
     let mut deltas = Vec::new();
     let mut usage = None;
+    let mut switches = Vec::new();
     let result = loop {
         match stream.next().await {
             Some(Ok(StreamChunk::TextDelta(text))) => deltas.push(text),
             Some(Ok(StreamChunk::Usage(metrics))) => usage = Some(metrics),
+            Some(Ok(StreamChunk::BackendSwitched(switch))) => switches.push(switch),
             Some(Ok(StreamChunk::Done)) => break Ok(()),
             Some(Ok(other)) => panic!("unexpected chunk {other:?}"),
             Some(Err(err)) => break Err(err),
@@ -210,6 +214,7 @@ pub async fn collect(mut stream: ProviderStream) -> Collected {
     Collected {
         deltas,
         usage,
+        switches,
         result,
     }
 }

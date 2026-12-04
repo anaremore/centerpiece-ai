@@ -5,21 +5,21 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3.5` Live Wiring & Dogfooding)
+## Active Now (`v0.3.5` Seamless Auth & Live Wiring)
 
-### Issue #9d — Multi-Account Subscription CLI Failover, Local Model Auto-Detection & Actionable Chat Errors (`crates/core-router`, `crates/core-api`, `crates/daemon`, `apps/web`)
-- **Risk Tier:** **A** (Outbound subscription CLI profile routing, env isolation, rate-limit failover — 2 fresh cross-provider reviewers, merges alone)
+### Issue #9c — Phase 1A Seamless Zero-Paste Auth, Outbound Push & Headless CLI (`crates/core-store`, `crates/core-api`, `crates/core-heartbeat`, `crates/daemon`, `apps/web`)
+- **Risk Tier:** **A** (Local browser session cookies, `#launch=` ticket exchange, `localhost` CSRF/cross-port isolation, `PushDispatcher` outbound sink — 2 fresh cross-provider reviewers, merges alone)
 - **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
-- **Scope:**
-  - Multi-profile `[[daemon.cloud_cli_profiles]]` (`provider`, optional `label`, optional `model`, optional `path`, optional `config_dir` mapped to `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `GEMINI_CLI_HOME`), safe failure classification (`rate_limited` / `not_authenticated` / `failed_turn`), and automatic failover to the next profile on `rate_limited`.
-  - Local model auto-detection via loopback Ollama `/api/tags` & OpenAI-compatible `/v1/models` (`GET /api/v1/models/local`, auto-selecting an installed model if `local_llm_model` is unset, warning in `check-config` if missing, and a clean local model selector in `Chat.tsx`).
-  - Stream `delta.reasoning` progress (`reasoning_delta` SSE event) so thinking models like `qwen3` show live thinking progress instead of looking frozen, plus actionable safe error messages (model not found in Ollama / CLI rate-limited / signed out).
+- **Scope (ADR-014 Phase 1A):**
+  - Dual-stack `127.0.0.1` + `[::1]` bind on default loopback with `302 -> http://localhost:<port>` on browser `GET /`.
+  - Zero-paste `#launch=<60s-single-use-ticket>` auto-open on interactive boot & `<daemon> open [--print-url]`, scrubbing `location.hash` and exchanging via `POST /api/v1/auth/claim-ticket` for a 30-day `HttpOnly; SameSite=Strict; Path=/api` cookie (`__<slug>_session_<port>`) guarded by `Sec-Fetch-Site: same-origin` + `Origin` + `X-CP-CSRF: 1` + `local_sessions` revocation table (removing raw bearer token storage in `localStorage`).
+  - Persist `<data_dir>/bootstrap.token` across restarts for CLI/scripts (`--rotate-token` to rotate) and add `<daemon> pair [--pin | --qr]` for headless SSH pairing.
+  - Wire optional `[daemon.push]` (`PushDispatcher` for redacted `ntfy` push) with atomic `PrivacyPolicy` sync across both `ModelRouter` and `PushDispatcher`.
 
 ---
 
 ## Up Next
 
-- **Issue #9c (Tier A — Phase 1A Seamless Auth, Outbound Push & Headless CLI — ADR-014):** Dual-stack `127.0.0.1` + `[::1]` bind with `302 -> http://localhost:<port>`, zero-paste `#launch=<60s-ticket>` auto-open (`<daemon> open`) + 30-day `HttpOnly; SameSite=Strict` cookie (`__<slug>_session_<port>`) + `X-CP-CSRF: 1` + `local_sessions` revocation table (replacing raw token in `localStorage`), persistent `<data_dir>/bootstrap.token` (`--rotate-token`), `centerpieced pair [--pin | --qr]`, and `[daemon.push]` (`PushDispatcher` with atomic `PrivacyPolicy` sync).
 - **Issue #9e (Tier A/B — Phase 1B `< 45s` First-Run Setup Wizard & 3-Layer Live Vault Config — ADR-014):** `GET /api/v1/setup/discovery` (Ollama/LM Studio/STT/TTS loopback probes + signed-in CLI profile folders), `POST /api/v1/setup/complete`, 3-layer config precedence (`config.toml` -> `SecretVaultStore` hot-reload -> auto-discovery), and Guided Connector Cards (SimpleFIN setup-token auto-claim, MCP `tools/list` effect toggles, Proton Bridge preset).
 - **Issue #11a (Tier B — Native Desktop Tray, Auto-Start, `Alt+Space` `<QuickChat />` Spotlight & `cpal` Push-to-Talk):** Tauri v2 `apps/desktop-agent` (`#![forbid(unsafe_code)]`, 1 warm hidden OS WebView `< 15ms` reveal, supervising `centerpieced serve --stop-on-stdin-close`, Start at Login, `#launch=` Control Plane link, Tauri IPC transport keeping zero-CORS `core-api`), compact `<QuickChat />` in `apps/web`, `POST /api/v1/audio/transcribe` (ephemeral RAM-only STT without polluting `raw_captures`), and open-on-press/drop-on-release `cpal` + `rtrb` 16 kHz PCM16 Push-to-Talk.
 - **Issue #11b (Tier B — Local Spoken TTS Replies & `< 5ms` Barge-In):** Pure-Rust loopback `LocalHttpTtsEngine` (`POST /v1/audio/speech` for `Kokoro-FastAPI`/`speaches`/`Piper`, zero C deps), `POST /api/v1/audio/speech`, `SentenceChunker` + `strip_markdown_for_speech`, and sentence-pipelined `rodio` playback with instant barge-in in `apps/desktop-agent`.
@@ -58,4 +58,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#6d** | `v0.3` | B | `9465ada` | Read-only async IMAP Mail Poller (`EXAMINE` + `BODY.PEEK`, `tokio-rustls` + loopback Proton Bridge opt-in, `Password`/`XOAuth2`, bounded `UID` windows & sparse-gap cursor advance) |
 | **#7b** | `v0.3` | B | `468d00f` | 2-Lane Voice Memo Ingest (`POST /api/v1/audio/memo` loopback + E2EE RPC, pure-Rust WAV/PCM/Ogg framing, `<=2 MiB`/`<=10 min` RAM-only `Zeroizing` decode, `429` admission cap & cancel-safe queue) |
 | **#9a** | `v0.3.5` | B | `316c93b` | Live pull-connector wiring (`caldav`/`simplefin`/`jmap`/`imap`, file-only secrets, same-host JMAP session guard, global slug uniqueness, `<3s` shutdown) + `/connectors/status`, idempotent `/insights/:id/acknowledge`, `/finance/transactions`, `/health/metrics` |
-| **#9b** | `v0.3.5` | B | *(merged)* | Zero-C `LocalHttpAsrEngine` (loopback-only RAM WAV to `/v1/audio/transcriptions`) + `[daemon.audio]` wiring + `approval_required` SSE & WAV upload in `Chat.tsx` (`91.75 kB` gzip JS) |
+| **#9b** | `v0.3.5` | B | `44bfce4` | Zero-C `LocalHttpAsrEngine` (loopback-only RAM WAV to `/v1/audio/transcriptions`) + `[daemon.audio]` wiring + `approval_required` SSE & WAV upload in `Chat.tsx` (`91.75 kB` gzip JS) |
+| **#9d** | `v0.3.5` | A | *(merged)* | Multi-account subscription CLI failover (`[[daemon.cloud_cli_profiles]]`, `cloud_failover` audit, cooldown preflight), fail-closed Ollama `remote_host` guard & `/api/v1/models/local` auto-detect/picker, `event: reasoning` stream (`92.53 kB` gzip JS) |

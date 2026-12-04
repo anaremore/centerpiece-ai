@@ -9,6 +9,7 @@
 pub mod cloud;
 pub mod config;
 pub mod error;
+pub mod local_models;
 pub mod prompt;
 pub mod providers;
 pub mod router;
@@ -19,22 +20,28 @@ pub use config::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     BackendCapabilities, CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalPriority,
     LocalProviderConfig, ResponseFormat, RouteTarget, RouterConfig, ToolDefinition,
+    MAX_LOCAL_MODEL_TAG_LEN,
 };
-pub use error::{RouterError, RouterResult};
+pub use error::{CliFailureKind, RouterError, RouterResult};
+pub use local_models::{
+    is_local_model_installed, list_local_models, local_models_client, pick_installed_local_model,
+    verify_local_model, LocalModelInfo, LOCAL_MODELS_TIMEOUT, MAX_LOCAL_MODELS_BODY_BYTES,
+};
 pub use prompt::{
     build_three_zone_prompt, default_static_system_prompt, sanitize_context_data,
     sanitize_user_message, BuildPromptParams, PreparedRequest, PromptMessage, RetrievedContext,
     MAX_LOCAL_TOOLS, TRAILING_GUARDRAIL_INSTRUCTION,
 };
 pub use providers::{
-    dispatch_cloud, dispatch_cloud_anthropic, dispatch_cloud_openai, dispatch_local,
+    dispatch_cloud, dispatch_cloud_anthropic, dispatch_cloud_openai, dispatch_local, BackendSwitch,
     ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics, MAX_SSE_LINE_BYTES,
 };
 pub use router::{
-    Clock, CompletedTurn, ModelRouter, RouteRequest, RoutedStream, RoutingDecision,
-    SelectedBackend, SystemClock,
+    Clock, CompletedTurn, LocalModelsReport, ModelRouter, RouteRequest, RoutedStream,
+    RoutingDecision, SelectedBackend, SystemClock,
 };
 pub use subscription_cli::{
-    SubscriptionCliCloudDispatcher, SubscriptionCliConfig, SubscriptionCliProvider,
-    MAX_CLI_PROMPT_BYTES, MAX_CLI_REPLY_BYTES,
+    FailoverCloudDispatcher, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
+    SubscriptionCliProvider, DEFAULT_RATE_LIMIT_COOLDOWN, MAX_CLI_PROFILES, MAX_CLI_PROMPT_BYTES,
+    MAX_CLI_REPLY_BYTES,
 };

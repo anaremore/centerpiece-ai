@@ -171,7 +171,6 @@ impl Daemon {
             Arc::new(router),
             Arc::clone(&devices),
             AccessPolicy::new(TOKEN, addr).expect("token"),
-            Some(CLOUD_MODEL.to_owned()),
         );
         if let Some(asr) = asr {
             let audio = AudioMemoService::new(
@@ -276,8 +275,9 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 28] = [
+const PRIVATE_ROUTES: [(Method, &str); 29] = [
     (Method::GET, "/api/v1/pulse"),
+    (Method::GET, "/api/v1/models/local"),
     (Method::GET, "/api/v1/threads"),
     (Method::POST, "/api/v1/threads"),
     (Method::GET, "/api/v1/threads/x/messages"),
@@ -973,7 +973,6 @@ async fn hanging_up_stops_the_model_and_keeps_the_partial_answer() {
         Arc::new(router),
         Arc::clone(&daemon.devices),
         AccessPolicy::new(TOKEN, addr).expect("token"),
-        None,
     );
     tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
 

@@ -345,13 +345,25 @@ pub fn validate_cloud_endpoint(base_url: &str) -> RouterResult<Url> {
     }
 }
 
+/// Longest local model name accepted anywhere.
+pub const MAX_LOCAL_MODEL_TAG_LEN: usize = 256;
+
 /// Rejects cloud-passthrough local model tags by splitting on `:`, `-`, `_`, `/`, and whitespace
 /// and rejecting any case-insensitive token segment equal to `"cloud"`.
+///
+/// Also requires 1 to [`MAX_LOCAL_MODEL_TAG_LEN`] bytes of printable, non-space ASCII (after
+/// trimming), so a name can carry no control, bidi or formatting characters into a request, a log
+/// or an audit record. Such a name is reported as `<invalid>`, never echoed.
 pub fn validate_local_model_tag(model: &str) -> RouterResult<()> {
     let trimmed = model.trim();
     if trimmed.is_empty() {
         return Err(RouterError::CloudPassthroughModelRejected {
             model: "<empty>".to_owned(),
+        });
+    }
+    if trimmed.len() > MAX_LOCAL_MODEL_TAG_LEN || !trimmed.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(RouterError::CloudPassthroughModelRejected {
+            model: "<invalid>".to_owned(),
         });
     }
 
@@ -437,6 +449,13 @@ mod tests {
         assert!(validate_local_model_tag("qwen3.5:9b").is_ok());
         assert!(validate_local_model_tag("gemma4:26b-a4b-q4_k_m").is_ok());
         assert!(validate_local_model_tag("llama3.3:70b-instruct").is_ok());
+        assert!(validate_local_model_tag("  qwen3:8b  ").is_ok());
+        assert!(validate_local_model_tag(&"m".repeat(MAX_LOCAL_MODEL_TAG_LEN)).is_ok());
+        assert!(validate_local_model_tag(&"m".repeat(MAX_LOCAL_MODEL_TAG_LEN + 1)).is_err());
+        assert!(matches!(
+            validate_local_model_tag("evil\u{202e}name"),
+            Err(RouterError::CloudPassthroughModelRejected { model }) if model == "<invalid>"
+        ));
 
         for bad in [
             "deepseek-v3.1:671b-cloud",
@@ -451,6 +470,12 @@ mod tests {
             "provider/cloud",
             "cloud",
             "  ",
+            "qwen3\u{202e}b8",
+            "qwen3\u{200b}:8b",
+            "qwen3 8b",
+            "qwen3:8b\nINJECTED",
+            "qwen\u{1b}[31m",
+            "qwén3:8b",
         ] {
             assert!(
                 validate_local_model_tag(bad).is_err(),

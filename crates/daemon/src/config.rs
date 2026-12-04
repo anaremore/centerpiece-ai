@@ -9,9 +9,11 @@ use anyhow::{bail, ensure, Context};
 use core_api::PairingConfig;
 use core_audio::{EnergyVad, LocalHttpAsrConfig, MAX_CAPTURE_TTL_DAYS};
 use core_router::{
+    is_local_model_installed, list_local_models, local_models_client, pick_installed_local_model,
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
-    CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalProviderConfig, RouterConfig,
-    SubscriptionCliCloudDispatcher, SubscriptionCliConfig, SubscriptionCliProvider,
+    CloudProviderConfig, CloudProviderKind, FailoverCloudDispatcher, LocalBackendKind,
+    LocalProviderConfig, RouterConfig, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
+    SubscriptionCliProvider,
 };
 use core_types::{env_var_name, AppConfig, DEFAULT_DOMAIN, SLUG};
 use serde::Deserialize;
@@ -39,6 +41,9 @@ pub struct Config {
     /// `None` means: make one up at every start.
     pub token: Option<Zeroizing<String>>,
     pub router: RouterConfig,
+    /// Whether `local_llm_model` is in the file. If not, a missing default may be replaced by an
+    /// installed model at start ([`check_local_model`]).
+    pub local_model_explicit: bool,
     pub cloud_cli: CloudCli,
     pub integrations: Integrations,
     /// Local speech-to-text for voice memos. `None` leaves them off (`503 audio_unavailable`).
@@ -62,6 +67,43 @@ pub enum CloudCli {
     Fixed(Box<SubscriptionCliCloudDispatcher>),
     /// Use the first one that is installed, or else `[daemon.cloud]`.
     Auto,
+    /// `[[daemon.cloud_cli_profiles]]`: several accounts, tried in order when one reaches a usage
+    /// limit. Used even if none seems installed, like `Fixed`.
+    Profiles(Vec<SubscriptionCliCloudDispatcher>),
+}
+
+/// A subscription CLI named in a profile. `auto` makes no sense there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliProviderName {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+impl From<CliProviderName> for SubscriptionCliProvider {
+    fn from(name: CliProviderName) -> Self {
+        match name {
+            CliProviderName::Claude => Self::Claude,
+            CliProviderName::Codex => Self::Codex,
+            CliProviderName::Gemini => Self::Gemini,
+        }
+    }
+}
+
+/// One `[[daemon.cloud_cli_profiles]]` entry: a signed-in account of a subscription CLI.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudCliProfileSection {
+    pub provider: CliProviderName,
+    /// Name in logs and `check-config`. Defaults to `<provider>-<position>`.
+    pub label: Option<String>,
+    pub model: Option<String>,
+    /// Name or absolute path of the CLI, if it is not found otherwise.
+    pub path: Option<PathBuf>,
+    /// Absolute path of this account's own CLI directory, passed as `CLAUDE_CONFIG_DIR`,
+    /// `CODEX_HOME` or `GEMINI_CLI_HOME`. Without it the CLI's usual sign-in is used.
+    pub config_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -90,6 +132,8 @@ pub struct DaemonSection {
     pub cloud_cli_model: Option<String>,
     /// Name or absolute path of the CLI, if it is not found otherwise.
     pub cloud_cli_path: Option<PathBuf>,
+    /// Several CLI accounts in failover order. Cannot be combined with `cloud_cli_provider`.
+    pub cloud_cli_profiles: Vec<CloudCliProfileSection>,
     /// How often to look for due jobs and to check the heartbeat rules.
     pub tick_secs: u64,
     pub drop_folder_scan_secs: u64,
@@ -116,6 +160,7 @@ impl Default for DaemonSection {
             cloud_cli_provider: None,
             cloud_cli_model: None,
             cloud_cli_path: None,
+            cloud_cli_profiles: Vec::new(),
             tick_secs: 30,
             drop_folder_scan_secs: 300,
             webhooks: Vec::new(),
@@ -227,6 +272,7 @@ impl Config {
         env: impl Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
         let mut table: Table = text.parse()?;
+        let local_model_explicit = table.contains_key("local_llm_model");
         let daemon = table
             .remove("daemon")
             .unwrap_or_else(|| Value::Table(Table::new()));
@@ -311,6 +357,7 @@ impl Config {
             data_dir,
             token,
             router,
+            local_model_explicit,
             cloud_cli,
             integrations,
             audio,
@@ -343,6 +390,16 @@ impl Config {
 }
 
 fn cloud_cli(daemon: &DaemonSection) -> anyhow::Result<CloudCli> {
+    if !daemon.cloud_cli_profiles.is_empty() {
+        ensure!(
+            daemon.cloud_cli_provider.is_none()
+                && daemon.cloud_cli_model.is_none()
+                && daemon.cloud_cli_path.is_none(),
+            "use either cloud_cli_profiles or cloud_cli_provider/cloud_cli_model/cloud_cli_path, \
+             not both"
+        );
+        return cloud_cli_profiles(&daemon.cloud_cli_profiles).map(CloudCli::Profiles);
+    }
     let provider = match daemon.cloud_cli_provider {
         Some(CloudCliChoice::Claude) => SubscriptionCliProvider::Claude,
         Some(CloudCliChoice::Codex) => SubscriptionCliProvider::Codex,
@@ -366,6 +423,80 @@ fn cloud_cli(daemon: &DaemonSection) -> anyhow::Result<CloudCli> {
     }
     let dispatcher = SubscriptionCliCloudDispatcher::new(config)?;
     Ok(CloudCli::Fixed(Box::new(dispatcher)))
+}
+
+fn cloud_cli_profiles(
+    sections: &[CloudCliProfileSection],
+) -> anyhow::Result<Vec<SubscriptionCliCloudDispatcher>> {
+    let mut labels = std::collections::BTreeSet::new();
+    let mut profiles = Vec::new();
+    for (index, section) in sections.iter().enumerate() {
+        let provider = SubscriptionCliProvider::from(section.provider);
+        let label = section
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("{}-{}", provider.default_executable(), index + 1));
+        let mut config = SubscriptionCliConfig::new(provider).with_label(&label);
+        if let Some(model) = &section.model {
+            config = config.with_model(model);
+        }
+        if let Some(path) = &section.path {
+            config = config.with_executable(path);
+        }
+        if let Some(dir) = &section.config_dir {
+            config = config.with_config_dir(dir);
+        }
+        let profile = SubscriptionCliCloudDispatcher::new(config)
+            .with_context(|| format!("in cloud_cli_profiles entry {}", index + 1))?;
+        ensure!(
+            labels.insert(label.clone()),
+            "cloud_cli_profiles label {label:?} is used twice"
+        );
+        profiles.push(profile);
+    }
+    // Checks the count the same way the daemon will build it.
+    FailoverCloudDispatcher::new(profiles.clone())?;
+    Ok(profiles)
+}
+
+/// What the local server says about the configured local model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalModelCheck {
+    /// The server did not answer, or not usefully. Nothing is changed and nothing fails.
+    Unreachable,
+    Installed,
+    /// Not installed and not chosen in the file: `picked` is used instead.
+    Replaced {
+        picked: String,
+    },
+    /// Not installed, and either chosen in the file or nothing suitable is installed.
+    Missing {
+        installed: Vec<String>,
+    },
+}
+
+/// Asks the local server (loopback only, 3 s) whether `local.model` is installed.
+pub async fn check_local_model(local: &LocalProviderConfig, explicit: bool) -> LocalModelCheck {
+    let Ok(client) = local_models_client() else {
+        return LocalModelCheck::Unreachable;
+    };
+    let Ok(installed) = list_local_models(&client, local).await else {
+        return LocalModelCheck::Unreachable;
+    };
+    if installed.is_empty() {
+        return LocalModelCheck::Missing {
+            installed: Vec::new(),
+        };
+    }
+    if is_local_model_installed(&installed, &local.model) {
+        return LocalModelCheck::Installed;
+    }
+    match pick_installed_local_model(&installed, &local.model) {
+        Some(picked) if !explicit => LocalModelCheck::Replaced { picked },
+        _ => LocalModelCheck::Missing {
+            installed: installed.into_iter().map(|info| info.name).collect(),
+        },
+    }
 }
 
 fn cloud_provider(
@@ -467,6 +598,144 @@ mod tests {
         ] {
             assert!(parse(&format!("[daemon]\n{text}")).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn several_cli_accounts_can_be_configured_in_failover_order() {
+        let dir = std::env::temp_dir().join("claude-work");
+        let text = format!(
+            "[daemon]\n\
+             [[daemon.cloud_cli_profiles]]\nprovider = \"claude\"\nlabel = \"personal\"\n\
+             [[daemon.cloud_cli_profiles]]\nprovider = \"claude\"\nlabel = \"work\"\nconfig_dir = {:?}\n\
+             [[daemon.cloud_cli_profiles]]\nprovider = \"codex\"\nmodel = \"gpt-5.5\"\n",
+            dir.display().to_string()
+        );
+        let config = parse(&text).expect("profiles");
+        let CloudCli::Profiles(profiles) = &config.cloud_cli else {
+            panic!("expected profiles");
+        };
+        let labels: Vec<&str> = profiles.iter().map(|p| p.label()).collect();
+        assert_eq!(labels, ["personal", "work", "codex-3"]);
+
+        let profile = |extra: &str| {
+            format!("[daemon]\n[[daemon.cloud_cli_profiles]]\nprovider = \"claude\"\n{extra}")
+        };
+        for (text, why) in [
+            (
+                format!(
+                    "[daemon]\ncloud_cli_provider = \"claude\"\n{}",
+                    &profile("")[9..]
+                ),
+                "both ways at once",
+            ),
+            (
+                format!(
+                    "[daemon]\ncloud_cli_model = \"opus\"\n{}",
+                    &profile("")[9..]
+                ),
+                "legacy model with profiles",
+            ),
+            (
+                profile("config_dir = \"relative/dir\""),
+                "relative config_dir",
+            ),
+            (profile("model = \"--yolo\""), "flag-like model"),
+            (profile("token = \"x\""), "unknown key"),
+            (profile("label = \"a\\nb\""), "control character in label"),
+            (
+                "[daemon]\n[[daemon.cloud_cli_profiles]]\nprovider = \"auto\"".to_owned(),
+                "auto is not a profile",
+            ),
+            (
+                format!(
+                    "{}{}",
+                    profile("label = \"x\"\n"),
+                    &profile("label = \"x\"")[9..]
+                ),
+                "duplicate label",
+            ),
+            (
+                (0..9).fold("[daemon]\n".to_owned(), |text, _| {
+                    text + "[[daemon.cloud_cli_profiles]]\nprovider = \"gemini\"\n"
+                }),
+                "too many profiles",
+            ),
+        ] {
+            assert!(parse(&text).is_err(), "{why}: {text}");
+        }
+        // The single-CLI settings are unchanged.
+        assert!(matches!(
+            parse("[daemon]\ncloud_cli_provider = \"codex\"")
+                .expect("legacy")
+                .cloud_cli,
+            CloudCli::Fixed(_)
+        ));
+    }
+
+    #[test]
+    fn only_a_local_model_named_in_the_file_counts_as_chosen() {
+        assert!(!parse("").expect("default").local_model_explicit);
+        let config = parse("local_llm_model = \"qwen2.5:14b\"").expect("named");
+        assert!(config.local_model_explicit);
+    }
+
+    #[tokio::test]
+    async fn a_missing_default_local_model_is_replaced_only_if_the_file_names_none() {
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new().route(
+            "/api/tags",
+            get(|| async {
+                Json(serde_json::json!({"models": [
+                    {"name": "gpt-oss:120b-cloud"},
+                    {"name": "qwen3:8b"},
+                    {"name": "llama3.2:3b"},
+                ]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let local = |model: &str| LocalProviderConfig {
+            backend: LocalBackendKind::Ollama,
+            base_url: url.clone(),
+            model: model.to_owned(),
+            ..LocalProviderConfig::default()
+        };
+
+        assert_eq!(
+            check_local_model(&local("qwen2.5:14b"), false).await,
+            LocalModelCheck::Replaced {
+                picked: "qwen3:8b".to_owned()
+            }
+        );
+        assert_eq!(
+            check_local_model(&local("qwen2.5:14b"), true).await,
+            LocalModelCheck::Missing {
+                installed: vec!["qwen3:8b".to_owned(), "llama3.2:3b".to_owned()]
+            }
+        );
+        assert_eq!(
+            check_local_model(&local("llama3.2:3b"), false).await,
+            LocalModelCheck::Installed
+        );
+
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            format!("http://{}", listener.local_addr().expect("addr"))
+        };
+        let offline = LocalProviderConfig {
+            base_url: closed,
+            ..local("qwen2.5:14b")
+        };
+        assert_eq!(
+            check_local_model(&offline, false).await,
+            LocalModelCheck::Unreachable
+        );
     }
 
     #[test]

@@ -215,7 +215,6 @@ impl Daemon {
             Arc::new(router),
             Arc::new(devices.expect("devices")),
             AccessPolicy::new(TOKEN, addr).expect("token"),
-            Some("cloud-model".to_owned()),
         )
         .with_webhooks(webhooks);
         let home = Server::default();

@@ -103,6 +103,23 @@ fn main() {
                 .expect("write stderr");
             exit(3);
         }
+        "rate-limited" => {
+            // Each CLI's own way of reporting an exhausted subscription, before any text.
+            start(&provider);
+            match provider.as_str() {
+                "claude" => emit(
+                    r#"{"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached|1767225600"}"#,
+                ),
+                "codex" => emit(
+                    r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Try again later."}}"#,
+                ),
+                _ => {
+                    eprintln!("[API Error: 429 RESOURCE_EXHAUSTED: Quota exceeded]");
+                    exit(1);
+                }
+            }
+            exit(1);
+        }
         "not-signed-in" => {
             eprintln!("Please sign in first");
             exit(41);
