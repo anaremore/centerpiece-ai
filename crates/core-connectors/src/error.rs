@@ -25,6 +25,10 @@ pub enum ConnectorError {
     SymlinkEscape(PathBuf),
     #[error("failed to parse ingest payload: {0}")]
     ParseError(String),
+    #[error("HTTP connector error: {0}")]
+    Http(String),
+    #[error("HTTP request timed out")]
+    Timeout,
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("store error: {0}")]
