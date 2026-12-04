@@ -1,0 +1,16 @@
+fn main() {
+    tauri_build::try_build(
+        tauri_build::Attributes::new().app_manifest(
+            tauri_build::AppManifest::new().commands(&[
+                "api_request",
+                "api_chat_stream",
+                "api_chat_cancel",
+                "ptt_start",
+                "ptt_stop",
+                "hide_quick_chat",
+                "open_control_plane",
+            ]),
+        ),
+    )
+    .expect("failed to run tauri-build");
+}

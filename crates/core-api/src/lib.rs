@@ -82,8 +82,10 @@ use session::LaunchTickets;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 /// Largest accepted voice memo upload.
 pub use core_audio::MAX_AUDIO_MEMO_BYTES;
-/// Path of the voice memo route, the only one that takes a body larger than 256 KiB.
+/// Path of the voice memo route (up to [`MAX_AUDIO_MEMO_BYTES`]).
 pub const AUDIO_MEMO_PATH: &str = "/api/v1/audio/memo";
+/// Path of the ephemeral voice transcription route (up to [`MAX_AUDIO_MEMO_BYTES`]).
+pub const AUDIO_TRANSCRIBE_PATH: &str = "/api/v1/audio/transcribe";
 /// Largest accepted webhook delivery. Health exports are big.
 const MAX_INGEST_BYTES: usize = DEFAULT_MAX_PAYLOAD_BYTES;
 /// Without a chat message for this long, the machine counts as idle.
@@ -329,10 +331,14 @@ fn user_routes() -> Router<AppState> {
         )
         .route("/privacy/policy", get(records::get_policy))
         .route("/privacy/strict-local", post(records::tighten_policy))
-        // The one route with a larger body: its limit replaces the general one set further out.
+        // The audio upload routes take a larger body: their limit replaces the general one set further out.
         .route(
             "/audio/memo",
             post(audio::memo).layer(DefaultBodyLimit::max(MAX_AUDIO_MEMO_BYTES)),
+        )
+        .route(
+            "/audio/transcribe",
+            post(audio::transcribe).layer(DefaultBodyLimit::max(MAX_AUDIO_MEMO_BYTES)),
         )
         .route("/approvals", get(approvals::list))
         .route("/approvals/:id/decide", post(approvals::decide))

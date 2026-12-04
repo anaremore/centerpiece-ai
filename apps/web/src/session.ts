@@ -113,8 +113,13 @@ export async function signOut() {
   }
 }
 
-/** Runs once at start: a launch ticket first, then an earlier token, then an existing cookie. */
+/** Runs once at start: in Tauri the Rust backend authenticates over loopback; in browsers check
+ * a launch ticket first, then an earlier token, then an existing cookie. */
 async function start() {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    markSignedIn();
+    return;
+  }
   try {
     if (launchTicket && (await post("claim-ticket", { ticket: launchTicket })).ok) {
       markSignedIn();

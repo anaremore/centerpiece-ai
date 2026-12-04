@@ -32,9 +32,9 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use core_audio::{
-    builtin_decoder, AsrEngine, AudioError, AudioMemoFormat, AudioPipeline, AudioPipelineConfig,
-    AudioResult, AudioSource, MemoIngestSummary, OpusDecoderFactory, VadEngine,
-    MAX_AUDIO_MEMO_BYTES,
+    builtin_decoder, transcribe_memo_ephemeral, AsrEngine, AudioError, AudioMemoFormat,
+    AudioPipeline, AudioPipelineConfig, AudioResult, AudioSource, EphemeralTranscriptSummary,
+    MemoIngestSummary, OpusDecoderFactory, VadEngine, MAX_AUDIO_MEMO_BYTES,
 };
 use core_store::{AuditStore, RawCaptureStore};
 use core_types::DomainTag;
@@ -64,6 +64,13 @@ trait MemoTranscriber: Send + Sync {
         source: AudioSource,
         received_at: DateTime<Utc>,
     ) -> AudioResult<MemoIngestSummary>;
+
+    fn transcribe_ephemeral(
+        &self,
+        format: AudioMemoFormat,
+        memo: &[u8],
+        received_at: DateTime<Utc>,
+    ) -> AudioResult<EphemeralTranscriptSummary>;
 }
 
 struct PipelineTranscriber<V, A> {
@@ -99,6 +106,23 @@ where
         pipeline
             .ingest_memo(decoder.as_ref(), memo, source, received_at)
             .await
+    }
+
+    fn transcribe_ephemeral(
+        &self,
+        format: AudioMemoFormat,
+        memo: &[u8],
+        received_at: DateTime<Utc>,
+    ) -> AudioResult<EphemeralTranscriptSummary> {
+        let decoder = builtin_decoder(format, self.opus.clone());
+        transcribe_memo_ephemeral(
+            &self.config.segmenter,
+            self.vad.clone(),
+            self.asr.as_ref(),
+            decoder.as_ref(),
+            memo,
+            received_at,
+        )
     }
 }
 
@@ -267,13 +291,28 @@ fn take_body(body: Bytes) -> Zeroizing<Vec<u8>> {
 
 /// Checks everything that needs no body first, so refused uploads are never buffered.
 pub async fn memo(State(state): State<AppState>, actor: Actor, request: Request) -> Response {
-    match receive(state, actor, request).await {
+    match receive(state, actor, request, false).await {
         Ok(response) => response,
         Err(err) => err.into_response(),
     }
 }
 
-async fn receive(state: AppState, actor: Actor, request: Request) -> Result<Response, ApiError> {
+/// Ephemeral voice transcription (`POST /api/v1/audio/transcribe`): runs the same RAM-only
+/// segmenter, ASR engine, and deterministic tidying as [`memo`] **without** writing to
+/// `raw_captures`, returning `{ text, duration_ms, segments }`.
+pub async fn transcribe(State(state): State<AppState>, actor: Actor, request: Request) -> Response {
+    match receive(state, actor, request, true).await {
+        Ok(response) => response,
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn receive(
+    state: AppState,
+    actor: Actor,
+    request: Request,
+    ephemeral: bool,
+) -> Result<Response, ApiError> {
     let Some(service) = state.audio_service() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -332,13 +371,60 @@ async fn receive(state: AppState, actor: Actor, request: Request) -> Result<Resp
         .map_err(|_| ApiError::internal("memo queue closed"))?;
 
     // Once transcription starts it runs to its end even if the client hangs up, so the audit log
-    // matches what was stored.
+    // matches what was processed or stored.
     to_completion(async move {
         let _admitted = admitted;
         let _turn = turn;
         let bytes = memo.len();
         let received_at = Utc::now();
         let transcriber = Arc::clone(&service.transcriber);
+        let trust = source.trust_taint();
+
+        if ephemeral {
+            let result = tokio::task::spawn_blocking(move || {
+                let result = transcriber.transcribe_ephemeral(format, &memo, received_at);
+                drop(memo);
+                result
+            })
+            .await
+            .map_err(|_| ApiError::internal("audio transcription panicked"))?;
+
+            let (outcome, detail) = match &result {
+                Ok(summary) => (
+                    "transcribed",
+                    json!({
+                        "format": format.as_str(),
+                        "source": source.as_str(),
+                        "bytes": bytes,
+                        "duration_ms": summary.decoded_duration_ms,
+                        "segments": summary.segments_transcribed,
+                        "asr_errors": summary.asr_errors,
+                    }),
+                ),
+                Err(err) => (
+                    "rejected",
+                    json!({
+                        "format": format.as_str(),
+                        "source": source.as_str(),
+                        "bytes": bytes,
+                        "error": error_kind(err),
+                    }),
+                ),
+            };
+            let mut event = audit_event(actor, "audio_transcribe", outcome, detail);
+            event.domains.insert(DomainTag::Audio);
+            event.trust = trust;
+            state.store.append_audit_event(&event).await?;
+
+            let summary = result.map_err(|err| memo_error(&err))?;
+            return Ok(Json(json!({
+                "text": summary.transcripts.join("\n"),
+                "duration_ms": summary.decoded_duration_ms,
+                "segments": summary.segments_transcribed,
+            }))
+            .into_response());
+        }
+
         let handle = tokio::runtime::Handle::current();
         // ASR is CPU-bound and may block for seconds per segment, so it runs off the async workers.
         let result = tokio::task::spawn_blocking(move || {
@@ -350,7 +436,6 @@ async fn receive(state: AppState, actor: Actor, request: Request) -> Result<Resp
         .await
         .map_err(|_| ApiError::internal("memo transcription panicked"))?;
 
-        let trust = source.trust_taint();
         let (outcome, detail) = match &result {
             Ok(summary) => (
                 "ingested",

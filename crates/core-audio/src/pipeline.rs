@@ -12,7 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::buffer::{samples_to_duration_ms, HARD_MAX_SEGMENT_MS, TARGET_SAMPLE_RATE_HZ};
 use crate::error::{AudioError, AudioResult};
-use crate::memo::{AudioMemoDecoder, MemoIngestSummary};
+use crate::memo::{AudioMemoDecoder, AudioMemoFormat, MemoIngestSummary};
 use crate::segmenter::{AudioSegment, PauseCutSegmenter, SegmenterConfig};
 use crate::tidy::tidy_transcript;
 use crate::traits::{AsrEngine, VadEngine};
@@ -653,6 +653,87 @@ pub struct IngestStats {
     pub utterances_staged: usize,
     pub utterances_deduplicated: usize,
     pub captures_persisted: usize,
+}
+
+/// Summary returned by [`transcribe_memo_ephemeral`]: decoded duration, segment count, and
+/// tidied transcripts without writing to `raw_captures`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EphemeralTranscriptSummary {
+    pub format: AudioMemoFormat,
+    pub decoded_duration_ms: u64,
+    pub segments_transcribed: usize,
+    pub asr_errors: usize,
+    pub transcripts: Vec<String>,
+}
+
+/// Decodes an uploaded audio clip in RAM and transcribes it through [`PauseCutSegmenter`],
+/// [`AsrEngine`], and [`tidy_transcript`] **without** persisting anything to `raw_captures`.
+///
+/// Used by `POST /api/v1/audio/transcribe` (Quick-Chat Push-to-Talk) so interactive voice queries
+/// never clutter ephemeral memory staging. Every decoded chunk and segment buffer is dropped and
+/// zeroized immediately after transcription.
+pub fn transcribe_memo_ephemeral<V: VadEngine, A: AsrEngine>(
+    segmenter_config: &SegmenterConfig,
+    mut vad: V,
+    asr: &A,
+    decoder: &dyn AudioMemoDecoder,
+    memo: &[u8],
+    started_at: DateTime<Utc>,
+) -> AudioResult<EphemeralTranscriptSummary> {
+    segmenter_config.validate()?;
+    vad.reset();
+    let mut reader = decoder.open(memo)?;
+    let mut segmenter = PauseCutSegmenter::new(segmenter_config.clone(), vad)?;
+
+    let mut decoded_samples = 0_usize;
+    let mut segments_transcribed = 0_usize;
+    let mut asr_errors = 0_usize;
+    let mut transcripts = Vec::new();
+
+    let mut transcribe_segment = |segment: AudioSegment| {
+        let duration_ms = segment.duration_ms();
+        let transcript_res = asr.transcribe(segment.buffer.as_f32_slice());
+        drop(segment.buffer);
+        match transcript_res {
+            Ok(transcript) => {
+                segments_transcribed += 1;
+                if let Some(clean_text) = tidy_transcript(&transcript.text) {
+                    transcripts.push(clean_text);
+                }
+            }
+            Err(err) => {
+                asr_errors += 1;
+                warn!(
+                    duration_ms,
+                    error = %err,
+                    "ephemeral ASR transcription failed for segment; isolating error"
+                );
+            }
+        }
+    };
+
+    while let Some(chunk) = reader.next_chunk()? {
+        let offset_ms = samples_to_duration_ms(decoded_samples, TARGET_SAMPLE_RATE_HZ);
+        let at = started_at + Duration::milliseconds(offset_ms as i64);
+        decoded_samples += chunk.len();
+        let segments = segmenter.push_pcm(chunk.as_f32_slice(), at)?;
+        drop(chunk);
+        for segment in segments {
+            transcribe_segment(segment);
+        }
+    }
+
+    if let Some(segment) = segmenter.flush() {
+        transcribe_segment(segment);
+    }
+
+    Ok(EphemeralTranscriptSummary {
+        format: decoder.format(),
+        decoded_duration_ms: samples_to_duration_ms(decoded_samples, TARGET_SAMPLE_RATE_HZ),
+        segments_transcribed,
+        asr_errors,
+        transcripts,
+    })
 }
 
 /// End-to-end local CPU ONNX speech-to-text pipeline (`ADR-006` + `ADR-009`).

@@ -1,4 +1,5 @@
 import { CSRF_HEADERS, currentEpoch, markSignedOut } from "./session";
+import { type TauriChannelInternals, streamTauriChat } from "./tauriChannel";
 
 export const DOMAINS = [
   "audio",
@@ -377,32 +378,195 @@ export class ApiError extends Error {
   }
 }
 
-/** The session travels as an `HttpOnly` cookie; the custom header proves the request is this page's. */
-async function rawSend(method: string, path: string, body?: unknown, signal?: AbortSignal) {
-  const sentAt = currentEpoch();
-  const headers = new Headers(CSRF_HEADERS);
-  if (body !== undefined) headers.set("content-type", "application/json");
-  let response: Response;
-  try {
-    response = await fetch(`/api/v1${path}`, {
-      method,
-      headers,
-      credentials: "same-origin",
-      body: body === undefined ? undefined : JSON.stringify(body),
+export interface EphemeralTranscript {
+  text: string;
+  duration_ms: number;
+  segments: number;
+}
+
+export interface TransportResponse {
+  status: number;
+  ok: boolean;
+  json<T = unknown>(): Promise<T>;
+}
+
+export interface ApiTransport {
+  request(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<TransportResponse>;
+  streamChat(request: ChatRequest, signal: AbortSignal): AsyncGenerator<ChatEvent>;
+  pttStart?(): Promise<void>;
+  pttStop?(): Promise<EphemeralTranscript>;
+  hideQuickChat?(): Promise<void>;
+  openControlPlane?(): Promise<void>;
+}
+
+/** True when running inside the native Tauri desktop companion WebView. */
+export function isTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function tauri(): TauriChannelInternals {
+  return (window as unknown as { __TAURI_INTERNALS__: TauriChannelInternals }).__TAURI_INTERNALS__;
+}
+
+/** Default browser transport: same-origin fetch with `HttpOnly` session cookie + `X-CP-CSRF`. */
+const fetchTransport: ApiTransport = {
+  async request(method, path, body, signal) {
+    const sentAt = currentEpoch();
+    const headers = new Headers(CSRF_HEADERS);
+    if (body !== undefined) headers.set("content-type", "application/json");
+    let response: Response;
+    try {
+      response = await fetch(`/api/v1${path}`, {
+        method,
+        headers,
+        credentials: "same-origin",
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal,
+      });
+    } catch (cause) {
+      if (signal?.aborted) throw cause;
+      throw new ApiError("unreachable", "The daemon is not answering. Check that it is running.");
+    }
+    if (response.status === 401) markSignedOut(true, sentAt);
+    return response;
+  },
+
+  async *streamChat(request, signal) {
+    const response = await fetchTransport.request("POST", "/chat", request, signal);
+    if (!response.ok) {
+      const error = await response.json<{ error?: { code?: string; message?: string } }>().then(
+        (payload) => payload?.error,
+        () => undefined,
+      );
+      throw new ApiError(
+        error?.code ?? "http",
+        error?.message ?? `The daemon answered with status ${response.status}.`,
+      );
+    }
+    const body = (response as Response).body;
+    if (!body) return;
+    let buffer = "";
+    for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
+      buffer += chunk;
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        const event = parseEvent(block);
+        if (event) yield event;
+      }
+    }
+  },
+};
+
+interface TauriApiResponse {
+  status: number;
+  body: string;
+}
+
+/** Native Tauri desktop transport: routes loopback API calls through Rust `reqwest` with zero CORS. */
+const tauriTransport: ApiTransport = {
+  async request(method, path, body) {
+    let result: TauriApiResponse;
+    try {
+      result = await tauri().invoke<TauriApiResponse>("api_request", {
+        method,
+        path,
+        body: body === undefined ? null : body,
+      });
+    } catch (cause) {
+      const message =
+        typeof cause === "string"
+          ? cause
+          : cause instanceof Error
+            ? cause.message
+            : "The daemon is not answering. Check that it is running.";
+      throw new ApiError("unreachable", message);
+    }
+    return {
+      status: result.status,
+      ok: result.status >= 200 && result.status < 300,
+      async json<T = unknown>(): Promise<T> {
+        return JSON.parse(result.body) as T;
+      },
+    };
+  },
+
+  async *streamChat(request, signal) {
+    yield* streamTauriChat<ChatRequest, ChatEvent>(
+      tauri(),
+      request,
       signal,
-    });
-  } catch (cause) {
-    if (signal?.aborted) throw cause;
-    throw new ApiError("unreachable", "The daemon is not answering. Check that it is running.");
-  }
-  if (response.status === 401) markSignedOut(true, sentAt);
-  return response;
+      (code, message) => new ApiError(code, message),
+    );
+  },
+
+  pttStart: () => tauri().invoke<void>("ptt_start"),
+  pttStop: () => tauri().invoke<EphemeralTranscript>("ptt_stop"),
+  hideQuickChat: () => tauri().invoke<void>("hide_quick_chat"),
+  openControlPlane: () => tauri().invoke<void>("open_control_plane"),
+};
+
+let activeTransport: ApiTransport = isTauri() ? tauriTransport : fetchTransport;
+
+export function setApiTransport(next: ApiTransport) {
+  activeTransport = next;
+}
+
+export const desktop = {
+  get isDesktop(): boolean {
+    return isTauri();
+  },
+  pttStart: async (): Promise<void> => {
+    if (!activeTransport.pttStart) {
+      throw new ApiError("unsupported", "Push-to-Talk requires the desktop companion.");
+    }
+    try {
+      await activeTransport.pttStart();
+    } catch (cause) {
+      throw new ApiError(
+        "ptt_error",
+        typeof cause === "string" ? cause : cause instanceof Error ? cause.message : "Mic error.",
+      );
+    }
+  },
+  pttStop: async (): Promise<EphemeralTranscript> => {
+    if (!activeTransport.pttStop) {
+      throw new ApiError("unsupported", "Push-to-Talk requires the desktop companion.");
+    }
+    try {
+      return await activeTransport.pttStop();
+    } catch (cause) {
+      const msg =
+        typeof cause === "string"
+          ? cause
+          : cause instanceof Error
+            ? cause.message
+            : "Transcription failed.";
+      const code = msg.includes("audio_unavailable") ? "audio_unavailable" : "ptt_error";
+      throw new ApiError(code, msg);
+    }
+  },
+  hideQuickChat: async (): Promise<void> => {
+    await activeTransport.hideQuickChat?.();
+  },
+  openControlPlane: async (): Promise<void> => {
+    await activeTransport.openControlPlane?.();
+  },
+};
+
+async function rawSend(method: string, path: string, body?: unknown, signal?: AbortSignal) {
+  return activeTransport.request(method, path, body, signal);
 }
 
 async function send(method: string, path: string, body?: unknown, signal?: AbortSignal) {
   const response = await rawSend(method, path, body, signal);
   if (!response.ok) {
-    const error = await response.json().then(
+    const error = await response.json<{ error?: { code?: string; message?: string } }>().then(
       (payload) => payload?.error,
       () => undefined,
     );
@@ -424,10 +588,18 @@ async function executeApproval(
     const data = (await response.json()) as Omit<ApprovalExecuted, "kind">;
     return { kind: "executed", ...data };
   }
-  const payload = await response.json().then(
-    (data) => data,
-    () => undefined,
-  );
+  const payload = await response
+    .json<{
+      error?: { code?: string; message?: string };
+      consent_token?: string;
+      expires_at?: string;
+      domains?: Domain[];
+      trust?: Trust;
+    }>()
+    .then(
+      (data) => data,
+      () => undefined,
+    );
   if (
     response.status === 409 &&
     payload?.error?.code === "consent_required" &&
@@ -437,7 +609,7 @@ async function executeApproval(
       kind: "consent_required",
       message: payload.error.message ?? "This call sends data to a cloud service.",
       consent_token: payload.consent_token,
-      expires_at: payload.expires_at,
+      expires_at: payload.expires_at ?? "",
       domains: Array.isArray(payload.domains) ? payload.domains : [],
       trust: payload.trust ?? "untrusted_external",
     };
@@ -568,18 +740,7 @@ export async function* streamChat(
   request: ChatRequest,
   signal: AbortSignal,
 ): AsyncGenerator<ChatEvent> {
-  const response = await send("POST", "/chat", request, signal);
-  if (!response.body) return;
-  let buffer = "";
-  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
-    buffer += chunk;
-    const blocks = buffer.split("\n\n");
-    buffer = blocks.pop() ?? "";
-    for (const block of blocks) {
-      const event = parseEvent(block);
-      if (event) yield event;
-    }
-  }
+  yield* activeTransport.streamChat(request, signal);
 }
 
 function parseEvent(block: string): ChatEvent | null {

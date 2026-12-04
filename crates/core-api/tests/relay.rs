@@ -1496,3 +1496,78 @@ async fn cancelled_memos_are_dropped_before_transcription_and_admission_is_bound
         .count();
     assert_eq!(memos, 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ephemeral_audio_transcribe_works_over_remote_rpc_and_shares_admission_cap() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let asr = Arc::new(GatedAsr::default());
+    let (daemon, _dir, audio) = Daemon::start_with_asr(&relay.ws_url(), Arc::clone(&asr)).await;
+    let (_, mut remote) = daemon.pair().await;
+    let device = daemon.device_id().await;
+    let clip = wav_memo(2.0);
+    let transcribe_head = RequestHead {
+        method: "POST".to_owned(),
+        path: core_api::AUDIO_TRANSCRIBE_PATH.to_owned(),
+        content_type: Some("audio/wav".to_owned()),
+        audio_source: None,
+    };
+
+    // Fill the daemon-wide admission cap using `/audio/transcribe`.
+    let a = remote.send_whole(&transcribe_head, &clip).await;
+    eventually("transcribe A is running", || asr.calls() == 1).await;
+    let b = remote.send_whole(&transcribe_head, &clip).await;
+    eventually("transcribe B is admitted", || {
+        audio.memos_admitted() == MAX_ADMITTED_MEMOS
+    })
+    .await;
+
+    // A third request (even on loopback) is refused with 429 before its body is read.
+    let refused = daemon
+        .http
+        .post(format!("http://{}/api/v1/audio/transcribe", daemon.addr))
+        .bearer_auth(TOKEN)
+        .header("content-type", "audio/wav")
+        .body(wav_memo(0.1))
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    asr.open();
+    let answers = remote.answers(2).await;
+    assert_eq!(answers[&a].status(), 200);
+    assert_eq!(answers[&b].status(), 200);
+    let payload: Value = serde_json::from_slice(&answers[&a].body).expect("JSON");
+    assert_eq!(payload["duration_ms"], 2_000);
+    assert_eq!(payload["segments"], 1);
+    assert!(payload["text"]
+        .as_str()
+        .expect("text")
+        .contains("dry cleaning"));
+    eventually("all transcriptions are done", || audio.memos_admitted() == 0).await;
+
+    // Zero rows written to `raw_captures`.
+    let captures = daemon
+        .store
+        .list_raw_captures(&RawCaptureFilter::default())
+        .await
+        .expect("captures");
+    assert!(captures.is_empty());
+
+    // Metadata-only `audio_transcribe` audit events with device actor.
+    let events = daemon
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    let transcribe_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "audio_transcribe")
+        .collect();
+    assert_eq!(transcribe_events.len(), 2);
+    for event in transcribe_events {
+        assert_eq!(event.actor, format!("device:{device}"));
+        assert_eq!(event.outcome, "transcribed");
+        assert!(!event.detail_json.contains("dry cleaning"));
+    }
+}

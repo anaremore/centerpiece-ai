@@ -61,7 +61,7 @@ use crate::{
     devices::device_uuid,
     error::ApiError,
     relay::{Ws, PING_EVERY, SILENCE_LIMIT},
-    AUDIO_MEMO_PATH, MAX_AUDIO_MEMO_BYTES, MAX_BODY_BYTES,
+    AUDIO_MEMO_PATH, AUDIO_TRANSCRIBE_PATH, MAX_AUDIO_MEMO_BYTES, MAX_BODY_BYTES,
 };
 
 /// Largest payload of one message. Leaves ample room in a 64 KiB frame.
@@ -159,9 +159,11 @@ pub struct RequestHead {
 }
 
 impl RequestHead {
-    /// Whether this is a voice memo upload, the one request allowed a large, non-JSON body.
+    /// Whether this is an audio upload (`POST` to [`AUDIO_MEMO_PATH`] or [`AUDIO_TRANSCRIBE_PATH`]),
+    /// the only requests allowed a large, non-JSON body.
     fn is_memo(&self) -> bool {
-        self.method == "POST" && self.path == AUDIO_MEMO_PATH
+        self.method == "POST"
+            && (self.path == AUDIO_MEMO_PATH || self.path == AUDIO_TRANSCRIBE_PATH)
     }
 
     /// Largest body this request may have.
@@ -706,10 +708,26 @@ mod tests {
         let request = to_http(&untyped, Zeroizing::new(vec![1, 2])).expect("memo");
         assert!(request.headers().get(header::CONTENT_TYPE).is_none());
 
+        // Ephemeral transcription shares the same large-body and audio-header allowlist.
+        let transcribe = RequestHead {
+            method: "POST".to_owned(),
+            path: AUDIO_TRANSCRIBE_PATH.to_owned(),
+            content_type: Some("audio/l16; rate=16000; endianness=little-endian".to_owned()),
+            audio_source: None,
+        };
+        assert_eq!(transcribe.body_limit(), MAX_AUDIO_MEMO_BYTES);
+        let request = to_http(&transcribe, Zeroizing::new(vec![1, 2])).expect("transcribe");
+        assert_eq!(
+            request.headers()[header::CONTENT_TYPE],
+            "audio/l16; rate=16000; endianness=little-endian"
+        );
+
         for (method, path) in [
             ("POST", "/api/v1/tasks"),
             ("GET", AUDIO_MEMO_PATH),
             ("POST", "/api/v1/audio/memo?x=1"),
+            ("GET", AUDIO_TRANSCRIBE_PATH),
+            ("POST", "/api/v1/audio/transcribe?x=1"),
         ] {
             let other = RequestHead {
                 method: method.to_owned(),
