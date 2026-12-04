@@ -1646,3 +1646,64 @@ async fn follow_ups_of_a_turn_do_not_repeat_its_user_message() {
     );
     assert_eq!(roles.iter().filter(|role| **role == "user").count(), 1, "{roles:?}");
 }
+
+/// Review B1 (Issue #12a): `RouteRequest::new` says empty `input_domains` fail closed to local. A
+/// thread that already carries `Public` taint must not turn that into a cloud turn. Fails if the
+/// emptiness is checked only after the thread's taint is merged in.
+#[tokio::test]
+async fn empty_input_domains_stay_local_on_a_public_thread() {
+    let (_dir, store) = open_test_store().await;
+    let thread_id = create_clean_thread(&store).await;
+    store
+        .update_thread_taint(
+            thread_id,
+            &BTreeSet::from([DomainTag::Public]),
+            TrustTaint::TrustedUser,
+            false,
+            Utc::now(),
+        )
+        .await
+        .expect("taint");
+
+    let (local_url, local_mock) = spawn_mock_openai_server(&["local reply"]).await;
+    let (cloud_url, cloud_mock) = spawn_mock_openai_server(&["cloud reply"]).await;
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: local_url,
+            model: "qwen3.5:9b".to_owned(),
+            ..Default::default()
+        },
+        cloud: Some(CloudProviderConfig::new(
+            CloudProviderKind::OpenAiCompatible,
+            cloud_url,
+            "gpt-4.1",
+            "sk-test-key",
+        )),
+        request_timeout_secs: 30,
+    };
+    let router = ModelRouter::new(config, PrivacyPolicy::default(), store.clone(), store.clone())
+        .expect("create router");
+
+    let forced = RouteRequest {
+        target: RouteTarget::ForceCloud,
+        ..RouteRequest::new(thread_id, "hi", [], TrustTaint::TrustedUser)
+    };
+    let refused = router.route_stream(forced).await;
+    assert!(matches!(refused, Err(RouterError::PrivacyBlocked { .. })));
+
+    let auto = RouteRequest::new(thread_id, "hi", [], TrustTaint::TrustedUser);
+    let turn = router
+        .route_stream(auto)
+        .await
+        .expect("route")
+        .collect_and_persist()
+        .await
+        .expect("collect");
+    assert_eq!(turn.decision.backend, SelectedBackend::Local);
+    assert!(turn.decision.locked_local);
+    assert_eq!(cloud_mock.hit_count(), 0);
+    assert_eq!(local_mock.hit_count(), 1);
+    let thread = store.get_thread(thread_id).await.expect("get").expect("thread");
+    assert!(thread.locked_local);
+}

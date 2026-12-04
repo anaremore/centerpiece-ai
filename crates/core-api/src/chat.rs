@@ -8,7 +8,7 @@ use axum::{
         IntoResponse,
     },
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
 use core_router::{
     validate_local_model_tag, CliFailureKind, RetrievedContext, RouteRequest, RouteTarget,
@@ -52,6 +52,9 @@ const TASK_SCAN_LIMIT: usize = 200;
 const CAPTURE_SCAN_LIMIT: usize = 100;
 /// Longest piece of a capture put in front of the model.
 const MAX_CAPTURE_CHARS: usize = 600;
+/// Longest piece of a memory's text put in front of the model. Drop-folder notes can be whole
+/// documents; this keeps the prompt and a pending consent question bounded.
+const MAX_MEMORY_CHARS: usize = 1_500;
 
 /// There is deliberately no field for a consent grant, a trust level or a cloud model: those are
 /// decided here. Unknown fields are refused.
@@ -85,8 +88,10 @@ const fn yes() -> bool {
 ///
 /// Hard PII adds `finance` either way. The router merges in the thread, its history and every
 /// retrieved record, so nothing here can make a turn less private than its context.
+///
+/// Never empty: an empty choice (refused by [`chat`] before this) is classified like no choice.
 pub fn turn_domains(message: &str, chosen: Option<&BTreeSet<DomainTag>>) -> BTreeSet<DomainTag> {
-    match chosen {
+    match chosen.filter(|chosen| !chosen.is_empty()) {
         None => classify_prompt(message).domains.into_iter().collect(),
         Some(chosen) => {
             let mut domains = chosen.clone();
@@ -115,10 +120,15 @@ pub async fn chat(
     if body.message.trim().is_empty() {
         return Err(ApiError::invalid("message must not be empty"));
     }
+    if body.domains.as_ref().is_some_and(BTreeSet::is_empty) {
+        return Err(ApiError::invalid(
+            "domains must not be empty; leave it out to have it decided automatically",
+        ));
+    }
     if let Some(model) = &body.local_model {
         check_local_model(&state, model).await?;
     }
-    let request = match &body.consent_token {
+    let (request, thread_updated_at) = match &body.consent_token {
         Some(token) => {
             if body.target == RouteTarget::ForceLocal {
                 return Err(ApiError::invalid(
@@ -153,7 +163,7 @@ pub async fn chat(
                 tools::server_domain(&state.mcp, &tool.name)
                     .is_some_and(|d| policy.policy_for(d) == DomainPolicy::CloudAllowed)
             });
-            request
+            (request, thread.updated_at)
         }
         None => build_request(&state, &body).await?,
     };
@@ -166,15 +176,21 @@ pub async fn chat(
         use_memory: body.use_memory,
         domain_override: body.domains.clone(),
     };
-    tokio::spawn(run_turn(state, request, asked, events));
+    tokio::spawn(run_turn(state, request, asked, thread_updated_at, events));
     let stream = ReceiverStream::new(receiver).map(Ok::<_, Infallible>);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-async fn build_request(state: &AppState, body: &ChatRequest) -> Result<RouteRequest, ApiError> {
-    if state.store.get_thread(body.thread_id).await?.is_none() {
-        return Err(ApiError::not_found("thread"));
-    }
+/// The request for a new turn, and when its thread last changed (for a consent question).
+async fn build_request(
+    state: &AppState,
+    body: &ChatRequest,
+) -> Result<(RouteRequest, DateTime<Utc>), ApiError> {
+    let thread = state
+        .store
+        .get_thread(body.thread_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("thread"))?;
     let mut request = RouteRequest::new(
         body.thread_id,
         body.message.clone(),
@@ -194,7 +210,7 @@ async fn build_request(state: &AppState, body: &ChatRequest) -> Result<RouteRequ
     }
     request.tools = offered_tools(state, body).await;
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
-    Ok(request)
+    Ok((request, thread.updated_at))
 }
 
 /// A chosen local model must be well formed (`validate_local_model_tag`) and, for Ollama, listed by
@@ -221,7 +237,9 @@ async fn check_local_model(state: &AppState, model: &str) -> Result<(), ApiError
 /// Layer B: records across the stores that match the salient words of `message`, each carrying
 /// its own stored domain and trust into the router. Bounded per store, so a turn stays fast.
 ///
-/// `public_only` keeps only records stored as `public`.
+/// `public_only` keeps only records stored as `public`: stores that hold only personal data
+/// (`ledger_transactions`, `health_metrics`) are not read at all, and the others are filtered in
+/// SQL, with a final check on top.
 pub async fn retrieve_turn_context(
     state: &AppState,
     message: &str,
@@ -241,6 +259,10 @@ pub async fn retrieve_turn_context(
     };
     let memories = store.search_memories_salient(message, &filter).await?;
     out.extend(memories.into_iter().map(|hit| memory_context(hit.entry)));
+
+    if public_only {
+        return finish_public_only(state, &tokens, out).await;
+    }
 
     let transactions = store
         .search_transactions_salient(&tokens, MAX_RETRIEVED_TRANSACTIONS)
@@ -288,13 +310,37 @@ pub async fn retrieve_turn_context(
         }
     }
 
+    out.extend(tasks_and_captures(state, &tokens, None).await?);
+    Ok(out)
+}
+
+/// The rest of [`retrieve_turn_context`] for an explicit `public` choice.
+async fn finish_public_only(
+    state: &AppState,
+    tokens: &[String],
+    mut out: Vec<RetrievedContext>,
+) -> Result<Vec<RetrievedContext>, ApiError> {
+    out.extend(tasks_and_captures(state, tokens, Some(DomainTag::Public)).await?);
+    out.retain(|context| context.domain == DomainTag::Public);
+    Ok(out)
+}
+
+/// Open tasks and recent unconsolidated captures that match `tokens`, of `domain` if given.
+async fn tasks_and_captures(
+    state: &AppState,
+    tokens: &[String],
+    domain: Option<DomainTag>,
+) -> Result<Vec<RetrievedContext>, ApiError> {
+    let store = &state.store;
+    let mut out = Vec::new();
     let filter = TaskFilter {
+        domain,
         limit: Some(TASK_SCAN_LIMIT),
         ..TaskFilter::default()
     };
     let tasks = store.list_tasks(&filter).await?.into_iter().filter(|task| {
         matches!(task.status, TaskStatus::Open | TaskStatus::InProgress)
-            && core_store::salient::overlap(&tokens, &core_store::salient::tokenize(&task.title))
+            && core_store::salient::overlap(tokens, &core_store::salient::tokenize(&task.title))
                 > 0
     });
     out.extend(
@@ -309,6 +355,7 @@ pub async fn retrieve_turn_context(
     );
 
     let filter = RawCaptureFilter {
+        domain,
         unconsolidated_only: true,
         since: Some(Utc::now() - chrono::Duration::hours(CAPTURE_LOOKBACK_HOURS)),
         limit: Some(CAPTURE_SCAN_LIMIT),
@@ -320,7 +367,7 @@ pub async fn retrieve_turn_context(
         .await?
         .into_iter()
         .filter(|cap| {
-            core_store::salient::overlap(&tokens, &core_store::salient::tokenize(&cap.content))
+            core_store::salient::overlap(tokens, &core_store::salient::tokenize(&cap.content))
                 >= need
         });
     out.extend(
@@ -341,9 +388,6 @@ pub async fn retrieve_turn_context(
             }),
     );
 
-    if public_only {
-        out.retain(|context| context.domain == DomainTag::Public);
-    }
     Ok(out)
 }
 
@@ -374,9 +418,11 @@ fn metric_matches(metric_type: &str, tokens: &[String]) -> bool {
     })
 }
 
+/// A memory as context for a model, its text cut to [`MAX_MEMORY_CHARS`] characters.
 pub fn memory_context(entry: MemoryEntry) -> RetrievedContext {
+    let content = truncate_chars(&entry.content, MAX_MEMORY_CHARS);
     RetrievedContext {
-        content: format!("{}\n{}", entry.title, entry.content),
+        content: format!("{}\n{content}", entry.title),
         domain: entry.domain,
         trust: entry.trust,
         source_ref: Some(entry.id.to_string()),
@@ -422,10 +468,19 @@ fn error_event(code: &str, message: impl Into<String>) -> Event {
     event("error", json!({ "code": code, "message": message.into() }))
 }
 
+/// At most `max` characters of `text`, cut on a character boundary, with `…` if anything was cut.
+fn truncate_chars(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    match text.char_indices().nth(max) {
+        None => std::borrow::Cow::Borrowed(text),
+        Some((end, _)) => std::borrow::Cow::Owned(format!("{}…", &text[..end])),
+    }
+}
+
 async fn run_turn(
     state: AppState,
     request: RouteRequest,
     asked: Asked,
+    thread_updated_at: DateTime<Utc>,
     events: mpsc::Sender<Event>,
 ) {
     let retrieved = request.retrieved_memories.len();
@@ -444,10 +499,6 @@ async fn run_turn(
             preview_summary,
             est_cost_usd,
         }) => {
-            let thread_updated_at = match state.store.get_thread(thread_id).await {
-                Ok(Some(t)) => t.updated_at,
-                _ => Utc::now(),
-            };
             let (consent_token, expires_at) = state.consents.ask(
                 request,
                 asked,
@@ -678,4 +729,47 @@ fn router_error(err: &RouterError) -> Event {
         }
     };
     error_event(code, err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory(content: String) -> MemoryEntry {
+        MemoryEntry {
+            id: Uuid::from_u128(1),
+            title: "Notes".to_owned(),
+            content,
+            domain: DomainTag::Notes,
+            trust: TrustTaint::TrustedUser,
+            source_refs: Vec::new(),
+            embedding: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Review SF5: a whole document saved as a memory must not go into the prompt in full.
+    #[test]
+    fn memory_text_is_cut_on_a_character_boundary() {
+        let long = "é".repeat(MAX_MEMORY_CHARS + 500);
+        let context = memory_context(memory(long));
+        let body = context.content.strip_prefix("Notes\n").expect("title");
+        assert_eq!(body.chars().count(), MAX_MEMORY_CHARS + 1);
+        assert!(body.ends_with('…'));
+
+        let short = memory_context(memory("short".to_owned()));
+        assert_eq!(short.content, "Notes\nshort");
+    }
+
+    #[test]
+    fn turn_domains_are_never_empty() {
+        let empty = BTreeSet::new();
+        assert!(!turn_domains("hello", Some(&empty)).is_empty());
+        let notes = BTreeSet::from([DomainTag::Notes]);
+        assert_eq!(
+            turn_domains("SSN 123-45-6789", Some(&notes)),
+            BTreeSet::from([DomainTag::Finance, DomainTag::Notes])
+        );
+    }
 }

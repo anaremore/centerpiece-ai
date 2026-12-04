@@ -6,7 +6,7 @@
 //! instead of all of them.
 
 /// Most tokens taken from one query.
-pub const MAX_SALIENT_TOKENS: usize = 12;
+pub const MAX_SALIENT_TOKENS: usize = 32;
 /// Newest ledger rows a salient search looks at.
 pub const LEDGER_SCAN_LIMIT: usize = 2_000;
 /// Newest memories a salient search decrypts and scores without SQLCipher's FTS5 index.
@@ -153,21 +153,26 @@ pub fn tokenize(text: &str) -> Vec<String> {
 
 /// The content words of `query`: at least [`MIN_SALIENT_LEN`] characters, not a stopword,
 /// first occurrence only, at most [`MAX_SALIENT_TOKENS`].
+///
+/// A longer query keeps its first and its last half of that budget: questions and pasted
+/// payloads often sit at the end, so a long preamble (or an injected one) cannot push them out.
 #[must_use]
 pub fn salient_tokens(query: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for tok in tokenize(query) {
-        if out.len() == MAX_SALIENT_TOKENS {
-            break;
-        }
         let tok = tok.strip_suffix("'s").map(str::to_owned).unwrap_or(tok);
         if tok.chars().count() < MIN_SALIENT_LEN
             || STOPWORDS.binary_search(&tok.as_str()).is_ok()
-            || out.contains(&tok)
+            || !seen.insert(tok.clone())
         {
             continue;
         }
         out.push(tok);
+    }
+    if out.len() > MAX_SALIENT_TOKENS {
+        let half = MAX_SALIENT_TOKENS / 2;
+        out.drain(half..out.len() - half);
     }
     out
 }
@@ -225,7 +230,18 @@ mod tests {
         assert_eq!(salient_tokens("is it ok?"), Vec::<String>::new());
         assert_eq!(salient_tokens("Sam's sam's SAM"), ["sam"]);
         let long = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike";
-        assert_eq!(salient_tokens(long).len(), MAX_SALIENT_TOKENS);
+        assert_eq!(salient_tokens(long).len(), 13);
+    }
+
+    /// Review SF4: a long preamble must not crowd out the words at the end of a message.
+    #[test]
+    fn long_queries_keep_their_head_and_tail() {
+        let preamble: Vec<String> = (0..40).map(|i| format!("word{i:02}")).collect();
+        let query = format!("{} lipid panel results?", preamble.join(" "));
+        let tokens = salient_tokens(&query);
+        assert_eq!(tokens.len(), MAX_SALIENT_TOKENS);
+        assert_eq!(tokens[0], "word00");
+        assert_eq!(&tokens[MAX_SALIENT_TOKENS - 3..], ["lipid", "panel", "results"]);
     }
 
     #[test]

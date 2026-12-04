@@ -728,6 +728,12 @@ function ConsentCard({
           </strong>
           , which your settings keep here unless you agree. Nothing has been sent yet.
         </p>
+        {question.retrieved_count > 0 && (
+          <p className="mt-1 text-muted">
+            {question.retrieved_count} saved record{question.retrieved_count === 1 ? "" : "s"} from
+            this machine would go along with it.
+          </p>
+        )}
         {question.trust === "untrusted_external" && (
           <p className="mt-1 text-ask">It also contains text from external sources.</p>
         )}

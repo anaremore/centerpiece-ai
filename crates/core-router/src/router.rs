@@ -574,6 +574,10 @@ impl ModelRouter {
             .ok_or(RouterError::ThreadNotFound(req.thread_id))?;
         let history = self.threads.list_messages(req.thread_id, None).await?;
 
+        // `RouteRequest::new` promises that a request without input domains stays local. Checked
+        // before the thread's own taint is merged in, which would make the set look classified.
+        let unclassified_input = req.input_domains.is_empty();
+
         // 2. Compute monotonic merged taint across input, thread, history, and retrieved memories.
         let mut merged_domains = req.input_domains.clone();
         merged_domains.extend(thread.taint_domains.iter().copied());
@@ -597,6 +601,7 @@ impl ModelRouter {
 
         let policy = self.policy.read().await.clone();
         let force_local_locked = thread.locked_local
+            || unclassified_input
             || merged_domains.is_empty()
             || policy.contains_local_only(&merged_domains);
 
@@ -694,7 +699,7 @@ impl ModelRouter {
                 let mut tainted =
                     TaintedContext::new_multi(cloud_prepared, merged_domains.clone(), merged_trust)
                         .with_thread_id(req.thread_id);
-                if thread.locked_local {
+                if force_local_locked {
                     tainted = tainted.force_local();
                 }
                 if req.priority == LocalPriority::Background {

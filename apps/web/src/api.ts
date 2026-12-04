@@ -355,6 +355,8 @@ export interface ConsentQuestion {
   preview_summary: string;
   est_cost_usd: number;
   cloud_model: string | null;
+  /** Saved memories and records that would go along with the message. */
+  retrieved_count: number;
 }
 
 /** A tool call that waits in Pulse's Pending Approvals. */
