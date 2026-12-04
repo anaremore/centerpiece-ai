@@ -1763,3 +1763,142 @@ async fn local_sessions_keep_only_the_hash_and_end_on_revocation_or_expiry() {
         .expect("row");
     assert_eq!(hash, hash_a.to_vec());
 }
+
+fn salient_memory(title: &str, content: &str, domain: DomainTag) -> MemoryEntry {
+    let now = Utc::now();
+    MemoryEntry {
+        id: Uuid::new_v4(),
+        title: title.to_owned(),
+        content: content.to_owned(),
+        domain,
+        trust: TrustTaint::TrustedUser,
+        source_refs: Vec::new(),
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// Issue #12a: a natural question full of stopwords still finds the memory it is about, which the
+/// strict all-words FTS search does not. Fails without `search_memories_salient`'s `OR` matching.
+#[tokio::test]
+async fn salient_memory_search_ignores_stopwords_and_gates_overlap() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(dir.path().join("s.db"), StoreKey::generate()).expect("open");
+    let costco = salient_memory(
+        "Costco run",
+        "Spent 212 dollars on bulk groceries",
+        DomainTag::Finance,
+    );
+    let unrelated = salient_memory("Garden", "Planted tomatoes and basil", DomainTag::Notes);
+    store.upsert_memory(&costco).await.expect("upsert");
+    store.upsert_memory(&unrelated).await.expect("upsert");
+
+    let question = "What were the Costco totals last month?";
+    let filter = MemoryFilter {
+        limit: Some(4),
+        ..MemoryFilter::default()
+    };
+    let strict = store
+        .search_memories_fts(question, &filter)
+        .await
+        .expect("strict");
+    assert!(strict.is_empty(), "the strict search stays all-words");
+
+    let hits = store
+        .search_memories_salient(question, &filter)
+        .await
+        .expect("salient");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry.id, costco.id);
+    assert_eq!(hits[0].entry.domain, DomainTag::Finance);
+
+    // Only stopwords: nothing to match, nothing returned.
+    let none = store
+        .search_memories_salient("what is the and how", &filter)
+        .await
+        .expect("salient");
+    assert!(none.is_empty());
+
+    // A long query needs more than one shared word: "groceries" alone is not enough.
+    let long = "compare groceries prices across weekly flyers coupons";
+    let gated = store
+        .search_memories_salient(long, &filter)
+        .await
+        .expect("salient");
+    assert!(gated.is_empty());
+
+    // A domain filter restricts results (used for an explicit `Public` override).
+    let public_only = MemoryFilter {
+        domain: Some(DomainTag::Public),
+        ..filter
+    };
+    let restricted = store
+        .search_memories_salient(question, &public_only)
+        .await
+        .expect("salient");
+    assert!(restricted.is_empty());
+}
+
+#[tokio::test]
+async fn salient_ledger_search_matches_merchant_and_category_words() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(dir.path().join("l.db"), StoreKey::generate()).expect("open");
+    let tx = |merchant: &str, category: Option<&str>| LedgerTransaction {
+        id: Uuid::new_v4(),
+        account: "acct-1".to_owned(),
+        merchant: merchant.to_owned(),
+        amount_cents: -21_200,
+        currency: "USD".to_owned(),
+        category: category.map(str::to_owned),
+        memo: None,
+        transacted_at: Utc::now(),
+        domain: DomainTag::Finance,
+        trust: TrustTaint::TrustedUser,
+    };
+    store
+        .insert_transaction(&tx("COSTCO WHOLESALE #481", Some("groceries")))
+        .await
+        .expect("insert");
+    store
+        .insert_transaction(&tx("Shell Oil", Some("fuel")))
+        .await
+        .expect("insert");
+
+    let hits = store
+        .search_transactions_salient(&core_store::salient_tokens("Costco totals?"), 5)
+        .await
+        .expect("search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].merchant, "COSTCO WHOLESALE #481");
+
+    let by_category = store
+        .search_transactions_salient(&core_store::salient_tokens("fuel spending"), 5)
+        .await
+        .expect("search");
+    assert_eq!(by_category.len(), 1);
+    // Substrings are not words: "cost" does not match "COSTCO".
+    let none = store
+        .search_transactions_salient(&core_store::salient_tokens("cost of living"), 5)
+        .await
+        .expect("search");
+    assert!(none.is_empty());
+
+    store
+        .insert_health_metric(&HealthMetric {
+            id: Uuid::new_v4(),
+            metric_type: "heart_rate".to_owned(),
+            value: 61.0,
+            unit: "bpm".to_owned(),
+            source: "watch".to_owned(),
+            recorded_at: Utc::now(),
+            domain: DomainTag::Health,
+            trust: TrustTaint::TrustedUser,
+        })
+        .await
+        .expect("metric");
+    assert_eq!(
+        store.list_health_metric_types().await.expect("types"),
+        ["heart_rate"]
+    );
+}

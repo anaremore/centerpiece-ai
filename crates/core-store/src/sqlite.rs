@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{StoreKey, VaultCipher};
 use crate::error::{StoreError, StoreResult};
+use crate::salient;
 use crate::schema::apply_migrations;
 use crate::traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
@@ -1548,6 +1549,105 @@ impl MemoryStore for SqliteStore {
         }
     }
 
+    async fn search_memories_salient(
+        &self,
+        query: &str,
+        filter: &MemoryFilter,
+    ) -> StoreResult<Vec<MemorySearchHit>> {
+        let tokens = salient::salient_tokens(query);
+        let limit = filter.limit.unwrap_or(20);
+        if tokens.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let need = salient::min_overlap(tokens.len());
+        let filter = filter.clone();
+        self.with_reader(move |conn, cipher| {
+            #[cfg(feature = "sqlcipher")]
+            let (mut sql, mut p) = {
+                // `OR` instead of FTS5's implicit `AND`. Tokens are plain words, quoted.
+                let fts_query = tokens
+                    .iter()
+                    .map(|tok| format!("\"{}\"", tok.replace('"', "")))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                (
+                    String::from(
+                        "SELECT m.id, m.title_enc, m.content_enc, m.domain, m.trust, m.source_refs_json, m.embedding, m.created_at, m.updated_at
+                         FROM memories_fts
+                         JOIN memories m ON m.rowid = memories_fts.rowid
+                         WHERE memories_fts MATCH ?",
+                    ),
+                    vec![Value::Text(fts_query)],
+                )
+            };
+            #[cfg(not(feature = "sqlcipher"))]
+            let (mut sql, mut p) = (
+                String::from(
+                    "SELECT m.id, m.title_enc, m.content_enc, m.domain, m.trust, m.source_refs_json, m.embedding, m.created_at, m.updated_at
+                     FROM memories m WHERE 1 = 1",
+                ),
+                Vec::<Value>::new(),
+            );
+            if let Some(domain) = filter.domain {
+                sql.push_str(" AND m.domain = ?");
+                p.push(Value::Text(domain.as_str().to_owned()));
+            }
+            if let Some(trust) = filter.trust {
+                sql.push_str(" AND m.trust = ?");
+                p.push(Value::Text(trust.as_str().to_owned()));
+            }
+            if let Some(since) = filter.since {
+                sql.push_str(" AND m.created_at >= ?");
+                p.push(Value::Text(fmt_ts(since)));
+            }
+            if let Some(until) = filter.until {
+                sql.push_str(" AND m.created_at <= ?");
+                p.push(Value::Text(fmt_ts(until)));
+            }
+            #[cfg(feature = "sqlcipher")]
+            sql.push_str(" ORDER BY bm25(memories_fts) ASC LIMIT ?");
+            #[cfg(not(feature = "sqlcipher"))]
+            sql.push_str(" ORDER BY m.created_at DESC LIMIT ?");
+            p.push(Value::Integer(limit_to_i64(salient::MEMORY_SCAN_LIMIT)));
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(p.iter()))?;
+            // (overlap, weighted hits) per matching memory; the same ranking in both modes.
+            let mut scored: Vec<(MemoryEntry, usize, usize)> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let entry = read_memory_row(row, cipher)?;
+                let title = salient::tokenize(&entry.title);
+                let body = salient::tokenize(&entry.content);
+                let mut matched = 0;
+                let mut weight = 0;
+                for tok in &tokens {
+                    let in_title = title.iter().filter(|w| salient::same_word(w, tok)).count();
+                    let in_body = body.iter().filter(|w| salient::same_word(w, tok)).count();
+                    if in_title + in_body > 0 {
+                        matched += 1;
+                        weight += in_title * 2 + in_body;
+                    }
+                }
+                if matched >= need {
+                    scored.push((entry, matched, weight));
+                }
+            }
+            scored.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+            scored.truncate(limit);
+            Ok(scored
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (entry, matched, weight))| MemorySearchHit {
+                    entry,
+                    score: (matched * 1_000 + weight) as f64,
+                    bm25_rank: Some(idx + 1),
+                    vector_rank: None,
+                })
+                .collect())
+        })
+        .await
+    }
+
     async fn search_memories_hybrid(
         &self,
         query: &str,
@@ -2010,6 +2110,60 @@ impl TimeSeriesStore for SqliteStore {
         })
         .await
     }
+
+    async fn list_health_metric_types(&self) -> StoreResult<Vec<String>> {
+        self.with_reader(|conn, _| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT metric_type FROM health_metrics ORDER BY metric_type LIMIT 256",
+            )?;
+            let types = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(types)
+        })
+        .await
+    }
+}
+
+fn read_ledger_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<LedgerTransaction> {
+    let id_str: String = row.get(0)?;
+    let account_enc: Vec<u8> = row.get(1)?;
+    let merchant_enc: Vec<u8> = row.get(2)?;
+    let amount_cents: i64 = row.get(3)?;
+    let currency: String = row.get(4)?;
+    let category: Option<String> = row.get(5)?;
+    let memo_enc: Option<Vec<u8>> = row.get(6)?;
+    let transacted_at_str: String = row.get(7)?;
+    let domain_str: String = row.get(8)?;
+    let trust_str: String = row.get(9)?;
+
+    let account = cipher.decrypt_str(
+        &format!("ledger_transactions:account:{id_str}:{domain_str}:{trust_str}"),
+        &account_enc,
+    )?;
+    let merchant = cipher.decrypt_str(
+        &format!("ledger_transactions:merchant:{id_str}:{account}:{domain_str}:{trust_str}"),
+        &merchant_enc,
+    )?;
+    let memo = match memo_enc {
+        Some(blob) => Some(cipher.decrypt_str(
+            &format!("ledger_transactions:memo:{id_str}:{account}:{domain_str}:{trust_str}"),
+            &blob,
+        )?),
+        None => None,
+    };
+    Ok(LedgerTransaction {
+        id: parse_uuid(&id_str)?,
+        account,
+        merchant,
+        amount_cents,
+        currency,
+        category,
+        memo,
+        transacted_at: parse_ts(&transacted_at_str)?,
+        domain: parse_domain(&domain_str)?,
+        trust: parse_trust(&trust_str)?,
+    })
 }
 
 #[async_trait]
@@ -2208,58 +2362,54 @@ impl LedgerStore for SqliteStore {
             let mut rows = stmt.query(params_from_iter(p.iter()))?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
-                let id_str: String = row.get(0)?;
-                let account_enc: Vec<u8> = row.get(1)?;
-                let merchant_enc: Vec<u8> = row.get(2)?;
-                let amount_cents: i64 = row.get(3)?;
-                let currency: String = row.get(4)?;
-                let category: Option<String> = row.get(5)?;
-                let memo_enc: Option<Vec<u8>> = row.get(6)?;
-                let transacted_at_str: String = row.get(7)?;
-                let domain_str: String = row.get(8)?;
-                let trust_str: String = row.get(9)?;
-
-                let account = cipher.decrypt_str(
-                    &format!("ledger_transactions:account:{id_str}:{domain_str}:{trust_str}"),
-                    &account_enc,
-                )?;
-                let merchant = cipher.decrypt_str(
-                    &format!(
-                        "ledger_transactions:merchant:{id_str}:{account}:{domain_str}:{trust_str}"
-                    ),
-                    &merchant_enc,
-                )?;
+                let tx = read_ledger_row(row, cipher)?;
                 if let Some(needle) = &post_filter_merchant {
-                    if !merchant.to_lowercase().contains(needle) {
+                    if !tx.merchant.to_lowercase().contains(needle) {
                         continue;
                     }
                 }
-                let memo = match memo_enc {
-                    Some(blob) => Some(cipher.decrypt_str(
-                        &format!(
-                            "ledger_transactions:memo:{id_str}:{account}:{domain_str}:{trust_str}"
-                        ),
-                        &blob,
-                    )?),
-                    None => None,
-                };
-                out.push(LedgerTransaction {
-                    id: parse_uuid(&id_str)?,
-                    account,
-                    merchant,
-                    amount_cents,
-                    currency,
-                    category,
-                    memo,
-                    transacted_at: parse_ts(&transacted_at_str)?,
-                    domain: parse_domain(&domain_str)?,
-                    trust: parse_trust(&trust_str)?,
-                });
+                out.push(tx);
                 if post_filter_merchant.is_some() {
                     if let Some(limit) = filter.limit {
                         if out.len() >= limit {
                             break;
                         }
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn search_transactions_salient(
+        &self,
+        tokens: &[String],
+        limit: usize,
+    ) -> StoreResult<Vec<LedgerTransaction>> {
+        if tokens.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let tokens = tokens.to_vec();
+        self.with_reader(move |conn, cipher| {
+            // Only the newest rows are looked at, so the cost stays bounded per turn. Without
+            // SQLCipher the merchant is only stored encrypted and is matched after decryption.
+            let mut stmt = conn.prepare(
+                "SELECT id, account_enc, merchant_enc, amount_cents, currency, category, memo_enc, transacted_at, domain, trust
+                 FROM ledger_transactions ORDER BY transacted_at DESC LIMIT ?1",
+            )?;
+            let mut rows = stmt.query(params![limit_to_i64(salient::LEDGER_SCAN_LIMIT)])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let tx = read_ledger_row(row, cipher)?;
+                let mut words = salient::tokenize(&tx.merchant);
+                if let Some(category) = &tx.category {
+                    words.extend(salient::tokenize(category));
+                }
+                if salient::overlap(&tokens, &words) > 0 {
+                    out.push(tx);
+                    if out.len() >= limit {
+                        break;
                     }
                 }
             }
@@ -2692,9 +2842,9 @@ fn read_scheduled_job_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<Sc
     let trigger: TriggerSpec = serde_json::from_str(&trigger_json)?;
     let misfire_policy: MisfirePolicy = serde_json::from_str(&misfire_policy_json)?;
     let last_outcome = match last_outcome_enc {
-        Some(blob) => Some(
-            cipher.decrypt_str(&format!("scheduled_jobs:last_outcome:{id_str}"), &blob)?,
-        ),
+        Some(blob) => {
+            Some(cipher.decrypt_str(&format!("scheduled_jobs:last_outcome:{id_str}"), &blob)?)
+        }
         None => None,
     };
 

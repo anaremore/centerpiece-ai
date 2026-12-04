@@ -14,9 +14,13 @@ use core_router::{
     validate_local_model_tag, CliFailureKind, RetrievedContext, RouteRequest, RouteTarget,
     RoutedStream, RouterError, RoutingDecision, StreamChunk, ToolCallDelta, ToolDefinition,
 };
-use core_store::{MemoryFilter, MemoryStore, ThreadStore};
+use core_store::{
+    salient_tokens, HealthMetricFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
+    RawCaptureStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
+};
 use core_types::{
-    ChatMessage, ChatRole, DomainPolicy, DomainTag, MemoryEntry, TaintedContext, TrustTaint,
+    classify_prompt, scrub_hard_pii, ChatMessage, ChatRole, DomainPolicy, DomainTag, MemoryEntry,
+    RedactionKind, TaintedContext, TaskStatus, TrustTaint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,13 +30,28 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    consent::Claim,
+    consent::{Asked, Claim},
     error::{ApiError, ApiJson},
     tools, AppState,
 };
 
 /// Memories added to a turn that asks for them.
 const MAX_RETRIEVED_MEMORIES: usize = 4;
+/// Ledger rows added to a turn whose words name a merchant or category.
+const MAX_RETRIEVED_TRANSACTIONS: usize = 3;
+/// Health metric types looked up for a turn, and readings shown per type.
+const MAX_RETRIEVED_METRIC_TYPES: usize = 2;
+const MAX_READINGS_PER_METRIC: usize = 3;
+/// Open tasks added to a turn whose words overlap their title.
+const MAX_RETRIEVED_TASKS: usize = 3;
+/// Unconsolidated captures added to a turn, and how far back they are looked for.
+const MAX_RETRIEVED_CAPTURES: usize = 2;
+const CAPTURE_LOOKBACK_HOURS: i64 = 72;
+/// Open tasks and recent captures scanned per turn. Bounds the cost of a turn.
+const TASK_SCAN_LIMIT: usize = 200;
+const CAPTURE_SCAN_LIMIT: usize = 100;
+/// Longest piece of a capture put in front of the model.
+const MAX_CAPTURE_CHARS: usize = 600;
 
 /// There is deliberately no field for a consent grant, a trust level or a cloud model: those are
 /// decided here. Unknown fields are refused.
@@ -41,13 +60,15 @@ const MAX_RETRIEVED_MEMORIES: usize = 4;
 pub struct ChatRequest {
     thread_id: Uuid,
     message: String,
-    /// What the typed text is about. Personal unless the user says otherwise.
-    #[serde(default = "personal")]
-    domains: BTreeSet<DomainTag>,
+    /// What the typed text is about. Absent or `null`: decided here (`classify_prompt`, Layer A).
+    /// A set is the user's explicit choice; hard PII in the text still adds `finance`.
+    #[serde(default)]
+    domains: Option<BTreeSet<DomainTag>>,
     #[serde(default)]
     target: RouteTarget,
-    /// Look up stored memories that match the message. Their domains then apply to the thread.
-    #[serde(default)]
+    /// Look up stored memories and records that match the message (Layer B). Their domains then
+    /// apply to the thread. On unless the client turns it off.
+    #[serde(default = "yes")]
     use_memory: bool,
     /// Answers an earlier `consent_required` event for this same message with "allow once".
     consent_token: Option<String>,
@@ -56,8 +77,29 @@ pub struct ChatRequest {
     local_model: Option<String>,
 }
 
-fn personal() -> BTreeSet<DomainTag> {
-    BTreeSet::from([DomainTag::Notes])
+const fn yes() -> bool {
+    true
+}
+
+/// The domains of the typed text: the user's explicit choice, or Layer A's classification.
+///
+/// Hard PII adds `finance` either way. The router merges in the thread, its history and every
+/// retrieved record, so nothing here can make a turn less private than its context.
+pub fn turn_domains(message: &str, chosen: Option<&BTreeSet<DomainTag>>) -> BTreeSet<DomainTag> {
+    match chosen {
+        None => classify_prompt(message).domains.into_iter().collect(),
+        Some(chosen) => {
+            let mut domains = chosen.clone();
+            let pii = scrub_hard_pii(message).redactions;
+            if pii
+                .iter()
+                .any(|kind| matches!(kind, RedactionKind::Ssn | RedactionKind::CardNumber))
+            {
+                domains.insert(DomainTag::Finance);
+            }
+            domains
+        }
+    }
 }
 
 /// Streams one turn as server-sent events: `start`, any number of `reasoning` (a thinking model's
@@ -91,7 +133,7 @@ pub async fn chat(
             let claim = Claim {
                 thread_id: body.thread_id,
                 message: &body.message,
-                domains: &body.domains,
+                domains: body.domains.as_ref(),
                 use_memory: body.use_memory,
                 thread_updated_at: thread.updated_at,
             };
@@ -120,7 +162,11 @@ pub async fn chat(
     // The turn runs in its own task: a client that hangs up must not interrupt the bookkeeping
     // between sending a message and recording what the thread has touched.
     let (events, receiver) = mpsc::channel(32);
-    tokio::spawn(run_turn(state, request, body.use_memory, events));
+    let asked = Asked {
+        use_memory: body.use_memory,
+        domain_override: body.domains.clone(),
+    };
+    tokio::spawn(run_turn(state, request, asked, events));
     let stream = ReceiverStream::new(receiver).map(Ok::<_, Infallible>);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
@@ -132,23 +178,19 @@ async fn build_request(state: &AppState, body: &ChatRequest) -> Result<RouteRequ
     let mut request = RouteRequest::new(
         body.thread_id,
         body.message.clone(),
-        body.domains.iter().copied(),
+        turn_domains(&body.message, body.domains.as_ref()),
         TrustTaint::TrustedUser,
     );
     request.target = body.target;
     if body.use_memory {
-        let filter = MemoryFilter {
-            limit: Some(MAX_RETRIEVED_MEMORIES),
-            ..MemoryFilter::default()
-        };
-        let hits = state
-            .store
-            .search_memories_fts(&body.message, &filter)
-            .await?;
-        request.retrieved_memories = hits
-            .into_iter()
-            .map(|hit| memory_context(hit.entry))
-            .collect();
+        // An explicit `public` choice pulls in no personal records. It does not lower anything
+        // the thread already carries.
+        let public_only = body
+            .domains
+            .as_ref()
+            .is_some_and(|d| d.iter().eq([DomainTag::Public].iter()));
+        request.retrieved_memories =
+            retrieve_turn_context(state, &body.message, public_only).await?;
     }
     request.tools = offered_tools(state, body).await;
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
@@ -174,6 +216,162 @@ async fn check_local_model(state: &AppState, model: &str) -> Result<(), ApiError
                  cannot be asked)",
             )
         })
+}
+
+/// Layer B: records across the stores that match the salient words of `message`, each carrying
+/// its own stored domain and trust into the router. Bounded per store, so a turn stays fast.
+///
+/// `public_only` keeps only records stored as `public`.
+pub async fn retrieve_turn_context(
+    state: &AppState,
+    message: &str,
+    public_only: bool,
+) -> Result<Vec<RetrievedContext>, ApiError> {
+    let tokens = salient_tokens(message);
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = &state.store;
+    let mut out = Vec::new();
+
+    let filter = MemoryFilter {
+        domain: public_only.then_some(DomainTag::Public),
+        limit: Some(MAX_RETRIEVED_MEMORIES),
+        ..MemoryFilter::default()
+    };
+    let memories = store.search_memories_salient(message, &filter).await?;
+    out.extend(memories.into_iter().map(|hit| memory_context(hit.entry)));
+
+    let transactions = store
+        .search_transactions_salient(&tokens, MAX_RETRIEVED_TRANSACTIONS)
+        .await?;
+    out.extend(transactions.into_iter().map(|tx| {
+        let category = tx.category.as_deref().unwrap_or("uncategorized");
+        RetrievedContext {
+            content: format!(
+                "Transaction: {} {:.2} {} on {} ({category})",
+                tx.merchant,
+                tx.amount_cents as f64 / 100.0,
+                tx.currency,
+                tx.transacted_at.format("%Y-%m-%d"),
+            ),
+            domain: tx.domain,
+            trust: tx.trust,
+            source_ref: Some(tx.id.to_string()),
+        }
+    }));
+
+    let metric_types = store.list_health_metric_types().await?;
+    let wanted = metric_types
+        .into_iter()
+        .filter(|metric| metric_matches(metric, &tokens))
+        .take(MAX_RETRIEVED_METRIC_TYPES);
+    for metric_type in wanted {
+        let filter = HealthMetricFilter {
+            metric_type: Some(metric_type),
+            limit: Some(MAX_READINGS_PER_METRIC),
+            ..HealthMetricFilter::default()
+        };
+        for reading in store.query_health_metrics(&filter).await? {
+            out.push(RetrievedContext {
+                content: format!(
+                    "Health reading: {} {} {} at {}",
+                    reading.metric_type,
+                    reading.value,
+                    reading.unit,
+                    reading.recorded_at.format("%Y-%m-%d %H:%M UTC"),
+                ),
+                domain: reading.domain,
+                trust: reading.trust,
+                source_ref: Some(reading.id.to_string()),
+            });
+        }
+    }
+
+    let filter = TaskFilter {
+        limit: Some(TASK_SCAN_LIMIT),
+        ..TaskFilter::default()
+    };
+    let tasks = store.list_tasks(&filter).await?.into_iter().filter(|task| {
+        matches!(task.status, TaskStatus::Open | TaskStatus::InProgress)
+            && core_store::salient::overlap(&tokens, &core_store::salient::tokenize(&task.title))
+                > 0
+    });
+    out.extend(
+        tasks
+            .take(MAX_RETRIEVED_TASKS)
+            .map(|task| RetrievedContext {
+                content: format!("Open task: {}", task.title),
+                domain: task.domain,
+                trust: task.trust,
+                source_ref: Some(task.id.to_string()),
+            }),
+    );
+
+    let filter = RawCaptureFilter {
+        unconsolidated_only: true,
+        since: Some(Utc::now() - chrono::Duration::hours(CAPTURE_LOOKBACK_HOURS)),
+        limit: Some(CAPTURE_SCAN_LIMIT),
+        ..RawCaptureFilter::default()
+    };
+    let need = core_store::salient::min_overlap(tokens.len());
+    let captures = store
+        .list_raw_captures(&filter)
+        .await?
+        .into_iter()
+        .filter(|cap| {
+            core_store::salient::overlap(&tokens, &core_store::salient::tokenize(&cap.content))
+                >= need
+        });
+    out.extend(
+        captures
+            .take(MAX_RETRIEVED_CAPTURES)
+            .map(|cap| RetrievedContext {
+                content: format!(
+                    "Recent capture ({}): {}",
+                    cap.source,
+                    cap.content
+                        .chars()
+                        .take(MAX_CAPTURE_CHARS)
+                        .collect::<String>()
+                ),
+                domain: cap.domain,
+                trust: cap.trust,
+                source_ref: Some(cap.id.to_string()),
+            }),
+    );
+
+    if public_only {
+        out.retain(|context| context.domain == DomainTag::Public);
+    }
+    Ok(out)
+}
+
+/// Words that name a stored metric type, beyond the parts of its own name (`heart_rate`).
+const METRIC_SYNONYMS: &[(&str, &str)] = &[
+    ("pulse", "heart"),
+    ("bpm", "heart"),
+    ("slept", "sleep"),
+    ("weigh", "weight"),
+    ("weighed", "weight"),
+    ("walked", "steps"),
+    ("glucose", "glucose"),
+    ("sugar", "glucose"),
+];
+
+/// Whether a salient token names `metric_type` (`heart_rate`, `sleep_minutes`, `weight_kg`).
+fn metric_matches(metric_type: &str, tokens: &[String]) -> bool {
+    let parts = core_store::salient::tokenize(&metric_type.replace(['_', '-', '.'], " "));
+    let parts: Vec<String> = parts.into_iter().filter(|p| p.len() >= 3).collect();
+    tokens.iter().any(|tok| {
+        let tok = METRIC_SYNONYMS
+            .iter()
+            .find(|(word, _)| word == tok)
+            .map_or(tok.as_str(), |(_, metric)| metric);
+        parts
+            .iter()
+            .any(|part| core_store::salient::same_word(part, tok))
+    })
 }
 
 pub fn memory_context(entry: MemoryEntry) -> RetrievedContext {
@@ -227,11 +425,12 @@ fn error_event(code: &str, message: impl Into<String>) -> Event {
 async fn run_turn(
     state: AppState,
     request: RouteRequest,
-    use_memory: bool,
+    asked: Asked,
     events: mpsc::Sender<Event>,
 ) {
+    let retrieved = request.retrieved_memories.len();
     let last = match state.router.route_stream(request.clone()).await {
-        Ok(stream) => match relay(stream, &events).await {
+        Ok(stream) => match relay(stream, &events, retrieved).await {
             Relayed::Finished(last) => last,
             Relayed::WantsTools(decision, calls) => {
                 use_tools(&state, &request, &decision, &calls, &events).await
@@ -251,7 +450,7 @@ async fn run_turn(
             };
             let (consent_token, expires_at) = state.consents.ask(
                 request,
-                use_memory,
+                asked,
                 thread_updated_at,
                 domains.clone(),
                 trust,
@@ -269,6 +468,7 @@ async fn run_turn(
                     "preview_summary": preview_summary,
                     "est_cost_usd": est_cost_usd,
                     "cloud_model": state.cloud_model(),
+                    "retrieved_count": retrieved,
                 }),
             )
         }
@@ -347,8 +547,9 @@ async fn use_tools(
         return last;
     }
     let next = tools::follow_up(&state.mcp, request, results);
+    let retrieved = next.retrieved_memories.len();
     match state.router.route_stream(next).await {
-        Ok(stream) => match relay(stream, events).await {
+        Ok(stream) => match relay(stream, events, retrieved).await {
             Relayed::Finished(last) => last,
             // It was offered none.
             Relayed::WantsTools(..) => last,
@@ -366,7 +567,14 @@ enum Relayed {
 
 /// Forwards a running answer and stores it, including the part received before a failure or before
 /// the client stopped it.
-async fn relay(mut stream: RoutedStream, events: &mpsc::Sender<Event>) -> Relayed {
+///
+/// `retrieved_count` is how many stored records (Layer B) went into the turn, for the client to
+/// show next to its domains.
+async fn relay(
+    mut stream: RoutedStream,
+    events: &mpsc::Sender<Event>,
+    retrieved_count: usize,
+) -> Relayed {
     let decision = &stream.decision;
     let start = event(
         "start",
@@ -378,6 +586,7 @@ async fn relay(mut stream: RoutedStream, events: &mpsc::Sender<Event>) -> Relaye
             "domains": decision.domains,
             "trust": decision.trust,
             "locked_local": decision.locked_local,
+            "retrieved_count": retrieved_count,
         }),
     );
     let mut gone = events.send(start).await.is_err();
@@ -458,9 +667,9 @@ fn router_error(err: &RouterError) -> Event {
             CliFailureKind::NotAuthenticated => "cli_not_signed_in",
             CliFailureKind::FailedTurn => "model_unavailable",
         },
-        RouterError::Http(_)
-        | RouterError::ProviderStream(_)
-        | RouterError::SubscriptionCli(_) => "model_unavailable",
+        RouterError::Http(_) | RouterError::ProviderStream(_) | RouterError::SubscriptionCli(_) => {
+            "model_unavailable"
+        }
         RouterError::ConsentRequired { .. }
         | RouterError::Store(_)
         | RouterError::Serialization(_) => {

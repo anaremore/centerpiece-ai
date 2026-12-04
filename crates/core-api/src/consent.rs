@@ -91,9 +91,17 @@ impl Scope {
     }
 }
 
+/// What the client asked for, kept with a consent question so the answer has to match it.
+pub struct Asked {
+    pub use_memory: bool,
+    /// The client's explicit domains, or `None` for automatic classification. Compared with the
+    /// claim instead of the request's classified domains, which the client never chose.
+    pub domain_override: Option<BTreeSet<DomainTag>>,
+}
+
 struct Pending {
     request: RouteRequest,
-    use_memory: bool,
+    asked: Asked,
     thread_updated_at: DateTime<Utc>,
     scope: Scope,
 }
@@ -102,7 +110,8 @@ struct Pending {
 pub struct Claim<'a> {
     pub thread_id: Uuid,
     pub message: &'a str,
-    pub domains: &'a BTreeSet<DomainTag>,
+    /// `None`: automatic, as in the question.
+    pub domains: Option<&'a BTreeSet<DomainTag>>,
     pub use_memory: bool,
     pub thread_updated_at: DateTime<Utc>,
 }
@@ -112,7 +121,7 @@ impl ConsentStore {
     pub fn ask(
         &self,
         request: RouteRequest,
-        use_memory: bool,
+        asked: Asked,
         thread_updated_at: DateTime<Utc>,
         domains: BTreeSet<DomainTag>,
         trust: TrustTaint,
@@ -120,7 +129,7 @@ impl ConsentStore {
     ) -> (String, DateTime<Utc>) {
         let pending = Pending {
             request,
-            use_memory,
+            asked,
             thread_updated_at,
             scope: Scope { domains, trust },
         };
@@ -159,14 +168,14 @@ impl ConsentStore {
     ) -> Option<RouteRequest> {
         let Pending {
             mut request,
-            use_memory,
+            asked,
             thread_updated_at,
             scope,
         } = self.turns.take(token, now)?;
         let matches = request.thread_id == claim.thread_id
             && request.user_message == claim.message
-            && request.input_domains == *claim.domains
-            && use_memory == claim.use_memory
+            && asked.domain_override.as_ref() == claim.domains
+            && asked.use_memory == claim.use_memory
             && thread_updated_at == claim.thread_updated_at;
         if !matches {
             return None;
@@ -198,7 +207,7 @@ mod tests {
         let claim = Claim {
             thread_id: Uuid::from_u128(1),
             message,
-            domains: &BTreeSet::from([DomainTag::Notes]),
+            domains: Some(&BTreeSet::from([DomainTag::Notes])),
             use_memory: false,
             thread_updated_at: DateTime::UNIX_EPOCH,
         };
@@ -208,7 +217,17 @@ mod tests {
     fn ask(store: &ConsentStore, trust: TrustTaint, now: DateTime<Utc>) -> String {
         let domains = BTreeSet::from([DomainTag::Notes]);
         store
-            .ask(request(), false, DateTime::UNIX_EPOCH, domains, trust, now)
+            .ask(
+                request(),
+                Asked {
+                    use_memory: false,
+                    domain_override: Some(BTreeSet::from([DomainTag::Notes])),
+                },
+                DateTime::UNIX_EPOCH,
+                domains,
+                trust,
+                now,
+            )
             .0
     }
 
@@ -226,7 +245,59 @@ mod tests {
 
         let token = ask(&store, TrustTaint::UntrustedExternal, now);
         let request = redeem(&store, &token, "hello", now).expect("redeem");
-        assert!(request.consent_grant.expect("grant").allow_untrusted_context);
+        assert!(
+            request
+                .consent_grant
+                .expect("grant")
+                .allow_untrusted_context
+        );
+    }
+
+    /// Issue #12a: an automatic turn's request carries classified domains the client never
+    /// sent. Its answer (`domains: None`) must match the question, not those domains. Fails if
+    /// `redeem` compares the claim with `request.input_domains`.
+    #[test]
+    fn automatic_domains_match_an_automatic_answer_only() {
+        let now = Utc::now();
+        let store = ConsentStore::default();
+        let ask_auto = || {
+            let classified = BTreeSet::from([DomainTag::Notes]);
+            let asked = Asked {
+                use_memory: true,
+                domain_override: None,
+            };
+            let trust = TrustTaint::TrustedUser;
+            store
+                .ask(
+                    request(),
+                    asked,
+                    DateTime::UNIX_EPOCH,
+                    classified,
+                    trust,
+                    now,
+                )
+                .0
+        };
+        let claim = |domains| Claim {
+            thread_id: Uuid::from_u128(1),
+            message: "hello",
+            domains,
+            use_memory: true,
+            thread_updated_at: DateTime::UNIX_EPOCH,
+        };
+
+        let token = ask_auto();
+        let request = store
+            .redeem(&token, &claim(None), now)
+            .expect("first click");
+        assert_eq!(request.input_domains, BTreeSet::from([DomainTag::Notes]));
+        assert!(request.consent_grant.is_some());
+
+        // Claiming an explicit choice for an automatic question does not match (and burns it).
+        let token = ask_auto();
+        let explicit = BTreeSet::from([DomainTag::Notes]);
+        assert!(store.redeem(&token, &claim(Some(&explicit)), now).is_none());
+        assert!(store.redeem(&token, &claim(None), now).is_none());
     }
 
     #[test]
