@@ -325,16 +325,28 @@ pub async fn load_policy(store: &SqliteStore) -> StoreResult<Option<PrivacyPolic
     }
 }
 
-/// The policy to start with: the saved one, or else the one from the configuration file.
+/// Vault key of the strict-local latch: the `config.toml` policy that was in force when
+/// `POST /privacy/strict-local` was used while the file pins the policy.
+pub const STRICT_LATCH_KEY: &str = "privacy_strict_latch_v1";
+
+/// The policy to start with.
 ///
-/// `preset = "strict_local"` in the file also tightens a saved policy, for good. No other preset
-/// changes a saved policy, because that could loosen it.
-pub async fn initial_policy(store: &SqliteStore, config: &AppConfig) -> StoreResult<PrivacyPolicy> {
-    let Some(saved) = load_policy(store).await? else {
-        return Ok(config.privacy.clone());
-    };
-    match config.preset {
-        Some(PrivacyPreset::StrictLocal) => {
+/// If `config.toml` pins the policy (`pinned`: it has `preset` or `[privacy]`), the file wins
+/// (ADR-014), with one exception: a strict-local latch set under the very same file policy keeps
+/// it tightened, so that a restart never undoes the panic button. Editing the file's privacy
+/// settings clears the latch.
+///
+/// Otherwise the saved policy wins, or else the one from the file. `preset = "strict_local"` in
+/// the file also tightens a saved policy, for good, either way. No other preset changes a saved
+/// policy, because that could loosen it.
+pub async fn initial_policy(
+    store: &SqliteStore,
+    config: &AppConfig,
+    pinned: bool,
+) -> StoreResult<PrivacyPolicy> {
+    let saved = load_policy(store).await?;
+    let saved = match (saved, config.preset) {
+        (Some(saved), Some(PrivacyPreset::StrictLocal)) => {
             let strict = saved.tightened_to_strict_local();
             if strict != saved {
                 warn!("the configuration file asks for strict_local; tightening the saved privacy policy");
@@ -347,17 +359,45 @@ pub async fn initial_policy(store: &SqliteStore, config: &AppConfig) -> StoreRes
                 );
                 store.append_audit_event(&event).await?;
             }
-            Ok(strict)
+            Some(strict)
         }
-        Some(preset) if !saved.matches_preset(preset) => {
-            info!(?preset, "the saved privacy policy differs from the preset in the configuration file and stays in effect");
-            Ok(saved)
-        }
-        _ => Ok(saved),
+        (saved, _) => saved,
+    };
+    if pinned {
+        let latch: Option<PrivacyPolicy> = match store.get_secret(STRICT_LATCH_KEY).await? {
+            Some(json) => serde_json::from_slice(&json).ok(),
+            None => None,
+        };
+        return Ok(match latch {
+            Some(latched) if latched == config.privacy => {
+                warn!("strict-local was turned on and stays on until the privacy settings in the configuration file change");
+                config.privacy.tightened_to_strict_local()
+            }
+            Some(_) => {
+                info!("the privacy settings in the configuration file changed; the strict-local latch is cleared");
+                store.delete_secret(STRICT_LATCH_KEY).await?;
+                config.privacy.clone()
+            }
+            None => {
+                if saved.as_ref().is_some_and(|saved| *saved != config.privacy) {
+                    info!("the privacy policy is set in the configuration file, which takes precedence over the saved one");
+                }
+                config.privacy.clone()
+            }
+        });
     }
+    let Some(saved) = saved else {
+        return Ok(config.privacy.clone());
+    };
+    if let Some(preset) = config.preset {
+        if !saved.matches_preset(preset) {
+            info!(?preset, "the saved privacy policy differs from the preset in the configuration file and stays in effect");
+        }
+    }
+    Ok(saved)
 }
 
-async fn save_policy(store: &SqliteStore, policy: &PrivacyPolicy) -> StoreResult<()> {
+pub(crate) async fn save_policy(store: &SqliteStore, policy: &PrivacyPolicy) -> StoreResult<()> {
     store
         .put_secret(POLICY_KEY, &serde_json::to_vec(policy)?)
         .await
@@ -373,6 +413,9 @@ pub async fn put_policy(
     actor: Actor,
     ApiJson(mut policy): ApiJson<PrivacyPolicy>,
 ) -> Result<impl IntoResponse, ApiError> {
+    if state.setup.managed.privacy {
+        return Err(crate::setup::managed_error("The privacy policy"));
+    }
     let budget = policy.monthly_cloud_budget_usd;
     if !budget.is_finite() || budget < 0.0 {
         return Err(ApiError::invalid(
@@ -408,6 +451,14 @@ pub async fn tighten_policy(
         // First, so that it is in effect even if it cannot be saved.
         state.router.update_policy(policy.clone()).await;
         save_policy(&state.store, &policy).await?;
+        // With a pinned policy the file wins at the next start; the latch keeps this until the
+        // file's privacy settings change.
+        if let Some(pinned) = &state.setup.pinned_policy {
+            state
+                .store
+                .put_secret(STRICT_LATCH_KEY, &serde_json::to_vec(pinned).map_err(ApiError::internal)?)
+                .await?;
+        }
         let event = audit_event(actor, "privacy_policy", "tightened", json!(policy));
         state.store.append_audit_event(&event).await?;
         Ok(Json(policy))

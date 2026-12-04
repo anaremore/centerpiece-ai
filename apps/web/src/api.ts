@@ -251,6 +251,90 @@ export interface LocalModels {
   models: { name: string; size_bytes: number | null }[];
 }
 
+export type PrivacyPreset = "open_default" | "balanced_ask" | "strict_local";
+export type LocalBackend = "ollama" | "llama_server";
+export type CliProvider = "claude" | "codex" | "gemini";
+
+export interface CliProfileSetting {
+  provider: CliProvider;
+  label?: string | null;
+  config_dir?: string | null;
+}
+
+/** What the setup wizard saves. Fields left out stay as they are; an empty URL clears it. */
+export interface SetupSettings {
+  local_llm_backend?: LocalBackend;
+  local_llm_base_url?: string;
+  local_llm_model?: string;
+  cloud_cli_profiles?: CliProfileSetting[];
+  privacy_preset?: PrivacyPreset;
+  audio_stt_base_url?: string;
+  audio_tts_base_url?: string;
+}
+
+export interface ManagedByConfig {
+  local_model: boolean;
+  cloud: boolean;
+  privacy: boolean;
+  audio: boolean;
+}
+
+export interface SetupStatus {
+  completed: boolean;
+  /** The preset the policy in force matches, or `custom`. */
+  active_preset: PrivacyPreset | "custom";
+  managed_by_config: ManagedByConfig;
+  settings: SetupSettings & { completed: boolean };
+  effective: {
+    local_llm_backend: LocalBackend;
+    local_llm_base_url: string;
+    local_llm_model: string;
+    cloud_models: string[];
+    audio_stt: boolean;
+  };
+  relay_configured: boolean;
+}
+
+export interface Discovery {
+  local_servers: {
+    kind: "ollama" | "lm_studio" | "llama_server";
+    label: string;
+    backend: LocalBackend;
+    base_url: string;
+    reachable: boolean;
+    models: { name: string; size_bytes: number | null }[];
+  }[];
+  audio_servers: {
+    port: number;
+    base_url: string;
+    reachable: boolean;
+    openai_compatible: boolean;
+    role_hint: "stt" | "tts" | "llm";
+  }[];
+  clis: { provider: CliProvider; installed: boolean; version: string | null }[];
+  cli_profiles: {
+    provider: CliProvider;
+    folder: string;
+    config_dir: string | null;
+    is_default: boolean;
+    signed_in: boolean;
+  }[];
+  hardware: { gpu_name: string | null; memory_gib: number | null; unified_memory: boolean };
+  recommendation: {
+    models: string[];
+    installed_pick: string | null;
+    installed_on: string | null;
+  };
+}
+
+export interface PullStatus {
+  model: string;
+  state: "running" | "done" | "failed";
+  detail: string | null;
+  completed_bytes: number | null;
+  total_bytes: number | null;
+}
+
 export interface TurnStart {
   backend: "local" | "cloud";
   model: string;
@@ -464,6 +548,19 @@ export const api = {
   revoke: (id: string) => json<{ revoked: boolean }>("POST", `/devices/${id}/revoke`),
   revokeAll: () => json<{ revoked: number }>("POST", "/devices/revoke-all"),
   uploadVoiceMemo,
+  setupStatus: () => json<SetupStatus>("GET", "/setup/status"),
+  discovery: () => json<Discovery>("GET", "/setup/discovery"),
+  completeSetup: (settings: SetupSettings) =>
+    json<{ completed: boolean }>("POST", "/setup/complete", settings),
+  saveSettings: (settings: SetupSettings) =>
+    json<{ completed: boolean }>("PUT", "/setup/settings", settings),
+  pullModel: (model: string) =>
+    json<{ pull: PullStatus | null }>("POST", "/setup/ollama/pull", { model }),
+  pullStatus: () => json<{ pull: PullStatus | null }>("GET", "/setup/ollama/pull"),
+  claimSimplefin: (setup_token: string) =>
+    json<{ stored: boolean; slug: string }>("POST", "/connectors/simplefin/claim", {
+      setup_token,
+    }),
 };
 
 /** Runs one chat turn. Aborting it stops the model; the daemon keeps what was written so far. */

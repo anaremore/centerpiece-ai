@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context};
-use core_api::PairingConfig;
+use core_api::{ManagedByConfig, PairingConfig, VaultSettings};
 use core_audio::{EnergyVad, LocalHttpAsrConfig, MAX_CAPTURE_TTL_DAYS};
 use core_heartbeat::{validate_ntfy_endpoint, NtfyConfig};
 use core_router::{
@@ -51,6 +51,8 @@ pub struct Config {
     pub audio: Option<AudioSettings>,
     /// Redacted push notifications for new insights. `None` sends none.
     pub push: Option<NtfyConfig>,
+    /// The settings this file (or the environment) pins. They win over the web app's (ADR-014).
+    pub managed: ManagedByConfig,
 }
 
 /// Validated `[daemon.audio]`.
@@ -73,6 +75,8 @@ pub enum CloudCli {
     /// `[[daemon.cloud_cli_profiles]]`: several accounts, tried in order when one reaches a usage
     /// limit. Used even if none seems installed, like `Fixed`.
     Profiles(Vec<SubscriptionCliCloudDispatcher>),
+    /// The failover profiles saved in the web app's settings (ADR-014 layer 2).
+    Vault(std::sync::Arc<dyn core_router::CloudDispatcher>),
 }
 
 /// A subscription CLI named in a profile. `auto` makes no sense there.
@@ -321,6 +325,13 @@ impl Config {
         let daemon = table
             .remove("daemon")
             .unwrap_or_else(|| Value::Table(Table::new()));
+        let backend_explicit = daemon
+            .as_table()
+            .is_some_and(|daemon| daemon.contains_key("local_llm_backend"));
+        let local_pinned = local_model_explicit
+            || table.contains_key("local_llm_base_url")
+            || backend_explicit;
+        let privacy_pinned = table.contains_key("preset") || table.contains_key("privacy");
         let daemon: DaemonSection = daemon.try_into().context("in [daemon]")?;
         let app: AppConfig = Value::Table(table).try_into()?;
 
@@ -401,6 +412,14 @@ impl Config {
             .clone()
             .or_else(|| app.data_dir.clone())
             .unwrap_or_else(core_types::data_dir);
+        let managed = ManagedByConfig {
+            local_model: local_pinned,
+            cloud: daemon.cloud.is_some()
+                || daemon.cloud_cli_provider.is_some()
+                || !daemon.cloud_cli_profiles.is_empty(),
+            privacy: privacy_pinned,
+            audio: daemon.audio.is_some(),
+        };
         Ok(Self {
             app,
             daemon,
@@ -413,7 +432,45 @@ impl Config {
             integrations,
             audio,
             push,
+            managed,
         })
+    }
+
+    /// Applies the settings saved in the web app (ADR-014 layer 2) to everything this file does not
+    /// pin. A saved setting that is no longer usable is left out, with the reason in the result;
+    /// the daemon still starts.
+    pub fn apply_vault(&mut self, settings: &VaultSettings) -> Vec<String> {
+        let mut skipped = Vec::new();
+        if !self.managed.local_model {
+            if let Some(local) = settings.local_config(&self.router.local) {
+                let valid = validate_local_endpoint(&local.base_url, false)
+                    .and_then(|_| validate_local_model_tag(&local.model));
+                match valid {
+                    Ok(_) => {
+                        self.local_model_explicit |= settings.local_llm_model.is_some();
+                        self.router.local = local;
+                    }
+                    Err(err) => skipped.push(format!("saved local model: {err}")),
+                }
+            }
+        }
+        if !self.managed.cloud {
+            match settings.cloud_dispatcher() {
+                Ok(Some(Some(dispatcher))) => self.cloud_cli = CloudCli::Vault(dispatcher),
+                Ok(Some(None)) => self.cloud_cli = CloudCli::Off,
+                Ok(None) => {}
+                Err(err) => skipped.push(format!("saved CLI profiles: {err}")),
+            }
+        }
+        if !self.managed.audio {
+            if let Some(url) = &settings.audio_stt_base_url {
+                match stt_settings(url, self.app.raw_capture_ttl_hours) {
+                    Ok(audio) => self.audio = Some(audio),
+                    Err(err) => skipped.push(format!("saved speech-to-text: {err:#}")),
+                }
+            }
+        }
+        skipped
     }
 
     pub fn periods(&self) -> Periods {
@@ -439,6 +496,17 @@ impl Config {
     pub fn generated_token_file(&self) -> PathBuf {
         self.data_dir.join("bootstrap.token")
     }
+}
+
+/// `[daemon.audio]` defaults for a loopback speech-to-text server chosen in the web app.
+pub fn stt_settings(base_url: &str, default_ttl_hours: u32) -> anyhow::Result<AudioSettings> {
+    AudioSection {
+        stt_base_url: base_url.to_owned(),
+        model: default_stt_model(),
+        vad_rms_threshold: None,
+        capture_ttl_hours: None,
+    }
+    .settings(default_ttl_hours)
 }
 
 fn cloud_cli(daemon: &DaemonSection) -> anyhow::Result<CloudCli> {
@@ -1145,5 +1213,86 @@ api_key = \"x\"",
         let msg = format!("{err:#}");
         assert!(!msg.contains("super-secret-pass"), "leaked secret in: {msg}");
         assert!(!msg.contains("my-user"), "leaked user in: {msg}");
+    }
+
+    /// Issue #9e (ADR-014): each group the file sets is reported as pinned.
+    #[test]
+    fn settings_in_the_file_are_reported_as_pinned() {
+        let none = parse("").expect("defaults").managed;
+        assert_eq!(none, ManagedByConfig::default());
+        for (text, local, cloud, privacy, audio) in [
+            ("local_llm_model = \"qwen3:8b\"", true, false, false, false),
+            ("local_llm_base_url = \"http://127.0.0.1:8080\"", true, false, false, false),
+            ("[daemon]
+local_llm_backend = \"llama_server\"", true, false, false, false),
+            ("[daemon]
+cloud_cli_provider = \"auto\"", false, true, false, false),
+            ("preset = \"strict_local\"", false, false, true, false),
+            (
+                "[daemon.audio]
+stt_base_url = \"http://127.0.0.1:8000\"",
+                false,
+                false,
+                false,
+                true,
+            ),
+        ] {
+            let managed = parse(text).expect(text).managed;
+            assert_eq!(
+                (managed.local_model, managed.cloud, managed.privacy, managed.audio),
+                (local, cloud, privacy, audio),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_settings_apply_only_where_the_file_is_silent() {
+        let saved = VaultSettings {
+            completed: true,
+            local_llm_backend: Some(LocalBackendKind::LlamaServer),
+            local_llm_base_url: Some("http://127.0.0.1:1234".to_owned()),
+            local_llm_model: Some("qwen2.5:7b".to_owned()),
+            cloud_cli_profiles: Some(Vec::new()),
+            audio_stt_base_url: Some("http://127.0.0.1:8000".to_owned()),
+            ..VaultSettings::default()
+        };
+
+        let mut open = parse("[daemon]
+cloud_cli_provider = \"auto\"").expect("config");
+        open.managed.cloud = false;
+        assert!(open.apply_vault(&saved).is_empty());
+        assert_eq!(open.router.local.base_url, "http://127.0.0.1:1234");
+        assert_eq!(open.router.local.model, "qwen2.5:7b");
+        assert_eq!(open.router.local.backend, LocalBackendKind::LlamaServer);
+        assert!(open.local_model_explicit);
+        assert!(matches!(open.cloud_cli, CloudCli::Off));
+        assert!(open.audio.is_some());
+
+        let mut pinned = parse(
+            "local_llm_model = \"llama3.2:3b\"
+[daemon]
+cloud_cli_provider = \"auto\"
+             [daemon.audio]
+stt_base_url = \"http://127.0.0.1:9000\"",
+        )
+        .expect("config");
+        assert!(pinned.apply_vault(&saved).is_empty());
+        assert_eq!(pinned.router.local.model, "llama3.2:3b");
+        assert_eq!(pinned.router.local.base_url, "http://127.0.0.1:11434");
+        assert!(matches!(pinned.cloud_cli, CloudCli::Auto));
+        let audio = pinned.audio.as_ref().expect("audio");
+        assert_eq!(audio.asr.base_url, "http://127.0.0.1:9000");
+
+        // A saved value that is no longer allowed is left out, and the start goes on.
+        let tampered = VaultSettings {
+            local_llm_base_url: Some("http://10.0.0.5:11434".to_owned()),
+            local_llm_model: Some("qwen3:cloud".to_owned()),
+            ..VaultSettings::default()
+        };
+        let mut config = parse("").expect("config");
+        let skipped = config.apply_vault(&tampered);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(config.router.local.base_url, "http://127.0.0.1:11434");
     }
 }

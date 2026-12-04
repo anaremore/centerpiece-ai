@@ -19,7 +19,8 @@ use std::{
 use anyhow::{ensure, Context};
 use clap::{Args, Parser, Subcommand};
 use core_api::{
-    AccessPolicy, AppState, AudioMemoService, DeviceService, PairingConfig, RelayClient,
+    AccessPolicy, AppState, AudioFactory, AudioMemoService, DeviceService, DiscoveryTargets,
+    HttpsSimplefinClaimer, PairingConfig, RelayClient, SetupOptions,
 };
 use core_audio::{AudioPipelineConfig, LocalHttpAsrEngine};
 use core_connectors::{IngestSink, WebhookIngestEngine};
@@ -178,6 +179,7 @@ fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
             "the first CLI installed at start, or else {}",
             api.unwrap_or("none")
         ),
+        CloudCli::Vault(_) => "the CLI profiles saved in the web app".to_owned(),
         CloudCli::Profiles(profiles) => {
             let list: Vec<String> = profiles
                 .iter()
@@ -297,6 +299,10 @@ fn text(value: &serde_json::Value) -> &str {
 async fn cloud_cli(choice: CloudCli) -> anyhow::Result<Option<Arc<dyn CloudDispatcher>>> {
     let (cli, version) = match choice {
         CloudCli::Off => return Ok(None),
+        CloudCli::Vault(dispatcher) => {
+            info!(models = dispatcher.models().len(), "using the CLI profiles saved in the web app");
+            return Ok(Some(dispatcher));
+        }
         CloudCli::Profiles(profiles) => {
             // In parallel: each probe may take seconds on a cold start.
             let mut probes = tokio::task::JoinSet::new();
@@ -383,6 +389,16 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     let key = secrets::open_master_key(&config.master_key_file(), &config.database())?;
     let store = Arc::new(SqliteStore::open(config.database(), key).context("cannot open database")?);
 
+    // ADR-014 layer 2: what the web app saved, under everything `config.toml` pins.
+    let vault = core_api::load_vault_settings(&store)
+        .await
+        .context("cannot read the saved settings")?;
+    if let Some(vault) = &vault {
+        for skipped in config.apply_vault(vault) {
+            warn!(%skipped, "a saved setting is not usable and is left out");
+        }
+    }
+
     let relay = if args.local_relay {
         Some(relayd::spawn_local().await.context("cannot start relay")?)
     } else {
@@ -421,7 +437,7 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         LocalModelCheck::Installed | LocalModelCheck::Unreachable => {}
     }
 
-    let policy = core_api::initial_policy(&store, &config.app)
+    let policy = core_api::initial_policy(&store, &config.app, config.managed.privacy)
         .await
         .context("cannot load the privacy policy")?;
     let cli = cloud_cli(std::mem::replace(&mut config.cloud_cli, CloudCli::Off)).await?;
@@ -440,7 +456,10 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
 
     let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
     let mut webhooks = WebhookIngestEngine::new(Arc::clone(&sink));
-    let integrations = std::mem::take(&mut config.integrations);
+    let mut integrations = std::mem::take(&mut config.integrations);
+    integrations
+        .simplefin
+        .extend(vault_simplefin_sources(&store, &integrations.slugs).await?);
     for source in integrations.webhooks {
         webhooks.register_source(source)?;
     }
@@ -473,7 +492,15 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         Arc::new(devices),
         access,
     )
-    .with_webhooks(webhooks);
+    .with_webhooks(webhooks)
+    .with_setup(SetupOptions {
+        managed: config.managed,
+        pinned_policy: config.managed.privacy.then(|| config.app.privacy.clone()),
+        taken_slugs: integrations.slugs.clone(),
+        targets: DiscoveryTargets::default(),
+        audio_factory: Some(audio_factory(&config, &store)),
+        simplefin: Arc::new(HttpsSimplefinClaimer),
+    });
     // Before anything else takes a copy of the state: it replaces the heartbeat.
     let state = match config.push.take() {
         Some(push) => {
@@ -607,6 +634,53 @@ fn ipv6_unavailable(err: &std::io::Error) -> bool {
         &[47, 43]
     };
     err.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+/// SimpleFIN sources claimed in the web app, whose Access URLs are in the vault. A slug the file
+/// already uses, or an entry that is no longer valid, is left out.
+async fn vault_simplefin_sources(
+    store: &SqliteStore,
+    taken: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<Vec<integrations::ScheduledPull<core_connectors::SimplefinConfig>>> {
+    use core_store::SecretVaultStore;
+
+    let mut sources = Vec::new();
+    for key in store.list_secret_keys().await? {
+        let Some(slug) = core_api::simplefin_slug_of_vault_key(&key) else {
+            continue;
+        };
+        if taken.contains(slug) {
+            warn!(%slug, "a claimed SimpleFIN source has the slug of one in the configuration; left out");
+            continue;
+        }
+        let Some(access_url) = store.get_secret(&key).await? else {
+            continue;
+        };
+        let Ok(access_url) = std::str::from_utf8(&access_url) else {
+            warn!(%slug, "a claimed SimpleFIN source is unreadable; left out");
+            continue;
+        };
+        // The error never contains the URL.
+        match integrations::vault_simplefin(slug, access_url) {
+            Ok(source) => {
+                info!(%slug, "polling the SimpleFIN source claimed in the web app");
+                sources.push(source);
+            }
+            Err(err) => warn!(%slug, error = %err, "a claimed SimpleFIN source is not usable"),
+        }
+    }
+    Ok(sources)
+}
+
+/// Starts speech-to-text for a server chosen in the web app, with this daemon's defaults.
+fn audio_factory(config: &Config, store: &Arc<SqliteStore>) -> AudioFactory {
+    let ttl_hours = config.app.raw_capture_ttl_hours;
+    let store = Arc::clone(store);
+    Arc::new(move |base_url: &str| {
+        let settings =
+            config::stt_settings(base_url, ttl_hours).map_err(|err| format!("{err:#}"))?;
+        audio_service(&settings, &store).map_err(|err| format!("{err:#}"))
+    })
 }
 
 /// Voice memos through `EnergyVad` and the configured loopback speech-to-text server. Nothing is

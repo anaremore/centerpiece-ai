@@ -5,15 +5,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3.6` Seamless Onboarding & Native Desktop Quick-Chat)
-
-### Issue #9e — Phase 1B `< 45s` First-Run Setup Wizard & 3-Layer Live Vault Config (`crates/core-api`, `crates/daemon`, `apps/web`)
-- **Risk Tier:** **A** (Setup completion lock, `SecretVaultStore` credential writes, loopback discovery probes — 2 fresh cross-provider reviewers, merges alone)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
-- **Scope (ADR-014 Phase 1B):**
-  - `GET /api/v1/setup/status` & `GET /api/v1/setup/discovery` (parallel loopback-only read-only probes for Ollama `:11434`, LM Studio `:1234`, `llama-server`/STT/TTS `:8080`/`:8000`/`:8880`/`:5000`, and signed-in `claude`/`codex`/`gemini` + `~/.claude*`/`~/.codex*`/`~/.gemini*` profile folders — never reading OAuth secrets).
-  - `POST /api/v1/setup/complete` (loopback-only, locks onboarding state once completed; persists chosen local model, cloud CLI profile(s), privacy preset, and optional `[daemon.audio]` STT/TTS URLs into `SecretVaultStore` with live `ModelRouter` hot-reload).
-  - 3-Layer Config Precedence (`config.toml` read-only override -> encrypted SQLite `SecretVaultStore` live UI settings -> auto-discovery) + clean 4-step `< 45s` Setup Wizard in `apps/web` + Guided Connector Settings Card (including SimpleFIN Setup Token auto-claim).
+## Active Now (`v0.3.6` Native Desktop Quick-Chat)
 
 ### Issue #11a — Native Desktop Tray, Start at Login, `Alt+Space` `<QuickChat />` Spotlight & `cpal` Push-to-Talk (`crates/core-api`, `apps/web`, `apps/desktop-agent`)
 - **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
@@ -65,4 +57,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#9a** | `v0.3.5` | B | `316c93b` | Live pull-connector wiring (`caldav`/`simplefin`/`jmap`/`imap`, file-only secrets, same-host JMAP session guard, global slug uniqueness, `<3s` shutdown) + `/connectors/status`, idempotent `/insights/:id/acknowledge`, `/finance/transactions`, `/health/metrics` |
 | **#9b** | `v0.3.5` | B | `44bfce4` | Zero-C `LocalHttpAsrEngine` (loopback-only RAM WAV to `/v1/audio/transcriptions`) + `[daemon.audio]` wiring + `approval_required` SSE & WAV upload in `Chat.tsx` (`91.75 kB` gzip JS) |
 | **#9d** | `v0.3.5` | A | `2c58ad2` | Multi-account subscription CLI failover (`[[daemon.cloud_cli_profiles]]`, `cloud_failover` audit, cooldown preflight), fail-closed Ollama `remote_host` guard & `/api/v1/models/local` auto-detect/picker, `event: reasoning` stream (`92.53 kB` gzip JS) |
-| **#9c** | `v0.3.5` | A | *(merged)* | Phase 1A Seamless Zero-Paste Auth (`ADR-014`): fail-closed dual-stack `localhost`, `#launch=` auto-open (`open`/`pair` CLI), `MIGRATION_V5` `local_sessions` + 30-day `HttpOnly` cookie (`X-CP-CSRF: 1`), persistent token + digest revocation, `[daemon.push]` atomic policy sync (`92.96 kB` gzip JS) |
+| **#9c** | `v0.3.5` | A | `67cb3fc` | Phase 1A Seamless Zero-Paste Auth (`ADR-014`): fail-closed dual-stack `localhost`, `#launch=` auto-open (`open`/`pair` CLI), `MIGRATION_V5` `local_sessions` + 30-day `HttpOnly` cookie (`X-CP-CSRF: 1`), persistent token + digest revocation, `[daemon.push]` atomic policy sync (`92.96 kB` gzip JS) |
+| **#9e** | `v0.3.6` | A | *(merged)* | Phase 1B `< 45s` Setup Wizard & 3-Layer Vault Config (`ADR-014`): loopback discovery + GPU VRAM model recommendation + opt-in 1-click Ollama pull, `privacy_strict_latch_v1` & `config.toml` precedence, SSRF-hardened SimpleFIN setup-token claim, live `ModelRouter` hot-reload (`97.16 kB` gzip JS) |

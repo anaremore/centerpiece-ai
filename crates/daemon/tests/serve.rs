@@ -660,3 +660,93 @@ fn serve_refuses_to_start_when_another_program_holds_the_ipv6_loopback_port() {
     assert!(!stdout.contains("is running"), "{stdout}");
     drop(squatter);
 }
+
+/// Issue #9e (ADR-014): what the setup wizard saves lives in the vault, is applied again after a
+/// restart, and gives way to whatever `config.toml` pins.
+#[tokio::test(flavor = "multi_thread")]
+async fn setup_settings_survive_restarts_and_config_toml_wins() {
+    use axum::{routing::get, Json, Router};
+
+    let app = Router::new().route(
+        "/api/tags",
+        get(|| async {
+            Json(serde_json::json!({"models": [{"name": "qwen2.5:7b"}, {"name": "llama3.2:3b"}]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let ollama = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let config = write_config(dir.path(), "");
+    let api = |port: u16, path: &str| format!("http://127.0.0.1:{port}/api/v1{path}");
+    let token = |data: &std::path::Path| {
+        std::fs::read_to_string(data.join("bootstrap.token"))
+            .expect("token")
+            .trim()
+            .to_owned()
+    };
+    let status = |port: u16, token: String| async move {
+        let response = http()
+            .get(api(port, "/setup/status"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("status");
+        assert!(response.status().is_success(), "{}", response.status());
+        response.json::<serde_json::Value>().await.expect("json")
+    };
+
+    {
+        let (_daemon, port) = serve_generated_token(&config, &data, &[]);
+        let before = status(port, token(&data)).await;
+        assert_eq!(before["completed"], false);
+        assert_eq!(before["managed_by_config"]["local_model"], false);
+        let saved = http()
+            .post(api(port, "/setup/complete"))
+            .bearer_auth(token(&data))
+            .json(&serde_json::json!({
+                "local_llm_backend": "ollama",
+                "local_llm_base_url": ollama,
+                "local_llm_model": "qwen2.5:7b",
+                "cloud_cli_profiles": [],
+            }))
+            .send()
+            .await
+            .expect("complete");
+        assert!(saved.status().is_success(), "{}", saved.status());
+        let live = status(port, token(&data)).await;
+        assert_eq!(live["effective"]["local_llm_model"], "qwen2.5:7b");
+        assert_eq!(live["effective"]["local_llm_base_url"], ollama.as_str());
+    }
+
+    {
+        let (_daemon, port) = serve_generated_token(&config, &data, &[]);
+        let after = status(port, token(&data)).await;
+        assert_eq!(after["completed"], true);
+        assert_eq!(after["effective"]["local_llm_model"], "qwen2.5:7b");
+        assert_eq!(after["effective"]["local_llm_base_url"], ollama.as_str());
+    }
+
+    // Pinned in the file: the file wins, and the wizard may not change it.
+    let pinned = write_full_config(
+        dir.path(),
+        &format!("local_llm_base_url = {ollama:?}\nlocal_llm_model = \"llama3.2:3b\""),
+        "",
+    );
+    let (_daemon, port) = serve_generated_token(&pinned, &data, &[]);
+    let after = status(port, token(&data)).await;
+    assert_eq!(after["managed_by_config"]["local_model"], true);
+    assert_eq!(after["effective"]["local_llm_model"], "llama3.2:3b");
+    let refused = http()
+        .post(api(port, "/setup/complete"))
+        .bearer_auth(token(&data))
+        .json(&serde_json::json!({"local_llm_model": "qwen2.5:7b"}))
+        .send()
+        .await
+        .expect("complete");
+    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+}

@@ -760,7 +760,7 @@ async fn a_preset_in_the_file_tightens_a_saved_policy_but_never_loosens_it() {
     let strict = config(PrivacyPreset::StrictLocal);
 
     // Nothing is saved yet.
-    let policy = initial_policy(&store, &open).await.expect("policy");
+    let policy = initial_policy(&store, &open, false).await.expect("policy");
     assert_eq!(policy, open.privacy);
 
     let mut saved = PrivacyPolicy::from_preset(PrivacyPreset::BalancedAsk);
@@ -770,10 +770,10 @@ async fn a_preset_in_the_file_tightens_a_saved_policy_but_never_loosens_it() {
         .put_secret("privacy_policy", &json)
         .await
         .expect("save");
-    let policy = initial_policy(&store, &open).await.expect("policy");
+    let policy = initial_policy(&store, &open, false).await.expect("policy");
     assert_eq!(policy, saved);
 
-    let policy = initial_policy(&store, &strict).await.expect("policy");
+    let policy = initial_policy(&store, &strict, false).await.expect("policy");
     assert_eq!(policy, saved.tightened_to_strict_local());
     assert_ne!(policy, saved);
     // Public stays closed, although the preset would ask.
@@ -782,9 +782,9 @@ async fn a_preset_in_the_file_tightens_a_saved_policy_but_never_loosens_it() {
         DomainPolicy::LocalOnly
     );
     // For good, and recorded once.
-    let again = initial_policy(&store, &strict).await.expect("policy");
+    let again = initial_policy(&store, &strict, false).await.expect("policy");
     assert_eq!(again, policy);
-    let after = initial_policy(&store, &open).await.expect("policy");
+    let after = initial_policy(&store, &open, false).await.expect("policy");
     assert_eq!(after, policy);
     let events = store
         .query_audit_events(&AuditFilter::default())
@@ -792,6 +792,51 @@ async fn a_preset_in_the_file_tightens_a_saved_policy_but_never_loosens_it() {
         .expect("audit");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].actor, "config-file");
+}
+
+/// B1 (Carbon, ADR-014): a policy pinned in the file wins at startup over a saved one, and a
+/// strict-local latch under the same file policy survives restarts until the file changes.
+#[tokio::test]
+async fn a_pinned_policy_in_the_file_wins_but_keeps_the_strict_latch() {
+    let dir = TempDir::new().expect("tempdir");
+    let key = StoreKey::from_bytes([7; 32]);
+    let store = SqliteStore::open(dir.path().join("test.db"), key).expect("store");
+    let config = |preset| AppConfig {
+        preset: Some(preset),
+        privacy: PrivacyPolicy::from_preset(preset),
+        ..AppConfig::default()
+    };
+    let balanced = config(PrivacyPreset::BalancedAsk);
+    let open = config(PrivacyPreset::OpenDefault);
+
+    let saved = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+    store
+        .put_secret("privacy_policy", &serde_json::to_vec(&saved).expect("JSON"))
+        .await
+        .expect("save");
+    let policy = initial_policy(&store, &balanced, true).await.expect("policy");
+    assert_eq!(policy, balanced.privacy);
+
+    store
+        .put_secret(
+            core_api::STRICT_LATCH_KEY,
+            &serde_json::to_vec(&balanced.privacy).expect("JSON"),
+        )
+        .await
+        .expect("latch");
+    let latched = initial_policy(&store, &balanced, true).await.expect("policy");
+    assert_eq!(latched, balanced.privacy.tightened_to_strict_local());
+    let again = initial_policy(&store, &balanced, true).await.expect("policy");
+    assert_eq!(again, latched);
+
+    // The owner edits the file: the latch is gone, the file applies.
+    let policy = initial_policy(&store, &open, true).await.expect("policy");
+    assert_eq!(policy, open.privacy);
+    assert!(store
+        .get_secret(core_api::STRICT_LATCH_KEY)
+        .await
+        .expect("vault")
+        .is_none());
 }
 
 /// The policy can get stricter while the user decides. What was offered before no longer counts.

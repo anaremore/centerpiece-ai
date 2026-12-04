@@ -274,7 +274,7 @@ pub async fn memo(State(state): State<AppState>, actor: Actor, request: Request)
 }
 
 async fn receive(state: AppState, actor: Actor, request: Request) -> Result<Response, ApiError> {
-    let Some(service) = state.audio.clone() else {
+    let Some(service) = state.audio_service() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "audio_unavailable",

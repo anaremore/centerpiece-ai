@@ -1,11 +1,14 @@
 import { Activity, ListTodo, LogOut, MessageSquare, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
+import { api, type SetupStatus } from "./api";
 import { BrandContext, useDaemonBrand } from "./brand";
+import { OPEN_SETUP_EVENT } from "./hooks";
 import { signOut, useSession } from "./session";
 import { SignIn } from "./SignIn";
 import { Chat } from "./views/Chat";
 import { Privacy } from "./views/Privacy";
 import { Pulse } from "./views/Pulse";
+import { SetupWizard } from "./views/Setup";
 import { TasksMemory } from "./views/TasksMemory";
 
 const VIEWS = [
@@ -47,14 +50,48 @@ export function App() {
   );
 }
 
+/**
+ * Whether the setup wizard shows: on first run, and again whenever it is asked for. Without an
+ * answer (an older daemon) it never shows.
+ */
+function useSetup() {
+  const [status, setStatus] = useState<SetupStatus>();
+  useEffect(() => {
+    let current = true;
+    const load = (reopen: boolean) =>
+      api.setupStatus().then(
+        (next) => current && setStatus(reopen ? { ...next, completed: false } : next),
+        () => {},
+      );
+    void load(false);
+    const reopen = () => void load(true);
+    window.addEventListener(OPEN_SETUP_EVENT, reopen);
+    return () => {
+      current = false;
+      window.removeEventListener(OPEN_SETUP_EVENT, reopen);
+    };
+  }, []);
+  return { status, done: () => setStatus((old) => old && { ...old, completed: true }) };
+}
+
 function Shell({ name }: { name: string }) {
   const [view, open] = useView();
   // Chat stays mounted once opened, so that an answer keeps streaming while the user looks elsewhere.
   const [chatOpened, setChatOpened] = useState(view === "chat");
   if (view === "chat" && !chatOpened) setChatOpened(true);
+  const setup = useSetup();
 
   return (
     <div className="flex h-dvh flex-col md:flex-row">
+      {setup.status && !setup.status.completed && (
+        <SetupWizard
+          status={setup.status}
+          onDone={() => {
+            setup.done();
+            open("chat");
+          }}
+        />
+      )}
       <nav
         aria-label="Main"
         className="order-last flex shrink-0 border-t border-line bg-panel pb-[env(safe-area-inset-bottom)] md:order-first md:w-56 md:flex-col md:gap-1 md:border-t-0 md:border-r md:p-3"

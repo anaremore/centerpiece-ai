@@ -1,0 +1,662 @@
+import { ArrowDown, ArrowUp, Check, Download, RefreshCw } from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  api,
+  type CliProfileSetting,
+  type Discovery,
+  type PrivacyPreset,
+  type PullStatus,
+  type QrOffer,
+  type SetupSettings,
+  type SetupStatus,
+} from "../api";
+import { useBrand } from "../brand";
+import { Badge, Button, ErrorNote, Input } from "../components/ui";
+import { useAction, useResource } from "../hooks";
+import { QrCard } from "./Privacy";
+
+const STEPS = ["Models & Voice", "Privacy", "Connect", "Pair phone"] as const;
+/** As many CLI profiles as one failover takes (`MAX_CLI_PROFILES`). */
+const MAX_CLI_PROFILES = 8;
+
+const PRESETS: { id: PrivacyPreset; title: string; text: string }[] = [
+  {
+    id: "open_default",
+    title: "Open Default",
+    text: "Everyday topics may use the cloud model without asking. Health, finance, audio and vision stay on this machine.",
+  },
+  {
+    id: "balanced_ask",
+    title: "Balanced (Ask First)",
+    text: "Asks you every time before personal data would leave this machine.",
+  },
+  {
+    id: "strict_local",
+    title: "Strict Local",
+    text: "Nothing personal ever leaves this machine. Public questions go to the cloud only with your consent.",
+  },
+];
+
+interface LocalChoice {
+  backend: SetupSettings["local_llm_backend"];
+  base_url: string;
+  model: string;
+}
+
+type ProfileRow = CliProfileSetting & { key: string; folder: string; enabled: boolean };
+
+function ManagedBadge() {
+  return <Badge tone="ask">Managed by config.toml</Badge>;
+}
+
+/**
+ * The first-run setup: four skippable steps. Settings are saved and applied after step 2, again
+ * each time step 2 is left forward, so changes made after going back are never lost.
+ */
+export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: () => void }) {
+  const brand = useBrand();
+  const managed = status.managed_by_config;
+  const [step, setStep] = useState(0);
+  const [saved, setSaved] = useState(false);
+  const discovery = useResource(() => api.discovery());
+  const [local, setLocal] = useState<LocalChoice>();
+  const [profiles, setProfiles] = useState<ProfileRow[]>();
+  const [stt, setStt] = useState<string>();
+  const [tts, setTts] = useState<string>();
+  // Starts from the policy in force; it is only sent once the user picks a preset, so clicking
+  // through never loosens a stricter or custom policy.
+  const [preset, setPreset] = useState<PrivacyPreset | undefined>(
+    status.active_preset === "custom" ? undefined : status.active_preset,
+  );
+  const [presetChosen, setPresetChosen] = useState(false);
+  const finish = useAction();
+
+  // Preselects from what discovery found, once.
+  const found = discovery.data;
+  useEffect(() => {
+    if (!found) return;
+    if (local === undefined) setLocal(preselect(found, status));
+    if (profiles === undefined) setProfiles(profileRows(found));
+    if (stt === undefined) {
+      setStt(
+        found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "stt")?.base_url ??
+          "",
+      );
+    }
+    if (tts === undefined) {
+      setTts(
+        found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "tts")?.base_url ??
+          "",
+      );
+    }
+  }, [found]);
+
+  const settings = (): SetupSettings => {
+    const out: SetupSettings = {};
+    if (!managed.local_model && local) {
+      out.local_llm_backend = local.backend;
+      out.local_llm_base_url = local.base_url;
+      out.local_llm_model = local.model;
+    }
+    if (!managed.cloud && profiles) {
+      out.cloud_cli_profiles = profiles
+        .filter((row) => row.enabled)
+        .map(({ provider, label, config_dir }) => ({ provider, label, config_dir }));
+    }
+    if (!managed.privacy && presetChosen && preset) out.privacy_preset = preset;
+    if (!managed.audio) {
+      out.audio_stt_base_url = stt ?? "";
+      out.audio_tts_base_url = tts ?? "";
+    }
+    return out;
+  };
+
+  const next = () =>
+    void finish.run(async () => {
+      if (step === 1) {
+        await api.completeSetup(settings());
+        setSaved(true);
+      }
+      if (step === STEPS.length - 1) onDone();
+      else setStep(step + 1);
+    });
+
+  const skip = () =>
+    void finish.run(async () => {
+      if (!saved) await api.completeSetup({});
+      onDone();
+    });
+
+  return (
+    <div className="fixed inset-0 z-50 overflow-y-auto bg-bg">
+      <div className="mx-auto flex min-h-full max-w-2xl flex-col gap-6 px-4 py-8 md:py-12">
+        <header className="flex items-start justify-between gap-4">
+          <div>
+            <h1 className="text-xl font-semibold">Welcome to {brand.display_name}</h1>
+            <p className="text-muted">Four quick steps. Everything can be changed later.</p>
+          </div>
+          <Button look="ghost" onClick={skip} disabled={finish.busy}>
+            Skip
+          </Button>
+        </header>
+        <ol className="grid grid-cols-4 gap-2 text-xs" aria-label="Setup steps">
+          {STEPS.map((label, index) => (
+            <li
+              key={label}
+              aria-current={index === step ? "step" : undefined}
+              className={`border-t-2 pt-2 ${index <= step ? "border-text text-text" : "border-line text-muted"}`}
+            >
+              {index + 1}. {label}
+            </li>
+          ))}
+        </ol>
+
+        <section className="flex flex-col gap-5">
+          {step === 0 && (
+            <ModelsStep
+              discovery={discovery}
+              managed={managed}
+              status={status}
+              local={local}
+              setLocal={setLocal}
+              profiles={profiles ?? []}
+              setProfiles={setProfiles}
+              stt={stt ?? ""}
+              setStt={setStt}
+              tts={tts ?? ""}
+              setTts={setTts}
+            />
+          )}
+          {step === 1 && (
+            <PrivacyStep
+              preset={preset}
+              custom={status.active_preset === "custom"}
+              setPreset={(next) => {
+                setPreset(next);
+                setPresetChosen(true);
+              }}
+              managed={managed.privacy}
+            />
+          )}
+          {step === 2 && <ConnectStep />}
+          {step === 3 && <PairStep relay={status.relay_configured} />}
+        </section>
+
+        <ErrorNote>{finish.error}</ErrorNote>
+        <footer className="mt-auto flex items-center justify-between gap-3 border-t border-line pt-4">
+          <Button
+            look="ghost"
+            disabled={step === 0 || finish.busy}
+            onClick={() => setStep(step - 1)}
+          >
+            Back
+          </Button>
+          <Button look="primary" onClick={next} disabled={finish.busy}>
+            {step === STEPS.length - 1 ? "Start chatting" : step === 1 ? "Save & continue" : "Next"}
+          </Button>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function preselect(found: Discovery, status: SetupStatus): LocalChoice | undefined {
+  const reachable = found.local_servers.filter((server) => server.reachable);
+  const pick = found.recommendation.installed_pick;
+  const pickServer = reachable.find((server) => server.kind === found.recommendation.installed_on);
+  if (pick && pickServer) {
+    return { backend: pickServer.backend, base_url: pickServer.base_url, model: pick };
+  }
+  // Keeps the model in use if it is installed; never pins one that is not.
+  const effective = status.effective;
+  const current = reachable.find(
+    (server) =>
+      server.base_url === effective.local_llm_base_url &&
+      server.models.some((model) => model.name === effective.local_llm_model),
+  );
+  return current
+    ? {
+        backend: effective.local_llm_backend,
+        base_url: effective.local_llm_base_url,
+        model: effective.local_llm_model,
+      }
+    : undefined;
+}
+
+function profileRows(found: Discovery): ProfileRow[] {
+  const installed = new Set(found.clis.filter((cli) => cli.installed).map((cli) => cli.provider));
+  let enabled = 0;
+  return found.cli_profiles.map((profile) => {
+    const usable = profile.signed_in && installed.has(profile.provider);
+    const on = usable && enabled < MAX_CLI_PROFILES;
+    if (on) enabled++;
+    return {
+      key: `${profile.provider}:${profile.folder}`,
+      folder: profile.folder,
+      provider: profile.provider,
+      // Folder names are unique, so the labels are too (`claude`, `claude-work`, …).
+      label: profile.folder.replace(/^\./, ""),
+      config_dir: profile.config_dir,
+      enabled: on,
+    };
+  });
+}
+
+function formatGib(bytes: number | null): string {
+  return bytes ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : "";
+}
+
+function ModelsStep(props: {
+  discovery: ReturnType<typeof useResource<Discovery>>;
+  managed: SetupStatus["managed_by_config"];
+  status: SetupStatus;
+  local: LocalChoice | undefined;
+  setLocal: (choice: LocalChoice) => void;
+  profiles: ProfileRow[];
+  setProfiles: (rows: ProfileRow[]) => void;
+  stt: string;
+  setStt: (url: string) => void;
+  tts: string;
+  setTts: (url: string) => void;
+}) {
+  const { discovery, managed, local, setLocal, profiles, setProfiles } = props;
+  const found = discovery.data;
+  if (!found) {
+    return discovery.error ? (
+      <ErrorNote>{discovery.error}</ErrorNote>
+    ) : (
+      <p className="text-muted">Looking at what this machine already has…</p>
+    );
+  }
+  const reachable = found.local_servers.filter((server) => server.reachable);
+  const enabledCount = profiles.filter((row) => row.enabled).length;
+  const audioOptions = found.audio_servers
+    .filter((s) => s.openai_compatible && s.role_hint !== "llm")
+    .map((s) => s.base_url);
+  const ollama = reachable.find((server) => server.kind === "ollama");
+  const recommended = found.recommendation.models;
+  const firstRecommended = recommended[0];
+  const hasRecommended =
+    ollama?.models.some((model) => recommended.includes(model.name)) ?? false;
+  const hw = found.hardware;
+  const move = (index: number, by: number) => {
+    const rows = [...profiles];
+    const [row] = rows.splice(index, 1);
+    if (row) rows.splice(index + by, 0, row);
+    setProfiles(rows);
+  };
+
+  return (
+    <>
+      <div className="flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="font-medium">Local model</h2>
+          {managed.local_model ? (
+            <ManagedBadge />
+          ) : (
+            <Button look="ghost" onClick={() => void discovery.reload()}>
+              <RefreshCw aria-hidden className="size-4" />
+              Scan again
+            </Button>
+          )}
+        </div>
+        {managed.local_model ? (
+          <p className="text-muted">
+            {props.status.effective.local_llm_model} at {props.status.effective.local_llm_base_url}
+          </p>
+        ) : reachable.length === 0 ? (
+          <div className="rounded-lg border border-line bg-panel p-3">
+            <p>No local model server is running.</p>
+            <p className="text-muted">
+              Install{" "}
+              <a
+                className="underline"
+                href="https://ollama.com/download"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Ollama
+              </a>{" "}
+              and press <em>Scan again</em>
+              {profiles.some((row) => row.enabled)
+                ? ", or start chatting right away with your signed-in CLI accounts below."
+                : "."}
+            </p>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-1">
+            {reachable.flatMap((server) =>
+              server.models.map((model) => {
+                const checked =
+                  local?.base_url === server.base_url && local.model === model.name;
+                return (
+                  <label
+                    key={`${server.kind}:${model.name}`}
+                    className="flex min-h-10 cursor-pointer items-center gap-3 rounded-lg px-2 hover:bg-raised"
+                  >
+                    <input
+                      type="radio"
+                      name="local-model"
+                      checked={checked}
+                      onChange={() =>
+                        setLocal({
+                          backend: server.backend,
+                          base_url: server.base_url,
+                          model: model.name,
+                        })
+                      }
+                    />
+                    <span className="font-mono">{model.name}</span>
+                    <span className="text-muted">
+                      {server.label} {formatGib(model.size_bytes)}
+                    </span>
+                    {recommended.includes(model.name) && <Badge tone="local">Recommended</Badge>}
+                  </label>
+                );
+              }),
+            )}
+          </div>
+        )}
+        {!managed.local_model && ollama && !hasRecommended && firstRecommended && (
+          <PullOffer
+            model={firstRecommended}
+            hardware={
+              hw.gpu_name && hw.memory_gib ? `${hw.gpu_name} (${hw.memory_gib} GB)` : null
+            }
+            onInstalled={() => {
+              setLocal({
+                backend: ollama.backend,
+                base_url: ollama.base_url,
+                model: firstRecommended,
+              });
+              void discovery.reload();
+            }}
+          />
+        )}
+      </div>
+
+      <div className="flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="font-medium">Cloud model (signed-in CLI accounts)</h2>
+          {managed.cloud && <ManagedBadge />}
+        </div>
+        {managed.cloud ? null : profiles.length === 0 ? (
+          <p className="text-muted">
+            No Claude, Codex or Gemini CLI sign-in was found. You can add one later.
+          </p>
+        ) : (
+          <ol className="flex flex-col gap-1">
+            {profiles.map((row, index) => (
+              <li key={row.key} className="flex min-h-10 items-center gap-3 rounded-lg px-2">
+                <input
+                  type="checkbox"
+                  aria-label={`Use ${row.folder}`}
+                  checked={row.enabled}
+                  disabled={!row.enabled && enabledCount >= MAX_CLI_PROFILES}
+                  onChange={() =>
+                    setProfiles(
+                      profiles.map((other) =>
+                        other.key === row.key ? { ...other, enabled: !other.enabled } : other,
+                      ),
+                    )
+                  }
+                />
+                <span className="font-mono">~/{row.folder}</span>
+                <span className="text-muted">{row.provider}</span>
+                <span className="ml-auto flex">
+                  <Button
+                    look="ghost"
+                    aria-label="Earlier in failover order"
+                    disabled={index === 0}
+                    onClick={() => move(index, -1)}
+                  >
+                    <ArrowUp aria-hidden className="size-4" />
+                  </Button>
+                  <Button
+                    look="ghost"
+                    aria-label="Later in failover order"
+                    disabled={index === profiles.length - 1}
+                    onClick={() => move(index, 1)}
+                  >
+                    <ArrowDown aria-hidden className="size-4" />
+                  </Button>
+                </span>
+              </li>
+            ))}
+          </ol>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="font-medium">Voice</h2>
+          {managed.audio && <ManagedBadge />}
+        </div>
+        {!managed.audio && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <AudioPick
+              label="Speech-to-text"
+              value={props.stt}
+              onChange={props.setStt}
+              options={audioOptions}
+            />
+            <AudioPick
+              label="Text-to-speech"
+              value={props.tts}
+              onChange={props.setTts}
+              options={audioOptions}
+            />
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+function AudioPick(props: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: string[];
+}) {
+  return (
+    <label className="flex flex-col gap-1">
+      <span className="text-muted">{props.label}</span>
+      <select
+        className="min-h-9 rounded-lg border border-line bg-panel px-2"
+        value={props.value}
+        onChange={(event) => props.onChange(event.target.value)}
+      >
+        <option value="">Off</option>
+        {props.options.map((url) => (
+          <option key={url} value={url}>
+            {url}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+/** Installs a model into the local Ollama, only when the user presses the button. */
+function PullOffer(props: { model: string; hardware: string | null; onInstalled: () => void }) {
+  const [pull, setPull] = useState<PullStatus | null>(null);
+  const start = useAction();
+  useEffect(() => {
+    if (pull?.state !== "running") return;
+    const timer = setInterval(() => {
+      api.pullStatus().then(({ pull: next }) => {
+        setPull(next);
+        if (next?.state === "done") props.onInstalled();
+      }, () => {});
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [pull?.state]);
+  const percent =
+    pull?.total_bytes && pull.completed_bytes
+      ? Math.round((100 * pull.completed_bytes) / pull.total_bytes)
+      : null;
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
+      <p>
+        {props.hardware ? `Recommended for your ${props.hardware}: ` : "Recommended: "}
+        <span className="font-mono">{props.model}</span>
+      </p>
+      {pull ? (
+        <p className="text-muted" role="status">
+          {pull.state === "done" ? (
+            <>
+              <Check aria-hidden className="inline size-4" /> Installed
+            </>
+          ) : pull.state === "failed" ? (
+            `Not installed: ${pull.detail ?? "Ollama refused"}`
+          ) : (
+            `${pull.detail ?? "Starting"}${percent === null ? "" : ` ${percent}%`}`
+          )}
+        </p>
+      ) : (
+        <div>
+          <Button
+            disabled={start.busy}
+            onClick={() =>
+              void start.run(async () => setPull((await api.pullModel(props.model)).pull))
+            }
+          >
+            <Download aria-hidden className="size-4" />
+            Install with Ollama
+          </Button>
+        </div>
+      )}
+      <ErrorNote>{start.error}</ErrorNote>
+    </div>
+  );
+}
+
+function PrivacyStep(props: {
+  preset: PrivacyPreset | undefined;
+  custom: boolean;
+  setPreset: (preset: PrivacyPreset) => void;
+  managed: boolean;
+}) {
+  return (
+    <>
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="font-medium">How private should answers be?</h2>
+        {props.managed && <ManagedBadge />}
+      </div>
+      {props.custom && !props.managed && (
+        <p className="text-muted">
+          Your current policy is customized. It stays as it is unless you choose a preset here.
+        </p>
+      )}
+      <div className="flex flex-col gap-2">
+        {PRESETS.map((preset) => (
+          <label
+            key={preset.id}
+            className={`flex cursor-pointer gap-3 rounded-lg border p-3 ${props.preset === preset.id ? "border-text" : "border-line"} ${props.managed ? "opacity-50" : ""}`}
+          >
+            <input
+              type="radio"
+              name="preset"
+              disabled={props.managed}
+              checked={props.preset === preset.id}
+              onChange={() => props.setPreset(preset.id)}
+            />
+            <span>
+              <span className="font-medium">{preset.title}</span>
+              <span className="block text-muted">{preset.text}</span>
+            </span>
+          </label>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function ConnectStep() {
+  const [token, setToken] = useState("");
+  const [stored, setStored] = useState<string>();
+  const claim = useAction();
+  return (
+    <>
+      <h2 className="font-medium">Connect your data (optional)</h2>
+      <ul className="flex list-disc flex-col gap-1 pl-5 text-muted">
+        <li>Calendar: add a CalDAV or .ics source under [[daemon.caldav]] in config.toml.</li>
+        <li>Mail: JMAP ([[daemon.jmap]]) or IMAP, including Proton Bridge ([[daemon.imap]]).</li>
+        <li>Notes and exports: drop files into a watched folder ([[daemon.drop_folders]]).</li>
+      </ul>
+      <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
+        <p className="font-medium">Bank accounts with SimpleFIN</p>
+        <p className="text-muted">
+          Paste a SimpleFIN Setup Token. It is exchanged once; the resulting access key stays
+          encrypted on this machine and is never shown again.
+        </p>
+        {stored ? (
+          <p role="status">
+            <Check aria-hidden className="inline size-4" /> Saved as “{stored}”. Syncing starts at
+            the next daemon start.
+          </p>
+        ) : (
+          <form
+            className="flex flex-wrap gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void claim.run(async () => {
+                const result = await api.claimSimplefin(token.trim());
+                setToken("");
+                setStored(result.slug);
+              });
+            }}
+          >
+            <Input
+              className="min-w-0 flex-1 font-mono"
+              aria-label="SimpleFIN Setup Token"
+              autoComplete="off"
+              spellCheck={false}
+              value={token}
+              onChange={(event) => setToken(event.target.value)}
+              placeholder="Setup Token"
+            />
+            <Button type="submit" disabled={claim.busy || token.trim() === ""}>
+              Connect
+            </Button>
+          </form>
+        )}
+        <ErrorNote>{claim.error}</ErrorNote>
+      </div>
+    </>
+  );
+}
+
+function PairStep({ relay }: { relay: boolean }) {
+  const [qr, setQr] = useState<QrOffer>();
+  const pairing = useAction();
+  return (
+    <>
+      <h2 className="font-medium">Pair your phone (optional)</h2>
+      {relay ? (
+        <>
+          <p className="text-muted">Scan the code with your phone. It works once.</p>
+          {qr ? (
+            <QrCard key={qr.url} offer={qr} />
+          ) : (
+            <div>
+              <Button
+                disabled={pairing.busy}
+                onClick={() => void pairing.run(async () => setQr(await api.pairQr()))}
+              >
+                Show QR code
+              </Button>
+            </div>
+          )}
+          <ErrorNote>{pairing.error}</ErrorNote>
+        </>
+      ) : (
+        <p className="text-muted">
+          Pairing needs a relay, which is not configured. You can pair later under Privacy &amp;
+          Devices.
+        </p>
+      )}
+    </>
+  );
+}

@@ -486,3 +486,40 @@ async fn listing_stays_on_loopback_follows_no_redirect_and_reads_a_bounded_answe
     assert!(!report.reachable);
     assert!(report.models.is_empty());
 }
+
+/// Issue #9e (ADR-014): the local endpoint changes live, for the next turn, and only to a loopback
+/// endpoint with a local model tag.
+#[tokio::test]
+async fn the_local_endpoint_is_replaced_live_and_only_with_a_loopback_one() {
+    let tags = json!({"models": [{"name": "qwen3:8b"}]});
+    let (first_url, first) = thinking_server(tags.clone()).await;
+    let (second_url, second) = thinking_server(tags).await;
+    let harness = harness(local(&first_url, LocalBackendKind::Ollama));
+
+    let turn = harness.router.route_stream(harness.request().await).await;
+    turn.expect("routed").collect_and_persist().await.expect("turn");
+    let first_hits = first.hits.load(Ordering::SeqCst);
+    assert!(first_hits > 0);
+
+    harness
+        .router
+        .update_local_config(local(&second_url, LocalBackendKind::Ollama))
+        .expect("loopback endpoint");
+    let turn = harness.router.route_stream(harness.request().await).await;
+    turn.expect("routed").collect_and_persist().await.expect("turn");
+    assert!(second.hits.load(Ordering::SeqCst) > 0, "the new endpoint answers");
+    assert_eq!(first.hits.load(Ordering::SeqCst), first_hits, "the old one is left alone");
+
+    for bad in [
+        local("http://10.0.0.5:11434", LocalBackendKind::Ollama),
+        local("http://localhost.evil.example:11434", LocalBackendKind::Ollama),
+        LocalProviderConfig {
+            model: "gpt-oss:120b-cloud".to_owned(),
+            ..local(&second_url, LocalBackendKind::Ollama)
+        },
+    ] {
+        assert!(harness.router.update_local_config(bad).is_err());
+    }
+    assert_eq!(harness.router.local_config().base_url, second_url);
+    assert_eq!(harness.router.local_models().await.default_model, "qwen3:8b");
+}

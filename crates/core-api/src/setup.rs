@@ -1,0 +1,883 @@
+//! First-run setup and live settings (Issue #9e, ADR-014).
+//!
+//! Settings come from three layers, the first that has one winning:
+//! 1. `config.toml` and the environment, read-only. A field set there is *managed by config*: the
+//!    web app shows it as such, and these routes refuse to change it ([`ManagedByConfig`]).
+//! 2. [`VaultSettings`] in the encrypted `SecretVaultStore` under [`VAULT_SETTINGS_KEY`], written by
+//!    the setup wizard and settings, applied live and again at every start.
+//! 3. Auto-discovery ([`crate::discovery`]), which only ever *suggests*: nothing is used until the
+//!    user saves it.
+//!
+//! Every route here is for the browser on this machine only: none of them is part of the API that
+//! paired devices reach through the relay.
+
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+
+use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use core_router::{
+    validate_local_endpoint, validate_local_model_tag, verify_local_model, CloudDispatcher,
+    FailoverCloudDispatcher, LocalBackendKind, LocalProviderConfig, SubscriptionCliCloudDispatcher,
+    SubscriptionCliConfig, SubscriptionCliProvider, MAX_CLI_PROFILES,
+};
+use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult};
+use core_types::{PrivacyPolicy, PrivacyPreset};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::{info, warn};
+
+use crate::{
+    audio::AudioMemoService,
+    auth::Actor,
+    discovery::DiscoveryTargets,
+    error::{ApiError, ApiJson},
+    records::{audit_event, save_policy},
+    simplefin_claim::{HttpsSimplefinClaimer, SimplefinClaimer},
+    to_completion, AppState,
+};
+
+/// Vault key of the settings the web app saved.
+pub const VAULT_SETTINGS_KEY: &str = "vault_settings_v1";
+const MAX_URL_LEN: usize = 512;
+const MAX_PATH_LEN: usize = 1024;
+
+/// Which groups of settings `config.toml` (or the environment) sets. Those win over the vault.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ManagedByConfig {
+    /// `local_llm_base_url`, `local_llm_model` or `[daemon] local_llm_backend`.
+    pub local_model: bool,
+    /// `[daemon] cloud`, `cloud_cli_provider` or `cloud_cli_profiles`.
+    pub cloud: bool,
+    /// `preset` or `[privacy]`.
+    pub privacy: bool,
+    /// `[daemon.audio]`.
+    pub audio: bool,
+}
+
+/// A signed-in subscription CLI account, in failover order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliProfileSetting {
+    pub provider: CliProvider,
+    pub label: Option<String>,
+    /// The account's own CLI folder (`~/.claude-work`). `None`: the CLI's default sign-in.
+    pub config_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliProvider {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+impl From<CliProvider> for SubscriptionCliProvider {
+    fn from(provider: CliProvider) -> Self {
+        match provider {
+            CliProvider::Claude => Self::Claude,
+            CliProvider::Codex => Self::Codex,
+            CliProvider::Gemini => Self::Gemini,
+        }
+    }
+}
+
+/// Layer 2: what the user chose in the web app. `None` leaves a setting to the layers below.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultSettings {
+    /// The setup wizard was finished or skipped.
+    #[serde(default)]
+    pub completed: bool,
+    pub local_llm_backend: Option<LocalBackendKind>,
+    pub local_llm_base_url: Option<String>,
+    pub local_llm_model: Option<String>,
+    /// In failover order. Empty: no cloud model.
+    pub cloud_cli_profiles: Option<Vec<CliProfileSetting>>,
+    pub privacy_preset: Option<PrivacyPreset>,
+    pub audio_stt_base_url: Option<String>,
+    pub audio_tts_base_url: Option<String>,
+}
+
+impl VaultSettings {
+    /// The local endpoint these settings describe, on top of `base`.
+    #[must_use]
+    pub fn local_config(&self, base: &LocalProviderConfig) -> Option<LocalProviderConfig> {
+        if self.local_llm_base_url.is_none()
+            && self.local_llm_model.is_none()
+            && self.local_llm_backend.is_none()
+        {
+            return None;
+        }
+        let mut local = base.clone();
+        if let Some(backend) = self.local_llm_backend {
+            local.backend = backend;
+        }
+        if let Some(url) = &self.local_llm_base_url {
+            local.base_url.clone_from(url);
+        }
+        if let Some(model) = &self.local_llm_model {
+            local.model.clone_from(model);
+        }
+        // The vault never opens a LAN endpoint; only the configuration file can.
+        local.allow_non_loopback = false;
+        Some(local)
+    }
+
+    /// The failover dispatcher of the saved CLI profiles: `Some(None)` for "no cloud model",
+    /// `None` if the vault has no say.
+    pub fn cloud_dispatcher(&self) -> Result<Option<Option<Arc<dyn CloudDispatcher>>>, String> {
+        let Some(profiles) = &self.cloud_cli_profiles else {
+            return Ok(None);
+        };
+        if profiles.is_empty() {
+            return Ok(Some(None));
+        }
+        if profiles.len() > MAX_CLI_PROFILES {
+            return Err(format!("at most {MAX_CLI_PROFILES} CLI profiles can be used"));
+        }
+        let mut dispatchers = Vec::with_capacity(profiles.len());
+        let mut labels = BTreeSet::new();
+        for (index, profile) in profiles.iter().enumerate() {
+            let provider = SubscriptionCliProvider::from(profile.provider);
+            let label = profile
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("{}-{}", provider.default_executable(), index + 1));
+            // The audit log and the failover names a profile by its label.
+            if !labels.insert(label.clone()) {
+                return Err(format!("CLI profile {}: the label is used twice", index + 1));
+            }
+            let mut config = SubscriptionCliConfig::new(provider).with_label(label);
+            if let Some(dir) = &profile.config_dir {
+                config = config.with_config_dir(dir);
+            }
+            dispatchers.push(
+                SubscriptionCliCloudDispatcher::new(config)
+                    .map_err(|err| format!("CLI profile {}: {err}", index + 1))?,
+            );
+        }
+        let failover = FailoverCloudDispatcher::new(dispatchers).map_err(|err| err.to_string())?;
+        Ok(Some(Some(Arc::new(failover))))
+    }
+}
+
+/// The settings the web app saved, if any.
+pub async fn load_vault_settings(store: &SqliteStore) -> StoreResult<Option<VaultSettings>> {
+    match store.get_secret(VAULT_SETTINGS_KEY).await? {
+        Some(json) => Ok(Some(serde_json::from_slice(&json)?)),
+        None => Ok(None),
+    }
+}
+
+async fn save_vault_settings(store: &SqliteStore, settings: &VaultSettings) -> StoreResult<()> {
+    store
+        .put_secret(VAULT_SETTINGS_KEY, &serde_json::to_vec(settings)?)
+        .await
+}
+
+/// Makes a voice memo service for a loopback speech-to-text base URL. The daemon supplies it,
+/// because the voice activity and retention settings are its own.
+pub type AudioFactory = Arc<dyn Fn(&str) -> Result<AudioMemoService, String> + Send + Sync>;
+
+/// Everything the setup routes need besides the router and the store.
+pub struct SetupOptions {
+    pub managed: ManagedByConfig,
+    /// The policy `config.toml` pins, when `managed.privacy`. The strict-local latch records it.
+    pub pinned_policy: Option<PrivacyPolicy>,
+    pub targets: DiscoveryTargets,
+    pub audio_factory: Option<AudioFactory>,
+    pub simplefin: Arc<dyn SimplefinClaimer>,
+    /// Source slugs `config.toml` already uses; a SimpleFIN claim may not take one.
+    pub taken_slugs: BTreeSet<String>,
+}
+
+impl Default for SetupOptions {
+    fn default() -> Self {
+        Self {
+            managed: ManagedByConfig::default(),
+            pinned_policy: None,
+            targets: DiscoveryTargets::default(),
+            audio_factory: None,
+            simplefin: Arc::new(HttpsSimplefinClaimer),
+            taken_slugs: BTreeSet::new(),
+        }
+    }
+}
+
+pub(crate) struct SetupContext {
+    pub managed: ManagedByConfig,
+    pub pinned_policy: Option<PrivacyPolicy>,
+    pub targets: DiscoveryTargets,
+    pub audio_factory: Option<AudioFactory>,
+    pub simplefin: Arc<dyn SimplefinClaimer>,
+    pub taken_slugs: BTreeSet<String>,
+    pub(crate) pull: StdMutex<Option<PullStatus>>,
+}
+
+impl From<SetupOptions> for SetupContext {
+    fn from(options: SetupOptions) -> Self {
+        Self {
+            managed: options.managed,
+            pinned_policy: options.pinned_policy.filter(|_| options.managed.privacy),
+            targets: options.targets,
+            audio_factory: options.audio_factory,
+            simplefin: options.simplefin,
+            taken_slugs: options.taken_slugs,
+            pull: StdMutex::new(None),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Effective {
+    local_llm_backend: LocalBackendKind,
+    local_llm_base_url: String,
+    local_llm_model: String,
+    cloud_models: Vec<String>,
+    audio_stt: bool,
+}
+
+pub async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let settings = load_vault_settings(&state.store).await?.unwrap_or_default();
+    let local = state.router.local_config();
+    let policy = state.router.policy().await;
+    Ok(Json(json!({
+        "completed": settings.completed,
+        "active_preset": active_preset(&policy),
+        "managed_by_config": state.setup.managed,
+        "settings": settings,
+        "effective": Effective {
+            local_llm_backend: local.backend,
+            local_llm_base_url: local.base_url,
+            local_llm_model: local.model,
+            cloud_models: state.cloud_models(),
+            audio_stt: state.audio_service().is_some(),
+        },
+        "relay_configured": state.devices.relay_url().is_some(),
+    })))
+}
+
+/// The preset the policy in force matches, or `custom`. The wizard starts from it, so that saving
+/// without touching the privacy step never changes the policy.
+fn active_preset(policy: &PrivacyPolicy) -> &'static str {
+    [
+        PrivacyPreset::StrictLocal,
+        PrivacyPreset::BalancedAsk,
+        PrivacyPreset::OpenDefault,
+    ]
+    .into_iter()
+    .find(|preset| policy.matches_preset(*preset))
+    .map_or("custom", PrivacyPreset::as_str)
+}
+
+/// What the wizard or the settings page sends. Fields left out stay as they are.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsRequest {
+    local_llm_backend: Option<LocalBackendKind>,
+    local_llm_base_url: Option<String>,
+    local_llm_model: Option<String>,
+    cloud_cli_profiles: Option<Vec<CliProfileSetting>>,
+    privacy_preset: Option<PrivacyPreset>,
+    /// An empty string removes the setting.
+    audio_stt_base_url: Option<String>,
+    /// An empty string removes the setting.
+    audio_tts_base_url: Option<String>,
+}
+
+impl SettingsRequest {
+    fn touches_local(&self) -> bool {
+        self.local_llm_backend.is_some()
+            || self.local_llm_base_url.is_some()
+            || self.local_llm_model.is_some()
+    }
+
+    fn touches_audio(&self) -> bool {
+        self.audio_stt_base_url.is_some() || self.audio_tts_base_url.is_some()
+    }
+
+    /// Names of the fields sent, for the audit log. Never their values.
+    fn field_names(&self) -> Vec<&'static str> {
+        [
+            ("local_llm_backend", self.local_llm_backend.is_some()),
+            ("local_llm_base_url", self.local_llm_base_url.is_some()),
+            ("local_llm_model", self.local_llm_model.is_some()),
+            ("cloud_cli_profiles", self.cloud_cli_profiles.is_some()),
+            ("privacy_preset", self.privacy_preset.is_some()),
+            ("audio_stt_base_url", self.audio_stt_base_url.is_some()),
+            ("audio_tts_base_url", self.audio_tts_base_url.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, sent)| sent.then_some(name))
+        .collect()
+    }
+}
+
+pub(crate) fn managed_error(what: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "managed_by_config",
+        format!("{what} is set in config.toml, which takes precedence. Change it there."),
+    )
+}
+
+/// A loopback `http(s)` base URL, or an error that does not echo it.
+fn loopback_url(field: &str, raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_URL_LEN || validate_local_endpoint(trimmed, false).is_err() {
+        return Err(ApiError::invalid(format!(
+            "{field} must be an http(s) URL on this machine (127.0.0.1, ::1 or localhost)"
+        )));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+fn optional_loopback_url(field: &str, raw: &str) -> Result<Option<String>, ApiError> {
+    if raw.trim().is_empty() {
+        Ok(None)
+    } else {
+        loopback_url(field, raw).map(Some)
+    }
+}
+
+fn valid_config_dir(dir: &Path) -> Result<(), ApiError> {
+    let text = dir.to_string_lossy();
+    let dotted = dir
+        .components()
+        .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+        || text
+            .split(std::path::is_separator)
+            .any(|segment| segment == "." || segment == "..");
+    if !dir.is_absolute()
+        || dotted
+        || text.len() > MAX_PATH_LEN
+        || text.chars().any(char::is_control)
+    {
+        return Err(ApiError::invalid(
+            "config_dir must be an absolute path without '.' or '..' segments",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a request against the managed fields and the rules, and merges it into `current`.
+fn merged(
+    managed: ManagedByConfig,
+    current: &VaultSettings,
+    request: &SettingsRequest,
+) -> Result<VaultSettings, ApiError> {
+    if managed.local_model && request.touches_local() {
+        return Err(managed_error("The local model"));
+    }
+    if managed.cloud && request.cloud_cli_profiles.is_some() {
+        return Err(managed_error("The cloud model"));
+    }
+    if managed.privacy && request.privacy_preset.is_some() {
+        return Err(managed_error("The privacy policy"));
+    }
+    if managed.audio && request.touches_audio() {
+        return Err(managed_error("Speech-to-text"));
+    }
+    let mut next = current.clone();
+    if let Some(backend) = request.local_llm_backend {
+        next.local_llm_backend = Some(backend);
+    }
+    if let Some(url) = &request.local_llm_base_url {
+        next.local_llm_base_url = Some(loopback_url("local_llm_base_url", url)?);
+    }
+    if let Some(model) = &request.local_llm_model {
+        let model = model.trim();
+        validate_local_model_tag(model).map_err(|_| {
+            ApiError::invalid(
+                "local_llm_model must be a local model; cloud-passthrough tags are refused",
+            )
+        })?;
+        next.local_llm_model = Some(model.to_owned());
+    }
+    if let Some(profiles) = &request.cloud_cli_profiles {
+        for profile in profiles {
+            if let Some(dir) = &profile.config_dir {
+                valid_config_dir(dir)?;
+            }
+        }
+        next.cloud_cli_profiles = Some(profiles.clone());
+    }
+    if let Some(preset) = request.privacy_preset {
+        next.privacy_preset = Some(preset);
+    }
+    if let Some(url) = &request.audio_stt_base_url {
+        next.audio_stt_base_url = optional_loopback_url("audio_stt_base_url", url)?;
+    }
+    if let Some(url) = &request.audio_tts_base_url {
+        next.audio_tts_base_url = optional_loopback_url("audio_tts_base_url", url)?;
+    }
+    Ok(next)
+}
+
+/// Everything prepared before anything is saved, so that applying can no longer fail.
+struct Prepared {
+    local: Option<LocalProviderConfig>,
+    cloud: Option<Option<Arc<dyn CloudDispatcher>>>,
+    audio: Option<Option<AudioMemoService>>,
+    policy: Option<PrivacyPolicy>,
+}
+
+async fn prepare(
+    state: &AppState,
+    next: &VaultSettings,
+    request: &SettingsRequest,
+) -> Result<Prepared, ApiError> {
+    let local = if request.touches_local() {
+        let local = next
+            .local_config(&state.router.local_config())
+            .ok_or_else(|| ApiError::internal("local settings vanished"))?;
+        validate_local_endpoint(&local.base_url, false).map_err(|_| {
+            ApiError::invalid("local_llm_base_url must be an http(s) URL on this machine")
+        })?;
+        // Ollama can serve a cloud model under a name without `cloud` in it, and marks it in its
+        // list. A model listed that way is refused; an unreachable server is no reason to refuse.
+        let client = core_router::local_models_client().map_err(ApiError::internal)?;
+        verify_local_model(&client, &local, &local.model, false)
+            .await
+            .map_err(|_| {
+                ApiError::invalid(
+                    "the local server marks this model as running in the cloud; choose a local one",
+                )
+            })?;
+        Some(local)
+    } else {
+        None
+    };
+    let cloud = if request.cloud_cli_profiles.is_some() {
+        next.cloud_dispatcher().map_err(ApiError::invalid)?
+    } else {
+        None
+    };
+    let audio = if request.audio_stt_base_url.is_some() {
+        match (&next.audio_stt_base_url, &state.setup.audio_factory) {
+            (None, _) => Some(None),
+            (Some(url), Some(factory)) => Some(Some(factory(url).map_err(|_| {
+                ApiError::invalid("audio_stt_base_url cannot be used for speech-to-text")
+            })?)),
+            (Some(_), None) => {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "audio_unavailable",
+                    "This daemon cannot set up speech-to-text at runtime.",
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    // A preset decides what may leave the machine; the budget is not part of it and stays.
+    let budget = state.router.policy().await.monthly_cloud_budget_usd;
+    let policy = request.privacy_preset.map(|preset| PrivacyPolicy {
+        monthly_cloud_budget_usd: budget,
+        ..PrivacyPolicy::from_preset(preset)
+    });
+    Ok(Prepared {
+        local,
+        cloud,
+        audio,
+        policy,
+    })
+}
+
+/// `POST /setup/complete`: saves the wizard's choices, applies them live and marks the setup done.
+/// An empty body (`{}`) is the wizard's *Skip*.
+pub async fn complete(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiJson(request): ApiJson<SettingsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    save(state, actor, request, true).await
+}
+
+/// `PUT /setup/settings`: like [`complete`], without touching whether the setup is done.
+pub async fn put_settings(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiJson(request): ApiJson<SettingsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    save(state, actor, request, false).await
+}
+
+async fn save(
+    state: AppState,
+    actor: Actor,
+    request: SettingsRequest,
+    complete: bool,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    to_completion(async move {
+        // The same lock as the privacy policy routes, because a preset replaces the policy.
+        let _ordered = state.policy_write.lock().await;
+        let current = load_vault_settings(&state.store).await?.unwrap_or_default();
+        let mut next = merged(state.setup.managed, &current, &request)?;
+        if complete {
+            next.completed = true;
+        }
+        let prepared = prepare(&state, &next, &request).await?;
+
+        // One write: the settings and the completed flag are saved together or not at all.
+        save_vault_settings(&state.store, &next).await?;
+        if let Some(policy) = &prepared.policy {
+            save_policy(&state.store, policy).await?;
+        }
+
+        if let Some(local) = prepared.local {
+            state
+                .router
+                .update_local_config(local)
+                .map_err(ApiError::internal)?;
+        }
+        if let Some(cloud) = prepared.cloud {
+            state.router.set_cloud_dispatcher(cloud);
+        }
+        if let Some(audio) = prepared.audio {
+            state.set_audio_service(audio);
+        }
+        if let Some(policy) = prepared.policy {
+            state.router.update_policy(policy.clone()).await;
+            let event = audit_event(actor, "privacy_policy", "updated", json!(policy));
+            state.store.append_audit_event(&event).await?;
+        }
+
+        let detail = json!({
+            "fields": request.field_names(),
+            "completed": next.completed,
+            "cloud_cli_profiles": next.cloud_cli_profiles.as_ref().map(Vec::len),
+            "privacy_preset": next.privacy_preset,
+        });
+        let outcome = if complete { "completed" } else { "updated" };
+        let event = audit_event(actor, "setup_settings", outcome, detail);
+        state.store.append_audit_event(&event).await?;
+        info!(outcome, "setup settings saved and applied");
+        Ok(Json(json!({ "completed": next.completed, "settings": next })))
+    })
+    .await
+}
+
+/// Ollama's progress of the one model download the user started.
+#[derive(Debug, Clone, Serialize)]
+pub struct PullStatus {
+    model: String,
+    /// `running`, `done` or `failed`.
+    pub(crate) state: &'static str,
+    /// Ollama's last status line, such as `pulling manifest`.
+    detail: Option<String>,
+    completed_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullRequest {
+    model: String,
+}
+
+const PULL_LINE_MAX: usize = 4096;
+
+/// `POST /setup/ollama/pull`: downloads a model into the local Ollama, only ever when the user
+/// clicked for it. The model must be a local tag; `:cloud` and the like are refused. One download at
+/// a time; [`pull_status`] reports its progress.
+pub async fn pull(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiJson(request): ApiJson<PullRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let model = request.model.trim().to_owned();
+    validate_local_model_tag(&model).map_err(|_| {
+        ApiError::invalid("only local model tags can be installed; cloud tags are refused")
+    })?;
+    let base = loopback_url("ollama_url", &state.setup.targets.ollama_url)?;
+    if pull_running(&state.setup) {
+        return Err(pull_conflict());
+    }
+    // Recorded before the slot is taken: from here to the spawn nothing awaits, so neither a
+    // failed audit write nor a client that goes away can leave the slot "running" for good.
+    let event = audit_event(actor, "ollama_pull", "started", json!({ "model": model }));
+    state.store.append_audit_event(&event).await?;
+    {
+        let mut slot = state
+            .setup
+            .pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|status| status.state == "running") {
+            return Err(pull_conflict());
+        }
+        *slot = Some(PullStatus {
+            model: model.clone(),
+            state: "running",
+            detail: None,
+            completed_bytes: None,
+            total_bytes: None,
+        });
+    }
+    let setup = Arc::clone(&state.setup);
+    tokio::spawn(async move {
+        let finished = run_pull(&setup, &base, &model).await;
+        let mut slot = setup
+            .pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(status) = slot.as_mut() {
+            match finished {
+                Ok(()) => status.state = "done",
+                Err(detail) => {
+                    warn!(%detail, "installing a local model failed");
+                    status.state = "failed";
+                    status.detail = Some(detail);
+                }
+            }
+        }
+    });
+    let status = state
+        .setup
+        .pull
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Ok((StatusCode::ACCEPTED, Json(json!({ "pull": status }))))
+}
+
+fn pull_running(setup: &SetupContext) -> bool {
+    setup
+        .pull
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|status| status.state == "running")
+}
+
+fn pull_conflict() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "pull_running",
+        "A model is already being installed.",
+    )
+}
+
+pub async fn pull_status(State(state): State<AppState>) -> impl IntoResponse {
+    let status = state
+        .setup
+        .pull
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Json(json!({ "pull": status }))
+}
+
+async fn run_pull(setup: &SetupContext, base: &str, model: &str) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .read_timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|_| "cannot build the local HTTP client".to_owned())?;
+    let response = client
+        .post(format!("{base}/api/pull"))
+        .json(&json!({ "model": model, "stream": true }))
+        .send()
+        .await
+        .map_err(|_| "Ollama is not answering".to_owned())?;
+    if !response.status().is_success() {
+        return Err(format!("Ollama answered HTTP {}", response.status().as_u16()));
+    }
+    let mut stream = response.bytes_stream();
+    let mut line = Vec::new();
+    let mut success = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "the download was interrupted".to_owned())?;
+        for byte in chunk {
+            if byte != b'\n' {
+                if line.len() < PULL_LINE_MAX {
+                    line.push(byte);
+                }
+                continue;
+            }
+            success |= progress(setup, &line)?;
+            line.clear();
+        }
+    }
+    success |= progress(setup, &line)?;
+    if success {
+        Ok(())
+    } else {
+        Err("Ollama ended the download without success".to_owned())
+    }
+}
+
+/// Reads one NDJSON progress line. `Ok(true)` once Ollama reports success.
+fn progress(setup: &SetupContext, line: &[u8]) -> Result<bool, String> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return Ok(false);
+    };
+    if value.get("error").is_some() {
+        return Err("Ollama refused the download".to_owned());
+    }
+    let detail = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .map(|text| {
+            text.chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .take(80)
+                .collect::<String>()
+        });
+    let mut slot = setup
+        .pull
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(status) = slot.as_mut() {
+        if detail.is_some() {
+            status.detail.clone_from(&detail);
+        }
+        if let Some(total) = value.get("total").and_then(serde_json::Value::as_u64) {
+            status.total_bytes = Some(total);
+        }
+        if let Some(done) = value.get("completed").and_then(serde_json::Value::as_u64) {
+            status.completed_bytes = Some(done);
+        }
+    }
+    Ok(detail.as_deref() == Some("success"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(json: serde_json::Value) -> SettingsRequest {
+        serde_json::from_value(json).expect("request")
+    }
+
+    /// S5: labels name profiles in the audit log and the failover; two alike are refused, and so
+    /// are more profiles than a failover takes.
+    #[test]
+    fn cli_profile_labels_are_unique_and_profiles_capped() {
+        let profile = |label: Option<&str>| CliProfileSetting {
+            provider: CliProvider::Claude,
+            label: label.map(str::to_owned),
+            config_dir: None,
+        };
+        let twice = VaultSettings {
+            cloud_cli_profiles: Some(vec![profile(Some("work")), profile(Some("work"))]),
+            ..VaultSettings::default()
+        };
+        assert!(twice.cloud_dispatcher().is_err());
+        // An explicit label equal to another's default one is a clash too.
+        let clash = VaultSettings {
+            cloud_cli_profiles: Some(vec![profile(None), profile(Some("claude-1"))]),
+            ..VaultSettings::default()
+        };
+        assert!(clash.cloud_dispatcher().is_err());
+        let many = VaultSettings {
+            cloud_cli_profiles: Some(
+                (0..=MAX_CLI_PROFILES)
+                    .map(|i| profile(Some(&format!("p{i}"))))
+                    .collect(),
+            ),
+            ..VaultSettings::default()
+        };
+        assert!(many.cloud_dispatcher().is_err());
+        let ok = VaultSettings {
+            cloud_cli_profiles: Some(vec![profile(None), profile(Some("work"))]),
+            ..VaultSettings::default()
+        };
+        assert!(ok.cloud_dispatcher().is_ok());
+    }
+
+    #[test]
+    fn unknown_fields_are_refused() {
+        assert!(serde_json::from_value::<SettingsRequest>(json!({"api_key": "x"})).is_err());
+        assert!(serde_json::from_value::<SettingsRequest>(
+            json!({"cloud_cli_profiles": [{"provider": "claude", "token": "x"}]})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn urls_must_be_loopback_and_models_local() {
+        let none = ManagedByConfig::default();
+        let current = VaultSettings::default();
+        for bad in [
+            json!({"local_llm_base_url": "http://10.0.0.5:11434"}),
+            json!({"local_llm_base_url": "http://localhost.evil.example:11434"}),
+            json!({"local_llm_base_url": "http://localhost@evil.example"}),
+            json!({"local_llm_base_url": "file:///etc/passwd"}),
+            json!({"local_llm_model": "gpt-oss:120b-cloud"}),
+            json!({"local_llm_model": "qwen3:cloud"}),
+            json!({"audio_stt_base_url": "https://stt.example.com"}),
+            json!({"audio_tts_base_url": "http://192.168.1.2:8880"}),
+            json!({"cloud_cli_profiles": [{"provider": "claude", "config_dir": "relative/.claude-x"}]}),
+            json!({"cloud_cli_profiles": [{"provider": "codex", "config_dir": "/home/u/../root/.codex"}]}),
+        ] {
+            assert!(merged(none, &current, &request(bad.clone())).is_err(), "{bad}");
+        }
+        let good = merged(
+            none,
+            &current,
+            &request(json!({
+                "local_llm_backend": "ollama",
+                "local_llm_base_url": "http://127.0.0.1:11434/",
+                "local_llm_model": "qwen3:8b",
+                "audio_stt_base_url": "http://[::1]:8000",
+            })),
+        )
+        .expect("valid");
+        assert_eq!(good.local_llm_base_url.as_deref(), Some("http://127.0.0.1:11434"));
+        assert_eq!(good.audio_stt_base_url.as_deref(), Some("http://[::1]:8000"));
+        // An empty string clears a setting; a missing field keeps it.
+        let cleared = merged(none, &good, &request(json!({"audio_stt_base_url": " "})))
+            .expect("valid");
+        assert_eq!(cleared.audio_stt_base_url, None);
+        assert_eq!(cleared.local_llm_model.as_deref(), Some("qwen3:8b"));
+    }
+
+    #[test]
+    fn fields_pinned_in_the_configuration_file_cannot_be_changed() {
+        let managed = ManagedByConfig {
+            local_model: true,
+            cloud: true,
+            privacy: true,
+            audio: true,
+        };
+        let current = VaultSettings::default();
+        for pinned in [
+            json!({"local_llm_model": "qwen3:8b"}),
+            json!({"local_llm_backend": "ollama"}),
+            json!({"cloud_cli_profiles": []}),
+            json!({"privacy_preset": "open_default"}),
+            json!({"audio_tts_base_url": ""}),
+        ] {
+            let err = merged(managed, &current, &request(pinned.clone())).expect_err("managed");
+            assert_eq!(err.code(), "managed_by_config", "{pinned}");
+        }
+        // Skipping the wizard touches nothing and is always allowed.
+        assert!(merged(managed, &current, &request(json!({}))).is_ok());
+    }
+
+    #[test]
+    fn vault_settings_never_open_a_lan_endpoint() {
+        let base = LocalProviderConfig {
+            allow_non_loopback: true,
+            ..LocalProviderConfig::default()
+        };
+        let settings = VaultSettings {
+            local_llm_model: Some("qwen3:8b".to_owned()),
+            ..VaultSettings::default()
+        };
+        let local = settings.local_config(&base).expect("local");
+        assert!(!local.allow_non_loopback);
+        assert_eq!(local.model, "qwen3:8b");
+        assert!(VaultSettings::default().local_config(&base).is_none());
+    }
+}
