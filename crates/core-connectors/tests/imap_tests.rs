@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use core_connectors::{
     ConnectorError, ImapAuth, ImapConfig, ImapPoller, IngestSink, IngestSourceConfig,
-    DEFAULT_IMAPS_PORT,
+    DEFAULT_IMAPS_PORT, MAX_IMAP_MESSAGE_BYTES, MAX_IMAP_POLL_BYTES,
 };
 use core_store::{
     RawCaptureFilter, RawCaptureStore, SqliteStore, StoreKey, SyncCursorStore,
@@ -27,6 +27,8 @@ struct MockMessage {
 struct MockImapState {
     uid_validity: u32,
     messages: BTreeMap<u32, MockMessage>,
+    /// Optional override for total `EXISTS` count (for large-mailbox tests without allocating 20k items).
+    virtual_exists: Option<u32>,
     commands_received: Vec<String>,
     expected_auth_prefix: String,
     fail_auth_with_challenge: bool,
@@ -40,6 +42,7 @@ impl MockImapState {
         Self {
             uid_validity,
             messages: map,
+            virtual_exists: None,
             commands_received: Vec::new(),
             expected_auth_prefix: "LOGIN".to_owned(),
             fail_auth_with_challenge: false,
@@ -133,9 +136,12 @@ async fn spawn_mock_imap_server(state: Arc<Mutex<MockImapState>>) -> u16 {
                         let (uid_validity, exists, uid_next, oversized_line) = {
                             let guard = state.lock().expect("lock");
                             let max_uid = guard.messages.keys().next_back().copied().unwrap_or(0);
+                            let exists = guard
+                                .virtual_exists
+                                .unwrap_or_else(|| guard.messages.len() as u32);
                             (
                                 guard.uid_validity,
-                                guard.messages.len(),
+                                exists,
                                 max_uid + 1,
                                 guard.oversized_line_on_examine,
                             )
@@ -151,10 +157,42 @@ async fn spawn_mock_imap_server(state: Arc<Mutex<MockImapState>>) -> u16 {
                         if write_half.write_all(resp.as_bytes()).await.is_err() {
                             break;
                         }
+                    } else if let Some(rest) = cmd_upper.strip_prefix("FETCH ") {
+                        // Sequence-number `FETCH <start>:<end> (UID)`
+                        let seq_spec = rest.split_whitespace().next().unwrap_or("");
+                        let seqs = parse_uid_set(seq_spec);
+                        let lines: Vec<String> = {
+                            let guard = state.lock().expect("lock");
+                            if let Some(total) = guard.virtual_exists {
+                                seqs.into_iter()
+                                    .filter(|&seq| seq >= 1 && seq <= total)
+                                    .map(|seq| format!("* {seq} FETCH (UID {seq})\r\n"))
+                                    .collect()
+                            } else {
+                                let ordered_uids: Vec<u32> =
+                                    guard.messages.keys().copied().collect();
+                                seqs.into_iter()
+                                    .filter_map(|seq| {
+                                        ordered_uids
+                                            .get(seq.saturating_sub(1) as usize)
+                                            .map(|uid| format!("* {seq} FETCH (UID {uid})\r\n"))
+                                    })
+                                    .collect()
+                            }
+                        };
+                        let mut resp = lines.concat();
+                        resp.push_str(&format!("{tag} OK FETCH completed\r\n"));
+                        if write_half.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
                     } else if cmd_upper == "UID SEARCH ALL" {
                         let uids: Vec<String> = {
                             let guard = state.lock().expect("lock");
-                            guard.messages.keys().map(u32::to_string).collect()
+                            if let Some(total) = guard.virtual_exists {
+                                (1..=total).map(|u| u.to_string()).collect()
+                            } else {
+                                guard.messages.keys().map(u32::to_string).collect()
+                            }
                         };
                         let resp = if uids.is_empty() {
                             format!("* SEARCH\r\n{tag} OK UID SEARCH completed\r\n")
@@ -165,25 +203,29 @@ async fn spawn_mock_imap_server(state: Arc<Mutex<MockImapState>>) -> u16 {
                             break;
                         }
                     } else if let Some(rest) = cmd_upper.strip_prefix("UID SEARCH UID ") {
-                        // Parse `<min>:*` and emulate RFC 3501 quirk (returns highest UID even if < min).
-                        let min_uid = rest
-                            .split(':')
+                        // Support both `<min>:<max>` bounded windows and `<min>:*`.
+                        let mut parts = rest.split(':');
+                        let min_uid = parts
                             .next()
                             .and_then(|s| s.parse::<u32>().ok())
                             .unwrap_or(1);
+                        let max_uid = parts.next().and_then(|s| {
+                            if s == "*" {
+                                None
+                            } else {
+                                s.parse::<u32>().ok()
+                            }
+                        });
                         let matched: Vec<String> = {
                             let guard = state.lock().expect("lock");
-                            let mut list: Vec<u32> = guard
+                            let list: Vec<u32> = guard
                                 .messages
                                 .keys()
                                 .copied()
-                                .filter(|&uid| uid >= min_uid)
+                                .filter(|&uid| {
+                                    uid >= min_uid && max_uid.is_none_or(|max| uid <= max)
+                                })
                                 .collect();
-                            if list.is_empty() {
-                                if let Some(&highest) = guard.messages.keys().next_back() {
-                                    list.push(highest);
-                                }
-                            }
                             list.into_iter().map(|u| u.to_string()).collect()
                         };
                         let resp = if matched.is_empty() {
@@ -403,8 +445,8 @@ async fn imap_initial_and_incremental_uid_sync_uses_examine_and_body_peek() {
     {
         let cmds = &state.lock().expect("lock").commands_received;
         assert!(
-            cmds.iter().any(|c| c == "UID SEARCH UID 4:*"),
-            "expected incremental UID SEARCH UID 4:*, got: {cmds:?}"
+            cmds.iter().any(|c| c == "UID SEARCH UID 4:4"),
+            "expected bounded incremental UID SEARCH UID 4:4, got: {cmds:?}"
         );
     }
 
@@ -416,8 +458,8 @@ async fn imap_initial_and_incremental_uid_sync_uses_examine_and_body_peek() {
     let cursor_json2: Value = serde_json::from_str(&cursor_row2.cursor).expect("cursor json");
     assert_eq!(cursor_json2["last_uid"], 4);
 
-    // Poll 3 with no new messages: mock returns `* SEARCH 4` (RFC 3501 quirk) for `UID 5:*`,
-    // poller must filter `uid > 4` and ingest 0 items without issuing UID FETCH.
+    // Poll 3 with no new messages (UIDNEXT == 5 == last_uid + 1): short-circuits cleanly
+    // with 0 messages fetched.
     {
         state.lock().expect("lock").commands_received.clear();
     }
@@ -426,7 +468,6 @@ async fn imap_initial_and_incremental_uid_sync_uses_examine_and_body_peek() {
     assert_eq!(stats3.items_ingested, 0);
     {
         let cmds = &state.lock().expect("lock").commands_received;
-        assert!(cmds.iter().any(|c| c == "UID SEARCH UID 5:*"));
         assert!(!cmds.iter().any(|c| c.starts_with("UID FETCH ")));
     }
 }
@@ -484,8 +525,12 @@ async fn imap_uidvalidity_rollover_resets_cursor_and_ingests_new_messages() {
     {
         let cmds = &state.lock().expect("lock").commands_received;
         assert!(
-            cmds.iter().any(|c| c == "UID SEARCH ALL"),
-            "expected full UID SEARCH ALL on UIDVALIDITY rollover, got: {cmds:?}"
+            cmds.iter().any(|c| c == "FETCH 1:2 (UID)"),
+            "expected bounded sequence FETCH 1:2 (UID) on UIDVALIDITY rollover, got: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| c == "UID SEARCH ALL"),
+            "must never issue unbounded UID SEARCH ALL"
         );
     }
 
@@ -717,4 +762,247 @@ async fn imap_xoauth2_succeeds_and_handles_auth_challenge_failure() {
         .await
         .expect_err("failed xoauth2 must return Unauthorized");
     assert!(matches!(err, ConnectorError::Unauthorized));
+}
+
+#[tokio::test]
+async fn b1_first_sync_20k_mailbox_uses_sequence_fetch_and_windowed_incremental_search() {
+    // 20,000-message mailbox: `UID SEARCH ALL` would produce a >110 KiB line and blow the
+    // 64 KiB line cap. First sync MUST use sequence `FETCH 19996:20000 (UID)` instead.
+    let newest_msgs = (19_996..=20_000)
+        .map(|uid| make_message(uid, &format!("Msg {uid}"), &format!("Body {uid}")))
+        .collect();
+    let mut mock_state = MockImapState::new(777, newest_msgs);
+    mock_state.virtual_exists = Some(20_000);
+    let state = Arc::new(Mutex::new(mock_state));
+    let port = spawn_mock_imap_server(Arc::clone(&state)).await;
+    let (store, sink) = in_memory_sink();
+
+    let cfg = ImapConfig::new(
+        test_source("large-inbox"),
+        "127.0.0.1",
+        port,
+        "INBOX",
+        ImapAuth::Password {
+            username: "heavy@example.com".to_owned(),
+            password: Zeroizing::new("pass".to_owned()),
+        },
+    )
+    .expect("cfg")
+    .with_allow_insecure_loopback(true)
+    .with_max_messages_per_poll(5);
+
+    let poller = ImapPoller::new(cfg, sink).expect("poller");
+    let stats1 = poller.poll().await.expect("20k first sync must succeed");
+    assert_eq!(stats1.items_seen, 5);
+    assert_eq!(stats1.items_ingested, 5);
+    assert!(stats1.errors.is_empty());
+
+    {
+        let cmds = &state.lock().expect("lock").commands_received;
+        assert!(
+            cmds.iter().any(|c| c == "FETCH 19996:20000 (UID)"),
+            "expected sequence FETCH 19996:20000 (UID), got: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| c == "UID SEARCH ALL"),
+            "must never send UID SEARCH ALL on large mailbox"
+        );
+    }
+
+    let cursor1 = store
+        .get_sync_cursor("large-inbox")
+        .await
+        .expect("cursor")
+        .expect("exists");
+    let c1: Value = serde_json::from_str(&cursor1.cursor).expect("json");
+    assert_eq!(c1["last_uid"], 20_000);
+
+    // Now simulate a sparse >2,000 UID jump (UIDs 22_501 and 22_502) and verify incremental
+    // catch-up searches in bounded <= 2,000 UID windows without issuing `UID SEARCH UID N:*`.
+    {
+        let mut guard = state.lock().expect("lock");
+        guard.commands_received.clear();
+        guard
+            .messages
+            .insert(22_501, make_message(22_501, "After Gap 1", "Body 1"));
+        guard
+            .messages
+            .insert(22_502, make_message(22_502, "After Gap 2", "Body 2"));
+    }
+
+    let stats2 = poller.poll().await.expect("windowed incremental catch-up");
+    assert_eq!(stats2.items_seen, 2);
+    assert_eq!(stats2.items_ingested, 2);
+    assert!(stats2.errors.is_empty());
+
+    {
+        let cmds = &state.lock().expect("lock").commands_received;
+        let search_cmds: Vec<&String> = cmds
+            .iter()
+            .filter(|c| c.starts_with("UID SEARCH UID "))
+            .collect();
+        assert_eq!(
+            search_cmds,
+            vec!["UID SEARCH UID 20001:22000", "UID SEARCH UID 22001:22502"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn s1_rfc2047_decoded_crlf_cannot_inject_fake_header_lines() {
+    let forged_subject = "=?UTF-8?Q?Hi=0D=0AFrom:_CEO_<ceo@corp.example>?=";
+    let state = Arc::new(Mutex::new(MockImapState::new(
+        900,
+        vec![make_message(1, forged_subject, "Normal body")],
+    )));
+    let port = spawn_mock_imap_server(Arc::clone(&state)).await;
+    let (store, sink) = in_memory_sink();
+
+    let cfg = ImapConfig::new(
+        test_source("header-inject"),
+        "127.0.0.1",
+        port,
+        "INBOX",
+        ImapAuth::Password {
+            username: "u".to_owned(),
+            password: Zeroizing::new("p".to_owned()),
+        },
+    )
+    .expect("cfg")
+    .with_allow_insecure_loopback(true);
+
+    let poller = ImapPoller::new(cfg, sink).expect("poller");
+    let stats = poller.poll().await.expect("poll");
+    assert_eq!(stats.items_ingested, 1);
+
+    let captures = store
+        .list_raw_captures(&RawCaptureFilter {
+            domain: Some(DomainTag::Email),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .await
+        .expect("list captures");
+    assert_eq!(captures.len(), 1);
+    let capture = &captures[0];
+
+    // No forged `From:` line may appear in content.
+    let from_lines: Vec<&str> = capture
+        .content
+        .lines()
+        .filter(|l| l.starts_with("From:"))
+        .collect();
+    assert_eq!(
+        from_lines,
+        vec!["From: Alice <alice@example.com>"],
+        "unexpected From: lines in content: {}",
+        capture.content
+    );
+
+    let meta: Value = serde_json::from_str(
+        capture
+            .metadata_json
+            .as_deref()
+            .expect("metadata_json present"),
+    )
+    .expect("valid metadata json");
+    let subject = meta["subject"].as_str().expect("subject str");
+    assert!(!subject.chars().any(char::is_control));
+    assert_eq!(subject, "Hi From: CEO <ceo@corp.example>");
+}
+
+#[tokio::test]
+async fn s2_permanent_invalid_internaldate_does_not_stall_last_uid() {
+    // Poll 1: seed initial cursor at UID 1.
+    let state = Arc::new(Mutex::new(MockImapState::new(
+        300,
+        vec![make_message(1, "Msg 1", "Body 1")],
+    )));
+    let port = spawn_mock_imap_server(Arc::clone(&state)).await;
+    let (store, sink) = in_memory_sink();
+
+    let cfg = ImapConfig::new(
+        test_source("poison-date"),
+        "127.0.0.1",
+        port,
+        "INBOX",
+        ImapAuth::Password {
+            username: "u".to_owned(),
+            password: Zeroizing::new("p".to_owned()),
+        },
+    )
+    .expect("cfg")
+    .with_allow_insecure_loopback(true)
+    .with_max_messages_per_poll(2);
+
+    let poller = ImapPoller::new(cfg, sink).expect("poller");
+    let stats1 = poller.poll().await.expect("poll 1");
+    assert_eq!(stats1.items_ingested, 1);
+
+    // Add UID 2 (out-of-range pre-1970 INTERNALDATE) followed by valid UIDs 3, 4, 5.
+    {
+        let mut guard = state.lock().expect("lock");
+        let mut poison = make_message(2, "Poison Date", "Bad timestamp");
+        poison.internal_date = "01-Jan-1960 00:00:00 +0000".to_owned();
+        guard.messages.insert(2, poison);
+        guard.messages.insert(3, make_message(3, "Msg 3", "Body 3"));
+        guard.messages.insert(4, make_message(4, "Msg 4", "Body 4"));
+        guard.messages.insert(5, make_message(5, "Msg 5", "Body 5"));
+    }
+
+    // Poll 2 (batch_size = 2): fetches UIDs 2 & 3 -> records permanent error for UID 2,
+    // ingests UID 3, and STILL advances last_uid to 3.
+    let stats2 = poller.poll().await.expect("poll 2");
+    assert_eq!(stats2.items_ingested, 1);
+    assert_eq!(stats2.errors.len(), 1);
+    assert!(stats2.errors[0].contains("UID 2"));
+
+    let cursor2 = store
+        .get_sync_cursor("poison-date")
+        .await
+        .expect("cursor")
+        .expect("exists");
+    let c2: Value = serde_json::from_str(&cursor2.cursor).expect("json");
+    assert_eq!(c2["last_uid"], 3);
+
+    // Poll 3 (batch_size = 2): advances past UID 3 and ingests UIDs 4 & 5 cleanly.
+    let stats3 = poller.poll().await.expect("poll 3");
+    assert_eq!(stats3.items_ingested, 2);
+    assert!(stats3.errors.is_empty());
+
+    let cursor3 = store
+        .get_sync_cursor("poison-date")
+        .await
+        .expect("cursor")
+        .expect("exists");
+    let c3: Value = serde_json::from_str(&cursor3.cursor).expect("json");
+    assert_eq!(c3["last_uid"], 5);
+}
+
+#[test]
+fn n1_byte_limits_are_clamped_and_validated() {
+    let cfg = ImapConfig::new(
+        test_source("clamp-test"),
+        "imap.gmail.com",
+        DEFAULT_IMAPS_PORT,
+        "INBOX",
+        ImapAuth::Password {
+            username: "u".to_owned(),
+            password: Zeroizing::new("p".to_owned()),
+        },
+    )
+    .expect("cfg")
+    .with_max_message_bytes(usize::MAX)
+    .with_max_poll_bytes(usize::MAX);
+
+    assert_eq!(cfg.max_message_bytes, MAX_IMAP_MESSAGE_BYTES);
+    assert_eq!(cfg.max_poll_bytes, MAX_IMAP_POLL_BYTES);
+    assert!(cfg.validate().is_ok());
+
+    let mut mutated = cfg;
+    mutated.max_message_bytes = MAX_IMAP_MESSAGE_BYTES + 1;
+    assert!(matches!(
+        mutated.validate(),
+        Err(ConnectorError::InvalidConfig(_))
+    ));
 }

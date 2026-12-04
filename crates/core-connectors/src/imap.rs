@@ -53,6 +53,8 @@ pub const MAX_IMAP_BODY_SNIPPET_BYTES: usize = 8192;
 
 const MAX_LITERALS_PER_LINE: usize = 32;
 const MAX_UNTAGGED_RESPONSES_PER_CMD: usize = 20_000;
+const IMAP_UID_SEARCH_WINDOW: u32 = 2_000;
+const MAX_UID_SEARCH_WINDOWS_PER_POLL: usize = 64;
 const EMAIL_CAPTURE_TTL_DAYS: i64 = 30;
 const IMAP_CURSOR_KIND: &str = "imap";
 
@@ -200,14 +202,14 @@ impl ImapConfig {
     }
 
     #[must_use]
-    pub const fn with_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
-        self.max_message_bytes = max_message_bytes;
+    pub fn with_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
+        self.max_message_bytes = max_message_bytes.clamp(1, MAX_IMAP_MESSAGE_BYTES);
         self
     }
 
     #[must_use]
-    pub const fn with_max_poll_bytes(mut self, max_poll_bytes: usize) -> Self {
-        self.max_poll_bytes = max_poll_bytes;
+    pub fn with_max_poll_bytes(mut self, max_poll_bytes: usize) -> Self {
+        self.max_poll_bytes = max_poll_bytes.clamp(1, MAX_IMAP_POLL_BYTES);
         self
     }
 
@@ -222,10 +224,15 @@ impl ImapConfig {
                 "IMAP timeout must be greater than zero".to_owned(),
             ));
         }
-        if self.max_message_bytes == 0 || self.max_poll_bytes == 0 {
-            return Err(ConnectorError::InvalidConfig(
-                "IMAP byte limits must be greater than zero".to_owned(),
-            ));
+        if self.max_message_bytes == 0 || self.max_message_bytes > MAX_IMAP_MESSAGE_BYTES {
+            return Err(ConnectorError::InvalidConfig(format!(
+                "IMAP max_message_bytes must be between 1 and {MAX_IMAP_MESSAGE_BYTES}"
+            )));
+        }
+        if self.max_poll_bytes == 0 || self.max_poll_bytes > MAX_IMAP_POLL_BYTES {
+            return Err(ConnectorError::InvalidConfig(format!(
+                "IMAP max_poll_bytes must be between 1 and {MAX_IMAP_POLL_BYTES}"
+            )));
         }
         Ok(())
     }
@@ -343,26 +350,67 @@ impl<S: IngestStore + SyncCursorStore> ImapPoller<S> {
         let target_uids = match matched_last_uid {
             Some(last_uid) => {
                 if let Some(next_uid) = last_uid.checked_add(1) {
-                    let mut uids = conn.uid_search_since(next_uid).await?;
-                    // RFC 3501 `UID SEARCH UID <N>:*` always includes the highest UID in the
-                    // mailbox even if it is <= last_uid; filter strictly to > last_uid.
-                    uids.retain(|&uid| uid > last_uid);
-                    uids.sort_unstable();
-                    uids.dedup();
-                    uids.truncate(batch_limit);
-                    uids
+                    let upper_bound = match examined.uid_next {
+                        Some(uid_next) => uid_next.checked_sub(1),
+                        None if examined.exists > 0 => conn
+                            .fetch_sequence_uids(examined.exists, examined.exists)
+                            .await?
+                            .into_iter()
+                            .max(),
+                        None => None,
+                    };
+
+                    match upper_bound {
+                        Some(max_uid) if max_uid >= next_uid => {
+                            let mut collected = Vec::new();
+                            let mut window_start = next_uid;
+                            for _ in 0..MAX_UID_SEARCH_WINDOWS_PER_POLL {
+                                if window_start > max_uid || collected.len() >= batch_limit {
+                                    break;
+                                }
+                                let window_end = window_start
+                                    .saturating_add(IMAP_UID_SEARCH_WINDOW - 1)
+                                    .min(max_uid);
+                                let mut found =
+                                    conn.uid_search_range(window_start, window_end).await?;
+                                found.retain(|&uid| uid > last_uid);
+                                collected.extend(found);
+                                if window_end == u32::MAX {
+                                    break;
+                                }
+                                window_start = window_end + 1;
+                            }
+                            collected.sort_unstable();
+                            collected.dedup();
+                            collected.truncate(batch_limit);
+                            collected
+                        }
+                        _ => Vec::new(),
+                    }
                 } else {
                     Vec::new()
                 }
             }
             None => {
-                let mut uids = conn.uid_search_all().await?;
-                uids.sort_unstable();
-                uids.dedup();
-                if uids.len() > batch_limit {
-                    uids = uids.split_off(uids.len() - batch_limit);
+                if examined.exists == 0 {
+                    Vec::new()
+                } else {
+                    let batch_u32 = u32::try_from(batch_limit).unwrap_or(u32::MAX);
+                    let seq_start = examined
+                        .exists
+                        .saturating_sub(batch_u32)
+                        .saturating_add(1)
+                        .max(1);
+                    let mut uids = conn
+                        .fetch_sequence_uids(seq_start, examined.exists)
+                        .await?;
+                    uids.sort_unstable();
+                    uids.dedup();
+                    if uids.len() > batch_limit {
+                        uids = uids.split_off(uids.len() - batch_limit);
+                    }
+                    uids
                 }
-                uids
             }
         };
 
@@ -416,9 +464,13 @@ impl<S: IngestStore + SyncCursorStore> ImapPoller<S> {
             .sink
             .persist_batch(IngestBatch::new(self.config.source.slug.clone(), items))
             .await;
+        let had_transient_store_errors = !stats.errors.is_empty();
         stats.errors.extend(parse_errors);
 
-        if stats.errors.is_empty() && !dropped_uids {
+        // Advance `last_uid` whenever there were no transient store failures or missing UIDs.
+        // Permanent per-message parse/date errors are surfaced in `stats.errors` without
+        // stalling `last_uid` on a poison message forever.
+        if !had_transient_store_errors && !dropped_uids {
             let max_fetched_uid = target_uids.iter().copied().max().unwrap_or(0);
             let next_last_uid = matched_last_uid
                 .map_or(max_fetched_uid, |prev| prev.max(max_fetched_uid));
@@ -653,8 +705,8 @@ impl LogicalLine {
 #[derive(Debug, Clone, Copy)]
 struct ExamineResult {
     uid_validity: u32,
-    #[allow(dead_code)]
     uid_next: Option<u32>,
+    exists: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -693,6 +745,15 @@ impl ImapConn {
             if !is_strict_loopback_imap_host(host) {
                 return Err(ConnectorError::InvalidConfig(
                     "plaintext IMAP is only permitted for strict loopback hosts".to_owned(),
+                ));
+            }
+            let peer_ip = tcp
+                .peer_addr()
+                .map_err(|err| ConnectorError::Imap(format!("failed to read peer address: {err}")))?
+                .ip();
+            if !peer_ip.is_loopback() {
+                return Err(ConnectorError::InvalidConfig(
+                    "plaintext IMAP refused: connected peer address is not loopback".to_owned(),
                 ));
             }
             ImapStream::PlainLoopback(tcp)
@@ -982,6 +1043,7 @@ impl ImapConn {
 
         let mut uid_validity: Option<u32> = None;
         let mut uid_next: Option<u32> = None;
+        let mut exists: u32 = 0;
 
         for line in &lines {
             let text = line.first_text();
@@ -995,6 +1057,9 @@ impl ImapConn {
                     uid_next = Some(val);
                 }
             }
+            if let Some(val) = parse_exists_count(text) {
+                exists = val;
+            }
         }
 
         let uid_validity = uid_validity.ok_or_else(|| {
@@ -1004,24 +1069,43 @@ impl ImapConn {
         Ok(ExamineResult {
             uid_validity,
             uid_next,
+            exists,
         })
     }
 
-    async fn uid_search_all(&mut self) -> Result<Vec<u32>, ConnectorError> {
-        let (status, lines) = self.run_command("UID SEARCH ALL").await?;
-        if status != TaggedStatus::Ok {
-            return Err(ConnectorError::Imap("IMAP UID SEARCH ALL failed".to_owned()));
-        }
-        Ok(parse_search_uids(&lines))
-    }
-
-    async fn uid_search_since(&mut self, min_uid: u32) -> Result<Vec<u32>, ConnectorError> {
+    async fn fetch_sequence_uids(
+        &mut self,
+        seq_start: u32,
+        seq_end: u32,
+    ) -> Result<Vec<u32>, ConnectorError> {
         let (status, lines) = self
-            .run_command(&format!("UID SEARCH UID {min_uid}:*"))
+            .run_command(&format!("FETCH {seq_start}:{seq_end} (UID)"))
             .await?;
         if status != TaggedStatus::Ok {
             return Err(ConnectorError::Imap(
-                "IMAP incremental UID SEARCH failed".to_owned(),
+                "IMAP sequence FETCH (UID) failed".to_owned(),
+            ));
+        }
+        let mut uids = Vec::new();
+        for line in &lines {
+            if let Some(msg) = parse_fetch_response(line) {
+                uids.push(msg.uid);
+            }
+        }
+        Ok(uids)
+    }
+
+    async fn uid_search_range(
+        &mut self,
+        start_uid: u32,
+        end_uid: u32,
+    ) -> Result<Vec<u32>, ConnectorError> {
+        let (status, lines) = self
+            .run_command(&format!("UID SEARCH UID {start_uid}:{end_uid}"))
+            .await?;
+        if status != TaggedStatus::Ok {
+            return Err(ConnectorError::Imap(
+                "IMAP windowed UID SEARCH failed".to_owned(),
             ));
         }
         Ok(parse_search_uids(&lines))
@@ -1101,6 +1185,18 @@ fn extract_bracketed_u32(line: &str, key: &str) -> Option<u32> {
         return None;
     }
     parts.next()?.parse::<u32>().ok()
+}
+
+fn parse_exists_count(line: &str) -> Option<u32> {
+    let rest = line.trim().strip_prefix('*')?.trim_start();
+    let mut parts = rest.split_ascii_whitespace();
+    let count = parts.next()?.parse::<u32>().ok()?;
+    let keyword = parts.next()?;
+    if keyword.eq_ignore_ascii_case("EXISTS") {
+        Some(count)
+    } else {
+        None
+    }
 }
 
 fn parse_search_uids(lines: &[LogicalLine]) -> Vec<u32> {
@@ -1389,18 +1485,38 @@ fn parse_rfc5322_headers(raw_bytes: &[u8]) -> ParsedHeaders {
             continue;
         }
         if name.eq_ignore_ascii_case("from") && headers.from.is_none() {
-            headers.from = Some(decode_rfc2047_header(value));
+            headers.from = Some(sanitize_header_value(&decode_rfc2047_header(value)));
         } else if name.eq_ignore_ascii_case("to") && headers.to.is_none() {
-            headers.to = Some(decode_rfc2047_header(value));
+            headers.to = Some(sanitize_header_value(&decode_rfc2047_header(value)));
         } else if name.eq_ignore_ascii_case("subject") && headers.subject.is_none() {
-            headers.subject = Some(decode_rfc2047_header(value));
+            headers.subject = Some(sanitize_header_value(&decode_rfc2047_header(value)));
         } else if name.eq_ignore_ascii_case("date") && headers.date.is_none() {
-            headers.date = Some(value.to_owned());
+            headers.date = Some(sanitize_header_value(value));
         } else if name.eq_ignore_ascii_case("message-id") && headers.message_id.is_none() {
-            headers.message_id = Some(value.to_owned());
+            headers.message_id = Some(sanitize_header_value(value));
         }
     }
     headers
+}
+
+/// Replaces CR, LF, and all other ASCII/Unicode control characters with single spaces
+/// so decoded headers cannot inject forged `From:` / `To:` / `Subject:` lines into
+/// downstream content or metadata.
+fn sanitize_header_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_was_control = false;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            if !prev_was_control {
+                out.push(' ');
+                prev_was_control = true;
+            }
+        } else {
+            out.push(ch);
+            prev_was_control = false;
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// Decodes basic RFC 2047 encoded-words (`=?charset?B?...?=` and `=?charset?Q?...?=`)
