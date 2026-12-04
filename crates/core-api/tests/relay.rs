@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use core_api::{
     routing_secret_key,
     rpc::{Frame, Kind, RequestHead, ResponseHead, MAX_CHUNK_LEN, MAX_CONCURRENT_REQUESTS},
-    AccessPolicy, AppState, DeviceService, PairingConfig, RelayClient,
+    AccessPolicy, AppState, DeviceService, DeviceServiceError, PairingConfig, RelayClient,
 };
 use core_e2ee::{
     ClientHandshake, Error, Event, Identity, ManualCode, PairedDaemon, QrInvite, RoomId, Session,
@@ -717,6 +717,7 @@ async fn remote_requests_stay_within_the_api_and_its_limits() {
         ("POST", "/api/v1/devices/pair/pin", 404),
         ("DELETE", "/api/v1/tasks", 405),
         ("PUT", "/api/v1/tasks", 405),
+        ("PUT", "/api/v1/privacy/policy", 405),
     ] {
         let answer = remote.request(method, path, Value::Null).await;
         assert_eq!(answer.status(), status, "{method} {path}");
@@ -868,4 +869,150 @@ async fn an_occupied_nameplate_is_replaced_before_the_user_sees_it() {
     let asked = relay.0.lock().expect("lock").clone();
     assert!(rooms.iter().all(|room| asked.contains(&room.to_string())));
     assert!(rooms.iter().all(|room| asked[0] != room.to_string()));
+}
+
+/// A stolen phone must not be able to open local data to the cloud.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_privacy_policy_is_read_only_for_devices() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (_, mut remote) = daemon.pair().await;
+    let before = daemon.ok(Method::GET, "privacy/policy").await;
+    assert_eq!(remote.get("/api/v1/privacy/policy").await, before);
+
+    let mut looser = before.clone();
+    looser["domain_policies"]["health"] = json!("cloud_allowed");
+    looser["monthly_cloud_budget_usd"] = json!(1000.0);
+    assert_ne!(looser, before);
+    let path = "/api/v1/privacy/policy";
+    let answer = remote.request("PUT", path, looser.clone()).await;
+    assert_eq!(answer.status(), 405);
+    assert_eq!(daemon.ok(Method::GET, "privacy/policy").await, before);
+
+    // The same body is fine from the machine itself.
+    let local = daemon
+        .http
+        .put(format!("http://{}{path}", daemon.addr))
+        .bearer_auth(TOKEN)
+        .json(&looser)
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(local.status(), StatusCode::OK);
+    assert_eq!(remote.get(path).await, looser);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_log_names_the_device_that_made_a_change() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (_, mut first) = daemon.pair().await;
+    let first_id = daemon.device_id().await;
+    let (_second_phone, mut second) = daemon.pair().await;
+    let devices = daemon.store.list_devices(true).await.expect("devices");
+    let other = devices.iter().find(|device| device.id != first_id);
+    let second_id = other.expect("second device").id;
+    let (_third_phone, _third) = daemon.pair().await;
+    let devices = daemon.store.list_devices(true).await.expect("devices");
+    let third_id = devices
+        .iter()
+        .map(|device| device.id)
+        .find(|id| ![first_id, second_id].contains(id))
+        .expect("third device");
+
+    let path = format!("/api/v1/devices/{second_id}/revoke");
+    let revoked = first.request("POST", &path, Value::Null).await;
+    assert_eq!(revoked.json(), json!({ "revoked": true }));
+    assert_eq!(second.ending().await, Err(Error::Truncated));
+    daemon
+        .ok(Method::POST, &format!("devices/{third_id}/revoke"))
+        .await;
+    // This cuts off the caller too, before it can get an answer, but is still carried out and recorded.
+    first.start("POST", "/api/v1/devices/revoke-all", &[]).await;
+    assert_eq!(first.ending().await, Err(Error::Truncated));
+
+    let deadline = Instant::now() + PATIENCE;
+    let events = loop {
+        let audit = daemon
+            .ok(Method::GET, "audit?event_type=device_revocation")
+            .await;
+        let events = audit["events"].as_array().expect("events").clone();
+        if events.len() == 3 {
+            break events;
+        }
+        assert!(Instant::now() < deadline, "{events:?}");
+        sleep(Duration::from_millis(10)).await;
+    };
+    let actor = |outcome: &str, device: &str| {
+        let matches = |event: &&Value| {
+            let detail = event["detail_json"].as_str().expect("detail");
+            event["outcome"] == outcome && detail.contains(device)
+        };
+        let event = events.iter().find(matches).expect("event");
+        event["actor"].as_str().expect("actor").to_owned()
+    };
+    let by_first = format!("device:{first_id}");
+    assert_eq!(actor("revoked", &second_id.to_string()), by_first);
+    assert_eq!(actor("revoked", &third_id.to_string()), "local-user");
+    assert_eq!(actor("revoked_all", ""), by_first);
+}
+
+#[tokio::test]
+async fn plaintext_relays_on_other_machines_are_refused() {
+    let dir = TempDir::new().expect("tempdir");
+    let key = StoreKey::from_bytes([7; 32]);
+    let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
+    let load = |relay_url: &str| {
+        let config = PairingConfig {
+            app_url: "https://app.example".to_owned(),
+            relay_url: Some(relay_url.to_owned()),
+        };
+        DeviceService::load(Arc::clone(&store), config)
+    };
+    for url in [
+        "ws://relay.example",
+        "ws://192.168.1.10:8787",
+        "ws://localhost.evil.example",
+        "ws://127.0.0.1@relay.example",
+        "http://127.0.0.1:8787",
+        "relay.example",
+        "",
+    ] {
+        let refused = load(url).await.err();
+        assert!(
+            matches!(refused, Some(DeviceServiceError::Config(_))),
+            "{url}: {refused:?}"
+        );
+    }
+    for url in [
+        "wss://relay.example",
+        "ws://127.0.0.1:8787",
+        "ws://[::1]:8787",
+        "ws://localhost:8787",
+    ] {
+        assert!(load(url).await.is_ok(), "{url}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_offers_once_the_relay_client_has_stopped() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    for graceful in [true, false] {
+        let (mut daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+        daemon.qr_url().await;
+        if graceful {
+            daemon.stop().await;
+        } else {
+            drop(daemon.relay_client.take());
+            eventually("its rooms are closed", || relay.open_rooms() == 0).await;
+        }
+        for path in ["devices/pair/qr", "devices/pair/pin"] {
+            let (status, body) = daemon.local(Method::POST, path).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(body["error"]["code"], "relay_unavailable");
+        }
+        let pairing = &daemon.ok(Method::GET, "devices").await["pairing"];
+        assert_eq!(pairing["qr_open"], false);
+        assert_eq!(pairing["pin_open"], false);
+    }
 }

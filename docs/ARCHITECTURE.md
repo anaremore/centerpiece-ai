@@ -71,7 +71,9 @@ Core design invariants:
 - **Remote access (`core-api::RelayClient`, `core-api::rpc`):** If a relay is configured, the daemon keeps one outbound connection per room it is wanted in: the QR offer's room, both rooms of a PIN offer, and the rooms of hours `t` and `t - 1` for every active device.
   - Requests travel as `kind || request id || payload` messages inside the encrypted session, in chunks of at most 48 KiB, interleaved and streamed. The format is specified in `crates/core-api/src/rpc.rs`.
   - They reach the same handlers as local requests, without the loopback checks, because the session itself proves which paired device is asking. Only `GET`, `POST` and `PUT` on literal `/api/v1/*` paths are passed on.
-  - **Pairing can be started only over loopback.** A stolen phone could otherwise admit a second device that survives the phone's revocation.
+  - **Starting a pairing and changing the privacy policy work only over loopback.** A stolen phone could otherwise admit a second device, or open local data to the cloud, and either would outlast the phone's revocation. Reading the policy works remotely.
+  - Changes made by a paired device appear in the audit log with the actor `device:<uuid>`, local ones with `local-user`.
+  - `core-api` itself refuses a relay URL that is not `wss://`, except `ws://` to this machine.
   - A new device is saved (secret first, then the record) before it is told that it is paired. Saving and revoking are serialised, so a device revoked while it pairs does not come back after a restart.
   - A pairing request returns once the daemon is in the offer's rooms, or fails with `relay_unavailable`. If another daemon occupies the nameplate, a new code is drawn before the user sees one, but never after someone has tried the old one.
   - *Limits:* `relayd` allows 32 rooms per address by default, so about 14 devices per daemon with room left for pairing. A device can have two connections at once (its two rooms). One that vanishes without closing holds its room until the relay notices, after up to 90 s.

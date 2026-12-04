@@ -23,7 +23,7 @@ use std::sync::Arc;
 use axum::{
     extract::DefaultBodyLimit,
     middleware,
-    routing::{get, post},
+    routing::{get, post, put},
     Router,
 };
 use core_router::ModelRouter;
@@ -97,10 +97,7 @@ fn user_routes() -> Router<AppState> {
             "/memory",
             get(records::search_memory).post(records::create_memory),
         )
-        .route(
-            "/privacy/policy",
-            get(records::get_policy).put(records::put_policy),
-        )
+        .route("/privacy/policy", get(records::get_policy))
         .route("/audit", get(records::list_audit))
         .route("/devices", get(devices::list))
         .route("/devices/:id/revoke", post(devices::revoke))
@@ -109,8 +106,9 @@ fn user_routes() -> Router<AppState> {
 
 /// The API as paired devices see it, to be served only inside their encrypted sessions.
 ///
-/// It has no web app and cannot start a pairing: otherwise a stolen phone could admit another device
-/// that stays connected after the phone itself is revoked.
+/// It has no web app, and lacks what a stolen phone could use to do harm that outlasts its revocation:
+/// starting a pairing, which would admit another device, and changing the privacy policy, which would
+/// open local data to the cloud.
 fn remote_app(state: AppState) -> Router {
     let api = user_routes()
         .route("/health", get(records::health))
@@ -127,6 +125,7 @@ pub fn app(state: AppState) -> Router {
     let private = user_routes()
         .route("/devices/pair/qr", post(devices::pair_qr))
         .route("/devices/pair/pin", post(devices::pair_pin))
+        .route("/privacy/policy", put(records::put_policy))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
         .layer(middleware::from_fn_with_state(

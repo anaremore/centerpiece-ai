@@ -52,6 +52,8 @@ use tower::ServiceExt;
 use tracing::debug;
 
 use crate::{
+    auth::RemoteDevice,
+    devices::device_uuid,
     error::ApiError,
     relay::{Ws, PING_EVERY, SILENCE_LIMIT},
     MAX_BODY_BYTES,
@@ -316,11 +318,13 @@ impl Requests {
 
     fn dispatch(&mut self, id: u32, request: Incoming) {
         let Incoming { head, body, slot } = request;
-        let request = match to_http(&head, body) {
+        let mut request = match to_http(&head, body) {
             Ok(request) => request,
             Err(refusal) => return self.refuse(id, refusal),
         };
         let (api, device) = (self.api.clone(), self.device.clone());
+        let caller = RemoteDevice(device_uuid(&device.device_id()));
+        request.extensions_mut().insert(caller);
         let response = async move {
             // Checked again because this may run a moment after the request was decrypted.
             if device.is_revoked() {

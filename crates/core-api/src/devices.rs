@@ -25,6 +25,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
+    auth::Actor,
     error::{ApiError, ApiPath},
     records::audit_event,
     to_completion, AppState,
@@ -52,14 +53,35 @@ pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 pub struct PairingConfig {
     /// `https` base URL of the web app that remote devices load.
     pub app_url: String,
-    /// Relay to meet at. Pairing is refused without one.
+    /// Relay to meet at: `wss`, or `ws` on this machine. Pairing is refused without one.
     pub relay_url: Option<String>,
+}
+
+impl PairingConfig {
+    /// Checks both URLs if there is a relay. Asks `core-e2ee`, which has the authoritative rules, by
+    /// building a throwaway pairing URL.
+    pub fn validate(&self) -> core_e2ee::Result<()> {
+        let Some(relay_url) = &self.relay_url else {
+            return Ok(());
+        };
+        let daemon_pk = Identity::generate(&mut OsRng).public_key();
+        QrOffer::issue(&DeviceRegistry::new(), 0, &mut OsRng)
+            .url(&self.app_url, relay_url, &daemon_pk)
+            .map(|_| ())
+    }
+}
+
+/// Id under which a device that paired with this daemon is stored.
+pub(crate) fn device_uuid(id: &DeviceId) -> Uuid {
+    Uuid::from_bytes(*id.as_bytes())
 }
 
 #[derive(Debug, Error)]
 pub enum DeviceServiceError {
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("unusable pairing configuration: {0}")]
+    Config(#[source] core_e2ee::Error),
     #[error("stored device state is inconsistent: {0}")]
     Registry(#[from] core_e2ee::Error),
     #[error("the stored daemon identity is damaged")]
@@ -81,8 +103,7 @@ pub struct DeviceService {
     records: tokio::sync::Mutex<()>,
     /// Signalled when [`wanted_rooms`](Self::wanted_rooms) may have changed.
     pub(crate) rooms_changed: Notify,
-    /// What the relay client achieved for each room. `None` while there is no relay client.
-    pub(crate) rooms: watch::Sender<Option<HashMap<RoomId, RoomState>>>,
+    pub(crate) relay_status: watch::Sender<RelayStatus>,
 }
 
 struct Live {
@@ -103,6 +124,16 @@ pub(crate) enum RoomPurpose {
     Qr,
     Pin,
     Reconnect,
+}
+
+#[derive(Debug)]
+pub(crate) enum RelayStatus {
+    /// Nobody has started a relay client. Offers are then issued without waiting for their rooms.
+    Unattached,
+    /// What the relay client achieved for each room.
+    Running(HashMap<RoomId, RoomState>),
+    /// The relay client has ended, so nobody could use an offer.
+    Stopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +167,8 @@ impl DeviceService {
         config: PairingConfig,
         clock: Clock,
     ) -> Result<Self, DeviceServiceError> {
+        // Here, because everything that dials the relay gets its URL from this service.
+        config.validate().map_err(DeviceServiceError::Config)?;
         let identity = match store.get_secret(IDENTITY_KEY).await? {
             Some(seed) => Identity::from_seed(
                 seed.as_slice()
@@ -207,7 +240,7 @@ impl DeviceService {
             }),
             records: tokio::sync::Mutex::default(),
             rooms_changed: Notify::new(),
-            rooms: watch::Sender::new(None),
+            relay_status: watch::Sender::new(RelayStatus::Unattached),
         })
     }
 
@@ -332,11 +365,13 @@ impl DeviceService {
         Ok((response, rooms))
     }
 
-    /// Waits until the daemon is in all of `rooms`. Returns at once if there is no relay client.
+    /// Waits until the daemon is in all of `rooms`. Returns at once if no relay client is running.
     async fn await_rooms(&self, rooms: &[RoomId]) -> Result<(), RoomFault> {
-        let outcome = |known: &Option<HashMap<RoomId, RoomState>>| {
-            let Some(known) = known else {
-                return Some(Ok(()));
+        let outcome = |status: &RelayStatus| {
+            let known = match status {
+                RelayStatus::Unattached => return Some(Ok(())),
+                RelayStatus::Running(known) => known,
+                RelayStatus::Stopped => return Some(Err(RoomFault::Unreachable)),
             };
             let all = |state| rooms.iter().all(|room| known.get(room) == Some(&state));
             let any = |state| rooms.iter().any(|room| known.get(room) == Some(&state));
@@ -346,11 +381,11 @@ impl DeviceService {
                 all(RoomState::Open).then_some(Ok(()))
             }
         };
-        let mut states = self.rooms.subscribe();
-        let settled = states.wait_for(|known| outcome(known).is_some());
+        let mut status = self.relay_status.subscribe();
+        let settled = status.wait_for(|status| outcome(status).is_some());
         let settled = timeout(ROOM_TIMEOUT, settled).await;
         match &settled {
-            Ok(Ok(known)) => outcome(known).unwrap_or(Ok(())),
+            Ok(Ok(status)) => outcome(status).unwrap_or(Ok(())),
             Ok(Err(_)) | Err(_) => Err(RoomFault::Unreachable),
         }
     }
@@ -458,7 +493,12 @@ impl DeviceService {
         let ended = self.live().pin.take_if(|pin| pin.attempt == Some(*room));
         if ended.is_some() {
             self.rooms_changed.notify_one();
-            let event = audit_event("device_pairing", "failed", json!({ "mode": "pin" }));
+            let event = audit_event(
+                Actor::LocalUser,
+                "device_pairing",
+                "failed",
+                json!({ "mode": "pin" }),
+            );
             if let Err(err) = self.store.append_audit_event(&event).await {
                 warn!(%err, "cannot record a failed pairing");
             }
@@ -477,7 +517,7 @@ impl DeviceService {
         if saved.is_err() {
             let _ = self.live().registry.revoke(&id, self.now());
             self.rooms_changed.notify_one();
-            let uuid = Uuid::from_bytes(*id.as_bytes());
+            let uuid = device_uuid(&id);
             let _ = self.store.revoke_device(uuid, (self.clock)()).await;
             let _ = self.store.delete_secret(&routing_secret_key(uuid)).await;
         }
@@ -492,7 +532,7 @@ impl DeviceService {
             // Revoked before it could be saved, so it never is.
             return Err(ApiError::not_found("device"));
         };
-        let uuid = Uuid::from_bytes(*id.as_bytes());
+        let uuid = device_uuid(&id);
         let device = PairedDevice {
             id: uuid,
             name: format!("Device {}", &uuid.simple().to_string()[..6]),
@@ -512,7 +552,7 @@ impl DeviceService {
             RoomPurpose::Qr | RoomPurpose::Reconnect => "qr",
         };
         let detail = json!({ "mode": mode, "device_id": uuid });
-        let event = audit_event("device_pairing", "paired", detail);
+        let event = audit_event(Actor::LocalUser, "device_pairing", "paired", detail);
         self.store.append_audit_event(&event).await?;
         Ok(())
     }
@@ -635,28 +675,40 @@ pub async fn list(State(state): State<AppState>) -> Result<impl IntoResponse, Ap
     })))
 }
 
-pub async fn pair_qr(State(state): State<AppState>) -> Result<Json<QrResponse>, ApiError> {
+pub async fn pair_qr(
+    State(state): State<AppState>,
+    actor: Actor,
+) -> Result<Json<QrResponse>, ApiError> {
     let offer = state.devices.offer_qr().await?;
-    let event = audit_event("device_pairing", "offered", json!({ "mode": "qr" }));
+    let event = audit_event(actor, "device_pairing", "offered", json!({ "mode": "qr" }));
     state.store.append_audit_event(&event).await?;
     Ok(Json(offer))
 }
 
-pub async fn pair_pin(State(state): State<AppState>) -> Result<Json<PinResponse>, ApiError> {
+pub async fn pair_pin(
+    State(state): State<AppState>,
+    actor: Actor,
+) -> Result<Json<PinResponse>, ApiError> {
     let offer = state.devices.offer_pin().await?;
-    let event = audit_event("device_pairing", "offered", json!({ "mode": "pin" }));
+    let event = audit_event(actor, "device_pairing", "offered", json!({ "mode": "pin" }));
     state.store.append_audit_event(&event).await?;
     Ok(Json(offer))
 }
 
 pub async fn revoke(
     State(state): State<AppState>,
+    actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     to_completion(async move {
         let revoked = state.devices.revoke(id).await?;
         if revoked {
-            let event = audit_event("device_revocation", "revoked", json!({ "device_id": id }));
+            let event = audit_event(
+                actor,
+                "device_revocation",
+                "revoked",
+                json!({ "device_id": id }),
+            );
             state.store.append_audit_event(&event).await?;
         }
         Ok(Json(json!({ "revoked": revoked })))
@@ -664,10 +716,14 @@ pub async fn revoke(
     .await
 }
 
-pub async fn revoke_all(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+pub async fn revoke_all(
+    State(state): State<AppState>,
+    actor: Actor,
+) -> Result<impl IntoResponse, ApiError> {
     to_completion(async move {
         let revoked = state.devices.revoke_all().await?;
         let event = audit_event(
+            actor,
             "device_revocation",
             "revoked_all",
             json!({ "devices": revoked }),

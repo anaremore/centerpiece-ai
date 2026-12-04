@@ -29,7 +29,7 @@ use tokio_tungstenite::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    devices::{Admission, DeviceService, RoomPurpose, RoomState},
+    devices::{Admission, DeviceService, RelayStatus, RoomPurpose, RoomState},
     remote_app, rpc, AppState,
 };
 
@@ -68,9 +68,10 @@ impl RelayClient {
             devices,
         });
         // From here on, pairing requests wait for their rooms.
-        shared.devices.rooms.send_replace(Some(HashMap::new()));
+        let rooms = RelayStatus::Running(HashMap::new());
+        shared.devices.relay_status.send_replace(rooms);
         let (stop, stopped) = watch::channel(false);
-        let manager = tokio::spawn(manage(shared, stopped));
+        let manager = tokio::spawn(manage(Running(shared), stopped));
         Some(Self { stop, manager })
     }
 
@@ -97,8 +98,10 @@ struct Shared {
 
 impl Shared {
     fn set_state(&self, room: &RoomId, state: Option<RoomState>) {
-        self.devices.rooms.send_if_modified(|rooms| {
-            let Some(rooms) = rooms else { return false };
+        self.devices.relay_status.send_if_modified(|status| {
+            let RelayStatus::Running(rooms) = status else {
+                return false;
+            };
             let previous = match state {
                 Some(state) => rooms.insert(*room, state),
                 None => rooms.remove(room),
@@ -108,12 +111,13 @@ impl Shared {
     }
 }
 
-/// Marks the relay client as gone, however the manager ends.
+/// Marks the relay client as stopped however the manager ends, even if it never got to run.
 struct Running(Arc<Shared>);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.devices.rooms.send_replace(None);
+        let status = &self.0.devices.relay_status;
+        status.send_replace(RelayStatus::Stopped);
     }
 }
 
@@ -127,8 +131,8 @@ enum Signal {
     Stop,
 }
 
-async fn manage(shared: Arc<Shared>, mut stopped: watch::Receiver<bool>) {
-    let _running = Running(Arc::clone(&shared));
+async fn manage(running: Running, mut stopped: watch::Receiver<bool>) {
+    let shared = &running.0;
     let mut tasks = JoinSet::new();
     let mut rooms: HashMap<RoomId, (watch::Sender<Signal>, AbortHandle)> = HashMap::new();
     info!("relay client started");
@@ -147,7 +151,7 @@ async fn manage(shared: Arc<Shared>, mut stopped: watch::Receiver<bool>) {
         for (room, purpose) in wanted {
             rooms.entry(room).or_insert_with(|| {
                 let (signal, receiver) = watch::channel(Signal::Wait);
-                let task = tasks.spawn(keep_room(Arc::clone(&shared), room, purpose, receiver));
+                let task = tasks.spawn(keep_room(Arc::clone(shared), room, purpose, receiver));
                 (signal, task)
             });
         }

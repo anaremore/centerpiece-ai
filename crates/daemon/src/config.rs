@@ -5,13 +5,12 @@ use std::{
 };
 
 use anyhow::{ensure, Context};
-use core_e2ee::{DeviceRegistry, Identity, QrOffer};
+use core_api::PairingConfig;
 use core_router::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalProviderConfig, RouterConfig,
 };
 use core_types::{env_var_name, AppConfig, DEFAULT_DOMAIN, SLUG};
-use rand::rngs::OsRng;
 use serde::Deserialize;
 use toml::{Table, Value};
 use zeroize::Zeroizing;
@@ -129,10 +128,13 @@ impl Config {
             bind.ip().is_loopback(),
             "refusing to listen on {bind}: only loopback addresses are allowed"
         );
-        ensure!(
-            app.relay_url.is_none() || pairing_urls_are_valid(&app, &daemon),
-            "relay_url must be wss:// (or ws:// on this machine) and daemon.app_url must be https://"
-        );
+        let pairing = PairingConfig {
+            app_url: daemon.app_url.clone(),
+            relay_url: app.relay_url.clone(),
+        };
+        pairing.validate().context(
+            "relay_url must be wss:// (or ws:// on this machine) and daemon.app_url must be https://",
+        )?;
 
         let token = match (env("BOOTSTRAP_TOKEN"), &daemon.bootstrap_token_file) {
             (Some(token), _) => Some(Zeroizing::new(token.trim().to_owned())),
@@ -219,18 +221,6 @@ fn cloud_provider(
         cloud.output_cost_per_million_usd = cost;
     }
     Ok(cloud)
-}
-
-/// Asks `core-e2ee`, which has the authoritative rules, by building a throwaway pairing URL.
-fn pairing_urls_are_valid(app: &AppConfig, daemon: &DaemonSection) -> bool {
-    let relay_url = app.relay_url.as_deref().unwrap_or_default();
-    QrOffer::issue(&DeviceRegistry::new(), 0, &mut OsRng)
-        .url(
-            &daemon.app_url,
-            relay_url,
-            &Identity::generate(&mut OsRng).public_key(),
-        )
-        .is_ok()
 }
 
 /// True if the file exists and can be read; used by `check-config`, which must not create anything.

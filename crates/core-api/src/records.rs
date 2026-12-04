@@ -15,6 +15,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
+    auth::Actor,
     error::{ApiError, ApiJson, ApiPath, ApiQuery},
     to_completion, AppState,
 };
@@ -25,12 +26,17 @@ const MAX_LIMIT: usize = 500;
 const DEFAULT_LIMIT: usize = 100;
 const MAX_TITLE_CHARS: usize = 200;
 
-/// An event caused by the user of this daemon.
-pub fn audit_event(event_type: &str, outcome: &str, detail: serde_json::Value) -> AuditEvent {
+/// An event caused by the user of this daemon, here or on a paired device.
+pub fn audit_event(
+    actor: Actor,
+    event_type: &str,
+    outcome: &str,
+    detail: serde_json::Value,
+) -> AuditEvent {
     AuditEvent {
         id: Uuid::new_v4(),
         event_type: event_type.to_owned(),
-        actor: "local-user".to_owned(),
+        actor: actor.to_string(),
         domains: BTreeSet::new(),
         trust: TrustTaint::TrustedUser,
         outcome: outcome.to_owned(),
@@ -314,6 +320,7 @@ pub async fn get_policy(State(state): State<AppState>) -> impl IntoResponse {
 /// Replaces the whole policy. Domains left out become `local_only`.
 pub async fn put_policy(
     State(state): State<AppState>,
+    actor: Actor,
     ApiJson(mut policy): ApiJson<PrivacyPolicy>,
 ) -> Result<impl IntoResponse, ApiError> {
     let budget = policy.monthly_cloud_budget_usd;
@@ -333,7 +340,7 @@ pub async fn put_policy(
         let json = serde_json::to_vec(&policy).map_err(ApiError::internal)?;
         state.store.put_secret(POLICY_KEY, &json).await?;
         state.router.update_policy(policy.clone()).await;
-        let event = audit_event("privacy_policy", "updated", json!(policy));
+        let event = audit_event(actor, "privacy_policy", "updated", json!(policy));
         state.store.append_audit_event(&event).await?;
         Ok(Json(policy))
     })
