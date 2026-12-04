@@ -30,7 +30,8 @@ pub use rules::{
     RuleTrigger, SpendingAnomalyRule, MAX_SAFE_SECONDS,
 };
 pub use scheduler::{
-    advance_next_run_after, compute_initial_next_run, next_wall_clock_after, validate_trigger,
-    JobExecutionContext, JobExecutionOutput, JobExecutor, ProposedMutation, SchedulerEngine,
-    SchedulerTickReport, MAX_CATCHUP_RUNS_HARD_CAP,
+    advance_next_run_after, compute_initial_next_run, next_wall_clock_after,
+    validate_misfire_policy, validate_timestamp, validate_trigger, JobExecutionContext,
+    JobExecutionOutput, JobExecutor, ProposedMutation, SchedulerEngine, SchedulerTickReport,
+    DEFAULT_RUN_TIMEOUT_SECS, MAX_CATCHUP_RUNS_HARD_CAP,
 };

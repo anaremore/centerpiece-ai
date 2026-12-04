@@ -4,12 +4,13 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, Duration, SecondsFormat, Utc};
 use core_types::{
     ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DomainTag, HealthMetric,
     InsightSeverity, JobAction, JobRun, JobRunOutcome, JobStatus, LedgerTransaction, MemoryEntry,
     MisfirePolicy, PairedDevice, PendingApproval, PrivacyPolicy, ProactiveInsight, RawCapture,
-    ScheduledJob, TaskItem, TaskStatus, TriggerSpec, TrustTaint,
+    ScheduledJob, TaskItem, TaskStatus, TriggerSpec, TrustTaint, MAX_SCHEDULER_YEAR,
+    MIN_SCHEDULER_YEAR,
 };
 use r2d2::{CustomizeConnection, Pool};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -2693,9 +2694,25 @@ fn read_job_run_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<JobRun> 
     })
 }
 
+fn validate_scheduler_ts(ts: DateTime<Utc>, field: &str) -> StoreResult<()> {
+    let year = ts.year();
+    if !(MIN_SCHEDULER_YEAR..=MAX_SCHEDULER_YEAR).contains(&year) {
+        return Err(StoreError::InvalidData(format!(
+            "{field} year {year} is outside supported 4-digit RFC-3339 range {MIN_SCHEDULER_YEAR}..={MAX_SCHEDULER_YEAR}"
+        )));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl ScheduledJobStore for SqliteStore {
     async fn upsert_scheduled_job(&self, job: &ScheduledJob) -> StoreResult<()> {
+        if let Some(next_run_at) = job.status.next_run_at {
+            validate_scheduler_ts(next_run_at, "scheduled_jobs.next_run_at")?;
+        }
+        if let TriggerSpec::Once { run_at } = job.trigger {
+            validate_scheduler_ts(run_at, "scheduled_jobs.trigger.run_at")?;
+        }
         let job = job.clone();
         self.with_writer(move |conn, cipher| {
             let id_str = job.id.to_string();
@@ -2833,11 +2850,103 @@ impl ScheduledJobStore for SqliteStore {
         .await
     }
 
+    async fn list_due_job_ids(&self, now: DateTime<Utc>) -> StoreResult<Vec<Uuid>> {
+        self.with_reader(move |conn, _| {
+            let mut stmt = conn.prepare(
+                "SELECT id
+                 FROM scheduled_jobs
+                 WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1
+                 ORDER BY next_run_at ASC, created_at ASC",
+            )?;
+            let mut rows = stmt.query(params![fmt_ts(now)])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id_str: String = row.get(0)?;
+                out.push(parse_uuid(&id_str)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn claim_scheduled_job_slot(
+        &self,
+        id: Uuid,
+        expected_next_run_at: DateTime<Utc>,
+        new_next_run_at: Option<DateTime<Utc>>,
+        disable_after_claim: bool,
+        updated_at: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        if let Some(next_ts) = new_next_run_at {
+            validate_scheduler_ts(next_ts, "scheduled_jobs.next_run_at")?;
+        }
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "UPDATE scheduled_jobs
+                 SET next_run_at = ?1,
+                     enabled = CASE WHEN ?2 THEN 0 ELSE enabled END,
+                     updated_at = ?3
+                 WHERE id = ?4 AND enabled = 1 AND next_run_at = ?5",
+                params![
+                    new_next_run_at.map(fmt_ts),
+                    i64::from(disable_after_claim),
+                    fmt_ts(updated_at),
+                    id.to_string(),
+                    fmt_ts(expected_next_run_at),
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn record_scheduled_job_outcome(
+        &self,
+        id: Uuid,
+        last_run_at: DateTime<Utc>,
+        last_outcome: &str,
+        updated_at: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let last_outcome = last_outcome.to_owned();
+        self.with_writer(move |conn, cipher| {
+            let id_str = id.to_string();
+            let last_outcome_enc = cipher.encrypt_str(
+                &format!("scheduled_jobs:last_outcome:{id_str}"),
+                &last_outcome,
+            )?;
+            let changed = conn.execute(
+                "UPDATE scheduled_jobs
+                 SET last_run_at = ?1,
+                     last_outcome_enc = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![
+                    fmt_ts(last_run_at),
+                    last_outcome_enc,
+                    fmt_ts(updated_at),
+                    id_str,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     async fn record_job_run(&self, run: &JobRun) -> StoreResult<()> {
         let run = run.clone();
         self.with_writer(move |conn, cipher| {
             let id_str = run.id.to_string();
             let job_id_str = run.job_id.to_string();
+            let exists: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE id = ?1)",
+                params![&job_id_str],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
+                return Err(StoreError::NotFound(format!(
+                    "scheduled job {job_id_str} does not exist"
+                )));
+            }
             let outcome_str = run.outcome.as_str();
             let summary_enc = match run.summary.as_deref() {
                 Some(s) => Some(cipher.encrypt_str(

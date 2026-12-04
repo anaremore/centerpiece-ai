@@ -1,13 +1,15 @@
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use core_router::{Clock, SystemClock};
-use core_store::{ApprovalStore, ScheduledJobStore};
+use core_store::{ApprovalStore, ScheduledJobStore, StoreError};
 use core_types::{
     ApprovalStatus, JobRun, JobRunOutcome, MisfirePolicy, PendingApproval, ScheduledJob,
-    TriggerSpec, MIN_SCHEDULER_INTERVAL_SECS,
+    TriggerSpec, MAX_SCHEDULER_YEAR, MIN_SCHEDULER_INTERVAL_SECS, MIN_SCHEDULER_YEAR,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -16,17 +18,19 @@ use crate::error::{HeartbeatError, HeartbeatResult};
 use crate::rules::{safe_duration_from_u64, MAX_SAFE_SECONDS};
 
 /// Hard safety ceiling on `MisfirePolicy::CatchUp` runs per tick to prevent runaway loops.
-pub const MAX_CATCHUP_RUNS_HARD_CAP: u32 = 1000;
+pub const MAX_CATCHUP_RUNS_HARD_CAP: u32 = 50;
+
+/// Default per-run executor timeout (5 minutes).
+pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 300;
 
 /// Default TTL (1 hour) for `PendingApproval`s created by unattended scheduled jobs.
 const DEFAULT_APPROVAL_TTL_SECS: u64 = 3600;
 
 /// A mutating external action proposed by a scheduled job execution.
 ///
-/// When `ScheduledJob::mutating_actions_require_approval` is `true`, `SchedulerEngine`
-/// persists each proposed mutation as a `PendingApproval` in `ApprovalStore` so unattended
-/// scheduler outputs never bypass the approval queue.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Unattended scheduler runs never execute mutations directly; `SchedulerEngine` always persists
+/// each proposed mutation as a `PendingApproval` in `ApprovalStore` (`ADR-013`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProposedMutation {
     pub tool_name: String,
     pub server_name: String,
@@ -35,11 +39,32 @@ pub struct ProposedMutation {
     pub ttl_secs: u64,
 }
 
+impl fmt::Debug for ProposedMutation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProposedMutation")
+            .field("tool_name", &self.tool_name)
+            .field("server_name", &self.server_name)
+            .field("arguments_json", &"[REDACTED]")
+            .field("human_diff", &"[REDACTED]")
+            .field("ttl_secs", &self.ttl_secs)
+            .finish()
+    }
+}
+
 /// Output returned by a `JobExecutor` for a single scheduled job slot.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct JobExecutionOutput {
     pub summary: Option<String>,
     pub proposed_mutations: Vec<ProposedMutation>,
+}
+
+impl fmt::Debug for JobExecutionOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobExecutionOutput")
+            .field("summary", &self.summary.as_ref().map(|_| "[REDACTED]"))
+            .field("proposed_mutations", &self.proposed_mutations)
+            .finish()
+    }
 }
 
 /// Execution context passed to `JobExecutor::execute`.
@@ -63,7 +88,7 @@ pub trait JobExecutor: Send + Sync {
 }
 
 /// Summary of a single `SchedulerEngine::tick()` execution.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SchedulerTickReport {
     pub tick_at: DateTime<Utc>,
     pub due_jobs_found: usize,
@@ -72,7 +97,46 @@ pub struct SchedulerTickReport {
     pub errors: Vec<(Uuid, String)>,
 }
 
-/// Validates a `TriggerSpec` (minimum 60s intervals, valid wall-clock fields, valid IANA timezone).
+impl fmt::Debug for SchedulerTickReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_errors: Vec<(Uuid, &str)> =
+            self.errors.iter().map(|(id, _)| (*id, "[REDACTED]")).collect();
+        f.debug_struct("SchedulerTickReport")
+            .field("tick_at", &self.tick_at)
+            .field("due_jobs_found", &self.due_jobs_found)
+            .field("runs_recorded", &self.runs_recorded)
+            .field("skipped_idle_jobs", &self.skipped_idle_jobs)
+            .field("errors", &redacted_errors)
+            .finish()
+    }
+}
+
+/// Validates that a timestamp lies within the supported 4-digit RFC-3339 year range (`1970..=9999`)
+/// so lexicographical SQLite timestamp comparisons remain exact.
+pub fn validate_timestamp(ts: DateTime<Utc>, field: &str) -> HeartbeatResult<()> {
+    let year = ts.year();
+    if !(MIN_SCHEDULER_YEAR..=MAX_SCHEDULER_YEAR).contains(&year) {
+        return Err(HeartbeatError::InvalidSchedule(format!(
+            "{field} year {year} is outside supported 4-digit RFC-3339 range {MIN_SCHEDULER_YEAR}..={MAX_SCHEDULER_YEAR}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a `MisfirePolicy` (rejects `CatchUp { max_catchup_runs: 0 }`).
+pub fn validate_misfire_policy(policy: MisfirePolicy) -> HeartbeatResult<()> {
+    if let MisfirePolicy::CatchUp { max_catchup_runs } = policy {
+        if max_catchup_runs == 0 {
+            return Err(HeartbeatError::InvalidSchedule(
+                "catch_up max_catchup_runs must be at least 1".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a `TriggerSpec` (minimum 60s intervals, valid wall-clock fields, valid IANA timezone,
+/// and 4-digit RFC-3339 year bounds).
 pub fn validate_trigger(trigger: &TriggerSpec) -> HeartbeatResult<()> {
     match trigger {
         TriggerSpec::Interval { every_secs } => {
@@ -131,7 +195,7 @@ pub fn validate_trigger(trigger: &TriggerSpec) -> HeartbeatResult<()> {
             })?;
             Ok(())
         }
-        TriggerSpec::Once { .. } => Ok(()),
+        TriggerSpec::Once { run_at } => validate_timestamp(*run_at, "once.run_at"),
     }
 }
 
@@ -141,16 +205,17 @@ pub fn compute_initial_next_run(
     now: DateTime<Utc>,
 ) -> HeartbeatResult<Option<DateTime<Utc>>> {
     validate_trigger(trigger)?;
-    match trigger {
-        TriggerSpec::Interval { every_secs } => {
-            Ok(Some(now + safe_duration_from_u64(*every_secs)))
-        }
+    validate_timestamp(now, "clock.now")?;
+    let next = match trigger {
+        TriggerSpec::Interval { every_secs } => now + safe_duration_from_u64(*every_secs),
         TriggerSpec::IdleMaintenance { min_interval_secs } => {
-            Ok(Some(now + safe_duration_from_u64(*min_interval_secs)))
+            now + safe_duration_from_u64(*min_interval_secs)
         }
-        TriggerSpec::WallClock { .. } => Ok(Some(next_wall_clock_after(trigger, now)?)),
-        TriggerSpec::Once { run_at } => Ok(Some(*run_at)),
-    }
+        TriggerSpec::WallClock { .. } => next_wall_clock_after(trigger, now)?,
+        TriggerSpec::Once { run_at } => *run_at,
+    };
+    validate_timestamp(next, "next_run_at")?;
+    Ok(Some(next))
 }
 
 /// Computes the next `next_run_at` strictly after `now` once `scheduled_for` has been handled.
@@ -162,31 +227,36 @@ pub fn advance_next_run_after(
     now: DateTime<Utc>,
 ) -> HeartbeatResult<Option<DateTime<Utc>>> {
     validate_trigger(trigger)?;
-    match trigger {
-        TriggerSpec::Once { .. } => Ok(None),
+    validate_timestamp(now, "clock.now")?;
+    let next = match trigger {
+        TriggerSpec::Once { .. } => return Ok(None),
         TriggerSpec::Interval { every_secs } => {
             let interval = safe_duration_from_u64(*every_secs);
             if now < scheduled_for {
-                return Ok(Some(scheduled_for));
+                scheduled_for
+            } else {
+                let elapsed_secs =
+                    now.signed_duration_since(scheduled_for).num_seconds().max(0) as u64;
+                let steps = (elapsed_secs / *every_secs).saturating_add(1);
+                let mut candidate = steps
+                    .checked_mul(*every_secs)
+                    .and_then(|s| i64::try_from(s).ok())
+                    .and_then(chrono::TimeDelta::try_seconds)
+                    .and_then(|d| scheduled_for.checked_add_signed(d))
+                    .unwrap_or_else(|| now + interval);
+                while candidate <= now {
+                    candidate += interval;
+                }
+                candidate
             }
-            let elapsed_secs = now.signed_duration_since(scheduled_for).num_seconds().max(0) as u64;
-            let steps = (elapsed_secs / *every_secs).saturating_add(1);
-            let mut next = steps
-                .checked_mul(*every_secs)
-                .and_then(|s| i64::try_from(s).ok())
-                .and_then(chrono::TimeDelta::try_seconds)
-                .and_then(|d| scheduled_for.checked_add_signed(d))
-                .unwrap_or_else(|| now + interval);
-            while next <= now {
-                next += interval;
-            }
-            Ok(Some(next))
         }
-        TriggerSpec::WallClock { .. } => Ok(Some(next_wall_clock_after(trigger, now)?)),
+        TriggerSpec::WallClock { .. } => next_wall_clock_after(trigger, now)?,
         TriggerSpec::IdleMaintenance { min_interval_secs } => {
-            Ok(Some(now + safe_duration_from_u64(*min_interval_secs)))
+            now + safe_duration_from_u64(*min_interval_secs)
         }
-    }
+    };
+    validate_timestamp(next, "next_run_at")?;
+    Ok(Some(next))
 }
 
 /// Computes the earliest UTC instant for a `TriggerSpec::WallClock` strictly greater than `after`,
@@ -207,6 +277,7 @@ pub fn next_wall_clock_after(
         ));
     };
     validate_trigger(trigger)?;
+    validate_timestamp(after, "after")?;
 
     let tz: Tz = timezone.parse().map_err(|err| {
         HeartbeatError::InvalidSchedule(format!("invalid IANA timezone '{timezone}': {err}"))
@@ -227,6 +298,7 @@ pub fn next_wall_clock_after(
         }
         let candidate_utc = resolve_local_wall_clock(tz, date, *hour, *minute)?;
         if candidate_utc > after {
+            validate_timestamp(candidate_utc, "next_run_at")?;
             return Ok(candidate_utc);
         }
     }
@@ -323,15 +395,17 @@ fn collect_catchup_slots(
 /// - Pluggable `Clock` for deterministic DST and laptop sleep/wake testing.
 /// - Timezone/DST-safe `WallClock` scheduling via `chrono-tz`.
 /// - Laptop sleep/wake `MisfirePolicy` (`CoalesceOnce`, `SkipIfStale`, `CatchUp`).
-/// - Automatic one-shot (`Once`) disablement after firing or skipping stale.
-/// - Mandatory unattended approval gate: any `ProposedMutation` from a job with
-///   `mutating_actions_require_approval == true` is persisted to `ApprovalStore` and never
-///   executed directly.
+/// - Atomic claim-before-execute slot reservation and narrow outcome-only write-back so user
+///   edits, disables, deletions, cloud revocations, panics, timeouts, or concurrent engines never
+///   double-fire or clobber live job configuration.
+/// - Mandatory unattended approval gate: all `ProposedMutation`s are always persisted to
+///   `ApprovalStore` (`pending_approvals`), failing closed if no `ApprovalStore` is configured.
 pub struct SchedulerEngine {
     jobs: Arc<dyn ScheduledJobStore>,
     approvals: Option<Arc<dyn ApprovalStore>>,
     executor: Arc<dyn JobExecutor>,
     clock: Arc<dyn Clock>,
+    run_timeout: StdDuration,
     tick_lock: Mutex<()>,
 }
 
@@ -349,8 +423,16 @@ impl SchedulerEngine {
             approvals,
             executor,
             clock,
+            run_timeout: StdDuration::from_secs(DEFAULT_RUN_TIMEOUT_SECS),
             tick_lock: Mutex::new(()),
         }
+    }
+
+    /// Overrides the per-run executor timeout (defaults to `DEFAULT_RUN_TIMEOUT_SECS`).
+    #[must_use]
+    pub fn with_run_timeout(mut self, timeout: StdDuration) -> Self {
+        self.run_timeout = timeout;
+        self
     }
 
     /// Convenience constructor wiring a combined store (such as `SqliteStore`) with `SystemClock`.
@@ -377,12 +459,29 @@ impl SchedulerEngine {
         Self::new(jobs, Some(approvals), executor, clock)
     }
 
-    /// Validates `job.trigger`, computes an initial `next_run_at` if enabled and unset, and
-    /// persists the `ScheduledJob`.
+    /// Validates `job.trigger`, `job.misfire_policy`, and timestamps; recomputes `next_run_at`
+    /// when enabled and `next_run_at` is `None`, the trigger changed, or the job transitioned from
+    /// disabled to enabled; and persists the `ScheduledJob`.
     pub async fn schedule_job(&self, mut job: ScheduledJob) -> HeartbeatResult<ScheduledJob> {
         validate_trigger(&job.trigger)?;
+        validate_misfire_policy(job.misfire_policy)?;
+        if let Some(next_run) = job.status.next_run_at {
+            validate_timestamp(next_run, "status.next_run_at")?;
+        }
+
         let now = self.clock.now();
-        if job.status.enabled && job.status.next_run_at.is_none() {
+        validate_timestamp(now, "clock.now")?;
+
+        let existing = self.jobs.get_scheduled_job(job.id).await?;
+        let trigger_changed = existing
+            .as_ref()
+            .is_some_and(|prev| prev.trigger != job.trigger);
+        let re_enabled = existing
+            .as_ref()
+            .is_some_and(|prev| !prev.status.enabled && job.status.enabled);
+
+        if job.status.enabled && (job.status.next_run_at.is_none() || trigger_changed || re_enabled)
+        {
             job.status.next_run_at = compute_initial_next_run(&job.trigger, now)?;
         }
         job.updated_at = now;
@@ -395,21 +494,42 @@ impl SchedulerEngine {
         self.tick_with_idle(false).await
     }
 
-    /// Runs a scheduler tick across all due jobs at `self.clock.now()`.
+    /// Runs a scheduler tick across all due jobs.
     ///
-    /// `TriggerSpec::IdleMaintenance` jobs only execute when `machine_is_idle == true`.
-    /// Per-job errors are isolated in `report.errors` so one failing job never aborts others.
-    pub async fn tick_with_idle(&self, machine_is_idle: bool) -> HeartbeatResult<SchedulerTickReport> {
+    /// - Fetches only due job IDs first, then re-reads each job live immediately before execution
+    ///   with a fresh `clock.now()` so concurrent edits, disables, cloud revocations, deletions,
+    ///   and corrupt rows are isolated per job.
+    /// - Atomically claims each due slot via `claim_scheduled_job_slot` BEFORE invoking the
+    ///   executor, and writes back only narrow `last_run_at` / `last_outcome` status afterwards.
+    /// - Wraps each executor call with per-run timeout and panic containment so a misbehaving
+    ///   executor never blocks remaining due jobs.
+    pub async fn tick_with_idle(
+        &self,
+        machine_is_idle: bool,
+    ) -> HeartbeatResult<SchedulerTickReport> {
         let _guard = self.tick_lock.lock().await;
-        let now = self.clock.now();
-        let due_jobs = self.jobs.list_due_jobs(now).await?;
-        let due_jobs_found = due_jobs.len();
+        let tick_start = self.clock.now();
+        let due_ids = self.jobs.list_due_job_ids(tick_start).await?;
+        let due_jobs_found = due_ids.len();
 
         let mut runs_recorded = Vec::new();
         let mut skipped_idle_jobs = Vec::new();
         let mut errors = Vec::new();
 
-        for mut job in due_jobs {
+        for job_id in due_ids {
+            let now = self.clock.now();
+
+            // Re-read the live job right before running it so edits/disables/deletes made while
+            // earlier jobs ran take effect immediately, and corrupt rows are isolated per job_id.
+            let job = match self.jobs.get_scheduled_job(job_id).await {
+                Ok(Some(job)) => job,
+                Ok(None) => continue,
+                Err(err) => {
+                    errors.push((job_id, err.to_string()));
+                    continue;
+                }
+            };
+
             if !job.status.enabled {
                 continue;
             }
@@ -425,32 +545,69 @@ impl SchedulerEngine {
                 continue;
             }
 
-            if let Err(err) = validate_trigger(&job.trigger) {
-                let run = JobRun {
-                    id: Uuid::new_v4(),
-                    job_id: job.id,
-                    scheduled_for,
-                    started_at: now,
-                    finished_at: now,
-                    outcome: JobRunOutcome::Failed,
-                    summary: None,
-                    error: Some(err.to_string()),
-                    approval_ids: Vec::new(),
+            if let Err(err) =
+                validate_trigger(&job.trigger).and_then(|()| validate_misfire_policy(job.misfire_policy))
+            {
+                let claimed = match self
+                    .jobs
+                    .claim_scheduled_job_slot(job.id, scheduled_for, None, true, now)
+                    .await
+                {
+                    Ok(claimed) => claimed,
+                    Err(store_err) => {
+                        errors.push((job.id, store_err.to_string()));
+                        false
+                    }
                 };
-                if let Err(store_err) = self.jobs.record_job_run(&run).await {
-                    errors.push((job.id, store_err.to_string()));
-                } else {
-                    runs_recorded.push(run);
-                }
-                job.status.enabled = false;
-                job.status.next_run_at = None;
-                job.status.last_run_at = Some(now);
-                job.status.last_outcome = Some(JobRunOutcome::Failed.as_str().to_owned());
-                job.updated_at = now;
-                if let Err(store_err) = self.jobs.upsert_scheduled_job(&job).await {
-                    errors.push((job.id, store_err.to_string()));
+                if claimed {
+                    let run = JobRun {
+                        id: Uuid::new_v4(),
+                        job_id: job.id,
+                        scheduled_for,
+                        started_at: now,
+                        finished_at: now,
+                        outcome: JobRunOutcome::Failed,
+                        summary: None,
+                        error: Some(err.to_string()),
+                        approval_ids: Vec::new(),
+                    };
+                    self.persist_outcome_and_run(&run, &mut runs_recorded, &mut errors)
+                        .await;
                 }
                 errors.push((job.id, err.to_string()));
+                continue;
+            }
+
+            let claimed_next_run = match advance_next_run_after(&job.trigger, scheduled_for, now) {
+                Ok(next) => next,
+                Err(err) => {
+                    errors.push((job.id, err.to_string()));
+                    continue;
+                }
+            };
+            let disable_after_claim = claimed_next_run.is_none();
+
+            // Claim BEFORE execute so panics, timeouts, crashes, or concurrent engines never
+            // double-fire the same slot and user edits are never overwritten by stale snapshots.
+            let claimed = match self
+                .jobs
+                .claim_scheduled_job_slot(
+                    job.id,
+                    scheduled_for,
+                    claimed_next_run,
+                    disable_after_claim,
+                    now,
+                )
+                .await
+            {
+                Ok(true) => true,
+                Ok(false) => false,
+                Err(err) => {
+                    errors.push((job.id, err.to_string()));
+                    false
+                }
+            };
+            if !claimed {
                 continue;
             }
 
@@ -472,33 +629,34 @@ impl SchedulerEngine {
                             error: None,
                             approval_ids: Vec::new(),
                         };
-                        if let Err(err) = self.jobs.record_job_run(&run).await {
-                            errors.push((job.id, err.to_string()));
-                        } else {
-                            runs_recorded.push(run);
-                        }
-                        self.advance_and_persist_job(
-                            &mut job,
-                            scheduled_for,
-                            now,
-                            JobRunOutcome::SkippedStale,
-                            &mut errors,
-                        )
-                        .await;
+                        self.persist_outcome_and_run(&run, &mut runs_recorded, &mut errors)
+                            .await;
                         continue;
                     }
 
-                    let outcome = self
-                        .execute_single_slot(&job, scheduled_for, now, &mut runs_recorded, &mut errors)
+                    let _still_exists = self
+                        .execute_single_slot(
+                            &job,
+                            scheduled_for,
+                            now,
+                            &mut runs_recorded,
+                            &mut errors,
+                        )
                         .await;
-                    self.advance_and_persist_job(&mut job, scheduled_for, now, outcome, &mut errors)
+                    self.advance_past_post_run_clock(&job, scheduled_for, claimed_next_run, &mut errors)
                         .await;
                 }
                 MisfirePolicy::CoalesceOnce => {
-                    let outcome = self
-                        .execute_single_slot(&job, scheduled_for, now, &mut runs_recorded, &mut errors)
+                    let _still_exists = self
+                        .execute_single_slot(
+                            &job,
+                            scheduled_for,
+                            now,
+                            &mut runs_recorded,
+                            &mut errors,
+                        )
                         .await;
-                    self.advance_and_persist_job(&mut job, scheduled_for, now, outcome, &mut errors)
+                    self.advance_past_post_run_clock(&job, scheduled_for, claimed_next_run, &mut errors)
                         .await;
                 }
                 MisfirePolicy::CatchUp { max_catchup_runs } => {
@@ -515,26 +673,29 @@ impl SchedulerEngine {
                         }
                     };
 
-                    let mut last_outcome = JobRunOutcome::Succeeded;
                     for slot in slots {
-                        last_outcome = self
-                            .execute_single_slot(&job, slot, now, &mut runs_recorded, &mut errors)
+                        let slot_now = self.clock.now();
+                        let still_exists = self
+                            .execute_single_slot(
+                                &job,
+                                slot,
+                                slot_now,
+                                &mut runs_recorded,
+                                &mut errors,
+                            )
                             .await;
+                        if !still_exists {
+                            break;
+                        }
                     }
-                    self.advance_and_persist_job(
-                        &mut job,
-                        scheduled_for,
-                        now,
-                        last_outcome,
-                        &mut errors,
-                    )
-                    .await;
+                    self.advance_past_post_run_clock(&job, scheduled_for, claimed_next_run, &mut errors)
+                        .await;
                 }
             }
         }
 
         Ok(SchedulerTickReport {
-            tick_at: now,
+            tick_at: tick_start,
             due_jobs_found,
             runs_recorded,
             skipped_idle_jobs,
@@ -542,6 +703,45 @@ impl SchedulerEngine {
         })
     }
 
+    /// If a long-running execution pushed `clock.now()` past `claimed_next_run`, performs a
+    /// narrow CAS advance strictly into the future without overwriting concurrent user edits.
+    async fn advance_past_post_run_clock(
+        &self,
+        job: &ScheduledJob,
+        scheduled_for: DateTime<Utc>,
+        claimed_next_run: Option<DateTime<Utc>>,
+        errors: &mut Vec<(Uuid, String)>,
+    ) {
+        let Some(expected_next) = claimed_next_run else {
+            return;
+        };
+        let post_run_now = self.clock.now();
+        if expected_next > post_run_now {
+            return;
+        }
+        match advance_next_run_after(&job.trigger, scheduled_for, post_run_now) {
+            Ok(refreshed_next) => {
+                if let Err(err) = self
+                    .jobs
+                    .claim_scheduled_job_slot(
+                        job.id,
+                        expected_next,
+                        refreshed_next,
+                        refreshed_next.is_none(),
+                        post_run_now,
+                    )
+                    .await
+                {
+                    errors.push((job.id, err.to_string()));
+                }
+            }
+            Err(err) => errors.push((job.id, err.to_string())),
+        }
+    }
+
+    /// Executes a single slot inside a spawned task with timeout & panic containment, enforces
+    /// the mandatory approval gate for any proposed mutations, and writes back narrow outcome +
+    /// `JobRun` history. Returns `false` if the job was deleted mid-run.
     async fn execute_single_slot(
         &self,
         job: &ScheduledJob,
@@ -549,7 +749,7 @@ impl SchedulerEngine {
         started_at: DateTime<Utc>,
         runs_recorded: &mut Vec<JobRun>,
         errors: &mut Vec<(Uuid, String)>,
-    ) -> JobRunOutcome {
+    ) -> bool {
         let ctx = JobExecutionContext {
             job_id: job.id,
             scheduled_for,
@@ -558,15 +758,41 @@ impl SchedulerEngine {
             mutating_actions_require_approval: job.mutating_actions_require_approval,
         };
 
-        let exec_result = self.executor.execute(job, &ctx).await;
+        let executor = Arc::clone(&self.executor);
+        let job_owned = job.clone();
+        let handle = tokio::spawn(async move { executor.execute(&job_owned, &ctx).await });
+        let abort_handle = handle.abort_handle();
+
+        let exec_result: Result<HeartbeatResult<JobExecutionOutput>, String> =
+            match tokio::time::timeout(self.run_timeout, handle).await {
+                Ok(Ok(res)) => Ok(res),
+                Ok(Err(join_err)) => {
+                    if join_err.is_panic() {
+                        Err("scheduled job executor panicked".to_owned())
+                    } else {
+                        Err(format!("scheduled job executor cancelled: {join_err}"))
+                    }
+                }
+                Err(_) => {
+                    abort_handle.abort();
+                    Err(format!(
+                        "scheduled job executor timed out after {}s",
+                        self.run_timeout.as_secs()
+                    ))
+                }
+            };
+
         let finished_at = self.clock.now().max(started_at);
 
         let run = match exec_result {
-            Ok(output) => {
-                if !output.proposed_mutations.is_empty() && job.mutating_actions_require_approval {
+            Ok(Ok(output)) => {
+                // ADR-013: Unattended mutations ALWAYS route through `pending_approvals` and
+                // never execute directly or get silently dropped, regardless of job flags.
+                if !output.proposed_mutations.is_empty() {
                     match &self.approvals {
                         Some(approval_store) => {
-                            let mut approval_ids = Vec::with_capacity(output.proposed_mutations.len());
+                            let mut approval_ids =
+                                Vec::with_capacity(output.proposed_mutations.len());
                             let mut queue_error = None;
                             for mutation in output.proposed_mutations {
                                 let ttl = if mutation.ttl_secs == 0 {
@@ -652,7 +878,7 @@ impl SchedulerEngine {
                     }
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 let msg = err.to_string();
                 errors.push((job.id, msg.clone()));
                 JobRun {
@@ -667,47 +893,69 @@ impl SchedulerEngine {
                     approval_ids: Vec::new(),
                 }
             }
+            Err(crash_or_timeout_msg) => {
+                errors.push((job.id, crash_or_timeout_msg.clone()));
+                JobRun {
+                    id: Uuid::new_v4(),
+                    job_id: job.id,
+                    scheduled_for,
+                    started_at,
+                    finished_at,
+                    outcome: JobRunOutcome::Failed,
+                    summary: None,
+                    error: Some(crash_or_timeout_msg),
+                    approval_ids: Vec::new(),
+                }
+            }
         };
 
-        let outcome = run.outcome;
-        if let Err(err) = self.jobs.record_job_run(&run).await {
-            errors.push((job.id, err.to_string()));
-        } else {
-            runs_recorded.push(run);
-        }
-        outcome
+        self.persist_outcome_and_run(&run, runs_recorded, errors)
+            .await
     }
 
-    async fn advance_and_persist_job(
+    /// Updates narrow `last_run_at`/`last_outcome` on `scheduled_jobs` and inserts the `JobRun`
+    /// only if the job still exists. Returns `false` if the job was deleted mid-run.
+    async fn persist_outcome_and_run(
         &self,
-        job: &mut ScheduledJob,
-        scheduled_for: DateTime<Utc>,
-        now: DateTime<Utc>,
-        outcome: JobRunOutcome,
+        run: &JobRun,
+        runs_recorded: &mut Vec<JobRun>,
         errors: &mut Vec<(Uuid, String)>,
-    ) {
-        job.status.last_run_at = Some(now);
-        job.status.last_outcome = Some(outcome.as_str().to_owned());
-        job.updated_at = now;
-
-        match advance_next_run_after(&job.trigger, scheduled_for, now) {
-            Ok(Some(next)) => {
-                job.status.next_run_at = Some(next);
-            }
-            Ok(None) => {
-                // One-shot jobs auto-disable after firing or skipping stale.
-                job.status.enabled = false;
-                job.status.next_run_at = None;
-            }
+    ) -> bool {
+        let still_exists = match self
+            .jobs
+            .record_scheduled_job_outcome(
+                run.job_id,
+                run.finished_at,
+                run.outcome.as_str(),
+                run.finished_at,
+            )
+            .await
+        {
+            Ok(exists) => exists,
             Err(err) => {
-                errors.push((job.id, err.to_string()));
-                job.status.enabled = false;
-                job.status.next_run_at = None;
+                errors.push((run.job_id, err.to_string()));
+                return false;
             }
+        };
+
+        if !still_exists {
+            // Job was deleted mid-run; never re-insert it and skip FK-bound job_runs insert.
+            return false;
         }
 
-        if let Err(err) = self.jobs.upsert_scheduled_job(job).await {
-            errors.push((job.id, err.to_string()));
+        match self.jobs.record_job_run(run).await {
+            Ok(()) => {
+                runs_recorded.push(run.clone());
+                true
+            }
+            Err(StoreError::NotFound(_)) => {
+                // Concurrent delete right between outcome update and run insert.
+                false
+            }
+            Err(err) => {
+                errors.push((run.job_id, err.to_string()));
+                true
+            }
         }
     }
 }
@@ -719,11 +967,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_minimum_interval_and_wall_clock_bounds() {
+    fn validates_minimum_interval_wall_clock_misfire_and_year_bounds() {
         assert!(validate_trigger(&TriggerSpec::Interval { every_secs: 59 }).is_err());
         assert!(validate_trigger(&TriggerSpec::Interval { every_secs: 60 }).is_ok());
         assert!(validate_trigger(&TriggerSpec::IdleMaintenance { min_interval_secs: 30 }).is_err());
         assert!(validate_trigger(&TriggerSpec::IdleMaintenance { min_interval_secs: 60 }).is_ok());
+
+        assert!(validate_misfire_policy(MisfirePolicy::CatchUp { max_catchup_runs: 0 }).is_err());
+        assert!(validate_misfire_policy(MisfirePolicy::CatchUp { max_catchup_runs: 1 }).is_ok());
+        assert_eq!(MAX_CATCHUP_RUNS_HARD_CAP, 50);
+
+        // Year bounds: reject year 10000, MIN_UTC, MAX_UTC, and pre-1970
+        let y10000 = Utc.with_ymd_and_hms(10_000, 1, 1, 0, 0, 0).unwrap();
+        let y1969 = Utc.with_ymd_and_hms(1969, 12, 31, 23, 59, 59).unwrap();
+        let y1970 = Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).unwrap();
+        let y9999 = Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59).unwrap();
+        assert!(validate_trigger(&TriggerSpec::Once { run_at: y10000 }).is_err());
+        assert!(validate_trigger(&TriggerSpec::Once {
+            run_at: DateTime::<Utc>::MIN_UTC
+        })
+        .is_err());
+        assert!(validate_trigger(&TriggerSpec::Once {
+            run_at: DateTime::<Utc>::MAX_UTC
+        })
+        .is_err());
+        assert!(validate_trigger(&TriggerSpec::Once { run_at: y1969 }).is_err());
+        assert!(validate_trigger(&TriggerSpec::Once { run_at: y1970 }).is_ok());
+        assert!(validate_trigger(&TriggerSpec::Once { run_at: y9999 }).is_ok());
 
         assert!(validate_trigger(&TriggerSpec::WallClock {
             hour: 24,
@@ -807,5 +1077,46 @@ mod tests {
         let next = next_wall_clock_after(&trigger, after).expect("dst gap resolution");
         // 03:00 CDT = 08:00 UTC
         assert_eq!(next, Utc.with_ymd_and_hms(2026, 3, 8, 8, 0, 0).unwrap());
+    }
+
+    #[test]
+    fn scheduler_types_redact_sensitive_fields_in_debug() {
+        let sentinel = "SECRET_SCHEDULER_DEBUG_SENTINEL_991";
+        let mutation = ProposedMutation {
+            tool_name: "send_mail".to_owned(),
+            server_name: "mail-mcp".to_owned(),
+            arguments_json: format!("{{\"body\":\"{sentinel}\"}}"),
+            human_diff: format!("Send {sentinel}"),
+            ttl_secs: 3600,
+        };
+        let mut_dbg = format!("{mutation:?}");
+        assert!(!mut_dbg.contains(sentinel));
+
+        let output = JobExecutionOutput {
+            summary: Some(format!("Summary {sentinel}")),
+            proposed_mutations: vec![mutation],
+        };
+        let out_dbg = format!("{output:?}");
+        assert!(!out_dbg.contains(sentinel));
+
+        let report = SchedulerTickReport {
+            tick_at: Utc::now(),
+            due_jobs_found: 1,
+            runs_recorded: vec![JobRun {
+                id: Uuid::new_v4(),
+                job_id: Uuid::new_v4(),
+                scheduled_for: Utc::now(),
+                started_at: Utc::now(),
+                finished_at: Utc::now(),
+                outcome: JobRunOutcome::Failed,
+                summary: Some(sentinel.to_owned()),
+                error: Some(sentinel.to_owned()),
+                approval_ids: vec![],
+            }],
+            skipped_idle_jobs: vec![],
+            errors: vec![(Uuid::new_v4(), format!("Error containing {sentinel}"))],
+        };
+        let rep_dbg = format!("{report:?}");
+        assert!(!rep_dbg.contains(sentinel));
     }
 }

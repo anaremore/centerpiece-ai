@@ -515,6 +515,12 @@ impl fmt::Debug for AuditEvent {
 /// `TriggerSpec::IdleMaintenance`.
 pub const MIN_SCHEDULER_INTERVAL_SECS: u64 = 60;
 
+/// Minimum supported scheduler year (Unix epoch, 4-digit RFC-3339).
+pub const MIN_SCHEDULER_YEAR: i32 = 1970;
+
+/// Maximum supported scheduler year (4-digit RFC-3339 for lexicographical SQLite ordering).
+pub const MAX_SCHEDULER_YEAR: i32 = 9999;
+
 /// When a `ScheduledJob` fires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
