@@ -33,6 +33,7 @@ Today you have to choose between cloud AI assistants that want your entire priva
 ## Documentation
 - [Architecture Blueprint](docs/ARCHITECTURE.md)
 - [Architecture Decision Records (ADRs)](docs/DECISIONS.md)
+- [Research Memos Index](docs/research/README.md) — [Extensibility](docs/research/extensibility.md) · [Local Inference & Post-Training](docs/research/local-inference-and-post-training.md)
 - [Software Factory Contract](AGENTS.md)
 - [Active Issue Queue](factory/queue.md)
 - [Review Log & Scoreboard](factory/reviews.md)
