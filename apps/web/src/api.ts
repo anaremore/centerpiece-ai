@@ -1,4 +1,5 @@
 import { CSRF_HEADERS, currentEpoch, markSignedOut } from "./session";
+import { type TauriChannelInternals, streamTauriChat } from "./tauriChannel";
 
 export const DOMAINS = [
   "audio",
@@ -319,18 +320,13 @@ export interface ApiTransport {
   openControlPlane?(): Promise<void>;
 }
 
-interface TauriInternals {
-  invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
-  transformCallback<T = unknown>(callback?: (response: T) => void, once?: boolean): number;
-}
-
 /** True when running inside the native Tauri desktop companion WebView. */
 export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-function tauri(): TauriInternals {
-  return (window as unknown as { __TAURI_INTERNALS__: TauriInternals }).__TAURI_INTERNALS__;
+function tauri(): TauriChannelInternals {
+  return (window as unknown as { __TAURI_INTERNALS__: TauriChannelInternals }).__TAURI_INTERNALS__;
 }
 
 /** Default browser transport: same-origin fetch with `HttpOnly` session cookie + `X-CP-CSRF`. */
@@ -388,11 +384,6 @@ interface TauriApiResponse {
   body: string;
 }
 
-type TauriStreamPacket =
-  | { kind: "event"; event: ChatEvent }
-  | { kind: "end" }
-  | { kind: "error"; code: string; message: string };
-
 /** Native Tauri desktop transport: routes loopback API calls through Rust `reqwest` with zero CORS. */
 const tauriTransport: ApiTransport = {
   async request(method, path, body) {
@@ -422,66 +413,12 @@ const tauriTransport: ApiTransport = {
   },
 
   async *streamChat(request, signal) {
-    const queue: TauriStreamPacket[] = [];
-    let wake: (() => void) | null = null;
-    const push = (packet: TauriStreamPacket) => {
-      queue.push(packet);
-      if (wake) {
-        const resolve = wake;
-        wake = null;
-        resolve();
-      }
-    };
-
-    const callbackId = tauri().transformCallback<TauriStreamPacket>((packet) => {
-      push(packet);
-    });
-    const requestId =
-      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-
-    const onAbort = () => {
-      void tauri().invoke("api_chat_cancel", { requestId }).catch(() => {});
-      push({ kind: "end" });
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    const invokePromise = tauri()
-      .invoke("api_chat_stream", {
-        requestId,
-        request,
-        onEvent: `__CHANNEL__:${callbackId}`,
-      })
-      .catch((cause) => {
-        const message =
-          typeof cause === "string"
-            ? cause
-            : cause instanceof Error
-              ? cause.message
-              : "The connection to the daemon was lost.";
-        push({ kind: "error", code: "unreachable", message });
-      });
-
-    try {
-      while (true) {
-        if (queue.length === 0) {
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
-        }
-        const packet = queue.shift();
-        if (!packet) continue;
-        if (packet.kind === "end") break;
-        if (packet.kind === "error") {
-          throw new ApiError(packet.code, packet.message);
-        }
-        yield packet.event;
-      }
-    } finally {
-      signal.removeEventListener("abort", onAbort);
-      await invokePromise;
-    }
+    yield* streamTauriChat<ChatRequest, ChatEvent>(
+      tauri(),
+      request,
+      signal,
+      (code, message) => new ApiError(code, message),
+    );
   },
 
   pttStart: () => tauri().invoke<void>("ptt_start"),

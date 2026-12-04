@@ -14,9 +14,19 @@ use std::{
 };
 
 use core_types::{config_file_path, data_dir, env_var_name, AppConfig, DAEMON_NAME};
-use reqwest::Method;
+use reqwest::{Method, Url};
 use serde::Serialize;
 use zeroize::Zeroizing;
+
+/// Owner wrapper so [`bytes::Bytes::from_owner`] holds the [`Zeroizing`] buffer directly
+/// without copying and wipes the memory when the last reference drops.
+struct ZeroizedBytes(Zeroizing<Vec<u8>>);
+
+impl AsRef<[u8]> for ZeroizedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
 
 /// `http://localhost:<port>/#launch=<ticket>` with a 32-byte base64url ticket.
 pub struct LaunchUrl(Zeroizing<String>);
@@ -178,12 +188,28 @@ impl DaemonSettings {
     }
 }
 
+/// Validates that an IPC request path stays strictly under `/api/v1` and builds the full
+/// loopback URL, rejecting traversal including percent-encoded dot segments (`/%2e%2e/`).
+pub fn build_api_url(base_url: &str, path: &str) -> Result<Url, String> {
+    let path = validate_api_path(path)?;
+    let url = Url::parse(&format!("{base_url}/api/v1{path}"))
+        .map_err(|_| "API path produced an invalid URL".to_owned())?;
+    if !url.path().starts_with("/api/v1/") {
+        return Err("API path must stay under /api/v1/".to_owned());
+    }
+    Ok(url)
+}
+
 /// Validates that an IPC request path stays strictly under `/api/v1`.
 pub fn validate_api_path(path: &str) -> Result<&str, String> {
     if !path.starts_with('/') || path.starts_with("//") {
         return Err("API path must start with a single '/'".to_owned());
     }
+    let lower = path.to_ascii_lowercase();
     if path.contains("..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
         || path.contains('\\')
         || path.contains('\r')
         || path.contains('\n')
@@ -350,9 +376,8 @@ impl DaemonHandle {
         body: Option<serde_json::Value>,
     ) -> Result<TauriApiResponse, String> {
         let method = parse_api_method(method)?;
-        let path = validate_api_path(path)?;
+        let url = build_api_url(&self.settings.base_url(), path)?;
         let token = self.settings.read_token()?;
-        let url = format!("{}/api/v1{path}", self.settings.base_url());
 
         let mut req = self.http.request(method, url).bearer_auth(token.as_str());
         if let Some(payload) = body {
@@ -387,9 +412,9 @@ impl DaemonHandle {
         let token = self.settings.read_token()?;
         let url = format!("{}/api/v1/audio/transcribe", self.settings.base_url());
 
-        // Move the owned bytes into the request; the local Zeroizing wrapper is dropped on return.
-        let payload = pcm.to_vec();
-        drop(pcm);
+        // Transfer ownership of the Zeroizing buffer directly into reqwest::Body without copying;
+        // Zeroizing<Vec<u8>> wipes the raw microphone PCM when the last Bytes reference drops.
+        let body = reqwest::Body::from(bytes::Bytes::from_owner(ZeroizedBytes(pcm)));
 
         let response = self
             .http
@@ -397,7 +422,7 @@ impl DaemonHandle {
             .bearer_auth(token.as_str())
             .header(reqwest::header::CONTENT_TYPE, content_type)
             .header("x-audio-source", "user_mic")
-            .body(payload)
+            .body(body)
             .send()
             .await
             .map_err(|_| "The daemon is not answering. Check that it is running.".to_owned())?;
@@ -509,13 +534,17 @@ mod tests {
 
     #[test]
     fn validate_api_path_rejects_traversal_and_scheme() {
-        assert!(validate_api_path("/pulse").is_ok());
-        assert!(validate_api_path("/threads/abc/messages?limit=500").is_ok());
-        assert!(validate_api_path("pulse").is_err());
-        assert!(validate_api_path("//evil.com/pulse").is_err());
-        assert!(validate_api_path("/../etc/passwd").is_err());
-        assert!(validate_api_path("/foo\r\nBar: baz").is_err());
-        assert!(validate_api_path("/http://evil.com").is_err());
+        assert!(build_api_url("http://127.0.0.1:8420", "/pulse").is_ok());
+        assert!(
+            build_api_url("http://127.0.0.1:8420", "/threads/abc/messages?limit=500").is_ok()
+        );
+        assert!(build_api_url("http://127.0.0.1:8420", "pulse").is_err());
+        assert!(build_api_url("http://127.0.0.1:8420", "//evil.com/pulse").is_err());
+        assert!(build_api_url("http://127.0.0.1:8420", "/../etc/passwd").is_err());
+        assert!(build_api_url("http://127.0.0.1:8420", "/%2e%2e/%2e%2e/secret").is_err());
+        assert!(build_api_url("http://127.0.0.1:8420", "/%2E%2E/health").is_err());
+        assert!(build_api_url("http://127.0.0.1:8420", "/foo\r\nBar: baz").is_err());
+        assert!(build_api_url("http://127.0.0.1:8420", "/http://evil.com").is_err());
     }
 
     #[test]

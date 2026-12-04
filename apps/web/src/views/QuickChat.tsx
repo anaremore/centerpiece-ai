@@ -58,17 +58,27 @@ export function QuickChat() {
   // Autofocus the composer whenever the pre-warmed spotlight window is shown.
   useEffect(() => {
     inputRef.current?.focus();
-    const onFocus = () => inputRef.current?.focus();
+    const onFocus = () => {
+      inputRef.current?.focus();
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        setPtt((current) => (current === "recording" ? "idle" : current));
+      }
+    };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
+        setPtt((current) => (current === "recording" ? "idle" : current));
         void desktop.hideQuickChat();
       }
     };
     addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
     addEventListener("keydown", onKeyDown);
     return () => {
       removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
       removeEventListener("keydown", onKeyDown);
     };
   }, []);

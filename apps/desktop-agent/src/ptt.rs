@@ -189,8 +189,14 @@ impl PttRecorder {
             .active
             .lock()
             .map_err(|_| "push-to-talk state lock poisoned".to_owned())?;
-        if guard.is_some() {
-            return Err("push-to-talk is already recording".to_owned());
+        if let Some(existing) = guard.as_ref() {
+            if existing.join.is_finished() {
+                if let Some(finished) = guard.take() {
+                    let _ = finished.join.join();
+                }
+            } else {
+                return Err("push-to-talk is already recording".to_owned());
+            }
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -219,33 +225,39 @@ impl PttRecorder {
     }
 
     /// Stops capture, drops the `cpal` stream immediately, and returns the zeroizing 16 kHz
-    /// mono PCM16 LE buffer.
-    pub fn stop(&self) -> Result<Zeroizing<Vec<u8>>, String> {
+    /// mono PCM16 LE buffer, or `Ok(None)` if no recording is currently active.
+    pub fn stop(&self) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         let capture = {
             let mut guard = self
                 .active
                 .lock()
                 .map_err(|_| "push-to-talk state lock poisoned".to_owned())?;
-            guard
-                .take()
-                .ok_or_else(|| "push-to-talk is not recording".to_owned())?
+            guard.take()
+        };
+        let Some(capture) = capture else {
+            return Ok(None);
         };
         capture.stop.store(true, Ordering::Release);
         capture
             .join
             .join()
             .map_err(|_| "microphone capture thread panicked".to_owned())?
+            .map(Some)
+    }
+
+    /// Cancels any active capture, releases the microphone immediately, and wipes captured audio.
+    pub fn cancel(&self) {
+        let capture = self.active.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(capture) = capture {
+            capture.stop.store(true, Ordering::Release);
+            let _ = capture.join.join();
+        }
     }
 }
 
 impl Drop for PttRecorder {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.active.lock() {
-            if let Some(capture) = guard.take() {
-                capture.stop.store(true, Ordering::Release);
-                let _ = capture.join.join();
-            }
-        }
+        self.cancel();
     }
 }
 
@@ -468,8 +480,10 @@ mod tests {
     }
 
     #[test]
-    fn stop_when_idle_returns_error() {
+    fn stop_and_cancel_when_idle_are_clean_noops() {
         let recorder = PttRecorder::new();
-        assert!(recorder.stop().is_err());
+        assert_eq!(recorder.stop().unwrap(), None);
+        recorder.cancel();
+        assert_eq!(recorder.stop().unwrap(), None);
     }
 }

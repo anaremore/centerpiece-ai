@@ -717,6 +717,7 @@ dependencies = [
 name = "desktop-agent"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "core-types",
  "cpal",
  "futures-util",

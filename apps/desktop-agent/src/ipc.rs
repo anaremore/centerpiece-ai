@@ -70,6 +70,41 @@ pub fn parse_sse_block(block: &str) -> Option<serde_json::Value> {
     }))
 }
 
+/// Finds the earliest SSE frame delimiter (`\n\n` or `\r\n\r\n`) in `buf`, returning
+/// `(frame_end, delimiter_len)`.
+fn find_sse_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Drains all complete SSE frames from a raw byte buffer, decoding UTF-8 only at frame
+/// boundaries so split multi-byte characters across TCP chunks are never corrupted.
+pub fn drain_sse_frames(buf: &mut Vec<u8>) -> Vec<serde_json::Value> {
+    let mut events = Vec::new();
+    while let Some((end, delim_len)) = find_sse_delimiter(buf) {
+        let frame_bytes: Vec<u8> = buf.drain(..end + delim_len).collect();
+        let frame_text = String::from_utf8_lossy(&frame_bytes[..end]);
+        if let Some(event) = parse_sse_block(&frame_text) {
+            events.push(event);
+        }
+    }
+    events
+}
+
 struct StreamGuard {
     streams: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     request_id: String,
@@ -171,7 +206,7 @@ pub async fn api_chat_stream(
     }
 
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
 
     loop {
         tokio::select! {
@@ -184,15 +219,10 @@ pub async fn api_chat_stream(
                 };
                 match chunk {
                     Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-                        buffer.push_str(&text);
-                        while let Some(idx) = buffer.find("\n\n") {
-                            let block = buffer[..idx].to_owned();
-                            buffer.drain(..idx + 2);
-                            if let Some(event) = parse_sse_block(&block) {
-                                if on_event.send(TauriStreamPacket::Event { event }).is_err() {
-                                    return Ok(());
-                                }
+                        buffer.extend_from_slice(&bytes);
+                        for event in drain_sse_frames(&mut buffer) {
+                            if on_event.send(TauriStreamPacket::Event { event }).is_err() {
+                                return Ok(());
                             }
                         }
                     }
@@ -223,8 +253,11 @@ pub fn api_chat_cancel(state: State<'_, AgentState>, request_id: String) -> Resu
 }
 
 #[tauri::command]
-pub fn ptt_start(state: State<'_, AgentState>) -> Result<(), String> {
-    state.ptt.start()
+pub async fn ptt_start(state: State<'_, AgentState>) -> Result<(), String> {
+    let ptt = Arc::clone(&state.ptt);
+    tokio::task::spawn_blocking(move || ptt.start())
+        .await
+        .map_err(|_| "push-to-talk start task panicked".to_owned())?
 }
 
 #[tauri::command]
@@ -233,6 +266,13 @@ pub async fn ptt_stop(state: State<'_, AgentState>) -> Result<EphemeralTranscrip
     let pcm = tokio::task::spawn_blocking(move || ptt.stop())
         .await
         .map_err(|_| "push-to-talk stop task panicked".to_owned())??;
+    let Some(pcm) = pcm else {
+        return Ok(EphemeralTranscript {
+            text: String::new(),
+            duration_ms: 0,
+            segments: 0,
+        });
+    };
     state
         .daemon
         .transcribe_pcm16_le(pcm, PTT_CONTENT_TYPE)
@@ -240,7 +280,9 @@ pub async fn ptt_stop(state: State<'_, AgentState>) -> Result<EphemeralTranscrip
 }
 
 #[tauri::command]
-pub fn hide_quick_chat(app: AppHandle) -> Result<(), String> {
+pub fn hide_quick_chat(app: AppHandle, state: State<'_, AgentState>) -> Result<(), String> {
+    let ptt = Arc::clone(&state.ptt);
+    tauri::async_runtime::spawn_blocking(move || ptt.cancel());
     if let Some(window) = app.get_webview_window(QUICK_CHAT_WINDOW) {
         window
             .hide()
@@ -272,5 +314,27 @@ mod tests {
         assert!(parse_sse_block("event: delta").is_none());
         assert!(parse_sse_block("data: {\"text\":\"x\"}").is_none());
         assert!(parse_sse_block("event: delta\ndata: not-json").is_none());
+    }
+
+    #[test]
+    fn drain_sse_frames_preserves_multibyte_utf8_split_across_chunks() {
+        let raw = "event: delta\r\ndata: {\"text\":\"héllo 👋 日本語\"}\r\n\r\n".as_bytes();
+        // Split right in the middle of the 4-byte emoji sequence.
+        let emoji_start = raw
+            .windows(4)
+            .position(|w| w == "👋".as_bytes())
+            .expect("emoji bytes");
+        let split_at = emoji_start + 2;
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&raw[..split_at]);
+        assert!(drain_sse_frames(&mut buf).is_empty());
+
+        buf.extend_from_slice(&raw[split_at..]);
+        let events = drain_sse_frames(&mut buf);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "delta");
+        assert_eq!(events[0]["data"]["text"], "héllo 👋 日本語");
+        assert!(buf.is_empty());
     }
 }

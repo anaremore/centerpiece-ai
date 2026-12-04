@@ -1,9 +1,16 @@
 {
   "$schema": "https://gen.tauri.app/capabilities/schema.json",
   "identifier": "default",
-  "description": "Default capability for the pre-warmed Quick Chat spotlight window",
+  "description": "Least-privilege capability for the pre-warmed Quick Chat spotlight window",
   "windows": ["quick-chat"],
   "permissions": [
-    "core:default"
+    "core:window:allow-start-dragging",
+    "allow-api-request",
+    "allow-api-chat-stream",
+    "allow-api-chat-cancel",
+    "allow-ptt-start",
+    "allow-ptt-stop",
+    "allow-hide-quick-chat",
+    "allow-open-control-plane"
   ]
 }

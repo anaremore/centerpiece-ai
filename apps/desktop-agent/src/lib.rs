@@ -37,6 +37,8 @@ pub fn toggle_quick_chat(app: &AppHandle) {
     };
     let visible = window.is_visible().unwrap_or(false);
     if visible {
+        let ptt = Arc::clone(&app.state::<AgentState>().ptt);
+        tauri::async_runtime::spawn_blocking(move || ptt.cancel());
         let _ = window.hide();
     } else {
         let _ = window.center();
@@ -103,6 +105,8 @@ pub fn run() {
             if window.label() == QUICK_CHAT_WINDOW {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
+                    let ptt = Arc::clone(&window.app_handle().state::<AgentState>().ptt);
+                    tauri::async_runtime::spawn_blocking(move || ptt.cancel());
                     let _ = window.hide();
                 }
             }
