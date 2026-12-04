@@ -5,18 +5,11 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3` IMAP & 2-Lane Voice Memo)
-
-### Issue #6d — IMAP Mail Poller (`crates/core-connectors`)
-- **Risk Tier:** **B** (External IMAP parser, TLS/Proton Bridge loopback hygiene, `UIDVALIDITY`/`UIDNEXT` cursors, `UntrustedExternal` taint)
-- **Status:** `in-progress` (Google Neon implementing in isolated worktree)
-- **Scope:**
-  - Clean async IMAP poller (`imap.rs`) supporting Gmail, Outlook/M365, iCloud, and local Proton Mail Bridge (`127.0.0.1:1143` loopback allowed; TLS required for all non-loopback hosts).
-  - Encrypted `UIDVALIDITY` + `UIDNEXT` incremental sync via `sync_cursors`, bounded batch size, redacted `Zeroizing<String>` credentials, and local loopback mock IMAP server integration tests.
+## Active Now (`v0.3` 2-Lane Voice Memo)
 
 ### Issue #7b — 2-Lane Voice Memo Ingest (`crates/core-audio` + `crates/core-api`)
 - **Risk Tier:** **B** (RAM-only voice memo decode, chunked E2EE upload, `core-audio` wiring)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
+- **Status:** `in-review` (Implemented by Claude 2 Opus at `6042116`; Tier B cross-provider review running on Gemini 4 Carbon high)
 - **Scope:**
   - Add `POST /api/v1/audio/memo` accepting bounded voice memo uploads (decoded strictly in RAM into `EphemeralPcmBuffer` → `AudioPipeline`, zero disk writes, returning cleaned transcript summary + `RawCapture` IDs) and extend `rpc.rs` so paired phones can upload memos cleanly over E2EE relay.
   - Keep quick phone dictation zero-compute via OS keyboard dictation into standard chat/capture routes.
@@ -35,7 +28,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Completed (`v0.1`, `v0.2` & `v0.3` Core — 11 Crates, 440 Tests Green)
+## Completed (`v0.1`, `v0.2` & `v0.3` Core — 11 Crates, 450+ Tests Green)
 
 | Issue | Milestone | Tier | Commit | Summary |
 |---|---|---|---|---|
@@ -53,4 +46,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#6c** | `v0.3` | B | `88b929e` | `MIGRATION_V4` encrypted `sync_cursors` + `.ics` (`chrono-tz` TZID/RRULE/ETag), SimpleFIN Bridge (7d lookback), and JMAP Mail (`hasMoreChanges` + backfill) |
 | **#8** | `v0.3` | A | `16ea0fd` | Privacy Presets (`OpenDefault` / `BalancedAsk` / `StrictLocal`, `tightened_to_strict_local`) + zero-dep linear-time Hard-PII & Secret Scrubber at every cloud sink |
 | **#7** | `v0.3` | A | `d468e74` | Live `centerpieced` & `core-api` wiring: Subscription CLI boot, `POST /api/v1/ingest/:slug`, remote `strict-local`, `/schedules`, 1-tap `/approvals` + `/mcp/tools`, background loops |
-| **#7c** | `v0.3` | B | *(merged)* | Thin `v0.3` dogfood controls in `apps/web` (1-tap Approvals + inline consent, Schedules, Connected MCP Tools, Open/Strict Local presets, updated live-relay copy; `90.47 kB` gzip) |
+| **#7c** | `v0.3` | B | `1fddb4e` | Thin `v0.3` dogfood controls in `apps/web` (1-tap Approvals + inline consent, Schedules, Connected MCP Tools, Open/Strict Local presets, updated live-relay copy; `90.47 kB` gzip) |
+| **#6d** | `v0.3` | B | *(merged)* | Read-only async IMAP Mail Poller (`EXAMINE` + `BODY.PEEK`, `tokio-rustls` + loopback Proton Bridge opt-in, `Password`/`XOAuth2`, bounded `UID` windows & sparse-gap cursor advance) |

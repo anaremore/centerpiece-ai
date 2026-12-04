@@ -27,7 +27,9 @@ pub enum ConnectorError {
     ParseError(String),
     #[error("HTTP connector error: {0}")]
     Http(String),
-    #[error("HTTP request timed out")]
+    #[error("IMAP connector error: {0}")]
+    Imap(String),
+    #[error("connector request timed out")]
     Timeout,
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),
