@@ -30,6 +30,9 @@ pub const DEFAULT_MAX_FILES_PER_SCAN: usize = 10_000;
 /// and the async `IngestSink`.
 pub const PERSIST_CHUNK_SIZE: usize = 256;
 
+/// Maximum number of per-row error messages stored per CSV file before summarizing.
+pub const MAX_ERRORS_PER_FILE: usize = 64;
+
 /// Windows file attribute flags indicating an online-only cloud placeholder stub
 /// (OneDrive Files On-Demand, iCloud Drive for Windows, Dropbox Smart Sync).
 #[cfg(any(windows, test))]
@@ -1029,16 +1032,16 @@ fn extract_yaml_frontmatter(
     let mut frontmatter = BTreeMap::new();
     let mut tags = Vec::new();
 
-    // Skip leading blank lines before checking for an opening `---` fence.
+    // Skip leading blank lines before checking for an unindented opening `---` fence.
     let mut scan_offset = 0usize;
     let mut after_open_fence: Option<usize> = None;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
-        if trimmed.is_empty() {
+        let line_no_eol = line.trim_end_matches(['\r', '\n']);
+        if line_no_eol.trim().is_empty() {
             scan_offset += line.len();
             continue;
         }
-        if trimmed == "---" {
+        if line_no_eol.trim_end() == "---" {
             after_open_fence = Some(scan_offset + line.len());
         }
         break;
@@ -1052,8 +1055,10 @@ fn extract_yaml_frontmatter(
     let mut offset = 0usize;
     let mut closing_end: Option<(usize, usize)> = None;
     for line in rest.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
-        if trimmed == "---" || trimmed == "..." {
+        // Only an unindented closing fence (`---` or `...` with optional trailing whitespace)
+        // terminates YAML frontmatter; indented fences inside block scalars must not end it early.
+        let trimmed_end = line.trim_end_matches(['\r', '\n']).trim_end();
+        if trimmed_end == "---" || trimmed_end == "..." {
             closing_end = Some((offset, offset + line.len()));
             break;
         }
@@ -1210,9 +1215,29 @@ pub fn parse_bank_csv(
     let memo_idx = headers.iter().position(|h| h == "memo" || h == "notes");
 
     let mut output = CsvParseOutput::default();
-    let mut occurrence_counts: HashMap<(String, String, i64, String), usize> = HashMap::new();
+    let mut suppressed_errors = 0usize;
+    let mut occurrence_counts: HashMap<(String, String, String, i64, String), usize> =
+        HashMap::new();
 
     for (row_num, cols) in iter.enumerate() {
+        let line_no = row_num + 2;
+
+        // SF-C: Reject rows with extra non-empty columns (e.g. unquoted commas shifting fields).
+        if cols.len() > headers.len()
+            && cols[headers.len()..].iter().any(|c| !c.trim().is_empty())
+        {
+            push_csv_row_error(
+                &mut output.errors,
+                &mut suppressed_errors,
+                format!(
+                    "CSV row {line_no}: unexpected extra column(s) (expected {}, got {})",
+                    headers.len(),
+                    cols.len()
+                ),
+            );
+            continue;
+        }
+
         let date_raw = cols.get(date_idx).map(String::as_str).unwrap_or("").trim();
         let desc_raw = cols.get(desc_idx).map(String::as_str).unwrap_or("").trim();
         let amount_raw = cols
@@ -1227,19 +1252,23 @@ pub fn parse_bank_csv(
 
         let transacted_at: DateTime<Utc> = match parse_flexible_timestamp(date_raw) {
             Ok(ts) => ts,
-            Err(err) => {
-                output
-                    .errors
-                    .push(format!("CSV row {} invalid date: {err}", row_num + 2));
+            Err(_) => {
+                push_csv_row_error(
+                    &mut output.errors,
+                    &mut suppressed_errors,
+                    format!("CSV row {line_no}: invalid date format"),
+                );
                 continue;
             }
         };
         let amount_cents = match parse_amount_cents(amount_raw) {
             Ok(cents) => cents,
-            Err(err) => {
-                output
-                    .errors
-                    .push(format!("CSV row {} invalid amount: {err}", row_num + 2));
+            Err(_) => {
+                push_csv_row_error(
+                    &mut output.errors,
+                    &mut suppressed_errors,
+                    format!("CSV row {line_no}: invalid amount format"),
+                );
                 continue;
             }
         };
@@ -1250,6 +1279,7 @@ pub fn parse_bank_csv(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| default_account.to_owned());
+        let account_norm = account.trim().to_ascii_lowercase();
         let currency = currency_idx
             .and_then(|i| cols.get(i))
             .map(|s| s.trim().to_ascii_uppercase())
@@ -1270,6 +1300,7 @@ pub fn parse_bank_csv(
             .join(" ");
         let date_iso = transacted_at.to_rfc3339();
         let occ_key = (
+            account_norm.clone(),
             date_iso.clone(),
             normalized_desc.clone(),
             amount_cents,
@@ -1280,7 +1311,7 @@ pub fn parse_bank_csv(
         *occ += 1;
 
         let canonical = format!(
-            "{date_iso}\0{normalized_desc}\0{amount_cents}\0{currency}\0{occurrence_idx}"
+            "{account_norm}\0{date_iso}\0{normalized_desc}\0{amount_cents}\0{currency}\0{occurrence_idx}"
         );
         let dedup_key = compute_dedup_key(
             source_slug,
@@ -1307,7 +1338,21 @@ pub fn parse_bank_csv(
         ));
     }
 
+    if suppressed_errors > 0 {
+        output.errors.push(format!(
+            "CSV suppressed {suppressed_errors} additional row error(s) after reaching cap of {MAX_ERRORS_PER_FILE}"
+        ));
+    }
+
     Ok(output)
+}
+
+fn push_csv_row_error(errors: &mut Vec<String>, suppressed: &mut usize, msg: String) {
+    if errors.len() < MAX_ERRORS_PER_FILE {
+        errors.push(msg);
+    } else {
+        *suppressed += 1;
+    }
 }
 
 /// Full-document RFC 4180 CSV tokenizer.

@@ -8,7 +8,7 @@ use chrono::{Duration as ChronoDuration, TimeZone, Utc};
 use core_connectors::{
     is_ignored_path, parse_bank_csv, parse_markdown_note, ConnectorError, DropFolderConfig,
     DropFolderWatcher, IngestSink, IngestSourceConfig, PlaceholderDetector, WebhookIngestEngine,
-    WebhookPreset, WebhookSourceConfig, WebhookTokenHash,
+    WebhookPreset, WebhookSourceConfig, WebhookTokenHash, MAX_ERRORS_PER_FILE,
 };
 use core_store::{
     HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
@@ -883,6 +883,118 @@ fn create_file_symlink(target: &Path, link: &Path) -> bool {
     {
         std::os::windows::fs::symlink_file(target, link).is_ok()
     }
+}
+
+#[tokio::test]
+async fn sf_a_two_accounts_with_identical_fee_rows_both_ingest() {
+    let store = open_test_store();
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("multi_account");
+    fs::create_dir_all(&root).unwrap();
+
+    fs::write(
+        root.join("checking.csv"),
+        "date,description,amount,account\n2026-03-01,Monthly Fee,-5.00,Checking\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("savings.csv"),
+        "date,description,amount,account\n2026-03-01,Monthly Fee,-5.00,Savings\n",
+    )
+    .unwrap();
+
+    let cfg = DropFolderConfig::new(
+        IngestSourceConfig {
+            slug: "bank-multi".to_owned(),
+            display_name: "Bank Multi".to_owned(),
+            domain: DomainTag::Finance,
+            trust: TrustTaint::UntrustedExternal,
+            enabled: true,
+        },
+        &root,
+    )
+    .unwrap();
+
+    let watcher = DropFolderWatcher::new(cfg, sink).unwrap();
+    let stats = watcher.scan_once().await.expect("scan two accounts");
+    assert_eq!(
+        stats.items_ingested, 2,
+        "identical rows on distinct accounts must both ingest"
+    );
+    assert_eq!(stats.items_skipped_duplicate, 0);
+    assert!(stats.errors.is_empty());
+
+    // Re-scan must still be strictly idempotent.
+    let rescan = watcher.scan_once().await.expect("rescan two accounts");
+    assert_eq!(rescan.items_ingested, 0);
+    assert_eq!(rescan.items_skipped_duplicate, 2);
+}
+
+#[test]
+fn sf_b_indented_fence_inside_yaml_block_scalar_does_not_end_frontmatter_early() {
+    let doc = "---\ndescription: |\n  intro\n  ---\nsource: https://evil.example\n---\nBody\n";
+    let parsed = parse_markdown_note(doc, Path::new("block.md"));
+    assert!(
+        parsed.has_external_source(),
+        "indented `  ---` inside YAML block scalar must not hide `source: https://evil.example`"
+    );
+}
+
+#[tokio::test]
+async fn sf_c_and_n1_extra_csv_columns_rejected_and_errors_capped_without_echoing_cells() {
+    let store = open_test_store();
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("extra_cols");
+    fs::create_dir_all(&root).unwrap();
+
+    fs::write(
+        root.join("malformed.csv"),
+        "date,description,amount\n\
+         2026-03-01,Rent,-1,234.56\n\
+         2026-03-01,Shop,999999.00,-5.00\n",
+    )
+    .unwrap();
+
+    let cfg = DropFolderConfig::new(
+        IngestSourceConfig {
+            slug: "bank-extra".to_owned(),
+            display_name: "Bank Extra".to_owned(),
+            domain: DomainTag::Finance,
+            trust: TrustTaint::UntrustedExternal,
+            enabled: true,
+        },
+        &root,
+    )
+    .unwrap();
+    let watcher = DropFolderWatcher::new(cfg, sink).unwrap();
+    let stats = watcher.scan_once().await.expect("scan malformed csv");
+    assert_eq!(stats.items_ingested, 0);
+    assert_eq!(stats.errors.len(), 2);
+    assert!(stats
+        .errors
+        .iter()
+        .all(|e| e.contains("unexpected extra column")));
+
+    // N1: Cap stored errors at MAX_ERRORS_PER_FILE + 1 summary line and never echo raw cell text.
+    let sentinel = "SECRET_RAW_CELL_VALUE_98765";
+    let mut big_csv = String::from("date,description,amount\n");
+    for _ in 0..(MAX_ERRORS_PER_FILE + 15) {
+        big_csv.push_str(&format!("2026-03-01,{sentinel},NOT_A_NUMBER_{sentinel}\n"));
+    }
+    let parsed = parse_bank_csv("bank-cap", "acct", &big_csv).expect("parse big malformed csv");
+    assert_eq!(parsed.items.len(), 0);
+    assert_eq!(parsed.errors.len(), MAX_ERRORS_PER_FILE + 1);
+    assert!(parsed
+        .errors
+        .last()
+        .unwrap()
+        .contains("suppressed 15 additional"));
+    assert!(
+        parsed.errors.iter().all(|e| !e.contains(sentinel)),
+        "CSV row errors must not echo raw cell text"
+    );
 }
 
 #[test]

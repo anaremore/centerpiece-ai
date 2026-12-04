@@ -14,7 +14,7 @@ pub use drop_folder::{
     is_ignored_path, normalize_subfolder_prefix, parse_bank_csv, parse_csv_records,
     parse_markdown_note, CsvParseOutput, DropFolderConfig, DropFolderWatcher,
     OsPlaceholderDetector, ParsedMarkdownNote, PlaceholderDetector, SubfolderRule,
-    DEFAULT_MAX_FILES_PER_SCAN, DEFAULT_MAX_WALK_DEPTH,
+    DEFAULT_MAX_FILES_PER_SCAN, DEFAULT_MAX_WALK_DEPTH, MAX_ERRORS_PER_FILE,
 };
 pub use error::ConnectorError;
 pub use ingest::{
