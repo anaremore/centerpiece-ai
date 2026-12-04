@@ -1,5 +1,4 @@
 use std::fmt;
-use std::sync::atomic::{compiler_fence, Ordering};
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -22,26 +21,33 @@ pub const HARD_MAX_BUFFER_BYTES: usize = HARD_MAX_SEGMENT_SAMPLES * std::mem::si
 ///
 /// Invariants:
 /// - Never writes raw audio to disk (no filesystem APIs).
+/// - Pre-allocates `max_samples` once on construction so `push_*` never reallocates or frees
+///   unzeroized intermediate heap blocks.
 /// - Enforces a hard upper bound of `<= 10_000 ms` (`HARD_MAX_SEGMENT_SAMPLES` / `HARD_MAX_BUFFER_BYTES`).
-/// - Zeroizes sample memory on drop (`ZeroizeOnDrop`) and redacts sample contents from `Debug`.
+/// - Zeroizes sample memory (including spare capacity) on drop via `zeroize::Zeroize` +
+///   `ZeroizeOnDrop` and redacts sample contents from `Debug`.
 pub struct EphemeralPcmBuffer {
     samples: Vec<f32>,
     sample_rate_hz: u32,
     max_samples: usize,
+    #[cfg(test)]
+    drop_observer: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl EphemeralPcmBuffer {
-    /// Creates an empty 16 kHz mono buffer capped at `HARD_MAX_SEGMENT_MS` (10 seconds).
+    /// Creates an empty 16 kHz mono buffer pre-allocated to `HARD_MAX_SEGMENT_MS` (10 seconds).
     #[must_use]
     pub fn new() -> Self {
         Self {
-            samples: Vec::new(),
+            samples: Vec::with_capacity(HARD_MAX_SEGMENT_SAMPLES),
             sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
             max_samples: HARD_MAX_SEGMENT_SAMPLES,
+            #[cfg(test)]
+            drop_observer: None,
         }
     }
 
-    /// Creates an empty 16 kHz mono buffer capped at `max_duration_ms` (must be in `1..=10_000`).
+    /// Creates an empty 16 kHz mono buffer pre-allocated to `max_duration_ms` (must be in `1..=10_000`).
     pub fn with_max_duration_ms(max_duration_ms: u64) -> AudioResult<Self> {
         if max_duration_ms == 0 || max_duration_ms > HARD_MAX_SEGMENT_MS {
             return Err(AudioError::InvalidConfig(format!(
@@ -52,7 +58,7 @@ impl EphemeralPcmBuffer {
         Self::with_max_samples(max_samples)
     }
 
-    /// Creates an empty 16 kHz mono buffer capped at `max_samples` (must be in `1..=HARD_MAX_SEGMENT_SAMPLES`).
+    /// Creates an empty 16 kHz mono buffer pre-allocated to `max_samples` (must be in `1..=HARD_MAX_SEGMENT_SAMPLES`).
     pub fn with_max_samples(max_samples: usize) -> AudioResult<Self> {
         if max_samples == 0 || max_samples > HARD_MAX_SEGMENT_SAMPLES {
             return Err(AudioError::InvalidConfig(format!(
@@ -60,9 +66,11 @@ impl EphemeralPcmBuffer {
             )));
         }
         Ok(Self {
-            samples: Vec::new(),
+            samples: Vec::with_capacity(max_samples),
             sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
             max_samples,
+            #[cfg(test)]
+            drop_observer: None,
         })
     }
 
@@ -80,7 +88,7 @@ impl EphemeralPcmBuffer {
         Ok(buf)
     }
 
-    /// Appends `f32` PCM samples without exceeding the hard buffer cap.
+    /// Appends `f32` PCM samples without reallocating or exceeding the hard buffer cap.
     pub fn push_f32(&mut self, samples: &[f32]) -> AudioResult<()> {
         let attempted = self.samples.len().saturating_add(samples.len());
         if attempted > self.max_samples {
@@ -93,7 +101,7 @@ impl EphemeralPcmBuffer {
         Ok(())
     }
 
-    /// Appends `i16` PCM samples (converted to normalized `f32`) without exceeding the hard cap.
+    /// Appends `i16` PCM samples (converted to normalized `f32`) without reallocating or exceeding the hard cap.
     pub fn push_i16(&mut self, samples: &[i16]) -> AudioResult<()> {
         let attempted = self.samples.len().saturating_add(samples.len());
         if attempted > self.max_samples {
@@ -102,7 +110,6 @@ impl EphemeralPcmBuffer {
                 attempted,
             });
         }
-        self.samples.reserve(samples.len());
         for &sample in samples {
             self.samples.push(f32::from(sample) / 32_768.0);
         }
@@ -122,6 +129,12 @@ impl EphemeralPcmBuffer {
     #[must_use]
     pub const fn max_samples(&self) -> usize {
         self.max_samples
+    }
+
+    /// Allocated capacity in samples (always `>= max_samples`, invariant across pushes).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.samples.capacity()
     }
 
     #[must_use]
@@ -162,7 +175,7 @@ impl EphemeralPcmBuffer {
         samples_to_duration_ms(self.samples.len(), self.sample_rate_hz)
     }
 
-    /// Explicitly zeroes all sample storage in-place and resets length to 0.
+    /// Explicitly zeroes all sample storage (including spare capacity) and resets length to 0.
     pub fn clear_and_zeroize(&mut self) {
         self.zeroize();
     }
@@ -176,21 +189,35 @@ impl Default for EphemeralPcmBuffer {
 
 impl Zeroize for EphemeralPcmBuffer {
     fn zeroize(&mut self) {
-        // Volatile-zero every sample slot so the compiler cannot elide wiping before drop.
-        for sample in &mut self.samples {
-            // SAFETY: `sample` is a valid, aligned, exclusively borrowed `&mut f32`.
-            unsafe {
-                std::ptr::write_volatile(sample, 0.0_f32);
-            }
-        }
-        compiler_fence(Ordering::SeqCst);
-        self.samples.clear();
+        // `zeroize::Zeroize` for `Vec<f32>` volatile-zeroes all elements AND spare capacity,
+        // then sets `len = 0` while preserving the pre-allocated backing buffer.
+        self.samples.zeroize();
     }
 }
 
 impl Drop for EphemeralPcmBuffer {
     fn drop(&mut self) {
+        #[cfg(test)]
+        let prev_len = self.samples.len();
+
         self.zeroize();
+
+        #[cfg(test)]
+        if let Some(ref observer) = self.drop_observer {
+            // `self.samples` is still live inside `Drop::drop` before field destructors run.
+            // Verify every previously-written slot was volatile-zeroed by `Drop`.
+            let ptr = self.samples.as_ptr();
+            let mut all_zero = self.samples.is_empty();
+            for idx in 0..prev_len {
+                // SAFETY: `ptr` points to live allocation of `capacity >= prev_len`,
+                // initialized to `0.0_f32` by `self.samples.zeroize()`.
+                let bits = unsafe { std::ptr::read_volatile(ptr.add(idx)) }.to_bits();
+                if bits != 0 {
+                    all_zero = false;
+                }
+            }
+            observer.store(all_zero, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -225,6 +252,9 @@ pub const fn samples_to_duration_ms(samples: usize, sample_rate_hz: u32) -> u64 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     use super::*;
 
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
@@ -267,27 +297,47 @@ mod tests {
     }
 
     #[test]
-    fn zeroizes_underlying_sample_storage_and_redacts_debug() {
-        let mut buf = EphemeralPcmBuffer::with_max_samples(16).expect("valid");
-        buf.push_f32(&[0.75, -0.5, 0.25, 0.99]).expect("fits");
+    fn never_reallocates_from_zero_to_max_samples() {
+        let max_samples = 4_096;
+        let mut buf = EphemeralPcmBuffer::with_max_samples(max_samples).expect("valid");
+        let initial_ptr = buf.as_f32_slice().as_ptr();
+        let initial_cap = buf.capacity();
+        assert!(initial_cap >= max_samples);
 
-        let dbg = format!("{buf:?}");
-        assert!(dbg.contains("[REDACTED]"));
-        assert!(!dbg.contains("0.75"));
-        assert!(!dbg.contains("0.99"));
-
-        let ptr = buf.samples.as_ptr();
-        let written_len = buf.samples.len();
-        assert!(buf.samples.capacity() >= written_len);
-
-        buf.zeroize();
-        assert!(buf.is_empty());
-
-        // SAFETY: `buf` is still alive and `Vec::clear()` retains the backing allocation.
-        // All `written_len` slots were initialized to `0.0_f32` by `Zeroize::zeroize`.
-        for idx in 0..written_len {
-            let val = unsafe { std::ptr::read_volatile(ptr.add(idx)) };
-            assert_eq!(val.to_bits(), 0, "sample slot {idx} was not zeroized");
+        let chunk = [0.25_f32; 32];
+        for _ in 0..(max_samples / chunk.len()) {
+            buf.push_f32(&chunk).expect("within cap");
+            assert_eq!(
+                buf.as_f32_slice().as_ptr(),
+                initial_ptr,
+                "backing pointer must remain invariant (no heap reallocation)"
+            );
+            assert_eq!(
+                buf.capacity(),
+                initial_cap,
+                "capacity must remain invariant"
+            );
         }
+        assert!(buf.is_full());
+    }
+
+    #[test]
+    fn drop_zeroizes_underlying_sample_storage_and_redacts_debug() {
+        let observer = Arc::new(AtomicBool::new(false));
+        {
+            let mut buf = EphemeralPcmBuffer::with_max_samples(16).expect("valid");
+            buf.drop_observer = Some(Arc::clone(&observer));
+            buf.push_f32(&[0.75, -0.5, 0.25, 0.99]).expect("fits");
+
+            let dbg = format!("{buf:?}");
+            assert!(dbg.contains("[REDACTED]"));
+            assert!(!dbg.contains("0.75"));
+            assert!(!dbg.contains("0.99"));
+            // `buf` drops here -> `Drop::drop` zeroes all slots and updates `observer`.
+        }
+        assert!(
+            observer.load(Ordering::SeqCst),
+            "Drop::drop must zeroize all written PCM sample slots"
+        );
     }
 }

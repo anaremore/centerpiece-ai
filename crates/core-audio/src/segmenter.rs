@@ -1,4 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
+use tracing::warn;
 
 use crate::buffer::{
     duration_ms_to_samples, samples_to_duration_ms, EphemeralPcmBuffer, HARD_MAX_SEGMENT_MS,
@@ -10,7 +11,7 @@ use crate::traits::{VadEngine, DEFAULT_VAD_FRAME_SAMPLES};
 /// Reason a speech segment was closed by [`PauseCutSegmenter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentCutReason {
-    /// Trailing silence exceeded `silence_pause_ms`.
+    /// Trailing silence (or stream timestamp gap) exceeded `silence_pause_ms`.
     SilencePause,
     /// Segment reached the `ADR-006` `max_segment_ms` (`<= 10_000 ms`) hard cap.
     MaxDurationCap,
@@ -66,10 +67,11 @@ impl SegmenterConfig {
                 self.max_segment_ms, self.min_speech_ms
             )));
         }
-        if self.silence_pause_ms == 0 {
-            return Err(AudioError::InvalidConfig(
-                "silence_pause_ms must be > 0".to_owned(),
-            ));
+        if self.silence_pause_ms == 0 || self.silence_pause_ms > 60_000 {
+            return Err(AudioError::InvalidConfig(format!(
+                "silence_pause_ms must be within 1..=60000, got {}",
+                self.silence_pause_ms
+            )));
         }
         let max_samples = duration_ms_to_samples(self.max_segment_ms, self.sample_rate_hz);
         if self.frame_samples == 0 || self.frame_samples > max_samples {
@@ -106,21 +108,29 @@ struct ActiveSegmentState {
     last_frame_end: DateTime<Utc>,
     speech_samples: usize,
     trailing_silence_samples: usize,
+    /// Exempts a continuation tail immediately following a `MaxDurationCap` cut from
+    /// `min_speech_ms` noise-gating so the final word of a >10s utterance is not dropped.
+    exempt_from_min_speech: bool,
 }
 
 /// Streaming pause-cut segmenter that enforces `ADR-006`:
 /// - Hard-cuts continuous speech at `<= max_segment_ms` (`<= 10_000 ms`).
-/// - Closes active speech after `silence_pause_ms` of trailing silence.
-/// - Drops and zeroizes bursts with `< min_speech_ms` of detected speech (noise gate).
+/// - Closes active speech after `silence_pause_ms` of trailing silence or timestamp gap.
+/// - Drops and zeroizes bursts with `< min_speech_ms` of detected speech (except immediate
+///   continuation tails following a `MaxDurationCap` cut).
+/// - Isolates per-frame VAD errors so already-completed segments in the same push are never lost.
 pub struct PauseCutSegmenter<V: VadEngine> {
     config: SegmenterConfig,
     vad: V,
     active: Option<ActiveSegmentState>,
     residual: EphemeralPcmBuffer,
+    residual_ended_at: Option<DateTime<Utc>>,
     max_segment_samples: usize,
     silence_pause_samples: usize,
     min_speech_samples: usize,
+    continued_from_hard_cut: bool,
     dropped_short_bursts: u64,
+    skipped_vad_errors: u64,
 }
 
 impl<V: VadEngine> PauseCutSegmenter<V> {
@@ -140,10 +150,13 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
             vad,
             active: None,
             residual,
+            residual_ended_at: None,
             max_segment_samples,
             silence_pause_samples,
             min_speech_samples,
+            continued_from_hard_cut: false,
             dropped_short_bursts: 0,
+            skipped_vad_errors: 0,
         })
     }
 
@@ -156,6 +169,12 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
     #[must_use]
     pub const fn dropped_short_bursts(&self) -> u64 {
         self.dropped_short_bursts
+    }
+
+    /// Count of corrupted/invalid frames skipped due to per-frame VAD errors.
+    #[must_use]
+    pub const fn skipped_vad_errors(&self) -> u64 {
+        self.skipped_vad_errors
     }
 
     /// Feeds an arbitrary-length 16 kHz mono `f32` PCM slice starting at `started_at`.
@@ -172,6 +191,17 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
             return Ok(emitted);
         }
 
+        let silence_gap = Duration::milliseconds(self.config.silence_pause_ms as i64);
+
+        // If the stream jumped forward across a long pause (e.g. sleep/mute), clear any stale
+        // partial residual so pre-gap samples are not spliced into post-gap speech.
+        if let Some(prev_end) = self.residual_ended_at {
+            if started_at - prev_end >= silence_gap {
+                self.residual.clear_and_zeroize();
+                self.residual_ended_at = None;
+            }
+        }
+
         let frame_len = self.config.frame_samples;
         let mut offset = 0_usize;
 
@@ -180,6 +210,8 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
             let needed = frame_len.saturating_sub(self.residual.len());
             if pcm_16k.len() < needed {
                 self.residual.push_f32(pcm_16k)?;
+                let added_ms = samples_to_duration_ms(pcm_16k.len(), self.config.sample_rate_hz);
+                self.residual_ended_at = Some(started_at + Duration::milliseconds(added_ms as i64));
                 return Ok(emitted);
             }
             let residual_len = self.residual.len();
@@ -190,6 +222,7 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
                 );
             let mut completed = EphemeralPcmBuffer::with_max_samples(frame_len)?;
             std::mem::swap(&mut self.residual, &mut completed);
+            self.residual_ended_at = None;
             self.process_frame(completed.as_f32_slice(), frame_start, &mut emitted)?;
             drop(completed);
             offset = needed;
@@ -204,7 +237,10 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
         }
 
         if offset < pcm_16k.len() {
-            self.residual.push_f32(&pcm_16k[offset..])?;
+            let tail = &pcm_16k[offset..];
+            self.residual.push_f32(tail)?;
+            let total_ms = samples_to_duration_ms(pcm_16k.len(), self.config.sample_rate_hz);
+            self.residual_ended_at = Some(started_at + Duration::milliseconds(total_ms as i64));
         }
 
         Ok(emitted)
@@ -223,9 +259,12 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
         Ok(emitted)
     }
 
-    /// Flushes any active segment (if it meets `min_speech_ms`) and zeroizes all internal buffers.
+    /// Flushes any active segment (if it meets `min_speech_ms` or is exempt) and zeroizes all
+    /// internal buffers.
     pub fn flush(&mut self) -> Option<AudioSegment> {
         self.residual.clear_and_zeroize();
+        self.residual_ended_at = None;
+        self.continued_from_hard_cut = false;
         self.vad.reset();
         let state = self.active.take()?;
         self.finalize_state(state, SegmentCutReason::StreamFlush)
@@ -239,7 +278,31 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
     ) -> AudioResult<()> {
         let frame_duration_ms = samples_to_duration_ms(frame.len(), self.config.sample_rate_hz);
         let frame_ended_at = frame_started_at + Duration::milliseconds(frame_duration_ms as i64);
-        let is_speech = self.vad.is_speech(frame)?;
+        let silence_gap = Duration::milliseconds(self.config.silence_pause_ms as i64);
+
+        // Close an open segment if the stream jumped ahead by >= silence_pause_ms (e.g. sleep/mute).
+        if let Some(ref state) = self.active {
+            if frame_started_at - state.last_frame_end >= silence_gap {
+                let finished = self.active.take().expect("active checked above");
+                self.continued_from_hard_cut = false;
+                if let Some(seg) = self.finalize_state(finished, SegmentCutReason::SilencePause) {
+                    emitted.push(seg);
+                }
+            }
+        }
+
+        // Isolate per-frame VAD errors so already-completed segments in `emitted` are never lost.
+        let is_speech = match self.vad.is_speech(frame) {
+            Ok(speech) => speech,
+            Err(err) => {
+                self.skipped_vad_errors += 1;
+                warn!(
+                    error = %err,
+                    "skipping corrupted audio frame after VAD error"
+                );
+                return Ok(());
+            }
+        };
 
         // If an active segment cannot fit this frame without exceeding `max_segment_samples`,
         // hard-cut and emit the active segment BEFORE processing the new frame.
@@ -248,6 +311,7 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
                 let finished = self.active.take().expect("active checked above");
                 if let Some(seg) = self.finalize_state(finished, SegmentCutReason::MaxDurationCap) {
                     emitted.push(seg);
+                    self.continued_from_hard_cut = true;
                 }
             }
         }
@@ -255,15 +319,21 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
         match self.active.as_mut() {
             None => {
                 if is_speech {
-                    let mut buffer = EphemeralPcmBuffer::with_max_samples(self.max_segment_samples)?;
+                    let mut buffer =
+                        EphemeralPcmBuffer::with_max_samples(self.max_segment_samples)?;
                     buffer.push_f32(frame)?;
+                    let exempt = self.continued_from_hard_cut;
+                    self.continued_from_hard_cut = false;
                     self.active = Some(ActiveSegmentState {
                         buffer,
                         started_at: frame_started_at,
                         last_frame_end: frame_ended_at,
                         speech_samples: frame.len(),
                         trailing_silence_samples: 0,
+                        exempt_from_min_speech: exempt,
                     });
+                } else {
+                    self.continued_from_hard_cut = false;
                 }
             }
             Some(state) => {
@@ -276,6 +346,7 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
                     state.trailing_silence_samples += frame.len();
                     if state.trailing_silence_samples >= self.silence_pause_samples {
                         let finished = self.active.take().expect("active checked above");
+                        self.continued_from_hard_cut = false;
                         if let Some(seg) =
                             self.finalize_state(finished, SegmentCutReason::SilencePause)
                         {
@@ -296,6 +367,7 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
                 let finished = self.active.take().expect("active checked above");
                 if let Some(seg) = self.finalize_state(finished, SegmentCutReason::MaxDurationCap) {
                     emitted.push(seg);
+                    self.continued_from_hard_cut = true;
                 }
             }
         }
@@ -308,7 +380,7 @@ impl<V: VadEngine> PauseCutSegmenter<V> {
         state: ActiveSegmentState,
         cut_reason: SegmentCutReason,
     ) -> Option<AudioSegment> {
-        if state.speech_samples < self.min_speech_samples {
+        if !state.exempt_from_min_speech && state.speech_samples < self.min_speech_samples {
             self.dropped_short_bursts += 1;
             // Dropping `state.buffer` triggers `ZeroizeOnDrop`.
             drop(state.buffer);
@@ -357,7 +429,11 @@ mod tests {
             segments.push(tail);
         }
 
-        assert_eq!(segments.len(), 3, "25s continuous speech must produce 3 segments");
+        assert_eq!(
+            segments.len(),
+            3,
+            "25s continuous speech must produce 3 segments"
+        );
         assert_eq!(segments[0].cut_reason, SegmentCutReason::MaxDurationCap);
         assert_eq!(segments[1].cut_reason, SegmentCutReason::MaxDurationCap);
         assert_eq!(segments[2].cut_reason, SegmentCutReason::StreamFlush);
@@ -397,6 +473,71 @@ mod tests {
         assert_eq!(segments[1].cut_reason, SegmentCutReason::SilencePause);
         assert!(segments[0].speech_ms >= 900);
         assert!(segments[1].speech_ms >= 800);
+    }
+
+    #[test]
+    fn preserves_short_tail_after_10s_hard_cut() {
+        let vad = EnergyVad::default();
+        let mut seg = PauseCutSegmenter::new(SegmenterConfig::default(), vad).expect("valid");
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).expect("ts");
+
+        // 10.2s continuous speech + 700ms silence -> ~9.984s hard cut + ~216ms tail (<300ms).
+        // The tail immediately follows a MaxDurationCap cut, so it MUST NOT be dropped.
+        let mut pcm = synth_tone(10_200, 0.35);
+        pcm.extend(synth_silence(700));
+
+        let segments = seg.push_pcm(&pcm, t0).expect("push ok");
+        assert_eq!(
+            segments.len(),
+            2,
+            "10.2s speech must emit the 10s segment AND its short continuation tail"
+        );
+        assert_eq!(segments[0].cut_reason, SegmentCutReason::MaxDurationCap);
+        assert_eq!(segments[1].cut_reason, SegmentCutReason::SilencePause);
+        assert!(segments[1].speech_ms < 300);
+        assert_eq!(seg.dropped_short_bursts(), 0);
+    }
+
+    #[test]
+    fn flushes_open_segment_across_3_hour_stream_gap() {
+        let vad = EnergyVad::default();
+        let mut seg = PauseCutSegmenter::new(SegmenterConfig::default(), vad).expect("valid");
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).expect("ts");
+
+        // Utterance 1 stays open (no trailing silence yet).
+        let first = seg.push_pcm(&synth_tone(1_000, 0.35), t0).expect("push 1");
+        assert!(first.is_empty());
+
+        // Laptop sleeps 3 hours, then Utterance 2 arrives with trailing silence.
+        let t_later = t0 + Duration::hours(3);
+        let mut second_pcm = synth_tone(1_000, 0.35);
+        second_pcm.extend(synth_silence(700));
+
+        let segments = seg.push_pcm(&second_pcm, t_later).expect("push 2");
+        assert_eq!(
+            segments.len(),
+            2,
+            "3-hour gap must close utterance 1 before starting utterance 2"
+        );
+        assert_eq!(segments[0].started_at, t0);
+        assert!(segments[0].ended_at < t0 + Duration::seconds(2));
+        assert_eq!(segments[1].started_at, t_later);
+    }
+
+    #[test]
+    fn isolates_corrupted_nan_frame_without_discarding_completed_segments() {
+        let vad = EnergyVad::default();
+        let mut seg = PauseCutSegmenter::new(SegmenterConfig::default(), vad).expect("valid");
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).expect("ts");
+
+        let mut pcm = synth_tone(1_000, 0.35);
+        pcm.extend(synth_silence(700));
+        // Append a corrupted NaN frame after the first utterance is already complete.
+        pcm.extend(vec![f32::NAN; DEFAULT_VAD_FRAME_SAMPLES]);
+
+        let segments = seg.push_pcm(&pcm, t0).expect("push must isolate VAD error");
+        assert_eq!(segments.len(), 1, "completed segment must not be discarded");
+        assert_eq!(seg.skipped_vad_errors(), 1);
     }
 
     #[test]
