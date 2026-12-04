@@ -38,6 +38,8 @@ relayd = { path = "../relayd" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -48,3 +50,4 @@ zeroize.workspace = true
 core-e2ee = { path = "../core-e2ee" }
 tempfile = "3.13"
 tokio-tungstenite = "0.24"
+uuid.workspace = true

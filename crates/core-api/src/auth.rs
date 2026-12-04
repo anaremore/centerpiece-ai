@@ -200,7 +200,12 @@ fn to_localhost(access: &AccessPolicy, host: &str, request: &Request) -> Option<
         .uri()
         .path_and_query()
         .map_or("/", |value| value.as_str());
-    // `path_and_query` starts with `/`, so the host of the target stays `localhost`.
+    // Anything not starting with `/` could change the host of the target. It goes to the root.
+    let path_and_query = if path_and_query.starts_with('/') {
+        path_and_query
+    } else {
+        "/"
+    };
     let location = format!("http://{canonical}{path_and_query}");
     let location = HeaderValue::from_str(&location).ok()?;
     let mut response = StatusCode::FOUND.into_response();

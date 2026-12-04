@@ -57,6 +57,12 @@ async function post(path: string, body?: unknown): Promise<Response> {
   });
 }
 
+/** The current sign-in or sign-out. A request remembers it, so that its late answer cannot end a
+ * session that started after it was sent. */
+export function currentEpoch(): number {
+  return epoch;
+}
+
 export function markSignedIn() {
   status = "signed_in";
   rejected = false;
@@ -64,23 +70,38 @@ export function markSignedIn() {
   changed();
 }
 
-/** After the daemon turned the session down (`refused`) or the user locked the browser. */
-export function markSignedOut(refused = false) {
+/**
+ * After the daemon turned the session down (`refused`) or the user locked the browser.
+ * `sentAt` is the epoch a refused request was sent in; answers from an earlier one are ignored.
+ */
+export function markSignedOut(refused = false, sentAt?: number) {
+  if (sentAt !== undefined && sentAt !== epoch) return;
   if (status === "signed_out" && rejected === refused) return;
   status = "signed_out";
   rejected = refused;
+  epoch += 1;
   changed();
 }
 
-/** Exchanges a pasted access token for a session cookie. `false` if the daemon refused it. */
+/** Exchanges a pasted access token for a session cookie. `false` if the daemon refused it. Throws
+ * an `Error` whose message says what went wrong otherwise. */
 export async function signInWithToken(token: string): Promise<boolean> {
-  const response = await post("token-session", { token });
+  let response: Response;
+  try {
+    response = await post("token-session", { token });
+  } catch {
+    throw new Error("The daemon is not answering. Check that it is running.");
+  }
   if (response.ok) {
     markSignedIn();
     return true;
   }
   if (response.status === 401) return false;
-  throw new Error(`The daemon answered with status ${response.status}.`);
+  const message = await response.json().then(
+    (payload) => payload?.error?.message,
+    () => undefined,
+  );
+  throw new Error(message ?? `The daemon answered with status ${response.status}.`);
 }
 
 /** Ends this browser's session on the daemon, which also removes the cookie. */

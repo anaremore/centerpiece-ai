@@ -17,13 +17,14 @@ export function SignIn({ rejected }: { rejected: boolean }) {
     if (!pasted) return;
     setBusy(true);
     setFailure(null);
+    setRefused(false);
     try {
       // The token is traded for a session cookie and not kept by this page.
       const accepted = await signInWithToken(pasted);
       setRefused(!accepted);
       if (accepted) setToken("");
-    } catch {
-      setFailure("The daemon is not answering. Check that it is running.");
+    } catch (error) {
+      setFailure(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
     }

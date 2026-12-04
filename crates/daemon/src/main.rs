@@ -27,7 +27,6 @@ use core_router::{
     CloudDispatcher, FailoverCloudDispatcher, ModelRouter, SubscriptionCliCloudDispatcher,
     SubscriptionCliConfig, SubscriptionCliProvider,
 };
-use core_store::LocalSessionStore;
 use core_store::SqliteStore;
 use core_types::{env_var_name, BrandInfo, APP_NAME, DAEMON_NAME, TAGLINE};
 use tokio::net::TcpListener;
@@ -40,7 +39,6 @@ use config::{
     Overrides,
 };
 use launch::LocalClient;
-use secrets::TokenOrigin;
 
 #[derive(Parser)]
 #[command(name = DAEMON_NAME, about = TAGLINE, version)]
@@ -262,12 +260,10 @@ async fn open_app(args: &OpenArgs) -> anyhow::Result<()> {
         println!("{}", url.as_str());
         return Ok(());
     }
-    if let Err(err) = launch::open_browser(&url) {
-        eprintln!(
-            "{DAEMON_NAME}: {err:#}; run `{DAEMON_NAME} open --print-url` to get a link instead"
-        );
-        return Err(err);
-    }
+    // `main` prints the error once; it never contains the link.
+    launch::open_browser(&url).with_context(|| {
+        format!("run `{DAEMON_NAME} open --print-url` to get a link instead")
+    })?;
     println!("Opened {APP_NAME} in the browser.");
     Ok(())
 }
@@ -379,13 +375,7 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     // Browsers may try `localhost` on `::1` first. Without a listener there, they wait for a timeout
     // before falling back to `127.0.0.1` on some systems.
     let listener_v6 = if addr.ip() == Ipv4Addr::LOCALHOST {
-        match TcpListener::bind((Ipv6Addr::LOCALHOST, addr.port())).await {
-            Ok(listener) => Some(listener),
-            Err(err) => {
-                info!(error = %err, "IPv6 loopback is unavailable; listening on IPv4 only");
-                None
-            }
-        }
+        bind_ipv6_loopback(addr.port()).await?
     } else {
         None
     };
@@ -463,18 +453,19 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         Some(token) => (token.clone(), "as configured".to_owned()),
         None => {
             let file = config.generated_token_file();
-            let (token, origin) = secrets::open_bootstrap_token(&file, args.rotate_token)?;
-            if origin == TokenOrigin::Rotated {
-                // Whoever had the old token may have started browser sessions with it.
-                let revoked = store.revoke_all_local_sessions(chrono::Utc::now()).await?;
-                info!(
-                    revoked,
-                    "access token rotated; every browser has to sign in again"
-                );
-            }
+            let (token, _) = secrets::open_bootstrap_token(&file, args.rotate_token)?;
             (token, format!("in {}", file.display()))
         }
     };
+    // Whoever had an earlier token may have started browser sessions with it, whether the token was
+    // rotated, replaced in the file or the environment, or its file deleted.
+    let revoked = secrets::revoke_sessions_of_other_tokens(&*store, &token).await?;
+    if revoked > 0 {
+        info!(
+            revoked,
+            "the access token changed; every browser has to sign in again"
+        );
+    }
     let access = AccessPolicy::new(&token, addr)?;
     let state = AppState::new(
         Arc::clone(&store),
@@ -543,11 +534,9 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     );
     if !args.no_open && launch::interactive_desktop() {
         let ticket = state.mint_launch_ticket();
-        match launch::launch_url(port, &ticket).map(|url| launch::open_browser(&url)) {
+        match launch::LaunchUrl::new(port, &ticket).map(|url| launch::open_browser(&url)) {
             Some(Ok(())) => info!("opened the web app in the browser"),
-            Some(Err(err)) => {
-                warn!(error = %err, "cannot open the browser; use `open --print-url`")
-            }
+            Some(Err(err)) => warn!(error = %err, "use `open --print-url` instead"),
             None => warn!("cannot build the launch link"),
         }
     }
@@ -575,6 +564,49 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     drop(relay);
     store.checkpoint_wal().await?;
     Ok(())
+}
+
+/// The `[::1]` twin of the `127.0.0.1` listener, or `None` where this machine has no IPv6 loopback.
+///
+/// Any other failure stops the start. If something else held `[::1]:<port>`, browsers would send
+/// `http://localhost:<port>`, and with it launch tickets and session cookies, to that process.
+async fn bind_ipv6_loopback(port: u16) -> anyhow::Result<Option<TcpListener>> {
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+        Ok(listener) => Ok(Some(listener)),
+        Err(err) if ipv6_unavailable(&err) => {
+            info!(error = %err, "IPv6 loopback is unavailable; listening on IPv4 only");
+            Ok(None)
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "cannot listen on [::1]:{port}; another program may be using it, and browsers \
+                 would reach it at http://localhost:{port}"
+            )
+        }),
+    }
+}
+
+/// Whether a bind error means that the machine has no IPv6 loopback, as opposed to the address
+/// being taken or forbidden.
+fn ipv6_unavailable(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+
+    if matches!(
+        err.kind(),
+        ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    // EAFNOSUPPORT / EPROTONOSUPPORT (Linux 97 / 93, BSD and macOS 47 / 43) and their Winsock
+    // counterparts WSAEAFNOSUPPORT / WSAEPROTONOSUPPORT.
+    let codes: &[i32] = if cfg!(windows) {
+        &[10047, 10043]
+    } else if cfg!(target_os = "linux") {
+        &[97, 93]
+    } else {
+        &[47, 43]
+    };
+    err.raw_os_error().is_some_and(|code| codes.contains(&code))
 }
 
 /// Voice memos through `EnergyVad` and the configured loopback speech-to-text server. Nothing is
@@ -662,6 +694,26 @@ mod tests {
     use tracing::Level;
 
     use super::*;
+
+    #[test]
+    fn only_a_missing_ipv6_loopback_allows_ipv4_only() {
+        use std::io::{Error, ErrorKind};
+
+        for missing in [
+            Error::from(ErrorKind::AddrNotAvailable),
+            Error::from(ErrorKind::Unsupported),
+            Error::from_raw_os_error(if cfg!(windows) { 10047 } else if cfg!(target_os = "linux") { 97 } else { 47 }),
+        ] {
+            assert!(ipv6_unavailable(&missing), "{missing}");
+        }
+        for fatal in [
+            Error::from(ErrorKind::AddrInUse),
+            Error::from(ErrorKind::PermissionDenied),
+            Error::from(ErrorKind::Other),
+        ] {
+            assert!(!ipv6_unavailable(&fatal), "{fatal}");
+        }
+    }
 
     #[test]
     fn only_own_crates_may_log() {

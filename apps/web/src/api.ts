@@ -1,4 +1,4 @@
-import { CSRF_HEADERS, markSignedOut } from "./session";
+import { CSRF_HEADERS, currentEpoch, markSignedOut } from "./session";
 
 export const DOMAINS = [
   "audio",
@@ -295,6 +295,7 @@ export class ApiError extends Error {
 
 /** The session travels as an `HttpOnly` cookie; the custom header proves the request is this page's. */
 async function rawSend(method: string, path: string, body?: unknown, signal?: AbortSignal) {
+  const sentAt = currentEpoch();
   const headers = new Headers(CSRF_HEADERS);
   if (body !== undefined) headers.set("content-type", "application/json");
   let response: Response;
@@ -310,7 +311,7 @@ async function rawSend(method: string, path: string, body?: unknown, signal?: Ab
     if (signal?.aborted) throw cause;
     throw new ApiError("unreachable", "The daemon is not answering. Check that it is running.");
   }
-  if (response.status === 401) markSignedOut(true);
+  if (response.status === 401) markSignedOut(true, sentAt);
   return response;
 }
 
@@ -381,6 +382,7 @@ async function uploadVoiceMemo(file: File): Promise<VoiceMemoResult> {
   if (file.size > MAX_VOICE_MEMO_BYTES) {
     throw new ApiError("too_large", "Voice memos can be at most 2 MiB (about a minute of WAV).");
   }
+  const sentAt = currentEpoch();
   const headers = new Headers({ ...CSRF_HEADERS, "content-type": "audio/wav" });
   let response: Response;
   try {
@@ -393,7 +395,7 @@ async function uploadVoiceMemo(file: File): Promise<VoiceMemoResult> {
   } catch {
     throw new ApiError("unreachable", "The daemon is not answering. Check that it is running.");
   }
-  if (response.status === 401) markSignedOut(true);
+  if (response.status === 401) markSignedOut(true, sentAt);
   if (!response.ok) {
     const error = await response.json().then(
       (payload) => payload?.error,

@@ -169,32 +169,32 @@ pub fn cleared_cookie(name: &str) -> HeaderValue {
 
 /// The value of the session cookie `name`. `Err` if it is sent more than once or is malformed,
 /// which is refused like a wrong one.
+///
+/// Works on bytes: another `localhost` cookie may hold bytes that are not UTF-8, and that must
+/// neither hide a second copy of this cookie nor lock the user out.
 pub fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<Result<&'a str, ()>> {
-    let mut found = None;
+    let mut found: Option<&[u8]> = None;
     for header in headers.get_all(header::COOKIE) {
-        let Ok(text) = header.to_str() else {
-            continue;
-        };
-        for pair in text.split(';') {
-            let Some((key, value)) = pair.trim().split_once('=') else {
+        for pair in header.as_bytes().split(|&b| b == b';') {
+            let pair = pair.trim_ascii();
+            let Some(equals) = pair.iter().position(|&b| b == b'=') else {
                 continue;
             };
-            if key.trim() != name {
+            if pair[..equals].trim_ascii() != name.as_bytes() {
                 continue;
             }
             if found.is_some() {
                 // Two cookies of the same name: another page may have planted one.
                 return Some(Err(()));
             }
-            found = Some(value.trim());
+            found = Some(pair[equals + 1..].trim_ascii());
         }
     }
     found.map(|value| {
-        if is_secret_shaped(value) {
-            Ok(value)
-        } else {
-            Err(())
-        }
+        std::str::from_utf8(value)
+            .ok()
+            .filter(|value| is_secret_shaped(value))
+            .ok_or(())
     })
 }
 
@@ -445,6 +445,33 @@ mod tests {
         );
         let short = format!("{name}=abc");
         assert_eq!(cookie_value(&headers(&[&short]), name), Some(Err(())));
+        let bytes = |raw: &[&[u8]]| {
+            let mut map = HeaderMap::new();
+            for cookie in raw {
+                map.append(header::COOKIE, HeaderValue::from_bytes(cookie).expect("obs-text"));
+            }
+            map
+        };
+        // An unrelated cookie with bytes that are not UTF-8 is ignored, in the same header...
+        let mut raw = b"junk=\xff\xfe; ".to_vec();
+        raw.extend_from_slice(format!("{name}={value}").as_bytes());
+        assert_eq!(cookie_value(&bytes(&[&raw]), name), Some(Ok(value.as_str())));
+        // ...or in another one, and a second copy behind it is still caught.
+        let ours = format!("{name}={value}");
+        assert_eq!(
+            cookie_value(&bytes(&[b"junk=\xff", ours.as_bytes()]), name),
+            Some(Ok(value.as_str()))
+        );
+        let mut twice = b"junk=\xff; ".to_vec();
+        twice.extend_from_slice(ours.as_bytes());
+        assert_eq!(
+            cookie_value(&bytes(&[&twice, ours.as_bytes()]), name),
+            Some(Err(()))
+        );
+        // A value of this cookie that is not UTF-8 is refused, not skipped.
+        let mut broken = format!("{name}=").into_bytes();
+        broken.extend_from_slice(&[0xff; 43]);
+        assert_eq!(cookie_value(&bytes(&[&broken]), name), Some(Err(())));
         // Another port's cookie has another name.
         let other_port = format!("__app_session_3000={value}");
         assert_eq!(cookie_value(&headers(&[&other_port]), name), None);
