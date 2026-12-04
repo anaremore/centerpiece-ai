@@ -28,7 +28,7 @@ File-based source of truth for active issues, risk tiers, and merge order.
 
 ### Issue #2 — Core Contracts, Decoupled Privacy Engine & Encrypted SQLite Store (`core-types` + `core-store`)
 - **Risk Tier:** **A** (Privacy boundaries, taint propagation, at-rest encryption, DB schema)
-- **Status:** `queued` (after #1)
+- **Status:** `merged` (`b6c0cd0` — 2 cross-provider Tier A approvals, 32/32 tests green on Windows + WSL Linux `--features core-store/sqlcipher`)
 - **Scope:**
   - `crates/core-types`: `build.rs` reading `brand.toml`, immutable `DomainTag`, configurable `DomainPolicy` (`LocalOnly | AskBeforeCloud | CloudAllowed`), `TrustTaint` (`TrustedUser | UntrustedExternal`), `background_allow_cloud = false`, `TaintedContext<T>` -> `CloudCleared<T>` with policy & consent grant checks.
   - `crates/core-store`: Async repository traits + encrypted SQLite (SQLCipher AES-256 + WAL + pooled writer/readers), real FTS5 (`BM25`) + vector search, all filters pushed into SQL `WHERE` clauses.
@@ -36,7 +36,7 @@ File-based source of truth for active issues, risk tiers, and merge order.
 
 ### Issue #3 — Privacy-Enforcing Model Router (`core-router`)
 - **Risk Tier:** **A** (Outbound LLM privacy boundary, prompt injection defense)
-- **Status:** `queued` (after #2)
+- **Status:** `in_progress`
 - **Scope:**
   - Direct SSE streaming to local Ollama/`llama-server` and cloud OpenAI/Anthropic/Gemini.
   - Loopback-only local URL check + `:cloud`/`-cloud` tag rejection.
