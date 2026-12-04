@@ -32,6 +32,7 @@ import {
   type VoiceMemoResult,
 } from "../api";
 import { previewTopic } from "../classify";
+import { Markdown } from "../components/Markdown";
 import { Badge, Button, ErrorNote, Select, type Tone, toneText } from "../components/ui";
 import { message as errorMessage, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel } from "../labels";
@@ -379,7 +380,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           )}
           {messages.map((message) => (
             <Bubble key={message.id} mine={message.role === "user"} note={message.model_used}>
-              {message.content}
+              {message.role === "user" ? message.content : <Markdown text={message.content} />}
             </Bubble>
           ))}
           {turn && (
@@ -396,10 +397,13 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                   {turn.reasoning && (
                     <Reasoning text={turn.reasoning} thinking={!turn.answer} />
                   )}
-                  {turn.answer ||
-                    (!turn.reasoning && (
+                  {turn.answer ? (
+                    <Markdown text={turn.answer} />
+                  ) : (
+                    !turn.reasoning && (
                       <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
-                    ))}
+                    )
+                  )}
                 </Bubble>
               )}
             </>
@@ -740,7 +744,13 @@ export function Bubble({
 }) {
   return (
     <article className={mine ? "max-w-[85%] self-end rounded-2xl bg-raised px-4 py-2.5" : ""}>
-      <div className="text-[0.9375rem] leading-relaxed whitespace-pre-wrap wrap-anywhere">
+      <div
+        className={
+          mine
+            ? "text-[0.9375rem] leading-relaxed whitespace-pre-wrap wrap-anywhere"
+            : "text-[0.9375rem] leading-relaxed wrap-anywhere"
+        }
+      >
         {children}
       </div>
       {!mine && note && <p className="mt-1.5 font-mono text-xs text-muted">{note}</p>}

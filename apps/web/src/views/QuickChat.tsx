@@ -13,6 +13,7 @@ import {
   type Thread,
 } from "../api";
 import { useBrand } from "../brand";
+import { Markdown } from "../components/Markdown";
 import { Button, ErrorNote, Select } from "../components/ui";
 import { message as errorMessage, useResource } from "../hooks";
 import {
@@ -329,7 +330,7 @@ export function QuickChat() {
         )}
         {messages.map((message) => (
           <Bubble key={message.id} mine={message.role === "user"} note={message.model_used}>
-            {message.content}
+            {message.role === "user" ? message.content : <Markdown text={message.content} />}
           </Bubble>
         ))}
         {turn && (
@@ -344,10 +345,13 @@ export function QuickChat() {
             ) : (
               <Bubble note={turn.start?.model}>
                 {turn.reasoning && <Reasoning text={turn.reasoning} thinking={!turn.answer} />}
-                {turn.answer ||
-                  (!turn.reasoning && (
+                {turn.answer ? (
+                  <Markdown text={turn.answer} />
+                ) : (
+                  !turn.reasoning && (
                     <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
-                  ))}
+                  )
+                )}
               </Bubble>
             )}
           </>
