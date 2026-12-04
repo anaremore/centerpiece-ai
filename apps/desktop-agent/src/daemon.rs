@@ -1,0 +1,530 @@
+//! Local daemon supervision, loopback HTTP client, and `#launch=` browser handoff.
+//!
+//! Spawns `<daemon_name> serve --stop-on-stdin-close --no-open` when no daemon is already
+//! listening on the configured loopback address, and keeps the child's `stdin` pipe open until
+//! the desktop companion exits so the daemon shuts down cleanly without platform signals.
+
+use std::{
+    env, fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::Mutex,
+    time::Duration,
+};
+
+use core_types::{config_file_path, data_dir, env_var_name, AppConfig, DAEMON_NAME};
+use reqwest::Method;
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+/// `http://localhost:<port>/#launch=<ticket>` with a 32-byte base64url ticket.
+pub struct LaunchUrl(Zeroizing<String>);
+
+impl LaunchUrl {
+    pub fn new(port: u16, ticket: &str) -> Option<Self> {
+        if port == 0 || !is_ticket_shaped(ticket) {
+            return None;
+        }
+        let host = if port == 80 {
+            "localhost".to_owned()
+        } else {
+            format!("localhost:{port}")
+        };
+        Some(Self(Zeroizing::new(format!(
+            "http://{host}/#launch={ticket}"
+        ))))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// 32 random bytes encoded as unpadded base64url is always 43 ASCII URL-safe characters.
+pub fn is_ticket_shaped(ticket: &str) -> bool {
+    ticket.len() == 43
+        && ticket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Resolved loopback settings for talking to the local daemon.
+#[derive(Debug, Clone)]
+pub struct DaemonSettings {
+    pub bind: SocketAddr,
+    pub data_dir: PathBuf,
+    pub token_file: PathBuf,
+    pub env_token: Option<Zeroizing<String>>,
+    pub daemon_bin_override: Option<PathBuf>,
+}
+
+impl DaemonSettings {
+    pub fn load() -> Result<Self, String> {
+        let config_path = config_file_path();
+        let text = match fs::read_to_string(&config_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                tracing::warn!(path = %config_path.display(), error = %err, "could not read config.toml; using defaults");
+                String::new()
+            }
+        };
+        Self::parse(&text, |suffix| {
+            env::var(env_var_name(suffix))
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+    }
+
+    pub fn parse(text: &str, env_lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let table: toml::Table = if text.trim().is_empty() {
+            toml::Table::new()
+        } else {
+            text.parse()
+                .map_err(|err| format!("invalid config.toml: {err}"))?
+        };
+
+        let default_app = AppConfig::default();
+        let bind_str = env_lookup("BIND_ADDR")
+            .or_else(|| {
+                table
+                    .get("bind_addr")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or(default_app.bind_addr);
+
+        let bind: SocketAddr = bind_str
+            .parse()
+            .map_err(|_| format!("bind address {bind_str:?} is not IP:PORT"))?;
+        if !bind.ip().is_loopback() {
+            return Err(format!(
+                "refusing to connect to non-loopback address {bind}"
+            ));
+        }
+
+        let resolved_data_dir = env_lookup("DATA_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                table
+                    .get("data_dir")
+                    .and_then(toml::Value::as_str)
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(data_dir);
+
+        let token_file = table
+            .get("daemon")
+            .and_then(toml::Value::as_table)
+            .and_then(|d| d.get("bootstrap_token_file"))
+            .and_then(toml::Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| resolved_data_dir.join("bootstrap.token"));
+
+        let env_token = env_lookup("BOOTSTRAP_TOKEN").map(|t| Zeroizing::new(t.trim().to_owned()));
+        let daemon_bin_override = env_lookup("DAEMON_BIN").map(PathBuf::from);
+
+        Ok(Self {
+            bind,
+            data_dir: resolved_data_dir,
+            token_file,
+            env_token,
+            daemon_bin_override,
+        })
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.bind)
+    }
+
+    /// Reads the bearer token from `<ENV_PREFIX>_BOOTSTRAP_TOKEN` or `<data_dir>/bootstrap.token`.
+    pub fn read_token(&self) -> Result<Zeroizing<String>, String> {
+        if let Some(token) = &self.env_token {
+            return Ok(token.clone());
+        }
+        let raw = fs::read_to_string(&self.token_file).map_err(|_| {
+            format!(
+                "The local daemon access token was not found at {}. Start `{DAEMON_NAME} serve` first.",
+                self.token_file.display()
+            )
+        })?;
+        let trimmed = raw.trim().to_owned();
+        if trimmed.len() < 32 {
+            return Err("The local daemon access token is shorter than 32 characters.".to_owned());
+        }
+        Ok(Zeroizing::new(trimmed))
+    }
+
+    /// Finds the sibling or PATH daemon executable.
+    pub fn resolve_daemon_binary(&self) -> PathBuf {
+        if let Some(path) = &self.daemon_bin_override {
+            return path.clone();
+        }
+        let exe_name = if cfg!(windows) {
+            format!("{DAEMON_NAME}.exe")
+        } else {
+            DAEMON_NAME.to_owned()
+        };
+        if let Ok(current) = env::current_exe() {
+            if let Some(dir) = current.parent() {
+                let sibling = dir.join(&exe_name);
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+        }
+        PathBuf::from(exe_name)
+    }
+}
+
+/// Validates that an IPC request path stays strictly under `/api/v1`.
+pub fn validate_api_path(path: &str) -> Result<&str, String> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Err("API path must start with a single '/'".to_owned());
+    }
+    if path.contains("..")
+        || path.contains('\\')
+        || path.contains('\r')
+        || path.contains('\n')
+        || path.contains("://")
+    {
+        return Err("API path contains disallowed characters".to_owned());
+    }
+    Ok(path)
+}
+
+/// Validates that an IPC HTTP method is one of the allowed REST verbs.
+pub fn parse_api_method(method: &str) -> Result<Method, String> {
+    match method.to_ascii_uppercase().as_str() {
+        "GET" => Ok(Method::GET),
+        "POST" => Ok(Method::POST),
+        "PUT" => Ok(Method::PUT),
+        "DELETE" => Ok(Method::DELETE),
+        "PATCH" => Ok(Method::PATCH),
+        other => Err(format!("unsupported HTTP method: {other}")),
+    }
+}
+
+struct ManagedChild {
+    stdin: Option<ChildStdin>,
+    child: Child,
+}
+
+impl ManagedChild {
+    fn shutdown(&mut self) {
+        // Closing stdin triggers `--stop-on-stdin-close` inside the daemon.
+        let _ = self.stdin.take();
+        for _ in 0..20 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Response returned by `api_request` IPC command.
+#[derive(Debug, Clone, Serialize)]
+pub struct TauriApiResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Response returned by `POST /api/v1/audio/transcribe` and `ptt_stop`.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct EphemeralTranscript {
+    pub text: String,
+    pub duration_ms: u64,
+    pub segments: usize,
+}
+
+/// Supervises the local daemon (if we spawned it) and proxies authenticated loopback requests.
+pub struct DaemonHandle {
+    settings: DaemonSettings,
+    http: reqwest::Client,
+    stream_http: reqwest::Client,
+    child: Mutex<Option<ManagedChild>>,
+}
+
+impl DaemonHandle {
+    pub fn new(settings: DaemonSettings) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|err| format!("failed to build HTTP client: {err}"))?;
+        let stream_http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| format!("failed to build streaming HTTP client: {err}"))?;
+        Ok(Self {
+            settings,
+            http,
+            stream_http,
+            child: Mutex::new(None),
+        })
+    }
+
+    pub fn settings(&self) -> &DaemonSettings {
+        &self.settings
+    }
+
+    pub fn stream_client(&self) -> &reqwest::Client {
+        &self.stream_http
+    }
+
+    /// Checks whether a local daemon is already healthy on the configured loopback address.
+    pub async fn is_healthy(&self) -> bool {
+        let url = format!("{}/api/v1/health", self.settings.base_url());
+        match self
+            .http
+            .get(url)
+            .timeout(Duration::from_millis(500))
+            .send()
+            .await
+        {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
+    /// Attaches to an existing daemon if healthy, or spawns `<daemon_name> serve --stop-on-stdin-close --no-open`.
+    pub async fn ensure_running(&self) {
+        if self.is_healthy().await {
+            tracing::info!(addr = %self.settings.bind, "attached to running local daemon");
+            return;
+        }
+
+        let bin = self.settings.resolve_daemon_binary();
+        match spawn_daemon(&bin) {
+            Ok(managed) => {
+                tracing::info!(bin = %bin.display(), "spawned managed local daemon");
+                if let Ok(mut guard) = self.child.lock() {
+                    *guard = Some(managed);
+                }
+                for _ in 0..35 {
+                    if self.is_healthy().await {
+                        tracing::info!(addr = %self.settings.bind, "managed local daemon is ready");
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                tracing::warn!(addr = %self.settings.bind, "managed daemon did not report healthy within 5s");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    bin = %bin.display(),
+                    error = %err,
+                    "could not spawn local daemon; waiting for an externally started daemon"
+                );
+            }
+        }
+    }
+
+    /// Shuts down the managed daemon child (if we spawned it). No-op if attached to an external daemon.
+    pub fn shutdown_managed(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut managed) = guard.take() {
+                managed.shutdown();
+            }
+        }
+    }
+
+    /// Proxies a JSON API request to `/api/v1{path}` using the loopback bearer token.
+    pub async fn api_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<TauriApiResponse, String> {
+        let method = parse_api_method(method)?;
+        let path = validate_api_path(path)?;
+        let token = self.settings.read_token()?;
+        let url = format!("{}/api/v1{path}", self.settings.base_url());
+
+        let mut req = self.http.request(method, url).bearer_auth(token.as_str());
+        if let Some(payload) = body {
+            req = req.json(&payload);
+        }
+
+        let response = req
+            .send()
+            .await
+            .map_err(|_| "The daemon is not answering. Check that it is running.".to_owned())?;
+        let status = response.status().as_u16();
+        let text = response
+            .text()
+            .await
+            .map_err(|_| "Failed to read response from the daemon.".to_owned())?;
+        Ok(TauriApiResponse { status, body: text })
+    }
+
+    /// Uploads a RAM-only 16 kHz mono PCM16 LE recording to `POST /api/v1/audio/transcribe`.
+    pub async fn transcribe_pcm16_le(
+        &self,
+        pcm: Zeroizing<Vec<u8>>,
+        content_type: &str,
+    ) -> Result<EphemeralTranscript, String> {
+        if pcm.is_empty() {
+            return Ok(EphemeralTranscript {
+                text: String::new(),
+                duration_ms: 0,
+                segments: 0,
+            });
+        }
+        let token = self.settings.read_token()?;
+        let url = format!("{}/api/v1/audio/transcribe", self.settings.base_url());
+
+        // Move the owned bytes into the request; the local Zeroizing wrapper is dropped on return.
+        let payload = pcm.to_vec();
+        drop(pcm);
+
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(token.as_str())
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .header("x-audio-source", "user_mic")
+            .body(payload)
+            .send()
+            .await
+            .map_err(|_| "The daemon is not answering. Check that it is running.".to_owned())?;
+
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|_| "Failed to read transcription response.".to_owned())?;
+
+        if !status.is_success() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                let code = val["error"]["code"].as_str().unwrap_or("http");
+                let msg = val["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Transcription failed.");
+                return Err(format!("{code}: {msg}"));
+            }
+            return Err(format!("Transcription failed with status {status}."));
+        }
+
+        serde_json::from_str::<EphemeralTranscript>(&text)
+            .map_err(|_| "The daemon returned a malformed transcript.".to_owned())
+    }
+
+    /// Requests a single-use `#launch=` ticket and opens the full control plane in the default browser.
+    pub async fn open_control_plane(&self) -> Result<(), String> {
+        let token = self.settings.read_token()?;
+        let url = format!("{}/api/v1/auth/launch-ticket", self.settings.base_url());
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(token.as_str())
+            .send()
+            .await
+            .map_err(|_| "The daemon is not answering. Check that it is running.".to_owned())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Could not mint a launch link (HTTP {}).",
+                response.status().as_u16()
+            ));
+        }
+        let payload: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| "The daemon returned a malformed launch ticket.".to_owned())?;
+        let ticket = payload["ticket"].as_str().unwrap_or_default();
+        let launch_url = LaunchUrl::new(self.settings.bind.port(), ticket)
+            .ok_or_else(|| "The daemon returned a malformed launch ticket.".to_owned())?;
+
+        // Never surface the opener's error string, which may include the URL/ticket.
+        open::that_detached(launch_url.as_str())
+            .map_err(|_| "cannot start the web browser".to_owned())
+    }
+
+    /// Tightens the daemon's privacy policy to Strict Local (`POST /api/v1/privacy/strict-local`).
+    pub async fn tighten_strict_local(&self) -> Result<(), String> {
+        let resp = self.api_request("POST", "/privacy/strict-local", None).await?;
+        if (200..300).contains(&resp.status) {
+            Ok(())
+        } else {
+            Err(format!("Failed to enable Strict Local (HTTP {}).", resp.status))
+        }
+    }
+}
+
+fn spawn_daemon(bin: &Path) -> Result<ManagedChild, std::io::Error> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("serve")
+        .arg("--stop-on-stdin-close")
+        .arg("--no-open")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take();
+    Ok(ManagedChild { stdin, child })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_refuse_non_loopback_bind() {
+        let err = DaemonSettings::parse("bind_addr = \"0.0.0.0:8420\"", |_| None).unwrap_err();
+        assert!(err.contains("non-loopback"));
+    }
+
+    #[test]
+    fn settings_parse_defaults_and_overrides() {
+        let settings = DaemonSettings::parse(
+            "bind_addr = \"127.0.0.1:9100\"\ndata_dir = \"/tmp/ai-data\"\n[daemon]\nbootstrap_token_file = \"/tmp/custom.tok\"\n",
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(settings.bind, "127.0.0.1:9100".parse().unwrap());
+        assert_eq!(settings.data_dir, PathBuf::from("/tmp/ai-data"));
+        assert_eq!(settings.token_file, PathBuf::from("/tmp/custom.tok"));
+    }
+
+    #[test]
+    fn validate_api_path_rejects_traversal_and_scheme() {
+        assert!(validate_api_path("/pulse").is_ok());
+        assert!(validate_api_path("/threads/abc/messages?limit=500").is_ok());
+        assert!(validate_api_path("pulse").is_err());
+        assert!(validate_api_path("//evil.com/pulse").is_err());
+        assert!(validate_api_path("/../etc/passwd").is_err());
+        assert!(validate_api_path("/foo\r\nBar: baz").is_err());
+        assert!(validate_api_path("/http://evil.com").is_err());
+    }
+
+    #[test]
+    fn launch_url_requires_valid_43_char_ticket() {
+        let valid = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ-_01234";
+        let url = LaunchUrl::new(8420, valid).unwrap();
+        assert_eq!(url.as_str(), format!("http://localhost:8420/#launch={valid}"));
+        assert!(LaunchUrl::new(0, valid).is_none());
+        assert!(LaunchUrl::new(8420, "short").is_none());
+        assert!(LaunchUrl::new(8420, "bad!character!inside!a!43!char!ticket!01234").is_none());
+    }
+}

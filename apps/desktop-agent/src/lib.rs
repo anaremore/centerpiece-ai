@@ -1,0 +1,249 @@
+//! Native Tauri v2 desktop tray companion, `Alt+Space` Quick Chat spotlight, and `cpal`
+//! Push-to-Talk microphone capture.
+#![forbid(unsafe_code)]
+
+pub mod daemon;
+pub mod ipc;
+pub mod ptt;
+
+use std::sync::Arc;
+
+use core_types::APP_NAME;
+use tauri::{
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, RunEvent, WindowEvent,
+};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tracing_subscriber::EnvFilter;
+
+use crate::{
+    daemon::{DaemonHandle, DaemonSettings},
+    ipc::{AgentState, QUICK_CHAT_WINDOW},
+};
+
+const MENU_QUICK_CHAT: &str = "quick_chat";
+const MENU_OPEN_CONTROL_PLANE: &str = "open_control_plane";
+const MENU_STRICT_LOCAL: &str = "strict_local";
+const MENU_AUTOSTART: &str = "start_at_login";
+const MENU_QUIT: &str = "quit";
+
+/// Toggles visibility of the single pre-warmed Quick Chat spotlight window.
+pub fn toggle_quick_chat(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(QUICK_CHAT_WINDOW) else {
+        tracing::warn!("quick-chat window not found");
+        return;
+    };
+    let visible = window.is_visible().unwrap_or(false);
+    if visible {
+        let _ = window.hide();
+    } else {
+        let _ = window.center();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Starts the Tauri v2 desktop tray application.
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .try_init();
+
+    let settings = match DaemonSettings::load() {
+        Ok(settings) => settings,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to load daemon settings");
+            return;
+        }
+    };
+    let daemon = match DaemonHandle::new(settings) {
+        Ok(daemon) => Arc::new(daemon),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize daemon client");
+            return;
+        }
+    };
+
+    let daemon_for_setup = Arc::clone(&daemon);
+    let daemon_for_exit = Arc::clone(&daemon);
+    let state = AgentState::new(daemon);
+
+    let app = tauri::Builder::default()
+        .manage(state)
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state == ShortcutState::Pressed
+                        && shortcut == &Shortcut::new(Some(Modifiers::ALT), Code::Space)
+                    {
+                        toggle_quick_chat(app);
+                    }
+                })
+                .build(),
+        )
+        .invoke_handler(tauri::generate_handler![
+            ipc::api_request,
+            ipc::api_chat_stream,
+            ipc::api_chat_cancel,
+            ipc::ptt_start,
+            ipc::ptt_stop,
+            ipc::hide_quick_chat,
+            ipc::open_control_plane,
+        ])
+        .on_window_event(|window, event| {
+            // Keep the Quick Chat spotlight window pre-warmed instead of destroying it on close.
+            if window.label() == QUICK_CHAT_WINDOW {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .setup(move |app| {
+            // Supervise or attach to the local daemon in the background so tray startup is instant.
+            let daemon_bg = Arc::clone(&daemon_for_setup);
+            tauri::async_runtime::spawn(async move {
+                daemon_bg.ensure_running().await;
+            });
+
+            // Register global Alt+Space shortcut without failing startup if another app holds it.
+            let shortcut = Shortcut::new(Some(Modifiers::ALT), Code::Space);
+            if let Err(err) = app.global_shortcut().register(shortcut) {
+                tracing::warn!(error = %err, "could not register global Alt+Space shortcut");
+            }
+
+            let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+            let quick_chat_item = MenuItem::with_id(
+                app,
+                MENU_QUICK_CHAT,
+                "Quick Chat (Alt+Space)",
+                true,
+                None::<&str>,
+            )?;
+            let open_cp_item = MenuItem::with_id(
+                app,
+                MENU_OPEN_CONTROL_PLANE,
+                "Open Control Plane",
+                true,
+                None::<&str>,
+            )?;
+            let strict_local_item = MenuItem::with_id(
+                app,
+                MENU_STRICT_LOCAL,
+                "Strict Local",
+                true,
+                None::<&str>,
+            )?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let autostart_item = CheckMenuItem::with_id(
+                app,
+                MENU_AUTOSTART,
+                "Start at Login",
+                true,
+                autostart_enabled,
+                None::<&str>,
+            )?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
+
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &quick_chat_item,
+                    &open_cp_item,
+                    &strict_local_item,
+                    &sep1,
+                    &autostart_item,
+                    &sep2,
+                    &quit_item,
+                ],
+            )?;
+
+            let autostart_toggle = autostart_item.clone();
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip(APP_NAME)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_quick_chat(tray.app_handle());
+                    }
+                })
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    MENU_QUICK_CHAT => toggle_quick_chat(app),
+                    MENU_OPEN_CONTROL_PLANE => {
+                        let daemon = Arc::clone(&app.state::<AgentState>().daemon);
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = daemon.open_control_plane().await {
+                                tracing::warn!(error = %err, "failed to open control plane");
+                            }
+                        });
+                    }
+                    MENU_STRICT_LOCAL => {
+                        let daemon = Arc::clone(&app.state::<AgentState>().daemon);
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = daemon.tighten_strict_local().await {
+                                tracing::warn!(error = %err, "failed to enable Strict Local");
+                            }
+                        });
+                    }
+                    MENU_AUTOSTART => {
+                        let manager = app.autolaunch();
+                        let currently_enabled = manager.is_enabled().unwrap_or(false);
+                        let result = if currently_enabled {
+                            manager.disable()
+                        } else {
+                            manager.enable()
+                        };
+                        match result {
+                            Ok(()) => {
+                                let _ = autostart_toggle.set_checked(!currently_enabled);
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to toggle Start at Login");
+                            }
+                        }
+                    }
+                    MENU_QUIT => {
+                        app.state::<AgentState>().daemon.shutdown_managed();
+                        app.exit(0);
+                    }
+                    _ => {}
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray = tray.icon(icon);
+            }
+            tray.build(app)?;
+
+            Ok(())
+        })
+        .build(tauri::generate_context!());
+
+    match app {
+        Ok(app) => {
+            app.run(move |_handle, event| {
+                if let RunEvent::Exit = event {
+                    daemon_for_exit.shutdown_managed();
+                }
+            });
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to start desktop companion");
+            daemon_for_exit.shutdown_managed();
+        }
+    }
+}

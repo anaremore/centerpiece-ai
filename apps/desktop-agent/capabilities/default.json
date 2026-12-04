@@ -1,0 +1,9 @@
+{
+  "$schema": "https://gen.tauri.app/capabilities/schema.json",
+  "identifier": "default",
+  "description": "Default capability for the pre-warmed Quick Chat spotlight window",
+  "windows": ["quick-chat"],
+  "permissions": [
+    "core:default"
+  ]
+}

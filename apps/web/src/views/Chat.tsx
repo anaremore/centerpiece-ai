@@ -33,7 +33,7 @@ import { domainLabel } from "../labels";
 const PERSONAL: Domain = "notes";
 
 /** A message that has been sent and is not part of the stored conversation yet. */
-interface Turn {
+export interface Turn {
   request: ChatRequest;
   answer: string;
   /** What a thinking model writes before its answer. Shown as progress, never stored. */
@@ -401,7 +401,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
 }
 
 /** Lets a turn use another installed local model. Hidden while there is nothing to choose. */
-function LocalModelSelect({
+export function LocalModelSelect({
   models,
   value,
   onChange,
@@ -434,7 +434,7 @@ function LocalModelSelect({
 }
 
 /** A thinking model's progress: a live line while it thinks, a collapsed note once it answers. */
-function Reasoning({ text, thinking }: { text: string; thinking: boolean }) {
+export function Reasoning({ text, thinking }: { text: string; thinking: boolean }) {
   return (
     <details className="group mb-2 text-sm text-muted">
       <summary className="cursor-pointer list-none select-none">
@@ -460,7 +460,7 @@ function Reasoning({ text, thinking }: { text: string; thinking: boolean }) {
 }
 
 /** Says where this conversation is processed, as decided by the daemon. */
-function PrivacyPill({
+export function PrivacyPill({
   locked,
   start,
   lastModel,
@@ -511,7 +511,7 @@ function PrivacyPill({
 }
 
 /** Scrolls along with new text unless the user has scrolled up. */
-function Transcript({
+export function Transcript({
   active,
   length,
   children,
@@ -538,7 +538,7 @@ function Transcript({
   );
 }
 
-function Bubble({
+export function Bubble({
   mine = false,
   note,
   children,
@@ -557,7 +557,7 @@ function Bubble({
   );
 }
 
-function ConsentCard({
+export function ConsentCard({
   question,
   onAnswer,
   onCancel,
@@ -671,7 +671,7 @@ function Composer({
   );
 }
 
-function ApprovalNotice({
+export function ApprovalNotice({
   approvals,
   onOpen,
 }: {

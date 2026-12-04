@@ -6,6 +6,7 @@ import { SignIn } from "./SignIn";
 import { Chat } from "./views/Chat";
 import { Privacy } from "./views/Privacy";
 import { Pulse } from "./views/Pulse";
+import { QuickChat } from "./views/QuickChat";
 import { TasksMemory } from "./views/TasksMemory";
 
 const VIEWS = [
@@ -36,12 +37,21 @@ function useView() {
   return [view, open] as const;
 }
 
+function isQuickChatMode(): boolean {
+  return (
+    location.hash === "#/quick-chat" ||
+    new URLSearchParams(location.search).get("mode") === "quick"
+  );
+}
+
 export function App() {
   const brand = useDaemonBrand();
   const { status, rejected, epoch } = useSession();
+  const quick = isQuickChatMode();
   return (
     <BrandContext value={brand}>
-      {status === "signed_in" && <Shell key={epoch} name={brand.display_name} />}
+      {status === "signed_in" &&
+        (quick ? <QuickChat key={epoch} /> : <Shell key={epoch} name={brand.display_name} />)}
       {status === "signed_out" && <SignIn rejected={rejected} />}
     </BrandContext>
   );

@@ -102,6 +102,8 @@ EOF
 replace_in_file "$ROOT_DIR/crates/daemon/Cargo.toml" "name = \"${OLD_DAEMON}\"" "name = \"${NEW_DAEMON}\""
 replace_in_file "$ROOT_DIR/apps/web/capacitor.config.ts" "appId: '${OLD_BUNDLE}'" "appId: '${NEW_BUNDLE}'"
 replace_in_file "$ROOT_DIR/apps/web/capacitor.config.ts" "appName: '${OLD_DISPLAY}'" "appName: '${NEW_DISPLAY}'"
+replace_in_file "$ROOT_DIR/apps/desktop-agent/tauri.conf.json" "\"productName\": \"${OLD_DISPLAY}\"" "\"productName\": \"${NEW_DISPLAY}\""
+replace_in_file "$ROOT_DIR/apps/desktop-agent/tauri.conf.json" "\"identifier\": \"${OLD_BUNDLE}\"" "\"identifier\": \"${NEW_BUNDLE}\""
 
 OLD_UNIT="$ROOT_DIR/deploy/systemd/${OLD_DAEMON}.service"
 NEW_UNIT="$ROOT_DIR/deploy/systemd/${NEW_DAEMON}.service"

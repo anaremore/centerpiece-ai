@@ -282,7 +282,7 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 29] = [
+const PRIVATE_ROUTES: [(Method, &str); 30] = [
     (Method::GET, "/api/v1/pulse"),
     (Method::GET, "/api/v1/models/local"),
     (Method::GET, "/api/v1/threads"),
@@ -312,6 +312,7 @@ const PRIVATE_ROUTES: [(Method, &str); 29] = [
     (Method::POST, "/api/v1/devices/x/revoke"),
     (Method::POST, "/api/v1/devices/revoke-all"),
     (Method::POST, "/api/v1/audio/memo"),
+    (Method::POST, "/api/v1/audio/transcribe"),
 ];
 
 #[tokio::test]
@@ -1064,6 +1065,16 @@ async fn raw_memo_status(
     declared_len: usize,
     body: &[u8],
 ) -> String {
+    raw_audio_status(daemon, "/api/v1/audio/memo", token, declared_len, body).await
+}
+
+async fn raw_audio_status(
+    daemon: &Daemon,
+    path: &str,
+    token: Option<&str>,
+    declared_len: usize,
+    body: &[u8],
+) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut socket = tokio::net::TcpStream::connect(daemon.addr)
@@ -1078,7 +1089,7 @@ async fn raw_memo_status(
         "transfer-encoding: chunked\r\n".to_owned()
     };
     let head = format!(
-        "POST /api/v1/audio/memo HTTP/1.1\r\nhost: {}\r\ncontent-type: audio/wav\r\n{auth}{length}\r\n",
+        "POST {path} HTTP/1.1\r\nhost: {}\r\ncontent-type: audio/wav\r\n{auth}{length}\r\n",
         daemon.addr
     );
     socket.write_all(head.as_bytes()).await.expect("send");
@@ -1247,16 +1258,111 @@ async fn voice_memos_are_bounded_and_typed() {
 #[tokio::test]
 async fn voice_memos_without_speech_to_text_are_unavailable() {
     let daemon = Daemon::start().await;
-    let response = send(
+    for path in ["/api/v1/audio/memo", "/api/v1/audio/transcribe"] {
+        let response = send(
+            daemon
+                .request(Method::POST, path)
+                .header("content-type", "audio/wav")
+                .body(wav_memo(1.0)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        let error: Value = response.json().await.expect("JSON");
+        assert_eq!(error["error"]["code"], "audio_unavailable", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn ephemeral_audio_transcribe_skips_raw_captures_and_audits_metadata_only() {
+    let daemon = Daemon::start_with_audio(MEMO_TRANSCRIPT).await;
+
+    // 1. Raw 16 kHz mono little-endian PCM16 (what desktop Push-to-Talk sends).
+    let pcm_frames = 16_000_usize; // 1.0 s
+    let mut pcm_le = Vec::with_capacity(pcm_frames * 2);
+    for i in 0..pcm_frames {
+        let sample = ((i as f32 * 0.08).sin() * 12_000.0) as i16;
+        pcm_le.extend_from_slice(&sample.to_le_bytes());
+    }
+    let result = body(
         daemon
-            .request(Method::POST, "/api/v1/audio/memo")
-            .header("content-type", "audio/wav")
-            .body(wav_memo(1.0)),
+            .request(Method::POST, "/api/v1/audio/transcribe")
+            .header(
+                "content-type",
+                "audio/l16; rate=16000; endianness=little-endian",
+            )
+            .body(pcm_le),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let error: Value = response.json().await.expect("JSON");
-    assert_eq!(error["error"]["code"], "audio_unavailable");
+    assert_eq!(result["duration_ms"], 1_000);
+    assert_eq!(result["segments"], 1);
+    assert!(result["text"]
+        .as_str()
+        .expect("text")
+        .contains("passport"));
+
+    // Must NOT persist anything to `raw_captures`.
+    let captures = daemon
+        .store
+        .list_raw_captures(&RawCaptureFilter::default())
+        .await
+        .expect("captures");
+    assert!(
+        captures.is_empty(),
+        "ephemeral transcribe must not write raw_captures"
+    );
+
+    // Must write a metadata-only `audio_transcribe` audit event (never transcript text).
+    let events = daemon
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    let transcribe_events: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "audio_transcribe")
+        .collect();
+    assert_eq!(transcribe_events.len(), 1);
+    let event = transcribe_events[0];
+    assert_eq!(event.actor, "local-user");
+    assert_eq!(event.outcome, "transcribed");
+    assert!(event.domains.contains(&DomainTag::Audio));
+    assert!(
+        !event.detail_json.contains("passport"),
+        "{}",
+        event.detail_json
+    );
+    let detail: Value = serde_json::from_str(&event.detail_json).expect("detail");
+    assert_eq!(detail["duration_ms"], 1_000);
+    assert_eq!(detail["segments"], 1);
+
+    // Enforces the same 2 MiB body cap and media-type checks as `/audio/memo`.
+    let status = raw_audio_status(
+        &daemon,
+        "/api/v1/audio/transcribe",
+        Some(TOKEN),
+        MAX_AUDIO_MEMO_BYTES + 1,
+        &[],
+    )
+    .await;
+    assert_eq!(status, "413");
+    let status = raw_audio_status(
+        &daemon,
+        "/api/v1/audio/transcribe",
+        Some(TOKEN),
+        0,
+        &vec![0; MAX_AUDIO_MEMO_BYTES + 1024],
+    )
+    .await;
+    assert_eq!(status, "413");
+
+    let response = send(
+        daemon
+            .request(Method::POST, "/api/v1/audio/transcribe")
+            .header("content-type", "application/json")
+            .body(wav_memo(0.5)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
 
 /// Content type and body of each request a [`MockStt`] received.

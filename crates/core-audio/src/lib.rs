@@ -55,9 +55,10 @@ pub use memo::{
     MAX_AUDIO_MEMO_BYTES, MAX_DECODED_DURATION_SECS, MAX_DECODED_SAMPLES,
 };
 pub use pipeline::{
-    normalized_token_containment, normalized_token_jaccard, AudioPipeline, AudioPipelineConfig,
-    AudioSource, DedupDecision, IngestStats, OverlapDedupConfig, OverlapDeduplicator,
-    StagedUtterance, UtteranceInput, MAX_CAPTURE_TTL_DAYS, MAX_DEDUP_WINDOW_SECS,
+    normalized_token_containment, normalized_token_jaccard, transcribe_memo_ephemeral,
+    AudioPipeline, AudioPipelineConfig, AudioSource, DedupDecision, EphemeralTranscriptSummary,
+    IngestStats, OverlapDedupConfig, OverlapDeduplicator, StagedUtterance, UtteranceInput,
+    MAX_CAPTURE_TTL_DAYS, MAX_DEDUP_WINDOW_SECS,
 };
 pub use segmenter::{AudioSegment, PauseCutSegmenter, SegmentCutReason, SegmenterConfig};
 pub use tidy::tidy_transcript;
