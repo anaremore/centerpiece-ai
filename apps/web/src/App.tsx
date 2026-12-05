@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { api, type SetupStatus } from "./api";
+import { passkeysAvailable } from "./apiHardening";
 import { BrandContext, useDaemonBrand } from "./brand";
 import { Button, ErrorNote } from "./components/ui";
 import { OPEN_SETUP_EVENT } from "./hooks";
@@ -22,6 +23,10 @@ import { QuickChat } from "./views/QuickChat";
 import { SetupWizard } from "./views/Setup";
 import { TasksMemory } from "./views/TasksMemory";
 
+// Only on the lock screen of `localhost` with WebAuthn; everyone else never downloads it.
+const PasskeySignIn = lazy(() =>
+  import("./PasskeySignIn").then((module) => ({ default: module.PasskeySignIn })),
+);
 // Only the remote web app ever shows it; loopback users never download it.
 const Pair = lazy(() => import("./views/Pair").then((module) => ({ default: module.Pair })));
 
@@ -72,7 +77,18 @@ export function App() {
         <>
           {status === "signed_in" &&
             (quick ? <QuickChat key={epoch} /> : <Shell key={epoch} name={brand.display_name} />)}
-          {status === "signed_out" && <SignIn rejected={rejected} />}
+          {status === "signed_out" && (
+            <SignIn
+              rejected={rejected}
+              extra={
+                passkeysAvailable() && (
+                  <Suspense fallback={null}>
+                    <PasskeySignIn />
+                  </Suspense>
+                )
+              }
+            />
+          )}
         </>
       )}
       {/* A paired device is signed in by its E2EE session; the loopback cookie plays no part. */}

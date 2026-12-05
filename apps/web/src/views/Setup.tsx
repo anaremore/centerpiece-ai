@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Check, Download, RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   api,
   type CaldavPreset,
@@ -17,7 +17,12 @@ import {
 import { useBrand } from "../brand";
 import { Badge, Button, ErrorNote, Input } from "../components/ui";
 import { useAction, useResource } from "../hooks";
+import { useRemote } from "../relay/remote";
 import { QrCard } from "./Privacy";
+
+const GooglePhotosImport = lazy(() =>
+  import("./GooglePhotosImport").then((m) => ({ default: m.GooglePhotosImport })),
+);
 
 const STEPS = ["Models & Voice", "Privacy", "Connect", "Pair phone"] as const;
 /** As many CLI profiles as one failover takes (`MAX_CLI_PROFILES`). */
@@ -646,6 +651,8 @@ const GOOGLE_SCOPES: { id: GoogleScope; label: string }[] = [
 /** Google with the user's own Desktop OAuth client: read-only, revocable, scopes one by one. */
 function GoogleCard() {
   const status = useResource(api.googleStatus);
+  // The Photos Picker routes exist on this machine only.
+  const remote = useRemote();
   const [clientJson, setClientJson] = useState("");
   const [scopes, setScopes] = useState<GoogleScope[]>(["gmail_readonly", "calendar_readonly"]);
   const [consentUrl, setConsentUrl] = useState<string>();
@@ -717,6 +724,11 @@ function GoogleCard() {
               Disconnect
             </Button>
           </div>
+          {connected && account.scopes.includes("photos_picker") && remote.mode === "local" && (
+            <Suspense fallback={null}>
+              <GooglePhotosImport slug={account.slug} />
+            </Suspense>
+          )}
         </div>
       ) : (
         <form
