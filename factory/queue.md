@@ -5,16 +5,29 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now
+## Active Now (`v0.3.10` Live E2EE Verification & Thin Controls for `#13d` / `#10b`)
 
-- **Queue Clear — All `v0.3.x` & `v0.4` Prereq Issues Merged on Green `main`!** Awaiting Owner priority for the next wave (e.g., `v0.4` Capacitor Mobile Companion, thin `apps/web` controls for Photos Picker / Passkeys / Forget-Recent, or live dogfood polish).
+### Issue #14a — Real E2EE Browser-to-Daemon E2E Verification & Voice Memo over Relay (`apps/web/src/relay`, `apps/web/src/api.ts`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#14b`)
+- **Scope:**
+  - Route `apps/web` voice memo upload (`POST /api/v1/audio/memo`) through `#10a`'s `RelayRpcTransport` in remote mode (closing the one deferred item from `#10a`).
+  - Add an automated end-to-end integration test that launches real `relayd` + `centerpieced` + compiled `core-e2ee-wasm` + `RelayRpcTransport` in Node, executing QR pairing, encrypted multiplexed RPC (`GET /api/v1/pulse`, `POST /api/v1/privacy/forget-recent`, `POST /api/v1/audio/memo`), reconnect, and revocation drop live.
+
+### Issue #14b — Thin `apps/web` Controls for Google Photos Picker, `localhost` Passkeys & Panic Forget (`apps/web`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#14a`)
+- **Scope:**
+  - 1-click **"Import from Google Photos"** session + poll + import flow in Setup when Google Photos scope is connected (opening validated `picker_uri` in a new tab).
+  - **`localhost` Passkey** (Windows Hello / Touch ID / YubiKey) enroll/list/delete in Privacy & Devices + Passkey sign-in button when locked on `localhost` (hidden in remote mode).
+  - **1-tap `Forget last 15m / 1h`** panic button (works both locally and over E2EE remote) and device rename / `role` (`companion | voice_satellite`) editor in Privacy & Devices.
+  - Keep main JS bundle `< 120 KiB` gzipped, zero hardcoded `"Centerpiece"`, zero `dangerouslySetInnerHTML`.
 
 ---
 
 ## Up Next
 
-- **`v0.4` Mobile Companion (Capacitor iOS/Android):** Native Keychain/Keystore `DeviceKeyStore`, HealthKit/Health Connect, Share Sheet, Action-Button Opus voice notes, Android Notification Ingest (all backend & WASM E2EE prereqs `#10a` + `#10b` are now live on `main`).
-- **Thin `apps/web` Controls for `#13d` & `#10b` (Optional):** One-click "Import from Google Photos" picker button in Setup, `localhost` Passkey enroll/sign-in button, and 1-tap `Forget last 15m / 1h` panic button in Privacy & Devices.
+- **`v0.4` Mobile Companion (Capacitor iOS/Android):** Native Keychain/Keystore `DeviceKeyStore`, HealthKit/Health Connect, Share Sheet, Action-Button Opus voice notes, Android Notification Ingest (all backend & WASM E2EE prereqs `#10a` + `#10b` are live on `main`).
 
 ---
 
