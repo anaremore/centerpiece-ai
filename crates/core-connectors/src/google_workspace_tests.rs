@@ -624,7 +624,7 @@ async fn google_cursors_are_namespaced_and_bound_to_their_service() {
         .into_iter()
         .map(|s| google_cursor_slug(ACCOUNT, s))
         .collect();
-    assert_eq!(slugs.len(), 4);
+    assert_eq!(slugs.len(), GoogleService::ALL.len());
     assert!(slugs.iter().all(|s| s.starts_with("google:acct:")));
 }
 

@@ -638,6 +638,9 @@ const GOOGLE_SCOPES: { id: GoogleScope; label: string }[] = [
   { id: "calendar_readonly", label: "Calendar" },
   { id: "tasks_readonly", label: "Tasks" },
   { id: "contacts_readonly", label: "Contacts" },
+  // Opt-in (Issue #13d): Pixel Watch / Fitbit data, and photos the user picks one session at a time.
+  { id: "health_readonly", label: "Health" },
+  { id: "photos_picker", label: "Photos" },
 ];
 
 /** Google with the user's own Desktop OAuth client: read-only, revocable, scopes one by one. */

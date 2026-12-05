@@ -15,6 +15,7 @@ use crate::ingest::{
     compute_dedup_key, deterministic_uuid, IngestBatch, IngestItem, IngestRecord, IngestSink,
     IngestSourceConfig, IngestStats, IngestStore, DEFAULT_MAX_PAYLOAD_BYTES,
 };
+use crate::takeout::{parse_takeout_json, MAX_TAKEOUT_JSON_BYTES};
 use crate::webhook::parse_flexible_timestamp;
 
 /// Default debounce window for event-driven filesystem notifications (500 ms).
@@ -839,7 +840,7 @@ fn process_file_entry(
         return;
     }
 
-    // 3. Only parse supported extensions (.md, .txt, .csv).
+    // 3. Only parse supported extensions (.md, .txt, .csv, and Google Takeout .json).
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -847,25 +848,37 @@ fn process_file_entry(
     let Some(ext) = ext else {
         return;
     };
-    if !matches!(ext.as_str(), "md" | "txt" | "csv") {
+    if !matches!(ext.as_str(), "md" | "txt" | "csv" | "json") {
         return;
     }
+    // Any `.json` may sit in a folder (settings, exports): one too large to be a Takeout sidecar
+    // or Keep note is skipped quietly, never read and never an error.
+    let max_bytes = if ext == "json" {
+        if target_meta.len() > MAX_TAKEOUT_JSON_BYTES {
+            return;
+        }
+        config.max_file_bytes.min(MAX_TAKEOUT_JSON_BYTES)
+    } else {
+        config.max_file_bytes
+    };
 
     // 4. Hard per-file size cap checked on metadata AND enforced via `File::take(max + 1)`.
-    if target_meta.len() > config.max_file_bytes {
+    if target_meta.len() > max_bytes {
         stats.errors.push(
             ConnectorError::FileTooLarge {
                 path: path.to_path_buf(),
                 size: target_meta.len(),
-                max_bytes: config.max_file_bytes,
+                max_bytes,
             }
             .to_string(),
         );
         return;
     }
 
-    let bytes = match read_file_bounded(&canonical_path, config.max_file_bytes) {
+    let bytes = match read_file_bounded(&canonical_path, max_bytes) {
         Ok(b) => b,
+        // A `.json` that grew past the cap while being read is skipped like an oversized one.
+        Err(ConnectorError::FileTooLarge { .. }) if ext == "json" => return,
         Err(err) => {
             stats.errors.push(err.to_string());
             return;
@@ -938,6 +951,14 @@ fn process_file_entry(
                     .push(format!("non-UTF-8 CSV file '{rel_str}': {err}"));
             }
         },
+        // Takeout sidecars and Keep notes; any other JSON is ignored without an error.
+        "json" => {
+            if let Some(item) =
+                parse_takeout_json(&config.source.slug, &rel_str, &bytes, domain, trust, now)
+            {
+                push_item_chunked(item, chunk, tx);
+            }
+        }
         _ => {}
     }
 }
