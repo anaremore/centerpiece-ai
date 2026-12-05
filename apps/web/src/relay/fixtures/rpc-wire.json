@@ -1,0 +1,31 @@
+{
+  "comment": "Shared by crates/core-api/src/rpc.rs (wire_fixture_matches_the_web_client) and apps/web/src/relay/wire.test.ts. Changing a byte here means changing the frozen wire format.",
+  "max_chunk_len": 49152,
+  "frames": [
+    { "kind": "body", "id": 16909060, "payload": "7879", "encoded": "02010203047879" },
+    { "kind": "head", "id": 0, "payload": "", "encoded": "0100000000" },
+    { "kind": "end", "id": 0, "payload": "", "encoded": "0300000000" },
+    { "kind": "reset", "id": 0, "payload": "", "encoded": "0400000000" },
+    { "kind": "end", "id": 4294967295, "payload": "", "encoded": "03ffffffff" },
+    { "kind": "head", "id": 7, "payload": "7b7d", "encoded": "01000000077b7d" }
+  ],
+  "malformed": ["", "01000000", "0000000000", "0500000000", "030000000000", "040000000000", "ff00000000"],
+  "request_heads": [
+    {
+      "method": "GET",
+      "path": "/api/v1/tasks?limit=5",
+      "json": "{\"method\":\"GET\",\"path\":\"/api/v1/tasks?limit=5\"}"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/audio/memo",
+      "content_type": "audio/wav",
+      "audio_source": "meeting_feed",
+      "json": "{\"method\":\"POST\",\"path\":\"/api/v1/audio/memo\",\"content_type\":\"audio/wav\",\"audio_source\":\"meeting_feed\"}"
+    }
+  ],
+  "response_heads": [
+    { "status": 200, "content_type": "text/event-stream", "json": "{\"status\":200,\"content_type\":\"text/event-stream\"}" },
+    { "status": 403, "content_type": null, "json": "{\"status\":403,\"content_type\":null}" }
+  ]
+}

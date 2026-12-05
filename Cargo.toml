@@ -3,6 +3,7 @@ resolver = "2"
 # Workspace crates are added incrementally per factory/queue.md.
 members = [
     "crates/core-e2ee",
+    "crates/core-e2ee-wasm",
     "crates/relayd",
     "crates/core-types",
     "crates/core-store",
