@@ -420,6 +420,87 @@ describe("RelayRpcTransport connection loss and revocation", () => {
   });
 });
 
+describe("RelayRpcTransport never leaves a request hanging (review finding B2)", () => {
+  /** 16 requests in flight and one waiting for a slot. */
+  async function saturated() {
+    const harness = setup();
+    const active = Array.from({ length: MAX_CONCURRENT_REQUESTS }, (_, i) =>
+      harness.transport.request(get(`/api/v1/r${i}`)),
+    );
+    const queued = harness.transport.request(get("/api/v1/queued"));
+    for (const request of [...active, queued]) request.catch(() => {});
+    await settle();
+    assert.equal(harness.last().heads().length, MAX_CONCURRENT_REQUESTS);
+    return { ...harness, active, queued };
+  }
+
+  it("fails a queued request when the connection is torn down (path A)", async () => {
+    const { last, active, queued } = await saturated();
+    const daemon = last();
+    daemon.socket.deliverText();
+    await rejectsWith(queued, "protocol");
+    for (const request of active) await rejectsWith(request, "protocol");
+    assert.ok(!daemon.heads().some((head) => head.path === "/api/v1/queued"), "nothing sent on the dead connection");
+  });
+
+  it("fails a queued request when the relay cuts the connection", async () => {
+    const { last, queued } = await saturated();
+    last().socket.drop();
+    await rejectsWith(queued, "connection_lost");
+  });
+
+  it("fails a queued request when the daemon closes its side", async () => {
+    const { last, queued } = await saturated();
+    last().close();
+    await rejectsWith(queued, "connection_lost");
+  });
+
+  it("fails a queued request when the transport is closed", async () => {
+    const { transport, queued } = await saturated();
+    transport.close();
+    await rejectsWith(queued, "connection_lost");
+  });
+
+  it("moves a request to a new connection if its connection ends in the same tick (path B)", async () => {
+    const { transport, daemons, last } = setup();
+    const first = transport.request(get("/api/v1/a"));
+    await settle();
+    last().respond(1, 200, "");
+    await first;
+    const pending = transport.request(get("/api/v1/b"));
+    // Before `request` resumes from waiting for the connection.
+    daemons[0]!.socket.deliverText();
+    await settle();
+    assert.equal(daemons.length, 2);
+    assert.deepEqual(daemons[1]!.heads().map((head) => head.path), ["/api/v1/b"]);
+    last().respond(1, 200, "moved");
+    assert.equal(await text((await pending).body), "moved");
+  });
+
+  it("refuses a request whose transport is closed in the same tick", async () => {
+    const { transport, last } = setup();
+    const first = transport.request(get("/api/v1/a"));
+    await settle();
+    last().respond(1, 200, "");
+    await first;
+    const pending = transport.request(get("/api/v1/b"));
+    transport.close();
+    await rejectsWith(pending, "closed");
+  });
+
+  it("settles a request whose first write finds the connection already gone", async () => {
+    const { transport, last } = setup();
+    const first = transport.request(get("/api/v1/a"));
+    await settle();
+    const daemon = last();
+    daemon.respond(1, 200, "");
+    await first;
+    // The socket refuses to send without having told anyone it closed.
+    daemon.socket.closed = true;
+    await rejectsWith(transport.request(get("/api/v1/b")), "connection_lost");
+  });
+});
+
 describe("RelayRpcTransport hourly rooms", () => {
   it("moves an idle connection to a new handshake when the hour changes", async () => {
     let now = T0;

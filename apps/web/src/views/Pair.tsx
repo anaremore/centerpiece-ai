@@ -11,7 +11,7 @@ import { RelayUrlError, isValidRelayUrl } from "../relay/relayUrl";
 const CODE = /^[0-9]{4}-[0-9]{6}$/;
 
 /** Taken once, when this chunk first loads; the address bar no longer has it. */
-const scanned = takePairUrl();
+let scanned = takePairUrl();
 
 function describe(error: unknown): string {
   if (error instanceof PairingError || error instanceof RelayError) {
@@ -58,7 +58,9 @@ export function Pair({ problem }: { problem: string | null }) {
 
   function pairScanned() {
     const url = qr;
-    // One attempt per scan: a QR offer is single-use anyway.
+    // One attempt per scan: a QR offer is single-use anyway. Cleared at module level too, so a
+    // remounted view does not offer the spent link again.
+    scanned = null;
     setQr(null);
     if (url) void run(async () => pairWithQr(await loadE2ee(), url, browserSocketFactory));
   }
@@ -91,7 +93,13 @@ export function Pair({ problem }: { problem: string | null }) {
             <Button look="primary" disabled={busy} onClick={pairScanned}>
               Pair this device
             </Button>
-            <Button disabled={busy} onClick={() => setQr(null)}>
+            <Button
+              disabled={busy}
+              onClick={() => {
+                scanned = null;
+                setQr(null);
+              }}
+            >
               Use a typed code instead
             </Button>
           </div>

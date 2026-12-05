@@ -4,6 +4,9 @@
 //! times arrive as JavaScript numbers, byte strings as `Uint8Array`, and errors leave as `Error`s whose
 //! message is a stable code from [`client::WrapError::code`], never data.
 //!
+//! No exported method takes `self` by value. wasm-bindgen would turn it into one that detaches the
+//! JavaScript object, whose `free()` then throws; one-shot objects track their use inside instead.
+//!
 //! Secrets stay inside the wasm instance wherever the protocol allows it. Two have to cross: the
 //! exported device record, which the key store encrypts at once, and nothing else. Every wrapper wipes
 //! its keys when JavaScript calls `free()` on it, and `importDevice` wipes the array it was given.
@@ -46,17 +49,18 @@ impl QrPairing {
     }
 
     #[wasm_bindgen(getter, js_name = relayUrl)]
-    pub fn relay_url(&self) -> String {
-        self.0.relay_url().to_owned()
+    pub fn relay_url(&self) -> Result<String, JsError> {
+        self.0.relay_url().map(str::to_owned).map_err(js)
     }
 
     #[wasm_bindgen(getter)]
-    pub fn room(&self) -> String {
-        self.0.room()
+    pub fn room(&self) -> Result<String, JsError> {
+        self.0.room().map_err(js)
     }
 
-    /// Consumes the pairing and starts its handshake.
-    pub fn start(self, now_secs: f64) -> Result<Handshake, JsError> {
+    /// Spends the pairing and starts its handshake. The object stays valid (and must still be
+    /// freed); a second `start` fails with `invalid_state`.
+    pub fn start(&mut self, now_secs: f64) -> Result<Handshake, JsError> {
         self.0
             .start(now(now_secs)?, &mut OsRng)
             .map(Handshake)

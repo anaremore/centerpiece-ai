@@ -10,7 +10,7 @@
  * such a failure.
  */
 
-import type { E2eeSession } from "./e2ee.ts";
+import { type E2eeSession, release } from "./e2ee.ts";
 import {
   type Kind,
   KIND_BODY,
@@ -153,9 +153,15 @@ class Live {
     return this.streams.size === 0 && this.waiting.length === 0;
   }
 
+  /** Frees a slot. A dead or draining connection hands it to nobody: its waiters fail instead. */
   release() {
     this.inUse -= 1;
-    this.waiting.shift()?.grant();
+    if (!this.dead && !this.draining) this.waiting.shift()?.grant();
+  }
+
+  /** Fails every request still waiting for a slot. */
+  failWaiting(error: unknown) {
+    for (const waiter of this.waiting.splice(0)) waiter.fail(error);
   }
 }
 
@@ -219,11 +225,19 @@ export class RelayRpcTransport {
 
     for (;;) {
       const live = await this.#connection(signal);
+      // The connection may have ended while this request waited for it. Nothing was sent yet, so
+      // it is safe to go on with a new one.
+      if (live.dead || live.draining) continue;
       await this.#acquire(live, signal);
+      if (live.dead || live.draining) {
+        live.release();
+        continue;
+      }
       if (live.lastId >= MAX_REQUEST_ID) {
         // Request ids must increase; a new connection starts them over.
-        live.release();
         live.draining = true;
+        live.release();
+        live.failWaiting(new RelayError("connection_lost"));
         if (live.idle) this.#closeGracefully(live);
         continue;
       }
@@ -265,11 +279,14 @@ export class RelayRpcTransport {
       signal?.addEventListener("abort", onAbort, { once: true });
 
       const body = request.body ?? new Uint8Array();
-      if (!this.#write(live, KIND_HEAD, id, head)) return;
-      for (let at = 0; at < body.length; at += MAX_CHUNK_LEN) {
-        if (!this.#write(live, KIND_BODY, id, body.subarray(at, at + MAX_CHUNK_LEN))) return;
+      let sent = this.#write(live, KIND_HEAD, id, head);
+      for (let at = 0; sent && at < body.length; at += MAX_CHUNK_LEN) {
+        sent = this.#write(live, KIND_BODY, id, body.subarray(at, at + MAX_CHUNK_LEN));
       }
-      this.#write(live, KIND_END, id);
+      if (sent) sent = this.#write(live, KIND_END, id);
+      // A failed write normally tears the connection down and fails this request with it; this
+      // makes sure the promise settles even if the connection had already ended.
+      if (!sent && !done) this.#fail(stream, "connection_lost");
     });
   }
 
@@ -341,7 +358,7 @@ export class RelayRpcTransport {
     try {
       const connection = await this.#connect(new AbortController().signal);
       if (this.#state !== "open") {
-        connection.session.free();
+        release(connection.session);
         connection.socket.close();
         throw new RelayError(this.#state === "closed" ? "closed" : "rejected");
       }
@@ -387,6 +404,7 @@ export class RelayRpcTransport {
       // The daemon has finished sending (it is shutting down). Nothing more will come for the
       // requests still open, so they fail, and the next request reconnects.
       live.draining = true;
+      live.failWaiting(new RelayError("connection_lost"));
       for (const stream of [...live.streams.values()]) this.#fail(stream, "connection_lost");
       this.#closeGracefully(live);
       return;
@@ -482,8 +500,10 @@ export class RelayRpcTransport {
     } catch {
       // Nothing to do.
     }
-    live.session.free();
+    release(live.session);
+    // Waiters first: failing a stream frees a slot, which must not go to a waiter on this
+    // connection (`release` refuses anyway once it is dead).
+    live.failWaiting(new RelayError(code));
     for (const stream of [...live.streams.values()]) this.#fail(stream, code);
-    for (const waiter of live.waiting.splice(0)) waiter.fail(new RelayError(code));
   }
 }

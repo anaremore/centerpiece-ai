@@ -255,3 +255,111 @@ describe("pairing", () => {
     );
   });
 });
+
+/** Models a wasm-bindgen object: `free()` throws once it was freed or consumed by a by-value call. */
+class WasmObject {
+  consumed = false;
+  freed = false;
+  free() {
+    if (this.consumed || this.freed) throw new Error("null pointer passed to rust");
+    this.freed = true;
+  }
+}
+
+describe("pairing cleanup (review findings B1, S2, S3)", () => {
+  function consumingModule(handshake: Handshake, objects: WasmObject[], startThrows = false): E2eeModule {
+    return {
+      parseQr: () => {
+        const object = Object.assign(new WasmObject(), {
+          relayUrl: "wss://relay.example",
+          room: ROOM_A,
+          start: () => {
+            object.consumed = true;
+            if (startThrows) throw new Error("pairing_expired");
+            return handshake;
+          },
+        });
+        objects.push(object);
+        return object;
+      },
+      parsePin: () => {
+        const object = Object.assign(new WasmObject(), {
+          rooms: () => [ROOM_A],
+          start: () => {
+            object.consumed = true;
+            if (startThrows) throw new Error("invalid_time");
+            return handshake;
+          },
+        });
+        objects.push(object);
+        return object;
+      },
+      importDevice: () => {
+        throw new Error("unused");
+      },
+    };
+  }
+
+  it("a QR pairing survives a free() that throws because start() consumed the object", async () => {
+    const device = fakeDevice(new FakeHandshake());
+    const socket = daemonSocket();
+    const { factory } = sockets({ [ROOM_A]: socket });
+    const objects: WasmObject[] = [];
+    const paired = await pairWithQr(consumingModule(new FakeHandshake(device), objects), "https://app.example/pair#x", factory, NOW);
+    assert.equal(paired.device, device);
+    assert.equal(socket.closed, false, "the live session is handed over, not discarded");
+    assert.equal(objects.length, 1);
+  });
+
+  it("a PIN pairing survives the same", async () => {
+    const device = fakeDevice(new FakeHandshake());
+    const socket = daemonSocket();
+    const { factory } = sockets({ [ROOM_A]: socket });
+    const paired = await pairWithPin(consumingModule(new FakeHandshake(device), []), "wss://relay.example", "4821-739204", factory, NOW);
+    assert.equal(paired.device, device);
+    assert.equal(socket.closed, false);
+  });
+
+  for (const mode of ["QR", "PIN"] as const) {
+    it(`closes the socket and reports the real error when a ${mode} start fails (S2)`, async () => {
+      const socket = daemonSocket();
+      const { factory } = sockets({ [ROOM_A]: socket });
+      const e2ee = consumingModule(new FakeHandshake(), [], true);
+      const pairing =
+        mode === "QR"
+          ? pairWithQr(e2ee, "https://app.example/pair#x", factory, NOW)
+          : pairWithPin(e2ee, "wss://relay.example", "4821-739204", factory, NOW);
+      await assert.rejects(pairing, (error: unknown) => error instanceof Error && error.message !== "null pointer passed to rust");
+      assert.ok(socket.closed, "socket not leaked");
+    });
+  }
+
+  for (const [what, after] of [
+    ["the socket closes", (socket: FakeSocket) => socket.drop()],
+    ["a text message arrives", (socket: FakeSocket) => socket.deliverText()],
+  ] as const) {
+    it(`does not hand over a connection when ${what} right after the accept (S3)`, async () => {
+      const socket = new FakeSocket();
+      const sessions: FakeSession[] = [];
+      const handshake = new FakeHandshake();
+      const finish = handshake.finish.bind(handshake);
+      handshake.finish = (message) => {
+        const session = finish(message);
+        sessions.push(session);
+        return session;
+      };
+      socket.onSend = (frame) => {
+        if (frame[0] === 1) queueMicrotask(() => socket.deliver(new Uint8Array([2])));
+        if (frame[0] === 3) {
+          queueMicrotask(() => {
+            socket.deliver(new Uint8Array([4]));
+            after(socket);
+          });
+        }
+      };
+      await assert.rejects(runHandshake(socket, handshake, NOW), RelayError);
+      assert.ok(socket.closed);
+      assert.ok(sessions[0]?.freed, "the session's keys are wiped");
+    });
+  }
+});

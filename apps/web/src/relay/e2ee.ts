@@ -43,7 +43,7 @@ export interface PairedDevice {
 export interface QrPairing {
   readonly relayUrl: string;
   readonly room: string;
-  /** Consumes the pairing. */
+  /** Spends the pairing; a second call throws. The object must still be freed. */
   start(nowSecs: number): Handshake;
   free(): void;
 }
@@ -60,6 +60,19 @@ export interface E2eeModule {
   parsePin(code: string): PinPairing;
   /** Wipes `record`. */
   importDevice(record: Uint8Array): PairedDevice;
+}
+
+/**
+ * Frees a WASM object (wiping its keys) without ever throwing. wasm-bindgen's `free()` throws on an
+ * object that was already freed or consumed by a by-value call, and cleanup must not replace a
+ * result or a more useful error with that.
+ */
+export function release(object: { free(): void } | null | undefined) {
+  try {
+    object?.free();
+  } catch {
+    // Already freed or consumed: its keys are gone either way.
+  }
 }
 
 /** Errors from the module carry a `snake_case` code and never data. */

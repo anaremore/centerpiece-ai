@@ -148,7 +148,8 @@ function isWrappingKey(value: unknown): value is CryptoKey {
   return (
     key.type === "secret" &&
     key.extractable === false &&
-    (key.algorithm as { name?: string })?.name === "AES-GCM"
+    (key.algorithm as Partial<AesKeyAlgorithm>)?.name === "AES-GCM" &&
+    (key.algorithm as Partial<AesKeyAlgorithm>)?.length === 256
   );
 }
 

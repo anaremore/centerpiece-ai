@@ -6,7 +6,7 @@
  * socket that fails to open means "not here", and the next room is tried.
  */
 
-import { type E2eeModule, type E2eeSession, type Handshake, type PairedDevice, isRejection } from "./e2ee.ts";
+import { type E2eeModule, type E2eeSession, type Handshake, type PairedDevice, isRejection, release } from "./e2ee.ts";
 import { clientRoomUrl, normalizeRelayUrl } from "./relayUrl.ts";
 import { type Connect, type Connection, RelayError, type RelaySocket, type SocketHandlers } from "./transport.ts";
 
@@ -162,11 +162,12 @@ export async function runHandshake(
     socket.send(handshake.respond(await next()));
     const session = handshake.finish(await next(), now());
     // Session frames that arrive from here on wait for the transport. A daemon sends nothing between
-    // its accept and the first answer, so anything already queued is a broken peer.
+    // its accept and the first answer, so anything already queued is a broken peer, and a socket
+    // that already ended or broke the rules is no connection to hand over.
     socket.listen(null);
-    if (queue.length > 0) {
-      session.free();
-      throw new RelayError("protocol");
+    if (queue.length > 0 || ended) {
+      release(session);
+      throw new RelayError(queue.length > 0 ? "protocol" : "unreachable");
     }
     return session;
   } catch (error) {
@@ -199,7 +200,7 @@ export function reconnector(options: {
     try {
       return { socket: opened.socket, session: await runHandshake(opened.socket, handshake, now) };
     } finally {
-      handshake.free();
+      release(handshake);
     }
   };
 }
@@ -220,6 +221,16 @@ export class PairingError extends Error {
   }
 }
 
+/** Starts a handshake on an open socket, closing the socket if starting fails. */
+function startOrClose(socket: RelaySocket, start: () => Handshake): Handshake {
+  try {
+    return start();
+  } catch (error) {
+    socket.close();
+    throw error;
+  }
+}
+
 /** Completes a pairing handshake on `socket`. Anything short of a paired device closes it. */
 async function handshakeToPairing(
   socket: RelaySocket,
@@ -231,13 +242,13 @@ async function handshakeToPairing(
     const session = await runHandshake(socket, handshake, now);
     const device = handshake.takePaired();
     if (!device) {
-      session.free();
+      release(session);
       socket.close();
       throw new PairingError("protocol", "The daemon did not complete the pairing.");
     }
     return { connection: { socket, session }, device, relayUrl };
   } finally {
-    handshake.free();
+    release(handshake);
   }
 }
 
@@ -259,9 +270,12 @@ export async function pairWithQr(
         "The daemon is not waiting for this code any more. Show a new QR code and try again.",
       );
     }
-    return await handshakeToPairing(opened.socket, pairing.start(now()), relayUrl, now);
+    const start = () => pairing.start(now());
+    return await handshakeToPairing(opened.socket, startOrClose(opened.socket, start), relayUrl, now);
   } finally {
-    pairing.free();
+    // Never lets a failing `free` (wasm-bindgen's throws on an object a by-value call consumed)
+    // discard a finished pairing.
+    release(pairing);
   }
 }
 
@@ -284,8 +298,9 @@ export async function pairWithPin(
         "No daemon is waiting for this code at this relay. Check both and try again.",
       );
     }
-    return await handshakeToPairing(opened.socket, pairing.start(opened.room, now()), relay, now);
+    const start = () => pairing.start(opened.room, now());
+    return await handshakeToPairing(opened.socket, startOrClose(opened.socket, start), relay, now);
   } finally {
-    pairing.free();
+    release(pairing);
   }
 }

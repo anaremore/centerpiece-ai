@@ -102,32 +102,46 @@ fn pick_room(room: &str, rooms: [RoomId; 2]) -> Result<RoomId> {
     }
 }
 
-/// A scanned `/pair#relay=…` URL, validated by [`QrInvite::parse`].
+/// A scanned `/pair#relay=…` URL, validated by [`QrInvite::parse`]. Good for one
+/// [`start`](Self::start).
+///
+/// Nothing here takes `self` by value: wasm-bindgen turns such a method into one that invalidates the
+/// JavaScript object, after which its `free()` throws. One-shot use is tracked inside instead.
 pub struct QrPairing {
-    invite: QrInvite,
+    invite: Option<QrInvite>,
 }
 
 impl QrPairing {
     pub fn parse(url: &str, now: u64) -> Result<Self> {
         Ok(Self {
-            invite: QrInvite::parse(url, now)?,
+            invite: Some(QrInvite::parse(url, now)?),
         })
     }
 
-    pub fn relay_url(&self) -> &str {
-        self.invite.relay_url()
+    fn invite(&self) -> Result<&QrInvite> {
+        self.invite.as_ref().ok_or(WrapError::InvalidState)
+    }
+
+    pub fn relay_url(&self) -> Result<&str> {
+        Ok(self.invite()?.relay_url())
     }
 
     /// The room to join at the relay. Whoever knows it can occupy it, so it is not logged.
-    pub fn room(&self) -> String {
-        self.invite.room().to_string()
+    pub fn room(&self) -> Result<String> {
+        Ok(self.invite()?.room().to_string())
     }
 
-    /// Generates a fresh device identity and the first handshake message.
-    pub fn start(self, now: u64, rng: &mut (impl CryptoRng + RngCore)) -> Result<Handshake> {
+    /// Generates a fresh device identity and the first handshake message. Spends the pairing,
+    /// whatever the outcome; the psk is wiped with it.
+    pub fn start(&mut self, now: u64, rng: &mut (impl CryptoRng + RngCore)) -> Result<Handshake> {
+        let invite = self.invite.take().ok_or(WrapError::InvalidState)?;
         let identity = Identity::generate(rng);
-        let (state, hello) = ClientHandshake::pair_qr(&self.invite, now, rng)?;
+        let (state, hello) = ClientHandshake::pair_qr(&invite, now, rng)?;
         Ok(Handshake::new(identity, state, hello, true))
+    }
+
+    pub fn is_spent(&self) -> bool {
+        self.invite.is_none()
     }
 }
 
@@ -584,6 +598,26 @@ mod tests {
         assert!(pairing.is_spent(), "even a refused start spends the PIN");
     }
 
+    /// Review finding B1: `start` must not consume the object (wasm-bindgen would then make `free()`
+    /// throw), but a pairing is still good for one start only.
+    #[test]
+    fn a_qr_pairing_starts_once_and_stays_freeable() {
+        let mut daemon = Daemon::new(30);
+        let (_, url) = daemon.qr();
+        let mut pairing = QrPairing::parse(&url, NOW).unwrap();
+        assert_eq!(pairing.relay_url().unwrap(), "wss://relay.example");
+        assert_eq!(pairing.room().unwrap().len(), 43);
+        pairing.start(NOW, &mut rng(31)).unwrap();
+        assert!(pairing.is_spent());
+        assert_eq!(
+            pairing.start(NOW, &mut rng(32)).unwrap_err(),
+            WrapError::InvalidState
+        );
+        assert_eq!(pairing.room().unwrap_err(), WrapError::InvalidState);
+        assert_eq!(pairing.relay_url().unwrap_err(), WrapError::InvalidState);
+        drop(pairing);
+    }
+
     #[test]
     fn handshake_calls_out_of_order_fail_and_end_it() {
         let mut daemon = Daemon::new(12);
@@ -691,8 +725,8 @@ mod tests {
     fn secrets_stay_out_of_debug_output_and_error_codes() {
         let mut daemon = Daemon::new(23);
         let (offer, url) = daemon.qr();
-        let pairing = QrPairing::parse(&url, NOW).unwrap();
-        let room = pairing.room();
+        let mut pairing = QrPairing::parse(&url, NOW).unwrap();
+        let room = pairing.room().unwrap();
         let psk = url.split("psk=").nth(1).unwrap()[..43].to_owned();
         let mut pin = PinPairing::parse("4821-739204").unwrap();
         let pin_debug = format!("{pin:?}");

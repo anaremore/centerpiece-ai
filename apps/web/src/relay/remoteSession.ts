@@ -6,7 +6,7 @@
 import { setApiTransport } from "../api";
 import { relayApiTransport } from "./apiAdapter.ts";
 import { browserSocketFactory, type Paired, reconnector } from "./connector.ts";
-import { type PairedDevice, loadE2ee } from "./e2ee.ts";
+import { type PairedDevice, loadE2ee, release } from "./e2ee.ts";
 import { type DeviceKeyStore, KeyStoreError, WebCryptoIndexedDbKeyStore, indexedDbBackend } from "./keyStore.ts";
 import { setRemoteState } from "./remote.ts";
 import { type Connection, RelayRpcTransport } from "./transport.ts";
@@ -26,7 +26,7 @@ let active: { device: PairedDevice; rpc: RelayRpcTransport } | null = null;
 function stop() {
   if (!active) return;
   active.rpc.close();
-  active.device.free();
+  release(active.device);
   active = null;
 }
 
@@ -77,9 +77,9 @@ export async function completePairing(paired: Paired) {
     await keyStore().clear();
     await keyStore().save({ relayUrl: paired.relayUrl, record, pairedAt: Date.now() });
   } catch (error) {
-    paired.connection.session.free();
+    release(paired.connection.session);
     paired.connection.socket.close();
-    paired.device.free();
+    release(paired.device);
     throw error;
   } finally {
     record.fill(0);

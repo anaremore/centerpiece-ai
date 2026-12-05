@@ -130,6 +130,16 @@ describe("WebCryptoIndexedDbKeyStore", () => {
     assert.equal((backend.map.get("wrapping_key") as CryptoKey).extractable, false);
   });
 
+  it("ignores a planted 128-bit key and replaces it (review note N1)", async () => {
+    const backend = new MapBackend();
+    const planted = await crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt", "decrypt"]);
+    backend.map.set("wrapping_key", planted);
+    await new WebCryptoIndexedDbKeyStore({ backend }).save(pairing());
+    const key = backend.map.get("wrapping_key") as CryptoKey;
+    assert.notEqual(key, planted);
+    assert.equal((key.algorithm as AesKeyAlgorithm).length, 256);
+  });
+
   it("clear() removes both the pairing and the key", async () => {
     const backend = new MapBackend();
     const store = new WebCryptoIndexedDbKeyStore({ backend });
