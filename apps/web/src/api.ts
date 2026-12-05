@@ -498,7 +498,7 @@ export interface SetupStatus {
   simplefin_connected?: boolean;
 }
 
-export type ConnectorKind = "imap" | "caldav" | "simplefin" | "jmap";
+export type ConnectorKind = "imap" | "caldav" | "simplefin" | "jmap" | "google";
 export type ImapPreset = "gmail" | "icloud" | "custom";
 export type CaldavPreset = "google_ics" | "icloud_ics" | "custom";
 
@@ -510,6 +510,12 @@ export interface ConfiguredConnector {
   origin: "config" | "vault";
   preset: string | null;
   running: boolean;
+  /** Live sync health (Issue #24); left out by older daemons. */
+  syncing?: boolean;
+  last_attempt_at?: string | null;
+  last_synced_at?: string | null;
+  /** A fixed, plain-English reason for the last failed sync; never upstream text. */
+  last_error?: string | null;
 }
 
 export interface ConnectorStatus {
@@ -1126,6 +1132,9 @@ export const api = {
       ...(replace ? { replace: true } : {}),
     }),
   connectorStatus: () => json<ConnectorStatus>("GET", "/connectors/status"),
+  /** Wakes the connector (or every poller of a Google account) now. `429` within 15 s of the last. */
+  syncConnector: (slug: string) =>
+    json<{ triggered: boolean }>("POST", `/connectors/${encodeURIComponent(slug)}/sync`),
   /** Tests the mailbox, stores it encrypted and starts syncing at once. */
   addMail: (preset: ImapPreset, username: string, password: string, replace = false, slug?: string) =>
     json<ConnectorAdded>("POST", "/connectors/imap", {

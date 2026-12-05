@@ -21,8 +21,8 @@ use anyhow::{ensure, Context};
 use clap::{Args, Parser, Subcommand};
 use core_api::{
     AccessPolicy, AppState, AudioFactory, AudioMemoService, DetectedVoice, DeviceService,
-    DiscoveryTargets, HttpsSimplefinClaimer, LiveConnectorTester, PairingConfig, RelayClient,
-    SetupOptions, TtsService, VoiceCandidates, VoiceSource,
+    DiscoveryTargets, HttpsSimplefinClaimer, LiveConnectorTester, LiveSource, PairingConfig,
+    RelayClient, SetupOptions, TtsService, VoiceCandidates, VoiceSource,
 };
 use core_audio::{AudioPipelineConfig, LocalHttpAsrEngine, LocalHttpTtsEngine};
 use core_connectors::{IngestSink, WebhookIngestEngine};
@@ -576,12 +576,12 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
 
     let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
     let mut webhooks = WebhookIngestEngine::new(Arc::clone(&sink));
-    let integrations = std::mem::take(&mut config.integrations);
+    let mut integrations = std::mem::take(&mut config.integrations);
     // Zone 1 knows what the OS is connected to, coarsely (Issue #12d). Vault connectors add their
     // domains live, as they start and stop (Issue #13a).
     router.set_os_topology(integrations.topology());
     let config_connectors = integrations.configured_connectors();
-    for source in integrations.webhooks {
+    for source in std::mem::take(&mut integrations.webhooks) {
         webhooks.register_source(source)?;
     }
 
@@ -700,15 +700,19 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         .await
         .context("cannot read the connected Google accounts")?;
 
+    // The pull connectors of `config.toml` run under the same supervisor, so that every source
+    // reports its live sync state and can be synced now (Issue #24). They keep their own periods.
+    start_config_pull_connectors(&state, &mut integrations)?;
+
     let background = Background::spawn(
         &state,
         sink,
         integrations.drop_folders,
         PullPollers {
-            caldav: integrations.caldav,
-            simplefin: integrations.simplefin,
-            jmap: integrations.jmap,
-            imap: integrations.imap,
+            caldav: Vec::new(),
+            simplefin: Vec::new(),
+            jmap: Vec::new(),
+            imap: Vec::new(),
         },
         integrations.mcp_servers,
         &config.periods(),
@@ -754,6 +758,45 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     }
     drop(relay);
     store.checkpoint_wal().await?;
+    Ok(())
+}
+
+/// Starts the enabled `config.toml` pull connectors (CalDAV, SimpleFIN, JMAP, IMAP) under the
+/// connector supervisor, each with its configured period. One that cannot start stops the daemon,
+/// as before. Moves the configurations out of `integrations`.
+fn start_config_pull_connectors(
+    state: &AppState,
+    integrations: &mut integrations::Integrations,
+) -> anyhow::Result<()> {
+    fn run<T>(
+        state: &AppState,
+        pulls: Vec<integrations::ScheduledPull<T>>,
+        enabled: impl Fn(&T) -> bool,
+        live: impl Fn(T) -> LiveSource,
+    ) -> anyhow::Result<()> {
+        for pull in pulls.into_iter().filter(|pull| enabled(&pull.config)) {
+            let source = live(pull.config);
+            let slug = source.slug().to_owned();
+            state
+                .connectors()
+                .start_every(source, Duration::from_secs(pull.poll_secs))
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "cannot start the pull connector {slug} ({})",
+                        core_api::poll_error_kind(&err)
+                    )
+                })?;
+        }
+        Ok(())
+    }
+    let caldav = std::mem::take(&mut integrations.caldav);
+    run(state, caldav, |c| c.source.enabled, LiveSource::Caldav)?;
+    let simplefin = std::mem::take(&mut integrations.simplefin);
+    run(state, simplefin, |c| c.source.enabled, LiveSource::Simplefin)?;
+    let jmap = std::mem::take(&mut integrations.jmap);
+    run(state, jmap, |c| c.source.enabled, LiveSource::Jmap)?;
+    let imap = std::mem::take(&mut integrations.imap);
+    run(state, imap, |c| c.source.enabled, LiveSource::Imap)?;
     Ok(())
 }
 

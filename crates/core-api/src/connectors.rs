@@ -18,13 +18,19 @@
 //! It also runs the Google Workspace pollers of connected Google accounts (Issue #13c), one per
 //! granted service, keyed by their namespaced cursor slug `google:<account>:<service>`.
 //!
+//! It runs the pull connectors of `config.toml` too, so that every poller reports the same live
+//! sync health (Issue #24): whether it is syncing now, when it last tried and succeeded, and a
+//! fixed plain-English reason for its last failure ([`sync_error_message`]), never the error's
+//! own text. `POST /connectors/:slug/sync` wakes a poller from its sleep at once, at most once per
+//! [`SYNC_NOW_COOLDOWN`].
+//!
 //! The mutating routes are for the browser on this machine only: none of them is part of the API
 //! that paired devices reach through the relay.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex as StdMutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -34,17 +40,23 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use chrono::{DateTime, Utc};
 use core_connectors::{
     CaldavConfig, CaldavPoller, ConnectorError, GoogleService, GoogleWorkspacePoller,
     GoogleWorkspaceSource, ImapAuth, ImapConfig, ImapPoller, IngestSink, IngestSourceConfig,
-    IngestStats, SimplefinConfig, SimplefinPoller, DEFAULT_IMAPS_PORT,
+    IngestStats, JmapSessionConfig, JmapSessionPoller, SimplefinConfig, SimplefinPoller,
+    DEFAULT_IMAPS_PORT,
 };
 use core_router::ModelRouter;
 use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult, SyncCursorStore};
 use core_types::{DomainTag, OsTopology, TrustTaint};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::{watch, Notify},
+    task::JoinHandle,
+    time::timeout,
+};
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
@@ -67,6 +79,10 @@ pub const GOOGLE_TASKS_POLL_PERIOD: Duration = Duration::from_secs(900);
 pub const GOOGLE_CONTACTS_POLL_PERIOD: Duration = Duration::from_secs(3_600);
 /// Google Health (Issue #13d): watch data reaches Google in batches, so hourly is enough.
 pub const GOOGLE_HEALTH_POLL_PERIOD: Duration = Duration::from_secs(3_600);
+/// Least time between two manual syncs of one connector (Issue #24). More often answers `429`.
+pub const SYNC_NOW_COOLDOWN: Duration = Duration::from_secs(15);
+/// Longest `last_error` the status API reports.
+pub const MAX_SYNC_ERROR_LEN: usize = 160;
 /// How long running polls may take to stop at shutdown.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a connection test may take before the request gives up.
@@ -349,6 +365,8 @@ pub enum LiveSource {
     Imap(ImapConfig),
     Caldav(CaldavConfig),
     Simplefin(SimplefinConfig),
+    /// A JMAP mailbox, from `config.toml` only.
+    Jmap(JmapSessionConfig),
     /// `key` is the namespaced cursor slug `google:<account>:<service>`.
     Google {
         key: String,
@@ -372,6 +390,7 @@ impl LiveSource {
             Self::Imap(_) => ConnectorKind::Imap,
             Self::Caldav(_) => ConnectorKind::Caldav,
             Self::Simplefin(_) => ConnectorKind::Simplefin,
+            Self::Jmap(_) => ConnectorKind::Jmap,
             Self::Google { .. } => ConnectorKind::Google,
         }
     }
@@ -383,6 +402,7 @@ impl LiveSource {
             Self::Imap(config) => &config.source.slug,
             Self::Caldav(config) => &config.source.slug,
             Self::Simplefin(config) => &config.source.slug,
+            Self::Jmap(config) => &config.source.slug,
             Self::Google { key, .. } => key,
         }
     }
@@ -401,6 +421,7 @@ impl LiveSource {
             Self::Imap(_) => IMAP_POLL_PERIOD,
             Self::Caldav(_) => CALDAV_POLL_PERIOD,
             Self::Simplefin(_) => SIMPLEFIN_POLL_PERIOD,
+            Self::Jmap(_) => IMAP_POLL_PERIOD,
             Self::Google { source, .. } => match source.config.service {
                 GoogleService::Gmail => GMAIL_POLL_PERIOD,
                 GoogleService::Calendar => GOOGLE_CALENDAR_POLL_PERIOD,
@@ -416,6 +437,7 @@ impl LiveSource {
             Self::Imap(config) => config.validate(),
             Self::Caldav(config) => config.validate(),
             Self::Simplefin(config) => config.validate(),
+            Self::Jmap(config) => config.validate(),
             Self::Google { source, .. } => source.validate(),
         }
     }
@@ -425,6 +447,7 @@ impl LiveSource {
             Self::Imap(config) => LivePoller::Imap(ImapPoller::new(config, sink)?),
             Self::Caldav(config) => LivePoller::Caldav(CaldavPoller::new(config, sink)?),
             Self::Simplefin(config) => LivePoller::Simplefin(SimplefinPoller::new(config, sink)?),
+            Self::Jmap(config) => LivePoller::Jmap(JmapSessionPoller::new(config, sink)?),
             Self::Google { source, .. } => LivePoller::Google(Box::new((*source).poller(sink)?)),
         })
     }
@@ -553,6 +576,7 @@ enum LivePoller {
     Imap(ImapPoller<SqliteStore>),
     Caldav(CaldavPoller<SqliteStore>),
     Simplefin(SimplefinPoller<SqliteStore>),
+    Jmap(JmapSessionPoller<SqliteStore>),
     Google(Box<GoogleWorkspacePoller<SqliteStore>>),
 }
 
@@ -562,9 +586,42 @@ impl LivePoller {
             Self::Imap(poller) => poller.poll().await,
             Self::Caldav(poller) => poller.poll().await,
             Self::Simplefin(poller) => poller.poll().await,
+            Self::Jmap(poller) => poller.poll().await,
             Self::Google(poller) => poller.poll().await,
         }
     }
+}
+
+/// Live sync health of one running poller (Issue #24). Metadata only: `last_error` is always one
+/// of the fixed messages of [`sync_error_message`], never an error's own text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SyncHealth {
+    /// A poll runs now.
+    pub syncing: bool,
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    /// When a poll last finished without an error.
+    pub last_success_at: Option<DateTime<Utc>>,
+    /// Why the last poll failed; `None` once one succeeds.
+    pub last_error: Option<String>,
+}
+
+type SharedHealth = Arc<StdMutex<SyncHealth>>;
+
+fn update_health(health: &SharedHealth, change: impl FnOnce(&mut SyncHealth)) {
+    change(
+        &mut health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+}
+
+/// Why `POST /connectors/:slug/sync` did not wake a poller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncNowError {
+    /// No running connector has this slug (nor is it a connected Google account).
+    NotFound,
+    /// Synced by hand less than [`SYNC_NOW_COOLDOWN`] ago; try again after this long.
+    Cooldown(Duration),
 }
 
 struct Running {
@@ -573,6 +630,10 @@ struct Running {
     /// Dropping or setting it stops the poller.
     cancel: Option<watch::Sender<bool>>,
     task: Option<JoinHandle<()>>,
+    /// Shared with the poller, which updates it around each poll.
+    health: SharedHealth,
+    /// Wakes the poller from its sleep (`Sync now`).
+    wake: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -581,6 +642,8 @@ struct Inner {
     /// time before the daemon enables polling).
     sink: Option<Arc<IngestSink<SqliteStore>>>,
     running: BTreeMap<String, Running>,
+    /// When each slug (or Google account) was last synced by hand, for the cooldown.
+    manual: HashMap<String, Instant>,
     closed: bool,
 }
 
@@ -622,19 +685,35 @@ impl ConnectorSupervisor {
     /// Starts polling `source`, replacing a running poller of the same slug. Nothing changes if
     /// the source is not valid.
     pub fn start(&self, source: LiveSource) -> Result<(), ConnectorError> {
+        let period = source.period();
+        self.start_every(source, period)
+    }
+
+    /// [`Self::start`] with its own poll period (`config.toml` sources set theirs).
+    pub fn start_every(&self, source: LiveSource, period: Duration) -> Result<(), ConnectorError> {
         let kind = source.kind();
         let domain = source.domain();
         let slug = source.slug().to_owned();
-        let period = source.period();
         let mut inner = self.inner();
         if inner.closed {
             return Ok(());
         }
+        let health = SharedHealth::default();
+        let wake = Arc::new(Notify::new());
         let (cancel, task) = match inner.sink.clone() {
             Some(sink) => {
                 let poller = source.poller(sink)?;
                 let (cancel, cancelled) = watch::channel(false);
-                let task = tokio::spawn(poll_loop(cancelled, slug.clone(), period, poller));
+                let task = tokio::spawn(poll_loop(
+                    PollLoop {
+                        cancel: cancelled,
+                        slug: slug.clone(),
+                        period,
+                        health: Arc::clone(&health),
+                        wake: Arc::clone(&wake),
+                    },
+                    poller,
+                ));
                 (Some(cancel), Some(task))
             }
             None => {
@@ -642,10 +721,15 @@ impl ConnectorSupervisor {
                 (None, None)
             }
         };
-        if let Some(old) = inner
-            .running
-            .insert(slug.clone(), Running { kind, domain, cancel, task })
-        {
+        let running = Running {
+            kind,
+            domain,
+            cancel,
+            task,
+            health,
+            wake,
+        };
+        if let Some(old) = inner.running.insert(slug.clone(), running) {
             stop_running(old);
         }
         self.refresh_topology(&inner);
@@ -656,6 +740,7 @@ impl ConnectorSupervisor {
     /// Stops the poller of `slug`, if one runs. Returns whether one did.
     pub fn stop(&self, slug: &str) -> bool {
         let mut inner = self.inner();
+        inner.manual.remove(slug);
         let stopped = inner.running.remove(slug).map(stop_running).is_some();
         self.refresh_topology(&inner);
         stopped
@@ -694,6 +779,7 @@ impl ConnectorSupervisor {
     pub fn stop_google(&self, account: &str) -> Vec<String> {
         let prefix = google_prefix(account);
         let mut inner = self.inner();
+        inner.manual.remove(account);
         let keys: Vec<String> = inner
             .running
             .keys()
@@ -747,6 +833,53 @@ impl ConnectorSupervisor {
             .is_some_and(|task| !task.is_finished())
     }
 
+    /// Live sync health of every running connector, by supervisor key.
+    #[must_use]
+    pub fn health(&self) -> BTreeMap<String, SyncHealth> {
+        self.inner()
+            .running
+            .iter()
+            .map(|(slug, running)| {
+                let health = running
+                    .health
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                (slug.clone(), health)
+            })
+            .collect()
+    }
+
+    /// Wakes the poller of `slug` from its sleep at once (`Sync now`), or every poller of the
+    /// Google account `slug`. A poll in flight is not interrupted: the next one starts right after
+    /// it. At most once per [`SYNC_NOW_COOLDOWN`] per slug. Returns how many pollers were woken.
+    pub fn sync_now(&self, slug: &str) -> Result<usize, SyncNowError> {
+        let mut inner = self.inner();
+        let prefix = google_prefix(slug);
+        let wakes: Vec<Arc<Notify>> = inner
+            .running
+            .iter()
+            .filter(|(key, _)| key.as_str() == slug || key.starts_with(&prefix))
+            .map(|(_, running)| Arc::clone(&running.wake))
+            .collect();
+        if wakes.is_empty() {
+            return Err(SyncNowError::NotFound);
+        }
+        let now = Instant::now();
+        if let Some(last) = inner.manual.get(slug) {
+            let since = now.saturating_duration_since(*last);
+            if since < SYNC_NOW_COOLDOWN {
+                return Err(SyncNowError::Cooldown(SYNC_NOW_COOLDOWN - since));
+            }
+        }
+        inner.manual.insert(slug.to_owned(), now);
+        for wake in &wakes {
+            // Stores a permit if the poller is mid-poll, so it polls again right after.
+            wake.notify_one();
+        }
+        Ok(wakes.len())
+    }
+
     /// Stops every poller, letting running polls end for a moment. Nothing starts afterwards.
     pub async fn shutdown(&self) {
         let tasks: Vec<JoinHandle<()>> = {
@@ -787,17 +920,38 @@ fn stop_running(mut running: Running) {
     drop(running.task.take());
 }
 
-async fn poll_loop(
-    mut cancel: watch::Receiver<bool>,
+struct PollLoop {
+    cancel: watch::Receiver<bool>,
     slug: String,
     period: Duration,
-    poller: LivePoller,
-) {
+    health: SharedHealth,
+    wake: Arc<Notify>,
+}
+
+async fn poll_loop(mut ctx: PollLoop, poller: LivePoller) {
+    let slug = ctx.slug.as_str();
     loop {
+        update_health(&ctx.health, |health| {
+            health.syncing = true;
+            health.last_attempt_at = Some(Utc::now());
+        });
         let outcome = tokio::select! {
             res = poller.poll() => res,
-            _ = cancel.wait_for(|stop| *stop) => return,
+            _ = ctx.cancel.wait_for(|stop| *stop) => {
+                update_health(&ctx.health, |health| health.syncing = false);
+                return;
+            }
         };
+        update_health(&ctx.health, |health| {
+            health.syncing = false;
+            match &outcome {
+                Ok(_) => {
+                    health.last_success_at = Some(Utc::now());
+                    health.last_error = None;
+                }
+                Err(err) => health.last_error = Some(sync_error_message(err)),
+            }
+        });
         match outcome {
             Ok(stats) if stats.items_ingested > 0 => info!(
                 source = %slug,
@@ -823,10 +977,73 @@ async fn poll_loop(
             }
         }
         tokio::select! {
-            _ = cancel.wait_for(|stop| *stop) => return,
-            () = tokio::time::sleep(period) => {}
+            _ = ctx.cancel.wait_for(|stop| *stop) => return,
+            () = tokio::time::sleep(ctx.period) => {}
+            // `Sync now` (Issue #24).
+            () = ctx.wake.notified() => {
+                debug!(source = %slug, "pull connector woken to sync now");
+            }
         }
     }
+}
+
+/// The 3-digit HTTP status in a connector's `Http` error text ("… returned HTTP 502"), if any.
+/// Only the digits are kept, never the text around them.
+fn http_status_of(message: &str) -> Option<u16> {
+    let at = message.find("HTTP ")? + "HTTP ".len();
+    let digits = message.get(at..at + 3)?;
+    let code: u16 = digits.parse().ok()?;
+    let after = message[at + 3..].chars().next();
+    ((100..=599).contains(&code) && !after.is_some_and(|c| c.is_ascii_digit())).then_some(code)
+}
+
+/// A plain-English, bounded reason for a failed poll, for `last_error` (Issue #24). Built only
+/// from fixed text and, at most, a parsed HTTP status code: never from the error's own text, so it
+/// cannot carry a token, password, credentialed URL, email address or remote body.
+#[must_use]
+pub fn sync_error_message(err: &ConnectorError) -> String {
+    const AUTH: &str = "Authentication failed \u{2014} reconnect this account";
+    let message = match err {
+        ConnectorError::Unauthorized => AUTH.to_owned(),
+        ConnectorError::ReauthRequired(_) => {
+            "Access expired or was revoked \u{2014} reconnect this account".to_owned()
+        }
+        ConnectorError::Timeout => "Could not reach provider (network timeout)".to_owned(),
+        ConnectorError::PayloadTooLarge { .. } | ConnectorError::FileTooLarge { .. } => {
+            "Provider sent more data than allowed \u{2014} skipped".to_owned()
+        }
+        ConnectorError::ParseError(_) => {
+            "Provider sent a response that could not be read".to_owned()
+        }
+        ConnectorError::Store(_) => "Could not save synced data on this machine".to_owned(),
+        ConnectorError::InvalidConfig(_)
+        | ConnectorError::UnknownSource(_)
+        | ConnectorError::SourceDisabled(_)
+        | ConnectorError::SymlinkEscape(_) => "Connector settings are not valid".to_owned(),
+        ConnectorError::Http(text) => match http_status_of(text) {
+            Some(401 | 403) => AUTH.to_owned(),
+            Some(429) => "Rate limited by provider \u{2014} will retry automatically".to_owned(),
+            Some(code) => format!("Provider returned HTTP {code}"),
+            None if text.contains("refused the token refresh") => AUTH.to_owned(),
+            None => "Could not reach provider".to_owned(),
+        },
+        // A refused sign-in is `Unauthorized`; the rest is connection trouble.
+        ConnectorError::Imap(_) => "Could not reach the mail server".to_owned(),
+        ConnectorError::Io(_) => "Could not reach provider".to_owned(),
+    };
+    bounded(message, MAX_SYNC_ERROR_LEN)
+}
+
+/// At most `max` bytes, cut at a character boundary.
+fn bounded(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }
 
 /// A coarse, content-free name for a poll error, for logs.
@@ -1274,8 +1491,99 @@ async fn stored_preset(state: &AppState, kind: ConnectorKind, key: &str) -> Stor
         .map_or_else(|| "unknown".to_owned(), |only| only.preset))
 }
 
-/// Every connector, from `config.toml` and from the vault, as metadata only: kind, slug, origin,
-/// preset and whether it is polled now. For `GET /connectors/status`.
+/// `POST /connectors/:slug/sync` (Issue #24): wakes the connector's poller (or every poller of the
+/// Google account `slug`) at once. `202` when woken, `404` for no running connector, `429` within
+/// [`SYNC_NOW_COOLDOWN`] of the last manual sync. For the browser on this machine only.
+pub async fn sync_now(
+    State(state): State<AppState>,
+    ApiPath(slug): ApiPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !valid_slug(&slug) {
+        return Err(ApiError::not_found("connector"));
+    }
+    match state.connectors.sync_now(&slug) {
+        Ok(pollers) => {
+            info!(%slug, pollers, "connector sync requested");
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({ "triggered": true, "slug": slug, "pollers": pollers })),
+            ))
+        }
+        Err(SyncNowError::NotFound) => Err(ApiError::not_found("connector")),
+        Err(SyncNowError::Cooldown(wait)) => Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!(
+                "This connector was synced moments ago. Try again in {} s.",
+                wait.as_secs().max(1)
+            ),
+        )),
+    }
+}
+
+/// `POST /connectors/google/sync`: [`sync_now`] for the account named `google` (the default
+/// name of the first Google account), whose path the static Google routes would otherwise take.
+pub async fn sync_now_google(state: State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    sync_now(state, ApiPath("google".to_owned())).await
+}
+
+/// Live sync facts of one connector: its poller's health merged with its sync cursor.
+#[derive(Default)]
+struct LiveFacts {
+    syncing: bool,
+    last_attempt_at: Option<DateTime<Utc>>,
+    last_synced_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+}
+
+impl LiveFacts {
+    fn of(health: Option<&SyncHealth>, cursor: Option<DateTime<Utc>>) -> Self {
+        let health = health.cloned().unwrap_or_default();
+        Self {
+            syncing: health.syncing,
+            last_attempt_at: health.last_attempt_at,
+            last_synced_at: health.last_success_at.max(cursor),
+            last_error: health.last_error,
+        }
+    }
+
+    /// Several Google services of one account as one: syncing if any is, the latest sync, and
+    /// the first failure, named by its service.
+    fn merge(&mut self, service: &str, other: Self) {
+        self.syncing |= other.syncing;
+        self.last_attempt_at = self.last_attempt_at.max(other.last_attempt_at);
+        self.last_synced_at = self.last_synced_at.max(other.last_synced_at);
+        if self.last_error.is_none() {
+            self.last_error = other
+                .last_error
+                .map(|error| bounded(format!("{service}: {error}"), MAX_SYNC_ERROR_LEN));
+        }
+    }
+
+    fn write(self, entry: &mut Value) {
+        entry["syncing"] = json!(self.syncing);
+        entry["last_attempt_at"] = json!(self.last_attempt_at);
+        entry["last_synced_at"] = json!(self.last_synced_at);
+        entry["last_error"] = json!(self.last_error);
+    }
+}
+
+/// Display name of a Google service key's last part (`gmail` -> `Gmail`).
+fn google_service_label(service: &str) -> &'static str {
+    match service {
+        "gmail" => "Gmail",
+        "calendar" => "Calendar",
+        "tasks" => "Tasks",
+        "contacts" => "Contacts",
+        "health" => "Health",
+        _ => "Google",
+    }
+}
+
+/// Every connector, from `config.toml` and from the vault, plus one entry per Google account
+/// with running pollers, as metadata only: kind, slug, origin, preset, whether it is polled now,
+/// and its live sync health (`syncing`, `last_attempt_at`, `last_synced_at`, `last_error`; Issue
+/// #24). For `GET /connectors/status`.
 pub(crate) async fn configured(state: &AppState) -> StoreResult<Vec<Value>> {
     let running: BTreeSet<String> = state
         .connectors
@@ -1283,18 +1591,29 @@ pub(crate) async fn configured(state: &AppState) -> StoreResult<Vec<Value>> {
         .into_iter()
         .map(|(_, slug)| slug)
         .collect();
+    let health = state.connectors.health();
+    let cursors: BTreeMap<String, DateTime<Utc>> = state
+        .store
+        .list_sync_cursor_statuses()
+        .await?
+        .into_iter()
+        .map(|status| (status.source_slug, status.last_synced_at))
+        .collect();
+    let facts = |slug: &str| LiveFacts::of(health.get(slug), cursors.get(slug).copied());
     let mut out: Vec<Value> = state
         .setup
         .config_connectors
         .iter()
         .map(|connector| {
-            json!({
+            let mut entry = json!({
                 "kind": connector.kind,
                 "slug": connector.slug,
                 "origin": "config",
                 "preset": Value::Null,
                 "running": true,
-            })
+            });
+            facts(&connector.slug).write(&mut entry);
+            entry
         })
         .collect();
     for key in state.store.list_secret_keys().await? {
@@ -1305,13 +1624,39 @@ pub(crate) async fn configured(state: &AppState) -> StoreResult<Vec<Value>> {
             continue;
         }
         let preset = stored_preset(state, kind, &key).await?;
-        out.push(json!({
+        let mut entry = json!({
             "kind": kind,
             "slug": slug,
             "origin": "vault",
             "preset": preset,
             "running": running.contains(slug),
-        }));
+        });
+        facts(slug).write(&mut entry);
+        out.push(entry);
+    }
+    let mut google: BTreeMap<&str, LiveFacts> = BTreeMap::new();
+    for key in &running {
+        let Some((account, service)) = key
+            .strip_prefix("google:")
+            .and_then(|rest| rest.split_once(':'))
+        else {
+            continue;
+        };
+        google
+            .entry(account)
+            .or_default()
+            .merge(google_service_label(service), facts(key));
+    }
+    for (account, live) in google {
+        let mut entry = json!({
+            "kind": ConnectorKind::Google,
+            "slug": account,
+            "origin": "vault",
+            "preset": "google",
+            "running": true,
+        });
+        live.write(&mut entry);
+        out.push(entry);
     }
     Ok(out)
 }
@@ -1459,6 +1804,8 @@ mod tests {
             LiveSource::Caldav(config) => config.public_only,
             LiveSource::Simplefin(config) => config.public_only,
             // Never loaded from connector vault keys.
+            LiveSource::Jmap(_) => false,
+            // Never loaded from connector vault keys.
             LiveSource::Google { .. } => false,
         }));
 
@@ -1571,6 +1918,258 @@ mod tests {
         // Nothing starts after shutdown.
         supervisor.start(feed()).expect("ignored");
         assert!(supervisor.running().is_empty());
+    }
+
+    /// Issue #24: `last_error` is fixed text (plus at most an HTTP status code), bounded, and
+    /// never echoes a token, password, credentialed URL, email address or remote body.
+    #[test]
+    fn sync_errors_are_plain_bounded_and_never_echo_secrets() {
+        let secrets = [
+            "SECRETTOKEN24",
+            "hunter2pass",
+            "me@example.com",
+            "https://user:pw@bridge.example/simplefin",
+            "<html>",
+            "ya29.OAUTHTOKEN",
+        ];
+        let body = "<html><body>me@example.com SECRETTOKEN24 hunter2pass ya29.OAUTHTOKEN</body></html>";
+        let cases = [
+            (ConnectorError::Unauthorized, "Authentication failed \u{2014} reconnect this account"),
+            (
+                ConnectorError::ReauthRequired("reauth_required"),
+                "Access expired or was revoked \u{2014} reconnect this account",
+            ),
+            (ConnectorError::Timeout, "Could not reach provider (network timeout)"),
+            (
+                ConnectorError::Http(format!(
+                    "SimpleFIN bridge returned HTTP 502 for https://user:pw@bridge.example/simplefin {body}"
+                )),
+                "Provider returned HTTP 502",
+            ),
+            (
+                ConnectorError::Http("Google Gmail answered HTTP 429 ya29.OAUTHTOKEN".to_owned()),
+                "Rate limited by provider \u{2014} will retry automatically",
+            ),
+            (
+                ConnectorError::Http("CalDAV endpoint returned HTTP 401".to_owned()),
+                "Authentication failed \u{2014} reconnect this account",
+            ),
+            (
+                ConnectorError::Http("Google refused the token refresh (invalid_grant)".to_owned()),
+                "Authentication failed \u{2014} reconnect this account",
+            ),
+            (
+                ConnectorError::Http(format!(
+                    "SimpleFIN GET /accounts failed: error sending request for https://user:pw@bridge.example/simplefin {body}"
+                )),
+                "Could not reach provider",
+            ),
+            (
+                ConnectorError::Http("returned HTTP 50211 SECRETTOKEN24".to_owned()),
+                "Could not reach provider",
+            ),
+            (
+                ConnectorError::Imap(format!("LOGIN failed for me@example.com with hunter2pass {body}")),
+                "Could not reach the mail server",
+            ),
+            (
+                ConnectorError::Imap(format!("TCP connect failed: imap.secret-host.example {body}")),
+                "Could not reach the mail server",
+            ),
+            (
+                ConnectorError::ParseError(body.to_owned()),
+                "Provider sent a response that could not be read",
+            ),
+            (
+                ConnectorError::InvalidConfig(
+                    "bad url https://user:pw@bridge.example/simplefin".to_owned(),
+                ),
+                "Connector settings are not valid",
+            ),
+        ];
+        for (err, expected) in cases {
+            let message = sync_error_message(&err);
+            assert_eq!(message, expected, "{err:?}");
+            assert!(message.len() <= MAX_SYNC_ERROR_LEN);
+            for secret in secrets {
+                assert!(!message.contains(secret), "{secret} in {message}");
+            }
+        }
+        assert_eq!(http_status_of("x HTTP 404"), Some(404));
+        assert_eq!(http_status_of("HTTP 99"), None);
+        assert_eq!(http_status_of("HTTP 9999"), None);
+        // Bounded at a character boundary.
+        let long = bounded("\u{e9}".repeat(200), MAX_SYNC_ERROR_LEN);
+        assert!(long.len() <= MAX_SYNC_ERROR_LEN && long.chars().all(|c| c == '\u{e9}'));
+    }
+
+    /// A loopback `.ics` feed for live poller tests: counts hits per path and answers `502` on
+    /// `/bad/...` paths while `failing` is set.
+    struct Feed {
+        base: String,
+        hits: Arc<StdMutex<BTreeMap<String, usize>>>,
+        failing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Feed {
+        async fn start() -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let hits: Arc<StdMutex<BTreeMap<String, usize>>> = Arc::default();
+            let failing = Arc::new(AtomicBool::new(true));
+            let (counter, fail) = (Arc::clone(&hits), Arc::clone(&failing));
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                let (counter, fail) = (Arc::clone(&counter), Arc::clone(&fail));
+                async move {
+                    *counter
+                        .lock()
+                        .expect("hits")
+                        .entry(uri.path().to_owned())
+                        .or_default() += 1;
+                    if uri.path().starts_with("/bad/") && fail.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            "<html>upstream SECRETTOKEN24 me@example.com</html>",
+                        )
+                            .into_response();
+                    }
+                    "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let base = format!("http://{}", listener.local_addr().expect("addr"));
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            Self { base, hits, failing }
+        }
+
+        fn source(&self, slug: &str, path: &str) -> LiveSource {
+            let url = format!("{}{path}", self.base);
+            LiveSource::Caldav(
+                CaldavConfig::new(source(slug, DomainTag::Calendar), url.as_str()).expect("cal"),
+            )
+        }
+
+        fn hits(&self, path: &str) -> usize {
+            self.hits.lock().expect("hits").get(path).copied().unwrap_or(0)
+        }
+
+        async fn wait_for(&self, path: &str, n: usize, within: Duration) -> bool {
+            timeout(within, async {
+                while self.hits(path) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+    }
+
+    pub(crate) fn polling_supervisor() -> (ConnectorSupervisor, Arc<SqliteStore>) {
+        use core_router::RouterConfig;
+        use core_store::StoreKey;
+        use core_types::PrivacyPolicy;
+
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([7; 32])).expect("store"));
+        let router = Arc::new(
+            ModelRouter::new(
+                RouterConfig::default(),
+                PrivacyPolicy::default(),
+                Arc::clone(&store) as _,
+                Arc::clone(&store) as _,
+            )
+            .expect("router"),
+        );
+        let supervisor = ConnectorSupervisor::new(router);
+        supervisor.enable_polling(Arc::new(IngestSink::new(Arc::clone(&store))));
+        (supervisor, store)
+    }
+
+    async fn wait_health(
+        supervisor: &ConnectorSupervisor,
+        slug: &str,
+        done: impl Fn(&SyncHealth) -> bool,
+    ) -> SyncHealth {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(health) = supervisor.health().get(slug).filter(|h| done(h)) {
+                    return health.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("health")
+    }
+
+    /// Issue #24: `Sync now` wakes a poller sleeping through an hour-long period at once, a
+    /// second click within the cooldown is refused, unknown slugs are not found, a failure records
+    /// a sanitized `last_error`, and the next success clears it.
+    #[tokio::test]
+    async fn sync_now_wakes_a_sleeping_poller_and_tracks_health() {
+        use std::sync::atomic::Ordering;
+
+        let feed = Feed::start().await;
+        let (supervisor, _store) = polling_supervisor();
+        let hour = Duration::from_secs(3_600);
+        supervisor
+            .start_every(feed.source("cal", "/good.ics"), hour)
+            .expect("start");
+        assert!(feed.wait_for("/good.ics", 1, Duration::from_secs(10)).await);
+        let first = wait_health(&supervisor, "cal", |h| h.last_success_at.is_some()).await;
+        assert!(!first.syncing && first.last_error.is_none() && first.last_attempt_at.is_some());
+
+        // The poller now sleeps for an hour; `Sync now` wakes it at once.
+        let asked = Instant::now();
+        assert_eq!(supervisor.sync_now("cal"), Ok(1));
+        assert!(
+            feed.wait_for("/good.ics", 2, Duration::from_millis(200)).await,
+            "not woken within 200 ms"
+        );
+        let woken = asked.elapsed();
+        assert!(woken < Duration::from_millis(200), "{woken:?}");
+        let second = wait_health(&supervisor, "cal", |h| {
+            h.last_success_at > first.last_success_at && !h.syncing
+        })
+        .await;
+        assert!(second.last_error.is_none());
+
+        // A second click within the cooldown is refused and wakes nothing.
+        match supervisor.sync_now("cal") {
+            Err(SyncNowError::Cooldown(wait)) => {
+                assert!(wait > Duration::ZERO && wait <= SYNC_NOW_COOLDOWN);
+            }
+            other => panic!("expected the cooldown, got {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(feed.hits("/good.ics"), 2);
+        assert_eq!(supervisor.sync_now("nope"), Err(SyncNowError::NotFound));
+
+        // A failing feed (its URL carries a capability token) records a plain reason only.
+        let bad = "/bad/private-SECRETTOKEN24/feed.ics";
+        supervisor.start_every(feed.source("bad", bad), hour).expect("bad");
+        let failed = wait_health(&supervisor, "bad", |h| h.last_error.is_some()).await;
+        let error = failed.last_error.clone().expect("error");
+        assert_eq!(error, "Provider returned HTTP 502");
+        assert!(failed.last_success_at.is_none() && !failed.syncing);
+        let status = serde_json::to_string(&supervisor.health()).expect("json");
+        for secret in ["SECRETTOKEN24", "me@example.com", "<html>", "127.0.0.1"] {
+            assert!(!status.contains(secret), "{secret} in {status}");
+        }
+
+        // Fixed upstream: the next manual sync succeeds and clears the error.
+        feed.failing.store(false, Ordering::SeqCst);
+        assert_eq!(supervisor.sync_now("bad"), Ok(1));
+        let fixed = wait_health(&supervisor, "bad", |h| h.last_success_at.is_some()).await;
+        assert_eq!(fixed.last_error, None);
+
+        // Stopping forgets the poller; it can no longer be synced.
+        assert!(supervisor.stop("cal"));
+        assert_eq!(supervisor.sync_now("cal"), Err(SyncNowError::NotFound));
+        timeout(Duration::from_secs(2), supervisor.shutdown())
+            .await
+            .expect("stopped");
     }
 
     #[test]

@@ -17,6 +17,7 @@ import {
 } from "../api";
 import { uniqueSlug } from "../accountSlug";
 import { useBrand } from "../brand";
+import { relativeAge } from "../components/cardModel";
 import { Badge, Button, ErrorNote, Input } from "../components/ui";
 import { useAction, useResource } from "../hooks";
 import { useRemote } from "../relay/remote";
@@ -703,18 +704,29 @@ const PRESET_NAMES: Record<string, string> = {
 function ConnectStep({ simplefinConnected }: { simplefinConnected: boolean }) {
   const status = useResource(api.connectorStatus);
   const configured = status.data?.configured ?? [];
-  const reload = () => void status.reload();
+  const reloadStatus = status.reload;
+  const reload = () => void reloadStatus();
+  // While a source syncs, look again now and then so "Syncing…" turns into the outcome.
+  const syncing = configured.some((c) => c.syncing);
+  useEffect(() => {
+    if (!syncing) return;
+    const timer = setInterval(() => void reloadStatus(), 4000);
+    return () => clearInterval(timer);
+  }, [syncing, reloadStatus]);
+  const simplefin = configured.filter((c) => c.kind === "simplefin");
   return (
     <>
       <h2 className="font-medium">Connect your data (optional)</h2>
       <p className="text-muted">
         Everything you connect is stored encrypted on this machine and synced read-only.
       </p>
-      <GoogleCard />
+      <GoogleCard connectors={configured.filter((c) => c.kind === "google")} reloadSync={reload} />
       <MailCard connectors={configured.filter((c) => c.kind === "imap" || c.kind === "jmap")} reload={reload} />
       <CalendarCard connectors={configured.filter((c) => c.kind === "caldav")} reload={reload} />
       <SimplefinCard
-        connected={simplefinConnected || configured.some((c) => c.kind === "simplefin")}
+        connected={simplefinConnected || simplefin.length > 0}
+        connectors={simplefin}
+        reload={reload}
       />
       <ErrorNote>{status.error}</ErrorNote>
     </>
@@ -789,7 +801,7 @@ const GOOGLE_STATUS_TEXT: Record<GoogleAccount["status"], string> = {
  * Issue #20: every connected account is listed with its own controls; more can be added, reusing
  * an existing account's client by default.
  */
-function GoogleCard() {
+function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSync: () => void }) {
   const status = useResource(api.googleStatus);
   // The Photos Picker routes exist on this machine only.
   const remote = useRemote();
@@ -894,6 +906,12 @@ function GoogleCard() {
                   </Button>
                 </div>
               </div>
+              {account.status === "active" && (
+                <SyncLine
+                  connector={props.connectors.find((c) => c.slug === account.slug)}
+                  onSynced={props.reloadSync}
+                />
+              )}
               {account.scopes.length > 0 && (
                 <p className="text-xs text-muted">
                   {account.scopes
@@ -977,6 +995,52 @@ function GoogleCard() {
   );
 }
 
+/**
+ * Issue #24: a connector's live sync state (`Synced 3m ago`, `Syncing…`, `Never synced yet`, or
+ * its plain-English last error in amber) and a `Sync now` button, which exists on this machine
+ * only. Renders nothing for daemons that do not report sync health.
+ */
+function SyncLine(props: { connector: ConfiguredConnector | undefined; onSynced: () => void }) {
+  const remote = useRemote();
+  const action = useAction();
+  const { connector } = props;
+  if (!connector || (connector.syncing === undefined && connector.last_synced_at === undefined)) {
+    return null;
+  }
+  const [text, tone] = connector.syncing
+    ? ["Syncing…", "text-muted"]
+    : connector.last_error
+      ? [connector.last_error, "text-ask"]
+      : connector.last_synced_at
+        ? [`Synced ${relativeAge(connector.last_synced_at)}`, "text-muted"]
+        : ["Never synced yet", "text-muted"];
+  const canSync = remote.mode === "local" && connector.running && !connector.syncing;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+      <p role="status" aria-live="polite" className={`min-w-0 ${tone}`}>
+        {text}
+      </p>
+      {canSync && (
+        <Button
+          look="ghost"
+          disabled={action.busy}
+          onClick={() =>
+            void action.run(async () => {
+              await api.syncConnector(connector.slug);
+              props.onSynced();
+              // The sync runs in the background; look again once it has likely finished.
+              window.setTimeout(props.onSynced, 2500);
+            })
+          }
+        >
+          <RefreshCw aria-hidden className="inline size-3" /> Sync now
+        </Button>
+      )}
+      {action.error && <p className="w-full text-danger">{action.error}</p>}
+    </div>
+  );
+}
+
 /** Connected state of a card: what is connected, and Replace / Disconnect for vault connectors. */
 function Connected(props: {
   connector: ConfiguredConnector;
@@ -986,28 +1050,33 @@ function Connected(props: {
   onDisconnect: () => void;
   /** Name the slug too, to tell several connectors of one provider apart. */
   showSlug?: boolean;
+  /** Reloads the sync status after `Sync now`. */
+  onSynced: () => void;
 }) {
   const { connector } = props;
   const preset = PRESET_NAMES[connector.preset ?? ""];
   const name = preset ? (props.showSlug ? `${preset} · ${connector.slug}` : preset) : connector.slug;
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <p role="status">
-        <Check aria-hidden className="inline size-4" />{" "}
-        {connector.origin === "config" ? `${connector.slug} (set in config.toml)` : `Connected: ${name}`}
-      </p>
-      {connector.origin === "vault" && (
-        <div className="flex gap-1">
-          {props.onReplace && (
-            <Button look="ghost" disabled={props.busy} onClick={props.onReplace}>
-              Replace
+    <div className="flex flex-col gap-1">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p role="status">
+          <Check aria-hidden className="inline size-4" />{" "}
+          {connector.origin === "config" ? `${connector.slug} (set in config.toml)` : `Connected: ${name}`}
+        </p>
+        {connector.origin === "vault" && (
+          <div className="flex gap-1">
+            {props.onReplace && (
+              <Button look="ghost" disabled={props.busy} onClick={props.onReplace}>
+                Replace
+              </Button>
+            )}
+            <Button look="ghost" disabled={props.busy} onClick={props.onDisconnect}>
+              Disconnect
             </Button>
-          )}
-          <Button look="ghost" disabled={props.busy} onClick={props.onDisconnect}>
-            Disconnect
-          </Button>
-        </div>
-      )}
+          </div>
+        )}
+      </div>
+      <SyncLine connector={connector} onSynced={props.onSynced} />
     </div>
   );
 }
@@ -1071,6 +1140,7 @@ function MailCard({ connectors, reload }: { connectors: ConfiguredConnector[]; r
               <Connected
                 connector={connector}
                 busy={action.busy}
+                onSynced={reload}
                 showSlug={connectors.length > 1}
                 onReplace={
                   connector.kind === "imap"
@@ -1192,6 +1262,7 @@ function CalendarCard({
         <Connected
           connector={shown}
           busy={action.busy}
+          onSynced={reload}
           onReplace={() => setEditing(true)}
           onDisconnect={() =>
             void action.run(async () => {
@@ -1248,12 +1319,21 @@ function CalendarCard({
   );
 }
 
-function SimplefinCard({ connected }: { connected: boolean }) {
+function SimplefinCard({
+  connected,
+  connectors,
+  reload,
+}: {
+  connected: boolean;
+  connectors: ConfiguredConnector[];
+  reload: () => void;
+}) {
   const [token, setToken] = useState("");
   const [stored, setStored] = useState<string>();
   const [replacing, setReplacing] = useState(false);
   const claim = useAction();
   const alreadyConnected = connected && !stored;
+  const showConnected = Boolean(stored) || (alreadyConnected && !replacing);
   return (
     <>
       <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
@@ -1263,7 +1343,7 @@ function SimplefinCard({ connected }: { connected: boolean }) {
             <Check aria-hidden className="inline size-4" /> Saved as “{stored}”. Syncing has
             started.
           </p>
-        ) : alreadyConnected && !replacing ? (
+        ) : showConnected ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p role="status">
               <Check aria-hidden className="inline size-4" /> Already connected via SimpleFIN.
@@ -1272,7 +1352,12 @@ function SimplefinCard({ connected }: { connected: boolean }) {
               Replace connection
             </Button>
           </div>
-        ) : (
+        ) : null}
+        {showConnected &&
+          connectors.map((connector) => (
+            <SyncLine key={connector.slug} connector={connector} onSynced={reload} />
+          ))}
+        {!showConnected && (
           <>
             <p className="text-muted">
               {replacing
@@ -1288,6 +1373,7 @@ function SimplefinCard({ connected }: { connected: boolean }) {
                   setToken("");
                   setReplacing(false);
                   setStored(result.slug);
+                  reload();
                 });
               }}
             >

@@ -88,7 +88,8 @@ pub use connectors::{
     connector_of_vault_key, connector_vault_key, load_vault_connectors, poll_error_kind,
     vault_simplefin_config, CaldavPreset, ConfiguredConnector, ConnectorKind, ConnectorSupervisor,
     ConnectorTestError, ConnectorTester, ImapPreset, LiveConnectorTester, LiveSource,
-    StoredCaldav, StoredImap, CALDAV_POLL_PERIOD, IMAP_POLL_PERIOD, SIMPLEFIN_POLL_PERIOD,
+    StoredCaldav, StoredImap, SyncHealth, SyncNowError, CALDAV_POLL_PERIOD, IMAP_POLL_PERIOD,
+    MAX_SYNC_ERROR_LEN, SIMPLEFIN_POLL_PERIOD, SYNC_NOW_COOLDOWN, sync_error_message,
 };
 pub use google_oauth::{start_google_accounts, GoogleOAuth};
 pub use simplefin_claim::{
@@ -579,6 +580,10 @@ pub fn app(state: AppState) -> Router {
         .route("/connectors/imap", post(connectors::add_imap))
         .route("/connectors/caldav", post(connectors::add_caldav))
         .route("/connectors/:kind/:slug", delete(connectors::delete))
+        // `Sync now` (Issue #24): `/connectors/<slug>/sync`, this machine only. The router's
+        // static `google` segment would shadow an account named `google`, hence its own route.
+        .route("/connectors/:kind/sync", post(connectors::sync_now))
+        .route("/connectors/google/sync", post(connectors::sync_now_google))
         // Google BYOC OAuth (Issue #13b): this machine only. The callback is outside, below.
         .route("/connectors/google/oauth/start", post(google_oauth::start))
         .route("/connectors/google/status", get(google_oauth::status))
@@ -755,6 +760,10 @@ mod tests {
             (Method::POST, "/api/v1/connectors/google/google/photos/session/abc/import"),
             // Spoken replies (Issue #11b) are for this machine only.
             (Method::POST, "/api/v1/audio/tts"),
+            // `Sync now` (Issue #24) too.
+            (Method::POST, "/api/v1/connectors/gmail/sync"),
+            (Method::POST, "/api/v1/connectors/google/sync"),
+            (Method::POST, "/api/v1/connectors/simplefin/sync"),
         ];
         let body = r#"{"preset":"gmail","username":"a@b.c","password":"p"}"#;
         let remote = remote_app(state().await);
@@ -789,6 +798,143 @@ mod tests {
             .insert(auth::RemoteDevice(uuid::Uuid::new_v4()));
         let response = remote.oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Issue #24: `POST /connectors/:slug/sync` wakes the poller (`202`), refuses a second click
+    /// within the cooldown (`429`), answers `404` for unknown or invalid slugs, is reachable for
+    /// the default `simplefin` and `google` slugs despite their static sibling routes, and
+    /// `GET /connectors/status` reports each connector's live sync health. Paired devices never
+    /// reach it (see `the_remote_api_cannot_change_connectors`).
+    #[tokio::test]
+    async fn sync_now_route_wakes_limits_and_reports_live_health() {
+        use std::sync::atomic::AtomicUsize;
+
+        use core_connectors::{CaldavConfig, IngestSourceConfig};
+        use core_store::SecretVaultStore;
+        use core_types::{DomainTag, TrustTaint};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let feed = Router::new().route(
+            "/feed.ics",
+            get(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { "BEGIN:VCALENDAR
+END:VCALENDAR
+" }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/feed.ics", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, feed).await });
+
+        let state = state().await;
+        state
+            .connectors()
+            .enable_polling(Arc::new(IngestSink::new(Arc::clone(&state.store))));
+        let calendar = |slug: &str| {
+            let source = IngestSourceConfig {
+                slug: slug.to_owned(),
+                display_name: slug.to_owned(),
+                domain: DomainTag::Calendar,
+                trust: TrustTaint::UntrustedExternal,
+                enabled: true,
+            };
+            LiveSource::Caldav(CaldavConfig::new(source, url.as_str()).expect("cal"))
+        };
+        let hour = std::time::Duration::from_secs(3_600);
+        for slug in ["cal", "simplefin"] {
+            state
+                .connectors()
+                .start_every(calendar(slug), hour)
+                .expect("start");
+        }
+        // Listed as a vault calendar, so that the status shows it.
+        state
+            .store
+            .put_secret("connector:caldav:cal", br#"{"preset":"custom"}"#)
+            .await
+            .expect("vault");
+        let wait_hits = |n: usize| {
+            let hits = Arc::clone(&hits);
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while hits.load(Ordering::SeqCst) < n {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            }
+        };
+        assert!(wait_hits(2).await, "both pollers ran once");
+
+        let local = app(state.clone());
+        let call = |method: Method, path: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(
+                    header::AUTHORIZATION,
+                    "Bearer 0123456789abcdef0123456789abcdef",
+                )
+                .body(Body::empty())
+                .expect("request");
+            let local = local.clone();
+            async move {
+                let response = local.oneshot(request).await.expect("response");
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .expect("body");
+                let json: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                (status, json)
+            }
+        };
+
+        let (status, body) = call(Method::POST, "/api/v1/connectors/cal/sync").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["triggered"], true);
+        assert!(
+            wait_hits(3).await,
+            "the sleeping poller was woken at once"
+        );
+        let (status, body) = call(Method::POST, "/api/v1/connectors/cal/sync").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body["error"]["code"], "rate_limited");
+        // The static `/connectors/simplefin/claim` route does not shadow the default slug.
+        let (status, body) = call(Method::POST, "/api/v1/connectors/simplefin/sync").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        for path in [
+            "/api/v1/connectors/google/sync",
+            "/api/v1/connectors/nope/sync",
+            "/api/v1/connectors/Bad%20Slug/sync",
+        ] {
+            let (status, body) = call(Method::POST, path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+            assert_eq!(body["error"]["message"], "connector not found", "{path}");
+        }
+
+        let (status, body) = call(Method::GET, "/api/v1/connectors/status").await;
+        assert_eq!(status, StatusCode::OK);
+        let cal = body["configured"]
+            .as_array()
+            .expect("configured")
+            .iter()
+            .find(|c| c["slug"] == "cal")
+            .cloned()
+            .expect("cal listed");
+        assert_eq!(cal["origin"], "vault");
+        assert_eq!(cal["running"], true);
+        assert!(cal["last_synced_at"].is_string(), "{cal}");
+        assert!(cal["last_error"].is_null(), "{cal}");
+        assert!(cal["syncing"].is_boolean(), "{cal}");
+        assert!(!body.to_string().contains("127.0.0.1"), "{body}");
+        state.connectors().shutdown().await;
     }
 
     /// SF2: a pull request that goes away before it is answered never leaves the download slot
