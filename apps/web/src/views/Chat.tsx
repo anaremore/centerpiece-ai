@@ -33,6 +33,7 @@ import {
 } from "../api";
 import { previewTopic } from "../classify";
 import { Markdown } from "../components/Markdown";
+import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Badge, Button, ErrorNote, Select, type Tone, toneText } from "../components/ui";
 import { message as errorMessage, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel } from "../labels";
@@ -93,6 +94,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       }
       return next;
     });
+  const profile = useProfileInline();
 
   // Stands for what is on screen. Anything that belongs to an earlier one is dropped on arrival.
   const shown = useRef(new AbortController());
@@ -156,6 +158,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       local_model: localModel || undefined,
     };
     setDraft("");
+    profile.setUpdate(undefined);
     // A choice like "Public" is about one message and must not cover the next one by accident.
     setOverride(undefined);
     setError(undefined);
@@ -186,6 +189,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       for await (const event of streamChat(request, signal)) {
         if (signal.aborted) return;
         switch (event.type) {
+          case "profile_updated":
+            profile.setUpdate(event.data);
+            break;
           case "start":
             setTurn((current) => current && { ...current, start: event.data });
             break;
@@ -235,6 +241,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     if (signal.aborted) return;
     setTurn(undefined);
     void threads.reload();
+    void profile.refresh();
     if (failure) {
       setError(failure);
       // Some refusals come before anything is stored. Then the text goes back for another try.
@@ -408,10 +415,27 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
               )}
             </>
           )}
+          {profile.update && (
+            <ProfileUpdatePill
+              update={profile.update}
+              busy={profile.busy}
+              onUndo={() => void profile.undo()}
+            />
+          )}
           {approvals.length > 0 && <ApprovalNotice approvals={approvals} onOpen={openApprovals} />}
           {memo && <MemoNote memo={memo} onClose={() => setMemo(undefined)} />}
           <ErrorNote>{error}</ErrorNote>
         </Transcript>
+
+        {profile.proposal && (
+          <ProposalStrip
+            proposal={profile.proposal}
+            busy={profile.busy}
+            onDecide={(decision) =>
+              profile.proposal && void profile.decide(profile.proposal.id, decision)
+            }
+          />
+        )}
 
         <Composer
           draft={draft}

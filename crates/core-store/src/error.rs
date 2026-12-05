@@ -17,6 +17,9 @@ pub enum StoreError {
     InvalidData(String),
     #[error("record not found: {0}")]
     NotFound(String),
+    /// A bounded collection is full (e.g. `MAX_ACTIVE_GOALS`); the caller can act on it.
+    #[error("limit reached: {0}")]
+    LimitReached(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;

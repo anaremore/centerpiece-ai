@@ -5,8 +5,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use core_types::{
     ApprovalStatus, AuditEvent, ChatMessage, ChatThread, DomainTag, HealthMetric, JobRun,
-    LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight, RawCapture,
-    ScheduledJob, TaskItem, TaskStatus, TrustTaint,
+    LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight,
+    ProfileProposal, ProfileRevision, ProposalDecision, ProposalDraft, RawCapture, ScheduledJob,
+    TaskItem, TaskStatus, TrustTaint, TrustedProposalSource, UserGoal, UserProfile,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -403,4 +404,119 @@ pub trait LocalSessionStore: Send + Sync {
     async fn revoke_all_local_sessions(&self, revoked_at: DateTime<Utc>) -> StoreResult<u64>;
     /// Newest first.
     async fn list_local_sessions(&self, include_revoked: bool) -> StoreResult<Vec<LocalSession>>;
+}
+
+/// Which goals [`ProfileStore::list_user_goals`] returns. Newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GoalFilter {
+    pub domain: Option<DomainTag>,
+    pub active_only: bool,
+}
+
+/// Which change [`ProfileStore::undo_last_profile_change`] may roll back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoScope {
+    /// Whatever the latest revision is (Pulse's "Undo last change").
+    Latest,
+    /// Only if the latest revision is this one (an inline `[Undo]` for a specific change).
+    Revision(Uuid),
+    /// Only if the latest revision was made at or after this instant ("undo that" in chat).
+    CreatedSince(DateTime<Utc>),
+}
+
+/// What an undo did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoOutcome {
+    /// The latest revision was rolled back.
+    Undone(ProfileRevision),
+    /// Nothing to undo: no revisions, or the latest is older than a `CreatedSince` cutoff.
+    Nothing,
+    /// `UndoScope::Revision` named a revision that is no longer the latest; nothing changed.
+    Stale,
+}
+
+/// What deciding a proposal did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalOutcome {
+    pub proposal: ProfileProposal,
+    /// The recorded change, when an approval added something new (`None` for a dismissal, or
+    /// when the same goal or style was already there).
+    pub revision: Option<ProfileRevision>,
+}
+
+/// The user's evolving profile (Issue #12d): style, goals, proposals and an undo ring.
+///
+/// Every method that introduces new text takes a [`TrustedProposalSource`], which untrusted
+/// input cannot produce. Removing (archive, dismiss, undo) needs none. Every change to style or
+/// goals records a `profile_revisions` snapshot in the same transaction, so
+/// [`Self::undo_last_profile_change`] always restores exactly the state before it.
+///
+/// Limit: only the newest `MAX_STORED_GOALS` goals are kept, so once older archived goals are
+/// trimmed, undoing a revision from before the trim cannot bring those goals back.
+#[async_trait]
+pub trait ProfileStore: Send + Sync {
+    async fn get_user_profile(&self) -> StoreResult<UserProfile>;
+    async fn list_user_goals(&self, filter: &GoalFilter) -> StoreResult<Vec<UserGoal>>;
+    /// Adds a communication-style directive (validated with `validate_style_text`). `Ok(None)` if
+    /// the same directive is already there. Beyond `MAX_STYLE_DIRECTIVES` the oldest gives way.
+    async fn add_style_directive(
+        &self,
+        source: &TrustedProposalSource,
+        text: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<ProfileRevision>>;
+    /// Adds an active goal (validated with `validate_goal_text`, never `Public`). `Ok(None)` if the
+    /// same active goal is already there. Fails beyond `MAX_ACTIVE_GOALS` active goals.
+    async fn create_user_goal(
+        &self,
+        source: &TrustedProposalSource,
+        domain: DomainTag,
+        text: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<(UserGoal, ProfileRevision)>>;
+    /// `Ok(None)` if there is no such active goal.
+    async fn archive_user_goal(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<ProfileRevision>>;
+    /// Creates a pending proposal that expires after `PROPOSAL_TTL_DAYS`. `Ok(None)` if the same
+    /// text is already pending or already in the profile, or `MAX_PENDING_PROPOSALS` are pending.
+    async fn create_profile_proposal(
+        &self,
+        source: &TrustedProposalSource,
+        draft: &ProposalDraft,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<ProfileProposal>>;
+    /// Pending, unexpired proposals (oldest first) when `pending_only`; otherwise every proposal.
+    async fn list_profile_proposals(
+        &self,
+        now: DateTime<Utc>,
+        pending_only: bool,
+    ) -> StoreResult<Vec<ProfileProposal>>;
+    /// `Ok(None)` if the proposal does not exist, was decided already, or has expired. An approval
+    /// applies the change and records its revision in the same transaction.
+    async fn decide_profile_proposal(
+        &self,
+        id: Uuid,
+        decision: ProposalDecision,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<ProposalOutcome>>;
+    /// Marks pending proposals past their expiry as `expired` and returns how many.
+    async fn expire_profile_proposals(&self, now: DateTime<Utc>) -> StoreResult<u64>;
+    async fn latest_profile_revision(&self) -> StoreResult<Option<ProfileRevision>>;
+    /// Removes one style directive (matched after normalization), recording a revision so it can
+    /// be undone. `Ok(None)` if there is no such directive.
+    async fn remove_style_directive(
+        &self,
+        directive: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<ProfileRevision>>;
+    /// Atomically restores the state before the latest revision and removes that revision, if
+    /// `scope` allows it. The scope is checked inside the same `IMMEDIATE` transaction.
+    async fn undo_last_profile_change(
+        &self,
+        scope: UndoScope,
+        now: DateTime<Utc>,
+    ) -> StoreResult<UndoOutcome>;
 }

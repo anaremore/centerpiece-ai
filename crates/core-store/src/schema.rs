@@ -269,6 +269,48 @@ CREATE TABLE IF NOT EXISTS local_sessions (
 );
 "#;
 
+/// Living System Prompts (Issue #12d). Every user-facing text column is `VaultCipher`-encrypted
+/// with row-bound AAD; `dedup_key` is a keyed blind index, never plaintext.
+const MIGRATION_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS user_profile (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    style_enc BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_goals (
+    id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    text_enc BLOB NOT NULL,
+    dedup_key TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_goals_domain_active ON user_goals(domain, active);
+CREATE TABLE IF NOT EXISTS profile_proposals (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    text_enc BLOB NOT NULL,
+    dedup_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_profile_proposals_status_exp ON profile_proposals(status, expires_at);
+CREATE TABLE IF NOT EXISTS profile_revisions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    domain TEXT,
+    summary_enc BLOB NOT NULL,
+    snapshot_enc BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -317,6 +359,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![5_i64, &now],
+        )?;
+    }
+    let has_v6: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 6)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v6 {
+        tx.execute_batch(MIGRATION_V6)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![6_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -386,5 +440,24 @@ mod tests {
             )
             .expect("local_sessions table exists");
         assert!(local_sessions_exists);
+
+        for table in ["user_profile", "user_goals", "profile_proposals", "profile_revisions"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("v6 table");
+            assert!(exists, "{table}");
+        }
+        let v6_recorded: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version = 6",
+                [],
+                |row| row.get(0),
+            )
+            .expect("v6 recorded");
+        assert_eq!(v6_recorded, 1);
     }
 }

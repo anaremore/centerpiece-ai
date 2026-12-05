@@ -369,7 +369,41 @@ export interface ApprovalQuestion {
   tool_name: string;
 }
 
+/** A profile change applied from this conversation (Living System Prompts), with 1-tap undo. */
+export interface ProfileUpdate {
+  revision_id: string;
+  kind: "goal_added" | "goal_archived" | "style_added" | "style_removed";
+  summary: string;
+  domain: Domain | null;
+  /** `true` when the change was rolled back rather than made. */
+  undone: boolean;
+}
+
+export interface ProfileGoal {
+  id: string;
+  domain: Domain;
+  text: string;
+  created_at: string;
+}
+
+export interface ProfileProposal {
+  id: string;
+  kind: "goal" | "style";
+  domain: Domain;
+  text: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface Profile {
+  style: string[];
+  goals: ProfileGoal[];
+  proposals: ProfileProposal[];
+  can_undo: boolean;
+}
+
 export type ChatEvent =
+  | { type: "profile_updated"; data: ProfileUpdate }
   | { type: "start"; data: TurnStart }
   | { type: "delta"; data: { text: string } }
   | { type: "reasoning"; data: { text: string } }
@@ -738,6 +772,21 @@ export const api = {
   pullModel: (model: string) =>
     json<{ pull: PullStatus | null }>("POST", "/setup/ollama/pull", { model }),
   pullStatus: () => json<{ pull: PullStatus | null }>("GET", "/setup/ollama/pull"),
+  profile: () => json<Profile>("GET", "/profile"),
+  decideProposal: (id: string, decision: "approve" | "dismiss") =>
+    json<{ revision: ProfileUpdate | null }>("POST", `/profile/proposals/${id}/decide`, {
+      decision,
+    }),
+  archiveGoal: (id: string) => json<ProfileUpdate>("POST", `/profile/goals/${id}/archive`),
+  /** Undoes the latest change; with `revisionId`, only that change (`409` if a newer one exists). */
+  undoProfile: (revisionId?: string) =>
+    json<{ undone: ProfileUpdate | null; can_undo: boolean }>(
+      "POST",
+      "/profile/undo",
+      revisionId ? { revision_id: revisionId } : {},
+    ),
+  removeStyle: (directive: string) =>
+    json<ProfileUpdate>("POST", "/profile/style/remove", { directive }),
   claimSimplefin: (setup_token: string, replace = false) =>
     json<{ stored: boolean; slug: string }>("POST", "/connectors/simplefin/claim", {
       setup_token,

@@ -21,6 +21,7 @@ mod error;
 mod ingest;
 mod jobs;
 mod models;
+mod profile;
 mod records;
 mod relay;
 pub mod rpc;
@@ -140,10 +141,12 @@ impl AppState {
         access: AccessPolicy,
     ) -> Self {
         let mcp = McpHost::new(Arc::clone(&store));
-        let consolidator = Arc::new(Consolidator::with_store(
-            Arc::clone(&store),
-            ConsolidatorConfig::default(),
-        ));
+        // Zone 1 style and Zone 3 goals come from the store on every turn (Issue #12d).
+        router.set_profile_store(Arc::clone(&store) as _);
+        let consolidator = Arc::new(
+            Consolidator::with_store(Arc::clone(&store), ConsolidatorConfig::default())
+                .with_profile_store(Arc::clone(&store) as _, Arc::clone(&store) as _),
+        );
         let (heartbeat, scheduler) =
             heartbeat_and_scheduler(&store, &router, &mcp, &consolidator, None);
         let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
@@ -239,6 +242,9 @@ impl AppState {
     }
 
     fn set_audio_service(&self, audio: Option<AudioMemoService>) {
+        let local_stt = audio.is_some();
+        self.router
+            .update_os_topology(|topology| topology.local_stt = local_stt);
         *self
             .audio
             .write()
@@ -378,6 +384,13 @@ pub fn app(state: AppState) -> Router {
         .route("/privacy/policy", put(records::put_policy))
         .route("/schedules", post(schedules::save))
         .route("/schedules/:id", delete(schedules::delete))
+        // Living System Prompts (Issue #12d): the profile is read and changed on this machine only.
+        .route("/profile", get(profile::get))
+        .route("/profile/proposals/:id/decide", post(profile::decide))
+        .route("/profile/goals/:id/archive", post(profile::archive_goal))
+        .route("/profile/undo", post(profile::undo))
+        .route("/profile/style/remove", post(profile::remove_style))
+        .route("/profile/prompt-preview", get(profile::prompt_preview))
         .route("/auth/session", get(session::current))
         // First-run setup and live settings: for the browser on this machine only (ADR-014).
         .route("/setup/status", get(setup::status))
@@ -552,6 +565,134 @@ mod tests {
             .as_ref()
             .map(|status| status.state);
         assert_ne!(slot, Some("running"));
+    }
+
+    /// Issue #12d: a paired device can neither read nor change the profile, goals or proposals,
+    /// nor see the prompt preview. Locally the same routes exist (and stop at the token check).
+    #[tokio::test]
+    async fn the_remote_api_has_no_profile_routes() {
+        let id = uuid::Uuid::new_v4();
+        let routes = [
+            (Method::GET, "/api/v1/profile".to_owned()),
+            (Method::GET, "/api/v1/profile/prompt-preview".to_owned()),
+            (Method::POST, "/api/v1/profile/undo".to_owned()),
+            (Method::POST, "/api/v1/profile/style/remove".to_owned()),
+            (Method::POST, format!("/api/v1/profile/goals/{id}/archive")),
+            (Method::POST, format!("/api/v1/profile/proposals/{id}/decide")),
+        ];
+        let remote = remote_app(state().await);
+        for (method, path) in &routes {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"decision":"approve"}"#))
+                .expect("request");
+            let response = remote.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        let local = app(state().await);
+        for (method, path) in &routes {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8420")
+                .body(Body::empty())
+                .expect("request");
+            let response = local.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+    }
+
+    /// Issue #12d: a paired device's chat message is never read as a profile instruction, while
+    /// the very same message typed on this machine is.
+    #[tokio::test]
+    async fn remote_chat_never_changes_the_profile() {
+        use core_store::{GoalFilter, ProfileStore, ThreadStore};
+
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([4; 32])).expect("store"));
+        let mut config = RouterConfig::default();
+        // Nothing listens here: the turn itself fails, which does not matter to this test.
+        config.local.base_url = "http://127.0.0.1:9".to_owned();
+        config.cloud = None;
+        let router = ModelRouter::new(
+            config,
+            PrivacyPolicy::default(),
+            Arc::clone(&store) as _,
+            Arc::clone(&store) as _,
+        )
+        .expect("router");
+        let pairing = PairingConfig {
+            app_url: "https://app.example".to_owned(),
+            relay_url: None,
+        };
+        let devices = DeviceService::load(Arc::clone(&store), pairing)
+            .await
+            .expect("devices");
+        let access = AccessPolicy::new(
+            "0123456789abcdef0123456789abcdef",
+            "127.0.0.1:8420".parse().expect("address"),
+        )
+        .expect("policy");
+        let state = AppState::new(
+            Arc::clone(&store),
+            Arc::new(router),
+            Arc::new(devices),
+            access,
+        );
+        let thread_id = uuid::Uuid::new_v4();
+        let now = Utc::now();
+        store
+            .create_thread(&core_types::ChatThread {
+                id: thread_id,
+                title: "t".to_owned(),
+                taint_domains: std::collections::BTreeSet::new(),
+                trust: core_types::TrustTaint::TrustedUser,
+                locked_local: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("thread");
+        let body = format!(
+            r#"{{"thread_id":"{thread_id}","message":"Remember my goal: keep dining out under $400/mo","target":"force_local"}}"#
+        );
+        let goals = || async {
+            store
+                .list_user_goals(&GoalFilter::default())
+                .await
+                .expect("goals")
+                .len()
+        };
+
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/chat")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone()))
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(auth::RemoteDevice(uuid::Uuid::new_v4()));
+        let response = remote_app(state.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(goals().await, 0, "a paired device changed the profile");
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/chat")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(header::AUTHORIZATION, "Bearer 0123456789abcdef0123456789abcdef")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .expect("request");
+        let response = app(state).oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(goals().await, 1);
     }
 
     /// Paired devices can neither mint launch tickets nor start or end browser sessions.

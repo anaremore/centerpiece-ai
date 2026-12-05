@@ -14,6 +14,7 @@ import {
 } from "../api";
 import { useBrand } from "../brand";
 import { Markdown } from "../components/Markdown";
+import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Button, ErrorNote, Select } from "../components/ui";
 import { message as errorMessage, useResource } from "../hooks";
 import {
@@ -47,6 +48,7 @@ export function QuickChat() {
   const [target, setTarget] = useState<RouteTarget>("auto");
   const [localModel, setLocalModel] = useState("");
   const [ptt, setPtt] = useState<PttState>("idle");
+  const profile = useProfileInline();
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const shown = useRef(new AbortController());
@@ -131,6 +133,7 @@ export function QuickChat() {
       local_model: localModel || undefined,
     };
     setDraft("");
+    profile.setUpdate(undefined);
     setError(undefined);
     setTurn({ request, answer: "" });
     if (!thread) {
@@ -159,6 +162,9 @@ export function QuickChat() {
       for await (const event of streamChat(request, signal)) {
         if (signal.aborted) return;
         switch (event.type) {
+          case "profile_updated":
+            profile.setUpdate(event.data);
+            break;
           case "start":
             setTurn((current) => current && { ...current, start: event.data });
             break;
@@ -203,6 +209,7 @@ export function QuickChat() {
     const stored = await refresh(request.thread_id, signal);
     if (signal.aborted) return;
     setTurn(undefined);
+    void profile.refresh();
     if (failure) {
       setError(failure);
       const last = stored.findLast((message) => message.role === "user");
@@ -356,11 +363,28 @@ export function QuickChat() {
             )}
           </>
         )}
+        {profile.update && (
+          <ProfileUpdatePill
+            update={profile.update}
+            busy={profile.busy}
+            onUndo={() => void profile.undo()}
+          />
+        )}
         {approvals.length > 0 && (
           <ApprovalNotice approvals={approvals} onOpen={openControlPlane} />
         )}
         <ErrorNote>{error}</ErrorNote>
       </Transcript>
+
+      {profile.proposal && (
+        <ProposalStrip
+          proposal={profile.proposal}
+          busy={profile.busy}
+          onDecide={(decision) =>
+            profile.proposal && void profile.decide(profile.proposal.id, decision)
+          }
+        />
+      )}
 
       <form
         className="shrink-0 border-t border-line bg-panel px-3 py-2"

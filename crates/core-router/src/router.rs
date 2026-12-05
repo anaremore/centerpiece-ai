@@ -5,10 +5,10 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use core_store::{AuditStore, ThreadStore};
+use core_store::{AuditStore, GoalFilter, ProfileStore, ThreadStore};
 use core_types::{
     AuditEvent, ChatMessage, ChatRole, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag,
-    PrivacyPolicy, RedactionKind, TaintedContext, TrustTaint, SLUG,
+    OsTopology, PrivacyPolicy, PrivacyPreset, RedactionKind, TaintedContext, TrustTaint, SLUG,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,10 @@ use crate::error::{RouterError, RouterResult};
 use crate::local_models::{
     list_local_models, local_models_client, verify_local_model, LocalModelInfo,
 };
-use crate::prompt::{build_three_zone_prompt, BuildPromptParams, RetrievedContext};
+use crate::prompt::{
+    build_three_zone_prompt, compile_zone1, render_active_goals, select_goals_for_turn,
+    ActiveGoal, BuildPromptParams, RetrievedContext,
+};
 use crate::providers::{
     dispatch_local, BackendSwitch, ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics,
 };
@@ -140,6 +143,37 @@ impl RouteRequest {
             local_model: None,
         }
     }
+}
+
+/// The profile-derived parts of one turn's prompt (Issue #12d), loaded once per turn.
+struct TurnProfile {
+    /// Zone 1: the request's own system prompt, or the compiled OS self-awareness manifest.
+    system_prompt: String,
+    /// Every active goal. `build_three_zone_prompt` keeps only those in the turn's domains.
+    goals: Vec<ActiveGoal>,
+}
+
+/// Read-only view of what the router would put into prompts now (`GET /profile/prompt-preview`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PromptPreview {
+    pub zone1: String,
+    pub zone1_chars: usize,
+    pub zone1_est_tokens: usize,
+    /// One entry per domain that has active goals; `Public` never has one.
+    pub zone3: Vec<Zone3Preview>,
+}
+
+/// The `<active_goals>` block a turn in `domain` alone would carry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Zone3Preview {
+    pub domain: DomainTag,
+    pub block: String,
+    pub chars: usize,
+    pub est_tokens: usize,
+}
+
+fn est_tokens(chars: usize) -> usize {
+    chars.div_ceil(4)
 }
 
 /// What `GET /api/v1/models/local` shows.
@@ -361,6 +395,10 @@ pub struct ModelRouter {
     interactive_waiters: Arc<AtomicUsize>,
     interactive_notify: Arc<Notify>,
     thread_locks: Arc<std::sync::Mutex<HashMap<Uuid, Weak<Mutex<()>>>>>,
+    /// Coarse facts about the running OS for Zone 1. Set by the daemon.
+    topology: std::sync::RwLock<OsTopology>,
+    /// Where the approved style and goals live. Without one, Zone 1 has no style and Zone 3 no goals.
+    profile: std::sync::RwLock<Option<Arc<dyn ProfileStore>>>,
 }
 
 impl ModelRouter {
@@ -431,7 +469,121 @@ impl ModelRouter {
             interactive_waiters: Arc::new(AtomicUsize::new(0)),
             interactive_notify: Arc::new(Notify::new()),
             thread_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            topology: std::sync::RwLock::new(OsTopology::default()),
+            profile: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Replaces the OS topology shown in Zone 1. Turns already running keep theirs.
+    pub fn set_os_topology(&self, topology: OsTopology) {
+        *self
+            .topology
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = topology;
+    }
+
+    /// Changes the OS topology shown in Zone 1 in place.
+    pub fn update_os_topology(&self, change: impl FnOnce(&mut OsTopology)) {
+        change(
+            &mut self
+                .topology
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+
+    /// A snapshot of the OS topology shown in Zone 1.
+    #[must_use]
+    pub fn os_topology(&self) -> OsTopology {
+        self.topology
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Reads the approved style (Zone 1) and active goals (Zone 3) from `store` on every turn.
+    pub fn set_profile_store(&self, store: Arc<dyn ProfileStore>) {
+        *self
+            .profile
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+    }
+
+    fn profile_store(&self) -> Option<Arc<dyn ProfileStore>> {
+        self.profile
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Zone 1 as compiled now from the topology, the live policy's preset and the approved style,
+    /// plus every active goal. A profile that cannot be read leaves both out rather than failing
+    /// the turn: less context is never less private.
+    async fn turn_profile(&self, policy: &PrivacyPolicy) -> (String, Vec<ActiveGoal>) {
+        let preset = PrivacyPreset::ALL
+            .into_iter()
+            .find(|preset| policy.matches_preset(*preset));
+        let (style, goals) = match self.profile_store() {
+            None => (Vec::new(), Vec::new()),
+            Some(store) => {
+                let style = store.get_user_profile().await.map(|p| p.style);
+                let goals = store
+                    .list_user_goals(&GoalFilter {
+                        domain: None,
+                        active_only: true,
+                    })
+                    .await;
+                match (style, goals) {
+                    (Ok(style), Ok(goals)) => (
+                        style,
+                        goals
+                            .into_iter()
+                            .map(|g| ActiveGoal {
+                                domain: g.domain,
+                                text: g.text,
+                            })
+                            .collect(),
+                    ),
+                    (style, goals) => {
+                        tracing::warn!(
+                            style_ok = style.is_ok(),
+                            goals_ok = goals.is_ok(),
+                            "the user profile could not be read; this turn goes without it"
+                        );
+                        (style.unwrap_or_default(), Vec::new())
+                    }
+                }
+            }
+        };
+        (compile_zone1(&self.os_topology(), preset, &style), goals)
+    }
+
+    /// What prompts would carry now: Zone 1 and, per domain with active goals, Zone 3's
+    /// `<active_goals>` block. Read-only.
+    pub async fn prompt_preview(&self) -> PromptPreview {
+        let policy = self.policy.read().await.clone();
+        let (zone1, goals) = self.turn_profile(&policy).await;
+        let domains: BTreeSet<DomainTag> = goals.iter().map(|g| g.domain).collect();
+        let zone3 = domains
+            .into_iter()
+            .filter_map(|domain| {
+                let block = render_active_goals(&goals, &BTreeSet::from([domain]))?;
+                let chars = block.chars().count();
+                Some(Zone3Preview {
+                    domain,
+                    block,
+                    chars,
+                    est_tokens: est_tokens(chars),
+                })
+            })
+            .collect();
+        let zone1_chars = zone1.chars().count();
+        PromptPreview {
+            zone1_est_tokens: est_tokens(zone1_chars),
+            zone1_chars,
+            zone1,
+            zone3,
+        }
     }
 
     /// Uses `dispatcher` as the cloud backend instead of the HTTP API-key provider in
@@ -600,6 +752,11 @@ impl ModelRouter {
         }
 
         let policy = self.policy.read().await.clone();
+        let (zone1, goals) = self.turn_profile(&policy).await;
+        let profile = TurnProfile {
+            system_prompt: req.system_prompt.clone().unwrap_or(zone1),
+            goals,
+        };
         let force_local_locked = thread.locked_local
             || unclassified_input
             || merged_domains.is_empty()
@@ -612,6 +769,7 @@ impl ModelRouter {
                     request_id,
                     &req,
                     &history,
+                    &profile,
                     merged_domains,
                     merged_trust,
                     force_local_locked,
@@ -647,6 +805,7 @@ impl ModelRouter {
                             request_id,
                             &req,
                             &history,
+                            &profile,
                             merged_domains,
                             merged_trust,
                             force_local_locked,
@@ -675,7 +834,7 @@ impl ModelRouter {
                 // Build cloud PreparedRequest and wrap in TaintedContext BEFORE evaluation.
                 let cloud_prepared = build_three_zone_prompt(BuildPromptParams {
                     model: cloud_info.model.clone(),
-                    system_prompt: req.system_prompt.as_deref(),
+                    system_prompt: Some(&profile.system_prompt),
                     history: &history,
                     retrieved_memories: &req.retrieved_memories,
                     user_message: &req.user_message,
@@ -686,7 +845,10 @@ impl ModelRouter {
                     max_tokens: req.max_tokens,
                     priority: req.priority,
                     now,
+                    active_goals: &profile.goals,
+                    effective_domains: &merged_domains,
                 });
+                let goal_count = select_goals_for_turn(&profile.goals, &merged_domains).len();
 
                 let est_input_tokens = cloud_prepared.estimated_input_tokens();
                 let est_cost_usd = estimate_cost_usd(
@@ -743,6 +905,7 @@ impl ModelRouter {
                                     "est_cost_usd": est_cost_usd,
                                     "consent_grant_id": req.consent_grant.as_ref().map(|g| g.grant_id),
                                     "memory_count": req.retrieved_memories.len(),
+                                    "active_goal_count": goal_count,
                                     "redactions": redaction_summary(&redactions),
                                 }),
                                 now,
@@ -819,6 +982,7 @@ impl ModelRouter {
                                 request_id,
                                 &req,
                                 &history,
+                                &profile,
                                 merged_domains,
                                 merged_trust,
                                 true,
@@ -856,6 +1020,7 @@ impl ModelRouter {
                                 request_id,
                                 &req,
                                 &history,
+                                &profile,
                                 merged_domains,
                                 merged_trust,
                                 force_local_locked,
@@ -897,6 +1062,7 @@ impl ModelRouter {
         request_id: Uuid,
         req: &RouteRequest,
         history: &[ChatMessage],
+        profile: &TurnProfile,
         merged_domains: BTreeSet<DomainTag>,
         merged_trust: TrustTaint,
         should_lock_local: bool,
@@ -969,7 +1135,7 @@ impl ModelRouter {
 
         let local_prepared = build_three_zone_prompt(BuildPromptParams {
             model: model.clone(),
-            system_prompt: req.system_prompt.as_deref(),
+            system_prompt: Some(&profile.system_prompt),
             history,
             retrieved_memories: &req.retrieved_memories,
             user_message: &req.user_message,
@@ -980,7 +1146,10 @@ impl ModelRouter {
             max_tokens: req.max_tokens,
             priority: req.priority,
             now,
+            active_goals: &profile.goals,
+            effective_domains: &merged_domains,
         });
+        let goal_count = select_goals_for_turn(&profile.goals, &merged_domains).len();
 
         let est_input_tokens = local_prepared.estimated_input_tokens();
 
@@ -1007,6 +1176,7 @@ impl ModelRouter {
                     "reason": reason,
                     "est_input_tokens": est_input_tokens,
                     "memory_count": req.retrieved_memories.len(),
+                    "active_goal_count": goal_count,
                 }),
                 now,
             )
