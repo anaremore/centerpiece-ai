@@ -519,6 +519,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-e2ee-wasm"
+version = "0.1.0"
+dependencies = [
+ "core-e2ee",
+ "getrandom 0.2.17",
+ "js-sys",
+ "rand_chacha",
+ "rand_core 0.6.4",
+ "wasm-bindgen",
+ "zeroize",
+]
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

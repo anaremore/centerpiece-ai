@@ -668,6 +668,65 @@ mod tests {
         assert_eq!(Frame::new(Kind::Reset, 0, b"").encode()[0], 4);
     }
 
+    /// The web app's relay client (`apps/web/src/relay/wire.ts`) is tested against the same file, so
+    /// the two cannot drift apart without one of the tests failing.
+    #[test]
+    fn wire_fixture_matches_the_web_client() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../apps/web/src/relay/fixtures/rpc-wire.json"
+        ))
+        .unwrap();
+        let hex = |value: &serde_json::Value| -> Vec<u8> {
+            let text = value.as_str().unwrap();
+            (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        assert_eq!(fixture["max_chunk_len"], MAX_CHUNK_LEN);
+        for frame in fixture["frames"].as_array().unwrap() {
+            let kind = match frame["kind"].as_str().unwrap() {
+                "head" => Kind::Head,
+                "body" => Kind::Body,
+                "end" => Kind::End,
+                "reset" => Kind::Reset,
+                other => panic!("{other}"),
+            };
+            let id = u32::try_from(frame["id"].as_u64().unwrap()).unwrap();
+            let payload = hex(&frame["payload"]);
+            let encoded = hex(&frame["encoded"]);
+            assert_eq!(Frame::new(kind, id, &payload).encode(), encoded);
+            assert_eq!(
+                Frame::decode(&encoded),
+                Some(Frame::new(kind, id, &payload))
+            );
+        }
+        for message in fixture["malformed"].as_array().unwrap() {
+            assert_eq!(Frame::decode(&hex(message)), None, "{message}");
+        }
+        for head in fixture["request_heads"].as_array().unwrap() {
+            let parsed: RequestHead = serde_json::from_str(head["json"].as_str().unwrap()).unwrap();
+            assert_eq!(parsed.method, head["method"].as_str().unwrap());
+            assert_eq!(parsed.path, head["path"].as_str().unwrap());
+            assert_eq!(
+                parsed.content_type.as_deref(),
+                head["content_type"].as_str()
+            );
+            assert_eq!(
+                parsed.audio_source.as_deref(),
+                head["audio_source"].as_str()
+            );
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), head["json"]);
+        }
+        for head in fixture["response_heads"].as_array().unwrap() {
+            let built = ResponseHead {
+                status: u16::try_from(head["status"].as_u64().unwrap()).unwrap(),
+                content_type: head["content_type"].as_str().map(str::to_owned),
+            };
+            assert_eq!(serde_json::to_string(&built).unwrap(), head["json"]);
+        }
+    }
+
     #[test]
     fn malformed_messages_are_refused() {
         let mut oversized = vec![2, 0, 0, 0, 0];

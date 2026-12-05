@@ -13,3 +13,4 @@ master.key
 *.key
 .env
 .DS_Store
+/apps/web/public/e2ee

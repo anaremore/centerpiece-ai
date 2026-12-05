@@ -7,10 +7,12 @@ import {
   PanelLeftOpen,
   ShieldCheck,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { api, type SetupStatus } from "./api";
 import { BrandContext, useDaemonBrand } from "./brand";
+import { Button, ErrorNote } from "./components/ui";
 import { OPEN_SETUP_EVENT } from "./hooks";
+import { startRemote, useRemote } from "./relay/remote";
 import { signOut, useSession } from "./session";
 import { SignIn } from "./SignIn";
 import { Chat } from "./views/Chat";
@@ -19,6 +21,9 @@ import { Pulse } from "./views/Pulse";
 import { QuickChat } from "./views/QuickChat";
 import { SetupWizard } from "./views/Setup";
 import { TasksMemory } from "./views/TasksMemory";
+
+// Only the remote web app ever shows it; loopback users never download it.
+const Pair = lazy(() => import("./views/Pair").then((module) => ({ default: module.Pair })));
 
 const VIEWS = [
   { id: "pulse", label: "Pulse", short: "Pulse", icon: Activity },
@@ -58,13 +63,48 @@ function isQuickChatMode(): boolean {
 export function App() {
   const brand = useDaemonBrand();
   const { status, rejected, epoch } = useSession();
+  const remote = useRemote();
+  useEffect(startRemote, []);
   const quick = isQuickChatMode();
   return (
     <BrandContext value={brand}>
-      {status === "signed_in" &&
-        (quick ? <QuickChat key={epoch} /> : <Shell key={epoch} name={brand.display_name} />)}
-      {status === "signed_out" && <SignIn rejected={rejected} />}
+      {remote.mode === "local" && (
+        <>
+          {status === "signed_in" &&
+            (quick ? <QuickChat key={epoch} /> : <Shell key={epoch} name={brand.display_name} />)}
+          {status === "signed_out" && <SignIn rejected={rejected} />}
+        </>
+      )}
+      {/* A paired device is signed in by its E2EE session; the loopback cookie plays no part. */}
+      {remote.mode === "remote" && <Shell key={`remote-${remote.epoch}`} name={brand.display_name} />}
+      {remote.mode === "pair" && (
+        <Suspense fallback={null}>
+          <Pair problem={remote.problem} />
+        </Suspense>
+      )}
+      {remote.mode === "rejected" && <RemoteRejected />}
     </BrandContext>
+  );
+}
+
+/** After a handshake failed authentication: try again, or forget the pairing and pair anew. */
+function RemoteRejected() {
+  const session = () => import("./relay/remoteSession");
+  return (
+    <main className="flex min-h-dvh items-center justify-center p-4">
+      <div className="flex w-full max-w-sm flex-col gap-4">
+        <ErrorNote>
+          The daemon did not accept this device. It may have been revoked, or something between them
+          is interfering.
+        </ErrorNote>
+        <Button look="primary" onClick={() => void session().then((s) => s.retry())}>
+          Try again
+        </Button>
+        <Button look="danger" onClick={() => void session().then((s) => s.forget())}>
+          Forget this pairing
+        </Button>
+      </div>
+    </main>
   );
 }
 

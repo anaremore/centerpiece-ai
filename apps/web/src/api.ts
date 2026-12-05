@@ -521,6 +521,8 @@ export interface TransportResponse {
   status: number;
   ok: boolean;
   json<T = unknown>(): Promise<T>;
+  /** The raw body, for streamed answers. Absent where the transport has none (Tauri). */
+  body?: ReadableStream<Uint8Array<ArrayBuffer>> | null;
 }
 
 export interface ApiTransport {
@@ -569,32 +571,41 @@ const fetchTransport: ApiTransport = {
     return response;
   },
 
-  async *streamChat(request, signal) {
-    const response = await fetchTransport.request("POST", "/chat", request, signal);
-    if (!response.ok) {
-      const error = await response.json<{ error?: { code?: string; message?: string } }>().then(
-        (payload) => payload?.error,
-        () => undefined,
-      );
-      throw new ApiError(
-        error?.code ?? "http",
-        error?.message ?? `The daemon answered with status ${response.status}.`,
-      );
-    }
-    const body = (response as Response).body;
-    if (!body) return;
-    let buffer = "";
-    for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
-      buffer += chunk;
-      const blocks = buffer.split("\n\n");
-      buffer = blocks.pop() ?? "";
-      for (const block of blocks) {
-        const event = parseEvent(block);
-        if (event) yield event;
-      }
-    }
+  streamChat(request, signal) {
+    return streamSseChat(fetchTransport, request, signal);
   },
 };
+
+/** A chat turn over any transport whose responses have a `body`: the answer is server-sent events. */
+export async function* streamSseChat(
+  transport: Pick<ApiTransport, "request">,
+  request: ChatRequest,
+  signal: AbortSignal,
+): AsyncGenerator<ChatEvent> {
+  const response = await transport.request("POST", "/chat", request, signal);
+  if (!response.ok) {
+    const error = await response.json<{ error?: { code?: string; message?: string } }>().then(
+      (payload) => payload?.error,
+      () => undefined,
+    );
+    throw new ApiError(
+      error?.code ?? "http",
+      error?.message ?? `The daemon answered with status ${response.status}.`,
+    );
+  }
+  const body = response.body;
+  if (!body) return;
+  let buffer = "";
+  for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
+    for (const block of blocks) {
+      const event = parseEvent(block);
+      if (event) yield event;
+    }
+  }
+}
 
 interface TauriApiResponse {
   status: number;

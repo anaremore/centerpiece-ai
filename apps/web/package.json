@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "test": "node --test src/*.test.ts src/relay/*.test.ts"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",

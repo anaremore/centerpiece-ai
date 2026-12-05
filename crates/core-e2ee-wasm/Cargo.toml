@@ -1,0 +1,26 @@
+[package]
+name = "core-e2ee-wasm"
+description = "Minimal wasm-bindgen wrapper around the device side of core-e2ee for the web app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Everything cryptographic comes from `core-e2ee`. This crate only adds an OS/browser RNG, a
+# serialised device record and the JavaScript boundary.
+[dependencies]
+core-e2ee = { path = "../core-e2ee" }
+# `js` makes getrandom use `crypto.getRandomValues` on wasm32-unknown-unknown; it changes nothing
+# natively.
+getrandom = { version = "0.2", features = ["js"] }
+js-sys = "0.3"
+rand_core = { version = "0.6", features = ["getrandom"] }
+wasm-bindgen = "0.2"
+zeroize = { workspace = true }
+
+[dev-dependencies]
+rand_chacha = { version = "0.3", default-features = false }
