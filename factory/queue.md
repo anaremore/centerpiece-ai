@@ -5,22 +5,16 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.4` E2EE Mobile Companion Prereq #2 — Tier A)
+## Active Now
 
-### Issue #10b — `v0.4` Prereq #2: E2EE Companion Ingest, Device Role, Panic Forget, Passkeys & Recovery Kit (`crates/core-store`, `crates/core-api`, `crates/daemon`)
-- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `in-review` (Gemini 4 Neon & Claude 2 Opus High reviewing `ba7bbac`)
-- **Scope:**
-  - `POST /api/v1/companion/ingest` (bounded E2EE-authenticated phone/companion ingest for Health/Share/Notification payloads, strictly `UntrustedExternal`, deduped, domain-validated).
-  - Device metadata & `role` (`companion | voice_satellite` seam for future Echo-like satellites) + loopback rename/role update; `POST /api/v1/privacy/forget-recent` (`15m`/`1h`, loopback + E2EE paired device, wipes recent captures/memories/turns atomically and logs metadata-only audit).
-  - `VaultCipher`-authenticated `pending_approvals.status` (HMAC/AEAD binding so raw SQLite tampering cannot forge an approved tool call).
-  - `webauthn-rs` `localhost` Passkeys (Windows Hello / Touch ID / YubiKey, loopback-only), 24-char Argon2id Recovery Kit, and OS Keyring `master.key` storage with safe file fallback.
+- **Queue Clear — All `v0.3.x` & `v0.4` Prereq Issues Merged on Green `main`!** Awaiting Owner priority for the next wave (e.g., `v0.4` Capacitor Mobile Companion, thin `apps/web` controls for Photos Picker / Passkeys / Forget-Recent, or live dogfood polish).
 
 ---
 
 ## Up Next
 
-- **`v0.4` Mobile Companion (Capacitor iOS/Android):** Native Keychain/Keystore `DeviceKeyStore`, HealthKit/Health Connect, Share Sheet, Action-Button Opus voice notes, Android Notification Ingest.
+- **`v0.4` Mobile Companion (Capacitor iOS/Android):** Native Keychain/Keystore `DeviceKeyStore`, HealthKit/Health Connect, Share Sheet, Action-Button Opus voice notes, Android Notification Ingest (all backend & WASM E2EE prereqs `#10a` + `#10b` are now live on `main`).
+- **Thin `apps/web` Controls for `#13d` & `#10b` (Optional):** One-click "Import from Google Photos" picker button in Setup, `localhost` Passkey enroll/sign-in button, and 1-tap `Forget last 15m / 1h` panic button in Privacy & Devices.
 
 ---
 
@@ -70,3 +64,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#13d** | `v0.3.9` | B | `0aadbb5` | Google Health API (`health.googleapis.com` steps/sleep/RHR/workouts), interactive Google Photos Picker (`photospicker.mediaitems.readonly`, loopback-only routes, `<=200` items, zero `baseUrl` storage), Google Takeout `.json` sidecars (`<=256 KiB`), host-pinned `GOOGLE_API_HOSTS`, all `UntrustedExternal` (`111.55 kB` gzip JS) |
 | **#11b** | `v0.3.9` | B | `cce1831` | Live Audio Feedback (5-bar RMS meter + single-flight streaming STT preview, `#11a` notes folded), loopback `LocalHttpTtsEngine` (`POST /api/v1/audio/tts`, `SentenceChunker` + markdown strip), pure-`cpal` sentence playback with `< 5ms` off-lock barge-in & dead-stream recovery (`113.76 kB` gzip JS) |
 | **#10a** | `v0.4` | A | `c56854f` | `v0.4` Prereq #1: `core-e2ee-wasm` (`wasm32-unknown-unknown`, zero custom crypto), multiplexed `RelayRpcTransport` (shared `rpc-wire.json` fixture, fail-closed teardown, hourly rooms), `WebCryptoIndexedDbKeyStore` (non-extractable AES-GCM-256), immediate `/pair#...` fragment scrubbing (`115.56 kB` gzip main JS) |
+| **#10b** | `v0.4` | A | `979ecc7` | `v0.4` Prereq #2: `POST /api/v1/companion/ingest` (`UntrustedExternal`, `voice_satellite` 403), `MIGRATION_V7` device `role`/`platform` + loopback `PATCH`, atomic `POST /api/v1/privacy/forget-recent` (`15m`/`1h` incl. derived tables & FTS5), HKDF HMAC-tagged `pending_approvals.status`, `webauthn-rs` `localhost` Passkeys, 24-char Argon2id Recovery Kit & OS Keyring `master.key` (`ADR-018`) |
