@@ -15,8 +15,11 @@
 //!   both vault entries, stops the account's Google pollers and deletes their sync cursors.
 //!
 //! Issue #13c: a successful callback (and daemon start, through [`start_google_accounts`]) starts
-//! one read-only pull poller per granted service (Gmail, Calendar, Tasks, Contacts) through the
+//! one read-only pull poller per granted service (Gmail, Calendar, Tasks, Contacts, Health) through the
 //! [`crate::ConnectorSupervisor`], which also updates the Zone 1 `OsTopology` connector domains.
+//!
+//! Issue #13d: the opt-in Health scope adds a Google Health API poller the same way, and the
+//! opt-in Photos Picker scope enables the import routes in [`crate::google_photos`].
 //!
 //! Audit events (`google_oauth`) carry only `slug`, `scopes` and `outcome`.
 
@@ -36,8 +39,9 @@ use core_connectors::oauth::{
     PendingAuthorizations, GOOGLE_CALLBACK_PATH,
 };
 use core_connectors::{
-    google_cursor_slug, GoogleApiEndpoints, GoogleApiTransport, GoogleService,
-    GoogleWorkspaceConfig, GoogleWorkspaceSource, HttpsGoogleApiTransport,
+    google_cursor_slug, ConnectorError, GoogleApiEndpoints, GoogleApiTransport,
+    GooglePhotosPickerClient, GoogleService, GoogleWorkspaceConfig, GoogleWorkspaceSource,
+    HttpsGoogleApiTransport,
 };
 use core_store::{AuditStore, SecretVaultStore, SqliteStore, SyncCursorStore};
 use serde::Deserialize;
@@ -90,6 +94,11 @@ impl GoogleOAuth {
         &self.provider
     }
 
+    /// The Photos Picker client of `slug`, through the same transport as the pollers.
+    pub(crate) fn photos_client(&self, slug: &str) -> Result<GooglePhotosPickerClient, ConnectorError> {
+        GooglePhotosPickerClient::new(slug, Arc::clone(&self.provider), Arc::clone(&self.api), &self.endpoints)
+    }
+
     /// One poller source per service in `services`.
     fn sources(&self, slug: &str, services: &[GoogleService]) -> Vec<GoogleWorkspaceSource> {
         services
@@ -123,7 +132,7 @@ pub(crate) async fn sync_google_pollers(state: &AppState, slug: &str) {
     state
         .connectors
         .set_google(slug, state.google.sources(slug, &services));
-    info!(%slug, services = ?names, "Google Workspace pollers set");
+    info!(%slug, services = ?names, "Google pollers set");
 }
 
 /// Starts the pollers of every connected Google account, at daemon start. Logs slugs only.
@@ -504,7 +513,7 @@ mod tests {
         ConnectorError,
     };
     use core_router::{ModelRouter, RouterConfig};
-    use core_store::{AuditFilter, StoreKey};
+    use core_store::{AuditFilter, MemoryStore, StoreKey};
     use core_types::PrivacyPolicy;
     use tower::ServiceExt;
 
@@ -570,11 +579,16 @@ mod tests {
         }
     }
 
-    /// A Google API that answers every first sync with nothing new.
+    /// A Google API that answers every first sync with nothing new, and a Photos Picker whose
+    /// session is picked once `picked` is set.
     #[derive(Default)]
     struct FakeApi {
         calls: StdMutex<Vec<(String, String)>>,
+        methods: StdMutex<Vec<(&'static str, String)>>,
+        picked: std::sync::atomic::AtomicBool,
     }
+
+    const PHOTO_LINK: &str = "https://lh3.googleusercontent.com/PIXELS-LINK-do-not-leak";
 
     #[async_trait]
     impl GoogleApiTransport for FakeApi {
@@ -587,13 +601,53 @@ mod tests {
                 .lock()
                 .expect("calls")
                 .push((url.path().to_owned(), access_token.to_owned()));
+            self.methods.lock().expect("methods").push(("GET", url.path().to_owned()));
+            let picked = self.picked.load(std::sync::atomic::Ordering::SeqCst);
             let body = match url.path() {
-                "/gmail/v1/users/me/profile" => r#"{"historyId":"10"}"#,
-                "/gmail/v1/users/me/messages" | "/calendar/v3/users/me/calendarList" => "{}",
-                "/tasks/v1/users/@me/lists" => r#"{"items":[]}"#,
+                "/gmail/v1/users/me/profile" => r#"{"historyId":"10"}"#.to_owned(),
+                "/gmail/v1/users/me/messages" | "/calendar/v3/users/me/calendarList" => "{}".to_owned(),
+                "/tasks/v1/users/@me/lists" => r#"{"items":[]}"#.to_owned(),
+                path if path.starts_with("/health/v4/users/me/dataTypes/") => "{}".to_owned(),
+                "/photospicker/v1/sessions/sess-1" => json!({
+                    "id": "sess-1", "pickerUri": "https://photos.google.com/picker/sess-1", "mediaItemsSet": picked
+                })
+                .to_string(),
+                "/photospicker/v1/mediaItems" => json!({ "mediaItems": [
+                    { "id": "m1", "createTime": "2026-06-01T12:00:00Z", "type": "PHOTO",
+                      "mediaFile": { "baseUrl": PHOTO_LINK, "mimeType": "image/jpeg", "filename": "IMG_1.jpg" } },
+                    { "id": "m2", "type": "VIDEO",
+                      "mediaFile": { "baseUrl": PHOTO_LINK, "mimeType": "video/mp4", "filename": "VID_2.mp4" } }
+                ]})
+                .to_string(),
                 _ => return Ok(core_connectors::GoogleApiResponse { status: 404, body: Vec::new() }),
             };
-            Ok(core_connectors::GoogleApiResponse { status: 200, body: body.as_bytes().to_vec() })
+            Ok(core_connectors::GoogleApiResponse { status: 200, body: body.into_bytes() })
+        }
+
+        async fn post_json(
+            &self,
+            url: &url::Url,
+            access_token: &str,
+            _body: &serde_json::Value,
+        ) -> Result<core_connectors::GoogleApiResponse, ConnectorError> {
+            assert_eq!(access_token, ACCESS);
+            self.methods.lock().expect("methods").push(("POST", url.path().to_owned()));
+            let body = json!({
+                "id": "sess-1",
+                "pickerUri": "https://photos.google.com/picker/sess-1",
+                "pollingConfig": { "pollInterval": "4s", "timeoutIn": "600s" },
+                "mediaItemsSet": false
+            });
+            Ok(core_connectors::GoogleApiResponse { status: 200, body: body.to_string().into_bytes() })
+        }
+
+        async fn delete(
+            &self,
+            url: &url::Url,
+            _access_token: &str,
+        ) -> Result<core_connectors::GoogleApiResponse, ConnectorError> {
+            self.methods.lock().expect("methods").push(("DELETE", url.path().to_owned()));
+            Ok(core_connectors::GoogleApiResponse { status: 200, body: b"{}".to_vec() })
         }
     }
 
@@ -987,6 +1041,8 @@ mod tests {
             (Method::POST, "/api/v1/connectors/google/oauth/start"),
             (Method::GET, "/api/v1/connectors/google/status"),
             (Method::DELETE, "/api/v1/connectors/google/google"),
+            (Method::POST, "/api/v1/connectors/google/google/photos/session"),
+            (Method::POST, "/api/v1/connectors/google/google/photos/session/sess-1/import"),
             (Method::GET, "/api/v1/connectors/google/oauth/callback?code=c&state=s"),
         ];
         let remote = crate::remote_app(state.clone());
@@ -1004,7 +1060,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
         }
         let local = crate::app(state);
-        for (method, path) in &routes[..3] {
+        for (method, path) in &routes[..5] {
             let request = Request::builder()
                 .method(method.clone())
                 .uri(*path)
@@ -1017,7 +1073,7 @@ mod tests {
         }
         // A foreign Host never reaches the callback (DNS rebinding).
         let request = Request::builder()
-            .uri(routes[3].1)
+            .uri(routes[5].1)
             .header(header::HOST, "evil.example:8420")
             .body(Body::empty())
             .expect("request");
@@ -1143,7 +1199,11 @@ mod tests {
         let (state, _fake, _store, _api) = setup_with_api().await;
         let provider = state.google().provider();
         for (slug, status, scopes) in [
-            ("home", GoogleTokenStatus::Active, vec![GoogleScope::ContactsReadonly, GoogleScope::PhotosPicker]),
+            (
+                "home",
+                GoogleTokenStatus::Active,
+                vec![GoogleScope::ContactsReadonly, GoogleScope::HealthReadonly, GoogleScope::PhotosPicker],
+            ),
             ("stale", GoogleTokenStatus::ReauthRequired, vec![GoogleScope::GmailReadonly]),
         ] {
             let tokens = core_connectors::GoogleTokens {
@@ -1156,11 +1216,142 @@ mod tests {
             provider.store_tokens(slug, &tokens).await.expect("tokens");
         }
         start_google_accounts(&state).await.expect("start");
-        assert_eq!(google_keys(&state), BTreeSet::from(["google:home:contacts".to_owned()]));
-        assert!(state
-            .router
-            .os_topology()
-            .connector_domains
-            .contains(&core_types::DomainTag::Notes));
+        // Health is opt-in and has a poller of its own; the Photos Picker has none (it is
+        // interactive).
+        assert_eq!(
+            google_keys(&state),
+            BTreeSet::from(["google:home:contacts".to_owned(), "google:home:health".to_owned()])
+        );
+        let domains = state.router.os_topology().connector_domains;
+        assert!(domains.contains(&core_types::DomainTag::Notes));
+        assert!(domains.contains(&core_types::DomainTag::Health));
+    }
+
+    /// Issue #13d: a callback granting the Health scope hot-spawns its poller, which polls
+    /// `health.googleapis.com` paths and writes `google:<slug>:health`; disconnect removes it.
+    #[tokio::test]
+    async fn callback_with_health_scope_spawns_the_health_poller() {
+        let (state, fake, store, api) = setup_with_api().await;
+        *fake.scope.lock().expect("scope") = Some(
+            "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly \
+             https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly \
+             https://www.googleapis.com/auth/googlehealth.sleep.readonly"
+                .to_owned(),
+        );
+        state
+            .connectors()
+            .enable_polling(Arc::new(core_connectors::IngestSink::new(Arc::clone(&store))));
+        let app = crate::app(state.clone());
+        let (_, _, oauth_state) = start_flow(&app, true).await;
+        let (status, _) = callback(&app, &format!("code=c&state={}", oauth_state.expect("state"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(google_keys(&state), BTreeSet::from(["google:google:health".to_owned()]));
+        assert!(wait_for_cursor(&store, "google:google:health").await, "never polled");
+        assert!(state.router.os_topology().connector_domains.contains(&core_types::DomainTag::Health));
+        let paths: Vec<String> = api.calls.lock().expect("calls").iter().map(|(p, _)| p.clone()).collect();
+        assert!(paths.iter().all(|p| p.starts_with("/health/v4/users/me/dataTypes/")), "{paths:?}");
+
+        let (status, _) = send(&app, Method::DELETE, "/api/v1/connectors/google/google", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(google_keys(&state).is_empty());
+        assert!(store.get_sync_cursor("google:google:health").await.expect("cursor").is_none());
+    }
+
+    async fn connect_with(state: &AppState, scopes: &[GoogleScope]) {
+        let tokens = core_connectors::GoogleTokens {
+            access_token: Zeroizing::new(ACCESS.to_owned()),
+            refresh_token: Zeroizing::new(REFRESH.to_owned()),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            granted_scopes: scopes.iter().copied().collect(),
+            status: GoogleTokenStatus::Active,
+        };
+        state.google().provider().store_tokens("google", &tokens).await.expect("tokens");
+    }
+
+    /// Issue #13d: start a Picker session, import stays pending until the user picked, then the
+    /// picked items' metadata is stored (untrusted, Vision) and the session deleted. Nothing in
+    /// the answers or the audit log holds a token or a pixel link.
+    #[tokio::test]
+    async fn photos_picker_session_and_import_end_to_end() {
+        let (state, _fake, store, api) = setup_with_api().await;
+        connect_with(&state, &[GoogleScope::PhotosPicker]).await;
+        let app = crate::app(state.clone());
+        let base = "/api/v1/connectors/google/google/photos/session";
+
+        let (status, text) = send(&app, Method::POST, base, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let session: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(session["session_id"], "sess-1");
+        assert_eq!(session["picker_uri"], "https://photos.google.com/picker/sess-1");
+        assert_eq!(session["polling_config"]["poll_interval_secs"], 4);
+
+        let import = format!("{base}/sess-1/import");
+        let (status, text) = send(&app, Method::POST, &import, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(text, r#"{"status":"pending"}"#);
+        assert!(store
+            .list_memories(&core_store::MemoryFilter::default())
+            .await
+            .expect("memories")
+            .is_empty());
+
+        api.picked.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, text) = send(&app, Method::POST, &import, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let done: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(done["status"], "imported");
+        assert_eq!(done["imported"], 2);
+        let memories = store
+            .list_memories(&core_store::MemoryFilter::default())
+            .await
+            .expect("memories");
+        assert_eq!(memories.len(), 2);
+        for memory in &memories {
+            assert_eq!(memory.domain, core_types::DomainTag::Vision);
+            assert_eq!(memory.trust, core_types::TrustTaint::UntrustedExternal);
+            assert!(!memory.content.contains("PIXELS-LINK"));
+        }
+        assert!(api
+            .methods
+            .lock()
+            .expect("methods")
+            .contains(&("DELETE", "/photospicker/v1/sessions/sess-1".to_owned())));
+
+        // Importing again stores nothing twice.
+        let (_, text) = send(&app, Method::POST, &import, None).await;
+        assert!(text.contains(r#""imported":0"#), "{text}");
+
+        let events = store
+            .query_audit_events(&AuditFilter {
+                event_type: Some("google_photos".to_owned()),
+                ..AuditFilter::default()
+            })
+            .await
+            .expect("audit");
+        assert!(events.iter().any(|e| e.outcome == "imported"));
+        for event in &events {
+            assert_no_secrets(&event.detail_json);
+            assert!(!event.detail_json.contains("PIXELS-LINK") && !event.detail_json.contains("photos.google.com"));
+        }
+    }
+
+    /// Without the Picker scope the routes answer 409 and send nothing; a bad session id is 400.
+    #[tokio::test]
+    async fn photos_routes_need_the_picker_scope_and_a_valid_session_id() {
+        let (state, _fake, _store, api) = setup_with_api().await;
+        connect_with(&state, &[GoogleScope::GmailReadonly, GoogleScope::HealthReadonly]).await;
+        let app = crate::app(state);
+        let base = "/api/v1/connectors/google/google/photos/session";
+        let (status, text) = send(&app, Method::POST, base, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains("reauth_required"));
+        assert_no_secrets(&text);
+        let (status, _) = send(&app, Method::POST, &format!("{base}/sess-1/import"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = send(&app, Method::POST, &format!("{base}/bad%20id/import"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send(&app, Method::POST, "/api/v1/connectors/google/Bad.Slug/photos/session", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(api.methods.lock().expect("methods").is_empty());
     }
 }

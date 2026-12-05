@@ -1028,3 +1028,82 @@ fn rebranding_check_zero_hardcoded_working_title_in_core_connectors() {
 
     assert!(checked_files >= 5, "expected to scan crate source files");
 }
+
+/// Issue #13d: Google Takeout photo sidecars and Keep notes are ingested untrusted; arbitrary,
+/// malformed and oversized `.json` files are ignored without failing the scan.
+#[tokio::test]
+async fn takeout_json_sidecars_ingest_untrusted_and_other_json_is_ignored() {
+    let store = open_test_store();
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("takeout");
+    let photos = root.join("Takeout").join("Google Photos").join("Trip");
+    let keep = root.join("Takeout").join("Keep");
+    fs::create_dir_all(&photos).unwrap();
+    fs::create_dir_all(&keep).unwrap();
+
+    fs::write(
+        photos.join("IMG_0001.jpg.supplemental-metadata.json"),
+        r#"{"title":"IMG_0001.jpg","description":"Sunset","photoTakenTime":{"timestamp":"1700000000"},
+            "geoData":{"latitude":48.8584,"longitude":2.2945},"people":[{"name":"Robin"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        photos.join("IMG_0002.jpg.json"),
+        r#"{"title":"IMG_0002.jpg","creationTime":{"timestamp":"1700000100"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        keep.join("Groceries.json"),
+        r#"{"title":"Groceries","textContent":"eggs","isTrashed":false,"userEditedTimestampUsec":1700000000000000}"#,
+    )
+    .unwrap();
+    // Ignored without an error: other JSON, malformed JSON, and JSON over the 256 KiB cap.
+    fs::write(root.join("package.json"), r#"{"name":"x","version":"1.0.0"}"#).unwrap();
+    fs::write(root.join("broken.json"), "{ not json").unwrap();
+    fs::write(
+        root.join("huge.json"),
+        format!(
+            r#"{{"title":"Big","textContent":"{}","userEditedTimestampUsec":1}}"#,
+            "a".repeat(300 * 1024)
+        ),
+    )
+    .unwrap();
+
+    let config = DropFolderConfig::new(
+        IngestSourceConfig {
+            slug: "takeout".to_owned(),
+            display_name: "Takeout".to_owned(),
+            domain: DomainTag::Notes,
+            // Even a folder the user trusts does not make Takeout text trusted.
+            trust: TrustTaint::TrustedUser,
+            enabled: true,
+        },
+        &root,
+    )
+    .unwrap();
+    let watcher = DropFolderWatcher::new(config, Arc::clone(&sink)).unwrap();
+
+    let stats = watcher.scan_once().await.expect("scan");
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(stats.items_ingested, 3);
+
+    let memories = store
+        .list_memories(&MemoryFilter::default())
+        .await
+        .expect("memories");
+    assert_eq!(memories.len(), 3);
+    for memory in &memories {
+        assert_eq!(memory.trust, TrustTaint::UntrustedExternal, "{}", memory.title);
+    }
+    let sunset = memories.iter().find(|m| m.title == "IMG_0001.jpg").expect("photo");
+    assert_eq!(sunset.domain, DomainTag::Vision);
+    assert!(sunset.content.contains("People: Robin") && sunset.content.contains("Sunset"));
+    let note = memories.iter().find(|m| m.title == "Groceries").expect("note");
+    assert_eq!(note.domain, DomainTag::Notes);
+
+    // Deterministic dedup: a rescan stores nothing new.
+    let again = watcher.scan_once().await.expect("rescan");
+    assert_eq!(again.items_ingested, 0);
+    assert!(again.errors.is_empty());
+}

@@ -65,6 +65,8 @@ pub const GMAIL_POLL_PERIOD: Duration = Duration::from_secs(300);
 pub const GOOGLE_CALENDAR_POLL_PERIOD: Duration = Duration::from_secs(900);
 pub const GOOGLE_TASKS_POLL_PERIOD: Duration = Duration::from_secs(900);
 pub const GOOGLE_CONTACTS_POLL_PERIOD: Duration = Duration::from_secs(3_600);
+/// Google Health (Issue #13d): watch data reaches Google in batches, so hourly is enough.
+pub const GOOGLE_HEALTH_POLL_PERIOD: Duration = Duration::from_secs(3_600);
 /// How long running polls may take to stop at shutdown.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a connection test may take before the request gives up.
@@ -404,6 +406,7 @@ impl LiveSource {
                 GoogleService::Calendar => GOOGLE_CALENDAR_POLL_PERIOD,
                 GoogleService::Tasks => GOOGLE_TASKS_POLL_PERIOD,
                 GoogleService::Contacts => GOOGLE_CONTACTS_POLL_PERIOD,
+                GoogleService::Health => GOOGLE_HEALTH_POLL_PERIOD,
             },
         }
     }

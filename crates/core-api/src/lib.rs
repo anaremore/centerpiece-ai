@@ -20,6 +20,7 @@ mod devices;
 mod discovery;
 mod error;
 mod google_oauth;
+mod google_photos;
 mod ingest;
 mod jobs;
 mod models;
@@ -498,6 +499,15 @@ pub fn app(state: AppState) -> Router {
         .route("/connectors/google/oauth/start", post(google_oauth::start))
         .route("/connectors/google/status", get(google_oauth::status))
         .route("/connectors/google/:slug", delete(google_oauth::disconnect))
+        // Google Photos Picker import (Issue #13d): this machine only, like the rest of Google.
+        .route(
+            "/connectors/google/:slug/photos/session",
+            post(google_photos::start_session),
+        )
+        .route(
+            "/connectors/google/:slug/photos/session/:session_id/import",
+            post(google_photos::import),
+        )
         .route("/auth/logout", post(session::logout))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
@@ -655,6 +665,8 @@ mod tests {
             (Method::DELETE, "/api/v1/connectors/caldav/google-calendar"),
             (Method::DELETE, "/api/v1/connectors/simplefin/simplefin"),
             (Method::POST, "/api/v1/connectors/simplefin/claim"),
+            (Method::POST, "/api/v1/connectors/google/google/photos/session"),
+            (Method::POST, "/api/v1/connectors/google/google/photos/session/abc/import"),
         ];
         let body = r#"{"preset":"gmail","username":"a@b.c","password":"p"}"#;
         let remote = remote_app(state().await);

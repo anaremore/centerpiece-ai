@@ -42,6 +42,7 @@ use crate::ingest::{
     IngestStore,
 };
 use crate::oauth::{valid_google_slug, GoogleScope, GoogleTokenError, GoogleTokenProvider};
+use crate::google_health::GoogleHealthPoller;
 use crate::webhook::validate_timestamp_bounds;
 
 /// Largest accepted Google API response.
@@ -85,10 +86,18 @@ pub enum GoogleService {
     Calendar,
     Tasks,
     Contacts,
+    /// Google Health API (Pixel Watch / Fitbit), Issue #13d. Opt-in: only with its own scope.
+    Health,
 }
 
 impl GoogleService {
-    pub const ALL: [Self; 4] = [Self::Gmail, Self::Calendar, Self::Tasks, Self::Contacts];
+    pub const ALL: [Self; 5] = [
+        Self::Gmail,
+        Self::Calendar,
+        Self::Tasks,
+        Self::Contacts,
+        Self::Health,
+    ];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -97,6 +106,7 @@ impl GoogleService {
             Self::Calendar => "calendar",
             Self::Tasks => "tasks",
             Self::Contacts => "contacts",
+            Self::Health => "health",
         }
     }
 
@@ -108,6 +118,7 @@ impl GoogleService {
             Self::Calendar => GoogleScope::CalendarReadonly,
             Self::Tasks => GoogleScope::TasksReadonly,
             Self::Contacts => GoogleScope::ContactsReadonly,
+            Self::Health => GoogleScope::HealthReadonly,
         }
     }
 
@@ -120,6 +131,7 @@ impl GoogleService {
             Self::Calendar => DomainTag::Calendar,
             Self::Tasks => DomainTag::Tasks,
             Self::Contacts => DomainTag::Notes,
+            Self::Health => DomainTag::Health,
         }
     }
 
@@ -146,6 +158,10 @@ pub struct GoogleApiEndpoints {
     pub calendar: Url,
     pub tasks: Url,
     pub people: Url,
+    /// Google Health API (`https://health.googleapis.com/v4/`), Issue #13d.
+    pub health: Url,
+    /// Google Photos Picker API (`https://photospicker.googleapis.com/v1/`), Issue #13d.
+    pub photos_picker: Url,
 }
 
 impl Default for GoogleApiEndpoints {
@@ -156,6 +172,8 @@ impl Default for GoogleApiEndpoints {
             calendar: parse("https://www.googleapis.com/calendar/v3/"),
             tasks: parse("https://tasks.googleapis.com/tasks/v1/"),
             people: parse("https://people.googleapis.com/v1/"),
+            health: parse("https://health.googleapis.com/v4/"),
+            photos_picker: parse("https://photospicker.googleapis.com/v1/"),
         }
     }
 }
@@ -170,11 +188,13 @@ impl GoogleApiEndpoints {
             calendar: join("calendar/v3/"),
             tasks: join("tasks/v1/"),
             people: join("people/v1/"),
+            health: join("health/v4/"),
+            photos_picker: join("photospicker/v1/"),
         }
     }
 }
 
-fn api_url(base: &Url, segments: &[&str], query: &[(&str, &str)]) -> Url {
+pub(crate) fn api_url(base: &Url, segments: &[&str], query: &[(&str, &str)]) -> Url {
     let mut url = base.clone();
     if let Ok(mut path) = url.path_segments_mut() {
         path.pop_if_empty();
@@ -197,15 +217,60 @@ pub struct GoogleApiResponse {
     pub body: Vec<u8>,
 }
 
-/// Sends authorized `GET`s to Google APIs. Tests replace it so they never reach Google.
+/// The only hosts the production transport sends a Google token to. A URL to any other host is
+/// refused before a connection is made, so a misconfigured or injected endpoint cannot receive it.
+pub const GOOGLE_API_HOSTS: [&str; 7] = [
+    "gmail.googleapis.com",
+    "www.googleapis.com",
+    "tasks.googleapis.com",
+    "people.googleapis.com",
+    "health.googleapis.com",
+    "photospicker.googleapis.com",
+    "oauth2.googleapis.com",
+];
+
+/// `https://` to one of [`GOOGLE_API_HOSTS`], on the default port, without user info.
+pub(crate) fn require_google_api_url(url: &Url) -> Result<(), ConnectorError> {
+    let pinned = url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| GOOGLE_API_HOSTS.contains(&host));
+    if pinned {
+        Ok(())
+    } else {
+        Err(ConnectorError::InvalidConfig(
+            "Google API URL must be https:// to a Google API host".to_owned(),
+        ))
+    }
+}
+
+/// Sends authorized requests to Google APIs. Tests replace it so they never reach Google.
 #[async_trait]
 pub trait GoogleApiTransport: Send + Sync {
     async fn get(&self, url: &Url, access_token: &str) -> Result<GoogleApiResponse, ConnectorError>;
+
+    /// `POST` of a JSON body (Photos Picker sessions). Read-only pull transports need not have it.
+    async fn post_json(
+        &self,
+        _url: &Url,
+        _access_token: &str,
+        _body: &serde_json::Value,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        Err(ConnectorError::Http("this Google transport cannot POST".to_owned()))
+    }
+
+    /// `DELETE` (Photos Picker session cleanup).
+    async fn delete(&self, _url: &Url, _access_token: &str) -> Result<GoogleApiResponse, ConnectorError> {
+        Err(ConnectorError::Http("this Google transport cannot DELETE".to_owned()))
+    }
 }
 
-/// `GET` over the public-only HTTPS client (`https_only`, `PublicOnlyResolver`, no proxy, no
-/// redirects, 30 s), with a sensitive `Authorization` header and a 4 MiB body cap. The client is
-/// built on first use and then reused.
+/// Requests over the public-only HTTPS client (`https_only`, `PublicOnlyResolver`, no proxy, no
+/// redirects, 30 s) to [`GOOGLE_API_HOSTS`] only, with a sensitive `Authorization` header and a
+/// 4 MiB body cap. The client is built on first use and then reused.
 #[derive(Default)]
 pub struct HttpsGoogleApiTransport {
     client: std::sync::OnceLock<reqwest::Client>,
@@ -227,21 +292,51 @@ impl fmt::Debug for HttpsGoogleApiTransport {
     }
 }
 
-#[async_trait]
-impl GoogleApiTransport for HttpsGoogleApiTransport {
-    async fn get(&self, url: &Url, access_token: &str) -> Result<GoogleApiResponse, ConnectorError> {
+impl HttpsGoogleApiTransport {
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        url: &Url,
+        access_token: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        require_google_api_url(url)?;
         require_public_https(url)?;
-        let response = self
+        let mut request = self
             .client()?
-            .get(url.clone())
+            .request(method, url.clone())
             .header(AUTHORIZATION, build_bearer_header(access_token)?)
-            .header(ACCEPT, "application/json")
+            .header(ACCEPT, "application/json");
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request
             .send()
             .await
             .map_err(|err| map_reqwest_error("Google API request failed", err))?;
         let status = response.status().as_u16();
         let body = read_bounded_body(response, MAX_GOOGLE_API_RESPONSE_BYTES).await?;
         Ok(GoogleApiResponse { status, body })
+    }
+}
+
+#[async_trait]
+impl GoogleApiTransport for HttpsGoogleApiTransport {
+    async fn get(&self, url: &Url, access_token: &str) -> Result<GoogleApiResponse, ConnectorError> {
+        self.send(reqwest::Method::GET, url, access_token, None).await
+    }
+
+    async fn post_json(
+        &self,
+        url: &Url,
+        access_token: &str,
+        body: &serde_json::Value,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        self.send(reqwest::Method::POST, url, access_token, Some(body)).await
+    }
+
+    async fn delete(&self, url: &Url, access_token: &str) -> Result<GoogleApiResponse, ConnectorError> {
+        self.send(reqwest::Method::DELETE, url, access_token, None).await
     }
 }
 
@@ -336,12 +431,12 @@ impl fmt::Debug for GoogleWorkspaceSource {
 
 /// What every Google poller shares.
 pub struct GoogleApiContext<S: IngestStore + TaskStore + SyncCursorStore> {
-    config: GoogleWorkspaceConfig,
-    cursor_slug: String,
+    pub(crate) config: GoogleWorkspaceConfig,
+    pub(crate) cursor_slug: String,
     scope_hash: String,
     provider: Arc<GoogleTokenProvider>,
     transport: Arc<dyn GoogleApiTransport>,
-    sink: Arc<IngestSink<S>>,
+    pub(crate) sink: Arc<IngestSink<S>>,
 }
 
 impl<S: IngestStore + TaskStore + SyncCursorStore> fmt::Debug for GoogleApiContext<S> {
@@ -353,7 +448,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> fmt::Debug for GoogleApiConte
 }
 
 /// One fetched page, or why there is none.
-enum Fetched<T> {
+pub(crate) enum Fetched<T> {
     Ok(T),
     /// `404`: for Gmail history, the `historyId` is too old; for a message, it is gone.
     NotFound,
@@ -395,13 +490,13 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleApiContext<S> {
         &self.config
     }
 
-    fn store(&self) -> &Arc<S> {
+    pub(crate) fn store(&self) -> &Arc<S> {
         self.sink.store()
     }
 
     /// Fails with `ReauthRequired` when the account is gone, needs a reconnect, or no longer
     /// grants this service's scope, so the caller can stop polling.
-    async fn check_access(&self) -> Result<(), ConnectorError> {
+    pub(crate) async fn check_access(&self) -> Result<(), ConnectorError> {
         let Some(summary) = self.provider.summary(&self.config.account).await? else {
             return Err(ConnectorError::ReauthRequired("not_connected"));
         };
@@ -412,22 +507,11 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleApiContext<S> {
     }
 
     async fn access_token(&self) -> Result<zeroize::Zeroizing<String>, ConnectorError> {
-        match self.provider.access_token(&self.config.account, Utc::now()).await {
-            Ok(token) => Ok(token),
-            Err(GoogleTokenError::ReauthRequired) => {
-                Err(ConnectorError::ReauthRequired("reauth_required"))
-            }
-            Err(GoogleTokenError::NotConnected) => Err(ConnectorError::ReauthRequired("not_connected")),
-            // A short OAuth code such as `invalid_client`, never a description or a token.
-            Err(GoogleTokenError::Refused(code)) => Err(ConnectorError::Http(format!(
-                "Google refused the token refresh ({code})"
-            ))),
-            Err(GoogleTokenError::Connector(err)) => Err(err),
-        }
+        google_access_token(&self.provider, &self.config.account).await
     }
 
     /// One authorized `GET`, parsed as `T`. The error names `what` and the status, never the body.
-    async fn fetch<T: DeserializeOwned>(&self, url: &Url, what: &str) -> Result<Fetched<T>, ConnectorError> {
+    pub(crate) async fn fetch<T: DeserializeOwned>(&self, url: &Url, what: &str) -> Result<Fetched<T>, ConnectorError> {
         let token = self.access_token().await?;
         let response = self.transport.get(url, &token).await?;
         drop(token);
@@ -443,7 +527,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleApiContext<S> {
         }
     }
 
-    async fn load_cursor(&self) -> Result<BTreeMap<String, String>, ConnectorError> {
+    pub(crate) async fn load_cursor(&self) -> Result<BTreeMap<String, String>, ConnectorError> {
         let kind = cursor_kind(self.config.service);
         Ok(self
             .store()
@@ -455,7 +539,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleApiContext<S> {
             .unwrap_or_default())
     }
 
-    async fn save_cursor(&self, tokens: BTreeMap<String, String>) -> Result<(), ConnectorError> {
+    pub(crate) async fn save_cursor(&self, tokens: BTreeMap<String, String>) -> Result<(), ConnectorError> {
         let payload = GoogleCursor {
             kind: cursor_kind(self.config.service),
             scope_hash: self.scope_hash.clone(),
@@ -475,8 +559,26 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleApiContext<S> {
         Ok(())
     }
 
-    fn dedup_key(&self, kind: &str, canonical: &str) -> String {
+    pub(crate) fn dedup_key(&self, kind: &str, canonical: &str) -> String {
         compute_dedup_key(&self.cursor_slug, kind, canonical.as_bytes())
+    }
+}
+
+/// An access token for `account`, with every token-provider failure mapped to a
+/// [`ConnectorError`] that holds no token: `ReauthRequired` stops a poller.
+pub(crate) async fn google_access_token(
+    provider: &GoogleTokenProvider,
+    account: &str,
+) -> Result<zeroize::Zeroizing<String>, ConnectorError> {
+    match provider.access_token(account, Utc::now()).await {
+        Ok(token) => Ok(token),
+        Err(GoogleTokenError::ReauthRequired) => Err(ConnectorError::ReauthRequired("reauth_required")),
+        Err(GoogleTokenError::NotConnected) => Err(ConnectorError::ReauthRequired("not_connected")),
+        // A short OAuth code such as `invalid_client`, never a description or a token.
+        Err(GoogleTokenError::Refused(code)) => Err(ConnectorError::Http(format!(
+            "Google refused the token refresh ({code})"
+        ))),
+        Err(GoogleTokenError::Connector(err)) => Err(err),
     }
 }
 
@@ -491,7 +593,7 @@ fn expired_sync_token(body: &[u8]) -> bool {
 }
 
 /// An id Google gave us that is safe to keep and put in a path segment.
-fn id_ok(id: &str) -> bool {
+pub(crate) fn id_ok(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_LEN && !id.chars().any(char::is_control)
 }
 
@@ -500,7 +602,7 @@ fn history_id_ok(id: &str) -> bool {
 }
 
 /// The longest prefix of `s` of at most `max` bytes that ends on a char boundary.
-fn truncate_utf8(s: &str, max: usize) -> &str {
+pub(crate) fn truncate_utf8(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }
@@ -511,11 +613,11 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-fn clean_field(raw: Option<&str>, max: usize) -> String {
+pub(crate) fn clean_field(raw: Option<&str>, max: usize) -> String {
     truncate_utf8(raw.unwrap_or_default().trim(), max).to_owned()
 }
 
-fn capture_expiry(anchor: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn capture_expiry(anchor: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
     anchor
         .max(now)
         .checked_add_signed(ChronoDuration::days(CAPTURE_TTL_DAYS))
@@ -523,7 +625,7 @@ fn capture_expiry(anchor: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
         .unwrap_or(now)
 }
 
-fn parse_rfc3339(raw: Option<&str>) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_rfc3339(raw: Option<&str>) -> Option<DateTime<Utc>> {
     let parsed = DateTime::parse_from_rfc3339(raw?.trim()).ok()?;
     validate_timestamp_bounds(parsed.with_timezone(&Utc)).ok()
 }
@@ -1448,12 +1550,13 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleContactsPoller<S> {
 // Dispatch
 // ---------------------------------------------------------------------------------------------
 
-/// Any of the four Google pollers.
+/// Any of the Google pollers.
 pub enum GoogleWorkspacePoller<S: IngestStore + TaskStore + SyncCursorStore> {
     Gmail(GmailApiPoller<S>),
     Calendar(GoogleCalendarPoller<S>),
     Tasks(GoogleTasksPoller<S>),
     Contacts(GoogleContactsPoller<S>),
+    Health(GoogleHealthPoller<S>),
 }
 
 impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleWorkspacePoller<S> {
@@ -1464,6 +1567,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleWorkspacePoller<S> {
             GoogleService::Calendar => Self::Calendar(GoogleCalendarPoller::new(ctx)),
             GoogleService::Tasks => Self::Tasks(GoogleTasksPoller::new(ctx)),
             GoogleService::Contacts => Self::Contacts(GoogleContactsPoller::new(ctx)),
+            GoogleService::Health => Self::Health(GoogleHealthPoller::new(ctx)),
         })
     }
 
@@ -1475,6 +1579,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleWorkspacePoller<S> {
             Self::Calendar(poller) => poller.poll().await,
             Self::Tasks(poller) => poller.poll().await,
             Self::Contacts(poller) => poller.poll().await,
+            Self::Health(poller) => poller.poll().await,
         }
     }
 }
@@ -1486,6 +1591,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> fmt::Debug for GoogleWorkspac
             Self::Calendar(p) => &p.ctx,
             Self::Tasks(p) => &p.ctx,
             Self::Contacts(p) => &p.ctx,
+            Self::Health(p) => p.ctx(),
         };
         f.debug_struct("GoogleWorkspacePoller")
             .field("cursor_slug", &ctx.cursor_slug)
