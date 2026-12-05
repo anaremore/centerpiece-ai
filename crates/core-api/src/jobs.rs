@@ -548,7 +548,8 @@ pub async fn run_now(
             .lock()
             .map_err(|_| ApiError::internal("schedule runner lock poisoned"))?;
         if !set.insert(id) {
-            return Err(ApiError::conflict(
+            return Err(ApiError::new(
+                axum::http::StatusCode::CONFLICT,
                 "already_running",
                 "This schedule is already running.",
             ));

@@ -5,17 +5,18 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now
+## Active Now (`v0.5` Research)
 
-- *(Queue clear — ready for live dogfooding & Owner's next priority!)*
+### Research — Spotify Integration & Echo-Style Playback Study (Gemini 4 Carbon `high`)
+- **Scope:** Spotify Web API 2025/2026 reality check, Echo-style playback paths (Spotify Connect remote vs. embedded `librespot` speaker vs. OS media keys), privacy/taint & `EffectClass` gating, and QuickChat voice UX.
 
 ---
 
 ## Up Next
 
-- **Live Dogfood (`#17a`–`#21`):** Restart `centerpieced` & `desktop-agent` to test clean email snippets (zero raw MIME/`<!doctype html>`), Layer-A-scoped cards (`"check my balances"` shows Finance only), multi-account Google & IMAP setup, and 1-click thread Archive / Rename / Permanent Delete.
+- **Issue #25a (Tier A — Hue LAN-Pinned CLIP v2 Client, mDNS/Link-Button Vault Pairing & Privacy Alignment):** Per Carbon's study (`0` new crates; `lan_guard` + Signify `root-bridge` CA / bridge-ID CN / SPKI pinning, 800ms mDNS `_hue._tcp.local`, CLIP v2 SSE, `SmartHome` `LocalOnly` in `BalancedAsk`, local routing for tool-bearing `Auto` turns). Ready on Owner's go!
+- **Issue #25b (Tier B — `SmartHome` `card.v1`, Gated `HueLocalTools`, Mushroom UI & `< 30s` Link-Button Setup):** `LowRiskLocal` lights/rooms/scenes + `Mutating` smart plugs/all-off, `ResponseCard::SmartHome`, expanded `SMART_HOME_WORDS`, and `< 30s` Link-Button Setup card.
 - **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
-- **Next `v0.5` Capability Pillar:** Ready for Owner's call (e.g., Proactive Morning/Evening Briefings with Cards, Declarative Custom Views / Personal Dashboards, or Live Conversation Voice Mode).
 
 ---
 
@@ -82,3 +83,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#19b** | `v0.5` | B | `1991ad3` | Mobile thumb-zone ergonomics (`interactive-widget=resizes-content`, obsidian/paper `theme-color`, `44px` `min-h-11 md:min-h-9` touch floor, native `<dialog>` `<BottomSheet>` for Revoke/Forget confirmations & separated mobile `Approve`/`Reject`) + machine-enforced `< 120 KiB` gzip core bundle budget Vite plugin (`240/240` combined web tests, **`107.91 KiB / 120.00 KiB` gzip** core JS+CSS) |
 | **#20** | `v0.5` | B | `b45804b` | Multi-account Email & Google Workspace (`reuse_client_from` staged OAuth client reuse, multi-account `GoogleCard` & `MailCard` in `Setup.tsx`, mixed-inbox `EmailCardItem.account` label) + zero-dep bounded IMAP MIME `text/plain`/HTML/quoted-printable/base64 extractor & stored raw MIME/HTML snippet cleanup (`460/460` Rust + `242/242` web tests) |
 | **#21** | `v0.5` | B | `5488ef9` | Thread Archive, Permanent Delete & Rename (`MIGRATION_V9` `chat_threads.archived_at`, `GET /threads?archived=...`, `PATCH`/`DELETE /threads/:id` with `ActiveTurns` cancel, `ON DELETE CASCADE`, `forget_thread_turns`, E2EE RPC `PATCH`/`DELETE`, metadata-only audit, 1-click hover Archive, collapsible `Archived` drawer, inline Rename & `<BottomSheet>` confirmation; **`109.94 KiB / 120.00 KiB` gzip**) |
+| **#22** | `v0.5` | B | `d072c51` | Proactive Morning & Evening Briefings with `card.v1` cards (`hydrate_cards`, encrypted `cards_enc` persistence on briefing threads, single-flight `409`-guarded `POST /api/v1/schedules/:id/run`, 1-click 7:30 AM Morning / 8:30 PM Evening presets + **Run now** + **Open in Chat** in `Pulse.tsx`) |
+| **#24** | `v0.5` | B | `1a71e8e` | Connector `Sync Now` & live sync diagnostics (secret-free `<=160B` sanitized `last_error`, `syncing` & `last_synced_at` in `GET /connectors/status`, loopback-only `15s`-debounced `POST /connectors/:slug/sync` & `/connectors/google/sync`, unified `config.toml` + vault pollers in `ConnectorSupervisor`, live status + **Sync now** in `Setup.tsx`; **`110.18 KiB / 120.00 KiB` gzip**) |
