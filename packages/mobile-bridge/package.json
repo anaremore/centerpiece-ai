@@ -1,0 +1,18 @@
+{
+  "name": "mobile-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Encrypted offline outbox and native ingest bridges for the phone companion.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --test-timeout=10000 src/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}
