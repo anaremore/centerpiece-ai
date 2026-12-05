@@ -5,16 +5,28 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now
+## Active Now (`v0.4` Native Mobile Shims & Desktop/Web Polish)
 
-- **Queue Clear (`v0.4` Mobile Core & Ingest Bridges Merged on Green `main`)!** Both `#15a` (Capacitor shell, native Keychain/Keystore `DeviceKeyStore`, `BiometricGate`, QR scanner) and `#15b` (`packages/mobile-bridge` encrypted offline outbox + HealthKit/Health Connect/Share/Notification/Voice bridges) are green on `main`.
+### Issue #15c — Native iOS Swift & Android Kotlin Capacitor Plugin Shims + Mobile Entry Point (`apps/mobile`)
+- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#16a`)
+- **Scope:**
+  - Native iOS Swift Capacitor plugin shims (`DeviceSecureStoragePlugin` with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` & `kSecAttrSynchronizable = false`, `DeviceBiometricPlugin` `LAContext`, `PairingQrScannerPlugin` `AVFoundation`, `HealthKitBridgePlugin`, `ShareExtensionBridge`).
+  - Native Android Kotlin Capacitor plugin shims (`DeviceSecureStoragePlugin` using direct Android Keystore AES-256-GCM + ciphertext `SharedPreferences` — avoiding deprecated `EncryptedSharedPreferences`, `DeviceBiometricPlugin` `BiometricPrompt`, `PairingQrScannerPlugin`, `HealthConnectBridgePlugin`, `NotificationIngestService`, `ShareIntentHandler`, plus `backup_rules.xml` / `data_extraction_rules.xml` excluding key/outbox storage).
+  - `apps/mobile/src/bootstrap.ts` wiring `installMobileRuntime` + `packages/mobile-bridge` outbox/bridges + unit tests & `brand.toml`-driven setup docs.
+
+### Issue #16a — Customizable QuickChat Global Shortcut & `apps/web` Lazy Route Splitting (`apps/desktop-agent`, `apps/web`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#15c`)
+- **Scope:**
+  - Live-rebindable QuickChat global shortcut in `apps/desktop-agent` (persisted locally in `<config_dir>/desktop-agent.json`, hot-swapped via `tauri_plugin_global_shortcut` without restart, detects conflicts such as PowerToys Run claiming `Alt+Space`, exposes IPC `get_shortcut` / `set_shortcut`, plus a compact **"Press shortcut..."** recorder in `QuickChat.tsx` and tray tooltip update).
+  - Lazy-load heavy views (`Setup`, `Privacy`, `TasksMemory`, `Pulse`) in `apps/web/src/App.tsx` to drop main JS bundle well below `100 kB` gzipped for fast mobile/QuickChat cold starts and generous headroom under the `120 KiB` budget.
 
 ---
 
 ## Up Next
 
-- **Issue #15c (Tier A — Native iOS Swift & Android Kotlin Capacitor Plugin Shims + Mobile Entry Point):** Native Swift (`DeviceSecureStorage` `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `DeviceBiometric`, `PairingQrScanner`, HealthKit, Share Extension) & Kotlin (Android Keystore AES-GCM, `BiometricPrompt`, ML Kit/CameraX QR, Health Connect, `NotificationListenerService`, `ACTION_SEND`) shims + Android manifest backup/extraction exclusions + `apps/mobile` entry point wiring `installMobileRuntime` & `packages/mobile-bridge`.
-- **Bundle Headroom Polish (`apps/web`):** Lazy-load Privacy/Setup heavy tabs if needed before adding more web UI (currently `118.52 kB` gzip vs. `120 KiB` budget).
+- **Live Dogfooding & Native Mobile Build (`Xcode` / `Android Studio`):** Rebuild `centerpieced` + `desktop-agent` on Windows, test SimpleFIN balances / Google OAuth / Passkeys / custom QuickChat shortcut, and run `npx cap add ios && npx cap add android` with `#15c`'s native shims.
 
 ---
 
