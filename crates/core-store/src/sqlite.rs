@@ -1402,6 +1402,16 @@ impl MemoryStore for SqliteStore {
                 clauses.push("created_at <= ?");
                 p.push(Value::Text(fmt_ts(until)));
             }
+            if let Some(prefix) = filter.source_ref_prefix {
+                // `substr` compares the prefix literally (no LIKE wildcards to escape).
+                clauses.push(
+                    "EXISTS (SELECT 1 FROM json_each(memories.source_refs_json) WHERE substr(value, 1, ?) = ?)",
+                );
+                p.push(Value::Integer(
+                    i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX),
+                ));
+                p.push(Value::Text(prefix));
+            }
             if !clauses.is_empty() {
                 sql.push_str(" WHERE ");
                 sql.push_str(&clauses.join(" AND "));

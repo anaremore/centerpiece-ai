@@ -15,7 +15,7 @@ const words = (list: string) => new Set(list.split(" "));
 
 const EXCLUDED_WORDS = words("healthcheck healthchecks calver heartbleed taskmgr");
 const EXCLUDED_BIGRAMS = words(
-  "health_check health_checks health_endpoint health_probe bank_conflict bank_conflicts memory_bank memory_banks register_bank tokio_task tokio_tasks async_task async_tasks background_task background_tasks celery_task gradle_task task_manager task_queue task_runner task_scheduler mail_server smtp_server email_validation validate_email email_regex email_template email_templates calendar_versioning screenshot_test screenshot_tests smoke_test pain_point pain_points sleep_sort thread_sleep std_vector std_string std_map std_cout std_cin std_move std_thread std_io std_fs std_sync std_collections std_env std_mem std_ptr std_fmt std_unique_ptr std_shared_ptr std_optional std_array std_net std_process std_lib",
+  "database_transaction database_transactions sql_transaction sql_transactions sqlite_transaction sqlite_transactions db_transaction db_transactions transaction_isolation transaction_log transaction_rollback transaction_commit transaction_deadlock load_balancer load_balances health_check health_checks health_endpoint health_probe bank_conflict bank_conflicts memory_bank memory_banks register_bank tokio_task tokio_tasks async_task async_tasks background_task background_tasks celery_task gradle_task task_manager task_queue task_runner task_scheduler mail_server smtp_server email_validation validate_email email_regex email_template email_templates calendar_versioning screenshot_test screenshot_tests smoke_test pain_point pain_points sleep_sort thread_sleep std_vector std_string std_map std_cout std_cin std_move std_thread std_io std_fs std_sync std_collections std_env std_mem std_ptr std_fmt std_unique_ptr std_shared_ptr std_optional std_array std_net std_process std_lib",
 );
 
 const LEXICON: [Domain, Set<string>, Set<string>][] = [
@@ -29,9 +29,11 @@ const LEXICON: [Domain, Set<string>, Set<string>][] = [
   [
     "finance",
     words(
-      "401k 1099 bank banking bills brokerage budget budgeting debt dividend dividends expense expenses invoice invoices ira irs loan loans mortgage paycheck payroll paypal refund rent roth salary savings simplefin spend spending spent tax taxes venmo zelle groceries bill income money payment payments",
+      "401k 1099 bank banking bills brokerage budget budgeting debt dividend dividends expense expenses invoice invoices ira irs loan loans mortgage paycheck payroll paypal refund rent roth salary savings simplefin spend spending spent tax taxes venmo zelle groceries bill income money payment payments transaction transactions",
     ),
-    words("401_k w_2 checking_account savings_account credit_card debit_card credit_score net_worth"),
+    words(
+      "401_k w_2 checking_account savings_account credit_card debit_card credit_score net_worth my_balance account_balance current_balance my_balances account_balances current_balances bank_balances card_balances",
+    ),
   ],
   ["email", words("email emails inbox unread gmail outlook newsletter"), new Set()],
   [

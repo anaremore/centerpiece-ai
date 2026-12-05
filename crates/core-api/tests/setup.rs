@@ -966,6 +966,66 @@ async fn a_failed_connection_test_stores_nothing() {
     assert!(audit.contains("test_failed") && !audit.contains("SECRET13A"));
 }
 
+/// Review SF3b (#13a): a `replace: true` whose connection test fails leaves the working mailbox
+/// alone: the same vault bytes, still polling, still in Zone 1's connector domains.
+#[tokio::test]
+async fn a_failed_replacement_keeps_the_working_connector() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    let (status, text) = daemon
+        .call(
+            Method::POST,
+            "/connectors/imap",
+            Some(json!({"preset": "gmail", "username": "me@gmail.com", "password": APP_PASSWORD})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let key = connector_vault_key(ConnectorKind::Imap, "gmail");
+    let before = daemon
+        .store
+        .get_secret(&key)
+        .await
+        .expect("vault")
+        .expect("stored")
+        .to_vec();
+
+    *daemon.tester.fail.lock().expect("lock") = Some(ConnectorTestError::Unauthorized);
+    let (status, text) = daemon
+        .call(
+            Method::POST,
+            "/connectors/imap",
+            Some(json!({
+                "preset": "gmail",
+                "username": "other@gmail.com",
+                "password": "WRONGPASS13A",
+                "replace": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+    assert!(!text.contains("WRONGPASS13A") && !text.contains("other@gmail.com"), "{text}");
+    assert_eq!(daemon.tester.count(), 2, "the replacement was tested");
+
+    let after = daemon
+        .store
+        .get_secret(&key)
+        .await
+        .expect("vault")
+        .expect("still stored")
+        .to_vec();
+    assert_eq!(after, before, "the vault row is unchanged");
+    assert_eq!(connector_domains(&daemon), [DomainTag::Email]);
+    let listing = daemon.ok(Method::GET, "/connectors/status", None).await;
+    let gmail = listing["configured"]
+        .as_array()
+        .expect("configured")
+        .iter()
+        .find(|c| c["slug"] == "gmail")
+        .cloned()
+        .expect("listed");
+    assert_eq!(gmail["running"], true, "{listing}");
+}
+
 /// Issue #13a: a slug `config.toml` uses can be neither added, replaced nor deleted from the web
 /// app (`409`), and slugs are unique across kinds; replacing needs `replace: true`.
 #[tokio::test]

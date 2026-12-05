@@ -53,7 +53,7 @@ const MAX_RECENT_TRANSACTIONS: usize = 15;
 const MAX_RECENT_METRIC_TYPES: usize = 4;
 const RECENT_READINGS_SCAN: usize = 64;
 /// Account balances (SimpleFIN balance memories) added to every `finance` turn, and how many
-/// `finance` memories are scanned for them.
+/// balance memories are read for them (selected by `source_ref` in SQL).
 const MAX_ACCOUNT_BALANCES: usize = 8;
 const BALANCE_SCAN_LIMIT: usize = 200;
 /// Open tasks added to a turn whose words overlap their title.
@@ -403,7 +403,8 @@ fn ledger_summary(transactions: &[LedgerTransaction]) -> Option<RetrievedContext
     let mut net: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
     let mut trust = first.trust;
     for tx in transactions {
-        *net.entry(tx.currency.as_str()).or_default() += tx.amount_cents;
+        let total = net.entry(tx.currency.as_str()).or_default();
+        *total = total.saturating_add(tx.amount_cents);
         trust = trust.combine(tx.trust);
     }
     let oldest = transactions.iter().map(|tx| tx.transacted_at).min()?;
@@ -432,8 +433,10 @@ async fn account_balances(
     state: &AppState,
     retrieved: &[RetrievedContext],
 ) -> Result<Vec<RetrievedContext>, ApiError> {
+    // Looked up by `source_ref` in SQL, so newer finance memories can never crowd them out.
     let filter = MemoryFilter {
         domain: Some(DomainTag::Finance),
+        source_ref_prefix: Some(core_connectors::SIMPLEFIN_BALANCE_REF_PREFIX.to_owned()),
         limit: Some(BALANCE_SCAN_LIMIT),
         ..MemoryFilter::default()
     };
@@ -917,6 +920,27 @@ fn router_error(err: &RouterError) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review note (#13a): extreme ledger amounts saturate the summary total instead of
+    /// panicking on overflow in debug builds.
+    #[test]
+    fn ledger_summary_saturates_extreme_totals() {
+        let tx = |amount_cents: i64| LedgerTransaction {
+            id: Uuid::new_v4(),
+            account: "Checking".to_owned(),
+            merchant: "Shop".to_owned(),
+            amount_cents,
+            currency: "USD".to_owned(),
+            category: None,
+            memo: None,
+            transacted_at: Utc::now(),
+            domain: DomainTag::Finance,
+            trust: TrustTaint::UntrustedExternal,
+        };
+        let summary = ledger_summary(&[tx(i64::MAX), tx(i64::MAX), tx(1)]).expect("summary");
+        assert!(summary.content.contains("the 3 most recent"), "{}", summary.content);
+        assert_eq!(summary.trust, TrustTaint::UntrustedExternal);
+    }
 
     fn memory(content: String) -> MemoryEntry {
         MemoryEntry {

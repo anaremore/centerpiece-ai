@@ -443,6 +443,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "webpki-roots 1.0.12",

@@ -1157,6 +1157,52 @@ async fn balance_questions_pull_account_balances_and_public_turns_none() {
     assert!(!cloud.contains("Bank of Zeta"), "{cloud}");
 }
 
+/// Review SF2 (#13a): balances are selected by `source_ref` in SQL, so an old balance memory is
+/// still found when 250 newer `finance` memories exist. The question shares no word with the
+/// balance, so only the balance lookup can bring it in. Fails with a plain newest-200 scan.
+#[tokio::test]
+async fn account_balances_survive_many_newer_finance_memories() {
+    let daemon = Daemon::start_with(None, |store| async move {
+        let old = Utc::now() - chrono::Duration::days(30);
+        let balance = MemoryEntry {
+            id: Uuid::new_v4(),
+            title: "Account balance: Bank of Zeta / Checking".to_owned(),
+            content: "Account: Bank of Zeta - Checking (USD) | Balance: 4321.00 | Available: n/a | Updated: 2026-11-04".to_owned(),
+            domain: DomainTag::Finance,
+            trust: TrustTaint::UntrustedExternal,
+            source_refs: vec![core_connectors::simplefin_balance_ref("bank", "CHK")],
+            embedding: None,
+            created_at: old,
+            updated_at: old,
+        };
+        store.upsert_memory(&balance).await.expect("balance");
+        for n in 0..250 {
+            let now = Utc::now() - chrono::Duration::seconds(n);
+            let memory = MemoryEntry {
+                id: Uuid::new_v4(),
+                title: format!("Receipt {n}"),
+                content: format!("Receipt {n}: paid the plumber"),
+                domain: DomainTag::Finance,
+                trust: TrustTaint::TrustedUser,
+                source_refs: vec![format!("receipt:{n}")],
+                embedding: None,
+                created_at: now,
+                updated_at: now,
+            };
+            store.upsert_memory(&memory).await.expect("memory");
+        }
+    })
+    .await;
+
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "How much money do I have?" });
+    let events = daemon.chat(&request).await;
+    assert_eq!(events[0].1["domains"], json!(["finance"]), "{events:?}");
+    assert_eq!(events[0].1["backend"], "local");
+    let local = daemon.local.last_body.lock().expect("lock").clone();
+    assert!(local.contains("Balance: 4321.00"), "{local}");
+}
+
 /// Issue #13a: a broad health question that names no stored metric gets the latest readings of
 /// up to 4 metric types, at most 3 each; it stays local. Fails without the broad fallback.
 #[tokio::test]

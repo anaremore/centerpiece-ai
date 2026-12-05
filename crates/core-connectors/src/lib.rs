@@ -48,7 +48,7 @@ pub use mail::{
 pub use netguard::{is_public_host, is_public_host_str, is_public_ip, PublicOnlyResolver};
 pub use simplefin::{
     is_simplefin_balance_ref, simplefin_balance_ref, SimplefinConfig, SimplefinPoller,
-    SIMPLEFIN_LOOKBACK_SECS,
+    SIMPLEFIN_BALANCE_REF_PREFIX, SIMPLEFIN_LOOKBACK_SECS,
 };
 pub use webhook::{
     extract_bearer_token, WebhookIngestEngine, WebhookPreset, WebhookSourceConfig,

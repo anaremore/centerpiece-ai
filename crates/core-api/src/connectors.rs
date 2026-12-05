@@ -1237,6 +1237,113 @@ mod tests {
         assert_eq!(only.preset, "google_ics");
     }
 
+    /// A log sink for one test: everything the loader logs at any level.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("logs").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Review SF3a (#13a): at start, valid vault connectors load; one whose slug is now pinned in
+    /// config.toml and one that cannot be read are left out, and nothing secret is logged.
+    #[tokio::test]
+    async fn startup_loads_valid_vault_connectors_and_skips_the_rest_quietly() {
+        use core_store::StoreKey;
+
+        let store = SqliteStore::open_in_memory(StoreKey::from_bytes([6; 32])).expect("store");
+        let mail = |user: &str, password: &str| StoredImap {
+            preset: ImapPreset::Gmail,
+            host: "imap.gmail.com".to_owned(),
+            port: 993,
+            username: user.to_owned(),
+            password: Zeroizing::new(password.to_owned()),
+            mailbox: "INBOX".to_owned(),
+            tls: TlsMode::Implicit,
+        };
+        let calendar = StoredCaldav {
+            preset: CaldavPreset::GoogleIcs,
+            url: Zeroizing::new(
+                "https://calendar.google.com/calendar/ical/me/private-CALTOKEN77/basic.ics"
+                    .to_owned(),
+            ),
+            username: None,
+            password: None,
+        };
+        let rows: [(&str, Vec<u8>); 5] = [
+            (
+                "connector:imap:gmail",
+                serde_json::to_vec(&mail("mailuser@example.com", "MAILPASS11")).expect("json"),
+            ),
+            (
+                "connector:caldav:google-calendar",
+                serde_json::to_vec(&calendar).expect("json"),
+            ),
+            (
+                "connector:imap:from-config",
+                serde_json::to_vec(&mail("pinneduser@example.com", "PINNEDPASS22")).expect("json"),
+            ),
+            (
+                "connector:caldav:broken",
+                b"{\"url\": \"https://x.example/private-BROKENTOKEN33.ics\"".to_vec(),
+            ),
+            ("vault_settings_v1", b"{}".to_vec()),
+        ];
+        for (key, value) in &rows {
+            store.put_secret(key, value).await.expect("put");
+        }
+        let taken = BTreeSet::from(["from-config".to_owned()]);
+
+        let logs = Logs::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let sources = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            load_vault_connectors(&store, &taken).await.expect("load")
+        };
+
+        let mut loaded: Vec<(ConnectorKind, &str)> =
+            sources.iter().map(|s| (s.kind(), s.slug())).collect();
+        loaded.sort_by_key(|(kind, slug)| (kind.as_str(), *slug));
+        assert_eq!(
+            loaded,
+            [
+                (ConnectorKind::Caldav, "google-calendar"),
+                (ConnectorKind::Imap, "gmail")
+            ]
+        );
+        assert!(sources.iter().all(|source| match source {
+            LiveSource::Imap(config) => config.public_only,
+            LiveSource::Caldav(config) => config.public_only,
+            LiveSource::Simplefin(config) => config.public_only,
+        }));
+
+        let logs = String::from_utf8(logs.0.lock().expect("logs").clone()).expect("utf8");
+        assert!(logs.contains("from-config") && logs.contains("broken"), "{logs}");
+        assert_eq!(logs.matches("left out").count(), 2, "{logs}");
+        for secret in [
+            "MAILPASS11",
+            "PINNEDPASS22",
+            "CALTOKEN77",
+            "BROKENTOKEN33",
+            "mailuser@example.com",
+            "pinneduser@example.com",
+            "calendar.google.com",
+        ] {
+            assert!(!logs.contains(secret), "{secret} logged: {logs}");
+        }
+    }
+
     /// Issue #13a: a connector starts polling at once, a replacement takes over its slug, and a
     /// stop or shutdown cancels a poll in flight instead of waiting for it. Zone 1's connector
     /// domains follow, on top of the fixed `config.toml` ones. Uses a loopback feed, so the source

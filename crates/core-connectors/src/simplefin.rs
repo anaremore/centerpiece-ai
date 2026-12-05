@@ -39,13 +39,16 @@ const MAX_BALANCE_LABEL_CHARS: usize = 80;
 /// later poll updates the same memory instead of adding one.
 #[must_use]
 pub fn simplefin_balance_ref(slug: &str, account_id: &str) -> String {
-    format!("simplefin:{slug}:account:{account_id}")
+    format!("{SIMPLEFIN_BALANCE_REF_PREFIX}{slug}:account:{account_id}")
 }
+
+/// The text every SimpleFIN balance `source_ref` starts with (for store-side lookups).
+pub const SIMPLEFIN_BALANCE_REF_PREFIX: &str = "simplefin:";
 
 /// Whether a memory's `source_refs` entry is a SimpleFIN account balance.
 #[must_use]
 pub fn is_simplefin_balance_ref(source_ref: &str) -> bool {
-    source_ref.starts_with("simplefin:") && source_ref.contains(":account:")
+    source_ref.starts_with(SIMPLEFIN_BALANCE_REF_PREFIX) && source_ref.contains(":account:")
 }
 
 /// Configuration for the SimpleFIN Bridge poller.

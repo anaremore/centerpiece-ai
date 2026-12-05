@@ -96,6 +96,8 @@ pub struct MemoryFilter {
     pub trust: Option<TrustTaint>,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
+    /// Only memories with at least one `source_refs` entry starting with this text.
+    pub source_ref_prefix: Option<String>,
     pub limit: Option<usize>,
 }
 
