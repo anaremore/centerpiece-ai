@@ -68,7 +68,10 @@ fn valid_media_item_id(id: &str) -> bool {
 /// Whether `raw` is an `https://` URL on a Google Photos picker host, without user info or port.
 #[must_use]
 pub fn valid_picker_uri(raw: &str) -> bool {
+    // `Url::parse` would quietly trim spaces and drop tabs and newlines: refuse them instead, so
+    // the link handed to the web app is exactly the one checked.
     raw.len() <= MAX_PICKER_URI_LEN
+        && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
         && Url::parse(raw).is_ok_and(|url| {
             url.scheme() == "https"
                 && url.port().is_none()
@@ -326,8 +329,9 @@ impl GooglePhotosPickerClient {
                 }
             }
             match page.next_page_token.filter(|t| !t.is_empty() && t.len() <= 1024) {
-                Some(token) => page_token = Some(token),
-                None => break,
+                // At the cap, the next page would only be thrown away.
+                Some(token) if seen < MAX_PICKED_ITEMS => page_token = Some(token),
+                _ => break,
             }
         }
         finalize_capped_errors(&mut stats.errors, suppressed);

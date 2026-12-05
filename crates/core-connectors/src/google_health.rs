@@ -99,8 +99,9 @@ impl HealthDataType {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DataPointsPage {
+    /// Kept raw and parsed one by one, so one malformed point is skipped, not the whole page.
     #[serde(default)]
-    data_points: Vec<DataPoint>,
+    data_points: Vec<serde_json::Value>,
     next_page_token: Option<String>,
 }
 
@@ -114,8 +115,8 @@ struct DataPoint {
     exercise: Option<Exercise>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 struct Interval {
     start_time: Option<String>,
     end_time: Option<String>,
@@ -131,14 +132,16 @@ impl Interval {
 
 #[derive(Deserialize)]
 struct Steps {
+    #[serde(default)]
     interval: Interval,
     /// int64 as a string.
-    count: Option<String>,
+    count: Option<WireNumber>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Sleep {
+    #[serde(default)]
     interval: Interval,
     summary: Option<SleepSummary>,
     metadata: Option<SleepMetadata>,
@@ -147,8 +150,8 @@ struct Sleep {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SleepSummary {
-    minutes_asleep: Option<String>,
-    minutes_awake: Option<String>,
+    minutes_asleep: Option<WireNumber>,
+    minutes_awake: Option<WireNumber>,
     #[serde(default)]
     stages_summary: Vec<StageSummary>,
 }
@@ -157,7 +160,7 @@ struct SleepSummary {
 struct StageSummary {
     #[serde(rename = "type")]
     kind: Option<String>,
-    minutes: Option<String>,
+    minutes: Option<WireNumber>,
 }
 
 #[derive(Deserialize)]
@@ -171,10 +174,11 @@ struct SleepMetadata {
 #[serde(rename_all = "camelCase")]
 struct RestingHeartRate {
     date: Option<GoogleDate>,
-    beats_per_minute: Option<String>,
+    beats_per_minute: Option<WireNumber>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct GoogleDate {
     year: i32,
     month: u32,
@@ -184,6 +188,7 @@ struct GoogleDate {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Exercise {
+    #[serde(default)]
     interval: Interval,
     exercise_type: Option<String>,
     display_name: Option<String>,
@@ -199,11 +204,27 @@ struct MetricsSummary {
     distance_millimeters: Option<f64>,
 }
 
-/// A non-negative integer string no larger than `max`.
-fn bounded_count(raw: Option<&str>, max: u64) -> Option<f64> {
-    let value: u64 = raw?.trim().parse().ok()?;
-    #[allow(clippy::cast_precision_loss)]
-    (value <= max).then_some(value as f64)
+/// A proto3 JSON number: `int64` arrives as a string (`"58"`), `int32`/`double` as a number.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireNumber {
+    Number(f64),
+    Text(String),
+}
+
+impl WireNumber {
+    fn value(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) => Some(*n),
+            Self::Text(s) => s.trim().parse().ok(),
+        }
+    }
+}
+
+/// A finite, non-negative number no larger than `max`, given as a JSON number or string.
+fn bounded_count(raw: Option<&WireNumber>, max: u32) -> Option<f64> {
+    raw?.value()
+        .filter(|v| v.is_finite() && (0.0..=f64::from(max)).contains(v))
 }
 
 /// `"1834.5s"` as minutes; at most a week.
@@ -312,11 +333,14 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleHealthPoller<S> {
                     )));
                 }
             };
-            for point in page.data_points {
+            for raw in page.data_points {
                 if seen >= MAX_HEALTH_POINTS_PER_TYPE {
                     break;
                 }
                 seen += 1;
+                let Ok(point) = serde_json::from_value::<DataPoint>(raw) else {
+                    continue;
+                };
                 let Some(converted) = self.convert(data_type, &point) else {
                     continue;
                 };
@@ -395,7 +419,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleHealthPoller<S> {
     fn steps(&self, point: &DataPoint) -> Option<Converted> {
         let steps = point.steps.as_ref()?;
         let (start, end) = steps.interval.bounds()?;
-        let count = bounded_count(steps.count.as_deref(), 1_000_000)?;
+        let count = bounded_count(steps.count.as_ref(), 1_000_000)?;
         let key = self.identity(HealthDataType::Steps, point, &format!("{start}|{end}"));
         Some(Converted {
             items: vec![self.metric(&key, "steps", count, "count", end)],
@@ -408,9 +432,9 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleHealthPoller<S> {
         let (start, end) = sleep.interval.bounds()?;
         let summary = sleep.summary.as_ref();
         let asleep = summary
-            .and_then(|s| bounded_count(s.minutes_asleep.as_deref(), 24 * 60))
+            .and_then(|s| bounded_count(s.minutes_asleep.as_ref(), 24 * 60))
             .unwrap_or_else(|| interval_minutes(start, end).min(24.0 * 60.0));
-        let awake = summary.and_then(|s| bounded_count(s.minutes_awake.as_deref(), 24 * 60));
+        let awake = summary.and_then(|s| bounded_count(s.minutes_awake.as_ref(), 24 * 60));
         let nap = sleep.metadata.as_ref().is_some_and(|m| m.nap);
         let stages: BTreeMap<String, f64> = summary
             .map(|s| {
@@ -418,7 +442,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleHealthPoller<S> {
                     .iter()
                     .filter_map(|stage| {
                         let kind = clean_field(stage.kind.as_deref(), 32).to_ascii_lowercase();
-                        let minutes = bounded_count(stage.minutes.as_deref(), 24 * 60)?;
+                        let minutes = bounded_count(stage.minutes.as_ref(), 24 * 60)?;
                         (!kind.is_empty() && kind.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_'))
                             .then_some((kind, minutes))
                     })
@@ -463,7 +487,7 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleHealthPoller<S> {
         let date = rhr.date.as_ref()?;
         let day = NaiveDate::from_ymd_opt(date.year, date.month, date.day)?;
         let at = parse_rfc3339(Some(&format!("{day}T00:00:00Z")))?;
-        let bpm = bounded_count(rhr.beats_per_minute.as_deref(), 300).filter(|bpm| *bpm > 0.0)?;
+        let bpm = bounded_count(rhr.beats_per_minute.as_ref(), 300).filter(|bpm| *bpm > 0.0)?;
         let key = self.identity(HealthDataType::DailyRestingHeartRate, point, &day.to_string());
         Some(Converted {
             items: vec![self.metric(&key, "resting_heart_rate", bpm, "bpm", at)],

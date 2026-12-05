@@ -110,6 +110,11 @@ async fn a_foreign_picker_link_is_refused() {
         "https://photos.google.com:444/x",
         "javascript:alert(1)",
         "",
+        " https://photos.google.com/picker",
+        "https://photos.google.com/picker\n",
+        "https://photos.google.com/pi\tcker",
+        "https://photos.google.com/pi\r\ncker",
+        "https://photos.google.com/a b",
     ] {
         h.api.on("POST", SESSIONS, any, 200, session_json(uri, false));
         let err = h.client.create_session().await.expect_err(uri);
@@ -226,4 +231,15 @@ async fn no_secret_leaks_into_errors() {
             assert!(!text.contains(secret), "leaked {secret} in {text}");
         }
     }
+}
+
+/// Exactly `MAX_PICKED_ITEMS` on the first page: the next page is not fetched.
+#[tokio::test]
+async fn no_page_is_fetched_past_the_cap() {
+    let h = Harness::picker().await;
+    let items: Vec<_> = (0..MAX_PICKED_ITEMS).map(|i| media_item(&format!("item-{i}"), "IMG.jpg")).collect();
+    h.api.on("GET", ITEMS, any, 200, json!({ "mediaItems": items, "nextPageToken": "p2" }).to_string());
+    let stats = h.client.list_and_ingest_media_items(SESSION, &h.sink).await.expect("import");
+    assert_eq!(stats.items_ingested, MAX_PICKED_ITEMS);
+    assert_eq!(h.api.calls_to("GET", ITEMS).len(), 1);
 }

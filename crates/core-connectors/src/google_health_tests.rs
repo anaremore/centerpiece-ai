@@ -392,3 +392,64 @@ fn health_follows_only_its_own_scope() {
     assert_eq!(GoogleService::Health.domain(), DomainTag::Health);
     assert_eq!(google_cursor_slug(ACCOUNT, GoogleService::Health), "google:acct:health");
 }
+
+/// proto3 JSON sends `int64` as strings but `int32`/`double` as numbers: both are read. A point
+/// with a missing interval, or a field of the wrong type, is skipped without losing its page.
+#[tokio::test]
+async fn numeric_fields_and_malformed_points_do_not_fail_the_page() {
+    let h = Harness::health().await;
+    h.empty();
+    h.api.on(
+        "GET",
+        &path("steps"),
+        any,
+        200,
+        json!({ "dataPoints": [
+            { "steps": { "interval": { "startTime": at("08:00"), "endTime": at("08:01") }, "count": 1200 } },
+            { "steps": { "count": 50 } },
+            { "steps": { "interval": { "startTime": at("08:02") }, "count": "7" } },
+            { "steps": { "interval": { "startTime": at("08:03"), "endTime": at("08:04") }, "count": true } },
+            { "steps": { "interval": "not an object", "count": "3" } },
+            "not a point",
+            { "steps": { "interval": { "startTime": at("08:05"), "endTime": at("08:06") }, "count": "30" } }
+        ]})
+        .to_string(),
+    );
+    h.api.on(
+        "GET",
+        &path("sleep"),
+        any,
+        200,
+        json!({ "dataPoints": [
+            { "sleep": { "interval": { "startTime": eve("23:30"), "endTime": at("06:30") },
+                         "summary": { "minutesAsleep": 420, "minutesAwake": "12",
+                                      "stagesSummary": [ { "type": "REM", "minutes": 95 } ] } } }
+        ]})
+        .to_string(),
+    );
+    h.api.on(
+        "GET",
+        &path("daily-resting-heart-rate"),
+        any,
+        200,
+        json!({ "dataPoints": [
+            { "dailyRestingHeartRate": { "date": { "year": day().year(), "month": day().month(), "day": day().day() },
+                                         "beatsPerMinute": 58.5 } },
+            { "dailyRestingHeartRate": { "date": { "year": day().year() }, "beatsPerMinute": 60 } }
+        ]})
+        .to_string(),
+    );
+    let stats = h.poller().poll().await.expect("poll");
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    let metrics = h.metrics().await;
+    let values = |t: &str| {
+        let mut v: Vec<f64> = metrics.iter().filter(|m| m.metric_type == t).map(|m| m.value).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    assert_eq!(values("steps"), vec![30.0, 1200.0], "malformed points are skipped, the rest kept");
+    assert_eq!(values("sleep_minutes"), vec![420.0]);
+    assert_eq!(values("resting_heart_rate"), vec![58.5], "a date without month and day is skipped");
+    let sleep = h.captures().await.into_iter().find(|c| c.content.starts_with("Sleep")).expect("sleep");
+    assert!(sleep.content.contains("12 min awake") && sleep.content.contains("rem 95 min"), "{}", sleep.content);
+}
