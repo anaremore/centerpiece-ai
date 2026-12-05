@@ -7,19 +7,11 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now (`v0.5` Structured Domain Responses & Zero-Config Polish)
 
-### Issue #17b — `apps/web` Structured Domain Cards in `Chat` & `QuickChat` + TTS Pipe-Table Guard (`apps/web`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
-- **Scope:**
-  - `apps/web/src/api.ts`: typed `card.v1` `HydratedCard` / `ResponseCard` contract & `event: cards` SSE parsing.
-  - `apps/web/src/components/cards.tsx`: presentational micro-primitives (`<CardShell>`, `<StatStrip>`, `<CompactTable>`, `<ItemFeed>`, `<EmptySyncState>`), folding all 7 Carbon prior-art upgrades (Tailwind v4 `@container` `<StatStrip>`, Actual Budget right-aligned `tabular-nums` & neutral outflows & narrow 3-col QuickChat ledger, "Silence = Local" + dashed `UntrustedExternal` border, loopback-aware `<EmptySyncState>` CTAs, 10-line zero-dep SVG progress/sparkline micro-bar, Adaptive Cards `default: return null` guard). Zero `dangerouslySetInnerHTML`, zero clickable untrusted links/images, main JS strictly `< 105 kB` gzipped.
-  - `apps/web/src/views/Chat.tsx`, `apps/web/src/views/QuickChat.tsx`, `apps/web/src/speech.ts` (`SentenceChunker` GFM pipe-table drop so TTS never speaks pipe tables) + unit tests (`cards.test.ts`, `speech.test.ts`).
-
 ### Issue #16b — Zero-Config Local Voice Auto-Detect & Zero-`config.toml` UI Copy (`crates/core-api`, `crates/daemon`, `apps/web/src/views/Setup.tsx`)
 - **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
+- **Status:** `review-fixes` (Claude 1 fixing 2 Should-Fix items from Gemini 4 Neon review)
 - **Scope:**
-  - Auto-detect loopback STT (`speaches`/`faster-whisper-server` on `:8000`, `whisper.cpp` on `:8080`/`:8178`) and TTS (`Kokoro-FastAPI` on `:8880`, `speaches` on `:8000`) at daemon startup and `/api/v1/setup/discover` when unconfigured (matching Ollama's zero-config pattern).
+  - Auto-detect loopback STT (`speaches`/`faster-whisper-server` on `:8000`, `whisper.cpp` on `:8080`/`:8178`) and TTS (`Kokoro-FastAPI` on `:8880`, `speaches` on `:8000`) at daemon startup and `/api/v1/setup/discovery` when unconfigured (matching Ollama's zero-config pattern).
   - Replace all `"Add [daemon.audio] to config.toml"` and similar user-facing `config.toml`-edit error strings with plain-English guidance pointing to Setup → Models & Voice.
 
 ---
@@ -85,3 +77,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#15c** | `v0.4` | A | `907b794` | Native iOS Swift & Android Kotlin Capacitor plugin shims (iOS Keychain `AfterFirstUnlockThisDeviceOnly` / `kCFBooleanFalse`, Android Keystore AES-256-GCM + AAD, `BiometricPrompt`/`LAContext`, QR-only scanners, HealthKit/Health Connect, default-deny `NotificationIngestService`, `backup_rules.xml` & `data_extraction_rules.xml`) + `bootstrap.ts` with wipe-race & health-forget protection (`53/53` bridge + `82/82` mobile tests) |
 | **#16c** | `v0.4` | B | `ee1ba14` | Persistent encrypted mobile outbox (`PersistentOutboxStorage`), durable AES-GCM-256 encrypted health watermarks & `forgetUntilMs` cutoff (`EncryptedHealthStateStore`, distinct AAD `mobile-state/v1:health`), native Keychain/Keystore `mobile_outbox_key.v1` wrapping key & cryptographic erasure on `unpair()` (`66/66` bridge + `103/103` mobile tests) |
 | **#17a** | `v0.5` | A | `ad9680b` | Deterministic structured domain cards (`card.v1`: Finance, Email, Calendar, Tasks, Health), `MIGRATION_V8` encrypted `chat_messages.cards_enc`, `newest_first` retrieval + domain-scoped salient fix, `TaintedContext` + `ConsentStore` card binding, cancelled Google Calendar tombstones, Zone-3 `<verified_cards>` 7B prompt grounding & TTS GFM pipe-table strip (`887/887` workspace tests + clippy green) |
+| **#17b** | `v0.5` | B | `16ad762` | `apps/web` structured domain cards (`card.v1`) in `Chat` & `QuickChat` (`@container` `<StatStrip>`, Actual Budget `tabular-nums`/neutral outflows, "Silence = Local" + dashed `External` border, loopback-aware `<EmptySyncState>`, 10-line inline SVG health micro-bars, `card.v1` schema/envelope guard), `SentenceChunker` GFM pipe-table strip & plain-English voice copy (`181/181` Node tests, **`97.43 kB` gzip** main JS) |

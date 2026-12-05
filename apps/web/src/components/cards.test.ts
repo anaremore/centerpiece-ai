@@ -5,9 +5,11 @@ import type { DomainSyncState, HydratedCard, ResponseCard } from "../api.ts";
 import {
   amountClass,
   amountTone,
+  cardsFromEvent,
   drawableCards,
   emptyNotice,
   eventWhen,
+  itemCount,
   knownKind,
   metricProgress,
   shellBorder,
@@ -148,5 +150,14 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
       assert.doesNotMatch(text, /\[daemon\.audio\]/u, file);
       assert.match(text, /local speech-to-text server \(for example, Speaches or whisper\.cpp/u);
     }
+  });
+
+  it("drops unsupported schema versions and malformed card envelopes", () => {
+    const valid = card({ kind: "tasks", total_open: 2, overdue_count: 0, items: [] });
+    assert.equal(cardsFromEvent({ schema: "card.v2", cards: [valid] }).length, 0);
+    assert.equal(cardsFromEvent({ schema: "card.v1", cards: [valid] }).length, 1);
+    assert.equal(knownKind({ card: { kind: "tasks", items: [] } }), null);
+    assert.equal(knownKind({ sync: { state: "local_only_store" }, card: { kind: "tasks" } }), null);
+    assert.equal(itemCount(valid.card), 2);
   });
 });

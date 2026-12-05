@@ -37,6 +37,7 @@ import {
 } from "../api";
 import { previewTopic } from "../classify";
 import { DomainCards } from "../components/cards";
+import { cardsFromEvent } from "../components/cardModel";
 import { FailoverBanner } from "../components/failover";
 import { Markdown } from "../components/Markdown";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
@@ -217,9 +218,11 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           case "start":
             setTurn((current) => current && { ...current, start: event.data });
             break;
-          case "cards":
-            setTurn((current) => current && { ...current, cards: event.data.cards });
+          case "cards": {
+            const next = cardsFromEvent(event.data);
+            setTurn((current) => current && { ...current, cards: next });
             break;
+          }
           case "failover": {
             const switched = event.data;
             setFailover(switched);

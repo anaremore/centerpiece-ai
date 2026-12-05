@@ -15,17 +15,41 @@ export type KnownCardKind = (typeof KNOWN_CARD_KINDS)[number];
  */
 export function knownKind(card: unknown): KnownCardKind | null {
   if (!card || typeof card !== "object") return null;
+  const sync = (card as { sync?: unknown }).sync;
+  if (!sync || typeof sync !== "object" || typeof (sync as { state?: unknown }).state !== "string") {
+    return null;
+  }
   const body = (card as { card?: unknown }).card;
   if (!body || typeof body !== "object") return null;
   const kind = (body as { kind?: unknown }).kind;
-  return typeof kind === "string" && (KNOWN_CARD_KINDS as readonly string[]).includes(kind)
-    ? (kind as KnownCardKind)
-    : null;
+  if (typeof kind !== "string" || !(KNOWN_CARD_KINDS as readonly string[]).includes(kind)) {
+    return null;
+  }
+  const record = body as Record<string, unknown>;
+  switch (kind as KnownCardKind) {
+    case "finance":
+      return Array.isArray(record.balances) && Array.isArray(record.transactions) ? "finance" : null;
+    case "email":
+      return Array.isArray(record.messages) ? "email" : null;
+    case "calendar":
+      return Array.isArray(record.events) ? "calendar" : null;
+    case "tasks":
+      return Array.isArray(record.items) ? "tasks" : null;
+    case "health":
+      return Array.isArray(record.metrics) ? "health" : null;
+  }
 }
 
 /** The cards of a message or an `event: cards` payload that this build can draw. */
 export function drawableCards(cards: unknown): HydratedCard[] {
   return Array.isArray(cards) ? cards.filter((card) => knownKind(card) !== null) : [];
+}
+
+/** Drawable cards from an `event: cards` payload, ignoring unsupported schema versions. */
+export function cardsFromEvent(payload: unknown): HydratedCard[] {
+  if (!payload || typeof payload !== "object") return [];
+  if ((payload as { schema?: unknown }).schema !== "card.v1") return [];
+  return drawableCards((payload as { cards?: unknown }).cards);
 }
 
 /** How many records a card shows. */
@@ -38,7 +62,7 @@ export function itemCount(card: ResponseCard): number {
     case "calendar":
       return card.events.length;
     case "tasks":
-      return card.items.length;
+      return card.items.length || card.total_open;
     case "health":
       return card.metrics.length + (card.latest_workout ? 1 : 0);
     default:
