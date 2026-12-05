@@ -1,4 +1,4 @@
-import { Check, Play, Plus, Trash2, X } from "lucide-react";
+import { Check, MessageSquare, Moon, Play, Plus, Sun, Trash2, X } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import type { ViewId } from "../App";
 import {
@@ -16,9 +16,11 @@ import {
   type JobRunOutcome,
   type McpTool,
   type ScheduledJob,
+  type ScheduleRunResult,
   type TriggerSpec,
 } from "../api";
 import { type Column, DataTable, MetricCard, Section, Timeline } from "../components";
+import { OPEN_THREAD_EVENT } from "../components/commandPaletteModel";
 import { CloudPoolStrip } from "../components/failover";
 import {
   Badge,
@@ -96,8 +98,66 @@ function defaultTimezone(): string {
   }
 }
 
+/** One-click daily briefings (Issue #22). The name and prompt identify the schedule. */
+interface BriefingPreset {
+  name: string;
+  hour: number;
+  minute: number;
+  prompt: string;
+  domains: Domain[];
+  covers: string;
+  icon: typeof Sun;
+}
+
+const BRIEFINGS: BriefingPreset[] = [
+  {
+    name: "Morning Briefing",
+    hour: 7,
+    minute: 30,
+    prompt:
+      "Give me a concise morning briefing covering today's calendar, open/overdue tasks, and recent emails.",
+    domains: ["calendar", "tasks", "email"],
+    covers: "Today's calendar, open and overdue tasks, recent email",
+    icon: Sun,
+  },
+  {
+    name: "Evening Recap",
+    hour: 20,
+    minute: 30,
+    prompt:
+      "Give me a concise evening recap covering today's spending/balances, completed or overdue tasks, and tomorrow's calendar.",
+    domains: ["finance", "tasks", "calendar"],
+    covers: "Spending and balances, tasks, tomorrow's calendar",
+    icon: Moon,
+  },
+];
+
+function briefingJob(jobs: ScheduledJob[] | undefined, preset: BriefingPreset) {
+  return jobs?.find(
+    (job) =>
+      job.name === preset.name &&
+      job.action.kind === "custom_prompt" &&
+      job.action.prompt === preset.prompt,
+  );
+}
+
+/** `7:30 AM` in the browser's locale. */
+function clockLabel(hour: number, minute: number): string {
+  return new Date(2000, 0, 1, hour, minute).toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+/** Opens `threadId` in Chat. */
+function openInChat(open: (view: ViewId) => void, threadId: string) {
+  window.dispatchEvent(new CustomEvent(OPEN_THREAD_EVENT, { detail: threadId }));
+  open("chat");
+}
+
 export function Pulse({ open }: { open: (view: ViewId) => void }) {
   const pulse = useResource(api.pulse, "", "pulse");
+  const schedules = useResource(api.listSchedules);
   const [insightError, setInsightError] = useState<string>();
   const tasks = useResource(
     () => api.tasks({ status: "open", limit: COUNT_LIMIT }),
@@ -165,6 +225,10 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
           }}
         />
       )}
+      <DailyBriefings
+        schedules={schedules}
+        openThread={(threadId) => openInChat(open, threadId)}
+      />
       <PendingApprovals />
       <ProfileSection />
       <Section title="Insights">
@@ -195,7 +259,7 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
           empty="Nothing needs your attention. Briefings and reminders will show up here."
         />
       </Section>
-      <SchedulesSection />
+      <SchedulesSection schedules={schedules} />
       <ConnectedToolsSection />
     </>
   );
@@ -554,11 +618,158 @@ function ApprovalConsentBox({
   );
 }
 
+type Schedules = ReturnType<typeof useResource<ScheduledJob[]>>;
+
+/**
+ * Morning Briefing and Evening Recap in one click (Issue #22): daily, at a fixed local time in the
+ * browser's timezone, local-only unless edited below. "Run now" shows a full briefing at once, with
+ * its cards, in a new chat.
+ */
+function DailyBriefings({
+  schedules,
+  openThread,
+}: {
+  schedules: Schedules;
+  openThread: (threadId: string) => void;
+}) {
+  const action = useAction();
+  const [runs, setRuns] = useState<Record<string, ScheduleRunResult>>({});
+  const [running, setRunning] = useState<string>();
+  // The latest chat of each briefing, so "Open in Chat" survives a reload.
+  const threads = useResource(api.threads, "", "pulse-briefing-threads");
+
+  function lastThread(preset: BriefingPreset): string | undefined {
+    const ran = runs[preset.name]?.thread_id;
+    if (ran) return ran;
+    return threads.data?.find((thread) => thread.title === preset.name)?.id;
+  }
+
+  /** The preset's schedule, created (paused unless `enabled`) if there is none yet. */
+  async function ensure(preset: BriefingPreset, enabled: boolean): Promise<ScheduledJob> {
+    const existing = briefingJob(schedules.data, preset);
+    if (existing) return existing;
+    return api.createSchedule({
+      name: preset.name,
+      trigger: {
+        kind: "wall_clock",
+        hour: preset.hour,
+        minute: preset.minute,
+        weekdays: [],
+        timezone: defaultTimezone(),
+      },
+      action: { kind: "custom_prompt", prompt: preset.prompt, domains: preset.domains },
+      enabled,
+      allow_cloud: false,
+    });
+  }
+
+  function toggle(preset: BriefingPreset) {
+    void action.run(async () => {
+      const job = briefingJob(schedules.data, preset);
+      if (job) {
+        await api.createSchedule({
+          id: job.id,
+          name: job.name,
+          trigger: job.trigger,
+          misfire_policy: job.misfire_policy,
+          action: job.action,
+          enabled: !job.status.enabled,
+          allow_cloud: job.allow_cloud,
+        });
+      } else {
+        await ensure(preset, true);
+      }
+      await schedules.reload();
+    });
+  }
+
+  function runNow(preset: BriefingPreset) {
+    setRunning(preset.name);
+    void action.run(async () => {
+      try {
+        const job = await ensure(preset, false);
+        const result = await api.runSchedule(job.id);
+        setRuns((prev) => ({ ...prev, [preset.name]: result }));
+      } finally {
+        setRunning(undefined);
+        await Promise.all([schedules.reload(), threads.reload()]);
+      }
+    });
+  }
+
+  return (
+    <Section
+      title="Daily Briefings"
+      description={`Delivered as a chat, on this device's clock (${defaultTimezone()}). Answered locally.`}
+    >
+      <ErrorNote>{action.error}</ErrorNote>
+      <div className="grid gap-3 md:grid-cols-2">
+        {BRIEFINGS.map((preset) => {
+          const job = briefingJob(schedules.data, preset);
+          const enabled = job?.status.enabled ?? false;
+          const result = runs[preset.name];
+          const threadId = lastThread(preset);
+          const Icon = preset.icon;
+          return (
+            <article
+              key={preset.name}
+              className="flex flex-col gap-3 rounded-xl border border-line bg-panel p-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 items-start gap-3">
+                  <Icon aria-hidden className="mt-0.5 size-4 shrink-0 text-muted" />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium">{preset.name}</span>
+                      <Badge tone={enabled ? "local" : "neutral"}>
+                        {enabled ? "On" : job ? "Paused" : "Off"}
+                      </Badge>
+                    </div>
+                    <p className="mt-1 text-xs text-muted">
+                      Daily at {clockLabel(preset.hour, preset.minute)} · {preset.covers}
+                    </p>
+                  </div>
+                </div>
+              </div>
+              {result && (
+                <p className="text-xs text-muted">
+                  <Badge tone={runOutcomeTone[result.run.outcome]}>
+                    {humanize(result.run.outcome)}
+                  </Badge>{" "}
+                  {result.run.error ?? (result.thread_id ? "Your briefing is ready." : result.run.summary)}
+                </p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  look={enabled ? "secondary" : "primary"}
+                  disabled={action.busy || !schedules.data}
+                  onClick={() => toggle(preset)}
+                >
+                  {enabled ? "Pause" : "Enable"}
+                </Button>
+                <Button disabled={action.busy || !schedules.data} onClick={() => runNow(preset)}>
+                  <Play aria-hidden className="size-3.5" />
+                  {running === preset.name ? "Running…" : "Run now"}
+                </Button>
+                {threadId && (
+                  <Button look="ghost" onClick={() => openThread(threadId)}>
+                    <MessageSquare aria-hidden className="size-3.5" />
+                    Open in Chat
+                  </Button>
+                )}
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    </Section>
+  );
+}
+
 type ActionKind = JobAction["kind"];
 type TriggerKind = "interval" | "wall_clock";
 
-function SchedulesSection() {
-  const schedules = useResource(api.listSchedules);
+function SchedulesSection({ schedules }: { schedules: Schedules }) {
   const action = useAction();
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");

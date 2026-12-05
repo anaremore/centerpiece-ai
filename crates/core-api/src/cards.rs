@@ -37,7 +37,7 @@ use core_types::{
 };
 use serde_json::Value;
 
-use crate::{error::ApiError, AppState};
+use crate::{connectors::ConnectorSupervisor, error::ApiError, AppState, GoogleOAuth};
 
 /// Generic words that say which kind of record is wanted, not which record. They are dropped
 /// before deciding between a filtered and a broad (latest records) query.
@@ -140,9 +140,34 @@ pub fn card_domains(
     out
 }
 
+/// What card hydration reads besides the records: which connectors run and which Google accounts
+/// need re-authorization. Borrowed from [`AppState`] in a chat turn and from the job runner in a
+/// scheduled briefing (Issue #22), which exists before any `AppState` does.
+#[derive(Clone, Copy)]
+pub struct CardSources<'a> {
+    pub store: &'a SqliteStore,
+    pub connectors: &'a ConnectorSupervisor,
+    pub google: &'a GoogleOAuth,
+}
+
 /// Builds the cards of a turn. Never called for an explicit `public` choice.
 pub async fn hydrate_turn_cards(
     state: &AppState,
+    message: &str,
+    domains: &BTreeSet<DomainTag>,
+    retrieved: &[RetrievedContext],
+) -> Result<Vec<HydratedCard>, ApiError> {
+    let sources = CardSources {
+        store: &state.store,
+        connectors: state.connectors(),
+        google: &state.google,
+    };
+    hydrate_cards(sources, message, domains, retrieved).await
+}
+
+/// [`hydrate_turn_cards`] from its parts. Never called for an explicit `public` choice.
+pub async fn hydrate_cards(
+    sources: CardSources<'_>,
     message: &str,
     domains: &BTreeSet<DomainTag>,
     retrieved: &[RetrievedContext],
@@ -154,8 +179,8 @@ pub async fn hydrate_turn_cards(
     let now = Utc::now();
     let mut cards = Vec::new();
     for domain in wanted {
-        let (card, trust) = build_card(&state.store, domain, message, now).await?;
-        let facts = sync_facts(state, domain).await?;
+        let (card, trust) = build_card(sources.store, domain, message, now).await?;
+        let facts = sync_facts(sources, domain).await?;
         let mut card = HydratedCard {
             domain,
             trust,
@@ -191,9 +216,9 @@ pub async fn build_card(
     })
 }
 
-async fn sync_facts(state: &AppState, domain: DomainTag) -> Result<SyncFacts, ApiError> {
-    let running = state.connectors().sources_for(domain);
-    let synced = state
+async fn sync_facts(sources: CardSources<'_>, domain: DomainTag) -> Result<SyncFacts, ApiError> {
+    let running = sources.connectors.sources_for(domain);
+    let synced = sources
         .store
         .list_sync_cursor_statuses()
         .await?
@@ -202,7 +227,7 @@ async fn sync_facts(state: &AppState, domain: DomainTag) -> Result<SyncFacts, Ap
         .map(|status| (status.source_slug, status.last_synced_at))
         .collect();
     let mut reauth = None;
-    let accounts: BTreeSet<String> = state
+    let accounts: BTreeSet<String> = sources
         .store
         .list_secret_keys()
         .await?
@@ -213,7 +238,7 @@ async fn sync_facts(state: &AppState, domain: DomainTag) -> Result<SyncFacts, Ap
         })
         .collect();
     for slug in accounts {
-        let Ok(Some(summary)) = state.google.provider.summary(&slug).await else {
+        let Ok(Some(summary)) = sources.google.provider.summary(&slug).await else {
             continue;
         };
         let covers = GoogleService::granted(&summary.scopes)
@@ -224,7 +249,7 @@ async fn sync_facts(state: &AppState, domain: DomainTag) -> Result<SyncFacts, Ap
             break;
         }
     }
-    let configured = state.connectors().is_base_domain(domain);
+    let configured = sources.connectors.is_base_domain(domain);
     Ok(SyncFacts {
         running,
         synced,

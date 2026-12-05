@@ -9,6 +9,9 @@ export const NEW_CHAT_EVENT = "cp:new-chat";
 /** Asks a mounted chat to archive the chat that is open, if any. */
 export const ARCHIVE_CHAT_EVENT = "cp:archive-chat";
 
+/** Asks a mounted chat to open the thread whose id is the event's `detail` (Issue #22). */
+export const OPEN_THREAD_EVENT = "cp:open-thread";
+
 export interface PaletteItem {
   id: string;
   label: string;

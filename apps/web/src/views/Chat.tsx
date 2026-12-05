@@ -61,6 +61,7 @@ import { BottomSheet } from "../components/BottomSheet";
 import {
   ARCHIVE_CHAT_EVENT,
   NEW_CHAT_EVENT,
+  OPEN_THREAD_EVENT,
   recencyGroups,
 } from "../components/commandPaletteModel";
 import { cardsFromEvent } from "../components/cardModel";
@@ -255,6 +256,24 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     const onArchive = () => archiveCurrentRef.current();
     window.addEventListener(ARCHIVE_CHAT_EVENT, onArchive);
     return () => window.removeEventListener(ARCHIVE_CHAT_EVENT, onArchive);
+  }, []);
+
+  // "Open in Chat" from elsewhere, e.g. a briefing just run on Pulse (Issue #22). The thread may be
+  // new, so the rail is reloaded too.
+  const openByIdRef = useRef((_id: string) => {});
+  openByIdRef.current = (id: string) => {
+    const signal = leave();
+    setMessages([]);
+    void refresh(id, signal);
+    reloadRail();
+  };
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const id = (event as CustomEvent<unknown>).detail;
+      if (typeof id === "string" && id) openByIdRef.current(id);
+    };
+    window.addEventListener(OPEN_THREAD_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_THREAD_EVENT, onOpen);
   }, []);
 
   async function openThread(next: Thread) {
