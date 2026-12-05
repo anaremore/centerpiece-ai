@@ -20,6 +20,7 @@ import {
   type ChatRequest,
   type Failover,
   type ConsentQuestion,
+  type HydratedCard,
   type Domain,
   DOMAINS,
   type DomainPolicy,
@@ -35,12 +36,14 @@ import {
   type VoiceMemoResult,
 } from "../api";
 import { previewTopic } from "../classify";
+import { DomainCards } from "../components/cards";
 import { FailoverBanner } from "../components/failover";
 import { Markdown } from "../components/Markdown";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Badge, Button, ErrorNote, Select, type Tone, toneText } from "../components/ui";
-import { message as errorMessage, useResource, useSecondsLeft } from "../hooks";
+import { message as errorMessage, OPEN_SETUP_EVENT, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel } from "../labels";
+import { useRemote } from "../relay/remote";
 
 /** A message that has been sent and is not part of the stored conversation yet. */
 export interface Turn {
@@ -50,6 +53,8 @@ export interface Turn {
   reasoning?: string;
   start?: TurnStart;
   question?: ConsentQuestion;
+  /** Structured domain cards (`event: cards`), shown above the answer. */
+  cards?: HydratedCard[];
 }
 
 /** The last voice memo sent from this view. */
@@ -70,6 +75,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const [messages, setMessages] = useState<Message[]>([]);
   const [turn, setTurn] = useState<Turn>();
   const [error, setError] = useState<string>();
+  // Setup changes connectors over loopback only; a paired device is told where to go instead.
+  const isRemote = useRemote().mode === "remote";
+  const openSetup = () => window.dispatchEvent(new Event(OPEN_SETUP_EVENT));
   // Tool calls of the latest turn that wait for a decision in Pulse.
   const [approvals, setApprovals] = useState<ApprovalQuestion[]>([]);
   /** The last backend switch, until dismissed or the next turn starts. */
@@ -209,6 +217,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           case "start":
             setTurn((current) => current && { ...current, start: event.data });
             break;
+          case "cards":
+            setTurn((current) => current && { ...current, cards: event.data.cards });
+            break;
           case "failover": {
             const switched = event.data;
             setFailover(switched);
@@ -299,7 +310,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     } catch (cause) {
       const message =
         cause instanceof ApiError && cause.code === "audio_unavailable"
-          ? "Voice memos need a local speech-to-text server. Add [daemon.audio] to the daemon's config.toml."
+          ? "Voice memos need a local speech-to-text server (for example, Speaches or whisper.cpp running locally). Open Setup to check voice status."
           : errorMessage(cause);
       setMemo({ kind: "failed", name: file.name, message });
     }
@@ -430,7 +441,14 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           )}
           {messages.map((message) => (
             <Bubble key={message.id} mine={message.role === "user"} note={message.model_used}>
-              {message.role === "user" ? message.content : <Markdown text={message.content} />}
+              {message.role === "user" ? (
+                message.content
+              ) : (
+                <>
+                  <DomainCards cards={message.cards} isRemote={isRemote} onOpenSetup={openSetup} />
+                  <Markdown text={message.content} />
+                </>
+              )}
             </Bubble>
           ))}
           {turn && (
@@ -444,13 +462,15 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                 />
               ) : (
                 <Bubble note={turn.start?.model}>
+                  <DomainCards cards={turn.cards} isRemote={isRemote} onOpenSetup={openSetup} />
                   {turn.reasoning && (
                     <Reasoning text={turn.reasoning} thinking={!turn.answer} />
                   )}
                   {turn.answer ? (
                     <Markdown text={turn.answer} />
                   ) : (
-                    !turn.reasoning && (
+                    !turn.reasoning &&
+                    !turn.cards?.length && (
                       <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
                     )
                   )}

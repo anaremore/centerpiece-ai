@@ -127,6 +127,130 @@ export interface Message {
   content: string;
   model_used: string | null;
   created_at: string;
+  /** Structured domain cards shown with an assistant reply (`card.v1`). Absent when none. */
+  cards?: HydratedCard[];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Structured domain cards (`card.v1`, `core_types::cards`). Built by the daemon from stored records,
+// never by a model. Every text field is untrusted plain text: render it as text, never as HTML or
+// as a link.
+// ---------------------------------------------------------------------------------------------
+
+/** Whether, and from where, the data behind a card is synced. Tagged by `state`. */
+export type DomainSyncState =
+  | { state: "not_connected" }
+  | { state: "reauth_required"; source_label: string }
+  | { state: "pending_first_sync"; sources: string[] }
+  | { state: "synced"; sources: string[]; last_synced_at: string }
+  | { state: "local_only_store" };
+
+/** A SimpleFIN account balance. Amounts are pre-formatted (`1234.56`). */
+export interface AccountBalanceItem {
+  institution: string;
+  account: string;
+  currency: string;
+  balance: string;
+  available: string | null;
+  /** `YYYY-MM-DD`, or `unknown`. */
+  updated: string;
+  source_label: string;
+}
+
+/** A ledger row. `amount` is pre-formatted with its sign (`-84.12`). */
+export interface TransactionItem {
+  merchant: string;
+  amount: string;
+  currency: string;
+  /** `YYYY-MM-DD`. */
+  date: string;
+  category: string | null;
+  account: string;
+}
+
+export interface EmailCardItem {
+  sender: string;
+  subject: string;
+  received_at: string;
+  /** Plain text, at most 180 characters. */
+  snippet: string;
+  source_label: string;
+  has_attachment: boolean;
+}
+
+export interface CalendarCardItem {
+  title: string;
+  start_utc: string | null;
+  end_utc: string | null;
+  /** `YYYY-MM-DD` in the event's own time zone. */
+  local_date: string;
+  tzid: string | null;
+  all_day: boolean;
+  location: string | null;
+  source_label: string;
+}
+
+export interface TaskCardItem {
+  title: string;
+  status: TaskStatus;
+  priority: number;
+  due_at: string | null;
+  overdue: boolean;
+  source_label: string | null;
+}
+
+/** The latest reading of one metric, its value pre-formatted (`8123`, `7.5 h`). */
+export interface HealthMetricItem {
+  label: string;
+  value: string;
+  /** `YYYY-MM-DD`. */
+  recorded_date: string;
+}
+
+export interface WorkoutCardItem {
+  label: string;
+  start_utc: string | null;
+  end_utc: string | null;
+  active_minutes: string;
+  distance: string | null;
+  calories: string | null;
+}
+
+/** The body of a card, one kind per domain. Tagged by `kind`. */
+export type ResponseCard =
+  | {
+      kind: "finance";
+      balances: AccountBalanceItem[];
+      transactions: TransactionItem[];
+      /** Pre-formatted net totals of the transactions shown, one per currency (`-84.12 USD`). */
+      period_net: string[];
+    }
+  | { kind: "email"; messages: EmailCardItem[] }
+  | { kind: "calendar"; window_label: string; events: CalendarCardItem[] }
+  | { kind: "tasks"; total_open: number; overdue_count: number; items: TaskCardItem[] }
+  | {
+      kind: "health";
+      /** `YYYY-MM-DD` of the newest reading shown, or empty. */
+      as_of_date: string;
+      metrics: HealthMetricItem[];
+      latest_workout: WorkoutCardItem | null;
+    };
+
+export type CardKind = ResponseCard["kind"];
+
+/** A card with what it is about, how far it can be trusted and where its data comes from. */
+export interface HydratedCard {
+  domain: Domain;
+  /** The least trust of the records shown. */
+  trust: Trust;
+  sync: DomainSyncState;
+  card: ResponseCard;
+}
+
+/** The `event: cards` payload, sent right after `start` (`schema` is `card.v1`). */
+export interface CardsEvent {
+  schema: string;
+  cards: HydratedCard[];
 }
 
 export interface Task {
@@ -518,6 +642,7 @@ export interface Profile {
 export type ChatEvent =
   | { type: "profile_updated"; data: ProfileUpdate }
   | { type: "start"; data: TurnStart }
+  | { type: "cards"; data: CardsEvent }
   | { type: "failover"; data: Failover }
   | { type: "delta"; data: { text: string } }
   | { type: "reasoning"; data: { text: string } }

@@ -14,12 +14,14 @@ import {
 } from "../api";
 import { useBrand } from "../brand";
 import { SentenceChunker } from "../speech";
+import { DomainCards } from "../components/cards";
 import { FailoverBanner } from "../components/failover";
 import { Markdown } from "../components/Markdown";
 import { ShortcutRecorder } from "../components/ShortcutRecorder";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Button, ErrorNote, Select } from "../components/ui";
 import { message as errorMessage, useResource } from "../hooks";
+import { useRemote } from "../relay/remote";
 import {
   ApprovalNotice,
   Bubble,
@@ -82,6 +84,8 @@ export function QuickChat() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [turn, setTurn] = useState<Turn>();
   const [error, setError] = useState<string>();
+  // Setup changes connectors over loopback only; a paired device is told where to go instead.
+  const isRemote = useRemote().mode === "remote";
   const [approvals, setApprovals] = useState<ApprovalQuestion[]>([]);
   /** The last backend switch, until dismissed or the next turn starts. */
   const [failover, setFailover] = useState<Failover>();
@@ -249,6 +253,9 @@ export function QuickChat() {
           case "start":
             setTurn((current) => current && { ...current, start: event.data });
             break;
+          case "cards":
+            setTurn((current) => current && { ...current, cards: event.data.cards });
+            break;
           case "failover": {
             const switched = event.data;
             setFailover(switched);
@@ -387,7 +394,7 @@ export function QuickChat() {
       if (gen !== pttGen.current) return;
       const msg =
         cause instanceof ApiError && cause.code === "audio_unavailable"
-          ? "Push-to-Talk needs a local speech-to-text server. Add [daemon.audio] to config.toml."
+          ? "Push-to-Talk needs a local speech-to-text server (for example, Speaches or whisper.cpp running locally). Open Setup to check voice status."
           : errorMessage(cause);
       setError(msg);
     } finally {
@@ -411,6 +418,15 @@ export function QuickChat() {
       void desktop.openControlPlane().catch((cause) => setError(errorMessage(cause)));
     } else {
       location.assign("/pulse");
+    }
+  }
+
+  /** Setup lives in the full window: the desktop opens it there, a browser goes to Privacy. */
+  function openSetup() {
+    if (desktop.isDesktop) {
+      void desktop.openControlPlane().catch((cause) => setError(errorMessage(cause)));
+    } else {
+      location.assign("/privacy");
     }
   }
 
@@ -480,7 +496,14 @@ export function QuickChat() {
         )}
         {messages.map((message) => (
           <Bubble key={message.id} mine={message.role === "user"} note={message.model_used}>
-            {message.role === "user" ? message.content : <Markdown text={message.content} />}
+            {message.role === "user" ? (
+              message.content
+            ) : (
+              <>
+                <DomainCards cards={message.cards} isRemote={isRemote} compact onOpenSetup={openSetup} />
+                <Markdown text={message.content} />
+              </>
+            )}
           </Bubble>
         ))}
         {turn && (
@@ -494,11 +517,13 @@ export function QuickChat() {
               />
             ) : (
               <Bubble note={turn.start?.model}>
+                <DomainCards cards={turn.cards} isRemote={isRemote} compact onOpenSetup={openSetup} />
                 {turn.reasoning && <Reasoning text={turn.reasoning} thinking={!turn.answer} />}
                 {turn.answer ? (
                   <Markdown text={turn.answer} />
                 ) : (
-                  !turn.reasoning && (
+                  !turn.reasoning &&
+                  !turn.cards?.length && (
                     <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
                   )
                 )}

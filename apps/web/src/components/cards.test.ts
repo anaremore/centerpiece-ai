@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+import type { DomainSyncState, HydratedCard, ResponseCard } from "../api.ts";
+import {
+  amountClass,
+  amountTone,
+  drawableCards,
+  emptyNotice,
+  eventWhen,
+  knownKind,
+  metricProgress,
+  shellBorder,
+  shortDate,
+  syncCaption,
+} from "./cardModel.ts";
+
+const NOW = Date.parse("2026-12-05T12:00:00Z");
+
+function card(
+  body: ResponseCard,
+  sync: DomainSyncState = { state: "local_only_store" },
+  trust: HydratedCard["trust"] = "trusted_user",
+): HydratedCard {
+  const domain = body.kind;
+  return { domain, trust, sync, card: body };
+}
+
+const emailCard = card(
+  {
+    kind: "email",
+    messages: [
+      {
+        sender: "Ana <ana@example.com>",
+        subject: "<b>Hi</b>",
+        received_at: "2026-12-05T11:00:00Z",
+        snippet: "plain text",
+        source_label: "Gmail",
+        has_attachment: false,
+      },
+    ],
+  },
+  { state: "synced", sources: ["Gmail"], last_synced_at: "2026-12-05T11:57:00Z" },
+  "untrusted_external",
+);
+const emptyTasks = (sync: DomainSyncState) =>
+  card({ kind: "tasks", total_open: 0, overdue_count: 0, items: [] }, sync);
+
+const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+
+describe("structured domain cards (card.v1, Issue #17b)", () => {
+  it("skips unknown and malformed cards instead of crashing the thread", () => {
+    const future = { ...emailCard, card: { kind: "weather", forecast: [] } };
+    assert.equal(knownKind(future), null);
+    assert.equal(knownKind(null), null);
+    assert.equal(knownKind({ domain: "email" }), null);
+    assert.equal(knownKind({ card: { kind: 7 } }), null);
+    assert.equal(knownKind(emailCard), "email");
+    assert.deepEqual(drawableCards([future, emailCard, null, "x"]), [emailCard]);
+    assert.deepEqual(drawableCards(undefined), []);
+    assert.deepEqual(drawableCards({ cards: [emailCard] }), []);
+  });
+
+  it("keeps the renderer's switch closed with a silent default", () => {
+    const tsx = source("./cards.tsx");
+    const body = tsx.slice(tsx.indexOf("function cardBody"), tsx.indexOf("// Primitives"));
+    assert.match(body, /switch \(card\.kind\)/u);
+    assert.match(body, /default:[\s\S]*return null;/u);
+    // And the outer component drops a card whose body is null.
+    assert.match(tsx, /if \(body === null\) return null;/u);
+  });
+
+  it("offers Setup on loopback and only names the home machine when remote", () => {
+    const local = emptyNotice(emptyTasks({ state: "not_connected" }), false);
+    assert.deepEqual(local?.cta, { label: "Connect in Setup", interactive: true });
+    const remote = emptyNotice(emptyTasks({ state: "not_connected" }), true);
+    assert.deepEqual(remote?.cta, { label: "Connect on your home machine", interactive: false });
+
+    const reauth: DomainSyncState = { state: "reauth_required", source_label: "Todoist" };
+    assert.deepEqual(emptyNotice(emptyTasks(reauth), false)?.cta, {
+      label: "Reconnect in Setup",
+      interactive: true,
+    });
+    assert.deepEqual(emptyNotice(emptyTasks(reauth), true)?.cta, {
+      label: "Reconnect on your home machine",
+      interactive: false,
+    });
+    assert.match(emptyNotice(emptyTasks(reauth), true)?.text ?? "", /Todoist/u);
+
+    const pending = emptyNotice(emptyTasks({ state: "pending_first_sync", sources: ["X"] }), false);
+    assert.equal(pending?.cta, null);
+    assert.equal(emptyNotice(emptyTasks({ state: "local_only_store" }), false)?.cta, null);
+    assert.equal(emptyNotice(emailCard, false), null, "a card with records is not empty");
+  });
+
+  it("marks only external cards, and says nothing loud about local ones", () => {
+    assert.match(shellBorder(emailCard), /border-dashed/u);
+    const local = emptyTasks({ state: "local_only_store" });
+    assert.doesNotMatch(shellBorder(local), /dashed/u);
+    assert.equal(syncCaption(local.sync, NOW), "Local");
+    assert.equal(syncCaption(emailCard.sync, NOW), "Synced · Gmail · 3m ago");
+    assert.equal(syncCaption({ state: "not_connected" }, NOW), "Not connected");
+    const tsx = source("./cards.tsx");
+    assert.match(tsx, /isExternal\(card\) && <span>External/u);
+    assert.doesNotMatch(tsx, /text-local[^"]*">\s*Local/u, "no green Local badge");
+  });
+
+  it("keeps outflows neutral and accents inflows", () => {
+    assert.equal(amountTone("-84.12"), "outflow");
+    assert.equal(amountTone("1,204.10"), "inflow");
+    assert.equal(amountTone("-84.12 USD"), "outflow");
+    assert.equal(amountTone("0.00"), "zero");
+    assert.equal(amountClass("-84.12"), "text-text");
+    assert.equal(amountClass("+12.00"), "text-local");
+    assert.doesNotMatch(amountClass("-9999.99"), /danger/u);
+  });
+
+  it("formats dates without time-zone drift and fills health bars sensibly", () => {
+    assert.equal(shortDate("2026-01-01"), "Jan 1");
+    assert.equal(shortDate("unknown"), "unknown");
+    assert.equal(
+      eventWhen({ all_day: true, local_date: "2026-12-05", start_utc: null, end_utc: null }),
+      "Dec 5 · All day",
+    );
+    assert.equal(metricProgress("steps", "5000"), 0.5);
+    assert.equal(metricProgress("steps", "25000"), 1);
+    assert.equal(metricProgress("sleep", "7.5 h"), 7.5 / 8);
+    assert.equal(metricProgress("sleep", "240 min"), 0.5);
+    assert.equal(metricProgress("resting heart rate", "70 bpm"), 0.5);
+    assert.equal(metricProgress("hrv ms", "45 ms"), null);
+    assert.equal(metricProgress("steps", "n/a"), null);
+  });
+
+  it("renders untrusted fields as text only: no raw HTML, links, images or brand names", () => {
+    for (const file of ["./cards.tsx", "./cardModel.ts"]) {
+      const text = source(file);
+      assert.doesNotMatch(text, /dangerouslySetInnerHTML/u, file);
+      assert.doesNotMatch(text, /<a[\s>]/u, file);
+      assert.doesNotMatch(text, /<img[\s>]/u, file);
+      assert.doesNotMatch(text, /href=|src=/u, file);
+      assert.doesNotMatch(text, /centerpiece/iu, file);
+    }
+  });
+
+  it("explains voice setup in plain words, not config keys", () => {
+    for (const file of ["../views/Chat.tsx", "../views/QuickChat.tsx"]) {
+      const text = source(file);
+      assert.doesNotMatch(text, /\[daemon\.audio\]/u, file);
+      assert.match(text, /local speech-to-text server \(for example, Speaches or whisper\.cpp/u);
+    }
+  });
+});
