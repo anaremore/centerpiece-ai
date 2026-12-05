@@ -9,7 +9,7 @@ import {
   Input,
   TrustBadge,
 } from "../components/ui";
-import { useAction, useDebounced, useResource } from "../hooks";
+import { message, optimistic, useAction, useDebounced, useResource } from "../hooks";
 import { domainLabel, statusLabel } from "../labels";
 
 const domainOptions = DOMAINS.map((domain) => ({ value: domain, label: domainLabel[domain] }));
@@ -29,8 +29,15 @@ function Tasks() {
   const [status, setStatus] = useState<TaskStatus | "">("");
   const [title, setTitle] = useState("");
   const [domain, setDomain] = useState<Domain>("tasks");
-  const tasks = useResource(() => api.tasks({ status: status || undefined, limit: 500 }), status);
+  const tasks = useResource(
+    () => api.tasks({ status: status || undefined, limit: 500 }),
+    status,
+    "tasks",
+  );
   const action = useAction();
+  // Only the rows waiting for the daemon are locked; every other row stays usable.
+  const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [rowError, setRowError] = useState<string>();
 
   function add(event: FormEvent) {
     event.preventDefault();
@@ -41,11 +48,30 @@ function Tasks() {
     });
   }
 
+  function setStatusOf(id: string, next: TaskStatus) {
+    return (rows: Task[] | undefined) =>
+      rows?.map((row) => (row.id === id ? { ...row, status: next } : row));
+  }
+
   function toggle(task: Task) {
-    void action.run(async () => {
-      await api.setTaskStatus(task.id, task.status === "done" ? "open" : "done");
-      await tasks.reload();
-    });
+    if (pendingTaskIds.has(task.id)) return;
+    const next: TaskStatus = task.status === "done" ? "open" : "done";
+    setPendingTaskIds((ids) => new Set(ids).add(task.id));
+    setRowError(undefined);
+    optimistic(
+      tasks.mutate,
+      setStatusOf(task.id, next),
+      setStatusOf(task.id, task.status),
+      () => api.setTaskStatus(task.id, next),
+    )
+      .catch((cause) => setRowError(message(cause)))
+      .finally(() =>
+        setPendingTaskIds((ids) => {
+          const rest = new Set(ids);
+          rest.delete(task.id);
+          return rest;
+        }),
+      );
   }
 
   const columns: Column<Task>[] = [
@@ -58,7 +84,8 @@ function Tasks() {
           className="size-4 align-middle accent-local"
           aria-label={`Done: ${task.title}`}
           checked={task.status === "done"}
-          disabled={action.busy}
+          disabled={pendingTaskIds.has(task.id)}
+          aria-busy={pendingTaskIds.has(task.id) || undefined}
           onChange={() => toggle(task)}
         />
       ),
@@ -114,7 +141,7 @@ function Tasks() {
           Add task
         </Button>
       </form>
-      <ErrorNote>{action.error ?? tasks.error}</ErrorNote>
+      <ErrorNote>{rowError ?? action.error ?? tasks.error}</ErrorNote>
       <DataTable
         label="Tasks"
         columns={columns}
@@ -136,6 +163,7 @@ function Memories() {
   const memories = useResource(
     () => api.memories({ q, domain: filter || undefined }),
     `${filter} ${q}`,
+    "memories",
   );
   const action = useAction();
 

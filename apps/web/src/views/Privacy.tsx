@@ -1,5 +1,5 @@
 import { Copy, QrCode, Smartphone, Unplug } from "lucide-react";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import { renderSVG } from "uqr";
 import {
   api,
@@ -24,7 +24,7 @@ import {
   type Tone,
   toneText,
 } from "../components/ui";
-import { OPEN_SETUP_EVENT, useAction, useResource, useSecondsLeft } from "../hooks";
+import { message, OPEN_SETUP_EVENT, useAction, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel, formatDate, humanize, policyLabel } from "../labels";
 import { hardening } from "../hardeningClient";
 import { useRemote } from "../relay/remote";
@@ -174,7 +174,7 @@ function formatDetailJson(raw: string): string {
 
 export function Privacy() {
   const [eventType, setEventType] = useState("");
-  const audit = useResource(() => api.audit(eventType || undefined), eventType);
+  const audit = useResource(() => api.audit(eventType || undefined), eventType, "audit");
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -217,34 +217,71 @@ export function Privacy() {
   );
 }
 
+type PolicyPart = Domain | "background";
+
 function PolicyEditor({ onChange }: { onChange: () => void }) {
-  const policy = useResource(api.policy);
+  const policy = useResource(api.policy, "", "policy");
   const action = useAction();
   const current = policy.data;
+  // Changes show at once. The whole policy is replaced on every save, so saves run one at a time
+  // and changes made meanwhile are coalesced into the next one. Only the parts waiting are locked.
+  const [pending, setPending] = useState<ReadonlySet<PolicyPart>>(() => new Set());
+  const [saveError, setSaveError] = useState<string>();
+  const confirmed = useRef<PrivacyPolicy>(undefined);
+  const wanted = useRef<PrivacyPolicy>(undefined);
+  const saving = useRef(false);
 
-  // The whole policy is replaced at once, so the next change has to wait for this one.
-  function save(next: PrivacyPolicy) {
-    void action.run(async () => {
-      policy.setData(await api.savePolicy(next));
-      onChange();
-    });
+  async function flush() {
+    if (saving.current) return;
+    saving.current = true;
+    try {
+      while (wanted.current) {
+        const body = wanted.current;
+        wanted.current = undefined;
+        const saved = await api.savePolicy(body);
+        confirmed.current = saved;
+        if (!wanted.current) policy.mutate(saved);
+        onChange();
+      }
+    } catch (cause) {
+      // Back to what the daemon last confirmed, e.g. after a 409 for a policy pinned in config.
+      wanted.current = undefined;
+      policy.mutate(confirmed.current);
+      setSaveError(message(cause));
+    } finally {
+      saving.current = false;
+      setPending(new Set());
+    }
+  }
+
+  function change(parts: PolicyPart[], edit: (policy: PrivacyPolicy) => PrivacyPolicy) {
+    if (!saving.current) confirmed.current = policy.data;
+    const next = policy.mutate((prev) => prev && edit(prev));
+    if (!next) return;
+    wanted.current = next;
+    setPending((now) => new Set([...now, ...parts]));
+    setSaveError(undefined);
+    void flush();
   }
 
   function applyPreset(preset: PresetId) {
     if (!current) return;
     if (preset === "strict_local") {
       void action.run(async () => {
-        policy.setData(await api.tightenStrictLocal());
+        policy.mutate(await api.tightenStrictLocal());
         onChange();
       });
       return;
     }
-    save({
-      ...current,
+    change([...DOMAINS, "background"], (prev) => ({
+      ...prev,
       domain_policies: { ...PRESET_DOMAINS[preset] },
       background_allow_cloud: false,
-    });
+    }));
   }
+
+  const locked = action.busy;
+  const presetLocked = locked || pending.size > 0;
 
   const columns: Column<Domain>[] = [
     { id: "domain", header: "Domain", grow: true, cell: (domain) => domainLabel[domain] },
@@ -256,12 +293,12 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
           <PolicyChoice
             domain={domain}
             value={current.domain_policies[domain]}
-            disabled={action.busy}
+            disabled={locked || pending.has(domain)}
             onChange={(choice) =>
-              save({
-                ...current,
-                domain_policies: { ...current.domain_policies, [domain]: choice },
-              })
+              change([domain], (prev) => ({
+                ...prev,
+                domain_policies: { ...prev.domain_policies, [domain]: choice },
+              }))
             }
           />
         ),
@@ -286,21 +323,21 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
           <>
             <Button
               look={matchesPreset(current, "open_default") ? "primary" : "secondary"}
-              disabled={action.busy}
+              disabled={presetLocked}
               onClick={() => applyPreset("open_default")}
             >
               Open Default
             </Button>
             <Button
               look={matchesPreset(current, "balanced_ask") ? "primary" : "secondary"}
-              disabled={action.busy}
+              disabled={presetLocked}
               onClick={() => applyPreset("balanced_ask")}
             >
               Balanced (Ask First)
             </Button>
             <Button
               look={isStrict ? "primary" : "secondary"}
-              disabled={action.busy}
+              disabled={presetLocked}
               onClick={() => applyPreset("strict_local")}
             >
               Strict Local
@@ -309,7 +346,7 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
         )
       }
     >
-      <ErrorNote>{action.error ?? policy.error}</ErrorNote>
+      <ErrorNote>{saveError ?? action.error ?? policy.error}</ErrorNote>
       <DataTable
         label="Data domains"
         columns={columns}
@@ -324,8 +361,11 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
             role="switch"
             className="mt-0.5 size-4 shrink-0 accent-cloud"
             checked={current.background_allow_cloud}
-            disabled={action.busy}
-            onChange={(event) => save({ ...current, background_allow_cloud: event.target.checked })}
+            disabled={locked || pending.has("background")}
+            onChange={(event) => {
+              const allow = event.target.checked;
+              change(["background"], (prev) => ({ ...prev, background_allow_cloud: allow }));
+            }}
           />
           <span>
             <span className="font-medium">Let background jobs use the cloud</span>
