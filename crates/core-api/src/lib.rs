@@ -389,6 +389,7 @@ pub fn app(state: AppState) -> Router {
         .route("/profile/proposals/:id/decide", post(profile::decide))
         .route("/profile/goals/:id/archive", post(profile::archive_goal))
         .route("/profile/undo", post(profile::undo))
+        .route("/profile/style/remove", post(profile::remove_style))
         .route("/profile/prompt-preview", get(profile::prompt_preview))
         .route("/auth/session", get(session::current))
         // First-run setup and live settings: for the browser on this machine only (ADR-014).
@@ -575,6 +576,7 @@ mod tests {
             (Method::GET, "/api/v1/profile".to_owned()),
             (Method::GET, "/api/v1/profile/prompt-preview".to_owned()),
             (Method::POST, "/api/v1/profile/undo".to_owned()),
+            (Method::POST, "/api/v1/profile/style/remove".to_owned()),
             (Method::POST, format!("/api/v1/profile/goals/{id}/archive")),
             (Method::POST, format!("/api/v1/profile/proposals/{id}/decide")),
         ];

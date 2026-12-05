@@ -211,7 +211,7 @@ function ProfileSection() {
       }
       actions={
         data.can_undo && (
-          <Button look="ghost" disabled={action.busy} onClick={() => act(api.undoProfile)}>
+          <Button look="ghost" disabled={action.busy} onClick={() => act(() => api.undoProfile())}>
             Undo last change
           </Button>
         )
@@ -250,9 +250,15 @@ function ProfileSection() {
           </Button>
         </div>
       ))}
-      {data.style.length > 0 && (
-        <p className="text-muted">Style: {data.style.join(" · ")}</p>
-      )}
+      {data.style.map((directive) => (
+        <div key={directive} className="flex flex-wrap items-center gap-2">
+          <Badge>Style</Badge>
+          <span className="min-w-0 flex-1 text-muted">{directive}</span>
+          <Button look="ghost" disabled={action.busy} onClick={() => act(() => api.removeStyle(directive))}>
+            Remove
+          </Button>
+        </div>
+      ))}
     </Section>
   );
 }

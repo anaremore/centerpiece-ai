@@ -68,6 +68,10 @@ impl From<StoreError> for ApiError {
     fn from(err: StoreError) -> Self {
         match err {
             StoreError::NotFound(_) => Self::not_found("record"),
+            // A full bounded collection is actionable (archive something first), not a crash.
+            StoreError::LimitReached(message) => {
+                Self::new(StatusCode::CONFLICT, "limit_reached", message)
+            }
             err => Self::internal(err),
         }
     }

@@ -371,7 +371,7 @@ export interface ApprovalQuestion {
 /** A profile change applied from this conversation (Living System Prompts), with 1-tap undo. */
 export interface ProfileUpdate {
   revision_id: string;
-  kind: "goal_added" | "goal_archived" | "style_added";
+  kind: "goal_added" | "goal_archived" | "style_added" | "style_removed";
   summary: string;
   domain: Domain | null;
   /** `true` when the change was rolled back rather than made. */
@@ -777,8 +777,15 @@ export const api = {
       decision,
     }),
   archiveGoal: (id: string) => json<ProfileUpdate>("POST", `/profile/goals/${id}/archive`),
-  undoProfile: () =>
-    json<{ undone: ProfileUpdate | null; can_undo: boolean }>("POST", "/profile/undo"),
+  /** Undoes the latest change; with `revisionId`, only that change (`409` if a newer one exists). */
+  undoProfile: (revisionId?: string) =>
+    json<{ undone: ProfileUpdate | null; can_undo: boolean }>(
+      "POST",
+      "/profile/undo",
+      revisionId ? { revision_id: revisionId } : {},
+    ),
+  removeStyle: (directive: string) =>
+    json<ProfileUpdate>("POST", "/profile/style/remove", { directive }),
   claimSimplefin: (setup_token: string) =>
     json<{ stored: boolean; slug: string }>("POST", "/connectors/simplefin/claim", {
       setup_token,

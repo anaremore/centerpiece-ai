@@ -222,6 +222,7 @@ pub enum ProfileChangeKind {
     GoalAdded,
     GoalArchived,
     StyleAdded,
+    StyleRemoved,
 }
 
 impl ProfileChangeKind {
@@ -231,6 +232,7 @@ impl ProfileChangeKind {
             Self::GoalAdded => "goal_added",
             Self::GoalArchived => "goal_archived",
             Self::StyleAdded => "style_added",
+            Self::StyleRemoved => "style_removed",
         }
     }
 }
@@ -242,6 +244,7 @@ impl FromStr for ProfileChangeKind {
             "goal_added" => Ok(Self::GoalAdded),
             "goal_archived" => Ok(Self::GoalArchived),
             "style_added" => Ok(Self::StyleAdded),
+            "style_removed" => Ok(Self::StyleRemoved),
             other => Err(ParseProfileEnumError(other.to_owned())),
         }
     }
@@ -494,23 +497,19 @@ const GOAL_PREFIXES: &[&str] = &[
     "new goal:",
 ];
 
-const STYLE_PREFIXES: &[&str] = &[
-    "remember my style:",
-    "remember my preference:",
+/// Explicit: whatever follows is the directive (still validated).
+const STYLE_PREFIXES: &[&str] = &["remember my style:", "remember my preference:"];
+
+/// Lead-ins that open a style instruction only if the rest reads as one ([`is_style_instruction`]).
+const STYLE_LEAD_INS: &[&str] = &[
     "from now on,",
     "from now on ",
     "going forward,",
+    "going forward ",
 ];
 
-const STYLE_IMPERATIVES: &[&str] = &[
-    "keep ",
-    "always ",
-    "never ",
-    "please keep ",
-    "please always ",
-];
-
-const ANSWER_WORDS: &[&str] = &[
+/// The nouns a `Keep …` instruction must be about.
+const ANSWER_NOUNS: &[&str] = &[
     "answer",
     "answers",
     "reply",
@@ -522,7 +521,88 @@ const ANSWER_WORDS: &[&str] = &[
 fn mentions_answers(lower: &str) -> bool {
     lower
         .split(|c: char| !c.is_ascii_alphabetic())
-        .any(|w| ANSWER_WORDS.contains(&w))
+        .any(|w| ANSWER_NOUNS.contains(&w))
+}
+
+/// Verbs addressed to the assistant that may follow `Always`/`Never` or a lead-in.
+const STYLE_VERBS: &[&str] = &[
+    "answer",
+    "reply",
+    "respond",
+    "write",
+    "use",
+    "format",
+    "include",
+    "add",
+    "start",
+    "end",
+    "give",
+    "be",
+    "explain",
+    "summarize",
+    "cite",
+    "sign",
+    "avoid",
+    "talk",
+    "speak",
+];
+
+/// Words that make a sentence be about how answers look or sound.
+const STYLE_CUES: &[&str] = &[
+    "answer",
+    "answers",
+    "reply",
+    "replies",
+    "response",
+    "responses",
+    "respond",
+    "tone",
+    "format",
+    "formatting",
+    "style",
+    "bullet",
+    "bullets",
+    "emoji",
+    "emojis",
+    "markdown",
+    "headings",
+    "sentences",
+    "paragraphs",
+    "jargon",
+    "brief",
+    "concise",
+    "verbose",
+    "formal",
+    "casual",
+    "summary",
+    "summaries",
+];
+
+/// Whether `lower` is an instruction about the shape of answers: `Keep <answers> <how>`,
+/// `Always|Never <verb> … <style cue>`, or (after a lead-in only) `<verb> … <style cue>`.
+/// `Never mind the last answer` (`mind` is no verb addressed to the assistant), `Always the same
+/// answer with you` and `Use port 8080 for the dev server` are not.
+fn is_style_instruction(lower: &str, after_lead_in: bool) -> bool {
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let words = match words.split_first() {
+        Some((&"please", rest)) => rest,
+        _ => &words[..],
+    };
+    let has_cue = || words.iter().any(|w| STYLE_CUES.contains(w));
+    match words {
+        // `Keep [QuickChat|my|the] answers brief`: the noun early, and something after it.
+        ["keep", rest @ ..] => rest
+            .iter()
+            .take(3)
+            .position(|w| ANSWER_NOUNS.contains(w))
+            .is_some_and(|i| i + 1 < rest.len()),
+        ["always" | "never", verb, ..] => STYLE_VERBS.contains(verb) && has_cue(),
+        [verb, ..] if after_lead_in => STYLE_VERBS.contains(verb) && has_cue(),
+        _ => false,
+    }
 }
 
 /// Reads an explicit profile instruction at the start of a typed message, deterministically.
@@ -565,16 +645,24 @@ pub fn parse_profile_intent(message: &str) -> Option<ProfileIntent> {
         }
     }
 
-    for prefix in STYLE_IMPERATIVES {
-        if lower.starts_with(prefix) && mentions_answers(&lower) {
-            let start = if prefix.starts_with("please ") {
-                "please ".len()
-            } else {
-                0
-            };
-            let text = validate_style_text(&trimmed[start..])?;
+    for prefix in STYLE_LEAD_INS {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if !is_style_instruction(rest, true) {
+                return None;
+            }
+            let text = validate_style_text(&trimmed[prefix.len()..])?;
             return Some(ProfileIntent::RememberStyle { text });
         }
+    }
+
+    if is_style_instruction(&lower, false) {
+        let start = if lower.starts_with("please ") {
+            "please ".len()
+        } else {
+            0
+        };
+        let text = validate_style_text(&trimmed[start..])?;
+        return Some(ProfileIntent::RememberStyle { text });
     }
     None
 }
@@ -740,6 +828,48 @@ mod tests {
             parse_profile_intent(&"Remember my goal: x".repeat(40)),
             None
         );
+    }
+
+    /// Review S1: everyday phrases that start like an imperative are never saved as style.
+    #[test]
+    fn everyday_phrases_are_not_style_instructions() {
+        for phrase in [
+            "Never mind, that answer was fine",
+            "Never mind the last answer",
+            "Nevermind, answer the other one",
+            "Always the same answer with you",
+            "Going forward, the API returns JSON",
+            "From now on, use port 8080 for the dev server",
+            "Keep the door open",
+            "Keep going",
+            "Always use the staging database",
+        ] {
+            assert_eq!(parse_profile_intent(phrase), None, "{phrase}");
+        }
+        for (phrase, text) in [
+            ("Keep answers brief", "Keep answers brief"),
+            (
+                "Always answer in bullet points",
+                "Always answer in bullet points",
+            ),
+            ("Please never use emojis", "Never use emojis"),
+            (
+                "Going forward, reply in a formal tone",
+                "Reply in a formal tone",
+            ),
+            (
+                "From now on, keep replies under five sentences",
+                "Keep replies under five sentences",
+            ),
+        ] {
+            assert_eq!(
+                parse_profile_intent(phrase),
+                Some(ProfileIntent::RememberStyle {
+                    text: text.to_owned()
+                }),
+                "{phrase}"
+            );
+        }
     }
 
     #[test]

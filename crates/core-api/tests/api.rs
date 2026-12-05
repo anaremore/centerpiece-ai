@@ -282,10 +282,11 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 42] = [
+const PRIVATE_ROUTES: [(Method, &str); 43] = [
     (Method::GET, "/api/v1/profile"),
     (Method::GET, "/api/v1/profile/prompt-preview"),
     (Method::POST, "/api/v1/profile/undo"),
+    (Method::POST, "/api/v1/profile/style/remove"),
     (Method::POST, "/api/v1/profile/goals/x/archive"),
     (Method::POST, "/api/v1/profile/proposals/x/decide"),
     (Method::GET, "/api/v1/pulse"),
@@ -1867,4 +1868,163 @@ async fn proposals_are_approved_or_dismissed_once() {
     assert_eq!(archived["kind"], "goal_archived");
     let profile = daemon.get("/api/v1/profile").await;
     assert!(profile["goals"].as_array().unwrap().is_empty());
+}
+
+/// Review S2: an inline `[Undo]` names its revision; once a newer change exists it gets `409`
+/// and nothing is rolled back. Without a body, the latest change is undone.
+#[tokio::test]
+async fn inline_undo_is_bound_to_its_revision() {
+    let daemon = Daemon::start().await;
+    let thread = daemon.new_thread().await;
+    let say = |message: &str| json!({ "thread_id": thread, "message": message, "target": "force_local" });
+
+    let first = daemon.chat(&say("Remember my goal: save for a mortgage")).await;
+    let first_id = first[0].1["revision_id"].as_str().unwrap().to_owned();
+    let second = daemon.chat(&say("Keep answers brief")).await;
+    let second_id = second[0].1["revision_id"].as_str().unwrap().to_owned();
+
+    let response = send(
+        daemon
+            .request(Method::POST, "/api/v1/profile/undo")
+            .json(&json!({ "revision_id": first_id })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "revision_stale");
+    let profile = daemon.get("/api/v1/profile").await;
+    assert_eq!(profile["goals"].as_array().unwrap().len(), 1);
+    assert_eq!(profile["style"], json!(["Keep answers brief"]));
+
+    let undone = daemon
+        .post("/api/v1/profile/undo", json!({ "revision_id": second_id }))
+        .await;
+    assert_eq!(undone["undone"]["revision_id"], second_id.as_str());
+    assert_eq!(daemon.get("/api/v1/profile").await["style"], json!([]));
+
+    // Pulse's "Undo last change" sends no body at all.
+    let response = send(daemon.request(Method::POST, "/api/v1/profile/undo")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["undone"]["revision_id"], first_id.as_str());
+    let response = send(
+        daemon
+            .request(Method::POST, "/api/v1/profile/undo")
+            .json(&json!({ "revision_id": first_id, "extra": 1 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Review S3: "Undo that" in chat only rolls back a change from the last 10 minutes; an older one
+/// is left alone and the message is ordinary chat.
+#[tokio::test]
+async fn chat_undo_only_reaches_recent_changes() {
+    use core_store::ProfileStore;
+    use core_types::TrustedProposalSource;
+
+    let daemon = Daemon::start().await;
+    let thread = daemon.new_thread().await;
+    let say = |message: &str| json!({ "thread_id": thread, "message": message, "target": "force_local" });
+    let witness = TrustedProposalSource::from_loopback_chat(TrustTaint::TrustedUser).unwrap();
+    daemon
+        .store
+        .create_user_goal(
+            &witness,
+            DomainTag::Health,
+            "walk 8000 steps a day",
+            Utc::now() - chrono::Duration::minutes(11),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let events = daemon.chat(&say("Undo that")).await;
+    assert!(!names(&events).contains(&"profile_updated"));
+    assert_eq!(text(&events), "local answer");
+    let profile = daemon.get("/api/v1/profile").await;
+    assert_eq!(profile["goals"].as_array().unwrap().len(), 1);
+    assert_eq!(profile["can_undo"], true);
+
+    daemon.chat(&say("Remember my goal: save for a mortgage")).await;
+    let events = daemon.chat(&say("Undo that")).await;
+    assert_eq!(names(&events)[0], "profile_updated");
+    assert_eq!(events[0].1["undone"], true);
+    assert_eq!(events[0].1["kind"], "goal_added");
+    let goals = daemon.get("/api/v1/profile").await["goals"].clone();
+    assert_eq!(goals.as_array().unwrap().len(), 1);
+    assert_eq!(goals[0]["text"], "walk 8000 steps a day");
+}
+
+/// Review S1: one style rule can be removed (and the removal undone); unknown rules are `404`.
+#[tokio::test]
+async fn a_single_style_rule_can_be_removed() {
+    let daemon = Daemon::start().await;
+    let thread = daemon.new_thread().await;
+    let say = |message: &str| json!({ "thread_id": thread, "message": message, "target": "force_local" });
+    daemon.chat(&say("Keep answers brief")).await;
+    daemon.chat(&say("Always answer in bullet points")).await;
+
+    let removed = daemon
+        .post(
+            "/api/v1/profile/style/remove",
+            json!({ "directive": "Keep answers brief" }),
+        )
+        .await;
+    assert_eq!(removed["kind"], "style_removed");
+    assert_eq!(
+        daemon.get("/api/v1/profile").await["style"],
+        json!(["Always answer in bullet points"])
+    );
+    let response = send(
+        daemon
+            .request(Method::POST, "/api/v1/profile/style/remove")
+            .json(&json!({ "directive": "Keep answers brief" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    daemon
+        .post(
+            "/api/v1/profile/undo",
+            json!({ "revision_id": removed["revision_id"] }),
+        )
+        .await;
+    assert_eq!(daemon.get("/api/v1/profile").await["style"].as_array().unwrap().len(), 2);
+}
+
+/// Review N-Neon-2: approving a goal past `MAX_ACTIVE_GOALS` is an actionable `409`, not a `500`.
+#[tokio::test]
+async fn approving_past_the_goal_limit_is_a_conflict() {
+    use core_store::ProfileStore;
+    use core_types::{ProposalDraft, ProposalKind, TrustedProposalSource, MAX_ACTIVE_GOALS};
+
+    let daemon = Daemon::start().await;
+    let witness = TrustedProposalSource::from_loopback_chat(TrustTaint::TrustedUser).unwrap();
+    for i in 0..MAX_ACTIVE_GOALS {
+        daemon
+            .store
+            .create_user_goal(&witness, DomainTag::Notes, &format!("goal number {i}"), Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let draft = ProposalDraft {
+        kind: ProposalKind::Goal,
+        domain: DomainTag::Health,
+        text: "walk 8000 steps a day".to_owned(),
+    };
+    let proposal = daemon
+        .store
+        .create_profile_proposal(&witness, &draft, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let path = format!("/api/v1/profile/proposals/{}/decide", proposal.id);
+    let response = send(daemon.request(Method::POST, &path).json(&json!({ "decision": "approve" }))).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "limit_reached");
+    // Still pending: the user can archive a goal and approve again.
+    assert_eq!(daemon.get("/api/v1/profile").await["proposals"].as_array().unwrap().len(), 1);
 }

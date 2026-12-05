@@ -8,9 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
-use chrono::{DateTime, Utc};
-use core_store::{AuditStore, GoalFilter, ProfileStore};
+use axum::{body::Bytes, extract::State, http::StatusCode, response::IntoResponse, Json};
+use chrono::{DateTime, Duration, Utc};
+use core_store::{AuditStore, GoalFilter, ProfileStore, UndoOutcome, UndoScope};
 use core_types::{
     parse_profile_intent, DomainTag, ProfileIntent, ProfileProposal, ProfileRevision,
     ProposalDecision, ProposalKind, TrustTaint, TrustedProposalSource,
@@ -26,6 +26,10 @@ use crate::{
     records::audit_event,
     to_completion, AppState,
 };
+
+/// "Undo that" typed in a chat only rolls back a change made this recently; after that the
+/// words are ordinary chat (a stale "undo" must not silently remove an old goal).
+pub const CHAT_UNDO_WINDOW_MINUTES: i64 = 10;
 
 /// What the inline confirmation shows; also the `profile_updated` SSE payload.
 #[derive(Debug, Clone, Serialize)]
@@ -133,9 +137,15 @@ pub async fn apply_chat_intent(
             .map(|rev| rev.map(|rev| (rev, false))),
         ProfileIntent::Undo => state
             .store
-            .undo_last_profile_change(now)
+            .undo_last_profile_change(
+                UndoScope::CreatedSince(now - Duration::minutes(CHAT_UNDO_WINDOW_MINUTES)),
+                now,
+            )
             .await
-            .map(|rev| rev.map(|rev| (rev, true))),
+            .map(|outcome| match outcome {
+                UndoOutcome::Undone(rev) => Some((rev, true)),
+                UndoOutcome::Nothing | UndoOutcome::Stale => None,
+            }),
     };
     let (revision, undone) = match result {
         Ok(Some(applied)) => applied,
@@ -250,13 +260,46 @@ pub async fn archive_goal(
     .await
 }
 
-/// `POST /profile/undo`: rolls back the latest change. `undone` is `null` if there was none.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndoRequest {
+    /// The change an inline `[Undo]` refers to; without it the latest change is undone.
+    revision_id: Option<Uuid>,
+}
+
+/// `POST /profile/undo`, body optional `{"revision_id"}`: rolls back the latest change, or only
+/// that revision if it is still the latest (`409 revision_stale` otherwise, nothing changed).
+/// `undone` is `null` if there was nothing to undo.
 pub async fn undo(
     State(state): State<AppState>,
     actor: Actor,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
+    let body: UndoRequest = if body.is_empty() {
+        UndoRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::invalid("the body may only contain revision_id"))?
+    };
+    let scope = body
+        .revision_id
+        .map_or(UndoScope::Latest, UndoScope::Revision);
     to_completion(async move {
-        let undone = state.store.undo_last_profile_change(Utc::now()).await?;
+        let undone = match state
+            .store
+            .undo_last_profile_change(scope, Utc::now())
+            .await?
+        {
+            UndoOutcome::Undone(revision) => Some(revision),
+            UndoOutcome::Nothing => None,
+            UndoOutcome::Stale => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "revision_stale",
+                    "A newer change was made since; undo that one first.",
+                ))
+            }
+        };
         if let Some(revision) = &undone {
             audit_change(&state, actor, "undone", revision, "profile_api").await?;
         }
@@ -265,6 +308,30 @@ pub async fn undo(
             "undone": undone.map(|r| RevisionView::new(r, true)),
             "can_undo": can_undo,
         })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveStyle {
+    directive: String,
+}
+
+/// `POST /profile/style/remove` `{"directive"}`: removes one style rule (undoable).
+pub async fn remove_style(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiJson(body): ApiJson<RemoveStyle>,
+) -> Result<impl IntoResponse, ApiError> {
+    to_completion(async move {
+        let revision = state
+            .store
+            .remove_style_directive(&body.directive, Utc::now())
+            .await?
+            .ok_or_else(|| ApiError::not_found("style directive"))?;
+        audit_change(&state, actor, "applied", &revision, "profile_api").await?;
+        Ok(Json(RevisionView::new(revision, false)))
     })
     .await
 }

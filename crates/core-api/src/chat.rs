@@ -112,7 +112,8 @@ pub fn turn_domains(message: &str, chosen: Option<&BTreeSet<DomainTag>>) -> BTre
 /// Streams one turn as server-sent events: an optional `profile_updated` (a loopback profile
 /// instruction was applied), `start`, any number of `reasoning` (a thinking model's
 /// progress, never stored) and `delta`, then `done`. An `error` can
-/// end the stream at any point. A lone `consent_required` means that nothing was sent or stored yet.
+/// end the stream at any point. A `consent_required` means that nothing was sent or stored yet,
+/// apart from a loopback profile instruction, which a `profile_updated` before it confirms.
 ///
 /// If the model uses a tool, there is an `approval_required` for each call that waits for the user, and
 /// a second `start` before the local model answers with what the other calls returned.
@@ -174,6 +175,9 @@ pub async fn chat(
 
     // An explicit profile instruction typed on this machine ("Remember my goal: ...") is applied
     // before the turn, once: a consent retry of the same message is not read again (Issue #12d).
+    // It is applied even if the turn then stops at `consent_required`: the profile change is
+    // local, needs no consent, and is confirmed with its own `[Undo]`; the turn itself (the only
+    // thing that may leave the machine) still waits for consent.
     let profile_update = if body.consent_token.is_none() {
         apply_chat_intent(&state, actor, &body.message).await
     } else {

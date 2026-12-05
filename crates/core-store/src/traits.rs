@@ -413,6 +413,28 @@ pub struct GoalFilter {
     pub active_only: bool,
 }
 
+/// Which change [`ProfileStore::undo_last_profile_change`] may roll back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoScope {
+    /// Whatever the latest revision is (Pulse's "Undo last change").
+    Latest,
+    /// Only if the latest revision is this one (an inline `[Undo]` for a specific change).
+    Revision(Uuid),
+    /// Only if the latest revision was made at or after this instant ("undo that" in chat).
+    CreatedSince(DateTime<Utc>),
+}
+
+/// What an undo did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoOutcome {
+    /// The latest revision was rolled back.
+    Undone(ProfileRevision),
+    /// Nothing to undo: no revisions, or the latest is older than a `CreatedSince` cutoff.
+    Nothing,
+    /// `UndoScope::Revision` named a revision that is no longer the latest; nothing changed.
+    Stale,
+}
+
 /// What deciding a proposal did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalOutcome {
@@ -428,6 +450,9 @@ pub struct ProposalOutcome {
 /// input cannot produce. Removing (archive, dismiss, undo) needs none. Every change to style or
 /// goals records a `profile_revisions` snapshot in the same transaction, so
 /// [`Self::undo_last_profile_change`] always restores exactly the state before it.
+///
+/// Limit: only the newest `MAX_STORED_GOALS` goals are kept, so once older archived goals are
+/// trimmed, undoing a revision from before the trim cannot bring those goals back.
 #[async_trait]
 pub trait ProfileStore: Send + Sync {
     async fn get_user_profile(&self) -> StoreResult<UserProfile>;
@@ -480,10 +505,18 @@ pub trait ProfileStore: Send + Sync {
     /// Marks pending proposals past their expiry as `expired` and returns how many.
     async fn expire_profile_proposals(&self, now: DateTime<Utc>) -> StoreResult<u64>;
     async fn latest_profile_revision(&self) -> StoreResult<Option<ProfileRevision>>;
-    /// Atomically restores the state before the latest revision and removes that revision.
-    /// `Ok(None)` if there is nothing to undo.
-    async fn undo_last_profile_change(
+    /// Removes one style directive (matched after normalization), recording a revision so it can
+    /// be undone. `Ok(None)` if there is no such directive.
+    async fn remove_style_directive(
         &self,
+        directive: &str,
         now: DateTime<Utc>,
     ) -> StoreResult<Option<ProfileRevision>>;
+    /// Atomically restores the state before the latest revision and removes that revision, if
+    /// `scope` allows it. The scope is checked inside the same `IMMEDIATE` transaction.
+    async fn undo_last_profile_change(
+        &self,
+        scope: UndoScope,
+        now: DateTime<Utc>,
+    ) -> StoreResult<UndoOutcome>;
 }

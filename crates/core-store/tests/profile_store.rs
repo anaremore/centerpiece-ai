@@ -1,7 +1,7 @@
 //! Issue #12d: encrypted profile storage (`MIGRATION_V6`), proposals and the undo ring.
 
 use chrono::{Duration, TimeZone, Utc};
-use core_store::{GoalFilter, ProfileStore, SqliteStore, StoreKey};
+use core_store::{GoalFilter, ProfileStore, SqliteStore, StoreKey, UndoOutcome, UndoScope};
 use core_types::{
     DomainTag, ProfileChangeKind, ProposalDecision, ProposalDraft, ProposalKind, ProposalStatus,
     TrustTaint, TrustedProposalSource, MAX_PROFILE_REVISIONS, PROPOSAL_TTL_DAYS,
@@ -15,6 +15,13 @@ fn witness() -> TrustedProposalSource {
 
 fn t0() -> chrono::DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 4, 9, 0, 0).unwrap()
+}
+
+fn undone(outcome: UndoOutcome) -> core_types::ProfileRevision {
+    match outcome {
+        UndoOutcome::Undone(rev) => rev,
+        other => panic!("expected an undo, got {other:?}"),
+    }
 }
 
 fn open() -> (TempDir, SqliteStore, std::path::PathBuf) {
@@ -165,15 +172,25 @@ async fn undo_rolls_back_each_change_atomically() {
     assert!(store.list_user_goals(&active).await.unwrap().is_empty());
 
     // Undo the archive: the goal is active again.
-    let undone = store.undo_last_profile_change(t0()).await.unwrap().unwrap();
-    assert_eq!(undone.kind, ProfileChangeKind::GoalArchived);
+    let rev = undone(
+        store
+            .undo_last_profile_change(UndoScope::Latest, t0())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(rev.kind, ProfileChangeKind::GoalArchived);
     let goals = store.list_user_goals(&active).await.unwrap();
     assert_eq!(goals.len(), 1);
     assert_eq!(goals[0].id, goal.id);
 
     // Undo the creation: the goal is gone, not just archived.
-    let undone = store.undo_last_profile_change(t0()).await.unwrap().unwrap();
-    assert_eq!(undone.kind, ProfileChangeKind::GoalAdded);
+    let rev = undone(
+        store
+            .undo_last_profile_change(UndoScope::Latest, t0())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(rev.kind, ProfileChangeKind::GoalAdded);
     assert!(store
         .list_user_goals(&GoalFilter::default())
         .await
@@ -185,13 +202,20 @@ async fn undo_rolls_back_each_change_atomically() {
     );
 
     // Undo the style.
-    store.undo_last_profile_change(t0()).await.unwrap().unwrap();
+    undone(
+        store
+            .undo_last_profile_change(UndoScope::Latest, t0())
+            .await
+            .unwrap(),
+    );
     assert!(store.get_user_profile().await.unwrap().style.is_empty());
-    assert!(store
-        .undo_last_profile_change(t0())
-        .await
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        store
+            .undo_last_profile_change(UndoScope::Latest, t0())
+            .await
+            .unwrap(),
+        UndoOutcome::Nothing
+    );
     assert!(store.latest_profile_revision().await.unwrap().is_none());
 }
 
@@ -312,4 +336,111 @@ async fn proposals_deduplicate_expire_after_14_days_and_apply_on_approval() {
         .unwrap()
         .is_none());
     assert!(store.get_user_profile().await.unwrap().style.is_empty());
+}
+
+/// Review S2/S3: a scoped undo checks the latest revision inside the transaction and changes
+/// nothing when the scope does not match.
+#[tokio::test]
+async fn scoped_undo_never_rolls_back_a_different_or_old_change() {
+    let (_dir, store, _) = open();
+    let older = store
+        .add_style_directive(&witness(), "Use bullet points", t0())
+        .await
+        .unwrap()
+        .unwrap();
+    let later = t0() + Duration::minutes(11);
+    let newer = store
+        .add_style_directive(&witness(), "Keep answers brief", later)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // An [Undo] for the older change: stale, nothing rolled back.
+    assert_eq!(
+        store
+            .undo_last_profile_change(UndoScope::Revision(older.id), later)
+            .await
+            .unwrap(),
+        UndoOutcome::Stale
+    );
+    assert_eq!(
+        store.latest_profile_revision().await.unwrap().map(|r| r.id),
+        Some(newer.id)
+    );
+    assert_eq!(store.get_user_profile().await.unwrap().style.len(), 2);
+
+    // "Undo that" 11 minutes after the newest change, with a 10-minute window: nothing.
+    let much_later = later + Duration::minutes(11);
+    assert_eq!(
+        store
+            .undo_last_profile_change(
+                UndoScope::CreatedSince(much_later - Duration::minutes(10)),
+                much_later
+            )
+            .await
+            .unwrap(),
+        UndoOutcome::Nothing
+    );
+    assert_eq!(store.get_user_profile().await.unwrap().style.len(), 2);
+
+    // The matching revision id, or a recent enough change, is undone.
+    let rev = undone(
+        store
+            .undo_last_profile_change(UndoScope::Revision(newer.id), later)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(rev.id, newer.id);
+    let rev = undone(
+        store
+            .undo_last_profile_change(UndoScope::CreatedSince(t0()), later)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(rev.id, older.id);
+    assert_eq!(
+        store
+            .undo_last_profile_change(UndoScope::Revision(older.id), later)
+            .await
+            .unwrap(),
+        UndoOutcome::Stale
+    );
+}
+
+/// Review S1: one style rule can be removed, and the removal is undoable.
+#[tokio::test]
+async fn a_single_style_directive_can_be_removed_and_restored() {
+    let (_dir, store, _) = open();
+    for text in ["Use bullet points", "Keep answers brief"] {
+        store
+            .add_style_directive(&witness(), text, t0())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let removed = store
+        .remove_style_directive("use bullet points.", t0())
+        .await
+        .unwrap()
+        .expect("removed");
+    assert_eq!(removed.kind, ProfileChangeKind::StyleRemoved);
+    assert_eq!(
+        store.get_user_profile().await.unwrap().style,
+        ["Keep answers brief"]
+    );
+    assert!(store
+        .remove_style_directive("Use bullet points", t0())
+        .await
+        .unwrap()
+        .is_none());
+    undone(
+        store
+            .undo_last_profile_change(UndoScope::Revision(removed.id), t0())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        store.get_user_profile().await.unwrap().style,
+        ["Use bullet points", "Keep answers brief"]
+    );
 }

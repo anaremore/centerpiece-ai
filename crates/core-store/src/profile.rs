@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::crypto::VaultCipher;
 use crate::error::{StoreError, StoreResult};
 use crate::sqlite::{fmt_ts, parse_domain, parse_ts, parse_uuid, SqliteStore};
-use crate::traits::{GoalFilter, ProfileStore, ProposalOutcome};
+use crate::traits::{GoalFilter, ProfileStore, ProposalOutcome, UndoOutcome, UndoScope};
 
 const STYLE_AAD: &str = "user_profile:style:v1";
 
@@ -45,8 +45,14 @@ fn proposal_aad(id: Uuid, kind: ProposalKind, domain: DomainTag, origin: Proposa
     )
 }
 
-fn revision_aad(part: &str, id: Uuid, kind: ProfileChangeKind) -> String {
-    format!("profile_revisions:{part}:{id}:{}", kind.as_str())
+fn revision_aad(
+    part: &str,
+    id: Uuid,
+    kind: ProfileChangeKind,
+    domain: Option<DomainTag>,
+) -> String {
+    let domain = domain.map_or("-", DomainTag::as_str);
+    format!("profile_revisions:{part}:{id}:{}:{domain}", kind.as_str())
 }
 
 fn goal_dedup(cipher: &VaultCipher, domain: DomainTag, text: &str) -> String {
@@ -143,9 +149,9 @@ fn record_revision(
     now: DateTime<Utc>,
 ) -> StoreResult<ProfileRevision> {
     let id = Uuid::new_v4();
-    let summary_enc = cipher.encrypt_str(&revision_aad("summary", id, kind), &summary)?;
+    let summary_enc = cipher.encrypt_str(&revision_aad("summary", id, kind, domain), &summary)?;
     let snapshot_enc = cipher.encrypt_str(
-        &revision_aad("snapshot", id, kind),
+        &revision_aad("snapshot", id, kind, domain),
         &serde_json::to_string(before)?,
     )?;
     conn.execute(
@@ -259,7 +265,9 @@ fn add_goal_tx(
         |row| row.get(0),
     )?;
     if usize::try_from(active).unwrap_or(usize::MAX) >= MAX_ACTIVE_GOALS {
-        return Err(invalid("too many active goals; archive one first"));
+        return Err(StoreError::LimitReached(
+            "too many active goals; archive one first".to_owned(),
+        ));
     }
     let before = snapshot(conn, cipher)?;
     let id = Uuid::new_v4();
@@ -340,11 +348,12 @@ fn decode_revision(
     let id = parse_uuid(id)?;
     let kind =
         ProfileChangeKind::from_str(kind).map_err(|e| StoreError::InvalidData(e.to_string()))?;
+    let domain = domain.map(parse_domain).transpose()?;
     Ok(ProfileRevision {
         id,
         kind,
-        domain: domain.map(parse_domain).transpose()?,
-        summary: cipher.decrypt_str(&revision_aad("summary", id, kind), summary_enc)?,
+        domain,
+        summary: cipher.decrypt_str(&revision_aad("summary", id, kind, domain), summary_enc)?,
         created_at: parse_ts(created)?,
     })
 }
@@ -653,14 +662,59 @@ impl ProfileStore for SqliteStore {
             .await
     }
 
-    async fn undo_last_profile_change(
+    async fn remove_style_directive(
         &self,
+        directive: &str,
         now: DateTime<Utc>,
     ) -> StoreResult<Option<ProfileRevision>> {
+        let key = normalize_profile_text(directive);
         self.with_writer(move |conn, cipher| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let Some((seq, revision)) = latest_revision(&tx, cipher)? else {
+            let before = snapshot(&tx, cipher)?;
+            let Some(index) = before
+                .style
+                .iter()
+                .position(|s| normalize_profile_text(s) == key)
+            else {
                 return Ok(None);
+            };
+            let mut style = before.style.clone();
+            let removed = style.remove(index);
+            write_style(&tx, cipher, &style, now)?;
+            let revision = record_revision(
+                &tx,
+                cipher,
+                ProfileChangeKind::StyleRemoved,
+                None,
+                format!("Removed style: {removed}"),
+                &before,
+                now,
+            )?;
+            tx.commit()?;
+            Ok(Some(revision))
+        })
+        .await
+    }
+
+    async fn undo_last_profile_change(
+        &self,
+        scope: UndoScope,
+        now: DateTime<Utc>,
+    ) -> StoreResult<UndoOutcome> {
+        self.with_writer(move |conn, cipher| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let latest = latest_revision(&tx, cipher)?;
+            // The scope is checked under the same write lock that performs the undo.
+            let (seq, revision) = match (scope, latest) {
+                (UndoScope::Revision(_), None) => return Ok(UndoOutcome::Stale),
+                (_, None) => return Ok(UndoOutcome::Nothing),
+                (UndoScope::Revision(id), Some((_, rev))) if rev.id != id => {
+                    return Ok(UndoOutcome::Stale)
+                }
+                (UndoScope::CreatedSince(cutoff), Some((_, rev))) if rev.created_at < cutoff => {
+                    return Ok(UndoOutcome::Nothing)
+                }
+                (_, Some(latest)) => latest,
             };
             let snapshot_enc: Vec<u8> = tx.query_row(
                 "SELECT snapshot_enc FROM profile_revisions WHERE seq = ?1",
@@ -668,7 +722,7 @@ impl ProfileStore for SqliteStore {
                 |row| row.get(0),
             )?;
             let before: Snapshot = serde_json::from_str(&cipher.decrypt_str(
-                &revision_aad("snapshot", revision.id, revision.kind),
+                &revision_aad("snapshot", revision.id, revision.kind, revision.domain),
                 &snapshot_enc,
             )?)?;
 
@@ -695,7 +749,7 @@ impl ProfileStore for SqliteStore {
             }
             tx.execute("DELETE FROM profile_revisions WHERE seq = ?1", params![seq])?;
             tx.commit()?;
-            Ok(Some(revision))
+            Ok(UndoOutcome::Undone(revision))
         })
         .await
     }

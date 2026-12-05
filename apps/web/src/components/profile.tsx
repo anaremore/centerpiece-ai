@@ -26,13 +26,14 @@ export function useProfileInline() {
   }, [refresh]);
 
   async function undo() {
-    if (busy) return;
+    if (busy || !update || update.undone) return;
     setBusy(true);
     try {
-      const result = await api.undoProfile();
+      // Bound to this confirmation's change: a newer change is never rolled back by an old pill.
+      const result = await api.undoProfile(update.revision_id);
       if (result.undone) setUpdate(result.undone);
     } catch {
-      // The confirmation stays; the user can still undo from Pulse.
+      // Stale (a newer change exists) or offline: the confirmation stays; Pulse can still undo.
     } finally {
       setBusy(false);
     }

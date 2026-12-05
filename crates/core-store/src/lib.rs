@@ -13,7 +13,7 @@ pub use sqlite::SqliteStore;
 pub use traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
-    GoalFilter, MemoryFilter, MemorySearchHit, MemoryStore, ProfileStore, ProposalOutcome, RawCaptureFilter, RawCaptureStore,
+    GoalFilter, MemoryFilter, MemorySearchHit, MemoryStore, ProfileStore, ProposalOutcome, UndoOutcome, UndoScope, RawCaptureFilter, RawCaptureStore,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
     TaskStore, ThreadStore, TimeSeriesStore,
 };
