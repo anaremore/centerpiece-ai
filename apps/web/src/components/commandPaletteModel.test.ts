@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import { filterCommands, fuzzyScore, moveSelection, recencyGroups } from "./commandPalette.ts";
+import { filterCommands, fuzzyScore, moveSelection, recencyGroups } from "./commandPaletteModel.ts";
 
 const COMMANDS = [
   { id: "pulse", label: "Go to Pulse" },
@@ -112,7 +112,7 @@ describe("palette source invariants", () => {
     const tsx = source("./CommandPalette.tsx");
     assert.match(tsx, /<dialog/u);
     assert.match(tsx, /showModal\(\)/u);
-    for (const file of ["./CommandPalette.tsx", "./commandPalette.ts", "../theme.ts"]) {
+    for (const file of ["./CommandPalette.tsx", "./commandPaletteModel.ts", "../theme.ts"]) {
       const text = source(file);
       assert.doesNotMatch(text, /dangerouslySetInnerHTML/u, file);
       assert.doesNotMatch(text, /centerpiece/iu, file);

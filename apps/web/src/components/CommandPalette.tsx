@@ -1,8 +1,6 @@
-// Imports name the extension: on a case-insensitive file system a bare "./commandPalette" and
-// "./CommandPalette" are the same path, and resolution picks the .ts helper over this .tsx file.
 import { CornerDownLeft, type LucideIcon, Search } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
-import { filterCommands, moveSelection, type PaletteItem } from "./commandPalette.ts";
+import { filterCommands, moveSelection, type PaletteItem } from "./commandPaletteModel";
 
 export interface Command extends PaletteItem {
   icon: LucideIcon;
@@ -28,6 +26,8 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const listId = useId();
+  /** Set by the arrow keys, so that only keyboard moves scroll the list (not the pointer). */
+  const keyboardMove = useRef(false);
 
   useEffect(() => {
     const element = dialog.current;
@@ -44,6 +44,12 @@ export function CommandPalette({
   const shown = filterCommands(commands, query);
   const active = shown[Math.min(selected, shown.length - 1)];
 
+  useEffect(() => {
+    if (!keyboardMove.current || !active) return;
+    keyboardMove.current = false;
+    document.getElementById(`${listId}-${active.id}`)?.scrollIntoView({ block: "nearest" });
+  }, [active, listId]);
+
   function run(command: Command | undefined) {
     if (!command) return;
     onClose();
@@ -53,6 +59,7 @@ export function CommandPalette({
   function onKeyDown(event: KeyboardEvent) {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
+      keyboardMove.current = true;
       setSelected((index) =>
         Math.max(0, moveSelection(index, event.key === "ArrowDown" ? 1 : -1, shown.length)),
       );

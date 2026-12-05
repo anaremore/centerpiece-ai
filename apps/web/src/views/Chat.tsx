@@ -45,7 +45,7 @@ import {
 } from "../api";
 import { previewTopic } from "../classify";
 import { DomainCards } from "../components/cards";
-import { NEW_CHAT_EVENT, recencyGroups } from "../components/commandPalette.ts";
+import { NEW_CHAT_EVENT, recencyGroups } from "../components/commandPaletteModel";
 import { cardsFromEvent } from "../components/cardModel";
 import { FailoverBanner } from "../components/failover";
 import { Markdown } from "../components/Markdown";
@@ -466,7 +466,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
 
         <Transcript
           active={active}
-          length={messages.length + (turn ? 1 + turn.answer.length : 0)}
+          length={transcriptLength(messages, turn)}
           follow={followKey(thread?.id, messages, turn)}
         >
           {messages.length === 0 && !turn && !error && (
@@ -910,6 +910,18 @@ export function followKey(threadId: string | undefined, messages: Message[], tur
   return `${threadId ?? ""}:${sent}`;
 }
 
+/** Grows with anything new at the end: answer text, but also reasoning and cards before it. */
+export function transcriptLength(messages: Message[], turn?: Turn): number {
+  if (!turn) return messages.length;
+  return (
+    messages.length +
+    1 +
+    turn.answer.length +
+    (turn.reasoning?.length ?? 0) +
+    (turn.cards?.length ?? 0)
+  );
+}
+
 /** Within this many pixels of the end, the transcript counts as pinned to the bottom. */
 export const PIN_SLACK_PX = 40;
 
@@ -962,7 +974,9 @@ export function Transcript({
           type="button"
           onClick={() => {
             pin(true);
-            box.current?.scrollTo({ top: box.current.scrollHeight, behavior: "smooth" });
+            // Instant, not smooth: a smooth scroll fires onScroll mid-way and would unpin again
+            // while an answer is still streaming.
+            box.current?.scrollTo({ top: box.current.scrollHeight });
           }}
           className="absolute bottom-3 left-1/2 inline-flex min-h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-strong bg-panel/90 px-3 text-xs font-medium text-muted shadow-lg backdrop-blur transition-colors hover:text-text"
         >

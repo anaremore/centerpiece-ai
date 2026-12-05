@@ -17,8 +17,8 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { api, type SetupStatus } from "./api";
 import { passkeysAvailable } from "./apiHardening";
 import { BrandContext, useDaemonBrand } from "./brand";
-import { type Command, CommandPalette } from "./components/CommandPalette.tsx";
-import { NEW_CHAT_EVENT } from "./components/commandPalette.ts";
+import { type Command, CommandPalette } from "./components/CommandPalette";
+import { NEW_CHAT_EVENT } from "./components/commandPaletteModel";
 import { Button, ErrorNote } from "./components/ui";
 import { OPEN_SETUP_EVENT } from "./hooks";
 import { startRemote, useRemote } from "./relay/remote";
@@ -326,8 +326,8 @@ function Shell({ name }: { name: string }) {
           <button
             type="button"
             onClick={toggleNav}
-            aria-label={navCollapsed ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)"}
-            title={navCollapsed ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)"}
+            aria-label={`${navCollapsed ? "Expand" : "Collapse"} sidebar (${MOD}B)`}
+            title={`${navCollapsed ? "Expand" : "Collapse"} sidebar (${MOD}B)`}
             className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text"
           >
             {navCollapsed ? (

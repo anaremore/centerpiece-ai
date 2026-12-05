@@ -33,6 +33,7 @@ import {
   Reasoning,
   SendButton,
   Transcript,
+  transcriptLength,
   type Turn,
 } from "./Chat";
 
@@ -490,7 +491,7 @@ export function QuickChat() {
 
       <Transcript
         active
-        length={messages.length + (turn ? 1 + turn.answer.length : 0)}
+        length={transcriptLength(messages, turn)}
         follow={followKey(thread?.id, messages, turn)}
       >
         {messages.length === 0 && !turn && !error && (
