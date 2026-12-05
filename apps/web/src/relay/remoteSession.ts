@@ -7,18 +7,31 @@ import { setApiTransport } from "../api";
 import { relayApiTransport } from "./apiAdapter.ts";
 import { browserSocketFactory, type Paired, reconnector } from "./connector.ts";
 import { type PairedDevice, loadE2ee, release } from "./e2ee.ts";
-import { type DeviceKeyStore, KeyStoreError, WebCryptoIndexedDbKeyStore, indexedDbBackend } from "./keyStore.ts";
+import {
+  type DeviceKeyStore,
+  KeyStoreError,
+  WebCryptoIndexedDbKeyStore,
+  deviceKeyStoreFor,
+  indexedDbBackend,
+} from "./keyStore.ts";
 import { setRemoteState } from "./remote.ts";
 import { type Connection, RelayRpcTransport } from "./transport.ts";
 
-let store: DeviceKeyStore | null = null;
+let browserStore: DeviceKeyStore | null = null;
 
-/** IndexedDB database named after the brand's slug, never a hardcoded name. */
+/**
+ * The mobile shell's Keychain/Keystore store if it registered one. In a native shell without one,
+ * a store that always fails: never IndexedDB or web storage. In a browser, IndexedDB database named
+ * after the brand's slug, never a hardcoded name.
+ */
 export function keyStore(): DeviceKeyStore {
-  store ??= new WebCryptoIndexedDbKeyStore({
-    backend: indexedDbBackend(`${import.meta.env.VITE_SLUG}-device`),
-  });
-  return store;
+  return deviceKeyStoreFor(
+    window,
+    () =>
+      (browserStore ??= new WebCryptoIndexedDbKeyStore({
+        backend: indexedDbBackend(`${import.meta.env.VITE_SLUG}-device`),
+      })),
+  );
 }
 
 let active: { device: PairedDevice; rpc: RelayRpcTransport } | null = null;
