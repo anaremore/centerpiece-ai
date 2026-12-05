@@ -20,13 +20,15 @@ use axum::{
 };
 use base64ct::{Base64, Encoding};
 use core_api::{
-    load_vault_settings, simplefin_vault_key, AccessPolicy, AppState, ClaimError, DeviceService,
-    DiscoveryTargets, ManagedByConfig, PairingConfig, SetupOptions, SimplefinClaimer,
-    VAULT_SETTINGS_KEY,
+    connector_vault_key, load_vault_settings, simplefin_vault_key, AccessPolicy, AppState,
+    ClaimError, ConfiguredConnector, ConnectorKind, ConnectorTestError, ConnectorTester,
+    DeviceService, DiscoveryTargets, ManagedByConfig, PairingConfig, SetupOptions,
+    SimplefinClaimer, VAULT_SETTINGS_KEY,
 };
+use core_connectors::{CaldavConfig, ImapConfig};
 use core_router::{LocalBackendKind, LocalProviderConfig, ModelRouter, RouterConfig};
 use core_store::{AuditFilter, AuditStore, SecretVaultStore, SqliteStore, StoreKey};
-use core_types::{PrivacyPolicy, PrivacyPreset};
+use core_types::{DomainTag, PrivacyPolicy, PrivacyPreset};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -109,8 +111,40 @@ impl SimplefinClaimer for MockClaimer {
     }
 }
 
+/// Tests a connector without any network, remembering what it was asked to test.
+#[derive(Default)]
+struct MockTester {
+    tested: Mutex<Vec<String>>,
+    fail: Mutex<Option<ConnectorTestError>>,
+}
+
+impl MockTester {
+    fn outcome(&self, what: String) -> Result<(), ConnectorTestError> {
+        self.tested.lock().expect("lock").push(what);
+        self.fail.lock().expect("lock").map_or(Ok(()), Err)
+    }
+
+    fn count(&self) -> usize {
+        self.tested.lock().expect("lock").len()
+    }
+}
+
+#[async_trait]
+impl ConnectorTester for MockTester {
+    async fn test_imap(&self, config: &ImapConfig) -> Result<(), ConnectorTestError> {
+        assert!(config.public_only, "vault mailboxes are public-only");
+        self.outcome(format!("imap {}:{}", config.host, config.port))
+    }
+
+    async fn test_caldav(&self, config: &CaldavConfig) -> Result<(), ConnectorTestError> {
+        assert!(config.public_only, "vault calendars are public-only");
+        self.outcome(format!("caldav {}", config.source.slug))
+    }
+}
+
 struct Daemon {
     addr: SocketAddr,
+    tester: Arc<MockTester>,
     http: reqwest::Client,
     store: Arc<SqliteStore>,
     router: Arc<ModelRouter>,
@@ -177,6 +211,7 @@ impl Daemon {
             fail: fail_claims,
             ..MockClaimer::default()
         });
+        let tester = Arc::new(MockTester::default());
         let targets = DiscoveryTargets {
             ollama_url: ollama.url.clone(),
             ..DiscoveryTargets::offline()
@@ -194,10 +229,16 @@ impl Daemon {
             audio_factory: None,
             simplefin: Arc::clone(&claimer) as _,
             taken_slugs: ["from-config".to_owned()].into(),
+            config_connectors: vec![ConfiguredConnector {
+                kind: ConnectorKind::Imap,
+                slug: "from-config".to_owned(),
+            }],
+            connector_tester: Arc::clone(&tester) as _,
         });
         tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
         Self {
             addr,
+            tester,
             http: reqwest::Client::builder()
                 .no_proxy()
                 .build()
@@ -703,4 +744,317 @@ async fn a_simplefin_claim_for_a_taken_slug_keeps_the_token_unused() {
         )
         .await;
     assert_eq!(daemon.claimer.claimed.lock().expect("lock").len(), 2);
+}
+
+const APP_PASSWORD: &str = "abcd efgh SECRET13A mnop";
+const ICS_URL: &str =
+    "https://calendar.google.com/calendar/ical/me%40gmail.com/private-T0K3N13A/basic.ics";
+
+fn connector_domains(daemon: &Daemon) -> Vec<DomainTag> {
+    daemon
+        .router
+        .os_topology()
+        .connector_domains
+        .into_iter()
+        .collect()
+}
+
+/// Issue #13a: a Gmail mailbox and a Google `.ics` feed are tested, stored encrypted, polled at
+/// once (Zone 1 knows at once) and removed again, without the password or the feed URL ever
+/// leaving through a response, the status listing or the audit log.
+#[tokio::test]
+async fn vault_connectors_are_tested_stored_listed_and_removed_live() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    assert!(connector_domains(&daemon).is_empty());
+
+    let (status, text) = daemon
+        .call(
+            Method::POST,
+            "/connectors/imap",
+            Some(json!({"preset": "gmail", "username": "me@gmail.com", "password": APP_PASSWORD})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let added: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(added["slug"], "gmail");
+    assert_eq!(added["applies"], "now");
+    assert_eq!(
+        *daemon.tester.tested.lock().expect("lock"),
+        ["imap imap.gmail.com:993".to_owned()]
+    );
+    assert_eq!(connector_domains(&daemon), [DomainTag::Email]);
+    let stored = daemon
+        .store
+        .get_secret(&connector_vault_key(ConnectorKind::Imap, "gmail"))
+        .await
+        .expect("vault")
+        .expect("stored");
+    let stored: Value = serde_json::from_slice(&stored).expect("json");
+    // The grouped App Password is stored without its spaces.
+    assert_eq!(stored["password"], "abcdefghSECRET13Amnop");
+    assert_eq!(stored["host"], "imap.gmail.com");
+    assert_eq!(stored["tls"], "implicit");
+
+    let (status, text) = daemon
+        .call(
+            Method::POST,
+            "/connectors/caldav",
+            Some(json!({"preset": "google_ics", "url": ICS_URL})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let mut domains = connector_domains(&daemon);
+    domains.sort_by_key(|domain| domain.as_str());
+    assert_eq!(domains, [DomainTag::Calendar, DomainTag::Email]);
+
+    let listing = daemon.ok(Method::GET, "/connectors/status", None).await;
+    let configured = listing["configured"].as_array().expect("configured");
+    let find = |slug: &str| {
+        configured
+            .iter()
+            .find(|c| c["slug"] == slug)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(find("gmail")["origin"], "vault");
+    assert_eq!(find("gmail")["preset"], "gmail");
+    assert_eq!(find("gmail")["running"], true);
+    assert_eq!(find("google-calendar")["kind"], "caldav");
+    assert_eq!(find("from-config")["origin"], "config");
+
+    for path in ["/connectors/status", "/setup/status", "/audit"] {
+        let (_, text) = daemon.call(Method::GET, path, None).await;
+        for secret in ["SECRET13A", "T0K3N13A", "me@gmail.com", "me%40gmail.com"] {
+            assert!(!text.contains(secret), "{path} leaks {secret}: {text}");
+        }
+    }
+    let audit = daemon.audit().await;
+    assert!(audit.contains("connector_vault"), "{audit}");
+    for secret in ["SECRET13A", "T0K3N13A", "me@gmail.com", "calendar.google.com"] {
+        assert!(!audit.contains(secret), "audit leaks {secret}");
+    }
+
+    // Disconnecting stops the poller, wipes the vault entry and updates Zone 1 at once.
+    let removed = daemon
+        .ok(Method::DELETE, "/connectors/imap/gmail", None)
+        .await;
+    assert_eq!(removed["deleted"], true);
+    assert_eq!(connector_domains(&daemon), [DomainTag::Calendar]);
+    assert!(daemon
+        .store
+        .get_secret(&connector_vault_key(ConnectorKind::Imap, "gmail"))
+        .await
+        .expect("vault")
+        .is_none());
+    let (status, _) = daemon
+        .call(Method::DELETE, "/connectors/imap/gmail", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    daemon
+        .ok(Method::DELETE, "/connectors/caldav/google-calendar", None)
+        .await;
+    assert!(connector_domains(&daemon).is_empty());
+    let (status, _) = daemon
+        .call(Method::DELETE, "/connectors/jmap/whatever", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Issue #13a (SSRF): a vault connector can never point this machine at itself, its network or a
+/// cloud metadata address, nor at plain `http://`. Refused before any connection test, and the
+/// refusal never echoes the URL or the password. Fails without the public-only checks.
+#[tokio::test]
+async fn vault_connectors_refuse_private_hosts_before_connecting() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    for host in [
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+        "10.0.0.7",
+        "192.168.1.1",
+        "172.16.0.9",
+        "169.254.169.254",
+        "100.64.1.1",
+        "imap.localhost",
+    ] {
+        let (status, text) = daemon
+            .call(
+                Method::POST,
+                "/connectors/imap",
+                Some(json!({
+                    "preset": "custom",
+                    "host": host,
+                    "port": 993,
+                    "username": "me@example.com",
+                    "password": "SECRET13A",
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{host}: {text}");
+        assert!(!text.contains("SECRET13A"), "{text}");
+    }
+    for url in [
+        "http://calendar.example.com/private-T0K3N13A/basic.ics",
+        "https://127.0.0.1/private-T0K3N13A/basic.ics",
+        "https://localhost:8443/private-T0K3N13A/basic.ics",
+        "https://169.254.169.254/latest/meta-data/T0K3N13A",
+        "https://10.1.1.1/private-T0K3N13A.ics",
+        "https://[fd12::1]/private-T0K3N13A.ics",
+        "webcal://192.168.0.2/private-T0K3N13A.ics",
+        "file:///etc/passwd?T0K3N13A",
+    ] {
+        let (status, text) = daemon
+            .call(
+                Method::POST,
+                "/connectors/caldav",
+                Some(json!({"preset": "custom", "url": url})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{url}: {text}");
+        assert!(!text.contains("T0K3N13A"), "{text}");
+    }
+    // A body that fails to parse never echoes what it holds, either.
+    let (status, text) = daemon
+        .call(
+            Method::POST,
+            "/connectors/imap",
+            Some(json!({"preset": "SECRET13A", "username": "u", "password": "p"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!text.contains("SECRET13A"), "{text}");
+    assert_eq!(daemon.tester.count(), 0, "nothing may be connected to");
+    assert!(connector_domains(&daemon).is_empty());
+    let keys = daemon.store.list_secret_keys().await.expect("keys");
+    assert!(!keys.iter().any(|key| key.starts_with("connector:")), "{keys:?}");
+}
+
+/// Issue #13a: a connector that fails its test is not stored or started, and the error names no
+/// host, URL or secret.
+#[tokio::test]
+async fn a_failed_connection_test_stores_nothing() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    *daemon.tester.fail.lock().expect("lock") = Some(ConnectorTestError::Unauthorized);
+    let (status, text) = daemon
+        .call(
+            Method::POST,
+            "/connectors/imap",
+            Some(json!({"preset": "icloud", "username": "me@icloud.com", "password": "SECRET13A"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(text.contains("connector_test_failed"), "{text}");
+    for secret in ["SECRET13A", "me@icloud.com", "imap.mail.me.com"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    let (status, text) = daemon
+        .call(
+            Method::POST,
+            "/connectors/caldav",
+            Some(json!({"preset": "google_ics", "url": ICS_URL})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(!text.contains("T0K3N13A") && !text.contains("calendar.google.com"), "{text}");
+    let keys = daemon.store.list_secret_keys().await.expect("keys");
+    assert!(!keys.iter().any(|key| key.starts_with("connector:")), "{keys:?}");
+    assert!(connector_domains(&daemon).is_empty());
+    let audit = daemon.audit().await;
+    assert!(audit.contains("test_failed") && !audit.contains("SECRET13A"));
+}
+
+/// Issue #13a: a slug `config.toml` uses can be neither added, replaced nor deleted from the web
+/// app (`409`), and slugs are unique across kinds; replacing needs `replace: true`.
+#[tokio::test]
+async fn config_pinned_and_taken_slugs_are_refused() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    let gmail = |slug: &str, replace: bool| {
+        json!({"preset": "gmail", "username": "me@gmail.com", "password": "pw", "slug": slug, "replace": replace})
+    };
+    for replace in [false, true] {
+        let (status, text) = daemon
+            .call(Method::POST, "/connectors/imap", Some(gmail("from-config", replace)))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains("managed_by_config"), "{text}");
+        let (status, _) = daemon
+            .call(
+                Method::POST,
+                "/connectors/caldav",
+                Some(json!({"preset": "custom", "url": ICS_URL, "slug": "from-config", "replace": replace})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    for kind in ["imap", "caldav", "simplefin"] {
+        let (status, text) = daemon
+            .call(Method::DELETE, &format!("/connectors/{kind}/from-config"), None)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{kind}: {text}");
+    }
+    assert_eq!(daemon.tester.count(), 0);
+
+    daemon
+        .ok(Method::POST, "/connectors/imap", Some(gmail("home", false)))
+        .await;
+    let (status, _) = daemon
+        .call(Method::POST, "/connectors/imap", Some(gmail("home", false)))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // Sync cursors are keyed by slug alone: another kind may not reuse it.
+    let (status, _) = daemon
+        .call(
+            Method::POST,
+            "/connectors/caldav",
+            Some(json!({"preset": "custom", "url": ICS_URL, "slug": "home", "replace": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let token = Base64::encode_string(b"https://bridge.example/claim/home");
+    let (status, _) = daemon
+        .call(
+            Method::POST,
+            "/connectors/simplefin/claim",
+            Some(json!({"setup_token": token, "slug": "home", "replace": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(daemon.claimer.claimed.lock().expect("lock").is_empty());
+    let replaced = daemon
+        .ok(Method::POST, "/connectors/imap", Some(gmail("home", true)))
+        .await;
+    assert_eq!(replaced["stored"], true);
+    assert!(daemon.audit().await.contains("replaced"));
+}
+
+/// Issue #13a: a claimed SimpleFIN source is polled at once (Zone 1 knows `finance` without a
+/// restart) and can be disconnected from the web app.
+#[tokio::test]
+async fn a_simplefin_claim_starts_polling_without_a_restart() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    let token = Base64::encode_string(b"https://bridge.example/claim/live");
+    let claimed = daemon
+        .ok(
+            Method::POST,
+            "/connectors/simplefin/claim",
+            Some(json!({"setup_token": token, "slug": "bank"})),
+        )
+        .await;
+    assert_eq!(claimed["applies"], "now");
+    assert_eq!(connector_domains(&daemon), [DomainTag::Finance]);
+    daemon
+        .ok(Method::DELETE, "/connectors/simplefin/bank", None)
+        .await;
+    assert!(connector_domains(&daemon).is_empty());
+    assert!(daemon
+        .store
+        .get_secret(&simplefin_vault_key("bank"))
+        .await
+        .expect("vault")
+        .is_none());
 }

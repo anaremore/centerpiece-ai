@@ -137,6 +137,9 @@ pub struct ImapConfig {
     pub timeout: Duration,
     pub max_message_bytes: usize,
     pub max_poll_bytes: usize,
+    /// Only public hosts, resolved to public addresses only, over implicit TLS (Issue #13a). Set
+    /// for mailboxes the web app adds; only `config.toml` may name a loopback bridge.
+    pub public_only: bool,
 }
 
 impl fmt::Debug for ImapConfig {
@@ -152,6 +155,7 @@ impl fmt::Debug for ImapConfig {
             .field("timeout", &self.timeout)
             .field("max_message_bytes", &self.max_message_bytes)
             .field("max_poll_bytes", &self.max_poll_bytes)
+            .field("public_only", &self.public_only)
             .finish()
     }
 }
@@ -176,9 +180,19 @@ impl ImapConfig {
             timeout: DEFAULT_IMAP_TIMEOUT,
             max_message_bytes: MAX_IMAP_MESSAGE_BYTES,
             max_poll_bytes: MAX_IMAP_POLL_BYTES,
+            public_only: false,
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Restricts the server to a public host over implicit TLS ([`crate::netguard`]), checked
+    /// now, on [`Self::validate`] and at every connection, where only public addresses of the
+    /// name are connected to.
+    pub fn with_public_only(mut self) -> Result<Self, ConnectorError> {
+        self.public_only = true;
+        self.validate()?;
+        Ok(self)
     }
 
     /// Enables plaintext TCP for strict loopback hosts only (e.g. local Proton Mail Bridge
@@ -217,6 +231,13 @@ impl ImapConfig {
     pub fn validate(&self) -> Result<(), ConnectorError> {
         self.source.validate()?;
         validate_imap_host_and_tls(&self.host, self.port, self.allow_insecure_loopback)?;
+        if self.public_only
+            && (self.allow_insecure_loopback || !crate::netguard::is_public_host_str(&self.host))
+        {
+            return Err(ConnectorError::InvalidConfig(
+                "IMAP host must be a public internet host reached over TLS".to_owned(),
+            ));
+        }
         validate_imap_nonempty_safe("mailbox", &self.mailbox)?;
         self.auth.validate()?;
         if self.timeout.is_zero() {
@@ -324,6 +345,7 @@ impl<S: IngestStore + SyncCursorStore> ImapPoller<S> {
             &self.normalized_host,
             self.config.port,
             self.config.allow_insecure_loopback,
+            self.config.public_only,
             self.config.timeout,
             self.config.max_message_bytes,
             self.config.max_poll_bytes,
@@ -510,6 +532,30 @@ impl<S: IngestStore + SyncCursorStore> ImapPoller<S> {
             .await?;
         Ok(())
     }
+}
+
+/// Signs in and opens the mailbox read-only once, storing nothing. For testing a mailbox before it
+/// is saved. Errors never contain the password.
+pub async fn check_imap_connection(config: &ImapConfig) -> Result<(), ConnectorError> {
+    config.validate()?;
+    let host = normalize_host_for_connect(&config.host);
+    let mut conn = ImapConn::connect(
+        &host,
+        config.port,
+        config.allow_insecure_loopback,
+        config.public_only,
+        config.timeout,
+        config.max_message_bytes,
+        config.max_poll_bytes,
+    )
+    .await?;
+    let greeting = conn.read_greeting().await?;
+    if greeting != GreetingKind::Preauth {
+        conn.authenticate(&config.auth).await?;
+    }
+    conn.examine(&config.mailbox).await?;
+    let _ = conn.logout().await;
+    Ok(())
 }
 
 // ============================================================================
@@ -735,14 +781,43 @@ impl ImapConn {
         host: &str,
         port: u16,
         allow_insecure_loopback: bool,
+        public_only: bool,
         op_timeout: Duration,
         max_message_bytes: usize,
         max_poll_bytes: usize,
     ) -> Result<Self, ConnectorError> {
-        let tcp = timeout(op_timeout, TcpStream::connect((host, port)))
-            .await
-            .map_err(|_| ConnectorError::Timeout)?
-            .map_err(|err| ConnectorError::Imap(format!("TCP connect failed: {err}")))?;
+        let tcp = if public_only {
+            if allow_insecure_loopback || !crate::netguard::is_public_host_str(host) {
+                return Err(ConnectorError::InvalidConfig(
+                    "IMAP host must be a public internet host reached over TLS".to_owned(),
+                ));
+            }
+            // Only the public addresses of the name are connected to, whatever DNS answers now.
+            let addrs = timeout(op_timeout, crate::netguard::resolve_public(host, port))
+                .await
+                .map_err(|_| ConnectorError::Timeout)?
+                .map_err(|_| {
+                    ConnectorError::Imap("IMAP host has no public address".to_owned())
+                })?;
+            let tcp = timeout(op_timeout, TcpStream::connect(addrs.as_slice()))
+                .await
+                .map_err(|_| ConnectorError::Timeout)?
+                .map_err(|err| ConnectorError::Imap(format!("TCP connect failed: {err}")))?;
+            let peer = tcp
+                .peer_addr()
+                .map_err(|err| ConnectorError::Imap(format!("failed to read peer address: {err}")))?;
+            if !crate::netguard::is_public_ip(peer.ip()) {
+                return Err(ConnectorError::Imap(
+                    "IMAP peer address is not public".to_owned(),
+                ));
+            }
+            tcp
+        } else {
+            timeout(op_timeout, TcpStream::connect((host, port)))
+                .await
+                .map_err(|_| ConnectorError::Timeout)?
+                .map_err(|err| ConnectorError::Imap(format!("TCP connect failed: {err}")))?
+        };
 
         let stream = if allow_insecure_loopback {
             if !is_strict_loopback_imap_host(host) {
@@ -1778,6 +1853,46 @@ mod tests {
             trust: TrustTaint::UntrustedExternal,
             enabled: true,
         }
+    }
+
+    /// Issue #13a: a mailbox added in the web app (`public_only`) may never name this machine, its
+    /// network or a metadata address, nor use the plaintext loopback bridge mode. Fails without the
+    /// public-only checks.
+    #[tokio::test]
+    async fn public_only_imap_refuses_non_public_hosts() {
+        let auth = || ImapAuth::Password {
+            username: "alice@example.com".to_owned(),
+            password: Zeroizing::new("app-password".to_owned()),
+        };
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            "10.1.2.3",
+            "192.168.0.10",
+            "172.16.5.4",
+            "169.254.169.254",
+            "100.64.0.9",
+            "mail.localhost",
+        ] {
+            let plain = ImapConfig::new(test_source(), host, 993, "INBOX", auth());
+            let Ok(plain) = plain else { continue };
+            assert!(plain.clone().with_public_only().is_err(), "{host}");
+            // Even a config that skipped `with_public_only`'s check never connects.
+            let mut forced = plain;
+            forced.public_only = true;
+            let err = check_imap_connection(&forced).await.expect_err("refused");
+            assert!(matches!(err, ConnectorError::InvalidConfig(_)), "{host}: {err:?}");
+        }
+        let bridge = ImapConfig::new(test_source(), "127.0.0.1", 1143, "INBOX", auth())
+            .expect("bridge")
+            .with_allow_insecure_loopback(true);
+        assert!(bridge.with_public_only().is_err());
+        let gmail = ImapConfig::new(test_source(), "imap.gmail.com", 993, "INBOX", auth())
+            .expect("gmail")
+            .with_public_only()
+            .expect("public host");
+        assert!(gmail.public_only);
     }
 
     #[test]

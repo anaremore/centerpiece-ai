@@ -6,25 +6,21 @@
 //! in `Zeroizing` memory, stored only in the `SecretVaultStore`, and never returned to the browser,
 //! logged or written to the audit log. The token works only once, so a failed claim is not retried.
 
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use base64ct::{Base64, Encoding};
-use core_connectors::{IngestSourceConfig, SimplefinConfig};
+use core_connectors::netguard::{is_public_host, PublicOnlyResolver};
 use core_store::{AuditStore, SecretVaultStore};
-use core_types::{DomainTag, TrustTaint};
 use serde::Deserialize;
 use serde_json::json;
-use url::{Host, Url};
+use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{
     auth::Actor,
+    connectors::{check_slug_free, vault_simplefin_config, ConnectorKind, LiveSource},
     error::{ApiError, ApiJson},
     records::audit_event,
     to_completion, AppState,
@@ -82,6 +78,7 @@ impl SimplefinClaimer for HttpsSimplefinClaimer {
         check_claim_url(claim_url)?;
         let client = reqwest::Client::builder()
             .https_only(true)
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(PublicOnlyResolver))
             .connect_timeout(CLAIM_TIMEOUT)
@@ -112,78 +109,9 @@ impl SimplefinClaimer for HttpsSimplefinClaimer {
     }
 }
 
-/// Resolves names like the system does, and drops every address that is not public. A name with
-/// no public address fails to resolve.
-struct PublicOnlyResolver;
-
-impl reqwest::dns::Resolve for PublicOnlyResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|addr| is_public_ip(addr.ip()))
-                .collect();
-            if addrs.is_empty() {
-                return Err("no public address".into());
-            }
-            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            Ok(addrs)
-        })
-    }
-}
-
-/// Whether `ip` is a public unicast address: not loopback, private (RFC 1918), shared (RFC 6598),
-/// link-local, unique-local, documentation, benchmarking, multicast, broadcast or unspecified.
-#[must_use]
-pub fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_public_v4(ip),
-        IpAddr::V6(ip) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return is_public_v4(v4);
-            }
-            let first = ip.segments()[0];
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || (first & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || (first & 0xffc0) == 0xfec0 // site-local fec0::/10
-                || first == 0x2001 && ip.segments()[1] == 0x0db8 // documentation
-                || first == 0x0064 && ip.segments()[1] == 0xff9b // NAT64 of IPv4
-                || first == 0x2002 // 6to4, which embeds IPv4
-                || ip.segments()[..6] == [0; 6]) // IPv4-compatible ::a.b.c.d
-        }
-    }
-}
-
-fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
-    !(ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_multicast()
-        || a == 0
-        || (a == 100 && (64..128).contains(&b)) // shared 100.64.0.0/10
-        || (a == 198 && (b == 18 || b == 19)) // benchmarking
-        || a >= 240) // reserved
-}
-
 /// The host is not `localhost` (or a name under it) and not a non-public IP literal.
 fn has_public_host(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Domain(domain)) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            !(domain == "localhost" || domain.ends_with(".localhost") || domain.is_empty())
-        }
-        Some(Host::Ipv4(ip)) => is_public_v4(ip),
-        Some(Host::Ipv6(ip)) => is_public_ip(IpAddr::V6(ip)),
-        None => false,
-    }
+    url.host().is_some_and(|host| is_public_host(&host))
 }
 
 /// `https`, with a public host, without credentials or a fragment.
@@ -230,7 +158,7 @@ pub fn claim_url_of_token(token: &str) -> Result<Url, ClaimError> {
     Ok(url)
 }
 
-fn valid_slug(slug: &str) -> bool {
+pub(crate) fn valid_slug(slug: &str) -> bool {
     (1..=32).contains(&slug.len())
         && slug
             .bytes()
@@ -272,37 +200,34 @@ pub async fn claim(
             "This SimpleFIN source is configured in config.toml; change it there.",
         ));
     }
-    let in_vault = state
-        .store
-        .get_secret(&simplefin_vault_key(&slug))
-        .await?
-        .is_some();
-    if in_vault && !replace {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "slug_taken",
-            "SimpleFIN is already connected. Choose Replace connection to use a new Setup Token.",
-        ));
-    }
     let claim_url = claim_url_of_token(&setup_token)
         .map_err(|_| ApiError::invalid("This is not a SimpleFIN Setup Token."))?;
     let claimer = std::sync::Arc::clone(&state.setup.simplefin);
     to_completion(async move {
+        // Ordered with the other connector changes; the checks still come before the one-time
+        // token is used up.
+        let _ordered = state.connectors.write.lock().await;
+        let in_vault = state
+            .store
+            .get_secret(&simplefin_vault_key(&slug))
+            .await?
+            .is_some();
+        if in_vault && !replace {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "slug_taken",
+                "SimpleFIN is already connected. Choose Replace connection to use a new Setup Token.",
+            ));
+        }
+        check_slug_free(&state, ConnectorKind::Simplefin, &slug, true).await?;
         let access_url = claimer.claim(&claim_url).await.map_err(|err| {
             ApiError::new(StatusCode::BAD_GATEWAY, "simplefin_claim_failed", err.to_string())
         })?;
         check_access_url(&access_url).map_err(|err| {
             ApiError::new(StatusCode::BAD_GATEWAY, "simplefin_claim_failed", err.to_string())
         })?;
-        // The same checks a poller makes, so that what is stored can be used.
-        let source = IngestSourceConfig {
-            slug: slug.clone(),
-            display_name: slug.clone(),
-            domain: DomainTag::Finance,
-            trust: TrustTaint::UntrustedExternal,
-            enabled: true,
-        };
-        SimplefinConfig::new(source, access_url.as_str()).map_err(|_| {
+        // The same checks the poller makes, so that what is stored can be used.
+        let config = vault_simplefin_config(&slug, access_url.as_str()).map_err(|_| {
             ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "simplefin_claim_failed",
@@ -313,6 +238,11 @@ pub async fn claim(
             .store
             .put_secret(&simplefin_vault_key(&slug), access_url.as_bytes())
             .await?;
+        // Polled at once, without a restart (Issue #13a).
+        state
+            .connectors
+            .start(LiveSource::Simplefin(config))
+            .map_err(|_| ApiError::internal("a claimed SimpleFIN source could not start"))?;
         let event = audit_event(
             actor,
             "simplefin_claim",
@@ -322,7 +252,7 @@ pub async fn claim(
         state.store.append_audit_event(&event).await?;
         Ok((
             StatusCode::CREATED,
-            Json(json!({ "stored": true, "slug": slug, "applies": "next_start" })),
+            Json(json!({ "stored": true, "slug": slug, "applies": "now" })),
         ))
     })
     .await
@@ -330,6 +260,8 @@ pub async fn claim(
 
 #[cfg(test)]
 mod tests {
+    use core_connectors::netguard::is_public_ip;
+
     use super::*;
 
     fn token(url: &str) -> String {

@@ -14,6 +14,7 @@ mod assets;
 mod audio;
 mod auth;
 mod chat;
+mod connectors;
 mod consent;
 mod devices;
 mod discovery;
@@ -69,6 +70,12 @@ pub use setup::{
     load_vault_settings, AudioFactory, CliProfileSetting, CliProvider, ManagedByConfig,
     SetupOptions, VaultSettings, VAULT_SETTINGS_KEY,
 };
+pub use connectors::{
+    connector_of_vault_key, connector_vault_key, load_vault_connectors, poll_error_kind,
+    vault_simplefin_config, CaldavPreset, ConfiguredConnector, ConnectorKind, ConnectorSupervisor,
+    ConnectorTestError, ConnectorTester, ImapPreset, LiveConnectorTester, LiveSource,
+    StoredCaldav, StoredImap, CALDAV_POLL_PERIOD, IMAP_POLL_PERIOD, SIMPLEFIN_POLL_PERIOD,
+};
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
     HttpsSimplefinClaimer, SimplefinClaimer,
@@ -118,6 +125,8 @@ pub struct AppState {
     launch_tickets: Arc<LaunchTickets>,
     /// Redacted push notifications for new insights. Shares the router's live privacy policy.
     push: Option<Arc<PushDispatcher>>,
+    /// Pollers of the connectors added in the web app, started and stopped live (Issue #13a).
+    connectors: Arc<ConnectorSupervisor>,
 }
 
 impl AppState {
@@ -150,7 +159,9 @@ impl AppState {
         let (heartbeat, scheduler) =
             heartbeat_and_scheduler(&store, &router, &mcp, &consolidator, None);
         let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+        let connectors = Arc::new(ConnectorSupervisor::new(Arc::clone(&router)));
         Self {
+            connectors,
             store,
             router,
             devices,
@@ -249,6 +260,12 @@ impl AppState {
             .audio
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = audio;
+    }
+
+    /// The pollers of vault connectors (Issue #13a). The daemon enables polling and starts the
+    /// connectors stored in the vault; the routes start and stop them live.
+    pub fn connectors(&self) -> &ConnectorSupervisor {
+        &self.connectors
     }
 
     /// The host to register MCP servers with.
@@ -405,6 +422,11 @@ pub fn app(state: AppState) -> Router {
             "/connectors/simplefin/claim",
             post(simplefin_claim::claim),
         )
+        // Vault-backed mailboxes and calendars (Issue #13a): added, replaced and removed on this
+        // machine only. `GET /connectors/status` lists them for paired devices too, without secrets.
+        .route("/connectors/imap", post(connectors::add_imap))
+        .route("/connectors/caldav", post(connectors::add_caldav))
+        .route("/connectors/:kind/:slug", delete(connectors::delete))
         .route("/auth/logout", post(session::logout))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
@@ -537,6 +559,54 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         let response = local.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Issue #13a: adding, replacing and removing vault connectors is for the browser on this
+    /// machine only. A paired device gets `404` for every one of these routes, while locally they
+    /// exist (and stop at the token check). The status listing stays readable for devices.
+    #[tokio::test]
+    async fn the_remote_api_cannot_change_connectors() {
+        let routes = [
+            (Method::POST, "/api/v1/connectors/imap"),
+            (Method::POST, "/api/v1/connectors/caldav"),
+            (Method::DELETE, "/api/v1/connectors/imap/gmail"),
+            (Method::DELETE, "/api/v1/connectors/caldav/google-calendar"),
+            (Method::DELETE, "/api/v1/connectors/simplefin/simplefin"),
+            (Method::POST, "/api/v1/connectors/simplefin/claim"),
+        ];
+        let body = r#"{"preset":"gmail","username":"a@b.c","password":"p"}"#;
+        let remote = remote_app(state().await);
+        for (method, path) in &routes {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(*path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let response = remote.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        let local = app(state().await);
+        for (method, path) in &routes {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(*path)
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let response = local.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+        let mut request = Request::builder()
+            .uri("/api/v1/connectors/status")
+            .body(Body::empty())
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(auth::RemoteDevice(uuid::Uuid::new_v4()));
+        let response = remote.oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
     }
 

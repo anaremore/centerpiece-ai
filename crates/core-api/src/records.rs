@@ -492,7 +492,9 @@ pub async fn list_audit(
 /// Never exposes raw or encrypted cursor blobs, tokens, or URLs.
 pub async fn connector_status(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let connectors = state.store.list_sync_cursor_statuses().await?;
-    Ok(Json(json!({ "connectors": connectors })))
+    // Metadata only: kind, slug, origin (`config` or `vault`), preset and whether it is polled.
+    let configured = crate::connectors::configured(&state).await?;
+    Ok(Json(json!({ "connectors": connectors, "configured": configured })))
 }
 
 /// Marks a proactive insight acknowledged (idempotent) and writes a metadata-only audit event on

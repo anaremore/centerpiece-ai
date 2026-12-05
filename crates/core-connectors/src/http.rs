@@ -148,6 +148,40 @@ pub(crate) fn build_http_client(
         .map_err(|err| map_reqwest_error("failed to construct HTTP client", err))
 }
 
+/// Refuses a URL unless it is `https://` to a public host ([`crate::netguard::is_public_host`]).
+/// For sources the web app adds, which must never reach this machine or its network.
+pub(crate) fn require_public_https(url: &Url) -> Result<(), ConnectorError> {
+    let public = url
+        .host()
+        .is_some_and(|host| crate::netguard::is_public_host(&host));
+    if url.scheme() == "https" && public {
+        Ok(())
+    } else {
+        Err(ConnectorError::InvalidConfig(
+            "connector URL must use https:// to a public internet host".to_owned(),
+        ))
+    }
+}
+
+/// Like [`build_http_client`] for a public-only source: `https` only, and every name resolved
+/// through [`crate::netguard::PublicOnlyResolver`] and no proxy, so that no connection, redirect or DNS answer
+/// can reach a loopback, private, link-local or metadata address.
+pub(crate) fn build_public_http_client(timeout: Duration) -> Result<reqwest::Client, ConnectorError> {
+    let connect_timeout = timeout.min(DEFAULT_CONNECT_TIMEOUT);
+    let user_agent = format!("{}/0.1", core_types::SLUG);
+    reqwest::Client::builder()
+        .https_only(true)
+        // A proxy would resolve the name itself, past the resolver.
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(crate::netguard::PublicOnlyResolver))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .connect_timeout(connect_timeout)
+        .user_agent(user_agent)
+        .build()
+        .map_err(|err| map_reqwest_error("failed to construct HTTP client", err))
+}
+
 /// Converts a `reqwest::Error` into a redacted `ConnectorError` that never leaks URLs
 /// or embedded credentials.
 pub(crate) fn map_reqwest_error(context: &str, err: reqwest::Error) -> ConnectorError {

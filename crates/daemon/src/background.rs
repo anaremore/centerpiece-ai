@@ -288,30 +288,12 @@ async fn poll_loop(
             }
             Err(err) => {
                 // Never log error payloads that may contain remote content or credentials.
-                warn!(source = %slug, reason = poll_error_kind(&err), "pull connector poll failed");
+                warn!(source = %slug, reason = core_api::poll_error_kind(&err), "pull connector poll failed");
             }
         }
         if stopped_within(&mut stop, period).await {
             return;
         }
-    }
-}
-
-fn poll_error_kind(err: &ConnectorError) -> &'static str {
-    match err {
-        ConnectorError::Unauthorized => "unauthorized",
-        ConnectorError::Timeout => "timeout",
-        ConnectorError::PayloadTooLarge { .. } | ConnectorError::FileTooLarge { .. } => {
-            "payload_too_large"
-        }
-        ConnectorError::ParseError(_) => "parse",
-        ConnectorError::Store(_) => "store",
-        ConnectorError::InvalidConfig(_)
-        | ConnectorError::UnknownSource(_)
-        | ConnectorError::SourceDisabled(_)
-        | ConnectorError::SymlinkEscape(_) => "config",
-        ConnectorError::Http(msg) if msg.contains("429") => "rate_limited",
-        ConnectorError::Http(_) | ConnectorError::Imap(_) | ConnectorError::Io(_) => "transport",
     }
 }
 

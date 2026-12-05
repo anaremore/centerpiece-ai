@@ -15,11 +15,12 @@ use core_router::{
     RoutedStream, RouterError, RoutingDecision, StreamChunk, ToolCallDelta, ToolDefinition,
 };
 use core_store::{
-    salient_tokens, HealthMetricFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
+    salient_tokens, HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
     RawCaptureStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
-    classify_prompt, scrub_hard_pii, ChatMessage, ChatRole, DomainPolicy, DomainTag, MemoryEntry,
+    classify_prompt, scrub_hard_pii, ChatMessage, ChatRole, DomainPolicy, DomainTag, HealthMetric,
+    LedgerTransaction, MemoryEntry,
     RedactionKind, TaintedContext, TaskStatus, TrustTaint,
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,17 @@ const MAX_RETRIEVED_TRANSACTIONS: usize = 3;
 /// Health metric types looked up for a turn, and readings shown per type.
 const MAX_RETRIEVED_METRIC_TYPES: usize = 2;
 const MAX_READINGS_PER_METRIC: usize = 3;
+/// Broad fallback (Issue #13a): when a `finance` turn names no merchant or category, the most
+/// recent ledger rows, with a summary line.
+const MAX_RECENT_TRANSACTIONS: usize = 15;
+/// Broad fallback: when a `health` turn names no stored metric, the latest readings of this many
+/// metric types (each capped to [`MAX_READINGS_PER_METRIC`]), from this many recent readings.
+const MAX_RECENT_METRIC_TYPES: usize = 4;
+const RECENT_READINGS_SCAN: usize = 64;
+/// Account balances (SimpleFIN balance memories) added to every `finance` turn, and how many
+/// `finance` memories are scanned for them.
+const MAX_ACCOUNT_BALANCES: usize = 8;
+const BALANCE_SCAN_LIMIT: usize = 200;
 /// Open tasks added to a turn whose words overlap their title.
 const MAX_RETRIEVED_TASKS: usize = 3;
 /// Unconsolidated captures added to a turn, and how far back they are looked for.
@@ -214,10 +226,11 @@ async fn build_request(
         .get_thread(body.thread_id)
         .await?
         .ok_or_else(|| ApiError::not_found("thread"))?;
+    let domains = turn_domains(&body.message, body.domains.as_ref());
     let mut request = RouteRequest::new(
         body.thread_id,
         body.message.clone(),
-        turn_domains(&body.message, body.domains.as_ref()),
+        domains.clone(),
         TrustTaint::TrustedUser,
     );
     request.target = body.target;
@@ -229,7 +242,7 @@ async fn build_request(
             .as_ref()
             .is_some_and(|d| d.iter().eq([DomainTag::Public].iter()));
         request.retrieved_memories =
-            retrieve_turn_context(state, &body.message, public_only).await?;
+            retrieve_turn_context(state, &body.message, &domains, public_only).await?;
     }
     request.tools = offered_tools(state, body).await;
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
@@ -263,13 +276,23 @@ async fn check_local_model(state: &AppState, model: &str) -> Result<(), ApiError
 /// `public_only` keeps only records stored as `public`: stores that hold only personal data
 /// (`ledger_transactions`, `health_metrics`) are not read at all, and the others are filtered in
 /// SQL, with a final check on top.
+///
+/// Broad questions (Issue #13a): when the typed text's `domains` include `finance` and no ledger
+/// row matches its words ("how much did I spend this week?"), the most recent rows come instead,
+/// with a summary line; likewise the latest readings for a `health` turn that names no stored
+/// metric. A `finance` turn also gets up to 8 SimpleFIN account balances. None of this ever runs
+/// for `public_only` or for a turn whose `domains` lack the domain, so a public turn never pulls
+/// in personal records it did not name.
 pub async fn retrieve_turn_context(
     state: &AppState,
     message: &str,
+    domains: &BTreeSet<DomainTag>,
     public_only: bool,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
     let tokens = salient_tokens(message);
-    if tokens.is_empty() {
+    let broad_finance = !public_only && domains.contains(&DomainTag::Finance);
+    let broad_health = !public_only && domains.contains(&DomainTag::Health);
+    if tokens.is_empty() && !broad_finance && !broad_health {
         return Ok(Vec::new());
     }
     let store = &state.store;
@@ -280,60 +303,192 @@ pub async fn retrieve_turn_context(
         limit: Some(MAX_RETRIEVED_MEMORIES),
         ..MemoryFilter::default()
     };
-    let memories = store.search_memories_salient(message, &filter).await?;
-    out.extend(memories.into_iter().map(|hit| memory_context(hit.entry)));
+    if !tokens.is_empty() {
+        let memories = store.search_memories_salient(message, &filter).await?;
+        out.extend(memories.into_iter().map(|hit| memory_context(hit.entry)));
+    }
 
     if public_only {
         return finish_public_only(state, &tokens, out).await;
     }
 
-    let transactions = store
-        .search_transactions_salient(&tokens, MAX_RETRIEVED_TRANSACTIONS)
-        .await?;
-    out.extend(transactions.into_iter().map(|tx| {
-        let category = tx.category.as_deref().unwrap_or("uncategorized");
-        RetrievedContext {
-            content: format!(
-                "Transaction: {} {:.2} {} on {} ({category})",
-                tx.merchant,
-                tx.amount_cents as f64 / 100.0,
-                tx.currency,
-                tx.transacted_at.format("%Y-%m-%d"),
-            ),
-            domain: tx.domain,
-            trust: tx.trust,
-            source_ref: Some(tx.id.to_string()),
-        }
-    }));
+    let mut transactions = if tokens.is_empty() {
+        Vec::new()
+    } else {
+        store
+            .search_transactions_salient(&tokens, MAX_RETRIEVED_TRANSACTIONS)
+            .await?
+    };
+    let recent_ledger = transactions.is_empty() && broad_finance;
+    if recent_ledger {
+        let filter = LedgerFilter {
+            limit: Some(MAX_RECENT_TRANSACTIONS),
+            ..LedgerFilter::default()
+        };
+        transactions = store.query_transactions(&filter).await?;
+        out.extend(ledger_summary(&transactions));
+    }
+    out.extend(transactions.iter().map(transaction_context));
+    if broad_finance {
+        let balances = account_balances(state, &out).await?;
+        out.extend(balances);
+    }
 
-    let metric_types = store.list_health_metric_types().await?;
-    let wanted = metric_types
+    let metric_types = if tokens.is_empty() {
+        Vec::new()
+    } else {
+        store.list_health_metric_types().await?
+    };
+    let wanted: Vec<String> = metric_types
         .into_iter()
         .filter(|metric| metric_matches(metric, &tokens))
-        .take(MAX_RETRIEVED_METRIC_TYPES);
-    for metric_type in wanted {
+        .take(MAX_RETRIEVED_METRIC_TYPES)
+        .collect();
+    let mut readings = Vec::new();
+    for metric_type in &wanted {
         let filter = HealthMetricFilter {
-            metric_type: Some(metric_type),
+            metric_type: Some(metric_type.clone()),
             limit: Some(MAX_READINGS_PER_METRIC),
             ..HealthMetricFilter::default()
         };
-        for reading in store.query_health_metrics(&filter).await? {
-            out.push(RetrievedContext {
-                content: format!(
-                    "Health reading: {} {} {} at {}",
-                    reading.metric_type,
-                    reading.value,
-                    reading.unit,
-                    reading.recorded_at.format("%Y-%m-%d %H:%M UTC"),
-                ),
-                domain: reading.domain,
-                trust: reading.trust,
-                source_ref: Some(reading.id.to_string()),
-            });
+        readings.extend(store.query_health_metrics(&filter).await?);
+    }
+    if readings.is_empty() && broad_health {
+        readings = latest_readings(state).await?;
+    }
+    out.extend(readings.iter().map(reading_context));
+
+    if tokens.is_empty() {
+        return Ok(out);
+    }
+    out.extend(tasks_and_captures(state, &tokens, None).await?);
+    Ok(out)
+}
+
+fn transaction_context(tx: &LedgerTransaction) -> RetrievedContext {
+    let category = tx.category.as_deref().unwrap_or("uncategorized");
+    RetrievedContext {
+        content: format!(
+            "Transaction: {} {:.2} {} on {} ({category})",
+            tx.merchant,
+            tx.amount_cents as f64 / 100.0,
+            tx.currency,
+            tx.transacted_at.format("%Y-%m-%d"),
+        ),
+        domain: tx.domain,
+        trust: tx.trust,
+        source_ref: Some(tx.id.to_string()),
+    }
+}
+
+fn reading_context(reading: &HealthMetric) -> RetrievedContext {
+    RetrievedContext {
+        content: format!(
+            "Health reading: {} {} {} at {}",
+            reading.metric_type,
+            reading.value,
+            reading.unit,
+            reading.recorded_at.format("%Y-%m-%d %H:%M UTC"),
+        ),
+        domain: reading.domain,
+        trust: reading.trust,
+        source_ref: Some(reading.id.to_string()),
+    }
+}
+
+/// One line over the recent ledger rows: their count, dates and net total per currency. It is
+/// `finance`, with the least trust of the rows it sums up.
+fn ledger_summary(transactions: &[LedgerTransaction]) -> Option<RetrievedContext> {
+    let first = transactions.first()?;
+    let mut net: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
+    let mut trust = first.trust;
+    for tx in transactions {
+        *net.entry(tx.currency.as_str()).or_default() += tx.amount_cents;
+        trust = trust.combine(tx.trust);
+    }
+    let oldest = transactions.iter().map(|tx| tx.transacted_at).min()?;
+    let newest = transactions.iter().map(|tx| tx.transacted_at).max()?;
+    let totals: Vec<String> = net
+        .iter()
+        .map(|(currency, cents)| format!("{:.2} {currency}", *cents as f64 / 100.0))
+        .collect();
+    Some(RetrievedContext {
+        content: format!(
+            "Recent transactions summary: the {} most recent, {} to {}, net {}",
+            transactions.len(),
+            oldest.format("%Y-%m-%d"),
+            newest.format("%Y-%m-%d"),
+            totals.join(", "),
+        ),
+        domain: DomainTag::Finance,
+        trust,
+        source_ref: None,
+    })
+}
+
+/// Up to [`MAX_ACCOUNT_BALANCES`] SimpleFIN account balances (`finance` memories with a balance
+/// `source_ref`), except those already in `retrieved`. For `finance` turns only.
+async fn account_balances(
+    state: &AppState,
+    retrieved: &[RetrievedContext],
+) -> Result<Vec<RetrievedContext>, ApiError> {
+    let filter = MemoryFilter {
+        domain: Some(DomainTag::Finance),
+        limit: Some(BALANCE_SCAN_LIMIT),
+        ..MemoryFilter::default()
+    };
+    let have: BTreeSet<String> = retrieved
+        .iter()
+        .filter_map(|context| context.source_ref.clone())
+        .collect();
+    let balances = state
+        .store
+        .list_memories(&filter)
+        .await?
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .source_refs
+                .iter()
+                .any(|r| core_connectors::is_simplefin_balance_ref(r))
+        });
+    // Balances the salient search already found count towards the cap.
+    let mut room = MAX_ACCOUNT_BALANCES;
+    let mut out = Vec::new();
+    for entry in balances {
+        if have.contains(&entry.id.to_string()) {
+            room = room.saturating_sub(1);
+        } else if room > 0 {
+            room -= 1;
+            out.push(memory_context(entry));
         }
     }
+    Ok(out)
+}
 
-    out.extend(tasks_and_captures(state, &tokens, None).await?);
+/// The latest readings of up to [`MAX_RECENT_METRIC_TYPES`] metric types, most recent type first,
+/// at most [`MAX_READINGS_PER_METRIC`] each.
+async fn latest_readings(state: &AppState) -> Result<Vec<HealthMetric>, ApiError> {
+    let filter = HealthMetricFilter {
+        limit: Some(RECENT_READINGS_SCAN),
+        ..HealthMetricFilter::default()
+    };
+    let mut kept: Vec<(String, usize)> = Vec::new();
+    let mut out = Vec::new();
+    for reading in state.store.query_health_metrics(&filter).await? {
+        let slot = match kept.iter().position(|(kind, _)| *kind == reading.metric_type) {
+            Some(slot) => slot,
+            None if kept.len() < MAX_RECENT_METRIC_TYPES => {
+                kept.push((reading.metric_type.clone(), 0));
+                kept.len() - 1
+            }
+            None => continue,
+        };
+        if kept[slot].1 < MAX_READINGS_PER_METRIC {
+            kept[slot].1 += 1;
+            out.push(reading);
+        }
+    }
     Ok(out)
 }
 

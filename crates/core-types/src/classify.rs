@@ -238,6 +238,10 @@ const FINANCE_WORDS: &[&str] = &[
     "money",
     "payment",
     "payments",
+    // Issue #13a: broad questions about the ledger itself.
+    "balances",
+    "transaction",
+    "transactions",
 ];
 const FINANCE_BIGRAMS: &[(&str, &str)] = &[
     ("401", "k"),
@@ -248,6 +252,9 @@ const FINANCE_BIGRAMS: &[(&str, &str)] = &[
     ("debit", "card"),
     ("credit", "score"),
     ("net", "worth"),
+    ("my", "balance"),
+    ("account", "balance"),
+    ("current", "balance"),
 ];
 
 const EMAIL_WORDS: &[&str] = &[
@@ -587,6 +594,9 @@ mod tests {
             "Where is my W-2?",
             "I got a 1099 from my side job",
             "how much did I spend on groceries",
+            "what are my current balances?",
+            "show my recent transactions",
+            "what's my balance",
             "move money from checking account to savings",
             "credit card statement",
             "my card is 4111 1111 1111 1111",

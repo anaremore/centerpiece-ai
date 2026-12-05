@@ -322,27 +322,6 @@ fn caldav(section: &CaldavSection) -> anyhow::Result<ScheduledPull<CaldavConfig>
     })
 }
 
-/// SimpleFIN sources whose Access URL the web app claimed into the vault (Issue #9e), except those
-/// whose slug the file already uses. Polled like `[[daemon.simplefin]]` with the default period.
-pub fn vault_simplefin(
-    slug: &str,
-    access_url: &str,
-) -> anyhow::Result<ScheduledPull<SimplefinConfig>> {
-    let source = IngestSourceConfig {
-        slug: slug.to_owned(),
-        display_name: slug.to_owned(),
-        domain: DomainTag::Finance,
-        trust: TrustTaint::UntrustedExternal,
-        enabled: true,
-    };
-    let config = SimplefinConfig::new(source, access_url)?;
-    config.validate()?;
-    Ok(ScheduledPull {
-        config,
-        poll_secs: default_simplefin_poll_secs(),
-    })
-}
-
 fn simplefin(section: &SimplefinSection) -> anyhow::Result<ScheduledPull<SimplefinConfig>> {
     validate_poll_secs(section.poll_secs)?;
     let source = IngestSourceConfig {
@@ -494,6 +473,34 @@ fn mcp_server(
 }
 
 impl Integrations {
+    /// The pull connectors of the file, by kind and slug, for `/connectors/status`.
+    pub fn configured_connectors(&self) -> Vec<core_api::ConfiguredConnector> {
+        use core_api::{ConfiguredConnector, ConnectorKind};
+        let entry = |kind, slug: &String| ConfiguredConnector {
+            kind,
+            slug: slug.clone(),
+        };
+        self.caldav
+            .iter()
+            .map(|c| entry(ConnectorKind::Caldav, &c.config.source.slug))
+            .chain(
+                self.simplefin
+                    .iter()
+                    .map(|c| entry(ConnectorKind::Simplefin, &c.config.source.slug)),
+            )
+            .chain(
+                self.jmap
+                    .iter()
+                    .map(|c| entry(ConnectorKind::Jmap, &c.config.source.slug)),
+            )
+            .chain(
+                self.imap
+                    .iter()
+                    .map(|c| entry(ConnectorKind::Imap, &c.config.source.slug)),
+            )
+            .collect()
+    }
+
     /// Coarse facts for the Zone 1 system prompt (Issue #12d): the domains that active pull
     /// connectors and drop folders feed, and the domains MCP tool servers serve. No names, hosts,
     /// paths or counts.

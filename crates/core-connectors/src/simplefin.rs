@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use core_store::{SyncCursor, SyncCursorStore};
-use core_types::{DomainTag, LedgerTransaction, TrustTaint};
+use core_types::{DomainTag, LedgerTransaction, MemoryEntry, TrustTaint};
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,9 +14,10 @@ use zeroize::Zeroizing;
 use crate::drop_folder::parse_amount_cents;
 use crate::error::ConnectorError;
 use crate::http::{
-    build_basic_auth_header, build_http_client, cursor_scope_hash, finalize_capped_errors,
-    map_reqwest_error, percent_decode_userinfo, push_capped_error, read_bounded_body,
-    validate_connector_url, DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL,
+    build_basic_auth_header, build_http_client, build_public_http_client, cursor_scope_hash,
+    finalize_capped_errors, map_reqwest_error, percent_decode_userinfo, push_capped_error,
+    read_bounded_body, require_public_https, validate_connector_url, DEFAULT_HTTP_TIMEOUT,
+    MAX_ITEMS_PER_POLL,
 };
 use crate::ingest::{
     compute_dedup_key, deterministic_uuid, IngestBatch, IngestItem, IngestRecord, IngestSink,
@@ -29,6 +30,23 @@ use crate::webhook::validate_timestamp_bounds;
 pub const SIMPLEFIN_LOOKBACK_SECS: i64 = 7 * 24 * 60 * 60;
 
 const SIMPLEFIN_CURSOR_KIND: &str = "simplefin";
+/// Accounts whose balance is kept per poll. Bounds the writes of one poll.
+const MAX_BALANCE_ACCOUNTS: usize = 64;
+/// Longest institution or account name put into a balance memory.
+const MAX_BALANCE_LABEL_CHARS: usize = 80;
+
+/// The `source_refs` entry of the balance memory of `account_id` from source `slug`. Stable, so a
+/// later poll updates the same memory instead of adding one.
+#[must_use]
+pub fn simplefin_balance_ref(slug: &str, account_id: &str) -> String {
+    format!("simplefin:{slug}:account:{account_id}")
+}
+
+/// Whether a memory's `source_refs` entry is a SimpleFIN account balance.
+#[must_use]
+pub fn is_simplefin_balance_ref(source_ref: &str) -> bool {
+    source_ref.starts_with("simplefin:") && source_ref.contains(":account:")
+}
 
 /// Configuration for the SimpleFIN Bridge poller.
 ///
@@ -41,6 +59,9 @@ pub struct SimplefinConfig {
     pub timeout: Duration,
     pub max_payload_bytes: usize,
     pub max_items_per_poll: usize,
+    /// Only `https://` to public hosts, resolved to public addresses only (Issue #13a). Set for
+    /// Access URLs claimed in the web app.
+    pub public_only: bool,
 }
 
 impl fmt::Debug for SimplefinConfig {
@@ -51,6 +72,7 @@ impl fmt::Debug for SimplefinConfig {
             .field("timeout", &self.timeout)
             .field("max_payload_bytes", &self.max_payload_bytes)
             .field("max_items_per_poll", &self.max_items_per_poll)
+            .field("public_only", &self.public_only)
             .finish()
     }
 }
@@ -69,7 +91,16 @@ impl SimplefinConfig {
             timeout: DEFAULT_HTTP_TIMEOUT,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             max_items_per_poll: MAX_ITEMS_PER_POLL,
+            public_only: false,
         })
+    }
+
+    /// Restricts the Access URL to `https://` on public hosts ([`crate::netguard`]), checked now,
+    /// on [`Self::validate`] and at every connection.
+    pub fn with_public_only(mut self) -> Result<Self, ConnectorError> {
+        self.public_only = true;
+        self.validate()?;
+        Ok(self)
     }
 
     #[must_use]
@@ -92,7 +123,10 @@ impl SimplefinConfig {
 
     pub fn validate(&self) -> Result<(), ConnectorError> {
         self.source.validate()?;
-        let _ = parse_simplefin_access_url(self.access_url.as_str())?;
+        let parsed = parse_simplefin_access_url(self.access_url.as_str())?;
+        if self.public_only {
+            require_public_https(&parsed.accounts_url)?;
+        }
         Ok(())
     }
 }
@@ -172,6 +206,91 @@ struct SimplefinAccountRaw {
     currency: Option<String>,
     #[serde(default)]
     transactions: Vec<Value>,
+    // Read leniently: an odd balance never costs the account's transactions.
+    #[serde(default)]
+    balance: Option<Value>,
+    #[serde(default, rename = "available-balance")]
+    available_balance: Option<Value>,
+    #[serde(default, rename = "balance-date")]
+    balance_date: Option<Value>,
+    #[serde(default)]
+    org: Option<Value>,
+}
+
+/// A decimal amount from a JSON string or number, as `1234.56`.
+fn amount_text(value: Option<&Value>) -> Option<String> {
+    let raw = match value? {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    if raw.len() > 32 {
+        return None;
+    }
+    let cents = parse_amount_cents(&raw).ok()?;
+    let sign = if cents < 0 { "-" } else { "" };
+    let cents = cents.unsigned_abs();
+    Some(format!("{sign}{}.{:02}", cents / 100, cents % 100))
+}
+
+/// Printable text, without control characters, cut to [`MAX_BALANCE_LABEL_CHARS`].
+fn label_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_BALANCE_LABEL_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// The `Finance` / `UntrustedExternal` memory that holds an account's latest balance, or `None`
+/// if the account reports none. Its id is derived from the source and the account, so a re-poll
+/// replaces it.
+fn balance_memory(
+    source_slug: &str,
+    account_id: &str,
+    account: &SimplefinAccountRaw,
+    account_label: &str,
+    currency: &str,
+    now: DateTime<Utc>,
+) -> Option<MemoryEntry> {
+    let balance = amount_text(account.balance.as_ref())?;
+    let available = amount_text(account.available_balance.as_ref());
+    let org = account
+        .org
+        .as_ref()
+        .and_then(|org| org.get("name"))
+        .and_then(Value::as_str)
+        .map(label_text)
+        .filter(|name| !name.is_empty());
+    let label = label_text(account_label);
+    let updated = account
+        .balance_date
+        .as_ref()
+        .and_then(Value::as_i64)
+        .and_then(|epoch| DateTime::from_timestamp(epoch, 0))
+        .map_or_else(|| "unknown".to_owned(), |at| at.format("%Y-%m-%d").to_string());
+    let title = match &org {
+        Some(org) => format!("Account balance: {org} / {label}"),
+        None => format!("Account balance: {label}"),
+    };
+    let content = format!(
+        "Account: {} \u{2014} {label} ({currency}) | Balance: {balance} | Available: {} | Updated: {updated}",
+        org.as_deref().unwrap_or("Unknown institution"),
+        available.as_deref().unwrap_or("n/a"),
+    );
+    let dedup_key = compute_dedup_key(source_slug, "simplefin_balance", account_id.as_bytes());
+    Some(MemoryEntry {
+        id: deterministic_uuid(&dedup_key),
+        title,
+        content,
+        domain: DomainTag::Finance,
+        trust: TrustTaint::UntrustedExternal,
+        source_refs: vec![simplefin_balance_ref(source_slug, account_id)],
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,7 +329,7 @@ impl<S: IngestStore + SyncCursorStore> fmt::Debug for SimplefinPoller<S> {
 
 impl<S: IngestStore + SyncCursorStore> SimplefinPoller<S> {
     pub fn new(config: SimplefinConfig, sink: Arc<IngestSink<S>>) -> Result<Self, ConnectorError> {
-        config.source.validate()?;
+        config.validate()?;
         let parsed = parse_simplefin_access_url(config.access_url.as_str())?;
         let scope_input = Zeroizing::new(format!(
             "{}\0{}",
@@ -220,7 +339,11 @@ impl<S: IngestStore + SyncCursorStore> SimplefinPoller<S> {
         let scope_hash = cursor_scope_hash(SIMPLEFIN_CURSOR_KIND, scope_input.as_str());
         let auth_header =
             build_basic_auth_header(parsed.username.as_str(), parsed.password.as_str())?;
-        let client = build_http_client(parsed.is_loopback, config.timeout)?;
+        let client = if config.public_only {
+            build_public_http_client(config.timeout)?
+        } else {
+            build_http_client(parsed.is_loopback, config.timeout)?
+        };
         Ok(Self {
             config,
             accounts_url: parsed.accounts_url,
@@ -291,6 +414,7 @@ impl<S: IngestStore + SyncCursorStore> SimplefinPoller<S> {
         let mut suppressed_errors = 0usize;
         let mut max_tx_epoch: Option<i64> = None;
         let mut truncated = false;
+        let mut balances = Vec::new();
 
         let upstream_error_count = payload
             .errors
@@ -352,6 +476,17 @@ impl<S: IngestStore + SyncCursorStore> SimplefinPoller<S> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_ascii_uppercase)
                 .unwrap_or_else(|| "USD".to_owned());
+
+            if balances.len() < MAX_BALANCE_ACCOUNTS {
+                balances.extend(balance_memory(
+                    source_slug,
+                    account_id,
+                    &account,
+                    &account_label,
+                    &currency,
+                    now,
+                ));
+            }
 
             for tx_val in account.transactions {
                 if items.len() >= item_cap {
@@ -487,6 +622,17 @@ impl<S: IngestStore + SyncCursorStore> SimplefinPoller<S> {
             .persist_batch(IngestBatch::new(source_slug.clone(), items))
             .await;
         stats.errors.extend(parse_errors);
+
+        // Balances replace the account's previous one in place (Issue #13a). Not counted as
+        // ingested items; a failed write holds the cursor like any store error.
+        for mut memory in balances {
+            if let Ok(Some(existing)) = store.get_memory(memory.id).await {
+                memory.created_at = existing.created_at;
+            }
+            if let Err(err) = store.upsert_memory(&memory).await {
+                stats.errors.push(ConnectorError::Store(err).to_string());
+            }
+        }
 
         // Advance cursor only when:
         // - batch ingestion succeeded with zero errors (including zero upstream `payload.errors`),
