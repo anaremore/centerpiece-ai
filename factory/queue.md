@@ -5,22 +5,16 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.4` Native Mobile Shims & Desktop/Web Polish)
+## Active Now
 
-### Issue #15c — Native iOS Swift & Android Kotlin Capacitor Plugin Shims + Mobile Entry Point (`apps/mobile`)
-- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `in-review` (Gemini 4 Neon & Claude 2 Opus High reviewing `4134d15`)
-- **Scope:**
-  - Native iOS Swift Capacitor plugin shims (`DeviceSecureStoragePlugin` with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` & `kSecAttrSynchronizable = false`, `DeviceBiometricPlugin` `LAContext`, `PairingQrScannerPlugin` `AVFoundation`, `HealthKitBridgePlugin`, `ShareExtensionBridge`).
-  - Native Android Kotlin Capacitor plugin shims (`DeviceSecureStoragePlugin` using direct Android Keystore AES-256-GCM + ciphertext `SharedPreferences` — avoiding deprecated `EncryptedSharedPreferences`, `DeviceBiometricPlugin` `BiometricPrompt`, `PairingQrScannerPlugin`, `HealthConnectBridgePlugin`, `NotificationIngestService`, `ShareIntentHandler`, plus `backup_rules.xml` / `data_extraction_rules.xml` excluding key/outbox storage).
-  - `apps/mobile/src/bootstrap.ts` wiring `installMobileRuntime` + `packages/mobile-bridge` outbox/bridges + unit tests & `brand.toml`-driven setup docs.
+- **Queue Clear (`v0.4` Mobile Companion Codebase + Desktop/Web Polish Complete on Green `main`)!** Ready for live dogfooding or the next polish wave (e.g., zero-config loopback STT/TTS auto-detect + removing `config.toml`-edit UI copy).
 
 ---
 
 ## Up Next
 
 - **Zero-Config Voice Auto-Detect & UI Copy Polish:** Auto-detect loopback STT/TTS servers (`speaches`, `whisper.cpp`, `Kokoro-FastAPI`) at daemon startup and remove any "edit `config.toml`" copy from UI error banners.
-- **Live Dogfooding & Native Mobile Build (`Xcode` / `Android Studio`):** Rebuild `centerpieced` + `desktop-agent` on Windows, test SimpleFIN balances / Google OAuth / Passkeys / custom QuickChat shortcut, and run `npx cap add ios && npx cap add android` with `#15c`'s native shims.
+- **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
 
 ---
 
@@ -76,3 +70,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#15b** | `v0.4` | B | `72ce183` | `packages/mobile-bridge`: AES-GCM-256 `EncryptedOfflineOutbox` (sealed TTL, `wipeRecent`/`wipeAll` with in-flight abort), HealthKit/Health Connect delta sync, `http`/`https`-only Share Sheet, default-deny OTP-filtered Android Notifications & voice memo bridge (`50/50` tests, Rust wire-parity checked) |
 | **#15a** | `v0.4` | A | `c30c88f` | `apps/mobile`: `brand.toml`-driven Capacitor shell (`loggingBehavior: "none"`, no cleartext/mixed content), fail-closed `CapacitorSecureKeyStore` (`AfterFirstUnlockThisDeviceOnly`, zero `localStorage`/IndexedDB fallback even on `capacitor:` without bridge), `BiometricGate`, QR scanner & `ADR-019` (`36/36` mobile + `163/163` web tests, `118.52 kB` gzip) |
 | **#16a** | `v0.4` | B | `3a228ad` | Live-rebindable QuickChat global shortcut (`desktop-agent.json`, register-before-unregister rollback, startup conflict badge, inline `ShortcutRecorder`, tray label update) + `apps/web` lazy route splitting dropping main JS from `118.52 kB` → **`94.36 kB` gzip** (`39/39` desktop + `168/168` web tests) |
+| **#15c** | `v0.4` | A | `907b794` | Native iOS Swift & Android Kotlin Capacitor plugin shims (iOS Keychain `AfterFirstUnlockThisDeviceOnly` / `kCFBooleanFalse`, Android Keystore AES-256-GCM + AAD, `BiometricPrompt`/`LAContext`, QR-only scanners, HealthKit/Health Connect, default-deny `NotificationIngestService`, `backup_rules.xml` & `data_extraction_rules.xml`) + `bootstrap.ts` with wipe-race & health-forget protection (`53/53` bridge + `82/82` mobile tests) |
