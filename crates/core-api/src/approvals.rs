@@ -260,6 +260,7 @@ fn refusal(err: McpError) -> (&'static str, ApiError) {
             ("refused", StatusCode::CONFLICT, "approval_not_executable")
         }
         McpError::ApprovalMismatch(_) => ("refused", StatusCode::CONFLICT, "approval_mismatch"),
+        McpError::ApprovalIntegrity(_) => ("refused", StatusCode::CONFLICT, "approval_integrity"),
         McpError::CloudGate(_) => ("refused", StatusCode::FORBIDDEN, "privacy_blocked"),
         McpError::UnknownServer
         | McpError::UnknownTool

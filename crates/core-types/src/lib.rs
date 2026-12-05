@@ -18,6 +18,7 @@ pub use classify::{classify_prompt, ClassificationResult};
 pub use config::AppConfig;
 pub use effort::{EffectiveEffort, EffortReason, EffortSupport, ReasoningEffort, TurnSurface};
 pub use models::{
+    DevicePlatform, DeviceRole, UnknownName,
     ApprovalProvenance, ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread,
     HealthMetric, InsightSeverity, JobAction, JobRun, JobRunOutcome, JobStatus, LedgerTransaction,
     MemoryEntry, MisfirePolicy, PairedDevice, ParseJobRunOutcomeError, PendingApproval,

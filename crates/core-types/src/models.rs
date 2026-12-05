@@ -15,11 +15,101 @@ pub struct PairedDevice {
     pub id: Uuid,
     pub name: String,
     pub device_public_key: String,
+    /// One of [`DevicePlatform`]'s names. A `String` because rows from before Issue #10b may
+    /// hold anything; new values are validated with [`DevicePlatform`].
     pub platform: String,
+    /// What the device is for (Issue #10b). Only this machine can change it.
+    #[serde(default)]
+    pub role: DeviceRole,
     pub paired_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
 }
+
+/// What a paired device is for (Issue #10b).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceRole {
+    /// A phone or PC companion of the owner: chat, approvals, companion ingest.
+    #[default]
+    Companion,
+    /// A shared speaker or other always-listening satellite. It may not send companion items
+    /// (health, notifications, shares), because anyone in the room can talk to it.
+    VoiceSatellite,
+}
+
+impl DeviceRole {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Companion => "companion",
+            Self::VoiceSatellite => "voice_satellite",
+        }
+    }
+}
+
+impl fmt::Display for DeviceRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DeviceRole {
+    type Err = UnknownName;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "companion" => Ok(Self::Companion),
+            "voice_satellite" => Ok(Self::VoiceSatellite),
+            other => Err(UnknownName(other.chars().take(32).collect())),
+        }
+    }
+}
+
+/// Operating system family of a paired device (Issue #10b).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevicePlatform {
+    Ios,
+    Android,
+    Web,
+    Desktop,
+    #[default]
+    Unknown,
+}
+
+impl DevicePlatform {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::Android => "android",
+            Self::Web => "web",
+            Self::Desktop => "desktop",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl FromStr for DevicePlatform {
+    type Err = UnknownName;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ios" => Ok(Self::Ios),
+            "android" => Ok(Self::Android),
+            "web" => Ok(Self::Web),
+            "desktop" => Ok(Self::Desktop),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(UnknownName(other.chars().take(32).collect())),
+        }
+    }
+}
+
+/// A name that is not one of an enum's values.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("unknown value: {0}")]
+pub struct UnknownName(pub String);
 
 impl PairedDevice {
     #[must_use]

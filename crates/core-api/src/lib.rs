@@ -14,16 +14,19 @@ mod assets;
 mod audio;
 mod auth;
 mod chat;
+mod companion;
 mod connectors;
 mod consent;
 mod devices;
 mod discovery;
 mod error;
+mod forget;
 mod google_oauth;
 mod google_photos;
 mod ingest;
 mod jobs;
 mod models;
+mod passkey;
 mod profile;
 mod records;
 mod relay;
@@ -42,7 +45,7 @@ use std::sync::{
 use axum::{
     extract::DefaultBodyLimit,
     middleware,
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 use chrono::{Duration, Utc};
@@ -63,7 +66,9 @@ pub use audio::{
     MAX_RUNNING_TTS, MAX_TTS_RESPONSE_BYTES,
 };
 pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
+pub use companion::{MAX_COMPANION_BODY_BYTES, MAX_COMPANION_ITEMS};
 pub use consent::CONSENT_TTL_SECS;
+pub use passkey::{PasskeyService, MAX_PASSKEY_CHALLENGES, PASSKEY_CHALLENGE_TTL, PASSKEY_RP_ID};
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
 pub use discovery::{
     discover, recommended_models, Discovery, DiscoveryTargets, Hardware, CLI_PROBE_TIMEOUT,
@@ -142,6 +147,9 @@ pub struct AppState {
     connectors: Arc<ConnectorSupervisor>,
     /// Google BYOC OAuth: started authorizations (RAM only) and the token provider (Issue #13b).
     google: Arc<GoogleOAuth>,
+    /// Passkeys of the local web app (Issue #10b). `None` only if the relying party could not be
+    /// set up for this listener; the passkey routes then answer `503`.
+    passkeys: Option<Arc<passkey::PasskeyService>>,
 }
 
 impl AppState {
@@ -179,7 +187,15 @@ impl AppState {
             &store,
             Arc::new(core_connectors::HttpsGoogleTransport),
         ));
+        let passkeys = match passkey::PasskeyService::new(&access) {
+            Ok(service) => Some(Arc::new(service)),
+            Err(err) => {
+                tracing::warn!(error = %err, "passkeys are unavailable");
+                None
+            }
+        };
         Self {
+            passkeys,
             google,
             connectors,
             store,
@@ -260,6 +276,15 @@ impl AppState {
     /// daemon itself, which opens the browser at start.
     pub fn mint_launch_ticket(&self) -> zeroize::Zeroizing<String> {
         self.launch_tickets.mint()
+    }
+
+    /// Passkey ceremonies that expire after `ttl` instead of two minutes. For tests.
+    #[must_use]
+    pub fn with_passkey_challenge_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.passkeys = passkey::PasskeyService::with_ttl(&self.access, ttl)
+            .ok()
+            .map(Arc::new);
+        self
     }
 
     /// Launch tickets that expire after `ttl` instead of a minute. For tests.
@@ -450,6 +475,13 @@ fn user_routes() -> Router<AppState> {
         )
         .route("/privacy/policy", get(records::get_policy))
         .route("/privacy/strict-local", post(records::tighten_policy))
+        // Panic "Forget the last 15 min / 1 h" (Issue #10b): it only removes, so devices may use it.
+        .route("/privacy/forget-recent", post(forget::forget_recent))
+        // Phone companion items (Issue #10b): untrusted, bounded, deduplicated per device.
+        .route(
+            "/companion/ingest",
+            post(companion::ingest).layer(DefaultBodyLimit::max(MAX_COMPANION_BODY_BYTES)),
+        )
         // The audio upload routes take a larger body: their limit replaces the general one set further out.
         .route(
             "/audio/memo",
@@ -495,6 +527,14 @@ pub fn app(state: AppState) -> Router {
         .route("/devices/pair/qr", post(devices::pair_qr))
         .route("/devices/pair/pin", post(devices::pair_pin))
         .route("/privacy/policy", put(records::put_policy))
+        // Renaming a device or changing its platform or role (Issue #10b): this machine only, so
+        // a paired device can never raise its own role.
+        .route("/devices/:id", patch(devices::update))
+        // Passkeys (Issue #10b): enrolled, listed and deleted on this machine only.
+        .route("/auth/passkey/register/start", post(passkey::register_start))
+        .route("/auth/passkey/register/finish", post(passkey::register_finish))
+        .route("/auth/passkeys", get(passkey::list))
+        .route("/auth/passkey/:id", delete(passkey::delete))
         .route("/schedules", post(schedules::save))
         .route("/schedules/:id", delete(schedules::delete))
         // Living System Prompts (Issue #12d): the profile is read and changed on this machine only.
@@ -559,6 +599,8 @@ pub fn app(state: AppState) -> Router {
         // These check themselves that the request comes from the web app on `localhost`.
         .route("/v1/auth/claim-ticket", post(session::claim_ticket))
         .route("/v1/auth/token-session", post(session::token_session))
+        .route("/v1/auth/passkey/login/start", post(passkey::login_start))
+        .route("/v1/auth/passkey/login/finish", post(passkey::login_finish))
         .nest("/v1", private)
         .fallback(|| async { ApiError::not_found("endpoint") })
         .layer(middleware::from_fn_with_state(
@@ -1097,6 +1139,93 @@ mod tests {
             .collect();
         assert_eq!(cleared.len(), 2);
         assert!(cleared.iter().all(|event| event.actor == "local-user"));
+    }
+
+    /// Issue #10b: a paired device can neither change a device's name, platform or role (its own
+    /// included) nor enrol, list or delete passkeys or sign in with one: those routes do not exist
+    /// in the relay API, whatever the method. Locally they exist and stop at the token check (the
+    /// sign-in routes, which take no token, at the own-page check). Forget-recent and companion
+    /// ingest exist for devices.
+    #[tokio::test]
+    async fn the_remote_api_cannot_change_devices_or_passkeys() {
+        let id = uuid::Uuid::new_v4();
+        let private = [
+            (Method::PATCH, format!("/api/v1/devices/{id}")),
+            (Method::PUT, format!("/api/v1/devices/{id}")),
+            (Method::POST, format!("/api/v1/devices/{id}")),
+            (Method::POST, "/api/v1/auth/passkey/register/start".to_owned()),
+            (Method::POST, "/api/v1/auth/passkey/register/finish".to_owned()),
+            (Method::GET, "/api/v1/auth/passkeys".to_owned()),
+            (Method::DELETE, format!("/api/v1/auth/passkey/{id}")),
+        ];
+        let sign_in = [
+            (Method::POST, "/api/v1/auth/passkey/login/start".to_owned()),
+            (Method::POST, "/api/v1/auth/passkey/login/finish".to_owned()),
+        ];
+        let body = r#"{"role":"companion","name":"x"}"#;
+        let remote = remote_app(state().await);
+        for (method, path) in private.iter().chain(&sign_in) {
+            let mut request = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            request.extensions_mut().insert(auth::RemoteDevice(id));
+            let response = remote.clone().oneshot(request).await.expect("response");
+            assert!(
+                matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+                "{method} {path}: {}",
+                response.status()
+            );
+            assert!(response.headers().get(header::SET_COOKIE).is_none());
+        }
+        let local = app(state().await);
+        for (method, path) in &private {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let response = local.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+        for (method, path) in &sign_in {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8420")
+                .body(Body::from("{}"))
+                .expect("request");
+            let response = local.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        // Devices reach these two.
+        for (path, body) in [
+            ("/api/v1/privacy/forget-recent", r#"{"window":"15m"}"#),
+            (
+                "/api/v1/companion/ingest",
+                r#"{"items":[{"kind":"note","external_id":"n1","text":"hi","captured_at":"2026-12-01T00:00:00Z"}]}"#,
+            ),
+        ] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            request.extensions_mut().insert(auth::RemoteDevice(id));
+            let response = remote.clone().oneshot(request).await.expect("response");
+            // The device is not in the store: the ingest refuses it, forget runs.
+            let expected = if path.ends_with("ingest") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(response.status(), expected, "{path}");
+        }
     }
 
     /// Paired devices can neither mint launch tickets nor start or end browser sessions.

@@ -43,9 +43,14 @@ tracing.workspace = true
 url = "2.5"
 uuid.workspace = true
 webpki-roots = "1"
+# Passkeys for the local web app (Issue #10b). Pure Rust (RustCrypto backend), no OpenSSL.
+webauthn-rs = { version = "0.6.2", default-features = false }
 zeroize.workspace = true
 
 [dev-dependencies]
+# A software authenticator for the passkey tests.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
+serde_cbor_2 = "0.13"
 relayd = { path = "../relayd" }
 tempfile = "3.13"
 toml.workspace = true

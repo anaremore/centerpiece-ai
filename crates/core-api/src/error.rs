@@ -72,6 +72,15 @@ impl From<StoreError> for ApiError {
             StoreError::LimitReached(message) => {
                 Self::new(StatusCode::CONFLICT, "limit_reached", message)
             }
+            // A row was changed outside the daemon (Issue #10b). Refused, never acted on.
+            StoreError::Integrity(detail) => {
+                tracing::warn!(%detail, "a stored record failed its integrity check");
+                Self::new(
+                    StatusCode::CONFLICT,
+                    "integrity_error",
+                    "This record was changed outside the daemon and will not be used.",
+                )
+            }
             err => Self::internal(err),
         }
     }

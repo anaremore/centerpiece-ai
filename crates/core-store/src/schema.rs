@@ -311,6 +311,49 @@ CREATE TABLE IF NOT EXISTS profile_revisions (
 );
 "#;
 
+/// Issue #10b. `ADD COLUMN` is not idempotent, so this runs only if version 7 is not recorded.
+///
+/// - `paired_devices.role`: `companion` (default) or `voice_satellite`. `platform` already exists.
+/// - `pending_approvals.integrity_tag`: `HMAC-SHA256` under the master key's row-integrity subkey
+///   over the row's plaintext columns and the digests of its encrypted ones. Rows written before
+///   this migration have none and fail closed: they can be neither decided nor executed. Open ones
+///   are marked `expired` here, so nobody waits on them.
+/// - `raw_captures`, `memories`, `health_metrics`, `ledger_transactions` `.ingested_at`: when the
+///   row was first stored,
+///   for "Forget the last 15 min / 1 h". `NULL` for rows from before.
+/// - `passkeys`: WebAuthn credentials of the local web app, `VaultCipher`-encrypted.
+const MIGRATION_V7: &str = r#"
+ALTER TABLE paired_devices ADD COLUMN role TEXT NOT NULL DEFAULT 'companion'
+    CHECK (role IN ('companion', 'voice_satellite'));
+ALTER TABLE pending_approvals ADD COLUMN integrity_tag BLOB;
+UPDATE pending_approvals SET status = 'expired' WHERE status IN ('pending', 'approved');
+ALTER TABLE raw_captures ADD COLUMN ingested_at TEXT;
+ALTER TABLE memories ADD COLUMN ingested_at TEXT;
+ALTER TABLE health_metrics ADD COLUMN ingested_at TEXT;
+ALTER TABLE ledger_transactions ADD COLUMN ingested_at TEXT;
+CREATE INDEX IF NOT EXISTS idx_raw_captures_ingested ON raw_captures(ingested_at);
+CREATE INDEX IF NOT EXISTS idx_health_metrics_ingested ON health_metrics(ingested_at);
+CREATE INDEX IF NOT EXISTS idx_ledger_transactions_ingested ON ledger_transactions(ingested_at);
+CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at);
+CREATE INDEX IF NOT EXISTS idx_memories_ingested ON memories(ingested_at);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at);
+CREATE INDEX IF NOT EXISTS idx_chat_threads_created ON chat_threads(created_at);
+CREATE INDEX IF NOT EXISTS idx_profile_proposals_created ON profile_proposals(created_at);
+CREATE INDEX IF NOT EXISTS idx_proactive_insights_created ON proactive_insights(created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+CREATE INDEX IF NOT EXISTS idx_pending_approvals_requested ON pending_approvals(requested_at);
+CREATE INDEX IF NOT EXISTS idx_user_goals_created ON user_goals(created_at);
+CREATE INDEX IF NOT EXISTS idx_profile_revisions_created ON profile_revisions(created_at);
+CREATE TABLE IF NOT EXISTS passkeys (
+    id TEXT PRIMARY KEY,
+    credential_index TEXT NOT NULL UNIQUE,
+    label_enc BLOB NOT NULL,
+    credential_enc BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT
+);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -371,6 +414,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![6_i64, &now],
+        )?;
+    }
+    let has_v7: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 7)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v7 {
+        tx.execute_batch(MIGRATION_V7)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![7_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -459,5 +514,68 @@ mod tests {
             )
             .expect("v6 recorded");
         assert_eq!(v6_recorded, 1);
+    }
+
+    /// Issue #10b: a version-6 database gains device roles, approval tags, `ingested_at` and the
+    /// passkey table once; existing devices become companions, and open approvals from before
+    /// (which cannot carry a tag) are closed instead of left waiting.
+    #[test]
+    fn version_6_database_is_upgraded_to_7_once() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, '');
+             INSERT INTO paired_devices (id, name, device_public_key, platform, paired_at)
+                VALUES ('d1', 'Phone', 'pk1', 'unknown', '2026-01-01T00:00:00Z');
+             INSERT INTO pending_approvals
+                (id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, expires_at)
+             VALUES ('a1', 't', 's', x'00', x'00', 'approved', '', ''),
+                    ('a2', 't', 's', x'00', x'00', 'denied', '', '');",
+        )
+        .expect("v6 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let role: String = conn
+            .query_row("SELECT role FROM paired_devices WHERE id = 'd1'", [], |r| r.get(0))
+            .expect("role");
+        assert_eq!(role, "companion");
+        let bad_role = conn.execute("UPDATE paired_devices SET role = 'admin' WHERE id = 'd1'", []);
+        assert!(bad_role.is_err(), "the CHECK constraint refuses unknown roles");
+        let statuses: Vec<(String, Option<Vec<u8>>)> = conn
+            .prepare("SELECT status, integrity_tag FROM pending_approvals ORDER BY id")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(
+            statuses,
+            [("expired".to_owned(), None), ("denied".to_owned(), None)]
+        );
+        for (table, column) in [
+            ("raw_captures", "ingested_at"),
+            ("memories", "ingested_at"),
+            ("health_metrics", "ingested_at"),
+            ("ledger_transactions", "ingested_at"),
+            ("passkeys", "credential_enc"),
+        ] {
+            let found: bool = conn
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
+                    [column],
+                    |r| r.get(0),
+                )
+                .expect("column");
+            assert!(found, "{table}.{column}");
+        }
+        let v7: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migrations WHERE version = 7", [], |r| r.get(0))
+            .expect("v7");
+        assert_eq!(v7, 1);
     }
 }

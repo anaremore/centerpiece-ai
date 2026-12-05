@@ -47,3 +47,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+# Argon2id is unusably slow without optimizations; the recovery kit tests and CLI run it.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

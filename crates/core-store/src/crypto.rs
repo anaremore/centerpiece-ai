@@ -17,6 +17,7 @@ const HKDF_SALT: &[u8] = b"core-store-v1-key-separation";
 const HKDF_INFO_AEAD: &[u8] = b"xchacha20poly1305-column-aead";
 const HKDF_INFO_BLIND_INDEX: &[u8] = b"hmac-sha256-blind-index";
 const HKDF_INFO_SQLCIPHER: &[u8] = b"sqlcipher-page-key";
+const HKDF_INFO_ROW_INTEGRITY: &[u8] = b"hmac-sha256-row-integrity";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -72,6 +73,14 @@ impl StoreKey {
         self.derive_subkey(HKDF_INFO_BLIND_INDEX)
     }
 
+    /// Derives the 32-byte `HMAC-SHA256` row-integrity subkey (Issue #10b), used to authenticate
+    /// plaintext columns that must not be changed behind the store's back, such as
+    /// `pending_approvals.status`.
+    #[must_use]
+    pub fn derive_row_integrity_key(&self) -> Zeroizing<[u8; 32]> {
+        self.derive_subkey(HKDF_INFO_ROW_INTEGRITY)
+    }
+
     /// Derives the 32-byte SQLCipher page-encryption subkey.
     #[must_use]
     pub fn derive_sqlcipher_key(&self) -> Zeroizing<[u8; 32]> {
@@ -106,6 +115,7 @@ impl fmt::Debug for StoreKey {
 pub struct VaultCipher {
     aead_key: Zeroizing<[u8; 32]>,
     blind_index_key: Zeroizing<[u8; 32]>,
+    row_integrity_key: Zeroizing<[u8; 32]>,
 }
 
 impl fmt::Debug for VaultCipher {
@@ -113,6 +123,7 @@ impl fmt::Debug for VaultCipher {
         f.debug_struct("VaultCipher")
             .field("aead_key", &"[REDACTED]")
             .field("blind_index_key", &"[REDACTED]")
+            .field("row_integrity_key", &"[REDACTED]")
             .finish()
     }
 }
@@ -122,9 +133,11 @@ impl VaultCipher {
     pub fn new(key: StoreKey) -> Self {
         let aead_key = key.derive_aead_key();
         let blind_index_key = key.derive_blind_index_key();
+        let row_integrity_key = key.derive_row_integrity_key();
         Self {
             aead_key,
             blind_index_key,
+            row_integrity_key,
         }
     }
 
@@ -229,6 +242,35 @@ impl VaultCipher {
     }
 }
 
+impl VaultCipher {
+    fn row_mac(&self, context: &str, parts: &[&[u8]]) -> HmacSha256 {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(self.row_integrity_key.as_ref())
+            .expect("HMAC-SHA256 accepts any key length");
+        mac.update(&(context.len() as u64).to_be_bytes());
+        mac.update(context.as_bytes());
+        mac.update(&(parts.len() as u64).to_be_bytes());
+        for part in parts {
+            mac.update(&(part.len() as u64).to_be_bytes());
+            mac.update(part);
+        }
+        mac
+    }
+
+    /// `HMAC-SHA256` over `context` and the length-prefixed `parts`, under the HKDF-separated
+    /// row-integrity subkey. Binds plaintext columns of a row so that changing any of them (or
+    /// moving them to another row) without the master key is detected by [`Self::verify_row_tag`].
+    #[must_use]
+    pub fn row_tag(&self, context: &str, parts: &[&[u8]]) -> [u8; 32] {
+        self.row_mac(context, parts).finalize().into_bytes().into()
+    }
+
+    /// Checks a tag made by [`Self::row_tag`] in constant time. A missing or truncated tag fails.
+    #[must_use]
+    pub fn verify_row_tag(&self, context: &str, parts: &[&[u8]], tag: &[u8]) -> bool {
+        self.row_mac(context, parts).verify_slice(tag).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +338,10 @@ mod tests {
         assert_ne!(*aead, *blind);
         assert_ne!(*aead, *sqlcipher);
         assert_ne!(*blind, *sqlcipher);
+        let integrity = key.derive_row_integrity_key();
+        assert_ne!(*integrity, *aead);
+        assert_ne!(*integrity, *blind);
+        assert_ne!(*integrity, *sqlcipher);
 
         let pragma = key.to_sqlcipher_key_pragma();
         assert!(pragma.starts_with("PRAGMA key = \"x'"));
@@ -313,5 +359,27 @@ mod tests {
             cipher.blind_index("ab", "c"),
             cipher.blind_index("a", "bc")
         );
+    }
+
+    #[test]
+    fn row_tags_bind_every_part_and_fail_closed() {
+        let cipher = VaultCipher::new(StoreKey::from_bytes([0x11; 32]));
+        let tag = cipher.row_tag("ctx", &[b"id-1", b"pending"]);
+        assert!(cipher.verify_row_tag("ctx", &[b"id-1", b"pending"], &tag));
+        assert!(!cipher.verify_row_tag("ctx", &[b"id-1", b"approved"], &tag));
+        assert!(!cipher.verify_row_tag("ctx", &[b"id-2", b"pending"], &tag));
+        assert!(!cipher.verify_row_tag("other", &[b"id-1", b"pending"], &tag));
+        // Parts are length-prefixed: moving a byte between them changes the tag.
+        assert!(!cipher.verify_row_tag("ctx", &[b"id-1p", b"ending"], &tag));
+        assert!(!cipher.verify_row_tag("ctx", &[b"id-1", b"pending"], &tag[..31]));
+        assert!(!cipher.verify_row_tag("ctx", &[b"id-1", b"pending"], &[]));
+        let other = VaultCipher::new(StoreKey::from_bytes([0x12; 32]));
+        assert!(!other.verify_row_tag("ctx", &[b"id-1", b"pending"], &tag));
+        // Not the blind index under another name.
+        assert_ne!(hex(&tag), cipher.blind_index("ctx", "id-1"));
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 }

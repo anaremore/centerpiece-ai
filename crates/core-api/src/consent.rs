@@ -121,6 +121,15 @@ pub struct Claim<'a> {
 }
 
 impl ConsentStore {
+    /// Drops every chat turn waiting for consent, with its message text, and returns how many
+    /// there were ("Forget the last 15 min", Issue #10b: they are all younger than that).
+    pub fn forget_turns(&self) -> usize {
+        let mut pending = self.turns.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = pending.len();
+        pending.clear();
+        count
+    }
+
     /// Records a question about `request` and returns its token and expiry.
     pub fn ask(
         &self,

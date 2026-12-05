@@ -750,3 +750,70 @@ async fn setup_settings_survive_restarts_and_config_toml_wins() {
         .expect("complete");
     assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
 }
+
+/// Issue #10b: the recovery kit seals the key under a code printed once; `recover` reads the code
+/// from standard input and puts the same key back, and refuses a wrong code or a different key.
+/// The key is in a configured file here, so the test never touches the OS credential store.
+#[test]
+fn a_recovery_kit_brings_back_the_master_key() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_config(dir.path(), "");
+    let data = dir.path().join("data");
+    let key_file = dir.path().join("config").join("master.key");
+    std::fs::create_dir_all(key_file.parent().expect("parent")).expect("dir");
+    let key = "q2l1rDO9N8bFpNdWJ8mH0VbJ3o8ZxkI3aYyQe5H5Tn8";
+    std::fs::write(&key_file, key).expect("key");
+
+    let run = |args: &[&str], input: Option<&str>| {
+        let mut child = Command::new(binary())
+            .args(args)
+            .arg("--config")
+            .arg(&config)
+            .arg("--data-dir")
+            .arg(&data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut stdin = child.stdin.take().expect("stdin");
+        if let Some(input) = input {
+            stdin.write_all(input.as_bytes()).expect("write");
+        }
+        drop(stdin);
+        child.wait_with_output().expect("output")
+    };
+
+    let made = run(&["recovery-kit"], None);
+    assert!(made.status.success(), "{made:?}");
+    let stdout = String::from_utf8_lossy(&made.stdout);
+    let code = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Recovery code: "))
+        .expect("code printed")
+        .to_owned();
+    assert_eq!(code.len(), 24 + 5, "{code}");
+    let kit = std::fs::read(data.join("recovery_kit.enc")).expect("kit");
+    assert!(!String::from_utf8_lossy(&kit).contains(key), "the key is sealed");
+    assert!(!run(&["recovery-kit"], None).status.success(), "no silent overwrite");
+
+    std::fs::remove_file(&key_file).expect("lose the key");
+    let wrong = run(&["recover"], Some("0000-0000-0000-0000-0000-0000\n"));
+    assert!(!wrong.status.success(), "{wrong:?}");
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("does not open this kit"), "{wrong:?}");
+    assert!(!key_file.exists());
+
+    let restored = run(&["recover"], Some(&format!("{}\n", code.to_lowercase())));
+    assert!(restored.status.success(), "{restored:?}");
+    assert_eq!(std::fs::read_to_string(&key_file).expect("key").trim(), key);
+
+    std::fs::write(&key_file, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").expect("other key");
+    let refused = run(&["recover"], Some(&format!("{code}\n")));
+    assert!(!refused.status.success(), "a different key is replaced only with --force");
+    let forced = run(&["recover", "--force"], Some(&format!("{code}\n")));
+    assert!(forced.status.success(), "{forced:?}");
+    assert_eq!(std::fs::read_to_string(&key_file).expect("key").trim(), key);
+}

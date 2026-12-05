@@ -4,7 +4,7 @@ use std::fmt;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use core_types::{
-    ApprovalStatus, AuditEvent, ChatMessage, ChatThread, DomainTag, HealthMetric, JobRun,
+    ApprovalStatus, AuditEvent, ChatMessage, ChatThread, DevicePlatform, DeviceRole, DomainTag, HealthMetric, JobRun,
     LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight,
     ProfileProposal, ProfileRevision, ProposalDecision, ProposalDraft, RawCapture, ScheduledJob,
     TaskItem, TaskStatus, TrustTaint, TrustedProposalSource, UserGoal, UserProfile,
@@ -167,12 +167,27 @@ pub struct AuditFilter {
     pub limit: Option<usize>,
 }
 
+/// What `PATCH /api/v1/devices/:id` may change (Issue #10b). `None` keeps the stored value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceMetadataUpdate {
+    pub name: Option<String>,
+    pub platform: Option<DevicePlatform>,
+    pub role: Option<DeviceRole>,
+}
+
 #[async_trait]
 pub trait DeviceStore: Send + Sync {
     async fn upsert_device(&self, device: &PairedDevice) -> StoreResult<()>;
     async fn get_device(&self, id: Uuid) -> StoreResult<Option<PairedDevice>>;
     async fn get_device_by_public_key(&self, public_key: &str) -> StoreResult<Option<PairedDevice>>;
     async fn list_devices(&self, include_revoked: bool) -> StoreResult<Vec<PairedDevice>>;
+    /// Renames a device or changes its platform or role. Callers validate the values.
+    /// `Ok(None)` if there is no such device or it is revoked.
+    async fn update_device_metadata(
+        &self,
+        id: Uuid,
+        update: &DeviceMetadataUpdate,
+    ) -> StoreResult<Option<PairedDevice>>;
     async fn revoke_device(&self, id: Uuid, revoked_at: DateTime<Utc>) -> StoreResult<bool>;
     async fn revoke_all_devices(&self, revoked_at: DateTime<Utc>) -> StoreResult<u64>;
     async fn touch_device_seen(&self, id: Uuid, seen_at: DateTime<Utc>) -> StoreResult<()>;

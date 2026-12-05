@@ -35,6 +35,10 @@ pub enum McpError {
     /// since. Nothing was sent.
     #[error("approval {0} does not match the call or server it would be executed on")]
     ApprovalMismatch(Uuid),
+    /// The stored approval failed its integrity check: its row was changed outside the store
+    /// (for example `status` flipped to `approved` in SQLite). Nothing was sent.
+    #[error("approval {0} failed its integrity check and will not be executed")]
+    ApprovalIntegrity(Uuid),
     /// The server may or may not have acted on the request.
     #[error("MCP server did not answer in time")]
     Timeout,
