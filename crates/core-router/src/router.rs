@@ -16,11 +16,14 @@ use serde_json::json;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
+use crate::budget::AuditBudgetGate;
 use crate::cloud::{CloudBackendInfo, CloudDispatcher, HttpCloudDispatcher};
 use crate::config::{
-    validate_local_endpoint, validate_local_model_tag, LocalPriority, LocalProviderConfig,
-    ResponseFormat, RouteTarget, RouterConfig, ToolDefinition,
+    validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
+    CloudProviderConfig, LocalPriority, LocalProviderConfig, ResponseFormat, RouteTarget,
+    RouterConfig, ToolDefinition,
 };
+use crate::cooldown::{CloudProfileHealth, CooldownStore, ProfileState};
 use crate::error::{RouterError, RouterResult};
 use crate::local_models::{
     list_local_models, local_models_client, verify_local_model, LocalModelInfo,
@@ -146,6 +149,7 @@ impl RouteRequest {
 }
 
 /// The profile-derived parts of one turn's prompt (Issue #12d), loaded once per turn.
+#[derive(Clone)]
 struct TurnProfile {
     /// Zone 1: the request's own system prompt, or the compiled OS self-awareness manifest.
     system_prompt: String,
@@ -223,22 +227,41 @@ pub struct RoutedStream {
     accumulated_tool_calls: Vec<ToolCallDelta>,
     usage: UsageMetrics,
     persisted_message_id: Option<Uuid>,
+    /// Every backend switch of this turn, in order (for `event: failover`, Issue #12c).
+    switches: Vec<BackendSwitch>,
+    /// Whether anything visible (text, reasoning or a tool call) has been handed out.
+    shown: bool,
+    /// For an `Auto` cloud turn: the local model, if every cloud profile is exhausted before
+    /// anything was shown.
+    local_fallback: Option<LocalFallback>,
 }
+
+/// `provider_kind` of the switch a turn records when it falls back to the local model.
+const LOCAL_SWITCH_KIND: &str = "local";
 
 impl RoutedStream {
     /// Audits a failover to another backend and makes the decision (and so the stored
-    /// `model_used`) name the backend that really received the prompt.
+    /// `model_used`) name the backend that really received the prompt. Metadata only.
     async fn record_switch(&mut self, switch: BackendSwitch) -> RouterResult<()> {
-        let detail = json!({
+        let local = switch.provider_kind == LOCAL_SWITCH_KIND;
+        let mut detail = json!({
             "request_id": self.decision.request_id,
             "thread_id": self.decision.thread_id,
-            "backend": "cloud",
+            "backend": if local { "local" } else { "cloud" },
             "provider_kind": switch.provider_kind,
             "model": switch.model,
             "profile": switch.profile,
             "previous_model": self.decision.model,
             "routed_audit_event_id": self.decision.audit_event_id,
         });
+        if let Some(micros) = switch.est_cost_micro_usd {
+            // Counts against `monthly_cloud_budget_usd`, like `routed_cloud`.
+            detail["est_cost_usd"] = json!(micros as f64 / 1_000_000.0);
+        }
+        if local {
+            detail["reason"] = json!("cloud_exhausted");
+            detail["locked_local"] = json!(self.decision.locked_local);
+        }
         let event = AuditEvent {
             id: Uuid::new_v4(),
             event_type: "router_decision".to_owned(),
@@ -251,8 +274,35 @@ impl RoutedStream {
             created_at: self.now,
         };
         self.audit.append_audit_event(&event).await?;
-        self.decision.model = switch.model;
+        self.decision.model.clone_from(&switch.model);
+        if local {
+            self.decision.backend = SelectedBackend::Local;
+        }
+        self.switches.push(switch);
         Ok(())
+    }
+
+    /// Every cloud profile is exhausted and nothing was shown: answer with the local model. The
+    /// thread is not locked local, so the next turn can go back to the cloud.
+    async fn fall_back_local(&mut self, fallback: LocalFallback) -> RouterResult<()> {
+        let (stream, model) = fallback.start().await?;
+        self.stream = stream;
+        self.usage = UsageMetrics::default();
+        self.accumulated_tool_calls.clear();
+        self.record_switch(BackendSwitch {
+            provider_kind: LOCAL_SWITCH_KIND,
+            model,
+            profile: LOCAL_SWITCH_KIND.to_owned(),
+            est_cost_micro_usd: None,
+        })
+        .await
+    }
+
+    /// The backend switches of this turn so far: cloud failovers, and a fall back to the local
+    /// model. Metadata only.
+    #[must_use]
+    pub fn switches(&self) -> &[BackendSwitch] {
+        &self.switches
     }
 
     /// Pulls the next SSE `StreamChunk` from the provider while accumulating text,
@@ -261,12 +311,31 @@ impl RoutedStream {
     /// A backend switch is audited here and never handed to the caller; if it cannot be
     /// audited the turn fails rather than continuing unrecorded.
     pub async fn next_chunk(&mut self) -> Option<RouterResult<StreamChunk>> {
-        let mut item = self.stream.next().await?;
-        while let Ok(StreamChunk::BackendSwitched(switch)) = item {
-            if let Err(err) = self.record_switch(switch).await {
-                return Some(Err(err));
+        let item = loop {
+            match self.stream.next().await? {
+                Ok(StreamChunk::BackendSwitched(switch)) => {
+                    if let Err(err) = self.record_switch(switch).await {
+                        return Some(Err(err));
+                    }
+                }
+                Err(err) if err.is_cloud_exhausted() && !self.shown => {
+                    let Some(fallback) = self.local_fallback.take() else {
+                        break Err(err);
+                    };
+                    if let Err(err) = self.fall_back_local(fallback).await {
+                        return Some(Err(err));
+                    }
+                }
+                item => break item,
             }
-            item = self.stream.next().await?;
+        };
+        if matches!(
+            item,
+            Ok(StreamChunk::TextDelta(_)
+                | StreamChunk::ReasoningDelta(_)
+                | StreamChunk::ToolCallDelta(_))
+        ) {
+            self.shown = true;
         }
         if let Ok(ref chunk) = item {
             match chunk {
@@ -391,6 +460,11 @@ pub struct ModelRouter {
     models_http: reqwest::Client,
     /// Replaced live by [`Self::set_cloud_dispatcher`]; each turn takes one snapshot.
     cloud: std::sync::RwLock<Option<Arc<dyn CloudDispatcher>>>,
+    cloud_http: reqwest::Client,
+    /// The opt-in pay-per-token fallback (`allow_paid_api_fallback`). `None` unless opted in.
+    paid_api: Option<Arc<dyn CloudDispatcher>>,
+    /// Where failover cooldowns are kept across restarts.
+    cooldown_store: Option<Arc<dyn CooldownStore>>,
     local_semaphore: Arc<Semaphore>,
     interactive_waiters: Arc<AtomicUsize>,
     interactive_notify: Arc<Notify>,
@@ -450,7 +524,7 @@ impl ModelRouter {
             })?;
 
         let cloud = config.cloud.clone().map(|cfg| {
-            Arc::new(HttpCloudDispatcher::new(cloud_http, cfg)) as Arc<dyn CloudDispatcher>
+            Arc::new(HttpCloudDispatcher::new(cloud_http.clone(), cfg)) as Arc<dyn CloudDispatcher>
         });
 
         let concurrency = config.local.max_concurrency.max(1);
@@ -465,6 +539,9 @@ impl ModelRouter {
             local_http,
             models_http,
             cloud: std::sync::RwLock::new(cloud),
+            cloud_http,
+            paid_api: None,
+            cooldown_store: None,
             local_semaphore: Arc::new(Semaphore::new(concurrency)),
             interactive_waiters: Arc::new(AtomicUsize::new(0)),
             interactive_notify: Arc::new(Notify::new()),
@@ -605,6 +682,88 @@ impl ModelRouter {
             .cloud
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = dispatcher;
+    }
+
+    /// Opts in to `allow_paid_api_fallback`: `config` becomes the last resort after every
+    /// subscription CLI profile, used only within `monthly_cloud_budget_usd` and never with tools.
+    /// Takes effect for dispatchers installed with [`Self::install_cloud_dispatcher`].
+    pub fn with_paid_api_fallback(mut self, config: CloudProviderConfig) -> RouterResult<Self> {
+        validate_cloud_endpoint(&config.base_url)?;
+        self.paid_api = Some(Arc::new(HttpCloudDispatcher::new(
+            self.cloud_http.clone(),
+            config,
+        )));
+        Ok(self)
+    }
+
+    /// Keeps failover cooldowns in `store` (the encrypted vault, `cloud_cooldowns_v1`). Takes
+    /// effect for dispatchers installed with [`Self::install_cloud_dispatcher`].
+    #[must_use]
+    pub fn with_cooldown_store(mut self, store: Arc<dyn CooldownStore>) -> Self {
+        self.cooldown_store = Some(store);
+        self
+    }
+
+    /// Like [`Self::set_cloud_dispatcher`], and a failover dispatcher also gets the paid fallback
+    /// (if opted in) and its saved cooldowns back, before any turn can use it.
+    pub async fn install_cloud_dispatcher(
+        &self,
+        dispatcher: Option<Arc<dyn CloudDispatcher>>,
+    ) -> RouterResult<()> {
+        if let Some(failover) = dispatcher.as_deref().and_then(CloudDispatcher::as_failover) {
+            if let Some(paid) = &self.paid_api {
+                let gate = AuditBudgetGate::new(
+                    Arc::clone(&self.audit),
+                    Arc::clone(&self.policy),
+                    Arc::clone(&self.clock),
+                );
+                failover.set_paid_api_fallback(Arc::clone(paid), Arc::new(gate))?;
+            }
+            if let Some(store) = &self.cooldown_store {
+                failover.attach_cooldown_store(Arc::clone(store)).await;
+            }
+        }
+        self.set_cloud_dispatcher(dispatcher);
+        Ok(())
+    }
+
+    /// Sanitized health of every cloud profile, in the order they are tried. Empty without a
+    /// cloud backend.
+    #[must_use]
+    pub fn cloud_health(&self) -> Vec<CloudProfileHealth> {
+        let Some(cloud) = self.cloud() else {
+            return Vec::new();
+        };
+        if let Some(failover) = cloud.as_failover() {
+            return failover.health();
+        }
+        let info = cloud.info();
+        vec![CloudProfileHealth {
+            label: info.provider_kind.to_owned(),
+            provider: info.provider_kind,
+            model: info.model,
+            paid: info.input_cost_per_million_usd > 0.0 || info.output_cost_per_million_usd > 0.0,
+            state: ProfileState::Active,
+            cooldown_until: None,
+            kind: None,
+        }]
+    }
+
+    /// Ends the cooldown of the profile labelled `label`, or of all, and saves that at once.
+    /// Returns how many were cooling down, or `None` if no profile has that label.
+    pub async fn clear_cloud_cooldowns(&self, label: Option<&str>) -> Option<usize> {
+        let cloud = self.cloud();
+        match cloud.as_deref().and_then(CloudDispatcher::as_failover) {
+            Some(failover) => failover.clear_cooldowns(label).await,
+            None => match label {
+                None => Some(0),
+                Some(label) => self
+                    .cloud_health()
+                    .iter()
+                    .any(|profile| profile.label == label)
+                    .then_some(0),
+            },
+        }
     }
 
     fn cloud(&self) -> Option<Arc<dyn CloudDispatcher>> {
@@ -872,7 +1031,31 @@ impl ModelRouter {
                 match tainted.try_into_cloud_payload_at(&policy, req.consent_grant.as_ref(), now) {
                     Ok(mut cleared) => {
                         // Validate the backend BEFORE persisting, spawning, or any network call.
-                        cloud.preflight()?;
+                        if let Err(err) = cloud.check_ready(cleared.payload()).await {
+                            // Every cloud profile is cooling down: an `Auto` turn is answered
+                            // locally. The thread is NOT locked local (the gate just cleared it,
+                            // so `force_local_locked` is false), so the next turn can use the
+                            // cloud again once a profile recovers.
+                            if err.is_cloud_exhausted() && req.target == RouteTarget::Auto {
+                                drop(cleared);
+                                return self
+                                    .execute_local(
+                                        request_id,
+                                        &req,
+                                        &history,
+                                        &profile,
+                                        merged_domains,
+                                        merged_trust,
+                                        force_local_locked,
+                                        now,
+                                        "routed_local",
+                                        "cloud_exhausted",
+                                        thread_guard,
+                                    )
+                                    .await;
+                            }
+                            return Err(err);
+                        }
 
                         // Strip credentials and hard PII for every cloud backend alike. Only the
                         // outbound copy changes, never the stored turn or a local prompt.
@@ -915,13 +1098,64 @@ impl ModelRouter {
                         // Release per-thread critical-section lock before streaming I/O.
                         drop(thread_guard);
 
-                        let stream = cloud.dispatch(cleared).await?;
+                        let local_fallback =
+                            (req.target == RouteTarget::Auto).then(|| LocalFallback {
+                                local: self.local_config(),
+                                local_http: self.local_http.clone(),
+                                models_http: self.models_http.clone(),
+                                gpu: self.local_gate(),
+                                req: req.clone(),
+                                history: history.clone(),
+                                profile: profile.clone(),
+                                effective_domains: merged_domains.clone(),
+                                now,
+                            });
+                        let stream = cloud.dispatch(cleared).await;
+                        let (stream, decision_backend, decision_model) = match stream {
+                            Ok(stream) => (stream, SelectedBackend::Cloud, cloud_info.model),
+                            // Exhausted before anything was even started: same fallback as
+                            // in the middle of the stream.
+                            Err(err) if err.is_cloud_exhausted() => match local_fallback {
+                                Some(fallback) => {
+                                    let mut routed = RoutedStream {
+                                        decision: RoutingDecision {
+                                            request_id,
+                                            thread_id: req.thread_id,
+                                            backend: SelectedBackend::Cloud,
+                                            model: cloud_info.model,
+                                            domains: merged_domains,
+                                            trust: merged_trust,
+                                            locked_local: force_local_locked,
+                                            audit_event_id,
+                                        },
+                                        stream: ProviderStream::new(
+                                            Box::pin(futures_util::stream::empty()),
+                                            None,
+                                        ),
+                                        threads: Arc::clone(&self.threads),
+                                        audit: Arc::clone(&self.audit),
+                                        now,
+                                        accumulated_text: String::new(),
+                                        accumulated_tool_calls: Vec::new(),
+                                        usage: UsageMetrics::default(),
+                                        persisted_message_id: None,
+                                        switches: Vec::new(),
+                                        shown: false,
+                                        local_fallback: None,
+                                    };
+                                    routed.fall_back_local(fallback).await?;
+                                    return Ok(routed);
+                                }
+                                None => return Err(err),
+                            },
+                            Err(err) => return Err(err),
+                        };
                         Ok(RoutedStream {
                             decision: RoutingDecision {
                                 request_id,
                                 thread_id: req.thread_id,
-                                backend: SelectedBackend::Cloud,
-                                model: cloud_info.model,
+                                backend: decision_backend,
+                                model: decision_model,
                                 domains: merged_domains,
                                 trust: merged_trust,
                                 locked_local: force_local_locked,
@@ -935,6 +1169,9 @@ impl ModelRouter {
                             accumulated_tool_calls: Vec::new(),
                             usage: UsageMetrics::default(),
                             persisted_message_id: None,
+                            switches: Vec::new(),
+                            shown: false,
+                            local_fallback,
                         })
                     }
                     Err(CloudGateError::ConsentRequired { domains, trust }) => {
@@ -1208,61 +1445,25 @@ impl ModelRouter {
             accumulated_tool_calls: Vec::new(),
             usage: UsageMetrics::default(),
             persisted_message_id: None,
+            switches: Vec::new(),
+            shown: false,
+            local_fallback: None,
         })
+    }
+
+    fn local_gate(&self) -> LocalGate {
+        LocalGate {
+            semaphore: Arc::clone(&self.local_semaphore),
+            waiters: Arc::clone(&self.interactive_waiters),
+            notify: Arc::clone(&self.interactive_notify),
+        }
     }
 
     async fn acquire_local_permit(
         &self,
         priority: LocalPriority,
     ) -> RouterResult<OwnedSemaphorePermit> {
-        match priority {
-            LocalPriority::Interactive => {
-                struct InteractiveWaiterGuard {
-                    waiters: Arc<AtomicUsize>,
-                    notify: Arc<Notify>,
-                }
-                impl Drop for InteractiveWaiterGuard {
-                    fn drop(&mut self) {
-                        if self.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
-                            self.notify.notify_waiters();
-                        }
-                    }
-                }
-
-                self.interactive_waiters.fetch_add(1, Ordering::SeqCst);
-                let _guard = InteractiveWaiterGuard {
-                    waiters: Arc::clone(&self.interactive_waiters),
-                    notify: Arc::clone(&self.interactive_notify),
-                };
-                Arc::clone(&self.local_semaphore)
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| {
-                        RouterError::ProviderStream("local concurrency semaphore closed".to_owned())
-                    })
-            }
-            LocalPriority::Background => loop {
-                loop {
-                    let notified = self.interactive_notify.notified();
-                    if self.interactive_waiters.load(Ordering::SeqCst) == 0 {
-                        break;
-                    }
-                    notified.await;
-                }
-                let permit = Arc::clone(&self.local_semaphore)
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| {
-                        RouterError::ProviderStream("local concurrency semaphore closed".to_owned())
-                    })?;
-                if self.interactive_waiters.load(Ordering::SeqCst) == 0 {
-                    return Ok(permit);
-                }
-                // Yield the permit to waiting interactive chat turns.
-                drop(permit);
-                tokio::task::yield_now().await;
-            },
-        }
+        self.local_gate().acquire(priority).await
     }
 
     async fn persist_user_turn(
@@ -1328,6 +1529,123 @@ impl ModelRouter {
     }
 }
 
+/// The local GPU's admission: the semaphore and the interactive-first queue.
+#[derive(Clone)]
+struct LocalGate {
+    semaphore: Arc<Semaphore>,
+    waiters: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl LocalGate {
+    async fn acquire(&self, priority: LocalPriority) -> RouterResult<OwnedSemaphorePermit> {
+        match priority {
+            LocalPriority::Interactive => {
+                struct InteractiveWaiterGuard {
+                    waiters: Arc<AtomicUsize>,
+                    notify: Arc<Notify>,
+                }
+                impl Drop for InteractiveWaiterGuard {
+                    fn drop(&mut self) {
+                        if self.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
+                            self.notify.notify_waiters();
+                        }
+                    }
+                }
+
+                self.waiters.fetch_add(1, Ordering::SeqCst);
+                let _guard = InteractiveWaiterGuard {
+                    waiters: Arc::clone(&self.waiters),
+                    notify: Arc::clone(&self.notify),
+                };
+                Arc::clone(&self.semaphore)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| {
+                        RouterError::ProviderStream("local concurrency semaphore closed".to_owned())
+                    })
+            }
+            LocalPriority::Background => loop {
+                loop {
+                    let notified = self.notify.notified();
+                    if self.waiters.load(Ordering::SeqCst) == 0 {
+                        break;
+                    }
+                    notified.await;
+                }
+                let permit = Arc::clone(&self.semaphore)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| {
+                        RouterError::ProviderStream("local concurrency semaphore closed".to_owned())
+                    })?;
+                if self.waiters.load(Ordering::SeqCst) == 0 {
+                    return Ok(permit);
+                }
+                // Yield the permit to waiting interactive chat turns.
+                drop(permit);
+                tokio::task::yield_now().await;
+            },
+        }
+    }
+}
+
+/// What an `Auto` cloud turn needs to be answered by the local model instead, if every cloud
+/// profile turns out to be exhausted before anything was shown. Checked like any local turn.
+struct LocalFallback {
+    local: LocalProviderConfig,
+    local_http: reqwest::Client,
+    models_http: reqwest::Client,
+    gpu: LocalGate,
+    req: RouteRequest,
+    history: Vec<ChatMessage>,
+    profile: TurnProfile,
+    effective_domains: BTreeSet<DomainTag>,
+    now: DateTime<Utc>,
+}
+
+impl LocalFallback {
+    async fn start(self) -> RouterResult<(ProviderStream, String)> {
+        let Self {
+            local,
+            local_http,
+            models_http,
+            gpu,
+            req,
+            history,
+            profile,
+            effective_domains,
+            now,
+        } = self;
+        let model = req
+            .local_model
+            .clone()
+            .unwrap_or_else(|| local.model.clone());
+        validate_local_endpoint(&local.base_url, local.allow_non_loopback)?;
+        validate_local_model_tag(&model)?;
+        verify_local_model(&models_http, &local, &model, req.local_model.is_some()).await?;
+        let prepared = build_three_zone_prompt(BuildPromptParams {
+            model: model.clone(),
+            system_prompt: Some(profile.system_prompt.as_str()),
+            history: &history,
+            retrieved_memories: &req.retrieved_memories,
+            active_goals: &profile.goals,
+            effective_domains: &effective_domains,
+            user_message: &req.user_message,
+            tools: &req.tools,
+            is_local: true,
+            response_format: req.response_format.clone(),
+            temperature: req.temperature,
+            max_tokens: req.max_tokens,
+            priority: req.priority,
+            now,
+        });
+        let permit = gpu.acquire(req.priority).await?;
+        let stream = dispatch_local(&local_http, &local, prepared, permit).await?;
+        Ok((stream, model))
+    }
+}
+
 /// Audit metadata on what was scrubbed: how many of each kind, never the text.
 fn redaction_summary(redactions: &[RedactionKind]) -> serde_json::Value {
     let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -1337,7 +1655,7 @@ fn redaction_summary(redactions: &[RedactionKind]) -> serde_json::Value {
     json!({ "count": redactions.len(), "kinds": kinds })
 }
 
-fn estimate_cost_usd(
+pub(crate) fn estimate_cost_usd(
     est_input_tokens: usize,
     est_output_tokens: usize,
     input_cost_per_million: f64,

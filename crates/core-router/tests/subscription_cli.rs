@@ -10,12 +10,13 @@ use axum::routing::post;
 use axum::Router;
 use chrono::Utc;
 use core_router::{
-    CloudDispatcher, CloudProviderConfig, CloudProviderKind, FailoverCloudDispatcher,
-    LocalProviderConfig, ModelRouter, ResponseFormat, RetrievedContext, RouteRequest, RouteTarget,
-    RouterConfig, RouterError, SelectedBackend, StreamChunk, SubscriptionCliCloudDispatcher,
-    SubscriptionCliConfig, SubscriptionCliProvider, ToolDefinition,
+    Clock, CloudDispatcher, CloudProviderConfig, CloudProviderKind, CooldownKind, CooldownRecord,
+    CooldownStore, FailoverCloudDispatcher, LocalProviderConfig, ModelRouter, ProfileState,
+    ResponseFormat, RetrievedContext, RouteRequest, RouteTarget, RouterConfig, RouterError,
+    SelectedBackend, StreamChunk, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
+    SubscriptionCliProvider, ToolDefinition, VaultCooldownStore, CLOUD_COOLDOWNS_KEY,
 };
-use core_store::{AuditFilter, AuditStore, SqliteStore, StoreKey, ThreadStore};
+use core_store::{AuditFilter, AuditStore, SecretVaultStore, SqliteStore, StoreKey, ThreadStore};
 use core_types::{ChatThread, DomainTag, PrivacyPolicy, TrustTaint};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -634,6 +635,25 @@ async fn a_rate_limited_profile_fails_over_to_the_next_account_with_its_own_prof
     }
 }
 
+/// A wall clock the test moves by hand.
+struct ManualClock(std::sync::Mutex<chrono::DateTime<Utc>>);
+
+impl ManualClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(Utc::now())))
+    }
+
+    fn advance(&self, by: chrono::Duration) {
+        *self.0.lock().expect("clock") += by;
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> chrono::DateTime<Utc> {
+        *self.0.lock().expect("clock")
+    }
+}
+
 #[tokio::test]
 async fn when_every_profile_is_rate_limited_the_error_says_so_and_cooldown_ends() {
     let first = FakeCli::new(Claude, "rate-limited");
@@ -642,41 +662,60 @@ async fn when_every_profile_is_rate_limited_the_error_says_so_and_cooldown_ends(
         TempDir::new().expect("dir a"),
         TempDir::new().expect("dir b"),
     );
+    let clock = ManualClock::new();
     let failover = FailoverCloudDispatcher::new(vec![
         profile(&first, "a", dir_a.path()),
         profile(&second, "b", dir_b.path()),
     ])
     .expect("profiles")
-    .with_cooldown(Duration::from_secs(4));
+    .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+    .with_cooldown(Duration::from_secs(40));
 
     let collected = collect(failover.dispatch(cleared("hi")).await.expect("start")).await;
     assert!(collected.deltas.is_empty());
     let error = collected.result.expect_err("all limited");
-    assert!(error.is_rate_limited());
+    assert!(error.is_rate_limited() && error.is_cloud_exhausted());
     assert_eq!(
         error.to_string(),
-        "subscription CLI error: all configured subscription CLI profiles are rate-limited"
+        "every configured cloud profile is cooling down (usage limit, rate limit or sign-in)"
     );
     assert_eq!((first.spawn_count(), second.spawn_count()), (1, 1));
+    // Claude named a reset time (in the past here, so the minimum applies); Codex did not (the
+    // configured wait applies). Both are wall-clock times.
+    let health = failover.health();
+    assert_eq!(
+        health[0].cooldown_until,
+        Some(clock.now() + chrono::Duration::seconds(30))
+    );
+    assert_eq!(health[0].kind, Some(CooldownKind::SessionWindow));
+    assert_eq!(
+        health[1].cooldown_until,
+        Some(clock.now() + chrono::Duration::seconds(40))
+    );
 
     // Cooling down: refused without starting anything.
     let Err(error) = failover.dispatch(cleared("hi")).await else {
         panic!("still cooling down");
     };
-    assert!(error.is_rate_limited());
+    assert!(error.is_cloud_exhausted());
     assert_eq!((first.spawn_count(), second.spawn_count()), (1, 1));
 
-    // After the cooldown, both are tried again in order.
-    tokio::time::sleep(Duration::from_millis(4500)).await;
+    // After the first cooldown, only that profile is tried again.
+    clock.advance(chrono::Duration::seconds(31));
     let collected = collect(failover.dispatch(cleared("hi")).await.expect("start")).await;
     assert!(collected.result.is_err());
-    assert_eq!((first.spawn_count(), second.spawn_count()), (2, 2));
+    assert_eq!((first.spawn_count(), second.spawn_count()), (2, 1));
+    // After both, both are tried again in order.
+    clock.advance(chrono::Duration::minutes(10));
+    let collected = collect(failover.dispatch(cleared("hi")).await.expect("start")).await;
+    assert!(collected.result.is_err());
+    assert_eq!((first.spawn_count(), second.spawn_count()), (3, 2));
 }
 
 #[tokio::test]
-async fn a_signed_out_profile_does_not_fail_over() {
+async fn a_signed_out_profile_is_put_aside_and_the_turn_moves_on() {
     let signed_out = FakeCli::new(Gemini, "not-signed-in");
-    let healthy = FakeCli::new(Gemini, "reply");
+    let healthy = FakeCli::new(Claude, "reply");
     let (dir_a, dir_b) = (
         TempDir::new().expect("dir a"),
         TempDir::new().expect("dir b"),
@@ -686,11 +725,275 @@ async fn a_signed_out_profile_does_not_fail_over() {
         profile(&healthy, "b", dir_b.path()),
     ])
     .expect("profiles");
-    let error = collect(failover.dispatch(cleared("hi")).await.expect("start"))
+    let collected = collect(failover.dispatch(cleared("hi")).await.expect("start")).await;
+    collected.result.expect("answered by the second profile");
+    assert_eq!(collected.deltas.concat(), "Hello from the CLI");
+    assert_eq!((signed_out.spawn_count(), healthy.spawn_count()), (1, 1));
+    let health = failover.health();
+    assert_eq!(health[0].state, ProfileState::Cooldown);
+    assert_eq!(health[0].kind, Some(CooldownKind::AuthError));
+    assert_eq!(health[1].state, ProfileState::Active);
+}
+
+#[tokio::test]
+async fn cooldowns_survive_a_restart_through_the_encrypted_vault() {
+    let dir = TempDir::new().expect("dir");
+    let vault = Arc::new(
+        SqliteStore::open(dir.path().join("v.db"), StoreKey::from_bytes([9; 32])).expect("db"),
+    );
+    let limited = FakeCli::new(Claude, "rate-limited");
+    let healthy = FakeCli::new(Codex, "reply");
+    let (dir_a, dir_b) = (
+        TempDir::new().expect("dir a"),
+        TempDir::new().expect("dir b"),
+    );
+    let build = || {
+        FailoverCloudDispatcher::new(vec![
+            profile(&limited, "claude-1", dir_a.path()),
+            profile(&healthy, "codex-1", dir_b.path()),
+        ])
+        .expect("profiles")
+        .with_cooldown(Duration::from_secs(3600))
+    };
+    let store = Arc::new(VaultCooldownStore::new(Arc::clone(&vault))) as Arc<dyn CooldownStore>;
+
+    let before = build();
+    before.attach_cooldown_store(Arc::clone(&store)).await;
+    let collected = collect(before.dispatch(cleared("hi")).await.expect("start")).await;
+    collected.result.expect("answered by codex");
+    assert_eq!((limited.spawn_count(), healthy.spawn_count()), (1, 1));
+    drop(before);
+
+    let saved: Vec<CooldownRecord> = serde_json::from_slice(
+        &vault
+            .get_secret(CLOUD_COOLDOWNS_KEY)
+            .await
+            .expect("vault")
+            .expect("saved"),
+    )
+    .expect("records");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].profile_label, "claude-1");
+
+    // The daemon restarts: the exhausted account is not started again.
+    let after = build();
+    assert_eq!(after.attach_cooldown_store(Arc::clone(&store)).await, 1);
+    let collected = collect(after.dispatch(cleared("again")).await.expect("start")).await;
+    collected.result.expect("answered by codex");
+    assert_eq!((limited.spawn_count(), healthy.spawn_count()), (1, 2));
+    assert!(
+        collected.switches.is_empty(),
+        "codex was announced up front"
+    );
+
+    // Clearing it is saved at once.
+    assert_eq!(after.clear_cooldowns(Some("claude-1")).await, Some(1));
+    let saved: Vec<CooldownRecord> = serde_json::from_slice(
+        &vault
+            .get_secret(CLOUD_COOLDOWNS_KEY)
+            .await
+            .expect("vault")
+            .expect("saved"),
+    )
+    .expect("records");
+    assert!(saved.is_empty());
+}
+
+#[tokio::test]
+async fn a_limit_message_that_quotes_the_prompt_is_never_echoed() {
+    const SECRET: &str = "PROMPT_SENTINEL_51d0";
+    let limited = FakeCli::new(Claude, "limit-echo");
+    let (dir_a, _) = (TempDir::new().expect("dir a"), ());
+    let failover = FailoverCloudDispatcher::new(vec![profile(&limited, "work", dir_a.path())])
+        .expect("profile");
+    let harness = Harness::new(&limited).await;
+    let request = {
+        let mut request = harness
+            .request(DomainTag::Public, RouteTarget::ForceCloud)
+            .await;
+        request.user_message = format!("tell me about {SECRET}");
+        request
+    };
+    let Harness {
+        _dir: _keep,
+        store,
+        router,
+    } = harness;
+    let router = router.with_cooldown_store(Arc::new(VaultCooldownStore::new(Arc::clone(&store))));
+    router
+        .install_cloud_dispatcher(Some(Arc::new(failover)))
         .await
-        .error();
-    assert!(error.contains("may not be signed in"), "{error}");
-    assert_eq!(healthy.spawn_count(), 0);
+        .expect("install");
+
+    let error = match router.route_stream(request).await {
+        Ok(stream) => stream.collect_and_persist().await.expect_err("limited"),
+        Err(err) => err,
+    };
+    assert!(error.is_cloud_exhausted(), "{error}");
+    assert_eq!(limited.spawn_count(), 1);
+    // The CLI did see the prompt, and quoted it in its message.
+    assert!(limited.record()["stdin"].to_string().contains(SECRET));
+
+    let vault = store
+        .get_secret(CLOUD_COOLDOWNS_KEY)
+        .await
+        .expect("vault")
+        .expect("saved");
+    let audit = serde_json::to_string(
+        &store
+            .query_audit_events(&AuditFilter::default())
+            .await
+            .expect("audit")
+            .iter()
+            .map(|event| event.detail_json.clone())
+            .collect::<Vec<_>>(),
+    )
+    .expect("json");
+    let health = serde_json::to_string(&router.cloud_health()).expect("json");
+    for text in [
+        String::from_utf8_lossy(&vault).into_owned(),
+        audit,
+        health.clone(),
+        error.to_string(),
+        format!("{error:?}"),
+    ] {
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(!text.contains(".claude-work"), "{text}");
+    }
+    // Only structure is left: the kind, and the time from "try again in 3h 5m".
+    let records: Vec<CooldownRecord> = serde_json::from_slice(&vault).expect("records");
+    assert_eq!(records[0].kind, CooldownKind::SessionWindow);
+    let wait = records[0].until - Utc::now();
+    assert!(
+        wait > chrono::Duration::minutes(180) && wait <= chrono::Duration::minutes(185),
+        "{wait:?}"
+    );
+    assert!(health.contains("\"cooldown\""), "{health}");
+}
+
+#[tokio::test]
+async fn an_exhausted_pool_answers_auto_turns_locally_without_locking_the_thread() {
+    let first = FakeCli::new(Claude, "rate-limited");
+    let second = FakeCli::new(Gemini, "rate-limited");
+    let (dir_a, dir_b) = (
+        TempDir::new().expect("dir a"),
+        TempDir::new().expect("dir b"),
+    );
+    let failover = FailoverCloudDispatcher::new(vec![
+        profile(&first, "a", dir_a.path()),
+        profile(&second, "b", dir_b.path()),
+    ])
+    .expect("profiles")
+    .with_cooldown(Duration::from_secs(600));
+    let harness = Harness::new(&first).await;
+    let auto = harness.request(DomainTag::Public, RouteTarget::Auto).await;
+    let thread_id = auto.thread_id;
+    let Harness {
+        _dir: _keep,
+        store,
+        router,
+    } = harness;
+    let router = router.with_cloud_dispatcher(Arc::new(failover));
+
+    // 1. Mid-turn: both profiles report their limit before any text. The turn is answered by the
+    //    local model instead of failing.
+    let mut stream = router.route_stream(auto.clone()).await.expect("routed");
+    assert_eq!(stream.decision.backend, SelectedBackend::Cloud);
+    let mut text = String::new();
+    while let Some(chunk) = stream.next_chunk().await {
+        if let StreamChunk::TextDelta(delta) = chunk.expect("chunk") {
+            text.push_str(&delta);
+        }
+    }
+    assert_eq!(text, "local");
+    assert_eq!(stream.decision.backend, SelectedBackend::Local);
+    assert!(!stream.decision.locked_local);
+    let switch = stream.switches().last().expect("switch recorded").clone();
+    assert_eq!(switch.provider_kind, "local");
+    let local_model = switch.model.clone();
+    stream.persist_turn().await.expect("persist");
+    // Gives back the local model's slot.
+    drop(stream);
+    assert_eq!((first.spawn_count(), second.spawn_count()), (1, 1));
+    let thread = store
+        .get_thread(thread_id)
+        .await
+        .expect("thread")
+        .expect("exists");
+    assert!(
+        !thread.locked_local,
+        "a Public thread must not be locked local"
+    );
+    let messages = store
+        .list_messages(thread_id, None)
+        .await
+        .expect("messages");
+    assert_eq!(messages.len(), 2, "one user message, one answer");
+    assert_eq!(
+        messages[1].model_used.as_deref(),
+        Some(local_model.as_str())
+    );
+    let failovers = audit_details(&store, "cloud_failover").await;
+    let to_local = failovers.last().expect("audited");
+    assert_eq!(to_local["backend"], "local");
+    assert_eq!(to_local["reason"], "cloud_exhausted");
+    assert_eq!(to_local["locked_local"], false);
+
+    // 2. Before the turn: everything is known to be cooling down, so the local model answers
+    //    straight away and the CLIs are not started.
+    let turn = router
+        .route_stream(auto.clone())
+        .await
+        .expect("routed")
+        .collect_and_persist()
+        .await
+        .expect("local answer");
+    assert_eq!(turn.decision.backend, SelectedBackend::Local);
+    assert!(!turn.decision.locked_local);
+    assert_eq!(turn.content, "local");
+    assert_eq!((first.spawn_count(), second.spawn_count()), (1, 1));
+    let routed_local = audit_details(&store, "routed_local").await;
+    assert_eq!(
+        routed_local.last().expect("audited")["reason"],
+        "cloud_exhausted"
+    );
+    let thread = store
+        .get_thread(thread_id)
+        .await
+        .expect("thread")
+        .expect("exists");
+    assert!(!thread.locked_local);
+
+    // 3. A turn that requires the cloud still fails, and stores nothing.
+    let mut forced = auto.clone();
+    forced.target = RouteTarget::ForceCloud;
+    let before = store
+        .list_messages(thread_id, None)
+        .await
+        .expect("messages")
+        .len();
+    let Err(error) = router.route_stream(forced).await else {
+        panic!("forced cloud must not fall back");
+    };
+    assert!(error.is_cloud_exhausted());
+    assert_eq!(
+        store
+            .list_messages(thread_id, None)
+            .await
+            .expect("messages")
+            .len(),
+        before
+    );
+
+    // 4. Once a profile is back (here: cleared by hand), the same thread goes to the cloud again.
+    assert_eq!(router.clear_cloud_cooldowns(None).await, Some(2));
+    let _ = router
+        .route_stream(auto)
+        .await
+        .expect("routed")
+        .collect_and_persist()
+        .await;
+    assert_eq!(first.spawn_count(), 2, "the cloud was tried again");
 }
 
 async fn audit_details(store: &SqliteStore, outcome: &str) -> Vec<Value> {
@@ -825,10 +1128,10 @@ async fn while_every_profile_cools_down_a_turn_stores_and_audits_nothing() {
     let Err(error) = router.route_stream(request).await else {
         panic!("every profile is cooling down");
     };
-    assert!(error.is_rate_limited(), "{error}");
-    assert!(error
-        .to_string()
-        .contains("all configured subscription CLI profiles are rate-limited"));
+    assert!(
+        error.is_rate_limited() && error.is_cloud_exhausted(),
+        "{error}"
+    );
     assert!(store
         .list_messages(thread.id, None)
         .await

@@ -6,8 +6,10 @@
 //! prompt assembly with `<context_data>` escape defense, direct SSE streaming, and
 //! immutable redacted `AuditEvent` logging.
 
+pub mod budget;
 pub mod cloud;
 pub mod config;
+pub mod cooldown;
 pub mod error;
 pub mod local_models;
 pub mod prompt;
@@ -15,12 +17,18 @@ pub mod providers;
 pub mod router;
 pub mod subscription_cli;
 
+pub use budget::{spent_this_month, AuditBudgetGate, PaidBudgetGate, SPENDING_OUTCOMES};
 pub use cloud::{CloudBackendInfo, CloudDispatcher, HttpCloudDispatcher};
 pub use config::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     BackendCapabilities, CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalPriority,
     LocalProviderConfig, ResponseFormat, RouteTarget, RouterConfig, ToolDefinition,
     MAX_LOCAL_MODEL_TAG_LEN,
+};
+pub use cooldown::{
+    cooldown_until, parse_limit_hint, parse_retry_after, CloudProfileHealth, CooldownHint,
+    CooldownKind, CooldownRecord, CooldownStore, MemoryCooldownStore, ProfileState,
+    VaultCooldownStore, CLOUD_COOLDOWNS_KEY, MAX_COOLDOWN, MIN_COOLDOWN,
 };
 pub use error::{CliFailureKind, RouterError, RouterResult};
 pub use local_models::{
@@ -43,6 +51,6 @@ pub use router::{
 };
 pub use subscription_cli::{
     FailoverCloudDispatcher, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
-    SubscriptionCliProvider, DEFAULT_RATE_LIMIT_COOLDOWN, MAX_CLI_PROFILES, MAX_CLI_PROMPT_BYTES,
-    MAX_CLI_REPLY_BYTES,
+    SubscriptionCliProvider, MAX_CLI_PROFILES, MAX_CLI_PROMPT_BYTES, MAX_CLI_REPLY_BYTES,
+    PAID_FALLBACK_LABEL,
 };

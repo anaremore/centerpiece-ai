@@ -251,7 +251,7 @@ impl JobRunner {
         let events = self.store.query_audit_events(&filter).await?;
         let spent: f64 = events
             .iter()
-            .filter(|event| event.outcome == "routed_cloud")
+            .filter(|event| core_router::SPENDING_OUTCOMES.contains(&event.outcome.as_str()))
             .filter_map(|event| serde_json::from_str::<Value>(&event.detail_json).ok())
             .filter_map(|detail| detail["est_cost_usd"].as_f64())
             .sum();

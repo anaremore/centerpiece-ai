@@ -4,7 +4,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use core_types::{
     preset_label, ChatMessage, ChatRole, DomainTag, HardPiiScrub, OsTopology, PrivacyPreset,
-    RedactionKind, TrustTaint, APP_NAME, ZONE1_MAX_CHARS, ZONE3_GOALS_MAX_CHARS,
+    RedactionKind, StripTools, TrustTaint, APP_NAME, ZONE1_MAX_CHARS, ZONE3_GOALS_MAX_CHARS,
 };
 
 use crate::config::{LocalPriority, ResponseFormat, ToolDefinition};
@@ -229,6 +229,12 @@ impl PreparedRequest {
                 .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len())
                 .sum::<usize>();
         (total_chars / 4).max(1)
+    }
+}
+
+impl StripTools for PreparedRequest {
+    fn strip_tools(&mut self) {
+        self.tools.clear();
     }
 }
 

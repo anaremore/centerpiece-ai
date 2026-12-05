@@ -142,6 +142,10 @@ pub struct DaemonSection {
     pub cloud_cli_path: Option<PathBuf>,
     /// Several CLI accounts in failover order. Cannot be combined with `cloud_cli_provider`.
     pub cloud_cli_profiles: Vec<CloudCliProfileSection>,
+    /// When every subscription CLI profile is cooling down, use the pay-per-token
+    /// `[daemon.cloud]` API instead, within `monthly_cloud_budget_usd` and never with tools.
+    /// Off by default: it spends money.
+    pub allow_paid_api_fallback: bool,
     /// How often to look for due jobs and to check the heartbeat rules.
     pub tick_secs: u64,
     pub drop_folder_scan_secs: u64,
@@ -171,6 +175,7 @@ impl Default for DaemonSection {
             cloud_cli_model: None,
             cloud_cli_path: None,
             cloud_cli_profiles: Vec::new(),
+            allow_paid_api_fallback: false,
             tick_secs: 30,
             drop_folder_scan_secs: 300,
             webhooks: Vec::new(),
@@ -368,6 +373,10 @@ impl Config {
             None => None,
         };
         let cloud_cli = cloud_cli(&daemon)?;
+        ensure!(
+            !daemon.allow_paid_api_fallback || daemon.cloud.is_some(),
+            "allow_paid_api_fallback needs a [daemon.cloud] API to fall back to"
+        );
         for (name, secs) in [
             ("tick_secs", daemon.tick_secs),
             ("drop_folder_scan_secs", daemon.drop_folder_scan_secs),
@@ -1036,6 +1045,35 @@ api_key = \"x\"",
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn the_paid_api_fallback_is_off_unless_asked_for_and_needs_an_api() {
+        let env = |suffix: &str| (suffix == "CLOUD_API_KEY").then(|| "test-key".to_owned());
+        let cloud = "[daemon.cloud]
+kind = \"anthropic\"
+base_url = \"https://api.example\"
+model = \"m\"
+";
+        let profile = "[[daemon.cloud_cli_profiles]]
+provider = \"claude\"
+";
+        let config =
+            Config::parse(&format!("{cloud}{profile}"), &Overrides::default(), env).expect("valid");
+        assert!(!config.daemon.allow_paid_api_fallback, "off by default");
+        let opted = format!(
+            "[daemon]
+allow_paid_api_fallback = true
+{cloud}{profile}"
+        );
+        let config = Config::parse(&opted, &Overrides::default(), env).expect("valid");
+        assert!(config.daemon.allow_paid_api_fallback);
+        let without_api = format!(
+            "[daemon]
+allow_paid_api_fallback = true
+{profile}"
+        );
+        assert!(Config::parse(&without_api, &Overrides::default(), env).is_err());
     }
 
     #[test]

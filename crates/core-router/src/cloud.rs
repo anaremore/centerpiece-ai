@@ -5,6 +5,7 @@ use crate::config::{validate_cloud_endpoint, CloudProviderConfig, CloudProviderK
 use crate::error::RouterResult;
 use crate::prompt::PreparedRequest;
 use crate::providers::{dispatch_cloud, ProviderStream};
+use crate::subscription_cli::FailoverCloudDispatcher;
 
 /// What the router needs to know about a cloud backend before anything is sent to it.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +37,18 @@ pub trait CloudDispatcher: Send + Sync {
     /// Cheap check that the backend is usable, made before the turn is persisted. Sees no prompt
     /// data, and must not spawn a process or touch the network.
     fn preflight(&self) -> RouterResult<()>;
+
+    /// Like [`Self::preflight`], and may also consult async state such as the monthly budget of a
+    /// paid fallback, for the cost of `request`. Only sizes `request` (token estimate, max
+    /// tokens); sends nothing.
+    async fn check_ready(&self, _request: &PreparedRequest) -> RouterResult<()> {
+        self.preflight()
+    }
+
+    /// The failover dispatcher behind this sink, if it is one: for its cooldowns and health.
+    fn as_failover(&self) -> Option<&FailoverCloudDispatcher> {
+        None
+    }
 
     async fn dispatch(
         &self,

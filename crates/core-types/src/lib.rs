@@ -24,7 +24,7 @@ pub use models::{
 };
 pub use privacy::{
     CloudCleared, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag, ParseDomainTagError,
-    ParseTrustTaintError, PrivacyPolicy, PrivacyPreset, TaintedContext, TrustTaint,
+    ParseTrustTaintError, PrivacyPolicy, PrivacyPreset, StripTools, TaintedContext, TrustTaint,
 };
 pub use profile::{
     extract_profile_candidates, goal_domain, normalize_profile_text, parse_profile_intent,
