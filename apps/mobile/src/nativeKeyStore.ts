@@ -18,8 +18,9 @@ import { isValidRelayUrl } from "../../web/src/relay/relayUrl.ts";
 /**
  * Readable after the first unlock since boot, never leaves this device: iOS
  * `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (excluded from iCloud Keychain and from
- * backups); Android: an `EncryptedSharedPreferences` file under a Keystore master key, excluded from
- * Auto Backup. Background sync can read it without a prompt; the UI is gated by `BiometricGate`.
+ * backups); Android: AES-256-GCM under a non-exportable Android Keystore key, ciphertext in a private
+ * `SharedPreferences` file excluded from backup and device transfer (`native/`). Background sync can
+ * read it without a prompt; the UI is gated by `BiometricGate`.
  */
 export const SECURE_STORAGE_OPTIONS = {
   accessibility: "after_first_unlock_this_device_only",

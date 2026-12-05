@@ -341,3 +341,43 @@ test("voice memos round-trip bit-exact with their upload metadata", async () => 
   assert.equal(got.payload.capturedAt, T0 - 5);
   assert.ok(got.payload.audio.every((b) => b === 0), "the decrypted audio is zeroed after the send");
 });
+
+test("a wipeAll while an entry is being sealed drops it instead of resurrecting it", async () => {
+  const { outbox, storage } = await setup();
+  // Not awaited: the enqueue is suspended in WebCrypto (digest, encrypt) when the wipe runs.
+  const ingest = outbox.enqueueIngestBatch(batch("mid-seal-a"), T0);
+  const memo = outbox.enqueueVoiceMemo(
+    { audio: wav(64), contentType: "audio/wav", source: "user_mic", origin: "mobile_voice_note", capturedAt: T0 },
+    T0,
+  );
+  await outbox.wipeAll();
+  const [a, b] = await Promise.all([ingest, memo]);
+  assert.equal(a.wiped, true);
+  assert.equal(b.wiped, true);
+  assert.equal((await storage.list()).length, 0);
+  assert.equal((await outbox.pending()).length, 0);
+});
+
+test("a wipeRecent covering an entry being sealed drops it; one not covering it keeps it", async () => {
+  const { outbox, storage } = await setup();
+  const covered = outbox.enqueueIngestBatch(batch("mid-seal-b"), T0);
+  await outbox.wipeForgetWindow("15m", T0 + 1000);
+  assert.equal((await covered).wiped, true);
+  assert.equal((await storage.list()).length, 0);
+
+  // A forget whose window starts after this entry was created does not touch it.
+  const later = outbox.enqueueIngestBatch(batch("mid-seal-c"), T0);
+  await outbox.wipeRecent(15 * 60_000, T0 + 20 * 60_000);
+  const kept = await later;
+  assert.equal(kept.wiped, undefined);
+  assert.equal((await storage.list()).length, 1);
+});
+
+test("an enqueue that began before more remembered forgets than are kept is dropped", async () => {
+  const { outbox, storage } = await setup();
+  const pending = outbox.enqueueIngestBatch(batch("mid-seal-d"), T0);
+  // None of these covers the entry, but there are too many to remember: fail safe.
+  for (let i = 0; i < 70; i++) await outbox.wipeRecent(15 * 60_000, T0 + 20 * 60_000);
+  assert.equal((await pending).wiped, true);
+  assert.equal((await storage.list()).length, 0);
+});

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Auto Backup rules for Android 11 and lower (`android:fullBackupContent`).
+  Never backed up:
+  - `device_secure_storage.xml`: the Keystore-encrypted device key (`DeviceSecureStoragePlugin.PREFS_FILE`).
+    Its Keystore key never leaves the device anyway; a restored copy could only fail to decrypt.
+  - `outbox/` files and `outbox.db`: the encrypted offline outbox, wherever the shell stores it.
+  - `app_webview/`: WebView storage (IndexedDB, local storage), where web-side state lives.
+  Keep in step with data_extraction_rules.xml; apps/mobile/src/nativeAudit.test.ts checks both.
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="device_secure_storage.xml" />
+    <exclude domain="file" path="outbox/" />
+    <exclude domain="database" path="outbox.db" />
+    <exclude domain="root" path="app_webview/" />
+</full-backup-content>
