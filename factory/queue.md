@@ -5,29 +5,25 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3.7` Resilient Failover & First-Class Google/Apple Connectors)
+## Active Now (`v0.3.8` Native Google Workspace Sync & Adaptive Reasoning Effort)
 
-### Issue #12c — Live Failover Banner, Pulse/Tray Cloud Quota Strip & Exhaustion Push (`crates/core-api`, `crates/core-heartbeat`, `apps/web`)
+### Issue #13c — Native Google Workspace Pull Sync: Gmail (`historyId`), Calendar v3 (`syncToken`), Tasks v1 & Contacts (`crates/core-connectors`, `crates/core-api`, `crates/daemon`)
 - **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#13b`)
-- **Scope (Visual Spec: `docs/mockups/failover-quota.html`):**
-  - Forward `RoutedStream::switches()` (`StreamChunk::BackendSwitched`) to Chat/QuickChat SSE `event: failover` with a calm inline failover banner + `[Retry <profile>]` button.
-  - Add `cloud_health` to `/api/v1/pulse` and render the calm **Cloud & Local Pool Status** quota strip in Pulse (with live cooldown countdowns and `[Retry now]` calling `POST /api/v1/models/cloud/retry`).
-  - Add optional deduplicated `ntfy` alert (`notify_on_cloud_exhausted`, metadata-only, zero prompt/stderr text) when all configured cloud profiles enter cooldown.
-
-### Issue #13b — Google BYOC OAuth2 Desktop PKCE Engine, Singleflight Refresh & Revocation (`crates/core-connectors`, `crates/core-api`, `apps/web`)
-- **Risk Tier:** **A** (OAuth2 `S256` PKCE/CSRF state, `SecretVaultStore` encryption, concurrency-safe singleflight refresh token rotation, `POST /revoke`, zero-PII audit; merges alone on green `main`)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#12b`, zero file overlap)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#12e`)
 - **Scope:**
-  - `client_secret.json` parser + encrypted vault storage (`connector:google_oauth:<slug>:{client,tokens}`), `S256` PKCE loopback flow (`127.0.0.1` callback) with granular scope selection, per-account `tokio::sync::Mutex` singleflight token refresh, `invalid_grant` (7-day Testing mode) → `reauth_required` status + deduplicated `ProactiveInsight`, and loopback-only disconnect/revoke.
+  - Read-only pull connectors atop `#13b`'s `GoogleTokenProvider`: `GmailApiPoller` (`historyId` + `404` fallback, bounded `8 KiB` plain-text snippet, `SPAM`/`TRASH` skip), multi-calendar `GoogleCalendarPoller` (`singleEvents=true`, `410 Gone` resync), `GoogleTasksPoller` (`updatedMin` + `showDeleted` → `TaskItem`), and `GoogleContactsPoller` (7-day `syncToken` fallback → FTS5 contact `MemoryEntry`), all strictly `UntrustedExternal`, with live hot-spawn on OAuth callback & live `OsTopology` refresh.
+
+### Issue #12e — Adaptive Reasoning Effort Controls (`crates/core-types`, `crates/core-router`, `crates/core-api`, `apps/web`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read; touches `core-router` so reviewer verifies privacy/consent invariants)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#13c`)
+- **Scope:**
+  - Live Ollama `/api/show` capability probing (`1 MiB` body cap: `none` / `toggle` / `levels`), normalized `ReasoningEffort` (`auto | off | low | medium | high`) mapped to Ollama `reasoning_effort`, Claude CLI `--effort`, Codex `-c model_reasoning_effort=...`, and Cloud HTTP APIs (with pre-stream `400` fallback), deterministic headless `Auto` policy (`TurnSurface`, retrieval/tool complexity, quota pressure, `TrustedUser`-only cues, `consent_token` effort binding), and zero-knob UI (hidden for non-thinking models, resets to `Auto` after each send).
 
 ---
 
 ## Up Next
 
-- **Issue #13c (Tier B — Native Google Workspace Pull Sync: Gmail `historyId`, Calendar v3 `syncToken`, Tasks v1 & Contacts):** Read-only pull connectors atop `#13b` normalizing into provider-agnostic `core-store` tables (`UntrustedExternal` isolation on every field).
 - **Issue #13d (Tier B — Google Health API + Photos Picker & Takeout Sidecars):** `GoogleHealthPoller` (`health.googleapis.com` for Pixel Watch / Fitbit), interactive `GooglePhotosPicker`, and Takeout `.json` sidecars in `DropFolderWatcher`.
-- **Issue #12e (Tier B — Adaptive Reasoning Effort Controls):** Live Ollama `/api/show` capability probing (`1 MiB` body cap: `none` / `toggle` / `levels`), normalized `ReasoningEffort` (`auto | off | low | medium | high`) mapped to Ollama `reasoning_effort`, Claude CLI `--effort`, Codex `-c model_reasoning_effort=...`, and Cloud HTTP APIs (with pre-stream `400` fallback), deterministic headless `Auto` policy (`TurnSurface`, retrieval/tool complexity, quota pressure, `TrustedUser`-only cues, `consent_token` effort binding), and zero-knob UI (hidden for non-thinking models, resets to `Auto` after each send).
 - **Issue #11b (Tier B — Live Audio Feedback, Streaming Transcription, Local Spoken TTS & `< 5ms` Barge-In):** Add live RMS/waveform audio feedback + live streaming transcription to QuickChat PTT (removing `"RAM only"` copy, folding `#11a` notes: `bytes = "1.10.1"`, PTT cancel generation counter, `QuickChat` PTT ref, query-string `%2F` path-only check), plus pure-Rust loopback `LocalHttpTtsEngine` (`POST /v1/audio/speech` for `Kokoro-FastAPI`/`speaches`/`Piper`, zero C deps), `SentenceChunker` + `strip_markdown_for_speech`, and sentence-pipelined `rodio` playback with instant barge-in in `apps/desktop-agent`.
 - **Issue #10a (Tier A — `v0.4` Prereq #1: WASM `core-e2ee` Client & Multiplexed Relay Transport):** Minimal `wasm-bindgen` wrapper around `core-e2ee` + `RelayRpcTransport` (`Head|Body|End|Reset`) + `/pair#relay=...` fragment handling in `apps/web` over pluggable `DeviceKeyStore` (WebCrypto `AES-GCM-256` IndexedDB + Capacitor Keychain/Keystore).
 - **Issue #10b (Tier A — `v0.4` Prereq #2: E2EE Companion Ingest, Device Metadata & Role, Panic Forget, Passkeys & Recovery Kit):** `POST /api/v1/companion/ingest`, device rename/platform/`role` (`companion | voice_satellite` seam for future Echo-like satellites), `POST /api/v1/privacy/forget-recent` (`15m`/`1h`), `VaultCipher`-authenticated `pending_approvals.status`, plus `webauthn-rs 0.6` `localhost` Passkeys (Windows Hello/Touch ID/YubiKey), 24-char Argon2id Recovery Kit, and OS Keyring `master.key`.
@@ -73,3 +69,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#12d** | `v0.3.7` | A | `01f2dd9` | Living System Prompts (`ADR-016`): `(DomainTag, TrustTaint)` `Consolidator` + compile-time `TrustedProposalSource`, `MIGRATION_V6` encrypted profile/goals/proposals/revisions with scoped `revision_id` undo, byte-stable Zone-1 OS Self-Awareness, non-widening `<active_goals>` with delimiter sanitization, loopback-only in-flow apply/`[Undo]` & inline `[Yes]`/`[No]` (`107.23 kB` gzip JS) |
 | **#13a** | `v0.3.7` | A | `08dda02` | Vault-backed IMAP & `.ics` onboarding (`netguard.rs` SSRF/DNS-rebinding guard, built-in Gmail/iCloud presets, live `ConnectorSupervisor` hot-spawn/stop + `OsTopology` refresh), SimpleFIN account balance upserts (`source_ref_prefix` SQL lookup), and broad `Finance`/`Health` recent-record retrieval fallback (`108.43 kB` gzip JS) |
 | **#12b** | `v0.3.7` | A | `d682105` | Adaptive Rate-Limit Cooldowns & Cross-Service Failover (`cooldown.rs` zero-echo bounded 8 KiB/40B reset-time parser, encrypted `cloud_cooldowns_v1` persistence, heterogeneous CLI → opt-in budget-gated `without_tools` Paid API → non-locking `Auto` Local GPU fallback, loopback-only `POST /api/v1/models/cloud/retry`) |
+| **#12c** | `v0.3.7` | B | `07c1edb` | Live Failover Banner (`event: failover` SSE in Chat/QuickChat with loopback `[Retry]`), Pulse Cloud & Local Pool Status strip (`cloud_health` on `/api/v1/pulse` with live countdowns), and opt-in deduplicated metadata-only `ntfy` exhaustion push (`110.29 kB` gzip JS) |
+| **#13b** | `v0.3.7` | A | `93d6438` | Google BYOC OAuth2 Desktop PKCE (`S256`, single-use `SHA-256(state)`, endpoint pinning, staged replacement client until consent succeeds, per-account singleflight refresh, `invalid_grant` → `reauth_required` + deduplicated insight, unconditional dual vault wipe + revoke, Setup card; `111.15 kB` gzip JS) |
