@@ -53,7 +53,7 @@ const ABBREVIATIONS: &[&str] = &[
     "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e", "eg", "ie",
     "approx", "inc", "ltd", "co", "corp", "no", "fig", "vol", "ca", "cf", "al", "a.m", "p.m",
     "u.s", "u.k", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov",
-    "dec", "mt", "ft", "est", "dept", "min", "max", "approx",
+    "dec", "mt", "ft", "est", "dept", "min", "max",
 ];
 
 /// Streaming token-to-sentence accumulator for spoken replies.

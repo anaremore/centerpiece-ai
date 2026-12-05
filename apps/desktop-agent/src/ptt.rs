@@ -367,12 +367,19 @@ impl PttRecorder {
             levels,
         };
 
+        // A cancel requested while the microphone is still opening (Escape, hide) must win.
+        let cancel_generation = self.cancels.load(Ordering::Acquire);
         let join = thread::Builder::new()
             .name("ptt-capture".to_owned())
             .spawn(move || body(ctx))
             .map_err(|err| format!("failed to spawn microphone thread: {err}"))?;
 
         match init_rx.recv() {
+            Ok(Ok(())) if self.cancelled_since(cancel_generation) => {
+                stop.store(true, Ordering::Release);
+                let _ = join.join();
+                Err("push-to-talk was cancelled".to_owned())
+            }
             Ok(Ok(())) => {
                 let id = self.started.fetch_add(1, Ordering::AcqRel) + 1;
                 *guard = Some(ActiveCapture {
@@ -781,6 +788,48 @@ mod tests {
         let stopped = recorder.stop().unwrap().expect("newer recording survives");
         assert_eq!(stopped.id, second);
         assert!(!stopped.pcm.is_empty());
+    }
+
+    #[test]
+    fn a_cancel_while_the_microphone_opens_wins() {
+        let recorder = Arc::new(PttRecorder::new());
+        let (opening_tx, opening_rx) = mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+        let released = Arc::new(AtomicBool::new(false));
+        let released_in = Arc::clone(&released);
+        let starter = Arc::clone(&recorder);
+        let start = thread::spawn(move || {
+            starter.start_with(None, move |ctx: CaptureCtx| {
+                // The device is slow to open; Escape is pressed meanwhile.
+                let _ = opening_tx.send(());
+                let _ = proceed_rx.recv();
+                let _ = ctx.init.send(Ok(()));
+                while !ctx.stop.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                released_in.store(true, Ordering::Release);
+                Ok(Zeroizing::new(vec![1_u8; 64]))
+            })
+        });
+        opening_rx.recv().unwrap();
+        // `start_with` holds the state lock while opening, so the blocking half of the cancel
+        // would wait; only the cancel request itself lands now.
+        let _through = recorder.request_cancel();
+        proceed_tx.send(()).unwrap();
+
+        assert!(
+            start.join().unwrap().is_err(),
+            "the start reports the cancel"
+        );
+        assert!(
+            released.load(Ordering::Acquire),
+            "the microphone was released"
+        );
+        assert!(
+            recorder.stop().unwrap().is_none(),
+            "nothing is left recording"
+        );
+        assert!(recorder.snapshot(0).is_none());
     }
 
     #[test]

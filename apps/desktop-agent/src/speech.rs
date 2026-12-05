@@ -37,6 +37,9 @@ pub const MAX_CLIP_WAV_BYTES: usize = 8 * 1024 * 1024;
 const IDLE_RELEASE: Duration = Duration::from_secs(2);
 /// Samples pushed to the ring per step (about 10 ms at 48 kHz).
 const PUSH_BLOCK: usize = 480;
+/// Longest wait for the output callback to drain the ring (it holds about 250 ms of audio). A
+/// stream that does not drain in this time is treated as dead and reopened.
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// One decoded sentence: mono samples at `rate_hz`.
 pub struct SpeechClip {
@@ -258,6 +261,81 @@ struct OutputStream {
     capacity: usize,
     rate_hz: u32,
     ring_generation: Arc<AtomicU64>,
+    /// Cleared by the stream's error callback (device unplugged, driver reset).
+    healthy: Arc<AtomicBool>,
+}
+
+/// Waits until the output callback has emptied the ring. Returns `false` at once if the stream
+/// has failed, after `timeout` if it stopped consuming, or on shutdown: the caller must then drop
+/// the stream instead of waiting forever.
+fn wait_until_drained(
+    producer: &Producer<f32>,
+    capacity: usize,
+    healthy: &AtomicBool,
+    shutdown: &AtomicBool,
+    timeout: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if producer.slots() >= capacity {
+            return true;
+        }
+        if !healthy.load(Ordering::Acquire)
+            || shutdown.load(Ordering::Acquire)
+            || std::time::Instant::now() >= deadline
+        {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// How pushing one clip into the ring ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushOutcome {
+    /// Every sample is in the ring.
+    Done,
+    /// Barge-in or shutdown: the rest of the clip is skipped.
+    Cancelled,
+    /// The stream failed or stopped consuming for `stall_timeout`: reopen the device.
+    Dead,
+}
+
+/// Pushes `samples` into the ring in small blocks, waiting for room, until done, cancelled
+/// (`keep_going` false) or the stream is dead. Never waits longer than `stall_timeout` without
+/// progress.
+fn push_clip(
+    producer: &mut Producer<f32>,
+    samples: &[f32],
+    healthy: &AtomicBool,
+    keep_going: impl Fn() -> bool,
+    stall_timeout: Duration,
+) -> PushOutcome {
+    let mut offset = 0;
+    let mut last_progress = std::time::Instant::now();
+    while offset < samples.len() {
+        if !keep_going() {
+            return PushOutcome::Cancelled;
+        }
+        if !healthy.load(Ordering::Acquire) {
+            return PushOutcome::Dead;
+        }
+        let free = producer.slots();
+        if free == 0 {
+            if last_progress.elapsed() >= stall_timeout {
+                return PushOutcome::Dead;
+            }
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let take = free.min(PUSH_BLOCK).min(samples.len() - offset);
+        if let Ok(chunk) = producer.write_chunk_uninit(take) {
+            // `fill_from_iter` commits exactly the slots it wrote.
+            offset += chunk.fill_from_iter(samples[offset..offset + take].iter().copied());
+            last_progress = std::time::Instant::now();
+        }
+    }
+    PushOutcome::Done
 }
 
 /// Plays queued sentence clips on the default output device.
@@ -345,15 +423,26 @@ fn playback_thread(queue: &SpeechQueue, shutdown: &AtomicBool) {
     let current = queue.generation_handle();
     while !shutdown.load(Ordering::Acquire) {
         let Some((generation, clip)) = queue.next(IDLE_RELEASE) else {
-            // Nothing to say: release the device once the ring has played out.
-            if output
-                .as_ref()
-                .is_some_and(|out| out.producer.slots() == out.capacity)
-            {
-                output = None;
+            // Nothing to say: release the device once the ring has played out, or at once if the
+            // stream failed or stopped consuming.
+            if let Some(out) = output.as_ref() {
+                let _ = wait_until_drained(
+                    &out.producer,
+                    out.capacity,
+                    &out.healthy,
+                    shutdown,
+                    DRAIN_TIMEOUT,
+                );
             }
+            output = None;
             continue;
         };
+        if output
+            .as_ref()
+            .is_some_and(|out| !out.healthy.load(Ordering::Acquire))
+        {
+            output = None;
+        }
         if output.is_none() {
             match open_output(&current) {
                 Ok(opened) => output = Some(opened),
@@ -366,29 +455,32 @@ fn playback_thread(queue: &SpeechQueue, shutdown: &AtomicBool) {
         let Some(out) = output.as_mut() else { continue };
         if out.ring_generation.load(Ordering::Acquire) != generation {
             // Wait until the callback has discarded the previous generation's audio, so it can
-            // never play under the new one.
-            while out.producer.slots() < out.capacity && !shutdown.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(2));
+            // never play under the new one. A stream that cannot drain is replaced.
+            if !wait_until_drained(
+                &out.producer,
+                out.capacity,
+                &out.healthy,
+                shutdown,
+                DRAIN_TIMEOUT,
+            ) {
+                output = None;
+                continue;
             }
             out.ring_generation.store(generation, Ordering::Release);
         }
         let samples = resample_linear(&clip.samples, clip.rate_hz, out.rate_hz);
         drop(clip);
-        let mut offset = 0;
-        while offset < samples.len() {
-            if queue.generation() != generation || shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            let free = out.producer.slots();
-            if free == 0 {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            let take = free.min(PUSH_BLOCK).min(samples.len() - offset);
-            if let Ok(chunk) = out.producer.write_chunk_uninit(take) {
-                // `fill_from_iter` commits exactly the slots it wrote.
-                offset += chunk.fill_from_iter(samples[offset..offset + take].iter().copied());
-            }
+        let keep_going = || queue.generation() == generation && !shutdown.load(Ordering::Acquire);
+        if push_clip(
+            &mut out.producer,
+            &samples,
+            &out.healthy,
+            keep_going,
+            DRAIN_TIMEOUT,
+        ) == PushOutcome::Dead
+        {
+            tracing::warn!("the speaker stopped playing; it will be reopened");
+            output = None;
         }
     }
     drop(output);
@@ -413,7 +505,12 @@ fn open_output(current: &Arc<AtomicU64>) -> Result<OutputStream, String> {
     let ring_generation = Arc::new(AtomicU64::new(current.load(Ordering::Acquire)));
     let ring = Arc::clone(&ring_generation);
     let now = Arc::clone(current);
-    let err_fn = |err: cpal::StreamError| tracing::warn!(error = %err, "speaker stream error");
+    let healthy = Arc::new(AtomicBool::new(true));
+    let health = Arc::clone(&healthy);
+    let err_fn = move |err: cpal::StreamError| {
+        tracing::warn!(error = %err, "speaker stream error");
+        health.store(false, Ordering::Release);
+    };
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
@@ -456,6 +553,7 @@ fn open_output(current: &Arc<AtomicU64>) -> Result<OutputStream, String> {
         capacity,
         rate_hz,
         ring_generation,
+        healthy,
     })
 }
 
@@ -564,6 +662,96 @@ mod tests {
         assert!(queue.enqueue(next, clip(10)));
         let (got, _) = queue.next(Duration::from_millis(1)).expect("clip");
         assert_eq!(got, next);
+    }
+
+    #[test]
+    fn a_dead_output_stream_never_hangs_drain_or_push() {
+        // A stream whose callback stopped running: nobody consumes the ring.
+        let (mut producer, _consumer) = RingBuffer::<f32>::new(64);
+        producer.push(0.5).unwrap();
+        let healthy = AtomicBool::new(true);
+        let shutdown = AtomicBool::new(false);
+
+        let started = Instant::now();
+        assert!(!wait_until_drained(
+            &producer,
+            64,
+            &healthy,
+            &shutdown,
+            Duration::from_millis(50)
+        ));
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(50) && took < Duration::from_secs(2),
+            "{took:?}"
+        );
+
+        // Filling a ring nobody drains ends as Dead after the stall timeout, not a spin.
+        let started = Instant::now();
+        let outcome = push_clip(
+            &mut producer,
+            &[0.1; 1_000],
+            &healthy,
+            || true,
+            Duration::from_millis(50),
+        );
+        assert_eq!(outcome, PushOutcome::Dead);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // An errored stream (error callback ran) is given up on at once.
+        healthy.store(false, Ordering::Release);
+        let started = Instant::now();
+        assert!(!wait_until_drained(
+            &producer,
+            64,
+            &healthy,
+            &shutdown,
+            Duration::from_secs(30)
+        ));
+        assert_eq!(
+            push_clip(
+                &mut producer,
+                &[0.1],
+                &healthy,
+                || true,
+                Duration::from_secs(30)
+            ),
+            PushOutcome::Dead
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn push_clip_completes_into_a_consumed_ring_and_stops_on_barge_in() {
+        let (mut producer, mut consumer) = RingBuffer::<f32>::new(64);
+        let healthy = AtomicBool::new(true);
+        let reader = thread::spawn(move || {
+            let mut got = 0;
+            while got < 500 {
+                if consumer.pop().is_ok() {
+                    got += 1;
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            got
+        });
+        assert_eq!(
+            push_clip(&mut producer, &[0.2; 500], &healthy, || true, DRAIN_TIMEOUT),
+            PushOutcome::Done
+        );
+        assert_eq!(reader.join().unwrap(), 500);
+        assert!(wait_until_drained(
+            &producer,
+            64,
+            &healthy,
+            &AtomicBool::new(false),
+            DRAIN_TIMEOUT
+        ));
+        assert_eq!(
+            push_clip(&mut producer, &[0.2; 10], &healthy, || false, DRAIN_TIMEOUT),
+            PushOutcome::Cancelled
+        );
     }
 
     #[test]
