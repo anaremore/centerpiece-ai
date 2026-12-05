@@ -524,8 +524,12 @@ pub fn tts_stop(state: State<'_, AgentState>) -> Result<(), String> {
 
 /// The Quick Chat shortcut, whether it is registered, and why not.
 #[tauri::command]
-pub fn get_quick_chat_shortcut(state: State<'_, ShortcutState>) -> Result<ShortcutStatus, String> {
-    state.status()
+pub async fn get_quick_chat_shortcut(app: AppHandle) -> Result<ShortcutStatus, String> {
+    // Runs off the main thread so it can never deadlock with `set_quick_chat_shortcut`, which holds
+    // `ShortcutState.inner` while hotkey registration dispatches back to the main thread.
+    tauri::async_runtime::spawn_blocking(move || app.state::<ShortcutState>().status())
+        .await
+        .map_err(|_| "shortcut task panicked".to_owned())?
 }
 
 /// Changes the Quick Chat shortcut live. On any failure the previous shortcut stays active.
