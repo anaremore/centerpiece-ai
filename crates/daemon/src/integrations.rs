@@ -19,7 +19,7 @@ use core_mcp::{
     CloudBackedStdio, EffectClass, HttpServerConfig, HttpTransport, McpHost, McpResult,
     McpServerConfig, McpServerLocality, StdioServerConfig, StdioTransport, ToolRegistry,
 };
-use core_types::{DomainTag, TrustTaint};
+use core_types::{DomainTag, OsTopology, TrustTaint};
 use serde::Deserialize;
 
 use crate::secrets::read_secret;
@@ -491,6 +491,41 @@ fn mcp_server(
     };
     registry.register_server(config.clone(), locality)?;
     Ok(McpServer { config, transport })
+}
+
+impl Integrations {
+    /// Coarse facts for the Zone 1 system prompt (Issue #12d): the domains that active pull
+    /// connectors and drop folders feed, and the domains MCP tool servers serve. No names, hosts,
+    /// paths or counts.
+    pub fn topology(&self) -> OsTopology {
+        let mut topology = OsTopology {
+            // The daemon always runs the scheduler loop.
+            scheduler: true,
+            ..OsTopology::default()
+        };
+        let connectors = &mut topology.connector_domains;
+        if !self.caldav.is_empty() {
+            connectors.insert(DomainTag::Calendar);
+        }
+        if !self.simplefin.is_empty() {
+            connectors.insert(DomainTag::Finance);
+        }
+        if !self.jmap.is_empty() || !self.imap.is_empty() {
+            connectors.insert(DomainTag::Email);
+        }
+        connectors.extend(
+            self.drop_folders
+                .iter()
+                .filter(|folder| folder.source.enabled)
+                .map(|folder| folder.source.domain),
+        );
+        topology.mcp_tool_domains = self
+            .mcp_servers
+            .iter()
+            .map(|server| server.config.domain)
+            .collect();
+        topology
+    }
 }
 
 impl McpServer {

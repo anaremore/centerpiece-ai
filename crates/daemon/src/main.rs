@@ -460,6 +460,8 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     integrations
         .simplefin
         .extend(vault_simplefin_sources(&store, &integrations.slugs).await?);
+    // Zone 1 knows what the OS is connected to, coarsely (Issue #12d).
+    router.set_os_topology(integrations.topology());
     for source in integrations.webhooks {
         webhooks.register_source(source)?;
     }

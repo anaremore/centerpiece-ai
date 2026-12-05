@@ -28,8 +28,9 @@ pub use local_models::{
     verify_local_model, LocalModelInfo, LOCAL_MODELS_TIMEOUT, MAX_LOCAL_MODELS_BODY_BYTES,
 };
 pub use prompt::{
-    build_three_zone_prompt, default_static_system_prompt, sanitize_context_data,
-    sanitize_user_message, BuildPromptParams, PreparedRequest, PromptMessage, RetrievedContext,
+    build_three_zone_prompt, compile_zone1, default_static_system_prompt, render_active_goals,
+    sanitize_context_data, sanitize_user_message, select_goals_for_turn, ActiveGoal,
+    BuildPromptParams, PreparedRequest, PromptMessage, RetrievedContext,
     MAX_LOCAL_TOOLS, TRAILING_GUARDRAIL_INSTRUCTION,
 };
 pub use providers::{
@@ -37,8 +38,8 @@ pub use providers::{
     ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics, MAX_SSE_LINE_BYTES,
 };
 pub use router::{
-    Clock, CompletedTurn, LocalModelsReport, ModelRouter, RouteRequest, RoutedStream,
-    RoutingDecision, SelectedBackend, SystemClock,
+    Clock, CompletedTurn, LocalModelsReport, ModelRouter, PromptPreview, RouteRequest,
+    RoutedStream, RoutingDecision, SelectedBackend, SystemClock, Zone3Preview,
 };
 pub use subscription_cli::{
     FailoverCloudDispatcher, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,

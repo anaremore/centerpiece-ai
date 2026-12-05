@@ -5,6 +5,7 @@ pub mod classify;
 pub mod config;
 pub mod models;
 pub mod privacy;
+pub mod profile;
 pub mod scrub;
 
 pub use brand::{
@@ -24,5 +25,15 @@ pub use models::{
 pub use privacy::{
     CloudCleared, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag, ParseDomainTagError,
     ParseTrustTaintError, PrivacyPolicy, PrivacyPreset, TaintedContext, TrustTaint,
+};
+pub use profile::{
+    extract_profile_candidates, goal_domain, normalize_profile_text, parse_profile_intent,
+    preset_label, proposal_ttl, validate_goal_text, validate_style_text, OsTopology,
+    ParseProfileEnumError, ProfileChangeKind, ProfileIntent, ProfileProposal, ProfileRevision,
+    ProposalDecision, ProposalDraft, ProposalKind, ProposalOrigin, ProposalStatus,
+    TrustedProposalSource, UserGoal, UserProfile, MAX_ACTIVE_GOALS, MAX_GOAL_CHARS,
+    MAX_INTENT_MESSAGE_CHARS, MAX_PENDING_PROPOSALS, MAX_PROFILE_REVISIONS, MAX_STORED_GOALS,
+    MAX_STYLE_DIRECTIVES, MAX_STYLE_DIRECTIVE_CHARS, PROPOSAL_TTL_DAYS, ZONE1_MAX_CHARS,
+    ZONE3_GOALS_MAX_CHARS,
 };
 pub use scrub::{scrub_hard_pii, HardPiiScrub, RedactionKind, ScrubResult};

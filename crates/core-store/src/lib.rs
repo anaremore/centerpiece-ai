@@ -1,5 +1,6 @@
 pub mod crypto;
 pub mod error;
+mod profile;
 pub mod salient;
 pub mod schema;
 pub mod sqlite;
@@ -12,7 +13,7 @@ pub use sqlite::SqliteStore;
 pub use traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
-    MemoryFilter, MemorySearchHit, MemoryStore, RawCaptureFilter, RawCaptureStore,
+    GoalFilter, MemoryFilter, MemorySearchHit, MemoryStore, ProfileStore, ProposalOutcome, RawCaptureFilter, RawCaptureStore,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
     TaskStore, ThreadStore, TimeSeriesStore,
 };

@@ -143,6 +143,7 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
         <MetricCard label="Memories" value={count(memories.data)} onOpen={() => open("memory")} />
       </div>
       <PendingApprovals />
+      <ProfileSection />
       <Section title="Insights">
         <Timeline
           label="Insights"
@@ -175,6 +176,84 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
       <SchedulesSection />
       <ConnectedToolsSection />
     </>
+  );
+}
+
+/**
+ * A calm mirror of what the assistant remembers about you (Living System Prompts). Everything here
+ * can also be done in the conversation; there is nothing to fill in. Hidden where the profile
+ * cannot be read (paired devices).
+ */
+function ProfileSection() {
+  const profile = useResource(api.profile);
+  const action = useAction();
+  const data = profile.data;
+  if (!data) return null;
+  const empty = data.proposals.length === 0 && data.goals.length === 0 && data.style.length === 0;
+
+  function act(change: () => Promise<unknown>) {
+    void action.run(async () => {
+      try {
+        await change();
+      } finally {
+        await profile.reload();
+      }
+    });
+  }
+
+  return (
+    <Section
+      title="What I remember"
+      description={
+        empty
+          ? 'Say "Remember my goal: …" or "Keep answers brief" in a chat.'
+          : "Goals shape answers only in chats about the same topic."
+      }
+      actions={
+        data.can_undo && (
+          <Button look="ghost" disabled={action.busy} onClick={() => act(api.undoProfile)}>
+            Undo last change
+          </Button>
+        )
+      }
+    >
+      <ErrorNote>{action.error}</ErrorNote>
+      {data.proposals.map((proposal) => (
+        <div key={proposal.id} className="flex flex-wrap items-center gap-2">
+          <Badge tone="ask">Suggested</Badge>
+          {proposal.kind === "goal" ? <DomainBadge domain={proposal.domain} /> : <Badge>Style</Badge>}
+          <span className="min-w-0 flex-1">{proposal.text}</span>
+          <Button
+            look="ghost"
+            disabled={action.busy}
+            onClick={() => act(() => api.decideProposal(proposal.id, "approve"))}
+          >
+            <Check aria-hidden className="size-3.5" />
+            Approve
+          </Button>
+          <Button
+            look="ghost"
+            disabled={action.busy}
+            onClick={() => act(() => api.decideProposal(proposal.id, "dismiss"))}
+          >
+            <X aria-hidden className="size-3.5" />
+            Dismiss
+          </Button>
+        </div>
+      ))}
+      {data.goals.map((goal) => (
+        <div key={goal.id} className="flex flex-wrap items-center gap-2">
+          <DomainBadge domain={goal.domain} />
+          <span className="min-w-0 flex-1">{goal.text}</span>
+          <Button look="ghost" disabled={action.busy} onClick={() => act(() => api.archiveGoal(goal.id))}>
+            Archive
+          </Button>
+        </div>
+      ))}
+      {data.style.length > 0 && (
+        <p className="text-muted">Style: {data.style.join(" · ")}</p>
+      )}
+    </Section>
   );
 }
 

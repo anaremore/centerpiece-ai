@@ -5,9 +5,13 @@ use chrono::{DateTime, Utc};
 use core_router::{
     Clock, LocalPriority, ModelRouter, RetrievedContext, RouteRequest, RouteTarget, SystemClock,
 };
-use core_store::{MemoryStore, RawCaptureFilter, RawCaptureStore, TaskStore, ThreadStore};
+use core_store::{
+    AuditStore, MemoryStore, ProfileStore, RawCaptureFilter, RawCaptureStore, TaskStore,
+    ThreadStore,
+};
 use core_types::{
-    ChatThread, DomainTag, MemoryEntry, RawCapture, TaskItem, TaskStatus, TrustTaint,
+    extract_profile_candidates, AuditEvent, ChatThread, DomainTag, MemoryEntry, RawCapture,
+    TaskItem, TaskStatus, TrustTaint, TrustedProposalSource, SLUG,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -99,6 +103,8 @@ pub struct ConsolidationReport {
     pub tasks_created: Vec<Uuid>,
     pub skipped_untrusted_tasks: usize,
     pub llm_triage_used: usize,
+    /// Profile proposals (Issue #12d) created from `TrustedUser` batches only.
+    pub proposals_created: Vec<Uuid>,
 }
 
 /// Optional local-only LLM triage handle (always called with `ForceLocal` + `Background`).
@@ -107,15 +113,23 @@ struct LocalLlmTriage {
     threads: Arc<dyn ThreadStore>,
 }
 
+/// Where background-inferred profile proposals go (Issue #12d), and where they are audited.
+struct ProfileSink {
+    profile: Arc<dyn ProfileStore>,
+    audit: Arc<dyn AuditStore>,
+}
+
 /// Stage-3 local-only memory consolidator (`raw_captures` -> `memories` + `tasks`).
 ///
 /// Enforces:
 /// 1. Purges expired captures first via `RawCaptureStore::purge_expired_raw_captures(now)`.
-/// 2. Groups unconsolidated captures by `DomainTag` and runs deterministic extraction
+/// 2. Groups unconsolidated captures by `(DomainTag, TrustTaint)` and runs deterministic extraction
 ///    with optional local-only `ModelRouter` triage (`RouteTarget::ForceLocal`, `LocalPriority::Background`).
-/// 3. Monotonic `TrustTaint::UntrustedExternal` propagation: if ANY capture in a domain
-///    batch is `UntrustedExternal`, the derived `MemoryEntry` is tagged `UntrustedExternal`,
-///    and untrusted captures NEVER auto-create `TrustedUser` tasks.
+/// 3. Trust partitioning (Issue #12d): an `UntrustedExternal` capture never shares a batch with
+///    `TrustedUser` ones, so it can neither taint nor ride along with trusted material. Each
+///    batch's trust is still the monotonic join of its captures, untrusted captures NEVER
+///    auto-create `TrustedUser` tasks, and only a `TrustedUser` batch can mint the
+///    `TrustedProposalSource` needed to propose profile goals or style.
 /// 4. Marks processed captures consolidated via `RawCaptureStore::mark_consolidated`.
 pub struct Consolidator {
     config: ConsolidatorConfig,
@@ -123,6 +137,7 @@ pub struct Consolidator {
     memories: Arc<dyn MemoryStore>,
     tasks: Arc<dyn TaskStore>,
     llm_triage: Option<LocalLlmTriage>,
+    profile: Option<ProfileSink>,
     clock: Arc<dyn Clock>,
 }
 
@@ -142,8 +157,21 @@ impl Consolidator {
             memories,
             tasks,
             llm_triage: None,
+            profile: None,
             clock,
         }
+    }
+
+    /// Proposes profile goals and style from `TrustedUser` batches into `profile`, with
+    /// metadata-only audit events in `audit`, and expires ignored proposals on every pass.
+    #[must_use]
+    pub fn with_profile_store(
+        mut self,
+        profile: Arc<dyn ProfileStore>,
+        audit: Arc<dyn AuditStore>,
+    ) -> Self {
+        self.profile = Some(ProfileSink { profile, audit });
+        self
     }
 
     /// Convenience constructor wiring a combined store (such as `SqliteStore`) with `SystemClock`.
@@ -200,6 +228,10 @@ impl Consolidator {
             })
             .await?;
 
+        if let Some(sink) = &self.profile {
+            sink.profile.expire_profile_proposals(now).await?;
+        }
+
         if captures.is_empty() {
             return Ok(ConsolidationReport {
                 run_at: now,
@@ -210,13 +242,15 @@ impl Consolidator {
                 tasks_created: Vec::new(),
                 skipped_untrusted_tasks: 0,
                 llm_triage_used: 0,
+                proposals_created: Vec::new(),
             });
         }
 
-        // 3. Group captures deterministically by DomainTag.
-        let mut grouped: BTreeMap<DomainTag, Vec<RawCapture>> = BTreeMap::new();
+        // 3. Group captures deterministically by (DomainTag, TrustTaint): untrusted material never
+        //    shares a batch with the user's own.
+        let mut grouped: BTreeMap<(DomainTag, TrustTaint), Vec<RawCapture>> = BTreeMap::new();
         for cap in captures {
-            grouped.entry(cap.domain).or_default().push(cap);
+            grouped.entry((cap.domain, cap.trust)).or_default().push(cap);
         }
 
         let mut captures_processed = 0_usize;
@@ -225,10 +259,11 @@ impl Consolidator {
         let mut tasks_created = Vec::new();
         let mut skipped_untrusted_tasks = 0_usize;
         let mut llm_triage_used = 0_usize;
+        let mut proposals_created = Vec::new();
 
-        for (domain, group) in grouped {
-            // Monotonic trust join: if ANY capture in the batch is UntrustedExternal,
-            // the entire derived MemoryEntry is tagged UntrustedExternal.
+        for ((domain, _), group) in grouped {
+            // Monotonic trust join (all captures share one trust after partitioning; the join
+            // stays as defense in depth).
             let batch_trust = group
                 .iter()
                 .fold(TrustTaint::TrustedUser, |acc, cap| acc.combine(cap.trust));
@@ -331,6 +366,14 @@ impl Consolidator {
                 }
             }
 
+            // Profile proposals: only a batch that can mint the witness gets here.
+            if let Some(sink) = &self.profile {
+                if let Some(source) = TrustedProposalSource::from_trusted_batch(batch_trust, &group)
+                {
+                    proposals_created.extend(propose(sink, &source, &group, now).await?);
+                }
+            }
+
             // 4. Mark all processed captures in this batch as consolidated.
             let ids: Vec<Uuid> = group.iter().map(|c| c.id).collect();
             captures_processed += ids.len();
@@ -346,6 +389,7 @@ impl Consolidator {
             tasks_created,
             skipped_untrusted_tasks,
             llm_triage_used,
+            proposals_created,
         })
     }
 
@@ -402,6 +446,47 @@ impl Consolidator {
             Some(trimmed.to_owned())
         }
     }
+}
+
+/// Creates the proposals found in a trusted batch and audits each one, metadata only.
+async fn propose(
+    sink: &ProfileSink,
+    source: &TrustedProposalSource,
+    group: &[RawCapture],
+    now: DateTime<Utc>,
+) -> HeartbeatResult<Vec<Uuid>> {
+    let mut created = Vec::new();
+    for cap in group {
+        for draft in extract_profile_candidates(&cap.content) {
+            let Some(proposal) = sink
+                .profile
+                .create_profile_proposal(source, &draft, now)
+                .await?
+            else {
+                continue;
+            };
+            let detail = serde_json::json!({
+                "proposal_id": proposal.id,
+                "kind": proposal.kind.as_str(),
+                "origin": proposal.origin.as_str(),
+                "capture_id": cap.id,
+            });
+            sink.audit
+                .append_audit_event(&AuditEvent {
+                    id: Uuid::new_v4(),
+                    event_type: "profile_proposal".to_owned(),
+                    actor: format!("{SLUG}-consolidator"),
+                    domains: std::collections::BTreeSet::from([proposal.domain]),
+                    trust: TrustTaint::TrustedUser,
+                    outcome: "proposed".to_owned(),
+                    detail_json: detail.to_string(),
+                    created_at: now,
+                })
+                .await?;
+            created.push(proposal.id);
+        }
+    }
+    Ok(created)
 }
 
 fn build_deterministic_summary(domain: DomainTag, group: &[RawCapture]) -> String {

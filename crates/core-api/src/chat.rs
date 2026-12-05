@@ -30,8 +30,10 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
+    auth::Actor,
     consent::{Asked, Claim},
     error::{ApiError, ApiJson},
+    profile::{apply_chat_intent, RevisionView},
     tools, AppState,
 };
 
@@ -107,7 +109,8 @@ pub fn turn_domains(message: &str, chosen: Option<&BTreeSet<DomainTag>>) -> BTre
     }
 }
 
-/// Streams one turn as server-sent events: `start`, any number of `reasoning` (a thinking model's
+/// Streams one turn as server-sent events: an optional `profile_updated` (a loopback profile
+/// instruction was applied), `start`, any number of `reasoning` (a thinking model's
 /// progress, never stored) and `delta`, then `done`. An `error` can
 /// end the stream at any point. A lone `consent_required` means that nothing was sent or stored yet.
 ///
@@ -115,6 +118,7 @@ pub fn turn_domains(message: &str, chosen: Option<&BTreeSet<DomainTag>>) -> BTre
 /// a second `start` before the local model answers with what the other calls returned.
 pub async fn chat(
     State(state): State<AppState>,
+    actor: Actor,
     ApiJson(body): ApiJson<ChatRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     if body.message.trim().is_empty() {
@@ -168,6 +172,14 @@ pub async fn chat(
         None => build_request(&state, &body).await?,
     };
 
+    // An explicit profile instruction typed on this machine ("Remember my goal: ...") is applied
+    // before the turn, once: a consent retry of the same message is not read again (Issue #12d).
+    let profile_update = if body.consent_token.is_none() {
+        apply_chat_intent(&state, actor, &body.message).await
+    } else {
+        None
+    };
+
     state.touch();
     // The turn runs in its own task: a client that hangs up must not interrupt the bookkeeping
     // between sending a message and recording what the thread has touched.
@@ -176,7 +188,14 @@ pub async fn chat(
         use_memory: body.use_memory,
         domain_override: body.domains.clone(),
     };
-    tokio::spawn(run_turn(state, request, asked, thread_updated_at, events));
+    tokio::spawn(run_turn(
+        state,
+        request,
+        asked,
+        thread_updated_at,
+        profile_update,
+        events,
+    ));
     let stream = ReceiverStream::new(receiver).map(Ok::<_, Infallible>);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
@@ -481,8 +500,13 @@ async fn run_turn(
     request: RouteRequest,
     asked: Asked,
     thread_updated_at: DateTime<Utc>,
+    profile_update: Option<RevisionView>,
     events: mpsc::Sender<Event>,
 ) {
+    // A quiet inline confirmation with `[Undo]`, before the answer starts.
+    if let Some(update) = profile_update {
+        let _ = events.send(event("profile_updated", update)).await;
+    }
     let retrieved = request.retrieved_memories.len();
     let last = match state.router.route_stream(request.clone()).await {
         Ok(stream) => match relay(stream, &events, retrieved).await {

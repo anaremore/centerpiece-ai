@@ -190,7 +190,7 @@ impl SqliteStore {
         .await
     }
 
-    async fn with_writer<F, T>(&self, f: F) -> StoreResult<T>
+    pub(crate) async fn with_writer<F, T>(&self, f: F) -> StoreResult<T>
     where
         F: FnOnce(&mut Connection, &VaultCipher) -> StoreResult<T> + Send + 'static,
         T: Send + 'static,
@@ -204,7 +204,7 @@ impl SqliteStore {
         .await?
     }
 
-    async fn with_reader<F, T>(&self, f: F) -> StoreResult<T>
+    pub(crate) async fn with_reader<F, T>(&self, f: F) -> StoreResult<T>
     where
         F: FnOnce(&Connection, &VaultCipher) -> StoreResult<T> + Send + 'static,
         T: Send + 'static,
@@ -238,22 +238,22 @@ fn escape_like(input: &str) -> String {
     out
 }
 
-fn fmt_ts(ts: DateTime<Utc>) -> String {
+pub(crate) fn fmt_ts(ts: DateTime<Utc>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
-fn parse_ts(s: &str) -> StoreResult<DateTime<Utc>> {
+pub(crate) fn parse_ts(s: &str) -> StoreResult<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|err| StoreError::InvalidData(format!("invalid RFC3339 timestamp '{s}': {err}")))
 }
 
-fn parse_uuid(s: &str) -> StoreResult<Uuid> {
+pub(crate) fn parse_uuid(s: &str) -> StoreResult<Uuid> {
     Uuid::parse_str(s)
         .map_err(|err| StoreError::InvalidData(format!("invalid UUID '{s}': {err}")))
 }
 
-fn parse_domain(s: &str) -> StoreResult<DomainTag> {
+pub(crate) fn parse_domain(s: &str) -> StoreResult<DomainTag> {
     DomainTag::from_str(s).map_err(|err| StoreError::InvalidData(err.to_string()))
 }
 

@@ -282,7 +282,12 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 37] = [
+const PRIVATE_ROUTES: [(Method, &str); 42] = [
+    (Method::GET, "/api/v1/profile"),
+    (Method::GET, "/api/v1/profile/prompt-preview"),
+    (Method::POST, "/api/v1/profile/undo"),
+    (Method::POST, "/api/v1/profile/goals/x/archive"),
+    (Method::POST, "/api/v1/profile/proposals/x/decide"),
     (Method::GET, "/api/v1/pulse"),
     (Method::GET, "/api/v1/models/local"),
     (Method::GET, "/api/v1/threads"),
@@ -1761,4 +1766,105 @@ async fn a_failing_stt_server_stores_nothing_and_leaks_nothing() {
     assert!(events
         .iter()
         .all(|event| !event.detail_json.contains("9921")));
+}
+
+/// Issue #12d: an explicit instruction typed in a loopback chat is applied at once, confirmed
+/// inline with `profile_updated` (before the answer), audited without its text, and `Undo that`
+/// rolls it back. The style then rides in Zone 1 of the next turn.
+#[tokio::test]
+async fn loopback_chat_instructions_update_the_profile_with_inline_undo() {
+    let daemon = Daemon::start().await;
+    let thread = daemon.new_thread().await;
+    let say = |message: &str| json!({ "thread_id": thread, "message": message, "target": "force_local" });
+
+    let events = daemon
+        .chat(&say("Remember my goal: keep dining out under $400/mo"))
+        .await;
+    assert_eq!(names(&events)[0], "profile_updated");
+    let update = &events[0].1;
+    assert_eq!(update["kind"], "goal_added");
+    assert_eq!(update["domain"], "finance");
+    assert_eq!(update["undone"], false);
+    assert!(update["summary"].as_str().unwrap().contains("dining out"));
+    assert_eq!(text(&events), "local answer");
+
+    let profile = daemon.get("/api/v1/profile").await;
+    assert_eq!(profile["goals"].as_array().unwrap().len(), 1);
+    assert_eq!(profile["can_undo"], true);
+
+    // A consent retry or any later message is not read as the instruction again.
+    let audit = daemon
+        .store
+        .query_audit_events(&AuditFilter {
+            event_type: Some("profile_updated".to_owned()),
+            ..AuditFilter::default()
+        })
+        .await
+        .expect("audit");
+    assert_eq!(audit.len(), 1);
+    assert!(!audit[0].detail_json.contains("dining"));
+    assert_eq!(audit[0].actor, "local-user");
+
+    let events = daemon.chat(&say("Undo that")).await;
+    assert_eq!(names(&events)[0], "profile_updated");
+    assert_eq!(events[0].1["undone"], true);
+    let profile = daemon.get("/api/v1/profile").await;
+    assert!(profile["goals"].as_array().unwrap().is_empty());
+    assert_eq!(profile["can_undo"], false);
+
+    let events = daemon.chat(&say("Keep QuickChat answers brief")).await;
+    assert_eq!(events[0].1["kind"], "style_added");
+    daemon.chat(&say("What's a good name for a cat")).await;
+    let sent = daemon.local.last_body.lock().expect("lock").clone();
+    assert!(sent.contains("Keep QuickChat answers brief"));
+    let preview = daemon.get("/api/v1/profile/prompt-preview").await;
+    assert!(preview["zone1"].as_str().unwrap().contains("Keep QuickChat answers brief"));
+
+    // The 1-tap undo endpoint works the same way.
+    let undone = daemon.post("/api/v1/profile/undo", json!({})).await;
+    assert_eq!(undone["undone"]["kind"], "style_added");
+    assert_eq!(undone["can_undo"], false);
+    let again = daemon.post("/api/v1/profile/undo", json!({})).await;
+    assert!(again["undone"].is_null());
+}
+
+/// Issue #12d: proposals are decided with one tap; a decided proposal cannot be decided again.
+#[tokio::test]
+async fn proposals_are_approved_or_dismissed_once() {
+    use core_store::ProfileStore;
+    use core_types::{ProposalDraft, ProposalKind, TrustTaint, TrustedProposalSource};
+
+    let daemon = Daemon::start().await;
+    let witness = TrustedProposalSource::from_loopback_chat(TrustTaint::TrustedUser).unwrap();
+    let draft = ProposalDraft {
+        kind: ProposalKind::Goal,
+        domain: DomainTag::Health,
+        text: "walk 8000 steps a day".to_owned(),
+    };
+    let proposal = daemon
+        .store
+        .create_profile_proposal(&witness, &draft, chrono::Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let profile = daemon.get("/api/v1/profile").await;
+    assert_eq!(profile["proposals"][0]["text"], "walk 8000 steps a day");
+
+    let path = format!("/api/v1/profile/proposals/{}/decide", proposal.id);
+    let decided = daemon.post(&path, json!({ "decision": "approve" })).await;
+    assert_eq!(decided["status"], "approved");
+    assert_eq!(decided["revision"]["kind"], "goal_added");
+    let profile = daemon.get("/api/v1/profile").await;
+    assert!(profile["proposals"].as_array().unwrap().is_empty());
+    let goal_id = profile["goals"][0]["id"].as_str().unwrap().to_owned();
+
+    let response = send(daemon.request(Method::POST, &path).json(&json!({ "decision": "dismiss" }))).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let archived = daemon
+        .post(&format!("/api/v1/profile/goals/{goal_id}/archive"), json!({}))
+        .await;
+    assert_eq!(archived["kind"], "goal_archived");
+    let profile = daemon.get("/api/v1/profile").await;
+    assert!(profile["goals"].as_array().unwrap().is_empty());
 }
