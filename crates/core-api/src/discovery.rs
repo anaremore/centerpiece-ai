@@ -349,6 +349,10 @@ const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
 /// Model ids looked at per server, at most.
 const MAX_PROBE_MODELS: usize = 256;
 
+/// `whisper.cpp`'s server: the only speech server that answers nothing but `/health`, so the only
+/// candidate a bare healthy `/health` is enough for.
+pub const WHISPER_CPP: &str = "whisper.cpp";
+
 /// A loopback server that may be an OpenAI-compatible speech server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceCandidate {
@@ -382,8 +386,8 @@ impl VoiceCandidates {
         Self {
             stt: vec![
                 VoiceCandidate::new("http://127.0.0.1:8000", "speaches"),
-                VoiceCandidate::new("http://127.0.0.1:8080", "whisper.cpp"),
-                VoiceCandidate::new("http://127.0.0.1:8178", "whisper.cpp"),
+                VoiceCandidate::new("http://127.0.0.1:8080", WHISPER_CPP),
+                VoiceCandidate::new("http://127.0.0.1:8178", WHISPER_CPP),
             ],
             tts: vec![
                 VoiceCandidate::new("http://127.0.0.1:8880", "Kokoro-FastAPI"),
@@ -528,10 +532,12 @@ async fn detect_voice_with(
     let pick = |list: &[VoiceCandidate], role: VoiceRole| {
         list.iter().find_map(|candidate| {
             let index = urls.iter().position(|url| *url == candidate.base_url)?;
-            prints[index].serves(role).then(|| DetectedVoiceServer {
-                base_url: candidate.base_url.clone(),
-                server: candidate.server,
-            })
+            prints[index]
+                .serves(role, candidate.server == WHISPER_CPP)
+                .then(|| DetectedVoiceServer {
+                    base_url: candidate.base_url.clone(),
+                    server: candidate.server,
+                })
         })
     };
     DetectedVoice {
@@ -557,6 +563,7 @@ fn is_loopback_http(base_url: &str) -> bool {
         && url.password().is_none()
         && matches!(url.path(), "" | "/")
         && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,7 +587,10 @@ struct Fingerprint {
 }
 
 impl Fingerprint {
-    fn serves(&self, role: VoiceRole) -> bool {
+    /// `health_only`: a bare healthy `/health` is enough for speech-to-text, which is true only of
+    /// `whisper.cpp`. Any web app answers `{"status":"ok"}` there; `speaches` and
+    /// `Kokoro-FastAPI` always list their models or voices, so they must.
+    fn serves(&self, role: VoiceRole, health_only: bool) -> bool {
         if self.llm_props {
             return false;
         }
@@ -592,8 +602,10 @@ impl Fingerprint {
             return false;
         }
         match role {
-            VoiceRole::Stt => stt || (ids.is_empty() && !self.voices && self.health_ok),
-            VoiceRole::Tts => tts || self.voices || (ids.is_empty() && self.health_ok),
+            VoiceRole::Stt => {
+                stt || (health_only && ids.is_empty() && !self.voices && self.health_ok)
+            }
+            VoiceRole::Tts => tts || self.voices,
         }
     }
 }
@@ -723,10 +735,10 @@ async fn probe_get(client: &reqwest::Client, url: String) -> Option<ProbeAnswer>
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
-        body.extend_from_slice(&chunk);
-        if body.len() > MAX_PROBE_BODY_BYTES {
+        if body.len().saturating_add(chunk.len()) > MAX_PROBE_BODY_BYTES {
             return None;
         }
+        body.extend_from_slice(&chunk);
     }
     Some(ProbeAnswer { json, body })
 }

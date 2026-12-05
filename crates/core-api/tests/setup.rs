@@ -20,11 +20,13 @@ use axum::{
 };
 use base64ct::{Base64, Encoding};
 use core_api::{
-    connector_vault_key, load_vault_settings, simplefin_vault_key, AccessPolicy, AppState,
-    ClaimError, ConfiguredConnector, ConnectorKind, ConnectorTestError, ConnectorTester,
+    connector_vault_key, load_vault_settings, simplefin_vault_key, AccessPolicy, ActiveVoice,
+    AppState, AudioMemoService, ClaimError, ConfiguredConnector, ConnectorKind, ConnectorTestError, ConnectorTester,
     DeviceService, DiscoveryTargets, ManagedByConfig, PairingConfig, SetupOptions,
-    SimplefinClaimer, VAULT_SETTINGS_KEY,
+    SimplefinClaimer, VoiceCandidate, VoiceCandidates, VoiceEndpoint, VoiceSource,
+    VAULT_SETTINGS_KEY,
 };
+use core_audio::{AudioPipelineConfig, EnergyVad, LocalHttpAsrConfig, LocalHttpAsrEngine};
 use core_connectors::{CaldavConfig, ImapConfig};
 use core_router::{LocalBackendKind, LocalProviderConfig, ModelRouter, RouterConfig};
 use core_store::{AuditFilter, AuditStore, SecretVaultStore, SqliteStore, StoreKey};
@@ -142,6 +144,31 @@ impl ConnectorTester for MockTester {
     }
 }
 
+/// Speech setup of a test daemon (Issue #16b).
+#[derive(Default)]
+struct VoiceHarness {
+    candidates: VoiceCandidates,
+    /// Whether speech-to-text can be set up at runtime, as the daemon allows.
+    factory: bool,
+    /// What the daemon started with, and from where.
+    initial: ActiveVoice,
+    /// A speech-to-text service already running at start, as `[daemon.audio]` makes one.
+    running_stt: Option<String>,
+}
+
+fn memo_service(url: &str, store: &Arc<SqliteStore>) -> Result<AudioMemoService, String> {
+    let asr = LocalHttpAsrEngine::new(&LocalHttpAsrConfig::new(url, "whisper-1"))
+        .map_err(|err| err.to_string())?;
+    AudioMemoService::new(
+        AudioPipelineConfig::default(),
+        EnergyVad::default(),
+        Arc::new(asr),
+        Arc::clone(store) as _,
+        None,
+    )
+    .map_err(|err| err.to_string())
+}
+
 struct Daemon {
     addr: SocketAddr,
     tester: Arc<MockTester>,
@@ -180,6 +207,37 @@ impl Daemon {
         store: Arc<SqliteStore>,
         dir: TempDir,
     ) -> Self {
+        Self::start_with(
+            managed,
+            ollama,
+            fail_claims,
+            store,
+            dir,
+            VoiceHarness::default(),
+        )
+        .await
+    }
+
+    /// With speech servers to detect, a runtime speech-to-text factory and what the daemon started
+    /// with (Issue #16b).
+    async fn start_voice(managed: ManagedByConfig, voice: VoiceHarness) -> Self {
+        let ollama = MockOllama::spawn(tags()).await;
+        let dir = TempDir::new().expect("dir");
+        let store = Arc::new(
+            SqliteStore::open(dir.path().join("t.db"), StoreKey::from_bytes([9; 32]))
+                .expect("store"),
+        );
+        Self::start_with(managed, &ollama, false, store, dir, voice).await
+    }
+
+    async fn start_with(
+        managed: ManagedByConfig,
+        ollama: &MockOllama,
+        fail_claims: bool,
+        store: Arc<SqliteStore>,
+        dir: TempDir,
+        voice: VoiceHarness,
+    ) -> Self {
         let router = ModelRouter::new(
             RouterConfig {
                 local: LocalProviderConfig {
@@ -214,9 +272,16 @@ impl Daemon {
         let tester = Arc::new(MockTester::default());
         let targets = DiscoveryTargets {
             ollama_url: ollama.url.clone(),
+            voice: voice.candidates,
             ..DiscoveryTargets::offline()
         };
-        let state = AppState::new(
+        let audio_factory: Option<core_api::AudioFactory> = voice.factory.then(|| {
+            let store = Arc::clone(&store);
+            Arc::new(move |url: &str| -> Result<core_api::AudioMemoService, String> {
+                memo_service(url, &store)
+            }) as _
+        });
+        let mut state = AppState::new(
             Arc::clone(&store),
             Arc::clone(&router),
             Arc::new(devices),
@@ -226,8 +291,8 @@ impl Daemon {
             managed,
             pinned_policy: managed.privacy.then(PrivacyPolicy::default),
             targets,
-            audio_factory: None,
-            voice: core_api::ActiveVoice::default(),
+            audio_factory,
+            voice: voice.initial,
             simplefin: Arc::clone(&claimer) as _,
             taken_slugs: ["from-config".to_owned()].into(),
             config_connectors: vec![ConfiguredConnector {
@@ -236,6 +301,9 @@ impl Daemon {
             }],
             connector_tester: Arc::clone(&tester) as _,
         });
+        if let Some(url) = &voice.running_stt {
+            state = state.with_audio(memo_service(url, &store).expect("audio"));
+        }
         tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
         Self {
             addr,
@@ -1165,4 +1233,122 @@ async fn a_cli_profile_cannot_take_the_reserved_paid_label() {
         .is_none());
     assert_eq!(daemon.router.policy().await, PrivacyPolicy::default());
     assert_eq!(daemon.router.cloud_models(), models_before);
+}
+
+/// `speaches` on a loopback port: speech-to-text and text-to-speech models.
+async fn mock_speaches() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = Router::new().route("/health", get(|| async { "OK" })).route(
+        "/v1/models",
+        get(|| async {
+            Json(json!({"object": "list", "data": [
+                {"id": "Systran/faster-whisper-small"},
+                {"id": "speaches-ai/Kokoro-82M-v1.0-ONNX"}
+            ]}))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+fn speaches_candidates(url: &str) -> VoiceCandidates {
+    VoiceCandidates {
+        stt: vec![VoiceCandidate::new(url, "speaches")],
+        tts: vec![VoiceCandidate::new(url, "speaches")],
+    }
+}
+
+impl Daemon {
+    /// Whether text-to-speech is in use: without it `/audio/tts` answers `tts_unavailable`.
+    async fn tts_in_use(&self) -> bool {
+        let (_, text) = self
+            .call(Method::POST, "/audio/tts", Some(json!({"text": "hi"})))
+            .await;
+        !text.contains("tts_unavailable")
+    }
+
+    async fn stt_in_use(&self) -> bool {
+        let status = self.ok(Method::GET, "/setup/status", None).await;
+        status["effective"]["audio_stt"] == true
+    }
+}
+
+#[tokio::test]
+async fn discovery_adopts_a_speech_server_started_later_until_turned_off() {
+    let url = mock_speaches().await;
+    let daemon = Daemon::start_voice(
+        ManagedByConfig::default(),
+        VoiceHarness {
+            candidates: speaches_candidates(&url),
+            factory: true,
+            ..VoiceHarness::default()
+        },
+    )
+    .await;
+    assert!(!daemon.stt_in_use().await);
+    assert!(!daemon.tts_in_use().await);
+
+    let found = daemon.ok(Method::GET, "/setup/discovery", None).await;
+    let voice = &found["voice"];
+    assert_eq!(voice["stt_available"], true);
+    assert_eq!(voice["stt_endpoint"], url.as_str());
+    assert_eq!(voice["stt_source"], "auto_detected");
+    assert_eq!(voice["stt_server"], "speaches");
+    assert_eq!(voice["tts_source"], "auto_detected");
+    assert!(daemon.stt_in_use().await, "speech-to-text not adopted");
+    assert!(daemon.tts_in_use().await, "text-to-speech not adopted");
+
+    // Turned off in the web app: discovery must not take it back into use.
+    daemon
+        .ok(
+            Method::PUT,
+            "/setup/settings",
+            Some(json!({"audio_stt_base_url": "", "audio_tts_base_url": ""})),
+        )
+        .await;
+    assert!(!daemon.stt_in_use().await);
+    assert!(!daemon.tts_in_use().await);
+    let found = daemon.ok(Method::GET, "/setup/discovery", None).await;
+    let voice = &found["voice"];
+    assert_eq!(voice["stt_available"], false, "{voice}");
+    assert_eq!(voice["stt_source"], "none");
+    assert_eq!(voice["tts_available"], false, "{voice}");
+    assert!(!daemon.stt_in_use().await, "turned-off speech-to-text re-adopted");
+    assert!(!daemon.tts_in_use().await, "turned-off text-to-speech re-adopted");
+}
+
+#[tokio::test]
+async fn speech_to_text_from_the_config_file_is_never_replaced_by_discovery() {
+    let url = mock_speaches().await;
+    let configured = "http://127.0.0.1:9";
+    let managed = ManagedByConfig {
+        audio: true,
+        ..ManagedByConfig::default()
+    };
+    let daemon = Daemon::start_voice(
+        managed,
+        VoiceHarness {
+            candidates: speaches_candidates(&url),
+            factory: true,
+            initial: ActiveVoice {
+                stt: Some(VoiceEndpoint {
+                    base_url: configured.to_owned(),
+                    source: VoiceSource::Config,
+                    server: None,
+                }),
+                ..ActiveVoice::default()
+            },
+            running_stt: Some(configured.to_owned()),
+        },
+    )
+    .await;
+    for _ in 0..2 {
+        let found = daemon.ok(Method::GET, "/setup/discovery", None).await;
+        let voice = &found["voice"];
+        assert_eq!(voice["stt_source"], "config", "{voice}");
+        assert_eq!(voice["stt_endpoint"], configured, "{voice}");
+        assert_eq!(voice["stt_server"], Value::Null);
+    }
+    assert!(daemon.stt_in_use().await);
 }

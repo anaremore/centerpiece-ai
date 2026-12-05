@@ -75,7 +75,7 @@ pub use discovery::{
     detect_voice, discover, recommended_models, ActiveVoice, DetectedVoice, DetectedVoiceServer,
     Discovery, DiscoveryTargets, Hardware, VoiceCandidate, VoiceCandidates, VoiceEndpoint,
     VoiceSource, VoiceStatus, CLI_PROBE_TIMEOUT, HARDWARE_PROBE_TIMEOUT, HTTP_PROBE_TIMEOUT,
-    VOICE_DETECT_TIMEOUT,
+    VOICE_DETECT_TIMEOUT, WHISPER_CPP,
 };
 pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};
 pub use relay::RelayClient;

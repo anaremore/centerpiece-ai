@@ -131,6 +131,29 @@ async fn kokoro_is_text_to_speech_only_and_whisper_cpp_speech_to_text_only() {
     let found = detect_voice(&candidates(&all, &all)).await;
     assert_eq!(found.stt.expect("stt").base_url, whisper);
     assert_eq!(found.tts.expect("tts").base_url, kokoro);
+
+    // A healthy `/health` alone never makes text-to-speech: `whisper.cpp` cannot speak.
+    let found = detect_voice(&candidates(&[], &[(&whisper, "whisper.cpp")])).await;
+    assert_eq!(found.tts, None, "whisper.cpp taken for text-to-speech");
+}
+
+/// Any FastAPI or Express app: `{"status":"ok"}` on `/health`, `404` everywhere else.
+async fn generic_health_app() -> String {
+    serve(Router::new().route("/health", get(|| async { Json(json!({"status": "ok"})) }))).await
+}
+
+#[tokio::test]
+async fn a_bare_healthy_health_check_is_only_enough_for_whisper_cpp() {
+    let app = generic_health_app().await;
+    // On the ports of `speaches` and `Kokoro-FastAPI`, a server that lists neither speech models
+    // nor voices is someone else's web app.
+    let found = detect_voice(&candidates(
+        &[(&app, "speaches")],
+        &[(&app, "Kokoro-FastAPI"), (&app, "speaches")],
+    ))
+    .await;
+    assert_eq!(found.stt, None, "generic /health taken for speaches");
+    assert_eq!(found.tts, None, "generic /health taken for text-to-speech");
 }
 
 #[tokio::test]
