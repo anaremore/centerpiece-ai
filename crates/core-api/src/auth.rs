@@ -52,6 +52,9 @@ pub struct AccessPolicy {
     token_digest: [u8; 32],
     hosts: Vec<String>,
     port: u16,
+    /// `127.0.0.1:<port>` or `[::1]:<port>`: the loopback IP the listener answers on, for OAuth
+    /// redirect URIs (RFC 8252 §7.3 prefers an IP literal to `localhost`).
+    loopback_ip_host: String,
 }
 
 impl fmt::Debug for AccessPolicy {
@@ -79,10 +82,16 @@ impl AccessPolicy {
             // Browsers leave out the default port.
             hosts.extend(["127.0.0.1", "[::1]", "localhost"].map(str::to_owned));
         }
+        let loopback_ip_host = if addr.ip() == std::net::Ipv6Addr::LOCALHOST {
+            format!("[::1]:{port}")
+        } else {
+            format!("127.0.0.1:{port}")
+        };
         Ok(Self {
             token_digest: Sha256::digest(token).into(),
             hosts,
             port,
+            loopback_ip_host,
         })
     }
 
@@ -94,6 +103,12 @@ impl AccessPolicy {
         } else {
             format!("localhost:{}", self.port)
         }
+    }
+
+    /// `http://127.0.0.1:<port>` (or `http://[::1]:<port>` on an IPv6 listener), for loopback OAuth
+    /// redirect URIs.
+    pub fn loopback_ip_origin(&self) -> String {
+        format!("http://{}", self.loopback_ip_host)
     }
 
     /// `http://localhost:<port>`.

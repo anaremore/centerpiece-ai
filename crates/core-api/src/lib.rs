@@ -19,6 +19,7 @@ mod consent;
 mod devices;
 mod discovery;
 mod error;
+mod google_oauth;
 mod ingest;
 mod jobs;
 mod models;
@@ -76,6 +77,7 @@ pub use connectors::{
     ConnectorTestError, ConnectorTester, ImapPreset, LiveConnectorTester, LiveSource,
     StoredCaldav, StoredImap, CALDAV_POLL_PERIOD, IMAP_POLL_PERIOD, SIMPLEFIN_POLL_PERIOD,
 };
+pub use google_oauth::GoogleOAuth;
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
     HttpsSimplefinClaimer, SimplefinClaimer,
@@ -127,6 +129,8 @@ pub struct AppState {
     push: Option<Arc<PushDispatcher>>,
     /// Pollers of the connectors added in the web app, started and stopped live (Issue #13a).
     connectors: Arc<ConnectorSupervisor>,
+    /// Google BYOC OAuth: started authorizations (RAM only) and the token provider (Issue #13b).
+    google: Arc<GoogleOAuth>,
 }
 
 impl AppState {
@@ -160,7 +164,12 @@ impl AppState {
             heartbeat_and_scheduler(&store, &router, &mcp, &consolidator, None);
         let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
         let connectors = Arc::new(ConnectorSupervisor::new(Arc::clone(&router)));
+        let google = Arc::new(GoogleOAuth::new(
+            &store,
+            Arc::new(core_connectors::HttpsGoogleTransport),
+        ));
         Self {
+            google,
             connectors,
             store,
             router,
@@ -243,6 +252,21 @@ impl AppState {
     pub fn with_setup(mut self, options: SetupOptions) -> Self {
         self.setup = Arc::new(options.into());
         self
+    }
+
+    /// Sends Google OAuth requests through `transport` instead of to Google. For tests.
+    #[must_use]
+    pub fn with_google_transport(
+        mut self,
+        transport: Arc<dyn core_connectors::GoogleOAuthTransport>,
+    ) -> Self {
+        self.google = Arc::new(GoogleOAuth::new(&self.store, transport));
+        self
+    }
+
+    /// Google OAuth accounts and their access tokens (Issue #13b).
+    pub fn google(&self) -> &GoogleOAuth {
+        &self.google
     }
 
     fn audio_service(&self) -> Option<AudioMemoService> {
@@ -427,6 +451,10 @@ pub fn app(state: AppState) -> Router {
         .route("/connectors/imap", post(connectors::add_imap))
         .route("/connectors/caldav", post(connectors::add_caldav))
         .route("/connectors/:kind/:slug", delete(connectors::delete))
+        // Google BYOC OAuth (Issue #13b): this machine only. The callback is outside, below.
+        .route("/connectors/google/oauth/start", post(google_oauth::start))
+        .route("/connectors/google/status", get(google_oauth::status))
+        .route("/connectors/google/:slug", delete(google_oauth::disconnect))
         .route("/auth/logout", post(session::logout))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
@@ -457,11 +485,18 @@ pub fn app(state: AppState) -> Router {
     let webhooks = Router::new()
         .route("/api/v1/ingest/:source_slug", post(ingest::receive))
         .layer(DefaultBodyLimit::max(MAX_INGEST_BYTES));
+    // Google's redirect back is a cross-site top-level navigation without the session or token. It
+    // is authorized by its single-use `state` instead, which only an authorized `start` creates.
+    let google_callback = Router::new().route(
+        core_connectors::oauth::GOOGLE_CALLBACK_PATH,
+        get(google_oauth::callback),
+    );
     Router::new()
         .nest("/api", api)
         .fallback(assets::serve)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .merge(webhooks)
+        .merge(google_callback)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_known_host,

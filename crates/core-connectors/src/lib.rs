@@ -6,8 +6,9 @@
 //!   Obsidian, Logseq, Dropbox, iCloud Drive, OneDrive, Google Drive, and Syncthing,
 //! - CalDAV / `.ics` calendar feed poller (`caldav`),
 //! - SimpleFIN Bridge financial poller (`simplefin`),
-//! - JMAP (`RFC 8620`/`8621`) mail poller (`mail`), and
-//! - IMAP (`RFC 3501`/`9051`) read-only mail poller (`imap`).
+//! - JMAP (`RFC 8620`/`8621`) mail poller (`mail`),
+//! - IMAP (`RFC 3501`/`9051`) read-only mail poller (`imap`), and
+//! - Google BYOC OAuth 2.0 (`S256` PKCE, singleflight refresh, revocation) (`oauth`).
 
 pub mod caldav;
 pub mod drop_folder;
@@ -17,6 +18,7 @@ pub mod imap;
 pub mod ingest;
 pub mod mail;
 pub mod netguard;
+pub mod oauth;
 pub mod simplefin;
 pub mod webhook;
 
@@ -46,6 +48,10 @@ pub use mail::{
     MAX_JMAP_BATCH_SIZE, MAX_JMAP_CHANGES_PAGES,
 };
 pub use netguard::{is_public_host, is_public_host_str, is_public_ip, PublicOnlyResolver};
+pub use oauth::{
+    GoogleClient, GoogleOAuthTransport, GoogleScope, GoogleTokenError, GoogleTokenProvider,
+    GoogleTokenStatus, GoogleTokens, HttpsGoogleTransport, PendingAuthorizations,
+};
 pub use simplefin::{
     is_simplefin_balance_ref, simplefin_balance_ref, SimplefinConfig, SimplefinPoller,
     SIMPLEFIN_BALANCE_REF_PREFIX, SIMPLEFIN_LOOKBACK_SECS,
