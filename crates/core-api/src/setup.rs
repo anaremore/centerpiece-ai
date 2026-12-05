@@ -24,6 +24,7 @@ use core_router::{
     FailoverCloudDispatcher, LocalBackendKind, LocalProviderConfig, SubscriptionCliCloudDispatcher,
     SubscriptionCliConfig, SubscriptionCliProvider, MAX_CLI_PROFILES,
 };
+use core_audio::{LocalHttpTtsConfig, LocalHttpTtsEngine};
 use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult};
 use core_types::{PrivacyPolicy, PrivacyPreset};
 use futures_util::StreamExt;
@@ -32,7 +33,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::{
-    audio::AudioMemoService,
+    audio::{AudioMemoService, TtsService},
     auth::Actor,
     connectors::{ConfiguredConnector, ConnectorTester, LiveConnectorTester},
     discovery::DiscoveryTargets,
@@ -444,6 +445,7 @@ struct Prepared {
     local: Option<LocalProviderConfig>,
     cloud: Option<Option<Arc<dyn CloudDispatcher>>>,
     audio: Option<Option<AudioMemoService>>,
+    tts: Option<Option<TtsService>>,
     policy: Option<PrivacyPolicy>,
 }
 
@@ -495,6 +497,20 @@ async fn prepare(
     } else {
         None
     };
+    // Text-to-speech for spoken replies (Issue #11b): built here, so a bad URL is refused before
+    // anything is saved.
+    let tts = if request.audio_tts_base_url.is_some() {
+        match &next.audio_tts_base_url {
+            None => Some(None),
+            Some(url) => Some(Some(TtsService::new(
+                LocalHttpTtsEngine::new(&LocalHttpTtsConfig::new(url.as_str())).map_err(|_| {
+                    ApiError::invalid("audio_tts_base_url cannot be used for text-to-speech")
+                })?,
+            ))),
+        }
+    } else {
+        None
+    };
     // A preset decides what may leave the machine; the budget is not part of it and stays.
     let budget = state.router.policy().await.monthly_cloud_budget_usd;
     let policy = request.privacy_preset.map(|preset| PrivacyPolicy {
@@ -505,6 +521,7 @@ async fn prepare(
         local,
         cloud,
         audio,
+        tts,
         policy,
     })
 }
@@ -566,6 +583,9 @@ async fn save(
         }
         if let Some(audio) = prepared.audio {
             state.set_audio_service(audio);
+        }
+        if let Some(tts) = prepared.tts {
+            state.set_tts_service(tts);
         }
         if let Some(policy) = prepared.policy {
             state.router.update_policy(policy.clone()).await;

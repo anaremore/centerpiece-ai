@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{bail, ensure, Context};
 use core_api::{ManagedByConfig, PairingConfig, VaultSettings};
-use core_audio::{EnergyVad, LocalHttpAsrConfig, MAX_CAPTURE_TTL_DAYS};
+use core_audio::{EnergyVad, LocalHttpAsrConfig, LocalHttpTtsConfig, MAX_CAPTURE_TTL_DAYS};
 use core_heartbeat::{validate_ntfy_endpoint, NtfyConfig};
 use core_router::{
     is_local_model_installed, list_local_models, local_models_client, pick_installed_local_model,
@@ -49,6 +49,9 @@ pub struct Config {
     pub integrations: Integrations,
     /// Local speech-to-text for voice memos. `None` leaves them off (`503 audio_unavailable`).
     pub audio: Option<AudioSettings>,
+    /// Local text-to-speech for spoken replies (Issue #11b). `None` leaves them off
+    /// (`503 tts_unavailable`).
+    pub tts: Option<LocalHttpTtsConfig>,
     /// Redacted push notifications for new insights. `None` sends none.
     pub push: Option<NtfyConfig>,
     /// `[daemon.push] notify_on_cloud_exhausted`: also one push per cooldown window when every
@@ -251,6 +254,12 @@ pub struct AudioSection {
     pub vad_rms_threshold: Option<f32>,
     /// How long transcripts wait for consolidation. Defaults to `raw_capture_ttl_hours`.
     pub capture_ttl_hours: Option<u32>,
+    /// Spoken replies (Issue #11b): an OpenAI-compatible `/v1/audio/speech` server on this
+    /// machine (`Kokoro-FastAPI`, `speaches`, `Piper`), without `/v1`. Must be loopback.
+    pub tts_base_url: Option<String>,
+    pub tts_model: Option<String>,
+    pub tts_voice: Option<String>,
+    pub tts_speed: Option<f32>,
 }
 
 fn default_stt_model() -> String {
@@ -258,6 +267,24 @@ fn default_stt_model() -> String {
 }
 
 impl AudioSection {
+    fn tts(&self) -> anyhow::Result<Option<LocalHttpTtsConfig>> {
+        let Some(url) = &self.tts_base_url else {
+            return Ok(None);
+        };
+        let mut tts = LocalHttpTtsConfig::new(url.trim());
+        if let Some(model) = &self.tts_model {
+            tts.model = model.trim().to_owned();
+        }
+        if let Some(voice) = &self.tts_voice {
+            tts.voice = voice.trim().to_owned();
+        }
+        if let Some(speed) = self.tts_speed {
+            tts.speed = speed;
+        }
+        tts.validate()?;
+        Ok(Some(tts))
+    }
+
     fn settings(&self, default_ttl_hours: u32) -> anyhow::Result<AudioSettings> {
         let asr = LocalHttpAsrConfig::new(self.stt_base_url.trim(), self.model.trim());
         asr.validate()?;
@@ -407,6 +434,13 @@ impl Config {
             .map(|audio| audio.settings(app.raw_capture_ttl_hours))
             .transpose()
             .context("in [daemon.audio]")?;
+        let tts = daemon
+            .audio
+            .as_ref()
+            .map(AudioSection::tts)
+            .transpose()
+            .context("in [daemon.audio]")?
+            .flatten();
         let push = daemon
             .push
             .as_ref()
@@ -452,6 +486,7 @@ impl Config {
             cloud_cli,
             integrations,
             audio,
+            tts,
             push,
             notify_on_cloud_exhausted,
             managed,
@@ -491,6 +526,13 @@ impl Config {
                     Err(err) => skipped.push(format!("saved speech-to-text: {err:#}")),
                 }
             }
+            if let Some(url) = &settings.audio_tts_base_url {
+                let tts = LocalHttpTtsConfig::new(url.trim());
+                match tts.validate() {
+                    Ok(_) => self.tts = Some(tts),
+                    Err(err) => skipped.push(format!("saved text-to-speech: {err}")),
+                }
+            }
         }
         skipped
     }
@@ -527,6 +569,10 @@ pub fn stt_settings(base_url: &str, default_ttl_hours: u32) -> anyhow::Result<Au
         model: default_stt_model(),
         vad_rms_threshold: None,
         capture_ttl_hours: None,
+        tts_base_url: None,
+        tts_model: None,
+        tts_voice: None,
+        tts_speed: None,
     }
     .settings(default_ttl_hours)
 }
@@ -1047,6 +1093,35 @@ capture_ttl_hours = 6",
     }
 
     #[test]
+    fn spoken_replies_are_off_unless_configured_and_stay_on_this_machine() {
+        assert!(parse("").expect("defaults").tts.is_none());
+        let audio = "[daemon.audio]
+stt_base_url = \"http://127.0.0.1:8080\"
+";
+        assert!(parse(audio).expect("stt only").tts.is_none());
+        let config = parse(&format!(
+            "{audio}tts_base_url = \"http://127.0.0.1:8880\"
+tts_voice = \"am_adam\"
+tts_speed = 1.2"
+        ))
+        .expect("tts");
+        let tts = config.tts.expect("tts");
+        assert_eq!(tts.base_url, "http://127.0.0.1:8880");
+        assert_eq!(tts.voice, "am_adam");
+        assert_eq!(tts.model, core_audio::DEFAULT_TTS_MODEL);
+        for bad in [
+            "tts_base_url = \"http://192.168.1.5:8880\"",
+            "tts_base_url = \"https://127.0.0.1:8880\"",
+            "tts_base_url = \"http://127.0.0.1:8880\"
+tts_speed = 10.0",
+            "tts_base_url = \"http://127.0.0.1:8880\"
+tts_voice = \"a b\"",
+        ] {
+            assert!(parse(&format!("{audio}{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn speech_to_text_must_stay_on_this_machine() {
         for body in [
             "stt_base_url = \"http://192.168.1.20:8080\"",
@@ -1330,6 +1405,7 @@ stt_base_url = \"http://127.0.0.1:8000\"",
             local_llm_model: Some("qwen2.5:7b".to_owned()),
             cloud_cli_profiles: Some(Vec::new()),
             audio_stt_base_url: Some("http://127.0.0.1:8000".to_owned()),
+            audio_tts_base_url: Some("http://127.0.0.1:8880".to_owned()),
             ..VaultSettings::default()
         };
 
@@ -1343,6 +1419,10 @@ cloud_cli_provider = \"auto\"").expect("config");
         assert!(open.local_model_explicit);
         assert!(matches!(open.cloud_cli, CloudCli::Off));
         assert!(open.audio.is_some());
+        assert_eq!(
+            open.tts.as_ref().map(|tts| tts.base_url.as_str()),
+            Some("http://127.0.0.1:8880")
+        );
 
         let mut pinned = parse(
             "local_llm_model = \"llama3.2:3b\"
@@ -1358,6 +1438,8 @@ stt_base_url = \"http://127.0.0.1:9000\"",
         assert!(matches!(pinned.cloud_cli, CloudCli::Auto));
         let audio = pinned.audio.as_ref().expect("audio");
         assert_eq!(audio.asr.base_url, "http://127.0.0.1:9000");
+        // `[daemon.audio]` pins speech settings: the saved TTS server is not applied.
+        assert!(pinned.tts.is_none());
 
         // A saved value that is no longer allowed is left out, and the start goes on.
         let tampered = VaultSettings {

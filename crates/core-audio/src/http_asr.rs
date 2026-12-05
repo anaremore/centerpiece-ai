@@ -53,7 +53,28 @@ const WORKER_GRACE: Duration = Duration::from_secs(5);
 /// Only `http://` on `127.0.0.1`, `[::1]` or `localhost` is accepted; userinfo, query strings and
 /// fragments are refused. Error messages name the problem, never the rest of the URL.
 pub fn validate_stt_endpoint(base_url: &str) -> AudioResult<Url> {
-    let invalid = |reason: &str| AudioError::InvalidConfig(format!("stt_base_url {reason}"));
+    validate_loopback_endpoint(base_url, "stt_base_url", TRANSCRIPTIONS_PATH)
+}
+
+/// Whether `url` is plain `http://` on `127.0.0.1`, `[::1]` or `localhost`, without user info.
+#[must_use]
+pub fn is_loopback_url(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+        })
+}
+
+/// Shared check behind [`validate_stt_endpoint`] and the TTS endpoint: `base_url` must name a
+/// server on this machine; returns `<base_url>/<path>`. `field` names the setting in errors.
+pub(crate) fn validate_loopback_endpoint(
+    base_url: &str,
+    field: &str,
+    path: &str,
+) -> AudioResult<Url> {
+    let invalid = |reason: &str| AudioError::InvalidConfig(format!("{field} {reason}"));
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
         return Err(invalid("is empty"));
@@ -70,15 +91,12 @@ pub fn validate_stt_endpoint(base_url: &str) -> AudioResult<Url> {
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(invalid("must not contain a query string or fragment"));
     }
-    let loopback = parsed.host_str().is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
-    });
-    if !loopback {
+    if !is_loopback_url(&parsed) {
         return Err(invalid("must be on 127.0.0.1, [::1] or localhost"));
     }
     let base_path = parsed.path().trim_end_matches('/');
     let mut endpoint = parsed.clone();
-    endpoint.set_path(&format!("{base_path}/{TRANSCRIPTIONS_PATH}"));
+    endpoint.set_path(&format!("{base_path}/{path}"));
     Ok(endpoint)
 }
 

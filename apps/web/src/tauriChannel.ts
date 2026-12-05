@@ -145,3 +145,33 @@ export async function* streamTauriChat<Req, E>(
     internals.unregisterCallback?.(callbackId);
   }
 }
+
+/** A Tauri v2 IPC Channel opened from the WebView side. */
+export interface TauriChannelHandle {
+  /** The argument value to pass for a `tauri::ipc::Channel<T>` command parameter. */
+  readonly arg: string;
+  /** Stops delivery and unregisters the callback. Idempotent. */
+  close(): void;
+}
+
+/**
+ * Opens a channel whose ordered messages go to `onMessage` until the Rust side ends it or
+ * `close()` is called. Nothing is delivered after `close()`.
+ */
+export function openTauriChannel<T>(
+  internals: TauriChannelInternals,
+  onMessage: (message: T) => void,
+): TauriChannelHandle {
+  let closed = false;
+  let callbackId = -1;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    if (callbackId >= 0) internals.unregisterCallback?.(callbackId);
+  };
+  const handleFrame = createChannelOrderer<T>((message) => {
+    if (!closed) onMessage(message);
+  }, close);
+  callbackId = internals.transformCallback<TauriChannelFrame<T>>(handleFrame, false);
+  return { arg: `__CHANNEL__:${callbackId}`, close };
+}

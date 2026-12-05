@@ -3,34 +3,102 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use futures_util::StreamExt;
 use serde::Serialize;
 use tauri::{ipc::Channel, AppHandle, Manager, State};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
 
 use crate::{
     daemon::{DaemonHandle, EphemeralTranscript, TauriApiResponse},
-    ptt::{PttRecorder, PTT_CONTENT_TYPE},
+    ptt::{AudioLevel, LevelCallback, PttRecorder, MIN_PREVIEW_PCM_BYTES, PTT_CONTENT_TYPE},
+    speech::{SpeechPlayer, MAX_QUEUED_CLIPS},
 };
 
 /// Window label for the single pre-warmed Quick Chat spotlight WebView (`tauri.conf.json`).
 pub const QUICK_CHAT_WINDOW: &str = "quick-chat";
+/// Longest sentence accepted by `tts_speak` (the daemon strips and re-chunks it anyway).
+pub const MAX_SPEAK_CHARS: usize = 4096;
+
+/// One sentence to synthesize, and the playback generation it belongs to.
+pub struct SpeakJob {
+    pub generation: u64,
+    pub text: Zeroizing<String>,
+}
 
 /// Shared application state managed by Tauri.
 pub struct AgentState {
     pub daemon: Arc<DaemonHandle>,
     pub ptt: Arc<PttRecorder>,
+    pub speech: Arc<SpeechPlayer>,
     pub streams: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    speak_tx: mpsc::Sender<SpeakJob>,
+    speak_rx: Mutex<Option<mpsc::Receiver<SpeakJob>>>,
 }
 
 impl AgentState {
     pub fn new(daemon: Arc<DaemonHandle>) -> Self {
+        let (speak_tx, speak_rx) = mpsc::channel(MAX_QUEUED_CLIPS);
         Self {
             daemon,
             ptt: Arc::new(PttRecorder::new()),
+            speech: Arc::new(SpeechPlayer::new()),
             streams: Arc::new(Mutex::new(HashMap::new())),
+            speak_tx,
+            speak_rx: Mutex::new(Some(speak_rx)),
+        }
+    }
+
+    /// Takes the receiving end of the sentence queue for [`speech_worker`]. `None` after the
+    /// first call.
+    pub fn take_speak_queue(&self) -> Option<mpsc::Receiver<SpeakJob>> {
+        self.speak_rx.lock().ok().and_then(|mut rx| rx.take())
+    }
+
+    /// Stops speaking and cancels any recording, for Escape, hide and close. The cancel is recorded
+    /// now; releasing the microphone happens on a blocking thread and cannot affect a recording
+    /// started after this call.
+    pub fn interrupt(&self) {
+        self.speech.stop_speaking();
+        let ptt = Arc::clone(&self.ptt);
+        let through = ptt.request_cancel();
+        tauri::async_runtime::spawn_blocking(move || ptt.cancel_through(through));
+    }
+}
+
+/// Synthesizes queued sentences one at a time, in order, and hands the audio to the player.
+/// A sentence whose generation was cancelled (barge-in) is skipped, and one in flight is
+/// abandoned the moment the generation changes.
+pub async fn speech_worker(
+    mut jobs: mpsc::Receiver<SpeakJob>,
+    daemon: Arc<DaemonHandle>,
+    player: Arc<SpeechPlayer>,
+) {
+    while let Some(job) = jobs.recv().await {
+        if job.generation != player.generation() {
+            continue;
+        }
+        let cancelled = async {
+            while player.generation() == job.generation {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        };
+        let wav = tokio::select! {
+            wav = daemon.synthesize_speech(&job.text) => wav,
+            () = cancelled => continue,
+        };
+        drop(job.text);
+        match wav {
+            Ok(wav) => {
+                if let Err(err) = player.play_wav(job.generation, &wav) {
+                    tracing::warn!(error = %err, "could not play a spoken reply");
+                }
+            }
+            // Error strings name a status or failure class only, never the text.
+            Err(err) => tracing::warn!(error = %err, "could not synthesize a spoken reply"),
         }
     }
 }
@@ -253,41 +321,120 @@ pub fn api_chat_cancel(state: State<'_, AgentState>, request_id: String) -> Resu
 }
 
 #[tauri::command]
-pub async fn ptt_start(state: State<'_, AgentState>) -> Result<(), String> {
+pub async fn ptt_start(
+    state: State<'_, AgentState>,
+    on_level: Channel<AudioLevel>,
+) -> Result<(), String> {
+    // Barge-in: the user starts talking, so the assistant stops at once.
+    state.speech.stop_speaking();
     let ptt = Arc::clone(&state.ptt);
-    tokio::task::spawn_blocking(move || ptt.start())
+    let levels: LevelCallback = Box::new(move |level| {
+        let _ = on_level.send(level);
+    });
+    tokio::task::spawn_blocking(move || ptt.start(Some(levels)))
         .await
         .map_err(|_| "push-to-talk start task panicked".to_owned())?
+        .map(|_| ())
+}
+
+/// Live transcription preview of the recording in progress. `None` when there is nothing to
+/// show: under 1.5 s of audio, another preview still in flight, a failed request, or a recording
+/// that was released or cancelled while this one was being transcribed.
+#[tauri::command]
+pub async fn ptt_preview(
+    state: State<'_, AgentState>,
+) -> Result<Option<EphemeralTranscript>, String> {
+    let ptt = Arc::clone(&state.ptt);
+    let Some(slot) = ptt.try_begin_preview() else {
+        return Ok(None);
+    };
+    let snap_ptt = Arc::clone(&ptt);
+    let snapshot = tokio::task::spawn_blocking(move || snap_ptt.snapshot(MIN_PREVIEW_PCM_BYTES))
+        .await
+        .map_err(|_| "push-to-talk preview task panicked".to_owned())?;
+    let Some(snapshot) = snapshot else {
+        return Ok(None);
+    };
+    let (id, cancel_generation) = (snapshot.id, snapshot.cancel_generation);
+    let result = state
+        .daemon
+        .transcribe_pcm16_le(snapshot.pcm, PTT_CONTENT_TYPE)
+        .await;
+    drop(slot);
+    match result {
+        Ok(transcript) if ptt.is_current(id, cancel_generation) => Ok(Some(transcript)),
+        _ => Ok(None),
+    }
 }
 
 #[tauri::command]
 pub async fn ptt_stop(state: State<'_, AgentState>) -> Result<EphemeralTranscript, String> {
+    let empty = EphemeralTranscript {
+        text: String::new(),
+        duration_ms: 0,
+        segments: 0,
+    };
     let ptt = Arc::clone(&state.ptt);
-    let pcm = tokio::task::spawn_blocking(move || ptt.stop())
+    let stopped = tokio::task::spawn_blocking(move || ptt.stop())
         .await
         .map_err(|_| "push-to-talk stop task panicked".to_owned())??;
-    let Some(pcm) = pcm else {
-        return Ok(EphemeralTranscript {
-            text: String::new(),
-            duration_ms: 0,
-            segments: 0,
-        });
+    let Some(stopped) = stopped else {
+        return Ok(empty);
     };
-    state
+    // Cancelled between release and now: the audio is wiped, never posted.
+    if state.ptt.cancelled_since(stopped.cancel_generation) {
+        return Ok(empty);
+    }
+    let transcript = state
         .daemon
-        .transcribe_pcm16_le(pcm, PTT_CONTENT_TYPE)
-        .await
+        .transcribe_pcm16_le(stopped.pcm, PTT_CONTENT_TYPE)
+        .await?;
+    // Cancelled while transcribing: a stale result must not land in the composer.
+    if state.ptt.cancelled_since(stopped.cancel_generation) {
+        return Ok(empty);
+    }
+    Ok(transcript)
 }
 
 #[tauri::command]
 pub fn hide_quick_chat(app: AppHandle, state: State<'_, AgentState>) -> Result<(), String> {
-    let ptt = Arc::clone(&state.ptt);
-    tauri::async_runtime::spawn_blocking(move || ptt.cancel());
+    state.interrupt();
     if let Some(window) = app.get_webview_window(QUICK_CHAT_WINDOW) {
         window
             .hide()
             .map_err(|err| format!("failed to hide Quick Chat window: {err}"))?;
     }
+    Ok(())
+}
+
+/// Queues one sentence of a spoken reply. Synchronous on purpose: Tauri runs synchronous
+/// commands one at a time, so sentences keep the order the WebView sent them in. Returns whether
+/// the sentence was queued.
+#[tauri::command]
+pub fn tts_speak(state: State<'_, AgentState>, text: String) -> Result<bool, String> {
+    let text = Zeroizing::new(text);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if trimmed.chars().count() > MAX_SPEAK_CHARS {
+        return Err("The sentence is too long to speak.".to_owned());
+    }
+    let job = SpeakJob {
+        generation: state.speech.generation(),
+        text: Zeroizing::new(trimmed.to_owned()),
+    };
+    state
+        .speak_tx
+        .try_send(job)
+        .map(|()| true)
+        .map_err(|_| "Too much is waiting to be spoken.".to_owned())
+}
+
+/// Stops speaking now and discards everything queued or being synthesized (barge-in).
+#[tauri::command]
+pub fn tts_stop(state: State<'_, AgentState>) -> Result<(), String> {
+    state.speech.stop_speaking();
     Ok(())
 }
 

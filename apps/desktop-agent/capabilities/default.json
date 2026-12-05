@@ -9,7 +9,10 @@
     "allow-api-chat-stream",
     "allow-api-chat-cancel",
     "allow-ptt-start",
+    "allow-ptt-preview",
     "allow-ptt-stop",
+    "allow-tts-speak",
+    "allow-tts-stop",
     "allow-hide-quick-chat",
     "allow-open-control-plane"
   ]

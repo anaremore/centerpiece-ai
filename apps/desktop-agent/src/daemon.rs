@@ -201,19 +201,25 @@ pub fn build_api_url(base_url: &str, path: &str) -> Result<Url, String> {
 }
 
 /// Validates that an IPC request path stays strictly under `/api/v1`.
+///
+/// Traversal checks (`..`, `%2e`, `%2f`, `%5c`, `\`, `://`) apply to the URL *path* only: a
+/// query value such as `?q=a%2Fb` or `?q=wait...` is data, not a path segment. Control characters
+/// and fragments are refused anywhere.
 pub fn validate_api_path(path: &str) -> Result<&str, String> {
     if !path.starts_with('/') || path.starts_with("//") {
         return Err("API path must start with a single '/'".to_owned());
     }
-    let lower = path.to_ascii_lowercase();
-    if path.contains("..")
+    if path.chars().any(char::is_control) || path.contains('#') {
+        return Err("API path contains disallowed characters".to_owned());
+    }
+    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let lower = route.to_ascii_lowercase();
+    if route.contains("..")
         || lower.contains("%2e")
         || lower.contains("%2f")
         || lower.contains("%5c")
-        || path.contains('\\')
-        || path.contains('\r')
-        || path.contains('\n')
-        || path.contains("://")
+        || route.contains('\\')
+        || route.contains("://")
     {
         return Err("API path contains disallowed characters".to_owned());
     }
@@ -448,6 +454,53 @@ impl DaemonHandle {
             .map_err(|_| "The daemon returned a malformed transcript.".to_owned())
     }
 
+    /// Speaks one sentence through `POST /api/v1/audio/tts` and returns its WAV audio, read up to
+    /// [`crate::speech::MAX_CLIP_WAV_BYTES`]. Errors never include the text or the audio.
+    pub async fn synthesize_speech(&self, text: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+        let token = self.settings.read_token()?;
+        let url = format!("{}/api/v1/audio/tts", self.settings.base_url());
+        let mut response = self
+            .http
+            .post(url)
+            .bearer_auth(token.as_str())
+            .json(&serde_json::json!({ "text": text }))
+            .send()
+            .await
+            .map_err(|_| "The daemon is not answering. Check that it is running.".to_owned())?;
+        let status = response.status();
+        if !status.is_success() {
+            let code = response
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|val| val["error"]["code"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "http".to_owned());
+            return Err(format!(
+                "{code}: speech failed with status {}",
+                status.as_u16()
+            ));
+        }
+        let max = crate::speech::MAX_CLIP_WAV_BYTES;
+        if response
+            .content_length()
+            .is_some_and(|len| len > max as u64)
+        {
+            return Err("speech audio is too large".to_owned());
+        }
+        let mut audio = Zeroizing::new(Vec::new());
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Failed to read speech audio.".to_owned())?
+        {
+            if audio.len() + chunk.len() > max {
+                return Err("speech audio is too large".to_owned());
+            }
+            audio.extend_from_slice(&chunk);
+        }
+        Ok(audio)
+    }
+
     /// Requests a single-use `#launch=` ticket and opens the full control plane in the default browser.
     pub async fn open_control_plane(&self) -> Result<(), String> {
         let token = self.settings.read_token()?;
@@ -480,11 +533,16 @@ impl DaemonHandle {
 
     /// Tightens the daemon's privacy policy to Strict Local (`POST /api/v1/privacy/strict-local`).
     pub async fn tighten_strict_local(&self) -> Result<(), String> {
-        let resp = self.api_request("POST", "/privacy/strict-local", None).await?;
+        let resp = self
+            .api_request("POST", "/privacy/strict-local", None)
+            .await?;
         if (200..300).contains(&resp.status) {
             Ok(())
         } else {
-            Err(format!("Failed to enable Strict Local (HTTP {}).", resp.status))
+            Err(format!(
+                "Failed to enable Strict Local (HTTP {}).",
+                resp.status
+            ))
         }
     }
 }
@@ -535,9 +593,7 @@ mod tests {
     #[test]
     fn validate_api_path_rejects_traversal_and_scheme() {
         assert!(build_api_url("http://127.0.0.1:8420", "/pulse").is_ok());
-        assert!(
-            build_api_url("http://127.0.0.1:8420", "/threads/abc/messages?limit=500").is_ok()
-        );
+        assert!(build_api_url("http://127.0.0.1:8420", "/threads/abc/messages?limit=500").is_ok());
         assert!(build_api_url("http://127.0.0.1:8420", "pulse").is_err());
         assert!(build_api_url("http://127.0.0.1:8420", "//evil.com/pulse").is_err());
         assert!(build_api_url("http://127.0.0.1:8420", "/../etc/passwd").is_err());
@@ -545,13 +601,46 @@ mod tests {
         assert!(build_api_url("http://127.0.0.1:8420", "/%2E%2E/health").is_err());
         assert!(build_api_url("http://127.0.0.1:8420", "/foo\r\nBar: baz").is_err());
         assert!(build_api_url("http://127.0.0.1:8420", "/http://evil.com").is_err());
+        assert!(build_api_url("http://127.0.0.1:8420", "/pulse#frag").is_err());
+        assert!(build_api_url("http://127.0.0.1:8420", "/memory?q=x\ty").is_err());
+    }
+
+    #[test]
+    fn traversal_guard_applies_to_the_path_not_query_values() {
+        // Encoded slashes, dots and backslashes are data inside a query string.
+        for ok in [
+            "/memory?q=a%2Fb",
+            "/memory?q=%2e%2e%2Fetc",
+            "/memory?q=wait...what",
+            "/memory?q=C:%5CUsers",
+            "/memory?q=see%20https://example.com",
+        ] {
+            let url = build_api_url("http://127.0.0.1:8420", ok).expect(ok);
+            assert_eq!(url.path(), "/api/v1/memory", "{ok}");
+        }
+        // ...but never in the path itself.
+        for bad in [
+            "/threads/a%2Fb/messages",
+            "/threads/a%2fb?q=1",
+            "/threads/..%2F?q=1",
+            "/x%5c..?q=1",
+            "/x\\y?q=1",
+        ] {
+            assert!(
+                build_api_url("http://127.0.0.1:8420", bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
     fn launch_url_requires_valid_43_char_ticket() {
         let valid = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ-_01234";
         let url = LaunchUrl::new(8420, valid).unwrap();
-        assert_eq!(url.as_str(), format!("http://localhost:8420/#launch={valid}"));
+        assert_eq!(
+            url.as_str(),
+            format!("http://localhost:8420/#launch={valid}")
+        );
         assert!(LaunchUrl::new(0, valid).is_none());
         assert!(LaunchUrl::new(8420, "short").is_none());
         assert!(LaunchUrl::new(8420, "bad!character!inside!a!43!char!ticket!01234").is_none());

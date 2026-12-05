@@ -1,5 +1,10 @@
 import { CSRF_HEADERS, currentEpoch, markSignedOut } from "./session";
-import { type TauriChannelInternals, streamTauriChat } from "./tauriChannel";
+import {
+  openTauriChannel,
+  streamTauriChat,
+  type TauriChannelHandle,
+  type TauriChannelInternals,
+} from "./tauriChannel";
 
 export const DOMAINS = [
   "audio",
@@ -517,6 +522,12 @@ export interface EphemeralTranscript {
   segments: number;
 }
 
+/** A Push-to-Talk voice level from the desktop companion, both in `0..=1`. */
+export interface AudioLevel {
+  level: number;
+  peak: number;
+}
+
 export interface TransportResponse {
   status: number;
   ok: boolean;
@@ -531,8 +542,11 @@ export interface ApiTransport {
     signal?: AbortSignal,
   ): Promise<TransportResponse>;
   streamChat(request: ChatRequest, signal: AbortSignal): AsyncGenerator<ChatEvent>;
-  pttStart?(): Promise<void>;
+  pttStart?(onLevel?: (level: AudioLevel) => void): Promise<void>;
+  pttPreview?(): Promise<EphemeralTranscript | null>;
   pttStop?(): Promise<EphemeralTranscript>;
+  speak?(text: string): Promise<boolean>;
+  stopSpeaking?(): Promise<void>;
   hideQuickChat?(): Promise<void>;
   openControlPlane?(): Promise<void>;
 }
@@ -601,6 +615,14 @@ interface TauriApiResponse {
   body: string;
 }
 
+/** The voice level channel of the recording in progress, if any. */
+let levelChannel: TauriChannelHandle | undefined;
+
+function closeLevelChannel() {
+  levelChannel?.close();
+  levelChannel = undefined;
+}
+
 /** Native Tauri desktop transport: routes loopback API calls through Rust `reqwest` with zero CORS. */
 const tauriTransport: ApiTransport = {
   async request(method, path, body) {
@@ -638,9 +660,31 @@ const tauriTransport: ApiTransport = {
     );
   },
 
-  pttStart: () => tauri().invoke<void>("ptt_start"),
-  pttStop: () => tauri().invoke<EphemeralTranscript>("ptt_stop"),
-  hideQuickChat: () => tauri().invoke<void>("hide_quick_chat"),
+  async pttStart(onLevel) {
+    closeLevelChannel();
+    const channel = openTauriChannel<AudioLevel>(tauri(), (level) => onLevel?.(level));
+    levelChannel = channel;
+    try {
+      await tauri().invoke<void>("ptt_start", { onLevel: channel.arg });
+    } catch (cause) {
+      channel.close();
+      throw cause;
+    }
+  },
+  pttPreview: () => tauri().invoke<EphemeralTranscript | null>("ptt_preview"),
+  async pttStop() {
+    try {
+      return await tauri().invoke<EphemeralTranscript>("ptt_stop");
+    } finally {
+      closeLevelChannel();
+    }
+  },
+  speak: (text) => tauri().invoke<boolean>("tts_speak", { text }),
+  stopSpeaking: () => tauri().invoke<void>("tts_stop"),
+  async hideQuickChat() {
+    closeLevelChannel();
+    await tauri().invoke<void>("hide_quick_chat");
+  },
   openControlPlane: () => tauri().invoke<void>("open_control_plane"),
 };
 
@@ -654,12 +698,12 @@ export const desktop = {
   get isDesktop(): boolean {
     return isTauri();
   },
-  pttStart: async (): Promise<void> => {
+  pttStart: async (onLevel?: (level: AudioLevel) => void): Promise<void> => {
     if (!activeTransport.pttStart) {
       throw new ApiError("unsupported", "Push-to-Talk requires the desktop companion.");
     }
     try {
-      await activeTransport.pttStart();
+      await activeTransport.pttStart(onLevel);
     } catch (cause) {
       throw new ApiError(
         "ptt_error",
@@ -682,6 +726,30 @@ export const desktop = {
             : "Transcription failed.";
       const code = msg.includes("audio_unavailable") ? "audio_unavailable" : "ptt_error";
       throw new ApiError(code, msg);
+    }
+  },
+  /** Live transcription of the recording so far; `null` when there is nothing new to show. */
+  pttPreview: async (): Promise<EphemeralTranscript | null> => {
+    try {
+      return (await activeTransport.pttPreview?.()) ?? null;
+    } catch {
+      return null;
+    }
+  },
+  /** Queues one sentence of a spoken reply. Never throws: speech is best effort. */
+  speak: async (text: string): Promise<boolean> => {
+    try {
+      return (await activeTransport.speak?.(text)) ?? false;
+    } catch {
+      return false;
+    }
+  },
+  /** Stops speaking at once and drops anything queued (barge-in). */
+  stopSpeaking: async (): Promise<void> => {
+    try {
+      await activeTransport.stopSpeaking?.();
+    } catch {
+      // Nothing is playing.
     }
   },
   hideQuickChat: async (): Promise<void> => {

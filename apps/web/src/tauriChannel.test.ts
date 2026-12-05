@@ -4,6 +4,7 @@ import {
   type TauriChannelFrame,
   type TauriChannelInternals,
   type TauriStreamPacket,
+  openTauriChannel,
   streamTauriChat,
 } from "./tauriChannel.ts";
 
@@ -99,5 +100,53 @@ describe("streamTauriChat (Tauri 2.13 channel wire protocol)", () => {
         // should throw
       }
     }, /rate_limited: slow down/);
+  });
+});
+
+describe("openTauriChannel (PTT voice levels)", () => {
+  it("delivers messages in index order, then unregisters on end", () => {
+    let cb: ((frame: TauriChannelFrame<number>) => void) | undefined;
+    const unregistered: number[] = [];
+    const internals: TauriChannelInternals = {
+      transformCallback(fn) {
+        cb = fn as typeof cb;
+        return 5;
+      },
+      unregisterCallback(id) {
+        unregistered.push(id);
+      },
+      async invoke<T = unknown>(): Promise<T> {
+        return undefined as T;
+      },
+    };
+    const seen: number[] = [];
+    const channel = openTauriChannel<number>(internals, (level) => seen.push(level));
+    assert.equal(channel.arg, "__CHANNEL__:5");
+    cb?.({ index: 1, message: 0.4 });
+    cb?.({ index: 0, message: 0.2 });
+    cb?.({ end: true, index: 2 });
+    assert.deepEqual(seen, [0.2, 0.4]);
+    assert.deepEqual(unregistered, [5]);
+    channel.close();
+    assert.deepEqual(unregistered, [5], "close is idempotent");
+  });
+
+  it("delivers nothing after close()", () => {
+    let cb: ((frame: TauriChannelFrame<number>) => void) | undefined;
+    const internals: TauriChannelInternals = {
+      transformCallback(fn) {
+        cb = fn as typeof cb;
+        return 9;
+      },
+      async invoke<T = unknown>(): Promise<T> {
+        return undefined as T;
+      },
+    };
+    const seen: number[] = [];
+    const channel = openTauriChannel<number>(internals, (level) => seen.push(level));
+    cb?.({ index: 0, message: 1 });
+    channel.close();
+    cb?.({ index: 1, message: 2 });
+    assert.deepEqual(seen, [1]);
   });
 });
