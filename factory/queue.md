@@ -5,26 +5,27 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3.8` Native Google Workspace Sync & Adaptive Reasoning Effort)
+## Active Now (`v0.3.9` Google Health / Photos & Live Voice / Local TTS)
 
-### Issue #13c — Native Google Workspace Pull Sync: Gmail (`historyId`), Calendar v3 (`syncToken`), Tasks v1 & Contacts (`crates/core-connectors`, `crates/core-api`, `crates/daemon`)
+### Issue #13d — Google Health API (`health.googleapis.com`), Interactive Google Photos Picker & Takeout Sidecars (`crates/core-connectors`, `crates/core-api`, `crates/daemon`)
 - **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#12e`)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#11b`)
 - **Scope:**
-  - Read-only pull connectors atop `#13b`'s `GoogleTokenProvider`: `GmailApiPoller` (`historyId` + `404` fallback, bounded `8 KiB` plain-text snippet, `SPAM`/`TRASH` skip), multi-calendar `GoogleCalendarPoller` (`singleEvents=true`, `410 Gone` resync), `GoogleTasksPoller` (`updatedMin` + `showDeleted` → `TaskItem`), and `GoogleContactsPoller` (7-day `syncToken` fallback → FTS5 contact `MemoryEntry`), all strictly `UntrustedExternal`, with live hot-spawn on OAuth callback & live `OsTopology` refresh.
+  - Read-only `GoogleHealthPoller` atop `#13b`'s `GoogleTokenProvider` against `https://health.googleapis.com` (Pixel Watch / Fitbit steps, sleep, resting heart rate, workouts → `DomainTag::Health`, `TrustTaint::UntrustedExternal`, namespaced `google:<account>:health` cursors, `ReauthRequired` clean stop).
+  - Interactive `GooglePhotosPicker` session client (`photospicker.googleapis.com/v1/sessions` with `photospicker.mediaitems.readonly`, loopback-only create/poll/import routes, SSRF-hardened media metadata fetch → `DomainTag::Media` / `DomainTag::General` `UntrustedExternal`, zero bulk `photoslibrary.readonly`).
+  - Google Takeout `.json` sidecar parser in `DropFolderWatcher` (paired photo/note metadata, bounded size, `UntrustedExternal`).
 
-### Issue #12e — Adaptive Reasoning Effort Controls (`crates/core-types`, `crates/core-router`, `crates/core-api`, `apps/web`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read; touches `core-router` so reviewer verifies privacy/consent invariants)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#13c`)
+### Issue #11b — Live Audio Feedback, Streaming Transcription, Local Spoken TTS & `< 5ms` Barge-In (`crates/core-audio`, `crates/core-api`, `apps/web`, `apps/desktop-agent`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#13d`)
 - **Scope:**
-  - Live Ollama `/api/show` capability probing (`1 MiB` body cap: `none` / `toggle` / `levels`), normalized `ReasoningEffort` (`auto | off | low | medium | high`) mapped to Ollama `reasoning_effort`, Claude CLI `--effort`, Codex `-c model_reasoning_effort=...`, and Cloud HTTP APIs (with pre-stream `400` fallback), deterministic headless `Auto` policy (`TurnSurface`, retrieval/tool complexity, quota pressure, `TrustedUser`-only cues, `consent_token` effort binding), and zero-knob UI (hidden for non-thinking models, resets to `Auto` after each send).
+  - QuickChat PTT UX upgrade: drop `"RAM only"` copy, emit live RMS/waveform audio levels over Tauri IPC during capture, add chunked/live streaming transcription preview, and fold `#11a` review notes (`bytes = "1.10.1"`, PTT cancel generation counter, `QuickChat` PTT ref, query-string `%2F` path-only check).
+  - Pure-Rust loopback `LocalHttpTtsEngine` (`POST /v1/audio/speech` for `Kokoro-FastAPI` / `speaches` / `Piper`, zero C deps, loopback `.no_proxy()`), `SentenceChunker` + `strip_markdown_for_speech`, and sentence-pipelined `rodio` playback with `< 5ms` barge-in in `apps/desktop-agent`.
 
 ---
 
 ## Up Next
 
-- **Issue #13d (Tier B — Google Health API + Photos Picker & Takeout Sidecars):** `GoogleHealthPoller` (`health.googleapis.com` for Pixel Watch / Fitbit), interactive `GooglePhotosPicker`, and Takeout `.json` sidecars in `DropFolderWatcher`.
-- **Issue #11b (Tier B — Live Audio Feedback, Streaming Transcription, Local Spoken TTS & `< 5ms` Barge-In):** Add live RMS/waveform audio feedback + live streaming transcription to QuickChat PTT (removing `"RAM only"` copy, folding `#11a` notes: `bytes = "1.10.1"`, PTT cancel generation counter, `QuickChat` PTT ref, query-string `%2F` path-only check), plus pure-Rust loopback `LocalHttpTtsEngine` (`POST /v1/audio/speech` for `Kokoro-FastAPI`/`speaches`/`Piper`, zero C deps), `SentenceChunker` + `strip_markdown_for_speech`, and sentence-pipelined `rodio` playback with instant barge-in in `apps/desktop-agent`.
 - **Issue #10a (Tier A — `v0.4` Prereq #1: WASM `core-e2ee` Client & Multiplexed Relay Transport):** Minimal `wasm-bindgen` wrapper around `core-e2ee` + `RelayRpcTransport` (`Head|Body|End|Reset`) + `/pair#relay=...` fragment handling in `apps/web` over pluggable `DeviceKeyStore` (WebCrypto `AES-GCM-256` IndexedDB + Capacitor Keychain/Keystore).
 - **Issue #10b (Tier A — `v0.4` Prereq #2: E2EE Companion Ingest, Device Metadata & Role, Panic Forget, Passkeys & Recovery Kit):** `POST /api/v1/companion/ingest`, device rename/platform/`role` (`companion | voice_satellite` seam for future Echo-like satellites), `POST /api/v1/privacy/forget-recent` (`15m`/`1h`), `VaultCipher`-authenticated `pending_approvals.status`, plus `webauthn-rs 0.6` `localhost` Passkeys (Windows Hello/Touch ID/YubiKey), 24-char Argon2id Recovery Kit, and OS Keyring `master.key`.
 
@@ -71,3 +72,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#12b** | `v0.3.7` | A | `d682105` | Adaptive Rate-Limit Cooldowns & Cross-Service Failover (`cooldown.rs` zero-echo bounded 8 KiB/40B reset-time parser, encrypted `cloud_cooldowns_v1` persistence, heterogeneous CLI → opt-in budget-gated `without_tools` Paid API → non-locking `Auto` Local GPU fallback, loopback-only `POST /api/v1/models/cloud/retry`) |
 | **#12c** | `v0.3.7` | B | `07c1edb` | Live Failover Banner (`event: failover` SSE in Chat/QuickChat with loopback `[Retry]`), Pulse Cloud & Local Pool Status strip (`cloud_health` on `/api/v1/pulse` with live countdowns), and opt-in deduplicated metadata-only `ntfy` exhaustion push (`110.29 kB` gzip JS) |
 | **#13b** | `v0.3.7` | A | `93d6438` | Google BYOC OAuth2 Desktop PKCE (`S256`, single-use `SHA-256(state)`, endpoint pinning, staged replacement client until consent succeeds, per-account singleflight refresh, `invalid_grant` → `reauth_required` + deduplicated insight, unconditional dual vault wipe + revoke, Setup card; `111.15 kB` gzip JS) |
+| **#13c** | `v0.3.8` | B | `ca38918` | Native Google Workspace Pull Sync (`GmailApiPoller` `historyId` + `404` fallback + 8 KiB cap + SPAM/TRASH skip, `GoogleCalendarPoller` `syncToken` + `410` resync, `GoogleTasksPoller`, `GoogleContactsPoller`, all `UntrustedExternal`, namespaced `google:<account>:<service>` cursors, live hot-spawn & `ReauthRequired` clean stop) |
+| **#12e** | `v0.3.8` | B | `3959f47` | Adaptive Reasoning Effort Controls (live Ollama `/api/show` capability probe, `ReasoningEffort` wire mapping for Ollama/Claude/Codex/HTTP APIs with pre-stream `400` fallback, headless `Auto` policy immune to untrusted context, `consent_token` effort binding, zero-knob auto-resetting UI; `111.52 kB` gzip JS) |
