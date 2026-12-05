@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { remoteState } from "./relay/remote.ts";
 
 /** Asks the shell to show the setup wizard again (Privacy & Devices → Run setup wizard). */
@@ -100,68 +100,114 @@ export async function optimistic<T>(
   }
 }
 
+export type SwrCache = ReturnType<typeof createSwrCache>;
+
+/**
+ * The state behind one `useResource`, kept free of React so it can be tested on its own. Each
+ * (`id`, cache `slot`) pair is one view of the data, such as one filter; `select` switches between
+ * them. A `mutate` is bound to the slot it was made for: once the view has moved on, it updates only
+ * that slot's cache entry, and neither touches what is on screen nor cancels the new slot's load.
+ */
+export function createResourceStore<T>(cache: SwrCache = swrCache) {
+  let data: T | undefined;
+  /** The id whose answer `data` is; differs from the active id while a new slot loads. */
+  let owner: string | undefined;
+  let active: { id: string; slot?: string; generation: number } | undefined;
+  let request = 0;
+  const listeners = new Set<() => void>();
+  const publish = () => listeners.forEach((listener) => listener());
+
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    snapshot: () => data,
+    /** Makes (`id`, `slot`) current. A cached answer shows at once; otherwise earlier data stays. */
+    select(id: string, slot?: string) {
+      if (active?.id === id) return;
+      request++; // A late answer for the earlier slot must not land in this one.
+      active = { id, slot, generation: cache.generation };
+      const hit = slot === undefined ? undefined : cache.get(slot);
+      if (hit) {
+        data = hit.data as T;
+        owner = id;
+      }
+    },
+    begin: () => ++request,
+    cancel() {
+      request++;
+    },
+    isLatest: (ask: number) => ask === request,
+    /** Keeps a load's answer if no newer request or switch overtook it. */
+    settle(ask: number, next: T): boolean {
+      if (ask !== request || !active) return false;
+      data = next;
+      owner = active.id;
+      if (active.slot !== undefined) cache.set(active.slot, next, active.generation);
+      publish();
+      return true;
+    },
+    /** A `mutate` for (`id`, `slot`) that sets the data and its cache entry, returning the result. */
+    mutator(id: string, slot?: string) {
+      const generation = cache.generation;
+      return (updater: Updater<T>): T | undefined => {
+        if (active?.id !== id) {
+          const hit = slot === undefined ? undefined : cache.get(slot);
+          if (!hit) return undefined;
+          const next = resolve(updater, hit.data as T);
+          cache.set(slot!, next, generation);
+          return next;
+        }
+        const next = resolve(updater, data);
+        data = next;
+        // Rows still on screen from another slot are never cached under this one, and the load
+        // for this slot goes on; once this slot's own answer is in, older loads are dropped.
+        if (owner === id) {
+          request++;
+          if (active.slot !== undefined) cache.set(active.slot, next, active.generation);
+        }
+        publish();
+        return next;
+      };
+    },
+  };
+}
+
 /**
  * Loads data on mount and whenever `key` changes. An answer that was overtaken by a newer request is
  * dropped, and earlier data stays visible while new data loads.
  *
  * With `cacheKey`, the last answer for (`cacheKey`, `key`) shows at once on the next mount and is
  * refreshed quietly in the background. `mutate` changes the data and the cache together, for
- * optimistic updates; it also drops any load still in flight, which was asked before the change.
+ * optimistic updates, and is bound to the `key` it was rendered with (see `createResourceStore`).
  */
 export function useResource<T>(load: () => Promise<T>, key = "", cacheKey?: string) {
   const slot = cacheKey === undefined ? undefined : `${cacheKey}\u0000${key}`;
-  const [data, setState] = useState<T | undefined>(() =>
-    slot === undefined ? undefined : (swrCache.get(slot)?.data as T | undefined),
-  );
+  const [store] = useState(() => createResourceStore<T>());
+  store.select(key, slot);
+  const data = useSyncExternalStore(store.subscribe, store.snapshot);
   const [error, setError] = useState<string>();
-  const latest = useRef(0);
   const loader = useRef(load);
   loader.current = load;
-  const current = useRef(data);
-  const where = useRef({ slot, generation: swrCache.generation });
-
-  const store = useCallback((updater: Updater<T>): T | undefined => {
-    const next = resolve(updater, current.current);
-    current.current = next;
-    setState(next);
-    const { slot, generation } = where.current;
-    if (slot !== undefined) swrCache.set(slot, next, generation);
-    return next;
-  }, []);
-
-  /** Sets the data (and its cache entry) now and returns the new value. */
-  const mutate = useCallback(
-    (updater: Updater<T>): T | undefined => {
-      latest.current++;
-      return store(updater);
-    },
-    [store],
-  );
+  const mutate = useMemo(() => store.mutator(key, slot), [store, key, slot]);
 
   const reload = useCallback(async () => {
-    const request = ++latest.current;
+    const request = store.begin();
     try {
       const next = await loader.current();
-      if (request !== latest.current) return;
-      store(next);
-      setError(undefined);
+      if (store.settle(request, next)) setError(undefined);
     } catch (cause) {
-      if (request === latest.current) setError(message(cause));
+      if (store.isLatest(request)) setError(message(cause));
     }
   }, [store]);
 
   useEffect(() => {
-    where.current = { slot, generation: swrCache.generation };
-    const hit = slot === undefined ? undefined : swrCache.get(slot);
-    if (hit && hit.data !== current.current) {
-      current.current = hit.data as T;
-      setState(hit.data as T);
-    }
     void reload();
-    return () => {
-      latest.current++;
-    };
-  }, [reload, key, slot]);
+    return store.cancel;
+  }, [reload, store, key]);
 
   return { data, error, reload, mutate, setData: mutate };
 }

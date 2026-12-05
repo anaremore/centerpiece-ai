@@ -267,6 +267,7 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
   function applyPreset(preset: PresetId) {
     if (!current) return;
     if (preset === "strict_local") {
+      setSaveError(undefined); // An earlier failed save must not stay on screen or hide this one.
       void action.run(async () => {
         policy.mutate(await api.tightenStrictLocal());
         onChange();

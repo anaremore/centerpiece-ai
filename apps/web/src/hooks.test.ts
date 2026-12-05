@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   clearResourceCache,
+  createResourceStore,
   createSwrCache,
   optimistic,
   swrCache,
@@ -138,5 +139,54 @@ describe("optimistic", () => {
       { id: "a", done: false },
       { id: "b", done: true },
     ]);
+  });
+});
+
+describe("resource store slots (filter switches)", () => {
+  const openRows: Row[] = [{ id: "a", done: false }];
+  const doneRows: Row[] = [{ id: "z", done: true }];
+
+  it("a rollback for the previous slot updates only that slot and keeps the new load", async () => {
+    const cache = createSwrCache();
+    const store = createResourceStore<Row[]>(cache);
+    store.select("open", "tasks\u0000open");
+    assert.ok(store.settle(store.begin(), openRows));
+    const mutateOpen = store.mutator("open", "tasks\u0000open");
+
+    // Toggle a on the "open" filter; the request is still out when the user switches filters.
+    mutateOpen(setDone("a", true));
+    store.select("done", "tasks\u0000done"); // a cache miss: the open rows stay on screen
+    const load = store.begin();
+
+    mutateOpen(setDone("a", false)); // the toggle failed: roll back
+
+    assert.ok(store.isLatest(load), "the rollback must not cancel the new slot's load");
+    assert.equal(cache.get("tasks\u0000done"), undefined, "no open rows under the done slot");
+    assert.deepEqual(cache.get("tasks\u0000open")?.data, [{ id: "a", done: false }]);
+    assert.ok(store.settle(load, doneRows));
+    assert.deepEqual(store.snapshot(), doneRows);
+    assert.deepEqual(cache.get("tasks\u0000done")?.data, doneRows);
+  });
+
+  it("a change while a new slot loads never caches the earlier slot's rows under it", () => {
+    const cache = createSwrCache();
+    const store = createResourceStore<Row[]>(cache);
+    store.select("open", "tasks\u0000open");
+    assert.ok(store.settle(store.begin(), openRows));
+    store.select("done", "tasks\u0000done");
+    const load = store.begin();
+
+    store.mutator("done", "tasks\u0000done")(setDone("a", true));
+
+    assert.equal(cache.get("tasks\u0000done"), undefined);
+    assert.ok(store.isLatest(load), "the new slot's own answer still lands");
+  });
+
+  it("shows a cached slot at once on switch", () => {
+    const cache = createSwrCache();
+    cache.set("tasks\u0000done", doneRows);
+    const store = createResourceStore<Row[]>(cache);
+    store.select("done", "tasks\u0000done");
+    assert.deepEqual(store.snapshot(), doneRows);
   });
 });
