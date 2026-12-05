@@ -196,11 +196,46 @@ pub trait DeviceStore: Send + Sync {
     async fn touch_device_seen(&self, id: Uuid, seen_at: DateTime<Utc>) -> StoreResult<()>;
 }
 
+/// Which threads [`ThreadStore::list_threads_filtered`] returns (Issue #21).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThreadArchiveFilter {
+    /// Threads that are not archived. What the thread rail shows.
+    #[default]
+    Active,
+    /// Archived threads only.
+    Archived,
+    /// Both.
+    All,
+}
+
 #[async_trait]
 pub trait ThreadStore: Send + Sync {
     async fn create_thread(&self, thread: &ChatThread) -> StoreResult<()>;
     async fn get_thread(&self, id: Uuid) -> StoreResult<Option<ChatThread>>;
-    async fn list_threads(&self, limit: usize) -> StoreResult<Vec<ChatThread>>;
+    /// The most recently updated active (not archived) threads.
+    async fn list_threads(&self, limit: usize) -> StoreResult<Vec<ChatThread>> {
+        self.list_threads_filtered(limit, ThreadArchiveFilter::Active)
+            .await
+    }
+    /// The most recently updated threads that match `filter`, newest first.
+    async fn list_threads_filtered(
+        &self,
+        limit: usize,
+        filter: ThreadArchiveFilter,
+    ) -> StoreResult<Vec<ChatThread>>;
+    /// Archives (`Some`) or unarchives (`None`) a thread, without touching its `updated_at`.
+    /// `None` if there is no such thread.
+    async fn set_thread_archived(
+        &self,
+        id: Uuid,
+        archived_at: Option<DateTime<Utc>>,
+    ) -> StoreResult<Option<ChatThread>>;
+    /// Replaces a thread's title, encrypted with its row-bound AAD, without touching its
+    /// `updated_at`. `None` if there is no such thread.
+    async fn rename_thread(&self, id: Uuid, title: &str) -> StoreResult<Option<ChatThread>>;
+    /// Deletes a thread and, by `ON DELETE CASCADE`, all its messages and their cards. `false`
+    /// if there was no such thread.
+    async fn delete_thread(&self, id: Uuid) -> StoreResult<bool>;
     /// Monotonically adds domains and trust taint to a thread, and optionally locks it local-only.
     /// Once `locked_local` is `true`, it can never be unlocked back to `false`.
     async fn update_thread_taint(

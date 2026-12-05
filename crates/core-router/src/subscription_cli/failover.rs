@@ -1470,6 +1470,7 @@ mod tests {
             locked_local: false,
             created_at: now,
             updated_at: now,
+            archived_at: None,
         };
         store.create_thread(&thread).await.expect("thread");
         let mut request = crate::router::RouteRequest::new(

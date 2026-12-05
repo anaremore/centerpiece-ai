@@ -153,6 +153,8 @@ pub struct AppState {
     /// Passkeys of the local web app (Issue #10b). `None` only if the relying party could not be
     /// set up for this listener; the passkey routes then answer `503`.
     passkeys: Option<Arc<passkey::PasskeyService>>,
+    /// Chat turns running now, by thread, so that deleting a thread can stop them (Issue #21).
+    turns: Arc<chat::ActiveTurns>,
 }
 
 impl AppState {
@@ -219,6 +221,7 @@ impl AppState {
             launch_tickets: Arc::default(),
             push: None,
             cloud_alert: None,
+            turns: Arc::default(),
         }
     }
 
@@ -461,7 +464,13 @@ fn user_routes() -> Router<AppState> {
         .route("/health/metrics", get(records::list_health_metrics))
         .route(
             "/threads",
-            get(records::list_threads).post(records::create_thread),
+            get(chat::list_threads).post(records::create_thread),
+        )
+        // Rename, archive and permanently delete (Issue #21). Paired devices may use them too:
+        // they only tidy up or remove the user's own chats, and widen nothing.
+        .route(
+            "/threads/:id",
+            patch(chat::update_thread).delete(chat::delete_thread),
         )
         .route("/threads/:id/messages", get(records::list_messages))
         .route("/chat", post(chat::chat))
@@ -897,6 +906,7 @@ mod tests {
                 locked_local: false,
                 created_at: now,
                 updated_at: now,
+                archived_at: None,
             })
             .await
             .expect("thread");
@@ -1255,5 +1265,55 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// Issue #21: a paired device can list, rename, archive and delete chats through the relay
+    /// API, like on this machine.
+    #[tokio::test]
+    async fn the_remote_api_can_archive_rename_and_delete_threads() {
+        use core_store::ThreadStore as _;
+        let state = state().await;
+        let now = Utc::now();
+        let id = uuid::Uuid::new_v4();
+        state
+            .store
+            .create_thread(&core_types::ChatThread {
+                id,
+                title: "Chat".to_owned(),
+                taint_domains: std::collections::BTreeSet::new(),
+                trust: core_types::TrustTaint::TrustedUser,
+                locked_local: false,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            })
+            .await
+            .expect("thread");
+        let remote = remote_app(state.clone());
+        let device = uuid::Uuid::new_v4();
+        let call = |method: Method, path: String, body: &'static str| {
+            let remote = remote.clone();
+            async move {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .expect("request");
+                request.extensions_mut().insert(auth::RemoteDevice(device));
+                remote.oneshot(request).await.expect("response").status()
+            }
+        };
+        let path = format!("/api/v1/threads/{id}");
+        let renamed = call(Method::PATCH, path.clone(), r#"{"title":"Renamed","archived":true}"#);
+        assert_eq!(renamed.await, StatusCode::OK);
+        let thread = state.store.get_thread(id).await.expect("get").expect("thread");
+        assert_eq!(thread.title, "Renamed");
+        assert!(thread.archived_at.is_some());
+        let listed = call(Method::GET, "/api/v1/threads?archived=true".to_owned(), "");
+        assert_eq!(listed.await, StatusCode::OK);
+        assert_eq!(call(Method::DELETE, path.clone(), "").await, StatusCode::NO_CONTENT);
+        assert!(state.store.get_thread(id).await.expect("get").is_none());
+        assert_eq!(call(Method::DELETE, path, "").await, StatusCode::NOT_FOUND);
     }
 }

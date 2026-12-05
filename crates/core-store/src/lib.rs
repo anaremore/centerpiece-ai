@@ -21,5 +21,5 @@ pub use traits::{
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
     GoalFilter, MemoryFilter, MemorySearchHit, MemoryStore, ProfileStore, ProposalOutcome, UndoOutcome, UndoScope, RawCaptureFilter, RawCaptureStore,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
-    TaskStore, ThreadStore, TimeSeriesStore,
+    TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore,
 };

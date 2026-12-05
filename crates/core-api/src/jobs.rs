@@ -214,6 +214,7 @@ impl JobRunner {
             locked_local: false,
             created_at: ctx.started_at,
             updated_at: ctx.started_at,
+            archived_at: None,
         };
         self.store.create_thread(&thread).await?;
         let mut request = RouteRequest::new(

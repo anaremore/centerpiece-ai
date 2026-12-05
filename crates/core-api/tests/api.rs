@@ -45,6 +45,8 @@ use uuid::Uuid;
 const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
 const RELAY: &str = "ws://127.0.0.1:9";
 const CLOUD_MODEL: &str = "cloud-model";
+/// A mock model reply that makes the mock hang instead of answering (Issue #21).
+const HANG: &str = "\u{0}hang";
 
 /// OpenAI-compatible endpoint that answers with `reply` and remembers what it was sent.
 #[derive(Clone)]
@@ -74,6 +76,9 @@ impl MockLlm {
     async fn complete(State(mock): State<Self>, body: String) -> impl IntoResponse {
         mock.hits.fetch_add(1, Ordering::SeqCst);
         *mock.last_body.lock().expect("lock") = body;
+        if mock.reply == HANG {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
         let mut sse = String::new();
         for word in mock.reply.split_inclusive(' ') {
             let chunk = json!({ "choices": [{ "delta": { "content": word } }] });
@@ -326,7 +331,10 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 51] = [
+const PRIVATE_ROUTES: [(Method, &str); 53] = [
+    // Issue #21.
+    (Method::PATCH, "/api/v1/threads/x"),
+    (Method::DELETE, "/api/v1/threads/x"),
     // Issue #10b.
     (Method::POST, "/api/v1/privacy/forget-recent"),
     (Method::POST, "/api/v1/companion/ingest"),
@@ -2735,4 +2743,217 @@ async fn hanging_up_after_the_cards_stores_no_empty_answer() {
     let messages = daemon.store.list_messages(thread, None).await.expect("messages");
     assert_eq!(messages.len(), 1, "only the user's message: {messages:?}");
     assert_eq!(messages[0].content, "what are my open tasks?");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Issue #21: thread archive, rename and permanent delete.
+// ---------------------------------------------------------------------------------------------
+
+impl Daemon {
+    async fn patch_thread(&self, id: &Value, data: Value) -> Response {
+        let path = format!("/api/v1/threads/{}", id.as_str().expect("id"));
+        send(self.request(Method::PATCH, &path).json(&data)).await
+    }
+
+    async fn delete_thread(&self, id: &Value) -> Response {
+        let path = format!("/api/v1/threads/{}", id.as_str().expect("id"));
+        send(self.request(Method::DELETE, &path)).await
+    }
+
+    async fn thread_ids(&self, query: &str) -> Vec<Value> {
+        self.get(&format!("/api/v1/threads{query}")).await["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .map(|thread| thread["id"].clone())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn threads_are_renamed_archived_and_listed_by_archive_state() {
+    let daemon = Daemon::start().await;
+    let first = daemon.new_thread().await;
+    let second = daemon.new_thread().await;
+
+    let response = daemon.patch_thread(&first, json!({ "archived": true })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let archived: Value = response.json().await.expect("thread");
+    assert!(archived["archived_at"].is_string());
+    assert_eq!(daemon.thread_ids("").await, std::slice::from_ref(&second));
+    assert_eq!(daemon.thread_ids("?archived=false").await, std::slice::from_ref(&second));
+    assert_eq!(daemon.thread_ids("?archived=true").await, std::slice::from_ref(&first));
+    let mut all = daemon.thread_ids("?archived=all").await;
+    all.sort_by_key(|id| id.as_str().map(str::to_owned));
+    let mut both = vec![first.clone(), second.clone()];
+    both.sort_by_key(|id| id.as_str().map(str::to_owned));
+    assert_eq!(all, both);
+    for bad in ["?archived=maybe", "?archived=true&title=x"] {
+        let response = send(daemon.request(Method::GET, &format!("/api/v1/threads{bad}"))).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let response = daemon
+        .patch_thread(&first, json!({ "title": "  Trip planning  " }))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let renamed: Value = response.json().await.expect("thread");
+    assert_eq!(renamed["title"], "Trip planning");
+    assert_eq!(renamed["archived_at"], archived["archived_at"], "rename keeps it archived");
+    assert_eq!(renamed["updated_at"], archived["updated_at"], "neither moves it in the list");
+
+    let response = daemon.patch_thread(&first, json!({ "archived": false })).await;
+    let restored: Value = response.json().await.expect("thread");
+    assert!(restored.get("archived_at").is_none());
+    assert_eq!(daemon.thread_ids("?archived=true").await, Vec::<Value>::new());
+    assert_eq!(daemon.thread_ids("").await.len(), 2);
+
+    let long = "x".repeat(161);
+    for patch in [
+        json!({}),
+        json!({ "title": "   " }),
+        json!({ "title": long }),
+    ] {
+        let response = daemon.patch_thread(&first, patch.clone()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{patch}");
+    }
+    let response = daemon.patch_thread(&first, json!({ "title": "x".repeat(160) })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = daemon
+        .patch_thread(&first, json!({ "title": "ok", "pinned": true }))
+        .await;
+    assert!(response.status().is_client_error(), "unknown fields are refused");
+    let unknown = json!(Uuid::new_v4().to_string());
+    let response = daemon.patch_thread(&unknown, json!({ "title": "ok" })).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let stored = daemon
+        .get(&format!("/api/v1/threads/{}/messages", first.as_str().expect("id")))
+        .await;
+    assert_eq!(stored["thread"]["title"], "x".repeat(160));
+}
+
+#[tokio::test]
+async fn deleting_a_thread_removes_its_messages_keeps_tasks_and_audits_only_metadata() {
+    const TITLE: &str = "SecretThreadTitleSentinel";
+    const MESSAGE: &str = "SecretMessageSentinel plan my week";
+    let daemon = Daemon::start().await;
+    let thread = daemon.post("/api/v1/threads", json!({ "title": TITLE })).await["id"].clone();
+    let kept = daemon.new_thread().await;
+    let events = daemon
+        .chat(&json!({ "thread_id": thread, "message": MESSAGE, "target": "force_local" }))
+        .await;
+    assert_eq!(text(&events), "local answer");
+    daemon
+        .chat(&json!({ "thread_id": kept, "message": "hello", "target": "force_local" }))
+        .await;
+    let task = daemon
+        .post("/api/v1/tasks", json!({ "title": "Book flights", "domain": "notes" }))
+        .await;
+    let thread_id: Uuid = thread.as_str().expect("id").parse().expect("uuid");
+    let kept_id: Uuid = kept.as_str().expect("id").parse().expect("uuid");
+    assert_eq!(
+        daemon.store.list_messages(thread_id, None).await.expect("messages").len(),
+        2
+    );
+
+    let response = daemon.delete_thread(&thread).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(response.text().await.expect("body").is_empty());
+
+    assert!(daemon.store.get_thread(thread_id).await.expect("get").is_none());
+    assert!(daemon
+        .store
+        .list_messages(thread_id, None)
+        .await
+        .expect("messages")
+        .is_empty());
+    let messages = format!("/api/v1/threads/{}/messages", thread.as_str().expect("id"));
+    let response = send(daemon.request(Method::GET, &messages)).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(daemon.thread_ids("?archived=all").await, std::slice::from_ref(&kept));
+    assert_eq!(
+        daemon.store.list_messages(kept_id, None).await.expect("kept").len(),
+        2,
+        "another thread keeps its messages"
+    );
+    let tasks = daemon.get("/api/v1/tasks").await;
+    assert!(tasks["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .any(|t| t["id"] == task["id"]));
+
+    let audit = daemon
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    let deleted: Vec<_> = audit
+        .iter()
+        .filter(|event| event.event_type == "thread_deleted")
+        .collect();
+    assert_eq!(deleted.len(), 1);
+    let detail: Value = serde_json::from_str(&deleted[0].detail_json).expect("detail");
+    assert_eq!(detail, json!({ "thread_id": thread }));
+    assert_eq!(deleted[0].outcome, "deleted");
+    for event in &audit {
+        assert!(!event.detail_json.contains("Sentinel"), "{}", event.event_type);
+    }
+
+    let response = daemon.delete_thread(&thread).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let audit = daemon
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    assert_eq!(
+        audit.iter().filter(|e| e.event_type == "thread_deleted").count(),
+        1,
+        "a delete of nothing records nothing"
+    );
+}
+
+/// Deleting a thread while its answer is still being generated stops the turn: the stream ends
+/// with `thread_deleted`, and nothing of the turn is stored afterwards.
+#[tokio::test]
+async fn deleting_a_thread_stops_its_running_turn() {
+    let daemon = Daemon::start_with_local_reply(HANG, |_| async {}).await;
+    let thread = daemon.new_thread().await;
+    let thread_id: Uuid = thread.as_str().expect("id").parse().expect("uuid");
+    let request = daemon.request(Method::POST, "/api/v1/chat").json(&json!({
+        "thread_id": thread,
+        "message": "Plan my week",
+        "target": "force_local",
+    }));
+    let stream = tokio::spawn(async move {
+        let response = send(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.text().await.expect("stream")
+    });
+    // The model request is in flight.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.local.hits() == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "the turn never reached the model");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let response = tokio::time::timeout(Duration::from_secs(5), daemon.delete_thread(&thread))
+        .await
+        .expect("the delete does not wait for the hanging model");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let text = tokio::time::timeout(Duration::from_secs(5), stream)
+        .await
+        .expect("the stream ends")
+        .expect("stream task");
+    assert!(text.contains("event: error"), "{text}");
+    assert!(text.contains("thread_deleted"), "{text}");
+    assert!(!text.contains("event: done"), "{text}");
+    assert!(daemon.store.get_thread(thread_id).await.expect("get").is_none());
+    assert!(daemon
+        .store
+        .list_messages(thread_id, None)
+        .await
+        .expect("messages")
+        .is_empty());
 }

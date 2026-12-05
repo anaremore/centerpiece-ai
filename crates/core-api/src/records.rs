@@ -103,14 +103,6 @@ pub struct Limit {
     pub limit: Option<usize>,
 }
 
-pub async fn list_threads(
-    State(state): State<AppState>,
-    ApiQuery(query): ApiQuery<Limit>,
-) -> Result<impl IntoResponse, ApiError> {
-    let threads = state.store.list_threads(clamp(query.limit)).await?;
-    Ok(Json(json!({ "threads": threads })))
-}
-
 /// New threads always start without taint; only the router adds to it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +123,7 @@ pub async fn create_thread(
         locked_local: false,
         created_at: now,
         updated_at: now,
+        archived_at: None,
     };
     state.store.create_thread(&thread).await?;
     Ok((StatusCode::CREATED, Json(thread)))

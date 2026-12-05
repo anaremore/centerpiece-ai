@@ -119,7 +119,12 @@ export interface Thread {
   trust: Trust;
   locked_local: boolean;
   updated_at: string;
+  /** When the user archived the thread. Absent while it is active. */
+  archived_at?: string;
 }
+
+/** Which threads `api.threads` lists: active ones (the default), archived ones, or both. */
+export type ThreadArchiveFilter = boolean | "all";
 
 export interface Message {
   id: string;
@@ -1035,7 +1040,20 @@ export const api = {
     ),
   acknowledgeInsight: (id: string) =>
     json<{ id: string; acknowledged: boolean }>("POST", `/insights/${id}/acknowledge`),
-  threads: async () => (await json<{ threads: Thread[] }>("GET", "/threads")).threads,
+  threads: async ({ archived }: { archived?: ThreadArchiveFilter } = {}) =>
+    (
+      await json<{ threads: Thread[] }>(
+        "GET",
+        `/threads${query({ archived: archived === undefined ? undefined : String(archived) })}`,
+      )
+    ).threads,
+  /** Renames, archives or unarchives a thread. */
+  updateThread: (id: string, patch: { title?: string; archived?: boolean }) =>
+    json<Thread>("PATCH", `/threads/${id}`, patch),
+  /** Permanently deletes a thread with its messages; stops its running turn first. */
+  deleteThread: async (id: string) => {
+    await send("DELETE", `/threads/${id}`);
+  },
   createThread: (title: string) => json<Thread>("POST", "/threads", { title }),
   messages: (thread: string) =>
     json<{ thread: Thread; messages: Message[] }>("GET", `/threads/${thread}/messages?limit=500`),

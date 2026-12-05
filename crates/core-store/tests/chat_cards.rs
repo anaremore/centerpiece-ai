@@ -56,6 +56,7 @@ async fn thread(store: &SqliteStore) -> Uuid {
             locked_local: false,
             created_at: now,
             updated_at: now,
+            archived_at: None,
         })
         .await
         .expect("thread");

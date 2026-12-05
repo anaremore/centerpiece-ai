@@ -384,6 +384,7 @@ async fn chat_thread_persists_locked_local_monotonically() {
         locked_local: false,
         created_at: now,
         updated_at: now,
+        archived_at: None,
     };
     store.create_thread(&thread).await.expect("create thread");
 
@@ -776,6 +777,7 @@ async fn append_message_atomically_taints_thread_and_list_messages_returns_newes
         locked_local: false,
         created_at: base,
         updated_at: base,
+        archived_at: None,
     };
     store.create_thread(&thread).await.expect("create");
 
@@ -1066,6 +1068,7 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
             locked_local: true,
             created_at: now,
             updated_at: now,
+            archived_at: None,
         })
         .await
         .expect("create thread");

@@ -1,7 +1,16 @@
-use std::{collections::BTreeSet, convert::Infallible};
+use std::{
+    collections::{BTreeSet, HashMap},
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex, PoisonError,
+    },
+    time::Duration as StdDuration,
+};
 
 use axum::{
     extract::State,
+    Json,
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -17,7 +26,8 @@ use core_router::{
 };
 use core_store::{
     salient_tokens, HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
-    RawCaptureStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
+    AuditStore, RawCaptureStore, TaskFilter, TaskStore, ThreadArchiveFilter, ThreadStore,
+    TimeSeriesStore,
 };
 use core_types::{
     classify_prompt, scrub_hard_pii, ChatMessage, ChatRole, DomainPolicy, DomainTag, HealthMetric,
@@ -27,7 +37,7 @@ use core_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Notify};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 use tracing::warn;
 use uuid::Uuid;
@@ -36,7 +46,8 @@ use crate::{
     auth::Actor,
     cards::hydrate_turn_cards,
     consent::{Asked, Claim},
-    error::{ApiError, ApiJson},
+    error::{ApiError, ApiJson, ApiPath, ApiQuery},
+    records::{audit_event, clamp},
     profile::{apply_chat_intent, RevisionView},
     tools, AppState,
 };
@@ -213,13 +224,17 @@ pub async fn chat(
 
     state.touch();
     // The turn runs in its own task: a client that hangs up must not interrupt the bookkeeping
-    // between sending a message and recording what the thread has touched.
+    // between sending a message and recording what the thread has touched. Only deleting the
+    // thread stops it (Issue #21): registered before the task starts, so a delete right after
+    // this request cannot miss it.
     let (events, receiver) = mpsc::channel(32);
     let asked = Asked {
         use_memory: body.use_memory,
         domain_override: body.domains.clone(),
     };
-    tokio::spawn(run_turn(
+    let guard = ActiveTurns::start(&state.turns, request.thread_id);
+    tokio::spawn(run_cancellable_turn(
+        guard,
         state,
         request,
         asked,
@@ -686,6 +701,42 @@ fn truncate_chars(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Runs [`run_turn`] until it ends or its thread is deleted. A deleted thread drops the turn at
+/// its next await (the model request with it) and ends the stream with `thread_deleted`.
+async fn run_cancellable_turn(
+    guard: TurnGuard,
+    state: AppState,
+    request: RouteRequest,
+    asked: Asked,
+    thread_updated_at: DateTime<Utc>,
+    profile_update: Option<RevisionView>,
+    events: mpsc::Sender<Event>,
+) {
+    let mut cancelled = guard.cancelled.clone();
+    let deleted = async move {
+        // `Err` only if the registry dropped the sender, which it does not while `guard` lives.
+        let _ = cancelled.wait_for(|stop| *stop).await;
+    };
+    let turn = run_turn(
+        state,
+        request,
+        asked,
+        thread_updated_at,
+        profile_update,
+        events.clone(),
+    );
+    tokio::select! {
+        biased;
+        () = deleted => {
+            let _ = events
+                .send(error_event("thread_deleted", "This chat was deleted."))
+                .await;
+        }
+        () = turn => {}
+    }
+    drop(guard);
+}
+
 async fn run_turn(
     state: AppState,
     request: RouteRequest,
@@ -1100,6 +1151,241 @@ fn router_error(err: &RouterError) -> Event {
     error_event(code, err.to_string())
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Thread archive, rename and permanent delete (Issue #21).
+// ---------------------------------------------------------------------------------------------
+
+/// Longest title a rename accepts, in characters.
+const MAX_RENAME_CHARS: usize = 160;
+/// How long a delete waits for the thread's running turns to stop before deleting anyway. They
+/// cannot write to a deleted thread: their late writes fail with `not_found`.
+const CANCEL_WAIT: StdDuration = StdDuration::from_secs(2);
+
+/// A running turn: its id in the registry and the switch that stops it.
+type RunningTurn = (u64, watch::Sender<bool>);
+
+/// The chat turns running now, by thread, each with a switch that stops it.
+#[derive(Default)]
+pub struct ActiveTurns {
+    running: StdMutex<HashMap<Uuid, Vec<RunningTurn>>>,
+    next_id: AtomicU64,
+    /// Woken whenever a turn ends.
+    ended: Notify,
+}
+
+/// Keeps a turn registered while it runs; dropping it unregisters the turn.
+pub struct TurnGuard {
+    turns: Arc<ActiveTurns>,
+    thread_id: Uuid,
+    id: u64,
+    cancelled: watch::Receiver<bool>,
+}
+
+impl ActiveTurns {
+    /// Registers a turn of `thread_id` that is about to start.
+    pub fn start(turns: &Arc<Self>, thread_id: Uuid) -> TurnGuard {
+        let id = turns.next_id.fetch_add(1, Ordering::Relaxed);
+        let (stop, cancelled) = watch::channel(false);
+        turns
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(thread_id)
+            .or_default()
+            .push((id, stop));
+        TurnGuard {
+            turns: Arc::clone(turns),
+            thread_id,
+            id,
+            cancelled,
+        }
+    }
+
+    /// Asks every running turn of `thread_id` to stop, and returns how many there were.
+    pub fn cancel(&self, thread_id: Uuid) -> usize {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        running.get(&thread_id).map_or(0, |turns| {
+            for (_, stop) in turns {
+                stop.send_replace(true);
+            }
+            turns.len()
+        })
+    }
+
+    /// Whether a turn of `thread_id` is still running.
+    pub fn is_running(&self, thread_id: Uuid) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&thread_id)
+    }
+
+    /// Stops the running turns of `thread_id` and waits up to `wait` for them to end. Returns how
+    /// many were asked to stop.
+    pub async fn cancel_and_wait(&self, thread_id: Uuid, wait: StdDuration) -> usize {
+        let cancelled = self.cancel(thread_id);
+        if cancelled == 0 {
+            return 0;
+        }
+        let _ = tokio::time::timeout(wait, async {
+            loop {
+                let ended = self.ended.notified();
+                tokio::pin!(ended);
+                ended.as_mut().enable();
+                if !self.is_running(thread_id) {
+                    return;
+                }
+                ended.await;
+            }
+        })
+        .await;
+        cancelled
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        {
+            let mut running = self
+                .turns
+                .running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(turns) = running.get_mut(&self.thread_id) {
+                turns.retain(|(id, _)| *id != self.id);
+                if turns.is_empty() {
+                    running.remove(&self.thread_id);
+                }
+            }
+        }
+        self.turns.ended.notify_waiters();
+    }
+}
+
+/// `?archived=` of `GET /threads`.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub enum ArchivedQuery {
+    /// Active threads only (the default).
+    #[default]
+    #[serde(rename = "false")]
+    Active,
+    /// Archived threads only.
+    #[serde(rename = "true")]
+    Archived,
+    /// Both.
+    #[serde(rename = "all")]
+    All,
+}
+
+impl From<ArchivedQuery> for ThreadArchiveFilter {
+    fn from(query: ArchivedQuery) -> Self {
+        match query {
+            ArchivedQuery::Active => Self::Active,
+            ArchivedQuery::Archived => Self::Archived,
+            ArchivedQuery::All => Self::All,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadListQuery {
+    limit: Option<usize>,
+    #[serde(default)]
+    archived: ArchivedQuery,
+}
+
+/// The most recently updated threads: active ones unless `?archived=true` or `?archived=all`.
+pub async fn list_threads(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ThreadListQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let threads = state
+        .store
+        .list_threads_filtered(clamp(query.limit), query.archived.into())
+        .await?;
+    Ok(Json(json!({ "threads": threads })))
+}
+
+/// `PATCH /threads/:id`: a new title, archived or not, or both. At least one is required.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadPatch {
+    title: Option<String>,
+    archived: Option<bool>,
+}
+
+/// Renames, archives or unarchives a thread. Neither moves it in the list: `updated_at` stays.
+pub async fn update_thread(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(patch): ApiJson<ThreadPatch>,
+) -> Result<impl IntoResponse, ApiError> {
+    if patch.title.is_none() && patch.archived.is_none() {
+        return Err(ApiError::invalid("give a title, archived, or both"));
+    }
+    let title = patch
+        .title
+        .as_deref()
+        .map(|raw| {
+            let title = raw.trim();
+            if title.is_empty() || title.chars().count() > MAX_RENAME_CHARS {
+                return Err(ApiError::invalid(format!(
+                    "title must have 1 to {MAX_RENAME_CHARS} characters"
+                )));
+            }
+            Ok(title.to_owned())
+        })
+        .transpose()?;
+    let not_found = || ApiError::not_found("thread");
+    let mut thread = state.store.get_thread(id).await?.ok_or_else(not_found)?;
+    if let Some(title) = title {
+        thread = state
+            .store
+            .rename_thread(id, &title)
+            .await?
+            .ok_or_else(not_found)?;
+    }
+    if let Some(archived) = patch.archived {
+        // Archiving an archived thread keeps its first `archived_at`.
+        if archived != thread.archived_at.is_some() {
+            let at = archived.then(Utc::now);
+            thread = state
+                .store
+                .set_thread_archived(id, at)
+                .await?
+                .ok_or_else(not_found)?;
+        }
+    }
+    Ok(Json(thread))
+}
+
+/// `DELETE /threads/:id`: permanent. Stops the thread's running turns, drops its turns waiting
+/// for consent, deletes the thread with all its messages and their cards, and records a
+/// metadata-only `thread_deleted` audit event (the thread id, never its title or messages).
+/// Memories and tasks already taken from it stay. Runs to its end even if the client hangs up.
+pub async fn delete_thread(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    crate::to_completion(async move {
+        if state.store.get_thread(id).await?.is_none() {
+            return Err(ApiError::not_found("thread"));
+        }
+        state.turns.cancel_and_wait(id, CANCEL_WAIT).await;
+        state.consents.forget_thread_turns(id);
+        if !state.store.delete_thread(id).await? {
+            return Err(ApiError::not_found("thread"));
+        }
+        let event = audit_event(actor, "thread_deleted", "deleted", json!({ "thread_id": id }));
+        state.store.append_audit_event(&event).await?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,5 +1544,40 @@ mod tests {
             turn_domains("SSN 123-45-6789", Some(&notes)),
             BTreeSet::from([DomainTag::Finance, DomainTag::Notes])
         );
+    }
+
+    /// Issue #21: deleting a thread stops its running turns, and only those, and waits for them
+    /// to end.
+    #[tokio::test]
+    async fn cancelling_a_thread_stops_only_its_turns_and_waits_for_them() {
+        let turns = Arc::new(ActiveTurns::default());
+        let doomed = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let spawn_turn = |thread_id: Uuid| {
+            let guard = ActiveTurns::start(&turns, thread_id);
+            tokio::spawn(async move {
+                let mut cancelled = guard.cancelled.clone();
+                let _ = cancelled.wait_for(|stop| *stop).await;
+                // Some clean-up after the signal, which the delete must wait for.
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+                drop(guard);
+            })
+        };
+        let a = spawn_turn(doomed);
+        let b = spawn_turn(doomed);
+        let c = spawn_turn(other);
+        assert!(turns.is_running(doomed));
+
+        let stopped = turns.cancel_and_wait(doomed, StdDuration::from_secs(5)).await;
+        assert_eq!(stopped, 2);
+        assert!(!turns.is_running(doomed), "the delete waited for both turns to end");
+        assert!(a.is_finished() && b.is_finished());
+        assert!(turns.is_running(other), "another thread's turn keeps running");
+        assert!(!c.is_finished());
+
+        assert_eq!(turns.cancel_and_wait(Uuid::new_v4(), StdDuration::from_secs(5)).await, 0);
+        assert_eq!(turns.cancel(other), 1);
+        c.await.expect("other turn");
+        assert!(!turns.is_running(other));
     }
 }

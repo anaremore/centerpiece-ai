@@ -32,7 +32,7 @@ use crate::traits::{
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
     MemoryFilter, MemorySearchHit, MemoryStore, RawCaptureFilter, RawCaptureStore,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
-    TaskStore, ThreadStore, TimeSeriesStore,
+    TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore,
 };
 
 const RRF_K: f64 = 60.0;
@@ -415,8 +415,9 @@ fn read_thread_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<ChatThrea
     let locked_int: i64 = row.get(4)?;
     let created_at_str: String = row.get(5)?;
     let updated_at_str: String = row.get(6)?;
+    let archived_ms: Option<i64> = row.get(7)?;
 
-    let title = cipher.decrypt_str(&format!("chat_threads:title:{id_str}"), &title_enc)?;
+    let title = cipher.decrypt_str(&thread_title_aad(&id_str), &title_enc)?;
 
     Ok(ChatThread {
         id: parse_uuid(&id_str)?,
@@ -426,7 +427,37 @@ fn read_thread_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<ChatThrea
         locked_local: locked_int != 0,
         created_at: parse_ts(&created_at_str)?,
         updated_at: parse_ts(&updated_at_str)?,
+        archived_at: archived_ms.map(parse_millis).transpose()?,
     })
+}
+
+/// The row-bound AAD of a thread's title: a title cannot be moved to another thread.
+fn thread_title_aad(id: &str) -> String {
+    format!("chat_threads:title:{id}")
+}
+
+/// `chat_threads.archived_at` is Unix time in milliseconds (`MIGRATION_V9`).
+fn parse_millis(ms: i64) -> StoreResult<DateTime<Utc>> {
+    DateTime::from_timestamp_millis(ms)
+        .ok_or_else(|| StoreError::InvalidData(format!("invalid archived_at millis {ms}")))
+}
+
+/// Reads one thread by id inside `conn` (a connection or a transaction).
+fn select_thread(
+    conn: &rusqlite::Connection,
+    cipher: &VaultCipher,
+    id: &str,
+) -> StoreResult<Option<ChatThread>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
+                archived_at
+         FROM chat_threads WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query(params![id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(read_thread_row(row, cipher)?)),
+        None => Ok(None),
+    }
 }
 
 #[async_trait]
@@ -638,13 +669,13 @@ impl ThreadStore for SqliteStore {
         let thread = thread.clone();
         self.with_writer(move |conn, cipher| {
             let id_str = thread.id.to_string();
-            let title_enc =
-                cipher.encrypt_str(&format!("chat_threads:title:{id_str}"), &thread.title)?;
+            let title_enc = cipher.encrypt_str(&thread_title_aad(&id_str), &thread.title)?;
             let domains_json = serialize_domains(&thread.taint_domains)?;
             conn.execute(
                 "INSERT INTO chat_threads
-                    (id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    (id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
+                     archived_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     id_str,
                     title_enc,
@@ -653,6 +684,7 @@ impl ThreadStore for SqliteStore {
                     i64::from(thread.locked_local),
                     fmt_ts(thread.created_at),
                     fmt_ts(thread.updated_at),
+                    thread.archived_at.map(|at| at.timestamp_millis()),
                 ],
             )?;
             Ok(())
@@ -663,7 +695,8 @@ impl ThreadStore for SqliteStore {
     async fn get_thread(&self, id: Uuid) -> StoreResult<Option<ChatThread>> {
         self.with_reader(move |conn, cipher| {
             let mut stmt = conn.prepare(
-                "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at
+                "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
+                        archived_at
                  FROM chat_threads WHERE id = ?1",
             )?;
             let mut rows = stmt.query(params![id.to_string()])?;
@@ -675,18 +708,83 @@ impl ThreadStore for SqliteStore {
         .await
     }
 
-    async fn list_threads(&self, limit: usize) -> StoreResult<Vec<ChatThread>> {
+    async fn list_threads_filtered(
+        &self,
+        limit: usize,
+        filter: ThreadArchiveFilter,
+    ) -> StoreResult<Vec<ChatThread>> {
+        let condition = match filter {
+            ThreadArchiveFilter::Active => "WHERE archived_at IS NULL",
+            ThreadArchiveFilter::Archived => "WHERE archived_at IS NOT NULL",
+            ThreadArchiveFilter::All => "",
+        };
         self.with_reader(move |conn, cipher| {
-            let mut stmt = conn.prepare(
-                "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at
-                 FROM chat_threads ORDER BY updated_at DESC LIMIT ?1",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
+                        archived_at
+                 FROM chat_threads {condition} ORDER BY updated_at DESC LIMIT ?1"
+            ))?;
             let mut rows = stmt.query(params![limit_to_i64(limit)])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 out.push(read_thread_row(row, cipher)?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn set_thread_archived(
+        &self,
+        id: Uuid,
+        archived_at: Option<DateTime<Utc>>,
+    ) -> StoreResult<Option<ChatThread>> {
+        self.with_writer(move |conn, cipher| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let id_str = id.to_string();
+            let changed = tx.execute(
+                "UPDATE chat_threads SET archived_at = ?1 WHERE id = ?2",
+                params![archived_at.map(|at| at.timestamp_millis()), &id_str],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let thread = select_thread(&tx, cipher, &id_str)?;
+            tx.commit()?;
+            Ok(thread)
+        })
+        .await
+    }
+
+    async fn rename_thread(&self, id: Uuid, title: &str) -> StoreResult<Option<ChatThread>> {
+        let title = title.to_owned();
+        self.with_writer(move |conn, cipher| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let id_str = id.to_string();
+            let title_enc = cipher.encrypt_str(&thread_title_aad(&id_str), &title)?;
+            let changed = tx.execute(
+                "UPDATE chat_threads SET title_enc = ?1 WHERE id = ?2",
+                params![title_enc, &id_str],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let thread = select_thread(&tx, cipher, &id_str)?;
+            tx.commit()?;
+            Ok(thread)
+        })
+        .await
+    }
+
+    async fn delete_thread(&self, id: Uuid) -> StoreResult<bool> {
+        self.with_writer(move |conn, _| {
+            // `PRAGMA foreign_keys = ON` (set on every connection) makes this cascade to the
+            // thread's `chat_messages`, and with them their `cards_enc`.
+            let deleted = conn.execute(
+                "DELETE FROM chat_threads WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+            Ok(deleted > 0)
         })
         .await
     }
@@ -704,7 +802,8 @@ impl ThreadStore for SqliteStore {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at
+                    "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
+                        archived_at
                      FROM chat_threads WHERE id = ?1",
                 )?;
                 let mut rows = stmt.query(params![id.to_string()])?;
@@ -745,6 +844,7 @@ impl ThreadStore for SqliteStore {
                 locked_local: merged_locked,
                 created_at: existing.created_at,
                 updated_at,
+                archived_at: existing.archived_at,
             })
         })
         .await
@@ -775,7 +875,8 @@ impl ThreadStore for SqliteStore {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at
+                    "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
+                        archived_at
                      FROM chat_threads WHERE id = ?1",
                 )?;
                 let mut rows = stmt.query(params![&thread_id_str])?;

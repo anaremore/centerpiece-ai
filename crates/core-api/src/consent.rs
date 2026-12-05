@@ -130,6 +130,15 @@ impl ConsentStore {
         count
     }
 
+    /// Drops the chat turns of `thread_id` waiting for consent, with their message text, and
+    /// returns how many there were (the thread is being deleted, Issue #21).
+    pub fn forget_thread_turns(&self, thread_id: Uuid) -> usize {
+        let mut pending = self.turns.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = pending.len();
+        pending.retain(|_, (_, turn)| turn.request.thread_id != thread_id);
+        before - pending.len()
+    }
+
     /// Records a question about `request` and returns its token and expiry.
     pub fn ask(
         &self,

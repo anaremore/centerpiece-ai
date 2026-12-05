@@ -1,4 +1,6 @@
 import {
+  Archive,
+  ArchiveRestore,
   ArrowDown,
   ArrowUp,
   Brain,
@@ -15,9 +17,11 @@ import {
   Mic,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Plus,
   ShieldAlert,
   Square,
+  Trash2,
   Wallet,
 } from "lucide-react";
 import {
@@ -53,7 +57,12 @@ import {
 } from "../api";
 import { previewTopic } from "../classify";
 import { DomainCards } from "../components/cards";
-import { NEW_CHAT_EVENT, recencyGroups } from "../components/commandPaletteModel";
+import { BottomSheet } from "../components/BottomSheet";
+import {
+  ARCHIVE_CHAT_EVENT,
+  NEW_CHAT_EVENT,
+  recencyGroups,
+} from "../components/commandPaletteModel";
 import { cardsFromEvent } from "../components/cardModel";
 import { FailoverBanner } from "../components/failover";
 import { Markdown } from "../components/Markdown";
@@ -83,8 +92,20 @@ type MemoState =
   | { kind: "done"; name: string; result: VoiceMemoResult }
   | { kind: "failed"; name: string; message: string };
 
+const loadActiveThreads = () => api.threads();
+const loadArchivedThreads = () => api.threads({ archived: true });
+
 export function Chat({ active, openApprovals }: { active: boolean; openApprovals: () => void }) {
-  const threads = useResource(api.threads);
+  const threads = useResource(loadActiveThreads);
+  /** Archived chats, for the `Archived (N)` drawer at the bottom of the rail. */
+  const archived = useResource(loadArchivedThreads);
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  /** The chat whose title is being edited in place. */
+  const [renaming, setRenaming] = useState<string>();
+  /** The chat waiting for the permanent-delete confirmation. */
+  const [deleting, setDeleting] = useState<Thread>();
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [railError, setRailError] = useState<string>();
   // For the name of the cloud model, which tells cloud answers from local ones.
   const pulse = useResource(api.pulse);
   // Installed local models, so a turn can use another one than the daemon's default.
@@ -164,6 +185,77 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     const onNew = () => startCleanRef.current();
     window.addEventListener(NEW_CHAT_EVENT, onNew);
     return () => window.removeEventListener(NEW_CHAT_EVENT, onNew);
+  }, []);
+
+  function reloadRail() {
+    void threads.reload();
+    void archived.reload();
+  }
+
+  /** One click, no question: archiving is undone with Unarchive. */
+  async function archiveThread(item: Thread) {
+    setRailError(undefined);
+    threads.mutate((list) => list?.filter((other) => other.id !== item.id) ?? []);
+    if (item.id === thread?.id) startClean();
+    try {
+      await api.updateThread(item.id, { archived: true });
+    } catch (cause) {
+      setRailError(errorMessage(cause));
+    }
+    reloadRail();
+  }
+
+  async function unarchiveThread(item: Thread) {
+    setRailError(undefined);
+    archived.mutate((list) => list?.filter((other) => other.id !== item.id) ?? []);
+    try {
+      const restored = await api.updateThread(item.id, { archived: false });
+      if (restored.id === thread?.id) setThread(restored);
+    } catch (cause) {
+      setRailError(errorMessage(cause));
+    }
+    reloadRail();
+  }
+
+  async function renameThread(item: Thread, title: string) {
+    setRenaming(undefined);
+    const next = title.trim();
+    if (!next || next === item.title) return;
+    setRailError(undefined);
+    try {
+      const renamed = await api.updateThread(item.id, { title: next });
+      if (renamed.id === thread?.id) setThread(renamed);
+    } catch (cause) {
+      setRailError(errorMessage(cause));
+    }
+    reloadRail();
+  }
+
+  async function deleteThread(item: Thread) {
+    setDeleteBusy(true);
+    setRailError(undefined);
+    // Leaving first also ends this browser's stream; the daemon stops the turn itself.
+    if (item.id === thread?.id) startClean();
+    try {
+      await api.deleteThread(item.id);
+      setDeleting(undefined);
+    } catch (cause) {
+      setRailError(errorMessage(cause));
+    } finally {
+      setDeleteBusy(false);
+    }
+    reloadRail();
+  }
+
+  // "Archive current chat" from the command palette.
+  const archiveCurrentRef = useRef(() => {});
+  archiveCurrentRef.current = () => {
+    if (thread) void archiveThread(thread);
+  };
+  useEffect(() => {
+    const onArchive = () => archiveCurrentRef.current();
+    window.addEventListener(ARCHIVE_CHAT_EVENT, onArchive);
+    return () => window.removeEventListener(ARCHIVE_CHAT_EVENT, onArchive);
   }, []);
 
   async function openThread(next: Thread) {
@@ -411,30 +503,79 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
               </h2>
               <ul aria-label={`Chats, ${group.label}`} className="flex flex-col gap-px">
                 {group.items.map((item) => (
-                  <li key={item.id}>
-                    <button
-                      type="button"
-                      aria-current={item.id === thread?.id ? "true" : undefined}
-                      onClick={() => void openThread(item)}
-                      className="flex min-h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-muted transition-colors hover:bg-raised/60 hover:text-text aria-[current]:bg-raised aria-[current]:text-text aria-[current]:shadow-[inset_0_0_0_1px_var(--line)]"
-                    >
-                      <span className="min-w-0 grow truncate">{item.title}</span>
-                      {item.locked_local && (
-                        <Lock
-                          role="img"
-                          aria-label="Locked to this machine"
-                          className="size-3.5 shrink-0 text-local"
-                        />
-                      )}
-                    </button>
-                  </li>
+                  <ThreadRow
+                    key={item.id}
+                    item={item}
+                    current={item.id === thread?.id}
+                    renaming={renaming === item.id}
+                    onOpen={() => void openThread(item)}
+                    onStartRename={() => setRenaming(item.id)}
+                    onRename={(title) => void renameThread(item, title)}
+                    onCancelRename={() => setRenaming(undefined)}
+                    onArchive={() => void archiveThread(item)}
+                    onDelete={() => setDeleting(item)}
+                  />
                 ))}
               </ul>
             </section>
           ))}
+          {(archived.data?.length ?? 0) > 0 && (
+            <section aria-label="Archived" className="mt-auto border-t border-line pt-2">
+              <button
+                type="button"
+                aria-expanded={archivedOpen}
+                onClick={() => setArchivedOpen((open) => !open)}
+                className="flex min-h-8 w-full items-center gap-1.5 rounded-lg px-2.5 text-left text-[11px] font-medium tracking-wide text-muted/80 uppercase transition-colors hover:bg-raised/60 hover:text-text"
+              >
+                <ChevronDown
+                  aria-hidden
+                  className={`size-3.5 transition-transform ${archivedOpen ? "" : "-rotate-90"}`}
+                />
+                Archived ({archived.data?.length ?? 0})
+              </button>
+              {archivedOpen && (
+                <ul aria-label="Archived chats" className="flex flex-col gap-px pt-1">
+                  {archived.data?.map((item) => (
+                    <ThreadRow
+                      key={item.id}
+                      item={item}
+                      current={item.id === thread?.id}
+                      renaming={renaming === item.id}
+                      onOpen={() => void openThread(item)}
+                      onStartRename={() => setRenaming(item.id)}
+                      onRename={(title) => void renameThread(item, title)}
+                      onCancelRename={() => setRenaming(undefined)}
+                      onUnarchive={() => void unarchiveThread(item)}
+                      onDelete={() => setDeleting(item)}
+                    />
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
         </div>
-        <ErrorNote>{threads.error}</ErrorNote>
+        <ErrorNote>{threads.error ?? railError}</ErrorNote>
       </aside>
+      <BottomSheet
+        open={deleting !== undefined}
+        onClose={() => !deleteBusy && setDeleting(undefined)}
+        title="Delete this chat permanently?"
+        description="Deletes this chat and its messages permanently. Any memories or tasks already extracted stay in Tasks & Memory."
+        actions={
+          <>
+            <Button disabled={deleteBusy} onClick={() => setDeleting(undefined)}>
+              Cancel
+            </Button>
+            <Button
+              look="danger"
+              disabled={deleteBusy}
+              onClick={() => deleting && void deleteThread(deleting)}
+            >
+              Delete permanently
+            </Button>
+          </>
+        }
+      />
 
       <section aria-label="Conversation" className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex min-h-12 items-center justify-between gap-3 border-b border-line px-4 py-1.5">
@@ -464,6 +605,35 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
               </button>
             )}
             <h1 className="min-w-0 truncate font-medium">{thread?.title ?? "New chat"}</h1>
+            {thread && (
+              // The rail's hover actions are for wide screens; phones get these for the open chat.
+              <div className="flex shrink-0 items-center md:hidden">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void (thread.archived_at ? unarchiveThread(thread) : archiveThread(thread))
+                  }
+                  aria-label={thread.archived_at ? "Unarchive chat" : "Archive chat"}
+                  title={thread.archived_at ? "Unarchive chat" : "Archive chat"}
+                  className="flex size-11 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text"
+                >
+                  {thread.archived_at ? (
+                    <ArchiveRestore aria-hidden className="size-4" />
+                  ) : (
+                    <Archive aria-hidden className="size-4" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDeleting(thread)}
+                  aria-label="Delete chat permanently"
+                  title="Delete chat permanently"
+                  className="flex size-11 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-danger"
+                >
+                  <Trash2 aria-hidden className="size-4" />
+                </button>
+              </div>
+            )}
           </div>
           <PrivacyPill
             locked={turn?.start?.locked_local || thread?.locked_local || false}
@@ -588,6 +758,126 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
 }
 
 /** Stable across renders, so memoized messages are not re-rendered for a new callback. */
+/** Quiet icon buttons of a rail row: hidden until the row is hovered or focused. */
+const rowAction =
+  "flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-panel hover:text-text focus-visible:text-text";
+
+/**
+ * One chat in the rail. Rename, Archive (or Unarchive) and Delete appear on hover and on keyboard
+ * focus; Archive acts at once, Delete asks first (in the parent's sheet).
+ */
+function ThreadRow({
+  item,
+  current,
+  renaming,
+  onOpen,
+  onStartRename,
+  onRename,
+  onCancelRename,
+  onArchive,
+  onUnarchive,
+  onDelete,
+}: {
+  item: Thread;
+  current: boolean;
+  renaming: boolean;
+  onOpen: () => void;
+  onStartRename: () => void;
+  onRename: (title: string) => void;
+  onCancelRename: () => void;
+  onArchive?: () => void;
+  onUnarchive?: () => void;
+  onDelete: () => void;
+}) {
+  if (renaming) {
+    return (
+      <li>
+        <input
+          aria-label="Chat title"
+          defaultValue={item.title}
+          maxLength={160}
+          autoFocus
+          onFocus={(event) => event.currentTarget.select()}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              onRename(event.currentTarget.value);
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              onCancelRename();
+            }
+          }}
+          onBlur={onCancelRename}
+          className="min-h-8 w-full rounded-lg border border-line-strong bg-panel px-2.5 text-text outline-none"
+        />
+      </li>
+    );
+  }
+  return (
+    <li className="group relative">
+      <button
+        type="button"
+        aria-current={current ? "true" : undefined}
+        onClick={onOpen}
+        onDoubleClick={onStartRename}
+        className="flex min-h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-muted transition-colors group-focus-within:pr-24 group-hover:bg-raised/60 group-hover:pr-24 hover:text-text aria-[current]:bg-raised aria-[current]:text-text aria-[current]:shadow-[inset_0_0_0_1px_var(--line)]"
+      >
+        <span className="min-w-0 grow truncate">{item.title}</span>
+        {item.locked_local && (
+          <Lock
+            role="img"
+            aria-label="Locked to this machine"
+            className="size-3.5 shrink-0 text-local"
+          />
+        )}
+      </button>
+      <div className="absolute inset-y-0 right-1 hidden items-center gap-0.5 group-focus-within:flex group-hover:flex">
+        <button
+          type="button"
+          onClick={onStartRename}
+          aria-label={`Rename ${item.title}`}
+          title="Rename"
+          className={rowAction}
+        >
+          <Pencil aria-hidden className="size-3.5" />
+        </button>
+        {onArchive && (
+          <button
+            type="button"
+            onClick={onArchive}
+            aria-label={`Archive ${item.title}`}
+            title="Archive"
+            className={rowAction}
+          >
+            <Archive aria-hidden className="size-3.5" />
+          </button>
+        )}
+        {onUnarchive && (
+          <button
+            type="button"
+            onClick={onUnarchive}
+            aria-label={`Unarchive ${item.title}`}
+            title="Unarchive"
+            className={rowAction}
+          >
+            <ArchiveRestore aria-hidden className="size-3.5" />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onDelete}
+          aria-label={`Delete ${item.title} permanently`}
+          title="Delete permanently"
+          className={`${rowAction} hover:text-danger`}
+        >
+          <Trash2 aria-hidden className="size-3.5" />
+        </button>
+      </div>
+    </li>
+  );
+}
+
 function openSetup() {
   window.dispatchEvent(new Event(OPEN_SETUP_EVENT));
 }
