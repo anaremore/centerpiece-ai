@@ -9,18 +9,11 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ### Issue #15a — Capacitor Mobile Shell, Native Keychain/Keystore `DeviceKeyStore`, Biometric Gate & QR Scanner (`apps/mobile`, `apps/web/src/relay`)
 - **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#15b`)
+- **Status:** `fixing-r1` (Claude 2 Opus landing 3 Tier A Should-Fixes before re-check)
 - **Scope:**
   - `apps/mobile/` Capacitor project scaffold wrapping `apps/web/dist`, 100% driven by `brand.toml` via `scripts/sync-brand.mjs` (bundle ID, app name, URL scheme — zero hardcoded `"Centerpiece"`).
   - `CapacitorSecureKeyStore` implementing `#10a`'s `DeviceKeyStore` over iOS Keychain (`AfterFirstUnlockThisDeviceOnly`, no iCloud backup) / Android Keystore, fail-closed with zero `localStorage` fallback, plus pluggable `setDeviceKeyStore` hook in `apps/web/src/relay/`.
   - Foreground `BiometricGate` (Face ID / Touch ID / Android BiometricPrompt for app foreground & MCP write approvals, while background sync runs headless) and QR scanner bridge validating pairing URLs without logging `psk`.
-
-### Issue #15b — Encrypted Offline Outbox & Mobile Ingest Bridges: HealthKit/Health Connect, Share Sheet, Android Notifications & Action-Button Voice Memo (`packages/mobile-bridge`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#15a`)
-- **Scope:**
-  - `EncryptedOfflineOutbox` (AES-GCM-256 with fresh 96-bit IV + AAD, bounded `<= 100` items / `<= 16 MiB`, TTL expiry, backoff drain, immediate wipe on unpair / `forget-recent`).
-  - Native ingest bridges matching `#10b`'s `POST /api/v1/companion/ingest` & `#14a`'s `POST /api/v1/audio/memo` schemas byte-for-byte: HealthKit + Android Health Connect delta sync, Share Sheet (`http`/`https` only), default-deny allowlisted Android Notification ingest (skipping OTP/2FA/password managers), and Action-Button Opus/WAV voice memo capture queue.
 
 ---
 
@@ -79,3 +72,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#10b** | `v0.4` | A | `979ecc7` | `v0.4` Prereq #2: `POST /api/v1/companion/ingest` (`UntrustedExternal`, `voice_satellite` 403), `MIGRATION_V7` device `role`/`platform` + loopback `PATCH`, atomic `POST /api/v1/privacy/forget-recent` (`15m`/`1h` incl. derived tables & FTS5), HKDF HMAC-tagged `pending_approvals.status`, `webauthn-rs` `localhost` Passkeys, 24-char Argon2id Recovery Kit & OS Keyring `master.key` (`ADR-018`) |
 | **#14a** | `v0.3.10` | B | `337b34a` | Voice memo upload (`POST /api/v1/audio/memo`) routed through `RelayRpcTransport` in remote mode + automated live E2EE browser-to-daemon E2E (`npm run test:e2e`: real `core-e2ee-wasm` + `relayd` + `centerpieced`, 7/7 steps incl. WAV upload, reconnect & 2 ms revocation drop) |
 | **#14b** | `v0.3.10` | B | `c85bad6` | Thin `apps/web` controls: 1-click Google Photos Picker import in Setup, `localhost` Passkeys enroll/remove & lock-screen sign-in, 1-tap `Forget last 15m / 1h` (local + remote) & device rename/role editor in Privacy & Devices (`118.38 kB` gzip main JS, `149/149` Node tests) |
+| **#15b** | `v0.4` | B | `72ce183` | `packages/mobile-bridge`: AES-GCM-256 `EncryptedOfflineOutbox` (sealed TTL, `wipeRecent`/`wipeAll` with in-flight abort), HealthKit/Health Connect delta sync, `http`/`https`-only Share Sheet, default-deny OTP-filtered Android Notifications & voice memo bridge (`50/50` tests, Rust wire-parity checked) |
