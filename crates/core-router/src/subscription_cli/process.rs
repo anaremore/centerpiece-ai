@@ -16,6 +16,7 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::ReceiverStream;
+use core_types::EffectiveEffort;
 use zeroize::Zeroizing;
 
 use super::command::{arguments, environment, ResolvedProgram, Scratch};
@@ -204,6 +205,7 @@ pub(super) fn start_turn(
     provider: SubscriptionCliProvider,
     program: &ResolvedProgram,
     model: Option<&str>,
+    effort: Option<EffectiveEffort>,
     config_dir: Option<&Path>,
     payload: Zeroizing<Vec<u8>>,
     limit: Duration,
@@ -211,7 +213,7 @@ pub(super) fn start_turn(
     let scratch = create_scratch(provider, model, config_dir)?;
     let mut tree = spawn(provider, program, config_dir, &scratch, |command| {
         command
-            .args(arguments(provider, model, &scratch))
+            .args(arguments(provider, model, effort, &scratch))
             .stdin(Stdio::piped())
             .stderr(Stdio::piped());
     })?;

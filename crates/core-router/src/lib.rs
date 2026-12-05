@@ -10,6 +10,7 @@ pub mod budget;
 pub mod cloud;
 pub mod config;
 pub mod cooldown;
+pub mod effort;
 pub mod error;
 pub mod local_models;
 pub mod prompt;
@@ -30,10 +31,15 @@ pub use cooldown::{
     CooldownKind, CooldownRecord, CooldownStore, MemoryCooldownStore, ProfileState,
     VaultCooldownStore, CLOUD_COOLDOWNS_KEY, MAX_COOLDOWN, MIN_COOLDOWN,
 };
+pub use effort::{
+    claude_model_takes_effort, local_reasoning_effort, openai_cloud_reasoning_effort,
+    resolve_effort, EffortSignals, ResolvedEffort,
+};
 pub use error::{CliFailureKind, RouterError, RouterResult};
 pub use local_models::{
-    is_local_model_installed, list_local_models, local_models_client, pick_installed_local_model,
-    verify_local_model, LocalModelInfo, LOCAL_MODELS_TIMEOUT, MAX_LOCAL_MODELS_BODY_BYTES,
+    is_local_model_installed, list_local_models, local_models_client, parse_effort_support,
+    pick_installed_local_model, probe_effort_support, verify_local_model, EffortCapabilities,
+    LocalModelInfo, LOCAL_MODELS_TIMEOUT, MAX_LOCAL_MODELS_BODY_BYTES, MAX_SHOW_BODY_BYTES,
 };
 pub use prompt::{
     build_three_zone_prompt, compile_zone1, default_static_system_prompt, render_active_goals,
@@ -43,6 +49,7 @@ pub use prompt::{
 };
 pub use providers::{
     dispatch_cloud, dispatch_cloud_anthropic, dispatch_cloud_openai, dispatch_local, BackendSwitch,
+    LocalDispatch,
     ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics, MAX_SSE_LINE_BYTES,
 };
 pub use router::{

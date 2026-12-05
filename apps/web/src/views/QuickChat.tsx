@@ -136,6 +136,9 @@ export function QuickChat() {
       target: thread?.locked_local ? "force_local" : target,
       use_memory: false,
       local_model: localModel || undefined,
+      // Quick lookups: the daemon answers fast unless the words ask for more.
+      effort: "auto",
+      surface: "quick",
     };
     setDraft("");
     profile.setUpdate(undefined);

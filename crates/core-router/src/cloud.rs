@@ -1,7 +1,8 @@
 use async_trait::async_trait;
-use core_types::CloudCleared;
+use core_types::{CloudCleared, EffortSupport};
 
 use crate::config::{validate_cloud_endpoint, CloudProviderConfig, CloudProviderKind};
+use crate::effort::claude_model_takes_effort;
 use crate::error::RouterResult;
 use crate::prompt::PreparedRequest;
 use crate::providers::{dispatch_cloud, ProviderStream};
@@ -28,6 +29,12 @@ pub struct CloudBackendInfo {
 #[async_trait]
 pub trait CloudDispatcher: Send + Sync {
     fn info(&self) -> CloudBackendInfo;
+
+    /// How far this backend's reasoning can be controlled (Issue #12e), for the client's quiet
+    /// effort picker. Metadata only.
+    fn effort_support(&self) -> EffortSupport {
+        EffortSupport::None
+    }
 
     /// Every model a turn may end up with, for telling cloud answers from local ones.
     fn models(&self) -> Vec<String> {
@@ -82,6 +89,18 @@ impl CloudDispatcher for HttpCloudDispatcher {
             input_cost_per_million_usd: self.config.input_cost_per_million_usd,
             output_cost_per_million_usd: self.config.output_cost_per_million_usd,
             supports_tools: true,
+        }
+    }
+
+    /// Both wire formats get an effort (a `400` for it is retried without), except Haiku.
+    fn effort_support(&self) -> EffortSupport {
+        match self.config.kind {
+            CloudProviderKind::Anthropic if !claude_model_takes_effort(Some(&self.config.model)) => {
+                EffortSupport::None
+            }
+            CloudProviderKind::Anthropic | CloudProviderKind::OpenAiCompatible => {
+                EffortSupport::Levels
+            }
         }
     }
 

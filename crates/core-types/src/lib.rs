@@ -3,6 +3,7 @@
 pub mod brand;
 pub mod classify;
 pub mod config;
+pub mod effort;
 pub mod models;
 pub mod privacy;
 pub mod profile;
@@ -15,6 +16,7 @@ pub use brand::{
 };
 pub use classify::{classify_prompt, ClassificationResult};
 pub use config::AppConfig;
+pub use effort::{EffectiveEffort, EffortReason, EffortSupport, ReasoningEffort, TurnSurface};
 pub use models::{
     ApprovalProvenance, ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread,
     HealthMetric, InsightSeverity, JobAction, JobRun, JobRunOutcome, JobStatus, LedgerTransaction,

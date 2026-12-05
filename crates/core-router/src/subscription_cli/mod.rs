@@ -24,7 +24,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use core_types::CloudCleared;
+use core_types::{CloudCleared, EffortSupport};
 
 use crate::cloud::{CloudBackendInfo, CloudDispatcher};
 use crate::error::{RouterError, RouterResult};
@@ -254,6 +254,19 @@ impl CloudDispatcher for SubscriptionCliCloudDispatcher {
         }
     }
 
+    /// Claude (not Haiku) and Codex take levels; Gemini's CLI has no control.
+    fn effort_support(&self) -> EffortSupport {
+        match self.config.provider {
+            SubscriptionCliProvider::Claude
+                if crate::effort::claude_model_takes_effort(self.config.effective_model()) =>
+            {
+                EffortSupport::Levels
+            }
+            SubscriptionCliProvider::Codex => EffortSupport::Levels,
+            SubscriptionCliProvider::Claude | SubscriptionCliProvider::Gemini => EffortSupport::None,
+        }
+    }
+
     fn preflight(&self) -> RouterResult<()> {
         command::resolve(self.config.provider, &self.config.executable).map(|_| ())
     }
@@ -276,6 +289,7 @@ impl CloudDispatcher for SubscriptionCliCloudDispatcher {
             self.config.provider,
             &program,
             self.config.effective_model(),
+            request.effort,
             self.config.config_dir.as_deref(),
             payload,
             self.config.timeout,

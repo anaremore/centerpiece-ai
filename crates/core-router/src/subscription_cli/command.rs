@@ -9,7 +9,10 @@ use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+use core_types::EffectiveEffort;
+
 use super::SubscriptionCliProvider;
+use crate::effort::claude_model_takes_effort;
 use crate::error::{RouterError, RouterResult};
 
 /// Replaces the CLIs' own coding-agent system prompts where they allow it. Constant on purpose:
@@ -278,10 +281,38 @@ fn npm_entry_point(package_dir: &Path, bin_name: &str) -> Option<PathBuf> {
     (stays_inside && entry.is_file()).then_some(entry)
 }
 
-/// Builds the full argv. Nothing here depends on the prompt; `model` has been validated.
+/// The reasoning-effort flags for a turn (Issue #12e), from a fixed set of values only.
+///
+/// - Claude: `--effort low|medium|high`, `off` clamped to `low`, never for a Haiku model.
+/// - Codex: `-c model_reasoning_effort="low|medium|high"`, `off` clamped to `low`.
+/// - Gemini: nothing; its CLI has no such control.
+pub(super) fn effort_arguments(
+    provider: SubscriptionCliProvider,
+    model: Option<&str>,
+    effort: Option<EffectiveEffort>,
+) -> Vec<String> {
+    let Some(effort) = effort else {
+        return Vec::new();
+    };
+    let level = effort.as_level();
+    match provider {
+        SubscriptionCliProvider::Claude if claude_model_takes_effort(model) => {
+            vec!["--effort".to_owned(), level.to_owned()]
+        }
+        SubscriptionCliProvider::Codex => {
+            // A quoted TOML string, which is what `-c` expects.
+            vec!["-c".to_owned(), format!("model_reasoning_effort=\"{level}\"")]
+        }
+        SubscriptionCliProvider::Claude | SubscriptionCliProvider::Gemini => Vec::new(),
+    }
+}
+
+/// Builds the full argv. Nothing here depends on the prompt; `model` has been validated and
+/// `effort` comes from a closed set.
 pub(super) fn arguments(
     provider: SubscriptionCliProvider,
     model: Option<&str>,
+    effort: Option<EffectiveEffort>,
     scratch: &Scratch,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
@@ -322,6 +353,9 @@ pub(super) fn arguments(
     if let Some(model) = model {
         push(&["--model", model]);
     }
+    let effort_args = effort_arguments(provider, model, effort);
+    let effort_refs: Vec<&str> = effort_args.iter().map(String::as_str).collect();
+    push(&effort_refs);
     match provider {
         SubscriptionCliProvider::Claude => {}
         SubscriptionCliProvider::Codex => push(&["-"]),
@@ -495,8 +529,16 @@ mod tests {
     ];
 
     fn args_for(provider: SubscriptionCliProvider, model: Option<&str>) -> Vec<String> {
+        args_with(provider, model, None)
+    }
+
+    fn args_with(
+        provider: SubscriptionCliProvider,
+        model: Option<&str>,
+        effort: Option<EffectiveEffort>,
+    ) -> Vec<String> {
         let scratch = Scratch::create(provider, model, None).expect("scratch");
-        arguments(provider, model, &scratch)
+        arguments(provider, model, effort, &scratch)
             .into_iter()
             .map(|arg| arg.into_string().expect("utf-8 argument"))
             .collect()
@@ -567,6 +609,87 @@ mod tests {
         }
     }
 
+    /// Issue #12e: every provider x model x effort keeps the whole lockdown, and the effort flag
+    /// appears exactly where it belongs, with a value from the closed set.
+    #[test]
+    fn effort_matrix_keeps_every_lockdown_flag() {
+        use EffectiveEffort::{High, Low, Medium, Off};
+        let efforts = [None, Some(Off), Some(Low), Some(Medium), Some(High)];
+        let models = [None, Some("opus"), Some("claude-haiku-4-5"), Some("gpt-5.5")];
+        for provider in ALL {
+            for model in models {
+                // One scratch directory, so the paths in both argvs are the same.
+                let scratch = Scratch::create(provider, model, None).expect("scratch");
+                let argv = |effort| -> Vec<String> {
+                    arguments(provider, model, effort, &scratch)
+                        .into_iter()
+                        .map(|arg| arg.into_string().expect("utf-8 argument"))
+                        .collect()
+                };
+                let baseline = argv(None);
+                for effort in efforts {
+                    let args = argv(effort);
+                    // Nothing the lockdown sets is lost or reordered: the effort flags are extra.
+                    let without: Vec<&String> = args
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, arg)| {
+                            !(arg.as_str() == "--effort"
+                                || args.get(i.wrapping_sub(1)).is_some_and(|prev| prev == "--effort")
+                                || arg.starts_with("model_reasoning_effort=")
+                                || (arg.as_str() == "-c"
+                                    && args
+                                        .get(i + 1)
+                                        .is_some_and(|n| n.starts_with("model_reasoning_effort="))))
+                        })
+                        .map(|(_, arg)| arg)
+                        .collect();
+                    assert_eq!(
+                        without,
+                        baseline.iter().collect::<Vec<_>>(),
+                        "{provider:?} {model:?} {effort:?}"
+                    );
+                    let level = effort.map(EffectiveEffort::as_level);
+                    let claude_effort = args
+                        .windows(2)
+                        .find(|pair| pair[0] == "--effort")
+                        .map(|pair| pair[1].clone());
+                    let codex_effort = args
+                        .iter()
+                        .find_map(|arg| arg.strip_prefix("model_reasoning_effort="))
+                        .map(str::to_owned);
+                    match provider {
+                        SubscriptionCliProvider::Claude => {
+                            let haiku = model.is_some_and(|m| m.contains("haiku"));
+                            let want = if haiku { None } else { level.map(str::to_owned) };
+                            assert_eq!(claude_effort, want, "{model:?} {effort:?}");
+                            assert!(codex_effort.is_none());
+                            assert!(has_pair(&args, "--tools", ""));
+                            assert!(has_pair(&args, "--setting-sources", ""));
+                            assert!(has_all(&args, &["--strict-mcp-config", "--restricted"]));
+                        }
+                        SubscriptionCliProvider::Codex => {
+                            assert_eq!(codex_effort, level.map(|l| format!("\"{l}\"")));
+                            assert!(claude_effort.is_none());
+                            assert_eq!(args.last().map(String::as_str), Some("-"));
+                            assert!(has_pair(&args, "--disable", "shell_tool"));
+                            assert!(has_pair(&args, "--sandbox", "read-only"));
+                        }
+                        SubscriptionCliProvider::Gemini => {
+                            assert!(claude_effort.is_none() && codex_effort.is_none());
+                            assert!(has_pair(&args, "--extensions", "none"));
+                        }
+                    }
+                    // Only levels every CLI knows: `off` is never sent as such.
+                    for sent in [claude_effort, codex_effort].into_iter().flatten() {
+                        let bare = sent.trim_matches('"');
+                        assert!(["low", "medium", "high"].contains(&bare), "{sent}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn codex_gets_a_catalog_without_tools_for_exactly_its_model() {
         let codex = SubscriptionCliProvider::Codex;
@@ -575,7 +698,7 @@ mod tests {
         assert_eq!(path.parent(), scratch.work_dir().parent());
 
         // The flag has to survive Codex's TOML parser, backslashes included.
-        let args = arguments(codex, Some("gpt-5.5"), &scratch);
+        let args = arguments(codex, Some("gpt-5.5"), None, &scratch);
         let value = args
             .iter()
             .filter_map(|arg| arg.to_str()?.strip_prefix("model_catalog_json="))

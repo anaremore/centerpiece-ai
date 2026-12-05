@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use core_types::CloudCleared;
+use core_types::{CloudCleared, EffortSupport};
 use futures_util::stream::{self, StreamExt};
 
 use super::{is_reserved_label, SubscriptionCliCloudDispatcher};
@@ -508,6 +508,13 @@ impl CloudDispatcher for FailoverCloudDispatcher {
         }
     }
 
+    /// The reasoning control of the profile the next turn starts with.
+    fn effort_support(&self) -> EffortSupport {
+        let chain = self.chain();
+        let index = chain.available().unwrap_or(0);
+        chain.profiles[index].dispatcher.effort_support()
+    }
+
     fn models(&self) -> Vec<String> {
         let mut models: Vec<String> = Vec::new();
         for profile in self.chain().profiles.iter() {
@@ -919,6 +926,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             priority: LocalPriority::Interactive,
+            effort: None,
         };
         TaintedContext::new_multi(request, [DomainTag::Public], TrustTaint::TrustedUser)
             .try_into_cloud_payload(&PrivacyPolicy::default(), None)

@@ -370,6 +370,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             priority: LocalPriority::Interactive,
+            effort: None,
         }
     }
 

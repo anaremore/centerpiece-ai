@@ -6,7 +6,7 @@ use std::{
 use base64ct::{Base64UrlUnpadded, Encoding};
 use chrono::{DateTime, Duration, Utc};
 use core_router::RouteRequest;
-use core_types::{CloudConsentGrant, DomainTag, TrustTaint};
+use core_types::{CloudConsentGrant, DomainTag, ReasoningEffort, TrustTaint, TurnSurface};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -114,6 +114,10 @@ pub struct Claim<'a> {
     pub domains: Option<&'a BTreeSet<DomainTag>>,
     pub use_memory: bool,
     pub thread_updated_at: DateTime<Utc>,
+    /// Issue #12e: the effort the answer asks for. A token issued for `off` cannot be spent on
+    /// `high` (which may cost far more of a subscription's quota than the user agreed to).
+    pub effort: ReasoningEffort,
+    pub surface: TurnSurface,
 }
 
 impl ConsentStore {
@@ -176,7 +180,9 @@ impl ConsentStore {
             && request.user_message == claim.message
             && asked.domain_override.as_ref() == claim.domains
             && asked.use_memory == claim.use_memory
-            && thread_updated_at == claim.thread_updated_at;
+            && thread_updated_at == claim.thread_updated_at
+            && request.effort == claim.effort
+            && request.surface == claim.surface;
         if !matches {
             return None;
         }
@@ -210,6 +216,8 @@ mod tests {
             domains: Some(&BTreeSet::from([DomainTag::Notes])),
             use_memory: false,
             thread_updated_at: DateTime::UNIX_EPOCH,
+            effort: ReasoningEffort::Auto,
+            surface: TurnSurface::FullChat,
         };
         store.redeem(token, &claim, now)
     }
@@ -284,6 +292,8 @@ mod tests {
             domains,
             use_memory: true,
             thread_updated_at: DateTime::UNIX_EPOCH,
+            effort: ReasoningEffort::Auto,
+            surface: TurnSurface::FullChat,
         };
 
         let token = ask_auto();
@@ -298,6 +308,62 @@ mod tests {
         let explicit = BTreeSet::from([DomainTag::Notes]);
         assert!(store.redeem(&token, &claim(Some(&explicit)), now).is_none());
         assert!(store.redeem(&token, &claim(None), now).is_none());
+    }
+
+    /// Issue #12e: a token issued for one effort cannot be replayed with another, and the failed
+    /// attempt burns it. Fails if `redeem` ignores `claim.effort`.
+    #[test]
+    fn consent_is_bound_to_the_effort_asked_about() {
+        let now = Utc::now();
+        let store = ConsentStore::default();
+        let ask_off = || {
+            let mut asked_about = request();
+            asked_about.effort = ReasoningEffort::Off;
+            store
+                .ask(
+                    asked_about,
+                    Asked {
+                        use_memory: false,
+                        domain_override: Some(BTreeSet::from([DomainTag::Notes])),
+                    },
+                    DateTime::UNIX_EPOCH,
+                    BTreeSet::from([DomainTag::Notes]),
+                    TrustTaint::TrustedUser,
+                    now,
+                )
+                .0
+        };
+        let domains = BTreeSet::from([DomainTag::Notes]);
+        let claim = |effort, surface| Claim {
+            thread_id: Uuid::from_u128(1),
+            message: "hello",
+            domains: Some(&domains),
+            use_memory: false,
+            thread_updated_at: DateTime::UNIX_EPOCH,
+            effort,
+            surface,
+        };
+
+        let token = ask_off();
+        assert!(store
+            .redeem(&token, &claim(ReasoningEffort::High, TurnSurface::FullChat), now)
+            .is_none());
+        // Burned: the honest answer no longer works either.
+        assert!(store
+            .redeem(&token, &claim(ReasoningEffort::Off, TurnSurface::FullChat), now)
+            .is_none());
+
+        let token = ask_off();
+        assert!(store
+            .redeem(&token, &claim(ReasoningEffort::Off, TurnSurface::QuickChat), now)
+            .is_none());
+
+        let token = ask_off();
+        let granted = store
+            .redeem(&token, &claim(ReasoningEffort::Off, TurnSurface::FullChat), now)
+            .expect("matching answer");
+        assert_eq!(granted.effort, ReasoningEffort::Off);
+        assert!(granted.consent_grant.is_some());
     }
 
     #[test]
