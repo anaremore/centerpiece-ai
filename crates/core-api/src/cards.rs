@@ -118,23 +118,24 @@ pub fn filter_tokens(message: &str) -> Vec<String> {
         .collect()
 }
 
-/// The card domains a turn touches, in [`CARD_DOMAINS`] order: Layer A's first, then those only
-/// a Layer B record brought in. At most [`MAX_TURN_CARDS`].
+/// The card domains a turn touches, in [`CARD_DOMAINS`] order: if Layer A named one or more card
+/// domains (e.g., `"check my balances"` → `Finance`), show only those so incidental Layer B word
+/// matches (an email containing the word `"check"`) never drag unrelated cards into the turn. Only
+/// when Layer A named no card domain at all (e.g., `"what did Delta say?"`) do Layer B hits
+/// promote cards. At most [`MAX_TURN_CARDS`].
 #[must_use]
 pub fn card_domains(
     domains: &BTreeSet<DomainTag>,
     retrieved: &[RetrievedContext],
 ) -> Vec<DomainTag> {
-    let layer_b: BTreeSet<DomainTag> = retrieved.iter().map(|c| c.domain).collect();
     let mut out: Vec<DomainTag> = CARD_DOMAINS
         .into_iter()
         .filter(|d| domains.contains(d))
         .collect();
-    out.extend(
-        CARD_DOMAINS
-            .into_iter()
-            .filter(|d| !domains.contains(d) && layer_b.contains(d)),
-    );
+    if out.is_empty() {
+        let layer_b: BTreeSet<DomainTag> = retrieved.iter().map(|c| c.domain).collect();
+        out.extend(CARD_DOMAINS.into_iter().filter(|d| layer_b.contains(d)));
+    }
     out.truncate(MAX_TURN_CARDS);
     out
 }
@@ -892,15 +893,23 @@ mod tests {
             trust: TrustTaint::TrustedUser,
             source_ref: None,
         };
-        let a = BTreeSet::from([DomainTag::Health, DomainTag::Notes]);
+        // Explicit Layer A card domain ("check my balances") must NOT pull in incidental Layer B
+        // hits (e.g., an email that happened to contain the word "check").
+        let finance_only = BTreeSet::from([DomainTag::Finance]);
         let b = [
             retrieved(DomainTag::Finance),
             retrieved(DomainTag::Email),
             retrieved(DomainTag::Calendar),
+            retrieved(DomainTag::Tasks),
         ];
+        assert_eq!(card_domains(&finance_only, &b), [DomainTag::Finance]);
+
+        // When Layer A names no card domain ("what did Delta say?"), Layer B promotes up to
+        // MAX_TURN_CARDS in CARD_DOMAINS order.
+        let notes_only = BTreeSet::from([DomainTag::Notes]);
         assert_eq!(
-            card_domains(&a, &b),
-            [DomainTag::Health, DomainTag::Finance, DomainTag::Calendar]
+            card_domains(&notes_only, &b),
+            [DomainTag::Finance, DomainTag::Calendar, DomainTag::Email]
         );
         assert!(card_domains(&BTreeSet::from([DomainTag::Public]), &[]).is_empty());
     }

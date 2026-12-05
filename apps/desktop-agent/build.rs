@@ -1,4 +1,7 @@
 fn main() {
+    // Re-embed the frontend bundle whenever `apps/web/dist` is rebuilt.
+    println!("cargo:rerun-if-changed=../web/dist/index.html");
+    println!("cargo:rerun-if-changed=../web/dist/assets");
     tauri_build::try_build(
         tauri_build::Attributes::new().app_manifest(
             tauri_build::AppManifest::new().commands(&[
