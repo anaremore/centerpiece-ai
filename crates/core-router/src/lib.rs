@@ -43,9 +43,10 @@ pub use local_models::{
 };
 pub use prompt::{
     build_three_zone_prompt, compile_zone1, default_static_system_prompt, render_active_goals,
-    sanitize_context_data, sanitize_user_message, select_goals_for_turn, ActiveGoal,
-    BuildPromptParams, PreparedRequest, PromptMessage, RetrievedContext,
-    MAX_LOCAL_TOOLS, TRAILING_GUARDRAIL_INSTRUCTION,
+    render_verified_cards, sanitize_context_data, sanitize_user_message, select_goals_for_turn,
+    ActiveGoal, BuildPromptParams, PreparedRequest, PromptMessage, RetrievedContext,
+    CARDS_GROUNDING_DIRECTIVE, MAX_LOCAL_TOOLS, QUICK_CHAT_CARDS_DIRECTIVE, TOOL_USE_GUARDRAIL,
+    TRAILING_GUARDRAIL_INSTRUCTION, ZONE3_CARDS_MAX_CHARS,
 };
 pub use providers::{
     dispatch_cloud, dispatch_cloud_anthropic, dispatch_cloud_openai, dispatch_local, BackendSwitch,

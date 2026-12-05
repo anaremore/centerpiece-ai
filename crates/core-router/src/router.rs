@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use core_store::{AuditStore, GoalFilter, ProfileStore, ThreadStore};
 use core_types::{
     AuditEvent, ChatMessage, ChatRole, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag,
-    EffectiveEffort, EffortReason, EffortSupport, OsTopology, PrivacyPolicy, PrivacyPreset,
+    EffectiveEffort, EffortReason, EffortSupport, HydratedCard, OsTopology, PrivacyPolicy, PrivacyPreset,
     ReasoningEffort, RedactionKind, TaintedContext, TrustTaint, TurnSurface, SLUG,
 };
 use futures_util::StreamExt;
@@ -107,6 +107,10 @@ pub struct RouteRequest {
     pub effort: ReasoningEffort,
     /// Where the turn comes from, for the `Auto` policy.
     pub surface: TurnSurface,
+    /// Deterministic domain cards for this turn (Issue #17a). Each card's `(domain, trust)` is
+    /// merged into the turn's taint before any privacy decision, like a retrieved record. Rendered
+    /// as a Zone 3 `<verified_cards>` digest and stored with the assistant reply.
+    pub verified_cards: Vec<HydratedCard>,
 }
 
 impl fmt::Debug for RouteRequest {
@@ -125,6 +129,7 @@ impl fmt::Debug for RouteRequest {
             .field("local_model", &self.local_model)
             .field("effort", &self.effort)
             .field("surface", &self.surface)
+            .field("verified_cards", &self.verified_cards)
             .finish()
     }
 }
@@ -158,6 +163,7 @@ impl RouteRequest {
             local_model: None,
             effort: ReasoningEffort::Auto,
             surface: TurnSurface::FullChat,
+            verified_cards: Vec::new(),
         }
     }
 }
@@ -252,6 +258,8 @@ pub struct RoutedStream {
     /// For an `Auto` cloud turn: the local model, if every cloud profile is exhausted before
     /// anything was shown.
     local_fallback: Option<LocalFallback>,
+    /// The turn's verified cards (Issue #17a), stored with the assistant reply.
+    cards: Vec<HydratedCard>,
 }
 
 /// `provider_kind` of the switch a turn records when it falls back to the local model.
@@ -393,6 +401,13 @@ impl RoutedStream {
         &self.accumulated_tool_calls
     }
 
+    /// The verified cards of this turn (Issue #17a), for `event: cards`. Their domains and trust
+    /// are already part of `decision`.
+    #[must_use]
+    pub fn cards(&self) -> &[HydratedCard] {
+        &self.cards
+    }
+
     /// Returns the token / KV-cache usage metrics observed so far.
     #[must_use]
     pub const fn usage(&self) -> &UsageMetrics {
@@ -426,6 +441,7 @@ impl RoutedStream {
             trust: self.decision.trust,
             model_used: Some(self.decision.model.clone()),
             created_at: self.now,
+            cards: self.cards.clone(),
         };
         self.threads.append_message(&msg).await?;
         self.persisted_message_id = Some(assistant_message_id);
@@ -959,6 +975,13 @@ impl ModelRouter {
             merged_domains.insert(mem.domain);
             merged_trust = merged_trust.combine(mem.trust);
         }
+        // Issue #17a: a card counts like a retrieved record, also an empty one (a `finance` card
+        // that only says "not connected" still makes the turn a finance turn). Merged here, before
+        // `force_local_locked` and the `CloudCleared` gate below.
+        for card in &req.verified_cards {
+            merged_domains.insert(card.domain);
+            merged_trust = merged_trust.combine(card.trust);
+        }
 
         // A follow-up's user message is already stored, and the prompt adds it again. Strict chat
         // templates refuse two user messages in a row. Its taint was counted above.
@@ -1075,6 +1098,8 @@ impl ModelRouter {
                     now,
                     active_goals: &profile.goals,
                     effective_domains: &merged_domains,
+                    verified_cards: &req.verified_cards,
+                    surface: req.surface,
                 });
                 let mut cloud_prepared = cloud_prepared;
                 cloud_prepared.effort = Some(profile.effort.effort);
@@ -1224,6 +1249,7 @@ impl ModelRouter {
                                         accumulated_tool_calls: Vec::new(),
                                         usage: UsageMetrics::default(),
                                         persisted_message_id: None,
+                                        cards: req.verified_cards.clone(),
                                         switches: Vec::new(),
                                         shown: false,
                                         local_fallback: None,
@@ -1259,6 +1285,7 @@ impl ModelRouter {
                             switches: Vec::new(),
                             shown: false,
                             local_fallback,
+                            cards: req.verified_cards.clone(),
                         })
                     }
                     Err(CloudGateError::ConsentRequired { domains, trust }) => {
@@ -1472,6 +1499,8 @@ impl ModelRouter {
             now,
             active_goals: &profile.goals,
             effective_domains: &merged_domains,
+            verified_cards: &req.verified_cards,
+            surface: req.surface,
         });
         let mut local_prepared = local_prepared;
         local_prepared.effort = Some(profile.effort.effort);
@@ -1553,6 +1582,7 @@ impl ModelRouter {
             switches: Vec::new(),
             shown: false,
             local_fallback: None,
+            cards: req.verified_cards.clone(),
         })
     }
 
@@ -1589,6 +1619,7 @@ impl ModelRouter {
                 trust: merged_trust,
                 model_used: None,
                 created_at: now,
+                cards: Vec::new(),
             };
             self.threads.append_message(&user_msg).await?;
         }
@@ -1738,6 +1769,8 @@ impl LocalFallback {
             retrieved_memories: &req.retrieved_memories,
             active_goals: &profile.goals,
             effective_domains: &effective_domains,
+            verified_cards: &req.verified_cards,
+            surface: req.surface,
             user_message: &req.user_message,
             tools: &req.tools,
             is_local: true,

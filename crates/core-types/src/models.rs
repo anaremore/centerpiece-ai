@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::cards::HydratedCard;
 use crate::privacy::{DomainTag, TaintedContext, TrustTaint};
 
 /// A paired client device authorized to connect to the daemon.
@@ -201,6 +202,10 @@ pub struct ChatMessage {
     pub trust: TrustTaint,
     pub model_used: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Structured domain cards shown with an assistant reply (`card.v1`, Issue #17a). For the UI
+    /// only: they are never put back into a later prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<HydratedCard>,
 }
 
 impl fmt::Debug for ChatMessage {
@@ -214,6 +219,7 @@ impl fmt::Debug for ChatMessage {
             .field("trust", &self.trust)
             .field("model_used", &self.model_used)
             .field("created_at", &self.created_at)
+            .field("cards", &self.cards)
             .finish()
     }
 }
@@ -937,6 +943,7 @@ mod tests {
             trust: TrustTaint::TrustedUser,
             model_used: None,
             created_at: now,
+            cards: Vec::new(),
         };
         assert!(!format!("{msg:?}").contains(sentinel));
 

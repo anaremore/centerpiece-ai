@@ -29,11 +29,12 @@ use core_router::{
 };
 use core_store::{
     AuditFilter, AuditStore, DeviceStore, InsightStore, LedgerStore, MemoryStore, RawCaptureFilter,
-    RawCaptureStore, SecretVaultStore, SqliteStore, StoreKey, ThreadStore, TimeSeriesStore,
+    RawCaptureStore, SecretVaultStore, SqliteStore, StoreKey, TaskStore, ThreadStore,
+    TimeSeriesStore,
 };
 use core_types::{
     DomainPolicy, DomainTag, HealthMetric, InsightSeverity, LedgerTransaction, MemoryEntry, PairedDevice,
-    PrivacyPolicy, PrivacyPreset, ProactiveInsight, TrustTaint,
+    PrivacyPolicy, PrivacyPreset, ProactiveInsight, RawCapture, TaskItem, TaskStatus, TrustTaint,
 };
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde_json::{json, Value};
@@ -146,12 +147,30 @@ impl Daemon {
         asr: Option<Arc<A>>,
         tts: Option<TtsService>,
     ) -> Self {
+        Self::start_core(relay_url, seed, asr, tts, "local answer").await
+    }
+
+    /// With the local model answering `reply` (Issue #17a: `""` for a model that says nothing).
+    async fn start_with_local_reply<F: std::future::Future<Output = ()>>(
+        reply: &'static str,
+        seed: impl FnOnce(Arc<SqliteStore>) -> F,
+    ) -> Self {
+        Self::start_core(None, seed, None::<Arc<FixtureAsrEngine>>, None, reply).await
+    }
+
+    async fn start_core<F: std::future::Future<Output = ()>, A: AsrEngine + 'static>(
+        relay_url: Option<&str>,
+        seed: impl FnOnce(Arc<SqliteStore>) -> F,
+        asr: Option<Arc<A>>,
+        tts: Option<TtsService>,
+        local_reply: &'static str,
+    ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let key = StoreKey::from_bytes([7; 32]);
         let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
         seed(Arc::clone(&store)).await;
 
-        let local = MockLlm::spawn("local answer").await;
+        let local = MockLlm::spawn(local_reply).await;
         let cloud = MockLlm::spawn("cloud answer").await;
         let config = RouterConfig {
             local: LocalProviderConfig {
@@ -2447,4 +2466,160 @@ async fn spoken_replies_refuse_bad_input_before_calling_the_server() {
         assert_eq!(response.status(), status, "{request}");
     }
     assert!(seen.lock().expect("lock").is_empty());
+}
+
+// ---- Issue #17a: structured domain cards --------------------------------------------------------
+
+fn email_capture(n: i64, now: chrono::DateTime<Utc>) -> RawCapture {
+    let subject = format!("Mail {n}");
+    RawCapture {
+        id: Uuid::new_v4(),
+        source: "imap-work".to_owned(),
+        content: format!("Subject: {subject}\nFrom: Sender {n}\nDate: x\n\nBody of mail {n}."),
+        domain: DomainTag::Email,
+        trust: TrustTaint::UntrustedExternal,
+        metadata_json: Some(
+            json!({ "subject": subject, "from": format!("Sender {n}"),
+                    "received_at": (now - chrono::Duration::minutes(n)).to_rfc3339() })
+            .to_string(),
+        ),
+        captured_at: now - chrono::Duration::minutes(n),
+        expires_at: now + chrono::Duration::days(30),
+        consolidated: false,
+    }
+}
+
+fn cards_of(events: &[(String, Value)]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|(name, _)| name == "cards")
+        .map(|(_, data)| data)
+        .collect()
+}
+
+/// Issue #17a regression: after the consolidator has seen every email, "whats my latest email?"
+/// still shows the newest one. An `email` card (`AskBeforeCloud`) emits NOTHING before consent;
+/// after the token is redeemed the held cards follow `start`, reach the model as a Zone 3 digest
+/// and are stored with the reply.
+#[tokio::test]
+async fn latest_email_card_survives_consolidation_and_waits_for_consent() {
+    let now = Utc::now();
+    let daemon = Daemon::start_with(None, |store| async move {
+        let mut ids = Vec::new();
+        for n in 0..10 {
+            let capture = email_capture(n, now);
+            ids.push(capture.id);
+            store.insert_raw_capture(&capture).await.expect("capture");
+        }
+        assert_eq!(store.mark_consolidated(&ids).await.expect("consolidate"), 10);
+    })
+    .await;
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "whats my latest email?" });
+
+    let events = daemon.chat(&request).await;
+    assert_eq!(names(&events), ["consent_required"], "{events:?}");
+    assert!(events[0].1["domains"].as_array().expect("domains").contains(&json!("email")));
+    assert_eq!((daemon.cloud.hits(), daemon.local.hits()), (0, 0));
+
+    let mut allowed = request.clone();
+    allowed["consent_token"] = events[0].1["consent_token"].clone();
+    let events = daemon.chat(&allowed).await;
+    assert_eq!(&names(&events)[..2], ["start", "cards"], "{events:?}");
+    assert_eq!(cards_of(&events).len(), 1);
+    let payload = cards_of(&events)[0];
+    assert_eq!(payload["schema"], "card.v1");
+    let card = &payload["cards"][0];
+    assert_eq!(card["domain"], "email");
+    assert_eq!(card["trust"], "untrusted_external");
+    assert_eq!(card["card"]["kind"], "email");
+    let messages = card["card"]["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[0]["subject"], "Mail 0", "newest first: {messages:?}");
+    assert_eq!(messages[4]["subject"], "Mail 4");
+    assert_eq!(messages[0]["source_label"], "imap-work");
+
+    let sent = daemon.cloud.last_body.lock().expect("lock").clone();
+    assert!(sent.contains("<verified_cards>"), "{sent}");
+    assert!(sent.contains("Mail 0"));
+
+    let stored = daemon
+        .get(&format!("/api/v1/threads/{}/messages", thread.as_str().expect("id")))
+        .await;
+    assert_eq!(stored["messages"][1]["cards"][0]["card"]["messages"][0]["subject"], "Mail 0");
+    assert!(stored["messages"][0].get("cards").is_none(), "the user message has no cards");
+}
+
+/// Issue #17a: a `finance` card locks the turn local even when nothing is connected (it then says
+/// `not_connected`), and `force_cloud` is refused before any card is shown.
+#[tokio::test]
+async fn an_empty_finance_card_still_locks_the_thread_local() {
+    let daemon = Daemon::start().await;
+    set_policy(&daemon, PrivacyPreset::OpenDefault).await;
+    let thread = daemon.new_thread().await;
+    let forced = json!({ "thread_id": thread, "message": "what's my account balance?", "target": "force_cloud" });
+    let events = daemon.chat(&forced).await;
+    assert_eq!(names(&events), ["error"], "{events:?}");
+    assert_eq!(events[0].1["code"], "privacy_blocked");
+    assert_eq!(daemon.cloud.hits(), 0);
+
+    let thread = daemon.new_thread().await;
+    let auto = json!({ "thread_id": thread, "message": "what's my account balance?" });
+    let events = daemon.chat(&auto).await;
+    assert_eq!(&names(&events)[..2], ["start", "cards"], "{events:?}");
+    assert_eq!(events[0].1["backend"], "local");
+    assert_eq!(events[0].1["locked_local"], true);
+    let card = &cards_of(&events)[0]["cards"][0];
+    assert_eq!(card["domain"], "finance");
+    assert_eq!(card["sync"]["state"], "not_connected");
+    assert_eq!(card["card"]["balances"], json!([]));
+    assert_eq!(daemon.cloud.hits(), 0);
+}
+
+/// Issue #17a: a 7B model that answers a card question with nothing still produces a stored turn
+/// with its cards (and `done`), not `empty_reply`. "what are my open tasks?" lists real tasks.
+#[tokio::test]
+async fn cards_alone_are_a_complete_answer() {
+    let daemon = Daemon::start_with_local_reply("", |store| async move {
+        let now = Utc::now();
+        for (title, due) in [("Pay rent", Some(now - chrono::Duration::days(1))), ("Call mom", None)] {
+            store
+                .upsert_task(&TaskItem {
+                    id: Uuid::new_v4(),
+                    title: title.to_owned(),
+                    notes: None,
+                    status: TaskStatus::Open,
+                    priority: 1,
+                    due_at: due,
+                    domain: DomainTag::Tasks,
+                    trust: TrustTaint::TrustedUser,
+                    source_ref: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .expect("task");
+        }
+    })
+    .await;
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "what are my open tasks?", "target": "force_local" });
+    let events = daemon.chat(&request).await;
+    assert_eq!(names(&events), ["start", "cards", "done"], "{events:?}");
+    let card = &cards_of(&events)[0]["cards"][0];
+    assert_eq!(card["card"]["kind"], "tasks");
+    assert_eq!(card["card"]["total_open"], 2);
+    assert_eq!(card["card"]["overdue_count"], 1);
+    assert_eq!(card["card"]["items"][0]["title"], "Pay rent");
+    assert_eq!(card["sync"]["state"], "local_only_store");
+
+    let stored = daemon
+        .get(&format!("/api/v1/threads/{}/messages", thread.as_str().expect("id")))
+        .await;
+    assert_eq!(stored["messages"][1]["content"], "");
+    assert_eq!(stored["messages"][1]["cards"][0]["card"]["total_open"], 2);
+    assert_eq!(
+        events.last().expect("done").1["message_id"],
+        stored["messages"][1]["id"]
+    );
 }

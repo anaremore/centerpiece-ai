@@ -21,6 +21,7 @@ use core_store::{
 };
 use core_types::{
     classify_prompt, scrub_hard_pii, ChatMessage, ChatRole, DomainPolicy, DomainTag, HealthMetric,
+    HydratedCard, CARD_SCHEMA,
     LedgerTransaction, MemoryEntry, ReasoningEffort,
     RedactionKind, TaintedContext, TaskStatus, TrustTaint, TurnSurface,
 };
@@ -33,6 +34,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::Actor,
+    cards::hydrate_turn_cards,
     consent::{Asked, Claim},
     error::{ApiError, ApiJson},
     profile::{apply_chat_intent, RevisionView},
@@ -256,6 +258,18 @@ async fn build_request(
             .is_some_and(|d| d.iter().eq([DomainTag::Public].iter()));
         request.retrieved_memories =
             retrieve_turn_context(state, &body.message, &domains, public_only).await?;
+        // Issue #17a: deterministic cards for the card domains the turn touches. Their domains
+        // and trust are merged by the router before it decides anything, and a consent question
+        // keeps them with the request, so nothing about them is sent before consent.
+        if !public_only {
+            request.verified_cards = hydrate_turn_cards(
+                state,
+                &body.message,
+                &domains,
+                &request.retrieved_memories,
+            )
+            .await?;
+        }
     }
     request.tools = offered_tools(state, body).await;
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
@@ -687,9 +701,15 @@ async fn run_turn(
     let retrieved = request.retrieved_memories.len();
     let failovers = Failovers::starting_on(&state);
     let last = match state.router.route_stream(request.clone()).await {
-        Ok(stream) => match relay(&state, stream, &events, retrieved, failovers).await {
+        Ok(stream) => match relay(&state, stream, &events, retrieved, failovers, true).await {
             Relayed::Finished(last) => last,
-            Relayed::WantsTools(decision, calls) => {
+            Relayed::WantsTools(decision, calls, persisted) => {
+                let mut request = request.clone();
+                // The cards were stored with the first part of the answer and are shown already:
+                // the answer to the tool results is not given them a second time.
+                if persisted {
+                    request.verified_cards.clear();
+                }
                 use_tools(&state, &request, &decision, &calls, &events).await
             }
         },
@@ -789,6 +809,7 @@ async fn use_tools(
             trust: decision.trust,
             model_used: None,
             created_at: Utc::now(),
+            cards: Vec::new(),
         };
         if let Err(err) = state.store.append_message(&note).await {
             return router_error(&err.into());
@@ -807,7 +828,8 @@ async fn use_tools(
     let retrieved = next.retrieved_memories.len();
     let failovers = Failovers::starting_on(state);
     match state.router.route_stream(next).await {
-        Ok(stream) => match relay(state, stream, events, retrieved, failovers).await {
+        // Cards were announced with the first `start` of the turn.
+        Ok(stream) => match relay(state, stream, events, retrieved, failovers, false).await {
             Relayed::Finished(last) => last,
             // It was offered none.
             Relayed::WantsTools(..) => last,
@@ -819,21 +841,29 @@ async fn use_tools(
 enum Relayed {
     /// With the final event.
     Finished(Event),
-    /// The answer, if there was any, has been stored.
-    WantsTools(RoutingDecision, Vec<ToolCallDelta>),
+    /// The answer, if there was any, has been stored (`true`: it was, with the turn's cards).
+    WantsTools(RoutingDecision, Vec<ToolCallDelta>, bool),
+}
+
+/// The `event: cards` payload (Issue #17a).
+fn cards_event(cards: &[HydratedCard]) -> Event {
+    event("cards", json!({ "schema": CARD_SCHEMA, "cards": cards }))
 }
 
 /// Forwards a running answer and stores it, including the part received before a failure or before
 /// the client stopped it.
 ///
 /// `retrieved_count` is how many stored records (Layer B) went into the turn, for the client to
-/// show next to its domains.
+/// show next to its domains. With `announce_cards`, the turn's verified cards (if any) follow
+/// `start` as one `event: cards` (Issue #17a). A turn only gets here after the router cleared it,
+/// so a turn waiting for consent never announces its cards.
 async fn relay(
     state: &AppState,
     mut stream: RoutedStream,
     events: &mpsc::Sender<Event>,
     retrieved_count: usize,
     mut failovers: Failovers,
+    announce_cards: bool,
 ) -> Relayed {
     let decision = &stream.decision;
     let start = event(
@@ -853,6 +883,9 @@ async fn relay(
         }),
     );
     let mut gone = events.send(start).await.is_err();
+    if !gone && announce_cards && !stream.cards().is_empty() {
+        gone = events.send(cards_event(stream.cards())).await.is_err();
+    }
     // A switch made before the stream even started (every cloud profile cooling down).
     if !gone {
         let payloads = failovers.of(state, &stream);
@@ -899,16 +932,22 @@ async fn relay(
     let calls = stream.accumulated_tool_calls().to_vec();
     // A call that was cut off, or that nobody is waiting for any more, is not carried out.
     let wants_tools = !calls.is_empty() && !gone && failure.is_none();
-    if stream.accumulated_text().is_empty() {
+    // A small model sometimes says nothing after cards that already answer the question. The
+    // cards are the answer then: the turn is stored with them instead of failing (Issue #17a).
+    let cards_alone = stream.accumulated_text().is_empty()
+        && !stream.cards().is_empty()
+        && calls.is_empty()
+        && failure.is_none();
+    if stream.accumulated_text().is_empty() && !cards_alone {
         if wants_tools {
-            return Relayed::WantsTools(stream.decision, calls);
+            return Relayed::WantsTools(stream.decision, calls, false);
         }
         return Relayed::Finished(failure.unwrap_or_else(|| {
             error_event("empty_reply", "The model returned an empty answer.")
         }));
     }
     Relayed::Finished(match stream.persist_turn().await {
-        Ok(_) if wants_tools => return Relayed::WantsTools(stream.decision, calls),
+        Ok(_) if wants_tools => return Relayed::WantsTools(stream.decision, calls, true),
         Ok(message_id) => failure.unwrap_or_else(|| {
             let usage = stream.usage();
             event(

@@ -317,7 +317,9 @@ pub fn pack_chunks(chunks: Vec<String>, max_chars: usize) -> Vec<String> {
 
 /// Turns a markdown reply into plain text that reads well aloud.
 ///
-/// Headings, emphasis markers, blockquotes, bullet markers, rules and table pipes are removed;
+/// Headings, emphasis markers, blockquotes, bullet markers and rules are removed, and GFM pipe
+/// tables (`^\s*\|.*\|\s*$` lines) are left out entirely: a table read cell by cell is noise,
+/// and the structured cards a reply comes with already show it (Issue #17a);
 /// links and images keep only their label; inline code keeps its text; fenced code blocks and bare
 /// URLs are left out. Headings and list items get a closing `.` so the voice pauses after them.
 /// Works on `char`s throughout, so any UTF-8 input is safe.
@@ -342,7 +344,7 @@ pub fn strip_markdown_for_speech(text: &str) -> String {
             blank_pending = !out.is_empty();
             continue;
         }
-        if is_rule(trimmed) || is_table_separator(trimmed) {
+        if is_rule(trimmed) || is_table_separator(trimmed) || is_pipe_table_row(trimmed) {
             continue;
         }
 
@@ -365,18 +367,11 @@ pub fn strip_markdown_for_speech(text: &str) -> String {
                 body = rest;
             }
         }
-        let table_row = body.starts_with('|');
-
-        let mut spoken = strip_inline(body);
-        if table_row {
-            spoken = spoken
-                .split('|')
-                .map(str::trim)
-                .filter(|cell| !cell.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
-            needs_stop = true;
+        if is_pipe_table_row(body) {
+            continue;
         }
+
+        let spoken = strip_inline(body);
         let spoken = collapse_spaces(&spoken);
         if spoken.is_empty() {
             continue;
@@ -400,6 +395,12 @@ fn is_rule(line: &str) -> bool {
         && ['-', '*', '_']
             .iter()
             .any(|&marker| compact.chars().all(|c| c == marker))
+}
+
+/// A GFM pipe-table line: `^\s*\|.*\|\s*$` (at least two pipes).
+fn is_pipe_table_row(line: &str) -> bool {
+    let line = line.trim();
+    line.len() >= 2 && line.starts_with('|') && line.ends_with('|')
 }
 
 fn is_table_separator(line: &str) -> bool {
@@ -1104,9 +1105,21 @@ mod tests {
         let spoken = strip_markdown_for_speech(md);
         assert_eq!(
             spoken,
-            "Title.\n\nSome bold and italic and gone text with code and a link.\n\nfirst item.\nsecond item!\nquoted\n\na, b.\n1, 2.\n\nlogo see link for snake_case_name."
+            "Title.\n\nSome bold and italic and gone text with code and a link.\n\nfirst item.\nsecond item!\nquoted\n\nlogo see link for snake_case_name."
         );
         assert!(!spoken.contains("print"));
+    }
+
+    /// Issue #17a: GFM pipe tables are not read aloud at all, also indented or inside a quote;
+    /// a sentence that merely contains a pipe is kept.
+    #[test]
+    fn strip_markdown_drops_gfm_pipe_tables() {
+        let md = "Your balances:\n\n| Account | Balance |\n| --- | ---: |\n| Checking | 1,234.56 |\n   | Savings | 9.00 |   \n> | quoted | row |\n\nUse a | b for pipes.";
+        let spoken = strip_markdown_for_speech(md);
+        assert_eq!(spoken, "Your balances:\n\nUse a | b for pipes.");
+        for cell in ["Account", "Checking", "1,234.56", "Savings", "quoted"] {
+            assert!(!spoken.contains(cell), "{spoken}");
+        }
     }
 
     #[test]

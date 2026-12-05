@@ -354,6 +354,14 @@ CREATE TABLE IF NOT EXISTS passkeys (
 );
 "#;
 
+/// Version 8 (Issue #17a): structured domain cards (`card.v1`) shown with an assistant reply.
+///
+/// `chat_messages.cards_enc` is the JSON array of `HydratedCard`s, `VaultCipher`-encrypted with the
+/// row-bound AAD `chat_messages:cards:{id}:{thread_id}:{trust}`. `NULL` when the reply has no
+/// cards (and for every row from before). Lives on the message row, so deleting the message
+/// (`forget_since`, thread deletion) deletes its cards.
+const MIGRATION_V8: &str = "ALTER TABLE chat_messages ADD COLUMN cards_enc BLOB;";
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -426,6 +434,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![7_i64, &now],
+        )?;
+    }
+    let has_v8: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 8)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v8 {
+        tx.execute_batch(MIGRATION_V8)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![8_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -577,5 +597,44 @@ mod tests {
             .query_row("SELECT count(*) FROM schema_migrations WHERE version = 7", [], |r| r.get(0))
             .expect("v7");
         assert_eq!(v7, 1);
+    }
+
+    /// Issue #17a: a version-7 database gains `chat_messages.cards_enc` once; old messages keep
+    /// `NULL` (no cards).
+    #[test]
+    fn version_7_database_is_upgraded_to_8_once() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, '');
+             INSERT INTO chat_threads (id, title_enc, taint_domains_json, trust, created_at, updated_at)
+                VALUES ('t1', x'00', '[]', 'trusted_user', '', '');
+             INSERT INTO chat_messages (id, thread_id, role, content_enc, domains_json, trust, created_at)
+                VALUES ('m1', 't1', 'user', x'00', '[]', 'trusted_user', '');",
+        )
+        .expect("v7 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let cards: Option<Vec<u8>> = conn
+            .query_row("SELECT cards_enc FROM chat_messages WHERE id = 'm1'", [], |r| r.get(0))
+            .expect("old row");
+        assert_eq!(cards, None);
+        let v8: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migrations WHERE version = 8", [], |r| r.get(0))
+            .expect("v8");
+        assert_eq!(v8, 1);
     }
 }

@@ -72,7 +72,8 @@ pub use oauth::{
     GoogleTokenStatus, GoogleTokens, HttpsGoogleTransport, PendingAuthorizations,
 };
 pub use simplefin::{
-    is_simplefin_balance_ref, simplefin_balance_ref, SimplefinConfig, SimplefinPoller,
+    is_simplefin_balance_ref, parse_simplefin_balance_memory, simplefin_balance_ref,
+    SimplefinBalance, SimplefinConfig, SimplefinPoller,
     SIMPLEFIN_BALANCE_REF_PREFIX, SIMPLEFIN_LOOKBACK_SECS,
 };
 pub use webhook::{

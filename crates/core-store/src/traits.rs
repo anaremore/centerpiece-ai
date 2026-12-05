@@ -120,6 +120,9 @@ pub struct RawCaptureFilter {
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
     pub limit: Option<usize>,
+    /// `false` (the default): oldest first, as the consolidator reads them. `true`: newest
+    /// first, so a `limit` keeps the most recent captures (chat cards, Issue #17a).
+    pub newest_first: bool,
 }
 
 /// Filter parameters for querying `health_metrics` (ALL pushed into SQL `WHERE`).

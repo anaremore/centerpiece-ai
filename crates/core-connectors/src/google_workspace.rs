@@ -990,6 +990,20 @@ impl EventTime {
         parse_rfc3339(self.date_time.as_deref())
     }
 
+    /// `YYYY-MM-DD` in the event's own offset (a timed event's `dateTime` carries it), or the
+    /// all-day `date`.
+    fn local_date(&self) -> Option<String> {
+        let raw = self.date_time.as_deref().or(self.date.as_deref())?;
+        let day = raw.get(..10)?;
+        chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+            .ok()
+            .map(|d| d.format("%Y-%m-%d").to_string())
+    }
+
+    fn all_day(&self) -> bool {
+        self.date_time.is_none() && self.date.is_some()
+    }
+
     fn describe(&self) -> String {
         match (self.utc(), self.date.as_deref()) {
             (Some(at), _) => at.to_rfc3339(),
@@ -1167,6 +1181,8 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleCalendarPoller<S> {
             .and_then(EventTime::utc)
             .or_else(|| event.start.as_ref().and_then(EventTime::utc))
             .unwrap_or(now);
+        // Structured fields for the calendar card (Issue #17a); all bounded like the content.
+        let start_time = event.start.as_ref();
         let metadata_json = serde_json::to_string(&json!({
             "calendar_id": calendar,
             "event_id": event.id,
@@ -1174,6 +1190,15 @@ impl<S: IngestStore + TaskStore + SyncCursorStore> GoogleCalendarPoller<S> {
             "status": event.status,
             "updated": updated,
             "cancelled": cancelled,
+            "summary": summary,
+            "start_utc": start_time.and_then(EventTime::utc).map(|at| at.to_rfc3339()),
+            "end_utc": event.end.as_ref().and_then(EventTime::utc).map(|at| at.to_rfc3339()),
+            "local_date": start_time.and_then(EventTime::local_date),
+            "time_zone": start_time
+                .and_then(|t| t.time_zone.as_deref())
+                .map(|tz| truncate_utf8(tz, 64).to_owned()),
+            "all_day": start_time.is_some_and(EventTime::all_day),
+            "location": (!location.is_empty()).then_some(location.as_str()),
         }))
         .ok();
         let capture = RawCapture {
