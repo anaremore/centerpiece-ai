@@ -20,6 +20,26 @@ import { useAction, useResource } from "../hooks";
 import { useRemote } from "../relay/remote";
 import { QrCard } from "./Privacy";
 
+/**
+ * `discovery.voice` (Issue #16b): the speech servers in use and where each came from. Kept here,
+ * optional, so older daemons without it still render.
+ */
+type VoiceSource = "config" | "settings" | "auto_detected" | "none";
+type VoiceStatus = {
+  stt_available: boolean;
+  stt_endpoint: string | null;
+  stt_source: VoiceSource;
+  stt_server?: string | null;
+  tts_available: boolean;
+  tts_endpoint: string | null;
+  tts_source: VoiceSource;
+  tts_server?: string | null;
+};
+
+function voiceOf(found: Discovery): VoiceStatus | undefined {
+  return (found as Discovery & { voice?: VoiceStatus }).voice;
+}
+
 const GooglePhotosImport = lazy(() =>
   import("./GooglePhotosImport").then((m) => ({ default: m.GooglePhotosImport })),
 );
@@ -86,15 +106,19 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
     if (!found) return;
     if (local === undefined) setLocal(preselect(found, status));
     if (profiles === undefined) setProfiles(profileRows(found));
+    // What the daemon already uses comes first, so finishing setup never turns it off.
+    const voice = voiceOf(found);
     if (stt === undefined) {
       setStt(
-        found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "stt")?.base_url ??
+        voice?.stt_endpoint ??
+          found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "stt")?.base_url ??
           "",
       );
     }
     if (tts === undefined) {
       setTts(
-        found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "tts")?.base_url ??
+        voice?.tts_endpoint ??
+          found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "tts")?.base_url ??
           "",
       );
     }
@@ -279,9 +303,15 @@ function ModelsStep(props: {
   }
   const reachable = found.local_servers.filter((server) => server.reachable);
   const enabledCount = profiles.filter((row) => row.enabled).length;
-  const audioOptions = found.audio_servers
-    .filter((s) => s.openai_compatible && s.role_hint !== "llm")
-    .map((s) => s.base_url);
+  const voice = voiceOf(found);
+  const audioOptions = [
+    ...new Set([
+      ...[voice?.stt_endpoint, voice?.tts_endpoint].filter((url): url is string => !!url),
+      ...found.audio_servers
+        .filter((s) => s.openai_compatible && s.role_hint !== "llm")
+        .map((s) => s.base_url),
+    ]),
+  ];
   const ollama = reachable.find((server) => server.kind === "ollama");
   const recommended = found.recommendation.models;
   const firstRecommended = recommended[0];
@@ -441,6 +471,7 @@ function ModelsStep(props: {
           <h2 className="font-medium">Voice</h2>
           {managed.audio && <ManagedBadge />}
         </div>
+        <VoiceStatusLine voice={voice} />
         {!managed.audio && (
           <div className="grid gap-3 sm:grid-cols-2">
             <AudioPick
@@ -459,6 +490,56 @@ function ModelsStep(props: {
         )}
       </div>
     </>
+  );
+}
+
+/** One calm line on the local speech servers. Never asks the user to edit a file. */
+function VoiceStatusLine(props: { voice: VoiceStatus | undefined }) {
+  const { voice } = props;
+  if (!voice) return null;
+  if (!voice.stt_available && !voice.tts_available) {
+    return (
+      <p className="text-sm text-muted">
+        Local voice: not running — start Speaches, whisper.cpp, or Kokoro-FastAPI locally and it
+        will be detected automatically.
+      </p>
+    );
+  }
+  const part = (
+    label: string,
+    available: boolean,
+    endpoint: string | null,
+    source: VoiceSource,
+    server: string | null | undefined,
+  ) => {
+    if (!available || !endpoint) return `${label}: off`;
+    const origin =
+      source === "auto_detected"
+        ? `detected${server ? ` (${server})` : ""}`
+        : source === "config"
+          ? "set by the daemon's configuration"
+          : "chosen here";
+    return `${label}: ${endpoint}, ${origin}`;
+  };
+  return (
+    <p className="text-sm text-muted">
+      Local voice —{" "}
+      {part(
+        "speech-to-text",
+        voice.stt_available,
+        voice.stt_endpoint,
+        voice.stt_source,
+        voice.stt_server,
+      )}
+      {" · "}
+      {part(
+        "text-to-speech",
+        voice.tts_available,
+        voice.tts_endpoint,
+        voice.tts_source,
+        voice.tts_server,
+      )}
+    </p>
   );
 }
 

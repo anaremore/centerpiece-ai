@@ -72,8 +72,10 @@ pub use consent::CONSENT_TTL_SECS;
 pub use passkey::{PasskeyService, MAX_PASSKEY_CHALLENGES, PASSKEY_CHALLENGE_TTL, PASSKEY_RP_ID};
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
 pub use discovery::{
-    discover, recommended_models, Discovery, DiscoveryTargets, Hardware, CLI_PROBE_TIMEOUT,
-    HARDWARE_PROBE_TIMEOUT, HTTP_PROBE_TIMEOUT,
+    detect_voice, discover, recommended_models, ActiveVoice, DetectedVoice, DetectedVoiceServer,
+    Discovery, DiscoveryTargets, Hardware, VoiceCandidate, VoiceCandidates, VoiceEndpoint,
+    VoiceSource, VoiceStatus, CLI_PROBE_TIMEOUT, HARDWARE_PROBE_TIMEOUT, HTTP_PROBE_TIMEOUT,
+    VOICE_DETECT_TIMEOUT, WHISPER_CPP,
 };
 pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};
 pub use relay::RelayClient;

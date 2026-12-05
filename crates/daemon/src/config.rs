@@ -6,7 +6,10 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context};
-use core_api::{ManagedByConfig, PairingConfig, VaultSettings};
+use core_api::{
+    ActiveVoice, DetectedVoice, ManagedByConfig, PairingConfig, VaultSettings, VoiceEndpoint,
+    VoiceSource,
+};
 use core_audio::{EnergyVad, LocalHttpAsrConfig, LocalHttpTtsConfig, MAX_CAPTURE_TTL_DAYS};
 use core_heartbeat::{validate_ntfy_endpoint, NtfyConfig};
 use core_router::{
@@ -552,6 +555,81 @@ impl Config {
         skipped
     }
 
+    /// Which speech endpoints this file (or the environment) sets. Read before
+    /// [`Self::apply_vault`], so that the web app's can be told apart.
+    pub fn voice_from_file(&self) -> VoiceFromFile {
+        VoiceFromFile {
+            stt: self.audio.is_some(),
+            tts: self.tts.is_some(),
+        }
+    }
+
+    /// Whether a speech endpoint is still unset after this file and the saved settings, so that
+    /// detection is worth running.
+    pub fn voice_unset(&self) -> bool {
+        self.audio.is_none() || self.tts.is_none()
+    }
+
+    /// ADR-014 layer 3 for voice (Issue #16b): a speech server found running on loopback fills
+    /// only an endpoint that neither this file nor the web app sets. Returns what is in use and
+    /// where each came from; a detected server that is not usable is left out, with the reason.
+    pub fn apply_detected_voice(
+        &mut self,
+        detected: &DetectedVoice,
+        from_file: VoiceFromFile,
+    ) -> (ActiveVoice, Vec<String>) {
+        let mut skipped = Vec::new();
+        let found = ActiveVoice::detected(detected);
+        let mut voice = ActiveVoice::default();
+        let source = |file: bool| {
+            if file {
+                VoiceSource::Config
+            } else {
+                VoiceSource::Settings
+            }
+        };
+        match (&self.audio, &detected.stt) {
+            (Some(audio), _) => {
+                voice.stt = Some(VoiceEndpoint {
+                    base_url: audio.asr.base_url.clone(),
+                    source: source(from_file.stt),
+                    server: None,
+                });
+            }
+            (None, Some(server)) => {
+                match stt_settings(&server.base_url, self.app.raw_capture_ttl_hours) {
+                    Ok(audio) => {
+                        self.audio = Some(audio);
+                        voice.stt = found.stt;
+                    }
+                    Err(err) => skipped.push(format!("detected speech-to-text: {err:#}")),
+                }
+            }
+            (None, None) => {}
+        }
+        match (&self.tts, &detected.tts) {
+            (Some(tts), _) => {
+                voice.tts = Some(VoiceEndpoint {
+                    base_url: tts.base_url.clone(),
+                    source: source(from_file.tts),
+                    server: None,
+                });
+            }
+            (None, Some(server)) => {
+                let tts = LocalHttpTtsConfig::new(server.base_url.as_str());
+                match tts.validate() {
+                    Ok(_) => {
+                        self.tts = Some(tts);
+                        voice.tts = found.tts;
+                    }
+                    Err(err) => skipped.push(format!("detected text-to-speech: {err}")),
+                }
+            }
+            (None, None) => {}
+        }
+        (voice, skipped)
+    }
+
     pub fn periods(&self) -> Periods {
         Periods {
             tick: Duration::from_secs(self.daemon.tick_secs),
@@ -600,6 +678,13 @@ impl Config {
     pub fn generated_token_file(&self) -> PathBuf {
         self.data_dir.join("bootstrap.token")
     }
+}
+
+/// Which speech endpoints `config.toml` or the environment sets ([`Config::voice_from_file`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VoiceFromFile {
+    pub stt: bool,
+    pub tts: bool,
 }
 
 /// `[daemon.audio]` defaults for a loopback speech-to-text server chosen in the web app.
@@ -1426,6 +1511,103 @@ stt_base_url = \"http://127.0.0.1:8000\"",
                 "{text}"
             );
         }
+    }
+
+    fn detected(stt: &str, tts: &str) -> DetectedVoice {
+        DetectedVoice {
+            stt: Some(core_api::DetectedVoiceServer {
+                base_url: stt.to_owned(),
+                server: "speaches",
+            }),
+            tts: Some(core_api::DetectedVoiceServer {
+                base_url: tts.to_owned(),
+                server: "Kokoro-FastAPI",
+            }),
+        }
+    }
+
+    #[test]
+    fn detected_voice_fills_only_what_neither_the_file_nor_the_web_app_sets() {
+        let found = detected("http://127.0.0.1:8000", "http://127.0.0.1:8880");
+
+        // Nothing set: both detected servers are used.
+        let mut open = parse("").expect("defaults");
+        let from_file = open.voice_from_file();
+        assert!(open.voice_unset());
+        let (voice, skipped) = open.apply_detected_voice(&found, from_file);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(
+            open.audio.as_ref().map(|audio| audio.asr.base_url.as_str()),
+            Some("http://127.0.0.1:8000")
+        );
+        assert_eq!(
+            open.tts.as_ref().map(|tts| tts.base_url.as_str()),
+            Some("http://127.0.0.1:8880")
+        );
+        let status = voice.status();
+        assert_eq!(
+            (status.stt_source, status.tts_source),
+            (VoiceSource::AutoDetected, VoiceSource::AutoDetected)
+        );
+        assert_eq!(status.stt_server, Some("speaches"));
+
+        // `[daemon.audio]` in the file always wins over detection; the unset TTS is still filled.
+        let mut pinned = parse(
+            "[daemon.audio]
+stt_base_url = \"http://127.0.0.1:9000\"",
+        )
+        .expect("config");
+        let from_file = pinned.voice_from_file();
+        let (voice, _) = pinned.apply_detected_voice(&found, from_file);
+        assert_eq!(
+            pinned
+                .audio
+                .as_ref()
+                .map(|audio| audio.asr.base_url.as_str()),
+            Some("http://127.0.0.1:9000")
+        );
+        let status = voice.status();
+        assert_eq!(
+            status.stt_endpoint.as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
+        assert_eq!(status.stt_source, VoiceSource::Config);
+        assert_eq!(status.tts_source, VoiceSource::AutoDetected);
+
+        // A speech-to-text server saved in the web app wins too, and is reported as such.
+        let mut saved = parse("").expect("defaults");
+        let from_file = saved.voice_from_file();
+        let settings = VaultSettings {
+            audio_stt_base_url: Some("http://127.0.0.1:9100".to_owned()),
+            audio_tts_base_url: Some("http://127.0.0.1:9200".to_owned()),
+            ..VaultSettings::default()
+        };
+        assert!(saved.apply_vault(&settings).is_empty());
+        assert!(!saved.voice_unset());
+        let (voice, _) = saved.apply_detected_voice(&found, from_file);
+        let status = voice.status();
+        assert_eq!(
+            (
+                status.stt_endpoint.as_deref(),
+                status.stt_source,
+                status.tts_endpoint.as_deref(),
+                status.tts_source
+            ),
+            (
+                Some("http://127.0.0.1:9100"),
+                VoiceSource::Settings,
+                Some("http://127.0.0.1:9200"),
+                VoiceSource::Settings
+            )
+        );
+
+        // Nothing set and nothing running: the daemon starts with neither, and no error.
+        let mut none = parse("").expect("defaults");
+        let from_file = none.voice_from_file();
+        let (voice, skipped) = none.apply_detected_voice(&DetectedVoice::default(), from_file);
+        assert!(skipped.is_empty());
+        assert!(none.audio.is_none() && none.tts.is_none());
+        assert_eq!(voice, ActiveVoice::default());
     }
 
     #[test]
