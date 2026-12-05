@@ -5,21 +5,16 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.4` Mobile Companion — iOS/Android Capacitor)
+## Active Now
 
-### Issue #15a — Capacitor Mobile Shell, Native Keychain/Keystore `DeviceKeyStore`, Biometric Gate & QR Scanner (`apps/mobile`, `apps/web/src/relay`)
-- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `fixing-r1` (Claude 2 Opus landing 3 Tier A Should-Fixes before re-check)
-- **Scope:**
-  - `apps/mobile/` Capacitor project scaffold wrapping `apps/web/dist`, 100% driven by `brand.toml` via `scripts/sync-brand.mjs` (bundle ID, app name, URL scheme — zero hardcoded `"Centerpiece"`).
-  - `CapacitorSecureKeyStore` implementing `#10a`'s `DeviceKeyStore` over iOS Keychain (`AfterFirstUnlockThisDeviceOnly`, no iCloud backup) / Android Keystore, fail-closed with zero `localStorage` fallback, plus pluggable `setDeviceKeyStore` hook in `apps/web/src/relay/`.
-  - Foreground `BiometricGate` (Face ID / Touch ID / Android BiometricPrompt for app foreground & MCP write approvals, while background sync runs headless) and QR scanner bridge validating pairing URLs without logging `psk`.
+- **Queue Clear (`v0.4` Mobile Core & Ingest Bridges Merged on Green `main`)!** Both `#15a` (Capacitor shell, native Keychain/Keystore `DeviceKeyStore`, `BiometricGate`, QR scanner) and `#15b` (`packages/mobile-bridge` encrypted offline outbox + HealthKit/Health Connect/Share/Notification/Voice bridges) are green on `main`.
 
 ---
 
 ## Up Next
 
-- **`v0.4` Native iOS/Android Build & Device Testing:** `npx cap add ios && npx cap add android`, native Swift/Kotlin plugin shims for HealthKit / Health Connect / Share Extension / NotificationListenerService, and TestFlight / APK dogfooding.
+- **Issue #15c (Tier A — Native iOS Swift & Android Kotlin Capacitor Plugin Shims + Mobile Entry Point):** Native Swift (`DeviceSecureStorage` `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `DeviceBiometric`, `PairingQrScanner`, HealthKit, Share Extension) & Kotlin (Android Keystore AES-GCM, `BiometricPrompt`, ML Kit/CameraX QR, Health Connect, `NotificationListenerService`, `ACTION_SEND`) shims + Android manifest backup/extraction exclusions + `apps/mobile` entry point wiring `installMobileRuntime` & `packages/mobile-bridge`.
+- **Bundle Headroom Polish (`apps/web`):** Lazy-load Privacy/Setup heavy tabs if needed before adding more web UI (currently `118.52 kB` gzip vs. `120 KiB` budget).
 
 ---
 
@@ -73,3 +68,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#14a** | `v0.3.10` | B | `337b34a` | Voice memo upload (`POST /api/v1/audio/memo`) routed through `RelayRpcTransport` in remote mode + automated live E2EE browser-to-daemon E2E (`npm run test:e2e`: real `core-e2ee-wasm` + `relayd` + `centerpieced`, 7/7 steps incl. WAV upload, reconnect & 2 ms revocation drop) |
 | **#14b** | `v0.3.10` | B | `c85bad6` | Thin `apps/web` controls: 1-click Google Photos Picker import in Setup, `localhost` Passkeys enroll/remove & lock-screen sign-in, 1-tap `Forget last 15m / 1h` (local + remote) & device rename/role editor in Privacy & Devices (`118.38 kB` gzip main JS, `149/149` Node tests) |
 | **#15b** | `v0.4` | B | `72ce183` | `packages/mobile-bridge`: AES-GCM-256 `EncryptedOfflineOutbox` (sealed TTL, `wipeRecent`/`wipeAll` with in-flight abort), HealthKit/Health Connect delta sync, `http`/`https`-only Share Sheet, default-deny OTP-filtered Android Notifications & voice memo bridge (`50/50` tests, Rust wire-parity checked) |
+| **#15a** | `v0.4` | A | `c30c88f` | `apps/mobile`: `brand.toml`-driven Capacitor shell (`loggingBehavior: "none"`, no cleartext/mixed content), fail-closed `CapacitorSecureKeyStore` (`AfterFirstUnlockThisDeviceOnly`, zero `localStorage`/IndexedDB fallback even on `capacitor:` without bridge), `BiometricGate`, QR scanner & `ADR-019` (`36/36` mobile + `163/163` web tests, `118.52 kB` gzip) |
