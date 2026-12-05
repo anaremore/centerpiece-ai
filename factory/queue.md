@@ -5,28 +5,28 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3.7` Headless Intelligence — Living System Prompts)
+## Active Now (`v0.3.7` Resilient Failover & First-Class Google/Apple Connectors)
 
-### Issue #12d — Living System Prompts: OS Self-Awareness & Evolving User Profile / Goals (`crates/core-types`, `crates/core-store`, `crates/core-heartbeat`, `crates/core-router`, `crates/core-api`, `apps/web`)
+### Issue #12b — Adaptive Rate-Limit Windows, Persistent Cooldowns & Cross-Service Failover (`crates/core-router`, `crates/core-api`, `crates/daemon`)
 - **Risk Tier:** **A** (Threat checklist + 2 fresh reviewers from different providers + re-check; merges alone on green `main`)
-- **Status:** `in-progress` (Promoted to `#1` right after `#12a`; Claude 2 Opus implementing in isolated worktree)
-- **Scope (Sharpened Zero-Knob Headless-First):**
-  - **Anti-Poisoning Foundation:** Partition `Consolidator::consolidate_once` by `(DomainTag, TrustTaint)` + compile-time non-`Deserialize` `TrustedProposalSource` witness so `UntrustedExternal` emails/webhooks/calendar invites can **never** create profile/goal proposals or alter Zone-1 style.
-  - **Encrypted Storage (`MIGRATION_V6`):** `user_profile`, `user_goals`, `profile_proposals`, and bounded `profile_revisions` (10–50 ring with `VaultCipher` row-bound AAD + 1-tap `POST /api/v1/profile/undo`). Auto-expire ignored proposals after 14 days.
-  - **3-Zone Prompt Assembly (`core-router/src/prompt.rs`):**
-    - Byte-stable **Zone 1** OS Self-Awareness manifest (coarse connected topology + privacy preset + learned global communication style, `<= 450` tok, zero timestamps/counts so local KV-cache stays 100% warm).
-    - Non-widening domain-matched **Zone 3** `<active_goals>` (`<= 240` tok, injected *only* for domains already classified by `#12a`, passed through `sanitize_context_data` + `match_delimiter_tag` delimiter protection so tag breakout is impossible and `Public` turns never see private goals).
-  - **Headless-First In-Flow UX (Zero Mandatory Visits to Pulse, Zero CRUD Forms):**
-    - Explicit loopback instructions in conversation apply immediately with inline confirmation + `[Undo]`.
-    - Background-inferred proposals (from `TrustedUser` chats only) surface as a quiet 1-line inline `[Yes]` / `[No]` in QuickChat/Chat (and mirror quietly in Pulse if opened).
-    - All mutations loopback-only; read-only `GET /api/v1/profile/prompt-preview` for anti-black-box inspection. No `+ Add Goal` modals, no Edit forms, no priority dropdowns, no Prompt Editor UI.
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
+- **Scope:**
+  - Zero-echo reset-time parsing for Claude/Codex/Gemini CLIs + HTTP `429`/`529` `Retry-After`, wall-clock adaptive cooldowns persisted in `SecretVaultStore` (`cloud_cooldowns_v1`), `POST /api/v1/models/cloud/retry` (loopback-only), heterogeneous CLI → opt-in Paid API (`allow_paid_api_fallback = false` default, budget-gated, `CloudCleared::without_tools()`) → `Auto` Local GPU fallback (preserving `locked_local == false` on `Public` threads).
+
+### Issue #13a — Vault-Backed IMAP & `.ics` Onboarding + Built-In Gmail/iCloud Presets (`crates/core-connectors`, `crates/core-api`, `crates/daemon`, `apps/web`)
+- **Risk Tier:** **A** (SecretVaultStore credentials, SSRF `PublicOnlyResolver` on `.ics` URLs, loopback-only routes, live poller hot-spawn/stop; merges alone on green `main`)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#12b`, zero file overlap)
+- **Scope:**
+  - Generalize `simplefin_claim.rs` to vault-stored `connector:imap:<slug>` and `connector:caldav:<slug>` with live poller hot-spawn/cancel in `Background` (eliminating `config.toml` `*_file` edits and daemon restarts), connection test-before-save, built-in **Gmail App Password / Google `.ics`** + **Apple iCloud Mail / `.ics`** presets, and broad `Finance`/`Health` recent-record retrieval fallback so questions like *"what are my current balances / recent transactions?"* pull recent records automatically.
 
 ---
 
 ## Up Next
 
-- **Issue #12b (Tier A — Adaptive Rate-Limit Windows, Persistent Cooldowns & Cross-Service Failover):** Zero-echo reset-time parsing for Claude/Codex/Gemini CLIs + HTTP `429`/`529` `Retry-After`, wall-clock adaptive cooldowns persisted in `SecretVaultStore` (`cloud_cooldowns_v1`), `POST /api/v1/models/cloud/retry`, heterogeneous CLI → opt-in Paid API (`allow_paid_api_fallback = false` default, budget-gated, `CloudCleared::without_tools()`) → `Auto` Local GPU fallback (preserving `locked_local == false` on `Public` threads).
 - **Issue #12c (Tier B — Live Failover Banner, Pulse/Tray Cloud Quota Strip & Exhaustion Push):** Forward `StreamChunk::BackendSwitched` to Chat SSE `event: failover`, add `cloud_health` to `/api/v1/pulse` + Pulse/Tray quota strip with countdowns and `[Retry now]` (visual spec: `docs/mockups/failover-quota.html`), and optional deduplicated `ntfy` alert (`notify_on_cloud_exhausted`).
+- **Issue #13b (Tier A — Google BYOC OAuth2 Desktop PKCE Engine, Singleflight Refresh & Revocation):** `client_secret.json` parser + encrypted vault storage (`connector:google_oauth:<slug>:{client,tokens}`), `S256` PKCE loopback flow, per-account singleflight refresh, 7-day Testing-mode `reauth_required` nudge, and loopback-only disconnect/revoke.
+- **Issue #13c (Tier B — Native Google Workspace Pull Sync: Gmail `historyId`, Calendar v3 `syncToken`, Tasks v1 & Contacts):** Read-only pull connectors atop `#13b` normalizing into provider-agnostic `core-store` tables (`UntrustedExternal` isolation on every field).
+- **Issue #13d (Tier B — Google Health API + Photos Picker & Takeout Sidecars):** `GoogleHealthPoller` (`health.googleapis.com` for Pixel Watch / Fitbit), interactive `GooglePhotosPicker`, and Takeout `.json` sidecars in `DropFolderWatcher`.
 - **Issue #12e (Tier B — Adaptive Reasoning Effort Controls):** Live Ollama `/api/show` capability probing (`1 MiB` body cap: `none` / `toggle` / `levels`), normalized `ReasoningEffort` (`auto | off | low | medium | high`) mapped to Ollama `reasoning_effort`, Claude CLI `--effort`, Codex `-c model_reasoning_effort=...`, and Cloud HTTP APIs (with pre-stream `400` fallback), deterministic headless `Auto` policy (`TurnSurface`, retrieval/tool complexity, quota pressure, `TrustedUser`-only cues, `consent_token` effort binding), and zero-knob UI (hidden for non-thinking models, resets to `Auto` after each send).
 - **Issue #11b (Tier B — Live Audio Feedback, Streaming Transcription, Local Spoken TTS & `< 5ms` Barge-In):** Add live RMS/waveform audio feedback + live streaming transcription to QuickChat PTT (removing `"RAM only"` copy, folding `#11a` notes: `bytes = "1.10.1"`, PTT cancel generation counter, `QuickChat` PTT ref, query-string `%2F` path-only check), plus pure-Rust loopback `LocalHttpTtsEngine` (`POST /v1/audio/speech` for `Kokoro-FastAPI`/`speaches`/`Piper`, zero C deps), `SentenceChunker` + `strip_markdown_for_speech`, and sentence-pipelined `rodio` playback with instant barge-in in `apps/desktop-agent`.
 - **Issue #10a (Tier A — `v0.4` Prereq #1: WASM `core-e2ee` Client & Multiplexed Relay Transport):** Minimal `wasm-bindgen` wrapper around `core-e2ee` + `RelayRpcTransport` (`Head|Body|End|Reset`) + `/pair#relay=...` fragment handling in `apps/web` over pluggable `DeviceKeyStore` (WebCrypto `AES-GCM-256` IndexedDB + Capacitor Keychain/Keystore).
@@ -70,3 +70,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#9e** | `v0.3.6` | A | `3a3c5c1` | Phase 1B `< 45s` Setup Wizard & 3-Layer Vault Config (`ADR-014`): loopback discovery + GPU VRAM model recommendation + opt-in 1-click Ollama pull, `privacy_strict_latch_v1` & `config.toml` precedence, SSRF-hardened SimpleFIN setup-token claim, live `ModelRouter` hot-reload (`97.16 kB` gzip JS) |
 | **#11a** | `v0.3.6` | B | `6a1736e` | Native Tauri v2 Desktop Companion (`apps/desktop-agent`, `#![forbid(unsafe_code)]`, `brand.toml` driven): System Tray, Start at Login, pre-warmed `Alt+Space` `<QuickChat />` Spotlight, Tauri 2.13 ordered Channel IPC, `cpal` + `rtrb` zero-copy `Zeroizing` PTT, and ephemeral `POST /api/v1/audio/transcribe` (`100.63 kB` gzip JS) |
 | **#12a** | `v0.3.7` | A | `2cda133` | Automatic Domain Classification (`< 5.3 µs` Layer A classifier + hard-PII override), Layer B multi-store salient retrieval (`32`-token head+tail, `1,500`-char memory cap, `public_only` personal-store skip), fail-closed empty-domain guard, `ConsentStore` `domain_override` binding & quiet `<TopicPill />` (`103.55 kB` gzip JS) |
+| **#12d** | `v0.3.7` | A | `01f2dd9` | Living System Prompts (`ADR-016`): `(DomainTag, TrustTaint)` `Consolidator` + compile-time `TrustedProposalSource`, `MIGRATION_V6` encrypted profile/goals/proposals/revisions with scoped `revision_id` undo, byte-stable Zone-1 OS Self-Awareness, non-widening `<active_goals>` with delimiter sanitization, loopback-only in-flow apply/`[Undo]` & inline `[Yes]`/`[No]` (`107.23 kB` gzip JS) |
