@@ -7,15 +7,15 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(Queue clear — ready for Owner direction or next `v0.5` milestone!)*
+- *(Queue clear — ready for Owner direction!)*
 
 ---
 
 ## Up Next
 
-- **Live Dogfood & Visual Check (`#17a` + `#17b` + `#16b`):** Rebuild/restart local `centerpieced` and `apps/desktop-agent` to try the new structured domain cards (`Finance`, `Email`, `Calendar`, `Tasks`, `Health`) in `Chat` & `QuickChat`, plus zero-config voice status in `Setup`.
+- **Live Dogfood & Visual Check (`#17a` + `#17b` + `#16b` + `#18a` + `#18b`):** Rebuild/restart local `centerpieced` and `apps/desktop-agent` to try the new T3-Code-inspired UIX, `⌘K` palette, `0ms` tab switching, structured domain cards (`Finance`, `Email`, `Calendar`, `Tasks`, `Health`), and zero-config voice auto-detect.
 - **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
-- **`v0.5` Declarative Custom Views / Next Priority:** Ready for Owner's call on what to tackle next.
+- **`v0.5` Next Pillar:** Ready for Owner's call (Declarative Custom Views / Personal Dashboards, Proactive Morning/Evening Briefings with Cards, or Sub-16ms Block-Settled Streaming Markdown).
 
 ---
 
@@ -76,3 +76,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#17a** | `v0.5` | A | `ad9680b` | Deterministic structured domain cards (`card.v1`: Finance, Email, Calendar, Tasks, Health), `MIGRATION_V8` encrypted `chat_messages.cards_enc`, `newest_first` retrieval + domain-scoped salient fix, `TaintedContext` + `ConsentStore` card binding, cancelled Google Calendar tombstones, Zone-3 `<verified_cards>` 7B prompt grounding & TTS GFM pipe-table strip (`887/887` workspace tests + clippy green) |
 | **#17b** | `v0.5` | B | `16ad762` | `apps/web` structured domain cards (`card.v1`) in `Chat` & `QuickChat` (`@container` `<StatStrip>`, Actual Budget `tabular-nums`/neutral outflows, "Silence = Local" + dashed `External` border, loopback-aware `<EmptySyncState>`, 10-line inline SVG health micro-bars, `card.v1` schema/envelope guard), `SentenceChunker` GFM pipe-table strip & plain-English voice copy (`181/181` Node tests, **`97.43 kB` gzip** main JS) |
 | **#16b** | `v0.5` | B | `f7daeb8` | Zero-config loopback local voice auto-detect (`speaches` `:8000`, `whisper.cpp` `:8080`/`:8178`, `Kokoro-FastAPI` `:8880` with strict fingerprinting & `<=600ms` bounded parallel probe), 3-layer `config.toml` → `VaultSettings` → auto-detect precedence, live `/api/v1/setup/discovery` adoption & turn-off suppression, and zero-`config.toml` Setup voice status (`269/269` `core-api`+`daemon` tests, `181/181` web tests, `97.43 kB` gzip) |
+| **#18a** | `v0.5` | B | `01b74aa` | T3-Code-inspired UIX polish: warm-obsidian & paper hairline tokens + Dark/Light/System theme toggle, native `<dialog>` `⌘K` command palette (`commandPaletteModel.ts`), compact sidebar, domain icons on `card.v1` cards, unboxed editorial assistant turns with copy button, floating unified composer, grouped `Today`/`Yesterday`/`Earlier` threads, 4-card empty-state starters & instant `Jump to latest` scroll pinning (`195/195` -> `208/208` web tests) |
+| **#18b** | `v0.5` | B | `5fa3f7f` | Instant-feel `0ms` SWR cache (`createResourceStore` + `useSyncExternalStore`, slot-bound `mutate`, bounded 64-entry LRU, wiped synchronously on `signOut()`/lock & remote session change) + optimistic per-row task toggles (`TasksMemory`), serialized/coalesced domain policy switches (`Privacy`) & insight dismissals (`Pulse`) with automatic rollback (`208/208` combined web tests, **`102.62 kB` gzip** main JS) |
