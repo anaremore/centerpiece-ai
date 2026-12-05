@@ -2,19 +2,21 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicU32, Arc, Mutex},
     time::Duration,
 };
 
 use futures_util::StreamExt;
 use serde::Serialize;
-use tauri::{ipc::Channel, AppHandle, Manager, State};
+use tauri::{ipc::Channel, menu::MenuItem, AppHandle, Manager, Runtime, State, Wry};
+use tauri_plugin_global_shortcut::{GlobalShortcut, GlobalShortcutExt};
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::{
     daemon::{DaemonHandle, EphemeralTranscript, TauriApiResponse},
     ptt::{AudioLevel, LevelCallback, PttRecorder, MIN_PREVIEW_PCM_BYTES, PTT_CONTENT_TYPE},
+    shortcut::{Accelerator, HotkeyBackend, QuickChatShortcut, ShortcutStatus},
     speech::{SpeechPlayer, MAX_QUEUED_CLIPS},
 };
 
@@ -100,6 +102,88 @@ pub async fn speech_worker(
             // Error strings name a status or failure class only, never the text.
             Err(err) => tracing::warn!(error = %err, "could not synthesize a spoken reply"),
         }
+    }
+}
+
+/// Registers Quick Chat shortcuts through the Tauri global-shortcut plugin.
+pub struct PluginBackend<'a, R: Runtime>(pub &'a GlobalShortcut<R>);
+
+impl<R: Runtime> HotkeyBackend for PluginBackend<'_, R> {
+    fn register(&self, accelerator: Accelerator) -> Result<(), String> {
+        self.0
+            .register(accelerator.to_shortcut())
+            .map_err(|err| err.to_string())
+    }
+
+    fn unregister(&self, accelerator: Accelerator) -> Result<(), String> {
+        self.0
+            .unregister(accelerator.to_shortcut())
+            .map_err(|err| err.to_string())
+    }
+}
+
+/// The live Quick Chat shortcut and the tray menu item that names it.
+pub struct ShortcutState {
+    inner: Mutex<QuickChatShortcut>,
+    active_id: Arc<AtomicU32>,
+    menu_item: Mutex<Option<MenuItem<Wry>>>,
+}
+
+impl ShortcutState {
+    pub fn new(shortcut: QuickChatShortcut) -> Self {
+        let active_id = shortcut.active_id();
+        Self {
+            inner: Mutex::new(shortcut),
+            active_id,
+            menu_item: Mutex::new(None),
+        }
+    }
+
+    /// Id of the active shortcut, for the global shortcut handler. Lock-free on purpose: the
+    /// handler runs on the main thread, which registration waits on.
+    pub fn active_id(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.active_id)
+    }
+
+    /// Registers the saved shortcut at startup and returns the tray label. Never fails: a
+    /// conflict is recorded for Quick Chat to show.
+    pub fn register_at_startup<R: Runtime>(&self, app: &AppHandle<R>) -> String {
+        let Ok(mut inner) = self.inner.lock() else {
+            return "Quick Chat".to_owned();
+        };
+        inner.register_at_startup(&PluginBackend(app.global_shortcut()));
+        inner.menu_label()
+    }
+
+    pub fn set_menu_item(&self, item: MenuItem<Wry>) {
+        if let Ok(mut slot) = self.menu_item.lock() {
+            *slot = Some(item);
+        }
+    }
+
+    pub fn status(&self) -> Result<ShortcutStatus, String> {
+        self.inner
+            .lock()
+            .map(|inner| inner.status())
+            .map_err(|_| "shortcut state lock poisoned".to_owned())
+    }
+
+    /// Validates, registers, saves, then releases the old shortcut; see
+    /// [`QuickChatShortcut::rebind`]. Blocks on the main thread, so never call it from there.
+    fn rebind<R: Runtime>(&self, app: &AppHandle<R>, text: &str) -> Result<ShortcutStatus, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "shortcut state lock poisoned".to_owned())?;
+        let status = inner.rebind(text, &PluginBackend(app.global_shortcut()))?;
+        let label = inner.menu_label();
+        drop(inner);
+        if let Some(item) = self.menu_item.lock().ok().and_then(|slot| slot.clone()) {
+            if let Err(err) = item.set_text(label) {
+                tracing::warn!(error = %err, "could not update the Quick Chat tray label");
+            }
+        }
+        Ok(status)
     }
 }
 
@@ -436,6 +520,30 @@ pub fn tts_speak(state: State<'_, AgentState>, text: String) -> Result<bool, Str
 pub fn tts_stop(state: State<'_, AgentState>) -> Result<(), String> {
     state.speech.stop_speaking();
     Ok(())
+}
+
+/// The Quick Chat shortcut, whether it is registered, and why not.
+#[tauri::command]
+pub async fn get_quick_chat_shortcut(app: AppHandle) -> Result<ShortcutStatus, String> {
+    // Runs off the main thread so it can never deadlock with `set_quick_chat_shortcut`, which holds
+    // `ShortcutState.inner` while hotkey registration dispatches back to the main thread.
+    tauri::async_runtime::spawn_blocking(move || app.state::<ShortcutState>().status())
+        .await
+        .map_err(|_| "shortcut task panicked".to_owned())?
+}
+
+/// Changes the Quick Chat shortcut live. On any failure the previous shortcut stays active.
+#[tauri::command]
+pub async fn set_quick_chat_shortcut(
+    app: AppHandle,
+    shortcut: String,
+) -> Result<ShortcutStatus, String> {
+    // Registration waits on the main thread, so it runs on a blocking worker, never on it.
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ShortcutState>().rebind(&app, &shortcut)
+    })
+    .await
+    .map_err(|_| "shortcut task panicked".to_owned())?
 }
 
 #[tauri::command]

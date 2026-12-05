@@ -1,13 +1,14 @@
-//! Native Tauri v2 desktop tray companion, `Alt+Space` Quick Chat spotlight, and `cpal`
+//! Native Tauri v2 desktop tray companion, Quick Chat spotlight on a rebindable global shortcut, and `cpal`
 //! Push-to-Talk microphone capture.
 #![forbid(unsafe_code)]
 
 pub mod daemon;
 pub mod ipc;
 pub mod ptt;
+pub mod shortcut;
 pub mod speech;
 
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use core_types::APP_NAME;
 use tauri::{
@@ -16,12 +17,13 @@ use tauri::{
     AppHandle, Manager, RunEvent, WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::ShortcutState as KeyState;
 use tracing_subscriber::EnvFilter;
 
 use crate::{
     daemon::{DaemonHandle, DaemonSettings},
-    ipc::{AgentState, QUICK_CHAT_WINDOW},
+    ipc::{AgentState, ShortcutState, QUICK_CHAT_WINDOW},
+    shortcut::{settings_path, QuickChatShortcut},
 };
 
 const MENU_QUICK_CHAT: &str = "quick_chat";
@@ -73,18 +75,21 @@ pub fn run() {
     let daemon_for_setup = Arc::clone(&daemon);
     let daemon_for_exit = Arc::clone(&daemon);
     let state = AgentState::new(daemon);
+    let shortcut_state = ShortcutState::new(QuickChatShortcut::load(settings_path()));
+    let active_shortcut = shortcut_state.active_id();
 
     let app = tauri::Builder::default()
         .manage(state)
+        .manage(shortcut_state)
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
         ))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, shortcut, event| {
-                    if event.state == ShortcutState::Pressed
-                        && shortcut == &Shortcut::new(Some(Modifiers::ALT), Code::Space)
+                .with_handler(move |app, shortcut, event| {
+                    if event.state == KeyState::Pressed
+                        && shortcut.id() == active_shortcut.load(Ordering::Acquire)
                     {
                         toggle_quick_chat(app);
                     }
@@ -102,6 +107,8 @@ pub fn run() {
             ipc::tts_stop,
             ipc::hide_quick_chat,
             ipc::open_control_plane,
+            ipc::get_quick_chat_shortcut,
+            ipc::set_quick_chat_shortcut,
         ])
         .on_window_event(|window, event| {
             // Keep the Quick Chat spotlight window pre-warmed instead of destroying it on close.
@@ -128,20 +135,15 @@ pub fn run() {
                 tauri::async_runtime::spawn(ipc::speech_worker(jobs, daemon, player));
             }
 
-            // Register global Alt+Space shortcut without failing startup if another app holds it.
-            let shortcut = Shortcut::new(Some(Modifiers::ALT), Code::Space);
-            if let Err(err) = app.global_shortcut().register(shortcut) {
-                tracing::warn!(error = %err, "could not register global Alt+Space shortcut");
-            }
+            // Register the saved Quick Chat shortcut; if another app holds it, startup goes on and
+            // Quick Chat shows the conflict.
+            let shortcuts = app.state::<ShortcutState>();
+            let quick_chat_label = shortcuts.register_at_startup(app.handle());
 
             let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
-            let quick_chat_item = MenuItem::with_id(
-                app,
-                MENU_QUICK_CHAT,
-                "Quick Chat (Alt+Space)",
-                true,
-                None::<&str>,
-            )?;
+            let quick_chat_item =
+                MenuItem::with_id(app, MENU_QUICK_CHAT, quick_chat_label, true, None::<&str>)?;
+            shortcuts.set_menu_item(quick_chat_item.clone());
             let open_cp_item = MenuItem::with_id(
                 app,
                 MENU_OPEN_CONTROL_PLANE,
@@ -149,13 +151,8 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
-            let strict_local_item = MenuItem::with_id(
-                app,
-                MENU_STRICT_LOCAL,
-                "Strict Local",
-                true,
-                None::<&str>,
-            )?;
+            let strict_local_item =
+                MenuItem::with_id(app, MENU_STRICT_LOCAL, "Strict Local", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let autostart_item = CheckMenuItem::with_id(
                 app,
