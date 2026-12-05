@@ -31,7 +31,7 @@ import {
   type Tone,
   TrustBadge,
 } from "../components/ui";
-import { useAction, useResource, useSecondsLeft } from "../hooks";
+import { message, optimistic, useAction, useResource, useSecondsLeft } from "../hooks";
 import { formatDate, humanize } from "../labels";
 
 const severityTone: Record<Insight["severity"], Tone> = {
@@ -97,32 +97,41 @@ function defaultTimezone(): string {
 }
 
 export function Pulse({ open }: { open: (view: ViewId) => void }) {
-  const pulse = useResource(api.pulse);
-  const insightAction = useAction();
-  const tasks = useResource(() => api.tasks({ status: "open", limit: COUNT_LIMIT }));
-  const memories = useResource(() => api.memories({ limit: COUNT_LIMIT }));
-  const policy = useResource(api.policy);
+  const pulse = useResource(api.pulse, "", "pulse");
+  const [insightError, setInsightError] = useState<string>();
+  const tasks = useResource(
+    () => api.tasks({ status: "open", limit: COUNT_LIMIT }),
+    "",
+    "pulse-open-tasks",
+  );
+  const memories = useResource(() => api.memories({ limit: COUNT_LIMIT }), "", "pulse-memories");
+  const policy = useResource(api.policy, "", "policy");
 
   const policies = policy.data?.domain_policies;
   const local = DOMAINS.filter((domain) => policies?.[domain] === "local_only").length;
   const cloudModel = pulse.data?.cloud_model;
   const activeInsights = pulse.data?.insights.filter((insight) => !insight.acknowledged);
 
+  /** Hides the insight at once; it comes back with an error if the daemon refuses. */
   function dismissInsight(id: string) {
-    void insightAction.run(async () => {
-      try {
-        await api.acknowledgeInsight(id);
-      } finally {
-        await pulse.reload();
-      }
-    });
+    const acknowledged = (value: boolean) => (current: typeof pulse.data) =>
+      current && {
+        ...current,
+        insights: current.insights.map((insight) =>
+          insight.id === id ? { ...insight, acknowledged: value } : insight,
+        ),
+      };
+    setInsightError(undefined);
+    optimistic(pulse.mutate, acknowledged(true), acknowledged(false), () =>
+      api.acknowledgeInsight(id),
+    ).catch((cause) => setInsightError(message(cause)));
   }
 
   return (
     <>
       <h1 className="text-2xl font-semibold tracking-tight">Pulse</h1>
       <ErrorNote>
-        {insightAction.error ?? pulse.error ?? tasks.error ?? memories.error ?? policy.error}
+        {insightError ?? pulse.error ?? tasks.error ?? memories.error ?? policy.error}
       </ErrorNote>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <MetricCard
@@ -176,7 +185,6 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
             actions: (
               <Button
                 look="ghost"
-                disabled={insightAction.busy}
                 onClick={() => dismissInsight(insight.id)}
               >
                 <Check aria-hidden className="size-3.5" />

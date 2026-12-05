@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { clearResourceCache } from "./hooks";
 
 /**
  * Whether this browser has a session with the daemon. The session itself is an `HttpOnly` cookie
@@ -64,6 +65,7 @@ export function currentEpoch(): number {
 }
 
 export function markSignedIn() {
+  clearResourceCache(); // A new session never sees what an earlier one loaded.
   status = "signed_in";
   rejected = false;
   epoch += 1;
@@ -76,6 +78,7 @@ export function markSignedIn() {
  */
 export function markSignedOut(refused = false, sentAt?: number) {
   if (sentAt !== undefined && sentAt !== epoch) return;
+  clearResourceCache(); // Locking or losing the session wipes cached personal data from memory.
   if (status === "signed_out" && rejected === refused) return;
   status = "signed_out";
   rejected = refused;
@@ -106,6 +109,7 @@ export async function signInWithToken(token: string): Promise<boolean> {
 
 /** Ends this browser's session on the daemon, which also removes the cookie. */
 export async function signOut() {
+  clearResourceCache();
   try {
     await post("logout");
   } finally {
