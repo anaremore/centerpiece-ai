@@ -1,0 +1,563 @@
+//! Deterministic structured domain cards (`card.v1`, Issue #17a).
+//!
+//! A card is built by the daemon from stored records, never by a model: the figures a user sees
+//! are the figures in the store. A turn shows at most [`MAX_TURN_CARDS`] of them. Each card carries
+//! its own `(domain, trust)`, which the router merges into the turn's taint before any privacy
+//! decision, exactly like a retrieved record.
+//!
+//! Every list is bounded (see the `MAX_*` constants) and [`ResponseCard::enforce_bounds`] cuts a
+//! card to those bounds. `Debug` never prints user text or amounts.
+
+use std::fmt;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::models::TaskStatus;
+use crate::privacy::{DomainTag, TrustTaint};
+
+/// The wire schema name of the `event: cards` payload.
+pub const CARD_SCHEMA: &str = "card.v1";
+/// Most cards shown with one turn.
+pub const MAX_TURN_CARDS: usize = 3;
+/// Bounds of the card lists.
+pub const MAX_FINANCE_BALANCES: usize = 8;
+pub const MAX_FINANCE_TRANSACTIONS: usize = 8;
+pub const MAX_FINANCE_NET_LINES: usize = 4;
+pub const MAX_EMAIL_MESSAGES: usize = 5;
+pub const MAX_CALENDAR_EVENTS: usize = 6;
+pub const MAX_TASK_ITEMS: usize = 8;
+pub const MAX_HEALTH_METRICS: usize = 4;
+/// Longest email snippet, in characters (plain text).
+pub const MAX_EMAIL_SNIPPET_CHARS: usize = 180;
+/// Longest single text field of a card item, in characters.
+pub const MAX_CARD_FIELD_CHARS: usize = 160;
+/// Most source labels a sync state lists.
+pub const MAX_SYNC_SOURCES: usize = 8;
+
+/// The domains that have a card kind, in the order cards are offered when a turn touches several.
+pub const CARD_DOMAINS: [DomainTag; 5] = [
+    DomainTag::Finance,
+    DomainTag::Calendar,
+    DomainTag::Email,
+    DomainTag::Tasks,
+    DomainTag::Health,
+];
+
+/// A card with what it is about, how far it can be trusted and where its data comes from.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydratedCard {
+    pub domain: DomainTag,
+    /// The least trust of the records shown (`TrustedUser` for a card that shows none).
+    pub trust: TrustTaint,
+    pub sync: DomainSyncState,
+    pub card: ResponseCard,
+}
+
+impl fmt::Debug for HydratedCard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HydratedCard")
+            .field("domain", &self.domain)
+            .field("trust", &self.trust)
+            .field("sync", &self.sync)
+            .field("card", &self.card)
+            .finish()
+    }
+}
+
+/// Whether, and from where, the data behind a card is synced.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DomainSyncState {
+    /// No connector feeds this domain and nothing is stored for it.
+    NotConnected,
+    /// A connector of this domain needs the user to sign in again.
+    ReauthRequired { source_label: String },
+    /// Connectors run, but none has finished a first sync yet.
+    PendingFirstSync { sources: Vec<String> },
+    /// At least one connector has synced; `last_synced_at` is the most recent.
+    Synced {
+        sources: Vec<String>,
+        last_synced_at: DateTime<Utc>,
+    },
+    /// The records were entered on this machine or sent by a companion; nothing to sync.
+    LocalOnlyStore,
+}
+
+impl DomainSyncState {
+    /// The snake_case name used on the wire and in the prompt digest.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotConnected => "not_connected",
+            Self::ReauthRequired { .. } => "reauth_required",
+            Self::PendingFirstSync { .. } => "pending_first_sync",
+            Self::Synced { .. } => "synced",
+            Self::LocalOnlyStore => "local_only_store",
+        }
+    }
+
+    fn enforce_bounds(&mut self) {
+        match self {
+            Self::ReauthRequired { source_label } => clamp(source_label, MAX_CARD_FIELD_CHARS),
+            Self::PendingFirstSync { sources } | Self::Synced { sources, .. } => {
+                sources.truncate(MAX_SYNC_SOURCES);
+                for source in sources {
+                    clamp(source, MAX_CARD_FIELD_CHARS);
+                }
+            }
+            Self::NotConnected | Self::LocalOnlyStore => {}
+        }
+    }
+}
+
+impl fmt::Debug for DomainSyncState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Synced {
+                sources,
+                last_synced_at,
+            } => f
+                .debug_struct("Synced")
+                .field("sources_len", &sources.len())
+                .field("last_synced_at", last_synced_at)
+                .finish(),
+            Self::PendingFirstSync { sources } => f
+                .debug_struct("PendingFirstSync")
+                .field("sources_len", &sources.len())
+                .finish(),
+            other => f.write_str(other.as_str()),
+        }
+    }
+}
+
+/// The body of a card, one kind per domain.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResponseCard {
+    Finance {
+        balances: Vec<AccountBalanceItem>,
+        transactions: Vec<TransactionItem>,
+        /// Pre-formatted net totals of the transactions shown, one per currency (`-84.12 USD`).
+        period_net: Vec<String>,
+    },
+    Email {
+        messages: Vec<EmailCardItem>,
+    },
+    Calendar {
+        window_label: String,
+        events: Vec<CalendarCardItem>,
+    },
+    Tasks {
+        total_open: usize,
+        overdue_count: usize,
+        items: Vec<TaskCardItem>,
+    },
+    Health {
+        /// `YYYY-MM-DD` of the newest reading shown, or empty when there is none.
+        as_of_date: String,
+        metrics: Vec<HealthMetricItem>,
+        latest_workout: Option<WorkoutCardItem>,
+    },
+}
+
+impl ResponseCard {
+    /// The snake_case kind name.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Finance { .. } => "finance",
+            Self::Email { .. } => "email",
+            Self::Calendar { .. } => "calendar",
+            Self::Tasks { .. } => "tasks",
+            Self::Health { .. } => "health",
+        }
+    }
+
+    /// The domain this kind of card belongs to.
+    #[must_use]
+    pub const fn domain(&self) -> DomainTag {
+        match self {
+            Self::Finance { .. } => DomainTag::Finance,
+            Self::Email { .. } => DomainTag::Email,
+            Self::Calendar { .. } => DomainTag::Calendar,
+            Self::Tasks { .. } => DomainTag::Tasks,
+            Self::Health { .. } => DomainTag::Health,
+        }
+    }
+
+    /// Whether the card shows no record at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Finance {
+                balances,
+                transactions,
+                ..
+            } => balances.is_empty() && transactions.is_empty(),
+            Self::Email { messages } => messages.is_empty(),
+            Self::Calendar { events, .. } => events.is_empty(),
+            Self::Tasks {
+                items, total_open, ..
+            } => items.is_empty() && *total_open == 0,
+            Self::Health {
+                metrics,
+                latest_workout,
+                ..
+            } => metrics.is_empty() && latest_workout.is_none(),
+        }
+    }
+
+    /// Cuts every list and text field to the `card.v1` bounds.
+    pub fn enforce_bounds(&mut self) {
+        match self {
+            Self::Finance {
+                balances,
+                transactions,
+                period_net,
+            } => {
+                balances.truncate(MAX_FINANCE_BALANCES);
+                transactions.truncate(MAX_FINANCE_TRANSACTIONS);
+                period_net.truncate(MAX_FINANCE_NET_LINES);
+                for b in balances {
+                    for field in [
+                        &mut b.institution,
+                        &mut b.account,
+                        &mut b.currency,
+                        &mut b.balance,
+                        &mut b.updated,
+                        &mut b.source_label,
+                    ] {
+                        clamp(field, MAX_CARD_FIELD_CHARS);
+                    }
+                    if let Some(available) = &mut b.available {
+                        clamp(available, MAX_CARD_FIELD_CHARS);
+                    }
+                }
+                for t in transactions {
+                    for field in [
+                        &mut t.merchant,
+                        &mut t.amount,
+                        &mut t.currency,
+                        &mut t.date,
+                        &mut t.account,
+                    ] {
+                        clamp(field, MAX_CARD_FIELD_CHARS);
+                    }
+                    if let Some(category) = &mut t.category {
+                        clamp(category, MAX_CARD_FIELD_CHARS);
+                    }
+                }
+                for line in period_net {
+                    clamp(line, MAX_CARD_FIELD_CHARS);
+                }
+            }
+            Self::Email { messages } => {
+                messages.truncate(MAX_EMAIL_MESSAGES);
+                for m in messages {
+                    clamp(&mut m.sender, MAX_CARD_FIELD_CHARS);
+                    clamp(&mut m.subject, MAX_CARD_FIELD_CHARS);
+                    clamp(&mut m.source_label, MAX_CARD_FIELD_CHARS);
+                    clamp(&mut m.snippet, MAX_EMAIL_SNIPPET_CHARS);
+                }
+            }
+            Self::Calendar {
+                window_label,
+                events,
+            } => {
+                clamp(window_label, MAX_CARD_FIELD_CHARS);
+                events.truncate(MAX_CALENDAR_EVENTS);
+                for e in events {
+                    clamp(&mut e.title, MAX_CARD_FIELD_CHARS);
+                    clamp(&mut e.local_date, MAX_CARD_FIELD_CHARS);
+                    clamp(&mut e.source_label, MAX_CARD_FIELD_CHARS);
+                    if let Some(tzid) = &mut e.tzid {
+                        clamp(tzid, MAX_CARD_FIELD_CHARS);
+                    }
+                    if let Some(location) = &mut e.location {
+                        clamp(location, MAX_CARD_FIELD_CHARS);
+                    }
+                }
+            }
+            Self::Tasks { items, .. } => {
+                items.truncate(MAX_TASK_ITEMS);
+                for t in items {
+                    clamp(&mut t.title, MAX_CARD_FIELD_CHARS);
+                    if let Some(source) = &mut t.source_label {
+                        clamp(source, MAX_CARD_FIELD_CHARS);
+                    }
+                }
+            }
+            Self::Health {
+                as_of_date,
+                metrics,
+                latest_workout,
+            } => {
+                clamp(as_of_date, MAX_CARD_FIELD_CHARS);
+                metrics.truncate(MAX_HEALTH_METRICS);
+                for m in metrics {
+                    clamp(&mut m.label, MAX_CARD_FIELD_CHARS);
+                    clamp(&mut m.value, MAX_CARD_FIELD_CHARS);
+                    clamp(&mut m.recorded_date, MAX_CARD_FIELD_CHARS);
+                }
+                if let Some(w) = latest_workout {
+                    clamp(&mut w.label, MAX_CARD_FIELD_CHARS);
+                    clamp(&mut w.active_minutes, MAX_CARD_FIELD_CHARS);
+                    for field in [&mut w.distance, &mut w.calories].into_iter().flatten() {
+                        clamp(field, MAX_CARD_FIELD_CHARS);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Debug for ResponseCard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("ResponseCard");
+        s.field("kind", &self.kind());
+        match self {
+            Self::Finance {
+                balances,
+                transactions,
+                period_net,
+            } => s
+                .field("balances_len", &balances.len())
+                .field("transactions_len", &transactions.len())
+                .field("period_net_len", &period_net.len()),
+            Self::Email { messages } => s.field("messages_len", &messages.len()),
+            Self::Calendar { events, .. } => s
+                .field("window_label", &"[REDACTED]")
+                .field("events_len", &events.len()),
+            Self::Tasks {
+                total_open,
+                overdue_count,
+                items,
+            } => s
+                .field("total_open", total_open)
+                .field("overdue_count", overdue_count)
+                .field("items_len", &items.len()),
+            Self::Health {
+                metrics,
+                latest_workout,
+                ..
+            } => s
+                .field("metrics_len", &metrics.len())
+                .field("has_workout", &latest_workout.is_some()),
+        };
+        s.finish()
+    }
+}
+
+/// A SimpleFIN account balance. Amounts are pre-formatted (`1234.56`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountBalanceItem {
+    pub institution: String,
+    pub account: String,
+    pub currency: String,
+    pub balance: String,
+    pub available: Option<String>,
+    /// `YYYY-MM-DD`, or `unknown`.
+    pub updated: String,
+    pub source_label: String,
+}
+
+/// A ledger row. `amount` is pre-formatted with its sign (`-84.12`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransactionItem {
+    pub merchant: String,
+    pub amount: String,
+    pub currency: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    pub category: Option<String>,
+    pub account: String,
+}
+
+/// A received email: headers and a short plain-text snippet only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailCardItem {
+    pub sender: String,
+    pub subject: String,
+    pub received_at: DateTime<Utc>,
+    /// Plain text, at most [`MAX_EMAIL_SNIPPET_CHARS`] characters.
+    pub snippet: String,
+    pub source_label: String,
+    pub has_attachment: bool,
+}
+
+/// A calendar event.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarCardItem {
+    pub title: String,
+    pub start_utc: Option<DateTime<Utc>>,
+    pub end_utc: Option<DateTime<Utc>>,
+    /// `YYYY-MM-DD` in the event's own time zone.
+    pub local_date: String,
+    pub tzid: Option<String>,
+    pub all_day: bool,
+    pub location: Option<String>,
+    pub source_label: String,
+}
+
+/// An open task.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCardItem {
+    pub title: String,
+    pub status: TaskStatus,
+    pub priority: u8,
+    pub due_at: Option<DateTime<Utc>>,
+    pub overdue: bool,
+    pub source_label: Option<String>,
+}
+
+/// The latest reading of one health metric, its value pre-formatted (`8123 count`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthMetricItem {
+    pub label: String,
+    pub value: String,
+    /// `YYYY-MM-DD`.
+    pub recorded_date: String,
+}
+
+/// The most recent workout session, figures pre-formatted.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkoutCardItem {
+    pub label: String,
+    pub start_utc: Option<DateTime<Utc>>,
+    pub end_utc: Option<DateTime<Utc>>,
+    pub active_minutes: String,
+    pub distance: Option<String>,
+    pub calories: Option<String>,
+}
+
+macro_rules! redacted_debug {
+    ($($ty:ident),*) => {
+        $(impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(concat!(stringify!($ty), " { [REDACTED] }"))
+            }
+        })*
+    };
+}
+
+redacted_debug!(
+    AccountBalanceItem,
+    TransactionItem,
+    EmailCardItem,
+    CalendarCardItem,
+    TaskCardItem,
+    HealthMetricItem,
+    WorkoutCardItem
+);
+
+impl HydratedCard {
+    /// Cuts the card (and its sync state) to the `card.v1` bounds.
+    pub fn enforce_bounds(&mut self) {
+        self.sync.enforce_bounds();
+        self.card.enforce_bounds();
+    }
+}
+
+/// Cuts `text` to at most `max` characters, on a character boundary.
+fn clamp(text: &mut String, max: usize) {
+    if let Some((end, _)) = text.char_indices().nth(max) {
+        text.truncate(end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn email(subject: &str) -> EmailCardItem {
+        EmailCardItem {
+            sender: "Alice <alice@example.com>".to_owned(),
+            subject: subject.to_owned(),
+            received_at: DateTime::UNIX_EPOCH,
+            snippet: "é".repeat(400),
+            source_label: "gmail".to_owned(),
+            has_attachment: false,
+        }
+    }
+
+    #[test]
+    fn debug_never_prints_user_text_or_amounts() {
+        let card = HydratedCard {
+            domain: DomainTag::Finance,
+            trust: TrustTaint::UntrustedExternal,
+            sync: DomainSyncState::Synced {
+                sources: vec!["simplefin-secret-bank".to_owned()],
+                last_synced_at: DateTime::UNIX_EPOCH,
+            },
+            card: ResponseCard::Finance {
+                balances: vec![AccountBalanceItem {
+                    institution: "SecretBank".to_owned(),
+                    account: "Checking".to_owned(),
+                    currency: "USD".to_owned(),
+                    balance: "98765.43".to_owned(),
+                    available: Some("98000.00".to_owned()),
+                    updated: "2026-12-01".to_owned(),
+                    source_label: "simplefin".to_owned(),
+                }],
+                transactions: vec![TransactionItem {
+                    merchant: "Costco".to_owned(),
+                    amount: "-84.12".to_owned(),
+                    currency: "USD".to_owned(),
+                    date: "2026-12-01".to_owned(),
+                    category: None,
+                    account: "Checking".to_owned(),
+                }],
+                period_net: vec!["-84.12 USD".to_owned()],
+            },
+        };
+        let printed = format!("{card:?}");
+        for secret in ["SecretBank", "98765", "Costco", "84.12", "simplefin-secret"] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+        let mail = HydratedCard {
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            sync: DomainSyncState::NotConnected,
+            card: ResponseCard::Email {
+                messages: vec![email("Top secret subject")],
+            },
+        };
+        let printed = format!("{mail:?}");
+        assert!(!printed.contains("Top secret"), "{printed}");
+        assert!(!printed.contains("alice"), "{printed}");
+    }
+
+    #[test]
+    fn bounds_cut_lists_and_snippets_on_char_boundaries() {
+        let mut card = ResponseCard::Email {
+            messages: (0..9).map(|i| email(&format!("s{i}"))).collect(),
+        };
+        card.enforce_bounds();
+        let ResponseCard::Email { messages } = &card else {
+            panic!("email");
+        };
+        assert_eq!(messages.len(), MAX_EMAIL_MESSAGES);
+        assert_eq!(messages[0].snippet.chars().count(), MAX_EMAIL_SNIPPET_CHARS);
+    }
+
+    #[test]
+    fn wire_shape_is_tagged_snake_case() {
+        let card = HydratedCard {
+            domain: DomainTag::Tasks,
+            trust: TrustTaint::TrustedUser,
+            sync: DomainSyncState::LocalOnlyStore,
+            card: ResponseCard::Tasks {
+                total_open: 0,
+                overdue_count: 0,
+                items: Vec::new(),
+            },
+        };
+        let json = serde_json::to_value(&card).expect("json");
+        assert_eq!(json["card"]["kind"], "tasks");
+        assert_eq!(json["sync"]["state"], "local_only_store");
+        assert_eq!(json["domain"], "tasks");
+        let back: HydratedCard = serde_json::from_value(json).expect("round trip");
+        assert_eq!(back, card);
+    }
+}

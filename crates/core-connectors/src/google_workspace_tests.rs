@@ -440,6 +440,21 @@ async fn calendar_syncs_selected_calendars_and_resyncs_after_410_gone() {
     assert_untrusted(&captures, DomainTag::Calendar);
     assert!(captures.iter().any(|c| c.content.starts_with("[CANCELLED] Lunch")));
     assert!(captures.iter().any(|c| c.content.contains("2026-12-10 (all day)")));
+    // Issue #17a: structured fields for the calendar card.
+    let meta = |c: &RawCapture| -> serde_json::Value {
+        serde_json::from_str(c.metadata_json.as_deref().expect("metadata")).expect("json")
+    };
+    let offsite = captures.iter().find(|c| c.content.starts_with("Offsite")).map(meta).expect("offsite");
+    assert_eq!(offsite["summary"], "Offsite");
+    assert_eq!(offsite["all_day"], true);
+    assert_eq!(offsite["local_date"], "2026-12-10");
+    assert!(offsite["start_utc"].is_null());
+    let standup = captures.iter().find(|c| c.content.starts_with("Standup\n")).map(meta).expect("standup");
+    assert_eq!(standup["all_day"], false);
+    assert_eq!(standup["local_date"], "2026-12-05");
+    assert_eq!(standup["start_utc"], "2026-12-05T09:00:00+00:00");
+    assert_eq!(standup["end_utc"], "2026-12-05T09:15:00+00:00");
+    assert!(standup["location"].is_null());
     h.assert_bearer_only();
 }
 

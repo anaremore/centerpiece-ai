@@ -719,6 +719,24 @@ impl ConnectorSupervisor {
             .collect()
     }
 
+    /// Slugs of the running connectors that store records under `domain` (for a card's sync
+    /// state, Issue #17a). Google pollers are keyed by their sync cursor slug.
+    #[must_use]
+    pub fn sources_for(&self, domain: DomainTag) -> Vec<String> {
+        self.inner()
+            .running
+            .iter()
+            .filter(|(_, running)| running.domain == domain)
+            .map(|(slug, _)| slug.clone())
+            .collect()
+    }
+
+    /// Whether a `config.toml` source or drop folder feeds `domain` (those are not tracked by slug).
+    #[must_use]
+    pub fn is_base_domain(&self, domain: DomainTag) -> bool {
+        self.base_domains.contains(&domain)
+    }
+
     /// Whether `slug` has a poller task that has not ended.
     #[must_use]
     pub fn is_polling(&self, slug: &str) -> bool {

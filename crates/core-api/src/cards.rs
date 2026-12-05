@@ -1,0 +1,1010 @@
+//! Deterministic structured domain cards for a chat turn (`card.v1`, Issue #17a).
+//!
+//! When a turn with `use_memory` (and no explicit `public` choice) touches `finance`, `email`,
+//! `calendar`, `tasks` or `health` (Layer A classification or a Layer B record), up to
+//! [`MAX_TURN_CARDS`] cards are built here straight from the store. No model is involved: the
+//! figures shown are the stored ones. Each card carries its own `(domain, trust)`; the router merges
+//! them into the turn's taint before any privacy decision (`RouteRequest::verified_cards`).
+//!
+//! Retrieval blind spots fixed here (compared with Layer B):
+//! - email, calendar and workout captures are read newest first and whether or not the
+//!   consolidator has seen them (`consolidated = 1` rows are still the user's latest mail);
+//! - generic intent words ("latest", "email", "schedule", "today", "open", "tasks", ...) are not
+//!   used as a filter, so "whats my latest email?" lists the latest emails instead of searching
+//!   for the word "latest".
+//!
+//! Only records stored under the card's own domain are shown, so a card can never carry data of
+//! a domain it does not declare.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
+use core_connectors::oauth::{google_of_vault_key, GoogleTokenStatus, GoogleVaultPart};
+use core_connectors::{parse_simplefin_balance_memory, GoogleService};
+use core_router::RetrievedContext;
+use core_store::salient::{min_overlap, overlap, tokenize};
+use core_store::{
+    salient_tokens, HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore,
+    RawCaptureFilter, RawCaptureStore, SecretVaultStore, SqliteStore, SyncCursorStore, TaskFilter,
+    TaskStore, TimeSeriesStore,
+};
+use core_types::{
+    AccountBalanceItem, CalendarCardItem, DomainSyncState, DomainTag, EmailCardItem,
+    HealthMetricItem, HydratedCard, RawCapture, ResponseCard, TaskCardItem, TaskStatus,
+    TransactionItem, TrustTaint, WorkoutCardItem, CARD_DOMAINS, MAX_CALENDAR_EVENTS,
+    MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES, MAX_FINANCE_TRANSACTIONS,
+    MAX_HEALTH_METRICS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
+};
+use serde_json::Value;
+
+use crate::{error::ApiError, AppState};
+
+/// Generic words that say which kind of record is wanted, not which record. They are dropped
+/// before deciding between a filtered and a broad (latest records) query.
+const INTENT_WORDS: &[&str] = &[
+    "agenda", "calendar", "email", "emails", "inbox", "latest", "mail", "mails", "message",
+    "messages", "my", "newest", "open", "recent", "schedule", "show", "task", "tasks", "today",
+    "todo", "todos", "tomorrow", "upcoming", "whats",
+];
+
+/// Captures read for one email card (filtered queries scan more and keep the matches).
+const EMAIL_SCAN_LIMIT: usize = 200;
+/// Calendar captures read for one calendar card. Event versions are de-duplicated.
+const CALENDAR_SCAN_LIMIT: usize = 500;
+/// Health captures read to find the latest workout.
+const WORKOUT_SCAN_LIMIT: usize = 100;
+/// Health readings read for the latest value per metric.
+const HEALTH_READINGS_SCAN: usize = 200;
+/// Tasks and balance memories read for one card.
+const TASK_SCAN_LIMIT: usize = 500;
+const BALANCE_SCAN_LIMIT: usize = 200;
+
+/// The connectors and accounts behind a domain, for its [`DomainSyncState`].
+#[derive(Default, Clone)]
+pub struct SyncFacts {
+    /// Slugs of the running connectors of the domain.
+    pub running: Vec<String>,
+    /// Last sync time of each slug that has a cursor.
+    pub synced: BTreeMap<String, DateTime<Utc>>,
+    /// A Google account whose grant covers the domain and needs reconnecting.
+    pub reauth: Option<String>,
+    /// The domain is fed by a source from `config.toml` (not tracked by slug).
+    pub configured: bool,
+}
+
+/// The sync state of a domain: reconnect first, then synced, then waiting for a first sync; a
+/// domain with records but no connector is a local store.
+#[must_use]
+pub fn resolve_sync_state(facts: &SyncFacts, has_records: bool) -> DomainSyncState {
+    if let Some(source_label) = &facts.reauth {
+        return DomainSyncState::ReauthRequired {
+            source_label: source_label.clone(),
+        };
+    }
+    let last = facts
+        .running
+        .iter()
+        .filter_map(|slug| facts.synced.get(slug))
+        .max()
+        .copied();
+    if let Some(last_synced_at) = last {
+        return DomainSyncState::Synced {
+            sources: facts.running.clone(),
+            last_synced_at,
+        };
+    }
+    if !facts.running.is_empty() {
+        return DomainSyncState::PendingFirstSync {
+            sources: facts.running.clone(),
+        };
+    }
+    if has_records {
+        DomainSyncState::LocalOnlyStore
+    } else if facts.configured {
+        DomainSyncState::PendingFirstSync {
+            sources: Vec::new(),
+        }
+    } else {
+        DomainSyncState::NotConnected
+    }
+}
+
+/// The salient words of `message` without the generic [`INTENT_WORDS`]. Empty: a broad question.
+#[must_use]
+pub fn filter_tokens(message: &str) -> Vec<String> {
+    salient_tokens(message)
+        .into_iter()
+        .filter(|tok| !INTENT_WORDS.contains(&tok.as_str()))
+        .collect()
+}
+
+/// The card domains a turn touches, in [`CARD_DOMAINS`] order: Layer A's first, then those only
+/// a Layer B record brought in. At most [`MAX_TURN_CARDS`].
+#[must_use]
+pub fn card_domains(
+    domains: &BTreeSet<DomainTag>,
+    retrieved: &[RetrievedContext],
+) -> Vec<DomainTag> {
+    let layer_b: BTreeSet<DomainTag> = retrieved.iter().map(|c| c.domain).collect();
+    let mut out: Vec<DomainTag> = CARD_DOMAINS
+        .into_iter()
+        .filter(|d| domains.contains(d))
+        .collect();
+    out.extend(
+        CARD_DOMAINS
+            .into_iter()
+            .filter(|d| !domains.contains(d) && layer_b.contains(d)),
+    );
+    out.truncate(MAX_TURN_CARDS);
+    out
+}
+
+/// Builds the cards of a turn. Never called for an explicit `public` choice.
+pub async fn hydrate_turn_cards(
+    state: &AppState,
+    message: &str,
+    domains: &BTreeSet<DomainTag>,
+    retrieved: &[RetrievedContext],
+) -> Result<Vec<HydratedCard>, ApiError> {
+    let wanted = card_domains(domains, retrieved);
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = Utc::now();
+    let mut cards = Vec::new();
+    for domain in wanted {
+        let (card, trust) = build_card(&state.store, domain, message, now).await?;
+        let facts = sync_facts(state, domain).await?;
+        let mut card = HydratedCard {
+            domain,
+            trust,
+            sync: resolve_sync_state(&facts, !card.is_empty()),
+            card,
+        };
+        card.enforce_bounds();
+        cards.push(card);
+    }
+    Ok(cards)
+}
+
+/// The card of `domain` and the least trust of what it shows.
+pub async fn build_card(
+    store: &SqliteStore,
+    domain: DomainTag,
+    message: &str,
+    now: DateTime<Utc>,
+) -> Result<(ResponseCard, TrustTaint), ApiError> {
+    let tokens = filter_tokens(message);
+    Ok(match domain {
+        DomainTag::Finance => finance_card(store, &tokens).await?,
+        DomainTag::Email => email_card(store, &tokens).await?,
+        DomainTag::Calendar => calendar_card(store, &tokens, message, now).await?,
+        DomainTag::Tasks => tasks_card(store, &tokens, now).await?,
+        DomainTag::Health => health_card(store).await?,
+        other => {
+            return Err(ApiError::internal(format!(
+                "no card kind for domain {}",
+                other.as_str()
+            )))
+        }
+    })
+}
+
+async fn sync_facts(state: &AppState, domain: DomainTag) -> Result<SyncFacts, ApiError> {
+    let running = state.connectors().sources_for(domain);
+    let synced = state
+        .store
+        .list_sync_cursor_statuses()
+        .await?
+        .into_iter()
+        .filter(|status| running.contains(&status.source_slug))
+        .map(|status| (status.source_slug, status.last_synced_at))
+        .collect();
+    let mut reauth = None;
+    let accounts: BTreeSet<String> = state
+        .store
+        .list_secret_keys()
+        .await?
+        .iter()
+        .filter_map(|key| match google_of_vault_key(key) {
+            Some((slug, GoogleVaultPart::Tokens)) => Some(slug.to_owned()),
+            _ => None,
+        })
+        .collect();
+    for slug in accounts {
+        let Ok(Some(summary)) = state.google.provider.summary(&slug).await else {
+            continue;
+        };
+        let covers = GoogleService::granted(&summary.scopes)
+            .iter()
+            .any(|service| service.domain() == domain);
+        if covers && summary.status == GoogleTokenStatus::ReauthRequired {
+            reauth = Some(slug);
+            break;
+        }
+    }
+    let configured = state.connectors().is_base_domain(domain);
+    Ok(SyncFacts {
+        running,
+        synced,
+        reauth,
+        configured,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finance
+// ---------------------------------------------------------------------------------------------
+
+/// `-8412` -> `-84.12`. Exact: integer cents, no floating point.
+#[must_use]
+pub fn format_cents(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.unsigned_abs();
+    format!("{sign}{}.{:02}", abs / 100, abs % 100)
+}
+
+async fn finance_card(
+    store: &SqliteStore,
+    tokens: &[String],
+) -> Result<(ResponseCard, TrustTaint), ApiError> {
+    let mut trust = TrustTaint::TrustedUser;
+    let filter = MemoryFilter {
+        domain: Some(DomainTag::Finance),
+        source_ref_prefix: Some(core_connectors::SIMPLEFIN_BALANCE_REF_PREFIX.to_owned()),
+        limit: Some(BALANCE_SCAN_LIMIT),
+        ..MemoryFilter::default()
+    };
+    let mut balances = Vec::new();
+    for entry in store.list_memories(&filter).await? {
+        if balances.len() >= MAX_FINANCE_BALANCES || entry.domain != DomainTag::Finance {
+            continue;
+        }
+        if let Some(parsed) = parse_simplefin_balance_memory(&entry) {
+            trust = trust.combine(entry.trust);
+            balances.push(AccountBalanceItem {
+                institution: parsed.institution,
+                account: parsed.account,
+                currency: parsed.currency,
+                balance: parsed.balance,
+                available: parsed.available,
+                updated: parsed.updated,
+                source_label: parsed.source_slug,
+            });
+        }
+    }
+
+    let mut rows = if tokens.is_empty() {
+        Vec::new()
+    } else {
+        store
+            .search_transactions_salient(tokens, MAX_FINANCE_TRANSACTIONS)
+            .await?
+    };
+    if rows.is_empty() {
+        let filter = LedgerFilter {
+            domain: Some(DomainTag::Finance),
+            limit: Some(MAX_FINANCE_TRANSACTIONS),
+            ..LedgerFilter::default()
+        };
+        rows = store.query_transactions(&filter).await?;
+    }
+    rows.retain(|tx| tx.domain == DomainTag::Finance);
+    rows.truncate(MAX_FINANCE_TRANSACTIONS);
+    let mut net: BTreeMap<String, i64> = BTreeMap::new();
+    let mut transactions = Vec::new();
+    for tx in &rows {
+        trust = trust.combine(tx.trust);
+        let total = net.entry(tx.currency.clone()).or_default();
+        *total = total.saturating_add(tx.amount_cents);
+        transactions.push(TransactionItem {
+            merchant: tx.merchant.clone(),
+            amount: format_cents(tx.amount_cents),
+            currency: tx.currency.clone(),
+            date: tx.transacted_at.format("%Y-%m-%d").to_string(),
+            category: tx.category.clone(),
+            account: tx.account.clone(),
+        });
+    }
+    let period_net = net
+        .iter()
+        .map(|(currency, cents)| format!("{} {currency}", format_cents(*cents)))
+        .collect();
+    Ok((
+        ResponseCard::Finance {
+            balances,
+            transactions,
+            period_net,
+        },
+        trust,
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Email
+// ---------------------------------------------------------------------------------------------
+
+fn metadata(capture: &RawCapture) -> Value {
+    capture
+        .metadata_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn meta_str(meta: &Value, key: &str) -> Option<String> {
+    meta.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn meta_time(meta: &Value, key: &str) -> Option<DateTime<Utc>> {
+    meta_str(meta, key)
+        .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+        .map(|at| at.with_timezone(&Utc))
+}
+
+/// The value of a `Name: value` header line of a capture's text.
+fn header_line(content: &str, name: &str) -> Option<String> {
+    content
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// One-line plain text of an email's body (after the header block), at most
+/// [`MAX_EMAIL_SNIPPET_CHARS`] characters, with `…` when cut.
+#[must_use]
+pub fn email_snippet(content: &str) -> String {
+    let body = content.split_once("\n\n").map_or("", |(_, body)| body);
+    let flat: String = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    // Cut only when longer than the limit: a snippet of exactly the limit is kept whole.
+    if flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS).is_none() {
+        return flat;
+    }
+    match flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS - 1) {
+        None => flat,
+        Some((end, _)) => format!("{}…", &flat[..end]),
+    }
+}
+
+fn matches_tokens(tokens: &[String], text: &str) -> bool {
+    tokens.is_empty() || overlap(tokens, &tokenize(text)) >= min_overlap(tokens.len())
+}
+
+async fn email_card(
+    store: &SqliteStore,
+    tokens: &[String],
+) -> Result<(ResponseCard, TrustTaint), ApiError> {
+    let filter = RawCaptureFilter {
+        domain: Some(DomainTag::Email),
+        unconsolidated_only: false,
+        newest_first: true,
+        limit: Some(if tokens.is_empty() {
+            MAX_EMAIL_MESSAGES
+        } else {
+            EMAIL_SCAN_LIMIT
+        }),
+        ..RawCaptureFilter::default()
+    };
+    let mut trust = TrustTaint::TrustedUser;
+    let mut messages = Vec::new();
+    for capture in store.list_raw_captures(&filter).await? {
+        if messages.len() >= MAX_EMAIL_MESSAGES {
+            break;
+        }
+        if capture.domain != DomainTag::Email || !matches_tokens(tokens, &capture.content) {
+            continue;
+        }
+        let meta = metadata(&capture);
+        trust = trust.combine(capture.trust);
+        messages.push(EmailCardItem {
+            sender: meta_str(&meta, "from")
+                .or_else(|| header_line(&capture.content, "From"))
+                .unwrap_or_default(),
+            subject: meta_str(&meta, "subject")
+                .or_else(|| header_line(&capture.content, "Subject"))
+                .unwrap_or_else(|| "(No subject)".to_owned()),
+            received_at: meta_time(&meta, "received_at").unwrap_or(capture.captured_at),
+            snippet: email_snippet(&capture.content),
+            source_label: capture.source.clone(),
+            has_attachment: meta
+                .get("has_attachment")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    Ok((ResponseCard::Email { messages }, trust))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Calendar
+// ---------------------------------------------------------------------------------------------
+
+/// The window a calendar question asks about, in the daemon's local time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarWindow {
+    Today,
+    Tomorrow,
+    /// From the start of today, seven days.
+    Week,
+}
+
+impl CalendarWindow {
+    #[must_use]
+    pub fn of(message: &str) -> Self {
+        let words = tokenize(message);
+        let has = |w: &str| words.iter().any(|t| t == w);
+        if has("tomorrow") {
+            Self::Tomorrow
+        } else if has("today") || has("tonight") {
+            Self::Today
+        } else {
+            Self::Week
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Tomorrow => "Tomorrow",
+            Self::Week => "Next 7 days",
+        }
+    }
+
+    /// First and last local date of the window.
+    fn dates(self, today: NaiveDate) -> (NaiveDate, NaiveDate) {
+        match self {
+            Self::Today => (today, today),
+            Self::Tomorrow => {
+                let t = today.succ_opt().unwrap_or(today);
+                (t, t)
+            }
+            Self::Week => (today, today + Duration::days(6)),
+        }
+    }
+}
+
+/// An event read from a Google Calendar or CalDAV capture's metadata.
+struct ParsedEvent {
+    key: String,
+    item: CalendarCardItem,
+    date: Option<NaiveDate>,
+}
+
+/// A calendar capture: an event, or the tombstone of a cancelled one.
+enum CalendarCapture {
+    Event(ParsedEvent),
+    /// Cancelled: supersedes every older capture of the same event.
+    Cancelled(String),
+}
+
+/// The identity of an event across its captures (Google event id, or CalDAV uid + recurrence).
+fn event_key(meta: &Value, capture: &RawCapture) -> String {
+    match (meta_str(meta, "event_id"), meta_str(meta, "uid")) {
+        (Some(id), _) => format!(
+            "g:{}:{id}",
+            meta_str(meta, "calendar_id").unwrap_or_default()
+        ),
+        (None, Some(uid)) => format!(
+            "c:{uid}:{}",
+            meta_str(meta, "recurrence_id").unwrap_or_default()
+        ),
+        (None, None) => capture.id.to_string(),
+    }
+}
+
+/// The key and cancellation are read before anything else, so a bare Google tombstone (no
+/// title, no times) still hides the older captures of its event.
+fn parse_event(capture: &RawCapture) -> Option<CalendarCapture> {
+    let meta = metadata(capture);
+    let key = event_key(&meta, capture);
+    let cancelled = meta
+        .get("cancelled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || meta_str(&meta, "status").is_some_and(|s| s.eq_ignore_ascii_case("cancelled"));
+    if cancelled {
+        return Some(CalendarCapture::Cancelled(key));
+    }
+    let title = meta_str(&meta, "summary")?;
+    let all_day = meta
+        .get("all_day")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Google (`start_utc`) or CalDAV (`dtstart_utc`).
+    let start_utc = meta_time(&meta, "start_utc").or_else(|| meta_time(&meta, "dtstart_utc"));
+    let end_utc = meta_time(&meta, "end_utc").or_else(|| meta_time(&meta, "dtend_utc"));
+    let tzid = meta_str(&meta, "time_zone").or_else(|| meta_str(&meta, "tzid"));
+    let local_date = meta_str(&meta, "local_date")
+        .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
+        .or_else(|| {
+            let raw = meta_str(&meta, "dtstart_raw")?;
+            NaiveDate::parse_from_str(raw.get(..8)?, "%Y%m%d").ok()
+        })
+        .or_else(|| start_utc.map(|at| at.with_timezone(&Local).date_naive()));
+    if start_utc.is_none() && local_date.is_none() {
+        return None;
+    }
+    Some(CalendarCapture::Event(ParsedEvent {
+        key,
+        date: local_date,
+        item: CalendarCardItem {
+            title,
+            start_utc,
+            end_utc,
+            local_date: local_date
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_default(),
+            tzid,
+            all_day,
+            location: meta_str(&meta, "location"),
+            source_label: capture.source.clone(),
+        },
+    }))
+}
+
+/// The time window of a calendar card: `[from, until)` in UTC, and the same as local dates.
+struct EventWindow {
+    from: DateTime<Utc>,
+    until: DateTime<Utc>,
+    first: NaiveDate,
+    last: NaiveDate,
+}
+
+/// The events of `captures` (newest capture first) inside `window`, matching `tokens`, sorted by
+/// start, at most [`MAX_CALENDAR_EVENTS`], and the least trust of those shown. Only the newest
+/// capture of each event counts; a cancelled newest capture hides the event.
+fn select_events(
+    captures: &[RawCapture],
+    tokens: &[String],
+    window: &EventWindow,
+    local_midnight: impl Fn(NaiveDate) -> DateTime<Utc>,
+) -> (Vec<CalendarCardItem>, TrustTaint) {
+    let mut seen = HashSet::new();
+    let mut trust = TrustTaint::TrustedUser;
+    let mut events: Vec<(DateTime<Utc>, CalendarCardItem)> = Vec::new();
+    for capture in captures {
+        if capture.domain != DomainTag::Calendar {
+            continue;
+        }
+        let event = match parse_event(capture) {
+            Some(CalendarCapture::Event(event)) => event,
+            Some(CalendarCapture::Cancelled(key)) => {
+                seen.insert(key);
+                continue;
+            }
+            None => continue,
+        };
+        // Newest version of each event first; older versions are skipped.
+        if !seen.insert(event.key.clone()) {
+            continue;
+        }
+        let in_window = match (event.item.all_day, event.item.start_utc) {
+            (false, Some(start)) => {
+                let end = event.item.end_utc.unwrap_or(start);
+                start < window.until && end >= window.from
+            }
+            _ => event
+                .date
+                .is_some_and(|d| d >= window.first && d <= window.last),
+        };
+        if !in_window || !matches_tokens(tokens, &event.item.title) {
+            continue;
+        }
+        trust = trust.combine(capture.trust);
+        let sort_at = event
+            .item
+            .start_utc
+            .unwrap_or_else(|| local_midnight(event.date.unwrap_or(window.first)));
+        events.push((sort_at, event.item));
+    }
+    events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    events.truncate(MAX_CALENDAR_EVENTS);
+    (events.into_iter().map(|(_, item)| item).collect(), trust)
+}
+
+async fn calendar_card(
+    store: &SqliteStore,
+    tokens: &[String],
+    message: &str,
+    now: DateTime<Utc>,
+) -> Result<(ResponseCard, TrustTaint), ApiError> {
+    let window = CalendarWindow::of(message);
+    let today = now.with_timezone(&Local).date_naive();
+    let (first, last) = window.dates(today);
+    let local_midnight = |date: NaiveDate| {
+        date.and_hms_opt(0, 0, 0)
+            .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+            .map_or_else(
+                || date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),
+                |at| at.with_timezone(&Utc),
+            )
+    };
+    let from = local_midnight(first);
+    let until = local_midnight(last + Duration::days(1));
+
+    let filter = RawCaptureFilter {
+        domain: Some(DomainTag::Calendar),
+        unconsolidated_only: false,
+        newest_first: true,
+        limit: Some(CALENDAR_SCAN_LIMIT),
+        ..RawCaptureFilter::default()
+    };
+    let captures = store.list_raw_captures(&filter).await?;
+    let window_bounds = EventWindow {
+        from,
+        until,
+        first,
+        last,
+    };
+    let (events, trust) = select_events(&captures, tokens, &window_bounds, local_midnight);
+    Ok((
+        ResponseCard::Calendar {
+            window_label: window.label().to_owned(),
+            events,
+        },
+        trust,
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tasks
+// ---------------------------------------------------------------------------------------------
+
+async fn tasks_card(
+    store: &SqliteStore,
+    tokens: &[String],
+    now: DateTime<Utc>,
+) -> Result<(ResponseCard, TrustTaint), ApiError> {
+    let filter = TaskFilter {
+        domain: Some(DomainTag::Tasks),
+        limit: Some(TASK_SCAN_LIMIT),
+        ..TaskFilter::default()
+    };
+    let open: Vec<_> = store
+        .list_tasks(&filter)
+        .await?
+        .into_iter()
+        .filter(|t| {
+            t.domain == DomainTag::Tasks
+                && matches!(t.status, TaskStatus::Open | TaskStatus::InProgress)
+        })
+        .collect();
+    let total_open = open.len();
+    let overdue = |t: &core_types::TaskItem| t.due_at.is_some_and(|due| due < now);
+    let overdue_count = open.iter().filter(|t| overdue(t)).count();
+    // The counts are figures about every open task, so all of them count for the trust.
+    let trust = open
+        .iter()
+        .fold(TrustTaint::TrustedUser, |trust, t| trust.combine(t.trust));
+    let mut shown: Vec<_> = open
+        .into_iter()
+        .filter(|t| matches_tokens(tokens, &t.title))
+        .collect();
+    shown.sort_by(|a, b| {
+        overdue(b)
+            .cmp(&overdue(a))
+            .then_with(|| match (a.due_at, b.due_at) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
+    let items = shown
+        .iter()
+        .take(MAX_TASK_ITEMS)
+        .map(|t| TaskCardItem {
+            title: t.title.clone(),
+            status: t.status,
+            priority: t.priority,
+            due_at: t.due_at,
+            overdue: overdue(t),
+            source_label: t.source_ref.clone(),
+        })
+        .collect();
+    Ok((
+        ResponseCard::Tasks {
+            total_open,
+            overdue_count,
+            items,
+        },
+        trust,
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Health
+// ---------------------------------------------------------------------------------------------
+
+/// `8123.0 count` -> `8123`, `72.46 kg` -> `72.5 kg`. Pre-formatted once, so the card and the
+/// model see the same figure.
+#[must_use]
+pub fn format_reading(value: f64, unit: &str) -> String {
+    let number = if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    };
+    match unit.trim() {
+        "" | "count" => number,
+        unit => format!("{number} {unit}"),
+    }
+}
+
+async fn health_card(store: &SqliteStore) -> Result<(ResponseCard, TrustTaint), ApiError> {
+    let filter = HealthMetricFilter {
+        domain: Some(DomainTag::Health),
+        limit: Some(HEALTH_READINGS_SCAN),
+        ..HealthMetricFilter::default()
+    };
+    let mut trust = TrustTaint::TrustedUser;
+    let mut kinds = HashSet::new();
+    let mut metrics = Vec::new();
+    let mut newest: Option<DateTime<Utc>> = None;
+    // Newest first: the first reading of each type is its latest.
+    for reading in store.query_health_metrics(&filter).await? {
+        if metrics.len() >= MAX_HEALTH_METRICS || reading.domain != DomainTag::Health {
+            continue;
+        }
+        if !kinds.insert(reading.metric_type.clone()) {
+            continue;
+        }
+        trust = trust.combine(reading.trust);
+        newest = newest.max(Some(reading.recorded_at));
+        metrics.push(HealthMetricItem {
+            label: reading.metric_type.replace('_', " "),
+            value: format_reading(reading.value, &reading.unit),
+            recorded_date: reading.recorded_at.format("%Y-%m-%d").to_string(),
+        });
+    }
+
+    let filter = RawCaptureFilter {
+        domain: Some(DomainTag::Health),
+        unconsolidated_only: false,
+        newest_first: true,
+        limit: Some(WORKOUT_SCAN_LIMIT),
+        ..RawCaptureFilter::default()
+    };
+    let mut latest_workout = None;
+    for capture in store.list_raw_captures(&filter).await? {
+        let meta = metadata(&capture);
+        if capture.domain != DomainTag::Health
+            || meta.get("data_type").and_then(Value::as_str) != Some("exercise")
+        {
+            continue;
+        }
+        trust = trust.combine(capture.trust);
+        let number = |key: &str| {
+            meta.get(key)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+        };
+        let label = meta_str(&meta, "display_name")
+            .or_else(|| {
+                meta_str(&meta, "exercise_type").map(|k| k.to_ascii_lowercase().replace('_', " "))
+            })
+            .unwrap_or_else(|| "Workout".to_owned());
+        let start_utc = meta_time(&meta, "start");
+        newest = newest.max(start_utc);
+        latest_workout = Some(WorkoutCardItem {
+            label,
+            start_utc,
+            end_utc: meta_time(&meta, "end"),
+            active_minutes: number("active_minutes")
+                .map_or_else(String::new, |m| format!("{m:.0}")),
+            distance: number("distance_km").map(|km| format!("{km:.2} km")),
+            calories: number("calories_kcal").map(|kcal| format!("{kcal:.0} kcal")),
+        });
+        break;
+    }
+    Ok((
+        ResponseCard::Health {
+            as_of_date: newest
+                .map(|at| at.format("%Y-%m-%d").to_string())
+                .unwrap_or_default(),
+            metrics,
+            latest_workout,
+        },
+        trust,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_intent_words_never_become_a_filter() {
+        for broad in [
+            "whats my latest email?",
+            "what's on my schedule today?",
+            "what are my open tasks?",
+            "show my recent emails",
+            "what's on my calendar tomorrow",
+        ] {
+            assert!(
+                filter_tokens(broad).is_empty(),
+                "{broad}: {:?}",
+                filter_tokens(broad)
+            );
+        }
+        assert_eq!(filter_tokens("latest email from Alice"), ["alice"]);
+    }
+
+    #[test]
+    fn sync_state_prefers_reauth_then_synced_then_pending() {
+        let at = Utc::now();
+        let mut facts = SyncFacts {
+            running: vec!["google:me:gmail".to_owned()],
+            ..SyncFacts::default()
+        };
+        assert_eq!(
+            resolve_sync_state(&facts, true),
+            DomainSyncState::PendingFirstSync {
+                sources: vec!["google:me:gmail".to_owned()]
+            }
+        );
+        facts.synced.insert("google:me:gmail".to_owned(), at);
+        assert_eq!(
+            resolve_sync_state(&facts, false),
+            DomainSyncState::Synced {
+                sources: vec!["google:me:gmail".to_owned()],
+                last_synced_at: at
+            }
+        );
+        facts.reauth = Some("me".to_owned());
+        assert_eq!(
+            resolve_sync_state(&facts, true),
+            DomainSyncState::ReauthRequired {
+                source_label: "me".to_owned()
+            }
+        );
+        let none = SyncFacts::default();
+        assert_eq!(
+            resolve_sync_state(&none, false),
+            DomainSyncState::NotConnected
+        );
+        assert_eq!(
+            resolve_sync_state(&none, true),
+            DomainSyncState::LocalOnlyStore
+        );
+    }
+
+    #[test]
+    fn card_domains_are_bounded_and_layer_a_first() {
+        let retrieved = |domain| RetrievedContext {
+            content: String::new(),
+            domain,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+        };
+        let a = BTreeSet::from([DomainTag::Health, DomainTag::Notes]);
+        let b = [
+            retrieved(DomainTag::Finance),
+            retrieved(DomainTag::Email),
+            retrieved(DomainTag::Calendar),
+        ];
+        assert_eq!(
+            card_domains(&a, &b),
+            [DomainTag::Health, DomainTag::Finance, DomainTag::Calendar]
+        );
+        assert!(card_domains(&BTreeSet::from([DomainTag::Public]), &[]).is_empty());
+    }
+
+    #[test]
+    fn figures_are_formatted_exactly() {
+        assert_eq!(format_cents(-8412), "-84.12");
+        assert_eq!(format_cents(5), "0.05");
+        assert_eq!(format_cents(i64::MIN), "-92233720368547758.08");
+        assert_eq!(format_reading(8123.0, "count"), "8123");
+        assert_eq!(format_reading(72.46, "kg"), "72.5 kg");
+        assert_eq!(format_reading(f64::NAN, "bpm"), "NaN bpm");
+    }
+
+    #[test]
+    fn snippets_are_plain_one_line_and_bounded() {
+        let content = format!(
+            "Subject: Hi\nFrom: a\n\nLine one\r\n\tline\u{7} two {}",
+            "x".repeat(400)
+        );
+        let snippet = email_snippet(&content);
+        assert!(snippet.starts_with("Line one line two "), "{snippet}");
+        assert_eq!(snippet.chars().count(), MAX_EMAIL_SNIPPET_CHARS);
+        assert!(snippet.ends_with('…'));
+        assert_eq!(email_snippet("Subject: only headers"), "");
+    }
+
+    #[test]
+    fn calendar_window_follows_the_question() {
+        assert_eq!(
+            CalendarWindow::of("what's on my schedule today?"),
+            CalendarWindow::Today
+        );
+        assert_eq!(
+            CalendarWindow::of("Anything tomorrow?"),
+            CalendarWindow::Tomorrow
+        );
+        assert_eq!(CalendarWindow::of("my agenda"), CalendarWindow::Week);
+    }
+
+    #[test]
+    fn a_snippet_of_exactly_the_limit_is_kept_whole() {
+        let exact = "y".repeat(MAX_EMAIL_SNIPPET_CHARS);
+        assert_eq!(email_snippet(&format!("H: x\n\n{exact}")), exact);
+        let longer = "y".repeat(MAX_EMAIL_SNIPPET_CHARS + 1);
+        let cut = email_snippet(&format!("H: x\n\n{longer}"));
+        assert_eq!(cut.chars().count(), MAX_EMAIL_SNIPPET_CHARS);
+        assert!(cut.ends_with('…'));
+    }
+
+    fn calendar_capture(meta: serde_json::Value, minutes_ago: i64) -> RawCapture {
+        let now = Utc::now();
+        RawCapture {
+            id: uuid::Uuid::new_v4(),
+            source: "google:me:calendar".to_owned(),
+            content: String::new(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(meta.to_string()),
+            captured_at: now - Duration::minutes(minutes_ago),
+            expires_at: now + Duration::days(30),
+            consolidated: false,
+        }
+    }
+
+    /// Review S3: a bare Google tombstone (no title, no times) is the newest capture of an event;
+    /// the older active capture of the same event must not appear on the card.
+    #[test]
+    fn a_cancelled_tombstone_hides_older_captures_of_its_event() {
+        let start = Utc::now() + Duration::hours(2);
+        let active = |id: &str, title: &str| {
+            serde_json::json!({
+                "calendar_id": "primary", "event_id": id, "status": "confirmed",
+                "cancelled": false, "summary": title,
+                "start_utc": start.to_rfc3339(),
+                "end_utc": (start + Duration::hours(1)).to_rfc3339(),
+                "all_day": false,
+            })
+        };
+        let tombstone = serde_json::json!({
+            "calendar_id": "primary", "event_id": "e1", "status": "cancelled",
+            "start_utc": null, "local_date": null,
+        });
+        // Newest first, as the store returns them.
+        let captures = [
+            calendar_capture(tombstone, 1),
+            calendar_capture(active("e1", "Dentist"), 60),
+            calendar_capture(active("e2", "Standup"), 60),
+        ];
+        let today = Utc::now().date_naive();
+        let window = EventWindow {
+            from: Utc::now() - Duration::days(1),
+            until: Utc::now() + Duration::days(7),
+            first: today - Duration::days(1),
+            last: today + Duration::days(7),
+        };
+        let midnight = |d: NaiveDate| d.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+        let (events, trust) = select_events(&captures, &[], &window, midnight);
+        let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Standup"]);
+        assert_eq!(trust, TrustTaint::UntrustedExternal);
+
+        // Without the tombstone, the active capture shows.
+        let (events, _) = select_events(&captures[1..], &[], &window, midnight);
+        assert_eq!(events.len(), 2);
+    }
+}

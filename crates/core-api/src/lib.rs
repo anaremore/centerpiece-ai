@@ -13,6 +13,7 @@ mod approvals;
 mod assets;
 mod audio;
 mod auth;
+mod cards;
 mod chat;
 mod companion;
 mod connectors;

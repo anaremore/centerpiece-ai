@@ -426,6 +426,7 @@ async fn chat_thread_persists_locked_local_monotonically() {
         trust: TrustTaint::TrustedUser,
         model_used: Some("qwen2.5:14b".to_owned()),
         created_at: now + Duration::seconds(11),
+        cards: Vec::new(),
     };
     store.append_message(&msg).await.expect("append message");
     drop(store);
@@ -795,6 +796,7 @@ async fn append_message_atomically_taints_thread_and_list_messages_returns_newes
                 trust,
                 model_used: None,
                 created_at: base + Duration::seconds(i),
+                cards: Vec::new(),
             })
             .await
             .expect("append");
@@ -1077,6 +1079,7 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
             trust: TrustTaint::TrustedUser,
             model_used: None,
             created_at: now,
+            cards: Vec::new(),
         })
         .await
         .expect("append message");

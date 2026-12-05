@@ -296,6 +296,80 @@ fn balance_memory(
     })
 }
 
+/// The fields of a SimpleFIN balance memory (written by `balance_memory`), for display.
+///
+/// Amounts stay the exact pre-formatted text that was stored (`1234.56`): nothing is re-computed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SimplefinBalance {
+    pub institution: String,
+    pub account: String,
+    pub currency: String,
+    pub balance: String,
+    /// `None` when the bank reported no available balance.
+    pub available: Option<String>,
+    /// `YYYY-MM-DD`, or `unknown`.
+    pub updated: String,
+    /// The connector slug the balance came from.
+    pub source_slug: String,
+}
+
+impl fmt::Debug for SimplefinBalance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimplefinBalance")
+            .field("institution", &"[REDACTED]")
+            .field("account", &"[REDACTED]")
+            .field("currency", &self.currency)
+            .field("balance", &"[REDACTED]")
+            .field("source_slug", &self.source_slug)
+            .finish()
+    }
+}
+
+/// Reads back a SimpleFIN balance memory (`Account: {org} — {label} ({currency}) |
+/// Balance: {balance} | Available: {available} | Updated: {date}`). `None` for any other memory
+/// or for text that does not have that exact shape.
+///
+/// The `|`-separated tail is located from the right, so an institution or account name that itself
+/// contains `|` or `(` cannot shift the figures.
+#[must_use]
+pub fn parse_simplefin_balance_memory(entry: &MemoryEntry) -> Option<SimplefinBalance> {
+    let source_ref = entry
+        .source_refs
+        .iter()
+        .find(|r| is_simplefin_balance_ref(r))?;
+    let source_slug = source_ref
+        .strip_prefix(SIMPLEFIN_BALANCE_REF_PREFIX)?
+        .rsplit_once(":account:")?
+        .0
+        .to_owned();
+    let body = entry.content.strip_prefix("Account: ")?;
+    let (rest, updated) = body.rsplit_once(" | Updated: ")?;
+    let (rest, available) = rest.rsplit_once(" | Available: ")?;
+    let (head, balance) = rest.rsplit_once(" | Balance: ")?;
+    let (names, currency) = head.strip_suffix(')')?.rsplit_once(" (")?;
+    let (institution, account) = names.split_once(" \u{2014} ")?;
+    let amount_ok = |a: &str| {
+        let digits = a.strip_prefix('-').unwrap_or(a);
+        !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    if !amount_ok(balance) {
+        return None;
+    }
+    let available = (available != "n/a").then(|| available.to_owned());
+    if available.as_deref().is_some_and(|a| !amount_ok(a)) {
+        return None;
+    }
+    Some(SimplefinBalance {
+        institution: institution.to_owned(),
+        account: account.to_owned(),
+        currency: currency.to_owned(),
+        balance: balance.to_owned(),
+        available,
+        updated: updated.to_owned(),
+        source_slug,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct SimplefinTransaction {
     id: String,
@@ -706,5 +780,46 @@ mod tests {
         assert!(!dbg.contains(secret_user));
         assert!(!dbg.contains(secret_pass));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    fn account(raw: Value) -> SimplefinAccountRaw {
+        serde_json::from_value(raw).expect("account")
+    }
+
+    /// Issue #17a: what `balance_memory` writes, `parse_simplefin_balance_memory` reads back
+    /// exactly, also when names contain the separators.
+    #[test]
+    fn balance_memory_round_trips_through_the_parser() {
+        let now = DateTime::from_timestamp(1_764_892_800, 0).expect("ts");
+        let raw = account(serde_json::json!({
+            "id": "acct-1",
+            "balance": "1234.5",
+            "available-balance": "-20",
+            "balance-date": 1_764_892_800,
+            "org": { "name": "Big | Bank (US)" }
+        }));
+        let memory =
+            balance_memory("simplefin-main", "acct-1", &raw, "Checking (joint) | main", "USD", now)
+                .expect("memory");
+        let parsed = parse_simplefin_balance_memory(&memory).expect("parsed");
+        assert_eq!(parsed.institution, "Big | Bank (US)");
+        assert_eq!(parsed.account, "Checking (joint) | main");
+        assert_eq!(parsed.currency, "USD");
+        assert_eq!(parsed.balance, "1234.50");
+        assert_eq!(parsed.available.as_deref(), Some("-20.00"));
+        assert_eq!(parsed.updated, "2025-12-05");
+        assert_eq!(parsed.source_slug, "simplefin-main");
+
+        let no_org = account(serde_json::json!({ "id": "a2", "balance": 7 }));
+        let memory = balance_memory("sf", "a2", &no_org, "Savings", "EUR", now).expect("memory");
+        let parsed = parse_simplefin_balance_memory(&memory).expect("parsed");
+        assert_eq!(parsed.institution, "Unknown institution");
+        assert_eq!(parsed.available, None);
+        assert_eq!(parsed.updated, "unknown");
+        assert!(!format!("{parsed:?}").contains("7.00"));
+
+        let mut other = memory;
+        other.source_refs = vec!["note:1".to_owned()];
+        assert!(parse_simplefin_balance_memory(&other).is_none());
     }
 }

@@ -1608,6 +1608,7 @@ async fn follow_ups_of_a_turn_do_not_repeat_its_user_message() {
             trust: TrustTaint::TrustedUser,
             model_used: None,
             created_at: Utc::now(),
+            cards: Vec::new(),
         })
         .await
         .expect("append");
@@ -1707,4 +1708,146 @@ async fn empty_input_domains_stay_local_on_a_public_thread() {
     assert_eq!(local_mock.hit_count(), 1);
     let thread = store.get_thread(thread_id).await.expect("get").expect("thread");
     assert!(thread.locked_local);
+}
+
+fn empty_card(domain: DomainTag) -> core_types::HydratedCard {
+    let card = match domain {
+        DomainTag::Finance => core_types::ResponseCard::Finance {
+            balances: Vec::new(),
+            transactions: Vec::new(),
+            period_net: Vec::new(),
+        },
+        DomainTag::Email => core_types::ResponseCard::Email { messages: Vec::new() },
+        other => panic!("no test card for {other:?}"),
+    };
+    core_types::HydratedCard {
+        domain,
+        trust: TrustTaint::TrustedUser,
+        sync: core_types::DomainSyncState::NotConnected,
+        card,
+    }
+}
+
+/// Issue #17a: a verified card is taint like a retrieved record, merged before the gate. An
+/// EMPTY `finance` card ("not connected") on a `public` turn locks the thread local and blocks
+/// `ForceCloud`; an `email` card (`AskBeforeCloud`) needs consent; the cards are stored with the
+/// reply. Fails if `route_stream` ignores `verified_cards`.
+#[tokio::test]
+async fn verified_cards_taint_the_turn_before_the_cloud_gate() {
+    let (_dir, store) = open_test_store().await;
+    let (local_url, local_mock) = spawn_mock_openai_server(&["local answer"]).await;
+    let (cloud_url, cloud_mock) = spawn_mock_openai_server(&["SHOULD NEVER REACH CLOUD"]).await;
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: local_url,
+            model: "qwen3.5:9b".to_owned(),
+            ..Default::default()
+        },
+        cloud: Some(CloudProviderConfig::new(
+            CloudProviderKind::OpenAiCompatible,
+            cloud_url,
+            "gpt-4.1",
+            "sk-test-key",
+        )),
+        request_timeout_secs: 30,
+    };
+    let router = ModelRouter::new(config, PrivacyPolicy::default(), store.clone(), store.clone())
+        .expect("router");
+
+    let forced = create_clean_thread(&store).await;
+    let mut req = RouteRequest::new(forced, "hello", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.target = RouteTarget::ForceCloud;
+    req.verified_cards = vec![empty_card(DomainTag::Finance)];
+    let err = router.route_stream(req).await.err().expect("blocked");
+    assert!(matches!(err, RouterError::PrivacyBlocked { .. }), "{err:?}");
+
+    let auto = create_clean_thread(&store).await;
+    let mut req = RouteRequest::new(auto, "hello", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.verified_cards = vec![empty_card(DomainTag::Finance)];
+    let turn = router
+        .route_stream(req)
+        .await
+        .expect("local")
+        .collect_and_persist()
+        .await
+        .expect("turn");
+    assert_eq!(turn.decision.backend, SelectedBackend::Local);
+    assert!(turn.decision.locked_local);
+    assert!(turn.decision.domains.contains(&DomainTag::Finance));
+    let thread = store.get_thread(auto).await.expect("get").expect("thread");
+    assert!(thread.locked_local);
+    let stored = store.list_messages(auto, None).await.expect("messages");
+    assert_eq!(stored[1].cards, vec![empty_card(DomainTag::Finance)]);
+    assert!(stored[0].cards.is_empty(), "the user message has no cards");
+
+    let ask = create_clean_thread(&store).await;
+    let mut req = RouteRequest::new(ask, "hello", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.verified_cards = vec![empty_card(DomainTag::Email)];
+    let err = router.route_stream(req).await.err().expect("consent");
+    match err {
+        RouterError::ConsentRequired { domains, .. } => {
+            assert!(domains.contains(&DomainTag::Email), "{domains:?}");
+        }
+        other => panic!("expected ConsentRequired, got {other:?}"),
+    }
+    assert!(store.list_messages(ask, None).await.expect("messages").is_empty());
+    assert_eq!(cloud_mock.hit_count(), 0);
+    assert_eq!(local_mock.hit_count(), 1);
+}
+
+/// Review S1 (#17a): a card whose declared `domain` disagrees with its body (`public` on a
+/// finance card) still taints the turn with the body's domain. Fails if `route_stream` merges
+/// only `card.domain`.
+#[tokio::test]
+async fn a_mislabelled_card_is_tainted_by_its_kind() {
+    let (_dir, store) = open_test_store().await;
+    let (local_url, local_mock) = spawn_mock_openai_server(&["local answer"]).await;
+    let (cloud_url, cloud_mock) = spawn_mock_openai_server(&["SHOULD NEVER REACH CLOUD"]).await;
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: local_url,
+            model: "qwen3.5:9b".to_owned(),
+            ..Default::default()
+        },
+        cloud: Some(CloudProviderConfig::new(
+            CloudProviderKind::OpenAiCompatible,
+            cloud_url,
+            "gpt-4.1",
+            "sk-test-key",
+        )),
+        request_timeout_secs: 30,
+    };
+    let policy = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+    let router =
+        ModelRouter::new(config, policy, store.clone(), store.clone()).expect("router");
+    let mislabelled = || {
+        let mut card = empty_card(DomainTag::Finance);
+        card.domain = DomainTag::Public;
+        card
+    };
+
+    let forced = create_clean_thread(&store).await;
+    let mut req = RouteRequest::new(forced, "hello", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.target = RouteTarget::ForceCloud;
+    req.verified_cards = vec![mislabelled()];
+    let err = router.route_stream(req).await.err().expect("blocked");
+    assert!(matches!(err, RouterError::PrivacyBlocked { .. }), "{err:?}");
+
+    let auto = create_clean_thread(&store).await;
+    let mut req = RouteRequest::new(auto, "hello", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.verified_cards = vec![mislabelled()];
+    let turn = router
+        .route_stream(req)
+        .await
+        .expect("local")
+        .collect_and_persist()
+        .await
+        .expect("turn");
+    assert_eq!(turn.decision.backend, SelectedBackend::Local);
+    assert!(turn.decision.locked_local);
+    assert!(turn.decision.domains.contains(&DomainTag::Finance));
+    assert_eq!(cloud_mock.hit_count(), 0);
+    assert_eq!(local_mock.hit_count(), 1);
 }

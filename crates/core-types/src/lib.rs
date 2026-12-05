@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod brand;
+pub mod cards;
 pub mod classify;
 pub mod config;
 pub mod effort;
@@ -13,6 +14,13 @@ pub use brand::{
     config_dir, config_dir_with_env, config_file_path, data_dir, data_dir_with_env, database_path,
     env_var_name, BrandInfo, APP_NAME, BUNDLE_ID, CLI_ALIAS, DAEMON_NAME, DEFAULT_DOMAIN,
     ENV_PREFIX, SLUG, TAGLINE,
+};
+pub use cards::{
+    AccountBalanceItem, CalendarCardItem, DomainSyncState, EmailCardItem, HealthMetricItem,
+    HydratedCard, ResponseCard, TaskCardItem, TransactionItem, WorkoutCardItem, CARD_DOMAINS,
+    CARD_SCHEMA, MAX_CALENDAR_EVENTS, MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS,
+    MAX_FINANCE_BALANCES, MAX_FINANCE_TRANSACTIONS, MAX_HEALTH_METRICS, MAX_TASK_ITEMS,
+    MAX_TURN_CARDS,
 };
 pub use classify::{classify_prompt, ClassificationResult};
 pub use config::AppConfig;

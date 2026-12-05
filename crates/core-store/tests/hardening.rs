@@ -450,6 +450,7 @@ async fn seed(store: &SqliteStore, at: DateTime<Utc>, word: &str) -> Seeded {
             trust: TrustTaint::TrustedUser,
             model_used: None,
             created_at: at,
+            cards: Vec::new(),
         })
         .await
         .expect("message");
@@ -495,6 +496,7 @@ async fn forget_since_removes_everything_recent_in_one_go_and_leaves_no_index_gh
             trust: TrustTaint::TrustedUser,
             model_used: None,
             created_at: now - Duration::minutes(1),
+            cards: Vec::new(),
         })
         .await
         .expect("message");

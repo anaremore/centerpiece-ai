@@ -760,6 +760,16 @@ impl ThreadStore for SqliteStore {
                 message.trust.as_str()
             );
             let content_enc = cipher.encrypt_str(&aad, &message.content)?;
+            let cards_enc = if message.cards.is_empty() {
+                None
+            } else {
+                let cards_json = serde_json::to_string(&message.cards)
+                    .map_err(|err| StoreError::InvalidData(err.to_string()))?;
+                Some(cipher.encrypt_str(
+                    &cards_aad(&id_str, &thread_id_str, message.trust.as_str()),
+                    &cards_json,
+                )?)
+            };
             let domains_json = serialize_domains(&message.domains)?;
 
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -790,8 +800,9 @@ impl ThreadStore for SqliteStore {
 
             tx.execute(
                 "INSERT INTO chat_messages
-                    (id, thread_id, role, content_enc, domains_json, trust, model_used, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (id, thread_id, role, content_enc, domains_json, trust, model_used, created_at,
+                     cards_enc)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     id_str,
                     &thread_id_str,
@@ -801,6 +812,7 @@ impl ThreadStore for SqliteStore {
                     message.trust.as_str(),
                     message.model_used,
                     fmt_ts(message.created_at),
+                    cards_enc,
                 ],
             )?;
             tx.execute(
@@ -831,7 +843,8 @@ impl ThreadStore for SqliteStore {
             // so callers always receive messages in chronological (ASC) order.
             let (sql, p, needs_reverse) = if let Some(lim) = limit {
                 (
-                    "SELECT id, thread_id, role, content_enc, domains_json, trust, model_used, created_at
+                    "SELECT id, thread_id, role, content_enc, domains_json, trust, model_used, created_at,
+                            cards_enc
                      FROM chat_messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
                     vec![
                         Value::Text(thread_id.to_string()),
@@ -841,7 +854,8 @@ impl ThreadStore for SqliteStore {
                 )
             } else {
                 (
-                    "SELECT id, thread_id, role, content_enc, domains_json, trust, model_used, created_at
+                    "SELECT id, thread_id, role, content_enc, domains_json, trust, model_used, created_at,
+                            cards_enc
                      FROM chat_messages WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC",
                     vec![Value::Text(thread_id.to_string())],
                     false,
@@ -860,9 +874,21 @@ impl ThreadStore for SqliteStore {
                 let trust_str: String = row.get(5)?;
                 let model_used: Option<String> = row.get(6)?;
                 let created_at_str: String = row.get(7)?;
+                let cards_enc: Option<Vec<u8>> = row.get(8)?;
 
                 let aad = format!("chat_messages:content:{id_str}:{thread_id_str}:{trust_str}");
                 let content = cipher.decrypt_str(&aad, &content_enc)?;
+                // Fails closed: cards moved to another row, or a row whose trust was lowered,
+                // do not decrypt.
+                let cards = match cards_enc {
+                    None => Vec::new(),
+                    Some(blob) => {
+                        let json = cipher
+                            .decrypt_str(&cards_aad(&id_str, &thread_id_str, &trust_str), &blob)?;
+                        serde_json::from_str(&json)
+                            .map_err(|err| StoreError::InvalidData(err.to_string()))?
+                    }
+                };
                 out.push(ChatMessage {
                     id: parse_uuid(&id_str)?,
                     thread_id: parse_uuid(&thread_id_str)?,
@@ -873,6 +899,7 @@ impl ThreadStore for SqliteStore {
                     trust: parse_trust(&trust_str)?,
                     model_used,
                     created_at: parse_ts(&created_at_str)?,
+                    cards,
                 });
             }
             if needs_reverse {
@@ -882,6 +909,11 @@ impl ThreadStore for SqliteStore {
         })
         .await
     }
+}
+
+/// The row-bound AAD of `chat_messages.cards_enc` (Issue #17a).
+fn cards_aad(id: &str, thread_id: &str, trust: &str) -> String {
+    format!("chat_messages:cards:{id}:{thread_id}:{trust}")
 }
 
 #[async_trait]
@@ -2012,7 +2044,11 @@ impl RawCaptureStore for SqliteStore {
                 sql.push_str(" AND captured_at <= ?");
                 p.push(Value::Text(fmt_ts(until)));
             }
-            sql.push_str(" ORDER BY captured_at ASC");
+            sql.push_str(if filter.newest_first {
+                " ORDER BY captured_at DESC, rowid DESC"
+            } else {
+                " ORDER BY captured_at ASC"
+            });
             if let Some(limit) = filter.limit {
                 sql.push_str(" LIMIT ?");
                 p.push(Value::Integer(limit_to_i64(limit)));
