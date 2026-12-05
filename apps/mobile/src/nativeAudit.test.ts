@@ -270,3 +270,18 @@ describe("native shims: notifications and shares", () => {
     assert.doesNotMatch(text, /store\.save\(|store\.delete\(/);
   });
 });
+
+describe("native shims: review round 1", () => {
+  it("iOS sets up the camera before presenting, and adds the close button before any early exit (S2)", () => {
+    const text = swift("PairingQrScannerPlugin.swift");
+    const prepareAt = text.indexOf("guard scanner.prepare() else {");
+    assert.ok(prepareAt > 0 && prepareAt < text.indexOf("host.present(scanner"), "prepare() before present");
+    const viewDidLoad = text.slice(text.indexOf("override func viewDidLoad()"));
+    const closeAt = viewDidLoad.indexOf("view.addSubview(close)");
+    assert.ok(closeAt > 0 && closeAt < viewDidLoad.indexOf("guard prepare() else"), "close button before the early return");
+  });
+
+  it("Android falls back to the TEE key when a StrongBox HAL throws ProviderException (N2)", () => {
+    assert.match(kotlin("DeviceSecureStoragePlugin.kt"), /catch \(_: StrongBoxUnavailableException\) \{[\s\S]*?\} catch \(_: ProviderException\) \{/);
+  });
+});

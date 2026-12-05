@@ -133,6 +133,8 @@ export interface BackgroundSyncResult {
   /** `null` if the outbox could not be created. */
   drain: DrainResult | null;
   errors: Partial<Record<"health" | "share" | "notifications" | "drain", SyncStepError>>;
+  /** A forget-recent or unpair ran during this sync: it stopped, and nothing was drained. */
+  interrupted?: true;
 }
 
 export interface MobileCompanion {
@@ -242,6 +244,11 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
   let syncing: Promise<BackgroundSyncResult> | null = null;
   /** Bumped by every wipe, so ingest that began before it queues nothing. */
   let epoch = 0;
+  /**
+   * The latest forget-recent time: health records dated at or before it are never sent again, so a
+   * delta re-read (overlap window, late samples) cannot bring back what the daemon just deleted.
+   */
+  let forgetUntilMs = Number.NEGATIVE_INFINITY;
   let disposed = false;
 
   const voiceMemos = outbox && options.voice ? new VoiceMemoBridge({ outbox, ...options.voice }) : null;
@@ -253,9 +260,18 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
     for (const batch of batches) {
       if (startEpoch !== epoch) break;
       const result = await outbox.enqueueIngestBatch(batch, now());
-      if (!result.duplicate) queued += batch.items.length;
+      if (!result.duplicate && !result.wiped) queued += batch.items.length;
     }
     return queued;
+  }
+
+  /** Health items dated after the last forget-recent only. */
+  function notForgotten(items: CompanionItem[]): CompanionItem[] {
+    return items.filter((item) => {
+      if (item.kind !== "health_metric") return true;
+      const at = Date.parse(item.recorded_at);
+      return Number.isFinite(at) && at > forgetUntilMs;
+    });
   }
 
   async function syncHealth(startEpoch: number): Promise<number> {
@@ -268,7 +284,7 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
         for (const sample of got) if (sample?.type === type) samples.push(sample);
       }
       const plan = await tracker.planHealthKit(samples, now());
-      const queued = await enqueue(plan.batches.flatMap((b) => b.items), startEpoch);
+      const queued = await enqueue(notForgotten(plan.batches.flatMap((b) => b.items)), startEpoch);
       if (startEpoch === epoch) tracker.commit(plan);
       return queued;
     }
@@ -281,7 +297,7 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
         for (const record of got) if (record?.recordType === recordType) records.push(record);
       }
       const plan = await tracker.planHealthConnect(records, now());
-      const queued = await enqueue(plan.batches.flatMap((b) => b.items), startEpoch);
+      const queued = await enqueue(notForgotten(plan.batches.flatMap((b) => b.items)), startEpoch);
       if (startEpoch === epoch) tracker.commit(plan);
       return queued;
     }
@@ -324,6 +340,10 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       ["notifications", ingestNotifications],
     ] as const;
     for (const [name, step] of steps) {
+      if (startEpoch !== epoch) {
+        result.interrupted = true;
+        return result;
+      }
       if (!outbox) {
         result.errors[name] = "outbox_unavailable";
         continue;
@@ -338,6 +358,11 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       result.errors.drain = "outbox_unavailable";
       return result;
     }
+    // A wipe during ingest: do not deliver on behalf of a sync the user just interrupted.
+    if (startEpoch !== epoch) {
+      result.interrupted = true;
+      return result;
+    }
     try {
       result.drain = await outbox.drain(send, now());
     } catch {
@@ -349,6 +374,7 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
   async function forgetRecent(windowMs: number): Promise<void> {
     if (!(Number.isFinite(windowMs) && windowMs >= 0)) throw new RangeError("windowMs");
     epoch++;
+    forgetUntilMs = Math.max(forgetUntilMs, now());
     const ok = await settle([
       async () => {
         if (outbox) await outbox.wipeRecent(windowMs, now());
@@ -382,11 +408,12 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       async () => {
         if (share) await share.clearPending();
       },
+      // Separate steps: one failing never skips the other.
       async () => {
-        if (notifications) {
-          await notifications.setAllowedPackages({ packages: [] });
-          await notifications.clear();
-        }
+        if (notifications) await notifications.setAllowedPackages({ packages: [] });
+      },
+      async () => {
+        if (notifications) await notifications.clear();
       },
       async () => {
         if (runtime.keyStore) await runtime.keyStore.clear();

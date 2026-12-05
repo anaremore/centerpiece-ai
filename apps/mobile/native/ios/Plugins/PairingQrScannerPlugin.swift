@@ -53,6 +53,10 @@ public class PairingQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
                     call.reject("unavailable")
                 }
             }
+            // The camera is set up before anything is shown: on failure no sheet is ever presented.
+            guard scanner.prepare() else {
+                return call.reject("unavailable")
+            }
             self.active = scanner
             scanner.modalPresentationStyle = .fullScreen
             host.present(scanner, animated: true)
@@ -71,6 +75,7 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
     private var preview: AVCaptureVideoPreviewLayer?
     private var completion: ((QrScanOutcome) -> Void)?
     private let sessionQueue = DispatchQueue(label: "qr-scanner.session")
+    private var prepared = false
 
     init(completion: @escaping (QrScanOutcome) -> Void) {
         self.completion = completion
@@ -82,19 +87,16 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
         return nil
     }
 
+    /// Configures the camera. Called before the sheet is presented; `false` means do not present it.
+    func prepare() -> Bool {
+        if !prepared { prepared = configureSession() }
+        return prepared
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        guard configureSession() else {
-            finish(.unavailable)
-            return
-        }
-        let layer = AVCaptureVideoPreviewLayer(session: session)
-        layer.videoGravity = .resizeAspectFill
-        layer.frame = view.bounds
-        view.layer.addSublayer(layer)
-        preview = layer
-
+        // The close button comes first, so the sheet can always be dismissed whatever happens next.
         let close = UIButton(type: .close)
         close.translatesAutoresizingMaskIntoConstraints = false
         close.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
@@ -103,6 +105,16 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
             close.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
             close.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
         ])
+        guard prepare() else {
+            finish(.unavailable)
+            return
+        }
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = view.bounds
+        // Below the close button.
+        view.layer.insertSublayer(layer, at: 0)
+        preview = layer
         sessionQueue.async { self.session.startRunning() }
     }
 

@@ -27,6 +27,7 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.security.KeyStore
+import java.security.ProviderException
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -83,6 +84,8 @@ class DeviceSecureStoragePlugin : Plugin() {
                 return generator.generateKey()
             } catch (_: StrongBoxUnavailableException) {
                 // Falls through to the TEE-backed key.
+            } catch (_: ProviderException) {
+                // Some StrongBox HALs fail this way instead; fall back to the TEE-backed key too.
             }
         }
         generator.init(spec(strongBox = false))

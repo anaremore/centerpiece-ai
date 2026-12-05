@@ -45,13 +45,15 @@ npm run cap:sync
    "Copy items" if you want them to stay linked to the repo).
 2. In `Main.storyboard`, set the bridge view controller's custom class to
    `CompanionBridgeViewController` (it registers the plugins in `capacitorDidLoad`).
-3. Capabilities: **HealthKit** (read only) and **App Groups** with `group.<bundle id>`.
-4. `Info.plist`: `NSFaceIDUsageDescription`, `NSCameraUsageDescription`,
+3. Deployment target **iOS 16 or later**: the HealthKit shim uses the iOS 16 sleep stages
+   (`asleepCore`/`asleepDeep`/`asleepREM`, `asleepUnspecified`) and `HKWorkout.statistics(for:)`.
+4. Capabilities: **HealthKit** (read only) and **App Groups** with `group.<bundle id>`.
+5. `Info.plist`: `NSFaceIDUsageDescription`, `NSCameraUsageDescription`,
    `NSHealthShareUsageDescription` (texts from your brand; no write usage key is needed).
-5. Share Extension: add a Share Extension target, give it the same App Group, add
+6. Share Extension: add a Share Extension target, give it the same App Group, add
    `ShareExtensionBridge.swift` to it too and call `ShareInbox.write(url:title:text:)` from its
    view controller, then complete the request.
-6. Build and run on a device (Keychain data protection and Face ID need real hardware).
+7. Build and run on a device (Keychain data protection and Face ID need real hardware).
 
 ### Android (Android Studio)
 

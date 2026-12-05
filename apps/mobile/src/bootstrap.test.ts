@@ -83,7 +83,14 @@ function fakes(clock: Clock) {
       log.push(`notifications.allow:${packages.join(",")}`);
       notifications.allowed.push(packages);
     },
-    drain: async () => ({ notifications: posted.splice(0) }),
+    gate: null as Promise<void> | null,
+    entered: null as (() => void) | null,
+    drain: async () => {
+      const taken = posted.splice(0);
+      notifications.entered?.();
+      if (notifications.gate) await notifications.gate;
+      return { notifications: taken };
+    },
     clear: async () => {
       log.push("notifications.clear");
       posted.splice(0);
@@ -374,5 +381,117 @@ describe("startMobileCompanion: privacy events wipe the phone", () => {
     events.emit({ type: "unpair" });
     await companion.wipesSettled();
     assert.equal((await companion.outbox!.pending()).length, 1);
+  });
+});
+
+/** Holds every `crypto.subtle.encrypt` until released, so a wipe can land mid-seal. */
+function holdEncryption() {
+  const subtle = crypto.subtle as SubtleCrypto & { encrypt: SubtleCrypto["encrypt"] };
+  const original = subtle.encrypt;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let entered!: () => void;
+  const sealing = new Promise<void>((resolve) => (entered = resolve));
+  Object.defineProperty(subtle, "encrypt", {
+    configurable: true,
+    writable: true,
+    value: async (...args: Parameters<SubtleCrypto["encrypt"]>) => {
+      entered();
+      await gate;
+      return original.apply(subtle, args);
+    },
+  });
+  return {
+    sealing,
+    release,
+    restore: () => {
+      delete (subtle as unknown as Record<string, unknown>).encrypt;
+    },
+  };
+}
+
+describe("startMobileCompanion: wipes during sealing (B1)", () => {
+  for (const event of [{ type: "forget_recent", windowMs: 15 * MINUTE }, { type: "unpair" }] as PrivacyEvent[]) {
+    it(`${event.type} mid-enqueue: the entry is never stored and nothing is drained`, async () => {
+      const f = fakes(new Clock());
+      const { companion, events } = await start(f);
+      f.shares.push(shareAt("https://example.org/mid-seal", T0));
+      const { sent, send } = collecting();
+      const hold = holdEncryption();
+      try {
+        const sync = companion.syncInBackground(send);
+        await hold.sealing;
+        events.emit(event);
+        await companion.wipesSettled();
+        hold.release();
+        const result = await sync;
+        assert.equal(result.queued, 0);
+        assert.equal(result.interrupted, true);
+        assert.equal(result.drain, null);
+      } finally {
+        hold.restore();
+      }
+      assert.equal((await companion.outbox!.pending()).length, 0);
+      assert.equal(sent.length, 0);
+    });
+  }
+
+  it("a forget during the last ingest step stops the sync before it drains older entries", async () => {
+    const clock = new Clock();
+    const f = fakes(clock);
+    const { companion, events } = await start(f);
+    f.shares.push(shareAt("https://example.org/old", clock.t));
+    await companion.syncInBackground(failing);
+    clock.t += 2 * 60 * MINUTE;
+    let release!: () => void;
+    // Notifications are the last step before the drain.
+    f.notifications.gate = new Promise((resolve) => (release = resolve));
+    const handedOver = new Promise<void>((resolve) => (f.notifications.entered = resolve));
+    const { sent, send } = collecting();
+    const sync = companion.syncInBackground(send);
+    await handedOver;
+    events.emit({ type: "forget_recent", windowMs: 15 * MINUTE });
+    await companion.wipesSettled();
+    release();
+    const result = await sync;
+    assert.equal(result.interrupted, true);
+    assert.equal(sent.length, 0);
+    assert.equal((await companion.outbox!.pending()).length, 1, "the old entry waits for the next sync");
+  });
+});
+
+describe("startMobileCompanion: forget-recent and health deltas (S1)", () => {
+  it("never re-sends health samples dated inside a forgotten window, but sends newer ones", async () => {
+    const clock = new Clock();
+    const f = fakes(clock);
+    f.samples.push({ type: "steps", uuid: "IN-WINDOW", startDate: T0 - 10 * MINUTE, endDate: T0 - 5 * MINUTE, count: 300 });
+    const { companion, events } = await start(f);
+    const first = collecting();
+    await companion.syncInBackground(first.send);
+    assert.equal(first.sent.length, 1);
+
+    events.emit({ type: "forget_recent", windowMs: 15 * MINUTE });
+    await companion.wipesSettled();
+
+    clock.t += 10 * MINUTE;
+    f.samples.push({ type: "steps", uuid: "AFTER", startDate: T0 + 2 * MINUTE, endDate: T0 + 8 * MINUTE, count: 500 });
+    const second = collecting();
+    const result = await companion.syncInBackground(second.send);
+    assert.equal(result.queued, 1, "only the sample dated after the forget");
+    const ids = second.sent.flatMap((d) => (d.payload.kind === "companion_ingest" ? d.payload.batch.items.map((i) => i.external_id) : []));
+    assert.equal(ids.length, 1);
+    assert.ok(ids[0]!.includes("AFTER"), "the in-window sample is not sent again");
+  });
+});
+
+describe("startMobileCompanion: unpair steps are isolated (N1)", () => {
+  it("clears the notification buffer even if resetting the allowlist fails", async () => {
+    const f = fakes(new Clock());
+    const { companion } = await start(f);
+    f.notifications.setAllowedPackages = async () => {
+      throw new Error("service gone");
+    };
+    await assert.rejects(companion.unpair(), { code: "wipe_failed" });
+    assert.ok(f.log.includes("notifications.clear"));
   });
 });

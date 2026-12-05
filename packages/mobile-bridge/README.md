@@ -20,6 +20,7 @@ functions; everything they emit matches `crates/core-api/src/companion.rs` (`POS
   Keychain / Keystore) as non-extractable. The outbox refuses any other key.
 - **Wiping.** Call `outbox.wipeForgetWindow(window, now)` whenever `POST /api/v1/privacy/forget-recent`
   is sent (`"15m"` or `"1h"`), and `outbox.wipeAll()` on unpairing or panic forget.
+  An enqueue still sealing when a matching wipe runs is dropped, not stored (`EnqueueResult.wiped`).
 - **`X-Audio-Source`.** The daemon accepts only `user_mic` and `meeting_feed`, so phone memos are
   sent as `user_mic`. The capture origin (`mobile_action_button` / `mobile_voice_note`) stays on the
   phone with the queued memo.

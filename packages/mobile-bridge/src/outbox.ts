@@ -153,7 +153,21 @@ export interface EnqueueResult {
   duplicate: boolean;
   /** Ids evicted to stay within the caps. */
   evicted: string[];
+  /**
+   * `true` when a `wipeAll`, or a `wipeRecent` covering this entry, ran while it was being sealed:
+   * the entry was dropped and never stored.
+   */
+  wiped?: true;
 }
+
+/** Wipes started since an enqueue began, so its entry can be dropped instead of resurrected. */
+interface WipeMark {
+  all: number;
+  recent: number;
+}
+
+/** How many `wipeRecent` calls are remembered for enqueues still sealing. Older ones drop the entry. */
+const MAX_REMEMBERED_FORGETS = 64;
 
 export interface DrainResult {
   sent: number;
@@ -264,6 +278,11 @@ export class EncryptedOfflineOutbox {
   #draining = false;
   #failures = 0;
   #retryAt = 0;
+  /** Bumped synchronously by every `wipeAll`. */
+  #wipeAllCount = 0;
+  /** `wipeRecent` calls in order: `[since, now]` of each; `#forgetsBase` is the index of `#forgets[0]`. */
+  #forgets: Array<{ since: number; now: number }> = [];
+  #forgetsBase = 0;
   /** The entry being sent right now, so a wipe can abort it. */
   #inFlight: { id: string; createdAt: number; controller: AbortController } | null = null;
 
@@ -325,18 +344,20 @@ export class EncryptedOfflineOutbox {
 
   /** Queues a companion ingest batch. It must already pass the daemon's checks. */
   async enqueueIngestBatch(batch: CompanionBatch, now: number): Promise<EnqueueResult> {
+    const mark = this.#wipeMark();
     const errors = validateCompanionBatch(batch, now);
     if (errors.length > 0) throw new OutboxError("invalid_batch", `the batch would be refused: ${errors[0]}`);
     const identity = batch.items.map((item) => `${item.kind}:${item.external_id}`).sort();
     const dedupKey = await sha256Hex("companion_ingest", ...identity);
     const plain = encodePlaintext({ v: FORMAT_VERSION, kind: "companion_ingest", createdAt: now, batch });
-    return this.#seal("companion_ingest", plain, dedupKey, now);
+    return this.#seal("companion_ingest", plain, dedupKey, now, mark);
   }
 
   /**
    * Queues a voice memo. The caller's `audio` is left alone; the copy made for sealing is zeroed.
    */
   async enqueueVoiceMemo(memo: QueuedVoiceMemo, now: number): Promise<EnqueueResult> {
+    const mark = this.#wipeMark();
     if (memo.audio.byteLength === 0 || memo.audio.byteLength > MAX_AUDIO_MEMO_BYTES) {
       throw new OutboxError("invalid_memo", "a voice memo is 1 byte to 2 MiB");
     }
@@ -353,10 +374,32 @@ export class EncryptedOfflineOutbox {
     );
     const { audio, ...meta } = memo;
     const plain = encodePlaintext({ v: FORMAT_VERSION, kind: "voice_memo", createdAt: now, memo: meta }, audio);
-    return this.#seal("voice_memo", plain, dedupKey, now);
+    return this.#seal("voice_memo", plain, dedupKey, now, mark);
   }
 
-  async #seal(kind: OutboxKind, plain: Uint8Array<ArrayBuffer>, dedupKey: string, now: number): Promise<EnqueueResult> {
+  #wipeMark(): WipeMark {
+    return { all: this.#wipeAllCount, recent: this.#forgetsBase + this.#forgets.length };
+  }
+
+  /** Whether a wipe since `mark` would have deleted an entry created at `createdAt`. */
+  #wipedSince(mark: WipeMark, createdAt: number): boolean {
+    if (this.#wipeAllCount !== mark.all) return true;
+    // Forgotten forgets: assume the worst and drop.
+    if (mark.recent < this.#forgetsBase) return true;
+    for (let i = mark.recent - this.#forgetsBase; i < this.#forgets.length; i++) {
+      const forget = this.#forgets[i]!;
+      if (createdAt >= forget.since || createdAt > forget.now || !Number.isFinite(createdAt)) return true;
+    }
+    return false;
+  }
+
+  async #seal(
+    kind: OutboxKind,
+    plain: Uint8Array<ArrayBuffer>,
+    dedupKey: string,
+    now: number,
+    mark: WipeMark,
+  ): Promise<EnqueueResult> {
     const id = randomHex(16);
     const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
     let ciphertext: Uint8Array;
@@ -371,6 +414,12 @@ export class EncryptedOfflineOutbox {
       throw new OutboxError("too_large", "the entry is larger than the whole outbox");
     }
     return this.#exclusive(async () => {
+      // A wipe that ran while this was sealed must not be undone by storing it now.
+      if (this.#wipedSince(mark, now)) {
+        ciphertext.fill(0);
+        this.#log({ type: "wiped", id, kind });
+        return { id, duplicate: false, evicted: [], wiped: true };
+      }
       await this.#pruneLocked(now);
       const existing = (await this.#storage.list()).find((e) => e.dedupKey === dedupKey && e.kind === kind);
       if (existing) return { id: existing.id, duplicate: true, evicted: [] };
@@ -545,6 +594,11 @@ export class EncryptedOfflineOutbox {
   wipeRecent(windowMs: number, now: number): Promise<number> {
     if (!(windowMs >= 0)) throw new RangeError("windowMs must be a non-negative number");
     const since = now - windowMs;
+    this.#forgets.push({ since, now });
+    if (this.#forgets.length > MAX_REMEMBERED_FORGETS) {
+      this.#forgets.shift();
+      this.#forgetsBase += 1;
+    }
     const inFlight = this.#inFlight;
     if (inFlight && (inFlight.createdAt >= since || inFlight.createdAt > now)) inFlight.controller.abort();
     return this.#exclusive(async () => {
@@ -568,6 +622,7 @@ export class EncryptedOfflineOutbox {
 
   /** Deletes everything (unpairing, panic forget) and aborts any delivery in flight. */
   wipeAll(): Promise<void> {
+    this.#wipeAllCount += 1;
     this.#inFlight?.controller.abort();
     return this.#exclusive(async () => {
       this.#inFlight?.controller.abort();
