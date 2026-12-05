@@ -16,7 +16,7 @@ export const toneText: Record<Tone, string> = {
 export function Badge({ tone = "neutral", children }: { tone?: Tone; children: ReactNode }) {
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-md bg-raised px-1.5 py-0.5 text-xs font-medium whitespace-nowrap ${toneText[tone]}`}
+      className={`inline-flex items-center gap-1 rounded-md bg-raised px-1.5 py-0.5 text-xs font-medium whitespace-nowrap tabular-nums ring-1 ring-line ring-inset ${toneText[tone]}`}
     >
       {children}
     </span>
@@ -36,8 +36,8 @@ export function TrustBadge({ trust }: { trust: Trust }) {
 }
 
 const buttonLook = {
-  primary: "bg-text text-bg hover:opacity-90",
-  secondary: "border border-line bg-panel hover:bg-raised",
+  primary: "bg-text text-bg shadow-xs hover:opacity-90",
+  secondary: "border border-line bg-panel shadow-xs hover:border-line-strong hover:bg-raised",
   ghost: "text-muted hover:bg-raised hover:text-text",
   danger: "border border-danger/50 text-danger hover:bg-danger/10",
 };
@@ -50,21 +50,30 @@ export function Button({
   return (
     <button
       type="button"
-      className={`inline-flex min-h-9 items-center justify-center gap-2 rounded-lg px-3 font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${buttonLook[look]} ${className}`}
+      className={`inline-flex min-h-9 items-center justify-center gap-2 rounded-lg px-3 font-medium whitespace-nowrap transition-[color,background-color,border-color,opacity] duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${buttonLook[look]} ${className}`}
       {...props}
     />
   );
 }
 
 const fieldLook =
-  "min-h-9 min-w-0 rounded-lg border border-line bg-panel px-3 text-text placeholder:text-muted disabled:opacity-50";
+  "min-h-9 min-w-0 rounded-lg border border-line bg-panel px-3 text-text tabular-nums transition-colors placeholder:text-muted hover:border-line-strong focus:border-line-strong disabled:opacity-50";
+
+/** A borderless pill for controls inside a composer bar: quiet until hovered. */
+const ghostFieldLook =
+  "min-h-8 min-w-0 rounded-lg border border-transparent bg-transparent px-2 text-xs font-medium text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-50";
 
 export function Input({ className = "", ...props }: ComponentProps<"input">) {
   return <input className={`${fieldLook} ${className}`} {...props} />;
 }
 
-export function Select({ className = "", ...props }: ComponentProps<"select">) {
-  return <select className={`${fieldLook} px-2 ${className}`} {...props} />;
+export function Select({
+  className = "",
+  look = "field",
+  ...props
+}: ComponentProps<"select"> & { look?: "field" | "ghost" }) {
+  const base = look === "ghost" ? ghostFieldLook : `${fieldLook} px-2`;
+  return <select className={`${base} ${className}`} {...props} />;
 }
 
 export function DomainSelect({

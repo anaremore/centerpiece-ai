@@ -6,6 +6,7 @@
  * Layout follows the container, not the viewport (`@container`): the same card is 2-across in
  * the narrow quick chat and 4-across in the full chat.
  */
+import { Calendar, CheckSquare, HeartPulse, type LucideIcon, Mail, Wallet } from "lucide-react";
 import type { ReactNode } from "react";
 import type {
   AccountBalanceItem,
@@ -90,16 +91,27 @@ function cardBody(card: ResponseCard, compact: boolean): ReactNode {
 // Primitives
 // ---------------------------------------------------------------------------------------------
 
+/** A small neutral mark per kind; colour stays reserved for where data may go. */
+const kindIcon: Partial<Record<string, LucideIcon>> = {
+  finance: Wallet,
+  email: Mail,
+  calendar: Calendar,
+  tasks: CheckSquare,
+  health: HeartPulse,
+};
+
 /** The frame: domain, then a quiet line on where the data comes from. */
 export function CardShell({ card, children }: { card: HydratedCard; children: ReactNode }) {
   const caption = syncCaption(card.sync);
+  const Icon = kindIcon[card.card.kind];
   return (
     <section
       aria-label={`${domainLabel[card.domain] ?? card.card.kind} card`}
-      className={`rounded-lg bg-panel ${shellBorder(card)}`}
+      className={`hairline-top overflow-hidden rounded-xl bg-panel ${shellBorder(card)}`}
     >
-      <header className="flex items-baseline justify-between gap-3 px-3 pt-2.5 pb-1.5">
-        <h3 className="text-xs font-semibold tracking-wide text-text uppercase">
+      <header className="flex items-center justify-between gap-3 border-b border-line px-3 py-2">
+        <h3 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-text uppercase">
+          {Icon && <Icon aria-hidden className="size-3.5 shrink-0 text-muted" />}
           {domainLabel[card.domain] ?? card.card.kind}
         </h3>
         <p className="min-w-0 truncate text-xs text-muted">
@@ -107,7 +119,7 @@ export function CardShell({ card, children }: { card: HydratedCard; children: Re
           {caption}
         </p>
       </header>
-      <div className="px-3 pb-3">{children}</div>
+      <div className="px-3 py-2.5">{children}</div>
     </section>
   );
 }
@@ -125,7 +137,7 @@ export function StatStrip({ stats }: { stats: Stat[] }) {
   return (
     <dl className="grid grid-cols-2 gap-2 @[460px]:grid-cols-4">
       {stats.slice(0, 4).map((stat, index) => (
-        <div key={index} className="min-w-0 rounded-md bg-raised px-2.5 py-2">
+        <div key={index} className="min-w-0 rounded-lg bg-raised px-2.5 py-2 ring-1 ring-line ring-inset">
           <dt className="truncate text-xs text-muted">{stat.label}</dt>
           <dd className={`mt-0.5 truncate font-medium tabular-nums ${stat.tone ?? "text-text"}`}>
             {stat.value}
@@ -169,7 +181,7 @@ export function CompactTable({ rows, compact }: { rows: TransactionItem[]; compa
       </thead>
       <tbody>
         {rows.map((row, index) => (
-          <tr key={index} className="border-t border-line">
+          <tr key={index} className="border-t border-line transition-colors hover:bg-raised/60">
             <td className="py-1.5 whitespace-nowrap text-muted tabular-nums">
               {shortDate(row.date)}
             </td>
@@ -200,9 +212,12 @@ export interface FeedRow {
 export function ItemFeed({ rows }: { rows: FeedRow[] }) {
   if (rows.length === 0) return null;
   return (
-    <ul className="divide-y divide-line">
+    <ul className="-my-1.5 divide-y divide-line">
       {rows.map((row, index) => (
-        <li key={index} className="flex min-w-0 flex-col gap-0.5 py-1.5 first:pt-0 last:pb-0">
+        <li
+          key={index}
+          className="-mx-1.5 flex min-w-0 flex-col gap-0.5 rounded-md px-1.5 py-1.5 transition-colors hover:bg-raised/60"
+        >
           <div className="flex min-w-0 items-baseline gap-2">
             <span className="min-w-0 flex-1 truncate font-medium">{row.primary}</span>
             {row.pill && (
@@ -372,7 +387,7 @@ function TasksBody({
 function MetricTile({ metric }: { metric: HealthMetricItem }) {
   const progress = metricProgress(metric.label, metric.value);
   return (
-    <div className="flex min-w-0 flex-col gap-1 rounded-md bg-raised px-2.5 py-2">
+    <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-raised px-2.5 py-2 ring-1 ring-line ring-inset">
       <span className="truncate text-xs text-muted">{metricLabel(metric.label)}</span>
       <span className="truncate font-medium tabular-nums">{metric.value}</span>
       {progress !== null && <MicroBar value={progress} />}

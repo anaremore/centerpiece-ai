@@ -1,16 +1,24 @@
 import {
+  ArrowDown,
   ArrowUp,
   Brain,
+  Calendar,
+  Check,
+  CheckSquare,
   ChevronDown,
+  Copy,
   Cloud,
   HardDrive,
   Lock,
+  type LucideIcon,
+  Mail,
   Mic,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   ShieldAlert,
   Square,
+  Wallet,
 } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import {
@@ -37,6 +45,7 @@ import {
 } from "../api";
 import { previewTopic } from "../classify";
 import { DomainCards } from "../components/cards";
+import { NEW_CHAT_EVENT, recencyGroups } from "../components/commandPaletteModel";
 import { cardsFromEvent } from "../components/cardModel";
 import { FailoverBanner } from "../components/failover";
 import { Markdown } from "../components/Markdown";
@@ -136,6 +145,15 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     setMessages([]);
   }
 
+  // "New clean chat" from the command palette. A ref, so the listener always calls the latest.
+  const startCleanRef = useRef(startClean);
+  startCleanRef.current = startClean;
+  useEffect(() => {
+    const onNew = () => startCleanRef.current();
+    window.addEventListener(NEW_CHAT_EVENT, onNew);
+    return () => window.removeEventListener(NEW_CHAT_EVENT, onNew);
+  }, []);
+
   async function openThread(next: Thread) {
     const signal = leave();
     setThread(next);
@@ -163,8 +181,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     setOverride(request.domains?.[0]);
   }
 
-  async function submit() {
-    const text = draft.trim();
+  /** Sends the draft, or `prompt` (a starter) when given. */
+  async function submit(prompt?: string) {
+    const text = (prompt ?? draft).trim();
     if (!text || turn) return;
     const signal = shown.current.signal;
     const request: ChatRequest = {
@@ -340,6 +359,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
         : richer(localSupport, pulse.data?.cloud_effort_support);
   const cloudModels = pulse.data?.cloud_models ?? [];
   const lastModel = messages.findLast((message) => message.role === "assistant")?.model_used;
+  const groups = recencyGroups(threads.data ?? []);
 
   return (
     <div className="flex h-full flex-col md:flex-row">
@@ -362,38 +382,51 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           <option value="" disabled>
             New chat
           </option>
-          {threads.data?.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.locked_local ? `${item.title} (locked local)` : item.title}
-            </option>
+          {groups.map((group) => (
+            <optgroup key={group.label} label={group.label}>
+              {group.items.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.locked_local ? `${item.title} (locked local)` : item.title}
+                </option>
+              ))}
+            </optgroup>
           ))}
         </Select>
-        <ul aria-label="Chats" className="hidden min-h-0 flex-col gap-0.5 overflow-y-auto md:flex">
-          {threads.data?.map((item) => (
-            <li key={item.id}>
-              <button
-                type="button"
-                aria-current={item.id === thread?.id ? "true" : undefined}
-                onClick={() => void openThread(item)}
-                className="flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-muted transition-colors hover:bg-raised hover:text-text aria-[current]:bg-raised aria-[current]:text-text"
-              >
-                <span className="min-w-0 grow truncate">{item.title}</span>
-                {item.locked_local && (
-                  <Lock
-                    role="img"
-                    aria-label="Locked to this machine"
-                    className="size-3.5 shrink-0 text-local"
-                  />
-                )}
-              </button>
-            </li>
+        <div className="-mx-1 hidden min-h-0 flex-col gap-3 overflow-y-auto px-1 md:flex">
+          {groups.map((group) => (
+            <section key={group.label} aria-label={group.label}>
+              <h2 className="px-2.5 pb-1 text-[11px] font-medium tracking-wide text-muted/80 uppercase">
+                {group.label}
+              </h2>
+              <ul aria-label={`Chats, ${group.label}`} className="flex flex-col gap-px">
+                {group.items.map((item) => (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      aria-current={item.id === thread?.id ? "true" : undefined}
+                      onClick={() => void openThread(item)}
+                      className="flex min-h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-muted transition-colors hover:bg-raised/60 hover:text-text aria-[current]:bg-raised aria-[current]:text-text aria-[current]:shadow-[inset_0_0_0_1px_var(--line)]"
+                    >
+                      <span className="min-w-0 grow truncate">{item.title}</span>
+                      {item.locked_local && (
+                        <Lock
+                          role="img"
+                          aria-label="Locked to this machine"
+                          className="size-3.5 shrink-0 text-local"
+                        />
+                      )}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
           ))}
-        </ul>
+        </div>
         <ErrorNote>{threads.error}</ErrorNote>
       </aside>
 
       <section aria-label="Conversation" className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="flex min-h-13 items-center justify-between gap-3 border-b border-line px-4 py-2">
+        <header className="flex min-h-12 items-center justify-between gap-3 border-b border-line px-4 py-1.5">
           <div className="flex min-w-0 items-center gap-2">
             <button
               type="button"
@@ -431,19 +464,31 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           />
         </header>
 
-        <Transcript active={active} length={messages.length + (turn ? 1 + turn.answer.length : 0)}>
+        <Transcript
+          active={active}
+          length={transcriptLength(messages, turn)}
+          follow={followKey(thread?.id, messages, turn)}
+        >
           {messages.length === 0 && !turn && !error && (
-            <div className="m-auto max-w-sm text-center text-muted">
-              <p className="text-base font-medium text-text">What is on your mind?</p>
-              <p className="mt-1">
-                {cloudModel
-                  ? "Personal topics stay on this machine unless you allow otherwise."
-                  : "No cloud model is configured, so everything stays on this machine."}
-              </p>
+            <div className="m-auto flex w-full max-w-xl flex-col items-center gap-6 text-center text-muted">
+              <div>
+                <p className="text-lg font-medium tracking-tight text-text">What is on your mind?</p>
+                <p className="mt-1">
+                  {cloudModel
+                    ? "Personal topics stay on this machine unless you allow otherwise."
+                    : "No cloud model is configured, so everything stays on this machine."}
+                </p>
+              </div>
+              <StarterPrompts onPick={(prompt) => void submit(prompt)} />
             </div>
           )}
           {messages.map((message) => (
-            <Bubble key={message.id} mine={message.role === "user"} note={message.model_used}>
+            <Bubble
+              key={message.id}
+              mine={message.role === "user"}
+              note={message.model_used}
+              copyText={message.role === "assistant" ? message.content : undefined}
+            >
               {message.role === "user" ? (
                 message.content
               ) : (
@@ -524,6 +569,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             local={Boolean(thread?.locked_local) || target === "force_local" || !cloudModel}
           />
           <Select
+            look="ghost"
             aria-label="Model"
             title={thread?.locked_local ? "This chat contains local-only data." : undefined}
             value={thread?.locked_local ? "force_local" : target}
@@ -641,7 +687,7 @@ function TopicPill({
             : "A guess while you type. This machine decides when you send, also from saved records."
         }
         onClick={() => setOpen((value) => !value)}
-        className={`inline-flex min-h-8 items-center gap-1 rounded-lg bg-raised px-2 text-xs font-medium whitespace-nowrap ${toneText[routeTone[route]]}`}
+        className={`inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium whitespace-nowrap transition-colors hover:bg-raised aria-expanded:bg-raised ${toneText[routeTone[route]]}`}
       >
         {topic}
         <span className="text-muted">·</span>
@@ -654,7 +700,7 @@ function TopicPill({
         <div
           role="group"
           aria-label="Topic of this message"
-          className="absolute bottom-full left-0 z-10 mb-2 flex w-60 flex-col gap-0.5 rounded-xl border border-line bg-panel p-2 text-sm shadow-lg"
+          className="absolute bottom-full left-0 z-10 mb-2 flex w-60 flex-col gap-0.5 rounded-xl border border-line-strong bg-panel p-1.5 text-sm shadow-xl"
         >
           {[undefined, ...DOMAINS].map((choice) => (
             <label
@@ -705,9 +751,10 @@ export function LocalModelSelect({
   if (hidden || !models?.reachable || choices.length === 0) return null;
   return (
     <Select
+      look="ghost"
       aria-label="Local model"
       title="Model on this machine, for answers that stay local"
-      className="max-w-44"
+      className="max-w-44 font-mono"
       value={value}
       onChange={(event) => onChange(event.target.value)}
     >
@@ -761,6 +808,7 @@ export function EffortSelect({
   if (!support || support === "none") return null;
   return (
     <Select
+      look="ghost"
       aria-label="Thinking"
       title="How hard the model thinks about this message"
       value={value}
@@ -852,56 +900,186 @@ export function PrivacyPill({
   );
 }
 
-/** Scrolls along with new text unless the user has scrolled up. */
+/**
+ * Changes when the user sends a message or opens another chat, and stays put when a finished
+ * answer moves from the live turn into the stored messages, so that the end of a stream never
+ * yanks back a reader who scrolled up.
+ */
+export function followKey(threadId: string | undefined, messages: Message[], turn?: Turn): string {
+  const sent = messages.filter((message) => message.role === "user").length + (turn ? 1 : 0);
+  return `${threadId ?? ""}:${sent}`;
+}
+
+/** Grows with anything new at the end: answer text, but also reasoning and cards before it. */
+export function transcriptLength(messages: Message[], turn?: Turn): number {
+  if (!turn) return messages.length;
+  return (
+    messages.length +
+    1 +
+    turn.answer.length +
+    (turn.reasoning?.length ?? 0) +
+    (turn.cards?.length ?? 0)
+  );
+}
+
+/** Within this many pixels of the end, the transcript counts as pinned to the bottom. */
+export const PIN_SLACK_PX = 40;
+
+/** Whether a scroll box is close enough to its end to keep following new text. */
+export function isPinned(el: { scrollHeight: number; scrollTop: number; clientHeight: number }) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < PIN_SLACK_PX;
+}
+
+/**
+ * Scrolls along with new text while pinned to the bottom, and stops fighting the user once they
+ * scroll up: then a quiet "Jump to latest" pill brings them back. Sending a message (`follow`
+ * changes) pins it again.
+ */
 export function Transcript({
   active,
   length,
+  follow,
   children,
 }: {
   active: boolean;
   length: number;
+  /** Changes when the user sends or opens another chat: re-pins to the bottom. */
+  follow?: string;
   children: ReactNode;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const following = useRef(true);
+  const pinnedRef = useRef(true);
+  const [pinned, setPinned] = useState(true);
+  const pin = (value: boolean) => {
+    pinnedRef.current = value;
+    setPinned(value);
+  };
   useEffect(() => {
-    if (following.current) box.current?.scrollTo({ top: box.current.scrollHeight });
-  }, [active, length]);
+    pin(true);
+  }, [follow]);
+  useEffect(() => {
+    if (pinnedRef.current) box.current?.scrollTo({ top: box.current.scrollHeight });
+  }, [active, length, follow]);
   return (
-    <div
-      ref={box}
-      onScroll={({ currentTarget: el }) => {
-        following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-      }}
-      className="min-h-0 flex-1 overflow-y-auto"
-    >
-      <div className="mx-auto flex min-h-full max-w-3xl flex-col gap-5 px-4 py-6">{children}</div>
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={box}
+        onScroll={({ currentTarget }) => pin(isPinned(currentTarget))}
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
+        <div className="mx-auto flex min-h-full max-w-3xl flex-col gap-6 px-4 py-6">{children}</div>
+      </div>
+      {!pinned && (
+        <button
+          type="button"
+          onClick={() => {
+            pin(true);
+            // Instant, not smooth: a smooth scroll fires onScroll mid-way and would unpin again
+            // while an answer is still streaming.
+            box.current?.scrollTo({ top: box.current.scrollHeight });
+          }}
+          className="absolute bottom-3 left-1/2 inline-flex min-h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-strong bg-panel/90 px-3 text-xs font-medium text-muted shadow-lg backdrop-blur transition-colors hover:text-text"
+        >
+          <ArrowDown aria-hidden className="size-3.5" />
+          Jump to latest
+        </button>
+      )}
     </div>
   );
 }
 
+/**
+ * One message. The user's own is a compact right-aligned pill; an answer sits unboxed on the
+ * reading canvas, with its model and a copy button underneath that show on hover (always on touch).
+ */
 export function Bubble({
   mine = false,
   note,
+  copyText,
   children,
 }: {
   mine?: boolean;
   note?: string | null;
+  /** The answer's text, for the copy button. No button without it. */
+  copyText?: string;
   children: ReactNode;
 }) {
-  return (
-    <article className={mine ? "max-w-[85%] self-end rounded-2xl bg-raised px-4 py-2.5" : ""}>
-      <div
-        className={
-          mine
-            ? "text-[0.9375rem] leading-relaxed whitespace-pre-wrap wrap-anywhere"
-            : "text-[0.9375rem] leading-relaxed wrap-anywhere"
-        }
-      >
+  if (mine) {
+    return (
+      <article className="max-w-[85%] self-end rounded-2xl border border-line bg-raised px-3.5 py-2 text-[0.9375rem] leading-[1.6] whitespace-pre-wrap wrap-anywhere">
         {children}
-      </div>
-      {!mine && note && <p className="mt-1.5 font-mono text-xs text-muted">{note}</p>}
+      </article>
+    );
+  }
+  return (
+    <article className="group/answer">
+      <div className="text-[0.9375rem] leading-[1.6] wrap-anywhere">{children}</div>
+      {(note || copyText) && (
+        <div className="mt-1.5 flex min-h-7 items-center gap-2">
+          {note && <p className="truncate font-mono text-xs text-muted">{note}</p>}
+          {copyText && <CopyButton text={copyText} />}
+        </div>
+      )}
     </article>
+  );
+}
+
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return (
+    <button
+      type="button"
+      aria-label={copied ? "Copied" : "Copy reply"}
+      title={copied ? "Copied" : "Copy reply"}
+      onClick={() => {
+        void navigator.clipboard?.writeText(text).then(
+          () => setCopied(true),
+          () => {},
+        );
+      }}
+      className="inline-flex size-7 items-center justify-center rounded-md text-muted opacity-0 transition-[opacity,color,background-color] group-hover/answer:opacity-100 hover:bg-raised hover:text-text focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+    >
+      {copied ? (
+        <Check aria-hidden className="size-3.5 text-local" />
+      ) : (
+        <Copy aria-hidden className="size-3.5" />
+      )}
+    </button>
+  );
+}
+
+const STARTERS: { label: string; prompt: string; icon: LucideIcon }[] = [
+  { label: "Email", prompt: "Check my recent emails", icon: Mail },
+  { label: "Calendar", prompt: "What's on my calendar today?", icon: Calendar },
+  { label: "Finance", prompt: "How's my spending this week?", icon: Wallet },
+  { label: "Tasks", prompt: "What tasks are open?", icon: CheckSquare },
+];
+
+/** One-tap first questions for an empty chat. They are sent like any typed message. */
+export function StarterPrompts({ onPick }: { onPick: (prompt: string) => void }) {
+  return (
+    <ul aria-label="Suggestions" className="grid w-full grid-cols-1 gap-2 text-left sm:grid-cols-2">
+      {STARTERS.map(({ label, prompt, icon: Icon }) => (
+        <li key={prompt}>
+          <button
+            type="button"
+            onClick={() => onPick(prompt)}
+            className="hairline-top flex w-full flex-col gap-1 rounded-xl border border-line bg-panel px-3.5 py-3 text-left transition-colors hover:border-line-strong hover:bg-raised"
+          >
+            <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
+              <Icon aria-hidden className="size-3.5" />
+              {label}
+            </span>
+            <span className="text-text">{prompt}</span>
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -985,43 +1163,62 @@ function Composer({
   }
   return (
     <form
-      className="mx-auto w-full max-w-3xl px-4 pb-4"
+      className="mx-auto w-full max-w-3xl px-4 pt-1 pb-4"
       onSubmit={(event) => {
         event.preventDefault();
         onSubmit();
       }}
     >
-      <div className="rounded-2xl border border-line bg-panel p-2 focus-within:border-muted">
+      <div className="rounded-2xl border border-line bg-panel shadow-lg transition-colors focus-within:border-text/30">
         <textarea
           aria-label="Message"
-          placeholder="Write a message"
+          placeholder="Ask anything…"
           rows={2}
-          className="field-sizing-content max-h-48 w-full resize-none bg-transparent px-2 py-1.5 text-[0.9375rem] outline-none placeholder:text-muted"
+          className="field-sizing-content max-h-48 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[0.9375rem] leading-[1.6] outline-none placeholder:text-muted"
           value={draft}
           onChange={(event) => onDraft(event.target.value)}
           onKeyDown={onKeyDown}
         />
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-0.5 px-2 pb-2">
           {children}
-          {onStop ? (
-            <Button key="stop" aria-label="Stop" className="ml-auto" onClick={onStop}>
-              <Square aria-hidden className="size-4" />
-            </Button>
-          ) : (
-            <Button
-              key="send"
-              type="submit"
-              look="primary"
-              aria-label="Send"
-              className="ml-auto"
-              disabled={waiting || !draft.trim()}
-            >
-              <ArrowUp aria-hidden className="size-4" />
-            </Button>
-          )}
+          <SendButton onStop={onStop} disabled={waiting || !draft.trim()} />
         </div>
       </div>
     </form>
+  );
+}
+
+/** The round `↑` send button, or `■` stop while an answer streams. */
+export function SendButton({
+  onStop,
+  disabled,
+  small = false,
+}: {
+  onStop?: () => void;
+  disabled: boolean;
+  small?: boolean;
+}) {
+  const size = small ? "size-7" : "size-8";
+  return onStop ? (
+    <button
+      key="stop"
+      type="button"
+      aria-label="Stop"
+      onClick={onStop}
+      className={`ml-auto inline-flex ${size} shrink-0 items-center justify-center rounded-full border border-line-strong bg-raised text-text transition-colors hover:bg-panel`}
+    >
+      <Square aria-hidden className="size-3 fill-current" />
+    </button>
+  ) : (
+    <button
+      key="send"
+      type="submit"
+      aria-label="Send"
+      disabled={disabled}
+      className={`ml-auto inline-flex ${size} shrink-0 items-center justify-center rounded-full bg-text text-bg shadow-xs transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-25`}
+    >
+      <ArrowUp aria-hidden className={small ? "size-3.5" : "size-4"} strokeWidth={2.5} />
+    </button>
   );
 }
 
@@ -1065,15 +1262,16 @@ function MemoButton({ busy, onFile }: { busy: boolean; onFile: (file: File) => v
           if (file) onFile(file);
         }}
       />
-      <Button
-        look="ghost"
+      <button
+        type="button"
         aria-label="Transcribe a voice memo (WAV)"
         title="Transcribe a voice memo (WAV, up to 2 MiB) on this machine"
         disabled={busy}
         onClick={() => input.current?.click()}
+        className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-50"
       >
         <Mic aria-hidden className="size-4" />
-      </Button>
+      </button>
     </>
   );
 }
