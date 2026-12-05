@@ -340,7 +340,13 @@ export class EncryptedOfflineOutbox {
     if (memo.audio.byteLength === 0 || memo.audio.byteLength > MAX_AUDIO_MEMO_BYTES) {
       throw new OutboxError("invalid_memo", "a voice memo is 1 byte to 2 MiB");
     }
-    const digest = await crypto.subtle.digest("SHA-256", memo.audio.slice());
+    const audioCopy = memo.audio.slice();
+    let digest: ArrayBuffer;
+    try {
+      digest = await crypto.subtle.digest("SHA-256", audioCopy);
+    } finally {
+      audioCopy.fill(0);
+    }
     const dedupKey = await sha256Hex(
       "voice_memo",
       Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join(""),

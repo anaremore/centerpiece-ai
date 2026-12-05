@@ -162,3 +162,21 @@ test("a resent record keeps its external id (daemon deduplicates it)", async () 
   const d = await normalizeHealthConnect([hc], NOW);
   assert.equal(c.items[0]!.external_id, d.items[0]!.external_id);
 });
+
+test("long native ids with metric suffixes stay within 128-byte external_id limit", async () => {
+  const longId = "a".repeat(117);
+  const hk: HealthKitSample = {
+    type: "workout",
+    uuid: longId,
+    startDate: NOW - 2 * H,
+    endDate: NOW - H,
+    totalEnergyBurned: 320,
+    totalDistance: 5000,
+  };
+  const { items } = await normalizeHealthKit([hk], NOW);
+  assert.equal(items.length, 3);
+  for (const item of items) {
+    assert.ok(item.external_id.length <= 128, `overflow: ${item.external_id.length}`);
+  }
+  assert.deepEqual(validateCompanionBatch({ items }, NOW), []);
+});

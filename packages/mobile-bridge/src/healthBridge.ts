@@ -162,8 +162,7 @@ class Normalizer {
         this.drop("out_of_range");
         continue;
       }
-      const base = await makeExternalId(this.#prefix, metric.idType, nativeId);
-      const external_id = metric.idSuffix ? `${base}:${metric.idSuffix}` : base;
+      const external_id = await makeExternalId(this.#prefix, metric.idType, nativeId, metric.idSuffix);
       this.items.push({
         kind: "health_metric",
         external_id,

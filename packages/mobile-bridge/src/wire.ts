@@ -195,10 +195,16 @@ export async function sha256Hex(...parts: string[]): Promise<string> {
  * already made of allowed characters, or the whole would be too long, the id part is the first
  * 32 hex digits of its SHA-256, so the same record always gets the same id.
  */
-export async function makeExternalId(prefix: string, type: string, nativeId: string): Promise<string> {
-  const direct = `${prefix}:${type}:${nativeId}`;
+export async function makeExternalId(
+  prefix: string,
+  type: string,
+  nativeId: string,
+  suffix?: string,
+): Promise<string> {
+  const tail = suffix ? `:${suffix}` : "";
+  const direct = `${prefix}:${type}:${nativeId}${tail}`;
   if (nativeId.length > 0 && isValidExternalId(direct)) return direct;
-  const hashed = `${prefix}:${type}:${(await sha256Hex(prefix, type, nativeId)).slice(0, 32)}`;
+  const hashed = `${prefix}:${type}:${(await sha256Hex(prefix, type, nativeId)).slice(0, 32)}${tail}`;
   if (!isValidExternalId(hashed)) throw new Error("external id prefix or type is not wire-safe");
   return hashed;
 }

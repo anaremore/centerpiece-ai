@@ -150,7 +150,7 @@ function inPackageSet(set: ReadonlySet<string>, pkg: string): boolean {
 }
 
 /** Zero-width and bidi formatting characters used to split words past a filter. */
-const INVISIBLE = /[­͏؜ᅟᅠ឴឵᠋-᠏​-‏‪-‮⁠-⁯ㅤ︀-️﻿ﾠ]/gu;
+const INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]/gu;
 
 /** Phrases that mark a one-time code, 2FA prompt or "don't share" warning. */
 const OTP_PHRASES: readonly RegExp[] = [
