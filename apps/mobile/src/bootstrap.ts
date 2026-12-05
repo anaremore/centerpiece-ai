@@ -8,6 +8,10 @@
  * 2. The `EncryptedOfflineOutbox` is created and subscribed to privacy events: forget-recent wipes
  *    `windowMs` of queued entries (`wipeRecent`), unpairing wipes everything (`wipeAll`) and clears
  *    the device key.
+ *    With `persistentStorage`, the outbox key comes from the Keychain/Keystore (`outboxKey.ts`),
+ *    queued entries live in that storage (sealed), and the health watermarks and forget cutoff are
+ *    sealed beside them, so all of it survives an app restart. Unpairing deletes the records and the
+ *    outbox key (cryptographic erasure of anything a failed delete leaves behind).
  * 3. The web app starts.
  *
  * Two lanes stay apart: **background sync** (`syncInBackground`: health, shares, notifications →
@@ -32,12 +36,16 @@ import {
   type AudioUploader,
   VoiceMemoBridge,
   type DrainResult,
+  EncryptedHealthStateStore,
   generateOutboxKey,
+  type KeyValueFileStorage,
   mapNotification,
+  PersistentOutboxStorage,
   mapShare,
   splitIntoBatches,
 } from "../../../packages/mobile-bridge/src/index.ts";
 import type { AppLifecycle } from "./biometricGate.ts";
+import { deleteOutboxKey, loadOrCreateOutboxKey } from "./outboxKey.ts";
 import { type CapacitorBridge, type MobileRuntime, installMobileRuntime } from "./runtime.ts";
 
 /** Names the ingest shims register under. Generic: no brand in plugin names. */
@@ -113,11 +121,18 @@ export interface MobileCompanionOptions {
   /** Imports and starts the web app. Called once the key store is registered. */
   startWebApp: () => void | Promise<void>;
   /**
-   * Where sealed outbox entries live. Default: memory (entries are lost when the process dies;
-   * nothing unencrypted is ever written either way).
+   * Durable storage on the phone (files, IndexedDB, SQLite). When given, the outbox and the health
+   * sync state persist in it, sealed under the Keychain/Keystore outbox key (`loadOrCreateOutboxKey`).
+   * Without it, everything is in memory and lost when the process dies (unit tests, no native shell).
+   * Nothing unencrypted is written either way.
    */
+  persistentStorage?: KeyValueFileStorage;
+  /** Where sealed outbox entries live without `persistentStorage`. Default: memory. */
   outboxStorage?: OutboxStorage;
-  /** A non-extractable AES-GCM-256 key. Default: a fresh key per process (`generateOutboxKey`). */
+  /**
+   * A non-extractable AES-GCM-256 key. Default: with `persistentStorage`, the Keychain/Keystore
+   * outbox key; without it, a fresh key per process (`generateOutboxKey`).
+   */
   outboxKey?: () => Promise<CryptoKey>;
   /** Packages whose notifications may be ingested. Default: none. */
   notificationAllowlist?: readonly string[];
@@ -216,15 +231,47 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
   const native = runtime.gate !== null;
 
   // 2. Outbox. Without a usable key nothing is queued, but the app still opens.
+  const files = options.persistentStorage ?? null;
   let outbox: EncryptedOfflineOutbox | null = null;
+  let healthState: EncryptedHealthStateStore | null = null;
+  let tracker = new HealthDeltaTracker();
+  /**
+   * The latest forget-recent time: health records dated at or before it are never sent again, so a
+   * delta re-read (overlap window, late samples) cannot bring back what the daemon just deleted.
+   */
+  let forgetUntilMs = Number.NEGATIVE_INFINITY;
   if (native) {
     try {
-      const key = await (options.outboxKey ?? generateOutboxKey)();
-      outbox = new EncryptedOfflineOutbox({ storage: options.outboxStorage ?? new InMemoryOutboxStorage(), key });
+      let key: CryptoKey;
+      let created = false;
+      if (options.outboxKey) key = await options.outboxKey();
+      else if (files) ({ key, created } = await loadOrCreateOutboxKey(runtime.secureStorage));
+      else key = await generateOutboxKey();
+      // A new key cannot open anything already on disk: it is from a deleted key, so it goes.
+      if (files && created) await files.clear();
+      const storage = files ? new PersistentOutboxStorage(files) : (options.outboxStorage ?? new InMemoryOutboxStorage());
+      outbox = new EncryptedOfflineOutbox({ storage, key });
       await outbox.load(now());
+      if (files) {
+        healthState = new EncryptedHealthStateStore({ storage: files, key });
+        // An existing key with no state beside it means the state was removed: fail closed.
+        const loaded = await healthState.load({ now: now(), expectExisting: !created });
+        tracker = loaded.tracker;
+        forgetUntilMs = loaded.forgetUntilMs;
+        // Written at once, so from here on a missing state is always noticed.
+        if (loaded.status !== "loaded") await healthState.save({ watermarks: tracker.toJSON(), forgetUntilMs });
+      }
     } catch {
       outbox = null;
+      healthState = null;
+      tracker = new HealthDeltaTracker();
+      forgetUntilMs = Number.NEGATIVE_INFINITY;
     }
+  }
+
+  /** Seals the current watermarks and cutoff to disk (no-op in memory mode). */
+  async function persistHealthState(): Promise<void> {
+    if (healthState) await healthState.save({ watermarks: tracker.toJSON(), forgetUntilMs });
   }
 
   const bridge = options.bridge;
@@ -240,15 +287,9 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
     : null;
 
   let allowlist = new Set<string>(checkAllowlist(options.notificationAllowlist ?? []));
-  let tracker = new HealthDeltaTracker();
   let syncing: Promise<BackgroundSyncResult> | null = null;
   /** Bumped by every wipe, so ingest that began before it queues nothing. */
   let epoch = 0;
-  /**
-   * The latest forget-recent time: health records dated at or before it are never sent again, so a
-   * delta re-read (overlap window, late samples) cannot bring back what the daemon just deleted.
-   */
-  let forgetUntilMs = Number.NEGATIVE_INFINITY;
   let disposed = false;
 
   const voiceMemos = outbox && options.voice ? new VoiceMemoBridge({ outbox, ...options.voice }) : null;
@@ -285,7 +326,10 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       }
       const plan = await tracker.planHealthKit(samples, now());
       const queued = await enqueue(notForgotten(plan.batches.flatMap((b) => b.items)), startEpoch);
-      if (startEpoch === epoch) tracker.commit(plan);
+      if (startEpoch === epoch) {
+        tracker.commit(plan);
+        await persistHealthState();
+      }
       return queued;
     }
     if (healthConnect && (await healthConnect.isAvailable())?.available === true) {
@@ -298,7 +342,10 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       }
       const plan = await tracker.planHealthConnect(records, now());
       const queued = await enqueue(notForgotten(plan.batches.flatMap((b) => b.items)), startEpoch);
-      if (startEpoch === epoch) tracker.commit(plan);
+      if (startEpoch === epoch) {
+        tracker.commit(plan);
+        await persistHealthState();
+      }
       return queued;
     }
     return 0;
@@ -376,6 +423,8 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
     epoch++;
     forgetUntilMs = Math.max(forgetUntilMs, now());
     const ok = await settle([
+      // The cutoff first: it must hold after a restart even if the app dies mid-wipe.
+      persistHealthState,
       async () => {
         if (outbox) await outbox.wipeRecent(windowMs, now());
       },
@@ -417,6 +466,16 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       },
       async () => {
         if (runtime.keyStore) await runtime.keyStore.clear();
+      },
+      // Persisted state: the health record, then every record left, then the key that sealed them.
+      async () => {
+        if (healthState) await healthState.wipe();
+      },
+      async () => {
+        if (files) await files.clear();
+      },
+      async () => {
+        if (files && runtime.secureStorage) await deleteOutboxKey(runtime.secureStorage);
       },
     ]);
     if (!ok) throw new CompanionError("wipe_failed");

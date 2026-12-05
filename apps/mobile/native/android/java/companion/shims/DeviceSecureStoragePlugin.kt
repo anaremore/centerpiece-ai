@@ -49,8 +49,11 @@ class DeviceSecureStoragePlugin : Plugin() {
         private const val MAX_VALUE_BYTES = 4096
         private const val REQUIRED_ACCESSIBILITY = "after_first_unlock_this_device_only"
 
-        /** `DEFAULT_KEY` in nativeKeyStore.ts. Nothing else may be read or written. */
-        private val ALLOWED_KEYS = setOf("device_pairing.v1")
+        /**
+         * `DEFAULT_KEY` in nativeKeyStore.ts and `OUTBOX_KEY_NAME` in outboxKey.ts. Nothing else may
+         * be read or written; both are sealed alike, each under its own AAD `<packageName>:<key>`.
+         */
+        private val ALLOWED_KEYS = setOf("device_pairing.v1", "mobile_outbox_key.v1")
     }
 
     private val lock = Any()

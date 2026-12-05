@@ -12,6 +12,7 @@ functions; everything they emit matches `crates/core-api/src/companion.rs` (`POS
 | `healthBridge.ts` | HealthKit and Health Connect records → `health_metric` items (`hk:<type>:<id>` / `hc:<type>:<id>`), range filtering, per-source delta watermarks. |
 | `shareBridge.ts` | Share Sheet / `ACTION_SEND` → `share` or `note`; `http`/`https` only. |
 | `notificationBridge.ts` | `NotificationListenerService` → `notification`; default-deny allowlist, password-manager/authenticator, category, secret and OTP/2FA filters. |
+| `durableState.ts` | `KeyValueFileStorage` (bytes under names; `InMemoryKeyValueFileStorage` for tests), `PersistentOutboxStorage` (outbox entries survive restarts, unparseable records deleted), `EncryptedHealthStateStore` (health watermarks + forget cutoff sealed under the outbox key, AAD `mobile-state/v1:health`, fails closed). |
 | `voiceMemoBridge.ts` | Action Button / lock-screen memos: validated (`audio/ogg`/`audio/opus`/`audio/wav`, ≤ 2 MiB, container magic), uploaded or sealed into the outbox. |
 
 ## Notes for the native shell

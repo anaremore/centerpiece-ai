@@ -57,7 +57,7 @@ describe("installMobileRuntime", () => {
 
   it("does nothing outside a native shell", () => {
     const { runtime, registered } = install({ [PLUGIN_NAMES.secureStorage]: storage }, false);
-    assert.deepEqual(runtime, { keyStore: null, gate: null, qrScanner: null });
+    assert.deepEqual(runtime, { keyStore: null, secureStorage: null, gate: null, qrScanner: null });
     assert.deepEqual(registered, []);
   });
 

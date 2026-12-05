@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { DeviceKeyStore } from "../../web/src/relay/keyStore.ts";
-import type {
-  AndroidNotification,
-  HealthKitSample,
-  OutboxDelivery,
-  SendOutcome,
-  SharedContent,
+import {
+  type AndroidNotification,
+  HEALTH_STATE_NAME,
+  type HealthKitSample,
+  InMemoryKeyValueFileStorage,
+  type OutboxDelivery,
+  type SendOutcome,
+  type SharedContent,
 } from "../../../packages/mobile-bridge/src/index.ts";
 import type { AppLifecycle, NativeBiometricPlugin } from "./biometricGate.ts";
 import {
@@ -15,6 +17,7 @@ import {
   type PrivacyEvent,
   startMobileCompanion,
 } from "./bootstrap.ts";
+import { OUTBOX_KEY_NAME } from "./outboxKey.ts";
 import { PLUGIN_NAMES } from "./runtime.ts";
 
 const T0 = Date.parse("2026-12-01T12:00:00Z");
@@ -493,5 +496,225 @@ describe("startMobileCompanion: unpair steps are isolated (N1)", () => {
     };
     await assert.rejects(companion.unpair(), { code: "wipe_failed" });
     assert.ok(f.log.includes("notifications.clear"));
+  });
+});
+
+describe("startMobileCompanion: persistent outbox and health state (#16c)", () => {
+  const MARKER = "https://example.org/secret-path-5be1";
+
+  /** Starts the companion over a "disk" that outlives it; `restart` disposes and starts a new one. */
+  async function persistent(clock = new Clock()) {
+    const f = fakes(clock);
+    const files = new InMemoryKeyValueFileStorage();
+    const first = await start(f, { persistentStorage: files });
+    let current = first;
+    return {
+      f,
+      files,
+      clock,
+      get companion() {
+        return current.companion;
+      },
+      get events() {
+        return current.events;
+      },
+      async restart() {
+        current.companion.dispose();
+        current = await start(f, { persistentStorage: files });
+        return current.companion;
+      },
+    };
+  }
+
+  const stepsSample = (uuid: string, end: number): HealthKitSample => ({
+    type: "steps",
+    uuid,
+    startDate: end - 5 * MINUTE,
+    endDate: end,
+    count: 300,
+  });
+
+  const sentIds = (sent: OutboxDelivery[]) =>
+    sent.flatMap((d) => (d.payload.kind === "companion_ingest" ? d.payload.batch.items.map((i) => i.external_id) : []));
+
+  it("keeps the outbox key in secure storage, non-extractable, and reuses it after a restart", async () => {
+    const p = await persistent();
+    const stored = p.f.storage.values.get(OUTBOX_KEY_NAME);
+    assert.match(stored ?? "", /^k1\./);
+    p.f.shares.push(shareAt("https://example.org/a", T0));
+    await p.companion.syncInBackground(failing);
+    await p.restart();
+    assert.equal(p.f.storage.values.get(OUTBOX_KEY_NAME), stored, "the same key, not a new one");
+    assert.equal((await p.companion.outbox!.pending()).length, 1, "nothing was wiped as stale");
+  });
+
+  it("queued batches survive a restart and drain afterwards", async () => {
+    const p = await persistent();
+    p.f.shares.push(shareAt(MARKER, T0));
+    const offline = await p.companion.syncInBackground(failing);
+    assert.equal(offline.queued, 1);
+    assert.equal(offline.drain?.remaining, 1);
+
+    const after = await p.restart();
+    assert.equal((await after.outbox!.pending()).length, 1);
+    const { sent, send } = collecting();
+    const result = await after.syncInBackground(send);
+    assert.equal(result.drain?.sent, 1);
+    assert.equal(sent.length, 1);
+    const item = sent[0]!.payload.kind === "companion_ingest" ? sent[0]!.payload.batch.items[0] : undefined;
+    assert.ok(item && "url" in item && item.url === MARKER);
+  });
+
+  it("writes nothing readable: no shared URL on disk", async () => {
+    const p = await persistent();
+    p.f.shares.push(shareAt(MARKER, T0));
+    p.f.samples.push(stepsSample("DISK", T0 - 10 * MINUTE));
+    await p.companion.syncInBackground(failing);
+    const disk = p.files.snapshot();
+    assert.ok(disk.size >= 2);
+    for (const [name, bytes] of disk) {
+      for (const needle of [MARKER, "DISK", "healthkit:steps"]) {
+        assert.ok(!Buffer.from(bytes).includes(Buffer.from(needle)), `${name} holds ${needle}`);
+      }
+    }
+  });
+
+  it("health watermarks survive a restart: the next sync asks only for what is new", async () => {
+    const p = await persistent();
+    p.f.samples.push(stepsSample("W1", T0 - 30 * MINUTE));
+    await p.companion.syncInBackground(collecting().send);
+    await p.restart();
+    p.f.healthKit.queried.length = 0;
+    await p.companion.syncInBackground(collecting().send);
+    const steps = p.f.healthKit.queried.find((q) => q.type === "steps")!;
+    assert.ok(steps.since > 0, "steps resume from their persisted watermark, not from zero");
+  });
+
+  it("the forget cutoff survives a restart: forgotten samples are never sent again", async () => {
+    const clock = new Clock();
+    const p = await persistent(clock);
+    p.f.samples.push(stepsSample("IN-WINDOW", T0 - 5 * MINUTE));
+    const first = collecting();
+    await p.companion.syncInBackground(first.send);
+    assert.equal(first.sent.length, 1);
+
+    p.events.emit({ type: "forget_recent", windowMs: 15 * MINUTE });
+    await p.companion.wipesSettled();
+
+    // The OS kills the app; it comes back later and the shim re-reads its overlap window.
+    clock.t += 10 * MINUTE;
+    await p.restart();
+    p.f.samples.push(stepsSample("AFTER", T0 + 8 * MINUTE));
+    const second = collecting();
+    await p.companion.syncInBackground(second.send);
+    const ids = sentIds(second.sent);
+    assert.equal(ids.length, 1);
+    assert.ok(ids[0]!.includes("AFTER"), "the forgotten sample stays forgotten after a restart");
+  });
+
+  it("unpair erases the persisted entries, the health state and the outbox key", async () => {
+    const p = await persistent();
+    p.f.storage.values.set("device_pairing.v1", "x");
+    p.f.shares.push(shareAt(MARKER, T0));
+    p.f.samples.push(stepsSample("U1", T0 - 10 * MINUTE));
+    await p.companion.syncInBackground(failing);
+    assert.ok((await p.files.list("")).length >= 2);
+
+    p.events.emit({ type: "unpair" });
+    await p.companion.wipesSettled();
+    assert.deepEqual(await p.files.list(""), [], "nothing left on disk");
+    assert.equal(p.f.storage.values.has(OUTBOX_KEY_NAME), false, "the outbox key is gone");
+    assert.equal(p.f.storage.values.size, 0);
+
+    // A restart starts from scratch with a new key.
+    p.f.healthKit.queried.length = 0;
+    const after = await p.restart();
+    assert.equal((await after.outbox!.pending()).length, 0);
+    await after.syncInBackground(failing);
+    assert.ok(p.f.healthKit.queried.every((q) => q.since === 0));
+  });
+
+  it("ciphertext left behind by a deleted key is cleared at start, never opened", async () => {
+    const p = await persistent();
+    p.f.shares.push(shareAt(MARKER, T0));
+    await p.companion.syncInBackground(failing);
+    // The key is gone (a failed unpair step, a restore) but its records are not.
+    p.f.storage.values.delete(OUTBOX_KEY_NAME);
+    const after = await p.restart();
+    assert.equal((await after.outbox!.pending()).length, 0);
+    const { sent, send } = collecting();
+    await after.syncInBackground(send);
+    assert.equal(sent.length, 0);
+  });
+
+  for (const [name, damage] of [
+    ["tampered", async (files: InMemoryKeyValueFileStorage) => {
+      const bytes = (await files.get(HEALTH_STATE_NAME))!;
+      bytes[bytes.length - 3]! ^= 0x10;
+      await files.set(HEALTH_STATE_NAME, bytes);
+    }],
+    ["deleted", async (files: InMemoryKeyValueFileStorage) => files.delete(HEALTH_STATE_NAME)],
+  ] as const) {
+    it(`${name} health state fails closed: the app opens and nothing dated before the restart is re-sent`, async () => {
+      const clock = new Clock();
+      const p = await persistent(clock);
+      p.f.samples.push(stepsSample("OLD", T0 - 5 * MINUTE));
+      await p.companion.syncInBackground(collecting().send);
+      await damage(p.files);
+
+      clock.t += 10 * MINUTE;
+      const after = await p.restart();
+      assert.ok(after.outbox, "the outbox still works");
+      p.f.samples.push(stepsSample("NEW", clock.t + MINUTE));
+      clock.t += 2 * MINUTE;
+      const { sent, send } = collecting();
+      await after.syncInBackground(send);
+      const ids = sentIds(sent);
+      assert.equal(ids.length, 1);
+      assert.ok(ids[0]!.includes("NEW"));
+    });
+  }
+
+  it("without secure storage there is no persistent outbox and no per-process fallback", async () => {
+    const f = fakes(new Clock());
+    f.storage.isAvailable = async () => ({ available: false });
+    const files = new InMemoryKeyValueFileStorage();
+    const { companion } = await start(f, { persistentStorage: files });
+    assert.ok(f.log.includes("startWebApp"));
+    assert.equal(companion.outbox, null);
+    f.shares.push(shareAt(MARKER, T0));
+    assert.equal((await companion.syncInBackground(failing)).queued, 0);
+    assert.deepEqual(await files.list(""), []);
+  });
+
+  it("unpair erases the disk and the key even when the key could not be loaded at start", async () => {
+    const p = await persistent();
+    p.f.shares.push(shareAt(MARKER, T0));
+    p.f.samples.push(stepsSample("K1", T0 - 10 * MINUTE));
+    await p.companion.syncInBackground(failing);
+    // Next start: the Keychain read fails (e.g. before first unlock), so there is no outbox.
+    const get = p.f.storage.get;
+    p.f.storage.get = async () => {
+      throw new Error("errSecInteractionNotAllowed");
+    };
+    const after = await p.restart();
+    assert.equal(after.outbox, null);
+    assert.ok((await p.files.list("")).length >= 2, "nothing was touched while the key was unreadable");
+    p.f.storage.get = get;
+
+    await after.unpair();
+    assert.deepEqual(await p.files.list(""), []);
+    assert.equal(p.f.storage.values.has(OUTBOX_KEY_NAME), false);
+  });
+
+  it("reports an unpair whose key deletion failed", async () => {
+    const p = await persistent();
+    const remove = p.f.storage.remove;
+    p.f.storage.remove = async (options: { key: string }) => {
+      if (options.key === OUTBOX_KEY_NAME) throw new Error("keystore down");
+      return remove(options);
+    };
+    await assert.rejects(p.companion.unpair(), { code: "wipe_failed" });
+    assert.deepEqual(await p.files.list(""), [], "the records are still deleted");
   });
 });
