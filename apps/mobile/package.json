@@ -1,0 +1,17 @@
+{
+  "name": "mobile",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "sync-brand": "node ../../scripts/sync-brand.mjs",
+    "typecheck": "node ../../scripts/sync-brand.mjs && tsc --noEmit",
+    "test": "node ../../scripts/sync-brand.mjs && node --test --test-timeout=10000 src/*.test.ts",
+    "cap:sync": "node ../../scripts/sync-brand.mjs && cap sync"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.6.2",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

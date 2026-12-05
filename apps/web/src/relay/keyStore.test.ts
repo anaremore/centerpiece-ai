@@ -6,7 +6,9 @@ import {
   KeyStoreError,
   type KeyValueBackend,
   type StoredPairing,
+  UnavailableKeyStore,
   WebCryptoIndexedDbKeyStore,
+  chooseDeviceKeyStore,
 } from "./keyStore.ts";
 
 /** IndexedDB stand-in: values are kept as stored, like structured clone keeps a `CryptoKey`. */
@@ -167,5 +169,35 @@ describe("InMemoryKeyStore", () => {
     assert.deepEqual(await store.load(), pairing());
     await store.clear();
     assert.equal(await store.load(), null);
+  });
+});
+
+describe("chooseDeviceKeyStore", () => {
+  beforeEach(forbidWebStorage);
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>).localStorage;
+    delete (globalThis as Record<string, unknown>).sessionStorage;
+  });
+
+  const noBrowserStore = () => {
+    throw new Error("the browser store must not be used");
+  };
+
+  it("uses the store a native shell registered", () => {
+    const native = new InMemoryKeyStore();
+    assert.equal(chooseDeviceKeyStore({ registered: native, nativeShell: true, browser: noBrowserStore }), native);
+  });
+
+  it("fails closed in a native shell without a registered store, never falling back to the browser", async () => {
+    const store = chooseDeviceKeyStore({ registered: null, nativeShell: true, browser: noBrowserStore });
+    assert.ok(store instanceof UnavailableKeyStore);
+    for (const attempt of [() => store.load(), () => store.save(pairing()), () => store.clear()]) {
+      await assert.rejects(attempt, (error: unknown) => error instanceof KeyStoreError && error.code === "unavailable");
+    }
+  });
+
+  it("uses the browser store in a browser", () => {
+    const browser = new InMemoryKeyStore();
+    assert.equal(chooseDeviceKeyStore({ registered: null, nativeShell: false, browser: () => browser }), browser);
   });
 });

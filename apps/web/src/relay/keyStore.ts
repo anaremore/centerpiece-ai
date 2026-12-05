@@ -245,3 +245,32 @@ export class WebCryptoIndexedDbKeyStore implements DeviceKeyStore {
     await this.#backend.delete(WRAPPING_KEY);
   }
 }
+
+/** Every call fails with `unavailable`. What a native shell gets when it has no secure store. */
+export class UnavailableKeyStore implements DeviceKeyStore {
+  async load(): Promise<StoredPairing | null> {
+    throw new KeyStoreError("unavailable");
+  }
+
+  async save(_pairing: StoredPairing): Promise<void> {
+    throw new KeyStoreError("unavailable");
+  }
+
+  async clear(): Promise<void> {
+    throw new KeyStoreError("unavailable");
+  }
+}
+
+/**
+ * Where the pairing lives: a registered native store first; in a native shell without one, nowhere
+ * (fail closed, never IndexedDB or web storage); otherwise the browser store.
+ */
+export function chooseDeviceKeyStore(options: {
+  registered: DeviceKeyStore | null;
+  nativeShell: boolean;
+  browser: () => DeviceKeyStore;
+}): DeviceKeyStore {
+  if (options.registered) return options.registered;
+  if (options.nativeShell) return new UnavailableKeyStore();
+  return options.browser();
+}

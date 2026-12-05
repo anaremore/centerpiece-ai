@@ -6,6 +6,7 @@
 
 import { useSyncExternalStore } from "react";
 import { openedForPairing } from "./fragment.ts";
+import { initialModeFor } from "./runtime.ts";
 
 export type RemoteMode =
   /** Served by the daemon on this machine (or inside the desktop app): the relay is never used. */
@@ -27,14 +28,10 @@ export interface RemoteState {
   epoch: number;
 }
 
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-
 function initialMode(): RemoteMode {
-  if (typeof window === "undefined") return "local";
-  if ("__TAURI_INTERNALS__" in window) return "local";
-  // The daemon only ever serves the app on loopback; any other origin is the remote web app.
-  if (LOOPBACK_HOSTS.has(window.location.hostname)) return "local";
-  return openedForPairing() ? "pair" : "checking";
+  // The daemon only ever serves the app on plaintext loopback; any other origin, the Capacitor
+  // shell's `https://localhost` and `capacitor://localhost` included, is a paired device.
+  return initialModeFor(typeof window === "undefined" ? undefined : window, openedForPairing());
 }
 
 let state: RemoteState = { mode: initialMode(), problem: null, epoch: 0 };
