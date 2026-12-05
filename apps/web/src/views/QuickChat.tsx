@@ -7,7 +7,6 @@ import {
   type ChatRequest,
   type Failover,
   desktop,
-  type Domain,
   type Message,
   type RouteTarget,
   streamChat,
@@ -31,8 +30,6 @@ import {
   Transcript,
   type Turn,
 } from "./Chat";
-
-const PERSONAL: Domain = "notes";
 
 type PttState = "idle" | "recording" | "transcribing";
 
@@ -198,9 +195,8 @@ export function QuickChat() {
     const request: ChatRequest = {
       thread_id: thread?.id ?? "",
       message: text,
-      domains: [PERSONAL],
       target: thread?.locked_local ? "force_local" : target,
-      use_memory: false,
+      use_memory: true,
       local_model: localModel || undefined,
       // Quick lookups: the daemon answers fast unless the words ask for more.
       effort: "auto",

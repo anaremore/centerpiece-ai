@@ -9,23 +9,17 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ### Issue #15c — Native iOS Swift & Android Kotlin Capacitor Plugin Shims + Mobile Entry Point (`apps/mobile`)
 - **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#16a`)
+- **Status:** `in-review` (Gemini 4 Neon & Claude 2 Opus High reviewing `4134d15`)
 - **Scope:**
   - Native iOS Swift Capacitor plugin shims (`DeviceSecureStoragePlugin` with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` & `kSecAttrSynchronizable = false`, `DeviceBiometricPlugin` `LAContext`, `PairingQrScannerPlugin` `AVFoundation`, `HealthKitBridgePlugin`, `ShareExtensionBridge`).
   - Native Android Kotlin Capacitor plugin shims (`DeviceSecureStoragePlugin` using direct Android Keystore AES-256-GCM + ciphertext `SharedPreferences` — avoiding deprecated `EncryptedSharedPreferences`, `DeviceBiometricPlugin` `BiometricPrompt`, `PairingQrScannerPlugin`, `HealthConnectBridgePlugin`, `NotificationIngestService`, `ShareIntentHandler`, plus `backup_rules.xml` / `data_extraction_rules.xml` excluding key/outbox storage).
   - `apps/mobile/src/bootstrap.ts` wiring `installMobileRuntime` + `packages/mobile-bridge` outbox/bridges + unit tests & `brand.toml`-driven setup docs.
 
-### Issue #16a — Customizable QuickChat Global Shortcut & `apps/web` Lazy Route Splitting (`apps/desktop-agent`, `apps/web`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#15c`)
-- **Scope:**
-  - Live-rebindable QuickChat global shortcut in `apps/desktop-agent` (persisted locally in `<config_dir>/desktop-agent.json`, hot-swapped via `tauri_plugin_global_shortcut` without restart, detects conflicts such as PowerToys Run claiming `Alt+Space`, exposes IPC `get_shortcut` / `set_shortcut`, plus a compact **"Press shortcut..."** recorder in `QuickChat.tsx` and tray tooltip update).
-  - Lazy-load heavy views (`Setup`, `Privacy`, `TasksMemory`, `Pulse`) in `apps/web/src/App.tsx` to drop main JS bundle well below `100 kB` gzipped for fast mobile/QuickChat cold starts and generous headroom under the `120 KiB` budget.
-
 ---
 
 ## Up Next
 
+- **Zero-Config Voice Auto-Detect & UI Copy Polish:** Auto-detect loopback STT/TTS servers (`speaches`, `whisper.cpp`, `Kokoro-FastAPI`) at daemon startup and remove any "edit `config.toml`" copy from UI error banners.
 - **Live Dogfooding & Native Mobile Build (`Xcode` / `Android Studio`):** Rebuild `centerpieced` + `desktop-agent` on Windows, test SimpleFIN balances / Google OAuth / Passkeys / custom QuickChat shortcut, and run `npx cap add ios && npx cap add android` with `#15c`'s native shims.
 
 ---
@@ -81,3 +75,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#14b** | `v0.3.10` | B | `c85bad6` | Thin `apps/web` controls: 1-click Google Photos Picker import in Setup, `localhost` Passkeys enroll/remove & lock-screen sign-in, 1-tap `Forget last 15m / 1h` (local + remote) & device rename/role editor in Privacy & Devices (`118.38 kB` gzip main JS, `149/149` Node tests) |
 | **#15b** | `v0.4` | B | `72ce183` | `packages/mobile-bridge`: AES-GCM-256 `EncryptedOfflineOutbox` (sealed TTL, `wipeRecent`/`wipeAll` with in-flight abort), HealthKit/Health Connect delta sync, `http`/`https`-only Share Sheet, default-deny OTP-filtered Android Notifications & voice memo bridge (`50/50` tests, Rust wire-parity checked) |
 | **#15a** | `v0.4` | A | `c30c88f` | `apps/mobile`: `brand.toml`-driven Capacitor shell (`loggingBehavior: "none"`, no cleartext/mixed content), fail-closed `CapacitorSecureKeyStore` (`AfterFirstUnlockThisDeviceOnly`, zero `localStorage`/IndexedDB fallback even on `capacitor:` without bridge), `BiometricGate`, QR scanner & `ADR-019` (`36/36` mobile + `163/163` web tests, `118.52 kB` gzip) |
+| **#16a** | `v0.4` | B | `3a228ad` | Live-rebindable QuickChat global shortcut (`desktop-agent.json`, register-before-unregister rollback, startup conflict badge, inline `ShortcutRecorder`, tray label update) + `apps/web` lazy route splitting dropping main JS from `118.52 kB` → **`94.36 kB` gzip** (`39/39` desktop + `168/168` web tests) |
