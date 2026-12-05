@@ -16,7 +16,9 @@ use core_router::{
     RouterConfig, RouterError, SelectedBackend, StreamChunk, ToolDefinition, MAX_LOCAL_TOOLS,
     MAX_SSE_LINE_BYTES, TRAILING_GUARDRAIL_INSTRUCTION,
 };
-use core_store::{AuditFilter, AuditStore, SqliteStore, StoreKey, StoreResult, ThreadStore};
+use core_store::{
+    AuditFilter, AuditStore, SqliteStore, StoreKey, StoreResult, ThreadArchiveFilter, ThreadStore,
+};
 use core_types::{
     ChatMessage, ChatRole, ChatThread, CloudConsentGrant, DomainPolicy, DomainTag, PrivacyPolicy,
     PrivacyPreset, TaintedContext, TrustTaint, APP_NAME, SLUG,
@@ -204,6 +206,7 @@ async fn create_clean_thread(store: &SqliteStore) -> Uuid {
             locked_local: false,
             created_at: now,
             updated_at: now,
+            archived_at: None,
         })
         .await
         .expect("create thread");
@@ -813,8 +816,28 @@ impl ThreadStore for DelayedFirstGetThreadStore {
         self.inner.get_thread(id).await
     }
 
-    async fn list_threads(&self, limit: usize) -> StoreResult<Vec<ChatThread>> {
-        self.inner.list_threads(limit).await
+    async fn list_threads_filtered(
+        &self,
+        limit: usize,
+        filter: ThreadArchiveFilter,
+    ) -> StoreResult<Vec<ChatThread>> {
+        self.inner.list_threads_filtered(limit, filter).await
+    }
+
+    async fn set_thread_archived(
+        &self,
+        id: Uuid,
+        archived_at: Option<DateTime<Utc>>,
+    ) -> StoreResult<Option<ChatThread>> {
+        self.inner.set_thread_archived(id, archived_at).await
+    }
+
+    async fn rename_thread(&self, id: Uuid, title: &str) -> StoreResult<Option<ChatThread>> {
+        self.inner.rename_thread(id, title).await
+    }
+
+    async fn delete_thread(&self, id: Uuid) -> StoreResult<bool> {
+        self.inner.delete_thread(id).await
     }
 
     async fn update_thread_taint(

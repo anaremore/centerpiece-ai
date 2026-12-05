@@ -6,6 +6,9 @@
 /** Asks a mounted chat to start a new clean conversation. */
 export const NEW_CHAT_EVENT = "cp:new-chat";
 
+/** Asks a mounted chat to archive the chat that is open, if any. */
+export const ARCHIVE_CHAT_EVENT = "cp:archive-chat";
+
 export interface PaletteItem {
   id: string;
   label: string;

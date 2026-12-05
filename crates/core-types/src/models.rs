@@ -129,6 +129,10 @@ pub struct ChatThread {
     pub locked_local: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// When the user archived the thread (Issue #21). `None` while it is active. Archiving only
+    /// hides it from the active list; it is reversible and deletes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<DateTime<Utc>>,
 }
 
 impl fmt::Debug for ChatThread {
@@ -141,6 +145,7 @@ impl fmt::Debug for ChatThread {
             .field("locked_local", &self.locked_local)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
+            .field("archived_at", &self.archived_at)
             .finish()
     }
 }
@@ -1021,6 +1026,7 @@ mod tests {
             locked_local: true,
             created_at: now,
             updated_at: now,
+            archived_at: None,
         };
         assert!(!format!("{thread:?}").contains(sentinel));
 

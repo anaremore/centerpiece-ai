@@ -362,6 +362,17 @@ CREATE TABLE IF NOT EXISTS passkeys (
 /// (`forget_since`, thread deletion) deletes its cards.
 const MIGRATION_V8: &str = "ALTER TABLE chat_messages ADD COLUMN cards_enc BLOB;";
 
+/// Version 9 (Issue #21): archived chat threads.
+///
+/// `chat_threads.archived_at` is the Unix time in milliseconds at which the user archived the
+/// thread, `NULL` while it is active (every thread from before). Archiving only hides a thread from
+/// the active list. Deleting one is a plain `DELETE`, which `ON DELETE CASCADE` carries to its
+/// `chat_messages` (and so to their `cards_enc`).
+const MIGRATION_V9: &str = r#"
+ALTER TABLE chat_threads ADD COLUMN archived_at INTEGER;
+CREATE INDEX IF NOT EXISTS idx_chat_threads_archived ON chat_threads(archived_at, updated_at DESC);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -446,6 +457,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![8_i64, &now],
+        )?;
+    }
+    let has_v9: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 9)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v9 {
+        tx.execute_batch(MIGRATION_V9)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![9_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -636,5 +659,56 @@ mod tests {
             .query_row("SELECT count(*) FROM schema_migrations WHERE version = 8", [], |r| r.get(0))
             .expect("v8");
         assert_eq!(v8, 1);
+    }
+
+    /// Issue #21: a version-8 database gains `chat_threads.archived_at` and its index once;
+    /// every existing thread stays active (`NULL`).
+    #[test]
+    fn version_8_database_is_upgraded_to_9_once_and_keeps_threads_active() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, '');
+             INSERT INTO chat_threads (id, title_enc, taint_domains_json, trust, created_at, updated_at)
+                VALUES ('t1', x'00', '[]', 'trusted_user', '', ''),
+                       ('t2', x'00', '[]', 'trusted_user', '', '');",
+        )
+        .expect("v8 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let archived: Vec<Option<i64>> = conn
+            .prepare("SELECT archived_at FROM chat_threads ORDER BY id")
+            .expect("prepare")
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(archived, [None, None]);
+        let index: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_chat_threads_archived')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("index");
+        assert!(index);
+        let v9: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migrations WHERE version = 9", [], |r| r.get(0))
+            .expect("v9");
+        assert_eq!(v9, 1);
     }
 }

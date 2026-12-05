@@ -410,6 +410,7 @@ impl Consolidator {
             locked_local: true,
             created_at: now,
             updated_at: now,
+            archived_at: None,
         };
         if triage.threads.create_thread(&thread).await.is_err() {
             return None;

@@ -1,5 +1,6 @@
 import {
   Activity,
+  Archive,
   Command as CommandIcon,
   ListTodo,
   LogOut,
@@ -18,7 +19,7 @@ import { api, type SetupStatus } from "./api";
 import { passkeysAvailable } from "./apiHardening";
 import { BrandContext, useDaemonBrand } from "./brand";
 import { type Command, CommandPalette } from "./components/CommandPalette";
-import { NEW_CHAT_EVENT } from "./components/commandPaletteModel";
+import { ARCHIVE_CHAT_EVENT, NEW_CHAT_EVENT } from "./components/commandPaletteModel";
 import { Button, ErrorNote } from "./components/ui";
 import { OPEN_SETUP_EVENT } from "./hooks";
 import { startRemote, useRemote } from "./relay/remote";
@@ -253,6 +254,18 @@ function Shell({ name }: { name: string }) {
         window.dispatchEvent(new Event(NEW_CHAT_EVENT));
       },
     },
+    // Only while a chat is on screen: elsewhere there is no "current" chat to archive.
+    ...(view === "chat"
+      ? [
+          {
+            id: "archive-chat",
+            label: "Archive current chat",
+            keywords: ["hide", "tidy", "clean up", "conversation"],
+            icon: Archive,
+            run: () => window.dispatchEvent(new Event(ARCHIVE_CHAT_EVENT)),
+          },
+        ]
+      : []),
     // Setup changes connectors over loopback only.
     ...(isRemote
       ? []
