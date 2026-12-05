@@ -546,7 +546,12 @@ async fn save(
                 .map_err(ApiError::internal)?;
         }
         if let Some(cloud) = prepared.cloud {
-            state.router.set_cloud_dispatcher(cloud);
+            // Also restores the profiles' saved cooldowns and, if opted in, the paid fallback.
+            state
+                .router
+                .install_cloud_dispatcher(cloud)
+                .await
+                .map_err(ApiError::internal)?;
         }
         if let Some(audio) = prepared.audio {
             state.set_audio_service(audio);

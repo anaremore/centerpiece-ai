@@ -9,6 +9,7 @@ rust-version.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
 eventsource-stream = "0.2"

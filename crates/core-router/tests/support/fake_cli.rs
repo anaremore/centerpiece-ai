@@ -120,6 +120,16 @@ fn main() {
             }
             exit(1);
         }
+        "limit-echo" => {
+            // A limit message that quotes the prompt and a local path, with a reset time.
+            start(&provider);
+            let mut stderr = io::stderr();
+            stderr.write_all(&stdin).expect("write stderr");
+            stderr
+                .write_all(b"\nC:\\Users\\me\\.claude-work You've hit your usage limit. Try again in 3h 5m.\n")
+                .expect("write stderr");
+            exit(1);
+        }
         "not-signed-in" => {
             eprintln!("Please sign in first");
             exit(41);

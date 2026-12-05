@@ -19,7 +19,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use zeroize::Zeroizing;
 
 use super::command::{arguments, environment, ResolvedProgram, Scratch};
-use super::protocol::{classify_failure, CliEvent, OutputParser};
+use super::protocol::{classify_failure, limit_hint, CliEvent, OutputParser};
 use super::SubscriptionCliProvider;
 use crate::error::{RouterError, RouterResult};
 use crate::providers::{ProviderStream, StreamChunk, UsageMetrics, MAX_SSE_LINE_BYTES};
@@ -329,13 +329,16 @@ impl Turn {
                 };
                 // Bounded, because a leftover process may hold the pipe open.
                 let _ = timeout(STDERR_GRACE, drain_stderr(&mut stderr, &mut stderr_head)).await;
-                let (kind, hint) = classify_failure(&String::from_utf8_lossy(&stderr_head));
+                let stderr_text =
+                    Zeroizing::new(String::from_utf8_lossy(&stderr_head).into_owned());
+                let (kind, wording) = classify_failure(&stderr_text);
                 Err(RouterError::SubscriptionCliFailed {
                     kind,
                     message: format!(
-                        "{}: ended before completing its reply ({status}){hint}",
+                        "{}: ended before completing its reply ({status}){wording}",
                         provider.default_executable()
                     ),
+                    hint: limit_hint(kind, &stderr_text),
                 })
             }
         }

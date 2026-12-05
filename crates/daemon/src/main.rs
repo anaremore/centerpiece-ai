@@ -26,7 +26,7 @@ use core_audio::{AudioPipelineConfig, LocalHttpAsrEngine};
 use core_connectors::{IngestSink, WebhookIngestEngine};
 use core_router::{
     CloudDispatcher, FailoverCloudDispatcher, ModelRouter, SubscriptionCliCloudDispatcher,
-    SubscriptionCliConfig, SubscriptionCliProvider,
+    SubscriptionCliConfig, SubscriptionCliProvider, VaultCooldownStore,
 };
 use core_store::SqliteStore;
 use core_types::{env_var_name, BrandInfo, APP_NAME, DAEMON_NAME, TAGLINE};
@@ -201,6 +201,9 @@ fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
         }
     };
     println!("  cloud model {cloud}");
+    if config.daemon.allow_paid_api_fallback {
+        println!("              paid API fallback on, within monthly_cloud_budget_usd");
+    }
     println!(
         "  relay       {}",
         config.app.relay_url.as_deref().unwrap_or("none")
@@ -263,9 +266,8 @@ async fn open_app(args: &OpenArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     // `main` prints the error once; it never contains the link.
-    launch::open_browser(&url).with_context(|| {
-        format!("run `{DAEMON_NAME} open --print-url` to get a link instead")
-    })?;
+    launch::open_browser(&url)
+        .with_context(|| format!("run `{DAEMON_NAME} open --print-url` to get a link instead"))?;
     println!("Opened {APP_NAME} in the browser.");
     Ok(())
 }
@@ -300,7 +302,10 @@ async fn cloud_cli(choice: CloudCli) -> anyhow::Result<Option<Arc<dyn CloudDispa
     let (cli, version) = match choice {
         CloudCli::Off => return Ok(None),
         CloudCli::Vault(dispatcher) => {
-            info!(models = dispatcher.models().len(), "using the CLI profiles saved in the web app");
+            info!(
+                models = dispatcher.models().len(),
+                "using the CLI profiles saved in the web app"
+            );
             return Ok(Some(dispatcher));
         }
         CloudCli::Profiles(profiles) => {
@@ -366,7 +371,9 @@ async fn cloud_cli(choice: CloudCli) -> anyhow::Result<Option<Arc<dyn CloudDispa
         Ok(version) => info!(%kind, %version, "using a subscription CLI as cloud model"),
         Err(err) => warn!(%kind, error = %err, "the configured CLI does not answer"),
     }
-    Ok(Some(Arc::new(cli)))
+    // A single CLI is a failover of one: it gets cooldowns, their persistence and the paid
+    // fallback like several profiles do.
+    Ok(Some(Arc::new(FailoverCloudDispatcher::new(vec![cli])?)))
 }
 
 async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
@@ -387,7 +394,8 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     };
 
     let key = secrets::open_master_key(&config.master_key_file(), &config.database())?;
-    let store = Arc::new(SqliteStore::open(config.database(), key).context("cannot open database")?);
+    let store =
+        Arc::new(SqliteStore::open(config.database(), key).context("cannot open database")?);
 
     // ADR-014 layer 2: what the web app saved, under everything `config.toml` pins.
     let vault = core_api::load_vault_settings(&store)
@@ -441,17 +449,30 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         .await
         .context("cannot load the privacy policy")?;
     let cli = cloud_cli(std::mem::replace(&mut config.cloud_cli, CloudCli::Off)).await?;
-    if cli.is_some() {
-        config.router.cloud = None;
-    }
+    // With a CLI, the API-key provider is used only as the opt-in paid fallback (ADR-012).
+    let paid_api = if cli.is_some() {
+        config
+            .router
+            .cloud
+            .take()
+            .filter(|_| config.daemon.allow_paid_api_fallback)
+    } else {
+        None
+    };
     let mut router = ModelRouter::new(
         config.router.clone(),
         policy,
         Arc::clone(&store) as _,
         Arc::clone(&store) as _,
-    )?;
-    if let Some(cli) = cli {
-        router = router.with_cloud_dispatcher(cli);
+    )?
+    // Cooldowns survive a restart, encrypted in the vault (`cloud_cooldowns_v1`).
+    .with_cooldown_store(Arc::new(VaultCooldownStore::new(Arc::clone(&store))));
+    if let Some(paid_api) = paid_api {
+        info!(model = %paid_api.model, "paid API fallback enabled within the monthly budget");
+        router = router.with_paid_api_fallback(paid_api)?;
+    }
+    if cli.is_some() {
+        router.install_cloud_dispatcher(cli).await?;
     }
 
     let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
@@ -708,9 +729,9 @@ fn audio_service(
 fn init_logging() -> anyhow::Result<()> {
     let variable = env_var_name("LOG");
     let level: LevelFilter = match std::env::var(&variable) {
-        Ok(level) => level
-            .parse()
-            .with_context(|| format!("{variable} must be off, error, warn, info, debug or trace"))?,
+        Ok(level) => level.parse().with_context(|| {
+            format!("{variable} must be off, error, warn, info, debug or trace")
+        })?,
         Err(_) => LevelFilter::INFO,
     };
     tracing_subscriber::registry()
@@ -776,7 +797,13 @@ mod tests {
         for missing in [
             Error::from(ErrorKind::AddrNotAvailable),
             Error::from(ErrorKind::Unsupported),
-            Error::from_raw_os_error(if cfg!(windows) { 10047 } else if cfg!(target_os = "linux") { 97 } else { 47 }),
+            Error::from_raw_os_error(if cfg!(windows) {
+                10047
+            } else if cfg!(target_os = "linux") {
+                97
+            } else {
+                47
+            }),
         ] {
             assert!(ipv6_unavailable(&missing), "{missing}");
         }

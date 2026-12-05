@@ -15,6 +15,7 @@ use crate::config::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalProviderConfig, ResponseFormat,
 };
+use crate::cooldown::{retry_after_from_headers, CooldownHint, CooldownKind};
 use crate::error::{RouterError, RouterResult};
 use crate::prompt::PreparedRequest;
 
@@ -52,6 +53,9 @@ pub struct BackendSwitch {
     pub model: String,
     /// The configured profile label.
     pub profile: String,
+    /// For a pay-per-token fallback: the estimated cost of the turn, in millionths of a USD, so
+    /// that the audit trail (and so the monthly budget) counts it.
+    pub est_cost_micro_usd: Option<u64>,
 }
 
 /// A single event emitted by a streaming LLM provider.
@@ -326,7 +330,9 @@ pub async fn dispatch_cloud_openai(
     let base_url = validate_cloud_endpoint(&config.base_url)?;
     // The router has done this already; other callers of this public sink may not have.
     let _ = cleared.scrub_hard_pii();
-    let request = cleared.into_inner();
+    let mut request = cleared.into_inner();
+    // The configured model is authoritative: a failover turn was prepared for another backend.
+    request.model.clone_from(&config.model);
     let endpoint = openai_chat_completions_url(base_url.as_str());
     let body = build_openai_request_body(&request);
 
@@ -345,6 +351,9 @@ pub async fn dispatch_cloud_openai(
         })?;
 
     if !response.status().is_success() {
+        if let Some(limited) = rate_limited(&response) {
+            return Err(limited);
+        }
         let status = response.status();
         return Err(RouterError::Http(format!(
             "cloud OpenAI provider returned HTTP {status}"
@@ -364,7 +373,9 @@ pub async fn dispatch_cloud_anthropic(
     let base_url = validate_cloud_endpoint(&config.base_url)?;
     // The router has done this already; other callers of this public sink may not have.
     let _ = cleared.scrub_hard_pii();
-    let request = cleared.into_inner();
+    let mut request = cleared.into_inner();
+    // The configured model is authoritative: a failover turn was prepared for another backend.
+    request.model.clone_from(&config.model);
     let endpoint = anthropic_messages_url(base_url.as_str());
     let body = build_anthropic_request_body(&request);
 
@@ -387,6 +398,9 @@ pub async fn dispatch_cloud_anthropic(
         })?;
 
     if !response.status().is_success() {
+        if let Some(limited) = rate_limited(&response) {
+            return Err(limited);
+        }
         let status = response.status();
         return Err(RouterError::Http(format!(
             "cloud Anthropic provider returned HTTP {status}"
@@ -394,6 +408,23 @@ pub async fn dispatch_cloud_anthropic(
     }
 
     Ok(parse_anthropic_sse_stream(response))
+}
+
+/// `429 Too Many Requests` and `529 Overloaded` become [`RouterError::CloudRateLimited`], with the
+/// `Retry-After` time as structure. The body is never read.
+fn rate_limited(response: &reqwest::Response) -> Option<RouterError> {
+    let status = response.status().as_u16();
+    if status != 429 && status != 529 {
+        return None;
+    }
+    let reset_at = retry_after_from_headers(response.headers(), chrono::Utc::now());
+    Some(RouterError::CloudRateLimited {
+        status,
+        hint: CooldownHint {
+            kind: CooldownKind::RateLimited,
+            reset_at,
+        },
+    })
 }
 
 fn openai_chat_completions_url(base_url: &str) -> String {

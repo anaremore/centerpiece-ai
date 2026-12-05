@@ -713,6 +713,7 @@ fn router_error(err: &RouterError) -> Event {
         | RouterError::CloudPassthroughModelRejected { .. }
         | RouterError::InvalidCliConfig(_) => "model_misconfigured",
         RouterError::LocalModelNotFound { .. } => "model_not_found",
+        RouterError::CloudRateLimited { .. } | RouterError::CloudExhausted { .. } => "rate_limited",
         RouterError::SubscriptionCliFailed { kind, .. } => match kind {
             CliFailureKind::RateLimited => "rate_limited",
             CliFailureKind::NotAuthenticated => "cli_not_signed_in",

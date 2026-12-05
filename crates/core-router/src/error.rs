@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
 
+use chrono::{DateTime, Utc};
 use core_store::StoreError;
 use core_types::{DomainTag, TrustTaint};
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::cooldown::{CooldownHint, CooldownKind};
 
 /// Why a subscription CLI turn failed, decided from fixed markers in the CLI's output.
 ///
@@ -69,10 +72,24 @@ pub enum RouterError {
     SubscriptionCli(String),
 
     /// A subscription CLI turn failed. `message` is fixed wording plus at most an exit status.
+    /// `hint` is what a limit message said about its reset, as structure only (zero-echo).
     #[error("subscription CLI error: {message}")]
     SubscriptionCliFailed {
         kind: CliFailureKind,
         message: String,
+        hint: Option<CooldownHint>,
+    },
+
+    /// A cloud HTTP API answered `429` or `529`. Only the status and the `Retry-After` time are
+    /// kept, never the body.
+    #[error("cloud provider is rate-limited or overloaded (HTTP {status})")]
+    CloudRateLimited { status: u16, hint: CooldownHint },
+
+    /// Every configured cloud profile is cooling down, so nothing was sent.
+    #[error("every configured cloud profile is cooling down (usage limit, rate limit or sign-in)")]
+    CloudExhausted {
+        /// When the first profile is usable again.
+        until: Option<DateTime<Utc>>,
     },
 
     /// The local server does not have the requested model installed (HTTP 404 from Ollama).
@@ -101,7 +118,8 @@ pub enum RouterError {
 }
 
 impl RouterError {
-    /// Whether this is a subscription CLI turn that hit an account limit.
+    /// Whether this is a turn that hit an account or rate limit, or found every cloud profile
+    /// cooling down.
     #[must_use]
     pub const fn is_rate_limited(&self) -> bool {
         matches!(
@@ -109,7 +127,36 @@ impl RouterError {
             Self::SubscriptionCliFailed {
                 kind: CliFailureKind::RateLimited,
                 ..
-            }
+            } | Self::CloudRateLimited { .. }
+                | Self::CloudExhausted { .. }
         )
+    }
+
+    /// Whether every cloud profile is cooling down.
+    #[must_use]
+    pub const fn is_cloud_exhausted(&self) -> bool {
+        matches!(self, Self::CloudExhausted { .. })
+    }
+
+    /// The cooldown this error asks for, if it is one that puts a profile aside: a usage or rate
+    /// limit, or a CLI that is not signed in. Built from structure only.
+    #[must_use]
+    pub const fn cooldown_hint(&self) -> Option<CooldownHint> {
+        match self {
+            Self::SubscriptionCliFailed {
+                kind: CliFailureKind::RateLimited,
+                hint,
+                ..
+            } => match hint {
+                Some(hint) => Some(*hint),
+                None => Some(CooldownHint::new(CooldownKind::RateLimited)),
+            },
+            Self::SubscriptionCliFailed {
+                kind: CliFailureKind::NotAuthenticated,
+                ..
+            } => Some(CooldownHint::new(CooldownKind::AuthError)),
+            Self::CloudRateLimited { hint, .. } => Some(*hint),
+            _ => None,
+        }
     }
 }

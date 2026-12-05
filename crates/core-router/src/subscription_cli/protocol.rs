@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 
 use super::{SubscriptionCliProvider, MAX_CLI_PROMPT_BYTES, MAX_CLI_REPLY_BYTES};
 use crate::config::ResponseFormat;
+use crate::cooldown::{local_offset, parse_limit_hint, CooldownHint};
 use crate::error::{CliFailureKind, RouterError, RouterResult};
 use crate::prompt::{PreparedRequest, TRAILING_GUARDRAIL_INSTRUCTION};
 use crate::providers::UsageMetrics;
@@ -258,12 +259,20 @@ fn tool_use_error() -> RouterError {
     )
 }
 
-fn turn_failed(cli_message: &str) -> RouterError {
-    let (kind, hint) = classify_failure(cli_message);
+pub(super) fn turn_failed(cli_message: &str) -> RouterError {
+    let (kind, wording) = classify_failure(cli_message);
     RouterError::SubscriptionCliFailed {
         kind,
-        message: format!("the CLI reported a failed turn{hint}"),
+        message: format!("the CLI reported a failed turn{wording}"),
+        hint: limit_hint(kind, cli_message),
     }
+}
+
+/// For a limit, what its message says about the reset, as structure only. The text itself is
+/// dropped here.
+pub(super) fn limit_hint(kind: CliFailureKind, cli_output: &str) -> Option<CooldownHint> {
+    (kind == CliFailureKind::RateLimited)
+        .then(|| parse_limit_hint(cli_output, chrono::Utc::now(), local_offset()))
 }
 
 /// Maps CLI output to a category and fixed wording. The output itself can quote the prompt, so it

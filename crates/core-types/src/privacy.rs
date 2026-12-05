@@ -727,6 +727,24 @@ impl<T: HardPiiScrub> CloudCleared<T> {
     }
 }
 
+/// A cleared payload that may offer tools to the model, and can have them taken away.
+pub trait StripTools {
+    /// Removes every tool definition. Must never add or widen anything.
+    fn strip_tools(&mut self);
+}
+
+impl<T: StripTools> CloudCleared<T> {
+    /// The same cleared payload with every tool definition removed, for a fallback sink that must
+    /// not get more than the text (a failover never escalates tool access).
+    ///
+    /// Like [`Self::scrub_hard_pii`] it only takes data away, so the clearance still holds.
+    #[must_use]
+    pub fn without_tools(mut self) -> Self {
+        self.payload.strip_tools();
+        self
+    }
+}
+
 impl<T> AsRef<T> for CloudCleared<T> {
     fn as_ref(&self) -> &T {
         &self.payload

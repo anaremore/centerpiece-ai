@@ -17,7 +17,7 @@ mod failover;
 mod process;
 mod protocol;
 
-pub use failover::{FailoverCloudDispatcher, DEFAULT_RATE_LIMIT_COOLDOWN, MAX_CLI_PROFILES};
+pub use failover::{FailoverCloudDispatcher, MAX_CLI_PROFILES, PAID_FALLBACK_LABEL};
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};

@@ -23,6 +23,6 @@ pub use models::{
 };
 pub use privacy::{
     CloudCleared, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag, ParseDomainTagError,
-    ParseTrustTaintError, PrivacyPolicy, PrivacyPreset, TaintedContext, TrustTaint,
+    ParseTrustTaintError, PrivacyPolicy, PrivacyPreset, StripTools, TaintedContext, TrustTaint,
 };
 pub use scrub::{scrub_hard_pii, HardPiiScrub, RedactionKind, ScrubResult};

@@ -58,12 +58,13 @@ pub use audio::{AudioMemoService, AUDIO_SOURCE_HEADER, MAX_ADMITTED_MEMOS};
 pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
 pub use consent::CONSENT_TTL_SECS;
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
-pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};
-pub use relay::RelayClient;
 pub use discovery::{
     discover, recommended_models, Discovery, DiscoveryTargets, Hardware, CLI_PROBE_TIMEOUT,
     HARDWARE_PROBE_TIMEOUT, HTTP_PROBE_TIMEOUT,
 };
+pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};
+pub use relay::RelayClient;
+pub use session::{is_secret_shaped, LAUNCH_TICKET_TTL, MAX_LAUNCH_TICKETS, SESSION_TTL_DAYS};
 pub use setup::{
     load_vault_settings, AudioFactory, CliProfileSetting, CliProvider, ManagedByConfig,
     SetupOptions, VaultSettings, VAULT_SETTINGS_KEY,
@@ -72,7 +73,6 @@ pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
     HttpsSimplefinClaimer, SimplefinClaimer,
 };
-pub use session::{is_secret_shaped, LAUNCH_TICKET_TTL, MAX_LAUNCH_TICKETS, SESSION_TTL_DAYS};
 
 use consent::ConsentStore;
 use error::ApiError;
@@ -320,6 +320,7 @@ fn user_routes() -> Router<AppState> {
         .route("/threads/:id/messages", get(records::list_messages))
         .route("/chat", post(chat::chat))
         .route("/models/local", get(models::local))
+        .route("/models/cloud", get(models::cloud))
         .route(
             "/tasks",
             get(records::list_tasks).post(records::create_task),
@@ -378,6 +379,8 @@ pub fn app(state: AppState) -> Router {
         .route("/privacy/policy", put(records::put_policy))
         .route("/schedules", post(schedules::save))
         .route("/schedules/:id", delete(schedules::delete))
+        // Ending a cooldown sends the next turn to that account again: this machine only.
+        .route("/models/cloud/retry", post(models::retry))
         .route("/auth/session", get(session::current))
         // First-run setup and live settings: for the browser on this machine only (ADR-014).
         .route("/setup/status", get(setup::status))
@@ -388,10 +391,7 @@ pub fn app(state: AppState) -> Router {
             "/setup/ollama/pull",
             get(setup::pull_status).post(setup::pull),
         )
-        .route(
-            "/connectors/simplefin/claim",
-            post(simplefin_claim::claim),
-        )
+        .route("/connectors/simplefin/claim", post(simplefin_claim::claim))
         .route("/auth/logout", post(session::logout))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
@@ -520,7 +520,10 @@ mod tests {
         let request = Request::builder()
             .uri("/api/v1/setup/status")
             .header(header::HOST, "127.0.0.1:8420")
-            .header(header::AUTHORIZATION, "Bearer 0123456789abcdef0123456789abcdef")
+            .header(
+                header::AUTHORIZATION,
+                "Bearer 0123456789abcdef0123456789abcdef",
+            )
             .body(Body::empty())
             .expect("request");
         let response = local.oneshot(request).await.expect("response");
@@ -538,7 +541,10 @@ mod tests {
             .method(Method::POST)
             .uri("/api/v1/setup/ollama/pull")
             .header(header::HOST, "127.0.0.1:8420")
-            .header(header::AUTHORIZATION, "Bearer 0123456789abcdef0123456789abcdef")
+            .header(
+                header::AUTHORIZATION,
+                "Bearer 0123456789abcdef0123456789abcdef",
+            )
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"model":"qwen2.5:7b"}"#))
             .expect("request");
@@ -552,6 +558,210 @@ mod tests {
             .as_ref()
             .map(|status| status.state);
         assert_ne!(slot, Some("running"));
+    }
+
+    /// Issue #12b: the cloud health is visible everywhere, but only this machine can end a
+    /// cooldown, and ending one is saved in the vault at once.
+    #[tokio::test]
+    async fn cloud_cooldowns_are_cleared_on_loopback_only() {
+        use core_router::{
+            CloudBackendInfo, CloudDispatcher, CooldownKind, CooldownRecord, CooldownStore,
+            FailoverCloudDispatcher, PreparedRequest, ProviderStream, RouterError, RouterResult,
+            VaultCooldownStore, CLOUD_COOLDOWNS_KEY,
+        };
+        use core_store::{AuditStore, SecretVaultStore};
+        use core_types::CloudCleared;
+
+        struct Cli(&'static str);
+        #[axum::async_trait]
+        impl CloudDispatcher for Cli {
+            fn info(&self) -> CloudBackendInfo {
+                CloudBackendInfo {
+                    provider_kind: self.0,
+                    model: format!("{}-model", self.0),
+                    input_cost_per_million_usd: 0.0,
+                    output_cost_per_million_usd: 0.0,
+                    supports_tools: false,
+                }
+            }
+            fn preflight(&self) -> RouterResult<()> {
+                Ok(())
+            }
+            async fn dispatch(
+                &self,
+                _: CloudCleared<PreparedRequest>,
+            ) -> RouterResult<ProviderStream> {
+                Err(RouterError::CloudNotConfigured)
+            }
+        }
+
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([3; 32])).expect("store"));
+        let vault = Arc::new(VaultCooldownStore::new(Arc::clone(&store)));
+        let until = Utc::now() + Duration::hours(30);
+        vault
+            .save(&[CooldownRecord {
+                profile_label: "work".to_owned(),
+                kind: CooldownKind::WeeklyCap,
+                until,
+            }])
+            .await
+            .expect("seed");
+        let router = ModelRouter::new(
+            RouterConfig::default(),
+            PrivacyPolicy::default(),
+            Arc::clone(&store) as _,
+            Arc::clone(&store) as _,
+        )
+        .expect("router")
+        .with_cooldown_store(vault);
+        let failover = FailoverCloudDispatcher::from_dispatchers(vec![
+            (
+                "work".to_owned(),
+                Arc::new(Cli("claude_cli")) as Arc<dyn CloudDispatcher>,
+            ),
+            (
+                "backup".to_owned(),
+                Arc::new(Cli("gemini_cli")) as Arc<dyn CloudDispatcher>,
+            ),
+        ])
+        .expect("profiles");
+        router
+            .install_cloud_dispatcher(Some(Arc::new(failover)))
+            .await
+            .expect("install");
+        let devices = DeviceService::load(
+            Arc::clone(&store),
+            PairingConfig {
+                app_url: "https://app.example".to_owned(),
+                relay_url: None,
+            },
+        )
+        .await
+        .expect("devices");
+        let access = AccessPolicy::new(
+            "0123456789abcdef0123456789abcdef",
+            "127.0.0.1:8420".parse().expect("address"),
+        )
+        .expect("policy");
+        let state = AppState::new(
+            Arc::clone(&store),
+            Arc::new(router),
+            Arc::new(devices),
+            access,
+        );
+
+        let call = |app: Router, method: Method, path: &str, body: &'static str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(
+                    header::AUTHORIZATION,
+                    "Bearer 0123456789abcdef0123456789abcdef",
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            async move {
+                let response = app.oneshot(request).await.expect("response");
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .expect("body");
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default(),
+                )
+            }
+        };
+        let saved = || async {
+            let raw = store.get_secret(CLOUD_COOLDOWNS_KEY).await.expect("vault");
+            serde_json::from_slice::<Vec<CooldownRecord>>(&raw.expect("saved")).expect("records")
+        };
+
+        // The restored cooldown shows, sanitized.
+        let (status, health) =
+            call(app(state.clone()), Method::GET, "/api/v1/models/cloud", "").await;
+        assert_eq!(status, StatusCode::OK);
+        let profiles = health["cloud_health"].as_array().expect("list");
+        assert_eq!(profiles[0]["label"], "work");
+        assert_eq!(profiles[0]["provider"], "claude_cli");
+        assert_eq!(profiles[0]["state"], "cooldown");
+        assert_eq!(profiles[0]["kind"], "weekly_cap");
+        assert_eq!(profiles[1]["state"], "active");
+        let keys: Vec<&String> = profiles[0].as_object().expect("object").keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "cooldown_until",
+                "kind",
+                "label",
+                "model",
+                "paid",
+                "provider",
+                "state"
+            ]
+        );
+
+        // A paired device can read it, but not clear it.
+        let remote = remote_app(state.clone());
+        let (status, _) = call(remote.clone(), Method::GET, "/api/v1/models/cloud", "").await;
+        assert_eq!(status, StatusCode::OK);
+        for body in ["", r#"{"profile":"work"}"#] {
+            let (status, _) = call(
+                remote.clone(),
+                Method::POST,
+                "/api/v1/models/cloud/retry",
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(saved().await.len(), 1, "nothing changed");
+        assert_eq!(state.router.cloud_health()[0].label, "work");
+        assert!(state.router.cloud_health()[0].cooldown_until.is_some());
+
+        // Locally: bad input is refused, an unknown label is 404, a known one is cleared.
+        let retry = "/api/v1/models/cloud/retry";
+        let (status, _) = call(app(state.clone()), Method::POST, retry, r#"{"label":"x"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(
+            app(state.clone()),
+            Method::POST,
+            retry,
+            r#"{"profile":"nobody"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(saved().await.len(), 1);
+        let (status, answer) = call(
+            app(state.clone()),
+            Method::POST,
+            retry,
+            r#"{"profile":"work"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["cleared"], 1);
+        assert_eq!(answer["cloud_health"][0]["state"], "active");
+        assert!(saved().await.is_empty(), "saved at once");
+        // An empty body clears everything.
+        let (status, answer) = call(app(state.clone()), Method::POST, retry, "").await;
+        assert_eq!(
+            (status, answer["cleared"].clone()),
+            (StatusCode::OK, serde_json::json!(0))
+        );
+        let events = store
+            .query_audit_events(&core_store::AuditFilter::default())
+            .await
+            .expect("audit");
+        let cleared: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "cloud_cooldown")
+            .collect();
+        assert_eq!(cleared.len(), 2);
+        assert!(cleared.iter().all(|event| event.actor == "local-user"));
     }
 
     /// Paired devices can neither mint launch tickets nor start or end browser sessions.
