@@ -1,0 +1,272 @@
+/**
+ * Static audit of the native Swift / Kotlin / XML shims in `apps/mobile/native/`. They cannot be
+ * compiled here (no Xcode, no Android SDK in CI), so the invariants that matter for security are
+ * checked in their source text: no brand, no logging, Keychain accessibility, Keystore AES-GCM,
+ * backup exclusions, QR-only scanning, default-deny notifications, fixed error codes.
+ */
+
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { BRIDGE_PLUGIN_NAMES } from "./bootstrap.ts";
+import { DEFAULT_KEY } from "./nativeKeyStore.ts";
+import { PLUGIN_NAMES } from "./runtime.ts";
+
+const MOBILE = fileURLToPath(new URL("../", import.meta.url));
+const NATIVE = join(MOBILE, "native");
+const IOS = join(NATIVE, "ios", "Plugins");
+const ANDROID = join(NATIVE, "android", "java", "companion", "shims");
+const XML = join(NATIVE, "android", "res", "xml");
+
+function walk(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    return statSync(path).isDirectory() ? walk(path) : [path];
+  });
+}
+
+const read = (path: string) => readFileSync(path, "utf8");
+/** Source without comments, so a comment can neither satisfy nor trip a check. */
+function code(path: string): string {
+  return read(path)
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/(^|[^:"])\/\/.*$/gm, "$1");
+}
+
+const swift = (name: string) => code(join(IOS, name));
+const kotlin = (name: string) => code(join(ANDROID, name));
+
+const EXPECTED = [
+  "ios/Plugins/DeviceSecureStoragePlugin.swift",
+  "ios/Plugins/DeviceBiometricPlugin.swift",
+  "ios/Plugins/PairingQrScannerPlugin.swift",
+  "ios/Plugins/HealthKitBridgePlugin.swift",
+  "ios/Plugins/ShareExtensionBridge.swift",
+  "ios/Plugins/CompanionBridgeViewController.swift",
+  "android/java/companion/shims/DeviceSecureStoragePlugin.kt",
+  "android/java/companion/shims/DeviceBiometricPlugin.kt",
+  "android/java/companion/shims/PairingQrScannerPlugin.kt",
+  "android/java/companion/shims/HealthConnectBridgePlugin.kt",
+  "android/java/companion/shims/NotificationIngestService.kt",
+  "android/java/companion/shims/ShareIntentHandler.kt",
+  "android/res/xml/backup_rules.xml",
+  "android/res/xml/data_extraction_rules.xml",
+];
+
+const nativeFiles = walk(NATIVE).filter((f) => /\.(swift|kt|xml)$/.test(f));
+
+describe("native shims: inventory", () => {
+  it("has every shim and nothing unexpected", () => {
+    const found = nativeFiles.map((f) => f.slice(NATIVE.length + 1).replaceAll("\\", "/")).sort();
+    assert.deepEqual(found, [...EXPECTED].sort());
+  });
+
+  it("registers under the names the TypeScript side looks up", () => {
+    const iosNames = [...nativeFiles.filter((f) => f.endsWith(".swift")).map(code).join("\n").matchAll(/jsName = "([^"]+)"/g)].map((m) => m[1]);
+    const androidNames = [...nativeFiles.filter((f) => f.endsWith(".kt")).map(code).join("\n").matchAll(/@CapacitorPlugin\(\s*name = "([^"]+)"/g)].map((m) => m[1]);
+    const ios = [PLUGIN_NAMES.secureStorage, PLUGIN_NAMES.biometric, PLUGIN_NAMES.qrScanner, BRIDGE_PLUGIN_NAMES.healthKit, BRIDGE_PLUGIN_NAMES.share];
+    const android = [
+      PLUGIN_NAMES.secureStorage,
+      PLUGIN_NAMES.biometric,
+      PLUGIN_NAMES.qrScanner,
+      BRIDGE_PLUGIN_NAMES.healthConnect,
+      BRIDGE_PLUGIN_NAMES.notifications,
+      BRIDGE_PLUGIN_NAMES.share,
+    ];
+    assert.deepEqual(iosNames.sort(), [...ios].sort());
+    assert.deepEqual(androidNames.sort(), [...android].sort());
+    const registered = [...swift("CompanionBridgeViewController.swift").matchAll(/registerPluginInstance\((\w+)\(\)\)/g)].map((m) => m[1]);
+    const iosClasses = [...nativeFiles.filter((f) => f.endsWith(".swift")).map(code).join("\n").matchAll(/class (\w+): CAPPlugin, CAPBridgedPlugin/g)].map((m) => m[1]);
+    assert.deepEqual(registered.sort(), iosClasses.sort());
+  });
+});
+
+describe("native shims: brand", () => {
+  it("never names the product in native code, XML, TypeScript sources or docs of apps/mobile", () => {
+    const brand = JSON.parse(read(join(MOBILE, "brand.generated.json"))) as Record<string, string>;
+    const sources = readdirSync(join(MOBILE, "src"))
+      .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+      .map((f) => join(MOBILE, "src", f));
+    const files = [...nativeFiles, ...sources, join(MOBILE, "capacitor.config.ts"), join(MOBILE, "package.json"), join(MOBILE, "README.md")];
+    const needles = [brand.display_name!, brand.slug!, brand.bundle_id!, brand.bundle_id!.split(".").slice(0, 2).join(".")];
+    for (const file of files) {
+      const text = read(file).toLowerCase();
+      for (const needle of needles) assert.ok(!text.includes(needle.toLowerCase()), `${file} hardcodes ${needle}`);
+    }
+  });
+
+  it("derives identities at run time", () => {
+    assert.match(swift("DeviceSecureStoragePlugin.swift"), /kSecAttrService as String: service/);
+    assert.match(swift("DeviceSecureStoragePlugin.swift"), /Bundle\.main\.bundleIdentifier/);
+    assert.match(swift("ShareExtensionBridge.swift"), /"group\." \+ id/);
+    assert.match(kotlin("DeviceSecureStoragePlugin.kt"), /"\$\{context\.packageName\}:\$key"/);
+  });
+});
+
+describe("native shims: no logging", () => {
+  const LOGGING = /\bLog\.[vdiwe]\(|\bLog\.wtf\(|\bprintln\(|\bprint\(|\bdebugPrint\(|\bdump\(|\bNSLog\(|\bos_log\(|\bLogger\(|\.printStackTrace\(|\bTimber\.|System\.(out|err)/;
+
+  it("has no log or print call anywhere in native code", () => {
+    for (const file of nativeFiles.filter((f) => !f.endsWith(".xml"))) {
+      assert.doesNotMatch(code(file), LOGGING, file);
+    }
+  });
+
+  it("rejects only with fixed codes, never an error's text or a value", () => {
+    for (const file of nativeFiles.filter((f) => !f.endsWith(".xml"))) {
+      const rejects = [...code(file).matchAll(/\.reject\(([^)]*)\)/g)].map((m) => m[1]!.trim());
+      for (const arg of rejects) {
+        assert.match(arg, /^"(invalid|unavailable|corrupt)"$/, `${file}: reject(${arg})`);
+      }
+    }
+  });
+});
+
+describe("native shims: iOS Keychain", () => {
+  const text = swift("DeviceSecureStoragePlugin.swift");
+
+  it("uses AfterFirstUnlockThisDeviceOnly and synchronizable false, and nothing weaker", () => {
+    assert.match(text, /kSecAttrSynchronizable as String: kCFBooleanFalse/);
+    assert.ok((text.match(/kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly/g) ?? []).length >= 2, "pinned on add and update");
+    const accessibilities = [...text.matchAll(/kSecAttrAccessible\w+/g)].map((m) => m[0]);
+    assert.deepEqual([...new Set(accessibilities)], ["kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"]);
+    assert.doesNotMatch(text, /kCFBooleanTrue|kSecAttrSynchronizableAny|kSecAttrAccessGroup/);
+  });
+
+  it("refuses options that disagree with the invariants, and keys off the allowlist", () => {
+    assert.match(text, /requiredAccessibility = "after_first_unlock_this_device_only"/);
+    assert.match(text, /isStrictFalse\(call\.options\["syncable"\]\)/);
+    assert.match(text, /CFBooleanGetTypeID\(\)/);
+    assert.match(text, new RegExp(`allowedKeys: Set<String> = \\["${DEFAULT_KEY.replace(".", "\\.")}"\\]`));
+  });
+});
+
+describe("native shims: Android Keystore", () => {
+  const text = kotlin("DeviceSecureStoragePlugin.kt");
+
+  it("uses AndroidKeyStore AES-256-GCM directly, never EncryptedSharedPreferences", () => {
+    assert.match(text, /"AndroidKeyStore"/);
+    assert.match(text, /"AES\/GCM\/NoPadding"/);
+    assert.match(text, /KEY_BITS = 256/);
+    assert.match(text, /IV_BYTES = 12/);
+    assert.match(text, /TAG_BITS = 128/);
+    assert.match(text, /\.setRandomizedEncryptionRequired\(true\)/);
+    assert.match(text, /\.setUserAuthenticationRequired\(false\)/);
+    assert.match(text, /cipher\.updateAAD\(aad\(key\)\)/g);
+    assert.equal((text.match(/cipher\.updateAAD\(aad\(key\)\)/g) ?? []).length, 2, "AAD on encrypt and decrypt");
+    assert.match(text, /catch \(_: AEADBadTagException\) \{\s*return call\.reject\("corrupt"\)/);
+    assert.match(text, /\.commit\(\)/);
+    assert.doesNotMatch(text, /\.apply\(\)\s*$/m);
+    for (const file of nativeFiles) {
+      assert.doesNotMatch(code(file), /EncryptedSharedPreferences|MasterKey|androidx\.security\.crypto/, file);
+    }
+  });
+
+  it("never supplies its own IV or ECB/CBC modes", () => {
+    assert.doesNotMatch(text, /Cipher\.ENCRYPT_MODE, secret, /);
+    assert.doesNotMatch(text, /SecureRandom|\/ECB\/|\/CBC\//);
+  });
+
+  it("refuses options that disagree with the invariants, and keys off the allowlist", () => {
+    assert.match(text, /REQUIRED_ACCESSIBILITY = "after_first_unlock_this_device_only"/);
+    assert.match(text, /if \(syncable !is Boolean \|\| syncable\) return null/);
+    assert.match(text, new RegExp(`ALLOWED_KEYS = setOf\\("${DEFAULT_KEY.replace(".", "\\.")}"\\)`));
+  });
+});
+
+describe("native shims: backup exclusions", () => {
+  const prefsFile = /const val PREFS_FILE = "([^"]+)"/.exec(kotlin("DeviceSecureStoragePlugin.kt"))![1]!;
+  const required = [
+    `<exclude domain="sharedpref" path="${prefsFile}.xml" />`,
+    `<exclude domain="file" path="outbox/" />`,
+    `<exclude domain="database" path="outbox.db" />`,
+  ];
+
+  it("excludes the key file and the outbox from Auto Backup (Android 11 and lower)", () => {
+    const xml = code(join(XML, "backup_rules.xml"));
+    assert.match(xml, /<full-backup-content>/);
+    assert.doesNotMatch(xml, /<include /, "an include would make the rules an allowlist of what to back up");
+    for (const rule of required) assert.ok(xml.includes(rule), rule);
+  });
+
+  it("excludes them from cloud backup and from device transfer (Android 12+)", () => {
+    const xml = code(join(XML, "data_extraction_rules.xml"));
+    assert.doesNotMatch(xml, /<include /);
+    for (const section of ["cloud-backup", "device-transfer"]) {
+      const body = new RegExp(`<${section}>([\\s\\S]*?)</${section}>`).exec(xml)?.[1];
+      assert.ok(body, `${section} section`);
+      for (const rule of required) assert.ok(body.includes(rule), `${section}: ${rule}`);
+    }
+  });
+});
+
+describe("native shims: biometrics", () => {
+  it("iOS verifies only on success, biometrics-only unless explicitly asked", () => {
+    const text = swift("DeviceBiometricPlugin.swift");
+    assert.equal((text.match(/"verified": true/g) ?? []).length, 1);
+    assert.match(text, /if success \{\s*call\.resolve\(\["verified": true\]\)/);
+    assert.match(text, /allowDeviceCredential \? \.deviceOwnerAuthentication : \.deviceOwnerAuthenticationWithBiometrics/);
+    assert.match(text, /isStrictTrue\(call\.options\["allowDeviceCredential"\]\)/);
+    assert.match(text, /canEvaluatePolicy\(\.deviceOwnerAuthenticationWithBiometrics/);
+    assert.doesNotMatch(text, /call\.reject/);
+  });
+
+  it("Android verifies only in onAuthenticationSucceeded, BIOMETRIC_STRONG unless explicitly asked", () => {
+    const text = kotlin("DeviceBiometricPlugin.kt");
+    assert.equal((text.match(/answer\(true\)/g) ?? []).length, 1);
+    assert.match(text, /onAuthenticationSucceeded\([^)]*\) \{\s*answer\(true\)\s*\}/);
+    assert.match(text, /call\.data\.opt\("allowDeviceCredential"\) == true/);
+    assert.doesNotMatch(text, /BIOMETRIC_WEAK/);
+    assert.doesNotMatch(text, /put\("verified", true\)/);
+  });
+});
+
+describe("native shims: QR scanner", () => {
+  it("iOS decodes QR only", () => {
+    const text = swift("PairingQrScannerPlugin.swift");
+    assert.match(text, /output\.metadataObjectTypes = \[\.qr\]/);
+    assert.equal((text.match(/metadataObjectTypes =/g) ?? []).length, 1);
+    assert.match(text, /formats == \["QR_CODE"\]/);
+  });
+
+  it("Android decodes QR only and keeps the scanner out of screenshots", () => {
+    const text = kotlin("PairingQrScannerPlugin.kt");
+    assert.match(text, /setBarcodeFormats\(Barcode\.FORMAT_QR_CODE\)/);
+    assert.doesNotMatch(text, /FORMAT_ALL_FORMATS|FORMAT_(?!QR_CODE)[A-Z_0-9]+/);
+    assert.match(text, /FLAG_SECURE/);
+    assert.match(text, /formats\.opt\(0\) != "QR_CODE"/);
+  });
+});
+
+describe("native shims: notifications and shares", () => {
+  it("starts with an empty allowlist and checks it before reading any notification content", () => {
+    const text = kotlin("NotificationIngestService.kt");
+    assert.match(text, /private var allowed: Set<String> = emptySet\(\)/);
+    const check = text.indexOf("if (pkg !in allowed || pkg == packageName) return");
+    assert.ok(check > 0, "allowlist check");
+    assert.ok(check < text.indexOf(".extras"), "the check comes before extras are read");
+    assert.ok(check < text.indexOf("sbn.notification"), "the check comes before the notification is read");
+    assert.doesNotMatch(text, /SharedPreferences|openFileOutput|File\(/, "the buffer is memory only");
+  });
+
+  it("Android shares accept ACTION_SEND text/plain only", () => {
+    const text = kotlin("ShareIntentHandler.kt");
+    assert.match(text, /intent\.action != Intent\.ACTION_SEND \|\| intent\.type != "text\/plain"\) return/);
+    assert.doesNotMatch(text, /EXTRA_STREAM|ACTION_SEND_MULTIPLE/);
+  });
+
+  it("iOS share inbox files are protected and excluded from backup", () => {
+    const text = swift("ShareExtensionBridge.swift");
+    assert.match(text, /completeUntilFirstUserAuthentication/);
+    assert.match(text, /isExcludedFromBackup = true/);
+  });
+
+  it("HealthKit is read-only", () => {
+    const text = swift("HealthKitBridgePlugin.swift");
+    assert.match(text, /requestAuthorization\(toShare: \[\]/);
+    assert.doesNotMatch(text, /store\.save\(|store\.delete\(/);
+  });
+});

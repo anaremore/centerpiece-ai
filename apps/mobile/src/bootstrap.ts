@@ -1,0 +1,451 @@
+/**
+ * The phone companion's entry point: `startMobileCompanion` wires the native plugins, the
+ * encrypted offline outbox and the ingest bridges together, then starts the web app.
+ *
+ * Order matters and is fixed here:
+ * 1. `installMobileRuntime` registers the Keychain/Keystore `DeviceKeyStore` (`setDeviceKeyStore`)
+ *    **before** the web app is imported, so `remoteSession.keyStore()` can never pick anything else.
+ * 2. The `EncryptedOfflineOutbox` is created and subscribed to privacy events: forget-recent wipes
+ *    `windowMs` of queued entries (`wipeRecent`), unpairing wipes everything (`wipeAll`) and clears
+ *    the device key.
+ * 3. The web app starts.
+ *
+ * Two lanes stay apart: **background sync** (`syncInBackground`: health, shares, notifications →
+ * outbox → `drain`) never asks the `BiometricGate` anything and never prompts; the gate guards only
+ * what is shown and approved in the foreground.
+ *
+ * Nothing here logs content. Errors are fixed codes.
+ */
+
+import type { DeviceKeyStore } from "../../web/src/relay/keyStore.ts";
+import {
+  type AndroidNotification,
+  type CompanionItem,
+  EncryptedOfflineOutbox,
+  type HealthConnectRecord,
+  HealthDeltaTracker,
+  type HealthKitSample,
+  InMemoryOutboxStorage,
+  type OutboxSender,
+  type OutboxStorage,
+  type SharedContent,
+  type AudioUploader,
+  VoiceMemoBridge,
+  type DrainResult,
+  generateOutboxKey,
+  mapNotification,
+  mapShare,
+  splitIntoBatches,
+} from "../../../packages/mobile-bridge/src/index.ts";
+import type { AppLifecycle } from "./biometricGate.ts";
+import { type CapacitorBridge, type MobileRuntime, installMobileRuntime } from "./runtime.ts";
+
+/** Names the ingest shims register under. Generic: no brand in plugin names. */
+export const BRIDGE_PLUGIN_NAMES = {
+  healthKit: "HealthKitBridge",
+  healthConnect: "HealthConnectBridge",
+  share: "ShareBridge",
+  notifications: "NotificationIngest",
+} as const;
+
+export const HEALTHKIT_TYPES: readonly HealthKitSample["type"][] = ["steps", "sleep", "resting_heart_rate", "workout"];
+export const HEALTH_CONNECT_TYPES: readonly HealthConnectRecord["recordType"][] = [
+  "StepsRecord",
+  "SleepSessionRecord",
+  "RestingHeartRateRecord",
+  "ExerciseSessionRecord",
+];
+
+/** iOS `HealthKitBridgePlugin.swift`. Read-only. */
+export interface NativeHealthKitPlugin {
+  isAvailable(): Promise<{ available: boolean }>;
+  /** Samples of one type whose end is at or after `since` (epoch ms), shaped as `HealthKitSample`. */
+  querySamples(options: { type: HealthKitSample["type"]; since: number }): Promise<{ samples: HealthKitSample[] }>;
+}
+
+/** Android `HealthConnectBridgePlugin.kt`. Read-only. */
+export interface NativeHealthConnectPlugin {
+  isAvailable(): Promise<{ available: boolean }>;
+  /** Records of one type whose end is at or after `since` (epoch ms), shaped as `HealthConnectRecord`. */
+  readRecords(options: {
+    recordType: HealthConnectRecord["recordType"];
+    since: number;
+  }): Promise<{ records: HealthConnectRecord[] }>;
+}
+
+/** iOS `ShareExtensionBridge.swift` (App Group handoff) / Android `ShareIntentHandler.kt`. */
+export interface NativeSharePlugin {
+  /** Returns and deletes the shares waiting since the last call. */
+  consumePending(): Promise<{ shares: SharedContent[] }>;
+  /** Deletes waiting shares without returning them (forget-recent, unpair). */
+  clearPending(): Promise<void>;
+}
+
+/** Android `NotificationIngestService.kt`. Buffers in memory only, for allowlisted packages only. */
+export interface NativeNotificationPlugin {
+  /** The packages the service may forward. The service starts with an empty set (forward nothing). */
+  setAllowedPackages(options: { packages: string[] }): Promise<void>;
+  /** Returns and deletes the buffered notifications. */
+  drain(): Promise<{ notifications: AndroidNotification[] }>;
+  /** Deletes the buffer without returning it. */
+  clear(): Promise<void>;
+}
+
+/** Privacy events from the web app. */
+export type PrivacyEvent =
+  /** `POST /api/v1/privacy/forget-recent` (panic forget): `windowMs` is 15 min or 1 h. */
+  | { type: "forget_recent"; windowMs: number }
+  /** The device was unpaired or revoked. */
+  | { type: "unpair" };
+
+export interface PrivacyEvents {
+  subscribe(listener: (event: PrivacyEvent) => void): () => void;
+}
+
+export interface MobileCompanionOptions {
+  bridge: CapacitorBridge;
+  lifecycle: AppLifecycle;
+  /** `setDeviceKeyStore` from `apps/web/src/relay/runtime.ts`. */
+  register: (store: DeviceKeyStore) => void;
+  /** From `brand.generated.json`; never hardcoded. */
+  brand: { display_name: string; bundle_id: string };
+  privacyEvents: PrivacyEvents;
+  /** Imports and starts the web app. Called once the key store is registered. */
+  startWebApp: () => void | Promise<void>;
+  /**
+   * Where sealed outbox entries live. Default: memory (entries are lost when the process dies;
+   * nothing unencrypted is ever written either way).
+   */
+  outboxStorage?: OutboxStorage;
+  /** A non-extractable AES-GCM-256 key. Default: a fresh key per process (`generateOutboxKey`). */
+  outboxKey?: () => Promise<CryptoKey>;
+  /** Packages whose notifications may be ingested. Default: none. */
+  notificationAllowlist?: readonly string[];
+  /** For voice memos: uploads now if online, else they are sealed into the outbox. */
+  voice?: { upload: AudioUploader; isOnline: () => boolean };
+  now?: () => number;
+}
+
+export type SyncStepError = "unavailable" | "outbox_unavailable";
+
+export interface BackgroundSyncResult {
+  queued: number;
+  /** `null` if the outbox could not be created. */
+  drain: DrainResult | null;
+  errors: Partial<Record<"health" | "share" | "notifications" | "drain", SyncStepError>>;
+}
+
+export interface MobileCompanion {
+  readonly runtime: MobileRuntime;
+  /** `null` if the outbox key could not be obtained; ingest then queues nothing. */
+  readonly outbox: EncryptedOfflineOutbox | null;
+  readonly voiceMemos: VoiceMemoBridge | null;
+  /** Ingests what the native side has waiting, then drains the outbox. Never touches the gate. */
+  syncInBackground(send: OutboxSender): Promise<BackgroundSyncResult>;
+  setNotificationAllowlist(packages: readonly string[]): Promise<void>;
+  /** Also run on a `forget_recent` event. */
+  forgetRecent(windowMs: number): Promise<void>;
+  /** Also run on an `unpair` event. */
+  unpair(): Promise<void>;
+  /** Resolves once every wipe started by a privacy event has finished (successfully or not). */
+  wipesSettled(): Promise<void>;
+  dispose(): void;
+}
+
+function plugin<T>(bridge: CapacitorBridge, name: string, methods: readonly string[]): T | null {
+  const plugins: unknown = bridge.Plugins;
+  if (typeof plugins !== "object" || plugins === null) return null;
+  const candidate = (plugins as Record<string, unknown>)[name];
+  if (typeof candidate !== "object" || candidate === null) return null;
+  const methodsOf = candidate as Record<string, unknown>;
+  return methods.every((method) => typeof methodsOf[method] === "function") ? (candidate as T) : null;
+}
+
+/** Package names as Android allows them; anything else is refused. */
+const PACKAGE_NAME = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
+const MAX_ALLOWLIST = 200;
+
+function checkAllowlist(packages: readonly string[]): string[] {
+  if (!Array.isArray(packages) || packages.length > MAX_ALLOWLIST) throw new RangeError("notification allowlist");
+  const out = new Set<string>();
+  for (const name of packages) {
+    if (typeof name !== "string" || name.length > 255 || !PACKAGE_NAME.test(name)) {
+      throw new RangeError("notification allowlist");
+    }
+    out.add(name);
+  }
+  return [...out];
+}
+
+async function settle(steps: ReadonlyArray<() => Promise<unknown>>): Promise<boolean> {
+  let ok = true;
+  for (const step of steps) {
+    try {
+      await step();
+    } catch {
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+export class CompanionError extends Error {
+  readonly code: "wipe_failed";
+
+  constructor(code: "wipe_failed") {
+    super("Not everything on this phone could be wiped.");
+    this.name = "CompanionError";
+    this.code = code;
+  }
+}
+
+/**
+ * Starts the companion. Outside a native shell it only starts the web app (no outbox, no bridges).
+ */
+export async function startMobileCompanion(options: MobileCompanionOptions): Promise<MobileCompanion> {
+  const now = options.now ?? (() => Date.now());
+  // 1. Key store first: synchronous, before anything of the web app runs.
+  const runtime = installMobileRuntime({
+    bridge: options.bridge,
+    lifecycle: options.lifecycle,
+    register: options.register,
+    unlockReason: options.brand.display_name,
+  });
+  const native = runtime.gate !== null;
+
+  // 2. Outbox. Without a usable key nothing is queued, but the app still opens.
+  let outbox: EncryptedOfflineOutbox | null = null;
+  if (native) {
+    try {
+      const key = await (options.outboxKey ?? generateOutboxKey)();
+      outbox = new EncryptedOfflineOutbox({ storage: options.outboxStorage ?? new InMemoryOutboxStorage(), key });
+      await outbox.load(now());
+    } catch {
+      outbox = null;
+    }
+  }
+
+  const bridge = options.bridge;
+  const healthKit = native
+    ? plugin<NativeHealthKitPlugin>(bridge, BRIDGE_PLUGIN_NAMES.healthKit, ["isAvailable", "querySamples"])
+    : null;
+  const healthConnect = native
+    ? plugin<NativeHealthConnectPlugin>(bridge, BRIDGE_PLUGIN_NAMES.healthConnect, ["isAvailable", "readRecords"])
+    : null;
+  const share = native ? plugin<NativeSharePlugin>(bridge, BRIDGE_PLUGIN_NAMES.share, ["consumePending", "clearPending"]) : null;
+  const notifications = native
+    ? plugin<NativeNotificationPlugin>(bridge, BRIDGE_PLUGIN_NAMES.notifications, ["setAllowedPackages", "drain", "clear"])
+    : null;
+
+  let allowlist = new Set<string>(checkAllowlist(options.notificationAllowlist ?? []));
+  let tracker = new HealthDeltaTracker();
+  let syncing: Promise<BackgroundSyncResult> | null = null;
+  /** Bumped by every wipe, so ingest that began before it queues nothing. */
+  let epoch = 0;
+  let disposed = false;
+
+  const voiceMemos = outbox && options.voice ? new VoiceMemoBridge({ outbox, ...options.voice }) : null;
+
+  async function enqueue(items: CompanionItem[], startEpoch: number): Promise<number> {
+    if (!outbox || items.length === 0 || startEpoch !== epoch) return 0;
+    const { batches } = splitIntoBatches(items);
+    let queued = 0;
+    for (const batch of batches) {
+      if (startEpoch !== epoch) break;
+      const result = await outbox.enqueueIngestBatch(batch, now());
+      if (!result.duplicate) queued += batch.items.length;
+    }
+    return queued;
+  }
+
+  async function syncHealth(startEpoch: number): Promise<number> {
+    if (healthKit && (await healthKit.isAvailable())?.available === true) {
+      const samples: HealthKitSample[] = [];
+      for (const type of HEALTHKIT_TYPES) {
+        const got = (await healthKit.querySamples({ type, since: tracker.since(`healthkit:${type}`) }))?.samples;
+        if (!Array.isArray(got)) throw new Error("unavailable");
+        // Only the type asked for: a shim that answers with something else does not move other watermarks.
+        for (const sample of got) if (sample?.type === type) samples.push(sample);
+      }
+      const plan = await tracker.planHealthKit(samples, now());
+      const queued = await enqueue(plan.batches.flatMap((b) => b.items), startEpoch);
+      if (startEpoch === epoch) tracker.commit(plan);
+      return queued;
+    }
+    if (healthConnect && (await healthConnect.isAvailable())?.available === true) {
+      const records: HealthConnectRecord[] = [];
+      for (const recordType of HEALTH_CONNECT_TYPES) {
+        const since = tracker.since(`health_connect:${recordType}`);
+        const got = (await healthConnect.readRecords({ recordType, since }))?.records;
+        if (!Array.isArray(got)) throw new Error("unavailable");
+        for (const record of got) if (record?.recordType === recordType) records.push(record);
+      }
+      const plan = await tracker.planHealthConnect(records, now());
+      const queued = await enqueue(plan.batches.flatMap((b) => b.items), startEpoch);
+      if (startEpoch === epoch) tracker.commit(plan);
+      return queued;
+    }
+    return 0;
+  }
+
+  async function ingestShares(startEpoch: number): Promise<number> {
+    if (!share) return 0;
+    const shares = (await share.consumePending())?.shares;
+    if (!Array.isArray(shares)) throw new Error("unavailable");
+    const items: CompanionItem[] = [];
+    for (const shared of shares) {
+      const result = await mapShare(shared, now());
+      if (result.ok) items.push(result.item);
+    }
+    return enqueue(items, startEpoch);
+  }
+
+  async function ingestNotifications(startEpoch: number): Promise<number> {
+    if (!notifications) return 0;
+    const posted = (await notifications.drain())?.notifications;
+    if (!Array.isArray(posted)) throw new Error("unavailable");
+    // Default deny, checked again here: the native allowlist is not trusted alone.
+    if (allowlist.size === 0) return 0;
+    const items: CompanionItem[] = [];
+    const mapOptions = { allowedPackages: allowlist, selfPackage: options.brand.bundle_id };
+    for (const n of posted) {
+      const result = await mapNotification(n, mapOptions, now());
+      if (result.ok) items.push(result.item);
+    }
+    return enqueue(items, startEpoch);
+  }
+
+  async function runSync(send: OutboxSender): Promise<BackgroundSyncResult> {
+    const result: BackgroundSyncResult = { queued: 0, drain: null, errors: {} };
+    const startEpoch = epoch;
+    const steps = [
+      ["health", syncHealth],
+      ["share", ingestShares],
+      ["notifications", ingestNotifications],
+    ] as const;
+    for (const [name, step] of steps) {
+      if (!outbox) {
+        result.errors[name] = "outbox_unavailable";
+        continue;
+      }
+      try {
+        result.queued += await step(startEpoch);
+      } catch {
+        result.errors[name] = "unavailable";
+      }
+    }
+    if (!outbox) {
+      result.errors.drain = "outbox_unavailable";
+      return result;
+    }
+    try {
+      result.drain = await outbox.drain(send, now());
+    } catch {
+      result.errors.drain = "unavailable";
+    }
+    return result;
+  }
+
+  async function forgetRecent(windowMs: number): Promise<void> {
+    if (!(Number.isFinite(windowMs) && windowMs >= 0)) throw new RangeError("windowMs");
+    epoch++;
+    const ok = await settle([
+      async () => {
+        if (outbox) await outbox.wipeRecent(windowMs, now());
+      },
+      // What the native side holds has not been seen yet, so it is all recent.
+      async () => {
+        if (share) await share.clearPending();
+      },
+      async () => {
+        if (notifications) await notifications.clear();
+      },
+    ]);
+    if (!ok) throw new CompanionError("wipe_failed");
+  }
+
+  async function setNotificationAllowlist(packages: readonly string[]): Promise<void> {
+    const checked = checkAllowlist(packages);
+    allowlist = new Set(checked);
+    if (notifications) await notifications.setAllowedPackages({ packages: checked });
+  }
+
+  async function unpair(): Promise<void> {
+    epoch++;
+    runtime.gate?.lock();
+    allowlist = new Set();
+    tracker = new HealthDeltaTracker();
+    const ok = await settle([
+      async () => {
+        if (outbox) await outbox.wipeAll();
+      },
+      async () => {
+        if (share) await share.clearPending();
+      },
+      async () => {
+        if (notifications) {
+          await notifications.setAllowedPackages({ packages: [] });
+          await notifications.clear();
+        }
+      },
+      async () => {
+        if (runtime.keyStore) await runtime.keyStore.clear();
+      },
+    ]);
+    if (!ok) throw new CompanionError("wipe_failed");
+  }
+
+  const pendingWipes = new Set<Promise<void>>();
+  const unsubscribe = native
+    ? options.privacyEvents.subscribe((event) => {
+        if (disposed) return;
+        const wipe =
+          event?.type === "forget_recent"
+            ? forgetRecent(event.windowMs)
+            : event?.type === "unpair"
+              ? unpair()
+              : null;
+        if (!wipe) return;
+        // Errors are codes for the UI to show; an event listener has nowhere to throw them.
+        const tracked = wipe.catch(() => undefined);
+        pendingWipes.add(tracked);
+        void tracked.finally(() => pendingWipes.delete(tracked));
+      })
+    : () => {};
+
+  // The native side starts with an empty allowlist; push the configured one (default: empty).
+  if (notifications) {
+    try {
+      await notifications.setAllowedPackages({ packages: [...allowlist] });
+    } catch {
+      // The native side then forwards nothing, which is the safe side.
+    }
+  }
+
+  // 3. The web app, now that the key store is in place.
+  await options.startWebApp();
+
+  return {
+    runtime,
+    outbox,
+    voiceMemos,
+    syncInBackground(send) {
+      if (disposed) return Promise.resolve({ queued: 0, drain: null, errors: { drain: "unavailable" } });
+      syncing ??= runSync(send).finally(() => {
+        syncing = null;
+      });
+      return syncing;
+    },
+    setNotificationAllowlist,
+    forgetRecent,
+    unpair,
+    async wipesSettled() {
+      while (pendingWipes.size > 0) await Promise.all([...pendingWipes]);
+    },
+    dispose() {
+      disposed = true;
+      unsubscribe();
+      runtime.gate?.dispose();
+    },
+  };
+}
