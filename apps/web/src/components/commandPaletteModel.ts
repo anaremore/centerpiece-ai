@@ -12,6 +12,23 @@ export const ARCHIVE_CHAT_EVENT = "cp:archive-chat";
 /** Asks a mounted chat to open the thread whose id is the event's `detail` (Issue #22). */
 export const OPEN_THREAD_EVENT = "cp:open-thread";
 
+let pendingOpenThreadId: string | undefined;
+
+/** Queues `threadId` for Chat if it has not mounted yet, and notifies it if already mounted. */
+export function requestOpenThread(threadId: string) {
+  pendingOpenThreadId = threadId;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(OPEN_THREAD_EVENT, { detail: threadId }));
+  }
+}
+
+/** Consumes any queued thread id (called by Chat on mount and on `OPEN_THREAD_EVENT`). */
+export function takePendingOpenThread(): string | undefined {
+  const id = pendingOpenThreadId;
+  pendingOpenThreadId = undefined;
+  return id;
+}
+
 export interface PaletteItem {
   id: string;
   label: string;

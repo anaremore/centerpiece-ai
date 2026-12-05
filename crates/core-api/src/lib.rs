@@ -475,6 +475,7 @@ fn heartbeat_and_scheduler(
         consolidator: Arc::clone(parts.consolidator),
         connectors: Arc::clone(parts.connectors),
         google: Arc::clone(parts.google),
+        running: Arc::default(),
     });
     let scheduler = SchedulerEngine::with_store(Arc::clone(parts.store), Arc::clone(&runner) as _);
     (heartbeat, Arc::new(scheduler), runner)

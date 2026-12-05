@@ -63,6 +63,7 @@ import {
   NEW_CHAT_EVENT,
   OPEN_THREAD_EVENT,
   recencyGroups,
+  takePendingOpenThread,
 } from "../components/commandPaletteModel";
 import { cardsFromEvent } from "../components/cardModel";
 import { FailoverBanner } from "../components/failover";
@@ -268,8 +269,10 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     reloadRail();
   };
   useEffect(() => {
+    const pending = takePendingOpenThread();
+    if (pending) openByIdRef.current(pending);
     const onOpen = (event: Event) => {
-      const id = (event as CustomEvent<unknown>).detail;
+      const id = takePendingOpenThread() ?? (event as CustomEvent<unknown>).detail;
       if (typeof id === "string" && id) openByIdRef.current(id);
     };
     window.addEventListener(OPEN_THREAD_EVENT, onOpen);

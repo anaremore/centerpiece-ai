@@ -6,7 +6,11 @@
 //! trust into the turn before it decides where the turn may go: a `LocalOnly` or
 //! `AskBeforeCloud` card keeps the briefing local, and nobody is asked in the background.
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration as StdDuration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration as StdDuration,
+};
 
 use async_trait::async_trait;
 use axum::{extract::State, response::IntoResponse, Json};
@@ -59,6 +63,21 @@ pub struct JobRunner {
     /// For the sync state shown on a briefing's cards.
     pub connectors: Arc<ConnectorSupervisor>,
     pub google: Arc<GoogleOAuth>,
+    /// Per-schedule single-flight guard for on-demand `POST /schedules/:id/run`.
+    pub running: Arc<Mutex<HashSet<Uuid>>>,
+}
+
+struct RunningGuard {
+    running: Arc<Mutex<HashSet<Uuid>>>,
+    id: Uuid,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.running.lock() {
+            set.remove(&self.id);
+        }
+    }
 }
 
 /// What a run did, and the thread its answer was stored in, if one was.
@@ -335,7 +354,6 @@ impl JobRunner {
             updated_at: ctx.started_at,
             archived_at: None,
         };
-        self.store.create_thread(&thread).await?;
         let mut request = RouteRequest::new(
             thread.id,
             prompt,
@@ -343,7 +361,9 @@ impl JobRunner {
             TrustTaint::TrustedUser,
         );
         request.retrieved_memories = context;
+        // Hydrate cards before creating the thread so a hydration error leaves no empty thread.
         request.verified_cards = self.briefing_cards(prompt, domains, &request).await?;
+        self.store.create_thread(&thread).await?;
         request.priority = LocalPriority::Background;
         request.surface = core_types::TurnSurface::ScheduledBriefing;
         request.max_tokens = Some(MAX_TOKENS);
@@ -369,7 +389,7 @@ impl JobRunner {
         domains: &[DomainTag],
         request: &RouteRequest,
     ) -> StoreResult<Vec<core_types::HydratedCard>> {
-        let public_only = domains.iter().all(|d| *d == DomainTag::Public);
+        let public_only = !domains.is_empty() && domains.iter().all(|d| *d == DomainTag::Public);
         if public_only {
             return Ok(Vec::new());
         }
@@ -521,7 +541,25 @@ pub async fn run_now(
     actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let guard = {
+        let mut set = state
+            .jobs
+            .running
+            .lock()
+            .map_err(|_| ApiError::internal("schedule runner lock poisoned"))?;
+        if !set.insert(id) {
+            return Err(ApiError::conflict(
+                "already_running",
+                "This schedule is already running.",
+            ));
+        }
+        RunningGuard {
+            running: Arc::clone(&state.jobs.running),
+            id,
+        }
+    };
     to_completion(async move {
+        let _guard = guard;
         let job = state
             .store
             .get_scheduled_job(id)

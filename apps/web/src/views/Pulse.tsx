@@ -20,7 +20,8 @@ import {
   type TriggerSpec,
 } from "../api";
 import { type Column, DataTable, MetricCard, Section, Timeline } from "../components";
-import { OPEN_THREAD_EVENT } from "../components/commandPaletteModel";
+import { requestOpenThread } from "../components/commandPaletteModel";
+import { useRemote } from "../relay/remote";
 import { CloudPoolStrip } from "../components/failover";
 import {
   Badge,
@@ -149,9 +150,9 @@ function clockLabel(hour: number, minute: number): string {
   });
 }
 
-/** Opens `threadId` in Chat. */
+/** Opens `threadId` in Chat (safe even if Chat has not mounted yet). */
 function openInChat(open: (view: ViewId) => void, threadId: string) {
-  window.dispatchEvent(new CustomEvent(OPEN_THREAD_EVENT, { detail: threadId }));
+  requestOpenThread(threadId);
   open("chat");
 }
 
@@ -632,6 +633,7 @@ function DailyBriefings({
   schedules: Schedules;
   openThread: (threadId: string) => void;
 }) {
+  const isRemote = useRemote().mode === "remote";
   const action = useAction();
   const [runs, setRuns] = useState<Record<string, ScheduleRunResult>>({});
   const [running, setRunning] = useState<string>();
@@ -739,15 +741,20 @@ function DailyBriefings({
                   {result.run.error ?? (result.thread_id ? "Your briefing is ready." : result.run.summary)}
                 </p>
               )}
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {!isRemote && (
+                  <Button
+                    look={enabled ? "secondary" : "primary"}
+                    disabled={action.busy || !schedules.data}
+                    onClick={() => toggle(preset)}
+                  >
+                    {enabled ? "Pause" : "Enable"}
+                  </Button>
+                )}
                 <Button
-                  look={enabled ? "secondary" : "primary"}
-                  disabled={action.busy || !schedules.data}
-                  onClick={() => toggle(preset)}
+                  disabled={action.busy || !schedules.data || (isRemote && !job)}
+                  onClick={() => runNow(preset)}
                 >
-                  {enabled ? "Pause" : "Enable"}
-                </Button>
-                <Button disabled={action.busy || !schedules.data} onClick={() => runNow(preset)}>
                   <Play aria-hidden className="size-3.5" />
                   {running === preset.name ? "Running…" : "Run now"}
                 </Button>
@@ -756,6 +763,9 @@ function DailyBriefings({
                     <MessageSquare aria-hidden className="size-3.5" />
                     Open in Chat
                   </Button>
+                )}
+                {isRemote && !job && (
+                  <span className="text-xs text-muted">Enable on your home machine</span>
                 )}
               </div>
             </article>
