@@ -5,22 +5,15 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.5` Structured Domain Responses & Durable Mobile Outbox)
+## Active Now (`v0.5` Structured Domain Responses)
 
 ### Issue #17a — Deterministic Structured Domain Cards (`card.v1`), `MIGRATION_V8`, Retrieval Fix & 7B Prompt Grounding (`crates/core-types`, `crates/core-store`, `crates/core-connectors`, `crates/core-router`, `crates/core-api`, `crates/core-audio`)
 - **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#16c`)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
 - **Scope:**
   - `core-types::cards`: `HydratedCard`, `ResponseCard` (`Finance`, `Email`, `Calendar`, `Tasks`, `Health`), `DomainSyncState` (`NotConnected`, `ReauthRequired`, `PendingFirstSync`, `Synced`, `LocalOnlyStore`), redacted `Debug`, `MAX_TURN_CARDS = 3`.
   - `MIGRATION_V8` (`chat_messages.cards_enc` encrypted with row-bound AAD), `RawCaptureFilter::newest_first` (`ORDER BY captured_at DESC`, `unconsolidated_only: false`), domain-scoped salient filtering (fixing Email/Calendar/Tasks blind spots), and structured `metadata_json` on `GoogleCalendarPoller`.
   - `core-api/src/cards.rs` 5-domain deterministic hydrator + `event: cards` SSE after `event: start`, `TaintedContext` merge before `CloudCleared<T>`, `ConsentStore` card binding (zero cards emitted before consent), empty-prose persistence guard, 7B Zone-3 `<verified_cards>` grounding + conditional tool guardrail, and GFM pipe-table stripping in `strip_markdown_for_speech`.
-
-### Issue #16c — Persistent Encrypted Mobile Outbox & Durable Health Watermarks (`packages/mobile-bridge`, `apps/mobile`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#17a`)
-- **Scope:**
-  - Persist `EncryptedOfflineOutbox` entries and a dedicated AES-GCM-256 outbox wrapping key stored in native Keychain/Keystore (`DeviceSecureStorage`) so queued offline batches and voice memos survive mobile app restarts.
-  - Persist encrypted `HealthDeltaTracker` watermarks + `forgetUntilMs` cutoff alongside the outbox so app restarts never re-send forgotten or already-synced HealthKit/Health Connect records, and `unpair()` / `forget_recent` scrub persisted state atomically.
 
 ---
 
@@ -85,3 +78,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#15a** | `v0.4` | A | `c30c88f` | `apps/mobile`: `brand.toml`-driven Capacitor shell (`loggingBehavior: "none"`, no cleartext/mixed content), fail-closed `CapacitorSecureKeyStore` (`AfterFirstUnlockThisDeviceOnly`, zero `localStorage`/IndexedDB fallback even on `capacitor:` without bridge), `BiometricGate`, QR scanner & `ADR-019` (`36/36` mobile + `163/163` web tests, `118.52 kB` gzip) |
 | **#16a** | `v0.4` | B | `3a228ad` | Live-rebindable QuickChat global shortcut (`desktop-agent.json`, register-before-unregister rollback, startup conflict badge, inline `ShortcutRecorder`, tray label update) + `apps/web` lazy route splitting dropping main JS from `118.52 kB` → **`94.36 kB` gzip** (`39/39` desktop + `168/168` web tests) |
 | **#15c** | `v0.4` | A | `907b794` | Native iOS Swift & Android Kotlin Capacitor plugin shims (iOS Keychain `AfterFirstUnlockThisDeviceOnly` / `kCFBooleanFalse`, Android Keystore AES-256-GCM + AAD, `BiometricPrompt`/`LAContext`, QR-only scanners, HealthKit/Health Connect, default-deny `NotificationIngestService`, `backup_rules.xml` & `data_extraction_rules.xml`) + `bootstrap.ts` with wipe-race & health-forget protection (`53/53` bridge + `82/82` mobile tests) |
+| **#16c** | `v0.4` | B | `ee1ba14` | Persistent encrypted mobile outbox (`PersistentOutboxStorage`), durable AES-GCM-256 encrypted health watermarks & `forgetUntilMs` cutoff (`EncryptedHealthStateStore`, distinct AAD `mobile-state/v1:health`), native Keychain/Keystore `mobile_outbox_key.v1` wrapping key & cryptographic erasure on `unpair()` (`66/66` bridge + `103/103` mobile tests) |
