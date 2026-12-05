@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.87"
-description = "Native Tauri v2 tray companion, Alt+Space Quick Chat spotlight, and cpal Push-to-Talk"
+description = "Native Tauri v2 tray companion, Quick Chat spotlight on a rebindable global shortcut, and cpal Push-to-Talk"
 
 [lib]
 name = "desktop_agent_lib"

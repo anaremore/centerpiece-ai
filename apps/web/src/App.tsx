@@ -17,11 +17,6 @@ import { startRemote, useRemote } from "./relay/remote";
 import { signOut, useSession } from "./session";
 import { SignIn } from "./SignIn";
 import { Chat } from "./views/Chat";
-import { Privacy } from "./views/Privacy";
-import { Pulse } from "./views/Pulse";
-import { QuickChat } from "./views/QuickChat";
-import { SetupWizard } from "./views/Setup";
-import { TasksMemory } from "./views/TasksMemory";
 
 // Only on the lock screen of `localhost` with WebAuthn; everyone else never downloads it.
 const PasskeySignIn = lazy(() =>
@@ -29,6 +24,26 @@ const PasskeySignIn = lazy(() =>
 );
 // Only the remote web app ever shows it; loopback users never download it.
 const Pair = lazy(() => import("./views/Pair").then((module) => ({ default: module.Pair })));
+// Secondary views load on first use, which keeps the first download small. Chat, the shell and
+// sign-in stay in the main bundle.
+const Pulse = lazy(() => import("./views/Pulse").then((module) => ({ default: module.Pulse })));
+const Privacy = lazy(() =>
+  import("./views/Privacy").then((module) => ({ default: module.Privacy })),
+);
+const TasksMemory = lazy(() =>
+  import("./views/TasksMemory").then((module) => ({ default: module.TasksMemory })),
+);
+const SetupWizard = lazy(() =>
+  import("./views/Setup").then((module) => ({ default: module.SetupWizard })),
+);
+const QuickChat = lazy(() =>
+  import("./views/QuickChat").then((module) => ({ default: module.QuickChat })),
+);
+
+/** A calm placeholder while a view's code loads: no spinner flash on a fast connection. */
+function ViewLoading() {
+  return <div aria-busy="true" className="min-h-24" />;
+}
 
 const VIEWS = [
   { id: "pulse", label: "Pulse", short: "Pulse", icon: Activity },
@@ -76,7 +91,13 @@ export function App() {
       {remote.mode === "local" && (
         <>
           {status === "signed_in" &&
-            (quick ? <QuickChat key={epoch} /> : <Shell key={epoch} name={brand.display_name} />)}
+            (quick ? (
+              <Suspense fallback={<div aria-busy="true" className="h-dvh bg-bg" />}>
+                <QuickChat key={epoch} />
+              </Suspense>
+            ) : (
+              <Shell key={epoch} name={brand.display_name} />
+            ))}
           {status === "signed_out" && (
             <SignIn
               rejected={rejected}
@@ -187,13 +208,15 @@ function Shell({ name }: { name: string }) {
   return (
     <div className="flex h-dvh flex-col md:flex-row">
       {setup.status && !setup.status.completed && (
-        <SetupWizard
-          status={setup.status}
-          onDone={() => {
-            setup.done();
-            open("chat");
-          }}
-        />
+        <Suspense fallback={null}>
+          <SetupWizard
+            status={setup.status}
+            onDone={() => {
+              setup.done();
+              open("chat");
+            }}
+          />
+        </Suspense>
       )}
       <nav
         aria-label="Main"
@@ -260,9 +283,11 @@ function Shell({ name }: { name: string }) {
         {view !== "chat" && (
           <div className="h-full overflow-y-auto">
             <div className="mx-auto flex max-w-5xl flex-col gap-8 px-4 py-6 md:px-8 md:py-8">
-              {view === "pulse" && <Pulse open={open} />}
-              {view === "memory" && <TasksMemory />}
-              {view === "privacy" && <Privacy />}
+              <Suspense fallback={<ViewLoading />}>
+                {view === "pulse" && <Pulse open={open} />}
+                {view === "memory" && <TasksMemory />}
+                {view === "privacy" && <Privacy />}
+              </Suspense>
             </div>
           </div>
         )}

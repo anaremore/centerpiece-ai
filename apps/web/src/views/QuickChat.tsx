@@ -17,6 +17,7 @@ import { useBrand } from "../brand";
 import { SentenceChunker } from "../speech";
 import { FailoverBanner } from "../components/failover";
 import { Markdown } from "../components/Markdown";
+import { ShortcutRecorder } from "../components/ShortcutRecorder";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Button, ErrorNote, Select } from "../components/ui";
 import { message as errorMessage, useResource } from "../hooks";
@@ -74,7 +75,7 @@ function LevelBars({ level }: { level: number }) {
   );
 }
 
-/** Compact `Alt+Space` spotlight view shared between the native desktop popover and `#/quick-chat`. */
+/** Compact global-shortcut spotlight view shared between the native desktop popover and `#/quick-chat`. */
 export function QuickChat() {
   const brand = useBrand();
   const pulse = useResource(api.pulse);
@@ -447,6 +448,7 @@ export function QuickChat() {
           />
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          <ShortcutRecorder />
           <Button
             look="ghost"
             className="min-h-8 px-2 text-xs"

@@ -12,6 +12,8 @@ fn main() {
                 "tts_stop",
                 "hide_quick_chat",
                 "open_control_plane",
+                "get_quick_chat_shortcut",
+                "set_quick_chat_shortcut",
             ]),
         ),
     )

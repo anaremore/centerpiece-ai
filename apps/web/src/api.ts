@@ -572,6 +572,17 @@ export interface ApiTransport {
   stopSpeaking?(): Promise<void>;
   hideQuickChat?(): Promise<void>;
   openControlPlane?(): Promise<void>;
+  quickChatShortcut?(): Promise<ShortcutStatus>;
+  setQuickChatShortcut?(shortcut: string): Promise<ShortcutStatus>;
+}
+
+/** The desktop companion's Quick Chat global shortcut. */
+export interface ShortcutStatus {
+  shortcut: string;
+  /** False when another app (a launcher such as PowerToys Run) already owns it. */
+  registered: boolean;
+  conflict: string | null;
+  default_shortcut: string;
 }
 
 /** True when running inside the native Tauri desktop companion WebView. */
@@ -708,6 +719,9 @@ const tauriTransport: ApiTransport = {
     await tauri().invoke<void>("hide_quick_chat");
   },
   openControlPlane: () => tauri().invoke<void>("open_control_plane"),
+  quickChatShortcut: () => tauri().invoke<ShortcutStatus>("get_quick_chat_shortcut"),
+  setQuickChatShortcut: (shortcut) =>
+    tauri().invoke<ShortcutStatus>("set_quick_chat_shortcut", { shortcut }),
 };
 
 let activeTransport: ApiTransport = isTauri() ? tauriTransport : fetchTransport;
@@ -779,6 +793,27 @@ export const desktop = {
   },
   openControlPlane: async (): Promise<void> => {
     await activeTransport.openControlPlane?.();
+  },
+  /** The Quick Chat global shortcut; `null` outside the desktop companion. */
+  quickChatShortcut: async (): Promise<ShortcutStatus | null> =>
+    (await activeTransport.quickChatShortcut?.()) ?? null,
+  /** Rebinds the Quick Chat global shortcut. Rejects with a message to show as it is. */
+  setQuickChatShortcut: async (shortcut: string): Promise<ShortcutStatus> => {
+    if (!activeTransport.setQuickChatShortcut) {
+      throw new ApiError("unsupported", "Shortcuts need the desktop companion.");
+    }
+    try {
+      return await activeTransport.setQuickChatShortcut(shortcut);
+    } catch (cause) {
+      throw new ApiError(
+        "shortcut",
+        typeof cause === "string"
+          ? cause
+          : cause instanceof Error
+            ? cause.message
+            : "The shortcut could not be changed.",
+      );
+    }
   },
 };
 
