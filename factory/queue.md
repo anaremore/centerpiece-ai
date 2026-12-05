@@ -5,28 +5,27 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3.9` Google Health / Photos & Live Voice / Local TTS)
-
-### Issue #13d — Google Health API (`health.googleapis.com`), Interactive Google Photos Picker & Takeout Sidecars (`crates/core-connectors`, `crates/core-api`, `crates/daemon`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#11b`)
-- **Scope:**
-  - Read-only `GoogleHealthPoller` atop `#13b`'s `GoogleTokenProvider` against `https://health.googleapis.com` (Pixel Watch / Fitbit steps, sleep, resting heart rate, workouts → `DomainTag::Health`, `TrustTaint::UntrustedExternal`, namespaced `google:<account>:health` cursors, `ReauthRequired` clean stop).
-  - Interactive `GooglePhotosPicker` session client (`photospicker.googleapis.com/v1/sessions` with `photospicker.mediaitems.readonly`, loopback-only create/poll/import routes, SSRF-hardened media metadata fetch → `DomainTag::Media` / `DomainTag::General` `UntrustedExternal`, zero bulk `photoslibrary.readonly`).
-  - Google Takeout `.json` sidecar parser in `DropFolderWatcher` (paired photo/note metadata, bounded size, `UntrustedExternal`).
+## Active Now (`v0.3.9` Live Voice / Local TTS & `v0.4` E2EE Relay Prereq #1)
 
 ### Issue #11b — Live Audio Feedback, Streaming Transcription, Local Spoken TTS & `< 5ms` Barge-In (`crates/core-audio`, `crates/core-api`, `apps/web`, `apps/desktop-agent`)
 - **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#13d`)
+- **Status:** `in-review` (Gemini 4 Neon reviewing `cd9fc25`)
 - **Scope:**
   - QuickChat PTT UX upgrade: drop `"RAM only"` copy, emit live RMS/waveform audio levels over Tauri IPC during capture, add chunked/live streaming transcription preview, and fold `#11a` review notes (`bytes = "1.10.1"`, PTT cancel generation counter, `QuickChat` PTT ref, query-string `%2F` path-only check).
-  - Pure-Rust loopback `LocalHttpTtsEngine` (`POST /v1/audio/speech` for `Kokoro-FastAPI` / `speaches` / `Piper`, zero C deps, loopback `.no_proxy()`), `SentenceChunker` + `strip_markdown_for_speech`, and sentence-pipelined `rodio` playback with `< 5ms` barge-in in `apps/desktop-agent`.
+  - Pure-Rust loopback `LocalHttpTtsEngine` (`POST /v1/audio/speech` for `Kokoro-FastAPI` / `speaches` / `Piper`, zero C deps, loopback `.no_proxy()`), `SentenceChunker` + `strip_markdown_for_speech`, and sentence-pipelined `cpal` playback with `< 5ms` barge-in in `apps/desktop-agent`.
+
+### Issue #10a — `v0.4` Prereq #1: WASM `core-e2ee` Client & Multiplexed `RelayRpcTransport` (`crates/core-e2ee-wasm`, `apps/web`)
+- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
+- **Scope:**
+  - Minimal `wasm-bindgen` wrapper around `core-e2ee` (Hybrid PQ `X25519 + ML-KEM-768` + `SPAKE2` + QR pairing, zero custom crypto, compiles cleanly to `wasm32-unknown-unknown`).
+  - Browser `RelayRpcTransport` implementing the frozen `Head|Body|End|Reset` multiplexed RPC wire format over WSS `relayd`, plus `/pair#relay=...` fragment handling in `apps/web` (stripping `#relay=` from `window.location.hash` immediately so it never leaks to history/referrer).
+  - Pluggable `DeviceKeyStore` interface with a WebCrypto `AES-GCM-256` IndexedDB implementation (non-extractable wrapping key where supported) so `v0.4` Capacitor Keychain/Keystore drops in cleanly.
 
 ---
 
 ## Up Next
 
-- **Issue #10a (Tier A — `v0.4` Prereq #1: WASM `core-e2ee` Client & Multiplexed Relay Transport):** Minimal `wasm-bindgen` wrapper around `core-e2ee` + `RelayRpcTransport` (`Head|Body|End|Reset`) + `/pair#relay=...` fragment handling in `apps/web` over pluggable `DeviceKeyStore` (WebCrypto `AES-GCM-256` IndexedDB + Capacitor Keychain/Keystore).
 - **Issue #10b (Tier A — `v0.4` Prereq #2: E2EE Companion Ingest, Device Metadata & Role, Panic Forget, Passkeys & Recovery Kit):** `POST /api/v1/companion/ingest`, device rename/platform/`role` (`companion | voice_satellite` seam for future Echo-like satellites), `POST /api/v1/privacy/forget-recent` (`15m`/`1h`), `VaultCipher`-authenticated `pending_approvals.status`, plus `webauthn-rs 0.6` `localhost` Passkeys (Windows Hello/Touch ID/YubiKey), 24-char Argon2id Recovery Kit, and OS Keyring `master.key`.
 
 ---
@@ -74,3 +73,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#13b** | `v0.3.7` | A | `93d6438` | Google BYOC OAuth2 Desktop PKCE (`S256`, single-use `SHA-256(state)`, endpoint pinning, staged replacement client until consent succeeds, per-account singleflight refresh, `invalid_grant` → `reauth_required` + deduplicated insight, unconditional dual vault wipe + revoke, Setup card; `111.15 kB` gzip JS) |
 | **#13c** | `v0.3.8` | B | `ca38918` | Native Google Workspace Pull Sync (`GmailApiPoller` `historyId` + `404` fallback + 8 KiB cap + SPAM/TRASH skip, `GoogleCalendarPoller` `syncToken` + `410` resync, `GoogleTasksPoller`, `GoogleContactsPoller`, all `UntrustedExternal`, namespaced `google:<account>:<service>` cursors, live hot-spawn & `ReauthRequired` clean stop) |
 | **#12e** | `v0.3.8` | B | `3959f47` | Adaptive Reasoning Effort Controls (live Ollama `/api/show` capability probe, `ReasoningEffort` wire mapping for Ollama/Claude/Codex/HTTP APIs with pre-stream `400` fallback, headless `Auto` policy immune to untrusted context, `consent_token` effort binding, zero-knob auto-resetting UI; `111.52 kB` gzip JS) |
+| **#13d** | `v0.3.9` | B | `0aadbb5` | Google Health API (`health.googleapis.com` steps/sleep/RHR/workouts), interactive Google Photos Picker (`photospicker.mediaitems.readonly`, loopback-only routes, `<=200` items, zero `baseUrl` storage), Google Takeout `.json` sidecars (`<=256 KiB`), host-pinned `GOOGLE_API_HOSTS`, all `UntrustedExternal` (`111.55 kB` gzip JS) |
