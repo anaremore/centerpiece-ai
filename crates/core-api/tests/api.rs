@@ -851,6 +851,57 @@ async fn cloud_needs_the_servers_consent_token() {
     assert_eq!((count("consent_required"), count("routed_cloud")), (3, 1));
 }
 
+/// Issue #12e: a consent token is bound to the effort it was asked about. Replaying a token issued
+/// for `off` with `high` is refused (`409 consent_invalid`) and burns it. The answered turn runs at
+/// the agreed level, which the `start` event and the cloud request both show.
+#[tokio::test]
+async fn consent_is_bound_to_the_effort_and_start_reports_it() {
+    let daemon = Daemon::start().await;
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "Plan my week", "effort": "off" });
+    let with = |key: &str, value: Value| {
+        let mut request = request.clone();
+        request[key] = value;
+        request
+    };
+    let status = |request: Value| {
+        let daemon = &daemon;
+        async move {
+            send(daemon.request(Method::POST, "/api/v1/chat").json(&request))
+                .await
+                .status()
+        }
+    };
+
+    let question = daemon.chat(&request).await.remove(0).1;
+    let mut escalated = with("consent_token", question["consent_token"].clone());
+    escalated["effort"] = json!("high");
+    assert_eq!(status(escalated).await, StatusCode::CONFLICT);
+    let burned = with("consent_token", question["consent_token"].clone());
+    assert_eq!(status(burned).await, StatusCode::CONFLICT);
+    assert_eq!(daemon.cloud.hits(), 0);
+
+    let question = daemon.chat(&request).await.remove(0).1;
+    let allowed = with("consent_token", question["consent_token"].clone());
+    let events = daemon.chat(&allowed).await;
+    assert_eq!(names(&events)[0], "start");
+    assert_eq!(events[0].1["backend"], "cloud");
+    assert_eq!(events[0].1["effort"], "off");
+    assert_eq!(events[0].1["effort_reason"], "user_choice");
+    let sent: Value =
+        serde_json::from_str(&daemon.cloud.last_body.lock().expect("lock")).expect("json");
+    assert_eq!(sent["reasoning_effort"], "low");
+
+    // A client cannot claim the daemon's own surfaces, and unknown levels are refused.
+    let background = with("surface", json!("background"));
+    assert_eq!(status(background).await, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        status(with("effort", json!("ultra"))).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(daemon.get("/api/v1/pulse").await["cloud_effort_support"], "levels");
+}
+
 #[tokio::test]
 async fn keep_local_answers_without_the_cloud() {
     let daemon = Daemon::start().await;

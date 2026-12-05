@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use core_types::{ChatRole, CloudCleared};
+use core_types::{ChatRole, CloudCleared, EffectiveEffort, EffortSupport};
 use eventsource_stream::Eventsource;
 use futures_util::stream::{self, Stream, StreamExt};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
@@ -16,6 +16,7 @@ use crate::config::{
     CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalProviderConfig, ResponseFormat,
 };
 use crate::cooldown::{retry_after_from_headers, CooldownHint, CooldownKind};
+use crate::effort::{claude_model_takes_effort, local_reasoning_effort, openai_cloud_reasoning_effort};
 use crate::error::{RouterError, RouterResult};
 use crate::prompt::PreparedRequest;
 
@@ -225,16 +226,30 @@ where
     }
 }
 
+/// A started local answer, and whether the model refused the `reasoning_effort` field.
+pub struct LocalDispatch {
+    pub stream: ProviderStream,
+    /// The server answered `400` to a request with `reasoning_effort` and accepted the same request
+    /// without it: the model should be treated as [`EffortSupport::None`] from now on.
+    pub effort_rejected: bool,
+}
+
 /// Dispatches a verified local request to `llama-server` or Ollama via OpenAI-compatible SSE.
 ///
 /// Enforces loopback URL validation and `:cloud` / `-cloud` model tag rejection BEFORE
 /// any network call is attempted.
+///
+/// `support` is the model's reasoning control (Issue #12e): `reasoning_effort` is sent only as
+/// [`local_reasoning_effort`] allows, and left out entirely for `none`. If the server answers `400`
+/// before streaming anything to a request that carried it, the request is sent once more without
+/// it and [`LocalDispatch::effort_rejected`] is set.
 pub async fn dispatch_local(
     client: &reqwest::Client,
     config: &LocalProviderConfig,
     request: PreparedRequest,
     permit: OwnedSemaphorePermit,
-) -> RouterResult<ProviderStream> {
+    support: EffortSupport,
+) -> RouterResult<LocalDispatch> {
     let base_url = validate_local_endpoint(&config.base_url, config.allow_non_loopback)?;
     validate_local_model_tag(&request.model)?;
 
@@ -242,6 +257,9 @@ pub async fn dispatch_local(
     let mut body = build_openai_request_body(&request);
 
     let caps = config.backend.capabilities();
+    let wire_effort = request
+        .effort
+        .and_then(|effort| local_reasoning_effort(support, effort));
     if let Some(obj) = body.as_object_mut() {
         if caps.supports_cache_prompt {
             obj.insert("cache_prompt".to_owned(), Value::Bool(true));
@@ -262,14 +280,34 @@ pub async fn dispatch_local(
                 json!({ "num_ctx": config.ollama_num_ctx }),
             );
         }
+        if let Some(level) = wire_effort {
+            obj.insert("reasoning_effort".to_owned(), Value::from(level));
+        }
     }
 
-    let response = client
-        .post(&endpoint)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|err| RouterError::Http(format!("local request failed: {}", err.without_url())))?;
+    let send = |body: &Value| {
+        let pending = client.post(&endpoint).json(body).send();
+        async move {
+            pending.await.map_err(|err| {
+                RouterError::Http(format!("local request failed: {}", err.without_url()))
+            })
+        }
+    };
+    let mut response = send(&body).await?;
+    let mut effort_rejected = false;
+    if response.status() == reqwest::StatusCode::BAD_REQUEST && wire_effort.is_some() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("reasoning_effort");
+        }
+        response = send(&body).await?;
+        effort_rejected = response.status().is_success();
+        if effort_rejected {
+            tracing::info!(
+                model = %request.model,
+                "local model refused reasoning_effort; sending without it from now on"
+            );
+        }
+    }
 
     if !response.status().is_success() {
         let status = response.status();
@@ -285,7 +323,10 @@ pub async fn dispatch_local(
         )));
     }
 
-    Ok(parse_openai_sse_stream(response, Some(permit)))
+    Ok(LocalDispatch {
+        stream: parse_openai_sse_stream(response, Some(permit)),
+        effort_rejected,
+    })
 }
 
 /// Dispatches a cloud request to the configured cloud provider.
@@ -334,21 +375,36 @@ pub async fn dispatch_cloud_openai(
     // The configured model is authoritative: a failover turn was prepared for another backend.
     request.model.clone_from(&config.model);
     let endpoint = openai_chat_completions_url(base_url.as_str());
-    let body = build_openai_request_body(&request);
+    let mut body = build_openai_request_body(&request);
+    let wire_effort = request.effort.and_then(openai_cloud_reasoning_effort);
+    if let (Some(level), Some(obj)) = (wire_effort, body.as_object_mut()) {
+        obj.insert("reasoning_effort".to_owned(), Value::from(level));
+    }
 
     let mut auth_val = HeaderValue::from_str(&format!("Bearer {}", config.api_key.as_str()))
         .map_err(|_| RouterError::Http("invalid cloud API key header characters".to_owned()))?;
     auth_val.set_sensitive(true);
 
-    let response = client
-        .post(&endpoint)
-        .header(AUTHORIZATION, auth_val)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|err| {
-            RouterError::Http(format!("cloud OpenAI request failed: {}", err.without_url()))
-        })?;
+    let send = |body: &Value| {
+        let pending = client
+            .post(&endpoint)
+            .header(AUTHORIZATION, auth_val.clone())
+            .json(body)
+            .send();
+        async move {
+            pending.await.map_err(|err| {
+                RouterError::Http(format!("cloud OpenAI request failed: {}", err.without_url()))
+            })
+        }
+    };
+    let mut response = send(&body).await?;
+    // A model without reasoning control refuses the field before streaming: once more without it.
+    if response.status() == reqwest::StatusCode::BAD_REQUEST && wire_effort.is_some() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("reasoning_effort");
+        }
+        response = send(&body).await?;
+    }
 
     if !response.status().is_success() {
         if let Some(limited) = rate_limited(&response) {
@@ -378,24 +434,35 @@ pub async fn dispatch_cloud_anthropic(
     request.model.clone_from(&config.model);
     let endpoint = anthropic_messages_url(base_url.as_str());
     let body = build_anthropic_request_body(&request);
+    let with_effort = anthropic_effort_applies(&request);
 
     let mut api_key_val = HeaderValue::from_str(config.api_key.as_str())
         .map_err(|_| RouterError::Http("invalid Anthropic API key header characters".to_owned()))?;
     api_key_val.set_sensitive(true);
 
-    let response = client
-        .post(&endpoint)
-        .header("x-api-key", api_key_val)
-        .header("anthropic-version", "2023-06-01")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|err| {
-            RouterError::Http(format!(
-                "cloud Anthropic request failed: {}",
-                err.without_url()
-            ))
-        })?;
+    let send = |body: &Value| {
+        let pending = client
+            .post(&endpoint)
+            .header("x-api-key", api_key_val.clone())
+            .header("anthropic-version", "2023-06-01")
+            .json(body)
+            .send();
+        async move {
+            pending.await.map_err(|err| {
+                RouterError::Http(format!(
+                    "cloud Anthropic request failed: {}",
+                    err.without_url()
+                ))
+            })
+        }
+    };
+    let mut response = send(&body).await?;
+    // A model without effort or adaptive thinking refuses them before streaming: once more as
+    // before Issue #12e.
+    if response.status() == reqwest::StatusCode::BAD_REQUEST && with_effort {
+        request.effort = None;
+        response = send(&build_anthropic_request_body(&request)).await?;
+    }
 
     if !response.status().is_success() {
         if let Some(limited) = rate_limited(&response) {
@@ -549,23 +616,39 @@ pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
         map.insert("tools".to_owned(), Value::Array(tools));
     }
 
+    // `output_config` carries both the structured format and the effort; neither replaces the other.
+    let mut output_config = serde_json::Map::new();
     if let ResponseFormat::JsonSchema { schema, .. } = &request.response_format {
-        map.insert(
-            "output_config".to_owned(),
+        output_config.insert(
+            "format".to_owned(),
             json!({
-                "format": {
-                    "type": "json_schema",
-                    "schema": schema,
-                }
+                "type": "json_schema",
+                "schema": schema,
             }),
         );
     }
+    let effort = request.effort.filter(|_| anthropic_effort_applies(request));
+    if let Some(effort) = effort {
+        output_config.insert("effort".to_owned(), Value::from(effort.as_level()));
+        if matches!(effort, EffectiveEffort::Medium | EffectiveEffort::High) {
+            map.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
+        }
+    }
+    if !output_config.is_empty() {
+        map.insert("output_config".to_owned(), Value::Object(output_config));
+    }
 
-    if let Some(temp) = request.temperature {
+    // Models that take an effort think, and thinking refuses sampling parameters.
+    if let Some(temp) = request.temperature.filter(|_| effort.is_none()) {
         map.insert("temperature".to_owned(), json!(temp));
     }
 
     Value::Object(map)
+}
+
+/// Whether the Anthropic request carries an effort: one was resolved and the model is not Haiku.
+fn anthropic_effort_applies(request: &PreparedRequest) -> bool {
+    request.effort.is_some() && claude_model_takes_effort(Some(&request.model))
 }
 
 fn parse_openai_sse_stream(
@@ -747,6 +830,16 @@ fn parse_anthropic_sse_payload(event_name: &str, data: &str) -> Vec<RouterResult
                         }
                     }
                     Vec::new()
+                }
+                "thinking_delta" => {
+                    // Progress only, like `ReasoningDelta` everywhere else. Empty when the API
+                    // omits the thinking text (its default on current models).
+                    match delta.get("thinking").and_then(Value::as_str) {
+                        Some(text) if !text.is_empty() => {
+                            vec![Ok(StreamChunk::ReasoningDelta(text.to_owned()))]
+                        }
+                        _ => Vec::new(),
+                    }
                 }
                 "input_json_delta" => {
                     let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;

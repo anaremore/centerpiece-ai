@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use core_store::{AuditStore, GoalFilter, ProfileStore, ThreadStore};
 use core_types::{
     AuditEvent, ChatMessage, ChatRole, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag,
-    OsTopology, PrivacyPolicy, PrivacyPreset, RedactionKind, TaintedContext, TrustTaint, SLUG,
+    EffectiveEffort, EffortReason, EffortSupport, OsTopology, PrivacyPolicy, PrivacyPreset,
+    ReasoningEffort, RedactionKind, TaintedContext, TrustTaint, TurnSurface, SLUG,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -24,9 +25,11 @@ use crate::config::{
     RouterConfig, ToolDefinition,
 };
 use crate::cooldown::{CloudProfileHealth, CooldownStore, ProfileState};
+use crate::effort::{resolve_effort, EffortSignals, ResolvedEffort};
 use crate::error::{RouterError, RouterResult};
 use crate::local_models::{
-    list_local_models, local_models_client, verify_local_model, LocalModelInfo,
+    list_local_models, local_models_client, verify_local_model, EffortCapabilities,
+    LocalModelInfo,
 };
 use crate::prompt::{
     build_three_zone_prompt, compile_zone1, render_active_goals, select_goals_for_turn,
@@ -70,6 +73,9 @@ pub struct RoutingDecision {
     pub trust: TrustTaint,
     pub locked_local: bool,
     pub audit_event_id: Uuid,
+    /// The reasoning effort the turn runs at (Issue #12e), and why. Metadata only.
+    pub effort: EffectiveEffort,
+    pub effort_reason: EffortReason,
 }
 
 /// Input to `ModelRouter::route_stream`.
@@ -97,6 +103,10 @@ pub struct RouteRequest {
     /// Installed local model to use for this turn instead of the configured one. Checked like the
     /// configured one (`validate_local_model_tag`). Has no effect on a cloud turn.
     pub local_model: Option<String>,
+    /// The reasoning effort asked for (Issue #12e). `Auto` lets [`resolve_effort`] decide.
+    pub effort: ReasoningEffort,
+    /// Where the turn comes from, for the `Auto` policy.
+    pub surface: TurnSurface,
 }
 
 impl fmt::Debug for RouteRequest {
@@ -113,6 +123,8 @@ impl fmt::Debug for RouteRequest {
             .field("priority", &self.priority)
             .field("has_consent_grant", &self.consent_grant.is_some())
             .field("local_model", &self.local_model)
+            .field("effort", &self.effort)
+            .field("surface", &self.surface)
             .finish()
     }
 }
@@ -144,6 +156,8 @@ impl RouteRequest {
             max_tokens: None,
             continues_turn: false,
             local_model: None,
+            effort: ReasoningEffort::Auto,
+            surface: TurnSurface::FullChat,
         }
     }
 }
@@ -155,6 +169,8 @@ struct TurnProfile {
     system_prompt: String,
     /// Every active goal. `build_three_zone_prompt` keeps only those in the turn's domains.
     goals: Vec<ActiveGoal>,
+    /// The turn's resolved reasoning effort, decided once before routing (Issue #12e).
+    effort: ResolvedEffort,
 }
 
 /// Read-only view of what the router would put into prompts now (`GET /profile/prompt-preview`).
@@ -188,6 +204,8 @@ pub struct LocalModelsReport {
     /// The model used when a turn names none.
     pub default_model: String,
     pub models: Vec<LocalModelInfo>,
+    /// How far the default model's reasoning can be controlled (Issue #12e).
+    pub effort_support: EffortSupport,
 }
 
 /// Collected response from consuming a `RoutedStream` to completion.
@@ -473,6 +491,8 @@ pub struct ModelRouter {
     topology: std::sync::RwLock<OsTopology>,
     /// Where the approved style and goals live. Without one, Zone 1 has no style and Zone 3 no goals.
     profile: std::sync::RwLock<Option<Arc<dyn ProfileStore>>>,
+    /// Reasoning control of each local model, from Ollama's `/api/show` (Issue #12e).
+    effort_caps: Arc<EffortCapabilities>,
 }
 
 impl ModelRouter {
@@ -548,6 +568,7 @@ impl ModelRouter {
             thread_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             topology: std::sync::RwLock::new(OsTopology::default()),
             profile: std::sync::RwLock::new(None),
+            effort_caps: Arc::new(EffortCapabilities::default()),
         })
     }
 
@@ -773,6 +794,29 @@ impl ModelRouter {
             .clone()
     }
 
+    /// How far the cloud backend's next turn can control reasoning; `none` without one.
+    #[must_use]
+    pub fn cloud_effort_support(&self) -> EffortSupport {
+        self.cloud()
+            .map_or(EffortSupport::None, |cloud| cloud.effort_support())
+    }
+
+    /// Whether a subscription cloud profile is cooling down: `Auto` then avoids `high`.
+    fn quota_pressure(&self) -> bool {
+        self.cloud_health()
+            .iter()
+            .any(|profile| profile.state == ProfileState::Cooldown && !profile.paid)
+    }
+
+    /// The reasoning control of the local `model` (default: the configured one), probed once.
+    pub async fn local_effort_support(&self, model: Option<&str>) -> EffortSupport {
+        let local = self.local_config();
+        let model = model.unwrap_or(&local.model).to_owned();
+        self.effort_caps
+            .support(&self.models_http, &local, &model)
+            .await
+    }
+
     /// Describes the cloud backend in use, if there is one.
     #[must_use]
     pub fn cloud_info(&self) -> Option<CloudBackendInfo> {
@@ -823,10 +867,23 @@ impl ModelRouter {
         if let Err(err) = &listed {
             tracing::debug!(error = %err, "local model list unavailable");
         }
+        let reachable = listed.is_ok();
+        let mut models = listed.unwrap_or_default();
+        let mut effort_support = EffortSupport::None;
+        if reachable {
+            self.effort_caps
+                .annotate(&self.models_http, &local, &mut models)
+                .await;
+            effort_support = self
+                .effort_caps
+                .support(&self.models_http, &local, &local.model)
+                .await;
+        }
         LocalModelsReport {
-            reachable: listed.is_ok(),
+            reachable,
             default_model: local.model,
-            models: listed.unwrap_or_default(),
+            models,
+            effort_support,
         }
     }
 
@@ -912,9 +969,21 @@ impl ModelRouter {
 
         let policy = self.policy.read().await.clone();
         let (zone1, goals) = self.turn_profile(&policy).await;
+        // Decided once, before routing, so a failover or a local fallback keeps the same level.
+        // Only a `TrustedUser` message is read for cues; retrieved context is only counted.
+        let effort = resolve_effort(&EffortSignals::new(
+            req.effort,
+            req.surface,
+            &req.user_message,
+            req.input_trust,
+            &req.retrieved_memories,
+            req.tools.len(),
+            self.quota_pressure(),
+        ));
         let profile = TurnProfile {
             system_prompt: req.system_prompt.clone().unwrap_or(zone1),
             goals,
+            effort,
         };
         let force_local_locked = thread.locked_local
             || unclassified_input
@@ -1007,6 +1076,8 @@ impl ModelRouter {
                     active_goals: &profile.goals,
                     effective_domains: &merged_domains,
                 });
+                let mut cloud_prepared = cloud_prepared;
+                cloud_prepared.effort = Some(profile.effort.effort);
                 let goal_count = select_goals_for_turn(&profile.goals, &merged_domains).len();
 
                 let est_input_tokens = cloud_prepared.estimated_input_tokens();
@@ -1099,6 +1170,8 @@ impl ModelRouter {
                                     "memory_count": req.retrieved_memories.len(),
                                     "active_goal_count": goal_count,
                                     "redactions": redaction_summary(&redactions),
+                                    "effort": profile.effort.effort,
+                                    "effort_reason": profile.effort.reason,
                                 }),
                                 now,
                             )
@@ -1113,6 +1186,7 @@ impl ModelRouter {
                                 local_http: self.local_http.clone(),
                                 models_http: self.models_http.clone(),
                                 gpu: self.local_gate(),
+                                effort_caps: Arc::clone(&self.effort_caps),
                                 req: req.clone(),
                                 history: history.clone(),
                                 profile: profile.clone(),
@@ -1136,6 +1210,8 @@ impl ModelRouter {
                                             trust: merged_trust,
                                             locked_local: force_local_locked,
                                             audit_event_id,
+                                            effort: profile.effort.effort,
+                                            effort_reason: profile.effort.reason,
                                         },
                                         stream: ProviderStream::new(
                                             Box::pin(futures_util::stream::empty()),
@@ -1169,6 +1245,8 @@ impl ModelRouter {
                                 trust: merged_trust,
                                 locked_local: force_local_locked,
                                 audit_event_id,
+                                effort: profile.effort.effort,
+                                effort_reason: profile.effort.reason,
                             },
                             stream,
                             threads: Arc::clone(&self.threads),
@@ -1395,9 +1473,16 @@ impl ModelRouter {
             active_goals: &profile.goals,
             effective_domains: &merged_domains,
         });
+        let mut local_prepared = local_prepared;
+        local_prepared.effort = Some(profile.effort.effort);
         let goal_count = select_goals_for_turn(&profile.goals, &merged_domains).len();
 
         let est_input_tokens = local_prepared.estimated_input_tokens();
+        // Probed before anything is stored: a probe that fails just sends no effort.
+        let effort_support = self
+            .effort_caps
+            .support(&self.models_http, &local, &model)
+            .await;
 
         // Persist user message and server-authoritative thread taint/lock before releasing lock.
         self.persist_user_turn(req, &merged_domains, merged_trust, should_lock_local, now)
@@ -1423,6 +1508,9 @@ impl ModelRouter {
                     "est_input_tokens": est_input_tokens,
                     "memory_count": req.retrieved_memories.len(),
                     "active_goal_count": goal_count,
+                    "effort": profile.effort.effort,
+                    "effort_reason": profile.effort.reason,
+                    "effort_support": effort_support,
                 }),
                 now,
             )
@@ -1432,8 +1520,14 @@ impl ModelRouter {
         drop(thread_guard);
 
         let permit = self.acquire_local_permit(req.priority).await?;
-        let stream =
-            dispatch_local(&self.local_http, &local, local_prepared, permit).await?;
+        let dispatched =
+            dispatch_local(&self.local_http, &local, local_prepared, permit, effort_support)
+                .await?;
+        if dispatched.effort_rejected {
+            self.effort_caps
+                .remember(&local, &model, EffortSupport::None);
+        }
+        let stream = dispatched.stream;
 
         Ok(RoutedStream {
             decision: RoutingDecision {
@@ -1445,6 +1539,8 @@ impl ModelRouter {
                 trust: merged_trust,
                 locked_local: should_lock_local,
                 audit_event_id,
+                effort: profile.effort.effort,
+                effort_reason: profile.effort.reason,
             },
             stream,
             threads: Arc::clone(&self.threads),
@@ -1606,6 +1702,7 @@ struct LocalFallback {
     local_http: reqwest::Client,
     models_http: reqwest::Client,
     gpu: LocalGate,
+    effort_caps: Arc<EffortCapabilities>,
     req: RouteRequest,
     history: Vec<ChatMessage>,
     profile: TurnProfile,
@@ -1620,6 +1717,7 @@ impl LocalFallback {
             local_http,
             models_http,
             gpu,
+            effort_caps,
             req,
             history,
             profile,
@@ -1633,7 +1731,7 @@ impl LocalFallback {
         validate_local_endpoint(&local.base_url, local.allow_non_loopback)?;
         validate_local_model_tag(&model)?;
         verify_local_model(&models_http, &local, &model, req.local_model.is_some()).await?;
-        let prepared = build_three_zone_prompt(BuildPromptParams {
+        let mut prepared = build_three_zone_prompt(BuildPromptParams {
             model: model.clone(),
             system_prompt: Some(profile.system_prompt.as_str()),
             history: &history,
@@ -1649,9 +1747,14 @@ impl LocalFallback {
             priority: req.priority,
             now,
         });
+        prepared.effort = Some(profile.effort.effort);
+        let support = effort_caps.support(&models_http, &local, &model).await;
         let permit = gpu.acquire(req.priority).await?;
-        let stream = dispatch_local(&local_http, &local, prepared, permit).await?;
-        Ok((stream, model))
+        let dispatched = dispatch_local(&local_http, &local, prepared, permit, support).await?;
+        if dispatched.effort_rejected {
+            effort_caps.remember(&local, &model, EffortSupport::None);
+        }
+        Ok((dispatched.stream, model))
     }
 }
 

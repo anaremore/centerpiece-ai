@@ -3,7 +3,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use core_types::{
-    preset_label, ChatMessage, ChatRole, DomainTag, HardPiiScrub, OsTopology, PrivacyPreset,
+    preset_label, ChatMessage, ChatRole, DomainTag, EffectiveEffort, HardPiiScrub, OsTopology, PrivacyPreset,
     RedactionKind, StripTools, TrustTaint, APP_NAME, ZONE1_MAX_CHARS, ZONE3_GOALS_MAX_CHARS,
 };
 
@@ -204,6 +204,9 @@ pub struct PreparedRequest {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub priority: LocalPriority,
+    /// The turn's resolved reasoning effort (Issue #12e). `None`: say nothing about it, so every
+    /// backend keeps its own default. Each dispatcher maps it onto its own wire format.
+    pub effort: Option<EffectiveEffort>,
 }
 
 impl fmt::Debug for PreparedRequest {
@@ -214,6 +217,7 @@ impl fmt::Debug for PreparedRequest {
             .field("tool_count", &self.tools.len())
             .field("response_format", &self.response_format)
             .field("priority", &self.priority)
+            .field("effort", &self.effort)
             .finish()
     }
 }
@@ -251,6 +255,7 @@ impl HardPiiScrub for PreparedRequest {
             temperature: _,
             max_tokens: _,
             priority: _,
+            effort: _,
         } = self;
 
         // `messages[0]` usually repeats the system prompt; count its secrets once.
@@ -474,6 +479,7 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
         temperature: params.temperature,
         max_tokens: params.max_tokens,
         priority: params.priority,
+        effort: None,
     }
 }
 

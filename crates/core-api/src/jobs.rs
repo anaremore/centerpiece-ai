@@ -224,6 +224,7 @@ impl JobRunner {
         );
         request.retrieved_memories = context;
         request.priority = LocalPriority::Background;
+        request.surface = core_types::TurnSurface::ScheduledBriefing;
         request.max_tokens = Some(MAX_TOKENS);
         request.target = if may_use_cloud {
             // The router still keeps it local if the policy forbids background cloud use.

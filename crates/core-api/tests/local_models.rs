@@ -240,10 +240,12 @@ async fn installed_local_models_are_listed_without_cloud_tags() {
         json!({
             "reachable": true,
             "default_model": "qwen3:8b",
+            // This server has no `/api/show`: nothing is known about thinking (Issue #12e).
             "models": [
-                {"name": "qwen3:8b", "size_bytes": 5_225_388_164_u64},
-                {"name": "llama3.2:3b", "size_bytes": 2_019_393_189_u64},
+                {"name": "qwen3:8b", "size_bytes": 5_225_388_164_u64, "effort_support": "none"},
+                {"name": "llama3.2:3b", "size_bytes": 2_019_393_189_u64, "effort_support": "none"},
             ],
+            "effort_support": "none",
         })
     );
 }
@@ -264,7 +266,12 @@ async fn an_offline_local_server_gives_an_empty_list_not_an_error() {
     let body: Value = response.json().await.expect("json");
     assert_eq!(
         body,
-        json!({"reachable": false, "default_model": "qwen3:8b", "models": []})
+        json!({
+            "reachable": false,
+            "default_model": "qwen3:8b",
+            "models": [],
+            "effort_support": "none",
+        })
     );
 }
 

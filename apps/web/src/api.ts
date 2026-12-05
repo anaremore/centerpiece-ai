@@ -43,6 +43,13 @@ export interface Insight {
   created_at: string;
 }
 
+/** How hard a model thinks for a turn. `auto` lets the daemon decide (Issue #12e). */
+export type ReasoningEffort = "auto" | "off" | "low" | "medium" | "high";
+/** How far a model's thinking can be controlled. */
+export type EffortSupport = "none" | "toggle" | "levels";
+/** Where a message was typed: the full chat or the quick chat. */
+export type TurnSurface = "full" | "quick";
+
 export interface Pulse {
   insights: Insight[];
   active_devices: number;
@@ -51,6 +58,8 @@ export interface Pulse {
   cloud_models: string[];
   /** The cloud pool, in the order profiles are tried. Empty without a cloud backend. */
   cloud_health: CloudProfileHealth[];
+  /** Whether the next cloud turn's thinking can be controlled. */
+  cloud_effort_support?: EffortSupport;
 }
 
 export type CooldownKind = "session_window" | "weekly_cap" | "rate_limited" | "auth_error";
@@ -275,13 +284,18 @@ export interface ChatRequest {
   consent_token?: string;
   /** An installed local model for this turn instead of the daemon's default. */
   local_model?: string;
+  /** Left out: `auto`. A consent answer must repeat the effort it was asked about. */
+  effort?: ReasoningEffort;
+  surface?: TurnSurface;
 }
 
 /** What `GET /models/local` reports about the local inference server. */
 export interface LocalModels {
   reachable: boolean;
   default_model: string;
-  models: { name: string; size_bytes: number | null }[];
+  models: { name: string; size_bytes: number | null; effort_support?: EffortSupport }[];
+  /** The default model's thinking control. */
+  effort_support?: EffortSupport;
 }
 
 export type PrivacyPreset = "open_default" | "balanced_ask" | "strict_local";
@@ -419,6 +433,9 @@ export interface TurnStart {
   domains: Domain[];
   /** Saved memories and records the daemon added to this turn. */
   retrieved_count: number;
+  /** The thinking level the turn runs at, and a short reason code. */
+  effort?: Exclude<ReasoningEffort, "auto">;
+  effort_reason?: string;
 }
 
 export interface ConsentQuestion {

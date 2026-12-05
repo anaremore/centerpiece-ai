@@ -21,8 +21,8 @@ use core_store::{
 };
 use core_types::{
     classify_prompt, scrub_hard_pii, ChatMessage, ChatRole, DomainPolicy, DomainTag, HealthMetric,
-    LedgerTransaction, MemoryEntry,
-    RedactionKind, TaintedContext, TaskStatus, TrustTaint,
+    LedgerTransaction, MemoryEntry, ReasoningEffort,
+    RedactionKind, TaintedContext, TaskStatus, TrustTaint, TurnSurface,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -93,6 +93,13 @@ pub struct ChatRequest {
     /// An installed local model to use for this turn instead of the configured one. Only applies
     /// when the turn stays local; cloud-passthrough tags (`:cloud`, `-cloud`) are refused.
     local_model: Option<String>,
+    /// Reasoning effort for this turn (Issue #12e). `auto` (the default) lets the router decide.
+    /// Bound into a consent question: an answer must ask for the same effort.
+    #[serde(default)]
+    effort: ReasoningEffort,
+    /// Where the message was typed: `full` (default) or `quick`. Shapes `auto` only.
+    #[serde(default)]
+    surface: TurnSurface,
 }
 
 const fn yes() -> bool {
@@ -143,6 +150,9 @@ pub async fn chat(
             "domains must not be empty; leave it out to have it decided automatically",
         ));
     }
+    if !body.surface.is_interactive() {
+        return Err(ApiError::invalid("surface must be \"full\" or \"quick\""));
+    }
     if let Some(model) = &body.local_model {
         check_local_model(&state, model).await?;
     }
@@ -164,6 +174,8 @@ pub async fn chat(
                 domains: body.domains.as_ref(),
                 use_memory: body.use_memory,
                 thread_updated_at: thread.updated_at,
+                effort: body.effort,
+                surface: body.surface,
             };
             let mut request = state
                 .consents
@@ -247,6 +259,8 @@ async fn build_request(
     }
     request.tools = offered_tools(state, body).await;
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
+    request.effort = body.effort;
+    request.surface = body.surface;
     Ok((request, thread.updated_at))
 }
 
@@ -786,7 +800,10 @@ async fn use_tools(
     if results.is_empty() {
         return last;
     }
-    let next = tools::follow_up(&state.mcp, request, results);
+    let mut next = tools::follow_up(&state.mcp, request, results);
+    // The answer to the tool results runs at the level the turn already resolved: tool output is
+    // untrusted, so it is never re-read for cues (Issue #12e).
+    next.effort = decision.effort.into();
     let retrieved = next.retrieved_memories.len();
     let failovers = Failovers::starting_on(state);
     match state.router.route_stream(next).await {
@@ -830,6 +847,9 @@ async fn relay(
             "trust": decision.trust,
             "locked_local": decision.locked_local,
             "retrieved_count": retrieved_count,
+            // Issue #12e: the level the turn runs at and a short reason code. Metadata only.
+            "effort": decision.effort,
+            "effort_reason": decision.effort_reason,
         }),
     );
     let mut gone = events.send(start).await.is_err();

@@ -23,9 +23,11 @@ import {
   type Domain,
   DOMAINS,
   type DomainPolicy,
+  type EffortSupport,
   type LocalModels,
   type Message,
   type PrivacyPolicy,
+  type ReasoningEffort,
   type RouteTarget,
   streamChat,
   type Thread,
@@ -81,6 +83,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const [useMemory, setUseMemory] = useState(true);
   /** "" stands for the daemon's default local model. */
   const [localModel, setLocalModel] = useState("");
+  /** For the next message only: back to `auto` once it is sent. */
+  const [effort, setEffort] = useState<ReasoningEffort>("auto");
   const [threadsHidden, setThreadsHidden] = useState(() => {
     try {
       return localStorage.getItem("cp.threads_collapsed") === "1";
@@ -161,8 +165,12 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       target: thread?.locked_local ? "force_local" : target,
       use_memory: useMemory,
       local_model: localModel || undefined,
+      effort,
+      surface: "full",
     };
     setDraft("");
+    // A one-off "High" must not linger and spend quota on the messages after it.
+    setEffort("auto");
     profile.setUpdate(undefined);
     // A choice like "Public" is about one message and must not cover the next one by accident.
     setOverride(undefined);
@@ -306,6 +314,16 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   }
 
   const cloudModel = pulse.data?.cloud_model ?? null;
+  const route = thread?.locked_local ? "force_local" : target;
+  const localSupport = localModel
+    ? localModels.data?.models.find((model) => model.name === localModel)?.effort_support
+    : localModels.data?.effort_support;
+  const effortSupport =
+    route === "force_local" || !cloudModel
+      ? localSupport
+      : route === "force_cloud"
+        ? pulse.data?.cloud_effort_support
+        : richer(localSupport, pulse.data?.cloud_effort_support);
   const cloudModels = pulse.data?.cloud_models ?? [];
   const lastModel = messages.findLast((message) => message.role === "assistant")?.model_used;
 
@@ -501,6 +519,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             onChange={setLocalModel}
             hidden={target === "force_cloud" && !thread?.locked_local}
           />
+          <EffortSelect support={effortSupport} value={effort} onChange={setEffort} />
           <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />
         </Composer>
       </section>
@@ -674,6 +693,59 @@ export function LocalModelSelect({
         <option key={model.name} value={model.name}>
           {model.name}
           {model.size_bytes ? ` · ${(model.size_bytes / 1e9).toFixed(1)} GB` : ""}
+        </option>
+      ))}
+    </Select>
+  );
+}
+
+const supportRank: Record<EffortSupport, number> = { none: 0, toggle: 1, levels: 2 };
+
+/** The more controllable of two supports (an `auto` turn may go either way). */
+function richer(a?: EffortSupport, b?: EffortSupport): EffortSupport | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return supportRank[a] >= supportRank[b] ? a : b;
+}
+
+const effortChoices: Record<Exclude<EffortSupport, "none">, [ReasoningEffort, string][]> = {
+  toggle: [
+    ["auto", "Thinking: auto"],
+    ["off", "Thinking: off"],
+    ["high", "Thinking: on"],
+  ],
+  levels: [
+    ["auto", "Thinking: auto"],
+    ["low", "Thinking: low"],
+    ["medium", "Thinking: medium"],
+    ["high", "Thinking: high"],
+  ],
+};
+
+/**
+ * How hard the model thinks about the next message. Not there at all for a model whose thinking
+ * cannot be controlled. Goes back to `auto` after every message.
+ */
+export function EffortSelect({
+  support,
+  value,
+  onChange,
+}: {
+  support?: EffortSupport;
+  value: ReasoningEffort;
+  onChange: (effort: ReasoningEffort) => void;
+}) {
+  if (!support || support === "none") return null;
+  return (
+    <Select
+      aria-label="Thinking"
+      title="How hard the model thinks about this message"
+      value={value}
+      onChange={(event) => onChange(event.target.value as ReasoningEffort)}
+    >
+      {effortChoices[support].map(([choice, label]) => (
+        <option key={choice} value={choice}>
+          {label}
         </option>
       ))}
     </Select>

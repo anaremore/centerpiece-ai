@@ -435,6 +435,7 @@ impl Consolidator {
         // Strict local-only background execution: zero cloud tokens ever spent.
         req.target = RouteTarget::ForceLocal;
         req.priority = LocalPriority::Background;
+        req.surface = core_types::TurnSurface::BackgroundMaintenance;
         req.max_tokens = Some(256);
 
         let stream = triage.router.route_stream(req).await.ok()?;

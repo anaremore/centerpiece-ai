@@ -4,11 +4,14 @@
 //! follows no redirect, with a short deadline and a bounded answer. Cloud-passthrough tags are
 //! never listed, so they cannot be picked.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 use std::time::Duration;
 
+use core_types::EffortSupport;
+use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::config::{
     validate_local_endpoint, validate_local_model_tag, LocalBackendKind, LocalProviderConfig,
@@ -20,6 +23,14 @@ pub const LOCAL_MODELS_TIMEOUT: Duration = Duration::from_secs(3);
 /// Largest model list read from the local server.
 pub const MAX_LOCAL_MODELS_BODY_BYTES: usize = 256 * 1024;
 const MAX_LISTED_MODELS: usize = 512;
+/// Largest `/api/show` answer read (Issue #12e). Not 64 KiB: Ollama returns the whole chat template
+/// and license even with `verbose: false`, about 76 KiB for `qwen3:32b`.
+pub const MAX_SHOW_BODY_BYTES: usize = 1024 * 1024;
+/// Models probed at once, and per listing, for `GET /api/v1/models/local`.
+const SHOW_PROBE_CONCURRENCY: usize = 4;
+const MAX_SHOW_PROBES_PER_LISTING: usize = 16;
+/// Cached capabilities. Cleared entirely when full: re-probing is cheap.
+const MAX_CACHED_CAPABILITIES: usize = 256;
 
 /// An installed local model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -27,6 +38,8 @@ pub struct LocalModelInfo {
     pub name: String,
     /// Size on disk, if the server says (Ollama does).
     pub size_bytes: Option<u64>,
+    /// How far its reasoning can be controlled (Issue #12e). `none` when unknown.
+    pub effort_support: EffortSupport,
 }
 
 /// The client [`list_local_models`] expects: no proxy, no redirects, a 3 s deadline.
@@ -120,7 +133,7 @@ async fn fetch_model_list(
             "local server answered the model list with HTTP {status}"
         )));
     }
-    let body = read_bounded(response).await?;
+    let body = read_bounded(response, MAX_LOCAL_MODELS_BODY_BYTES, "local model list").await?;
     serde_json::from_slice(&body)
         .map_err(|_| RouterError::ProviderStream("local model list is not valid JSON".to_owned()))
 }
@@ -142,26 +155,23 @@ fn models_url(base_url: &str, backend: LocalBackendKind) -> String {
     }
 }
 
-async fn read_bounded(mut response: reqwest::Response) -> RouterResult<Vec<u8>> {
-    let too_large = || {
-        RouterError::ProviderStream(format!(
-            "local model list is larger than {MAX_LOCAL_MODELS_BODY_BYTES} bytes"
-        ))
-    };
+async fn read_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+    what: &str,
+) -> RouterResult<Vec<u8>> {
+    let too_large = || RouterError::ProviderStream(format!("{what} is larger than {limit} bytes"));
     if response
         .content_length()
-        .is_some_and(|len| len > MAX_LOCAL_MODELS_BODY_BYTES as u64)
+        .is_some_and(|len| len > limit as u64)
     {
         return Err(too_large());
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|err| {
-        RouterError::Http(format!(
-            "local model list could not be read: {}",
-            err.without_url()
-        ))
+        RouterError::Http(format!("{what} could not be read: {}", err.without_url()))
     })? {
-        if body.len() + chunk.len() > MAX_LOCAL_MODELS_BODY_BYTES {
+        if body.len() + chunk.len() > limit {
             return Err(too_large());
         }
         body.extend_from_slice(&chunk);
@@ -209,6 +219,7 @@ fn parse_model_list(parsed: &Value) -> Vec<LocalModelInfo> {
             (usable && seen.insert(name.to_owned())).then(|| LocalModelInfo {
                 name: name.to_owned(),
                 size_bytes: entry.get("size").and_then(Value::as_u64),
+                effort_support: EffortSupport::None,
             })
         })
         .take(MAX_LISTED_MODELS)
@@ -265,6 +276,169 @@ pub fn pick_installed_local_model(installed: &[LocalModelInfo], preferred: &str)
         .map(str::to_owned)
 }
 
+fn show_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{root}/api/show")
+}
+
+/// Reads how far a model's reasoning can be controlled from an Ollama `/api/show` answer.
+///
+/// - `levels`: explicit levels (`thinking.values` with `low`/`medium`/`high`, or a template that
+///   uses `ThinkLevel`, as `gpt-oss` does).
+/// - `toggle`: the `thinking` capability without levels (`qwen3`).
+/// - `none`: anything else (`qwen2.5`).
+#[must_use]
+pub fn parse_effort_support(show: &Value) -> EffortSupport {
+    let level_names = ["low", "medium", "high"];
+    let explicit_levels = ["thinking", "think"]
+        .iter()
+        .filter_map(|key| show.get(*key))
+        .filter_map(|thinking| thinking.get("values").or(thinking.get("levels")))
+        .filter_map(Value::as_array)
+        .any(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|v| level_names.contains(&v.to_ascii_lowercase().as_str()))
+        });
+    let template_levels = show
+        .get("template")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.contains("ThinkLevel"));
+    let thinking = show
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("thinking")));
+    if explicit_levels || (thinking && template_levels) {
+        EffortSupport::Levels
+    } else if thinking {
+        EffortSupport::Toggle
+    } else {
+        EffortSupport::None
+    }
+}
+
+/// Asks Ollama's `/api/show` about `model`, through the same isolated client and endpoint checks as
+/// the model list, reading at most [`MAX_SHOW_BODY_BYTES`]. `llama-server` has no such endpoint and
+/// is reported as `none`. Errors never carry the answer.
+pub async fn probe_effort_support(
+    client: &reqwest::Client,
+    config: &LocalProviderConfig,
+    model: &str,
+) -> RouterResult<EffortSupport> {
+    validate_local_model_tag(model)?;
+    if config.backend != LocalBackendKind::Ollama {
+        return Ok(EffortSupport::None);
+    }
+    let base_url = validate_local_endpoint(&config.base_url, config.allow_non_loopback)?;
+    let response = client
+        .post(show_url(base_url.as_str()))
+        .json(&json!({ "model": model.trim(), "verbose": false }))
+        .send()
+        .await
+        .map_err(|err| {
+            RouterError::Http(format!("local model details request failed: {}", err.without_url()))
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(RouterError::Http(format!(
+            "local server answered the model details with HTTP {status}"
+        )));
+    }
+    let body = read_bounded(response, MAX_SHOW_BODY_BYTES, "local model details").await?;
+    let parsed: Value = serde_json::from_slice(&body).map_err(|_| {
+        RouterError::ProviderStream("local model details are not valid JSON".to_owned())
+    })?;
+    Ok(parse_effort_support(&parsed))
+}
+
+/// Per-model reasoning capabilities, keyed by endpoint and tag, probed once and remembered.
+///
+/// A failed probe is not remembered (the server may just be starting) and counts as `none`, which
+/// sends nothing. A model that answers `400` to a `reasoning_effort` is remembered as `none`.
+#[derive(Debug, Default)]
+pub struct EffortCapabilities {
+    known: Mutex<HashMap<String, EffortSupport>>,
+}
+
+impl EffortCapabilities {
+    fn key(config: &LocalProviderConfig, model: &str) -> String {
+        format!(
+            "{}|{}",
+            config.base_url.trim_end_matches('/'),
+            with_latest(model.trim())
+        )
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, HashMap<String, EffortSupport>> {
+        self.known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The remembered support of `model`, without asking the server.
+    #[must_use]
+    pub fn cached(&self, config: &LocalProviderConfig, model: &str) -> Option<EffortSupport> {
+        self.known().get(&Self::key(config, model)).copied()
+    }
+
+    /// Remembers `support` for `model`.
+    pub fn remember(&self, config: &LocalProviderConfig, model: &str, support: EffortSupport) {
+        let mut known = self.known();
+        if known.len() >= MAX_CACHED_CAPABILITIES {
+            known.clear();
+        }
+        known.insert(Self::key(config, model), support);
+    }
+
+    /// The support of `model`: remembered, or probed now.
+    pub async fn support(
+        &self,
+        client: &reqwest::Client,
+        config: &LocalProviderConfig,
+        model: &str,
+    ) -> EffortSupport {
+        if let Some(known) = self.cached(config, model) {
+            return known;
+        }
+        match probe_effort_support(client, config, model).await {
+            Ok(support) => {
+                self.remember(config, model, support);
+                support
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "local model reasoning support unknown");
+                EffortSupport::None
+            }
+        }
+    }
+
+    /// Fills in `effort_support` for a model listing: remembered values, plus a bounded number of
+    /// concurrent probes for the rest.
+    pub async fn annotate(
+        &self,
+        client: &reqwest::Client,
+        config: &LocalProviderConfig,
+        models: &mut [LocalModelInfo],
+    ) {
+        let wanted: Vec<String> = models
+            .iter()
+            .filter(|info| self.cached(config, &info.name).is_none())
+            .take(MAX_SHOW_PROBES_PER_LISTING)
+            .map(|info| info.name.clone())
+            .collect();
+        stream::iter(wanted)
+            .map(|name| async move { self.support(client, config, &name).await })
+            .buffer_unordered(SHOW_PROBE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        for info in models {
+            info.effort_support = self.cached(config, &info.name).unwrap_or_default();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -279,6 +453,7 @@ mod tests {
         LocalModelInfo {
             name: name.to_owned(),
             size_bytes: None,
+            effort_support: EffortSupport::None,
         }
     }
 
@@ -372,5 +547,34 @@ mod tests {
         );
         assert!(is_local_model_installed(&[info("llama3:latest")], "llama3"));
         assert!(!is_local_model_installed(&[info("llama3:8b")], "llama3"));
+    }
+
+    #[test]
+    fn show_answers_map_to_effort_support() {
+        let qwen25 = json!({"capabilities": ["completion", "tools"], "template": "{{ .Prompt }}"});
+        let qwen3 = json!({
+            "capabilities": ["completion", "tools", "thinking"],
+            "template": "{{- if .Think }}<think>{{ end }}",
+        });
+        let gpt_oss_values = json!({
+            "capabilities": ["completion", "thinking"],
+            "thinking": {"values": ["low", "medium", "high"]},
+        });
+        let gpt_oss_template = json!({
+            "capabilities": ["completion", "tools", "thinking"],
+            "template": "Reasoning: {{ .ThinkLevel }}",
+        });
+        assert_eq!(parse_effort_support(&qwen25), EffortSupport::None);
+        assert_eq!(parse_effort_support(&qwen3), EffortSupport::Toggle);
+        assert_eq!(parse_effort_support(&gpt_oss_values), EffortSupport::Levels);
+        assert_eq!(parse_effort_support(&gpt_oss_template), EffortSupport::Levels);
+        // A template mentioning levels does not invent the capability.
+        let no_cap = json!({"template": "{{ .ThinkLevel }}"});
+        assert_eq!(parse_effort_support(&no_cap), EffortSupport::None);
+        assert_eq!(parse_effort_support(&json!([])), EffortSupport::None);
+        assert_eq!(
+            show_url("http://127.0.0.1:11434/v1/"),
+            "http://127.0.0.1:11434/api/show"
+        );
     }
 }

@@ -91,6 +91,9 @@ pub async fn pulse(State(state): State<AppState>) -> Result<impl IntoResponse, A
         // Issue #12c: the pool status strip, without another round-trip. Empty for local-only
         // installs, which then show no strip at all. Labels, models and states only.
         "cloud_health": state.router.cloud_health(),
+        // Issue #12e: whether the cloud model's reasoning can be controlled, for the quiet
+        // effort picker. `none`, `toggle` or `levels`.
+        "cloud_effort_support": state.router.cloud_effort_support(),
     })))
 }
 
