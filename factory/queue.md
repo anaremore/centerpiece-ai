@@ -7,11 +7,13 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now (`v0.3.7` Resilient Failover & First-Class Google/Apple Connectors)
 
-### Issue #12b — Adaptive Rate-Limit Windows, Persistent Cooldowns & Cross-Service Failover (`crates/core-router`, `crates/core-api`, `crates/daemon`)
-- **Risk Tier:** **A** (Threat checklist + 2 fresh reviewers from different providers + re-check; merges alone on green `main`)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
-- **Scope:**
-  - Zero-echo reset-time parsing for Claude/Codex/Gemini CLIs + HTTP `429`/`529` `Retry-After`, wall-clock adaptive cooldowns persisted in `SecretVaultStore` (`cloud_cooldowns_v1`), `POST /api/v1/models/cloud/retry` (loopback-only), heterogeneous CLI → opt-in Paid API (`allow_paid_api_fallback = false` default, budget-gated, `CloudCleared::without_tools()`) → `Auto` Local GPU fallback (preserving `locked_local == false` on `Public` threads).
+### Issue #12c — Live Failover Banner, Pulse/Tray Cloud Quota Strip & Exhaustion Push (`crates/core-api`, `crates/core-heartbeat`, `apps/web`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#13b`)
+- **Scope (Visual Spec: `docs/mockups/failover-quota.html`):**
+  - Forward `RoutedStream::switches()` (`StreamChunk::BackendSwitched`) to Chat/QuickChat SSE `event: failover` with a calm inline failover banner + `[Retry <profile>]` button.
+  - Add `cloud_health` to `/api/v1/pulse` and render the calm **Cloud & Local Pool Status** quota strip in Pulse (with live cooldown countdowns and `[Retry now]` calling `POST /api/v1/models/cloud/retry`).
+  - Add optional deduplicated `ntfy` alert (`notify_on_cloud_exhausted`, metadata-only, zero prompt/stderr text) when all configured cloud profiles enter cooldown.
 
 ### Issue #13b — Google BYOC OAuth2 Desktop PKCE Engine, Singleflight Refresh & Revocation (`crates/core-connectors`, `crates/core-api`, `apps/web`)
 - **Risk Tier:** **A** (OAuth2 `S256` PKCE/CSRF state, `SecretVaultStore` encryption, concurrency-safe singleflight refresh token rotation, `POST /revoke`, zero-PII audit; merges alone on green `main`)
@@ -23,7 +25,6 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Up Next
 
-- **Issue #12c (Tier B — Live Failover Banner, Pulse/Tray Cloud Quota Strip & Exhaustion Push):** Forward `StreamChunk::BackendSwitched` to Chat SSE `event: failover`, add `cloud_health` to `/api/v1/pulse` + Pulse/Tray quota strip with countdowns and `[Retry now]` (visual spec: `docs/mockups/failover-quota.html`), and optional deduplicated `ntfy` alert (`notify_on_cloud_exhausted`).
 - **Issue #13c (Tier B — Native Google Workspace Pull Sync: Gmail `historyId`, Calendar v3 `syncToken`, Tasks v1 & Contacts):** Read-only pull connectors atop `#13b` normalizing into provider-agnostic `core-store` tables (`UntrustedExternal` isolation on every field).
 - **Issue #13d (Tier B — Google Health API + Photos Picker & Takeout Sidecars):** `GoogleHealthPoller` (`health.googleapis.com` for Pixel Watch / Fitbit), interactive `GooglePhotosPicker`, and Takeout `.json` sidecars in `DropFolderWatcher`.
 - **Issue #12e (Tier B — Adaptive Reasoning Effort Controls):** Live Ollama `/api/show` capability probing (`1 MiB` body cap: `none` / `toggle` / `levels`), normalized `ReasoningEffort` (`auto | off | low | medium | high`) mapped to Ollama `reasoning_effort`, Claude CLI `--effort`, Codex `-c model_reasoning_effort=...`, and Cloud HTTP APIs (with pre-stream `400` fallback), deterministic headless `Auto` policy (`TurnSurface`, retrieval/tool complexity, quota pressure, `TrustedUser`-only cues, `consent_token` effort binding), and zero-knob UI (hidden for non-thinking models, resets to `Auto` after each send).
@@ -71,3 +72,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#12a** | `v0.3.7` | A | `2cda133` | Automatic Domain Classification (`< 5.3 µs` Layer A classifier + hard-PII override), Layer B multi-store salient retrieval (`32`-token head+tail, `1,500`-char memory cap, `public_only` personal-store skip), fail-closed empty-domain guard, `ConsentStore` `domain_override` binding & quiet `<TopicPill />` (`103.55 kB` gzip JS) |
 | **#12d** | `v0.3.7` | A | `01f2dd9` | Living System Prompts (`ADR-016`): `(DomainTag, TrustTaint)` `Consolidator` + compile-time `TrustedProposalSource`, `MIGRATION_V6` encrypted profile/goals/proposals/revisions with scoped `revision_id` undo, byte-stable Zone-1 OS Self-Awareness, non-widening `<active_goals>` with delimiter sanitization, loopback-only in-flow apply/`[Undo]` & inline `[Yes]`/`[No]` (`107.23 kB` gzip JS) |
 | **#13a** | `v0.3.7` | A | `08dda02` | Vault-backed IMAP & `.ics` onboarding (`netguard.rs` SSRF/DNS-rebinding guard, built-in Gmail/iCloud presets, live `ConnectorSupervisor` hot-spawn/stop + `OsTopology` refresh), SimpleFIN account balance upserts (`source_ref_prefix` SQL lookup), and broad `Finance`/`Health` recent-record retrieval fallback (`108.43 kB` gzip JS) |
+| **#12b** | `v0.3.7` | A | `d682105` | Adaptive Rate-Limit Cooldowns & Cross-Service Failover (`cooldown.rs` zero-echo bounded 8 KiB/40B reset-time parser, encrypted `cloud_cooldowns_v1` persistence, heterogeneous CLI → opt-in budget-gated `without_tools` Paid API → non-locking `Auto` Local GPU fallback, loopback-only `POST /api/v1/models/cloud/retry`) |
