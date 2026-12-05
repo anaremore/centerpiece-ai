@@ -234,14 +234,13 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   async function deleteThread(item: Thread) {
     setDeleteBusy(true);
     setRailError(undefined);
-    // Leaving first also ends this browser's stream; the daemon stops the turn itself.
-    if (item.id === thread?.id) startClean();
     try {
       await api.deleteThread(item.id);
-      setDeleting(undefined);
+      if (item.id === thread?.id) startClean();
     } catch (cause) {
       setRailError(errorMessage(cause));
     } finally {
+      setDeleting(undefined);
       setDeleteBusy(false);
     }
     reloadRail();

@@ -7,13 +7,13 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(Queue clear — entire `v0.5` Structured Domain Cards + Zero-Config Voice + 4-Piece UIX & Performance Spine shipped!)*
+- *(Queue clear — ready for live dogfooding & Owner's next priority!)*
 
 ---
 
 ## Up Next
 
-- **Live Dogfood & Visual Check (`#17a`–`#19b`):** Rebuild/restart local `centerpieced` and `apps/desktop-agent` to experience the T3-Code-inspired UIX, `⌘K` palette, `0ms` SWR tab switching, sub-16ms rAF streaming, structured domain cards, mobile bottom sheets, and zero-config voice auto-detect.
+- **Live Dogfood (`#17a`–`#21`):** Restart `centerpieced` & `desktop-agent` to test clean email snippets (zero raw MIME/`<!doctype html>`), Layer-A-scoped cards (`"check my balances"` shows Finance only), multi-account Google & IMAP setup, and 1-click thread Archive / Rename / Permanent Delete.
 - **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
 - **Next `v0.5` Capability Pillar:** Ready for Owner's call (e.g., Proactive Morning/Evening Briefings with Cards, Declarative Custom Views / Personal Dashboards, or Live Conversation Voice Mode).
 
@@ -80,3 +80,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#18b** | `v0.5` | B | `5fa3f7f` | Instant-feel `0ms` SWR cache (`createResourceStore` + `useSyncExternalStore`, slot-bound `mutate`, bounded 64-entry LRU, wiped synchronously on `signOut()`/lock & remote session change) + optimistic per-row task toggles (`TasksMemory`), serialized/coalesced domain policy switches (`Privacy`) & insight dismissals (`Pulse`) with automatic rollback (`208/208` combined web tests, **`102.62 kB` gzip** main JS) |
 | **#19a** | `v0.5` | B | `ae3d584` | Sub-16ms `rAF`-batched streaming (`streamStore.ts` + leaf `<StreamingReply>` via `useSyncExternalStore`), `React.memo` historical messages, `ResizeObserver` `rAF` scroll pinning, and incremental block-settled `<Markdown>` + linear-time `healStreamingTail` (`markdownModel.ts`, zero new deps) |
 | **#19b** | `v0.5` | B | `1991ad3` | Mobile thumb-zone ergonomics (`interactive-widget=resizes-content`, obsidian/paper `theme-color`, `44px` `min-h-11 md:min-h-9` touch floor, native `<dialog>` `<BottomSheet>` for Revoke/Forget confirmations & separated mobile `Approve`/`Reject`) + machine-enforced `< 120 KiB` gzip core bundle budget Vite plugin (`240/240` combined web tests, **`107.91 KiB / 120.00 KiB` gzip** core JS+CSS) |
+| **#20** | `v0.5` | B | `b45804b` | Multi-account Email & Google Workspace (`reuse_client_from` staged OAuth client reuse, multi-account `GoogleCard` & `MailCard` in `Setup.tsx`, mixed-inbox `EmailCardItem.account` label) + zero-dep bounded IMAP MIME `text/plain`/HTML/quoted-printable/base64 extractor & stored raw MIME/HTML snippet cleanup (`460/460` Rust + `242/242` web tests) |
+| **#21** | `v0.5` | B | `5488ef9` | Thread Archive, Permanent Delete & Rename (`MIGRATION_V9` `chat_threads.archived_at`, `GET /threads?archived=...`, `PATCH`/`DELETE /threads/:id` with `ActiveTurns` cancel, `ON DELETE CASCADE`, `forget_thread_turns`, E2EE RPC `PATCH`/`DELETE`, metadata-only audit, 1-click hover Archive, collapsible `Archived` drawer, inline Rename & `<BottomSheet>` confirmation; **`109.94 KiB / 120.00 KiB` gzip**) |

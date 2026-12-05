@@ -204,11 +204,13 @@ fn to_http(head: &RequestHead, body: Zeroizing<Vec<u8>>) -> Result<Request<Body>
         "GET" => Method::GET,
         "POST" => Method::POST,
         "PUT" => Method::PUT,
+        "PATCH" => Method::PATCH,
+        "DELETE" => Method::DELETE,
         _ => {
             return Err(ApiError::new(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method_not_allowed",
-                "Only GET, POST and PUT are available.",
+                "Only GET, POST, PUT, PATCH and DELETE are available.",
             ))
         }
     };
@@ -844,7 +846,10 @@ mod tests {
         }
         let long = format!("/api/v1/tasks?q={}", "x".repeat(MAX_PATH_LEN));
         assert_eq!(refusal("GET", &long), Some(StatusCode::NOT_FOUND));
-        for method in ["", "get", "DELETE", "PATCH", "CONNECT", "OPTIONS", "HEAD"] {
+        for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+            assert_eq!(refusal(method, "/api/v1/threads/abc"), None, "{method}");
+        }
+        for method in ["", "get", "CONNECT", "OPTIONS", "HEAD"] {
             assert_eq!(
                 refusal(method, "/api/v1/tasks"),
                 Some(StatusCode::METHOD_NOT_ALLOWED),
