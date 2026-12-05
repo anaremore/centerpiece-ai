@@ -5,20 +5,17 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.5` Structured Domain Responses & Zero-Config Polish)
+## Active Now
 
-### Issue #16b — Zero-Config Local Voice Auto-Detect & Zero-`config.toml` UI Copy (`crates/core-api`, `crates/daemon`, `apps/web/src/views/Setup.tsx`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `review-fixes` (Claude 1 fixing 2 Should-Fix items from Gemini 4 Neon review)
-- **Scope:**
-  - Auto-detect loopback STT (`speaches`/`faster-whisper-server` on `:8000`, `whisper.cpp` on `:8080`/`:8178`) and TTS (`Kokoro-FastAPI` on `:8880`, `speaches` on `:8000`) at daemon startup and `/api/v1/setup/discovery` when unconfigured (matching Ollama's zero-config pattern).
-  - Replace all `"Add [daemon.audio] to config.toml"` and similar user-facing `config.toml`-edit error strings with plain-English guidance pointing to Setup → Models & Voice.
+- *(Queue clear — ready for Owner direction or next `v0.5` milestone!)*
 
 ---
 
 ## Up Next
 
+- **Live Dogfood & Visual Check (`#17a` + `#17b` + `#16b`):** Rebuild/restart local `centerpieced` and `apps/desktop-agent` to try the new structured domain cards (`Finance`, `Email`, `Calendar`, `Tasks`, `Health`) in `Chat` & `QuickChat`, plus zero-config voice status in `Setup`.
 - **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
+- **`v0.5` Declarative Custom Views / Next Priority:** Ready for Owner's call on what to tackle next.
 
 ---
 
@@ -78,3 +75,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#16c** | `v0.4` | B | `ee1ba14` | Persistent encrypted mobile outbox (`PersistentOutboxStorage`), durable AES-GCM-256 encrypted health watermarks & `forgetUntilMs` cutoff (`EncryptedHealthStateStore`, distinct AAD `mobile-state/v1:health`), native Keychain/Keystore `mobile_outbox_key.v1` wrapping key & cryptographic erasure on `unpair()` (`66/66` bridge + `103/103` mobile tests) |
 | **#17a** | `v0.5` | A | `ad9680b` | Deterministic structured domain cards (`card.v1`: Finance, Email, Calendar, Tasks, Health), `MIGRATION_V8` encrypted `chat_messages.cards_enc`, `newest_first` retrieval + domain-scoped salient fix, `TaintedContext` + `ConsentStore` card binding, cancelled Google Calendar tombstones, Zone-3 `<verified_cards>` 7B prompt grounding & TTS GFM pipe-table strip (`887/887` workspace tests + clippy green) |
 | **#17b** | `v0.5` | B | `16ad762` | `apps/web` structured domain cards (`card.v1`) in `Chat` & `QuickChat` (`@container` `<StatStrip>`, Actual Budget `tabular-nums`/neutral outflows, "Silence = Local" + dashed `External` border, loopback-aware `<EmptySyncState>`, 10-line inline SVG health micro-bars, `card.v1` schema/envelope guard), `SentenceChunker` GFM pipe-table strip & plain-English voice copy (`181/181` Node tests, **`97.43 kB` gzip** main JS) |
+| **#16b** | `v0.5` | B | `f7daeb8` | Zero-config loopback local voice auto-detect (`speaches` `:8000`, `whisper.cpp` `:8080`/`:8178`, `Kokoro-FastAPI` `:8880` with strict fingerprinting & `<=600ms` bounded parallel probe), 3-layer `config.toml` → `VaultSettings` → auto-detect precedence, live `/api/v1/setup/discovery` adoption & turn-off suppression, and zero-`config.toml` Setup voice status (`269/269` `core-api`+`daemon` tests, `181/181` web tests, `97.43 kB` gzip) |
