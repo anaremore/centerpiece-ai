@@ -5,6 +5,23 @@ import {
   type TauriChannelHandle,
   type TauriChannelInternals,
 } from "./tauriChannel";
+import {
+  ApiError,
+  type AudioSource,
+  streamSseChat,
+  uploadVoiceMemoOver,
+  type VoiceMemoOptions,
+  type VoiceMemoResult,
+} from "./apiCore.ts";
+
+export {
+  ApiError,
+  type AudioSource,
+  MAX_VOICE_MEMO_BYTES,
+  streamSseChat,
+  type VoiceMemoOptions,
+  type VoiceMemoResult,
+} from "./apiCore.ts";
 
 export const DOMAINS = [
   "audio",
@@ -507,15 +524,6 @@ export type ChatEvent =
   | { type: "done"; data: { message_id: string; model?: string } }
   | { type: "error"; data: { code: string; message: string } };
 
-export class ApiError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
-  }
-}
-
 export interface EphemeralTranscript {
   text: string;
   duration_ms: number;
@@ -544,6 +552,17 @@ export interface ApiTransport {
     signal?: AbortSignal,
   ): Promise<TransportResponse>;
   streamChat(request: ChatRequest, signal: AbortSignal): AsyncGenerator<ChatEvent>;
+  /**
+   * Uploads raw audio (`POST /audio/memo` or `/audio/transcribe`) with its `Content-Type` and
+   * optional `X-Audio-Source`. Absent where the transport cannot carry a binary body (Tauri).
+   */
+  uploadAudio?(
+    path: string,
+    audio: Blob,
+    contentType: string,
+    source?: AudioSource,
+    signal?: AbortSignal,
+  ): Promise<TransportResponse>;
   pttStart?(onLevel?: (level: AudioLevel) => void): Promise<void>;
   pttPreview?(): Promise<EphemeralTranscript | null>;
   pttStop?(): Promise<EphemeralTranscript>;
@@ -588,38 +607,28 @@ const fetchTransport: ApiTransport = {
   streamChat(request, signal) {
     return streamSseChat(fetchTransport, request, signal);
   },
-};
 
-/** A chat turn over any transport whose responses have a `body`: the answer is server-sent events. */
-export async function* streamSseChat(
-  transport: Pick<ApiTransport, "request">,
-  request: ChatRequest,
-  signal: AbortSignal,
-): AsyncGenerator<ChatEvent> {
-  const response = await transport.request("POST", "/chat", request, signal);
-  if (!response.ok) {
-    const error = await response.json<{ error?: { code?: string; message?: string } }>().then(
-      (payload) => payload?.error,
-      () => undefined,
-    );
-    throw new ApiError(
-      error?.code ?? "http",
-      error?.message ?? `The daemon answered with status ${response.status}.`,
-    );
-  }
-  const body = response.body;
-  if (!body) return;
-  let buffer = "";
-  for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
-    buffer += chunk;
-    const blocks = buffer.split("\n\n");
-    buffer = blocks.pop() ?? "";
-    for (const block of blocks) {
-      const event = parseEvent(block);
-      if (event) yield event;
+  async uploadAudio(path, audio, contentType, source, signal) {
+    const sentAt = currentEpoch();
+    const headers = new Headers({ ...CSRF_HEADERS, "content-type": contentType });
+    if (source) headers.set("x-audio-source", source);
+    let response: Response;
+    try {
+      response = await fetch(`/api/v1${path}`, {
+        method: "POST",
+        headers,
+        credentials: "same-origin",
+        body: audio,
+        signal,
+      });
+    } catch (cause) {
+      if (signal?.aborted) throw cause;
+      throw new ApiError("unreachable", "The daemon is not answering. Check that it is running.");
     }
-  }
-}
+    if (response.status === 401) markSignedOut(true, sentAt);
+    return response;
+  },
+};
 
 interface TauriApiResponse {
   status: number;
@@ -832,51 +841,6 @@ async function executeApproval(
   );
 }
 
-/** Same limit as the daemon's `MAX_AUDIO_MEMO_BYTES`. */
-export const MAX_VOICE_MEMO_BYTES = 2 * 1024 * 1024;
-
-export interface VoiceMemoResult {
-  decoded_duration_ms: number;
-  segments_transcribed: number;
-  asr_errors: number;
-  captures_persisted: number;
-  capture_ids: string[];
-  transcript: string;
-}
-
-/** Uploads a 16-bit PCM WAV memo to be transcribed by the daemon's local speech-to-text. */
-async function uploadVoiceMemo(file: File): Promise<VoiceMemoResult> {
-  if (file.size === 0) throw new ApiError("invalid_audio", "The file is empty.");
-  if (file.size > MAX_VOICE_MEMO_BYTES) {
-    throw new ApiError("too_large", "Voice memos can be at most 2 MiB (about a minute of WAV).");
-  }
-  const sentAt = currentEpoch();
-  const headers = new Headers({ ...CSRF_HEADERS, "content-type": "audio/wav" });
-  let response: Response;
-  try {
-    response = await fetch("/api/v1/audio/memo", {
-      method: "POST",
-      headers,
-      credentials: "same-origin",
-      body: file,
-    });
-  } catch {
-    throw new ApiError("unreachable", "The daemon is not answering. Check that it is running.");
-  }
-  if (response.status === 401) markSignedOut(true, sentAt);
-  if (!response.ok) {
-    const error = await response.json().then(
-      (payload) => payload?.error,
-      () => undefined,
-    );
-    throw new ApiError(
-      error?.code ?? "http",
-      error?.message ?? `The daemon answered with status ${response.status}.`,
-    );
-  }
-  return response.json();
-}
-
 async function json<T>(method: string, path: string, body?: unknown): Promise<T> {
   return (await send(method, path, body)).json();
 }
@@ -938,7 +902,13 @@ export const api = {
   pairPin: () => json<PinOffer>("POST", "/devices/pair/pin"),
   revoke: (id: string) => json<{ revoked: boolean }>("POST", `/devices/${id}/revoke`),
   revokeAll: () => json<{ revoked: number }>("POST", "/devices/revoke-all"),
-  uploadVoiceMemo,
+  /**
+   * Uploads a voice memo to be transcribed by the daemon's local speech-to-text: over the relay
+   * when this is a paired device, else same-origin `fetch` (also inside the desktop app, whose
+   * native transport carries no binary bodies).
+   */
+  uploadVoiceMemo: (file: Blob, options?: VoiceMemoOptions): Promise<VoiceMemoResult> =>
+    uploadVoiceMemoOver(activeTransport.uploadAudio ? activeTransport : fetchTransport, file, options),
   setupStatus: () => json<SetupStatus>("GET", "/setup/status"),
   discovery: () => json<Discovery>("GET", "/setup/discovery"),
   completeSetup: (settings: SetupSettings) =>
@@ -1011,15 +981,4 @@ export async function* streamChat(
   signal: AbortSignal,
 ): AsyncGenerator<ChatEvent> {
   yield* activeTransport.streamChat(request, signal);
-}
-
-function parseEvent(block: string): ChatEvent | null {
-  let type = "";
-  let data = "";
-  for (const line of block.split("\n")) {
-    if (line.startsWith("event: ")) type = line.slice(7);
-    if (line.startsWith("data: ")) data += line.slice(6);
-  }
-  // Keep-alive comments have neither.
-  return type && data ? ({ type, data: JSON.parse(data) } as ChatEvent) : null;
 }
