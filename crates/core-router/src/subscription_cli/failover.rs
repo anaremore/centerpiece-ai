@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use core_types::CloudCleared;
 use futures_util::stream::{self, StreamExt};
 
-use super::SubscriptionCliCloudDispatcher;
+use super::{is_reserved_label, SubscriptionCliCloudDispatcher};
 use crate::budget::PaidBudgetGate;
 use crate::cloud::{CloudBackendInfo, CloudDispatcher};
 use crate::cooldown::{
@@ -288,6 +288,11 @@ impl FailoverCloudDispatcher {
                 "between 1 and {MAX_CLI_PROFILES} subscription CLI profiles are needed"
             )));
         }
+        if profiles.iter().any(|(label, _)| is_reserved_label(label)) {
+            return Err(RouterError::InvalidCliConfig(format!(
+                "the label {PAID_FALLBACK_LABEL} is reserved for the paid API fallback"
+            )));
+        }
         for (index, (label, _)) in profiles.iter().enumerate() {
             if profiles[..index].iter().any(|(other, _)| other == label) {
                 return Err(RouterError::InvalidCliConfig(
@@ -456,6 +461,16 @@ impl FailoverCloudDispatcher {
         Some(cleared)
     }
 
+    /// Puts `label` aside until `until`, synchronously (to interleave with a turn in tests).
+    #[cfg(test)]
+    fn force_cooldown(&self, label: &str, until: DateTime<Utc>) {
+        for profile in self.chain().profiles.iter() {
+            if profile.label == label {
+                profile.state().cooldown = Some((CooldownKind::RateLimited, until));
+            }
+        }
+    }
+
     fn chain(&self) -> Chain {
         let paid = self
             .paid
@@ -476,11 +491,19 @@ impl CloudDispatcher for FailoverCloudDispatcher {
     /// Describes the profile the next turn starts with. If that one fails over, the turn's audit
     /// event still names it. Never offers tools: a turn may end up on any profile, and none of
     /// them is given more than the text.
+    ///
+    /// Always reports zero token rates, even when the paid fallback would start the turn: what
+    /// a paid turn costs is recorded by its `BackendSwitched` (`cloud_failover`, with
+    /// `est_cost_usd`) once its budget check passed and it is really dispatched, never up front
+    /// in `routed_cloud`. Recording it there too would count it twice and leave phantom spend for
+    /// a turn the budget then refuses.
     fn info(&self) -> CloudBackendInfo {
         let chain = self.chain();
         let index = chain.available().unwrap_or(0);
         CloudBackendInfo {
             supports_tools: false,
+            input_cost_per_million_usd: 0.0,
+            output_cost_per_million_usd: 0.0,
             ..chain.profiles[index].dispatcher.info()
         }
     }
@@ -506,8 +529,10 @@ impl CloudDispatcher for FailoverCloudDispatcher {
         }
     }
 
-    /// Like [`Self::preflight`], and a paid fallback counts only while its budget has room.
-    async fn check_ready(&self) -> RouterResult<()> {
+    /// Like [`Self::preflight`], and a paid fallback counts only while its budget has room for
+    /// this request's estimated cost, so an over-budget turn is refused before anything is
+    /// stored or audited.
+    async fn check_ready(&self, request: &PreparedRequest) -> RouterResult<()> {
         let chain = self.chain();
         let now = chain.now();
         for profile in chain.profiles.iter() {
@@ -515,7 +540,10 @@ impl CloudDispatcher for FailoverCloudDispatcher {
                 continue;
             }
             match &profile.gate {
-                Some(gate) if !gate.allows(0.0).await => {}
+                Some(gate)
+                    if !gate
+                        .allows(paid_cost(&profile.dispatcher.info(), request))
+                        .await => {}
                 _ => return profile.dispatcher.preflight(),
             }
         }
@@ -537,7 +565,10 @@ impl CloudDispatcher for FailoverCloudDispatcher {
         let announced = chain.available();
         let (index, current, cost) = chain.start_from(0, &cleared).await?;
         let mut pending = VecDeque::new();
-        if announced != Some(index) {
+        // A paid dispatch is always announced, with its cost: `info` reported no rates, and what
+        // `info` named may have changed since (another turn may have cooled a profile down), so
+        // this is the only record of the spend.
+        if announced != Some(index) || cost.is_some() {
             pending.push_back(chain.profiles[index].switch(cost));
         }
         let attempt = Attempt {
@@ -686,6 +717,8 @@ mod tests {
         model: &'static str,
         kind: &'static str,
         cost: f64,
+        input_cost: f64,
+        on_preflight: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
     impl Mock {
@@ -697,6 +730,8 @@ mod tests {
                 model,
                 kind: "claude_cli",
                 cost: 0.0,
+                input_cost: 0.0,
+                on_preflight: Mutex::new(None),
             })
         }
 
@@ -708,6 +743,18 @@ mod tests {
                 model: "paid-model",
                 kind: "anthropic",
                 cost: 3.0,
+                input_cost: 3.0,
+                on_preflight: Mutex::new(None),
+            })
+        }
+
+        /// A paid API that charges only for output, at `per_million_out` USD.
+        fn paid_priced(script: Script, per_million_out: f64) -> Arc<Self> {
+            let mock = Arc::into_inner(Self::paid(script)).expect("fresh");
+            Arc::new(Self {
+                cost: per_million_out,
+                input_cost: 0.0,
+                ..mock
             })
         }
 
@@ -747,13 +794,16 @@ mod tests {
             CloudBackendInfo {
                 provider_kind: self.kind,
                 model: self.model.to_owned(),
-                input_cost_per_million_usd: self.cost,
+                input_cost_per_million_usd: self.input_cost,
                 output_cost_per_million_usd: self.cost,
                 supports_tools: self.cost > 0.0,
             }
         }
 
         fn preflight(&self) -> RouterResult<()> {
+            if let Some(hook) = self.on_preflight.lock().expect("hook").as_ref() {
+                hook();
+            }
             Ok(())
         }
 
@@ -969,11 +1019,11 @@ mod tests {
             unreachable!()
         };
         assert_eq!(until, Some(clock.now() + chrono::Duration::seconds(60)));
-        assert!(dispatcher.check_ready().await.is_err());
+        assert!(dispatcher.check_ready(cleared().payload()).await.is_err());
 
         clock.advance(chrono::Duration::seconds(61));
         assert!(dispatcher.preflight().is_ok());
-        assert!(dispatcher.check_ready().await.is_ok());
+        assert!(dispatcher.check_ready(cleared().payload()).await.is_ok());
     }
 
     #[test]
@@ -1303,7 +1353,7 @@ mod tests {
         assert!(error.expect("exhausted").is_cloud_exhausted());
         assert_eq!(paid.calls(), 0);
         assert_eq!(denied.asked.lock().expect("gate").len(), 1);
-        assert!(dispatcher.check_ready().await.is_err());
+        assert!(dispatcher.check_ready(cleared().payload()).await.is_err());
 
         // Opted in and within budget: used last, with its cost announced and no tools.
         let cli = Mock::new(Script::LimitedAtStart, "cli");
@@ -1326,7 +1376,7 @@ mod tests {
         assert_eq!(chunks[1], StreamChunk::TextDelta("paid answer".to_owned()));
         // While the CLI cools down, the paid one is what the next turn starts with, still
         // without tools.
-        assert!(dispatcher.check_ready().await.is_ok());
+        assert!(dispatcher.check_ready(cleared().payload()).await.is_ok());
         let info = dispatcher.info();
         assert_eq!(
             (info.model.as_str(), info.supports_tools),
@@ -1347,14 +1397,143 @@ mod tests {
         assert!(error.expect("exhausted").is_cloud_exhausted());
         assert_eq!(dispatcher.health()[1].state, ProfileState::Cooldown);
 
-        // The reserved label cannot be taken by a CLI profile.
-        let named = FailoverCloudDispatcher::from_dispatchers(vec![(
-            PAID_FALLBACK_LABEL.to_owned(),
-            Arc::clone(&cli) as Arc<dyn CloudDispatcher>,
-        )])
-        .expect("profile");
-        assert!(named
-            .set_paid_api_fallback(paid as _, Gate::new(true) as _)
+        // The reserved label cannot be taken by a CLI profile, in any case.
+        for reserved in [PAID_FALLBACK_LABEL, "Paid-API"] {
+            assert!(FailoverCloudDispatcher::from_dispatchers(vec![(
+                reserved.to_owned(),
+                Arc::clone(&cli) as Arc<dyn CloudDispatcher>,
+            )])
             .is_err());
+        }
+        drop(paid);
+    }
+
+    // --- Paid fallback accounting through the router (review B1 / SF1) --------------------
+
+    const BUDGET_TOLERANCE: f64 = 1e-9;
+
+    /// A router over `failover` whose paid fallback charges $0.60 for a turn of
+    /// `max_tokens = 1000`, behind the real `AuditBudgetGate` with a `budget` USD month.
+    async fn paid_router(
+        failover: &Arc<FailoverCloudDispatcher>,
+        budget: f64,
+    ) -> (Arc<core_store::SqliteStore>, crate::router::ModelRouter) {
+        use crate::budget::AuditBudgetGate;
+        let store = Arc::new(
+            core_store::SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([5; 32]))
+                .expect("store"),
+        );
+        let router = crate::router::ModelRouter::new(
+            crate::config::RouterConfig::default(),
+            PrivacyPolicy {
+                monthly_cloud_budget_usd: budget,
+                ..PrivacyPolicy::default()
+            },
+            Arc::clone(&store) as _,
+            Arc::clone(&store) as _,
+        )
+        .expect("router")
+        .with_cloud_dispatcher(Arc::clone(failover) as Arc<dyn CloudDispatcher>);
+        let gate = AuditBudgetGate::new(
+            Arc::clone(&store) as _,
+            router.shared_policy(),
+            Arc::new(SystemClock),
+        );
+        failover
+            .set_paid_api_fallback(
+                Mock::paid_priced(Script::Reply("paid answer"), 600.0) as _,
+                Arc::new(gate),
+            )
+            .expect("paid");
+        (store, router)
+    }
+
+    async fn paid_turn(
+        store: &core_store::SqliteStore,
+        router: &crate::router::ModelRouter,
+    ) -> (uuid::Uuid, RouterResult<crate::router::CompletedTurn>) {
+        use core_store::ThreadStore;
+        let now = Utc::now();
+        let thread = core_types::ChatThread {
+            id: uuid::Uuid::new_v4(),
+            title: "t".to_owned(),
+            taint_domains: std::collections::BTreeSet::new(),
+            trust: TrustTaint::TrustedUser,
+            locked_local: false,
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_thread(&thread).await.expect("thread");
+        let mut request = crate::router::RouteRequest::new(
+            thread.id,
+            "hello",
+            [DomainTag::Public],
+            TrustTaint::TrustedUser,
+        );
+        request.target = crate::config::RouteTarget::ForceCloud;
+        request.max_tokens = Some(1000);
+        let turn = match router.route_stream(request).await {
+            Ok(stream) => stream.collect_and_persist().await,
+            Err(err) => Err(err),
+        };
+        (thread.id, turn)
+    }
+
+    async fn spent(store: &core_store::SqliteStore) -> f64 {
+        crate::budget::spent_this_month(store, Utc::now())
+            .await
+            .expect("spent")
+    }
+
+    #[tokio::test]
+    async fn a_paid_dispatch_is_recorded_even_when_a_profile_cools_down_after_info() {
+        use core_store::ThreadStore;
+        let clock = ManualClock::new();
+        let work = Mock::new(Script::Reply("cli answer"), "cli-model");
+        let failover = Arc::new(failover_with(&[&work], &clock));
+        let (store, router) = paid_router(&failover, 10.0).await;
+        // The router has asked `info()` (the CLI) by the time it checks readiness; another turn
+        // cools the CLI down right then, before `dispatch()`.
+        let weak = Arc::downgrade(&failover);
+        let until = clock.now() + chrono::Duration::hours(1);
+        *work.on_preflight.lock().expect("hook") = Some(Box::new(move || {
+            if let Some(failover) = weak.upgrade() {
+                failover.force_cooldown("p0", until);
+            }
+        }));
+
+        let (thread_id, turn) = paid_turn(&store, &router).await;
+        let turn = turn.expect("answered by the paid API");
+        assert_eq!(turn.content, "paid answer");
+        assert_eq!(turn.decision.model, "paid-model");
+        assert_eq!(work.calls(), 0);
+        // The paid spend is in the audit trail, once.
+        assert!((spent(&store).await - 0.6).abs() < BUDGET_TOLERANCE, "{}", spent(&store).await);
+        let stored = store.list_messages(thread_id, None).await.expect("messages");
+        assert_eq!(stored.last().and_then(|m| m.model_used.as_deref()), Some("paid-model"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_starting_on_the_paid_api_is_counted_once_and_refused_cleanly_over_budget() {
+        use core_store::ThreadStore;
+        let clock = ManualClock::new();
+        let work = Mock::new(Script::Reply("cli answer"), "cli-model");
+        let failover = Arc::new(failover_with(&[&work], &clock));
+        failover.force_cooldown("p0", clock.now() + chrono::Duration::hours(1));
+        let (store, router) = paid_router(&failover, 1.0).await;
+        assert_eq!(router.cloud_info().expect("cloud").model, "paid-model");
+
+        // $0.60 of a $1.00 budget: allowed, and counted once (not 0.60 up front + 0.60 again).
+        let (_, turn) = paid_turn(&store, &router).await;
+        let turn = turn.expect("within budget");
+        assert_eq!(turn.content, "paid answer");
+        assert!((spent(&store).await - 0.6).abs() < BUDGET_TOLERANCE, "{}", spent(&store).await);
+
+        // Another $0.60 would overshoot: refused before anything is stored or audited.
+        let (thread_id, turn) = paid_turn(&store, &router).await;
+        assert!(turn.expect_err("over budget").is_cloud_exhausted());
+        assert!(store.list_messages(thread_id, None).await.expect("messages").is_empty());
+        assert!((spent(&store).await - 0.6).abs() < BUDGET_TOLERANCE, "no phantom spend");
+        assert_eq!(work.calls(), 0);
     }
 }

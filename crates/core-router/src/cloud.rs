@@ -39,8 +39,9 @@ pub trait CloudDispatcher: Send + Sync {
     fn preflight(&self) -> RouterResult<()>;
 
     /// Like [`Self::preflight`], and may also consult async state such as the monthly budget of a
-    /// paid fallback. Sees no prompt data and sends nothing.
-    async fn check_ready(&self) -> RouterResult<()> {
+    /// paid fallback, for the cost of `request`. Only sizes `request` (token estimate, max
+    /// tokens); sends nothing.
+    async fn check_ready(&self, _request: &PreparedRequest) -> RouterResult<()> {
         self.preflight()
     }
 

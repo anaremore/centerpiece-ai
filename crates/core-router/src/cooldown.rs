@@ -29,6 +29,10 @@ pub const CLOUD_COOLDOWNS_KEY: &str = "cloud_cooldowns_v1";
 const MAX_STORED_RECORDS: usize = 32;
 /// Longest stored label (matches the CLI profile label rule).
 const MAX_STORED_LABEL_LEN: usize = 64;
+/// How much of a limit message is read for a reset time.
+pub const MAX_HINT_INPUT_BYTES: usize = 8 * 1024;
+/// Longest RFC 3339 timestamp looked at: `2026-12-05T11:00:00.123456789+01:00` is 35 bytes.
+const MAX_TIMESTAMP_BYTES: usize = 40;
 /// Largest relative duration a message is believed for, before clamping.
 const MAX_PARSED_SECS: f64 = 366.0 * 24.0 * 60.0 * 60.0;
 
@@ -161,6 +165,9 @@ pub fn latest_allowed_until(now: DateTime<Utc>) -> DateTime<Utc> {
 /// read in `local`, the zone the CLI prints in.
 #[must_use]
 pub fn parse_limit_hint(text: &str, now: DateTime<Utc>, local: FixedOffset) -> CooldownHint {
+    // Limit messages are short; CLI output is not. Only the start is read, so the work stays
+    // linear in a small bound whatever the CLI prints.
+    let text = prefix(text, MAX_HINT_INPUT_BYTES);
     let lower = text.to_ascii_lowercase();
     let reset_at = parse_reset_at(text, &lower, now, local);
     let mentions = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
@@ -223,6 +230,18 @@ pub fn retry_after_from_headers(
     }
     let millis = header("retry-after-ms")?.trim().parse::<f64>().ok()?;
     seconds_from(now, millis / 1000.0)
+}
+
+/// At most `max` bytes of `text`, cut on a character boundary.
+fn prefix(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn seconds_from(now: DateTime<Utc>, secs: f64) -> Option<DateTime<Utc>> {
@@ -375,12 +394,16 @@ fn iso_8601(text: &str) -> Option<DateTime<Utc>> {
         if !looks_like_date || (start > 0 && bytes[start - 1].is_ascii_alphanumeric()) {
             continue;
         }
-        let end = (start..bytes.len())
+        let limit = (start + MAX_TIMESTAMP_BYTES).min(bytes.len());
+        let end = (start..limit)
             .find(|&i| {
                 let b = bytes[i];
                 !(b.is_ascii_digit() || b"-:.+TtZz".contains(&b) || (i == start + 10 && b == b' '))
             })
-            .unwrap_or(bytes.len());
+            .unwrap_or(limit);
+        if !text.is_char_boundary(end) {
+            continue;
+        }
         let candidate = text[start..end].replacen(' ', "T", 1);
         if let Ok(at) = DateTime::parse_from_rfc3339(&candidate) {
             return Some(at.with_timezone(&Utc));
@@ -896,6 +919,31 @@ mod tests {
                 assert!(at.year() >= 1970, "{text:?}");
             }
         }
+    }
+
+    #[test]
+    fn huge_or_adversarial_output_is_read_in_bounded_time() {
+        let hostile = "1111-11-11T:".repeat(1024 * 1024 / 12);
+        let started = std::time::Instant::now();
+        let hint = parse_limit_hint(&hostile, now(), utc());
+        let elapsed = started.elapsed();
+        assert_eq!(hint.reset_at, None);
+        assert!(elapsed < std::time::Duration::from_millis(50), "{elapsed:?}");
+        // Even on the whole 1 MiB, the timestamp scan alone stays linear.
+        let started = std::time::Instant::now();
+        assert_eq!(iso_8601(&hostile), None);
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        // The cap cuts on a character boundary, and a reset time early on still counts.
+        let long = format!("usage limit, try again in 2h {}", "\u{e9}".repeat(10_000));
+        assert_eq!(hint_of(&long), Some(now() + chrono::Duration::hours(2)));
+        // A reset time beyond the first 8 KiB is not looked for.
+        let late = format!("{} try again in 2h", "x".repeat(MAX_HINT_INPUT_BYTES));
+        assert_eq!(hint_of(&late), None);
+    }
+
+    fn hint_of(text: &str) -> Option<DateTime<Utc>> {
+        parse_limit_hint(text, now(), utc()).reset_at
     }
 
     #[tokio::test]

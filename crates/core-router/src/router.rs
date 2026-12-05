@@ -868,7 +868,7 @@ impl ModelRouter {
                 match tainted.try_into_cloud_payload_at(&policy, req.consent_grant.as_ref(), now) {
                     Ok(mut cleared) => {
                         // Validate the backend BEFORE persisting, spawning, or any network call.
-                        if let Err(err) = cloud.check_ready().await {
+                        if let Err(err) = cloud.check_ready(cleared.payload()).await {
                             // Every cloud profile is cooling down: an `Auto` turn is answered
                             // locally. The thread is NOT locked local (the gate just cleared it,
                             // so `force_local_locked` is false), so the next turn can use the

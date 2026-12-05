@@ -316,8 +316,13 @@ fn validate_config_dir(dir: &Path) -> RouterResult<()> {
     }
 }
 
-/// Labels show up in logs, so they stay short and printable.
+/// Labels show up in logs, so they stay short and printable. [`PAID_FALLBACK_LABEL`] is reserved.
 fn validate_label(label: &str) -> RouterResult<()> {
+    if is_reserved_label(label) {
+        return Err(RouterError::InvalidCliConfig(format!(
+            "the label {PAID_FALLBACK_LABEL} is reserved for the paid API fallback"
+        )));
+    }
     let ok = !label.trim().is_empty()
         && label.len() <= MAX_LABEL_LEN
         && label
@@ -330,6 +335,11 @@ fn validate_label(label: &str) -> RouterResult<()> {
             "label must be 1 to {MAX_LABEL_LEN} letters, digits, spaces or ._-@+"
         )))
     }
+}
+
+/// Whether `label` is (in any case, with any surrounding spaces) the paid fallback's.
+pub(crate) fn is_reserved_label(label: &str) -> bool {
+    label.trim().eq_ignore_ascii_case(PAID_FALLBACK_LABEL)
 }
 
 /// Accepts a plain file name or an absolute path. A relative path would be resolved against
@@ -436,7 +446,16 @@ mod tests {
             ));
         }
         let long = "l".repeat(MAX_LABEL_LEN + 1);
-        for bad in ["", "   ", "a\nb", "x\u{1b}[31m", long.as_str()] {
+        for bad in [
+            "",
+            "   ",
+            "a\nb",
+            "x\u{1b}[31m",
+            long.as_str(),
+            "paid-api",
+            "PAID-API",
+            " Paid-Api ",
+        ] {
             assert!(matches!(
                 build(SubscriptionCliConfig::new(CLAUDE).with_label(bad)),
                 Err(RouterError::InvalidCliConfig(_))

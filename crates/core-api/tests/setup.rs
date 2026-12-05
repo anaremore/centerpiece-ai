@@ -704,3 +704,42 @@ async fn a_simplefin_claim_for_a_taken_slug_keeps_the_token_unused() {
         .await;
     assert_eq!(daemon.claimer.claimed.lock().expect("lock").len(), 2);
 }
+
+/// Issue #12b: `paid-api` names the paid fallback. A CLI profile may not take it, in any case,
+/// or the daemon could not install its failover chain on the next start.
+#[tokio::test]
+async fn a_cli_profile_cannot_take_the_reserved_paid_label() {
+    let ollama = MockOllama::spawn(tags()).await;
+    let daemon = Daemon::start(ManagedByConfig::default(), &ollama, false).await;
+    let models_before = daemon.router.cloud_models();
+    for label in ["paid-api", "PAID-API", "Paid-Api"] {
+        for path in ["/setup/settings", "/setup/complete"] {
+            let method = if path == "/setup/settings" {
+                Method::PUT
+            } else {
+                Method::POST
+            };
+            let (status, text) = daemon
+                .call(
+                    method,
+                    path,
+                    Some(json!({
+                        "cloud_cli_profiles": [{"provider": "claude", "label": label}],
+                        "privacy_preset": "strict_local",
+                    })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label} {path}: {text}");
+            assert!(text.contains("reserved"), "{text}");
+        }
+    }
+    // Nothing was saved or applied: no settings, no policy, no dispatcher.
+    assert!(daemon
+        .store
+        .get_secret(VAULT_SETTINGS_KEY)
+        .await
+        .expect("vault")
+        .is_none());
+    assert_eq!(daemon.router.policy().await, PrivacyPolicy::default());
+    assert_eq!(daemon.router.cloud_models(), models_before);
+}
