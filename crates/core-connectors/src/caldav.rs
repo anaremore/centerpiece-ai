@@ -16,7 +16,8 @@ use crate::error::ConnectorError;
 use crate::http::{
     build_basic_auth_header, build_bearer_header, build_http_client, cursor_scope_hash,
     finalize_capped_errors, map_reqwest_error, push_capped_error, read_bounded_body,
-    validate_connector_url, DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL,
+    build_public_http_client, require_public_https, validate_connector_url,
+    DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL,
 };
 use crate::ingest::{
     compute_dedup_key, deterministic_uuid, IngestBatch, IngestItem, IngestRecord, IngestSink,
@@ -60,6 +61,9 @@ pub struct CaldavConfig {
     pub timeout: Duration,
     pub max_payload_bytes: usize,
     pub max_items_per_poll: usize,
+    /// Only `https://` to public hosts, each name resolved to public addresses only (Issue #13a).
+    /// Set for feeds the web app adds; `config.toml` feeds may point at this machine.
+    pub public_only: bool,
 }
 
 impl fmt::Debug for CaldavConfig {
@@ -71,6 +75,7 @@ impl fmt::Debug for CaldavConfig {
             .field("timeout", &self.timeout)
             .field("max_payload_bytes", &self.max_payload_bytes)
             .field("max_items_per_poll", &self.max_items_per_poll)
+            .field("public_only", &self.public_only)
             .finish()
     }
 }
@@ -90,7 +95,16 @@ impl CaldavConfig {
             timeout: DEFAULT_HTTP_TIMEOUT,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             max_items_per_poll: MAX_ITEMS_PER_POLL,
+            public_only: false,
         })
+    }
+
+    /// Restricts the feed to `https://` on public hosts ([`crate::netguard`]), checked now, on
+    /// [`Self::validate`] and at every connection.
+    pub fn with_public_only(mut self) -> Result<Self, ConnectorError> {
+        self.public_only = true;
+        self.validate()?;
+        Ok(self)
     }
 
     #[must_use]
@@ -132,7 +146,10 @@ impl CaldavConfig {
 
     pub fn validate(&self) -> Result<(), ConnectorError> {
         self.source.validate()?;
-        let _ = validate_connector_url(self.ics_url.as_str(), false)?;
+        let (url, _) = validate_connector_url(self.ics_url.as_str(), false)?;
+        if self.public_only {
+            require_public_https(&url)?;
+        }
         match &self.auth {
             CaldavAuth::None => {}
             CaldavAuth::Bearer(token) => {
@@ -210,17 +227,8 @@ impl<S: IngestStore + SyncCursorStore> fmt::Debug for CaldavPoller<S> {
 
 impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
     pub fn new(config: CaldavConfig, sink: Arc<IngestSink<S>>) -> Result<Self, ConnectorError> {
-        config.source.validate()?;
-        let (url, is_loopback) = validate_connector_url(config.ics_url.as_str(), false)?;
+        let (url, client, auth_header) = prepare_feed(&config)?;
         let scope_hash = cursor_scope_hash(CALDAV_CURSOR_KIND, config.ics_url.as_str());
-        let auth_header = match &config.auth {
-            CaldavAuth::None => None,
-            CaldavAuth::Bearer(tok) => Some(build_bearer_header(tok.as_str())?),
-            CaldavAuth::Basic { username, password } => {
-                Some(build_basic_auth_header(username.as_str(), password.as_str())?)
-            }
-        };
-        let client = build_http_client(is_loopback, config.timeout)?;
         Ok(Self {
             config,
             url,
@@ -364,6 +372,63 @@ impl<S: IngestStore + SyncCursorStore> CaldavPoller<S> {
 
         Ok(stats)
     }
+}
+
+/// The URL, client and `Authorization` header for `config`, after every check.
+fn prepare_feed(
+    config: &CaldavConfig,
+) -> Result<(Url, reqwest::Client, Option<HeaderValue>), ConnectorError> {
+    config.validate()?;
+    let (url, is_loopback) = validate_connector_url(config.ics_url.as_str(), false)?;
+    let auth_header = match &config.auth {
+        CaldavAuth::None => None,
+        CaldavAuth::Bearer(tok) => Some(build_bearer_header(tok.as_str())?),
+        CaldavAuth::Basic { username, password } => {
+            Some(build_basic_auth_header(username.as_str(), password.as_str())?)
+        }
+    };
+    let client = if config.public_only {
+        build_public_http_client(config.timeout)?
+    } else {
+        build_http_client(is_loopback, config.timeout)?
+    };
+    Ok((url, client, auth_header))
+}
+
+/// Fetches the feed once and checks that it is a calendar, storing nothing. For testing a feed
+/// before it is saved. Errors never contain the URL.
+pub async fn check_caldav_connection(config: &CaldavConfig) -> Result<(), ConnectorError> {
+    let (url, client, auth_header) = prepare_feed(config)?;
+    let mut req = client
+        .get(url)
+        .header(ACCEPT, "text/calendar, text/plain;q=0.9");
+    if let Some(auth) = auth_header {
+        req = req.header(AUTHORIZATION, auth);
+    }
+    let response = req
+        .send()
+        .await
+        .map_err(|err| map_reqwest_error("CalDAV GET request failed", err))?;
+    let status = response.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Err(ConnectorError::Unauthorized);
+    }
+    if !status.is_success() {
+        return Err(ConnectorError::Http(format!(
+            "CalDAV endpoint returned HTTP {}",
+            status.as_u16()
+        )));
+    }
+    let body = read_bounded_body(response, config.max_payload_bytes).await?;
+    let text = String::from_utf8(body).map_err(|_| {
+        ConnectorError::ParseError("CalDAV .ics response is not valid UTF-8".to_owned())
+    })?;
+    if !text.contains("BEGIN:VCALENDAR") {
+        return Err(ConnectorError::ParseError(
+            "the response is not an iCalendar feed".to_owned(),
+        ));
+    }
+    parse_ics_calendar_bounded(&text, 1).map(|_| ())
 }
 
 fn event_to_ingest_item(
@@ -866,6 +931,60 @@ fn unescape_ics_text(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn public_source() -> IngestSourceConfig {
+        IngestSourceConfig {
+            slug: "cal-public".to_owned(),
+            display_name: "Calendar".to_owned(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            enabled: true,
+        }
+    }
+
+    /// Issue #13a: a feed added in the web app (`public_only`) must be `https://` to a public host.
+    /// Loopback `http://` stays possible for `config.toml` feeds only. Fails without the check.
+    #[tokio::test]
+    async fn public_only_feeds_refuse_private_and_plain_http_urls() {
+        for url in [
+            "http://127.0.0.1:8080/feed.ics",
+            "http://localhost/feed.ics",
+            "https://127.0.0.1/feed.ics",
+            "https://localhost/feed.ics",
+            "https://[::1]/feed.ics",
+            "https://10.0.0.8/feed.ics",
+            "https://192.168.1.20/feed.ics",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[fd00::1]/feed.ics",
+            "https://cal.localhost/feed.ics",
+        ] {
+            let plain = CaldavConfig::new(public_source(), url);
+            let Ok(plain) = plain else { continue };
+            assert!(plain.clone().with_public_only().is_err(), "{url}");
+            let mut forced = plain;
+            forced.public_only = true;
+            assert!(check_caldav_connection(&forced).await.is_err(), "{url}");
+            let sink = Arc::new(IngestSink::new(Arc::new(
+                core_store::SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([1; 32]))
+                    .expect("store"),
+            )));
+            assert!(CaldavPoller::new(forced, sink).is_err(), "{url}");
+        }
+        let google = CaldavConfig::new(
+            public_source(),
+            "https://calendar.google.com/calendar/ical/x/private-y/basic.ics",
+        )
+        .expect("config")
+        .with_public_only()
+        .expect("public");
+        assert!(google.public_only);
+        // The error never echoes the URL or its secret token.
+        let err = CaldavConfig::new(public_source(), "https://10.0.0.8/private-tok3n/basic.ics")
+            .expect("config")
+            .with_public_only()
+            .expect_err("private");
+        assert!(!err.to_string().contains("tok3n"));
+    }
 
     #[test]
     fn parses_folded_vevents_tzid_floating_rrule_and_rejects_bad_envelopes() {

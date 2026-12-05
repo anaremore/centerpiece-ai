@@ -20,7 +20,7 @@ use anyhow::{ensure, Context};
 use clap::{Args, Parser, Subcommand};
 use core_api::{
     AccessPolicy, AppState, AudioFactory, AudioMemoService, DeviceService, DiscoveryTargets,
-    HttpsSimplefinClaimer, PairingConfig, RelayClient, SetupOptions,
+    HttpsSimplefinClaimer, LiveConnectorTester, PairingConfig, RelayClient, SetupOptions,
 };
 use core_audio::{AudioPipelineConfig, LocalHttpAsrEngine};
 use core_connectors::{IngestSink, WebhookIngestEngine};
@@ -456,12 +456,11 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
 
     let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
     let mut webhooks = WebhookIngestEngine::new(Arc::clone(&sink));
-    let mut integrations = std::mem::take(&mut config.integrations);
-    integrations
-        .simplefin
-        .extend(vault_simplefin_sources(&store, &integrations.slugs).await?);
-    // Zone 1 knows what the OS is connected to, coarsely (Issue #12d).
+    let integrations = std::mem::take(&mut config.integrations);
+    // Zone 1 knows what the OS is connected to, coarsely (Issue #12d). Vault connectors add their
+    // domains live, as they start and stop (Issue #13a).
     router.set_os_topology(integrations.topology());
+    let config_connectors = integrations.configured_connectors();
     for source in integrations.webhooks {
         webhooks.register_source(source)?;
     }
@@ -499,6 +498,8 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         managed: config.managed,
         pinned_policy: config.managed.privacy.then(|| config.app.privacy.clone()),
         taken_slugs: integrations.slugs.clone(),
+        config_connectors,
+        connector_tester: Arc::new(LiveConnectorTester),
         targets: DiscoveryTargets::default(),
         audio_factory: Some(audio_factory(&config, &store)),
         simplefin: Arc::new(HttpsSimplefinClaimer),
@@ -539,6 +540,18 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     for server in &integrations.mcp_servers {
         server.register(state.mcp())?;
     }
+    // Mailboxes, calendars and bank feeds added in the web app (Issue #13a). Started, replaced and
+    // stopped live by the connector routes from here on.
+    state.connectors().enable_polling(Arc::clone(&sink));
+    let vault_connectors = core_api::load_vault_connectors(&store, &integrations.slugs)
+        .await
+        .context("cannot read the connectors saved in the web app")?;
+    for source in vault_connectors {
+        let slug = source.slug().to_owned();
+        if let Err(err) = state.connectors().start(source) {
+            warn!(%slug, reason = core_api::poll_error_kind(&err), "a vault connector cannot start");
+        }
+    }
 
     let background = Background::spawn(
         &state,
@@ -554,6 +567,7 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         &config.periods(),
     )?;
     let remote = RelayClient::spawn(state.clone());
+    let stopping = state.clone();
 
     // The token itself stays out of terminals, scrollback and service logs.
     let port = addr.port();
@@ -586,6 +600,7 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         () = stdin_closed(), if args.stop_on_stdin_close => {}
     }
     info!("stopping");
+    stopping.connectors().shutdown().await;
     background.shutdown().await;
     if let Some(remote) = remote {
         remote.shutdown().await;
@@ -636,42 +651,6 @@ fn ipv6_unavailable(err: &std::io::Error) -> bool {
         &[47, 43]
     };
     err.raw_os_error().is_some_and(|code| codes.contains(&code))
-}
-
-/// SimpleFIN sources claimed in the web app, whose Access URLs are in the vault. A slug the file
-/// already uses, or an entry that is no longer valid, is left out.
-async fn vault_simplefin_sources(
-    store: &SqliteStore,
-    taken: &std::collections::BTreeSet<String>,
-) -> anyhow::Result<Vec<integrations::ScheduledPull<core_connectors::SimplefinConfig>>> {
-    use core_store::SecretVaultStore;
-
-    let mut sources = Vec::new();
-    for key in store.list_secret_keys().await? {
-        let Some(slug) = core_api::simplefin_slug_of_vault_key(&key) else {
-            continue;
-        };
-        if taken.contains(slug) {
-            warn!(%slug, "a claimed SimpleFIN source has the slug of one in the configuration; left out");
-            continue;
-        }
-        let Some(access_url) = store.get_secret(&key).await? else {
-            continue;
-        };
-        let Ok(access_url) = std::str::from_utf8(&access_url) else {
-            warn!(%slug, "a claimed SimpleFIN source is unreadable; left out");
-            continue;
-        };
-        // The error never contains the URL.
-        match integrations::vault_simplefin(slug, access_url) {
-            Ok(source) => {
-                info!(%slug, "polling the SimpleFIN source claimed in the web app");
-                sources.push(source);
-            }
-            Err(err) => warn!(%slug, error = %err, "a claimed SimpleFIN source is not usable"),
-        }
-    }
-    Ok(sources)
 }
 
 /// Starts speech-to-text for a server chosen in the web app, with this daemon's defaults.

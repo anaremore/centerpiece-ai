@@ -28,10 +28,10 @@ use core_router::{
 };
 use core_store::{
     AuditFilter, AuditStore, DeviceStore, InsightStore, LedgerStore, MemoryStore, RawCaptureFilter,
-    RawCaptureStore, SecretVaultStore, SqliteStore, StoreKey, ThreadStore,
+    RawCaptureStore, SecretVaultStore, SqliteStore, StoreKey, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
-    DomainPolicy, DomainTag, InsightSeverity, LedgerTransaction, MemoryEntry, PairedDevice,
+    DomainPolicy, DomainTag, HealthMetric, InsightSeverity, LedgerTransaction, MemoryEntry, PairedDevice,
     PrivacyPolicy, PrivacyPreset, ProactiveInsight, TrustTaint,
 };
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -1020,6 +1020,235 @@ async fn auto_turn_retrieves_ledger_rows_and_becomes_finance() {
         .expect("thread")["locked_local"]
         .clone();
     assert_eq!(locked, true);
+}
+
+fn ledger_row(merchant: String, cents: i64, days_ago: i64) -> LedgerTransaction {
+    LedgerTransaction {
+        id: Uuid::new_v4(),
+        account: "checking-1".to_owned(),
+        merchant,
+        amount_cents: cents,
+        currency: "USD".to_owned(),
+        category: Some("shopping".to_owned()),
+        memo: None,
+        transacted_at: Utc::now() - chrono::Duration::days(days_ago),
+        domain: DomainTag::Finance,
+        trust: TrustTaint::UntrustedExternal,
+    }
+}
+
+/// Issue #13a: a broad finance question names no merchant, so no ledger row matches its words.
+/// The 15 most recent rows come instead, with a summary line; the turn is `finance`, stays local
+/// and locks the thread. A public question on the same store pulls in no ledger or health rows,
+/// and neither does an explicit `public` choice. Fails without the broad fallback.
+#[tokio::test]
+async fn broad_finance_questions_pull_recent_transactions_and_public_turns_none() {
+    let daemon = Daemon::start_with(None, |store| async move {
+        // Day 0 is the newest; days 15 to 19 are too old to be among the 15 most recent.
+        for day in 0..20 {
+            let tx = ledger_row(format!("ZETAMART-{day:02}"), -1_000 - day, day);
+            store.insert_transaction(&tx).await.expect("transaction");
+        }
+        let metric = HealthMetric {
+            id: Uuid::new_v4(),
+            metric_type: "hrv_ms".to_owned(),
+            value: 41.0,
+            unit: "ms".to_owned(),
+            source: "watch".to_owned(),
+            recorded_at: Utc::now(),
+            domain: DomainTag::Health,
+            trust: TrustTaint::UntrustedExternal,
+        };
+        store.insert_health_metric(&metric).await.expect("metric");
+    })
+    .await;
+
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "How much did I spend recently?" });
+    let events = daemon.chat(&request).await;
+    assert_eq!(names(&events)[0], "start", "{events:?}");
+    assert_eq!(events[0].1["backend"], "local");
+    assert_eq!(events[0].1["domains"], json!(["finance"]));
+    assert_eq!(events[0].1["retrieved_count"], 16, "15 rows and a summary");
+    assert_eq!(events[0].1["locked_local"], true);
+    let local = daemon.local.last_body.lock().expect("lock").clone();
+    assert!(local.contains("Recent transactions summary"), "{local}");
+    assert!(local.contains("ZETAMART-00") && local.contains("ZETAMART-14"), "{local}");
+    assert!(!local.contains("ZETAMART-15"), "only the 15 most recent: {local}");
+    assert!(!local.contains("hrv_ms"), "a finance turn pulls no health rows");
+
+    // A public question never widens to personal stores.
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "What is the capital of France?" });
+    let events = daemon.chat(&request).await;
+    assert_eq!(events[0].1["domains"], json!(["public"]), "{events:?}");
+    assert_eq!(events[0].1["retrieved_count"], 0);
+    assert_eq!(events[0].1["backend"], "cloud");
+    let cloud = daemon.cloud.last_body.lock().expect("lock").clone();
+    assert!(!cloud.contains("ZETAMART") && !cloud.contains("hrv_ms"), "{cloud}");
+
+    // An explicit `public` choice reads no ledger or health rows, even for a money question.
+    let thread = daemon.new_thread().await;
+    let request = json!({
+        "thread_id": thread,
+        "message": "How much did I spend recently?",
+        "domains": ["public"],
+    });
+    let events = daemon.chat(&request).await;
+    assert_eq!(events[0].1["retrieved_count"], 0, "{events:?}");
+    let cloud = daemon.cloud.last_body.lock().expect("lock").clone();
+    assert!(!cloud.contains("ZETAMART"), "{cloud}");
+}
+
+/// Issue #13a: SimpleFIN account balances (stored as `finance` memories with a balance
+/// `source_ref`) answer a broad balance question locally, at most 8 of them, while a public turn
+/// and an explicit `public` choice get none. Fails without the balance leg of the fallback.
+#[tokio::test]
+async fn balance_questions_pull_account_balances_and_public_turns_none() {
+    let daemon = Daemon::start_with(None, |store| async move {
+        for n in 0..10 {
+            let now = Utc::now() - chrono::Duration::minutes(n);
+            let memory = MemoryEntry {
+                id: Uuid::new_v4(),
+                title: format!("Account balance: Bank of Zeta / Account {n}"),
+                content: format!(
+                    "Account: Bank of Zeta \u{2014} Account {n} (USD) | Balance: 10{n}.00 | Available: n/a | Updated: 2026-12-01"
+                ),
+                domain: DomainTag::Finance,
+                trust: TrustTaint::UntrustedExternal,
+                source_refs: vec![core_connectors::simplefin_balance_ref("bank", &format!("A{n}"))],
+                embedding: None,
+                created_at: now,
+                updated_at: now,
+            };
+            store.upsert_memory(&memory).await.expect("memory");
+        }
+    })
+    .await;
+
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "What are my current balances?" });
+    let events = daemon.chat(&request).await;
+    assert_eq!(names(&events)[0], "start", "{events:?}");
+    assert_eq!(events[0].1["domains"], json!(["finance"]));
+    assert_eq!(events[0].1["backend"], "local");
+    assert_eq!(events[0].1["locked_local"], true);
+    assert_eq!(events[0].1["retrieved_count"], 8, "at most 8 balances");
+    let local = daemon.local.last_body.lock().expect("lock").clone();
+    assert!(local.contains("Bank of Zeta") && local.contains("Balance: 100.00"), "{local}");
+
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "Who wrote Hamlet?" });
+    let events = daemon.chat(&request).await;
+    assert_eq!(events[0].1["domains"], json!(["public"]), "{events:?}");
+    assert_eq!(events[0].1["retrieved_count"], 0);
+    let cloud = daemon.cloud.last_body.lock().expect("lock").clone();
+    assert!(!cloud.contains("Bank of Zeta"), "{cloud}");
+
+    let thread = daemon.new_thread().await;
+    let request = json!({
+        "thread_id": thread,
+        "message": "What are my current balances?",
+        "domains": ["public"],
+    });
+    let events = daemon.chat(&request).await;
+    assert_eq!(events[0].1["retrieved_count"], 0, "{events:?}");
+    let cloud = daemon.cloud.last_body.lock().expect("lock").clone();
+    assert!(!cloud.contains("Bank of Zeta"), "{cloud}");
+}
+
+/// Review SF2 (#13a): balances are selected by `source_ref` in SQL, so an old balance memory is
+/// still found when 250 newer `finance` memories exist. The question shares no word with the
+/// balance, so only the balance lookup can bring it in. Fails with a plain newest-200 scan.
+#[tokio::test]
+async fn account_balances_survive_many_newer_finance_memories() {
+    let daemon = Daemon::start_with(None, |store| async move {
+        let old = Utc::now() - chrono::Duration::days(30);
+        let balance = MemoryEntry {
+            id: Uuid::new_v4(),
+            title: "Account balance: Bank of Zeta / Checking".to_owned(),
+            content: "Account: Bank of Zeta - Checking (USD) | Balance: 4321.00 | Available: n/a | Updated: 2026-11-04".to_owned(),
+            domain: DomainTag::Finance,
+            trust: TrustTaint::UntrustedExternal,
+            source_refs: vec![core_connectors::simplefin_balance_ref("bank", "CHK")],
+            embedding: None,
+            created_at: old,
+            updated_at: old,
+        };
+        store.upsert_memory(&balance).await.expect("balance");
+        for n in 0..250 {
+            let now = Utc::now() - chrono::Duration::seconds(n);
+            let memory = MemoryEntry {
+                id: Uuid::new_v4(),
+                title: format!("Receipt {n}"),
+                content: format!("Receipt {n}: paid the plumber"),
+                domain: DomainTag::Finance,
+                trust: TrustTaint::TrustedUser,
+                source_refs: vec![format!("receipt:{n}")],
+                embedding: None,
+                created_at: now,
+                updated_at: now,
+            };
+            store.upsert_memory(&memory).await.expect("memory");
+        }
+    })
+    .await;
+
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "How much money do I have?" });
+    let events = daemon.chat(&request).await;
+    assert_eq!(events[0].1["domains"], json!(["finance"]), "{events:?}");
+    assert_eq!(events[0].1["backend"], "local");
+    let local = daemon.local.last_body.lock().expect("lock").clone();
+    assert!(local.contains("Balance: 4321.00"), "{local}");
+}
+
+/// Issue #13a: a broad health question that names no stored metric gets the latest readings of
+/// up to 4 metric types, at most 3 each; it stays local. Fails without the broad fallback.
+#[tokio::test]
+async fn broad_health_questions_pull_the_latest_readings() {
+    let daemon = Daemon::start_with(None, |store| async move {
+        // Five types; `vo2max` is the oldest and is left out. `hrv_ms` has five readings.
+        for (minutes_ago, metric_type) in [
+            (1, "hrv_ms"),
+            (2, "hrv_ms"),
+            (3, "hrv_ms"),
+            (4, "hrv_ms"),
+            (5, "hrv_ms"),
+            (6, "spo2_pct"),
+            (7, "steps_count"),
+            (8, "weight_kg"),
+            (99, "vo2max"),
+        ] {
+            let metric = HealthMetric {
+                id: Uuid::new_v4(),
+                metric_type: metric_type.to_owned(),
+                value: f64::from(minutes_ago),
+                unit: "u".to_owned(),
+                source: "watch".to_owned(),
+                recorded_at: Utc::now() - chrono::Duration::minutes(i64::from(minutes_ago)),
+                domain: DomainTag::Health,
+                trust: TrustTaint::UntrustedExternal,
+            };
+            store.insert_health_metric(&metric).await.expect("metric");
+        }
+        let tx = ledger_row("ZETAMART-HEALTH".to_owned(), -500, 0);
+        store.insert_transaction(&tx).await.expect("transaction");
+    })
+    .await;
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "How has my sleep been lately?" });
+    let events = daemon.chat(&request).await;
+    assert_eq!(names(&events)[0], "start", "{events:?}");
+    assert_eq!(events[0].1["domains"], json!(["health"]));
+    assert_eq!(events[0].1["backend"], "local");
+    assert_eq!(events[0].1["retrieved_count"], 6, "3 hrv + spo2 + steps + weight");
+    let local = daemon.local.last_body.lock().expect("lock").clone();
+    for kept in ["hrv_ms", "spo2_pct", "steps_count", "weight_kg"] {
+        assert!(local.contains(kept), "{kept}: {local}");
+    }
+    assert!(!local.contains("vo2max"), "{local}");
+    assert!(!local.contains("ZETAMART"), "a health turn pulls no ledger rows");
 }
 
 async fn set_policy(daemon: &Daemon, preset: PrivacyPreset) {

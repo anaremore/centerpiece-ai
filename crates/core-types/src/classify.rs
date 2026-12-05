@@ -37,6 +37,22 @@ impl ClassificationResult {
 
 /// Technical phrases whose words would otherwise look personal. Matched on whole tokens.
 const EXCLUDED_BIGRAMS: &[(&str, &str)] = &[
+    // Database and networking terms, not money (review SF1, #13a).
+    ("database", "transaction"),
+    ("database", "transactions"),
+    ("sql", "transaction"),
+    ("sql", "transactions"),
+    ("sqlite", "transaction"),
+    ("sqlite", "transactions"),
+    ("db", "transaction"),
+    ("db", "transactions"),
+    ("transaction", "isolation"),
+    ("transaction", "log"),
+    ("transaction", "rollback"),
+    ("transaction", "commit"),
+    ("transaction", "deadlock"),
+    ("load", "balancer"),
+    ("load", "balances"),
     ("health", "check"),
     ("health", "checks"),
     ("health", "endpoint"),
@@ -238,6 +254,10 @@ const FINANCE_WORDS: &[&str] = &[
     "money",
     "payment",
     "payments",
+    // Issue #13a: broad questions about the ledger itself. "balances" counts only in the
+    // bigrams below: on its own it also means load or traffic balancing.
+    "transaction",
+    "transactions",
 ];
 const FINANCE_BIGRAMS: &[(&str, &str)] = &[
     ("401", "k"),
@@ -248,6 +268,14 @@ const FINANCE_BIGRAMS: &[(&str, &str)] = &[
     ("debit", "card"),
     ("credit", "score"),
     ("net", "worth"),
+    ("my", "balance"),
+    ("account", "balance"),
+    ("current", "balance"),
+    ("my", "balances"),
+    ("account", "balances"),
+    ("current", "balances"),
+    ("bank", "balances"),
+    ("card", "balances"),
 ];
 
 const EMAIL_WORDS: &[&str] = &[
@@ -558,6 +586,11 @@ mod tests {
             "Why won't my code compile with a borrow error?",
             "use std::collections::HashMap; why is std::vector slow?",
             "What is the capital of Australia?",
+            // Review SF1 (#13a): database and networking words, not money.
+            "how do database transactions work in postgres?",
+            "explain SQL transaction isolation levels",
+            "why does my sqlite transaction deadlock",
+            "how does the load balancer split balances between nodes",
         ] {
             let result = classify_prompt(text);
             assert_eq!(result.domains, vec![Public], "{text}");
@@ -587,6 +620,9 @@ mod tests {
             "Where is my W-2?",
             "I got a 1099 from my side job",
             "how much did I spend on groceries",
+            "what are my current balances?",
+            "show my recent transactions",
+            "what's my balance",
             "move money from checking account to savings",
             "credit card statement",
             "my card is 4111 1111 1111 1111",

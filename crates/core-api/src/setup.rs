@@ -34,6 +34,7 @@ use tracing::{info, warn};
 use crate::{
     audio::AudioMemoService,
     auth::Actor,
+    connectors::{ConfiguredConnector, ConnectorTester, LiveConnectorTester},
     discovery::DiscoveryTargets,
     error::{ApiError, ApiJson},
     records::{audit_event, save_policy},
@@ -193,8 +194,12 @@ pub struct SetupOptions {
     pub targets: DiscoveryTargets,
     pub audio_factory: Option<AudioFactory>,
     pub simplefin: Arc<dyn SimplefinClaimer>,
-    /// Source slugs `config.toml` already uses; a SimpleFIN claim may not take one.
+    /// Source slugs `config.toml` already uses; no vault connector may take one.
     pub taken_slugs: BTreeSet<String>,
+    /// The pull connectors of `config.toml`, listed (without secrets) by `/connectors/status`.
+    pub config_connectors: Vec<ConfiguredConnector>,
+    /// Tries a mailbox or calendar before it is saved (Issue #13a).
+    pub connector_tester: Arc<dyn ConnectorTester>,
 }
 
 impl Default for SetupOptions {
@@ -206,6 +211,8 @@ impl Default for SetupOptions {
             audio_factory: None,
             simplefin: Arc::new(HttpsSimplefinClaimer),
             taken_slugs: BTreeSet::new(),
+            config_connectors: Vec::new(),
+            connector_tester: Arc::new(LiveConnectorTester),
         }
     }
 }
@@ -217,6 +224,8 @@ pub(crate) struct SetupContext {
     pub audio_factory: Option<AudioFactory>,
     pub simplefin: Arc<dyn SimplefinClaimer>,
     pub taken_slugs: BTreeSet<String>,
+    pub config_connectors: Vec<ConfiguredConnector>,
+    pub connector_tester: Arc<dyn ConnectorTester>,
     pub(crate) pull: StdMutex<Option<PullStatus>>,
 }
 
@@ -229,6 +238,8 @@ impl From<SetupOptions> for SetupContext {
             audio_factory: options.audio_factory,
             simplefin: options.simplefin,
             taken_slugs: options.taken_slugs,
+            config_connectors: options.config_connectors,
+            connector_tester: options.connector_tester,
             pull: StdMutex::new(None),
         }
     }

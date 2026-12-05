@@ -2,7 +2,10 @@ import { ArrowDown, ArrowUp, Check, Download, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
   api,
+  type CaldavPreset,
   type CliProfileSetting,
+  type ConfiguredConnector,
+  type ImapPreset,
   type Discovery,
   type PrivacyPreset,
   type PullStatus,
@@ -573,26 +576,287 @@ function PrivacyStep(props: {
   );
 }
 
+const MAIL_PRESETS: { id: ImapPreset; label: string; help: string; link: string }[] = [
+  {
+    id: "gmail",
+    label: "Gmail",
+    help: "Use a Google App Password (needs 2-Step Verification), not your account password.",
+    link: "https://myaccount.google.com/apppasswords",
+  },
+  {
+    id: "icloud",
+    label: "iCloud",
+    help: "Use an app-specific password from your Apple Account, not your Apple password.",
+    link: "https://account.apple.com/account/manage",
+  },
+];
+
+const CALENDAR_PRESETS: { id: CaldavPreset; label: string; help: string }[] = [
+  {
+    id: "google_ics",
+    label: "Google",
+    help: "Google Calendar → Settings → your calendar → “Secret address in iCal format”.",
+  },
+  {
+    id: "icloud_ics",
+    label: "iCloud",
+    help: "Calendar → share the calendar as a Public Calendar and copy its link (webcal:// works).",
+  },
+];
+
+const PRESET_NAMES: Record<string, string> = {
+  gmail: "Gmail",
+  icloud: "iCloud Mail",
+  google_ics: "Google Calendar",
+  icloud_ics: "iCloud Calendar",
+};
+
 function ConnectStep({ simplefinConnected }: { simplefinConnected: boolean }) {
+  const status = useResource(api.connectorStatus);
+  const configured = status.data?.configured ?? [];
+  const reload = () => void status.reload();
+  return (
+    <>
+      <h2 className="font-medium">Connect your data (optional)</h2>
+      <p className="text-muted">
+        Everything you connect is stored encrypted on this machine and synced read-only.
+      </p>
+      <MailCard connectors={configured.filter((c) => c.kind === "imap" || c.kind === "jmap")} reload={reload} />
+      <CalendarCard connectors={configured.filter((c) => c.kind === "caldav")} reload={reload} />
+      <SimplefinCard
+        connected={simplefinConnected || configured.some((c) => c.kind === "simplefin")}
+      />
+      <ErrorNote>{status.error}</ErrorNote>
+    </>
+  );
+}
+
+/** Connected state of a card: what is connected, and Replace / Disconnect for vault connectors. */
+function Connected(props: {
+  connector: ConfiguredConnector;
+  busy: boolean;
+  onReplace: () => void;
+  onDisconnect: () => void;
+}) {
+  const { connector } = props;
+  const name = PRESET_NAMES[connector.preset ?? ""] ?? connector.slug;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <p role="status">
+        <Check aria-hidden className="inline size-4" />{" "}
+        {connector.origin === "config" ? `${connector.slug} (set in config.toml)` : `Connected: ${name}`}
+      </p>
+      {connector.origin === "vault" && (
+        <div className="flex gap-1">
+          <Button look="ghost" disabled={props.busy} onClick={props.onReplace}>
+            Replace
+          </Button>
+          <Button look="ghost" disabled={props.busy} onClick={props.onDisconnect}>
+            Disconnect
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PresetPicker<T extends string>(props: {
+  options: { id: T; label: string }[];
+  value: T;
+  onChange: (id: T) => void;
+  label: string;
+}) {
+  return (
+    <div role="radiogroup" aria-label={props.label} className="flex gap-1">
+      {props.options.map((option) => (
+        <Button
+          key={option.id}
+          role="radio"
+          aria-checked={props.value === option.id}
+          look={props.value === option.id ? "primary" : "ghost"}
+          onClick={() => props.onChange(option.id)}
+        >
+          {option.label}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+function MailCard({ connectors, reload }: { connectors: ConfiguredConnector[]; reload: () => void }) {
+  const [preset, setPreset] = useState<ImapPreset>("gmail");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [editing, setEditing] = useState(false);
+  const action = useAction();
+  const vault = connectors.find((c) => c.origin === "vault");
+  const shown = vault ?? connectors[0];
+  const choice = MAIL_PRESETS.find((p) => p.id === preset) ?? MAIL_PRESETS[0];
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
+      <p className="font-medium">Email (Gmail / iCloud)</p>
+      {shown && !editing ? (
+        <Connected
+          connector={shown}
+          busy={action.busy}
+          onReplace={() => setEditing(true)}
+          onDisconnect={() =>
+            void action.run(async () => {
+              await api.disconnect(shown.kind, shown.slug);
+              reload();
+            })
+          }
+        />
+      ) : (
+        <form
+          className="flex flex-col gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void action.run(async () => {
+              const added = await api.addMail(preset, email.trim(), password, Boolean(vault));
+              setPassword("");
+              setEditing(false);
+              // Switching provider replaces the old mailbox instead of adding a second one.
+              if (vault && vault.slug !== added.slug) await api.disconnect(vault.kind, vault.slug);
+              reload();
+            });
+          }}
+        >
+          <PresetPicker label="Email provider" options={MAIL_PRESETS} value={preset} onChange={setPreset} />
+          <p className="text-muted">
+            {choice?.help}{" "}
+            <a className="underline" href={choice?.link} target="_blank" rel="noopener noreferrer">
+              Create one
+            </a>
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Input
+              className="min-w-0 flex-1"
+              type="email"
+              aria-label="Email address"
+              autoComplete="off"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="you@example.com"
+            />
+            <Input
+              className="min-w-0 flex-1 font-mono"
+              type="password"
+              aria-label="App password"
+              autoComplete="new-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              placeholder="App password"
+            />
+          </div>
+          <div className="flex gap-2">
+            <Button type="submit" disabled={action.busy || !email.trim() || !password.trim()}>
+              {action.busy ? "Testing…" : vault ? "Replace" : "Connect"}
+            </Button>
+            {editing && (
+              <Button look="ghost" disabled={action.busy} onClick={() => setEditing(false)}>
+                Cancel
+              </Button>
+            )}
+          </div>
+        </form>
+      )}
+      <ErrorNote>{action.error}</ErrorNote>
+    </div>
+  );
+}
+
+function CalendarCard({
+  connectors,
+  reload,
+}: {
+  connectors: ConfiguredConnector[];
+  reload: () => void;
+}) {
+  const [preset, setPreset] = useState<CaldavPreset>("google_ics");
+  const [url, setUrl] = useState("");
+  const [editing, setEditing] = useState(false);
+  const action = useAction();
+  const vault = connectors.find((c) => c.origin === "vault");
+  const shown = vault ?? connectors[0];
+  const choice = CALENDAR_PRESETS.find((p) => p.id === preset);
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
+      <p className="font-medium">Calendar (Google / iCloud)</p>
+      {shown && !editing ? (
+        <Connected
+          connector={shown}
+          busy={action.busy}
+          onReplace={() => setEditing(true)}
+          onDisconnect={() =>
+            void action.run(async () => {
+              await api.disconnect(shown.kind, shown.slug);
+              reload();
+            })
+          }
+        />
+      ) : (
+        <form
+          className="flex flex-col gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void action.run(async () => {
+              const added = await api.addCalendar(preset, url.trim(), Boolean(vault));
+              setUrl("");
+              setEditing(false);
+              if (vault && vault.slug !== added.slug) await api.disconnect(vault.kind, vault.slug);
+              reload();
+            });
+          }}
+        >
+          <PresetPicker
+            label="Calendar provider"
+            options={CALENDAR_PRESETS}
+            value={preset}
+            onChange={setPreset}
+          />
+          <p className="text-muted">{choice?.help} The address is secret; it is never shown again.</p>
+          <div className="flex flex-wrap gap-2">
+            <Input
+              className="min-w-0 flex-1 font-mono"
+              type="password"
+              aria-label="Secret calendar address"
+              autoComplete="off"
+              spellCheck={false}
+              value={url}
+              onChange={(event) => setUrl(event.target.value)}
+              placeholder="https://… or webcal://…"
+            />
+            <Button type="submit" disabled={action.busy || !url.trim()}>
+              {action.busy ? "Testing…" : vault ? "Replace" : "Connect"}
+            </Button>
+            {editing && (
+              <Button look="ghost" disabled={action.busy} onClick={() => setEditing(false)}>
+                Cancel
+              </Button>
+            )}
+          </div>
+        </form>
+      )}
+      <ErrorNote>{action.error}</ErrorNote>
+    </div>
+  );
+}
+
+function SimplefinCard({ connected }: { connected: boolean }) {
   const [token, setToken] = useState("");
   const [stored, setStored] = useState<string>();
   const [replacing, setReplacing] = useState(false);
   const claim = useAction();
-  const alreadyConnected = simplefinConnected && !stored;
+  const alreadyConnected = connected && !stored;
   return (
     <>
-      <h2 className="font-medium">Connect your data (optional)</h2>
-      <ul className="flex list-disc flex-col gap-1 pl-5 text-muted">
-        <li>Calendar: add a CalDAV or .ics source under [[daemon.caldav]] in config.toml.</li>
-        <li>Mail: JMAP ([[daemon.jmap]]) or IMAP, including Proton Bridge ([[daemon.imap]]).</li>
-        <li>Notes and exports: drop files into a watched folder ([[daemon.drop_folders]]).</li>
-      </ul>
       <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
-        <p className="font-medium">Bank accounts with SimpleFIN</p>
+        <p className="font-medium">Bank accounts (SimpleFIN)</p>
         {stored ? (
           <p role="status">
-            <Check aria-hidden className="inline size-4" /> Saved as “{stored}”. Syncing starts at
-            the next daemon start.
+            <Check aria-hidden className="inline size-4" /> Saved as “{stored}”. Syncing has
+            started.
           </p>
         ) : alreadyConnected && !replacing ? (
           <div className="flex flex-wrap items-center justify-between gap-2">

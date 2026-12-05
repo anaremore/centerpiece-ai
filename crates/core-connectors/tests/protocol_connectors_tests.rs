@@ -455,6 +455,111 @@ async fn simplefin_parses_multi_account_cents_idempotent_and_redacts_credentials
     assert!(!auth_err_str.contains("WRONG_PASS_SECRET"));
 }
 
+/// Issue #13a: each account's balance, available balance, balance date and institution become
+/// one `Finance` / `UntrustedExternal` memory with a stable `source_ref`, which a re-poll updates
+/// in place instead of duplicating. An account without a balance gets none, and an odd balance
+/// never costs the account's transactions. Fails without the balance parsing.
+#[tokio::test]
+async fn simplefin_account_balances_become_one_memory_per_account_updated_in_place() {
+    use core_store::{MemoryFilter, MemoryStore};
+
+    let balance = Arc::new(Mutex::new("1523.40".to_owned()));
+    let shared = Arc::clone(&balance);
+    let app = Router::new().route(
+        "/simplefin/accounts",
+        get(move || {
+            let balance = shared.lock().expect("lock").clone();
+            async move {
+                Json(json!({
+                    "errors": [],
+                    "accounts": [
+                        {
+                            "id": "ACT-BOA-1",
+                            "name": "Advantage Checking",
+                            "currency": "usd",
+                            "balance": balance,
+                            "available-balance": "1400.00",
+                            "balance-date": 1764806400_i64,
+                            "org": { "name": "Bank of America", "domain": "bankofamerica.com" },
+                            "transactions": [{
+                                "id": "TX-1",
+                                "posted": 1764806400_i64,
+                                "amount": "-12.00",
+                                "payee": "Coffee"
+                            }]
+                        },
+                        {
+                            "id": "ACT-NO-BAL",
+                            "name": "Savings",
+                            "transactions": []
+                        },
+                        {
+                            "id": "ACT-ODD",
+                            "name": "Odd",
+                            "balance": { "not": "a number" },
+                            "transactions": [{
+                                "id": "TX-2",
+                                "posted": 1764806400_i64,
+                                "amount": "-1.00",
+                                "payee": "Still kept"
+                            }]
+                        }
+                    ]
+                }))
+            }
+        }),
+    );
+    let base_url = spawn_mock_server(app).await;
+    let host_port = base_url.strip_prefix("http://").expect("http");
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::generate()).expect("store"));
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let source = IngestSourceConfig {
+        slug: "bank".to_owned(),
+        display_name: "Bank".to_owned(),
+        domain: DomainTag::Finance,
+        trust: TrustTaint::UntrustedExternal,
+        enabled: true,
+    };
+    let cfg = SimplefinConfig::new(source, format!("http://u:p@{host_port}/simplefin")).expect("cfg");
+    let poller = SimplefinPoller::new(cfg, sink).expect("poller");
+
+    let stats = poller.poll().await.expect("poll");
+    assert_eq!(stats.items_ingested, 2, "{:?}", stats.errors);
+    let memories = store
+        .list_memories(&MemoryFilter::default())
+        .await
+        .expect("memories");
+    assert_eq!(memories.len(), 1, "only the account with a balance");
+    let memory = &memories[0];
+    assert_eq!(memory.domain, DomainTag::Finance);
+    assert_eq!(memory.trust, TrustTaint::UntrustedExternal);
+    assert_eq!(
+        memory.source_refs,
+        [core_connectors::simplefin_balance_ref("bank", "ACT-BOA-1")]
+    );
+    assert!(core_connectors::is_simplefin_balance_ref(&memory.source_refs[0]));
+    assert_eq!(
+        memory.title,
+        "Account balance: Bank of America / Advantage Checking"
+    );
+    assert!(memory.content.contains("(USD)"), "{}", memory.content);
+    assert!(memory.content.contains("Balance: 1523.40"), "{}", memory.content);
+    assert!(memory.content.contains("Available: 1400.00"), "{}", memory.content);
+    assert!(memory.content.contains("Updated: 2025-12-04"), "{}", memory.content);
+
+    // The next poll updates the same memory.
+    *balance.lock().expect("lock") = "99.01".to_owned();
+    poller.poll().await.expect("second poll");
+    let memories = store
+        .list_memories(&MemoryFilter::default())
+        .await
+        .expect("memories");
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0].id, memory.id);
+    assert_eq!(memories[0].created_at, memory.created_at);
+    assert!(memories[0].content.contains("Balance: 99.01"), "{}", memories[0].content);
+}
+
 #[tokio::test]
 async fn b1_simplefin_millisecond_epoch_and_null_description_do_not_poison_store() {
     let app = Router::new().route(

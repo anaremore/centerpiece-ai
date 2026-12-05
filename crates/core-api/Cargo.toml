@@ -49,3 +49,4 @@ zeroize.workspace = true
 relayd = { path = "../relayd" }
 tempfile = "3.13"
 toml.workspace = true
+tracing-subscriber.workspace = true

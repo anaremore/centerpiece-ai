@@ -299,6 +299,31 @@ export interface SetupStatus {
   simplefin_connected?: boolean;
 }
 
+export type ConnectorKind = "imap" | "caldav" | "simplefin" | "jmap";
+export type ImapPreset = "gmail" | "icloud" | "custom";
+export type CaldavPreset = "google_ics" | "icloud_ics" | "custom";
+
+/** A pull connector as `/connectors/status` lists it: metadata only, never a secret. */
+export interface ConfiguredConnector {
+  kind: ConnectorKind;
+  slug: string;
+  /** `config` connectors are changed in config.toml only. */
+  origin: "config" | "vault";
+  preset: string | null;
+  running: boolean;
+}
+
+export interface ConnectorStatus {
+  connectors: { source_slug: string; last_synced_at: string; updated_at: string }[];
+  configured: ConfiguredConnector[];
+}
+
+export interface ConnectorAdded {
+  stored: boolean;
+  kind: ConnectorKind;
+  slug: string;
+}
+
 export interface Discovery {
   local_servers: {
     kind: "ollama" | "lm_studio" | "llama_server";
@@ -792,6 +817,27 @@ export const api = {
       setup_token,
       ...(replace ? { replace: true } : {}),
     }),
+  connectorStatus: () => json<ConnectorStatus>("GET", "/connectors/status"),
+  /** Tests the mailbox, stores it encrypted and starts syncing at once. */
+  addMail: (preset: ImapPreset, username: string, password: string, replace = false) =>
+    json<ConnectorAdded>("POST", "/connectors/imap", {
+      preset,
+      username,
+      password,
+      ...(replace ? { replace: true } : {}),
+    }),
+  /** Tests the calendar's secret address, stores it encrypted and starts syncing at once. */
+  addCalendar: (preset: CaldavPreset, url: string, replace = false) =>
+    json<ConnectorAdded>("POST", "/connectors/caldav", {
+      preset,
+      url,
+      ...(replace ? { replace: true } : {}),
+    }),
+  disconnect: (kind: ConnectorKind, slug: string) =>
+    json<{ deleted: boolean }>(
+      "DELETE",
+      `/connectors/${encodeURIComponent(kind)}/${encodeURIComponent(slug)}`,
+    ),
 };
 
 /** Runs one chat turn. Aborting it stops the model; the daemon keeps what was written so far. */

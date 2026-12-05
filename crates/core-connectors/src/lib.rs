@@ -16,11 +16,12 @@ mod http;
 pub mod imap;
 pub mod ingest;
 pub mod mail;
+pub mod netguard;
 pub mod simplefin;
 pub mod webhook;
 
 pub use caldav::{
-    parse_ics_calendar_bounded, parse_ics_events, unfold_ics_lines, CaldavAuth, CaldavConfig,
+    check_caldav_connection, parse_ics_calendar_bounded, parse_ics_events, unfold_ics_lines, CaldavAuth, CaldavConfig,
     CaldavPoller, CalendarEvent, IcsParseOutput,
 };
 pub use drop_folder::{
@@ -32,7 +33,7 @@ pub use drop_folder::{
 pub use error::ConnectorError;
 pub use http::{DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL, MAX_POLL_ERRORS};
 pub use imap::{
-    decode_rfc2047_header, ImapAuth, ImapConfig, ImapPoller, DEFAULT_IMAPS_PORT,
+    check_imap_connection, decode_rfc2047_header, ImapAuth, ImapConfig, ImapPoller, DEFAULT_IMAPS_PORT,
     DEFAULT_IMAP_TIMEOUT, MAX_IMAP_BATCH_SIZE, MAX_IMAP_BODY_SNIPPET_BYTES, MAX_IMAP_LINE_BYTES,
     MAX_IMAP_MESSAGE_BYTES, MAX_IMAP_POLL_BYTES,
 };
@@ -44,7 +45,11 @@ pub use mail::{
     JmapMailConfig, JmapMailPoller, JmapSessionConfig, JmapSessionPoller, MAX_JMAP_BACKFILL_PAGES,
     MAX_JMAP_BATCH_SIZE, MAX_JMAP_CHANGES_PAGES,
 };
-pub use simplefin::{SimplefinConfig, SimplefinPoller, SIMPLEFIN_LOOKBACK_SECS};
+pub use netguard::{is_public_host, is_public_host_str, is_public_ip, PublicOnlyResolver};
+pub use simplefin::{
+    is_simplefin_balance_ref, simplefin_balance_ref, SimplefinConfig, SimplefinPoller,
+    SIMPLEFIN_BALANCE_REF_PREFIX, SIMPLEFIN_LOOKBACK_SECS,
+};
 pub use webhook::{
     extract_bearer_token, WebhookIngestEngine, WebhookPreset, WebhookSourceConfig,
     WebhookTokenHash, MAX_WEBHOOK_ITEMS, MIN_WEBHOOK_TOKEN_LEN,
