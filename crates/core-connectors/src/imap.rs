@@ -2001,7 +2001,7 @@ fn decode_mime_text(headers: &MimeHeaders, body: &[u8]) -> String {
 }
 
 fn decode_html_entity(text: &str) -> Option<(char, usize)> {
-    let end = text.get(..12.min(text.len()))?.find(';')?;
+    let end = truncate_utf8_bytes(text, 12).find(';')?;
     let name = &text[1..end];
     let ch = match name {
         "amp" => '&',
@@ -2102,7 +2102,7 @@ struct FoundText {
 }
 
 fn walk_mime(headers: &MimeHeaders, body: &[u8], depth: usize, found: &mut FoundText) {
-    if found.plain.is_some() {
+    if found.plain.is_some() || headers.attachment {
         return;
     }
     if headers.mime_type.starts_with("multipart/") {
@@ -2116,9 +2116,6 @@ fn walk_mime(headers: &MimeHeaders, body: &[u8], depth: usize, found: &mut Found
                 return;
             }
         }
-        return;
-    }
-    if headers.attachment {
         return;
     }
     match headers.mime_type.as_str() {
@@ -2200,20 +2197,38 @@ pub fn extract_mime_body_text(header_bytes: &[u8], body: &[u8]) -> String {
     } else {
         match infer_mime_headers(body) {
             Some((inferred, rest)) => mime_text_with(&inferred, rest),
-            None if headers.mime_type.is_empty() => String::from_utf8_lossy(body).into_owned(),
+            None if headers.mime_type.is_empty() => decode_mime_text(&headers, body),
             None => String::new(),
         }
     };
     truncate_utf8_bytes(text.trim(), MAX_IMAP_BODY_SNIPPET_BYTES).to_owned()
 }
 
+fn looks_like_raw_html(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    trimmed.len() >= 5
+        && (trimmed
+            .get(..14)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype html"))
+            || trimmed
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("<html")))
+}
+
 /// Readable text of a stored email body that still holds raw MIME (a `--boundary` line and part
-/// headers, or part headers at its start), or `None` when it does not look like MIME.
+/// headers, or part headers at its start) or raw HTML (`<!doctype html>` / `<html>`), or `None`
+/// when it already looks like plain text.
 #[must_use]
 pub fn clean_stored_mime_body(body: &str) -> Option<String> {
-    let (headers, rest) = infer_mime_headers(body.as_bytes())?;
-    let text = mime_text_with(&headers, rest);
-    Some(truncate_utf8_bytes(text.trim(), MAX_IMAP_BODY_SNIPPET_BYTES).to_owned())
+    if let Some((headers, rest)) = infer_mime_headers(body.as_bytes()) {
+        let text = mime_text_with(&headers, rest);
+        return Some(truncate_utf8_bytes(text.trim(), MAX_IMAP_BODY_SNIPPET_BYTES).to_owned());
+    }
+    if looks_like_raw_html(body) {
+        let text = html_to_text(body);
+        return Some(truncate_utf8_bytes(text.trim(), MAX_IMAP_BODY_SNIPPET_BYTES).to_owned());
+    }
+    None
 }
 
 fn imap_message_to_ingest_item(
@@ -2514,6 +2529,17 @@ mod tests {
         );
         let single = "Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n\nSee you =\nsoon";
         assert_eq!(clean_stored_mime_body(single).as_deref(), Some("See you soon"));
+        let raw_html = "<!doctype html><html><head><title>News</title><style>body{color:red}</style></head><body><p>Hello &amp;caféééé!</p></body></html>";
+        assert_eq!(
+            clean_stored_mime_body(raw_html).as_deref(),
+            Some("Hello &caféééé!")
+        );
+        // Implicit text/plain with Content-Transfer-Encoding still decodes quoted-printable.
+        let qp_only = "Content-Transfer-Encoding: quoted-printable\r\n\r\n";
+        assert_eq!(
+            extract_mime_body_text(qp_only.as_bytes(), b"Caf=C3=A9 =\r\ntime"),
+            "Café time"
+        );
         assert_eq!(clean_stored_mime_body("Just a normal email.\n--\nSig"), None);
         assert_eq!(clean_stored_mime_body("--not-mime\nhello"), None);
         assert_eq!(clean_stored_mime_body(""), None);
