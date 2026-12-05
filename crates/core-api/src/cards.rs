@@ -368,6 +368,10 @@ pub fn email_snippet(content: &str) -> String {
         .chars()
         .filter(|c| !c.is_control())
         .collect();
+    // Cut only when longer than the limit: a snippet of exactly the limit is kept whole.
+    if flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS).is_none() {
+        return flat;
+    }
     match flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS - 1) {
         None => flat,
         Some((end, _)) => format!("{}…", &flat[..end]),
@@ -475,17 +479,45 @@ impl CalendarWindow {
 struct ParsedEvent {
     key: String,
     item: CalendarCardItem,
-    cancelled: bool,
     date: Option<NaiveDate>,
 }
 
-fn parse_event(capture: &RawCapture) -> Option<ParsedEvent> {
+/// A calendar capture: an event, or the tombstone of a cancelled one.
+enum CalendarCapture {
+    Event(ParsedEvent),
+    /// Cancelled: supersedes every older capture of the same event.
+    Cancelled(String),
+}
+
+/// The identity of an event across its captures (Google event id, or CalDAV uid + recurrence).
+fn event_key(meta: &Value, capture: &RawCapture) -> String {
+    match (meta_str(meta, "event_id"), meta_str(meta, "uid")) {
+        (Some(id), _) => format!(
+            "g:{}:{id}",
+            meta_str(meta, "calendar_id").unwrap_or_default()
+        ),
+        (None, Some(uid)) => format!(
+            "c:{uid}:{}",
+            meta_str(meta, "recurrence_id").unwrap_or_default()
+        ),
+        (None, None) => capture.id.to_string(),
+    }
+}
+
+/// The key and cancellation are read before anything else, so a bare Google tombstone (no
+/// title, no times) still hides the older captures of its event.
+fn parse_event(capture: &RawCapture) -> Option<CalendarCapture> {
     let meta = metadata(capture);
-    let title = meta_str(&meta, "summary")?;
+    let key = event_key(&meta, capture);
     let cancelled = meta
         .get("cancelled")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || meta_str(&meta, "status").is_some_and(|s| s.eq_ignore_ascii_case("cancelled"));
+    if cancelled {
+        return Some(CalendarCapture::Cancelled(key));
+    }
+    let title = meta_str(&meta, "summary")?;
     let all_day = meta
         .get("all_day")
         .and_then(Value::as_bool)
@@ -504,20 +536,8 @@ fn parse_event(capture: &RawCapture) -> Option<ParsedEvent> {
     if start_utc.is_none() && local_date.is_none() {
         return None;
     }
-    let key = match (meta_str(&meta, "event_id"), meta_str(&meta, "uid")) {
-        (Some(id), _) => format!(
-            "g:{}:{id}",
-            meta_str(&meta, "calendar_id").unwrap_or_default()
-        ),
-        (None, Some(uid)) => format!(
-            "c:{uid}:{}",
-            meta_str(&meta, "recurrence_id").unwrap_or_default()
-        ),
-        (None, None) => capture.id.to_string(),
-    };
-    Some(ParsedEvent {
+    Some(CalendarCapture::Event(ParsedEvent {
         key,
-        cancelled,
         date: local_date,
         item: CalendarCardItem {
             title,
@@ -531,7 +551,67 @@ fn parse_event(capture: &RawCapture) -> Option<ParsedEvent> {
             location: meta_str(&meta, "location"),
             source_label: capture.source.clone(),
         },
-    })
+    }))
+}
+
+/// The time window of a calendar card: `[from, until)` in UTC, and the same as local dates.
+struct EventWindow {
+    from: DateTime<Utc>,
+    until: DateTime<Utc>,
+    first: NaiveDate,
+    last: NaiveDate,
+}
+
+/// The events of `captures` (newest capture first) inside `window`, matching `tokens`, sorted by
+/// start, at most [`MAX_CALENDAR_EVENTS`], and the least trust of those shown. Only the newest
+/// capture of each event counts; a cancelled newest capture hides the event.
+fn select_events(
+    captures: &[RawCapture],
+    tokens: &[String],
+    window: &EventWindow,
+    local_midnight: impl Fn(NaiveDate) -> DateTime<Utc>,
+) -> (Vec<CalendarCardItem>, TrustTaint) {
+    let mut seen = HashSet::new();
+    let mut trust = TrustTaint::TrustedUser;
+    let mut events: Vec<(DateTime<Utc>, CalendarCardItem)> = Vec::new();
+    for capture in captures {
+        if capture.domain != DomainTag::Calendar {
+            continue;
+        }
+        let event = match parse_event(capture) {
+            Some(CalendarCapture::Event(event)) => event,
+            Some(CalendarCapture::Cancelled(key)) => {
+                seen.insert(key);
+                continue;
+            }
+            None => continue,
+        };
+        // Newest version of each event first; older versions are skipped.
+        if !seen.insert(event.key.clone()) {
+            continue;
+        }
+        let in_window = match (event.item.all_day, event.item.start_utc) {
+            (false, Some(start)) => {
+                let end = event.item.end_utc.unwrap_or(start);
+                start < window.until && end >= window.from
+            }
+            _ => event
+                .date
+                .is_some_and(|d| d >= window.first && d <= window.last),
+        };
+        if !in_window || !matches_tokens(tokens, &event.item.title) {
+            continue;
+        }
+        trust = trust.combine(capture.trust);
+        let sort_at = event
+            .item
+            .start_utc
+            .unwrap_or_else(|| local_midnight(event.date.unwrap_or(window.first)));
+        events.push((sort_at, event.item));
+    }
+    events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    events.truncate(MAX_CALENDAR_EVENTS);
+    (events.into_iter().map(|(_, item)| item).collect(), trust)
 }
 
 async fn calendar_card(
@@ -561,43 +641,18 @@ async fn calendar_card(
         limit: Some(CALENDAR_SCAN_LIMIT),
         ..RawCaptureFilter::default()
     };
-    let mut seen = HashSet::new();
-    let mut trust = TrustTaint::TrustedUser;
-    let mut events: Vec<(DateTime<Utc>, CalendarCardItem)> = Vec::new();
-    for capture in store.list_raw_captures(&filter).await? {
-        if capture.domain != DomainTag::Calendar {
-            continue;
-        }
-        let Some(event) = parse_event(&capture) else {
-            continue;
-        };
-        // Newest version of each event first; older versions are skipped.
-        if !seen.insert(event.key.clone()) || event.cancelled {
-            continue;
-        }
-        let in_window = match (event.item.all_day, event.item.start_utc) {
-            (false, Some(start)) => {
-                let end = event.item.end_utc.unwrap_or(start);
-                start < until && end >= from
-            }
-            _ => event.date.is_some_and(|d| d >= first && d <= last),
-        };
-        if !in_window || !matches_tokens(tokens, &event.item.title) {
-            continue;
-        }
-        trust = trust.combine(capture.trust);
-        let sort_at = event
-            .item
-            .start_utc
-            .unwrap_or_else(|| local_midnight(event.date.unwrap_or(first)));
-        events.push((sort_at, event.item));
-    }
-    events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
-    events.truncate(MAX_CALENDAR_EVENTS);
+    let captures = store.list_raw_captures(&filter).await?;
+    let window_bounds = EventWindow {
+        from,
+        until,
+        first,
+        last,
+    };
+    let (events, trust) = select_events(&captures, tokens, &window_bounds, local_midnight);
     Ok((
         ResponseCard::Calendar {
             window_label: window.label().to_owned(),
-            events: events.into_iter().map(|(_, item)| item).collect(),
+            events,
         },
         trust,
     ))
@@ -884,5 +939,72 @@ mod tests {
             CalendarWindow::Tomorrow
         );
         assert_eq!(CalendarWindow::of("my agenda"), CalendarWindow::Week);
+    }
+
+    #[test]
+    fn a_snippet_of_exactly_the_limit_is_kept_whole() {
+        let exact = "y".repeat(MAX_EMAIL_SNIPPET_CHARS);
+        assert_eq!(email_snippet(&format!("H: x\n\n{exact}")), exact);
+        let longer = "y".repeat(MAX_EMAIL_SNIPPET_CHARS + 1);
+        let cut = email_snippet(&format!("H: x\n\n{longer}"));
+        assert_eq!(cut.chars().count(), MAX_EMAIL_SNIPPET_CHARS);
+        assert!(cut.ends_with('…'));
+    }
+
+    fn calendar_capture(meta: serde_json::Value, minutes_ago: i64) -> RawCapture {
+        let now = Utc::now();
+        RawCapture {
+            id: uuid::Uuid::new_v4(),
+            source: "google:me:calendar".to_owned(),
+            content: String::new(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(meta.to_string()),
+            captured_at: now - Duration::minutes(minutes_ago),
+            expires_at: now + Duration::days(30),
+            consolidated: false,
+        }
+    }
+
+    /// Review S3: a bare Google tombstone (no title, no times) is the newest capture of an event;
+    /// the older active capture of the same event must not appear on the card.
+    #[test]
+    fn a_cancelled_tombstone_hides_older_captures_of_its_event() {
+        let start = Utc::now() + Duration::hours(2);
+        let active = |id: &str, title: &str| {
+            serde_json::json!({
+                "calendar_id": "primary", "event_id": id, "status": "confirmed",
+                "cancelled": false, "summary": title,
+                "start_utc": start.to_rfc3339(),
+                "end_utc": (start + Duration::hours(1)).to_rfc3339(),
+                "all_day": false,
+            })
+        };
+        let tombstone = serde_json::json!({
+            "calendar_id": "primary", "event_id": "e1", "status": "cancelled",
+            "start_utc": null, "local_date": null,
+        });
+        // Newest first, as the store returns them.
+        let captures = [
+            calendar_capture(tombstone, 1),
+            calendar_capture(active("e1", "Dentist"), 60),
+            calendar_capture(active("e2", "Standup"), 60),
+        ];
+        let today = Utc::now().date_naive();
+        let window = EventWindow {
+            from: Utc::now() - Duration::days(1),
+            until: Utc::now() + Duration::days(7),
+            first: today - Duration::days(1),
+            last: today + Duration::days(7),
+        };
+        let midnight = |d: NaiveDate| d.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+        let (events, trust) = select_events(&captures, &[], &window, midnight);
+        let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Standup"]);
+        assert_eq!(trust, TrustTaint::UntrustedExternal);
+
+        // Without the tombstone, the active capture shows.
+        let (events, _) = select_events(&captures[1..], &[], &window, midnight);
+        assert_eq!(events.len(), 2);
     }
 }

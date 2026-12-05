@@ -978,8 +978,11 @@ impl ModelRouter {
         // Issue #17a: a card counts like a retrieved record, also an empty one (a `finance` card
         // that only says "not connected" still makes the turn a finance turn). Merged here, before
         // `force_local_locked` and the `CloudCleared` gate below.
+        // Both the declared domain and the domain of the card's kind count, so a card whose
+        // `domain` was mislabelled (`public` on a finance body) can never escape `LocalOnly`.
         for card in &req.verified_cards {
             merged_domains.insert(card.domain);
+            merged_domains.insert(card.card.domain());
             merged_trust = merged_trust.combine(card.trust);
         }
 

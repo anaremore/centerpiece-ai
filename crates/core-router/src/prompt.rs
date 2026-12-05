@@ -29,6 +29,11 @@ pub const ZONE3_CARDS_MAX_CHARS: usize = 3_000;
 /// row, asking to "authorize" a source that is already synced, echoing tags).
 pub const CARDS_GROUNDING_DIRECTIVE: &str = "The <verified_cards> above are already displayed to the user directly above your reply. Write a concise 1-2 sentence takeaway that uses their exact pre-formatted figures, dates and names; do not repeat every item and never invent records. A card whose sync_state is synced is connected and current: never ask the user to connect, authorize or sync it. Never output XML or HTML tags.";
 
+/// Replayed in Zone 2 instead of an empty stored assistant reply (a turn answered by its cards
+/// alone, Issue #17a). Empty content is refused by the Anthropic Messages API, and dropping the
+/// message would put two user turns in a row, which strict chat templates refuse.
+pub const EMPTY_REPLY_PLACEHOLDER: &str = "(Answered with the structured cards shown to the user.)";
+
 /// Added to [`CARDS_GROUNDING_DIRECTIVE`] on a Quick Chat (spoken) turn.
 pub const QUICK_CHAT_CARDS_DIRECTIVE: &str = "This reply is spoken aloud: keep it to 1-2 short spoken sentences with no markdown, lists or tables.";
 
@@ -634,9 +639,14 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
         if msg.role == ChatRole::System {
             continue;
         }
+        let content = if msg.role == ChatRole::Assistant && msg.content.trim().is_empty() {
+            EMPTY_REPLY_PLACEHOLDER.to_owned()
+        } else {
+            msg.content.clone()
+        };
         messages.push(PromptMessage {
             role: msg.role,
-            content: msg.content.clone(),
+            content,
         });
     }
 
@@ -1145,4 +1155,62 @@ mod tests {
         assert!(block.chars().count() <= ZONE3_CARDS_MAX_CHARS);
         assert!(block.ends_with("</verified_cards>\n"));
     }
+
+    /// Review S2 (#17a): a reply stored with cards and no text is replayed as a short placeholder,
+    /// never as an empty message, so user/assistant still alternate and the Anthropic body has no
+    /// empty content. Fails if Zone 2 copies the empty content.
+    #[test]
+    fn a_cards_only_reply_is_replayed_with_a_placeholder() {
+        let thread_id = uuid::Uuid::new_v4();
+        let message = |role, content: &str, cards| ChatMessage {
+            id: uuid::Uuid::new_v4(),
+            thread_id,
+            role,
+            content: content.to_owned(),
+            domains: BTreeSet::from([DomainTag::Tasks]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: Utc::now(),
+            cards,
+        };
+        let history = [
+            message(ChatRole::User, "what are my open tasks?", Vec::new()),
+            message(ChatRole::Assistant, "  ", hostile_cards()),
+        ];
+        let prepared = build(&[], &[], TurnSurface::FullChat, &history, "and tomorrow?");
+        let roles: Vec<ChatRole> = prepared.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [ChatRole::System, ChatRole::User, ChatRole::Assistant, ChatRole::User]
+        );
+        assert_eq!(prepared.messages[2].content, EMPTY_REPLY_PLACEHOLDER);
+
+        let body = crate::providers::build_anthropic_request_body(&prepared);
+        let sent = body["messages"].as_array().expect("messages");
+        let sent_roles: Vec<&str> = sent.iter().map(|m| m["role"].as_str().expect("role")).collect();
+        assert_eq!(sent_roles, ["user", "assistant", "user"]);
+        for m in sent {
+            assert!(!m["content"].as_str().expect("text").trim().is_empty(), "{body}");
+        }
+    }
+
+    /// Review N2 (#17a): hard PII inside the `<verified_cards>` digest is scrubbed before a cloud
+    /// request leaves, like any other Zone 3 text.
+    #[test]
+    fn hard_pii_in_verified_cards_is_scrubbed() {
+        let mut cards = hostile_cards();
+        if let ResponseCard::Email { messages } = &mut cards[1].card {
+            messages[0].snippet = "my SSN is 123-45-6789 and key sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned();
+        }
+        let mut prepared = build(&cards, &[], TurnSurface::FullChat, &[], "hi");
+        let zone3 = prepared.messages.last().expect("zone 3").content.clone();
+        assert!(zone3.contains("123-45-6789"), "the digest carries it before scrubbing");
+        let redactions = prepared.scrub_hard_pii();
+        assert!(redactions.contains(&RedactionKind::Ssn), "{redactions:?}");
+        let zone3 = &prepared.messages.last().expect("zone 3").content;
+        assert!(!zone3.contains("123-45-6789"), "{zone3}");
+        assert!(!zone3.contains("sk-ant-api03-AAAA"), "{zone3}");
+        assert!(zone3.contains("<verified_cards>"));
+    }
 }
+

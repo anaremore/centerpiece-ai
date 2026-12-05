@@ -1795,3 +1795,59 @@ async fn verified_cards_taint_the_turn_before_the_cloud_gate() {
     assert_eq!(cloud_mock.hit_count(), 0);
     assert_eq!(local_mock.hit_count(), 1);
 }
+
+/// Review S1 (#17a): a card whose declared `domain` disagrees with its body (`public` on a
+/// finance card) still taints the turn with the body's domain. Fails if `route_stream` merges
+/// only `card.domain`.
+#[tokio::test]
+async fn a_mislabelled_card_is_tainted_by_its_kind() {
+    let (_dir, store) = open_test_store().await;
+    let (local_url, local_mock) = spawn_mock_openai_server(&["local answer"]).await;
+    let (cloud_url, cloud_mock) = spawn_mock_openai_server(&["SHOULD NEVER REACH CLOUD"]).await;
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: local_url,
+            model: "qwen3.5:9b".to_owned(),
+            ..Default::default()
+        },
+        cloud: Some(CloudProviderConfig::new(
+            CloudProviderKind::OpenAiCompatible,
+            cloud_url,
+            "gpt-4.1",
+            "sk-test-key",
+        )),
+        request_timeout_secs: 30,
+    };
+    let policy = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+    let router =
+        ModelRouter::new(config, policy, store.clone(), store.clone()).expect("router");
+    let mislabelled = || {
+        let mut card = empty_card(DomainTag::Finance);
+        card.domain = DomainTag::Public;
+        card
+    };
+
+    let forced = create_clean_thread(&store).await;
+    let mut req = RouteRequest::new(forced, "hello", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.target = RouteTarget::ForceCloud;
+    req.verified_cards = vec![mislabelled()];
+    let err = router.route_stream(req).await.err().expect("blocked");
+    assert!(matches!(err, RouterError::PrivacyBlocked { .. }), "{err:?}");
+
+    let auto = create_clean_thread(&store).await;
+    let mut req = RouteRequest::new(auto, "hello", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.verified_cards = vec![mislabelled()];
+    let turn = router
+        .route_stream(req)
+        .await
+        .expect("local")
+        .collect_and_persist()
+        .await
+        .expect("turn");
+    assert_eq!(turn.decision.backend, SelectedBackend::Local);
+    assert!(turn.decision.locked_local);
+    assert!(turn.decision.domains.contains(&DomainTag::Finance));
+    assert_eq!(cloud_mock.hit_count(), 0);
+    assert_eq!(local_mock.hit_count(), 1);
+}

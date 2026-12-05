@@ -2623,3 +2623,116 @@ async fn cards_alone_are_a_complete_answer() {
         stored["messages"][1]["id"]
     );
 }
+
+/// A local model that sends nothing and keeps the stream open until the client goes.
+async fn silent_llm() -> (String, Arc<AtomicUsize>) {
+    struct OnDrop(Arc<AtomicUsize>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let closed = Arc::new(AtomicUsize::new(0));
+    let state = Arc::clone(&closed);
+    let handler = move || {
+        let guard = OnDrop(Arc::clone(&state));
+        async move {
+            let (sender, receiver) =
+                tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(1);
+            tokio::spawn(async move {
+                let _guard = guard;
+                sender.closed().await;
+            });
+            let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                axum::body::Body::from_stream(stream),
+            )
+        }
+    };
+    let app = Router::new().route("/v1/chat/completions", post(handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, closed)
+}
+
+/// Review S2 (#17a): a client that hangs up right after `cards` (before the model said
+/// anything) does not get an empty answer stored. Fails if `cards_alone` ignores `gone`.
+#[tokio::test]
+async fn hanging_up_after_the_cards_stores_no_empty_answer() {
+    let (url, closed) = silent_llm().await;
+    let daemon = Daemon::start_with(None, |store| async move {
+        let now = Utc::now();
+        store
+            .upsert_task(&TaskItem {
+                id: Uuid::new_v4(),
+                title: "Pay rent".to_owned(),
+                notes: None,
+                status: TaskStatus::Open,
+                priority: 1,
+                due_at: None,
+                domain: DomainTag::Tasks,
+                trust: TrustTaint::TrustedUser,
+                source_ref: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("task");
+    })
+    .await;
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            base_url: url,
+            ..LocalProviderConfig::default()
+        },
+        ..RouterConfig::default()
+    };
+    let router = ModelRouter::new(
+        config,
+        Default::default(),
+        Arc::clone(&daemon.store) as _,
+        Arc::clone(&daemon.store) as _,
+    )
+    .expect("router");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let state = AppState::new(
+        Arc::clone(&daemon.store),
+        Arc::new(router),
+        Arc::clone(&daemon.devices),
+        AccessPolicy::new(TOKEN, addr).expect("token"),
+    );
+    tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
+
+    let thread = daemon.new_thread().await;
+    let mut response = daemon
+        .http
+        .post(format!("http://{addr}/api/v1/chat"))
+        .bearer_auth(TOKEN)
+        .json(&json!({ "thread_id": thread, "message": "what are my open tasks?", "target": "force_local" }))
+        .send()
+        .await
+        .expect("response");
+    let mut received = String::new();
+    while !received.contains("event: cards") {
+        let chunk = response.chunk().await.expect("chunk").expect("more data");
+        received.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    drop(response);
+
+    let thread: Uuid = serde_json::from_value(thread).expect("id");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while closed.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the model stream is closed after the client has gone");
+    // Give the turn time to finish its bookkeeping.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let messages = daemon.store.list_messages(thread, None).await.expect("messages");
+    assert_eq!(messages.len(), 1, "only the user's message: {messages:?}");
+    assert_eq!(messages[0].content, "what are my open tasks?");
+}

@@ -934,10 +934,12 @@ async fn relay(
     let wants_tools = !calls.is_empty() && !gone && failure.is_none();
     // A small model sometimes says nothing after cards that already answer the question. The
     // cards are the answer then: the turn is stored with them instead of failing (Issue #17a).
+    // Not when the client hung up: a turn cancelled right after `start` stores nothing new.
     let cards_alone = stream.accumulated_text().is_empty()
         && !stream.cards().is_empty()
         && calls.is_empty()
-        && failure.is_none();
+        && failure.is_none()
+        && !gone;
     if stream.accumulated_text().is_empty() && !cards_alone {
         if wants_tools {
             return Relayed::WantsTools(stream.decision, calls, false);

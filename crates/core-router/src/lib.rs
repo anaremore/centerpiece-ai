@@ -45,7 +45,7 @@ pub use prompt::{
     build_three_zone_prompt, compile_zone1, default_static_system_prompt, render_active_goals,
     render_verified_cards, sanitize_context_data, sanitize_user_message, select_goals_for_turn,
     ActiveGoal, BuildPromptParams, PreparedRequest, PromptMessage, RetrievedContext,
-    CARDS_GROUNDING_DIRECTIVE, MAX_LOCAL_TOOLS, QUICK_CHAT_CARDS_DIRECTIVE, TOOL_USE_GUARDRAIL,
+    CARDS_GROUNDING_DIRECTIVE, EMPTY_REPLY_PLACEHOLDER, MAX_LOCAL_TOOLS, QUICK_CHAT_CARDS_DIRECTIVE, TOOL_USE_GUARDRAIL,
     TRAILING_GUARDRAIL_INSTRUCTION, ZONE3_CARDS_MAX_CHARS,
 };
 pub use providers::{
