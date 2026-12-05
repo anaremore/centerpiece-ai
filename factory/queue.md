@@ -5,29 +5,15 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.3.10` Live E2EE Verification & Thin Controls for `#13d` / `#10b`)
+## Active Now
 
-### Issue #14a — Real E2EE Browser-to-Daemon E2E Verification & Voice Memo over Relay (`apps/web/src/relay`, `apps/web/src/api.ts`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#14b`)
-- **Scope:**
-  - Route `apps/web` voice memo upload (`POST /api/v1/audio/memo`) through `#10a`'s `RelayRpcTransport` in remote mode (closing the one deferred item from `#10a`).
-  - Add an automated end-to-end integration test that launches real `relayd` + `centerpieced` + compiled `core-e2ee-wasm` + `RelayRpcTransport` in Node, executing QR pairing, encrypted multiplexed RPC (`GET /api/v1/pulse`, `POST /api/v1/privacy/forget-recent`, `POST /api/v1/audio/memo`), reconnect, and revocation drop live.
-
-### Issue #14b — Thin `apps/web` Controls for Google Photos Picker, `localhost` Passkeys & Panic Forget (`apps/web`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#14a`)
-- **Scope:**
-  - 1-click **"Import from Google Photos"** session + poll + import flow in Setup when Google Photos scope is connected (opening validated `picker_uri` in a new tab).
-  - **`localhost` Passkey** (Windows Hello / Touch ID / YubiKey) enroll/list/delete in Privacy & Devices + Passkey sign-in button when locked on `localhost` (hidden in remote mode).
-  - **1-tap `Forget last 15m / 1h`** panic button (works both locally and over E2EE remote) and device rename / `role` (`companion | voice_satellite`) editor in Privacy & Devices.
-  - Keep main JS bundle `< 120 KiB` gzipped, zero hardcoded `"Centerpiece"`, zero `dangerouslySetInnerHTML`.
+- **Queue Clear (`v0.3.10` Complete on Green `main`)!** All `v0.3.x` features, `v0.4` E2EE/Auth prereqs (`#10a`, `#10b`), live E2EE browser-to-daemon E2E verification (`#14a`), and thin web controls (`#14b`) are merged and green. Ready for live dogfooding or **`v0.4` Capacitor Mobile Companion (iOS/Android)**.
 
 ---
 
 ## Up Next
 
-- **`v0.4` Mobile Companion (Capacitor iOS/Android):** Native Keychain/Keystore `DeviceKeyStore`, HealthKit/Health Connect, Share Sheet, Action-Button Opus voice notes, Android Notification Ingest (all backend & WASM E2EE prereqs `#10a` + `#10b` are live on `main`).
+- **`v0.4` Mobile Companion (Capacitor iOS/Android):** Native Keychain/Keystore `DeviceKeyStore`, HealthKit/Health Connect, Share Sheet, Action-Button Opus voice notes, Android Notification Ingest (all backend, WASM E2EE, and live E2E prereqs `#10a`, `#10b`, `#14a` are live on `main`).
 
 ---
 
@@ -78,3 +64,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#11b** | `v0.3.9` | B | `cce1831` | Live Audio Feedback (5-bar RMS meter + single-flight streaming STT preview, `#11a` notes folded), loopback `LocalHttpTtsEngine` (`POST /api/v1/audio/tts`, `SentenceChunker` + markdown strip), pure-`cpal` sentence playback with `< 5ms` off-lock barge-in & dead-stream recovery (`113.76 kB` gzip JS) |
 | **#10a** | `v0.4` | A | `c56854f` | `v0.4` Prereq #1: `core-e2ee-wasm` (`wasm32-unknown-unknown`, zero custom crypto), multiplexed `RelayRpcTransport` (shared `rpc-wire.json` fixture, fail-closed teardown, hourly rooms), `WebCryptoIndexedDbKeyStore` (non-extractable AES-GCM-256), immediate `/pair#...` fragment scrubbing (`115.56 kB` gzip main JS) |
 | **#10b** | `v0.4` | A | `979ecc7` | `v0.4` Prereq #2: `POST /api/v1/companion/ingest` (`UntrustedExternal`, `voice_satellite` 403), `MIGRATION_V7` device `role`/`platform` + loopback `PATCH`, atomic `POST /api/v1/privacy/forget-recent` (`15m`/`1h` incl. derived tables & FTS5), HKDF HMAC-tagged `pending_approvals.status`, `webauthn-rs` `localhost` Passkeys, 24-char Argon2id Recovery Kit & OS Keyring `master.key` (`ADR-018`) |
+| **#14a** | `v0.3.10` | B | `337b34a` | Voice memo upload (`POST /api/v1/audio/memo`) routed through `RelayRpcTransport` in remote mode + automated live E2EE browser-to-daemon E2E (`npm run test:e2e`: real `core-e2ee-wasm` + `relayd` + `centerpieced`, 7/7 steps incl. WAV upload, reconnect & 2 ms revocation drop) |
+| **#14b** | `v0.3.10` | B | `c85bad6` | Thin `apps/web` controls: 1-click Google Photos Picker import in Setup, `localhost` Passkeys enroll/remove & lock-screen sign-in, 1-tap `Forget last 15m / 1h` (local + remote) & device rename/role editor in Privacy & Devices (`118.38 kB` gzip main JS, `149/149` Node tests) |
