@@ -10,6 +10,7 @@
 //! - Compile-time `TaintedContext` -> `CloudCleared` outbound push gate with automatic
 //!   redaction to `insight.redacted_summary` and immutable `AuditEvent` logging.
 
+pub mod cloud_alert;
 pub mod consolidator;
 pub mod engine;
 pub mod error;
@@ -17,6 +18,7 @@ pub mod push;
 pub mod rules;
 pub mod scheduler;
 
+pub use cloud_alert::{CloudExhaustionAlert, CLOUD_EXHAUSTED_BODY, CLOUD_EXHAUSTED_TITLE};
 pub use consolidator::{
     deterministic_memory_id, deterministic_task_id, extract_action_phrases, ConsolidationReport,
     Consolidator, ConsolidatorConfig,

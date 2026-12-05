@@ -49,6 +49,36 @@ export interface Pulse {
   cloud_model: string | null;
   /** Every model a cloud answer may come from (several with failover profiles). */
   cloud_models: string[];
+  /** The cloud pool, in the order profiles are tried. Empty without a cloud backend. */
+  cloud_health: CloudProfileHealth[];
+}
+
+export type CooldownKind = "session_window" | "weekly_cap" | "rate_limited" | "auth_error";
+
+/** Sanitized state of one cloud profile: no paths, credentials or CLI output. */
+export interface CloudProfileHealth {
+  label: string;
+  provider: string;
+  model: string;
+  /** The pay-per-token API fallback. */
+  paid: boolean;
+  state: "active" | "standby" | "cooldown";
+  cooldown_until: string | null;
+  kind: CooldownKind | null;
+}
+
+/** A backend switch during a turn (`event: failover`). Metadata only. */
+export interface Failover {
+  /** The profile the turn was on, when known. */
+  from_profile?: string;
+  to_profile: string;
+  to_model: string;
+  to_backend: "local" | "cloud";
+  to_provider: string;
+  reason: CooldownKind | "cloud_exhausted" | "unavailable";
+  /** When `from_profile` is due back. */
+  resets_at?: string;
+  paid: boolean;
 }
 
 export interface Thread {
@@ -430,6 +460,7 @@ export interface Profile {
 export type ChatEvent =
   | { type: "profile_updated"; data: ProfileUpdate }
   | { type: "start"; data: TurnStart }
+  | { type: "failover"; data: Failover }
   | { type: "delta"; data: { text: string } }
   | { type: "reasoning"; data: { text: string } }
   | { type: "consent_required"; data: ConsentQuestion }
@@ -749,6 +780,13 @@ export const api = {
   brand: () => json<Brand>("GET", "/brand"),
   pulse: () => json<Pulse>("GET", "/pulse"),
   localModels: () => json<LocalModels>("GET", "/models/local"),
+  /** Ends the cooldown of `profile`, or of every profile. Loopback only. */
+  retryCloud: (profile?: string) =>
+    json<{ cleared: number; cloud_health: CloudProfileHealth[] }>(
+      "POST",
+      "/models/cloud/retry",
+      profile ? { profile } : {},
+    ),
   acknowledgeInsight: (id: string) =>
     json<{ id: string; acknowledged: boolean }>("POST", `/insights/${id}/acknowledge`),
   threads: async () => (await json<{ threads: Thread[] }>("GET", "/threads")).threads,

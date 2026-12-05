@@ -18,6 +18,7 @@ import {
   ApiError,
   type ApprovalQuestion,
   type ChatRequest,
+  type Failover,
   type ConsentQuestion,
   type Domain,
   DOMAINS,
@@ -32,6 +33,7 @@ import {
   type VoiceMemoResult,
 } from "../api";
 import { previewTopic } from "../classify";
+import { FailoverBanner } from "../components/failover";
 import { Markdown } from "../components/Markdown";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Badge, Button, ErrorNote, Select, type Tone, toneText } from "../components/ui";
@@ -68,6 +70,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const [error, setError] = useState<string>();
   // Tool calls of the latest turn that wait for a decision in Pulse.
   const [approvals, setApprovals] = useState<ApprovalQuestion[]>([]);
+  /** The last backend switch, until dismissed or the next turn starts. */
+  const [failover, setFailover] = useState<Failover>();
   const [memo, setMemo] = useState<MemoState>();
 
   const [draft, setDraft] = useState("");
@@ -109,6 +113,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     setTurn(undefined);
     setError(undefined);
     setApprovals([]);
+    setFailover(undefined);
     return shown.current.signal;
   }
 
@@ -184,6 +189,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     let failure: string | undefined;
     setError(undefined);
     setApprovals([]);
+    setFailover(undefined);
     setTurn({ request, answer: "" });
     try {
       for await (const event of streamChat(request, signal)) {
@@ -195,6 +201,25 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           case "start":
             setTurn((current) => current && { ...current, start: event.data });
             break;
+          case "failover": {
+            const switched = event.data;
+            setFailover(switched);
+            // The answer comes from the new backend: label it so.
+            setTurn(
+              (current) =>
+                current?.start
+                  ? {
+                      ...current,
+                      start: {
+                        ...current.start,
+                        model: switched.to_model,
+                        backend: switched.to_backend,
+                      },
+                    }
+                  : current,
+            );
+            break;
+          }
           case "delta":
             setTurn(
               (current) => current && { ...current, answer: current.answer + event.data.text },
@@ -421,6 +446,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
               busy={profile.busy}
               onUndo={() => void profile.undo()}
             />
+          )}
+          {failover && (
+            <FailoverBanner failover={failover} onDismiss={() => setFailover(undefined)} />
           )}
           {approvals.length > 0 && <ApprovalNotice approvals={approvals} onOpen={openApprovals} />}
           {memo && <MemoNote memo={memo} onClose={() => setMemo(undefined)} />}

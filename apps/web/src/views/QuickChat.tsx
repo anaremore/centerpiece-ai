@@ -5,6 +5,7 @@ import {
   ApiError,
   type ApprovalQuestion,
   type ChatRequest,
+  type Failover,
   desktop,
   type Domain,
   type Message,
@@ -13,6 +14,7 @@ import {
   type Thread,
 } from "../api";
 import { useBrand } from "../brand";
+import { FailoverBanner } from "../components/failover";
 import { Markdown } from "../components/Markdown";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Button, ErrorNote, Select } from "../components/ui";
@@ -43,6 +45,8 @@ export function QuickChat() {
   const [turn, setTurn] = useState<Turn>();
   const [error, setError] = useState<string>();
   const [approvals, setApprovals] = useState<ApprovalQuestion[]>([]);
+  /** The last backend switch, until dismissed or the next turn starts. */
+  const [failover, setFailover] = useState<Failover>();
 
   const [draft, setDraft] = useState("");
   const [target, setTarget] = useState<RouteTarget>("auto");
@@ -92,6 +96,7 @@ export function QuickChat() {
     setTurn(undefined);
     setError(undefined);
     setApprovals([]);
+    setFailover(undefined);
     return shown.current.signal;
   }
 
@@ -157,6 +162,7 @@ export function QuickChat() {
     let failure: string | undefined;
     setError(undefined);
     setApprovals([]);
+    setFailover(undefined);
     setTurn({ request, answer: "" });
     try {
       for await (const event of streamChat(request, signal)) {
@@ -168,6 +174,25 @@ export function QuickChat() {
           case "start":
             setTurn((current) => current && { ...current, start: event.data });
             break;
+          case "failover": {
+            const switched = event.data;
+            setFailover(switched);
+            // The answer comes from the new backend: label it so.
+            setTurn(
+              (current) =>
+                current?.start
+                  ? {
+                      ...current,
+                      start: {
+                        ...current.start,
+                        model: switched.to_model,
+                        backend: switched.to_backend,
+                      },
+                    }
+                  : current,
+            );
+            break;
+          }
           case "delta":
             setTurn(
               (current) => current && { ...current, answer: current.answer + event.data.text },
@@ -369,6 +394,9 @@ export function QuickChat() {
             busy={profile.busy}
             onUndo={() => void profile.undo()}
           />
+        )}
+        {failover && (
+          <FailoverBanner failover={failover} onDismiss={() => setFailover(undefined)} />
         )}
         {approvals.length > 0 && (
           <ApprovalNotice approvals={approvals} onOpen={openControlPlane} />

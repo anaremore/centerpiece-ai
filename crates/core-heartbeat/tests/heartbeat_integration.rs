@@ -1344,3 +1344,106 @@ async fn untrusted_captures_never_create_profile_proposals() {
         assert!(!event.detail_json.contains("short answers"));
     }
 }
+
+/// Issue #12c: the opt-in "every cloud profile is cooling down" push is metadata only and is
+/// sent once per cooldown window, however many turns run meanwhile.
+#[tokio::test]
+async fn cloud_exhaustion_push_is_metadata_only_and_sent_once_per_cooldown_window() {
+    use core_heartbeat::{CloudExhaustionAlert, CLOUD_EXHAUSTED_BODY};
+    use core_router::{CloudProfileHealth, CooldownKind, ProfileState};
+
+    let (_dir, store) = open_temp_store();
+    let now = Utc::now();
+    let clock = Arc::new(MutableClock::new(now));
+    let policy = Arc::new(RwLock::new(PrivacyPolicy::default()));
+    let (ntfy_url, ntfy_state) = spawn_mock_ntfy_server("cloud_pool").await;
+    let push = Arc::new(
+        PushDispatcher::with_clock(
+            NtfyConfig::new(ntfy_url, "cloud_pool").as_cloud_relay(),
+            policy,
+            store.clone(),
+            clock.clone(),
+        )
+        .expect("push dispatcher"),
+    );
+    let alert = CloudExhaustionAlert::with_clock(push, clock.clone());
+    let cooling = |label: &str, until: DateTime<Utc>| CloudProfileHealth {
+        label: label.to_owned(),
+        provider: "claude_cli",
+        model: "SECRET_MODEL_NAME".to_owned(),
+        paid: false,
+        state: ProfileState::Cooldown,
+        cooldown_until: Some(until),
+        kind: Some(CooldownKind::WeeklyCap),
+    };
+    let usable = |label: &str| CloudProfileHealth {
+        state: ProfileState::Active,
+        cooldown_until: None,
+        kind: None,
+        ..cooling(label, now)
+    };
+    let hits = || ntfy_state.hits.load(Ordering::SeqCst);
+
+    // No profiles, or one still usable: nothing to say.
+    assert!(alert.check(&[]).await.expect("check").is_none());
+    let partly = [
+        cooling("SECRET_LABEL_1", now + Duration::hours(1)),
+        usable("SECRET_LABEL_2"),
+    ];
+    assert!(alert.check(&partly).await.expect("check").is_none());
+    assert_eq!(hits(), 0);
+
+    // Every profile cools down: one alert, and no more while that window lasts.
+    let exhausted = [
+        cooling("SECRET_LABEL_1", now + Duration::hours(1)),
+        cooling("SECRET_LABEL_2", now + Duration::hours(5)),
+    ];
+    assert!(alert.check(&exhausted).await.expect("check").is_some());
+    for _ in 0..5 {
+        assert!(alert.check(&exhausted).await.expect("check").is_none());
+    }
+    assert_eq!(hits(), 1, "repeated turns in one window must not spam");
+
+    // The first profile was due back, but limited again at once: a new window, a new alert.
+    clock.advance(Duration::hours(2));
+    let later = clock.now();
+    let again = [
+        cooling("SECRET_LABEL_1", later + Duration::hours(3)),
+        cooling("SECRET_LABEL_2", now + Duration::hours(5)),
+    ];
+    assert!(alert.check(&again).await.expect("check").is_some());
+    assert!(alert.check(&again).await.expect("check").is_none());
+    assert_eq!(hits(), 2);
+
+    // A profile recovers, then the pool runs dry again: that is a new window too.
+    let recovered = [
+        usable("SECRET_LABEL_1"),
+        cooling("SECRET_LABEL_2", now + Duration::hours(5)),
+    ];
+    assert!(alert.check(&recovered).await.expect("check").is_none());
+    assert!(alert.check(&again).await.expect("check").is_some());
+    assert_eq!(hits(), 3);
+
+    let captured = ntfy_state.requests.lock().await;
+    for request in captured.iter() {
+        assert!(
+            request.body.contains(CLOUD_EXHAUSTED_BODY),
+            "{}",
+            request.body
+        );
+        let headers = format!("{:?}", request.headers);
+        for secret in ["SECRET_LABEL", "SECRET_MODEL_NAME", "claude_cli"] {
+            assert!(!request.body.contains(secret), "{secret} in body");
+            assert!(!headers.contains(secret), "{secret} in headers");
+        }
+    }
+    drop(captured);
+    let audits = store
+        .query_audit_events(&AuditFilter {
+            event_type: Some("push_dispatch".to_owned()),
+            ..AuditFilter::default()
+        })
+        .await
+        .expect("audit");
+    assert_eq!(audits.len(), 3);
+}

@@ -6,6 +6,7 @@ import {
   type Approval,
   type ApprovalConsentRequired,
   type ApprovalExecuted,
+  type CloudProfileHealth,
   type Domain,
   DOMAINS,
   type EffectClass,
@@ -18,6 +19,7 @@ import {
   type TriggerSpec,
 } from "../api";
 import { type Column, DataTable, MetricCard, Section, Timeline } from "../components";
+import { CloudPoolStrip } from "../components/failover";
 import {
   Badge,
   Button,
@@ -142,6 +144,18 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
         <MetricCard label="Open tasks" value={count(tasks.data)} onOpen={() => open("memory")} />
         <MetricCard label="Memories" value={count(memories.data)} onOpen={() => open("memory")} />
       </div>
+      {pulse.data && pulse.data.cloud_health.length > 0 && (
+        <CloudPoolSection
+          health={pulse.data.cloud_health}
+          onChange={(health) => {
+            if (!health) {
+              void pulse.reload();
+              return;
+            }
+            pulse.setData((current) => current && { ...current, cloud_health: health });
+          }}
+        />
+      )}
       <PendingApprovals />
       <ProfileSection />
       <Section title="Insights">
@@ -176,6 +190,33 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
       <SchedulesSection />
       <ConnectedToolsSection />
     </>
+  );
+}
+
+/**
+ * Cloud & Local Pool Status (Issue #12c): which cloud profile answers next, which are cooling down
+ * and until when, and the local model underneath. Only rendered when cloud profiles exist, so a
+ * local-only install shows nothing here.
+ */
+function CloudPoolSection({
+  health,
+  onChange,
+}: {
+  health: CloudProfileHealth[];
+  onChange: (health?: CloudProfileHealth[]) => void;
+}) {
+  const local = useResource(api.localModels);
+  return (
+    <Section
+      title="Cloud & Local Pool Status"
+      description="Cooldowns are kept in the encrypted vault. If every cloud profile cools down, answers fall back to the local model."
+    >
+      <CloudPoolStrip
+        health={health}
+        localModel={local.data?.default_model}
+        onChange={onChange}
+      />
+    </Section>
   );
 }
 
