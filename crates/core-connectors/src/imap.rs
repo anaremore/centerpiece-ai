@@ -1195,7 +1195,7 @@ impl ImapConn {
     ) -> Result<Vec<FetchedImapMessage>, ConnectorError> {
         let uid_set = format_uid_sequence_set(uids);
         let cmd = format!(
-            "UID FETCH {uid_set} (UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.{MAX_IMAP_BODY_SNIPPET_BYTES}>)"
+            "UID FETCH {uid_set} (UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT]<0.{MAX_IMAP_BODY_SNIPPET_BYTES}>)"
         );
         let (status, lines) = self.run_command(&cmd).await?;
         if status != TaggedStatus::Ok {
@@ -1760,6 +1760,462 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+// ---------------------------------------------------------------------------------------------
+// MIME body text (Issue #20)
+// ---------------------------------------------------------------------------------------------
+
+/// Deepest `multipart/*` nesting followed (`mixed` -> `alternative` -> ... ).
+const MAX_MIME_DEPTH: usize = 4;
+/// Parts looked at per `multipart/*` body.
+const MAX_MIME_PARTS: usize = 64;
+/// RFC 2046 caps a boundary at 70 characters; anything much longer is not a boundary.
+const MAX_MIME_BOUNDARY_BYTES: usize = 200;
+/// Header lines read per header block.
+const MAX_MIME_HEADER_LINES: usize = 128;
+
+/// The MIME headers of a message or a body part that decide how to read it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct MimeHeaders {
+    /// Lower-case `type/subtype`; empty when there is no `Content-Type` (plain text by default).
+    mime_type: String,
+    boundary: Option<String>,
+    /// Lower-case `charset` parameter.
+    charset: Option<String>,
+    /// Lower-case `Content-Transfer-Encoding`.
+    transfer_encoding: String,
+    /// `Content-Disposition: attachment`.
+    attachment: bool,
+}
+
+fn parse_mime_headers(raw: &[u8]) -> MimeHeaders {
+    let text = String::from_utf8_lossy(raw);
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(last) = lines.last_mut() {
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+        } else if lines.len() < MAX_MIME_HEADER_LINES {
+            lines.push(line.to_owned());
+        } else {
+            break;
+        }
+    }
+    let mut headers = MimeHeaders::default();
+    for line in &lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("content-type") && headers.mime_type.is_empty() {
+            let mut params = value.split(';');
+            headers.mime_type = params.next().unwrap_or_default().trim().to_ascii_lowercase();
+            for param in params {
+                let Some((key, val)) = param.split_once('=') else {
+                    continue;
+                };
+                let val = val.trim();
+                let val = val
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(val);
+                let key = key.trim();
+                if key.eq_ignore_ascii_case("boundary")
+                    && !val.is_empty()
+                    && val.len() <= MAX_MIME_BOUNDARY_BYTES
+                {
+                    headers.boundary = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("charset") && !val.is_empty() {
+                    headers.charset = Some(val.to_ascii_lowercase());
+                }
+            }
+        } else if name.eq_ignore_ascii_case("content-transfer-encoding") {
+            headers.transfer_encoding = value.trim().to_ascii_lowercase();
+        } else if name.eq_ignore_ascii_case("content-disposition") {
+            headers.attachment = value.trim_start().to_ascii_lowercase().starts_with("attachment");
+        }
+    }
+    headers
+}
+
+/// The lines of `bytes` as `(start, end_without_line_break, next_start)`.
+fn byte_lines(bytes: &[u8]) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        if pos >= bytes.len() {
+            return None;
+        }
+        let start = pos;
+        let (end, next) = match bytes[start..].iter().position(|&b| b == b'\n') {
+            Some(rel) => (start + rel, start + rel + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        pos = next;
+        let end = if end > start && bytes[end - 1] == b'\r' { end - 1 } else { end };
+        Some((start, end, next))
+    })
+}
+
+/// Splits a body part into its header block and its body at the first empty line. A part whose
+/// first line is not a header has no header block.
+fn split_mime_part(part: &[u8]) -> (&[u8], &[u8]) {
+    for (start, end, next) in byte_lines(part) {
+        if start == end {
+            return (&part[..start], &part[next..]);
+        }
+        if start == 0 && !part[start..end].contains(&b':') {
+            return (&[], part);
+        }
+    }
+    // Headers only (a part cut short by the fetch limit).
+    (part, &[])
+}
+
+/// The body parts of a `multipart/*` body, between `--boundary` delimiter lines. The preamble and
+/// epilogue are dropped; a last part cut short by the fetch limit runs to the end.
+fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    let delimiter = format!("--{boundary}");
+    let delimiter = delimiter.as_bytes();
+    let mut parts = Vec::new();
+    let mut current: Option<usize> = None;
+    for (start, end, next) in byte_lines(body) {
+        let line = &body[start..end];
+        let Some(rest) = line.strip_prefix(delimiter) else {
+            continue;
+        };
+        let rest = rest.trim_ascii_end();
+        let closing = rest == b"--";
+        if !rest.is_empty() && !closing {
+            continue;
+        }
+        if let Some(from) = current.take() {
+            // The line break before a delimiter belongs to the delimiter.
+            let mut to = start.max(from);
+            if to > from && body[to - 1] == b'\n' {
+                to -= 1;
+            }
+            if to > from && body[to - 1] == b'\r' {
+                to -= 1;
+            }
+            parts.push(&body[from..to]);
+            if parts.len() >= MAX_MIME_PARTS {
+                return parts;
+            }
+        }
+        if closing {
+            return parts;
+        }
+        current = Some(next);
+    }
+    if let Some(from) = current {
+        parts.push(&body[from..]);
+    }
+    parts
+}
+
+fn quoted_printable_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let byte = input[i];
+        if byte != b'=' {
+            out.push(byte);
+            i += 1;
+            continue;
+        }
+        // Soft line break: `=`, optional trailing whitespace, then CRLF or LF.
+        let mut j = i + 1;
+        while j < input.len() && (input[j] == b' ' || input[j] == b'\t') {
+            j += 1;
+        }
+        if j == input.len() {
+            break;
+        }
+        if input[j] == b'\n' {
+            i = j + 1;
+            continue;
+        }
+        if input[j] == b'\r' && input.get(j + 1) == Some(&b'\n') {
+            i = j + 2;
+            continue;
+        }
+        match (
+            input.get(i + 1).copied().and_then(hex_nibble),
+            input.get(i + 2).copied().and_then(hex_nibble),
+        ) {
+            (Some(hi), Some(lo)) => {
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            _ => {
+                out.push(b'=');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Base64 that skips whitespace and any other non-alphabet byte, stops at padding, and keeps the
+/// whole bytes of a body cut short mid-group.
+fn base64_decode_lenient(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &byte in input {
+        if byte == b'=' {
+            break;
+        }
+        let Some(value) = b64_val(byte) else {
+            continue;
+        };
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF).to_le_bytes()[0]);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+/// The text of a single (non-multipart) part, transfer-decoded and charset-converted.
+fn decode_mime_text(headers: &MimeHeaders, body: &[u8]) -> String {
+    let decoded = match headers.transfer_encoding.as_str() {
+        "quoted-printable" => quoted_printable_decode(body),
+        "base64" => base64_decode_lenient(body),
+        _ => body.to_vec(),
+    };
+    match headers.charset.as_deref() {
+        Some("iso-8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252") => {
+            decoded.into_iter().map(char::from).collect()
+        }
+        _ => String::from_utf8_lossy(&decoded).into_owned(),
+    }
+}
+
+fn decode_html_entity(text: &str) -> Option<(char, usize)> {
+    let end = text.get(..12.min(text.len()))?.find(';')?;
+    let name = &text[1..end];
+    let ch = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" | "#39" => '\'',
+        "nbsp" => ' ',
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse().ok()?,
+            };
+            char::from_u32(code).filter(|c| !c.is_control() || c.is_whitespace())?
+        }
+    };
+    Some((ch, end + 1))
+}
+
+/// Plain text of an HTML body: tags, comments, `<script>`, `<style>` and `<head>` removed, block
+/// tags turned into line breaks, basic entities decoded. Linear in the input.
+fn html_to_text(html: &str) -> String {
+    const BLOCK_TAGS: [&str; 14] = [
+        "br", "p", "div", "tr", "li", "ul", "ol", "table", "h1", "h2", "h3", "h4", "blockquote", "hr",
+    ];
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut i = 0usize;
+    while i < html.len() {
+        let rest = &html[i..];
+        if rest.starts_with('<') {
+            let lower_rest = &lower[i..];
+            if lower_rest.starts_with("<!--") {
+                match lower_rest.find("-->") {
+                    Some(rel) => i += rel + 3,
+                    None => break,
+                }
+                continue;
+            }
+            let name: String = lower_rest[1..]
+                .trim_start_matches('/')
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect();
+            if !lower_rest.starts_with("</") && matches!(name.as_str(), "script" | "style" | "head") {
+                match lower_rest.find(&format!("</{name}")) {
+                    Some(rel) => i += rel,
+                    None => break,
+                }
+            }
+            match html[i..].find('>') {
+                Some(rel) => i += rel + 1,
+                None => break,
+            }
+            if BLOCK_TAGS.contains(&name.as_str()) && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        if rest.starts_with('&') {
+            if let Some((ch, len)) = decode_html_entity(rest) {
+                out.push(ch);
+                i += len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    tidy_text(&out)
+}
+
+/// Trims every line, collapses runs of spaces and keeps at most one empty line in a row.
+fn tidy_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blank_run = 0usize;
+    for line in text.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            blank_run += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank_run > 0 { "\n\n" } else { "\n" });
+        }
+        blank_run = 0;
+        out.push_str(&line);
+    }
+    out
+}
+
+#[derive(Default)]
+struct FoundText {
+    plain: Option<String>,
+    html: Option<String>,
+}
+
+fn walk_mime(headers: &MimeHeaders, body: &[u8], depth: usize, found: &mut FoundText) {
+    if found.plain.is_some() {
+        return;
+    }
+    if headers.mime_type.starts_with("multipart/") {
+        let Some(boundary) = headers.boundary.as_deref().filter(|_| depth < MAX_MIME_DEPTH) else {
+            return;
+        };
+        for part in split_multipart(body, boundary) {
+            let (head, part_body) = split_mime_part(part);
+            walk_mime(&parse_mime_headers(head), part_body, depth + 1, found);
+            if found.plain.is_some() {
+                return;
+            }
+        }
+        return;
+    }
+    if headers.attachment {
+        return;
+    }
+    match headers.mime_type.as_str() {
+        "" | "text/plain" => {
+            let text = decode_mime_text(headers, body);
+            if !text.trim().is_empty() {
+                found.plain = Some(text);
+            }
+        }
+        "text/html" if found.html.is_none() => {
+            let text = html_to_text(&decode_mime_text(headers, body));
+            if !text.is_empty() {
+                found.html = Some(text);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn starts_with_mime_header(line: &[u8]) -> bool {
+    ["content-type:", "content-transfer-encoding:", "content-disposition:"]
+        .iter()
+        .any(|name| line.len() >= name.len() && line[..name.len()].eq_ignore_ascii_case(name.as_bytes()))
+}
+
+/// MIME headers for a body whose message headers were not kept (an older capture, or a server
+/// that left them out): a `--boundary` line followed by part headers makes it multipart; part
+/// headers right at the start make it a single part. Looks at the first lines only.
+fn infer_mime_headers(body: &[u8]) -> Option<(MimeHeaders, &[u8])> {
+    let mut lines = byte_lines(body).take(16).filter(|(start, end, _)| start != end);
+    let (start, end, _) = lines.next()?;
+    let mut first = &body[start..end];
+    if starts_with_mime_header(first) {
+        let (head, rest) = split_mime_part(&body[start..]);
+        return Some((parse_mime_headers(head), rest));
+    }
+    if first.eq_ignore_ascii_case(b"This is a multi-part message in MIME format.") {
+        let (start, end, _) = lines.next()?;
+        first = &body[start..end];
+    }
+    let boundary = first.trim_ascii_end().strip_prefix(b"--")?;
+    if boundary.is_empty()
+        || boundary.len() > MAX_MIME_BOUNDARY_BYTES
+        || boundary.iter().any(u8::is_ascii_whitespace)
+    {
+        return None;
+    }
+    let (start, end, _) = lines.next()?;
+    if !starts_with_mime_header(&body[start..end]) {
+        return None;
+    }
+    let headers = MimeHeaders {
+        mime_type: "multipart/mixed".to_owned(),
+        boundary: Some(String::from_utf8_lossy(boundary).into_owned()),
+        ..MimeHeaders::default()
+    };
+    Some((headers, body))
+}
+
+fn mime_text_with(headers: &MimeHeaders, body: &[u8]) -> String {
+    let mut found = FoundText::default();
+    walk_mime(headers, body, 0, &mut found);
+    found.plain.or(found.html).unwrap_or_default()
+}
+
+/// The readable text of a message body (`BODY[TEXT]`) given its message headers: the first
+/// `text/plain` part (following nested `multipart/*` up to [`MAX_MIME_DEPTH`]), else the first
+/// `text/html` part as plain text, decoded from quoted-printable or base64. Never panics, linear
+/// in the input per nesting level, and at most [`MAX_IMAP_BODY_SNIPPET_BYTES`] bytes.
+#[must_use]
+pub fn extract_mime_body_text(header_bytes: &[u8], body: &[u8]) -> String {
+    let headers = parse_mime_headers(header_bytes);
+    // Without a usable `Content-Type` (none fetched, or a multipart one without a boundary), the
+    // body itself may still show it is MIME.
+    let readable = !headers.mime_type.is_empty()
+        && (!headers.mime_type.starts_with("multipart/") || headers.boundary.is_some());
+    let text = if readable {
+        mime_text_with(&headers, body)
+    } else {
+        match infer_mime_headers(body) {
+            Some((inferred, rest)) => mime_text_with(&inferred, rest),
+            None if headers.mime_type.is_empty() => String::from_utf8_lossy(body).into_owned(),
+            None => String::new(),
+        }
+    };
+    truncate_utf8_bytes(text.trim(), MAX_IMAP_BODY_SNIPPET_BYTES).to_owned()
+}
+
+/// Readable text of a stored email body that still holds raw MIME (a `--boundary` line and part
+/// headers, or part headers at its start), or `None` when it does not look like MIME.
+#[must_use]
+pub fn clean_stored_mime_body(body: &str) -> Option<String> {
+    let (headers, rest) = infer_mime_headers(body.as_bytes())?;
+    let text = mime_text_with(&headers, rest);
+    Some(truncate_utf8_bytes(text.trim(), MAX_IMAP_BODY_SNIPPET_BYTES).to_owned())
+}
+
 fn imap_message_to_ingest_item(
     source_slug: &str,
     mailbox: &str,
@@ -1797,8 +2253,9 @@ fn imap_message_to_ingest_item(
         .unwrap_or("(No subject)");
     let from = headers.from.as_deref().map(str::trim).unwrap_or_default();
     let to = headers.to.as_deref().map(str::trim).unwrap_or_default();
-    let body_raw = String::from_utf8_lossy(&msg.body_bytes);
-    let body_trimmed = truncate_utf8_bytes(body_raw.trim(), MAX_IMAP_BODY_SNIPPET_BYTES);
+    // Issue #20: the readable text of the body, never its raw MIME structure.
+    let body_text = extract_mime_body_text(&msg.header_bytes, &msg.body_bytes);
+    let body_trimmed = body_text.as_str();
 
     let mut content = format!(
         "Subject: {subject}\nFrom: {from}\nTo: {to}\nDate: {}",
@@ -1944,6 +2401,122 @@ mod tests {
             decode_rfc2047_header("Plain =?invalid?= text"),
             "Plain =?invalid?= text"
         );
+    }
+
+    const ALT_HEADERS: &str = "From: a@example.com\r\nContent-Type: multipart/alternative;\r\n boundary=\"gwDazufcWIdD=_?:\"\r\n\r\n";
+
+    /// Issue #20 (live dogfood): a multipart/alternative body yields its quoted-printable
+    /// `text/plain` part, decoded, with no preamble, delimiter or part header left. Fails
+    /// without the extractor (the raw body was stored as is).
+    #[test]
+    fn multipart_alternative_yields_decoded_quoted_printable_plain_text() {
+        let body = "This is a multi-part message in MIME format.\r\n\r\n--gwDazufcWIdD=_?:\r\n\
+            Content-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+            Caf=C3=A9 at noon =3D fine, this line is soft-=\r\nbroken.\r\n\
+            --gwDazufcWIdD=_?:\r\nContent-Type: text/html; charset=\"utf-8\"\r\n\r\n<p>HTML twin</p>\r\n\
+            --gwDazufcWIdD=_?:--\r\nepilogue";
+        let text = extract_mime_body_text(ALT_HEADERS.as_bytes(), body.as_bytes());
+        assert_eq!(text, "Café at noon = fine, this line is soft-broken.");
+    }
+
+    #[test]
+    fn base64_plain_part_is_decoded_ignoring_whitespace() {
+        let headers = "Content-Type: multipart/alternative; boundary=b1\r\n\r\n";
+        // "Hello from base64 ✓" split over lines.
+        let body = "--b1\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: BASE64\r\n\r\n\
+            SGVsbG8gZnJv\r\nbSBiYXNlNjQg4pyT\r\n--b1--\r\n";
+        assert_eq!(extract_mime_body_text(headers.as_bytes(), body.as_bytes()), "Hello from base64 ✓");
+        // A single-part base64 message, and a part cut short mid-group by the fetch limit.
+        let single = "Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+        assert_eq!(extract_mime_body_text(single.as_bytes(), b"SGVsbG8h"), "Hello!");
+        assert_eq!(extract_mime_body_text(single.as_bytes(), b"SGVsbG8hIFRo"), "Hello! Th");
+    }
+
+    #[test]
+    fn html_only_body_falls_back_to_tag_free_text() {
+        let headers = "Content-Type: multipart/alternative; boundary=\"zz\"\r\n\r\n";
+        let body = "--zz\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+            <html><head><title>T</title><style>p{color:red}</style></head><body><!-- c -->\
+            <p>Tom &amp; Jerry &lt;3 &quot;cheese&quot; &#39;n&#39;&nbsp;crackers</p><script>alert(1)</script>\
+            <div>Second <b>bold</b> line</div></body></html>\r\n--zz--";
+        let text = extract_mime_body_text(headers.as_bytes(), body.as_bytes());
+        assert_eq!(text, "Tom & Jerry <3 \"cheese\" 'n' crackers\nSecond bold line");
+        let html_single = "Content-Type: text/html\r\n\r\n";
+        assert_eq!(extract_mime_body_text(html_single.as_bytes(), b"<b>Hi</b> there"), "Hi there");
+    }
+
+    #[test]
+    fn nested_mixed_alternative_prefers_plain_and_skips_attachments() {
+        let headers = "Content-Type: multipart/mixed; boundary=outer\r\n\r\n";
+        let body = "preamble\r\n--outer\r\nContent-Type: multipart/alternative; boundary=\"inner\"\r\n\r\n\
+            --inner\r\nContent-Type: text/html\r\n\r\n<p>html version</p>\r\n\
+            --inner\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+            Gr=FC=DFe aus Berlin\r\n--inner--\r\n\
+            --outer\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=a.txt\r\n\r\nATTACHED\r\n--outer--\r\n";
+        assert_eq!(extract_mime_body_text(headers.as_bytes(), body.as_bytes()), "Grüße aus Berlin");
+        // An attachment first: the inline text that follows is still found.
+        let body = "--outer\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n\
+            --outer\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n--outer--";
+        assert_eq!(extract_mime_body_text(headers.as_bytes(), body.as_bytes()), "See attached.");
+    }
+
+    #[test]
+    fn malformed_and_hostile_mime_never_panics_and_stays_bounded() {
+        let headers = "Content-Type: multipart/mixed; boundary=x\r\n\r\n";
+        // Nested deeper than the limit: nothing past it is read, nothing panics.
+        let mut deep = String::new();
+        for level in 0..50 {
+            deep.push_str(&format!("--x{}\r\nContent-Type: multipart/mixed; boundary=x{}\r\n\r\n", if level == 0 { String::new() } else { level.to_string() }, level + 1));
+        }
+        deep.push_str("--x50\r\nContent-Type: text/plain\r\n\r\ntoo deep\r\n");
+        let text = extract_mime_body_text(headers.as_bytes(), deep.as_bytes());
+        assert!(!text.contains("too deep"), "{text}");
+
+        // A huge boundary is not a boundary: the body is not split on it.
+        let huge = format!("Content-Type: multipart/mixed; boundary=\"{}\"\r\n\r\n", "b".repeat(10_000));
+        let _ = extract_mime_body_text(huge.as_bytes(), b"--bbbb\r\nContent-Type: text/plain\r\n\r\nx");
+        // Many delimiter lines: parts are capped, the scan stays linear.
+        let many = "--x\r\n".repeat(100_000);
+        assert_eq!(extract_mime_body_text(headers.as_bytes(), many.as_bytes()), "");
+        // Non-UTF-8 bytes, truncated escapes, unterminated tags and entities.
+        let qp = "Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n";
+        assert_eq!(extract_mime_body_text(qp.as_bytes(), b"a=ZZ b=4"), "a=ZZ b=4");
+        assert_eq!(extract_mime_body_text(qp.as_bytes(), b"tail="), "tail");
+        let lossy = extract_mime_body_text(qp.as_bytes(), b"\xff\xfe=FF ok");
+        assert!(lossy.ends_with(" ok"), "{lossy}");
+        let html = "Content-Type: text/html\r\n\r\n";
+        assert_eq!(extract_mime_body_text(html.as_bytes(), b"a &amp b <i unterminated"), "a &amp b");
+        assert_eq!(extract_mime_body_text(html.as_bytes(), b"<script>never closed"), "");
+        // The 8 KiB cap holds after decoding, on a character boundary.
+        let long = format!("{}{}", "é".repeat(MAX_IMAP_BODY_SNIPPET_BYTES), "x");
+        let capped = extract_mime_body_text(b"", long.as_bytes());
+        assert!(capped.len() <= MAX_IMAP_BODY_SNIPPET_BYTES);
+        // A multipart header without a boundary: the body itself shows it, or nothing is kept.
+        let no_boundary = "Content-Type: multipart/alternative\r\n\r\n";
+        assert_eq!(
+            extract_mime_body_text(no_boundary.as_bytes(), b"--q\r\nContent-Type: text/plain\r\n\r\nfound\r\n--q--"),
+            "found"
+        );
+        assert_eq!(extract_mime_body_text(no_boundary.as_bytes(), b"junk"), "");
+        // Plain bodies without any MIME header stay exactly as they were.
+        assert_eq!(extract_mime_body_text(b"", b"  Just text.\r\n-- \r\nSig "), "Just text.\r\n-- \r\nSig");
+    }
+
+    /// Bodies stored before Issue #20 (raw MIME, no `Content-Type` known) clean up too, even when
+    /// the fetch limit cut them before the closing delimiter.
+    #[test]
+    fn stored_raw_mime_bodies_are_cleaned_without_headers() {
+        let stored = "This is a multi-part message in MIME format.\n--gwDazufcWIdD=_?:\nContent-Type: text/plain; charset=\"utf-8\"\n\
+            Content-Transfer-Encoding: quoted-printable\n\nHi Sam,=0AYour order =E2=80=94 #42 shipped.\n--gwDazufcWIdD=_?:\nContent-Type: text/html\n\n<p>cut sh";
+        assert_eq!(
+            clean_stored_mime_body(stored).as_deref(),
+            Some("Hi Sam,\nYour order — #42 shipped.")
+        );
+        let single = "Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n\nSee you =\nsoon";
+        assert_eq!(clean_stored_mime_body(single).as_deref(), Some("See you soon"));
+        assert_eq!(clean_stored_mime_body("Just a normal email.\n--\nSig"), None);
+        assert_eq!(clean_stored_mime_body("--not-mime\nhello"), None);
+        assert_eq!(clean_stored_mime_body(""), None);
     }
 
     #[test]

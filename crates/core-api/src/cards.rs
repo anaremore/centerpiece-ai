@@ -362,6 +362,10 @@ fn header_line(content: &str, name: &str) -> Option<String> {
 #[must_use]
 pub fn email_snippet(content: &str) -> String {
     let body = content.split_once("\n\n").map_or("", |(_, body)| body);
+    // Issue #20: mail stored before the IMAP poller read MIME still holds the raw structure
+    // (preamble, `--boundary` lines, part headers, quoted-printable). Show its readable part.
+    let cleaned = core_connectors::clean_stored_mime_body(body);
+    let body = cleaned.as_deref().unwrap_or(body);
     let flat: String = body
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -376,6 +380,32 @@ pub fn email_snippet(content: &str) -> String {
     match flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS - 1) {
         None => flat,
         Some((end, _)) => format!("{}…", &flat[..end]),
+    }
+}
+
+/// The short account name of an email capture's source: `google:work:gmail` -> `work`,
+/// `imap:personal` -> `personal`, `jmap:fastmail` -> `fastmail`.
+fn email_account(source: &str) -> String {
+    let account = if let Some(rest) = source.strip_prefix("google:") {
+        rest.strip_suffix(":gmail").unwrap_or(rest)
+    } else {
+        source
+            .strip_prefix("imap:")
+            .or_else(|| source.strip_prefix("jmap:"))
+            .unwrap_or(source)
+    };
+    account.to_owned()
+}
+
+/// Issue #20: tags every message with its account, only when the card mixes two or more
+/// accounts; a single-account card stays untagged.
+fn tag_email_accounts(messages: &mut [EmailCardItem]) {
+    let accounts: BTreeSet<String> = messages.iter().map(|m| email_account(&m.source_label)).collect();
+    if accounts.len() < 2 {
+        return;
+    }
+    for message in messages {
+        message.account = Some(email_account(&message.source_label));
     }
 }
 
@@ -423,8 +453,10 @@ async fn email_card(
                 .get("has_attachment")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            account: None,
         });
     }
+    tag_email_accounts(&mut messages);
     Ok((ResponseCard::Email { messages }, trust))
 }
 
@@ -935,6 +967,91 @@ mod tests {
         assert_eq!(snippet.chars().count(), MAX_EMAIL_SNIPPET_CHARS);
         assert!(snippet.ends_with('…'));
         assert_eq!(email_snippet("Subject: only headers"), "");
+    }
+
+    /// Issue #20 (live dogfood): an email stored as raw MIME before the IMAP fix shows its
+    /// readable text, not `This is a multi-part message in MIME format. --boundary Content-Type:`.
+    /// Fails without the cleanup in `email_snippet`.
+    #[test]
+    fn snippets_of_stored_raw_mime_are_clean() {
+        let content = "Subject: Order\nFrom: shop@example.com\nTo: me\nDate: x\n\n\
+            This is a multi-part message in MIME format.\n--gwDazufcWIdD=_?:\n\
+            Content-Type: text/plain; charset=\"utf-8\"\nContent-Transfer-Encoding: quoted-printable\n\n\
+            Your order =E2=80=94 #42 =3D shipped, see you =\nsoon.\n--gwDazufcWIdD=_?:\n\
+            Content-Type: text/html; charset=\"utf-8\"\n\n<p>Your order";
+        let snippet = email_snippet(content);
+        assert_eq!(snippet, "Your order — #42 = shipped, see you soon.");
+        let single = "Subject: s\n\nContent-Type: text/html\nContent-Transfer-Encoding: 7bit\n\n<p>Hi &amp; bye</p>";
+        assert_eq!(email_snippet(single), "Hi & bye");
+        // Ordinary bodies are untouched.
+        assert_eq!(email_snippet("Subject: s\n\n-- \nNot MIME at all"), "-- Not MIME at all");
+    }
+
+    fn email_item(source: &str) -> EmailCardItem {
+        EmailCardItem {
+            sender: "a".to_owned(),
+            subject: "s".to_owned(),
+            received_at: Utc::now(),
+            snippet: String::new(),
+            source_label: source.to_owned(),
+            has_attachment: false,
+            account: None,
+        }
+    }
+
+    #[test]
+    fn accounts_are_tagged_only_when_the_card_mixes_accounts() {
+        let mut single = vec![email_item("google:work:gmail"), email_item("google:work:gmail")];
+        tag_email_accounts(&mut single);
+        assert!(single.iter().all(|m| m.account.is_none()));
+
+        let mut mixed = vec![
+            email_item("google:work:gmail"),
+            email_item("google:google:gmail"),
+            email_item("imap:personal"),
+            email_item("jmap:fastmail"),
+            email_item("webhook:odd"),
+        ];
+        tag_email_accounts(&mut mixed);
+        let accounts: Vec<Option<&str>> = mixed.iter().map(|m| m.account.as_deref()).collect();
+        assert_eq!(
+            accounts,
+            [Some("work"), Some("google"), Some("personal"), Some("fastmail"), Some("webhook:odd")]
+        );
+    }
+
+    fn stored_email(source: &str, minutes_ago: i64) -> RawCapture {
+        let now = Utc::now();
+        RawCapture {
+            id: uuid::Uuid::new_v4(),
+            source: source.to_owned(),
+            content: format!("Subject: from {source}\nFrom: x\n\nBody"),
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: None,
+            captured_at: now - Duration::minutes(minutes_ago),
+            expires_at: now + Duration::days(30),
+            consolidated: false,
+        }
+    }
+
+    /// Issue #20: `email_card` tags messages with their account only when two or more accounts
+    /// feed the card.
+    #[tokio::test]
+    async fn email_card_tags_accounts_only_for_mixed_inboxes() {
+        let store = SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([9; 32])).expect("store");
+        store.insert_raw_capture(&stored_email("google:work:gmail", 1)).await.expect("insert");
+        store.insert_raw_capture(&stored_email("google:work:gmail", 2)).await.expect("insert");
+        let (card, _) = email_card(&store, &[]).await.expect("card");
+        let ResponseCard::Email { messages } = card else { panic!("email card") };
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|m| m.account.is_none()));
+
+        store.insert_raw_capture(&stored_email("imap:personal", 3)).await.expect("insert");
+        let (card, _) = email_card(&store, &[]).await.expect("card");
+        let ResponseCard::Email { messages } = card else { panic!("email card") };
+        let accounts: Vec<Option<&str>> = messages.iter().map(|m| m.account.as_deref()).collect();
+        assert_eq!(accounts, [Some("work"), Some("work"), Some("personal")]);
     }
 
     #[test]

@@ -259,6 +259,9 @@ impl ResponseCard {
                     clamp(&mut m.subject, MAX_CARD_FIELD_CHARS);
                     clamp(&mut m.source_label, MAX_CARD_FIELD_CHARS);
                     clamp(&mut m.snippet, MAX_EMAIL_SNIPPET_CHARS);
+                    if let Some(account) = &mut m.account {
+                        clamp(account, MAX_CARD_FIELD_CHARS);
+                    }
                 }
             }
             Self::Calendar {
@@ -384,6 +387,10 @@ pub struct EmailCardItem {
     pub snippet: String,
     pub source_label: String,
     pub has_attachment: bool,
+    /// Issue #20: a short account name (`work`, `personal`), set only when the card mixes
+    /// messages from two or more accounts. Plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// A calendar event.
@@ -478,6 +485,7 @@ mod tests {
             snippet: "é".repeat(400),
             source_label: "gmail".to_owned(),
             has_attachment: false,
+            account: None,
         }
     }
 
@@ -539,6 +547,23 @@ mod tests {
         };
         assert_eq!(messages.len(), MAX_EMAIL_MESSAGES);
         assert_eq!(messages[0].snippet.chars().count(), MAX_EMAIL_SNIPPET_CHARS);
+    }
+
+    /// Issue #20: `account` is left off the wire when unset (older clients and stored cards keep
+    /// their shape), round-trips when set, and is bounded like the other fields.
+    #[test]
+    fn email_account_is_optional_on_the_wire_and_bounded() {
+        let plain = serde_json::to_value(email("s")).expect("json");
+        assert!(plain.get("account").is_none(), "{plain}");
+        let old: EmailCardItem = serde_json::from_value(plain).expect("older shape still parses");
+        assert_eq!(old.account, None);
+        let mut tagged = email("s");
+        tagged.account = Some("w".repeat(500));
+        let mut card = ResponseCard::Email { messages: vec![tagged] };
+        card.enforce_bounds();
+        let json = serde_json::to_value(&card).expect("json");
+        let account = json["messages"][0]["account"].as_str().expect("account");
+        assert_eq!(account.chars().count(), MAX_CARD_FIELD_CHARS);
     }
 
     #[test]

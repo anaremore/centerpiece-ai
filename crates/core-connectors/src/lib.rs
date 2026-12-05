@@ -54,8 +54,8 @@ pub use google_workspace::{
 };
 pub use http::{DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL, MAX_POLL_ERRORS};
 pub use imap::{
-    check_imap_connection, decode_rfc2047_header, ImapAuth, ImapConfig, ImapPoller, DEFAULT_IMAPS_PORT,
-    DEFAULT_IMAP_TIMEOUT, MAX_IMAP_BATCH_SIZE, MAX_IMAP_BODY_SNIPPET_BYTES, MAX_IMAP_LINE_BYTES,
+    check_imap_connection, clean_stored_mime_body, decode_rfc2047_header, extract_mime_body_text,
+    ImapAuth, ImapConfig, ImapPoller, DEFAULT_IMAPS_PORT, DEFAULT_IMAP_TIMEOUT, MAX_IMAP_BATCH_SIZE, MAX_IMAP_BODY_SNIPPET_BYTES, MAX_IMAP_LINE_BYTES,
     MAX_IMAP_MESSAGE_BYTES, MAX_IMAP_POLL_BYTES,
 };
 pub use ingest::{

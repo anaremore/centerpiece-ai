@@ -5,6 +5,7 @@ import {
   type CaldavPreset,
   type CliProfileSetting,
   type ConfiguredConnector,
+  type GoogleAccount,
   type GoogleScope,
   type ImapPreset,
   type Discovery,
@@ -14,6 +15,7 @@ import {
   type SetupSettings,
   type SetupStatus,
 } from "../api";
+import { uniqueSlug } from "../accountSlug";
 import { useBrand } from "../brand";
 import { Badge, Button, ErrorNote, Input } from "../components/ui";
 import { useAction, useResource } from "../hooks";
@@ -729,151 +731,246 @@ const GOOGLE_SCOPES: { id: GoogleScope; label: string }[] = [
   { id: "photos_picker", label: "Photos" },
 ];
 
-/** Google with the user's own Desktop OAuth client: read-only, revocable, scopes one by one. */
+/** The scope checkboxes of a Google connect form. */
+function ScopePicker(props: { scopes: GoogleScope[]; onChange: (scopes: GoogleScope[]) => void }) {
+  return (
+    <div role="group" aria-label="Google data to read" className="flex flex-wrap gap-3">
+      {GOOGLE_SCOPES.map((scope) => (
+        <label key={scope.id} className="flex items-center gap-1">
+          <input
+            type="checkbox"
+            checked={props.scopes.includes(scope.id)}
+            onChange={(event) =>
+              props.onChange(
+                event.target.checked
+                  ? [...props.scopes, scope.id]
+                  : props.scopes.filter((id) => id !== scope.id),
+              )
+            }
+          />
+          {scope.label}
+        </label>
+      ))}
+    </div>
+  );
+}
+
+/** Paste or choose a `client_secret.json`. */
+function ClientSecretInput(props: { value: string; onChange: (text: string) => void }) {
+  return (
+    <>
+      <input
+        type="file"
+        accept=".json,application/json"
+        aria-label="client_secret.json file"
+        onChange={(event) => void event.target.files?.[0]?.text().then(props.onChange)}
+      />
+      <textarea
+        className="min-h-16 rounded-md border border-line bg-transparent p-2 font-mono text-xs"
+        aria-label="client_secret.json contents"
+        autoComplete="off"
+        spellCheck={false}
+        value={props.value}
+        onChange={(event) => props.onChange(event.target.value)}
+        placeholder='{"installed": {…}}'
+      />
+    </>
+  );
+}
+
+const GOOGLE_STATUS_TEXT: Record<GoogleAccount["status"], string> = {
+  active: "Connected",
+  reauth_required: "Reconnect needed",
+  client_only: "Not signed in",
+};
+
+/**
+ * Google with the user's own Desktop OAuth client: read-only, revocable, scopes one by one.
+ * Issue #20: every connected account is listed with its own controls; more can be added, reusing
+ * an existing account's client by default.
+ */
 function GoogleCard() {
   const status = useResource(api.googleStatus);
   // The Photos Picker routes exist on this machine only.
   const remote = useRemote();
   const [clientJson, setClientJson] = useState("");
   const [scopes, setScopes] = useState<GoogleScope[]>(["gmail_readonly", "calendar_readonly"]);
-  const [consentUrl, setConsentUrl] = useState<string>();
+  const [label, setLabel] = useState("");
+  const [reuse, setReuse] = useState(true);
+  const [adding, setAdding] = useState(false);
+  // The account whose consent page is open, and its link.
+  const [pending, setPending] = useState<{ slug: string; url: string }>();
   const action = useAction();
-  const account = status.data?.accounts[0];
-  const connected = account?.status === "active";
-  const reauth = account?.status === "reauth_required";
+  const accounts = status.data?.accounts ?? [];
+  const reuseFrom = accounts.find((a) => a.has_client)?.slug;
+  const pendingDone = accounts.some((a) => a.slug === pending?.slug && a.status === "active");
   const reload = status.reload;
 
   // While Google's consent page is open, look for the result now and then (at most 10 minutes).
   useEffect(() => {
-    if (!consentUrl || connected) return;
+    if (!pending || pendingDone) return;
     const started = Date.now();
     const timer = setInterval(() => {
-      if (Date.now() - started > 600_000) setConsentUrl(undefined);
+      if (Date.now() - started > 600_000) setPending(undefined);
       else void reload();
     }, 3000);
     return () => clearInterval(timer);
-  }, [consentUrl, connected, reload]);
+  }, [pending, pendingDone, reload]);
 
-  const connect = (reuseClient: boolean) =>
+  const open = (slug: string, url: string) => {
+    setPending({ slug, url });
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
+
+  /** Sign in again with the account's own stored client. */
+  const reconnect = (account: GoogleAccount) =>
     void action.run(async () => {
       const started = await api.startGoogle(
-        reuseClient ? (account?.scopes.length ? account.scopes : scopes) : scopes,
-        reuseClient ? undefined : clientJson.trim(),
-        account?.slug,
+        account.scopes.length ? account.scopes : scopes,
+        undefined,
+        account.slug,
+      );
+      open(started.slug, started.authorize_url);
+    });
+
+  const showForm = accounts.length === 0 || adding;
+  const reusing = accounts.length > 0 && reuse && Boolean(reuseFrom);
+  const submit = () =>
+    void action.run(async () => {
+      const slug =
+        accounts.length === 0 && !label.trim()
+          ? undefined
+          : uniqueSlug(label, "google", accounts.map((a) => a.slug));
+      const started = await api.startGoogle(
+        scopes,
+        reusing ? undefined : clientJson.trim(),
+        slug,
+        reusing ? reuseFrom : undefined,
       );
       setClientJson("");
-      setConsentUrl(started.authorize_url);
-      window.open(started.authorize_url, "_blank", "noopener,noreferrer");
+      setLabel("");
+      setAdding(false);
+      open(started.slug, started.authorize_url);
     });
 
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
-      <p className="font-medium">Google Account (OAuth)</p>
-      {account && (connected || reauth) ? (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p role="status">
-            {connected ? (
-              <>
-                <Check aria-hidden className="inline size-4" /> Connected
-              </>
-            ) : (
-              "Reconnect needed"
-            )}
-          </p>
-          <div className="flex flex-wrap items-center gap-1">
-            {reauth && (
-              <Button disabled={action.busy} onClick={() => connect(true)}>
-                Reconnect
-              </Button>
-            )}
-            {reauth && consentUrl && (
-              <a className="underline" href={consentUrl} target="_blank" rel="noopener noreferrer">
-                Open Google sign-in
-              </a>
-            )}
-            <Button
-              look="ghost"
-              disabled={action.busy}
-              onClick={() =>
-                void action.run(async () => {
-                  await api.disconnectGoogle(account.slug);
-                  setConsentUrl(undefined);
-                  await reload();
-                })
-              }
-            >
-              Disconnect
-            </Button>
-          </div>
-          {connected && account.scopes.includes("photos_picker") && remote.mode === "local" && (
-            <Suspense fallback={null}>
-              <GooglePhotosImport slug={account.slug} />
-            </Suspense>
-          )}
-        </div>
-      ) : (
+      <p className="font-medium">Google Accounts (OAuth)</p>
+      {accounts.length > 0 && (
+        <ul className="flex flex-col divide-y divide-line">
+          {accounts.map((account) => (
+            <li key={account.slug} className="flex flex-col gap-1 py-2 first:pt-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p role="status" className="min-w-0">
+                  <span className="font-medium">{account.slug}</span>{" "}
+                  <span className="text-muted">
+                    {account.status === "active" && <Check aria-hidden className="inline size-4" />}{" "}
+                    {GOOGLE_STATUS_TEXT[account.status]}
+                  </span>
+                </p>
+                <div className="flex flex-wrap items-center gap-1">
+                  {account.status !== "active" && account.has_client && (
+                    <Button disabled={action.busy} onClick={() => reconnect(account)}>
+                      Reconnect
+                    </Button>
+                  )}
+                  {pending?.slug === account.slug && account.status !== "active" && (
+                    <a className="underline" href={pending.url} target="_blank" rel="noopener noreferrer">
+                      Open Google sign-in
+                    </a>
+                  )}
+                  <Button
+                    look="ghost"
+                    disabled={action.busy}
+                    onClick={() =>
+                      void action.run(async () => {
+                        await api.disconnectGoogle(account.slug);
+                        if (pending?.slug === account.slug) setPending(undefined);
+                        await reload();
+                      })
+                    }
+                  >
+                    Disconnect
+                  </Button>
+                </div>
+              </div>
+              {account.scopes.length > 0 && (
+                <p className="text-xs text-muted">
+                  {account.scopes
+                    .map((id) => GOOGLE_SCOPES.find((s) => s.id === id)?.label ?? id)
+                    .join(" · ")}
+                </p>
+              )}
+              {account.status === "active" &&
+                account.scopes.includes("photos_picker") &&
+                remote.mode === "local" && (
+                  <Suspense fallback={null}>
+                    <GooglePhotosImport slug={account.slug} />
+                  </Suspense>
+                )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {showForm ? (
         <form
           className="flex flex-col gap-2"
           onSubmit={(event) => {
             event.preventDefault();
-            connect(!clientJson.trim() && Boolean(account?.has_client));
+            submit();
           }}
         >
-          <p className="text-muted">
-            Use your own Google Cloud “Desktop app” OAuth client. Paste or choose its
-            client_secret.json; it stays encrypted on this machine. Access is read-only.
-          </p>
-          <input
-            type="file"
-            accept=".json,application/json"
-            aria-label="client_secret.json file"
-            onChange={(event) =>
-              void event.target.files?.[0]?.text().then((text) => setClientJson(text))
-            }
-          />
-          <textarea
-            className="min-h-16 rounded-md border border-line bg-transparent p-2 font-mono text-xs"
-            aria-label="client_secret.json contents"
-            autoComplete="off"
-            spellCheck={false}
-            value={clientJson}
-            onChange={(event) => setClientJson(event.target.value)}
-            placeholder={account?.has_client ? "Saved — paste a new file to replace it" : '{"installed": {…}}'}
-          />
-          <div role="group" aria-label="Google data to read" className="flex flex-wrap gap-3">
-            {GOOGLE_SCOPES.map((scope) => (
-              <label key={scope.id} className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={scopes.includes(scope.id)}
-                  onChange={(event) =>
-                    setScopes((current) =>
-                      event.target.checked
-                        ? [...current, scope.id]
-                        : current.filter((id) => id !== scope.id),
-                    )
-                  }
-                />
-                {scope.label}
-              </label>
-            ))}
-          </div>
+          {accounts.length > 0 && (
+            <Input
+              aria-label="Short name for this account"
+              autoComplete="off"
+              maxLength={32}
+              value={label}
+              onChange={(event) => setLabel(event.target.value)}
+              placeholder="Short name, e.g. work"
+            />
+          )}
+          {reuseFrom && accounts.length > 0 && (
+            <label className="flex items-center gap-1">
+              <input type="checkbox" checked={reuse} onChange={(event) => setReuse(event.target.checked)} />
+              Use the same client_secret.json as {reuseFrom}
+            </label>
+          )}
+          {!reusing && (
+            <>
+              <p className="text-muted">
+                Use your own Google Cloud “Desktop app” OAuth client. Paste or choose its
+                client_secret.json; it stays encrypted on this machine. Access is read-only.
+              </p>
+              <ClientSecretInput value={clientJson} onChange={setClientJson} />
+            </>
+          )}
+          <ScopePicker scopes={scopes} onChange={setScopes} />
           <div className="flex flex-wrap items-center gap-2">
             <Button
               type="submit"
-              disabled={
-                action.busy || scopes.length === 0 || (!clientJson.trim() && !account?.has_client)
-              }
+              disabled={action.busy || scopes.length === 0 || (!reusing && !clientJson.trim())}
             >
               Connect Google
             </Button>
-            {consentUrl && (
-              <a className="underline" href={consentUrl} target="_blank" rel="noopener noreferrer">
-                Open Google sign-in
-              </a>
+            {adding && (
+              <Button look="ghost" disabled={action.busy} onClick={() => setAdding(false)}>
+                Cancel
+              </Button>
             )}
           </div>
         </form>
+      ) : (
+        <div>
+          <Button look="ghost" disabled={action.busy} onClick={() => setAdding(true)}>
+            + Add another Google account
+          </Button>
+        </div>
+      )}
+      {pending && !accounts.some((a) => a.slug === pending.slug) && (
+        <a className="underline" href={pending.url} target="_blank" rel="noopener noreferrer">
+          Open Google sign-in
+        </a>
       )}
       <ErrorNote>{action.error ?? status.error}</ErrorNote>
     </div>
@@ -884,11 +981,15 @@ function GoogleCard() {
 function Connected(props: {
   connector: ConfiguredConnector;
   busy: boolean;
-  onReplace: () => void;
+  /** Left out where the connector cannot be replaced from this card. */
+  onReplace?: () => void;
   onDisconnect: () => void;
+  /** Name the slug too, to tell several connectors of one provider apart. */
+  showSlug?: boolean;
 }) {
   const { connector } = props;
-  const name = PRESET_NAMES[connector.preset ?? ""] ?? connector.slug;
+  const preset = PRESET_NAMES[connector.preset ?? ""];
+  const name = preset ? (props.showSlug ? `${preset} · ${connector.slug}` : preset) : connector.slug;
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
       <p role="status">
@@ -897,9 +998,11 @@ function Connected(props: {
       </p>
       {connector.origin === "vault" && (
         <div className="flex gap-1">
-          <Button look="ghost" disabled={props.busy} onClick={props.onReplace}>
-            Replace
-          </Button>
+          {props.onReplace && (
+            <Button look="ghost" disabled={props.busy} onClick={props.onReplace}>
+              Replace
+            </Button>
+          )}
           <Button look="ghost" disabled={props.busy} onClick={props.onDisconnect}>
             Disconnect
           </Button>
@@ -932,45 +1035,82 @@ function PresetPicker<T extends string>(props: {
   );
 }
 
+/** The slug the daemon gives a mailbox of each preset when none is named. */
+const MAIL_DEFAULT_SLUGS: Record<ImapPreset, string> = {
+  gmail: "gmail",
+  icloud: "icloud-mail",
+  custom: "mail",
+};
+
+/**
+ * Issue #20: every connected mailbox is listed with its own Disconnect (and Replace for those
+ * added here); `+ Add another mailbox` adds one next to them under a new slug, never replacing.
+ */
 function MailCard({ connectors, reload }: { connectors: ConfiguredConnector[]; reload: () => void }) {
   const [preset, setPreset] = useState<ImapPreset>("gmail");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [editing, setEditing] = useState(false);
+  const [label, setLabel] = useState("");
+  // `undefined`: no form; `null`: adding a mailbox; a connector: replacing that one.
+  const [editing, setEditing] = useState<ConfiguredConnector | null>();
   const action = useAction();
-  const vault = connectors.find((c) => c.origin === "vault");
-  const shown = vault ?? connectors[0];
   const choice = MAIL_PRESETS.find((p) => p.id === preset) ?? MAIL_PRESETS[0];
+  const showForm = connectors.length === 0 || editing !== undefined;
+  const replacing = editing ?? undefined;
+  const close = () => {
+    setEditing(undefined);
+    setLabel("");
+  };
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
       <p className="font-medium">Email (Gmail / iCloud)</p>
-      {shown && !editing ? (
-        <Connected
-          connector={shown}
-          busy={action.busy}
-          onReplace={() => setEditing(true)}
-          onDisconnect={() =>
-            void action.run(async () => {
-              await api.disconnect(shown.kind, shown.slug);
-              reload();
-            })
-          }
-        />
-      ) : (
+      {connectors.length > 0 && (
+        <ul className="flex flex-col gap-1">
+          {connectors.map((connector) => (
+            <li key={`${connector.kind}:${connector.slug}`}>
+              <Connected
+                connector={connector}
+                busy={action.busy}
+                showSlug={connectors.length > 1}
+                onReplace={
+                  connector.kind === "imap"
+                    ? () => {
+                        if (connector.preset === "gmail" || connector.preset === "icloud") {
+                          setPreset(connector.preset);
+                        }
+                        setEditing(connector);
+                      }
+                    : undefined
+                }
+                onDisconnect={() =>
+                  void action.run(async () => {
+                    await api.disconnect(connector.kind, connector.slug);
+                    if (editing?.slug === connector.slug) close();
+                    reload();
+                  })
+                }
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+      {showForm ? (
         <form
           className="flex flex-col gap-2"
           onSubmit={(event) => {
             event.preventDefault();
             void action.run(async () => {
-              const added = await api.addMail(preset, email.trim(), password, Boolean(vault));
+              const slug =
+                replacing?.slug ??
+                uniqueSlug(label, MAIL_DEFAULT_SLUGS[preset], connectors.map((c) => c.slug));
+              await api.addMail(preset, email.trim(), password, Boolean(replacing), slug);
               setPassword("");
-              setEditing(false);
-              // Switching provider replaces the old mailbox instead of adding a second one.
-              if (vault && vault.slug !== added.slug) await api.disconnect(vault.kind, vault.slug);
+              close();
               reload();
             });
           }}
         >
+          {replacing && <p className="text-muted">Replacing {replacing.slug}</p>}
           <PresetPicker label="Email provider" options={MAIL_PRESETS} value={preset} onChange={setPreset} />
           <p className="text-muted">
             {choice?.help}{" "}
@@ -978,6 +1118,16 @@ function MailCard({ connectors, reload }: { connectors: ConfiguredConnector[]; r
               Create one
             </a>
           </p>
+          {connectors.length > 0 && !replacing && (
+            <Input
+              aria-label="Short name for this mailbox"
+              autoComplete="off"
+              maxLength={32}
+              value={label}
+              onChange={(event) => setLabel(event.target.value)}
+              placeholder="Short name, e.g. work"
+            />
+          )}
           <div className="flex flex-wrap gap-2">
             <Input
               className="min-w-0 flex-1"
@@ -1000,15 +1150,21 @@ function MailCard({ connectors, reload }: { connectors: ConfiguredConnector[]; r
           </div>
           <div className="flex gap-2">
             <Button type="submit" disabled={action.busy || !email.trim() || !password.trim()}>
-              {action.busy ? "Testing…" : vault ? "Replace" : "Connect"}
+              {action.busy ? "Testing…" : replacing ? "Replace" : "Connect"}
             </Button>
-            {editing && (
-              <Button look="ghost" disabled={action.busy} onClick={() => setEditing(false)}>
+            {editing !== undefined && (
+              <Button look="ghost" disabled={action.busy} onClick={close}>
                 Cancel
               </Button>
             )}
           </div>
         </form>
+      ) : (
+        <div>
+          <Button look="ghost" disabled={action.busy} onClick={() => setEditing(null)}>
+            + Add another mailbox
+          </Button>
+        </div>
       )}
       <ErrorNote>{action.error}</ErrorNote>
     </div>

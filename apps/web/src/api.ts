@@ -176,6 +176,8 @@ export interface EmailCardItem {
   snippet: string;
   source_label: string;
   has_attachment: boolean;
+  /** Short account name (`work`), only when the card mixes two or more accounts. Plain text. */
+  account?: string;
 }
 
 export interface CalendarCardItem {
@@ -1107,12 +1109,13 @@ export const api = {
     }),
   connectorStatus: () => json<ConnectorStatus>("GET", "/connectors/status"),
   /** Tests the mailbox, stores it encrypted and starts syncing at once. */
-  addMail: (preset: ImapPreset, username: string, password: string, replace = false) =>
+  addMail: (preset: ImapPreset, username: string, password: string, replace = false, slug?: string) =>
     json<ConnectorAdded>("POST", "/connectors/imap", {
       preset,
       username,
       password,
       ...(replace ? { replace: true } : {}),
+      ...(slug ? { slug } : {}),
     }),
   /** Tests the calendar's secret address, stores it encrypted and starts syncing at once. */
   addCalendar: (preset: CaldavPreset, url: string, replace = false) =>
@@ -1122,12 +1125,25 @@ export const api = {
       ...(replace ? { replace: true } : {}),
     }),
   googleStatus: () => json<{ accounts: GoogleAccount[] }>("GET", "/connectors/google/status"),
-  /** Saves `client_secret.json` (if given) and returns Google's consent URL to open. */
-  startGoogle: (scopes: GoogleScope[], client_secret_json?: string, slug?: string) =>
+  /**
+   * Returns Google's consent URL to open. The client is `client_secret_json` if given, else a copy
+   * of account `reuse_client_from`'s stored client, else the account's own stored client.
+   */
+  startGoogle: (
+    scopes: GoogleScope[],
+    client_secret_json?: string,
+    slug?: string,
+    reuse_client_from?: string,
+  ) =>
     json<{ authorize_url: string; slug: string; expires_at: string }>(
       "POST",
       "/connectors/google/oauth/start",
-      { scopes, ...(client_secret_json ? { client_secret_json } : {}), ...(slug ? { slug } : {}) },
+      {
+        scopes,
+        ...(client_secret_json ? { client_secret_json } : {}),
+        ...(slug ? { slug } : {}),
+        ...(reuse_client_from && !client_secret_json ? { reuse_client_from } : {}),
+      },
     ),
   /** Revokes the grant at Google (best effort) and wipes the client and tokens. */
   disconnectGoogle: (slug: string) =>

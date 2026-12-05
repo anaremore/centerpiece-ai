@@ -315,7 +315,8 @@ function FinanceBody({
 function emailRow(message: EmailCardItem, compact: boolean): FeedRow {
   return {
     primary: message.sender,
-    meta: localDay(message.received_at) ?? "",
+    // Issue #20: which inbox, only when the card mixes accounts. Plain text, never markup.
+    meta: [message.account, localDay(message.received_at)].filter(Boolean).join(" · "),
     secondary: message.has_attachment ? `${message.subject} · Attachment` : message.subject,
     detail: compact ? undefined : message.snippet,
   };
