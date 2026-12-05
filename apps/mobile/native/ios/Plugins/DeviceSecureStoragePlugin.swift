@@ -23,8 +23,9 @@ public class DeviceSecureStoragePlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "remove", returnType: CAPPluginReturnPromise),
     ]
 
-    /// `DEFAULT_KEY` in nativeKeyStore.ts. Nothing else may be read or written.
-    static let allowedKeys: Set<String> = ["device_pairing.v1"]
+    /// `DEFAULT_KEY` in nativeKeyStore.ts and `OUTBOX_KEY_NAME` in outboxKey.ts. Nothing else may be
+    /// read or written; both get the same accessibility and synchronizable pins.
+    static let allowedKeys: Set<String> = ["device_pairing.v1", "mobile_outbox_key.v1"]
     static let requiredAccessibility = "after_first_unlock_this_device_only"
     static let maxValueBytes = 4096
 

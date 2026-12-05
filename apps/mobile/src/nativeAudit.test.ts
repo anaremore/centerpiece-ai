@@ -12,6 +12,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BRIDGE_PLUGIN_NAMES } from "./bootstrap.ts";
 import { DEFAULT_KEY } from "./nativeKeyStore.ts";
+import { OUTBOX_KEY_NAME } from "./outboxKey.ts";
 import { PLUGIN_NAMES } from "./runtime.ts";
 
 const MOBILE = fileURLToPath(new URL("../", import.meta.url));
@@ -34,6 +35,18 @@ function code(path: string): string {
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/(^|[^:"])\/\/.*$/gm, "$1");
+}
+
+/** The only names the secure storage shims may read or write: the pairing and the outbox key. */
+const ALLOWED_KEYS = [DEFAULT_KEY, OUTBOX_KEY_NAME];
+
+/** The string literals between the end of `anchor` and the next `close`. */
+function literalsAfter(text: string, anchor: RegExp, close: string): string[] {
+  const match = anchor.exec(text);
+  assert.ok(match, `${anchor}`);
+  const rest = text.slice(match.index + match[0].length);
+  const body = rest.slice(0, rest.indexOf(close));
+  return [...body.matchAll(/"([^"]*)"/g)].map((m) => m[1]!);
 }
 
 const swift = (name: string) => code(join(IOS, name));
@@ -140,7 +153,9 @@ describe("native shims: iOS Keychain", () => {
     assert.match(text, /requiredAccessibility = "after_first_unlock_this_device_only"/);
     assert.match(text, /isStrictFalse\(call\.options\["syncable"\]\)/);
     assert.match(text, /CFBooleanGetTypeID\(\)/);
-    assert.match(text, new RegExp(`allowedKeys: Set<String> = \\["${DEFAULT_KEY.replace(".", "\\.")}"\\]`));
+    assert.deepEqual(literalsAfter(text, /static let allowedKeys: Set<String> = \[/, "]").sort(), [...ALLOWED_KEYS].sort());
+    assert.equal((text.match(/allowedKeys/g) ?? []).length, 2, "declared once, checked once");
+    assert.match(text, /guard let key = call\.getString\("key"\), DeviceSecureStoragePlugin\.allowedKeys\.contains\(key\)/);
   });
 });
 
@@ -173,7 +188,30 @@ describe("native shims: Android Keystore", () => {
   it("refuses options that disagree with the invariants, and keys off the allowlist", () => {
     assert.match(text, /REQUIRED_ACCESSIBILITY = "after_first_unlock_this_device_only"/);
     assert.match(text, /if \(syncable !is Boolean \|\| syncable\) return null/);
-    assert.match(text, new RegExp(`ALLOWED_KEYS = setOf\\("${DEFAULT_KEY.replace(".", "\\.")}"\\)`));
+    assert.deepEqual(literalsAfter(text, /private val ALLOWED_KEYS = setOf\(/, ")").sort(), [...ALLOWED_KEYS].sort());
+    assert.equal((text.match(/ALLOWED_KEYS/g) ?? []).length, 2, "declared once, checked once");
+    assert.match(text, /if \(key !in ALLOWED_KEYS\) return null/);
+  });
+});
+
+describe("native shims: two-key allowlist (#16c)", () => {
+  it("allows exactly the pairing and the outbox key, both under the same invariants", () => {
+    assert.deepEqual(ALLOWED_KEYS, ["device_pairing.v1", "mobile_outbox_key.v1"]);
+    // One code path per platform: every allowlisted key goes through the same checkedKey().
+    for (const text of [swift("DeviceSecureStoragePlugin.swift"), kotlin("DeviceSecureStoragePlugin.kt")]) {
+      assert.equal((text.match(/checkedKey\(call\)/g) ?? []).length, 3, "get, set and remove all check the key and options");
+      for (const name of ALLOWED_KEYS) {
+        assert.equal(text.split(`"${name}"`).length - 1, 1, `${name} appears only in the allowlist`);
+      }
+    }
+  });
+
+  it("the outbox key code never logs, never makes the key extractable, and bootstrap never logs", () => {
+    const source = code(join(MOBILE, "src", "outboxKey.ts"));
+    assert.doesNotMatch(source, /console\.|\bdebugger\b/);
+    assert.match(source, /importKey\("raw", raw, \{ name: "AES-GCM", length: 256 \}, false, \["encrypt", "decrypt"\]\)/);
+    assert.doesNotMatch(source, /importKey\([^)]*,\s*true\s*,/);
+    assert.doesNotMatch(code(join(MOBILE, "src", "bootstrap.ts")), /console\./);
   });
 });
 

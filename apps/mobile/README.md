@@ -10,6 +10,7 @@ from `brand.toml` via `brand.generated.json` or is read at run time (`Bundle.mai
 | `src/runtime.ts` | `installMobileRuntime`: finds the native plugins, registers the Keychain/Keystore `DeviceKeyStore`. |
 | `src/bootstrap.ts` | `startMobileCompanion`: key store → encrypted outbox + privacy wipes → web app; background sync (health, shares, notifications → outbox → drain) kept apart from the `BiometricGate`. |
 | `src/nativeKeyStore.ts`, `src/biometricGate.ts`, `src/qrScanner.ts` | TypeScript side of the three security plugins. |
+| `src/outboxKey.ts` | `loadOrCreateOutboxKey` / `deleteOutboxKey`: the outbox key (`mobile_outbox_key.v1`) in `DeviceSecureStorage`, imported as a non-extractable AES-GCM-256 `CryptoKey`; deleted on unpair. |
 | `native/ios/Plugins/*.swift` | `DeviceSecureStorage` (Keychain), `DeviceBiometric` (LAContext), `PairingQrScanner` (AVFoundation, QR only), `HealthKitBridge` (read-only), `ShareBridge` + `ShareInbox` (App Group handoff), `CompanionBridgeViewController` (registration). |
 | `native/android/java/companion/shims/*.kt` | `DeviceSecureStorage` (Keystore AES-256-GCM), `DeviceBiometric` (BiometricPrompt), `PairingQrScanner` (CameraX + ML Kit, QR only), `HealthConnectBridge` (read-only), `NotificationIngest` (+ `NotificationIngestService`), `ShareBridge` (`ShareIntentHandler`). |
 | `native/android/res/xml/` | `backup_rules.xml`, `data_extraction_rules.xml`: key file, outbox and WebView storage never backed up or transferred. |
@@ -101,4 +102,6 @@ npm run cap:sync
 The mobile entry calls `startMobileCompanion` with `window.Capacitor`, the `@capacitor/app`
 lifecycle, `setDeviceKeyStore` from `apps/web/src/relay/runtime.ts`, the brand from
 `brand.generated.json`, the web app's privacy events, and `startWebApp: () => import("../../web/src/main.tsx")`,
-so the key store is registered before any web code runs.
+so the key store is registered before any web code runs. Pass `persistentStorage` (a
+`KeyValueFileStorage` over app-private files, IndexedDB or SQLite) so queued entries and the health
+sync state survive restarts; it only ever receives ciphertext.

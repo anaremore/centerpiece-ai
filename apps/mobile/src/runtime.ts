@@ -26,6 +26,8 @@ export interface CapacitorBridge {
 
 export interface MobileRuntime {
   keyStore: DeviceKeyStore | null;
+  /** The Keychain/Keystore plugin itself, for the outbox key (`outboxKey.ts`). */
+  secureStorage: NativeSecureStoragePlugin | null;
   /** Without the biometric plugin, a gate that never unlocks. */
   gate: BiometricGate | null;
   qrScanner: NativeQrScannerPlugin | null;
@@ -55,7 +57,7 @@ export function installMobileRuntime(options: {
   unlockReason: string;
 }): MobileRuntime {
   const { bridge } = options;
-  if (bridge.isNativePlatform() !== true) return { keyStore: null, gate: null, qrScanner: null };
+  if (bridge.isNativePlatform() !== true) return { keyStore: null, secureStorage: null, gate: null, qrScanner: null };
 
   const storage = plugin<NativeSecureStoragePlugin>(bridge, PLUGIN_NAMES.secureStorage, [
     "isAvailable",
@@ -71,5 +73,5 @@ export function installMobileRuntime(options: {
   const gate = new BiometricGate({ biometric, lifecycle: options.lifecycle, reason: options.unlockReason });
 
   const qrScanner = plugin<NativeQrScannerPlugin>(bridge, PLUGIN_NAMES.qrScanner, ["scan"]);
-  return { keyStore, gate, qrScanner };
+  return { keyStore, secureStorage: storage, gate, qrScanner };
 }
