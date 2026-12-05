@@ -5,19 +5,11 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.4` E2EE Mobile Companion Prereqs — Tier A)
-
-### Issue #10a — `v0.4` Prereq #1: WASM `core-e2ee` Client & Multiplexed `RelayRpcTransport` (`crates/core-e2ee-wasm`, `apps/web`)
-- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#10b`)
-- **Scope:**
-  - Minimal `wasm-bindgen` wrapper around `core-e2ee` (Hybrid PQ `X25519 + ML-KEM-768` + `SPAKE2` + QR pairing, zero custom crypto, compiles cleanly to `wasm32-unknown-unknown`).
-  - Browser `RelayRpcTransport` implementing the frozen `Head|Body|End|Reset` multiplexed RPC wire format over WSS `relayd`, plus `/pair#relay=...` fragment handling in `apps/web` (stripping `#relay=` from `window.location.hash` immediately so it never leaks to history/referrer).
-  - Pluggable `DeviceKeyStore` interface with a WebCrypto `AES-GCM-256` IndexedDB implementation (non-extractable wrapping key where supported) so `v0.4` Capacitor Keychain/Keystore drops in cleanly.
+## Active Now (`v0.4` E2EE Mobile Companion Prereq #2 — Tier A)
 
 ### Issue #10b — `v0.4` Prereq #2: E2EE Companion Ingest, Device Role, Panic Forget, Passkeys & Recovery Kit (`crates/core-store`, `crates/core-api`, `crates/daemon`)
 - **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#10a`)
+- **Status:** `in-review` (Gemini 4 Neon & Claude 2 Opus High reviewing `ba7bbac`)
 - **Scope:**
   - `POST /api/v1/companion/ingest` (bounded E2EE-authenticated phone/companion ingest for Health/Share/Notification payloads, strictly `UntrustedExternal`, deduped, domain-validated).
   - Device metadata & `role` (`companion | voice_satellite` seam for future Echo-like satellites) + loopback rename/role update; `POST /api/v1/privacy/forget-recent` (`15m`/`1h`, loopback + E2EE paired device, wipes recent captures/memories/turns atomically and logs metadata-only audit).
@@ -77,3 +69,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#12e** | `v0.3.8` | B | `3959f47` | Adaptive Reasoning Effort Controls (live Ollama `/api/show` capability probe, `ReasoningEffort` wire mapping for Ollama/Claude/Codex/HTTP APIs with pre-stream `400` fallback, headless `Auto` policy immune to untrusted context, `consent_token` effort binding, zero-knob auto-resetting UI; `111.52 kB` gzip JS) |
 | **#13d** | `v0.3.9` | B | `0aadbb5` | Google Health API (`health.googleapis.com` steps/sleep/RHR/workouts), interactive Google Photos Picker (`photospicker.mediaitems.readonly`, loopback-only routes, `<=200` items, zero `baseUrl` storage), Google Takeout `.json` sidecars (`<=256 KiB`), host-pinned `GOOGLE_API_HOSTS`, all `UntrustedExternal` (`111.55 kB` gzip JS) |
 | **#11b** | `v0.3.9` | B | `cce1831` | Live Audio Feedback (5-bar RMS meter + single-flight streaming STT preview, `#11a` notes folded), loopback `LocalHttpTtsEngine` (`POST /api/v1/audio/tts`, `SentenceChunker` + markdown strip), pure-`cpal` sentence playback with `< 5ms` off-lock barge-in & dead-stream recovery (`113.76 kB` gzip JS) |
+| **#10a** | `v0.4` | A | `c56854f` | `v0.4` Prereq #1: `core-e2ee-wasm` (`wasm32-unknown-unknown`, zero custom crypto), multiplexed `RelayRpcTransport` (shared `rpc-wire.json` fixture, fail-closed teardown, hourly rooms), `WebCryptoIndexedDbKeyStore` (non-extractable AES-GCM-256), immediate `/pair#...` fragment scrubbing (`115.56 kB` gzip main JS) |
