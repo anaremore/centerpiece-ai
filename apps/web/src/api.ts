@@ -348,6 +348,23 @@ export interface ConnectorStatus {
   configured: ConfiguredConnector[];
 }
 
+/** Read-only Google scopes the user may grant one by one. */
+export type GoogleScope =
+  | "gmail_readonly"
+  | "calendar_readonly"
+  | "tasks_readonly"
+  | "contacts_readonly"
+  | "health_readonly"
+  | "photos_picker";
+
+/** A Google OAuth account as `/connectors/google/status` lists it: never a secret or token. */
+export interface GoogleAccount {
+  slug: string;
+  status: "active" | "reauth_required" | "client_only";
+  scopes: GoogleScope[];
+  has_client: boolean;
+}
+
 export interface ConnectorAdded {
   stored: boolean;
   kind: ConnectorKind;
@@ -871,6 +888,20 @@ export const api = {
       url,
       ...(replace ? { replace: true } : {}),
     }),
+  googleStatus: () => json<{ accounts: GoogleAccount[] }>("GET", "/connectors/google/status"),
+  /** Saves `client_secret.json` (if given) and returns Google's consent URL to open. */
+  startGoogle: (scopes: GoogleScope[], client_secret_json?: string, slug?: string) =>
+    json<{ authorize_url: string; slug: string; expires_at: string }>(
+      "POST",
+      "/connectors/google/oauth/start",
+      { scopes, ...(client_secret_json ? { client_secret_json } : {}), ...(slug ? { slug } : {}) },
+    ),
+  /** Revokes the grant at Google (best effort) and wipes the client and tokens. */
+  disconnectGoogle: (slug: string) =>
+    json<{ deleted: boolean; revoked: boolean }>(
+      "DELETE",
+      `/connectors/google/${encodeURIComponent(slug)}`,
+    ),
   disconnect: (kind: ConnectorKind, slug: string) =>
     json<{ deleted: boolean }>(
       "DELETE",

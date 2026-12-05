@@ -5,6 +5,7 @@ import {
   type CaldavPreset,
   type CliProfileSetting,
   type ConfiguredConnector,
+  type GoogleScope,
   type ImapPreset,
   type Discovery,
   type PrivacyPreset,
@@ -621,6 +622,7 @@ function ConnectStep({ simplefinConnected }: { simplefinConnected: boolean }) {
       <p className="text-muted">
         Everything you connect is stored encrypted on this machine and synced read-only.
       </p>
+      <GoogleCard />
       <MailCard connectors={configured.filter((c) => c.kind === "imap" || c.kind === "jmap")} reload={reload} />
       <CalendarCard connectors={configured.filter((c) => c.kind === "caldav")} reload={reload} />
       <SimplefinCard
@@ -628,6 +630,157 @@ function ConnectStep({ simplefinConnected }: { simplefinConnected: boolean }) {
       />
       <ErrorNote>{status.error}</ErrorNote>
     </>
+  );
+}
+
+const GOOGLE_SCOPES: { id: GoogleScope; label: string }[] = [
+  { id: "gmail_readonly", label: "Gmail" },
+  { id: "calendar_readonly", label: "Calendar" },
+  { id: "tasks_readonly", label: "Tasks" },
+  { id: "contacts_readonly", label: "Contacts" },
+];
+
+/** Google with the user's own Desktop OAuth client: read-only, revocable, scopes one by one. */
+function GoogleCard() {
+  const status = useResource(api.googleStatus);
+  const [clientJson, setClientJson] = useState("");
+  const [scopes, setScopes] = useState<GoogleScope[]>(["gmail_readonly", "calendar_readonly"]);
+  const [consentUrl, setConsentUrl] = useState<string>();
+  const action = useAction();
+  const account = status.data?.accounts[0];
+  const connected = account?.status === "active";
+  const reauth = account?.status === "reauth_required";
+  const reload = status.reload;
+
+  // While Google's consent page is open, look for the result now and then (at most 10 minutes).
+  useEffect(() => {
+    if (!consentUrl || connected) return;
+    const started = Date.now();
+    const timer = setInterval(() => {
+      if (Date.now() - started > 600_000) setConsentUrl(undefined);
+      else void reload();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [consentUrl, connected, reload]);
+
+  const connect = (reuseClient: boolean) =>
+    void action.run(async () => {
+      const started = await api.startGoogle(
+        reuseClient ? (account?.scopes.length ? account.scopes : scopes) : scopes,
+        reuseClient ? undefined : clientJson.trim(),
+        account?.slug,
+      );
+      setClientJson("");
+      setConsentUrl(started.authorize_url);
+      window.open(started.authorize_url, "_blank", "noopener,noreferrer");
+    });
+
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
+      <p className="font-medium">Google Account (OAuth)</p>
+      {account && (connected || reauth) ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p role="status">
+            {connected ? (
+              <>
+                <Check aria-hidden className="inline size-4" /> Connected
+              </>
+            ) : (
+              "Reconnect needed"
+            )}
+          </p>
+          <div className="flex flex-wrap items-center gap-1">
+            {reauth && (
+              <Button disabled={action.busy} onClick={() => connect(true)}>
+                Reconnect
+              </Button>
+            )}
+            {reauth && consentUrl && (
+              <a className="underline" href={consentUrl} target="_blank" rel="noopener noreferrer">
+                Open Google sign-in
+              </a>
+            )}
+            <Button
+              look="ghost"
+              disabled={action.busy}
+              onClick={() =>
+                void action.run(async () => {
+                  await api.disconnectGoogle(account.slug);
+                  setConsentUrl(undefined);
+                  await reload();
+                })
+              }
+            >
+              Disconnect
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <form
+          className="flex flex-col gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            connect(!clientJson.trim() && Boolean(account?.has_client));
+          }}
+        >
+          <p className="text-muted">
+            Use your own Google Cloud “Desktop app” OAuth client. Paste or choose its
+            client_secret.json; it stays encrypted on this machine. Access is read-only.
+          </p>
+          <input
+            type="file"
+            accept=".json,application/json"
+            aria-label="client_secret.json file"
+            onChange={(event) =>
+              void event.target.files?.[0]?.text().then((text) => setClientJson(text))
+            }
+          />
+          <textarea
+            className="min-h-16 rounded-md border border-line bg-transparent p-2 font-mono text-xs"
+            aria-label="client_secret.json contents"
+            autoComplete="off"
+            spellCheck={false}
+            value={clientJson}
+            onChange={(event) => setClientJson(event.target.value)}
+            placeholder={account?.has_client ? "Saved — paste a new file to replace it" : '{"installed": {…}}'}
+          />
+          <div role="group" aria-label="Google data to read" className="flex flex-wrap gap-3">
+            {GOOGLE_SCOPES.map((scope) => (
+              <label key={scope.id} className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={scopes.includes(scope.id)}
+                  onChange={(event) =>
+                    setScopes((current) =>
+                      event.target.checked
+                        ? [...current, scope.id]
+                        : current.filter((id) => id !== scope.id),
+                    )
+                  }
+                />
+                {scope.label}
+              </label>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="submit"
+              disabled={
+                action.busy || scopes.length === 0 || (!clientJson.trim() && !account?.has_client)
+              }
+            >
+              Connect Google
+            </Button>
+            {consentUrl && (
+              <a className="underline" href={consentUrl} target="_blank" rel="noopener noreferrer">
+                Open Google sign-in
+              </a>
+            )}
+          </div>
+        </form>
+      )}
+      <ErrorNote>{action.error ?? status.error}</ErrorNote>
+    </div>
   );
 }
 
