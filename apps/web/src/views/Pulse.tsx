@@ -480,21 +480,24 @@ function ApprovalCard({
       <pre className="overflow-x-auto rounded-lg bg-raised p-2.5 font-mono text-xs whitespace-pre-wrap break-words">
         {approval.human_diff}
       </pre>
-      <div className="flex flex-wrap gap-2">
+      {/* Reject sits apart from the approvals: last in the stack on phones, far left from `sm` up. */}
+      <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-between">
         {approval.status === "pending" ? (
           <>
-            <Button look="primary" disabled={busy || expired} onClick={onApproveAndRun}>
-              <Play aria-hidden className="size-3.5" />
-              Approve &amp; Run
-            </Button>
-            <Button disabled={busy || expired} onClick={onApprove}>
-              <Check aria-hidden className="size-3.5" />
-              Approve
-            </Button>
             <Button look="danger" disabled={busy || expired} onClick={onReject}>
               <X aria-hidden className="size-3.5" />
               Reject
             </Button>
+            <div className="flex flex-col-reverse gap-3 sm:flex-row sm:gap-2">
+              <Button disabled={busy || expired} onClick={onApprove}>
+                <Check aria-hidden className="size-3.5" />
+                Approve
+              </Button>
+              <Button look="primary" disabled={busy || expired} onClick={onApproveAndRun}>
+                <Play aria-hidden className="size-3.5" />
+                Approve &amp; Run
+              </Button>
+            </div>
           </>
         ) : (
           <Button look="primary" disabled={busy || expired} onClick={onRun}>

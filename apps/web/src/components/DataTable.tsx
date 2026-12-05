@@ -25,7 +25,7 @@ export function DataTable<Row>({
   empty: ReactNode;
 }) {
   const cellLook = (column: Column<Row>) =>
-    `px-3 py-2 first:pl-4 last:pr-4 ${column.grow ? "w-full min-w-24" : "whitespace-nowrap"} ${column.secondary ? "max-md:hidden" : ""}`;
+    `px-3 py-3 md:py-2 first:pl-4 last:pr-4 ${column.grow ? "w-full min-w-24" : "whitespace-nowrap"} ${column.secondary ? "max-md:hidden" : ""}`;
   return (
     <div className="overflow-x-auto rounded-xl border border-line bg-panel">
       <table aria-label={label} className="w-full border-collapse text-left">
