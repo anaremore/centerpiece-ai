@@ -5,22 +5,27 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.5` Structured Domain Responses)
+## Active Now (`v0.5` Structured Domain Responses & Zero-Config Polish)
 
-### Issue #17a — Deterministic Structured Domain Cards (`card.v1`), `MIGRATION_V8`, Retrieval Fix & 7B Prompt Grounding (`crates/core-types`, `crates/core-store`, `crates/core-connectors`, `crates/core-router`, `crates/core-api`, `crates/core-audio`)
-- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
+### Issue #17b — `apps/web` Structured Domain Cards in `Chat` & `QuickChat` + TTS Pipe-Table Guard (`apps/web`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
 - **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
 - **Scope:**
-  - `core-types::cards`: `HydratedCard`, `ResponseCard` (`Finance`, `Email`, `Calendar`, `Tasks`, `Health`), `DomainSyncState` (`NotConnected`, `ReauthRequired`, `PendingFirstSync`, `Synced`, `LocalOnlyStore`), redacted `Debug`, `MAX_TURN_CARDS = 3`.
-  - `MIGRATION_V8` (`chat_messages.cards_enc` encrypted with row-bound AAD), `RawCaptureFilter::newest_first` (`ORDER BY captured_at DESC`, `unconsolidated_only: false`), domain-scoped salient filtering (fixing Email/Calendar/Tasks blind spots), and structured `metadata_json` on `GoogleCalendarPoller`.
-  - `core-api/src/cards.rs` 5-domain deterministic hydrator + `event: cards` SSE after `event: start`, `TaintedContext` merge before `CloudCleared<T>`, `ConsentStore` card binding (zero cards emitted before consent), empty-prose persistence guard, 7B Zone-3 `<verified_cards>` grounding + conditional tool guardrail, and GFM pipe-table stripping in `strip_markdown_for_speech`.
+  - `apps/web/src/api.ts`: typed `card.v1` `HydratedCard` / `ResponseCard` contract & `event: cards` SSE parsing.
+  - `apps/web/src/components/cards.tsx`: presentational micro-primitives (`<CardShell>`, `<StatStrip>`, `<CompactTable>`, `<ItemFeed>`, `<EmptySyncState>`), folding all 7 Carbon prior-art upgrades (Tailwind v4 `@container` `<StatStrip>`, Actual Budget right-aligned `tabular-nums` & neutral outflows & narrow 3-col QuickChat ledger, "Silence = Local" + dashed `UntrustedExternal` border, loopback-aware `<EmptySyncState>` CTAs, 10-line zero-dep SVG progress/sparkline micro-bar, Adaptive Cards `default: return null` guard). Zero `dangerouslySetInnerHTML`, zero clickable untrusted links/images, main JS strictly `< 105 kB` gzipped.
+  - `apps/web/src/views/Chat.tsx`, `apps/web/src/views/QuickChat.tsx`, `apps/web/src/speech.ts` (`SentenceChunker` GFM pipe-table drop so TTS never speaks pipe tables) + unit tests (`cards.test.ts`, `speech.test.ts`).
+
+### Issue #16b — Zero-Config Local Voice Auto-Detect & Zero-`config.toml` UI Copy (`crates/core-api`, `crates/daemon`, `apps/web/src/views/Setup.tsx`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree)
+- **Scope:**
+  - Auto-detect loopback STT (`speaches`/`faster-whisper-server` on `:8000`, `whisper.cpp` on `:8080`/`:8178`) and TTS (`Kokoro-FastAPI` on `:8880`, `speaches` on `:8000`) at daemon startup and `/api/v1/setup/discover` when unconfigured (matching Ollama's zero-config pattern).
+  - Replace all `"Add [daemon.audio] to config.toml"` and similar user-facing `config.toml`-edit error strings with plain-English guidance pointing to Setup → Models & Voice.
 
 ---
 
 ## Up Next
 
-- **Issue #17b (Tier B — `apps/web` Structured Domain Cards in `Chat` & `QuickChat` + TTS Pipe-Table Guard):** Presentational micro-primitives (`<CardShell>`, `<StatStrip>`, `<CompactTable>`, `<ItemFeed>`, `<EmptySyncState>`), `event: cards` rendering in `Chat` & `QuickChat`, `SentenceChunker` pipe-table strip (`~3.5 KiB` gzip, stays well under `120 KiB`), ready right after `#17a` merges.
-- **Issue #16b (Tier B — Zero-Config Voice Auto-Detect & Zero-`config.toml` UI Polish):** Auto-detect loopback STT/TTS servers (`speaches`, `whisper.cpp`, `Kokoro-FastAPI`) at daemon startup and remove any "edit `config.toml`" copy from UI error banners.
 - **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
 
 ---
@@ -79,3 +84,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#16a** | `v0.4` | B | `3a228ad` | Live-rebindable QuickChat global shortcut (`desktop-agent.json`, register-before-unregister rollback, startup conflict badge, inline `ShortcutRecorder`, tray label update) + `apps/web` lazy route splitting dropping main JS from `118.52 kB` → **`94.36 kB` gzip** (`39/39` desktop + `168/168` web tests) |
 | **#15c** | `v0.4` | A | `907b794` | Native iOS Swift & Android Kotlin Capacitor plugin shims (iOS Keychain `AfterFirstUnlockThisDeviceOnly` / `kCFBooleanFalse`, Android Keystore AES-256-GCM + AAD, `BiometricPrompt`/`LAContext`, QR-only scanners, HealthKit/Health Connect, default-deny `NotificationIngestService`, `backup_rules.xml` & `data_extraction_rules.xml`) + `bootstrap.ts` with wipe-race & health-forget protection (`53/53` bridge + `82/82` mobile tests) |
 | **#16c** | `v0.4` | B | `ee1ba14` | Persistent encrypted mobile outbox (`PersistentOutboxStorage`), durable AES-GCM-256 encrypted health watermarks & `forgetUntilMs` cutoff (`EncryptedHealthStateStore`, distinct AAD `mobile-state/v1:health`), native Keychain/Keystore `mobile_outbox_key.v1` wrapping key & cryptographic erasure on `unpair()` (`66/66` bridge + `103/103` mobile tests) |
+| **#17a** | `v0.5` | A | `ad9680b` | Deterministic structured domain cards (`card.v1`: Finance, Email, Calendar, Tasks, Health), `MIGRATION_V8` encrypted `chat_messages.cards_enc`, `newest_first` retrieval + domain-scoped salient fix, `TaintedContext` + `ConsentStore` card binding, cancelled Google Calendar tombstones, Zone-3 `<verified_cards>` 7B prompt grounding & TTS GFM pipe-table strip (`887/887` workspace tests + clippy green) |
