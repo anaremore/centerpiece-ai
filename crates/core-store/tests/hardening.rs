@@ -480,6 +480,9 @@ async fn forget_since_removes_everything_recent_in_one_go_and_leaves_no_index_gh
         .expect("backdate");
     }
     seed(&store, now - Duration::minutes(5), "panic").await;
+    // Dated yesterday but delivered just now (a phone back online): its capture, memory, metric
+    // and transaction go too. Its chat thread and message are dated, not delivered, and stay.
+    seed(&store, now - Duration::days(1), "late").await;
     // A message sent just now in an old thread goes; the old thread and its old message stay.
     let recent_in_old = Uuid::new_v4();
     store
@@ -529,14 +532,14 @@ async fn forget_since_removes_everything_recent_in_one_go_and_leaves_no_index_gh
         .forget_since(now - Duration::minutes(15))
         .await
         .expect("forget");
-    assert_eq!(counts.raw_captures, 1);
-    assert_eq!(counts.memories, 1);
-    assert_eq!(counts.health_metrics, 2);
-    assert_eq!(counts.ledger_transactions, 1);
+    assert_eq!(counts.raw_captures, 2);
+    assert_eq!(counts.memories, 2);
+    assert_eq!(counts.health_metrics, 3);
+    assert_eq!(counts.ledger_transactions, 2);
     assert_eq!(counts.chat_threads, 1);
     assert_eq!(counts.chat_messages, 2);
     assert_eq!(counts.profile_proposals, 1);
-    assert_eq!(counts.total(), 9);
+    assert_eq!(counts.total(), 13);
 
     // What is left is exactly the old records.
     let memories = store
