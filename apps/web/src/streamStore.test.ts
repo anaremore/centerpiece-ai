@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { createStreamStore, type FrameScheduler, REASONING_TAIL_CHARS } from "./streamStore.ts";
+
+/** A frame clock the test advances by hand. */
+function manualFrames() {
+  const pending = new Map<number, () => void>();
+  let next = 1;
+  const frames: FrameScheduler = {
+    request(callback) {
+      const handle = next++;
+      pending.set(handle, callback);
+      return handle;
+    },
+    cancel(handle) {
+      pending.delete(handle);
+    },
+  };
+  return {
+    frames,
+    get pending() {
+      return pending.size;
+    },
+    tick() {
+      const due = [...pending.values()];
+      pending.clear();
+      for (const callback of due) callback();
+    },
+  };
+}
+
+function setup() {
+  const clock = manualFrames();
+  const store = createStreamStore(clock.frames);
+  let notified = 0;
+  store.subscribe(() => notified++);
+  return { clock, store, notified: () => notified };
+}
+
+describe("streamStore", () => {
+  it("coalesces 50 deltas in one frame into a single notification", () => {
+    const { clock, store, notified } = setup();
+    for (let i = 0; i < 50; i++) store.appendAnswer(`t${i} `);
+    assert.equal(notified(), 0, "nothing is committed before the frame");
+    assert.equal(store.getSnapshot().answer, "");
+    assert.equal(clock.pending, 1, "only one frame is requested");
+    clock.tick();
+    assert.equal(notified(), 1);
+    assert.equal(store.getSnapshot().answer.split(" ").filter(Boolean).length, 50);
+    clock.tick();
+    assert.equal(notified(), 1, "an idle frame notifies nobody");
+  });
+
+  it("keeps the snapshot referentially stable between commits", () => {
+    const { clock, store } = setup();
+    store.appendAnswer("a");
+    clock.tick();
+    const first = store.getSnapshot();
+    assert.equal(store.getSnapshot(), first);
+    store.appendAnswer("b");
+    assert.equal(store.getSnapshot(), first, "pending text does not change the snapshot");
+    clock.tick();
+    const second = store.getSnapshot();
+    assert.notEqual(second, first);
+    assert.equal(second.answer, "ab");
+    assert.equal(second.version, first.version + 1);
+  });
+
+  it("flush() commits at once and cancels the pending frame", () => {
+    const { clock, store, notified } = setup();
+    store.appendAnswer("Hello");
+    store.appendReasoning("hmm");
+    assert.equal(clock.pending, 1);
+    store.flush();
+    assert.equal(clock.pending, 0);
+    assert.equal(notified(), 1);
+    assert.deepEqual(
+      { answer: store.getSnapshot().answer, reasoning: store.getSnapshot().reasoning },
+      { answer: "Hello", reasoning: "hmm" },
+    );
+    store.flush();
+    assert.equal(notified(), 1, "flushing with nothing pending notifies nobody");
+  });
+
+  it("keeps only the last 4,000 characters of reasoning", () => {
+    const { store } = setup();
+    store.appendReasoning("x".repeat(REASONING_TAIL_CHARS));
+    store.appendReasoning("END");
+    store.flush();
+    const { reasoning } = store.getSnapshot();
+    assert.equal(REASONING_TAIL_CHARS, 4000);
+    assert.equal(reasoning.length, 4000);
+    assert.ok(reasoning.endsWith("END"));
+  });
+
+  it("reset() cancels a pending frame and empties the store", () => {
+    const { clock, store, notified } = setup();
+    store.appendAnswer("old");
+    store.flush();
+    store.appendAnswer(" stale");
+    assert.equal(clock.pending, 1);
+    store.reset();
+    assert.equal(clock.pending, 0, "the stale frame is cancelled");
+    assert.equal(store.getSnapshot().answer, "");
+    assert.equal(notified(), 2);
+    clock.tick();
+    assert.equal(store.getSnapshot().answer, "", "stale text never resurfaces");
+    store.appendAnswer("new");
+    clock.tick();
+    assert.equal(store.getSnapshot().answer, "new");
+  });
+
+  it("stops notifying after unsubscribe", () => {
+    const clock = manualFrames();
+    const store = createStreamStore(clock.frames);
+    let calls = 0;
+    const off = store.subscribe(() => calls++);
+    store.appendAnswer("a");
+    clock.tick();
+    off();
+    store.appendAnswer("b");
+    clock.tick();
+    assert.equal(calls, 1);
+  });
+});
