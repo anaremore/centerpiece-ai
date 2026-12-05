@@ -49,6 +49,9 @@ pub struct DiscoveryTargets {
     /// Loopback ports of OpenAI-compatible speech servers (`speaches`, `whisper-server`,
     /// `Kokoro-FastAPI`, …).
     pub audio_ports: Vec<u16>,
+    /// Loopback speech servers that are fingerprinted and, when nothing else is set, used
+    /// ([`detect_voice`]).
+    pub voice: VoiceCandidates,
     /// `None`: profile folders are not looked for.
     pub home_dir: Option<PathBuf>,
     pub probe_clis: bool,
@@ -62,6 +65,7 @@ impl Default for DiscoveryTargets {
             lm_studio_url: "http://127.0.0.1:1234".to_owned(),
             llama_server_url: "http://127.0.0.1:8080".to_owned(),
             audio_ports: vec![8000, 8080, 8880, 5000],
+            voice: VoiceCandidates::standard(),
             home_dir: home_dir(),
             probe_clis: true,
             probe_hardware: true,
@@ -78,6 +82,7 @@ impl DiscoveryTargets {
             lm_studio_url: "http://127.0.0.1:9".to_owned(),
             llama_server_url: "http://127.0.0.1:9".to_owned(),
             audio_ports: Vec::new(),
+            voice: VoiceCandidates::default(),
             home_dir: None,
             probe_clis: false,
             probe_hardware: false,
@@ -102,6 +107,12 @@ pub struct Discovery {
     pub cli_profiles: Vec<CliProfile>,
     pub hardware: Hardware,
     pub recommendation: Recommendation,
+    /// The speech-to-text and text-to-speech servers in use, and where each came from. `discover`
+    /// alone reports what it detected; the route reports what the daemon actually uses.
+    pub voice: VoiceStatus,
+    /// What the voice fingerprinting found, for the route to adopt.
+    #[serde(skip)]
+    pub detected_voice: DetectedVoice,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,7 +182,10 @@ pub struct Recommendation {
 }
 
 pub async fn discovery(State(state): State<AppState>) -> Json<Discovery> {
-    Json(discover(&state.setup.targets).await)
+    let mut found = discover(&state.setup.targets).await;
+    // A server started after the daemon is taken into use here, unless something else is set.
+    found.voice = crate::setup::adopt_detected_voice(&state, &found.detected_voice).status();
+    Json(found)
 }
 
 pub async fn discover(targets: &DiscoveryTargets) -> Discovery {
@@ -231,8 +245,9 @@ pub async fn discover(targets: &DiscoveryTargets) -> Discovery {
             None => Vec::new(),
         }
     };
-    let (local_servers, mut audio_servers, clis, hardware, cli_profiles) =
-        tokio::join!(servers, audio, clis, hardware, profiles);
+    let voice = detect_voice_with(client.as_ref(), &targets.voice);
+    let (local_servers, mut audio_servers, clis, hardware, cli_profiles, detected_voice) =
+        tokio::join!(servers, audio, clis, hardware, profiles, voice);
     // `llama-server` and some speech servers share port 8080. One that lists chat models is an LLM
     // server, not speech-to-text.
     for audio in &mut audio_servers {
@@ -251,6 +266,8 @@ pub async fn discover(targets: &DiscoveryTargets) -> Discovery {
         cli_profiles,
         hardware,
         recommendation,
+        voice: ActiveVoice::detected(&detected_voice).status(),
+        detected_voice,
     }
 }
 
@@ -318,6 +335,400 @@ async fn audio_server(client: Option<&reqwest::Client>, port: u16) -> AudioServe
         openai_compatible: answered.unwrap_or(false),
         role_hint: if port == 8880 { "tts" } else { "stt" },
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local voice auto-detection (Issue #16b, ADR-014 layer 3)
+// ---------------------------------------------------------------------------------------------
+
+/// Deadline of the whole voice detection. Every probe runs at once, each with
+/// [`HTTP_PROBE_TIMEOUT`], so nothing running costs the start well under this.
+pub const VOICE_DETECT_TIMEOUT: Duration = Duration::from_millis(600);
+/// A probe answer longer than this is not a speech server's model list, health or voice list.
+const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
+/// Model ids looked at per server, at most.
+const MAX_PROBE_MODELS: usize = 256;
+
+/// A loopback server that may be an OpenAI-compatible speech server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceCandidate {
+    /// Base URL without `/v1`. Only `http` on loopback is ever probed.
+    pub base_url: String,
+    /// What usually listens there, for the log and the web app: `speaches`, `whisper.cpp`, ….
+    pub server: &'static str,
+}
+
+impl VoiceCandidate {
+    #[must_use]
+    pub fn new(base_url: impl Into<String>, server: &'static str) -> Self {
+        Self {
+            base_url: base_url.into(),
+            server,
+        }
+    }
+}
+
+/// Where speech servers are looked for, best first. Injectable so tests use mock servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VoiceCandidates {
+    pub stt: Vec<VoiceCandidate>,
+    pub tts: Vec<VoiceCandidate>,
+}
+
+impl VoiceCandidates {
+    /// The default ports of `speaches`, `whisper.cpp`'s server and `Kokoro-FastAPI`.
+    #[must_use]
+    pub fn standard() -> Self {
+        Self {
+            stt: vec![
+                VoiceCandidate::new("http://127.0.0.1:8000", "speaches"),
+                VoiceCandidate::new("http://127.0.0.1:8080", "whisper.cpp"),
+                VoiceCandidate::new("http://127.0.0.1:8178", "whisper.cpp"),
+            ],
+            tts: vec![
+                VoiceCandidate::new("http://127.0.0.1:8880", "Kokoro-FastAPI"),
+                VoiceCandidate::new("http://127.0.0.1:8000", "speaches"),
+            ],
+        }
+    }
+}
+
+/// A speech server that answered like one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DetectedVoiceServer {
+    pub base_url: String,
+    pub server: &'static str,
+}
+
+/// The best speech-to-text and text-to-speech servers found, if any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetectedVoice {
+    pub stt: Option<DetectedVoiceServer>,
+    pub tts: Option<DetectedVoiceServer>,
+}
+
+/// Where a speech endpoint in use came from (ADR-014).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceSource {
+    /// `[daemon.audio]` in `config.toml`.
+    Config,
+    /// Saved in the web app.
+    Settings,
+    /// Found running on this machine, nothing else being set.
+    AutoDetected,
+    #[default]
+    None,
+}
+
+/// A speech endpoint in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceEndpoint {
+    pub base_url: String,
+    pub source: VoiceSource,
+    /// What it was fingerprinted as, when it was auto-detected.
+    pub server: Option<&'static str>,
+}
+
+/// The speech endpoints the daemon uses. Kept by the setup routes and reported by discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveVoice {
+    pub stt: Option<VoiceEndpoint>,
+    pub tts: Option<VoiceEndpoint>,
+    /// The user turned speech-to-text off in the web app while it was on: it is not adopted
+    /// again until the next start.
+    pub stt_turned_off: bool,
+    /// The same for text-to-speech.
+    pub tts_turned_off: bool,
+}
+
+impl ActiveVoice {
+    /// What detection alone would use.
+    #[must_use]
+    pub fn detected(detected: &DetectedVoice) -> Self {
+        let endpoint = |found: &Option<DetectedVoiceServer>| {
+            found.as_ref().map(|found| VoiceEndpoint {
+                base_url: found.base_url.clone(),
+                source: VoiceSource::AutoDetected,
+                server: Some(found.server),
+            })
+        };
+        Self {
+            stt: endpoint(&detected.stt),
+            tts: endpoint(&detected.tts),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn status(&self) -> VoiceStatus {
+        let parts = |endpoint: &Option<VoiceEndpoint>| match endpoint {
+            Some(endpoint) => (
+                true,
+                Some(endpoint.base_url.clone()),
+                endpoint.source,
+                endpoint.server,
+            ),
+            None => (false, None, VoiceSource::None, None),
+        };
+        let (stt_available, stt_endpoint, stt_source, stt_server) = parts(&self.stt);
+        let (tts_available, tts_endpoint, tts_source, tts_server) = parts(&self.tts);
+        VoiceStatus {
+            stt_available,
+            stt_endpoint,
+            stt_source,
+            stt_server,
+            tts_available,
+            tts_endpoint,
+            tts_source,
+            tts_server,
+        }
+    }
+}
+
+/// `discovery.voice`: the speech servers in use. Never contains a secret: only loopback URLs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct VoiceStatus {
+    pub stt_available: bool,
+    pub stt_endpoint: Option<String>,
+    pub stt_source: VoiceSource,
+    pub stt_server: Option<&'static str>,
+    pub tts_available: bool,
+    pub tts_endpoint: Option<String>,
+    pub tts_source: VoiceSource,
+    pub tts_server: Option<&'static str>,
+}
+
+/// Fingerprints the candidates, all at once, and picks the first of each list that answers like a
+/// speech server. Bounded by [`VOICE_DETECT_TIMEOUT`]; finding nothing is no error.
+pub async fn detect_voice(candidates: &VoiceCandidates) -> DetectedVoice {
+    detect_voice_with(probe_client().as_ref(), candidates).await
+}
+
+async fn detect_voice_with(
+    client: Option<&reqwest::Client>,
+    candidates: &VoiceCandidates,
+) -> DetectedVoice {
+    let Some(client) = client else {
+        return DetectedVoice::default();
+    };
+    let mut urls: Vec<&str> = Vec::new();
+    for candidate in candidates.stt.iter().chain(&candidates.tts) {
+        if is_loopback_http(&candidate.base_url) && !urls.contains(&candidate.base_url.as_str()) {
+            urls.push(&candidate.base_url);
+        }
+    }
+    if urls.is_empty() {
+        return DetectedVoice::default();
+    }
+    let probes = futures_util::future::join_all(urls.iter().map(|url| fingerprint(client, url)));
+    let Ok(prints) = tokio::time::timeout(VOICE_DETECT_TIMEOUT, probes).await else {
+        return DetectedVoice::default();
+    };
+    let pick = |list: &[VoiceCandidate], role: VoiceRole| {
+        list.iter().find_map(|candidate| {
+            let index = urls.iter().position(|url| *url == candidate.base_url)?;
+            prints[index].serves(role).then(|| DetectedVoiceServer {
+                base_url: candidate.base_url.clone(),
+                server: candidate.server,
+            })
+        })
+    };
+    DetectedVoice {
+        stt: pick(&candidates.stt, VoiceRole::Stt),
+        tts: pick(&candidates.tts, VoiceRole::Tts),
+    }
+}
+
+/// `http` on `127.0.0.1`, `::1` or `localhost`, without a path, query or credentials.
+fn is_loopback_http(base_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(base_url) else {
+        return false;
+    };
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    url.scheme() == "http"
+        && loopback
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.path(), "" | "/")
+        && url.query().is_none()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceRole {
+    Stt,
+    Tts,
+}
+
+/// What a server answered on the paths that tell speech servers apart. A plain `200 OK` page is
+/// none of these, so it never counts.
+#[derive(Debug, Default)]
+struct Fingerprint {
+    /// `/health` said `ok` or `healthy`, as text or JSON.
+    health_ok: bool,
+    /// `/v1/models` listed these ids as JSON `{"data":[{"id":…}]}`.
+    models: Option<Vec<String>>,
+    /// `/v1/audio/voices` answered JSON `{"voices":[…]}` (`Kokoro-FastAPI`).
+    voices: bool,
+    /// `/props` answered like `llama-server`, which shares port 8080 with `whisper.cpp`.
+    llm_props: bool,
+}
+
+impl Fingerprint {
+    fn serves(&self, role: VoiceRole) -> bool {
+        if self.llm_props {
+            return false;
+        }
+        let ids = self.models.as_deref().unwrap_or_default();
+        let stt = ids.iter().any(|id| is_stt_model(id));
+        let tts = ids.iter().any(|id| is_tts_model(id));
+        // A model list without a single speech model is an LLM server's (vLLM on 8000, …).
+        if !ids.is_empty() && !stt && !tts {
+            return false;
+        }
+        match role {
+            VoiceRole::Stt => stt || (ids.is_empty() && !self.voices && self.health_ok),
+            VoiceRole::Tts => tts || self.voices || (ids.is_empty() && self.health_ok),
+        }
+    }
+}
+
+fn is_stt_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    [
+        "whisper",
+        "parakeet",
+        "canary",
+        "moonshine",
+        "sensevoice",
+        "transcribe",
+        "stt",
+        "asr",
+    ]
+    .iter()
+    .any(|marker| id.contains(marker))
+}
+
+fn is_tts_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    ["tts", "kokoro", "piper", "orpheus", "melo", "kitten"]
+        .iter()
+        .any(|marker| id.contains(marker))
+}
+
+async fn fingerprint(client: &reqwest::Client, base_url: &str) -> Fingerprint {
+    let base = base_url.trim_end_matches('/');
+    let (health, models, voices, props) = tokio::join!(
+        probe_get(client, format!("{base}/health")),
+        probe_get(client, format!("{base}/v1/models")),
+        probe_get(client, format!("{base}/v1/audio/voices")),
+        probe_get(client, format!("{base}/props")),
+    );
+    Fingerprint {
+        health_ok: health.is_some_and(|answer| answer.is_health_ok()),
+        models: models.and_then(|answer| answer.model_ids()),
+        voices: voices.is_some_and(|answer| {
+            answer
+                .json()
+                .is_some_and(|json| json.get("voices").is_some_and(serde_json::Value::is_array))
+        }),
+        llm_props: props.is_some_and(|answer| {
+            answer.json().is_some_and(|json| {
+                [
+                    "default_generation_settings",
+                    "chat_template",
+                    "total_slots",
+                ]
+                .iter()
+                .any(|key| json.get(key).is_some())
+            })
+        }),
+    }
+}
+
+struct ProbeAnswer {
+    /// `application/json`, `text/plain` or none.
+    json: bool,
+    body: Vec<u8>,
+}
+
+impl ProbeAnswer {
+    fn json(&self) -> Option<serde_json::Value> {
+        if !self.json {
+            return None;
+        }
+        serde_json::from_slice::<serde_json::Value>(&self.body)
+            .ok()
+            .filter(serde_json::Value::is_object)
+    }
+
+    fn is_health_ok(&self) -> bool {
+        let ok = |text: &str| {
+            let text = text.trim().trim_matches('"');
+            text.eq_ignore_ascii_case("ok") || text.eq_ignore_ascii_case("healthy")
+        };
+        if self.json {
+            return match serde_json::from_slice::<serde_json::Value>(&self.body) {
+                Ok(serde_json::Value::String(text)) => ok(&text),
+                Ok(serde_json::Value::Object(object)) => object
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(ok),
+                _ => false,
+            };
+        }
+        std::str::from_utf8(&self.body).is_ok_and(ok)
+    }
+
+    fn model_ids(&self) -> Option<Vec<String>> {
+        let json = self.json()?;
+        let data = json.get("data")?.as_array()?;
+        Some(
+            data.iter()
+                .filter_map(|model| model.get("id")?.as_str())
+                .take(MAX_PROBE_MODELS)
+                .map(|id| printable(id, 128))
+                .collect(),
+        )
+    }
+}
+
+/// A `GET` that only counts a `200` with a JSON or plain-text body of a sane size. HTML pages,
+/// redirects and errors are no answer.
+async fn probe_get(client: &reqwest::Client, url: String) -> Option<ProbeAnswer> {
+    let mut response = client.get(url).send().await.ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .map(|value| value.to_str().unwrap_or("?").to_ascii_lowercase());
+    let json = match content_type.as_deref() {
+        None => false,
+        Some(kind) if kind.starts_with("application/json") => true,
+        Some(kind) if kind.starts_with("text/plain") => false,
+        Some(_) => return None,
+    };
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_PROBE_BODY_BYTES as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_PROBE_BODY_BYTES {
+            return None;
+        }
+    }
+    Some(ProbeAnswer { json, body })
 }
 
 const PROVIDERS: [SubscriptionCliProvider; 3] = [

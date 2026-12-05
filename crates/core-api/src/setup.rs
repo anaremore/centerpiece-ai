@@ -36,7 +36,7 @@ use crate::{
     audio::{AudioMemoService, TtsService},
     auth::Actor,
     connectors::{ConfiguredConnector, ConnectorTester, LiveConnectorTester},
-    discovery::DiscoveryTargets,
+    discovery::{ActiveVoice, DetectedVoice, DiscoveryTargets, VoiceEndpoint, VoiceSource},
     error::{ApiError, ApiJson},
     records::{audit_event, save_policy},
     simplefin_claim::{HttpsSimplefinClaimer, SimplefinClaimer},
@@ -194,6 +194,8 @@ pub struct SetupOptions {
     pub pinned_policy: Option<PrivacyPolicy>,
     pub targets: DiscoveryTargets,
     pub audio_factory: Option<AudioFactory>,
+    /// The speech endpoints the daemon started with, and where each came from (Issue #16b).
+    pub voice: ActiveVoice,
     pub simplefin: Arc<dyn SimplefinClaimer>,
     /// Source slugs `config.toml` already uses; no vault connector may take one.
     pub taken_slugs: BTreeSet<String>,
@@ -210,6 +212,7 @@ impl Default for SetupOptions {
             pinned_policy: None,
             targets: DiscoveryTargets::default(),
             audio_factory: None,
+            voice: ActiveVoice::default(),
             simplefin: Arc::new(HttpsSimplefinClaimer),
             taken_slugs: BTreeSet::new(),
             config_connectors: Vec::new(),
@@ -223,6 +226,7 @@ pub(crate) struct SetupContext {
     pub pinned_policy: Option<PrivacyPolicy>,
     pub targets: DiscoveryTargets,
     pub audio_factory: Option<AudioFactory>,
+    pub(crate) voice: StdMutex<ActiveVoice>,
     pub simplefin: Arc<dyn SimplefinClaimer>,
     pub taken_slugs: BTreeSet<String>,
     pub config_connectors: Vec<ConfiguredConnector>,
@@ -237,6 +241,7 @@ impl From<SetupOptions> for SetupContext {
             pinned_policy: options.pinned_policy.filter(|_| options.managed.privacy),
             targets: options.targets,
             audio_factory: options.audio_factory,
+            voice: StdMutex::new(options.voice),
             simplefin: options.simplefin,
             taken_slugs: options.taken_slugs,
             config_connectors: options.config_connectors,
@@ -440,6 +445,73 @@ fn merged(
     Ok(next)
 }
 
+fn lock_voice(state: &AppState) -> std::sync::MutexGuard<'_, ActiveVoice> {
+    state
+        .setup
+        .voice
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Records a speech endpoint saved in the web app. Turning off one that was on keeps
+/// discovery from taking it back into use until the next start.
+fn record_choice(slot: &mut Option<VoiceEndpoint>, turned_off: &mut bool, url: Option<&str>) {
+    match url {
+        Some(url) => {
+            *slot = Some(VoiceEndpoint {
+                base_url: url.to_owned(),
+                source: VoiceSource::Settings,
+                server: None,
+            });
+            *turned_off = false;
+        }
+        None => {
+            *turned_off |= slot.is_some();
+            *slot = None;
+        }
+    }
+}
+
+/// Takes detected speech servers into use where nothing is in use and the user has not turned it
+/// off (ADR-014 layer 3: only ever under `config.toml` and the saved settings). Returns what is in
+/// use afterwards.
+pub(crate) fn adopt_detected_voice(state: &AppState, detected: &DetectedVoice) -> ActiveVoice {
+    let mut voice = lock_voice(state);
+    if voice.stt.is_none() && !voice.stt_turned_off && state.audio_service().is_none() {
+        if let (Some(found), Some(factory)) = (&detected.stt, &state.setup.audio_factory) {
+            match factory(&found.base_url) {
+                Ok(service) => {
+                    state.set_audio_service(Some(service));
+                    info!(
+                        endpoint = %found.base_url,
+                        server = found.server,
+                        "auto-detected a local speech-to-text server; voice memos use it"
+                    );
+                    voice.stt = ActiveVoice::detected(detected).stt;
+                }
+                Err(err) => warn!(%err, "an auto-detected speech-to-text server is not usable"),
+            }
+        }
+    }
+    if voice.tts.is_none() && !voice.tts_turned_off && state.tts_service().is_none() {
+        if let Some(found) = &detected.tts {
+            match LocalHttpTtsEngine::new(&LocalHttpTtsConfig::new(found.base_url.as_str())) {
+                Ok(engine) => {
+                    state.set_tts_service(Some(TtsService::new(engine)));
+                    info!(
+                        endpoint = %found.base_url,
+                        server = found.server,
+                        "auto-detected a local text-to-speech server; spoken replies use it"
+                    );
+                    voice.tts = ActiveVoice::detected(detected).tts;
+                }
+                Err(err) => warn!(%err, "an auto-detected text-to-speech server is not usable"),
+            }
+        }
+    }
+    voice.clone()
+}
+
 /// Everything prepared before anything is saved, so that applying can no longer fail.
 struct Prepared {
     local: Option<LocalProviderConfig>,
@@ -581,11 +653,25 @@ async fn save(
                 .await
                 .map_err(ApiError::internal)?;
         }
-        if let Some(audio) = prepared.audio {
-            state.set_audio_service(audio);
-        }
-        if let Some(tts) = prepared.tts {
-            state.set_tts_service(tts);
+        {
+            let mut guard = lock_voice(&state);
+            let voice = &mut *guard;
+            if let Some(audio) = prepared.audio {
+                record_choice(
+                    &mut voice.stt,
+                    &mut voice.stt_turned_off,
+                    next.audio_stt_base_url.as_deref(),
+                );
+                state.set_audio_service(audio);
+            }
+            if let Some(tts) = prepared.tts {
+                record_choice(
+                    &mut voice.tts,
+                    &mut voice.tts_turned_off,
+                    next.audio_tts_base_url.as_deref(),
+                );
+                state.set_tts_service(tts);
+            }
         }
         if let Some(policy) = prepared.policy {
             state.router.update_policy(policy.clone()).await;

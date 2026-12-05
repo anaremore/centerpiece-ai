@@ -227,6 +227,7 @@ impl Daemon {
             pinned_policy: managed.privacy.then(PrivacyPolicy::default),
             targets,
             audio_factory: None,
+            voice: core_api::ActiveVoice::default(),
             simplefin: Arc::clone(&claimer) as _,
             taken_slugs: ["from-config".to_owned()].into(),
             config_connectors: vec![ConfiguredConnector {
@@ -531,6 +532,14 @@ async fn discovery_lists_only_local_models_and_recommends_one() {
     assert_eq!(found["recommendation"]["models"], json!(["qwen2.5:3b", INSTALLED]));
     assert_eq!(found["recommendation"]["installed_pick"], INSTALLED);
     assert_eq!(found["recommendation"]["installed_on"], "ollama");
+    // Nothing set and no speech server running: reported calmly, never as an error (Issue #16b).
+    assert_eq!(
+        found["voice"],
+        json!({
+            "stt_available": false, "stt_endpoint": null, "stt_source": "none", "stt_server": null,
+            "tts_available": false, "tts_endpoint": null, "tts_source": "none", "tts_server": null,
+        })
+    );
 }
 
 #[tokio::test]

@@ -20,9 +20,9 @@ use std::{
 use anyhow::{ensure, Context};
 use clap::{Args, Parser, Subcommand};
 use core_api::{
-    AccessPolicy, AppState, AudioFactory, AudioMemoService, DeviceService, DiscoveryTargets,
-    HttpsSimplefinClaimer, LiveConnectorTester, PairingConfig, RelayClient, SetupOptions,
-    TtsService,
+    AccessPolicy, AppState, AudioFactory, AudioMemoService, DetectedVoice, DeviceService,
+    DiscoveryTargets, HttpsSimplefinClaimer, LiveConnectorTester, PairingConfig, RelayClient,
+    SetupOptions, TtsService, VoiceCandidates, VoiceSource,
 };
 use core_audio::{AudioPipelineConfig, LocalHttpAsrEngine, LocalHttpTtsEngine};
 use core_connectors::{IngestSink, WebhookIngestEngine};
@@ -473,9 +473,36 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     let vault = core_api::load_vault_settings(&store)
         .await
         .context("cannot read the saved settings")?;
+    let voice_from_file = config.voice_from_file();
     if let Some(vault) = &vault {
         for skipped in config.apply_vault(vault) {
             warn!(%skipped, "a saved setting is not usable and is left out");
+        }
+    }
+    // ADR-014 layer 3 for voice (Issue #16b): a speech server already running on loopback is used
+    // for whatever neither `config.toml` nor the web app sets. Bounded, and silent when none runs.
+    let detected_voice = if config.voice_unset() {
+        core_api::detect_voice(&VoiceCandidates::standard()).await
+    } else {
+        DetectedVoice::default()
+    };
+    let (active_voice, skipped) = config.apply_detected_voice(&detected_voice, voice_from_file);
+    for skipped in skipped {
+        warn!(%skipped, "a detected speech server is not usable and is left out");
+    }
+    for (role, endpoint) in [
+        ("speech-to-text", &active_voice.stt),
+        ("text-to-speech", &active_voice.tts),
+    ] {
+        if let Some(endpoint) = endpoint
+            .as_ref()
+            .filter(|e| e.source == VoiceSource::AutoDetected)
+        {
+            info!(
+                endpoint = %endpoint.base_url,
+                server = endpoint.server.unwrap_or("unknown"),
+                "auto-detected a local {role} server"
+            );
         }
     }
 
@@ -595,6 +622,7 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         connector_tester: Arc::new(LiveConnectorTester),
         targets: DiscoveryTargets::default(),
         audio_factory: Some(audio_factory(&config, &store)),
+        voice: active_voice,
         simplefin: Arc::new(HttpsSimplefinClaimer),
     });
     // Before anything else takes a copy of the state: it replaces the heartbeat.
@@ -631,7 +659,9 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
             state.with_audio(service)
         }
         None => {
-            info!("voice memo transcription is off: [daemon.audio] is not configured");
+            info!(
+                "voice memo transcription is off: no local speech-to-text server is set or running"
+            );
             state
         }
     };
