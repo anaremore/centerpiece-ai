@@ -578,6 +578,11 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
             warn!(%slug, reason = core_api::poll_error_kind(&err), "a vault connector cannot start");
         }
     }
+    // Google Workspace pull sync of connected Google accounts (Issue #13c), one poller per granted
+    // service. The OAuth callback and `DELETE /connectors/google/:slug` start and stop them live.
+    core_api::start_google_accounts(&state)
+        .await
+        .context("cannot read the connected Google accounts")?;
 
     let background = Background::spawn(
         &state,

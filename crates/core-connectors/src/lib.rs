@@ -8,11 +8,13 @@
 //! - SimpleFIN Bridge financial poller (`simplefin`),
 //! - JMAP (`RFC 8620`/`8621`) mail poller (`mail`),
 //! - IMAP (`RFC 3501`/`9051`) read-only mail poller (`imap`), and
-//! - Google BYOC OAuth 2.0 (`S256` PKCE, singleflight refresh, revocation) (`oauth`).
+//! - Google BYOC OAuth 2.0 (`S256` PKCE, singleflight refresh, revocation) (`oauth`), and
+//! - Google Workspace pull sync: Gmail, Calendar, Tasks and Contacts (`google_workspace`).
 
 pub mod caldav;
 pub mod drop_folder;
 pub mod error;
+pub mod google_workspace;
 mod http;
 pub mod imap;
 pub mod ingest;
@@ -33,6 +35,12 @@ pub use drop_folder::{
     DEFAULT_MAX_FILES_PER_SCAN, DEFAULT_MAX_WALK_DEPTH, MAX_ERRORS_PER_FILE,
 };
 pub use error::ConnectorError;
+pub use google_workspace::{
+    google_cursor_slug, GmailApiPoller, GoogleApiContext, GoogleApiEndpoints, GoogleApiResponse,
+    GoogleApiTransport, GoogleCalendarPoller, GoogleContactsPoller, GoogleService,
+    GoogleTasksPoller, GoogleWorkspaceConfig, GoogleWorkspacePoller, GoogleWorkspaceSource,
+    HttpsGoogleApiTransport, MAX_GMAIL_INITIAL_MESSAGES, MAX_GOOGLE_BODY_BYTES,
+};
 pub use http::{DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL, MAX_POLL_ERRORS};
 pub use imap::{
     check_imap_connection, decode_rfc2047_header, ImapAuth, ImapConfig, ImapPoller, DEFAULT_IMAPS_PORT,

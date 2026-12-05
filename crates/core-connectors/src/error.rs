@@ -29,6 +29,10 @@ pub enum ConnectorError {
     Http(String),
     #[error("IMAP connector error: {0}")]
     Imap(String),
+    /// The account behind a pull connector needs to be reconnected (revoked or expired grant,
+    /// disconnected account, or a scope no longer granted). Polling stops until it is.
+    #[error("the account must be reconnected ({0})")]
+    ReauthRequired(&'static str),
     #[error("connector request timed out")]
     Timeout,
     #[error("filesystem I/O error: {0}")]

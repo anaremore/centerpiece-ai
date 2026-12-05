@@ -78,7 +78,7 @@ pub use connectors::{
     ConnectorTestError, ConnectorTester, ImapPreset, LiveConnectorTester, LiveSource,
     StoredCaldav, StoredImap, CALDAV_POLL_PERIOD, IMAP_POLL_PERIOD, SIMPLEFIN_POLL_PERIOD,
 };
-pub use google_oauth::GoogleOAuth;
+pub use google_oauth::{start_google_accounts, GoogleOAuth};
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
     HttpsSimplefinClaimer, SimplefinClaimer,
@@ -288,6 +288,19 @@ impl AppState {
         transport: Arc<dyn core_connectors::GoogleOAuthTransport>,
     ) -> Self {
         self.google = Arc::new(GoogleOAuth::new(&self.store, transport));
+        self
+    }
+
+    /// Sends Google OAuth requests through `oauth`, and the Google Workspace pollers' requests
+    /// through `api` to `endpoints`, instead of to Google. For tests.
+    #[must_use]
+    pub fn with_google_transports(
+        mut self,
+        oauth: Arc<dyn core_connectors::GoogleOAuthTransport>,
+        api: Arc<dyn core_connectors::GoogleApiTransport>,
+        endpoints: core_connectors::GoogleApiEndpoints,
+    ) -> Self {
+        self.google = Arc::new(GoogleOAuth::new(&self.store, oauth).with_api(api, endpoints));
         self
     }
 

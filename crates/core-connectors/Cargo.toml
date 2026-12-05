@@ -31,3 +31,4 @@ zeroize.workspace = true
 [dev-dependencies]
 axum.workspace = true
 tempfile = "3.13"
+tracing-subscriber.workspace = true

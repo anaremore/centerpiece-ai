@@ -15,6 +15,8 @@
 //!
 //! [`ConnectorSupervisor`] runs the pollers of vault connectors: adding, replacing or deleting
 //! one starts or stops its poller at once and updates the Zone 1 [`OsTopology`] connector domains.
+//! It also runs the Google Workspace pollers of connected Google accounts (Issue #13c), one per
+//! granted service, keyed by their namespaced cursor slug `google:<account>:<service>`.
 //!
 //! The mutating routes are for the browser on this machine only: none of them is part of the API
 //! that paired devices reach through the relay.
@@ -33,8 +35,9 @@ use axum::{
     Json,
 };
 use core_connectors::{
-    CaldavConfig, CaldavPoller, ConnectorError, ImapAuth, ImapConfig, ImapPoller, IngestSink,
-    IngestSourceConfig, IngestStats, SimplefinConfig, SimplefinPoller, DEFAULT_IMAPS_PORT,
+    CaldavConfig, CaldavPoller, ConnectorError, GoogleService, GoogleWorkspacePoller,
+    GoogleWorkspaceSource, ImapAuth, ImapConfig, ImapPoller, IngestSink, IngestSourceConfig,
+    IngestStats, SimplefinConfig, SimplefinPoller, DEFAULT_IMAPS_PORT,
 };
 use core_router::ModelRouter;
 use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult, SyncCursorStore};
@@ -57,6 +60,11 @@ use crate::{
 pub const IMAP_POLL_PERIOD: Duration = Duration::from_secs(300);
 pub const CALDAV_POLL_PERIOD: Duration = Duration::from_secs(900);
 pub const SIMPLEFIN_POLL_PERIOD: Duration = Duration::from_secs(14_400);
+/// How often the Google Workspace pollers run (Issue #13c).
+pub const GMAIL_POLL_PERIOD: Duration = Duration::from_secs(300);
+pub const GOOGLE_CALENDAR_POLL_PERIOD: Duration = Duration::from_secs(900);
+pub const GOOGLE_TASKS_POLL_PERIOD: Duration = Duration::from_secs(900);
+pub const GOOGLE_CONTACTS_POLL_PERIOD: Duration = Duration::from_secs(3_600);
 /// How long running polls may take to stop at shutdown.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a connection test may take before the request gives up.
@@ -80,6 +88,9 @@ pub enum ConnectorKind {
     Simplefin,
     /// Only from `config.toml`.
     Jmap,
+    /// A Google Workspace poller of a connected Google account (Issue #13c). Its account lives
+    /// under the Google OAuth vault keys, not under a connector key.
+    Google,
 }
 
 impl ConnectorKind {
@@ -90,6 +101,7 @@ impl ConnectorKind {
             Self::Caldav => "caldav",
             Self::Simplefin => "simplefin",
             Self::Jmap => "jmap",
+            Self::Google => "google",
         }
     }
 
@@ -97,7 +109,7 @@ impl ConnectorKind {
     #[must_use]
     pub const fn domain(self) -> DomainTag {
         match self {
-            Self::Imap | Self::Jmap => DomainTag::Email,
+            Self::Imap | Self::Jmap | Self::Google => DomainTag::Email,
             Self::Caldav => DomainTag::Calendar,
             Self::Simplefin => DomainTag::Finance,
         }
@@ -125,6 +137,7 @@ pub fn connector_vault_key(kind: ConnectorKind, slug: &str) -> String {
         ConnectorKind::Imap => format!("{IMAP_PREFIX}{slug}"),
         ConnectorKind::Caldav => format!("{CALDAV_PREFIX}{slug}"),
         ConnectorKind::Simplefin | ConnectorKind::Jmap => simplefin_vault_key(slug),
+        ConnectorKind::Google => core_connectors::oauth::google_tokens_key(slug),
     }
 }
 
@@ -329,29 +342,55 @@ fn source(slug: &str, domain: DomainTag) -> IngestSourceConfig {
     }
 }
 
-/// A vault connector, ready to poll.
+/// A vault connector (or a Google Workspace service), ready to poll.
 pub enum LiveSource {
     Imap(ImapConfig),
     Caldav(CaldavConfig),
     Simplefin(SimplefinConfig),
+    /// `key` is the namespaced cursor slug `google:<account>:<service>`.
+    Google {
+        key: String,
+        source: Box<GoogleWorkspaceSource>,
+    },
 }
 
 impl LiveSource {
+    /// One Google Workspace service of a connected account.
+    #[must_use]
+    pub fn google(source: GoogleWorkspaceSource) -> Self {
+        Self::Google {
+            key: source.config.cursor_slug(),
+            source: Box::new(source),
+        }
+    }
+
     #[must_use]
     pub fn kind(&self) -> ConnectorKind {
         match self {
             Self::Imap(_) => ConnectorKind::Imap,
             Self::Caldav(_) => ConnectorKind::Caldav,
             Self::Simplefin(_) => ConnectorKind::Simplefin,
+            Self::Google { .. } => ConnectorKind::Google,
         }
     }
 
+    /// The supervisor key: the slug, or `google:<account>:<service>`.
     #[must_use]
     pub fn slug(&self) -> &str {
         match self {
             Self::Imap(config) => &config.source.slug,
             Self::Caldav(config) => &config.source.slug,
             Self::Simplefin(config) => &config.source.slug,
+            Self::Google { key, .. } => key,
+        }
+    }
+
+    /// The domain its records are stored under (for the Zone 1 topology).
+    #[must_use]
+    pub fn domain(&self) -> DomainTag {
+        match self {
+            Self::Google { source, .. } => source.config.service.domain(),
+            other => other.kind().domain(),
         }
     }
 
@@ -360,6 +399,12 @@ impl LiveSource {
             Self::Imap(_) => IMAP_POLL_PERIOD,
             Self::Caldav(_) => CALDAV_POLL_PERIOD,
             Self::Simplefin(_) => SIMPLEFIN_POLL_PERIOD,
+            Self::Google { source, .. } => match source.config.service {
+                GoogleService::Gmail => GMAIL_POLL_PERIOD,
+                GoogleService::Calendar => GOOGLE_CALENDAR_POLL_PERIOD,
+                GoogleService::Tasks => GOOGLE_TASKS_POLL_PERIOD,
+                GoogleService::Contacts => GOOGLE_CONTACTS_POLL_PERIOD,
+            },
         }
     }
 
@@ -368,6 +413,7 @@ impl LiveSource {
             Self::Imap(config) => config.validate(),
             Self::Caldav(config) => config.validate(),
             Self::Simplefin(config) => config.validate(),
+            Self::Google { source, .. } => source.validate(),
         }
     }
 
@@ -376,8 +422,14 @@ impl LiveSource {
             Self::Imap(config) => LivePoller::Imap(ImapPoller::new(config, sink)?),
             Self::Caldav(config) => LivePoller::Caldav(CaldavPoller::new(config, sink)?),
             Self::Simplefin(config) => LivePoller::Simplefin(SimplefinPoller::new(config, sink)?),
+            Self::Google { source, .. } => LivePoller::Google(Box::new((*source).poller(sink)?)),
         })
     }
+}
+
+/// The supervisor key prefix of every Google poller of `account`.
+fn google_prefix(account: &str) -> String {
+    format!("google:{account}:")
 }
 
 /// The vault connectors to run at start, except those whose slug `config.toml` uses or that are
@@ -433,7 +485,7 @@ fn live_source(kind: ConnectorKind, slug: &str, value: &[u8]) -> Result<LiveSour
                 .map(LiveSource::Simplefin)
                 .map_err(|_| "invalid")
         }
-        ConnectorKind::Jmap => Err("not a vault kind"),
+        ConnectorKind::Jmap | ConnectorKind::Google => Err("not a vault kind"),
     }
 }
 
@@ -498,6 +550,7 @@ enum LivePoller {
     Imap(ImapPoller<SqliteStore>),
     Caldav(CaldavPoller<SqliteStore>),
     Simplefin(SimplefinPoller<SqliteStore>),
+    Google(Box<GoogleWorkspacePoller<SqliteStore>>),
 }
 
 impl LivePoller {
@@ -506,12 +559,14 @@ impl LivePoller {
             Self::Imap(poller) => poller.poll().await,
             Self::Caldav(poller) => poller.poll().await,
             Self::Simplefin(poller) => poller.poll().await,
+            Self::Google(poller) => poller.poll().await,
         }
     }
 }
 
 struct Running {
     kind: ConnectorKind,
+    domain: DomainTag,
     /// Dropping or setting it stops the poller.
     cancel: Option<watch::Sender<bool>>,
     task: Option<JoinHandle<()>>,
@@ -565,6 +620,7 @@ impl ConnectorSupervisor {
     /// the source is not valid.
     pub fn start(&self, source: LiveSource) -> Result<(), ConnectorError> {
         let kind = source.kind();
+        let domain = source.domain();
         let slug = source.slug().to_owned();
         let period = source.period();
         let mut inner = self.inner();
@@ -585,7 +641,7 @@ impl ConnectorSupervisor {
         };
         if let Some(old) = inner
             .running
-            .insert(slug.clone(), Running { kind, cancel, task })
+            .insert(slug.clone(), Running { kind, domain, cancel, task })
         {
             stop_running(old);
         }
@@ -600,6 +656,54 @@ impl ConnectorSupervisor {
         let stopped = inner.running.remove(slug).map(stop_running).is_some();
         self.refresh_topology(&inner);
         stopped
+    }
+
+    /// Runs exactly the Google pollers in `sources` for `account`: stops the account's pollers
+    /// whose service is no longer among them and starts (or restarts) the rest. Updates the
+    /// topology once. A source that fails to start is skipped with a warning (slug only).
+    pub fn set_google(&self, account: &str, sources: Vec<GoogleWorkspaceSource>) {
+        let prefix = google_prefix(account);
+        let keep: BTreeSet<String> = sources.iter().map(|s| s.config.cursor_slug()).collect();
+        {
+            let mut inner = self.inner();
+            let stale: Vec<String> = inner
+                .running
+                .keys()
+                .filter(|key| key.starts_with(&prefix) && !keep.contains(*key))
+                .cloned()
+                .collect();
+            for key in stale {
+                if let Some(running) = inner.running.remove(&key) {
+                    stop_running(running);
+                }
+            }
+            self.refresh_topology(&inner);
+        }
+        for source in sources {
+            let key = source.config.cursor_slug();
+            if let Err(err) = self.start(LiveSource::google(source)) {
+                warn!(source = %key, reason = poll_error_kind(&err), "a Google poller cannot start");
+            }
+        }
+    }
+
+    /// Stops every Google poller of `account`. Returns the keys that ran.
+    pub fn stop_google(&self, account: &str) -> Vec<String> {
+        let prefix = google_prefix(account);
+        let mut inner = self.inner();
+        let keys: Vec<String> = inner
+            .running
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in &keys {
+            if let Some(running) = inner.running.remove(key) {
+                stop_running(running);
+            }
+        }
+        self.refresh_topology(&inner);
+        keys
     }
 
     /// Slugs and kinds of the connectors that run now.
@@ -648,7 +752,7 @@ impl ConnectorSupervisor {
 
     fn refresh_topology(&self, inner: &Inner) {
         let mut domains = self.base_domains.clone();
-        domains.extend(inner.running.values().map(|running| running.kind.domain()));
+        domains.extend(inner.running.values().map(|running| running.domain));
         self.router
             .update_os_topology(|topology: &mut OsTopology| topology.connector_domains = domains);
     }
@@ -686,6 +790,12 @@ async fn poll_loop(
                 "pull connector synced with item errors"
             ),
             Ok(_) => debug!(source = %slug, "pull connector synced"),
+            // The account must be reconnected: stop quietly. The token provider already recorded
+            // one deduplicated insight; reconnecting starts the pollers again.
+            Err(ConnectorError::ReauthRequired(reason)) => {
+                info!(source = %slug, reason, "pull connector stopped until the account is reconnected");
+                return;
+            }
             // Never the error's text: it may hold remote content.
             Err(err) => {
                 warn!(source = %slug, reason = poll_error_kind(&err), "pull connector poll failed");
@@ -703,6 +813,7 @@ async fn poll_loop(
 pub fn poll_error_kind(err: &ConnectorError) -> &'static str {
     match err {
         ConnectorError::Unauthorized => "unauthorized",
+        ConnectorError::ReauthRequired(_) => "reauth_required",
         ConnectorError::Timeout => "timeout",
         ConnectorError::PayloadTooLarge { .. } | ConnectorError::FileTooLarge { .. } => {
             "payload_too_large"
@@ -1326,6 +1437,8 @@ mod tests {
             LiveSource::Imap(config) => config.public_only,
             LiveSource::Caldav(config) => config.public_only,
             LiveSource::Simplefin(config) => config.public_only,
+            // Never loaded from connector vault keys.
+            LiveSource::Google { .. } => false,
         }));
 
         let logs = String::from_utf8(logs.0.lock().expect("logs").clone()).expect("utf8");

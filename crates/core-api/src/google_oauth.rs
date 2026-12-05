@@ -11,12 +11,17 @@
 //!   webhooks: it is authorized by the single-use, unguessable `state` that an authorized
 //!   `start` created. It answers with a fixed HTML page that echoes nothing from the request.
 //! - `GET /connectors/google/status` lists accounts: slug, status and scopes, no secret.
-//! - `DELETE /connectors/google/:slug` revokes the grant at Google (best effort) and always wipes
-//!   both vault entries.
+//! - `DELETE /connectors/google/:slug` revokes the grant at Google (best effort), always wipes
+//!   both vault entries, stops the account's Google pollers and deletes their sync cursors.
+//!
+//! Issue #13c: a successful callback (and daemon start, through [`start_google_accounts`]) starts
+//! one read-only pull poller per granted service (Gmail, Calendar, Tasks, Contacts) through the
+//! [`crate::ConnectorSupervisor`], which also updates the Zone 1 `OsTopology` connector domains.
 //!
 //! Audit events (`google_oauth`) carry only `slug`, `scopes` and `outcome`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use axum::{
     extract::{rejection::JsonRejection, RawQuery, State},
@@ -30,7 +35,11 @@ use core_connectors::oauth::{
     GoogleOAuthTransport, GoogleScope, GoogleTokenProvider, GoogleTokenStatus, GoogleVaultPart,
     PendingAuthorizations, GOOGLE_CALLBACK_PATH,
 };
-use core_store::{AuditStore, SecretVaultStore, SqliteStore};
+use core_connectors::{
+    google_cursor_slug, GoogleApiEndpoints, GoogleApiTransport, GoogleService,
+    GoogleWorkspaceConfig, GoogleWorkspaceSource, HttpsGoogleApiTransport,
+};
+use core_store::{AuditStore, SecretVaultStore, SqliteStore, SyncCursorStore};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::{info, warn};
@@ -49,28 +58,91 @@ const DEFAULT_SLUG: &str = "google";
 /// Google OAuth state shared by the handlers: started authorizations (RAM only) and the provider.
 pub struct GoogleOAuth {
     pub(crate) pending: PendingAuthorizations,
-    pub(crate) provider: GoogleTokenProvider,
+    pub(crate) provider: Arc<GoogleTokenProvider>,
+    /// Where the Google Workspace pollers send their requests (Issue #13c).
+    api: Arc<dyn GoogleApiTransport>,
+    endpoints: GoogleApiEndpoints,
 }
 
 impl GoogleOAuth {
-    pub(crate) fn new(
-        store: &std::sync::Arc<SqliteStore>,
-        transport: std::sync::Arc<dyn GoogleOAuthTransport>,
-    ) -> Self {
+    pub(crate) fn new(store: &Arc<SqliteStore>, transport: Arc<dyn GoogleOAuthTransport>) -> Self {
         Self {
             pending: PendingAuthorizations::default(),
-            provider: GoogleTokenProvider::new(
-                std::sync::Arc::clone(store) as _,
-                std::sync::Arc::clone(store) as _,
+            provider: Arc::new(GoogleTokenProvider::new(
+                Arc::clone(store) as _,
+                Arc::clone(store) as _,
                 transport,
-            ),
+            )),
+            api: Arc::new(HttpsGoogleApiTransport::default()),
+            endpoints: GoogleApiEndpoints::default(),
         }
+    }
+
+    /// The same, with the pollers' requests sent through `api` to `endpoints`. For tests.
+    pub(crate) fn with_api(mut self, api: Arc<dyn GoogleApiTransport>, endpoints: GoogleApiEndpoints) -> Self {
+        self.api = api;
+        self.endpoints = endpoints;
+        self
     }
 
     /// Access tokens for the Google pull connectors, refreshed with one request per account.
     pub fn provider(&self) -> &GoogleTokenProvider {
         &self.provider
     }
+
+    /// One poller source per service in `services`.
+    fn sources(&self, slug: &str, services: &[GoogleService]) -> Vec<GoogleWorkspaceSource> {
+        services
+            .iter()
+            .filter_map(|service| {
+                let config = GoogleWorkspaceConfig::new(slug, *service).ok()?;
+                Some(GoogleWorkspaceSource {
+                    config: config.with_endpoints(self.endpoints.clone()),
+                    provider: Arc::clone(&self.provider),
+                    transport: Arc::clone(&self.api),
+                })
+            })
+            .collect()
+    }
+}
+
+/// Runs exactly the pollers the account's stored grant allows: one per granted service while it is
+/// `active`, none once it needs reconnecting or is gone. Caller holds `connectors.write`.
+pub(crate) async fn sync_google_pollers(state: &AppState, slug: &str) {
+    let services = match state.google.provider.summary(slug).await {
+        Ok(Some(summary)) if summary.status == GoogleTokenStatus::Active => {
+            GoogleService::granted(&summary.scopes)
+        }
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            warn!(%slug, error = %err, "cannot read the Google grant; its pollers stay as they are");
+            return;
+        }
+    };
+    let names: Vec<&str> = services.iter().map(|service| service.as_str()).collect();
+    state
+        .connectors
+        .set_google(slug, state.google.sources(slug, &services));
+    info!(%slug, services = ?names, "Google Workspace pollers set");
+}
+
+/// Starts the pollers of every connected Google account, at daemon start. Logs slugs only.
+pub async fn start_google_accounts(state: &AppState) -> core_store::StoreResult<()> {
+    let slugs: BTreeSet<String> = state
+        .store
+        .list_secret_keys()
+        .await?
+        .iter()
+        .filter_map(|key| match google_of_vault_key(key) {
+            Some((slug, GoogleVaultPart::Tokens)) => Some(slug.to_owned()),
+            _ => None,
+        })
+        .collect();
+    let _ordered = state.connectors.write.lock().await;
+    for slug in slugs {
+        sync_google_pollers(state, &slug).await;
+    }
+    Ok(())
 }
 
 fn scope_ids(scopes: &BTreeSet<GoogleScope>) -> Vec<GoogleScope> {
@@ -316,6 +388,12 @@ async fn finish(
     if let Err(err) = audit(state, Actor::LocalUser, outcome, &slug, &scopes).await {
         warn!(%slug, ?err, "could not record the Google OAuth audit event");
     }
+    if page == CallbackPage::Connected {
+        // Live: pollers for the granted services start now (Zone 1 topology follows). Under the
+        // connector lock, and from the stored grant, so a disconnect that ran meanwhile wins.
+        let _ordered = state.connectors.write.lock().await;
+        sync_google_pollers(state, &slug).await;
+    }
     page
 }
 
@@ -368,6 +446,8 @@ pub async fn disconnect(
         return Err(ApiError::not_found("Google account"));
     }
     to_completion(async move {
+        // Connector lock first, then the account lock, as the callback takes them.
+        let _ordered = state.connectors.write.lock().await;
         let provider = &state.google.provider;
         let _account = provider.lock(&slug).await;
         state.google.pending.forget_slug(&slug);
@@ -385,7 +465,19 @@ pub async fn disconnect(
             None => false,
         };
         // Always, whether or not Google answered.
-        let existed = provider.forget(&slug).await.map_err(ApiError::internal)?;
+        let forgotten = provider.forget(&slug).await;
+        // Pollers stop and their cursors go even if the vault delete failed or nothing was there.
+        let stopped = state.connectors.stop_google(&slug);
+        for service in GoogleService::ALL {
+            state
+                .store
+                .delete_sync_cursor(&google_cursor_slug(&slug, service))
+                .await?;
+        }
+        if !stopped.is_empty() {
+            info!(%slug, pollers = stopped.len(), "Google Workspace pollers stopped");
+        }
+        let existed = forgotten.map_err(ApiError::internal)?;
         if !existed {
             return Err(ApiError::not_found("Google account"));
         }
@@ -440,6 +532,8 @@ mod tests {
     struct FakeGoogle {
         calls: StdMutex<Calls>,
         revoke_status: StdMutex<u16>,
+        /// The `scope` Google grants; Gmail only if unset.
+        scope: StdMutex<Option<String>>,
     }
 
     #[async_trait]
@@ -456,12 +550,17 @@ mod tests {
                     .collect(),
             ));
             let (status, body) = match endpoint {
-                GoogleEndpoint::Token => (
-                    200,
-                    format!(
-                        r#"{{"access_token":"{ACCESS}","expires_in":3599,"refresh_token":"{REFRESH}","scope":"https://www.googleapis.com/auth/gmail.readonly","token_type":"Bearer"}}"#
-                    ),
-                ),
+                GoogleEndpoint::Token => {
+                    let scope = self.scope.lock().expect("scope").clone().unwrap_or_else(|| {
+                        "https://www.googleapis.com/auth/gmail.readonly".to_owned()
+                    });
+                    (
+                        200,
+                        format!(
+                            r#"{{"access_token":"{ACCESS}","expires_in":3599,"refresh_token":"{REFRESH}","scope":"{scope}","token_type":"Bearer"}}"#
+                        ),
+                    )
+                }
                 GoogleEndpoint::Revoke => (*self.revoke_status.lock().expect("status"), String::new()),
             };
             Ok(GoogleResponse {
@@ -469,6 +568,65 @@ mod tests {
                 body: Zeroizing::new(body.into_bytes()),
             })
         }
+    }
+
+    /// A Google API that answers every first sync with nothing new.
+    #[derive(Default)]
+    struct FakeApi {
+        calls: StdMutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl GoogleApiTransport for FakeApi {
+        async fn get(
+            &self,
+            url: &url::Url,
+            access_token: &str,
+        ) -> Result<core_connectors::GoogleApiResponse, ConnectorError> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push((url.path().to_owned(), access_token.to_owned()));
+            let body = match url.path() {
+                "/gmail/v1/users/me/profile" => r#"{"historyId":"10"}"#,
+                "/gmail/v1/users/me/messages" | "/calendar/v3/users/me/calendarList" => "{}",
+                "/tasks/v1/users/@me/lists" => r#"{"items":[]}"#,
+                _ => return Ok(core_connectors::GoogleApiResponse { status: 404, body: Vec::new() }),
+            };
+            Ok(core_connectors::GoogleApiResponse { status: 200, body: body.as_bytes().to_vec() })
+        }
+    }
+
+    async fn setup_with_api() -> (AppState, Arc<FakeGoogle>, Arc<SqliteStore>, Arc<FakeApi>) {
+        let (state, fake, store) = setup().await;
+        let api = Arc::new(FakeApi::default());
+        let origin = url::Url::parse("https://google.test/").expect("origin");
+        let state = state.with_google_transports(
+            Arc::clone(&fake) as _,
+            Arc::clone(&api) as _,
+            GoogleApiEndpoints::under(&origin),
+        );
+        (state, fake, store, api)
+    }
+
+    fn google_keys(state: &AppState) -> BTreeSet<String> {
+        state
+            .connectors()
+            .running()
+            .into_iter()
+            .filter(|(kind, _)| *kind == crate::ConnectorKind::Google)
+            .map(|(_, key)| key)
+            .collect()
+    }
+
+    async fn wait_for_cursor(store: &SqliteStore, slug: &str) -> bool {
+        for _ in 0..200 {
+            if store.get_sync_cursor(slug).await.expect("cursor").is_some() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
     }
 
     async fn setup() -> (AppState, Arc<FakeGoogle>, Arc<SqliteStore>) {
@@ -865,5 +1023,144 @@ mod tests {
             .expect("request");
         let response = local.oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Issue #13c: the OAuth callback starts one poller per granted service at once, they poll
+    /// (writing namespaced cursors), Zone 1 learns the domains, and `DELETE` stops them, deletes
+    /// only their cursors and takes the domains away again.
+    #[tokio::test]
+    async fn callback_hot_spawns_pollers_and_disconnect_stops_them_and_cleans_cursors() {
+        let (state, fake, store, api) = setup_with_api().await;
+        *fake.scope.lock().expect("scope") = Some(
+            "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/calendar.readonly \
+             https://www.googleapis.com/auth/tasks.readonly openid"
+                .to_owned(),
+        );
+        state
+            .connectors()
+            .enable_polling(Arc::new(core_connectors::IngestSink::new(Arc::clone(&store))));
+        // An IMAP-style cursor whose slug equals the Google account name.
+        store
+            .upsert_sync_cursor(&core_store::SyncCursor {
+                source_slug: "google".to_owned(),
+                cursor: "imap-uidnext".to_owned(),
+                last_synced_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("cursor");
+        let topology = |state: &AppState| state.router.os_topology().connector_domains;
+        assert!(!topology(&state).contains(&core_types::DomainTag::Email));
+
+        let app = crate::app(state.clone());
+        let (_, _, oauth_state) = start_flow(&app, true).await;
+        let (status, _) = callback(&app, &format!("code=c&state={}", oauth_state.expect("state"))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        assert_eq!(
+            google_keys(&state),
+            BTreeSet::from([
+                "google:google:calendar".to_owned(),
+                "google:google:gmail".to_owned(),
+                "google:google:tasks".to_owned(),
+            ])
+        );
+        let domains = topology(&state);
+        for domain in [core_types::DomainTag::Email, core_types::DomainTag::Calendar, core_types::DomainTag::Tasks] {
+            assert!(domains.contains(&domain), "{domain:?} missing from {domains:?}");
+        }
+        assert!(!domains.contains(&core_types::DomainTag::Notes), "contacts were not granted");
+        for key in ["google:google:gmail", "google:google:calendar", "google:google:tasks"] {
+            assert!(wait_for_cursor(&store, key).await, "{key} never polled");
+        }
+        assert!(api.calls.lock().expect("calls").iter().all(|(_, token)| token == ACCESS));
+
+        let (status, text) = send(&app, Method::DELETE, "/api/v1/connectors/google/google", None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_no_secrets(&text);
+        assert!(google_keys(&state).is_empty());
+        for service in GoogleService::ALL {
+            let key = google_cursor_slug("google", service);
+            assert!(!state.connectors().is_polling(&key));
+            assert!(store.get_sync_cursor(&key).await.expect("cursor").is_none(), "{key} kept");
+        }
+        let kept = store.get_sync_cursor("google").await.expect("cursor").expect("imap cursor");
+        assert_eq!(kept.cursor, "imap-uidnext");
+        let domains = topology(&state);
+        assert!(!domains.contains(&core_types::DomainTag::Email) && !domains.contains(&core_types::DomainTag::Tasks));
+
+        // No poll after the disconnect reaches Google, and no cursor comes back.
+        let before = api.calls.lock().expect("calls").len();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(api.calls.lock().expect("calls").len(), before);
+        assert!(store
+            .get_sync_cursor("google:google:gmail")
+            .await
+            .expect("cursor")
+            .is_none());
+    }
+
+    /// A poller whose account needs reconnecting stops for good after one quiet attempt that sends
+    /// nothing to Google, and `sync_google_pollers` starts none for such an account.
+    #[tokio::test]
+    async fn reauth_required_stops_polling_without_requests() {
+        let (state, _fake, store, api) = setup_with_api().await;
+        state
+            .connectors()
+            .enable_polling(Arc::new(core_connectors::IngestSink::new(Arc::clone(&store))));
+        let tokens = core_connectors::GoogleTokens {
+            access_token: Zeroizing::new(ACCESS.to_owned()),
+            refresh_token: Zeroizing::new(REFRESH.to_owned()),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            granted_scopes: BTreeSet::from([GoogleScope::GmailReadonly]),
+            status: GoogleTokenStatus::ReauthRequired,
+        };
+        state.google().provider().store_tokens("work", &tokens).await.expect("tokens");
+
+        // Started directly, as a poller already running when Google refused the grant would be.
+        let source = state.google().sources("work", &[GoogleService::Gmail]).remove(0);
+        state.connectors().start(crate::connectors::LiveSource::google(source)).expect("start");
+        let mut stopped = false;
+        for _ in 0..200 {
+            if !state.connectors().is_polling("google:work:gmail") {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(stopped, "the poller kept running");
+        assert!(api.calls.lock().expect("calls").is_empty());
+        assert!(store.get_sync_cursor("google:work:gmail").await.expect("cursor").is_none());
+
+        let _ordered = state.connectors.write.lock().await;
+        sync_google_pollers(&state, "work").await;
+        assert!(google_keys(&state).is_empty());
+    }
+
+    /// At daemon start only active accounts get pollers, for their granted services only.
+    #[tokio::test]
+    async fn startup_starts_pollers_of_active_accounts_only() {
+        let (state, _fake, _store, _api) = setup_with_api().await;
+        let provider = state.google().provider();
+        for (slug, status, scopes) in [
+            ("home", GoogleTokenStatus::Active, vec![GoogleScope::ContactsReadonly, GoogleScope::PhotosPicker]),
+            ("stale", GoogleTokenStatus::ReauthRequired, vec![GoogleScope::GmailReadonly]),
+        ] {
+            let tokens = core_connectors::GoogleTokens {
+                access_token: Zeroizing::new(ACCESS.to_owned()),
+                refresh_token: Zeroizing::new(REFRESH.to_owned()),
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+                granted_scopes: scopes.into_iter().collect(),
+                status,
+            };
+            provider.store_tokens(slug, &tokens).await.expect("tokens");
+        }
+        start_google_accounts(&state).await.expect("start");
+        assert_eq!(google_keys(&state), BTreeSet::from(["google:home:contacts".to_owned()]));
+        assert!(state
+            .router
+            .os_topology()
+            .connector_domains
+            .contains(&core_types::DomainTag::Notes));
     }
 }
