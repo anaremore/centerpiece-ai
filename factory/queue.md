@@ -7,15 +7,15 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(Queue clear — ready for Owner direction!)*
+- *(Queue clear — entire `v0.5` Structured Domain Cards + Zero-Config Voice + 4-Piece UIX & Performance Spine shipped!)*
 
 ---
 
 ## Up Next
 
-- **Live Dogfood & Visual Check (`#17a` + `#17b` + `#16b` + `#18a` + `#18b`):** Rebuild/restart local `centerpieced` and `apps/desktop-agent` to try the new T3-Code-inspired UIX, `⌘K` palette, `0ms` tab switching, structured domain cards (`Finance`, `Email`, `Calendar`, `Tasks`, `Health`), and zero-config voice auto-detect.
+- **Live Dogfood & Visual Check (`#17a`–`#19b`):** Rebuild/restart local `centerpieced` and `apps/desktop-agent` to experience the T3-Code-inspired UIX, `⌘K` palette, `0ms` SWR tab switching, sub-16ms rAF streaming, structured domain cards, mobile bottom sheets, and zero-config voice auto-detect.
 - **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
-- **`v0.5` Next Pillar:** Ready for Owner's call (Declarative Custom Views / Personal Dashboards, Proactive Morning/Evening Briefings with Cards, or Sub-16ms Block-Settled Streaming Markdown).
+- **Next `v0.5` Capability Pillar:** Ready for Owner's call (e.g., Proactive Morning/Evening Briefings with Cards, Declarative Custom Views / Personal Dashboards, or Live Conversation Voice Mode).
 
 ---
 
@@ -78,3 +78,5 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#16b** | `v0.5` | B | `f7daeb8` | Zero-config loopback local voice auto-detect (`speaches` `:8000`, `whisper.cpp` `:8080`/`:8178`, `Kokoro-FastAPI` `:8880` with strict fingerprinting & `<=600ms` bounded parallel probe), 3-layer `config.toml` → `VaultSettings` → auto-detect precedence, live `/api/v1/setup/discovery` adoption & turn-off suppression, and zero-`config.toml` Setup voice status (`269/269` `core-api`+`daemon` tests, `181/181` web tests, `97.43 kB` gzip) |
 | **#18a** | `v0.5` | B | `01b74aa` | T3-Code-inspired UIX polish: warm-obsidian & paper hairline tokens + Dark/Light/System theme toggle, native `<dialog>` `⌘K` command palette (`commandPaletteModel.ts`), compact sidebar, domain icons on `card.v1` cards, unboxed editorial assistant turns with copy button, floating unified composer, grouped `Today`/`Yesterday`/`Earlier` threads, 4-card empty-state starters & instant `Jump to latest` scroll pinning (`195/195` -> `208/208` web tests) |
 | **#18b** | `v0.5` | B | `5fa3f7f` | Instant-feel `0ms` SWR cache (`createResourceStore` + `useSyncExternalStore`, slot-bound `mutate`, bounded 64-entry LRU, wiped synchronously on `signOut()`/lock & remote session change) + optimistic per-row task toggles (`TasksMemory`), serialized/coalesced domain policy switches (`Privacy`) & insight dismissals (`Pulse`) with automatic rollback (`208/208` combined web tests, **`102.62 kB` gzip** main JS) |
+| **#19a** | `v0.5` | B | `ae3d584` | Sub-16ms `rAF`-batched streaming (`streamStore.ts` + leaf `<StreamingReply>` via `useSyncExternalStore`), `React.memo` historical messages, `ResizeObserver` `rAF` scroll pinning, and incremental block-settled `<Markdown>` + linear-time `healStreamingTail` (`markdownModel.ts`, zero new deps) |
+| **#19b** | `v0.5` | B | `1991ad3` | Mobile thumb-zone ergonomics (`interactive-widget=resizes-content`, obsidian/paper `theme-color`, `44px` `min-h-11 md:min-h-9` touch floor, native `<dialog>` `<BottomSheet>` for Revoke/Forget confirmations & separated mobile `Approve`/`Reject`) + machine-enforced `< 120 KiB` gzip core bundle budget Vite plugin (`240/240` combined web tests, **`107.91 KiB / 120.00 KiB` gzip** core JS+CSS) |

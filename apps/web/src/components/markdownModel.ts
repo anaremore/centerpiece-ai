@@ -211,7 +211,7 @@ export function healStreamingTail(source: string): string {
   let boldAt = -1;
   for (let i = 0; i < last.length; i++) {
     const ch = last[i];
-    if (ch === "\\") {
+    if (codeAt < 0 && ch === "\\") {
       i++;
     } else if (ch === "`") {
       codeAt = codeAt < 0 ? i : -1;
