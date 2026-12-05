@@ -1,5 +1,5 @@
 import { ExternalLink, Mic, Plus, Volume2, VolumeX } from "lucide-react";
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   ApiError,
@@ -14,26 +14,25 @@ import {
 } from "../api";
 import { useBrand } from "../brand";
 import { SentenceChunker } from "../speech";
-import { DomainCards } from "../components/cards";
 import { cardsFromEvent } from "../components/cardModel";
 import { FailoverBanner } from "../components/failover";
-import { Markdown } from "../components/Markdown";
 import { ShortcutRecorder } from "../components/ShortcutRecorder";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Button, ErrorNote, Select } from "../components/ui";
 import { message as errorMessage, useResource } from "../hooks";
 import { useRemote } from "../relay/remote";
+import { createStreamStore } from "../streamStore";
 import {
   ApprovalNotice,
   Bubble,
   ConsentCard,
   followKey,
+  HistoryMessage,
   LocalModelSelect,
   PrivacyPill,
-  Reasoning,
   SendButton,
+  StreamingReply,
   Transcript,
-  transcriptLength,
   type Turn,
 } from "./Chat";
 
@@ -90,6 +89,8 @@ export function QuickChat() {
   const [error, setError] = useState<string>();
   // Setup changes connectors over loopback only; a paired device is told where to go instead.
   const isRemote = useRemote().mode === "remote";
+  /** The text of the answer streaming in. Tokens never touch this component's state. */
+  const [stream] = useState(() => createStreamStore());
   const [approvals, setApprovals] = useState<ApprovalQuestion[]>([]);
   /** The last backend switch, until dismissed or the next turn starts. */
   const [failover, setFailover] = useState<Failover>();
@@ -164,6 +165,7 @@ export function QuickChat() {
     void desktop.stopSpeaking();
     shown.current.abort();
     shown.current = new AbortController();
+    stream.reset();
     setTurn(undefined);
     setError(undefined);
     setApprovals([]);
@@ -215,7 +217,8 @@ export function QuickChat() {
     voiceDraft.current = false;
     profile.setUpdate(undefined);
     setError(undefined);
-    setTurn({ request, answer: "" });
+    stream.reset();
+    setTurn({ request });
     if (!thread) {
       try {
         const created = await api.createThread(text.replace(/\s+/g, " ").slice(0, 60));
@@ -246,7 +249,8 @@ export function QuickChat() {
     setError(undefined);
     setApprovals([]);
     setFailover(undefined);
-    setTurn({ request, answer: "" });
+    stream.reset();
+    setTurn({ request });
     try {
       for await (const event of streamChat(request, signal)) {
         if (signal.aborted) return;
@@ -282,22 +286,16 @@ export function QuickChat() {
             break;
           }
           case "delta":
-            setTurn(
-              (current) => current && { ...current, answer: current.answer + event.data.text },
-            );
+            stream.appendAnswer(event.data.text);
+            // Speech follows the raw tokens, not the frame-batched screen.
             if (chunker) say(chunker.push(event.data.text));
             break;
           case "reasoning":
-            setTurn(
-              (current) =>
-                current && {
-                  ...current,
-                  reasoning: ((current.reasoning ?? "") + event.data.text).slice(-4000),
-                },
-            );
+            stream.appendReasoning(event.data.text);
             break;
           case "consent_required":
-            setTurn({ request, answer: "", question: event.data });
+            stream.reset();
+            setTurn({ request, question: event.data });
             return;
           case "approval_required":
             setApprovals((current) => [...current, event.data]);
@@ -306,6 +304,7 @@ export function QuickChat() {
             failure = event.data.message;
             break;
           case "done": {
+            stream.flush();
             const model = event.data.model;
             if (model) {
               setTurn((current) =>
@@ -322,6 +321,8 @@ export function QuickChat() {
     }
     const rest = chunker?.finish();
     if (rest) say([rest]);
+    // What arrived stays visible while the stored conversation loads.
+    stream.flush();
     const stored = await refresh(request.thread_id, signal);
     if (signal.aborted) return;
     setTurn(undefined);
@@ -427,14 +428,17 @@ export function QuickChat() {
     }
   }
 
-  /** Setup lives in the full window: the desktop opens it there, a browser goes to Privacy. */
-  function openSetup() {
+  /**
+   * Setup lives in the full window: the desktop opens it there, a browser goes to Privacy.
+   * Stable across renders, so memoized messages are not re-rendered for a new callback.
+   */
+  const openSetup = useCallback(() => {
     if (desktop.isDesktop) {
       void desktop.openControlPlane().catch((cause) => setError(errorMessage(cause)));
     } else {
       location.assign("/privacy");
     }
-  }
+  }, []);
 
   function onComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -489,11 +493,7 @@ export function QuickChat() {
         </div>
       </header>
 
-      <Transcript
-        active
-        length={transcriptLength(messages, turn)}
-        follow={followKey(thread?.id, messages, turn)}
-      >
+      <Transcript active follow={followKey(thread?.id, messages, turn)}>
         {messages.length === 0 && !turn && !error && (
           <div className="m-auto max-w-sm text-center text-muted">
             <p className="text-sm font-medium text-text">Quick Chat</p>
@@ -505,21 +505,13 @@ export function QuickChat() {
           </div>
         )}
         {messages.map((message) => (
-          <Bubble
+          <HistoryMessage
             key={message.id}
-            mine={message.role === "user"}
-            note={message.model_used}
-            copyText={message.role === "assistant" ? message.content : undefined}
-          >
-            {message.role === "user" ? (
-              message.content
-            ) : (
-              <>
-                <DomainCards cards={message.cards} isRemote={isRemote} compact onOpenSetup={openSetup} />
-                <Markdown text={message.content} />
-              </>
-            )}
-          </Bubble>
+            message={message}
+            isRemote={isRemote}
+            compact
+            onOpenSetup={openSetup}
+          />
         ))}
         {turn && (
           <>
@@ -531,18 +523,14 @@ export function QuickChat() {
                 onCancel={() => takeBack(turn.request)}
               />
             ) : (
-              <Bubble note={turn.start?.model}>
-                <DomainCards cards={turn.cards} isRemote={isRemote} compact onOpenSetup={openSetup} />
-                {turn.reasoning && <Reasoning text={turn.reasoning} thinking={!turn.answer} />}
-                {turn.answer ? (
-                  <Markdown text={turn.answer} />
-                ) : (
-                  !turn.reasoning &&
-                  !turn.cards?.length && (
-                    <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
-                  )
-                )}
-              </Bubble>
+              <StreamingReply
+                store={stream}
+                note={turn.start?.model}
+                cards={turn.cards}
+                isRemote={isRemote}
+                compact
+                onOpenSetup={openSetup}
+              />
             )}
           </>
         )}

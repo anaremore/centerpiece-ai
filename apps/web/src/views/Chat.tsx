@@ -20,7 +20,15 @@ import {
   Square,
   Wallet,
 } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  memo,
+  type ReactNode,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   api,
   ApiError,
@@ -54,13 +62,15 @@ import { Badge, Button, ErrorNote, Select, type Tone, toneText } from "../compon
 import { message as errorMessage, OPEN_SETUP_EVENT, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel } from "../labels";
 import { useRemote } from "../relay/remote";
+import { createStreamStore, type StreamStore } from "../streamStore";
 
-/** A message that has been sent and is not part of the stored conversation yet. */
+/**
+ * A message that has been sent and is not part of the stored conversation yet. Only its rare
+ * lifecycle events live here; the streaming answer and reasoning go to a `StreamStore`, so that
+ * tokens re-render the live reply alone (see `StreamingReply`).
+ */
 export interface Turn {
   request: ChatRequest;
-  answer: string;
-  /** What a thinking model writes before its answer. Shown as progress, never stored. */
-  reasoning?: string;
   start?: TurnStart;
   question?: ConsentQuestion;
   /** Structured domain cards (`event: cards`), shown above the answer. */
@@ -87,7 +97,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const [error, setError] = useState<string>();
   // Setup changes connectors over loopback only; a paired device is told where to go instead.
   const isRemote = useRemote().mode === "remote";
-  const openSetup = () => window.dispatchEvent(new Event(OPEN_SETUP_EVENT));
+  /** The text of the answer streaming in. Tokens never touch this component's state. */
+  const [stream] = useState(() => createStreamStore());
   // Tool calls of the latest turn that wait for a decision in Pulse.
   const [approvals, setApprovals] = useState<ApprovalQuestion[]>([]);
   /** The last backend switch, until dismissed or the next turn starts. */
@@ -132,6 +143,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   function leave(): AbortSignal {
     shown.current.abort();
     shown.current = new AbortController();
+    stream.reset();
     setTurn(undefined);
     setError(undefined);
     setApprovals([]);
@@ -203,7 +215,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     // A choice like "Public" is about one message and must not cover the next one by accident.
     setOverride(undefined);
     setError(undefined);
-    setTurn({ request, answer: "" });
+    stream.reset();
+    setTurn({ request });
     if (!thread) {
       try {
         const created = await api.createThread(text.replace(/\s+/g, " ").slice(0, 60));
@@ -226,7 +239,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     setError(undefined);
     setApprovals([]);
     setFailover(undefined);
-    setTurn({ request, answer: "" });
+    stream.reset();
+    setTurn({ request });
     try {
       for await (const event of streamChat(request, signal)) {
         if (signal.aborted) return;
@@ -262,22 +276,15 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             break;
           }
           case "delta":
-            setTurn(
-              (current) => current && { ...current, answer: current.answer + event.data.text },
-            );
+            stream.appendAnswer(event.data.text);
             break;
           case "reasoning":
-            setTurn(
-              (current) =>
-                current && {
-                  ...current,
-                  // Only the tail is ever shown, so the rest need not be kept.
-                  reasoning: ((current.reasoning ?? "") + event.data.text).slice(-4000),
-                },
-            );
+            // Only the tail is ever shown, so the store keeps only that.
+            stream.appendReasoning(event.data.text);
             break;
           case "consent_required":
-            setTurn({ request, answer: "", question: event.data });
+            stream.reset();
+            setTurn({ request, question: event.data });
             void threads.reload();
             return;
           case "approval_required":
@@ -287,6 +294,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             failure = event.data.message;
             break;
           case "done": {
+            // The whole answer on screen now, not a frame later.
+            stream.flush();
             // Failover may have moved the turn to another model after `start`.
             const model = event.data.model;
             if (model) {
@@ -303,6 +312,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       if (signal.aborted) return;
       failure = cause instanceof ApiError ? cause.message : "The connection to the daemon was lost.";
     }
+    // What arrived stays visible while the stored conversation loads.
+    stream.flush();
     const stored = await refresh(request.thread_id, signal);
     if (signal.aborted) return;
     setTurn(undefined);
@@ -464,11 +475,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           />
         </header>
 
-        <Transcript
-          active={active}
-          length={transcriptLength(messages, turn)}
-          follow={followKey(thread?.id, messages, turn)}
-        >
+        <Transcript active={active} follow={followKey(thread?.id, messages, turn)}>
           {messages.length === 0 && !turn && !error && (
             <div className="m-auto flex w-full max-w-xl flex-col items-center gap-6 text-center text-muted">
               <div>
@@ -483,21 +490,12 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             </div>
           )}
           {messages.map((message) => (
-            <Bubble
+            <HistoryMessage
               key={message.id}
-              mine={message.role === "user"}
-              note={message.model_used}
-              copyText={message.role === "assistant" ? message.content : undefined}
-            >
-              {message.role === "user" ? (
-                message.content
-              ) : (
-                <>
-                  <DomainCards cards={message.cards} isRemote={isRemote} onOpenSetup={openSetup} />
-                  <Markdown text={message.content} />
-                </>
-              )}
-            </Bubble>
+              message={message}
+              isRemote={isRemote}
+              onOpenSetup={openSetup}
+            />
           ))}
           {turn && (
             <>
@@ -509,20 +507,13 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                   onCancel={() => takeBack(turn.request)}
                 />
               ) : (
-                <Bubble note={turn.start?.model}>
-                  <DomainCards cards={turn.cards} isRemote={isRemote} onOpenSetup={openSetup} />
-                  {turn.reasoning && (
-                    <Reasoning text={turn.reasoning} thinking={!turn.answer} />
-                  )}
-                  {turn.answer ? (
-                    <Markdown text={turn.answer} />
-                  ) : (
-                    !turn.reasoning &&
-                    !turn.cards?.length && (
-                      <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
-                    )
-                  )}
-                </Bubble>
+                <StreamingReply
+                  store={stream}
+                  note={turn.start?.model}
+                  cards={turn.cards}
+                  isRemote={isRemote}
+                  onOpenSetup={openSetup}
+                />
               )}
             </>
           )}
@@ -593,6 +584,89 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
         </Composer>
       </section>
     </div>
+  );
+}
+
+/** Stable across renders, so memoized messages are not re-rendered for a new callback. */
+function openSetup() {
+  window.dispatchEvent(new Event(OPEN_SETUP_EVENT));
+}
+
+/**
+ * A stored message. Memoized: typing in the composer or a streaming answer never re-renders the
+ * conversation above it.
+ */
+export const HistoryMessage = memo(function HistoryMessage({
+  message,
+  isRemote,
+  compact,
+  onOpenSetup,
+}: {
+  message: Message;
+  isRemote: boolean;
+  compact?: boolean;
+  /** Must be stable (not a new function every render), or the memo is moot. */
+  onOpenSetup: () => void;
+}) {
+  const mine = message.role === "user";
+  return (
+    <Bubble
+      mine={mine}
+      note={message.model_used}
+      copyText={mine ? undefined : message.content}
+    >
+      {mine ? (
+        message.content
+      ) : (
+        <>
+          <DomainCards
+            cards={message.cards}
+            isRemote={isRemote}
+            compact={compact}
+            onOpenSetup={onOpenSetup}
+          />
+          <Markdown text={message.content} />
+        </>
+      )}
+    </Bubble>
+  );
+});
+
+/**
+ * The answer streaming in. The only component subscribed to the `StreamStore`: it re-renders at
+ * most once per animation frame, and nothing else in the view does.
+ */
+export function StreamingReply({
+  store,
+  note,
+  cards,
+  isRemote,
+  compact,
+  onOpenSetup,
+}: {
+  store: StreamStore;
+  note?: string | null;
+  cards?: HydratedCard[];
+  isRemote: boolean;
+  compact?: boolean;
+  onOpenSetup: () => void;
+}) {
+  const { answer, reasoning } = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    store.getSnapshot,
+  );
+  return (
+    <Bubble note={note}>
+      <DomainCards cards={cards} isRemote={isRemote} compact={compact} onOpenSetup={onOpenSetup} />
+      {reasoning && <Reasoning text={reasoning} thinking={!answer} />}
+      {answer ? (
+        <Markdown text={answer} streaming />
+      ) : (
+        !reasoning &&
+        !cards?.length && <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
+      )}
+    </Bubble>
   );
 }
 
@@ -910,18 +984,6 @@ export function followKey(threadId: string | undefined, messages: Message[], tur
   return `${threadId ?? ""}:${sent}`;
 }
 
-/** Grows with anything new at the end: answer text, but also reasoning and cards before it. */
-export function transcriptLength(messages: Message[], turn?: Turn): number {
-  if (!turn) return messages.length;
-  return (
-    messages.length +
-    1 +
-    turn.answer.length +
-    (turn.reasoning?.length ?? 0) +
-    (turn.cards?.length ?? 0)
-  );
-}
-
 /** Within this many pixels of the end, the transcript counts as pinned to the bottom. */
 export const PIN_SLACK_PX = 40;
 
@@ -934,20 +996,22 @@ export function isPinned(el: { scrollHeight: number; scrollTop: number; clientHe
  * Scrolls along with new text while pinned to the bottom, and stops fighting the user once they
  * scroll up: then a quiet "Jump to latest" pill brings them back. Sending a message (`follow`
  * changes) pins it again.
+ *
+ * Growth is noticed by a `ResizeObserver` on the content, not by watching props: streaming tokens
+ * never reach this component, and `scrollHeight` is read at most once per frame, only while pinned.
  */
 export function Transcript({
   active,
-  length,
   follow,
   children,
 }: {
   active: boolean;
-  length: number;
   /** Changes when the user sends or opens another chat: re-pins to the bottom. */
   follow?: string;
   children: ReactNode;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
   const [pinned, setPinned] = useState(true);
   const pin = (value: boolean) => {
@@ -959,7 +1023,28 @@ export function Transcript({
   }, [follow]);
   useEffect(() => {
     if (pinnedRef.current) box.current?.scrollTo({ top: box.current.scrollHeight });
-  }, [active, length, follow]);
+  }, [active, follow]);
+  useEffect(() => {
+    const el = box.current;
+    const inner = content.current;
+    if (!el || !inner || typeof ResizeObserver === "undefined") return;
+    let frame: number | undefined;
+    const observer = new ResizeObserver(() => {
+      if (!pinnedRef.current || frame !== undefined) return;
+      // One snap per frame however many resizes arrive; skipped if the user scrolled up since.
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (pinnedRef.current) el.scrollTop = el.scrollHeight;
+      });
+    });
+    // The content grows as text streams; the box shrinks when the composer or window does.
+    observer.observe(inner);
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      if (frame !== undefined) cancelAnimationFrame(frame);
+    };
+  }, []);
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div
@@ -967,7 +1052,12 @@ export function Transcript({
         onScroll={({ currentTarget }) => pin(isPinned(currentTarget))}
         className="min-h-0 flex-1 overflow-y-auto"
       >
-        <div className="mx-auto flex min-h-full max-w-3xl flex-col gap-6 px-4 py-6">{children}</div>
+        <div
+          ref={content}
+          className="mx-auto flex min-h-full max-w-3xl flex-col gap-6 px-4 py-6"
+        >
+          {children}
+        </div>
       </div>
       {!pinned && (
         <button
