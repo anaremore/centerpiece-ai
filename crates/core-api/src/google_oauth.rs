@@ -1,8 +1,9 @@
 //! Google BYOC OAuth routes (Issue #13b). All of them exist on this machine only: none is part of
 //! the API that paired devices reach through the relay.
 //!
-//! - `POST /connectors/google/oauth/start` saves an uploaded Desktop `client_secret.json` (or reuses
-//!   the stored client to reconnect) and returns Google's consent URL. Never the client secret, the
+//! - `POST /connectors/google/oauth/start` takes an uploaded Desktop `client_secret.json` (kept in
+//!   RAM with the pending authorization and stored only once consent succeeds, together with the
+//!   tokens) or reuses the stored client to reconnect, and returns Google's consent URL. Never the client secret, the
 //!   `code_verifier` or the `state`, except as the `state` parameter inside that URL.
 //! - `GET /connectors/google/oauth/callback` is where Google sends the browser back to, on
 //!   `http://127.0.0.1:<port>`. A top-level navigation from `accounts.google.com` is cross-site and
@@ -146,37 +147,26 @@ pub async fn start(
     let redirect_uri = format!("{}{GOOGLE_CALLBACK_PATH}", state.access.loopback_ip_origin());
     to_completion(async move {
         let google = &state.google;
-        let _account = google.provider.lock(&slug).await;
-        let client = match uploaded {
-            Some(client) => {
-                let previous = google.provider.load_client(&slug).await.map_err(ApiError::internal)?;
-                // Tokens belong to the client that obtained them; a different client cannot use them.
-                if previous.is_some_and(|old| old.client_id != client.client_id) {
-                    state
-                        .store
-                        .delete_secret(&core_connectors::oauth::google_tokens_key(&slug))
-                        .await?;
-                }
-                google
+        let now = Utc::now();
+        let start = match uploaded {
+            // Nothing is stored yet: the new client travels with the authorization and replaces
+            // the stored client and tokens only when its consent succeeds (see `finish`).
+            Some(client) => google
+                .pending
+                .begin_with_new_client(client, &slug, &scopes, &redirect_uri, now),
+            None => {
+                let client = google
                     .provider
-                    .store_client(&slug, &client)
+                    .load_client(&slug)
                     .await
-                    .map_err(ApiError::internal)?;
-                client
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(|| {
+                        ApiError::invalid("upload your client_secret.json to connect this account")
+                    })?;
+                google.pending.begin(&client, &slug, &scopes, &redirect_uri, now)
             }
-            None => google
-                .provider
-                .load_client(&slug)
-                .await
-                .map_err(ApiError::internal)?
-                .ok_or_else(|| {
-                    ApiError::invalid("upload your client_secret.json to connect this account")
-                })?,
-        };
-        let start = google
-            .pending
-            .begin(&client, &slug, &scopes, &redirect_uri, Utc::now())
-            .map_err(|err| ApiError::invalid(err.to_string()))?;
+        }
+        .map_err(|err| ApiError::invalid(err.to_string()))?;
         audit(&state, actor, "started", &slug, &scopes).await?;
         Ok(Json(json!({
             "authorize_url": start.authorize_url.as_str(),
@@ -275,9 +265,11 @@ async fn finish(
         };
         let provider = &state.google.provider;
         let _account = provider.lock(&slug).await;
-        let client = match provider.load_client(&slug).await {
-            Ok(Some(client)) => client,
-            Ok(None) | Err(_) => return (CallbackPage::Failed, "failed", pending.scopes.clone()),
+        let Ok(stored) = provider.load_client(&slug).await else {
+            return (CallbackPage::Failed, "failed", pending.scopes.clone());
+        };
+        let Some(client) = pending.new_client.clone().or_else(|| stored.clone()) else {
+            return (CallbackPage::Failed, "failed", pending.scopes.clone());
         };
         let tokens = match exchange_code(provider.transport(), &client, &pending, &code, now).await {
             Ok(tokens) => tokens,
@@ -286,9 +278,35 @@ async fn finish(
                 return (CallbackPage::Failed, "failed", pending.scopes.clone());
             }
         };
+        // The grant of a replaced client, revoked once the new one works. Not for the same client:
+        // revoking its old refresh token would end the grant the new tokens belong to as well.
+        let replaced_grant = match (&pending.new_client, &stored) {
+            (Some(new), Some(old)) if new.client_id != old.client_id => {
+                provider.refresh_token(&slug).await.ok().flatten()
+            }
+            _ => None,
+        };
+        // Client and tokens are committed together, only now that consent succeeded.
+        if let Some(new) = &pending.new_client {
+            if let Err(err) = provider.store_client(&slug, new).await {
+                warn!(%slug, error = %err, "could not store the Google client");
+                return (CallbackPage::Failed, "failed", pending.scopes.clone());
+            }
+        }
         if let Err(err) = provider.store_tokens(&slug, &tokens).await {
             warn!(%slug, error = %err, "could not store Google tokens");
+            // Put the previous client back, so it still matches the previous tokens.
+            if let (Some(_), Some(old)) = (&pending.new_client, &stored) {
+                if let Err(err) = provider.store_client(&slug, old).await {
+                    warn!(%slug, error = %err, "could not restore the previous Google client");
+                }
+            }
             return (CallbackPage::Failed, "failed", pending.scopes.clone());
+        }
+        if let Some(old_token) = replaced_grant {
+            if let Err(err) = revoke_token(provider.transport(), &old_token).await {
+                warn!(%slug, error = %err, "could not revoke the replaced Google grant");
+            }
         }
         info!(%slug, "Google account connected");
         (CallbackPage::Connected, "connected", tokens.granted_scopes)
@@ -407,8 +425,12 @@ mod tests {
     const ACCESS: &str = "ya29.access-do-not-leak";
 
     fn client_json() -> String {
+        client_json_for("42-x")
+    }
+
+    fn client_json_for(id: &str) -> String {
         format!(
-            r#"{{"installed":{{"client_id":"42-x.apps.googleusercontent.com","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token","client_secret":"{CLIENT_SECRET}","redirect_uris":["http://localhost"]}}}}"#
+            r#"{{"installed":{{"client_id":"{id}.apps.googleusercontent.com","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token","client_secret":"{CLIENT_SECRET}","redirect_uris":["http://localhost"]}}}}"#
         )
     }
 
@@ -566,9 +588,9 @@ mod tests {
         assert_eq!(redirect, format!("http://127.0.0.1:8420{GOOGLE_CALLBACK_PATH}"));
         let oauth_state = oauth_state.expect("state");
 
-        // Uploaded, not yet authorized.
+        // Uploaded, not yet authorized: nothing is stored before consent succeeds.
         let (_, text) = send(&app, Method::GET, "/api/v1/connectors/google/status", None).await;
-        assert!(text.contains("client_only"), "{text}");
+        assert_eq!(text, r#"{"accounts":[]}"#);
 
         // A forged state is refused and exchanges nothing.
         let (status, page) = callback(&app, "code=4%2Fattacker&state=forged").await;
@@ -642,6 +664,81 @@ mod tests {
             let keys: BTreeSet<&str> = detail.as_object().expect("object").keys().map(String::as_str).collect();
             assert_eq!(keys, BTreeSet::from(["slug", "scopes", "outcome"]));
         }
+    }
+
+    /// S1: uploading another client and abandoning its consent leaves the working client and its
+    /// tokens untouched; completing it replaces both together and revokes the replaced grant.
+    #[tokio::test]
+    async fn an_abandoned_upload_keeps_the_connected_account() {
+        let (state, fake, _store) = setup().await;
+        let provider_state = state.clone();
+        let app = crate::app(state);
+        let (_, _, first) = start_flow(&app, true).await;
+        let (status, _) = callback(&app, &format!("code=a&state={}", first.expect("state"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let provider = provider_state.google().provider();
+        let before = provider.refresh_token("google").await.expect("load").expect("tokens");
+
+        let body = json!({
+            "scopes": ["gmail_readonly"],
+            "client_secret_json": client_json_for("77-other"),
+        })
+        .to_string();
+        let (status, text) =
+            send(&app, Method::POST, "/api/v1/connectors/google/oauth/start", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let second: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let second_state = url::Url::parse(second["authorize_url"].as_str().expect("url"))
+            .expect("url")
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .expect("state")
+            .1
+            .into_owned();
+        // The consent tab is abandoned: everything is as before.
+        let client = provider.load_client("google").await.expect("load").expect("client");
+        assert_eq!(client.client_id, "42-x.apps.googleusercontent.com");
+        let after = provider.refresh_token("google").await.expect("load").expect("tokens");
+        assert_eq!(after.as_str(), before.as_str());
+        let (_, text) = send(&app, Method::GET, "/api/v1/connectors/google/status", None).await;
+        assert!(text.contains(r#""status":"active""#), "{text}");
+        let token = provider.access_token("google", Utc::now()).await.expect("token");
+        assert_eq!(token.as_str(), ACCESS);
+        assert!(!fake
+            .calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|(endpoint, _)| *endpoint == GoogleEndpoint::Revoke));
+
+        // Completing it later commits the new client with its tokens and revokes the old grant.
+        let (status, _) = callback(&app, &format!("code=b&state={second_state}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let client = provider.load_client("google").await.expect("load").expect("client");
+        assert_eq!(client.client_id, "77-other.apps.googleusercontent.com");
+        let calls = fake.calls.lock().expect("calls");
+        let (endpoint, form) = calls.last().expect("revoke");
+        assert_eq!(*endpoint, GoogleEndpoint::Revoke);
+        assert_eq!(form, &vec![("token".to_owned(), before.as_str().to_owned())]);
+    }
+
+    /// Reconnecting with the same client never revokes: that would end the new grant too.
+    #[tokio::test]
+    async fn reconnecting_the_same_client_revokes_nothing() {
+        let (state, fake, _store) = setup().await;
+        let app = crate::app(state);
+        for upload in [true, true, false] {
+            let (_, _, oauth_state) = start_flow(&app, upload).await;
+            let (status, _) =
+                callback(&app, &format!("code=c&state={}", oauth_state.expect("state"))).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert!(fake
+            .calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .all(|(endpoint, _)| *endpoint == GoogleEndpoint::Token));
     }
 
     /// `?error=` burns the state too: a code arriving later with it is refused.

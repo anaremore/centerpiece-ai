@@ -393,6 +393,9 @@ pub struct PendingAuthorization {
     pub redirect_uri: String,
     pub code_verifier: Zeroizing<String>,
     pub expires_at: DateTime<Utc>,
+    /// A newly uploaded client, stored only once its consent succeeds, so that an abandoned
+    /// consent never replaces a working client or its tokens. `None`: the stored client is used.
+    pub new_client: Option<GoogleClient>,
 }
 
 /// What [`PendingAuthorizations::begin`] gives the caller to send the user to Google.
@@ -425,10 +428,37 @@ impl PendingAuthorizations {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Creates a fresh `code_verifier` and `state` and returns the URL to open.
+    /// Creates a fresh `code_verifier` and `state` for the stored `client` and returns the URL to
+    /// open.
     pub fn begin(
         &self,
         client: &GoogleClient,
+        slug: &str,
+        scopes: &BTreeSet<GoogleScope>,
+        redirect_uri: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AuthorizationStart, ConnectorError> {
+        self.begin_inner(client, None, slug, scopes, redirect_uri, now)
+    }
+
+    /// Like [`Self::begin`] for a newly uploaded `client`, which travels with the authorization
+    /// (see [`PendingAuthorization::new_client`]) instead of being stored now.
+    pub fn begin_with_new_client(
+        &self,
+        client: GoogleClient,
+        slug: &str,
+        scopes: &BTreeSet<GoogleScope>,
+        redirect_uri: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AuthorizationStart, ConnectorError> {
+        let carried = client.clone();
+        self.begin_inner(&client, Some(carried), slug, scopes, redirect_uri, now)
+    }
+
+    fn begin_inner(
+        &self,
+        client: &GoogleClient,
+        new_client: Option<GoogleClient>,
         slug: &str,
         scopes: &BTreeSet<GoogleScope>,
         redirect_uri: &str,
@@ -471,6 +501,7 @@ impl PendingAuthorizations {
             redirect_uri: redirect_uri.to_owned(),
             code_verifier: verifier,
             expires_at,
+            new_client,
         };
         let mut entries = self.entries();
         entries.retain(|_, entry| entry.expires_at > now);
@@ -829,10 +860,13 @@ impl GoogleTokenProvider {
     }
 
     /// Removes both vault entries. Caller holds [`Self::lock`]. `true` if anything was there.
+    ///
+    /// Both deletes always run, so a failure on the client never leaves the refresh token behind;
+    /// the first error is returned after both.
     pub async fn forget(&self, slug: &str) -> Result<bool, ConnectorError> {
-        let client = self.vault.delete_secret(&google_client_key(slug)).await?;
-        let tokens = self.vault.delete_secret(&google_tokens_key(slug)).await?;
-        Ok(client || tokens)
+        let client = self.vault.delete_secret(&google_client_key(slug)).await;
+        let tokens = self.vault.delete_secret(&google_tokens_key(slug)).await;
+        Ok(client? | tokens?)
     }
 
     /// A usable access token for `slug`, refreshing it first if it expires within
@@ -1389,5 +1423,42 @@ mod tests {
         assert!(provider.load_client("google").await.expect("load").is_none());
         assert!(provider.summary("google").await.expect("load").is_none());
         assert!(!provider.forget("google").await.expect("forget"));
+    }
+
+    /// A vault whose deletes of `:client` keys fail.
+    struct FailingClientDelete(Arc<SqliteStore>);
+
+    #[async_trait]
+    impl SecretVaultStore for FailingClientDelete {
+        async fn put_secret(&self, key: &str, value: &[u8]) -> core_store::StoreResult<()> {
+            self.0.put_secret(key, value).await
+        }
+        async fn get_secret(&self, key: &str) -> core_store::StoreResult<Option<Zeroizing<Vec<u8>>>> {
+            self.0.get_secret(key).await
+        }
+        async fn delete_secret(&self, key: &str) -> core_store::StoreResult<bool> {
+            if key.ends_with(":client") {
+                return Err(core_store::StoreError::NotFound("injected fault".to_owned()));
+            }
+            self.0.delete_secret(key).await
+        }
+        async fn list_secret_keys(&self) -> core_store::StoreResult<Vec<String>> {
+            self.0.list_secret_keys().await
+        }
+    }
+
+    /// S2: a failing first delete never leaves the refresh token behind.
+    #[tokio::test]
+    async fn forget_deletes_the_tokens_even_when_the_client_delete_fails() {
+        let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([8; 32])).expect("store"));
+        let provider = GoogleTokenProvider::new(
+            Arc::new(FailingClientDelete(Arc::clone(&store))),
+            Arc::clone(&store) as _,
+            FakeGoogle::new(200, "{}") as _,
+        );
+        provider.store_client("google", &good_client()).await.expect("client");
+        provider.store_tokens("google", &tokens(Utc::now())).await.expect("tokens");
+        assert!(provider.forget("google").await.is_err());
+        assert!(store.get_secret(&google_tokens_key("google")).await.expect("get").is_none());
     }
 }

@@ -689,11 +689,16 @@ function GoogleCard() {
               "Reconnect needed"
             )}
           </p>
-          <div className="flex gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             {reauth && (
               <Button disabled={action.busy} onClick={() => connect(true)}>
                 Reconnect
               </Button>
+            )}
+            {reauth && consentUrl && (
+              <a className="underline" href={consentUrl} target="_blank" rel="noopener noreferrer">
+                Open Google sign-in
+              </a>
             )}
             <Button
               look="ghost"
