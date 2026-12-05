@@ -668,3 +668,84 @@ async fn passkeys_are_encrypted_unique_bounded_and_deletable() {
         .await
         .expect("deleted"));
 }
+
+/// Review S3: what was derived from the forgotten minutes goes with them — a task, a tool call
+/// waiting for approval, a goal and its undo snapshot — while older ones stay.
+#[tokio::test]
+async fn forget_since_also_drops_tasks_approvals_and_goals_derived_since() {
+    use core_store::{GoalFilter, TaskFilter, TaskStore};
+    use core_types::{TaskItem, TaskStatus};
+
+    let dir = TempDir::new().expect("tempdir");
+    let (store, path) = open(&dir);
+    let now = Utc::now();
+    let task = |at: DateTime<Utc>, title: &str| TaskItem {
+        id: Uuid::new_v4(),
+        title: title.to_owned(),
+        notes: None,
+        status: TaskStatus::Open,
+        priority: 1,
+        due_at: None,
+        domain: DomainTag::Notes,
+        trust: TrustTaint::UntrustedExternal,
+        source_ref: None,
+        created_at: at,
+        updated_at: at,
+    };
+    let source =
+        TrustedProposalSource::from_loopback_chat(TrustTaint::TrustedUser).expect("source");
+    let old_at = now - Duration::days(2);
+    let old_task = task(old_at, "renew passport");
+    store.upsert_task(&old_task).await.expect("old task");
+    let mut old_approval = approval(ApprovalStatus::Pending);
+    old_approval.requested_at = old_at;
+    old_approval.expires_at = now + Duration::days(1);
+    store.create_approval(&old_approval).await.expect("old approval");
+    store
+        .create_user_goal(&source, DomainTag::Finance, "pay off the card", old_at)
+        .await
+        .expect("old goal")
+        .expect("created");
+
+    store
+        .upsert_task(&task(now - Duration::minutes(3), "wire the money tonight"))
+        .await
+        .expect("new task");
+    store
+        .create_approval(&approval(ApprovalStatus::Pending))
+        .await
+        .expect("new approval");
+    store
+        .create_user_goal(&source, DomainTag::Finance, "move savings abroad", now - Duration::minutes(2))
+        .await
+        .expect("new goal")
+        .expect("created");
+
+    let counts = store
+        .forget_since(now - Duration::minutes(15))
+        .await
+        .expect("forget");
+    assert_eq!(counts.tasks, 1);
+    assert_eq!(counts.pending_approvals, 1);
+    assert_eq!(counts.user_goals, 1);
+    assert_eq!(counts.profile_revisions, 1);
+    assert_eq!(counts.total(), 4);
+
+    let tasks = store.list_tasks(&TaskFilter::default()).await.expect("tasks");
+    assert_eq!(tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [old_task.id]);
+    let approvals = store
+        .list_approvals(&ApprovalFilter::default())
+        .await
+        .expect("approvals");
+    assert_eq!(approvals.iter().map(|a| a.id).collect::<Vec<_>>(), [old_approval.id]);
+    let goals = store
+        .list_user_goals(&GoalFilter::default())
+        .await
+        .expect("goals");
+    assert_eq!(goals.len(), 1);
+    assert_eq!(goals[0].text, "pay off the card");
+    let revisions: i64 = raw(&path)
+        .query_row("SELECT count(*) FROM profile_revisions", [], |r| r.get(0))
+        .expect("revisions");
+    assert_eq!(revisions, 1);
+}

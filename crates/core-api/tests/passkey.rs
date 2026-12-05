@@ -139,10 +139,15 @@ impl Authenticator {
     }
 
     fn auth_data(&mut self, rp_id: &str, attested: Option<Vec<u8>>) -> Vec<u8> {
+        // User present, user verified, and attested credential data on registration.
+        let flags = if attested.is_some() { 0x45 } else { 0x05 };
+        self.auth_data_with(rp_id, flags, attested)
+    }
+
+    fn auth_data_with(&mut self, rp_id: &str, flags: u8, attested: Option<Vec<u8>>) -> Vec<u8> {
         self.counter += 1;
         let mut data = Sha256::digest(rp_id.as_bytes()).to_vec();
-        // User present, user verified, and attested credential data on registration.
-        data.push(if attested.is_some() { 0x45 } else { 0x05 });
+        data.push(flags);
         data.extend_from_slice(&self.counter.to_be_bytes());
         if let Some(attested) = attested {
             data.extend_from_slice(&attested);
@@ -190,7 +195,13 @@ impl Authenticator {
             .as_str()
             .expect("rp id")
             .to_owned();
-        let auth_data = self.auth_data(&rp_id, None);
+        self.get_with(options, origin, &rp_id, 0x05)
+    }
+
+    /// An assertion with the given relying party id (hashed into the data) and flags, properly
+    /// signed: whatever the server refuses, it refuses for that, not for the signature.
+    fn get_with(&mut self, options: &Value, origin: &str, rp_id: &str, flags: u8) -> Value {
+        let auth_data = self.auth_data_with(rp_id, flags, None);
         let client_data = Self::client_data("webauthn.get", options, origin);
         let mut signed = auth_data.clone();
         signed.extend_from_slice(&Sha256::digest(&client_data));
@@ -441,4 +452,54 @@ async fn challenges_are_bounded_and_need_the_token_to_enroll() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Review N1: a properly signed assertion is still refused without user verification, for
+/// another origin, or for another relying party id; then a correct one signs in.
+#[tokio::test]
+async fn sign_in_needs_user_verification_this_origin_and_this_rp_id() {
+    let daemon = Daemon::start().await;
+    let mut hello = Authenticator::new(6);
+    let (status, body) = register(&daemon, &mut hello, "Touch ID").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let origin = daemon.origin();
+    let other_port = format!("http://localhost:{}", daemon.addr.port().wrapping_add(1));
+
+    type Forge = fn(&mut Authenticator, &Value, &str, &str) -> Value;
+    let cases: [(&str, Forge); 5] = [
+        ("user present, not verified (UV = 0)", |a, o, origin, _| {
+            a.get_with(o, origin, "localhost", 0x01)
+        }),
+        ("no flags at all", |a, o, origin, _| a.get_with(o, origin, "localhost", 0x00)),
+        ("another site's origin", |a, o, _, _| {
+            a.get_with(o, "http://evil.example", "localhost", 0x05)
+        }),
+        ("another localhost port", |a, o, _, other| a.get_with(o, other, "localhost", 0x05)),
+        ("another rp id hash", |a, o, origin, _| {
+            a.get_with(o, origin, "evil.example", 0x05)
+        }),
+    ];
+    for (case, forge) in cases {
+        let started = login_start(&daemon).await;
+        let credential = forge(&mut hello, &started["options"], &origin, &other_port);
+        let refused = daemon
+            .post_from_page(
+                "auth/passkey/login/finish",
+                json!({ "challenge_id": started["challenge_id"], "credential": credential }),
+            )
+            .await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{case}");
+        assert!(refused.headers().get(header::SET_COOKIE).is_none(), "{case}");
+    }
+
+    let started = login_start(&daemon).await;
+    let credential = hello.get(&started["options"], &origin);
+    let ok = daemon
+        .post_from_page(
+            "auth/passkey/login/finish",
+            json!({ "challenge_id": started["challenge_id"], "credential": credential }),
+        )
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert!(ok.headers().get(header::SET_COOKIE).is_some());
 }

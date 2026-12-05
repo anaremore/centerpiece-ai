@@ -24,6 +24,11 @@ pub struct ForgetCounts {
     pub chat_messages: u64,
     pub profile_proposals: u64,
     pub proactive_insights: u64,
+    pub tasks: u64,
+    /// Tool calls asked for since, whatever their state: their arguments come from what was said.
+    pub pending_approvals: u64,
+    pub user_goals: u64,
+    pub profile_revisions: u64,
 }
 
 impl ForgetCounts {
@@ -37,6 +42,10 @@ impl ForgetCounts {
             + self.chat_messages
             + self.profile_proposals
             + self.proactive_insights
+            + self.tasks
+            + self.pending_approvals
+            + self.user_goals
+            + self.profile_revisions
     }
 }
 
@@ -46,11 +55,12 @@ pub trait ForgetStore: Send + Sync {
     /// `since` — raw captures, memories, health metrics and transactions dated or first stored
     /// since (so an old record that only just arrived goes too), chat threads started since with all
     /// their messages, messages of older threads sent since, profile proposals and insights
-    /// created since. The FTS5 index follows through the `memories` triggers, and
+    /// created since, and what was derived since: tasks, tool-call approvals (any state), goals and
+    /// profile undo snapshots. The FTS5 index follows through the `memories` triggers, and
     /// `secure_delete` overwrites the freed pages. Audit events stay: they hold no content.
     ///
-    /// Limit: an older memory that was updated in place within the window keeps its new content;
-    /// there is no earlier version to return to.
+    /// Limits: an older memory or task updated in place within the window, and style changes to
+    /// the profile, keep their new content; there is no earlier version to return to.
     async fn forget_since(&self, since: DateTime<Utc>) -> StoreResult<ForgetCounts>;
 }
 
@@ -87,6 +97,14 @@ impl ForgetStore for SqliteStore {
             counts.profile_proposals = delete("DELETE FROM profile_proposals WHERE created_at >= ?1")?;
             counts.proactive_insights =
                 delete("DELETE FROM proactive_insights WHERE created_at >= ?1")?;
+            // What was derived from it: tasks, tool calls waiting or approved, goals and the
+            // undo snapshots taken since.
+            counts.tasks = delete("DELETE FROM tasks WHERE created_at >= ?1")?;
+            counts.pending_approvals =
+                delete("DELETE FROM pending_approvals WHERE requested_at >= ?1")?;
+            counts.user_goals = delete("DELETE FROM user_goals WHERE created_at >= ?1")?;
+            counts.profile_revisions =
+                delete("DELETE FROM profile_revisions WHERE created_at >= ?1")?;
             tx.commit()?;
             Ok(counts)
         })

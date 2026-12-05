@@ -33,11 +33,43 @@ pub enum KeyLocation {
 }
 
 /// The credential store entry's account name. One per database, so two data directories on one
-/// machine do not share a key.
+/// machine do not share a key; every spelling of the same path names the same entry.
 pub fn keyring_account(database: &Path) -> String {
-    let digest = Sha256::digest(database.to_string_lossy().as_bytes());
+    let digest = Sha256::digest(canonical_spelling(database).as_bytes());
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("master-key:{hex}")
+}
+
+/// One spelling per file: absolute, with the longest existing ancestor resolved by the file system
+/// (`.`, `..`, links, the case Windows stores) and the rest appended, without the `\\?\` prefix,
+/// and on Windows, where paths ignore case, in lower case. Resolving only what exists gives the
+/// same answer before and after the data directory is created.
+fn canonical_spelling(path: &Path) -> String {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut existing = absolute.as_path();
+    let mut missing = Vec::new();
+    let resolved = loop {
+        if let Ok(resolved) = existing.canonicalize() {
+            break missing
+                .iter()
+                .rev()
+                .fold(resolved, |path: std::path::PathBuf, name| path.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_owned());
+                existing = parent;
+            }
+            _ => break absolute.clone(),
+        }
+    };
+    let text = resolved.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text.to_owned()
+    }
 }
 
 /// A place for one secret string. The OS store in production, a map in tests: tests never write
@@ -264,7 +296,12 @@ fn store_with(
             account,
             file,
             required,
-        } => match slot(account).and_then(|slot| store_verified(slot.as_ref(), key)) {
+        } => match slot(account).and_then(|slot| {
+            store_verified(slot.as_ref(), key).inspect_err(|_| {
+                // Never leave a half-written entry that the next start would prefer.
+                let _ = slot.delete();
+            })
+        }) {
             Ok(()) => {
                 // A stale file would otherwise conflict with the store at the next start.
                 if file.exists() {
@@ -459,6 +496,71 @@ mod tests {
                 .as_bytes(),
             other.as_bytes()
         );
+    }
+
+    /// Review S1: `./data`, `Z:\...\data` and `z:\...\data` must name one entry, before and after
+    /// the data directory exists, or a moved key would be orphaned.
+    #[test]
+    fn every_spelling_of_a_database_path_names_the_same_entry() {
+        // Relative to the working directory, where the test runs.
+        let dir = tempfile::tempdir_in(".").expect("tempdir");
+        let name = dir.path().file_name().expect("name").to_owned();
+        let absolute = dir.path().join("data").join("x.db");
+        let relative = Path::new(".").join(&name).join(".").join("data").join("x.db");
+        let before = keyring_account(&absolute);
+        assert_eq!(keyring_account(&relative), before);
+        // One plain spelling: no verbatim `\\?\` prefix, the same text as the plain absolute path.
+        let spelled = canonical_spelling(&absolute);
+        assert!(!spelled.starts_with(r"\\?\"), "{spelled}");
+        assert!(Path::new(&spelled).is_absolute(), "{spelled}");
+        if cfg!(windows) {
+            let text = std::path::absolute(&absolute).expect("absolute");
+            let text = text.to_string_lossy();
+            for spelling in [text.to_uppercase(), text.to_lowercase()] {
+                assert_eq!(keyring_account(Path::new(&spelling)), before, "{spelling}");
+            }
+        }
+        fs::create_dir_all(dir.path().join("data")).expect("data dir");
+        assert_eq!(keyring_account(&absolute), before, "unchanged once the directory exists");
+        assert_eq!(keyring_account(&relative), before);
+        fs::write(&absolute, "db").expect("database");
+        assert_eq!(keyring_account(&absolute), before, "unchanged once the database exists");
+    }
+
+    /// Review S2: a `recover` whose write to the store comes back wrong leaves no entry behind,
+    /// writes the file, and the next start opens the database with that key.
+    #[test]
+    fn a_failed_store_write_during_recover_leaves_no_entry_and_uses_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (file, database) = (dir.path().join("config/master.key"), dir.path().join("x.db"));
+        fs::write(&database, "data").expect("database");
+        let broken = Fake {
+            corrupting: true,
+            ..Fake::default()
+        };
+        let location = keyring(dir.path(), false);
+        let key = StoreKey::generate();
+        store_with(&location, &key, false, &broken.opener()).expect("falls back to the file");
+        assert!(broken.entries.borrow().is_empty(), "no half-written entry");
+        assert_eq!(read_master_key(&file).expect("file").as_bytes(), key.as_bytes());
+
+        // The store works again: the key moves in from the file, it is not refused or replaced.
+        let healthy = Fake {
+            entries: Rc::clone(&broken.entries),
+            ..Fake::default()
+        };
+        let opened = open_with(&location, &database, &healthy.opener()).expect("open");
+        assert_eq!(opened.as_bytes(), key.as_bytes());
+        // Required: the error is reported and nothing is left behind either.
+        let required = keyring(dir.path(), true);
+        let other = StoreKey::generate();
+        let broken_again = Fake {
+            entries: Rc::default(),
+            corrupting: true,
+            ..Fake::default()
+        };
+        assert!(store_with(&required, &other, true, &broken_again.opener()).is_err());
+        assert!(broken_again.entries.borrow().is_empty());
     }
 
     #[test]

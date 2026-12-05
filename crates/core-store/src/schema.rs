@@ -340,6 +340,10 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at
 CREATE INDEX IF NOT EXISTS idx_chat_threads_created ON chat_threads(created_at);
 CREATE INDEX IF NOT EXISTS idx_profile_proposals_created ON profile_proposals(created_at);
 CREATE INDEX IF NOT EXISTS idx_proactive_insights_created ON proactive_insights(created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+CREATE INDEX IF NOT EXISTS idx_pending_approvals_requested ON pending_approvals(requested_at);
+CREATE INDEX IF NOT EXISTS idx_user_goals_created ON user_goals(created_at);
+CREATE INDEX IF NOT EXISTS idx_profile_revisions_created ON profile_revisions(created_at);
 CREATE TABLE IF NOT EXISTS passkeys (
     id TEXT PRIMARY KEY,
     credential_index TEXT NOT NULL UNIQUE,
