@@ -1,4 +1,4 @@
-import { ArrowUp, ExternalLink, Mic, Plus, Square, Volume2, VolumeX } from "lucide-react";
+import { ExternalLink, Mic, Plus, Volume2, VolumeX } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import {
   api,
@@ -27,9 +27,11 @@ import {
   ApprovalNotice,
   Bubble,
   ConsentCard,
+  followKey,
   LocalModelSelect,
   PrivacyPill,
   Reasoning,
+  SendButton,
   Transcript,
   type Turn,
 } from "./Chat";
@@ -486,7 +488,11 @@ export function QuickChat() {
         </div>
       </header>
 
-      <Transcript active length={messages.length + (turn ? 1 + turn.answer.length : 0)}>
+      <Transcript
+        active
+        length={messages.length + (turn ? 1 + turn.answer.length : 0)}
+        follow={followKey(thread?.id, messages, turn)}
+      >
         {messages.length === 0 && !turn && !error && (
           <div className="m-auto max-w-sm text-center text-muted">
             <p className="text-sm font-medium text-text">Quick Chat</p>
@@ -498,7 +504,12 @@ export function QuickChat() {
           </div>
         )}
         {messages.map((message) => (
-          <Bubble key={message.id} mine={message.role === "user"} note={message.model_used}>
+          <Bubble
+            key={message.id}
+            mine={message.role === "user"}
+            note={message.model_used}
+            copyText={message.role === "assistant" ? message.content : undefined}
+          >
             {message.role === "user" ? (
               message.content
             ) : (
@@ -561,13 +572,13 @@ export function QuickChat() {
       )}
 
       <form
-        className="shrink-0 border-t border-line bg-panel px-3 py-2"
+        className="shrink-0 px-3 pt-1 pb-3"
         onSubmit={(event) => {
           event.preventDefault();
           void submit();
         }}
       >
-        <div className="rounded-xl border border-line bg-bg p-1.5 focus-within:border-muted">
+        <div className="rounded-2xl border border-line bg-panel p-1.5 shadow-lg transition-colors focus-within:border-text/30">
           {ptt !== "idle" && partial && (
             <p aria-live="polite" className="line-clamp-2 px-2 pt-1 text-sm text-muted">
               {partial}
@@ -580,15 +591,15 @@ export function QuickChat() {
               ptt === "recording" ? "Listening…" : ptt === "transcribing" ? "Transcribing…" : "Ask anything…"
             }
             rows={2}
-            className="field-sizing-content max-h-28 w-full resize-none bg-transparent px-2 py-1 text-sm outline-none placeholder:text-muted"
+            className="field-sizing-content max-h-28 w-full resize-none bg-transparent px-2 py-1 text-sm leading-[1.6] outline-none placeholder:text-muted"
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={onComposerKeyDown}
           />
-          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+          <div className="flex flex-wrap items-center gap-0.5 pt-1">
             <Select
+              look="ghost"
               aria-label="Model"
-              className="min-h-8 text-xs"
               value={thread?.locked_local ? "force_local" : target}
               disabled={thread?.locked_local}
               onChange={(event) => setTarget(event.target.value as RouteTarget)}
@@ -655,27 +666,11 @@ export function QuickChat() {
                 )}
               </Button>
             )}
-            {turn && thread && !turn.question ? (
-              <Button
-                key="stop"
-                aria-label="Stop"
-                className="ml-auto min-h-8 px-2.5"
-                onClick={() => void stop(thread.id)}
-              >
-                <Square aria-hidden className="size-3.5" />
-              </Button>
-            ) : (
-              <Button
-                key="send"
-                type="submit"
-                look="primary"
-                aria-label="Send"
-                className="ml-auto min-h-8 px-2.5"
-                disabled={Boolean(turn) || !draft.trim()}
-              >
-                <ArrowUp aria-hidden className="size-3.5" />
-              </Button>
-            )}
+            <SendButton
+              small
+              onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}
+              disabled={Boolean(turn) || !draft.trim()}
+            />
           </div>
         </div>
       </form>

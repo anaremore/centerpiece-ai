@@ -4,12 +4,18 @@
 
 /* Colour carries one meaning here: where data may go. Green stays on this machine, blue leaves it,
    amber asks first. Everything else is neutral. */
+
+/* Surfaces step up in quiet levels (bg → panel → raised), separated by hairlines rather than heavy
+   borders. Dark is the default; an explicit `data-theme` on <html> wins over the system setting
+   (see theme.ts). */
 :root {
   color-scheme: dark;
-  --bg: #0d100f;
-  --panel: #141817;
-  --raised: #1d2221;
-  --line: #2a312f;
+  --bg: #0b0d0c;
+  --panel: #121514;
+  --raised: #191d1c;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.15);
+  --highlight: rgba(255, 255, 255, 0.04);
   --text: #e8ece9;
   --muted: #9ca7a2;
   --local: #7ed4a6;
@@ -19,12 +25,14 @@
 }
 
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-theme="dark"]) {
     color-scheme: light;
-    --bg: #f5f7f5;
+    --bg: #f6f7f6;
     --panel: #ffffff;
-    --raised: #e9eeea;
-    --line: #d3dbd6;
+    --raised: #eff2f0;
+    --line: rgba(15, 23, 20, 0.09);
+    --line-strong: rgba(15, 23, 20, 0.18);
+    --highlight: rgba(255, 255, 255, 0.7);
     --text: #141a17;
     --muted: #55615b;
     --local: #14693f;
@@ -34,6 +42,22 @@
   }
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f7f6;
+  --panel: #ffffff;
+  --raised: #eff2f0;
+  --line: rgba(15, 23, 20, 0.09);
+  --line-strong: rgba(15, 23, 20, 0.18);
+  --highlight: rgba(255, 255, 255, 0.7);
+  --text: #141a17;
+  --muted: #55615b;
+  --local: #14693f;
+  --cloud: #1f55b0;
+  --ask: #80510a;
+  --danger: #b1362b;
+}
+
 @theme inline {
   --font-sans: "Geist Variable", system-ui, sans-serif;
   --font-mono: "Geist Mono Variable", ui-monospace, monospace;
@@ -41,6 +65,7 @@
   --color-panel: var(--panel);
   --color-raised: var(--raised);
   --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
   --color-text: var(--text);
   --color-muted: var(--muted);
   --color-local: var(--local);
@@ -58,6 +83,13 @@
   body {
     @apply bg-bg font-sans text-sm text-text antialiased;
   }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--cloud) 30%, transparent);
+  }
   button:not(:disabled),
   select:not(:disabled) {
     cursor: pointer;
@@ -66,6 +98,11 @@
     outline: 2px solid var(--text);
     outline-offset: 2px;
   }
+}
+
+/* A one-pixel light edge along the top of a raised surface. */
+@utility hairline-top {
+  box-shadow: inset 0 1px 0 0 var(--highlight);
 }
 
 @media (prefers-reduced-motion: reduce) {

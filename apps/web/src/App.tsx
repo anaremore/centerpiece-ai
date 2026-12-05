@@ -1,21 +1,30 @@
 import {
   Activity,
+  Command as CommandIcon,
   ListTodo,
   LogOut,
   MessageSquare,
+  Monitor,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Plus,
+  Settings2,
   ShieldCheck,
+  Sun,
 } from "lucide-react";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { api, type SetupStatus } from "./api";
 import { passkeysAvailable } from "./apiHardening";
 import { BrandContext, useDaemonBrand } from "./brand";
+import { type Command, CommandPalette } from "./components/CommandPalette.tsx";
+import { NEW_CHAT_EVENT } from "./components/commandPalette.ts";
 import { Button, ErrorNote } from "./components/ui";
 import { OPEN_SETUP_EVENT } from "./hooks";
 import { startRemote, useRemote } from "./relay/remote";
 import { signOut, useSession } from "./session";
 import { SignIn } from "./SignIn";
+import { applyTheme, cycleTheme, readTheme, type ThemeChoice, themeLabel } from "./theme";
 import { Chat } from "./views/Chat";
 
 // Only on the lock screen of `localhost` with WebAuthn; everyone else never downloads it.
@@ -39,6 +48,17 @@ const SetupWizard = lazy(() =>
 const QuickChat = lazy(() =>
   import("./views/QuickChat").then((module) => ({ default: module.QuickChat })),
 );
+
+// Before the first paint, so a light-theme choice never flashes dark.
+applyTheme(readTheme());
+
+/** "⌘" on Apple platforms, "Ctrl+" elsewhere: for shortcut hints. */
+const MOD =
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/u.test(navigator.userAgent)
+    ? "⌘"
+    : "Ctrl+";
+
+const themeIcon = { dark: Moon, light: Sun, system: Monitor } as const;
 
 /** A calm placeholder while a view's code loads: no spinner flash on a fast connection. */
 function ViewLoading() {
@@ -179,6 +199,10 @@ function readBool(key: string): boolean {
 
 function Shell({ name }: { name: string }) {
   const [view, open] = useView();
+  const isRemote = useRemote().mode === "remote";
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeChoice>(readTheme);
+  const switchTheme = () => setTheme((current) => cycleTheme(current));
   // Chat stays mounted once opened, so that an answer keeps streaming while the user looks elsewhere.
   const [chatOpened, setChatOpened] = useState(view === "chat");
   if (view === "chat" && !chatOpened) setChatOpened(true);
@@ -194,19 +218,87 @@ function Shell({ name }: { name: string }) {
       return next;
     });
   useEffect(() => {
+    // Both work everywhere, also while typing in the composer, as in Linear and T3 Code.
     const onKey = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "b") {
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "b") {
         event.preventDefault();
         toggleNav();
+      } else if (key === "k") {
+        event.preventDefault();
+        setPaletteOpen((value) => !value);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
   const setup = useSetup();
+  const ThemeIcon = themeIcon[theme];
+
+  const commands: Command[] = [
+    ...VIEWS.map(({ id, label, icon }) => ({
+      id: `view-${id}`,
+      label: `Go to ${label}`,
+      icon,
+      run: () => open(id),
+    })),
+    {
+      id: "new-chat",
+      label: "New clean chat",
+      keywords: ["start", "fresh", "conversation"],
+      icon: Plus,
+      run: () => {
+        open("chat");
+        window.dispatchEvent(new Event(NEW_CHAT_EVENT));
+      },
+    },
+    // Setup changes connectors over loopback only.
+    ...(isRemote
+      ? []
+      : [
+          {
+            id: "setup",
+            label: "Open Setup & Connectors",
+            keywords: ["settings", "connect", "voice", "models"],
+            icon: Settings2,
+            run: () => window.dispatchEvent(new Event(OPEN_SETUP_EVENT)),
+          },
+        ]),
+    {
+      id: "sidebar",
+      label: "Toggle sidebar",
+      hint: `${MOD}B`,
+      keywords: ["collapse", "expand", "navigation"],
+      icon: navCollapsed ? PanelLeftOpen : PanelLeftClose,
+      run: toggleNav,
+    },
+    {
+      id: "theme",
+      label: `Switch theme (now ${themeLabel[theme]})`,
+      keywords: ["dark", "light", "system", "appearance", "mode"],
+      icon: ThemeIcon,
+      run: switchTheme,
+    },
+    {
+      id: "lock",
+      label: "Lock this browser",
+      keywords: ["sign out", "log out"],
+      icon: LogOut,
+      run: () => void signOut(),
+    },
+  ];
+
+  const quiet =
+    "hidden min-h-9 items-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:flex";
 
   return (
     <div className="flex h-dvh flex-col md:flex-row">
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        commands={commands}
+      />
       {setup.status && !setup.status.completed && (
         <Suspense fallback={null}>
           <SetupWizard
@@ -220,10 +312,10 @@ function Shell({ name }: { name: string }) {
       )}
       <nav
         aria-label="Main"
-        className={`order-last flex shrink-0 border-t border-line bg-panel pb-[env(safe-area-inset-bottom)] transition-[width] duration-150 md:order-first md:flex-col md:gap-1 md:border-t-0 md:border-r md:p-2 ${navCollapsed ? "md:w-14" : "md:w-56 md:p-3"}`}
+        className={`order-last flex shrink-0 border-t border-line bg-panel pb-[env(safe-area-inset-bottom)] transition-[width] duration-150 md:order-first md:flex-col md:gap-0.5 md:border-t-0 md:border-r md:p-2 ${navCollapsed ? "md:w-14" : "md:w-56 md:p-3"}`}
       >
         <div
-          className={`hidden items-center pt-1 pb-4 md:flex ${navCollapsed ? "justify-center" : "justify-between gap-2 px-2"}`}
+          className={`hidden items-center pt-1 pb-2 md:flex ${navCollapsed ? "justify-center" : "justify-between gap-2 px-2"}`}
         >
           {!navCollapsed && (
             <div className="flex min-w-0 items-center gap-2.5">
@@ -245,6 +337,22 @@ function Shell({ name }: { name: string }) {
             )}
           </button>
         </div>
+        <button
+          type="button"
+          onClick={() => setPaletteOpen(true)}
+          aria-label="Quick actions"
+          aria-keyshortcuts="Control+K Meta+K"
+          title={navCollapsed ? `Quick actions (${MOD}K)` : undefined}
+          className={`${quiet} mb-2 border border-line bg-bg/40 ${navCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5"}`}
+        >
+          <CommandIcon aria-hidden className="size-4 shrink-0" />
+          {!navCollapsed && (
+            <>
+              <span className="grow truncate text-left">Quick actions…</span>
+              <kbd className="font-mono text-[11px] text-muted">{MOD}K</kbd>
+            </>
+          )}
+        </button>
         {VIEWS.map(({ id, label, short, icon: Icon }) => (
           <a
             key={id}
@@ -256,7 +364,7 @@ function Shell({ name }: { name: string }) {
               event.preventDefault();
               open(id);
             }}
-            className={`flex min-h-14 min-w-0 flex-1 flex-col items-center justify-center gap-1 px-1 text-center text-xs text-muted transition-colors hover:text-text aria-[current]:text-text md:min-h-10 md:flex-none md:flex-row md:rounded-lg md:text-sm md:aria-[current]:bg-raised ${navCollapsed ? "md:justify-center md:px-0" : "md:justify-start md:gap-2.5 md:px-2.5"}`}
+            className={`flex min-h-14 min-w-0 flex-1 flex-col items-center justify-center gap-1 px-1 text-center text-xs text-muted transition-colors hover:text-text aria-[current]:text-text md:min-h-9 md:flex-none md:flex-row md:rounded-lg md:text-sm md:hover:bg-raised/60 md:aria-[current]:bg-raised md:aria-[current]:font-medium md:aria-[current]:shadow-[inset_0_0_0_1px_var(--line)] ${navCollapsed ? "md:justify-center md:px-0" : "md:justify-start md:gap-2.5 md:px-2.5"}`}
           >
             <Icon aria-hidden className="size-5 shrink-0 md:size-4" />
             <span className="md:hidden">{short}</span>
@@ -265,10 +373,20 @@ function Shell({ name }: { name: string }) {
         ))}
         <button
           type="button"
+          onClick={switchTheme}
+          aria-label={`Theme: ${themeLabel[theme]}. Switch theme`}
+          title={`Theme: ${themeLabel[theme]} (click to switch)`}
+          className={`${quiet} mt-auto ${navCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5"}`}
+        >
+          <ThemeIcon aria-hidden className="size-4 shrink-0" />
+          {!navCollapsed && <span className="truncate">Theme: {themeLabel[theme]}</span>}
+        </button>
+        <button
+          type="button"
           onClick={() => void signOut()}
           title={navCollapsed ? "Lock this browser" : undefined}
           aria-label="Lock this browser"
-          className={`mt-auto hidden min-h-10 items-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:flex ${navCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5"}`}
+          className={`${quiet} ${navCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5"}`}
         >
           <LogOut aria-hidden className="size-4 shrink-0" />
           {!navCollapsed && <span className="truncate">Lock this browser</span>}
