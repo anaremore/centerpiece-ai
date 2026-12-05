@@ -182,6 +182,10 @@ pub struct StartRequest {
     slug: Option<String>,
     #[serde(default, deserialize_with = "zstr_opt")]
     client_secret_json: Option<Zeroizing<String>>,
+    /// Issue #20: another connected account whose stored client this new account reuses, so a
+    /// second Google account needs no second `client_secret.json` upload. Staged like an upload.
+    #[serde(default)]
+    reuse_client_from: Option<String>,
     scopes: Vec<GoogleScope>,
 }
 
@@ -225,6 +229,22 @@ pub async fn start(
         ),
         None => None,
     };
+    let reuse_from = match request.reuse_client_from.as_deref() {
+        None => None,
+        Some(_) if uploaded.is_some() => {
+            return Err(ApiError::invalid(
+                "send either client_secret_json or reuse_client_from, not both",
+            ))
+        }
+        Some(raw) => {
+            let from = raw.trim();
+            if !valid_google_slug(from) {
+                return Err(ApiError::invalid("reuse_client_from must name a connected Google account"));
+            }
+            // Reusing the account's own client is a plain reconnect.
+            (from != slug).then(|| from.to_owned())
+        }
+    };
     let redirect_uri = format!("{}{GOOGLE_CALLBACK_PATH}", state.access.loopback_ip_origin());
     to_completion(async move {
         let google = &state.google;
@@ -235,6 +255,23 @@ pub async fn start(
             Some(client) => google
                 .pending
                 .begin_with_new_client(client, &slug, &scopes, &redirect_uri, now),
+            // Issue #20: a copy of another account's stored client, staged for this slug exactly
+            // like an upload (RAM only until consent succeeds): an abandoned login stores nothing,
+            // and the source account's own client, tokens and pollers are never touched.
+            None if reuse_from.is_some() => {
+                let from = reuse_from.as_deref().unwrap_or_default();
+                let client = google
+                    .provider
+                    .load_client(from)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(|| {
+                        ApiError::invalid("reuse_client_from must name a connected Google account")
+                    })?;
+                google
+                    .pending
+                    .begin_with_new_client(client, &slug, &scopes, &redirect_uri, now)
+            }
             None => {
                 let client = google
                     .provider
@@ -932,6 +969,94 @@ mod tests {
         let (endpoint, form) = calls.last().expect("revoke");
         assert_eq!(*endpoint, GoogleEndpoint::Revoke);
         assert_eq!(form, &vec![("token".to_owned(), before.as_str().to_owned())]);
+    }
+
+    fn state_of(text: &str) -> String {
+        let response: serde_json::Value = serde_json::from_str(text).expect("json");
+        url::Url::parse(response["authorize_url"].as_str().expect("url"))
+            .expect("url")
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .expect("state")
+            .1
+            .into_owned()
+    }
+
+    /// Issue #20: a second account (`work`) reuses the first account's stored client without a
+    /// second upload. The copy is staged like an upload (nothing stored for `work` before its
+    /// consent succeeds), both accounts then hold their own grant and pollers, and disconnecting
+    /// `work` leaves `google` connected and polling. Unknown, invalid and ambiguous sources are
+    /// refused without storing anything. Fails without `reuse_client_from` (unknown field, 422).
+    #[tokio::test]
+    async fn a_second_account_reuses_the_stored_client_and_stays_isolated() {
+        let (state, fake, store, _api) = setup_with_api().await;
+        state
+            .connectors()
+            .enable_polling(Arc::new(core_connectors::IngestSink::new(Arc::clone(&store))));
+        let app = crate::app(state.clone());
+        let (_, _, first) = start_flow(&app, true).await;
+        let (status, _) = callback(&app, &format!("code=a&state={}", first.expect("state"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let start = |body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                send(&app, Method::POST, "/api/v1/connectors/google/oauth/start", Some(body.to_string())).await
+            }
+        };
+
+        // Refused: an unknown source, an invalid one, and both an upload and a source.
+        for body in [
+            json!({ "slug": "work", "reuse_client_from": "nobody", "scopes": ["gmail_readonly"] }),
+            json!({ "slug": "work", "reuse_client_from": "Not A Slug!", "scopes": ["gmail_readonly"] }),
+            json!({ "slug": "work", "reuse_client_from": "google", "client_secret_json": client_json(),
+                    "scopes": ["gmail_readonly"] }),
+        ] {
+            let (status, text) = start(body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+            assert_no_secrets(&text);
+        }
+
+        let (status, text) = start(json!({
+            "slug": "work", "reuse_client_from": "google", "scopes": ["gmail_readonly"]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_no_secrets(&text);
+        let work_state = state_of(&text);
+        // Staged only: an abandoned login leaves the vault without any `work` entry.
+        let provider = state.google().provider();
+        assert!(provider.load_client("work").await.expect("load").is_none());
+        let (_, listed) = send(&app, Method::GET, "/api/v1/connectors/google/status", None).await;
+        assert!(!listed.contains("\"work\""), "{listed}");
+
+        let (status, _) = callback(&app, &format!("code=w&state={work_state}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let client = provider.load_client("work").await.expect("load").expect("client");
+        assert_eq!(client.client_id, "42-x.apps.googleusercontent.com");
+        let (_, listed) = send(&app, Method::GET, "/api/v1/connectors/google/status", None).await;
+        let listed: serde_json::Value = serde_json::from_str(&listed).expect("json");
+        let slugs: Vec<&str> = listed["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .map(|a| a["slug"].as_str().expect("slug"))
+            .collect();
+        assert_eq!(slugs, ["google", "work"]);
+        assert_eq!(
+            google_keys(&state),
+            BTreeSet::from(["google:google:gmail".to_owned(), "google:work:gmail".to_owned()])
+        );
+        // Reusing a client revokes nothing: the source account's grant is its own.
+        assert!(!fake.calls.lock().expect("calls").iter().any(|(e, _)| *e == GoogleEndpoint::Revoke));
+
+        let (status, text) = send(&app, Method::DELETE, "/api/v1/connectors/google/work", None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(google_keys(&state), BTreeSet::from(["google:google:gmail".to_owned()]));
+        assert!(provider.load_client("work").await.expect("load").is_none());
+        assert!(provider.load_client("google").await.expect("load").is_some());
+        assert!(provider.refresh_token("google").await.expect("load").is_some());
+        let token = provider.access_token("google", Utc::now()).await.expect("token");
+        assert_eq!(token.as_str(), ACCESS);
     }
 
     /// Reconnecting with the same client never revokes: that would end the new grant too.

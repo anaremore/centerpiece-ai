@@ -1006,3 +1006,55 @@ fn n1_byte_limits_are_clamped_and_validated() {
         Err(ConnectorError::InvalidConfig(_))
     ));
 }
+
+/// Issue #20 (live dogfood): a multipart message is stored as its readable `text/plain` part,
+/// not as raw MIME (preamble, `--boundary` lines, part headers, `=XX` escapes). The poller asks
+/// for the `Content-Type` and `Content-Transfer-Encoding` headers it needs to read the body.
+#[tokio::test]
+async fn multipart_mail_is_stored_as_clean_plain_text() {
+    let mut message = make_message(1, "Order shipped", "");
+    message.headers = message.headers.replace(
+        "\r\n\r\n",
+        "\r\nContent-Type: multipart/alternative; boundary=\"gwDazufcWIdD=_?:\"\r\n\r\n",
+    );
+    message.body = "This is a multi-part message in MIME format.\r\n--gwDazufcWIdD=_?:\r\n\
+        Content-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+        Your order =E2=80=94 #42 =3D shipped.\r\n--gwDazufcWIdD=_?:\r\nContent-Type: text/html\r\n\r\n\
+        <p>html</p>\r\n--gwDazufcWIdD=_?:--\r\n"
+        .to_owned();
+    let state = Arc::new(Mutex::new(MockImapState::new(901, vec![message])));
+    let port = spawn_mock_imap_server(Arc::clone(&state)).await;
+    let (store, sink) = in_memory_sink();
+    let cfg = ImapConfig::new(
+        test_source("mime-work"),
+        "127.0.0.1",
+        port,
+        "INBOX",
+        ImapAuth::Password {
+            username: "u".to_owned(),
+            password: Zeroizing::new("p".to_owned()),
+        },
+    )
+    .expect("cfg")
+    .with_allow_insecure_loopback(true);
+    let stats = ImapPoller::new(cfg, sink).expect("poller").poll().await.expect("poll");
+    assert_eq!(stats.items_ingested, 1, "{:?}", stats.errors);
+
+    let captures = store
+        .list_raw_captures(&RawCaptureFilter {
+            domain: Some(DomainTag::Email),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .await
+        .expect("list captures");
+    let content = &captures[0].content;
+    let body = content.split_once("\n\n").expect("body").1;
+    assert_eq!(body, "Your order — #42 = shipped.", "{content}");
+    for leaked in ["multi-part", "--gwDazufcWIdD", "Content-Type", "=E2", "<p>"] {
+        assert!(!content.contains(leaked), "{leaked} leaked into {content}");
+    }
+    let cmds = &state.lock().expect("lock").commands_received;
+    let fetch = cmds.iter().find(|c| c.starts_with("UID FETCH ")).expect("fetch");
+    assert!(fetch.contains("CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]"), "{fetch}");
+}
