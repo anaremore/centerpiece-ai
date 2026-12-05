@@ -19,6 +19,10 @@
 //!
 //! The body may be up to [`MAX_AUDIO_MEMO_BYTES`], so this route has its own body limit in
 //! [`crate::app`], [`crate::remote_app`] and [`crate::rpc`]; every other route keeps the small one.
+//!
+//! `POST /api/v1/audio/tts` (Issue #11b, this machine only) speaks a reply through the local
+//! text-to-speech server: `{ text, voice?, speed? }` in, `audio/wav` out. The text is stripped of
+//! markdown, cut into sentence chunks and synthesized chunk by chunk by [`LocalHttpTtsEngine`].
 
 use std::{fmt, sync::Arc};
 
@@ -32,17 +36,25 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use core_audio::{
-    builtin_decoder, transcribe_memo_ephemeral, AsrEngine, AudioError, AudioMemoFormat,
-    AudioPipeline, AudioPipelineConfig, AudioResult, AudioSource, EphemeralTranscriptSummary,
-    MemoIngestSummary, OpusDecoderFactory, VadEngine, MAX_AUDIO_MEMO_BYTES,
+    builtin_decoder, concat_wav_pcm16, pack_chunks, strip_markdown_for_speech,
+    transcribe_memo_ephemeral, AsrEngine, AudioError, AudioMemoFormat, AudioPipeline,
+    AudioPipelineConfig, AudioResult, AudioSource, EphemeralTranscriptSummary, LocalHttpTtsEngine,
+    MemoIngestSummary, OpusDecoderFactory, SentenceChunker, VadEngine, DEFAULT_SENTENCE_MAX_CHARS,
+    MAX_AUDIO_MEMO_BYTES, MAX_TTS_INPUT_CHARS,
 };
 use core_store::{AuditStore, RawCaptureStore};
 use core_types::DomainTag;
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Semaphore;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{auth::Actor, error::ApiError, records::audit_event, to_completion, AppState};
+use crate::{
+    auth::Actor,
+    error::{ApiError, ApiJson},
+    records::audit_event,
+    to_completion, AppState,
+};
 
 /// Header naming where a memo's audio came from.
 pub const AUDIO_SOURCE_HEADER: &str = "x-audio-source";
@@ -491,6 +503,136 @@ fn error_kind(err: &AudioError) -> &'static str {
         AudioError::InvalidSampleRate { .. } => "invalid_sample_rate",
         AudioError::Store(_) => "store",
         _ => "internal",
+    }
+}
+
+/// Spoken replies synthesized at once, daemon-wide. Further requests are refused with `429`.
+pub const MAX_RUNNING_TTS: usize = 2;
+/// Largest WAV answered by `POST /audio/tts`: [`MAX_TTS_INPUT_CHARS`] of speech at 24 kHz is
+/// about 13 MiB.
+pub const MAX_TTS_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+
+/// Local text-to-speech for spoken replies. Without one in [`AppState`], `/audio/tts` answers `503`.
+#[derive(Clone)]
+pub struct TtsService {
+    engine: Arc<LocalHttpTtsEngine>,
+    running: Arc<Semaphore>,
+}
+
+impl fmt::Debug for TtsService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TtsService")
+            .field("engine", &self.engine)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TtsService {
+    #[must_use]
+    pub fn new(engine: LocalHttpTtsEngine) -> Self {
+        Self {
+            engine: Arc::new(engine),
+            running: Arc::new(Semaphore::new(MAX_RUNNING_TTS)),
+        }
+    }
+}
+
+/// Body of `POST /audio/tts`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TtsRequest {
+    pub text: String,
+    pub voice: Option<String>,
+    pub speed: Option<f32>,
+}
+
+/// Splits stripped text into sentence chunks packed up to the chunker's limit.
+fn speech_chunks(spoken: &str) -> Vec<String> {
+    let mut chunker = SentenceChunker::new(DEFAULT_SENTENCE_MAX_CHARS);
+    let mut chunks = chunker.push(spoken);
+    chunks.extend(chunker.finish());
+    pack_chunks(chunks, DEFAULT_SENTENCE_MAX_CHARS)
+}
+
+/// `POST /api/v1/audio/tts`: speaks `text` through the local TTS server and answers `audio/wav`.
+/// Nothing is stored. Errors name the failure class, never the text.
+pub async fn tts(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<TtsRequest>,
+) -> Result<Response, ApiError> {
+    let Some(service) = state.tts_service() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tts_unavailable",
+            "This daemon has no local text-to-speech engine configured.",
+        ));
+    };
+    let text = Zeroizing::new(request.text);
+    if text.chars().count() > MAX_TTS_INPUT_CHARS {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request",
+            format!("text must be at most {MAX_TTS_INPUT_CHARS} characters"),
+        ));
+    }
+    if let Some(voice) = &request.voice {
+        core_audio::validate_tts_voice(voice.trim())
+            .map_err(|err| ApiError::invalid(err.to_string()))?;
+    }
+    if let Some(speed) = request.speed {
+        core_audio::validate_tts_speed(speed).map_err(|err| ApiError::invalid(err.to_string()))?;
+    }
+    let spoken = Zeroizing::new(strip_markdown_for_speech(&text));
+    drop(text);
+    let chunks = speech_chunks(&spoken);
+    if chunks.is_empty() {
+        return Err(ApiError::invalid("there is nothing to speak"));
+    }
+    let _turn = Arc::clone(&service.running)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "Too many spoken replies are being prepared. Try again shortly.",
+            )
+        })?;
+
+    let mut parts = Vec::with_capacity(chunks.len());
+    for chunk in chunks.into_iter().map(Zeroizing::new) {
+        let audio = service
+            .engine
+            .synthesize(&chunk, request.voice.as_deref(), request.speed)
+            .await
+            .map_err(|err| tts_error(&err))?;
+        parts.push(audio);
+    }
+    let wav = if parts.len() == 1 {
+        parts.pop().unwrap_or_default()
+    } else {
+        concat_wav_pcm16(&parts, MAX_TTS_RESPONSE_BYTES).map_err(|err| tts_error(&err))?
+    };
+    drop(parts);
+    let body = axum::body::Body::from(wav.to_vec());
+    drop(wav);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "audio/wav"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// Client-facing error for a failed synthesis. Messages carry the failure class only.
+fn tts_error(err: &AudioError) -> ApiError {
+    match err {
+        AudioError::InvalidConfig(_) => ApiError::invalid(err.to_string()),
+        AudioError::TtsError(_) => {
+            ApiError::new(StatusCode::BAD_GATEWAY, "tts_failed", err.to_string())
+        }
+        _ => ApiError::internal(err),
     }
 }
 

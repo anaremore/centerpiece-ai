@@ -24,6 +24,10 @@ pub enum AudioError {
     #[error("ASR engine error: {0}")]
     AsrError(String),
 
+    /// Text-to-speech failed. The message names the failure class only, never text or audio.
+    #[error("TTS engine error: {0}")]
+    TtsError(String),
+
     #[error("audio memo is malformed: {0}")]
     MalformedMemo(String),
 

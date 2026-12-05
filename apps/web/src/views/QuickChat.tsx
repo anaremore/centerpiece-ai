@@ -1,4 +1,4 @@
-import { ArrowUp, ExternalLink, Mic, Plus, Square } from "lucide-react";
+import { ArrowUp, ExternalLink, Mic, Plus, Square, Volume2, VolumeX } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import {
   api,
@@ -14,6 +14,7 @@ import {
   type Thread,
 } from "../api";
 import { useBrand } from "../brand";
+import { SentenceChunker } from "../speech";
 import { FailoverBanner } from "../components/failover";
 import { Markdown } from "../components/Markdown";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
@@ -34,6 +35,45 @@ const PERSONAL: Domain = "notes";
 
 type PttState = "idle" | "recording" | "transcribing";
 
+/** How often the live preview asks for a transcript of the recording so far. */
+const PREVIEW_EVERY_MS = 1300;
+/** Recordings shorter than this get no live preview. */
+const MIN_PREVIEW_MS = 1500;
+/** Where the spoken-reply choice is remembered (this device only). */
+const SPEAK_KEY = "quick-chat.speak-replies";
+const BAR_WEIGHTS = [0.55, 0.8, 1, 0.75, 0.5];
+
+function readSpeakChoice(): boolean {
+  try {
+    return localStorage.getItem(SPEAK_KEY) === "on";
+  } catch {
+    return false;
+  }
+}
+
+function saveSpeakChoice(on: boolean) {
+  try {
+    localStorage.setItem(SPEAK_KEY, on ? "on" : "off");
+  } catch {
+    // Not remembered; still applies until the window reloads.
+  }
+}
+
+/** A small, calm voice level indicator: five bars following the microphone level. */
+function LevelBars({ level }: { level: number }) {
+  return (
+    <span aria-hidden className="flex h-3.5 items-center gap-[2px]">
+      {BAR_WEIGHTS.map((weight, index) => (
+        <span
+          key={index}
+          className="w-[3px] rounded-full bg-current transition-[height] duration-75 ease-out"
+          style={{ height: `${Math.round(22 + 78 * Math.min(1, level * weight * 1.2))}%` }}
+        />
+      ))}
+    </span>
+  );
+}
+
 /** Compact `Alt+Space` spotlight view shared between the native desktop popover and `#/quick-chat`. */
 export function QuickChat() {
   const brand = useBrand();
@@ -52,10 +92,35 @@ export function QuickChat() {
   const [target, setTarget] = useState<RouteTarget>("auto");
   const [localModel, setLocalModel] = useState("");
   const [ptt, setPtt] = useState<PttState>("idle");
+  const [level, setLevel] = useState(0);
+  const [partial, setPartial] = useState("");
+  const [speakReplies, setSpeakReplies] = useState(readSpeakChoice);
   const profile = useProfileInline();
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const shown = useRef(new AbortController());
+  /** Mirrors `ptt` for event handlers and async loops, which would otherwise see a stale value. */
+  const pttRef = useRef<PttState>("idle");
+  /** Bumped by every new recording and every cancel: late results of older ones are dropped. */
+  const pttGen = useRef(0);
+  const pttStarting = useRef<Promise<void>>(undefined);
+  /** The draft came from the microphone: speak the reply even with spoken replies off. */
+  const voiceDraft = useRef(false);
+  /** Whether the turn being streamed is spoken. */
+  const speakTurn = useRef(false);
+
+  function setPttState(next: PttState) {
+    pttRef.current = next;
+    setPtt(next);
+  }
+
+  /** Abandons the recording in progress (Escape, hide): its audio is wiped in the companion. */
+  function cancelPtt() {
+    pttGen.current += 1;
+    setPttState("idle");
+    setLevel(0);
+    setPartial("");
+  }
 
   useEffect(() => {
     shown.current = new AbortController();
@@ -69,14 +134,13 @@ export function QuickChat() {
       inputRef.current?.focus();
     };
     const onVisibility = () => {
-      if (document.hidden) {
-        setPtt((current) => (current === "recording" ? "idle" : current));
-      }
+      if (document.hidden && pttRef.current !== "idle") cancelPtt();
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        setPtt((current) => (current === "recording" ? "idle" : current));
+        cancelPtt();
+        // Hiding also stops speaking and releases the microphone in the companion.
         void desktop.hideQuickChat();
       }
     };
@@ -91,6 +155,7 @@ export function QuickChat() {
   }, []);
 
   function leave(): AbortSignal {
+    void desktop.stopSpeaking();
     shown.current.abort();
     shown.current = new AbortController();
     setTurn(undefined);
@@ -141,6 +206,8 @@ export function QuickChat() {
       surface: "quick",
     };
     setDraft("");
+    speakTurn.current = desktop.isDesktop && (speakReplies || voiceDraft.current);
+    voiceDraft.current = false;
     profile.setUpdate(undefined);
     setError(undefined);
     setTurn({ request, answer: "" });
@@ -163,6 +230,14 @@ export function QuickChat() {
   async function run(request: ChatRequest) {
     const signal = shown.current.signal;
     let failure: string | undefined;
+    // Sentence-pipelined speech: each finished sentence is synthesized while the next streams.
+    const chunker = speakTurn.current ? new SentenceChunker() : undefined;
+    const say = (sentences: Iterable<string>) => {
+      for (const sentence of sentences) {
+        if (!signal.aborted) void desktop.speak(sentence);
+      }
+    };
+    if (chunker) void desktop.stopSpeaking();
     setError(undefined);
     setApprovals([]);
     setFailover(undefined);
@@ -200,6 +275,7 @@ export function QuickChat() {
             setTurn(
               (current) => current && { ...current, answer: current.answer + event.data.text },
             );
+            if (chunker) say(chunker.push(event.data.text));
             break;
           case "reasoning":
             setTurn(
@@ -234,6 +310,8 @@ export function QuickChat() {
       if (signal.aborted) return;
       failure = cause instanceof ApiError ? cause.message : "The connection to the daemon was lost.";
     }
+    const rest = chunker?.finish();
+    if (rest) say([rest]);
     const stored = await refresh(request.thread_id, signal);
     if (signal.aborted) return;
     setTurn(undefined);
@@ -260,36 +338,75 @@ export function QuickChat() {
   }
 
   async function startPtt() {
-    if (ptt !== "idle" || !desktop.isDesktop) return;
+    if (pttRef.current !== "idle" || !desktop.isDesktop) return;
+    const gen = ++pttGen.current;
+    const live = () => gen === pttGen.current && pttRef.current === "recording";
     setError(undefined);
-    setPtt("recording");
+    setPartial("");
+    setLevel(0);
+    setPttState("recording");
+    const startedAt = performance.now();
+    // Starting to talk interrupts the assistant (the companion stops speaking too).
+    const starting = desktop.pttStart((next) => {
+      if (live()) setLevel((current) => Math.max(next.level, current * 0.7));
+    });
+    pttStarting.current = starting.catch(() => {});
     try {
-      await desktop.pttStart();
+      await starting;
     } catch (cause) {
-      setPtt("idle");
+      if (gen !== pttGen.current) return;
+      setPttState("idle");
       setError(errorMessage(cause));
+      return;
+    }
+    // Live preview: at most one request in flight; late answers are dropped.
+    while (live()) {
+      await new Promise((resolve) => setTimeout(resolve, PREVIEW_EVERY_MS));
+      if (!live()) return;
+      if (performance.now() - startedAt < MIN_PREVIEW_MS) continue;
+      const preview = await desktop.pttPreview();
+      if (!live()) return;
+      const text = preview?.text.trim();
+      if (text) setPartial(text);
     }
   }
 
   async function stopPtt() {
-    if (ptt !== "recording") return;
-    setPtt("transcribing");
+    if (pttRef.current !== "recording") return;
+    const gen = pttGen.current;
+    setPttState("transcribing");
+    setLevel(0);
     try {
+      // A quick tap may release before the microphone has opened.
+      await pttStarting.current;
       const result = await desktop.pttStop();
+      if (gen !== pttGen.current) return;
       const spoken = result.text.trim();
       if (spoken) {
+        voiceDraft.current = true;
         setDraft((current) => (current.trim() ? `${current.trimEnd()} ${spoken}` : spoken));
       }
     } catch (cause) {
+      if (gen !== pttGen.current) return;
       const msg =
         cause instanceof ApiError && cause.code === "audio_unavailable"
           ? "Push-to-Talk needs a local speech-to-text server. Add [daemon.audio] to config.toml."
           : errorMessage(cause);
       setError(msg);
     } finally {
-      setPtt("idle");
-      inputRef.current?.focus();
+      if (gen === pttGen.current) {
+        setPttState("idle");
+        setPartial("");
+        inputRef.current?.focus();
+      }
     }
+  }
+
+  function toggleSpeak() {
+    const next = !speakReplies;
+    setSpeakReplies(next);
+    saveSpeakChoice(next);
+    if (!next) void desktop.stopSpeaking();
   }
 
   function openControlPlane() {
@@ -425,15 +542,16 @@ export function QuickChat() {
         }}
       >
         <div className="rounded-xl border border-line bg-bg p-1.5 focus-within:border-muted">
+          {ptt !== "idle" && partial && (
+            <p aria-live="polite" className="line-clamp-2 px-2 pt-1 text-sm text-muted">
+              {partial}
+            </p>
+          )}
           <textarea
             ref={inputRef}
             aria-label="Quick message"
             placeholder={
-              ptt === "recording"
-                ? "Listening… release mic to transcribe"
-                : ptt === "transcribing"
-                  ? "Transcribing locally…"
-                  : "Ask anything…"
+              ptt === "recording" ? "Listening…" : ptt === "transcribing" ? "Transcribing…" : "Ask anything…"
             }
             rows={2}
             className="field-sizing-content max-h-28 w-full resize-none bg-transparent px-2 py-1 text-sm outline-none placeholder:text-muted"
@@ -463,18 +581,16 @@ export function QuickChat() {
             />
             <Button
               look={ptt === "recording" ? "danger" : "ghost"}
-              className={`min-h-8 px-2 text-xs ${ptt === "recording" ? "motion-safe:animate-pulse" : ""}`}
+              className="min-h-8 px-2 text-xs"
               aria-label={
                 ptt === "recording"
-                  ? "Release to transcribe"
+                  ? "Release to finish"
                   : ptt === "transcribing"
                     ? "Transcribing"
-                    : "Hold to speak (Push-to-Talk)"
+                    : "Hold to speak"
               }
               title={
-                desktop.isDesktop
-                  ? "Hold to speak (local Push-to-Talk, never saved to memory)"
-                  : "Push-to-Talk requires the native desktop companion"
+                desktop.isDesktop ? "Hold to speak" : "Push-to-Talk needs the desktop companion"
               }
               disabled={!desktop.isDesktop || ptt === "transcribing"}
               onPointerDown={(event) => {
@@ -485,8 +601,34 @@ export function QuickChat() {
               onPointerCancel={() => void stopPtt()}
             >
               <Mic aria-hidden className="size-3.5" />
-              {ptt === "recording" ? "Listening…" : ptt === "transcribing" ? "Transcribing…" : "Hold"}
+              {ptt === "recording" ? (
+                <LevelBars level={level} />
+              ) : ptt === "transcribing" ? (
+                "Transcribing…"
+              ) : (
+                "Hold"
+              )}
             </Button>
+            {desktop.isDesktop && (
+              <Button
+                look="ghost"
+                className="min-h-8 px-2 text-muted"
+                aria-pressed={speakReplies}
+                aria-label={speakReplies ? "Spoken replies on" : "Spoken replies off"}
+                title={
+                  speakReplies
+                    ? "Replies are read aloud. Click to mute."
+                    : "Read replies aloud (replies to spoken questions are always read)"
+                }
+                onClick={toggleSpeak}
+              >
+                {speakReplies ? (
+                  <Volume2 aria-hidden className="size-3.5" />
+                ) : (
+                  <VolumeX aria-hidden className="size-3.5" />
+                )}
+              </Button>
+            )}
             {turn && thread && !turn.question ? (
               <Button
                 key="stop"

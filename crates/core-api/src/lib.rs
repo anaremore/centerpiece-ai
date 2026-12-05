@@ -57,7 +57,10 @@ use core_types::CloudConsentGrant;
 use tokio::sync::Mutex;
 
 pub use assets::CONTENT_SECURITY_POLICY;
-pub use audio::{AudioMemoService, AUDIO_SOURCE_HEADER, MAX_ADMITTED_MEMOS};
+pub use audio::{
+    AudioMemoService, TtsRequest, TtsService, AUDIO_SOURCE_HEADER, MAX_ADMITTED_MEMOS,
+    MAX_RUNNING_TTS, MAX_TTS_RESPONSE_BYTES,
+};
 pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
 pub use consent::CONSENT_TTL_SECS;
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
@@ -96,6 +99,8 @@ pub use core_audio::MAX_AUDIO_MEMO_BYTES;
 pub const AUDIO_MEMO_PATH: &str = "/api/v1/audio/memo";
 /// Path of the ephemeral voice transcription route (up to [`MAX_AUDIO_MEMO_BYTES`]).
 pub const AUDIO_TRANSCRIBE_PATH: &str = "/api/v1/audio/transcribe";
+/// Path of the spoken reply route (this machine only).
+pub const AUDIO_TTS_PATH: &str = "/api/v1/audio/tts";
 /// Largest accepted webhook delivery. Health exports are big.
 const MAX_INGEST_BYTES: usize = DEFAULT_MAX_PAYLOAD_BYTES;
 /// Without a chat message for this long, the machine counts as idle.
@@ -121,6 +126,9 @@ pub struct AppState {
     /// Local speech-to-text for voice memos. `None`: `/audio/memo` answers `503`. Replaced live
     /// by the setup routes.
     audio: Arc<StdRwLock<Option<AudioMemoService>>>,
+    /// Local text-to-speech for spoken replies (Issue #11b). `None`: `/audio/tts` answers `503`.
+    /// Replaced live by the setup routes.
+    tts: Arc<StdRwLock<Option<TtsService>>>,
     /// First-run setup and live settings (ADR-014).
     setup: Arc<setup::SetupContext>,
     /// Launch tickets of `#launch=` links, in RAM only.
@@ -186,6 +194,7 @@ impl AppState {
             scheduler,
             last_active: Arc::new(AtomicI64::new(Utc::now().timestamp())),
             audio: Arc::default(),
+            tts: Arc::default(),
             setup: Arc::new(SetupOptions::default().into()),
             launch_tickets: Arc::default(),
             push: None,
@@ -273,6 +282,13 @@ impl AppState {
         self
     }
 
+    /// Speaks replies through `POST /api/v1/audio/tts`. There is no default engine.
+    #[must_use]
+    pub fn with_tts(self, tts: TtsService) -> Self {
+        self.set_tts_service(Some(tts));
+        self
+    }
+
     /// What the setup routes need: which settings `config.toml` pins, where discovery looks, how to
     /// start speech-to-text and how to claim SimpleFIN tokens. Without it, nothing is pinned.
     #[must_use]
@@ -324,6 +340,20 @@ impl AppState {
             .audio
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = audio;
+    }
+
+    fn tts_service(&self) -> Option<TtsService> {
+        self.tts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_tts_service(&self, tts: Option<TtsService>) {
+        *self
+            .tts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = tts;
     }
 
     /// The pollers of vault connectors (Issue #13a). The daemon enables polling and starts the
@@ -476,6 +506,8 @@ pub fn app(state: AppState) -> Router {
         // Ending a cooldown sends the next turn to that account again: this machine only.
         .route("/models/cloud/retry", post(models::retry))
         .route("/auth/session", get(session::current))
+        // Spoken replies (Issue #11b): for the desktop companion and browser on this machine only.
+        .route("/audio/tts", post(audio::tts))
         // First-run setup and live settings: for the browser on this machine only (ADR-014).
         .route("/setup/status", get(setup::status))
         .route("/setup/discovery", get(discovery::discovery))
@@ -655,6 +687,8 @@ mod tests {
             (Method::DELETE, "/api/v1/connectors/caldav/google-calendar"),
             (Method::DELETE, "/api/v1/connectors/simplefin/simplefin"),
             (Method::POST, "/api/v1/connectors/simplefin/claim"),
+            // Spoken replies (Issue #11b) are for this machine only.
+            (Method::POST, "/api/v1/audio/tts"),
         ];
         let body = r#"{"preset":"gmail","username":"a@b.c","password":"p"}"#;
         let remote = remote_app(state().await);

@@ -21,8 +21,9 @@ use clap::{Args, Parser, Subcommand};
 use core_api::{
     AccessPolicy, AppState, AudioFactory, AudioMemoService, DeviceService, DiscoveryTargets,
     HttpsSimplefinClaimer, LiveConnectorTester, PairingConfig, RelayClient, SetupOptions,
+    TtsService,
 };
-use core_audio::{AudioPipelineConfig, LocalHttpAsrEngine};
+use core_audio::{AudioPipelineConfig, LocalHttpAsrEngine, LocalHttpTtsEngine};
 use core_connectors::{IngestSink, WebhookIngestEngine};
 use core_router::{
     CloudDispatcher, FailoverCloudDispatcher, ModelRouter, SubscriptionCliCloudDispatcher,
@@ -562,6 +563,20 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
             info!("voice memo transcription is off: [daemon.audio] is not configured");
             state
         }
+    };
+    // Spoken replies (Issue #11b) need a local text-to-speech server the owner runs. Without one
+    // `/audio/tts` answers `503 tts_unavailable`.
+    let state = match &config.tts {
+        Some(tts) => {
+            let engine = LocalHttpTtsEngine::new(tts).context("cannot start text-to-speech")?;
+            info!(
+                endpoint = %tts.base_url,
+                model = %tts.model,
+                "spoken replies use the local text-to-speech server"
+            );
+            state.with_tts(TtsService::new(engine))
+        }
+        None => state,
     };
     for server in &integrations.mcp_servers {
         server.register(state.mcp())?;

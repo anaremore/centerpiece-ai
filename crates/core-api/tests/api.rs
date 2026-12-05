@@ -16,11 +16,12 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use chrono::Utc;
 use core_api::{
     load_policy, routing_secret_key, AccessPolicy, AppState, AudioMemoService, DeviceService,
-    PairingConfig, CONTENT_SECURITY_POLICY, MAX_AUDIO_MEMO_BYTES,
+    PairingConfig, TtsService, CONTENT_SECURITY_POLICY, MAX_AUDIO_MEMO_BYTES,
 };
 use core_audio::{
-    AsrEngine, AudioPipelineConfig, EnergyVad, FixtureAsrEngine, LocalHttpAsrConfig,
-    LocalHttpAsrEngine,
+    parse_wav_pcm16, AsrEngine, AudioPipelineConfig, EnergyVad, FixtureAsrEngine,
+    LocalHttpAsrConfig, LocalHttpAsrEngine, LocalHttpTtsConfig, LocalHttpTtsEngine,
+    DEFAULT_SENTENCE_MAX_CHARS, MAX_TTS_INPUT_CHARS,
 };
 use core_e2ee::{ManualCode, QrInvite};
 use core_router::{
@@ -119,10 +120,31 @@ impl Daemon {
         Self::start_full(Some(RELAY), |_| async {}, Some(Arc::new(asr))).await
     }
 
+    /// With spoken replies through the local TTS server at `tts_url`.
+    async fn start_with_tts(tts_url: &str) -> Self {
+        let engine = LocalHttpTtsEngine::new(&LocalHttpTtsConfig::new(tts_url)).expect("tts");
+        Self::start_inner(
+            Some(RELAY),
+            |_| async {},
+            None::<Arc<FixtureAsrEngine>>,
+            Some(TtsService::new(engine)),
+        )
+        .await
+    }
+
     async fn start_full<F: std::future::Future<Output = ()>, A: AsrEngine + 'static>(
         relay_url: Option<&str>,
         seed: impl FnOnce(Arc<SqliteStore>) -> F,
         asr: Option<Arc<A>>,
+    ) -> Self {
+        Self::start_inner(relay_url, seed, asr, None).await
+    }
+
+    async fn start_inner<F: std::future::Future<Output = ()>, A: AsrEngine + 'static>(
+        relay_url: Option<&str>,
+        seed: impl FnOnce(Arc<SqliteStore>) -> F,
+        asr: Option<Arc<A>>,
+        tts: Option<TtsService>,
     ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let key = StoreKey::from_bytes([7; 32]);
@@ -182,6 +204,9 @@ impl Daemon {
             )
             .expect("audio");
             state = state.with_audio(audio);
+        }
+        if let Some(tts) = tts {
+            state = state.with_tts(tts);
         }
         tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
         Self {
@@ -282,7 +307,7 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 43] = [
+const PRIVATE_ROUTES: [(Method, &str); 44] = [
     (Method::GET, "/api/v1/profile"),
     (Method::GET, "/api/v1/profile/prompt-preview"),
     (Method::POST, "/api/v1/profile/undo"),
@@ -319,6 +344,7 @@ const PRIVATE_ROUTES: [(Method, &str); 43] = [
     (Method::POST, "/api/v1/devices/revoke-all"),
     (Method::POST, "/api/v1/audio/memo"),
     (Method::POST, "/api/v1/audio/transcribe"),
+    (Method::POST, "/api/v1/audio/tts"),
     (Method::GET, "/api/v1/setup/status"),
     (Method::GET, "/api/v1/setup/discovery"),
     (Method::POST, "/api/v1/setup/complete"),
@@ -2307,4 +2333,109 @@ async fn approving_past_the_goal_limit_is_a_conflict() {
     assert_eq!(body["error"]["code"], "limit_reached");
     // Still pending: the user can archive a goal and approve again.
     assert_eq!(daemon.get("/api/v1/profile").await["proposals"].as_array().unwrap().len(), 1);
+}
+
+/// An OpenAI-compatible `/v1/audio/speech` server answering every request with 100 samples of
+/// 24 kHz mono WAV, and remembering the JSON it was sent.
+async fn mock_tts() -> (String, Arc<Mutex<Vec<Value>>>) {
+    async fn speak(State(seen): State<Arc<Mutex<Vec<Value>>>>, body: String) -> impl IntoResponse {
+        seen.lock()
+            .expect("lock")
+            .push(serde_json::from_str(&body).expect("JSON"));
+        let data = vec![0_u8; 200];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36_u32 + 200).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&24_000_u32.to_le_bytes());
+        wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&200_u32.to_le_bytes());
+        wav.extend_from_slice(&data);
+        ([(header::CONTENT_TYPE, "audio/wav")], wav)
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let app = Router::new()
+        .route("/v1/audio/speech", post(speak))
+        .with_state(Arc::clone(&seen));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, seen)
+}
+
+#[tokio::test]
+async fn spoken_replies_without_tts_are_unavailable() {
+    let daemon = Daemon::start().await;
+    let response = send(
+        daemon
+            .request(Method::POST, "/api/v1/audio/tts")
+            .json(&json!({ "text": "Hello." })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let error: Value = response.json().await.expect("JSON");
+    assert_eq!(error["error"]["code"], "tts_unavailable");
+}
+
+#[tokio::test]
+async fn spoken_replies_strip_markdown_chunk_sentences_and_answer_one_wav() {
+    let (url, seen) = mock_tts().await;
+    let daemon = Daemon::start_with_tts(&url).await;
+    let long_sentence = format!("{}end.", "word ".repeat(80));
+    let text = format!(
+        "# Plan\n\nCall **Dr. Smith** about [the visit](https://clinic.example). {long_sentence}\n\n```sh\nrm -rf secret_dir\n```\nDone!"
+    );
+    let response = send(
+        daemon
+            .request(Method::POST, "/api/v1/audio/tts")
+            .json(&json!({ "text": text, "voice": "af_sky", "speed": 1.1 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "audio/wav");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let wav = response.bytes().await.expect("wav");
+
+    let seen = seen.lock().expect("lock").clone();
+    assert!(seen.len() >= 2, "{seen:?}");
+    let inputs: Vec<&str> = seen.iter().map(|req| req["input"].as_str().expect("input")).collect();
+    for input in &inputs {
+        assert!(input.chars().count() <= DEFAULT_SENTENCE_MAX_CHARS, "{input}");
+        for markup in ["**", "#", "](", "```", "rm -rf", "https://"] {
+            assert!(!input.contains(markup), "{markup} in {input}");
+        }
+    }
+    assert!(inputs[0].starts_with("Plan."), "{inputs:?}");
+    assert!(inputs.concat().contains("Call Dr. Smith about the visit."));
+    assert!(inputs.last().expect("last").ends_with("Done!"));
+    assert!(seen.iter().all(|req| req["voice"] == "af_sky"));
+
+    let (format, data) = parse_wav_pcm16(&wav).expect("one WAV");
+    assert_eq!(format.sample_rate_hz, 24_000);
+    assert_eq!(data.len(), 200 * seen.len());
+}
+
+#[tokio::test]
+async fn spoken_replies_refuse_bad_input_before_calling_the_server() {
+    let (url, seen) = mock_tts().await;
+    let daemon = Daemon::start_with_tts(&url).await;
+    let cases = [
+        (json!({ "text": "a".repeat(MAX_TTS_INPUT_CHARS + 1) }), StatusCode::PAYLOAD_TOO_LARGE),
+        (json!({ "text": "```\nonly code\n```" }), StatusCode::BAD_REQUEST),
+        (json!({ "text": "   " }), StatusCode::BAD_REQUEST),
+        (json!({ "text": "Hi.", "voice": "evil\"voice" }), StatusCode::BAD_REQUEST),
+        (json!({ "text": "Hi.", "speed": 50.0 }), StatusCode::BAD_REQUEST),
+        (json!({ "text": "Hi.", "extra": true }), StatusCode::UNPROCESSABLE_ENTITY),
+    ];
+    for (request, status) in cases {
+        let response = send(daemon.request(Method::POST, "/api/v1/audio/tts").json(&request)).await;
+        assert_eq!(response.status(), status, "{request}");
+    }
+    assert!(seen.lock().expect("lock").is_empty());
 }

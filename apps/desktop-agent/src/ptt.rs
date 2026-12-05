@@ -5,15 +5,23 @@
 //! 16-bit little-endian PCM in a dedicated drain thread, and writes exclusively into a
 //! pre-allocated `Zeroizing<Vec<u8>>` capped at 60 seconds (`1_920_000` bytes, under the daemon's
 //! 2 MiB audio cap). Audio never touches disk.
+//!
+//! While recording, the drain thread also reports a bounded voice level every
+//! [`LEVEL_INTERVAL`] (for the Quick Chat level bars) and answers snapshot requests with a copy of
+//! the audio so far (for the live transcription preview). Every recording has an id, and every
+//! cancel request bumps a cancel generation, so a cancel issued for an older recording never stops
+//! a newer one, and audio from a cancelled recording is never posted.
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+use serde::Serialize;
 
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -32,6 +40,86 @@ pub const MAX_PTT_SAMPLES: usize = PTT_SAMPLE_RATE_HZ as usize * MAX_PTT_DURATIO
 pub const MAX_PTT_PCM_BYTES: usize = MAX_PTT_SAMPLES * 2;
 /// `Content-Type` header sent to `POST /api/v1/audio/transcribe`.
 pub const PTT_CONTENT_TYPE: &str = "audio/l16; rate=16000; endianness=little-endian";
+/// How often a voice level is reported while recording.
+pub const LEVEL_INTERVAL: Duration = Duration::from_millis(50);
+/// Shortest recording worth a live preview (1.5 s of 16 kHz PCM16).
+pub const MIN_PREVIEW_PCM_BYTES: usize = PTT_SAMPLE_RATE_HZ as usize * 2 * 3 / 2;
+/// How long a snapshot request waits for the drain thread.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// One voice level report, normalized to `0.0..=1.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct AudioLevel {
+    /// RMS loudness mapped from `-60..=0 dBFS` onto `0.0..=1.0`.
+    pub level: f32,
+    /// Absolute peak sample, clamped to `0.0..=1.0`.
+    pub peak: f32,
+}
+
+/// Receives voice levels on the drain thread. Must return quickly.
+pub type LevelCallback = Box<dyn FnMut(AudioLevel) + Send + 'static>;
+
+/// Maps an RMS amplitude onto `0.0..=1.0` over a `-60 dBFS..=0 dBFS` range. Non-finite input is 0.
+pub fn normalize_rms(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+/// Accumulates RMS and peak over the samples drained since the last report.
+#[derive(Debug, Clone)]
+pub struct LevelMeter {
+    sum_sq: f64,
+    peak: f32,
+    count: usize,
+    last: Instant,
+    interval: Duration,
+}
+
+impl LevelMeter {
+    pub fn new(interval: Duration, now: Instant) -> Self {
+        Self {
+            sum_sq: 0.0,
+            peak: 0.0,
+            count: 0,
+            last: now,
+            interval,
+        }
+    }
+
+    /// Adds samples. Non-finite samples count as silence.
+    pub fn feed(&mut self, samples: &[f32]) {
+        for &sample in samples {
+            let s = if sample.is_finite() { sample } else { 0.0 };
+            self.sum_sq += f64::from(s) * f64::from(s);
+            self.peak = self.peak.max(s.abs());
+        }
+        self.count += samples.len();
+    }
+
+    /// Returns a level once `interval` has passed since the last one, and starts a new window.
+    pub fn take_if_due(&mut self, now: Instant) -> Option<AudioLevel> {
+        if now.duration_since(self.last) < self.interval {
+            return None;
+        }
+        let rms = if self.count == 0 {
+            0.0
+        } else {
+            (self.sum_sq / self.count as f64).sqrt() as f32
+        };
+        let level = AudioLevel {
+            level: normalize_rms(rms),
+            peak: self.peak.clamp(0.0, 1.0),
+        };
+        self.sum_sq = 0.0;
+        self.peak = 0.0;
+        self.count = 0;
+        self.last = now;
+        Some(level)
+    }
+}
 
 /// Streaming linear resampler from an arbitrary input rate to 16 kHz mono PCM16 LE.
 #[derive(Debug, Clone)]
@@ -145,13 +233,14 @@ pub fn downmix_to_mono_f32<T: Copy>(
     }
 }
 
-/// Drains all currently available samples from `consumer` through `resampler` into `out`.
-/// Returns `true` if `max_bytes` was reached.
+/// Drains all currently available samples from `consumer` through `resampler` into `out`,
+/// feeding `meter` if given. Returns `true` if `max_bytes` was reached.
 pub fn drain_consumer(
     consumer: &mut Consumer<f32>,
     resampler: &mut LinearResampler,
     out: &mut Zeroizing<Vec<u8>>,
     max_bytes: usize,
+    meter: Option<&mut LevelMeter>,
 ) -> bool {
     let available = consumer.slots();
     if available == 0 {
@@ -159,6 +248,10 @@ pub fn drain_consumer(
     }
     if let Ok(chunk) = consumer.read_chunk(available) {
         let (first, second) = chunk.as_slices();
+        if let Some(meter) = meter {
+            meter.feed(first);
+            meter.feed(second);
+        }
         let full = resampler.push_chunk(first, out, max_bytes)
             || resampler.push_chunk(second, out, max_bytes);
         chunk.commit_all();
@@ -167,15 +260,72 @@ pub fn drain_consumer(
     out.len() >= max_bytes
 }
 
+/// A request for a copy of the audio recorded so far.
+type SnapshotRequest = mpsc::SyncSender<Zeroizing<Vec<u8>>>;
+
+/// What the capture thread gets.
+pub struct CaptureCtx {
+    /// Set when the recording should end.
+    pub stop: Arc<AtomicBool>,
+    /// Must be answered once: `Ok` when the microphone is open, `Err` with a message otherwise.
+    pub init: mpsc::SyncSender<Result<(), String>>,
+    /// Snapshot requests to answer with a copy of the audio so far.
+    pub snapshots: mpsc::Receiver<SnapshotRequest>,
+    /// Voice level reports, if wanted.
+    pub levels: Option<LevelCallback>,
+}
+
+impl CaptureCtx {
+    /// Answers every pending snapshot request with a copy of `pcm`.
+    pub fn serve_snapshots(&self, pcm: &[u8]) {
+        while let Ok(reply) = self.snapshots.try_recv() {
+            let mut copy = Zeroizing::new(Vec::with_capacity(pcm.len()));
+            copy.extend_from_slice(pcm);
+            let _ = reply.try_send(copy);
+        }
+    }
+}
+
 struct ActiveCapture {
+    id: u64,
     stop: Arc<AtomicBool>,
+    snapshots: mpsc::Sender<SnapshotRequest>,
     join: JoinHandle<Result<Zeroizing<Vec<u8>>, String>>,
+}
+
+/// A finished recording and the cancel generation it was taken under.
+pub struct StoppedCapture {
+    pub pcm: Zeroizing<Vec<u8>>,
+    pub id: u64,
+    pub cancel_generation: u64,
+}
+
+/// A copy of the audio of a recording still in progress.
+pub struct CaptureSnapshot {
+    pub pcm: Zeroizing<Vec<u8>>,
+    pub id: u64,
+    pub cancel_generation: u64,
 }
 
 /// Thread-safe controller for open-on-press, drop-on-release Push-to-Talk microphone capture.
 #[derive(Default)]
 pub struct PttRecorder {
     active: Mutex<Option<ActiveCapture>>,
+    /// Id of the newest recording started; ids start at 1.
+    started: AtomicU64,
+    /// Bumped by every cancel request, at the moment it is made.
+    cancels: AtomicU64,
+    /// Set while a live preview transcription is in flight (at most one).
+    preview_busy: AtomicBool,
+}
+
+/// Holds the single live-preview slot until dropped.
+pub struct PreviewSlot(Arc<PttRecorder>);
+
+impl Drop for PreviewSlot {
+    fn drop(&mut self) {
+        self.0.preview_busy.store(false, Ordering::Release);
+    }
 }
 
 impl PttRecorder {
@@ -183,8 +333,16 @@ impl PttRecorder {
         Self::default()
     }
 
-    /// Opens the default input device and begins capturing into RAM.
-    pub fn start(&self) -> Result<(), String> {
+    /// Opens the default input device and begins capturing into RAM. Returns the recording id.
+    pub fn start(&self, levels: Option<LevelCallback>) -> Result<u64, String> {
+        self.start_with(levels, run_capture_thread)
+    }
+
+    /// Starts a recording whose capture thread runs `body` (the real microphone, or a test fake).
+    pub fn start_with<F>(&self, levels: Option<LevelCallback>, body: F) -> Result<u64, String>
+    where
+        F: FnOnce(CaptureCtx) -> Result<Zeroizing<Vec<u8>>, String> + Send + 'static,
+    {
         let mut guard = self
             .active
             .lock()
@@ -200,18 +358,30 @@ impl PttRecorder {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (snap_tx, snap_rx) = mpsc::channel::<SnapshotRequest>();
+        let ctx = CaptureCtx {
+            stop: Arc::clone(&stop),
+            init: init_tx,
+            snapshots: snap_rx,
+            levels,
+        };
 
         let join = thread::Builder::new()
             .name("ptt-capture".to_owned())
-            .spawn(move || run_capture_thread(stop_thread, init_tx))
+            .spawn(move || body(ctx))
             .map_err(|err| format!("failed to spawn microphone thread: {err}"))?;
 
         match init_rx.recv() {
             Ok(Ok(())) => {
-                *guard = Some(ActiveCapture { stop, join });
-                Ok(())
+                let id = self.started.fetch_add(1, Ordering::AcqRel) + 1;
+                *guard = Some(ActiveCapture {
+                    id,
+                    stop,
+                    snapshots: snap_tx,
+                    join,
+                });
+                Ok(id)
             }
             Ok(Err(err)) => {
                 let _ = join.join();
@@ -225,33 +395,104 @@ impl PttRecorder {
     }
 
     /// Stops capture, drops the `cpal` stream immediately, and returns the zeroizing 16 kHz
-    /// mono PCM16 LE buffer, or `Ok(None)` if no recording is currently active.
-    pub fn stop(&self) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-        let capture = {
+    /// mono PCM16 LE buffer with its cancel generation, or `Ok(None)` if no recording is active.
+    pub fn stop(&self) -> Result<Option<StoppedCapture>, String> {
+        let (capture, cancel_generation) = {
             let mut guard = self
                 .active
                 .lock()
                 .map_err(|_| "push-to-talk state lock poisoned".to_owned())?;
-            guard.take()
+            (guard.take(), self.cancels.load(Ordering::Acquire))
         };
         let Some(capture) = capture else {
             return Ok(None);
         };
         capture.stop.store(true, Ordering::Release);
-        capture
+        let pcm = capture
             .join
             .join()
-            .map_err(|_| "microphone capture thread panicked".to_owned())?
-            .map(Some)
+            .map_err(|_| "microphone capture thread panicked".to_owned())??;
+        Ok(Some(StoppedCapture {
+            pcm,
+            id: capture.id,
+            cancel_generation,
+        }))
     }
 
-    /// Cancels any active capture, releases the microphone immediately, and wipes captured audio.
-    pub fn cancel(&self) {
-        let capture = self.active.lock().ok().and_then(|mut guard| guard.take());
+    /// Records a cancel request at once and returns the newest recording id it covers. Pass the
+    /// result to [`Self::cancel_through`], which may run later on a blocking thread: a recording
+    /// started after this call is never cancelled by it.
+    pub fn request_cancel(&self) -> u64 {
+        self.cancels.fetch_add(1, Ordering::AcqRel);
+        self.started.load(Ordering::Acquire)
+    }
+
+    /// Cancels the active recording if its id is at most `through`, releasing the microphone and
+    /// wiping its audio.
+    pub fn cancel_through(&self, through: u64) {
+        let capture = self.active.lock().ok().and_then(|mut guard| {
+            if guard.as_ref().is_some_and(|active| active.id <= through) {
+                guard.take()
+            } else {
+                None
+            }
+        });
         if let Some(capture) = capture {
             capture.stop.store(true, Ordering::Release);
             let _ = capture.join.join();
         }
+    }
+
+    /// Cancels any active capture, releases the microphone immediately, and wipes captured audio.
+    pub fn cancel(&self) {
+        let through = self.request_cancel();
+        self.cancel_through(through);
+    }
+
+    /// Whether a cancel was requested after `cancel_generation` was read. Audio taken under an
+    /// older generation must then be dropped, never posted.
+    pub fn cancelled_since(&self, cancel_generation: u64) -> bool {
+        self.cancels.load(Ordering::Acquire) != cancel_generation
+    }
+
+    /// Whether recording `id` is still the one in progress and nothing was cancelled since.
+    pub fn is_current(&self, id: u64, cancel_generation: u64) -> bool {
+        !self.cancelled_since(cancel_generation)
+            && self
+                .active
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.as_ref().is_some_and(|active| active.id == id))
+    }
+
+    /// Takes the single live-preview slot, or `None` while another preview is in flight.
+    pub fn try_begin_preview(self: &Arc<Self>) -> Option<PreviewSlot> {
+        self.preview_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| PreviewSlot(Arc::clone(self)))
+    }
+
+    /// Copies the audio recorded so far, if a recording is in progress and has at least
+    /// `min_bytes`. Blocks for at most a few hundred milliseconds.
+    pub fn snapshot(&self, min_bytes: usize) -> Option<CaptureSnapshot> {
+        let cancel_generation = self.cancels.load(Ordering::Acquire);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let id = {
+            let guard = self.active.lock().ok()?;
+            let active = guard.as_ref()?;
+            if active.join.is_finished() {
+                return None;
+            }
+            active.snapshots.send(reply_tx).ok()?;
+            active.id
+        };
+        let pcm = reply_rx.recv_timeout(SNAPSHOT_TIMEOUT).ok()?;
+        (pcm.len() >= min_bytes).then_some(CaptureSnapshot {
+            pcm,
+            id,
+            cancel_generation,
+        })
     }
 }
 
@@ -261,10 +502,9 @@ impl Drop for PttRecorder {
     }
 }
 
-fn run_capture_thread(
-    stop: Arc<AtomicBool>,
-    init_tx: mpsc::SyncSender<Result<(), String>>,
-) -> Result<Zeroizing<Vec<u8>>, String> {
+fn run_capture_thread(mut ctx: CaptureCtx) -> Result<Zeroizing<Vec<u8>>, String> {
+    let stop = Arc::clone(&ctx.stop);
+    let init_tx = ctx.init.clone();
     let host = cpal::default_host();
     let Some(device) = host.default_input_device() else {
         let msg = "No default microphone was found.".to_owned();
@@ -343,9 +583,7 @@ fn run_capture_thread(
         ),
         SampleFormat::F64 => device.build_input_stream(
             &stream_config,
-            move |data: &[f64], _| {
-                downmix_to_mono_f32(data, channels, |s| s as f32, &mut producer)
-            },
+            move |data: &[f64], _| downmix_to_mono_f32(data, channels, |s| s as f32, &mut producer),
             err_fn,
             None,
         ),
@@ -375,10 +613,25 @@ fn run_capture_thread(
     let mut pcm = Zeroizing::new(Vec::with_capacity(MAX_PTT_PCM_BYTES));
     let mut resampler = LinearResampler::new(source_rate, PTT_SAMPLE_RATE_HZ);
 
+    let mut meter = LevelMeter::new(LEVEL_INTERVAL, Instant::now());
+
     let _ = init_tx.send(Ok(()));
 
     while !stop.load(Ordering::Acquire) {
-        if drain_consumer(&mut consumer, &mut resampler, &mut pcm, MAX_PTT_PCM_BYTES) {
+        let full = drain_consumer(
+            &mut consumer,
+            &mut resampler,
+            &mut pcm,
+            MAX_PTT_PCM_BYTES,
+            Some(&mut meter),
+        );
+        if let Some(level) = meter.take_if_due(Instant::now()) {
+            if let Some(report) = ctx.levels.as_mut() {
+                report(level);
+            }
+        }
+        ctx.serve_snapshots(&pcm);
+        if full {
             break;
         }
         thread::sleep(Duration::from_millis(8));
@@ -386,9 +639,17 @@ fn run_capture_thread(
 
     // Drop the audio stream immediately so the OS microphone indicator turns off at once.
     drop(stream);
+    // No more levels once the microphone is closed.
+    ctx.levels = None;
 
     // Drain any final samples pushed before the stream was dropped.
-    let _ = drain_consumer(&mut consumer, &mut resampler, &mut pcm, MAX_PTT_PCM_BYTES);
+    let _ = drain_consumer(
+        &mut consumer,
+        &mut resampler,
+        &mut pcm,
+        MAX_PTT_PCM_BYTES,
+        None,
+    );
 
     Ok(pcm)
 }
@@ -467,7 +728,7 @@ mod tests {
 
         let mut resampler = LinearResampler::new(16_000, PTT_SAMPLE_RATE_HZ);
         let mut out = Zeroizing::new(Vec::with_capacity(16));
-        let full = drain_consumer(&mut cons, &mut resampler, &mut out, MAX_PTT_PCM_BYTES);
+        let full = drain_consumer(&mut cons, &mut resampler, &mut out, MAX_PTT_PCM_BYTES, None);
         assert!(!full);
         assert_eq!(out.len(), 6);
         let samples: Vec<i16> = out
@@ -482,8 +743,151 @@ mod tests {
     #[test]
     fn stop_and_cancel_when_idle_are_clean_noops() {
         let recorder = PttRecorder::new();
-        assert_eq!(recorder.stop().unwrap(), None);
+        assert!(recorder.stop().unwrap().is_none());
         recorder.cancel();
-        assert_eq!(recorder.stop().unwrap(), None);
+        assert!(recorder.stop().unwrap().is_none());
+    }
+
+    /// A stand-in capture thread: "records" `bytes_per_tick` bytes every 2 ms until stopped,
+    /// answering snapshot requests like the real one.
+    fn fake_capture(
+        bytes_per_tick: usize,
+    ) -> impl FnOnce(CaptureCtx) -> Result<Zeroizing<Vec<u8>>, String> + Send + 'static {
+        move |ctx: CaptureCtx| {
+            let _ = ctx.init.send(Ok(()));
+            let mut pcm = Zeroizing::new(Vec::new());
+            while !ctx.stop.load(Ordering::Acquire) {
+                pcm.extend(std::iter::repeat_n(7_u8, bytes_per_tick));
+                ctx.serve_snapshots(&pcm);
+                thread::sleep(Duration::from_millis(2));
+            }
+            Ok(pcm)
+        }
+    }
+
+    #[test]
+    fn a_late_cancel_never_stops_a_newer_recording() {
+        let recorder = Arc::new(PttRecorder::new());
+        let first = recorder.start_with(None, fake_capture(10)).unwrap();
+        // The window hides: the cancel is requested now but runs later on a blocking thread.
+        let through = recorder.request_cancel();
+        assert_eq!(through, first);
+        recorder.cancel_through(through);
+        // The user re-opens Quick Chat and presses Push-to-Talk again before the late cancel ran
+        // a second time (e.g. a duplicate hide event).
+        let second = recorder.start_with(None, fake_capture(10)).unwrap();
+        assert!(second > first);
+        recorder.cancel_through(through);
+        let stopped = recorder.stop().unwrap().expect("newer recording survives");
+        assert_eq!(stopped.id, second);
+        assert!(!stopped.pcm.is_empty());
+    }
+
+    #[test]
+    fn audio_taken_before_a_cancel_is_marked_stale() {
+        let recorder = Arc::new(PttRecorder::new());
+        recorder.start_with(None, fake_capture(10)).unwrap();
+        thread::sleep(Duration::from_millis(10));
+        let stopped = recorder.stop().unwrap().expect("recording");
+        assert!(!recorder.cancelled_since(stopped.cancel_generation));
+        // While its transcription is in flight, the user presses Escape.
+        recorder.cancel();
+        assert!(recorder.cancelled_since(stopped.cancel_generation));
+    }
+
+    #[test]
+    fn snapshots_copy_audio_so_far_and_previews_are_single_flight() {
+        let recorder = Arc::new(PttRecorder::new());
+        assert!(recorder.snapshot(0).is_none());
+        let id = recorder.start_with(None, fake_capture(4_000)).unwrap();
+        let mut snap = None;
+        for _ in 0..200 {
+            snap = recorder.snapshot(MIN_PREVIEW_PCM_BYTES);
+            if snap.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let snap = snap.expect("snapshot after 1.5 s of audio");
+        assert!(snap.pcm.len() >= MIN_PREVIEW_PCM_BYTES);
+        assert_eq!(snap.id, id);
+        assert!(recorder.is_current(snap.id, snap.cancel_generation));
+
+        let slot = recorder.try_begin_preview().expect("first preview");
+        assert!(
+            recorder.try_begin_preview().is_none(),
+            "only one preview in flight"
+        );
+        drop(slot);
+        assert!(recorder.try_begin_preview().is_some());
+
+        // After release, a preview of the old recording is stale.
+        let stopped = recorder.stop().unwrap().expect("recording");
+        assert!(stopped.pcm.len() >= snap.pcm.len());
+        assert!(!recorder.is_current(snap.id, snap.cancel_generation));
+        assert!(recorder.snapshot(0).is_none());
+    }
+
+    #[test]
+    fn level_meter_reports_bounded_levels_on_schedule() {
+        let t0 = Instant::now();
+        let mut meter = LevelMeter::new(LEVEL_INTERVAL, t0);
+        meter.feed(&[0.5, -0.5, 0.5, -0.5]);
+        assert!(meter.take_if_due(t0 + Duration::from_millis(10)).is_none());
+        let level = meter.take_if_due(t0 + LEVEL_INTERVAL).expect("due");
+        assert!((level.peak - 0.5).abs() < 1e-6);
+        // -6 dBFS maps to 0.9.
+        assert!((level.level - 0.9).abs() < 0.01, "{level:?}");
+        // Window resets; silence and garbage stay in range.
+        meter.feed(&[f32::NAN, f32::INFINITY, 0.0]);
+        let quiet = meter.take_if_due(t0 + LEVEL_INTERVAL * 2).expect("due");
+        assert_eq!(
+            quiet,
+            AudioLevel {
+                level: 0.0,
+                peak: 0.0
+            }
+        );
+        meter.feed(&[4.0, -4.0]);
+        let loud = meter.take_if_due(t0 + LEVEL_INTERVAL * 3).expect("due");
+        assert_eq!(
+            loud,
+            AudioLevel {
+                level: 1.0,
+                peak: 1.0
+            }
+        );
+        assert_eq!(normalize_rms(1e-9), 0.0);
+    }
+
+    #[test]
+    fn level_callback_is_fed_by_the_capture_thread() {
+        let recorder = PttRecorder::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        recorder
+            .start_with(
+                Some(Box::new(move |level| sink.lock().unwrap().push(level))),
+                |mut ctx: CaptureCtx| {
+                    let _ = ctx.init.send(Ok(()));
+                    let mut meter = LevelMeter::new(Duration::ZERO, Instant::now());
+                    while !ctx.stop.load(Ordering::Acquire) {
+                        meter.feed(&[0.1; 160]);
+                        if let (Some(level), Some(report)) =
+                            (meter.take_if_due(Instant::now()), ctx.levels.as_mut())
+                        {
+                            report(level);
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Ok(Zeroizing::new(Vec::new()))
+                },
+            )
+            .unwrap();
+        thread::sleep(Duration::from_millis(30));
+        recorder.stop().unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|l| (0.0..=1.0).contains(&l.level)));
     }
 }

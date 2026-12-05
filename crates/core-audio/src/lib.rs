@@ -25,6 +25,11 @@
 //!   in-RAM WAV and posts it to an OpenAI-compatible `/v1/audio/transcriptions` server on this
 //!   machine (`whisper-server`, `speaches`, `parakeet-mlx`, `LocalAI`). Loopback-only, no proxy, no
 //!   redirects, bounded time and answer size; no C toolchain and no model download.
+//! - **Local spoken replies over loopback HTTP (Issue #11b):** [`SentenceChunker`] cuts streamed
+//!   model output into natural spoken chunks, [`strip_markdown_for_speech`] turns markdown into
+//!   plain speakable text, and [`LocalHttpTtsEngine`] posts each chunk to an OpenAI-compatible
+//!   `/v1/audio/speech` server on this machine (`Kokoro-FastAPI`, `speaches`, `Piper`), with the
+//!   same loopback-only, no-proxy, no-redirect and bounded-answer rules as speech-to-text.
 
 // Production code has no `unsafe`. One test-only check in `buffer.rs` reads freed-to-zero memory
 // with `read_volatile` to prove the buffer is wiped on drop.
@@ -38,6 +43,7 @@ pub mod pipeline;
 pub mod segmenter;
 pub mod tidy;
 pub mod traits;
+pub mod tts;
 
 pub use buffer::{
     duration_ms_to_samples, samples_to_duration_ms, EphemeralPcmBuffer, HARD_MAX_BUFFER_BYTES,
@@ -45,7 +51,7 @@ pub use buffer::{
 };
 pub use error::{AudioError, AudioResult};
 pub use http_asr::{
-    encode_wav_pcm16, validate_stt_endpoint, LocalHttpAsrConfig, LocalHttpAsrEngine,
+    encode_wav_pcm16, is_loopback_url, validate_stt_endpoint, LocalHttpAsrConfig, LocalHttpAsrEngine,
     DEFAULT_STT_TIMEOUT, MAX_SEGMENT_WAV_BYTES, MAX_STT_RESPONSE_BYTES, MAX_STT_TIMEOUT,
     TRANSCRIPTIONS_PATH,
 };
@@ -65,4 +71,11 @@ pub use tidy::tidy_transcript;
 pub use traits::{
     AsrEngine, EnergyVad, FixtureAsrEngine, ParakeetAsrConfig, SileroVadConfig, TranscriptResult,
     VadEngine, DEFAULT_VAD_FRAME_SAMPLES,
+};
+pub use tts::{
+    concat_wav_pcm16, pack_chunks, parse_wav_pcm16, strip_markdown_for_speech,
+    validate_tts_endpoint, validate_tts_speed, validate_tts_voice, LocalHttpTtsConfig,
+    LocalHttpTtsEngine, SentenceChunker, WavFormat, DEFAULT_SENTENCE_MAX_CHARS,
+    DEFAULT_TTS_MODEL, DEFAULT_TTS_TIMEOUT, DEFAULT_TTS_VOICE, MAX_TTS_AUDIO_BYTES,
+    MAX_TTS_INPUT_CHARS, MAX_TTS_TIMEOUT, SPEECH_PATH, TTS_SPEED_RANGE,
 };

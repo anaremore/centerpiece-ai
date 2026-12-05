@@ -5,6 +5,7 @@
 pub mod daemon;
 pub mod ipc;
 pub mod ptt;
+pub mod speech;
 
 use std::sync::Arc;
 
@@ -37,8 +38,7 @@ pub fn toggle_quick_chat(app: &AppHandle) {
     };
     let visible = window.is_visible().unwrap_or(false);
     if visible {
-        let ptt = Arc::clone(&app.state::<AgentState>().ptt);
-        tauri::async_runtime::spawn_blocking(move || ptt.cancel());
+        app.state::<AgentState>().interrupt();
         let _ = window.hide();
     } else {
         let _ = window.center();
@@ -96,7 +96,10 @@ pub fn run() {
             ipc::api_chat_stream,
             ipc::api_chat_cancel,
             ipc::ptt_start,
+            ipc::ptt_preview,
             ipc::ptt_stop,
+            ipc::tts_speak,
+            ipc::tts_stop,
             ipc::hide_quick_chat,
             ipc::open_control_plane,
         ])
@@ -105,8 +108,7 @@ pub fn run() {
             if window.label() == QUICK_CHAT_WINDOW {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
-                    let ptt = Arc::clone(&window.app_handle().state::<AgentState>().ptt);
-                    tauri::async_runtime::spawn_blocking(move || ptt.cancel());
+                    window.app_handle().state::<AgentState>().interrupt();
                     let _ = window.hide();
                 }
             }
@@ -117,6 +119,14 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 daemon_bg.ensure_running().await;
             });
+
+            // Spoken replies: one worker synthesizes queued sentences in order.
+            let agent = app.state::<AgentState>();
+            if let Some(jobs) = agent.take_speak_queue() {
+                let daemon = Arc::clone(&agent.daemon);
+                let player = Arc::clone(&agent.speech);
+                tauri::async_runtime::spawn(ipc::speech_worker(jobs, daemon, player));
+            }
 
             // Register global Alt+Space shortcut without failing startup if another app holds it.
             let shortcut = Shortcut::new(Some(Modifiers::ALT), Code::Space);
