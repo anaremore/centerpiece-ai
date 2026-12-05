@@ -50,14 +50,14 @@ export function Button({
   return (
     <button
       type="button"
-      className={`inline-flex min-h-9 items-center justify-center gap-2 rounded-lg px-3 font-medium whitespace-nowrap transition-[color,background-color,border-color,opacity] duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${buttonLook[look]} ${className}`}
+      className={`inline-flex min-h-11 md:min-h-9 items-center justify-center gap-2 rounded-lg px-3 font-medium whitespace-nowrap transition-[color,background-color,border-color,opacity] duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${buttonLook[look]} ${className}`}
       {...props}
     />
   );
 }
 
 const fieldLook =
-  "min-h-9 min-w-0 rounded-lg border border-line bg-panel px-3 text-text tabular-nums transition-colors placeholder:text-muted hover:border-line-strong focus:border-line-strong disabled:opacity-50";
+  "min-h-11 md:min-h-9 min-w-0 rounded-lg border border-line bg-panel px-3 text-text tabular-nums transition-colors placeholder:text-muted hover:border-line-strong focus:border-line-strong disabled:opacity-50";
 
 /** A borderless pill for controls inside a composer bar: quiet until hovered. */
 const ghostFieldLook =

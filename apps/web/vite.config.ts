@@ -4,6 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { parse } from "smol-toml";
 import { defineConfig, type Plugin } from "vite";
+import { type BundleItem, checkBundleBudget, formatReport } from "./src/bundleBudget.ts";
 
 const brandFile = fileURLToPath(new URL("../../brand.toml", import.meta.url));
 const { brand } = parse(readFileSync(brandFile, "utf8")) as {
@@ -27,8 +28,8 @@ function brandedManifest(): Plugin {
     description: brand.tagline,
     start_url: "/",
     display: "standalone",
-    background_color: "#0d100f",
-    theme_color: "#0d100f",
+    background_color: "#0b0d0c",
+    theme_color: "#0b0d0c",
     icons: [
       { src: "/icon.svg", sizes: "any", type: "image/svg+xml", purpose: "any" },
     ],
@@ -45,11 +46,31 @@ function brandedManifest(): Plugin {
   };
 }
 
+/**
+ * Fails the build when the first paint (entry JS, its static imports and their CSS) grows past
+ * the gzip budget. Lazy chunks are free: that is where new weight belongs.
+ */
+function bundleBudget(): Plugin {
+  return {
+    name: "core-bundle-budget",
+    apply: "build",
+    generateBundle: {
+      // Last: Vite still rewrites the entry in this hook (its preload map), so measure the bytes
+      // that reach the disk. Throwing here fails the build before anything is written.
+      order: "post",
+      handler(_options, bundle) {
+        const report = checkBundleBudget(bundle as unknown as Record<string, BundleItem>);
+        this.info(`core bundle budget ok: ${formatReport(report)}`);
+      },
+    },
+  };
+}
+
 // `localhost`, not `127.0.0.1`: the daemon accepts its session cookie on its canonical origin only.
 const daemon = process.env.DAEMON_URL ?? "http://localhost:8420";
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), brandedManifest()],
+  plugins: [react(), tailwindcss(), brandedManifest(), bundleBudget()],
   build: {
     // The daemon's content security policy allows no data: fonts.
     assetsInlineLimit: 0,

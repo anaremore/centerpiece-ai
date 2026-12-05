@@ -14,6 +14,7 @@ import {
 } from "../api";
 import { DEVICE_ROLES, type DeviceRole, type ForgetWindow, passkeysAvailable } from "../apiHardening";
 import { type Column, DataTable, FilterBar, Section } from "../components";
+import { BottomSheet } from "../components/BottomSheet";
 import {
   Badge,
   Button,
@@ -424,8 +425,11 @@ function Devices({ onChange }: { onChange: () => void }) {
   const [pin, setPin] = useState<PinOffer>();
   const pairing = useAction();
   const revoking = useAction();
+  /** The revocation waiting on a confirmation: one device, or every one. */
+  const [confirming, setConfirming] = useState<Device | "all">();
 
   function revoke(request: () => Promise<unknown>) {
+    setConfirming(undefined);
     void revoking.run(async () => {
       try {
         await request();
@@ -491,7 +495,7 @@ function Devices({ onChange }: { onChange: () => void }) {
             look="danger"
             aria-label={`Revoke ${device.name}`}
             disabled={revoking.busy}
-            onClick={() => revoke(() => api.revoke(device.id))}
+            onClick={() => setConfirming(device)}
           >
             Revoke
           </Button>
@@ -508,11 +512,7 @@ function Devices({ onChange }: { onChange: () => void }) {
         <Button
           look="danger"
           disabled={revoking.busy}
-          onClick={() => {
-            setQr(undefined);
-            setPin(undefined);
-            revoke(api.revokeAll);
-          }}
+          onClick={() => setConfirming("all")}
         >
           <Unplug aria-hidden className="size-4" />
           Revoke all / Disconnect remote
@@ -520,6 +520,39 @@ function Devices({ onChange }: { onChange: () => void }) {
       }
     >
       <ErrorNote>{revoking.error ?? devices.error}</ErrorNote>
+      <BottomSheet
+        open={confirming !== undefined}
+        onClose={() => setConfirming(undefined)}
+        title={confirming === "all" ? "Revoke all devices?" : `Revoke ${confirming?.name ?? "device"}?`}
+        description={
+          confirming === "all"
+            ? "Every paired device is cut off at once and remote access stops. Each one has to pair again to reconnect."
+            : "This device is cut off at once and has to pair again to reconnect."
+        }
+        actions={
+          <>
+            <Button disabled={revoking.busy} onClick={() => setConfirming(undefined)}>
+              Cancel
+            </Button>
+            <Button
+              look="danger"
+              disabled={revoking.busy}
+              onClick={() => {
+                if (confirming === "all") {
+                  setQr(undefined);
+                  setPin(undefined);
+                  revoke(api.revokeAll);
+                } else if (confirming) {
+                  const id = confirming.id;
+                  revoke(() => api.revoke(id));
+                }
+              }}
+            >
+              {confirming === "all" ? "Revoke all devices" : "Revoke"}
+            </Button>
+          </>
+        }
+      />
       <DataTable
         label="Paired devices"
         columns={columns}
@@ -667,7 +700,7 @@ const FORGET_LABEL: Record<ForgetWindow, string> = { "15m": "last 15 min", "1h":
 
 /**
  * The panic control: wipes what was captured, stored or said in the window. Works from a paired
- * phone too. One extra tap to confirm, inline.
+ * phone too. One extra tap to confirm, in a sheet that keeps Cancel apart from Forget.
  */
 function ForgetRecent({ onChange }: { onChange: () => void }) {
   const [asking, setAsking] = useState<ForgetWindow>();
@@ -688,37 +721,43 @@ function ForgetRecent({ onChange }: { onChange: () => void }) {
       description="Deletes everything captured, saved or said in the chosen window, on this machine and every device."
     >
       <div className="flex flex-wrap items-center gap-2">
-        {asking ? (
-          <>
-            <span>Forget everything from the {FORGET_LABEL[asking]}?</span>
-            <Button look="danger" disabled={action.busy} onClick={() => forget(asking)}>
-              Forget
-            </Button>
-            <Button look="ghost" disabled={action.busy} onClick={() => setAsking(undefined)}>
-              Cancel
-            </Button>
-          </>
-        ) : (
-          (Object.keys(FORGET_LABEL) as ForgetWindow[]).map((span) => (
-            <Button
-              key={span}
-              look="danger"
-              onClick={() => {
-                setDone(undefined);
-                setAsking(span);
-              }}
-            >
-              Forget {FORGET_LABEL[span]}
-            </Button>
-          ))
-        )}
+        {(Object.keys(FORGET_LABEL) as ForgetWindow[]).map((span) => (
+          <Button
+            key={span}
+            look="danger"
+            onClick={() => {
+              setDone(undefined);
+              setAsking(span);
+            }}
+          >
+            Forget {FORGET_LABEL[span]}
+          </Button>
+        ))}
         {done && !asking && (
           <span role="status" className="text-muted">
             {done}
           </span>
         )}
       </div>
-      <ErrorNote>{action.error}</ErrorNote>
+      {!asking && <ErrorNote>{action.error}</ErrorNote>}
+      <BottomSheet
+        open={asking !== undefined}
+        onClose={() => setAsking(undefined)}
+        title={`Forget the ${asking ? FORGET_LABEL[asking] : "recent window"}?`}
+        description="Everything captured, saved or said in that window is deleted, on this machine and every device. This cannot be undone."
+        actions={
+          <>
+            <Button disabled={action.busy} onClick={() => setAsking(undefined)}>
+              Cancel
+            </Button>
+            <Button look="danger" disabled={action.busy} onClick={() => asking && forget(asking)}>
+              Forget {asking && FORGET_LABEL[asking]}
+            </Button>
+          </>
+        }
+      >
+        <ErrorNote>{action.error}</ErrorNote>
+      </BottomSheet>
     </Section>
   );
 }
