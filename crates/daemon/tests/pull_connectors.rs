@@ -312,6 +312,28 @@ async fn live_pull_connector_polls_persists_cursor_and_shuts_down_under_5s_witho
         .iter()
         .all(|c| c.get("cursor").is_none()));
 
+    // Issue #24: `config.toml` pollers run under the connector supervisor, so their live sync
+    // health is listed and they can be synced now (at most once per cooldown).
+    let fast = status_json["configured"]
+        .as_array()
+        .expect("configured")
+        .iter()
+        .find(|c| c["slug"] == "cal-fast")
+        .cloned()
+        .expect("cal-fast listed");
+    assert_eq!(fast["origin"], "config");
+    assert!(fast["last_synced_at"].is_string(), "{fast}");
+    assert!(fast["syncing"].is_boolean(), "{fast}");
+    for expected in [StatusCode::ACCEPTED, StatusCode::TOO_MANY_REQUESTS] {
+        let resp = http
+            .post(format!("{url}/api/v1/connectors/cal-fast/sync"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .expect("sync request");
+        assert_eq!(resp.status(), expected);
+    }
+
     // Trigger shutdown while `cal-slow` is hanging on its 60s request, and assert exit in <5s.
     let shutdown_start = Instant::now();
     drop(daemon.0.stdin.take());
