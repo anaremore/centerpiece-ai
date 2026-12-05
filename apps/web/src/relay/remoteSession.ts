@@ -11,11 +11,10 @@ import {
   type DeviceKeyStore,
   KeyStoreError,
   WebCryptoIndexedDbKeyStore,
-  chooseDeviceKeyStore,
+  deviceKeyStoreFor,
   indexedDbBackend,
 } from "./keyStore.ts";
 import { setRemoteState } from "./remote.ts";
-import { isNativeShell, registeredDeviceKeyStore } from "./runtime.ts";
 import { type Connection, RelayRpcTransport } from "./transport.ts";
 
 let browserStore: DeviceKeyStore | null = null;
@@ -26,14 +25,13 @@ let browserStore: DeviceKeyStore | null = null;
  * after the brand's slug, never a hardcoded name.
  */
 export function keyStore(): DeviceKeyStore {
-  return chooseDeviceKeyStore({
-    registered: registeredDeviceKeyStore(),
-    nativeShell: isNativeShell(window),
-    browser: () =>
+  return deviceKeyStoreFor(
+    window,
+    () =>
       (browserStore ??= new WebCryptoIndexedDbKeyStore({
         backend: indexedDbBackend(`${import.meta.env.VITE_SLUG}-device`),
       })),
-  });
+  );
 }
 
 let active: { device: PairedDevice; rpc: RelayRpcTransport } | null = null;

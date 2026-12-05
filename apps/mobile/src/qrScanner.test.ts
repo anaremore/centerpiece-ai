@@ -80,6 +80,7 @@ describe("pairing QR validation", () => {
       URL_.replace(`psk=${PSK43}`, `psk=${PSK43.slice(0, 42)}B`),
       URL_.replace(`daemon_pk=${PK}`, "daemon_pk=AAAA"),
       URL_.replace(`room=${ROOM}`, "room=short"),
+      URL_.replace(`room=${ROOM}`, `room=${ROOM.slice(0, 42)}B`),
       base,
       `${base}#`,
       `${base}#${fragment.split("&").slice(1).join("&")}`,

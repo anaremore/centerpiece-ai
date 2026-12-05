@@ -26,13 +26,18 @@ class FakeBiometric implements NativeBiometricPlugin {
   #pending: Array<{ resolve: (value: unknown) => void; reject: (error: unknown) => void }> = [];
   onPrompt: (() => void) | null = null;
 
+  availability: Promise<void> | null = null;
   async isAvailable() {
+    if (this.availability) await this.availability;
     if (this.available instanceof Error) throw this.available;
     return { available: this.available as boolean };
   }
+  /** Answer every prompt with success at once, so a wrongly allowed prompt fails fast, not by timeout. */
+  autoVerify = false;
   verify() {
     this.prompts++;
     this.onPrompt?.();
+    if (this.autoVerify) return Promise.resolve({ verified: true });
     return new Promise<{ verified: boolean }>((resolve, reject) => {
       this.#pending.push({ resolve: resolve as (value: unknown) => void, reject });
     });
@@ -223,6 +228,51 @@ describe("BiometricGate", () => {
     env.gate.dispose();
     assert.equal(env.gate.isUnlocked(), false);
     assert.equal(env.lifecycle.listeners.size, 0);
+  });
+
+  it("never opens again after dispose", async () => {
+    const env = setup();
+    await unlocked(env);
+    env.gate.dispose();
+    env.biometric.autoVerify = true;
+    assert.equal(await env.gate.unlock(), false);
+    assert.equal(env.gate.isUnlocked(), false);
+    await assert.rejects(env.gate.requireBiometricForApproval(), (e) => e instanceof BiometricError && e.code === "denied");
+    assert.equal(env.biometric.prompts, 1, "no prompt after dispose");
+
+    // Disposed while an unlock prompt is up: a late success does not open it.
+    const late = setup();
+    const result = late.gate.unlock();
+    await tick();
+    late.gate.dispose();
+    late.biometric.answer({ verified: true });
+    assert.equal(await result, false);
+    assert.equal(late.gate.isUnlocked(), false);
+  });
+
+  it("does not prompt when a lock arrives while availability is being checked", async () => {
+    let release!: () => void;
+    const env = setup();
+    env.biometric.availability = new Promise((resolve) => (release = resolve));
+    env.biometric.autoVerify = true;
+    const result = env.gate.unlock();
+    await tick();
+    env.lifecycle.emit("background");
+    release();
+    assert.equal(await result, false);
+    assert.equal(env.biometric.prompts, 0);
+    assert.equal(env.gate.isUnlocked(), false);
+
+    const approval = setup();
+    await unlocked(approval);
+    approval.biometric.availability = new Promise((resolve) => (release = resolve));
+    approval.biometric.autoVerify = true;
+    const approve = approval.gate.requireBiometricForApproval();
+    await tick();
+    approval.gate.lock();
+    release();
+    await assert.rejects(approve, (e) => e instanceof BiometricError && e.code === "denied");
+    assert.equal(approval.biometric.prompts, 1, "only the unlock prompt, none for the approval");
   });
 
   it("refuses a nonsensical idle timeout", () => {

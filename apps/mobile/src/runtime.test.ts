@@ -40,6 +40,21 @@ describe("installMobileRuntime", () => {
     }
   });
 
+  it("treats a bridge without a usable Plugins object as having no plugins", () => {
+    for (const Plugins of [undefined, null, "x"]) {
+      const registered: DeviceKeyStore[] = [];
+      const runtime = installMobileRuntime({
+        bridge: { isNativePlatform: () => true, Plugins: Plugins as never },
+        lifecycle,
+        register: (store) => registered.push(store),
+        unlockReason: "Unlock",
+      });
+      assert.equal(runtime.keyStore, null);
+      assert.equal(runtime.qrScanner, null);
+      assert.deepEqual(registered, []);
+    }
+  });
+
   it("does nothing outside a native shell", () => {
     const { runtime, registered } = install({ [PLUGIN_NAMES.secureStorage]: storage }, false);
     assert.deepEqual(runtime, { keyStore: null, gate: null, qrScanner: null });

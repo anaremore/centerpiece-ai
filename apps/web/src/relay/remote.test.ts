@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { InMemoryKeyStore } from "./keyStore.ts";
+import { InMemoryKeyStore, UnavailableKeyStore, deviceKeyStoreFor } from "./keyStore.ts";
 import {
   type RuntimeWindow,
   initialModeFor,
@@ -63,6 +63,9 @@ describe("initial mode", () => {
     };
     assert.equal(isNativeShell(page("http://localhost/", { Capacitor: throwing })), false);
     assert.equal(isNativeShell(page("http://localhost/", { Capacitor: nativeBridge })), true);
+    // The iOS scheme only the app serves: native even when the bridge failed to inject.
+    assert.equal(isNativeShell(page("capacitor://localhost/")), true);
+    assert.equal(isNativeShell(page("capacitor://localhost/", { Capacitor: webBridge })), true);
   });
 
   it("counts only plaintext loopback as the daemon", () => {
@@ -81,5 +84,30 @@ describe("native key store registration", () => {
     setDeviceKeyStore(first);
     assert.throws(() => setDeviceKeyStore(new InMemoryKeyStore()), /already registered/);
     assert.equal(registeredDeviceKeyStore(), first);
+  });
+});
+
+describe("device key store for a page", () => {
+  afterEach(resetDeviceKeyStoreForTests);
+
+  const browserStore = new InMemoryKeyStore();
+  const noBrowserStore = () => {
+    throw new Error("the browser store must not be used in the app");
+  };
+
+  it("fails closed on capacitor://localhost without window.Capacitor, never using IndexedDB", () => {
+    assert.ok(deviceKeyStoreFor(page("capacitor://localhost/"), noBrowserStore) instanceof UnavailableKeyStore);
+  });
+
+  it("fails closed in a native shell with no registered store", () => {
+    const shell = page("https://localhost/", { Capacitor: nativeBridge });
+    assert.ok(deviceKeyStoreFor(shell, noBrowserStore) instanceof UnavailableKeyStore);
+  });
+
+  it("uses the registered native store in the app and the browser store on the web", () => {
+    assert.equal(deviceKeyStoreFor(page("https://app.example/"), () => browserStore), browserStore);
+    const native = new InMemoryKeyStore();
+    setDeviceKeyStore(native);
+    assert.equal(deviceKeyStoreFor(page("capacitor://localhost/"), noBrowserStore), native);
   });
 });

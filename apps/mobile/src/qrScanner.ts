@@ -34,7 +34,6 @@ const KEYS = ["relay", "room", "daemon_pk", "psk", "exp"] as const;
 type Key = (typeof KEYS)[number];
 /** 32 bytes, unpadded base64url. */
 const B64_32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
-const ROOM = /^[A-Za-z0-9_-]{43}$/;
 const EXP = /^[0-9]{1,20}$/;
 /** Printable ASCII, no spaces: no control characters, whitespace or Unicode look-alikes. */
 const PRINTABLE = /^[\x21-\x7e]+$/;
@@ -72,7 +71,8 @@ export function isPairingUrl(text: unknown): text is string {
   if (values.size !== KEYS.length) return false;
   return (
     isValidRelayUrl(values.get("relay")!) &&
-    ROOM.test(values.get("room")!) &&
+    // `RoomId::from_str` is `decode32` too: canonical base64url of 32 bytes.
+    B64_32.test(values.get("room")!) &&
     B64_32.test(values.get("daemon_pk")!) &&
     B64_32.test(values.get("psk")!) &&
     EXP.test(values.get("exp")!)

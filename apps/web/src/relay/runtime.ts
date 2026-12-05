@@ -19,9 +19,13 @@ export interface RuntimeWindow {
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-/** Whether Capacitor's native bridge says this is the iOS/Android app. Never throws. */
+/**
+ * Whether this is the iOS/Android app: Capacitor's native bridge says so, or the page has the iOS
+ * `capacitor:` scheme (which only the app serves), even if the bridge failed to load. Never throws.
+ */
 export function isNativeShell(win: RuntimeWindow): boolean {
   try {
+    if (win.location?.protocol === "capacitor:") return true;
     const capacitor = win.Capacitor as { isNativePlatform?: unknown } | null | undefined;
     if (typeof capacitor !== "object" || capacitor === null) return false;
     const isNative = capacitor.isNativePlatform;
@@ -43,8 +47,6 @@ export function initialModeFor(win: RuntimeWindow | undefined, pairing: boolean)
   if (!win) return "local";
   const remote = pairing ? "pair" : "checking";
   if (isNativeShell(win)) return remote;
-  // A Capacitor scheme without the bridge (or before it loaded) is still not the daemon.
-  if (win.location.protocol === "capacitor:") return remote;
   if ("__TAURI_INTERNALS__" in win) return "local";
   return isLoopbackDaemonOrigin(win) ? "local" : remote;
 }

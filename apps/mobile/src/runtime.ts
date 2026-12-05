@@ -38,9 +38,12 @@ const NO_BIOMETRICS: NativeBiometricPlugin = {
 };
 
 function plugin<T>(bridge: CapacitorBridge, name: string, methods: readonly string[]): T | null {
-  const candidate = bridge.Plugins[name] as Record<string, unknown> | undefined;
+  const plugins: unknown = bridge.Plugins;
+  if (typeof plugins !== "object" || plugins === null) return null;
+  const candidate = (plugins as Record<string, unknown>)[name];
   if (typeof candidate !== "object" || candidate === null) return null;
-  return methods.every((method) => typeof candidate[method] === "function") ? (candidate as T) : null;
+  const methodsOf = candidate as Record<string, unknown>;
+  return methods.every((method) => typeof methodsOf[method] === "function") ? (candidate as T) : null;
 }
 
 export function installMobileRuntime(options: {

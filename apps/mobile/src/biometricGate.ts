@@ -68,6 +68,8 @@ export class BiometricGate {
   #prompting: Promise<boolean> | null = null;
   /** System prompts on screen (unlock or approval). */
   #promptsOpen = 0;
+  /** After `dispose()` no lifecycle event reaches the gate, so it must never open again. */
+  #disposed = false;
 
   constructor(options: BiometricGateOptions) {
     const timeout = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
@@ -151,17 +153,20 @@ export class BiometricGate {
   async #prompt(): Promise<boolean> {
     const generation = this.#generation;
     if (!(await this.#available())) return false;
-    return (await this.#verify()) && generation === this.#generation;
+    // A lock while asking about availability: no prompt at all.
+    if (generation !== this.#generation || this.#disposed) return false;
+    return (await this.#verify()) && generation === this.#generation && !this.#disposed;
   }
 
   /** Asks for a biometric check if locked. Concurrent calls share one prompt. */
   async unlock(): Promise<boolean> {
+    if (this.#disposed) return false;
     if (this.isUnlocked()) return true;
     const generation = this.#generation;
     this.#prompting ??= this.#prompt().finally(() => {
       this.#prompting = null;
     });
-    const ok = (await this.#prompting) && generation === this.#generation;
+    const ok = (await this.#prompting) && generation === this.#generation && !this.#disposed;
     if (ok) {
       this.#lastActivity = this.#now();
       this.#set(true);
@@ -174,11 +179,16 @@ export class BiometricGate {
    * must pass, so an unlocked phone handed to someone else cannot approve. Throws `BiometricError`.
    */
   async requireBiometricForApproval(): Promise<void> {
-    if (!this.isUnlocked()) throw new BiometricError("denied");
-    if (!(await this.#available())) throw new BiometricError("unavailable");
+    if (this.#disposed || !this.isUnlocked()) throw new BiometricError("denied");
     const generation = this.#generation;
+    const available = await this.#available();
+    // A lock while asking about availability: no prompt, no approval.
+    if (generation !== this.#generation || this.#disposed) throw new BiometricError("denied");
+    if (!available) throw new BiometricError("unavailable");
     const verified = await this.#verify();
-    if (!verified || generation !== this.#generation || !this.isUnlocked()) throw new BiometricError("denied");
+    if (!verified || generation !== this.#generation || this.#disposed || !this.isUnlocked()) {
+      throw new BiometricError("denied");
+    }
     this.#lastActivity = this.#now();
   }
 
@@ -188,6 +198,7 @@ export class BiometricGate {
   }
 
   dispose(): void {
+    this.#disposed = true;
     this.#unsubscribe();
     this.#listeners.clear();
     this.lock();
