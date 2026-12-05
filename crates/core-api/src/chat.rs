@@ -11,8 +11,9 @@ use axum::{
 use chrono::{DateTime, Utc};
 use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
 use core_router::{
-    validate_local_model_tag, CliFailureKind, RetrievedContext, RouteRequest, RouteTarget,
-    RoutedStream, RouterError, RoutingDecision, StreamChunk, ToolCallDelta, ToolDefinition,
+    validate_local_model_tag, BackendSwitch, CliFailureKind, CloudProfileHealth, ProfileState,
+    RetrievedContext, RouteRequest, RouteTarget, RoutedStream, RouterError, RoutingDecision,
+    StreamChunk, ToolCallDelta, ToolDefinition,
 };
 use core_store::{
     salient_tokens, HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
@@ -670,8 +671,9 @@ async fn run_turn(
         let _ = events.send(event("profile_updated", update)).await;
     }
     let retrieved = request.retrieved_memories.len();
+    let failovers = Failovers::starting_on(&state);
     let last = match state.router.route_stream(request.clone()).await {
-        Ok(stream) => match relay(stream, &events, retrieved).await {
+        Ok(stream) => match relay(&state, stream, &events, retrieved, failovers).await {
             Relayed::Finished(last) => last,
             Relayed::WantsTools(decision, calls) => {
                 use_tools(&state, &request, &decision, &calls, &events).await
@@ -713,6 +715,7 @@ async fn run_turn(
     };
     // Fails only if the client is gone, and then there is nobody left to tell.
     let _ = events.send(last).await;
+    state.check_cloud_exhaustion();
 }
 
 /// Carries out the calls of a model as far as the host permits, and returns the final event.
@@ -785,8 +788,9 @@ async fn use_tools(
     }
     let next = tools::follow_up(&state.mcp, request, results);
     let retrieved = next.retrieved_memories.len();
+    let failovers = Failovers::starting_on(state);
     match state.router.route_stream(next).await {
-        Ok(stream) => match relay(stream, events, retrieved).await {
+        Ok(stream) => match relay(state, stream, events, retrieved, failovers).await {
             Relayed::Finished(last) => last,
             // It was offered none.
             Relayed::WantsTools(..) => last,
@@ -808,9 +812,11 @@ enum Relayed {
 /// `retrieved_count` is how many stored records (Layer B) went into the turn, for the client to
 /// show next to its domains.
 async fn relay(
+    state: &AppState,
     mut stream: RoutedStream,
     events: &mpsc::Sender<Event>,
     retrieved_count: usize,
+    mut failovers: Failovers,
 ) -> Relayed {
     let decision = &stream.decision;
     let start = event(
@@ -827,6 +833,11 @@ async fn relay(
         }),
     );
     let mut gone = events.send(start).await.is_err();
+    // A switch made before the stream even started (every cloud profile cooling down).
+    if !gone {
+        let payloads = failovers.of(state, &stream);
+        gone = !send_failovers(events, payloads).await;
+    }
     let mut failure = None;
     while !gone {
         let chunk = tokio::select! {
@@ -836,6 +847,12 @@ async fn relay(
                 break;
             }
         };
+        // Switches are recorded by `next_chunk` and come before what it returns.
+        let payloads = failovers.of(state, &stream);
+        if !send_failovers(events, payloads).await {
+            gone = true;
+            break;
+        }
         match chunk {
             Some(Ok(StreamChunk::TextDelta(text))) => {
                 let delta = event("delta", json!({ "text": text }));
@@ -889,6 +906,110 @@ async fn relay(
     })
 }
 
+/// Forwards the backend switches of a turn as `event: failover` (Issue #12c), for the calm
+/// "Switched from … to …" banner. Metadata only: configured profile labels, model names, a
+/// provider kind, a cooldown kind and a reset time. Never prompt text, CLI output or credentials.
+struct Failovers {
+    /// How many of the stream's switches were forwarded already.
+    seen: usize,
+    /// The cloud profile the turn is on, as far as is known.
+    from: Option<String>,
+}
+
+impl Failovers {
+    /// Before routing: the profile a cloud turn will start with is the one that is active now.
+    fn starting_on(state: &AppState) -> Self {
+        Self {
+            seen: 0,
+            from: active_profile(&state.router.cloud_health()),
+        }
+    }
+
+    /// The payloads of the switches not forwarded yet, oldest first.
+    fn pending(
+        &mut self,
+        switches: &[BackendSwitch],
+        health: impl FnOnce() -> Vec<CloudProfileHealth>,
+    ) -> Vec<serde_json::Value> {
+        let new = switches.get(self.seen..).unwrap_or_default();
+        self.seen = switches.len();
+        if new.is_empty() {
+            return Vec::new();
+        }
+        let health = health();
+        let mut payloads = Vec::new();
+        for switch in new {
+            if let Some(payload) = failover_payload(switch, self.from.as_deref(), &health) {
+                payloads.push(payload);
+            }
+            self.from = Some(switch.profile.clone());
+        }
+        payloads
+    }
+
+    /// The payloads of the switches `stream` made since the last call.
+    fn of(&mut self, state: &AppState, stream: &RoutedStream) -> Vec<serde_json::Value> {
+        self.pending(stream.switches(), || state.router.cloud_health())
+    }
+}
+
+/// Sends one `event: failover` per payload. `false` if the client is gone. Takes owned payloads:
+/// a `RoutedStream` is not `Sync`, so no borrow of it may be held across an `.await`.
+async fn send_failovers(events: &mpsc::Sender<Event>, payloads: Vec<serde_json::Value>) -> bool {
+    for payload in payloads {
+        if events.send(event("failover", payload)).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The label of the profile the next cloud turn starts with.
+fn active_profile(health: &[CloudProfileHealth]) -> Option<String> {
+    health
+        .iter()
+        .find(|profile| profile.state == ProfileState::Active)
+        .map(|profile| profile.label.clone())
+}
+
+/// `provider_kind` of the switch the router records when it falls back to the local model.
+const LOCAL_SWITCH_KIND: &str = "local";
+
+/// The `event: failover` payload of one switch, or `None` for one that changes nothing visible
+/// (a paid fallback announced with its cost although the turn was already on it).
+fn failover_payload(
+    switch: &BackendSwitch,
+    from: Option<&str>,
+    health: &[CloudProfileHealth],
+) -> Option<serde_json::Value> {
+    let local = switch.provider_kind == LOCAL_SWITCH_KIND;
+    if !local && from == Some(switch.profile.as_str()) {
+        return None;
+    }
+    let left = from.and_then(|label| health.iter().find(|profile| profile.label == label));
+    let reason = if local {
+        json!("cloud_exhausted")
+    } else {
+        left.and_then(|profile| profile.kind)
+            .map_or_else(|| json!("unavailable"), |kind| json!(kind))
+    };
+    let mut payload = json!({
+        "to_profile": switch.profile,
+        "to_model": switch.model,
+        "to_backend": if local { "local" } else { "cloud" },
+        "to_provider": switch.provider_kind,
+        "reason": reason,
+        "paid": switch.est_cost_micro_usd.is_some(),
+    });
+    if let Some(from) = from {
+        payload["from_profile"] = json!(from);
+    }
+    if let Some(until) = left.and_then(|profile| profile.cooldown_until) {
+        payload["resets_at"] = json!(until);
+    }
+    Some(payload)
+}
+
 /// `RouterError` never carries message text or keys, so its wording can be shown.
 fn router_error(err: &RouterError) -> Event {
     let code = match err {
@@ -921,6 +1042,103 @@ fn router_error(err: &RouterError) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn switch(provider_kind: &'static str, profile: &str, cost: Option<u64>) -> BackendSwitch {
+        BackendSwitch {
+            provider_kind,
+            model: format!("{profile}-model"),
+            profile: profile.to_owned(),
+            est_cost_micro_usd: cost,
+        }
+    }
+
+    fn health(label: &str, state: ProfileState) -> CloudProfileHealth {
+        let cooling = state == ProfileState::Cooldown;
+        CloudProfileHealth {
+            label: label.to_owned(),
+            provider: "claude_cli",
+            model: "sonnet".to_owned(),
+            paid: false,
+            state,
+            cooldown_until: cooling.then(|| Utc::now() + chrono::Duration::hours(18)),
+            kind: cooling.then_some(core_router::CooldownKind::SessionWindow),
+        }
+    }
+
+    /// Issue #12c: CLI -> CLI, CLI -> paid API and cloud -> local each become one `failover`
+    /// event naming where the turn came from; nothing is forwarded twice.
+    #[test]
+    fn every_switch_is_forwarded_once_with_where_it_came_from() {
+        let mut failovers = Failovers {
+            seen: 0,
+            from: Some("Claude-1".to_owned()),
+        };
+        let pool = || {
+            vec![
+                health("Claude-1", ProfileState::Cooldown),
+                health("Claude-2", ProfileState::Cooldown),
+                health("paid", ProfileState::Active),
+            ]
+        };
+        let mut switches = vec![switch("claude_cli", "Claude-2", None)];
+        let first = failovers.pending(&switches, pool);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["from_profile"], "Claude-1");
+        assert_eq!(first[0]["to_profile"], "Claude-2");
+        assert_eq!(first[0]["to_model"], "Claude-2-model");
+        assert_eq!(first[0]["to_backend"], "cloud");
+        assert_eq!(first[0]["reason"], "session_window");
+        assert!(first[0]["resets_at"].is_string());
+        assert_eq!(first[0]["paid"], false);
+        // Asked again with nothing new: nothing to send, and the pool is not even read.
+        assert!(failovers
+            .pending(&switches, || panic!("not needed"))
+            .is_empty());
+
+        switches.push(switch("anthropic", "paid", Some(12)));
+        switches.push(switch("local", "local", None));
+        let rest = failovers.pending(&switches, pool);
+        assert_eq!(rest.len(), 2);
+        assert_eq!(rest[0]["from_profile"], "Claude-2");
+        assert_eq!(rest[0]["to_profile"], "paid");
+        assert_eq!(rest[0]["paid"], true);
+        assert_eq!(rest[1]["from_profile"], "paid");
+        assert_eq!(rest[1]["to_backend"], "local");
+        assert_eq!(rest[1]["reason"], "cloud_exhausted");
+        // The paid profile was not cooling down: no reset time to show.
+        assert!(rest[1].get("resets_at").is_none());
+    }
+
+    /// A paid fallback that is announced (for its cost) although the turn was already on it is
+    /// not a switch the user needs to hear about.
+    #[test]
+    fn a_switch_to_the_same_profile_is_not_announced() {
+        let mut failovers = Failovers {
+            seen: 0,
+            from: Some("paid".to_owned()),
+        };
+        let switches = [switch("anthropic", "paid", Some(5))];
+        assert!(failovers.pending(&switches, Vec::new).is_empty());
+        assert_eq!(failovers.seen, 1);
+    }
+
+    /// Metadata only: the payload has exactly these keys, so no CLI output, prompt text or
+    /// credentials can ride along.
+    #[test]
+    fn a_failover_payload_has_only_metadata_keys() {
+        let payload = failover_payload(
+            &switch("gemini_cli", "Gemini", None),
+            None,
+            &[health("Claude-1", ProfileState::Cooldown)],
+        )
+        .expect("payload");
+        let object = payload.as_object().expect("object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let expected = ["paid", "reason", "to_backend", "to_model", "to_profile", "to_provider"];
+        assert_eq!(keys, expected);
+        assert_eq!(payload["reason"], "unavailable");
+    }
 
     /// Review note (#13a): extreme ledger amounts saturate the summary total instead of
     /// panicking on overflow in debug builds.

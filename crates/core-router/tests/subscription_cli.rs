@@ -940,11 +940,13 @@ async fn an_exhausted_pool_answers_auto_turns_locally_without_locking_the_thread
     assert_eq!(to_local["locked_local"], false);
 
     // 2. Before the turn: everything is known to be cooling down, so the local model answers
-    //    straight away and the CLIs are not started.
-    let turn = router
-        .route_stream(auto.clone())
-        .await
-        .expect("routed")
+    //    straight away and the CLIs are not started. The switch is still listed, for the chat's
+    //    `event: failover` (Issue #12c).
+    let stream = router.route_stream(auto.clone()).await.expect("routed");
+    let switch = stream.switches().last().expect("switch listed").clone();
+    assert_eq!(switch.provider_kind, "local");
+    assert_eq!(switch.model, local_model);
+    let turn = stream
         .collect_and_persist()
         .await
         .expect("local answer");

@@ -536,7 +536,12 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
                 trusted_local_sink = trusted,
                 "push notifications for new insights are on"
             );
-            state
+            if config.notify_on_cloud_exhausted {
+                info!("a push is also sent when every cloud profile is cooling down");
+                state.with_cloud_exhaustion_alert()
+            } else {
+                state
+            }
         }
         None => state,
     };

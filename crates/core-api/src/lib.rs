@@ -46,8 +46,8 @@ use axum::{
 use chrono::{Duration, Utc};
 use core_connectors::{IngestSink, WebhookIngestEngine, DEFAULT_MAX_PAYLOAD_BYTES};
 use core_heartbeat::{
-    Consolidator, ConsolidatorConfig, HeartbeatEngine, HeartbeatResult, NtfyConfig, PushDispatcher,
-    RuleRegistry, SchedulerEngine,
+    CloudExhaustionAlert, Consolidator, ConsolidatorConfig, HeartbeatEngine, HeartbeatResult,
+    NtfyConfig, PushDispatcher, RuleRegistry, SchedulerEngine,
 };
 use core_mcp::McpHost;
 use core_router::ModelRouter;
@@ -125,6 +125,8 @@ pub struct AppState {
     launch_tickets: Arc<LaunchTickets>,
     /// Redacted push notifications for new insights. Shares the router's live privacy policy.
     push: Option<Arc<PushDispatcher>>,
+    /// Opt-in alert when every cloud profile is cooling down (Issue #12c). Needs `push`.
+    cloud_alert: Option<Arc<CloudExhaustionAlert>>,
     /// Pollers of the connectors added in the web app, started and stopped live (Issue #13a).
     connectors: Arc<ConnectorSupervisor>,
 }
@@ -178,6 +180,7 @@ impl AppState {
             setup: Arc::new(SetupOptions::default().into()),
             launch_tickets: Arc::default(),
             push: None,
+            cloud_alert: None,
         }
     }
 
@@ -203,6 +206,30 @@ impl AppState {
         self.scheduler = scheduler;
         self.push = Some(push);
         Ok(self)
+    }
+
+    /// Also sends one metadata-only push per cooldown window when every cloud profile is cooling
+    /// down (`notify_on_cloud_exhausted`, Issue #12c). Does nothing without [`Self::with_push`].
+    #[must_use]
+    pub fn with_cloud_exhaustion_alert(mut self) -> Self {
+        self.cloud_alert = self
+            .push
+            .as_ref()
+            .map(|push| Arc::new(CloudExhaustionAlert::new(Arc::clone(push))));
+        self
+    }
+
+    /// Checks, off the request path, whether the cloud pool just ran dry (Issue #12c).
+    fn check_cloud_exhaustion(&self) {
+        let Some(alert) = self.cloud_alert.clone() else {
+            return;
+        };
+        let health = self.router.cloud_health();
+        tokio::spawn(async move {
+            if let Err(err) = alert.check(&health).await {
+                tracing::warn!(error = %err, "the cloud exhaustion alert could not be sent");
+            }
+        });
     }
 
     /// The push dispatcher, if [`Self::with_push`] configured one.

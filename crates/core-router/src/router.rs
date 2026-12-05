@@ -1038,7 +1038,7 @@ impl ModelRouter {
                             // cloud again once a profile recovers.
                             if err.is_cloud_exhausted() && req.target == RouteTarget::Auto {
                                 drop(cleared);
-                                return self
+                                let mut routed = self
                                     .execute_local(
                                         request_id,
                                         &req,
@@ -1052,7 +1052,16 @@ impl ModelRouter {
                                         "cloud_exhausted",
                                         thread_guard,
                                     )
-                                    .await;
+                                    .await?;
+                                // Already audited (`routed_local`, `cloud_exhausted`); listed so
+                                // the chat can say why a cloud turn is answered locally (#12c).
+                                routed.switches.push(BackendSwitch {
+                                    provider_kind: LOCAL_SWITCH_KIND,
+                                    model: routed.decision.model.clone(),
+                                    profile: LOCAL_SWITCH_KIND.to_owned(),
+                                    est_cost_micro_usd: None,
+                                });
+                                return Ok(routed);
                             }
                             return Err(err);
                         }

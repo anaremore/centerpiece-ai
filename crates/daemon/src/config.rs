@@ -51,6 +51,9 @@ pub struct Config {
     pub audio: Option<AudioSettings>,
     /// Redacted push notifications for new insights. `None` sends none.
     pub push: Option<NtfyConfig>,
+    /// `[daemon.push] notify_on_cloud_exhausted`: also one push per cooldown window when every
+    /// cloud profile is cooling down (Issue #12c). Off unless opted in.
+    pub notify_on_cloud_exhausted: bool,
     /// The settings this file (or the environment) pins. They win over the web app's (ADR-014).
     pub managed: ManagedByConfig,
 }
@@ -208,6 +211,11 @@ pub struct PushSection {
     pub token_file: Option<PathBuf>,
     #[serde(default)]
     pub trusted_local_sink: bool,
+    /// One metadata-only push ("All cloud profiles are cooling down; answers are running
+    /// locally.") per cooldown window when every cloud profile is cooling down. Off by default,
+    /// so nobody gets a notification they did not ask for.
+    #[serde(default)]
+    pub notify_on_cloud_exhausted: bool,
 }
 
 impl PushSection {
@@ -405,6 +413,10 @@ impl Config {
             .map(PushSection::settings)
             .transpose()
             .context("in [daemon.push]")?;
+        let notify_on_cloud_exhausted = daemon
+            .push
+            .as_ref()
+            .is_some_and(|push| push.notify_on_cloud_exhausted);
         let router = RouterConfig {
             local: LocalProviderConfig {
                 backend: daemon.local_llm_backend,
@@ -441,6 +453,7 @@ impl Config {
             integrations,
             audio,
             push,
+            notify_on_cloud_exhausted,
             managed,
         })
     }
@@ -704,6 +717,7 @@ topic = \"alerts_1\"
 "
         ))
         .expect("push");
+        assert!(!config.notify_on_cloud_exhausted, "off unless opted in");
         let push = config.push.expect("configured");
         assert_eq!(push.base_url, "https://ntfy.sh");
         assert!(!push.trusted_local_sink);
@@ -746,6 +760,29 @@ token = \"inline\"",
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn the_cloud_exhaustion_alert_is_opt_in() {
+        assert!(!parse("").expect("defaults").notify_on_cloud_exhausted);
+        let config = parse(
+            "[daemon.push]
+base_url = \"http://127.0.0.1:8090\"
+topic = \"t\"
+notify_on_cloud_exhausted = true
+",
+        )
+        .expect("opted in");
+        assert!(config.notify_on_cloud_exhausted);
+        assert!(config.push.is_some());
+        assert!(parse(
+            "[daemon.push]
+base_url = \"http://127.0.0.1:8090\"
+topic = \"t\"
+notify_on_cloud_exhausted = \"yes\"
+",
+        )
+        .is_err());
     }
 
     #[test]
