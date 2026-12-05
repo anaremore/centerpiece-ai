@@ -1,0 +1,414 @@
+/**
+ * Structured domain cards (`card.v1`, Issue #17b): the records behind an answer, drawn by the
+ * daemon from stored data rather than by a model. Every field is untrusted plain text, so it is
+ * only ever a React text node here — no HTML, no links, no images.
+ *
+ * Layout follows the container, not the viewport (`@container`): the same card is 2-across in
+ * the narrow quick chat and 4-across in the full chat.
+ */
+import type { ReactNode } from "react";
+import type {
+  AccountBalanceItem,
+  CalendarCardItem,
+  EmailCardItem,
+  HealthMetricItem,
+  HydratedCard,
+  ResponseCard,
+  TaskCardItem,
+  TransactionItem,
+  WorkoutCardItem,
+} from "../api";
+import { domainLabel } from "../labels";
+import {
+  amountClass,
+  clockTime,
+  drawableCards,
+  emptyNotice,
+  eventWhen,
+  isExternal,
+  localDay,
+  metricLabel,
+  metricProgress,
+  shellBorder,
+  shortDate,
+  syncCaption,
+} from "./cardModel";
+
+interface CardContext {
+  /** Connected over the E2EE relay: Setup is out of reach, so it is named, not linked. */
+  isRemote: boolean;
+  /** The narrow quick chat: fewer columns and rows, whatever the container says. */
+  compact?: boolean;
+  /** Opens Setup (loopback only). */
+  onOpenSetup?: () => void;
+}
+
+/** The cards of one answer, above its prose. Renders nothing when there are none it can draw. */
+export function DomainCards({ cards, ...context }: { cards: unknown } & CardContext) {
+  const shown = drawableCards(cards);
+  if (shown.length === 0) return null;
+  return (
+    <div className="@container mb-3 flex flex-col gap-2">
+      {shown.map((card, index) => (
+        <DomainCard key={`${card.card.kind}-${index}`} card={card} {...context} />
+      ))}
+    </div>
+  );
+}
+
+/** One card. A kind this build does not know renders nothing, so a newer daemon breaks nothing. */
+export function DomainCard({ card, ...context }: { card: HydratedCard } & CardContext) {
+  const empty = emptyNotice(card, context.isRemote);
+  const body = empty ? (
+    <EmptySyncState notice={empty} onOpenSetup={context.onOpenSetup} />
+  ) : (
+    cardBody(card.card, context.compact ?? false)
+  );
+  if (body === null) return null;
+  return <CardShell card={card}>{body}</CardShell>;
+}
+
+function cardBody(card: ResponseCard, compact: boolean): ReactNode {
+  switch (card.kind) {
+    case "finance":
+      return <FinanceBody card={card} compact={compact} />;
+    case "email":
+      return <EmailFeed messages={card.messages} compact={compact} />;
+    case "calendar":
+      return <CalendarFeed label={card.window_label} events={card.events} compact={compact} />;
+    case "tasks":
+      return <TasksBody card={card} compact={compact} />;
+    case "health":
+      return <HealthBody card={card} />;
+    default:
+      // Adaptive Cards rule: an unknown schema fails silently instead of breaking the thread.
+      return null;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Primitives
+// ---------------------------------------------------------------------------------------------
+
+/** The frame: domain, then a quiet line on where the data comes from. */
+export function CardShell({ card, children }: { card: HydratedCard; children: ReactNode }) {
+  const caption = syncCaption(card.sync);
+  return (
+    <section
+      aria-label={`${domainLabel[card.domain] ?? card.card.kind} card`}
+      className={`rounded-lg bg-panel ${shellBorder(card)}`}
+    >
+      <header className="flex items-baseline justify-between gap-3 px-3 pt-2.5 pb-1.5">
+        <h3 className="text-xs font-semibold tracking-wide text-text uppercase">
+          {domainLabel[card.domain] ?? card.card.kind}
+        </h3>
+        <p className="min-w-0 truncate text-xs text-muted">
+          {isExternal(card) && <span>External{caption && " · "}</span>}
+          {caption}
+        </p>
+      </header>
+      <div className="px-3 pb-3">{children}</div>
+    </section>
+  );
+}
+
+export interface Stat {
+  label: string;
+  value: string;
+  hint?: string;
+  tone?: string;
+}
+
+/** Up to four figures: 2×2 in a narrow container, one row in a wide one. */
+export function StatStrip({ stats }: { stats: Stat[] }) {
+  if (stats.length === 0) return null;
+  return (
+    <dl className="grid grid-cols-2 gap-2 @[460px]:grid-cols-4">
+      {stats.slice(0, 4).map((stat, index) => (
+        <div key={index} className="min-w-0 rounded-md bg-raised px-2.5 py-2">
+          <dt className="truncate text-xs text-muted">{stat.label}</dt>
+          <dd className={`mt-0.5 truncate font-medium tabular-nums ${stat.tone ?? "text-text"}`}>
+            {stat.value}
+          </dd>
+          {stat.hint && <dd className="truncate text-xs text-muted">{stat.hint}</dd>}
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/** Secondary columns: hidden in the quick chat and in any container under 440px. */
+function secondary(compact: boolean): string {
+  return compact ? "hidden" : "hidden @[440px]:table-cell";
+}
+
+/** Transactions as Date · Merchant · (Category · Account) · Amount. */
+export function CompactTable({ rows, compact }: { rows: TransactionItem[]; compact: boolean }) {
+  if (rows.length === 0) return null;
+  const extra = secondary(compact);
+  return (
+    <table className="w-full table-fixed text-left text-xs">
+      <thead className="text-muted">
+        <tr>
+          <th scope="col" className="w-14 py-1 font-normal">
+            Date
+          </th>
+          <th scope="col" className="py-1 font-normal">
+            Merchant
+          </th>
+          <th scope="col" className={`py-1 font-normal ${extra}`}>
+            Category
+          </th>
+          <th scope="col" className={`py-1 font-normal ${extra}`}>
+            Account
+          </th>
+          <th scope="col" className="w-24 py-1 text-right font-normal">
+            Amount
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row, index) => (
+          <tr key={index} className="border-t border-line">
+            <td className="py-1.5 whitespace-nowrap text-muted tabular-nums">
+              {shortDate(row.date)}
+            </td>
+            <td className="truncate py-1.5 pr-2">{row.merchant}</td>
+            <td className={`truncate py-1.5 pr-2 text-muted ${extra}`}>{row.category ?? ""}</td>
+            <td className={`truncate py-1.5 pr-2 text-muted ${extra}`}>{row.account}</td>
+            <td
+              className={`py-1.5 text-right whitespace-nowrap tabular-nums ${amountClass(row.amount)}`}
+            >
+              {row.amount} <span className="text-muted">{row.currency}</span>
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+export interface FeedRow {
+  primary: string;
+  secondary?: string;
+  meta?: string;
+  detail?: string;
+  pill?: string;
+}
+
+/** Stacked rows of plain text. */
+export function ItemFeed({ rows }: { rows: FeedRow[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <ul className="divide-y divide-line">
+      {rows.map((row, index) => (
+        <li key={index} className="flex min-w-0 flex-col gap-0.5 py-1.5 first:pt-0 last:pb-0">
+          <div className="flex min-w-0 items-baseline gap-2">
+            <span className="min-w-0 flex-1 truncate font-medium">{row.primary}</span>
+            {row.pill && (
+              <span className="shrink-0 rounded bg-raised px-1.5 text-xs text-ask">{row.pill}</span>
+            )}
+            {row.meta && (
+              <span className="shrink-0 text-xs whitespace-nowrap text-muted tabular-nums">
+                {row.meta}
+              </span>
+            )}
+          </div>
+          {row.secondary && <span className="truncate text-xs text-muted">{row.secondary}</span>}
+          {row.detail && <span className="truncate text-xs text-muted">{row.detail}</span>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** A tiny progress bar: two rects, no chart library. */
+export function MicroBar({ value }: { value: number }) {
+  const width = Math.round(Math.min(1, Math.max(0, value)) * 100);
+  return (
+    <svg viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true" className="h-1 w-full">
+      <rect width="100" height="4" rx="2" className="fill-raised" />
+      <rect width={width} height="4" rx="2" className="fill-muted" />
+    </svg>
+  );
+}
+
+/** What an empty card says, with a way to Setup where one is in reach. */
+export function EmptySyncState({
+  notice,
+  onOpenSetup,
+}: {
+  notice: NonNullable<ReturnType<typeof emptyNotice>>;
+  onOpenSetup?: () => void;
+}) {
+  const cta = notice.cta;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 text-muted">
+      <p>{notice.text}</p>
+      {cta &&
+        (cta.interactive && onOpenSetup ? (
+          <button
+            type="button"
+            onClick={onOpenSetup}
+            className="rounded-md px-2 py-1 text-xs font-medium text-text underline-offset-2 hover:bg-raised hover:underline"
+          >
+            {cta.label}
+          </button>
+        ) : (
+          <span className="text-xs">{cta.label}</span>
+        ))}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Domains
+// ---------------------------------------------------------------------------------------------
+
+function balanceStat(balance: AccountBalanceItem): Stat {
+  return {
+    label: `${balance.institution} · ${balance.account}`,
+    value: `${balance.balance} ${balance.currency}`,
+    hint: balance.available ? `${balance.available} available` : undefined,
+  };
+}
+
+function FinanceBody({
+  card,
+  compact,
+}: {
+  card: Extract<ResponseCard, { kind: "finance" }>;
+  compact: boolean;
+}) {
+  const stats: Stat[] = [
+    ...card.balances.map(balanceStat),
+    ...card.period_net.map((net) => ({
+      label: "Net of these",
+      value: net,
+      tone: amountClass(net),
+    })),
+  ];
+  const rows = compact ? card.transactions.slice(0, 5) : card.transactions;
+  return (
+    <div className="flex flex-col gap-2.5">
+      <StatStrip stats={stats} />
+      <CompactTable rows={rows} compact={compact} />
+    </div>
+  );
+}
+
+function emailRow(message: EmailCardItem, compact: boolean): FeedRow {
+  return {
+    primary: message.sender,
+    meta: localDay(message.received_at) ?? "",
+    secondary: message.has_attachment ? `${message.subject} · Attachment` : message.subject,
+    detail: compact ? undefined : message.snippet,
+  };
+}
+
+function EmailFeed({ messages, compact }: { messages: EmailCardItem[]; compact: boolean }) {
+  return <ItemFeed rows={(compact ? messages.slice(0, 4) : messages).map((m) => emailRow(m, compact))} />;
+}
+
+function eventRow(event: CalendarCardItem): FeedRow {
+  return {
+    primary: event.title,
+    meta: eventWhen(event),
+    secondary: event.location ?? undefined,
+  };
+}
+
+function CalendarFeed({
+  label,
+  events,
+  compact,
+}: {
+  label: string;
+  events: CalendarCardItem[];
+  compact: boolean;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      {label && <p className="text-xs text-muted">{label}</p>}
+      <ItemFeed rows={(compact ? events.slice(0, 4) : events).map(eventRow)} />
+    </div>
+  );
+}
+
+function taskRow(task: TaskCardItem): FeedRow {
+  const due = localDay(task.due_at);
+  return {
+    primary: task.title,
+    meta: due ? `Due ${due}` : undefined,
+    pill: task.overdue ? "Overdue" : undefined,
+    secondary: task.status === "in_progress" ? "In progress" : undefined,
+  };
+}
+
+function TasksBody({
+  card,
+  compact,
+}: {
+  card: Extract<ResponseCard, { kind: "tasks" }>;
+  compact: boolean;
+}) {
+  return (
+    <div className="flex flex-col gap-2.5">
+      <StatStrip
+        stats={[
+          { label: "Open", value: String(card.total_open) },
+          {
+            label: "Overdue",
+            value: String(card.overdue_count),
+            tone: card.overdue_count > 0 ? "text-ask" : undefined,
+          },
+        ]}
+      />
+      <ItemFeed rows={(compact ? card.items.slice(0, 4) : card.items).map(taskRow)} />
+    </div>
+  );
+}
+
+function MetricTile({ metric }: { metric: HealthMetricItem }) {
+  const progress = metricProgress(metric.label, metric.value);
+  return (
+    <div className="flex min-w-0 flex-col gap-1 rounded-md bg-raised px-2.5 py-2">
+      <span className="truncate text-xs text-muted">{metricLabel(metric.label)}</span>
+      <span className="truncate font-medium tabular-nums">{metric.value}</span>
+      {progress !== null && <MicroBar value={progress} />}
+    </div>
+  );
+}
+
+function workoutLine(workout: WorkoutCardItem): FeedRow {
+  const when = [localDay(workout.start_utc), clockTime(workout.start_utc)].filter(Boolean);
+  return {
+    primary: workout.label,
+    meta: when.join(" · ") || undefined,
+    secondary: [
+      workout.active_minutes ? `${workout.active_minutes} min` : undefined,
+      workout.distance ?? undefined,
+      workout.calories ?? undefined,
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  };
+}
+
+function HealthBody({ card }: { card: Extract<ResponseCard, { kind: "health" }> }) {
+  return (
+    <div className="flex flex-col gap-2.5">
+      {card.metrics.length > 0 && (
+        <div className="grid grid-cols-2 gap-2 @[460px]:grid-cols-4">
+          {card.metrics.slice(0, 4).map((metric, index) => (
+            <MetricTile key={index} metric={metric} />
+          ))}
+        </div>
+      )}
+      {card.latest_workout && <ItemFeed rows={[workoutLine(card.latest_workout)]} />}
+      {card.as_of_date && (
+        <p className="text-xs text-muted">As of {shortDate(card.as_of_date)}</p>
+      )}
+    </div>
+  );
+}

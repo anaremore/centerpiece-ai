@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { DEFAULT_SENTENCE_MAX_CHARS, SentenceChunker } from "./speech.ts";
+import { DEFAULT_SENTENCE_MAX_CHARS, isTableLine, SentenceChunker } from "./speech.ts";
 
 function chunkAll(text: string, max?: number): string[] {
   const chunker = new SentenceChunker(max);
@@ -73,5 +73,49 @@ describe("SentenceChunker (spoken replies)", () => {
     for (let i = 0; i < 2000; i += 1) out.push(...chunker.push("let value = compute(); // more.\n"));
     assert.deepEqual(out, []);
     assert.equal(chunker.finish(), null);
+  });
+
+  it("drops GFM pipe tables, streamed or whole (Issue #17b)", () => {
+    const text = [
+      "Here is your spending. Look:",
+      "| Date | Merchant | Amount |",
+      "|---|:---|---:|",
+      "| Dec 1 | Cafe. Co | -4.50 |",
+      "| Dec 2 | Shop | -12.00 |",
+      "That is all. Bye",
+    ].join("\n");
+    const expected = ["Here is your spending.", "Look:", "That is all.", "Bye"];
+    assert.deepEqual(chunkAll(text), expected);
+    assert.deepEqual(chunkStreamed(text), expected);
+  });
+
+  it("drops a table whose rows have no outer pipes", () => {
+    const text = ["Totals:", "", "Name | Amount", "--- | ---", "Rent | 1200", "Food | 300", "", "Done."].join(
+      "\n",
+    );
+    assert.deepEqual(chunkAll(text), ["Totals:", "Done."]);
+    assert.deepEqual(chunkStreamed(text), ["Totals:", "Done."]);
+  });
+
+  it("drops a table split across stream chunk boundaries and at the very end", () => {
+    const chunker = new SentenceChunker();
+    const out = [
+      ...chunker.push("Balances below.\n| Acc"),
+      ...chunker.push("ount | Balance |\n|--"),
+      ...chunker.push("-|---|\n| Checking | 1,204.10 |\nSavings | 50"),
+    ];
+    assert.deepEqual(out, ["Balances below."]);
+    assert.equal(chunker.finish(), null, "an unfinished trailing row is never spoken");
+  });
+
+  it("keeps bullets, rules and prose that only look a little like tables", () => {
+    const text = ["- Buy milk", "- Pay rent", "", "---", "", "Cats | dogs are fine. Ok."].join("\n");
+    const expected = ["- Buy milk\n- Pay rent", "---", "Cats | dogs are fine.", "Ok."];
+    assert.deepEqual(chunkAll(text), expected);
+    assert.deepEqual(chunkStreamed(text), expected);
+    assert.equal(isTableLine("| a | b |"), true);
+    assert.equal(isTableLine(":--- | ---:"), true);
+    assert.equal(isTableLine("---"), false);
+    assert.equal(isTableLine("cats | dogs"), false);
   });
 });
