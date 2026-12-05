@@ -6,13 +6,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, SecondsFormat, Utc};
 use core_types::{
-    ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DomainTag, HealthMetric,
+    ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DevicePlatform, DeviceRole,
+    DomainTag, HealthMetric,
     InsightSeverity, JobAction, JobRun, JobRunOutcome, JobStatus, LedgerTransaction, MemoryEntry,
     MisfirePolicy, PairedDevice, PendingApproval, PrivacyPolicy, ProactiveInsight, RawCapture,
     ScheduledJob, TaskItem, TaskStatus, TriggerSpec, TrustTaint, MAX_SCHEDULER_YEAR,
     MIN_SCHEDULER_YEAR,
 };
 use r2d2::{CustomizeConnection, Pool};
+use sha2::Digest as _;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::types::Value;
 use rusqlite::{
@@ -26,7 +28,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::salient;
 use crate::schema::apply_migrations;
 use crate::traits::{
-    ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
+    ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
     MemoryFilter, MemorySearchHit, MemoryStore, RawCaptureFilter, RawCaptureStore,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
@@ -449,10 +451,12 @@ impl DeviceStore for SqliteStore {
                     )));
                 }
             }
+            // The role of an existing device is never changed here: only
+            // `update_device_metadata`, which the API offers on this machine alone, changes it.
             tx.execute(
                 "INSERT INTO paired_devices
-                    (id, name, device_public_key, platform, paired_at, last_seen_at, revoked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    (id, name, device_public_key, platform, role, paired_at, last_seen_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     platform = excluded.platform,
@@ -463,6 +467,7 @@ impl DeviceStore for SqliteStore {
                     device.name,
                     device.device_public_key,
                     device.platform,
+                    device.role.as_str(),
                     fmt_ts(device.paired_at),
                     device.last_seen_at.map(fmt_ts),
                     device.revoked_at.map(fmt_ts),
@@ -476,38 +481,11 @@ impl DeviceStore for SqliteStore {
 
     async fn get_device(&self, id: Uuid) -> StoreResult<Option<PairedDevice>> {
         self.with_reader(move |conn, _| {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, device_public_key, platform, paired_at, last_seen_at, revoked_at
-                 FROM paired_devices WHERE id = ?1",
-            )?;
-            let row = stmt
-                .query_row(params![id.to_string()], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                })
+            let sql = format!("SELECT {DEVICE_COLUMNS} FROM paired_devices WHERE id = ?1");
+            let row = conn
+                .query_row(&sql, params![id.to_string()], device_columns)
                 .optional()?;
-
-            match row {
-                None => Ok(None),
-                Some((id_s, name, pk, platform, paired, last_seen, revoked)) => {
-                    Ok(Some(PairedDevice {
-                        id: parse_uuid(&id_s)?,
-                        name,
-                        device_public_key: pk,
-                        platform,
-                        paired_at: parse_ts(&paired)?,
-                        last_seen_at: last_seen.as_deref().map(parse_ts).transpose()?,
-                        revoked_at: revoked.as_deref().map(parse_ts).transpose()?,
-                    }))
-                }
-            }
+            row.map(parse_device).transpose()
         })
         .await
     }
@@ -515,77 +493,66 @@ impl DeviceStore for SqliteStore {
     async fn get_device_by_public_key(&self, public_key: &str) -> StoreResult<Option<PairedDevice>> {
         let public_key = public_key.to_owned();
         self.with_reader(move |conn, _| {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, device_public_key, platform, paired_at, last_seen_at, revoked_at
-                 FROM paired_devices WHERE device_public_key = ?1",
-            )?;
-            let row = stmt
-                .query_row(params![public_key], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                })
+            let sql =
+                format!("SELECT {DEVICE_COLUMNS} FROM paired_devices WHERE device_public_key = ?1");
+            let row = conn
+                .query_row(&sql, params![public_key], device_columns)
                 .optional()?;
-
-            match row {
-                None => Ok(None),
-                Some((id_s, name, pk, platform, paired, last_seen, revoked)) => {
-                    Ok(Some(PairedDevice {
-                        id: parse_uuid(&id_s)?,
-                        name,
-                        device_public_key: pk,
-                        platform,
-                        paired_at: parse_ts(&paired)?,
-                        last_seen_at: last_seen.as_deref().map(parse_ts).transpose()?,
-                        revoked_at: revoked.as_deref().map(parse_ts).transpose()?,
-                    }))
-                }
-            }
+            row.map(parse_device).transpose()
         })
         .await
     }
 
     async fn list_devices(&self, include_revoked: bool) -> StoreResult<Vec<PairedDevice>> {
         self.with_reader(move |conn, _| {
-            let sql = if include_revoked {
-                "SELECT id, name, device_public_key, platform, paired_at, last_seen_at, revoked_at
-                 FROM paired_devices ORDER BY paired_at DESC"
+            let filter = if include_revoked {
+                ""
             } else {
-                "SELECT id, name, device_public_key, platform, paired_at, last_seen_at, revoked_at
-                 FROM paired_devices WHERE revoked_at IS NULL ORDER BY paired_at DESC"
+                "WHERE revoked_at IS NULL"
             };
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                ))
-            })?;
+            let sql = format!(
+                "SELECT {DEVICE_COLUMNS} FROM paired_devices {filter} ORDER BY paired_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], device_columns)?;
             let mut out = Vec::new();
-            for r in rows {
-                let (id_s, name, pk, platform, paired, last_seen, revoked) = r?;
-                out.push(PairedDevice {
-                    id: parse_uuid(&id_s)?,
-                    name,
-                    device_public_key: pk,
-                    platform,
-                    paired_at: parse_ts(&paired)?,
-                    last_seen_at: last_seen.as_deref().map(parse_ts).transpose()?,
-                    revoked_at: revoked.as_deref().map(parse_ts).transpose()?,
-                });
+            for row in rows {
+                out.push(parse_device(row?)?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn update_device_metadata(
+        &self,
+        id: Uuid,
+        update: &DeviceMetadataUpdate,
+    ) -> StoreResult<Option<PairedDevice>> {
+        let update = update.clone();
+        self.with_writer(move |conn, _| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE paired_devices SET
+                    name = COALESCE(?1, name),
+                    platform = COALESCE(?2, platform),
+                    role = COALESCE(?3, role)
+                 WHERE id = ?4 AND revoked_at IS NULL",
+                params![
+                    update.name,
+                    update.platform.map(DevicePlatform::as_str),
+                    update.role.map(DeviceRole::as_str),
+                    id.to_string(),
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let sql = format!("SELECT {DEVICE_COLUMNS} FROM paired_devices WHERE id = ?1");
+            let row = tx.query_row(&sql, params![id.to_string()], device_columns)?;
+            let device = parse_device(row)?;
+            tx.commit()?;
+            Ok(Some(device))
         })
         .await
     }
@@ -622,6 +589,47 @@ impl DeviceStore for SqliteStore {
         })
         .await
     }
+}
+
+const DEVICE_COLUMNS: &str =
+    "id, name, device_public_key, platform, role, paired_at, last_seen_at, revoked_at";
+
+type DeviceColumns = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+fn device_columns(row: &Row<'_>) -> rusqlite::Result<DeviceColumns> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    ))
+}
+
+fn parse_device(columns: DeviceColumns) -> StoreResult<PairedDevice> {
+    let (id, name, device_public_key, platform, role, paired, last_seen, revoked) = columns;
+    Ok(PairedDevice {
+        id: parse_uuid(&id)?,
+        name,
+        device_public_key,
+        platform,
+        role: DeviceRole::from_str(&role).map_err(|err| StoreError::InvalidData(err.to_string()))?,
+        paired_at: parse_ts(&paired)?,
+        last_seen_at: last_seen.as_deref().map(parse_ts).transpose()?,
+        revoked_at: revoked.as_deref().map(parse_ts).transpose()?,
+    })
 }
 
 #[async_trait]
@@ -1106,21 +1114,36 @@ impl ApprovalStore for SqliteStore {
                     )
                 })
                 .transpose()?;
+            let row = ApprovalRow {
+                id: id_str,
+                tool_name: approval.tool_name,
+                server_name: approval.server_name,
+                arguments_enc: args_enc,
+                human_diff_enc: diff_enc,
+                status: approval.status.as_str().to_owned(),
+                requested_at: fmt_ts(approval.requested_at),
+                decided_at: approval.decided_at.map(fmt_ts),
+                expires_at: fmt_ts(approval.expires_at),
+                provenance_enc,
+                integrity_tag: None,
+            };
+            let tag = row.tag(cipher);
             conn.execute(
                 "INSERT INTO pending_approvals
-                    (id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, decided_at, expires_at, provenance_enc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    (id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, decided_at, expires_at, provenance_enc, integrity_tag)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
-                    id_str,
-                    approval.tool_name,
-                    approval.server_name,
-                    args_enc,
-                    diff_enc,
-                    approval.status.as_str(),
-                    fmt_ts(approval.requested_at),
-                    approval.decided_at.map(fmt_ts),
-                    fmt_ts(approval.expires_at),
-                    provenance_enc,
+                    row.id,
+                    row.tool_name,
+                    row.server_name,
+                    row.arguments_enc,
+                    row.human_diff_enc,
+                    row.status,
+                    row.requested_at,
+                    row.decided_at,
+                    row.expires_at,
+                    row.provenance_enc,
+                    tag.as_slice(),
                 ],
             )?;
             Ok(())
@@ -1130,15 +1153,11 @@ impl ApprovalStore for SqliteStore {
 
     async fn get_approval(&self, id: Uuid) -> StoreResult<Option<PendingApproval>> {
         self.with_reader(move |conn, cipher| {
-            let mut stmt = conn.prepare(
-                "SELECT id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, decided_at, expires_at, provenance_enc
-                 FROM pending_approvals WHERE id = ?1",
-            )?;
-            let mut rows = stmt.query(params![id.to_string()])?;
-            match rows.next()? {
-                None => Ok(None),
-                Some(row) => Ok(Some(read_approval_row(row, cipher)?)),
-            }
+            let sql = format!("SELECT {APPROVAL_COLUMNS} FROM pending_approvals WHERE id = ?1");
+            let row = conn
+                .query_row(&sql, params![id.to_string()], ApprovalRow::read)
+                .optional()?;
+            row.map(|row| row.verify(cipher)?.decode(cipher)).transpose()
         })
         .await
     }
@@ -1146,10 +1165,7 @@ impl ApprovalStore for SqliteStore {
     async fn list_approvals(&self, filter: &ApprovalFilter) -> StoreResult<Vec<PendingApproval>> {
         let filter = filter.clone();
         self.with_reader(move |conn, cipher| {
-            let mut sql = String::from(
-                "SELECT id, tool_name, server_name, arguments_enc, human_diff_enc, status, requested_at, decided_at, expires_at, provenance_enc
-                 FROM pending_approvals",
-            );
+            let mut sql = format!("SELECT {APPROVAL_COLUMNS} FROM pending_approvals");
             let mut p: Vec<Value> = Vec::new();
             if let Some(status) = filter.status {
                 sql.push_str(" WHERE status = ?");
@@ -1161,10 +1177,23 @@ impl ApprovalStore for SqliteStore {
                 p.push(Value::Integer(limit_to_i64(limit)));
             }
             let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(p.iter()))?;
+            let rows = stmt.query_map(params_from_iter(p.iter()), ApprovalRow::read)?;
             let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(read_approval_row(row, cipher)?);
+            let mut rejected = 0_usize;
+            for row in rows {
+                // A row whose tag does not match was changed outside the store, or predates tags.
+                // It is left out rather than shown with a status nobody can trust.
+                match row?.verify(cipher) {
+                    Ok(row) => out.push(row.decode(cipher)?),
+                    Err(StoreError::Integrity(_)) => rejected += 1,
+                    Err(err) => return Err(err),
+                }
+            }
+            if rejected > 0 {
+                tracing::warn!(
+                    rejected,
+                    "approvals failed their integrity check and were left out"
+                );
             }
             Ok(out)
         })
@@ -1182,22 +1211,17 @@ impl ApprovalStore for SqliteStore {
                 "cannot decide approval with status {status}"
             )));
         }
-        self.with_writer(move |conn, _| {
-            let decided_ts = fmt_ts(decided_at);
-            let changed = if status == ApprovalStatus::Approved {
-                conn.execute(
-                    "UPDATE pending_approvals SET status = ?1, decided_at = ?2
-                     WHERE id = ?3 AND status = 'pending' AND expires_at > ?4",
-                    params![status.as_str(), &decided_ts, id.to_string(), &decided_ts],
-                )?
-            } else {
-                conn.execute(
-                    "UPDATE pending_approvals SET status = ?1, decided_at = ?2
-                     WHERE id = ?3 AND status = 'pending'",
-                    params![status.as_str(), &decided_ts, id.to_string()],
-                )?
-            };
-            Ok(changed > 0)
+        self.with_writer(move |conn, cipher| {
+            transition_approval(conn, cipher, id, |row| {
+                if row.status != ApprovalStatus::Pending.as_str() {
+                    return Ok(None);
+                }
+                // An approval must be given in time; a refusal may come late.
+                if status == ApprovalStatus::Approved && parse_ts(&row.expires_at)? <= decided_at {
+                    return Ok(None);
+                }
+                Ok(Some((status, Some(fmt_ts(decided_at)))))
+            })
         })
         .await
     }
@@ -1207,61 +1231,202 @@ impl ApprovalStore for SqliteStore {
         id: Uuid,
         now: DateTime<Utc>,
     ) -> StoreResult<bool> {
-        self.with_writer(move |conn, _| {
-            let changed = conn.execute(
-                "UPDATE pending_approvals SET status = 'executed'
-                 WHERE id = ?1 AND status = 'approved' AND expires_at > ?2",
-                params![id.to_string(), fmt_ts(now)],
-            )?;
-            Ok(changed == 1)
+        self.with_writer(move |conn, cipher| {
+            transition_approval(conn, cipher, id, |row| {
+                if row.status != ApprovalStatus::Approved.as_str()
+                    || parse_ts(&row.expires_at)? <= now
+                {
+                    return Ok(None);
+                }
+                Ok(Some((ApprovalStatus::Executed, row.decided_at.clone())))
+            })
         })
         .await
     }
 }
 
-fn read_approval_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<PendingApproval> {
-    let id_str: String = row.get(0)?;
-    let tool_name: String = row.get(1)?;
-    let server_name: String = row.get(2)?;
-    let args_enc: Vec<u8> = row.get(3)?;
-    let diff_enc: Vec<u8> = row.get(4)?;
-    let status_str: String = row.get(5)?;
-    let requested_at_str: String = row.get(6)?;
-    let decided_at_str: Option<String> = row.get(7)?;
-    let expires_at_str: String = row.get(8)?;
-    let provenance_enc: Option<Vec<u8>> = row.get(9)?;
+const APPROVAL_COLUMNS: &str = "id, tool_name, server_name, arguments_enc, human_diff_enc, status, \
+     requested_at, decided_at, expires_at, provenance_enc, integrity_tag";
 
-    let arguments_json = cipher.decrypt_str(
-        &format!("pending_approvals:arguments:{id_str}:{tool_name}:{server_name}"),
-        &args_enc,
-    )?;
-    let human_diff = cipher.decrypt_str(
-        &format!("pending_approvals:human_diff:{id_str}:{tool_name}:{server_name}"),
-        &diff_enc,
-    )?;
-    let provenance = provenance_enc
-        .map(|enc| -> StoreResult<_> {
-            let json = cipher.decrypt_str(
-                &format!("pending_approvals:provenance:{id_str}:{tool_name}:{server_name}"),
-                &enc,
-            )?;
-            Ok(serde_json::from_str(&json)?)
+/// Context of the `pending_approvals` row tag. A new layout needs a new version.
+const APPROVAL_TAG_CONTEXT: &str = "pending_approvals:integrity:v1";
+
+/// A `pending_approvals` row as stored (Issue #10b).
+///
+/// `integrity_tag` is an `HMAC-SHA256` under the master key's row-integrity subkey over every
+/// plaintext column (id, tool, server, status, times) and the SHA-256 of every encrypted one, so
+/// whoever can write the database file but lacks the key can neither flip `status` (say,
+/// `pending` or `denied` to `approved`), nor stretch `expires_at`, nor swap in the arguments,
+/// card text or provenance of another row or an older version of this one, nor drop the
+/// provenance. The encrypted columns are bound to the row by their AEAD associated data as well.
+struct ApprovalRow {
+    id: String,
+    tool_name: String,
+    server_name: String,
+    arguments_enc: Vec<u8>,
+    human_diff_enc: Vec<u8>,
+    status: String,
+    requested_at: String,
+    decided_at: Option<String>,
+    expires_at: String,
+    provenance_enc: Option<Vec<u8>>,
+    integrity_tag: Option<Vec<u8>>,
+}
+
+impl ApprovalRow {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            tool_name: row.get(1)?,
+            server_name: row.get(2)?,
+            arguments_enc: row.get(3)?,
+            human_diff_enc: row.get(4)?,
+            status: row.get(5)?,
+            requested_at: row.get(6)?,
+            decided_at: row.get(7)?,
+            expires_at: row.get(8)?,
+            provenance_enc: row.get(9)?,
+            integrity_tag: row.get(10)?,
         })
-        .transpose()?;
+    }
 
-    Ok(PendingApproval {
-        id: parse_uuid(&id_str)?,
-        tool_name,
-        server_name,
-        arguments_json,
-        human_diff,
-        status: ApprovalStatus::from_str(&status_str)
-            .map_err(|err| StoreError::InvalidData(err.to_string()))?,
-        requested_at: parse_ts(&requested_at_str)?,
-        decided_at: decided_at_str.as_deref().map(parse_ts).transpose()?,
-        expires_at: parse_ts(&expires_at_str)?,
-        provenance,
-    })
+    fn tag_parts(&self) -> [Vec<u8>; 10] {
+        let digest = |bytes: &[u8]| -> Vec<u8> { sha2::Sha256::digest(bytes).to_vec() };
+        // Presence is a part of its own, so a missing value never equals an empty one.
+        let optional = |value: Option<&[u8]>, f: &dyn Fn(&[u8]) -> Vec<u8>| -> Vec<u8> {
+            match value {
+                None => vec![0],
+                Some(value) => {
+                    let mut out = vec![1];
+                    out.extend_from_slice(&f(value));
+                    out
+                }
+            }
+        };
+        [
+            self.id.as_bytes().to_vec(),
+            self.tool_name.as_bytes().to_vec(),
+            self.server_name.as_bytes().to_vec(),
+            self.status.as_bytes().to_vec(),
+            self.requested_at.as_bytes().to_vec(),
+            optional(self.decided_at.as_deref().map(str::as_bytes), &<[u8]>::to_vec),
+            self.expires_at.as_bytes().to_vec(),
+            digest(&self.arguments_enc),
+            digest(&self.human_diff_enc),
+            optional(self.provenance_enc.as_deref(), &digest),
+        ]
+    }
+
+    fn tag(&self, cipher: &VaultCipher) -> [u8; 32] {
+        let parts = self.tag_parts();
+        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        cipher.row_tag(APPROVAL_TAG_CONTEXT, &parts)
+    }
+
+    /// Fails closed: a missing or wrong tag is [`StoreError::Integrity`].
+    fn verify(self, cipher: &VaultCipher) -> StoreResult<Self> {
+        let parts = self.tag_parts();
+        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let valid = self.integrity_tag.as_deref().is_some_and(|tag| {
+            cipher.verify_row_tag(APPROVAL_TAG_CONTEXT, &parts, tag)
+        });
+        if valid {
+            Ok(self)
+        } else {
+            Err(StoreError::Integrity(format!(
+                "approval {} was changed outside the store",
+                self.id
+            )))
+        }
+    }
+
+    fn decode(self, cipher: &VaultCipher) -> StoreResult<PendingApproval> {
+        let Self {
+            id,
+            tool_name,
+            server_name,
+            arguments_enc,
+            human_diff_enc,
+            status,
+            requested_at,
+            decided_at,
+            expires_at,
+            provenance_enc,
+            integrity_tag: _,
+        } = self;
+        let arguments_json = cipher.decrypt_str(
+            &format!("pending_approvals:arguments:{id}:{tool_name}:{server_name}"),
+            &arguments_enc,
+        )?;
+        let human_diff = cipher.decrypt_str(
+            &format!("pending_approvals:human_diff:{id}:{tool_name}:{server_name}"),
+            &human_diff_enc,
+        )?;
+        let provenance = provenance_enc
+            .map(|enc| -> StoreResult<_> {
+                let json = cipher.decrypt_str(
+                    &format!("pending_approvals:provenance:{id}:{tool_name}:{server_name}"),
+                    &enc,
+                )?;
+                Ok(serde_json::from_str(&json)?)
+            })
+            .transpose()?;
+        Ok(PendingApproval {
+            id: parse_uuid(&id)?,
+            tool_name,
+            server_name,
+            arguments_json,
+            human_diff,
+            status: ApprovalStatus::from_str(&status)
+                .map_err(|err| StoreError::InvalidData(err.to_string()))?,
+            requested_at: parse_ts(&requested_at)?,
+            decided_at: decided_at.as_deref().map(parse_ts).transpose()?,
+            expires_at: parse_ts(&expires_at)?,
+            provenance,
+        })
+    }
+}
+
+/// Moves one approval to the status `decide` returns (with its `decided_at`), or leaves it as it
+/// is when `decide` returns `None`. In one `IMMEDIATE` transaction: the stored tag is checked
+/// first (a forged row is an error, never a transition), and the update only applies to the row
+/// exactly as it was read, with a fresh tag over the new values.
+fn transition_approval(
+    conn: &mut Connection,
+    cipher: &VaultCipher,
+    id: Uuid,
+    decide: impl FnOnce(&ApprovalRow) -> StoreResult<Option<(ApprovalStatus, Option<String>)>>,
+) -> StoreResult<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let sql = format!("SELECT {APPROVAL_COLUMNS} FROM pending_approvals WHERE id = ?1");
+    let Some(row) = tx
+        .query_row(&sql, params![id.to_string()], ApprovalRow::read)
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let mut row = row.verify(cipher)?;
+    let Some((status, decided_at)) = decide(&row)? else {
+        return Ok(false);
+    };
+    let old_tag = row.integrity_tag.take();
+    let old_status = std::mem::replace(&mut row.status, status.as_str().to_owned());
+    row.decided_at = decided_at;
+    let new_tag = row.tag(cipher);
+    let changed = tx.execute(
+        "UPDATE pending_approvals SET status = ?1, decided_at = ?2, integrity_tag = ?3
+         WHERE id = ?4 AND status = ?5 AND integrity_tag = ?6",
+        params![
+            row.status,
+            row.decided_at,
+            new_tag.as_slice(),
+            row.id,
+            old_status,
+            old_tag
+        ],
+    )?;
+    tx.commit()?;
+    Ok(changed == 1)
 }
 
 #[async_trait]
@@ -1321,8 +1486,8 @@ impl MemoryStore for SqliteStore {
 
             tx.execute(
                 "INSERT INTO memories
-                    (id, title_enc, fts_title, fts_body, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    (id, title_enc, fts_title, fts_body, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at, ingested_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                     title_enc = excluded.title_enc,
                     fts_title = excluded.fts_title,
@@ -1344,6 +1509,8 @@ impl MemoryStore for SqliteStore {
                     emb_blob,
                     fmt_ts(entry.created_at),
                     fmt_ts(entry.updated_at),
+                    // Kept from the first insert: an update in place is not a new memory.
+                    fmt_ts(Utc::now()),
                 ],
             )?;
             tx.commit()?;
@@ -1792,8 +1959,8 @@ impl RawCaptureStore for SqliteStore {
 
             conn.execute(
                 "INSERT INTO raw_captures
-                    (id, source, content_enc, domain, trust, metadata_enc, captured_at, expires_at, consolidated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    (id, source, content_enc, domain, trust, metadata_enc, captured_at, expires_at, consolidated, ingested_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     id_str,
                     capture.source,
@@ -1804,6 +1971,7 @@ impl RawCaptureStore for SqliteStore {
                     fmt_ts(capture.captured_at),
                     fmt_ts(capture.expires_at),
                     i64::from(capture.consolidated),
+                    fmt_ts(Utc::now()),
                 ],
             )?;
             Ok(())
@@ -1962,8 +2130,8 @@ impl TimeSeriesStore for SqliteStore {
 
             conn.execute(
                 "INSERT INTO health_metrics
-                    (id, metric_type, value, unit_enc, source_hash, source_enc, recorded_at, domain, trust)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    (id, metric_type, value, unit_enc, source_hash, source_enc, recorded_at, domain, trust, ingested_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     id_str,
                     metric.metric_type,
@@ -1974,6 +2142,7 @@ impl TimeSeriesStore for SqliteStore {
                     fmt_ts(metric.recorded_at),
                     domain_s,
                     trust_s,
+                    fmt_ts(Utc::now()),
                 ],
             )?;
             Ok(())
@@ -1989,8 +2158,8 @@ impl TimeSeriesStore for SqliteStore {
             {
                 let mut stmt = tx.prepare(
                     "INSERT INTO health_metrics
-                        (id, metric_type, value, unit_enc, source_hash, source_enc, recorded_at, domain, trust)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        (id, metric_type, value, unit_enc, source_hash, source_enc, recorded_at, domain, trust, ingested_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?;
                 for m in metrics {
                     let id_str = m.id.to_string();
@@ -2022,6 +2191,7 @@ impl TimeSeriesStore for SqliteStore {
                         fmt_ts(m.recorded_at),
                         domain_s,
                         trust_s,
+                        fmt_ts(Utc::now()),
                     ])?;
                 }
             }
@@ -2214,8 +2384,8 @@ impl LedgerStore for SqliteStore {
 
             conn.execute(
                 "INSERT INTO ledger_transactions
-                    (id, account_hash, account_enc, merchant_plain, merchant_enc, amount_cents, currency, category, memo_enc, transacted_at, domain, trust)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    (id, account_hash, account_enc, merchant_plain, merchant_enc, amount_cents, currency, category, memo_enc, transacted_at, domain, trust, ingested_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     id_str,
                     account_hash,
@@ -2229,6 +2399,7 @@ impl LedgerStore for SqliteStore {
                     fmt_ts(tx_item.transacted_at),
                     domain_s,
                     trust_s,
+                    fmt_ts(Utc::now()),
                 ],
             )?;
             Ok(())
@@ -2244,8 +2415,8 @@ impl LedgerStore for SqliteStore {
             {
                 let mut stmt = db_tx.prepare(
                     "INSERT INTO ledger_transactions
-                        (id, account_hash, account_enc, merchant_plain, merchant_enc, amount_cents, currency, category, memo_enc, transacted_at, domain, trust)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        (id, account_hash, account_enc, merchant_plain, merchant_enc, amount_cents, currency, category, memo_enc, transacted_at, domain, trust, ingested_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?;
                 for item in txs {
                     let id_str = item.id.to_string();
@@ -2293,6 +2464,7 @@ impl LedgerStore for SqliteStore {
                         fmt_ts(item.transacted_at),
                         domain_s,
                         trust_s,
+                        fmt_ts(Utc::now()),
                     ])?;
                 }
             }

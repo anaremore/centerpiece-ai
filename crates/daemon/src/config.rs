@@ -1,7 +1,7 @@
 use std::{
     env, fs,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -128,13 +128,27 @@ pub enum CloudCliChoice {
     Auto,
 }
 
+/// `[daemon] master_key_store`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MasterKeyStore {
+    #[default]
+    Auto,
+    Keyring,
+    File,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonSection {
     /// `https` base URL of the web app that a remote device loads when it pairs.
     pub app_url: String,
-    /// File with the database master key. Created on first start if this is not set.
+    /// File with the database master key. Setting it keeps the key in this file, never in the OS
+    /// credential store.
     pub master_key_file: Option<PathBuf>,
+    /// Where the master key is kept: `auto` (the OS credential store where there is one, else the
+    /// file), `keyring` (the OS credential store, or refuse to start) or `file`.
+    pub master_key_store: MasterKeyStore,
     /// File with the access token for scripts and the CLI. Without this or the `BOOTSTRAP_TOKEN`
     /// variable, one is generated once into `<data_dir>/bootstrap.token` and kept across restarts
     /// (`serve --rotate-token` replaces it).
@@ -173,6 +187,7 @@ impl Default for DaemonSection {
         Self {
             app_url: format!("https://{DEFAULT_DOMAIN}"),
             master_key_file: None,
+            master_key_store: MasterKeyStore::Auto,
             bootstrap_token_file: None,
             // Matches the default URL in `AppConfig`.
             local_llm_backend: LocalBackendKind::Ollama,
@@ -556,6 +571,31 @@ impl Config {
             .unwrap_or_else(|| core_types::config_dir().join("master.key"))
     }
 
+    /// Where the master key lives, from `master_key_file` and `master_key_store`.
+    pub fn master_key_location(&self) -> crate::keystore::KeyLocation {
+        use crate::keystore::KeyLocation;
+        let file = self.master_key_file();
+        match (self.daemon.master_key_store, self.daemon.master_key_file.is_some()) {
+            // A key file named in the configuration is where the key is: never the OS store.
+            (MasterKeyStore::File, _) | (MasterKeyStore::Auto, true) => KeyLocation::File(file),
+            (MasterKeyStore::Auto, false) => KeyLocation::Keyring {
+                account: crate::keystore::keyring_account(&self.database()),
+                file,
+                required: false,
+            },
+            (MasterKeyStore::Keyring, _) => KeyLocation::Keyring {
+                account: crate::keystore::keyring_account(&self.database()),
+                file,
+                required: true,
+            },
+        }
+    }
+
+    /// The sealed copy of the master key that `recovery-kit` writes.
+    pub fn recovery_kit_file(&self) -> PathBuf {
+        self.data_dir.join("recovery_kit.enc")
+    }
+
     /// Where the generated access token is kept for the user, `<daemon> open` and scripts.
     pub fn generated_token_file(&self) -> PathBuf {
         self.data_dir.join("bootstrap.token")
@@ -713,14 +753,6 @@ fn cloud_provider(
         cloud.output_cost_per_million_usd = cost;
     }
     Ok(cloud)
-}
-
-/// True if the file exists and can be read; used by `check-config`, which must not create anything.
-pub fn check_master_key(path: &Path) -> anyhow::Result<bool> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    crate::secrets::read_master_key(path).map(|_| true)
 }
 
 #[cfg(test)]

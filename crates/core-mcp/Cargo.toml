@@ -26,4 +26,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+# Same version as `core-store`, to tamper with the database file in tests.
+rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3.13"

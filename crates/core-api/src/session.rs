@@ -65,7 +65,7 @@ pub fn is_secret_shaped(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn random_secret() -> Zeroizing<String> {
+pub(crate) fn random_secret() -> Zeroizing<String> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(bytes.as_mut());
     Zeroizing::new(Base64UrlUnpadded::encode_string(bytes.as_ref()))
@@ -227,7 +227,7 @@ pub async fn refresh(
 }
 
 /// Starts a session and answers with its cookie.
-async fn start_session(state: &AppState, label: &str) -> Result<Response, ApiError> {
+pub(crate) async fn start_session(state: &AppState, label: &str) -> Result<Response, ApiError> {
     let value = random_secret();
     let now = Utc::now();
     let session = LocalSession {
@@ -249,7 +249,7 @@ async fn start_session(state: &AppState, label: &str) -> Result<Response, ApiErr
 }
 
 /// Refuses anything but a request from the web app itself on `http://localhost:<port>`.
-fn require_own_page(state: &AppState, request_headers: &HeaderMap) -> Result<(), Response> {
+pub(crate) fn require_own_page(state: &AppState, request_headers: &HeaderMap) -> Result<(), Response> {
     match auth::browser_request_problem(&state.access, request_headers, false) {
         None => Ok(()),
         Some(problem) => Err(auth::forbidden("cross_origin", problem)),

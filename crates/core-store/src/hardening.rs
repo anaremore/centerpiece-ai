@@ -1,0 +1,263 @@
+//! Issue #10b: "Forget the last 15 min / 1 h" and the local web app's passkeys.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::error::{StoreError, StoreResult};
+use crate::sqlite::{fmt_ts, parse_ts, parse_uuid, SqliteStore};
+
+/// Most passkeys kept at once. Registering another one is refused until one is deleted.
+pub const MAX_PASSKEYS: usize = 16;
+
+/// What [`ForgetStore::forget_since`] deleted, per table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ForgetCounts {
+    pub raw_captures: u64,
+    pub memories: u64,
+    pub health_metrics: u64,
+    pub ledger_transactions: u64,
+    pub chat_threads: u64,
+    pub chat_messages: u64,
+    pub profile_proposals: u64,
+    pub proactive_insights: u64,
+}
+
+impl ForgetCounts {
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.raw_captures
+            + self.memories
+            + self.health_metrics
+            + self.ledger_transactions
+            + self.chat_threads
+            + self.chat_messages
+            + self.profile_proposals
+            + self.proactive_insights
+    }
+}
+
+#[async_trait]
+pub trait ForgetStore: Send + Sync {
+    /// The panic button: deletes, in one transaction, everything captured, stored or said since
+    /// `since` — raw captures, memories, health metrics and transactions dated or first stored
+    /// since (so an old record that only just arrived goes too), chat threads started since with all
+    /// their messages, messages of older threads sent since, profile proposals and insights
+    /// created since. The FTS5 index follows through the `memories` triggers, and
+    /// `secure_delete` overwrites the freed pages. Audit events stay: they hold no content.
+    ///
+    /// Limit: an older memory that was updated in place within the window keeps its new content;
+    /// there is no earlier version to return to.
+    async fn forget_since(&self, since: DateTime<Utc>) -> StoreResult<ForgetCounts>;
+}
+
+#[async_trait]
+impl ForgetStore for SqliteStore {
+    async fn forget_since(&self, since: DateTime<Utc>) -> StoreResult<ForgetCounts> {
+        self.with_writer(move |conn, _| {
+            let since = fmt_ts(since);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let delete = |sql: &str| -> StoreResult<u64> {
+                Ok(tx.execute(sql, params![&since])? as u64)
+            };
+            let mut counts = ForgetCounts {
+                raw_captures: delete(
+                    "DELETE FROM raw_captures WHERE captured_at >= ?1 OR ingested_at >= ?1",
+                )?,
+                memories: delete(
+                    "DELETE FROM memories WHERE created_at >= ?1 OR ingested_at >= ?1",
+                )?,
+                health_metrics: delete(
+                    "DELETE FROM health_metrics WHERE recorded_at >= ?1 OR ingested_at >= ?1",
+                )?,
+                ledger_transactions: delete(
+                    "DELETE FROM ledger_transactions WHERE transacted_at >= ?1 OR ingested_at >= ?1",
+                )?,
+                ..ForgetCounts::default()
+            };
+            // Messages first, so that the count includes those of new threads.
+            counts.chat_messages = delete(
+                "DELETE FROM chat_messages WHERE created_at >= ?1
+                    OR thread_id IN (SELECT id FROM chat_threads WHERE created_at >= ?1)",
+            )?;
+            counts.chat_threads = delete("DELETE FROM chat_threads WHERE created_at >= ?1")?;
+            counts.profile_proposals = delete("DELETE FROM profile_proposals WHERE created_at >= ?1")?;
+            counts.proactive_insights =
+                delete("DELETE FROM proactive_insights WHERE created_at >= ?1")?;
+            tx.commit()?;
+            Ok(counts)
+        })
+        .await
+    }
+}
+
+/// A WebAuthn credential of the local web app, as stored. The store does not interpret
+/// `credential_json` (the relying party library's serialized passkey); it keeps it encrypted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredPasskey {
+    pub id: Uuid,
+    /// Shown to the user, such as "Windows Hello". Not secret, but encrypted like all text.
+    pub label: String,
+    /// The authenticator's credential id, unique per passkey.
+    pub credential_id: Vec<u8>,
+    pub credential_json: Zeroizing<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl std::fmt::Debug for StoredPasskey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredPasskey")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("credential_json", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("last_used_at", &self.last_used_at)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+pub trait PasskeyStore: Send + Sync {
+    /// Fails with [`StoreError::LimitReached`] beyond [`MAX_PASSKEYS`], and with a unique
+    /// constraint error if the credential id is already stored.
+    async fn create_passkey(&self, passkey: &StoredPasskey) -> StoreResult<()>;
+    /// Oldest first.
+    async fn list_passkeys(&self) -> StoreResult<Vec<StoredPasskey>>;
+    /// Replaces the stored credential (its signature counter moves on every use) and records the
+    /// use. `Ok(false)` if the passkey was deleted meanwhile.
+    async fn update_passkey_credential(
+        &self,
+        id: Uuid,
+        credential_json: &str,
+        used_at: DateTime<Utc>,
+    ) -> StoreResult<bool>;
+    async fn delete_passkey(&self, id: Uuid) -> StoreResult<bool>;
+}
+
+fn credential_index(cipher: &crate::VaultCipher, credential_id: &[u8]) -> String {
+    let hex: String = credential_id.iter().map(|b| format!("{b:02x}")).collect();
+    cipher.blind_index("passkeys:credential_id", &hex)
+}
+
+fn label_aad(id: &str) -> String {
+    format!("passkeys:label:{id}")
+}
+
+fn credential_aad(id: &str) -> String {
+    format!("passkeys:credential:{id}")
+}
+
+#[async_trait]
+impl PasskeyStore for SqliteStore {
+    async fn create_passkey(&self, passkey: &StoredPasskey) -> StoreResult<()> {
+        let passkey = passkey.clone();
+        self.with_writer(move |conn, cipher| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let count: i64 = tx.query_row("SELECT count(*) FROM passkeys", [], |r| r.get(0))?;
+            if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_PASSKEYS {
+                return Err(StoreError::LimitReached(format!(
+                    "at most {MAX_PASSKEYS} passkeys can be registered; delete one first"
+                )));
+            }
+            let id = passkey.id.to_string();
+            // The stored credential is bound to its row id, so it cannot be moved to another.
+            let label_enc = cipher.encrypt_str(&label_aad(&id), &passkey.label)?;
+            let credential_enc =
+                cipher.encrypt_str(&credential_aad(&id), &passkey.credential_json)?;
+            tx.execute(
+                "INSERT INTO passkeys (id, credential_index, label_enc, credential_enc, created_at, last_used_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id,
+                    credential_index(cipher, &passkey.credential_id),
+                    label_enc,
+                    credential_enc,
+                    fmt_ts(passkey.created_at),
+                    passkey.last_used_at.map(fmt_ts),
+                ],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_passkeys(&self) -> StoreResult<Vec<StoredPasskey>> {
+        self.with_reader(|conn, cipher| {
+            let mut stmt = conn.prepare(
+                "SELECT id, label_enc, credential_enc, created_at, last_used_at
+                 FROM passkeys ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, label_enc, credential_enc, created_at, last_used_at) = row?;
+                let label = cipher.decrypt_str(&label_aad(&id), &label_enc)?;
+                let credential_json =
+                    Zeroizing::new(cipher.decrypt_str(&credential_aad(&id), &credential_enc)?);
+                out.push(StoredPasskey {
+                    id: parse_uuid(&id)?,
+                    label,
+                    // Not needed after registration: the library's credential carries it.
+                    credential_id: Vec::new(),
+                    credential_json,
+                    created_at: parse_ts(&created_at)?,
+                    last_used_at: last_used_at.as_deref().map(parse_ts).transpose()?,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn update_passkey_credential(
+        &self,
+        id: Uuid,
+        credential_json: &str,
+        used_at: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let credential_json = Zeroizing::new(credential_json.to_owned());
+        self.with_writer(move |conn, cipher| {
+            let id = id.to_string();
+            let exists = conn
+                .query_row("SELECT 1 FROM passkeys WHERE id = ?1", params![&id], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .is_some();
+            if !exists {
+                return Ok(false);
+            }
+            let credential_enc = cipher.encrypt_str(&credential_aad(&id), &credential_json)?;
+            let changed = conn.execute(
+                "UPDATE passkeys SET credential_enc = ?1, last_used_at = ?2 WHERE id = ?3",
+                params![credential_enc, fmt_ts(used_at), id],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    async fn delete_passkey(&self, id: Uuid) -> StoreResult<bool> {
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "DELETE FROM passkeys WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+}

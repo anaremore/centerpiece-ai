@@ -307,7 +307,15 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 44] = [
+const PRIVATE_ROUTES: [(Method, &str); 51] = [
+    // Issue #10b.
+    (Method::POST, "/api/v1/privacy/forget-recent"),
+    (Method::POST, "/api/v1/companion/ingest"),
+    (Method::PATCH, "/api/v1/devices/x"),
+    (Method::POST, "/api/v1/auth/passkey/register/start"),
+    (Method::POST, "/api/v1/auth/passkey/register/finish"),
+    (Method::GET, "/api/v1/auth/passkeys"),
+    (Method::DELETE, "/api/v1/auth/passkey/x"),
     (Method::GET, "/api/v1/profile"),
     (Method::GET, "/api/v1/profile/prompt-preview"),
     (Method::POST, "/api/v1/profile/undo"),
@@ -734,6 +742,7 @@ fn device(seed: u8) -> PairedDevice {
         name: format!("Device {seed}"),
         device_public_key: Base64UrlUnpadded::encode_string(&[seed; 32]),
         platform: "test".to_owned(),
+        role: core_types::DeviceRole::Companion,
         paired_at: Utc::now(),
         last_seen_at: None,
         revoked_at: None,

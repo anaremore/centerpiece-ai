@@ -4,6 +4,7 @@
 mod background;
 mod config;
 mod integrations;
+mod keystore;
 mod launch;
 mod secrets;
 
@@ -37,7 +38,7 @@ use tracing_subscriber::{filter::Targets, prelude::*};
 
 use background::{Background, PullPollers};
 use config::{
-    check_local_model, check_master_key, AudioSettings, CloudCli, Config, LocalModelCheck,
+    check_local_model, AudioSettings, CloudCli, Config, LocalModelCheck,
     Overrides,
 };
 use launch::LocalClient;
@@ -61,6 +62,32 @@ enum Command {
     Open(OpenArgs),
     /// Start pairing a device with the running daemon, for machines without a browser.
     Pair(PairArgs),
+    /// Seal the master key under a new recovery code into `<data_dir>/recovery_kit.enc` and print
+    /// the code once. Keep the code apart from the data.
+    RecoveryKit(RecoveryKitArgs),
+    /// Put the master key back from the recovery kit, reading the recovery code from standard input.
+    Recover(RecoverArgs),
+}
+
+#[derive(Args)]
+struct RecoveryKitArgs {
+    #[command(flatten)]
+    overrides: Overrides,
+    /// Replace an existing recovery kit; its code stops working.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args)]
+struct RecoverArgs {
+    #[command(flatten)]
+    overrides: Overrides,
+    /// Recovery kit to read, if not `<data_dir>/recovery_kit.enc`.
+    #[arg(long)]
+    kit: Option<std::path::PathBuf>,
+    /// Replace a different master key that is already in place.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Args)]
@@ -110,6 +137,8 @@ fn main() -> ExitCode {
         Command::CheckConfig(overrides) => check_config(&overrides),
         Command::Open(args) => run(open_app(&args)),
         Command::Pair(args) => run(pair(&args)),
+        Command::RecoveryKit(args) => recovery_kit(&args),
+        Command::Recover(args) => recover(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -128,6 +157,41 @@ fn run(serve: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
     result
 }
 
+fn recovery_kit(args: &RecoveryKitArgs) -> anyhow::Result<()> {
+    let config = Config::load(&args.overrides)?;
+    let key = keystore::load_master_key(&config.master_key_location())?
+        .context("there is no master key yet; start the daemon once first")?;
+    let path = config.recovery_kit_file();
+    let code = core_store::RecoveryCode::generate();
+    let kit = core_store::seal_recovery_kit(&key, &code)?;
+    secrets::write_new_file(&path, &kit, args.force)?;
+    println!("Recovery kit written to {}.", path.display());
+    println!();
+    println!("  Recovery code: {}", *code.grouped());
+    println!();
+    println!("Write the code down and keep it apart from this computer. It is shown only once.");
+    println!("With the kit and the code, `{DAEMON_NAME} recover` restores the key on a new machine.");
+    Ok(())
+}
+
+fn recover(args: &RecoverArgs) -> anyhow::Result<()> {
+    use std::io::BufRead as _;
+
+    let config = Config::load(&args.overrides)?;
+    let path = args.kit.clone().unwrap_or_else(|| config.recovery_kit_file());
+    let kit = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    // From standard input, never the command line, which other processes and the history can see.
+    eprintln!("Recovery code:");
+    let mut line = zeroize::Zeroizing::new(String::new());
+    std::io::stdin().lock().read_line(&mut line)?;
+    let code = core_store::RecoveryCode::parse(&line)?;
+    let key = core_store::open_recovery_kit(&kit, &code)
+        .context("the recovery code does not open this kit")?;
+    keystore::store_master_key(&config.master_key_location(), &key, args.force)?;
+    println!("The master key is restored. Start the daemon as usual.");
+    Ok(())
+}
+
 fn print_brand() -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(&BrandInfo::current())?);
     Ok(())
@@ -135,16 +199,23 @@ fn print_brand() -> anyhow::Result<()> {
 
 fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
     let config = Config::load(overrides)?;
-    let key_file = config.master_key_file();
-    let key = if check_master_key(&key_file)? {
-        "present"
-    } else {
-        "will be created on first start"
+    let key_file = match config.master_key_location() {
+        keystore::KeyLocation::File(file) => file.display().to_string(),
+        keystore::KeyLocation::Keyring { file, required, .. } => format!(
+            "OS credential store{}, else {}",
+            if required { " (required)" } else { "" },
+            file.display()
+        ),
+    };
+    // Reads, never creates or moves anything.
+    let key = match keystore::load_master_key(&config.master_key_location())? {
+        Some(_) => "present",
+        None => "will be created on first start",
     };
     println!("Configuration is valid.");
     println!("  listen      {}", config.bind);
     println!("  database    {}", config.database().display());
-    println!("  master key  {} ({key})", key_file.display());
+    println!("  master key  {key_file} ({key})");
     println!("  local model {}", config.router.local.model);
     // Read-only, loopback only, 3 s. An offline server never makes the check fail.
     let local = tokio::runtime::Runtime::new()?.block_on(check_local_model(
@@ -394,7 +465,7 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
         None
     };
 
-    let key = secrets::open_master_key(&config.master_key_file(), &config.database())?;
+    let key = keystore::open_master_key(&config.master_key_location(), &config.database())?;
     let store =
         Arc::new(SqliteStore::open(config.database(), key).context("cannot open database")?);
 

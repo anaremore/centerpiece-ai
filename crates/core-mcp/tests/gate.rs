@@ -668,3 +668,43 @@ async fn queuing_a_call_that_still_needs_consent_is_not_audited_as_blocked() {
     assert!(fx.invoke(request("read_it")).await.is_err());
     assert_eq!(fx.audit(None).await, ["blocked"]);
 }
+
+/// Issue #10b: whoever can write the database file but lacks the master key flips a pending or
+/// denied approval to `approved` in SQLite. The host refuses it with an integrity error before
+/// anything is sent, and the row is not consumed.
+#[tokio::test]
+async fn an_approval_forged_in_sqlite_is_never_executed() {
+    let fx = fixture().await;
+    let pending = fx
+        .queue(from_user(call("home", "change_it", json!({"amount": 5})), DomainTag::Finance))
+        .await;
+    let denied = fx
+        .queue(from_user(call("home", "change_it", json!({"amount": 6})), DomainTag::Finance))
+        .await;
+    fx.decide(denied, ApprovalStatus::Denied).await;
+
+    let raw = rusqlite::Connection::open(fx._dir.path().join("test.db")).expect("raw open");
+    for id in [pending, denied] {
+        let changed = raw
+            .execute(
+                "UPDATE pending_approvals SET status = 'approved' WHERE id = ?1",
+                [id.to_string()],
+            )
+            .expect("tamper");
+        assert_eq!(changed, 1);
+        let result = fx.execute(id).await;
+        assert!(
+            matches!(result, Err(McpError::ApprovalIntegrity(failed)) if failed == id),
+            "{result:?}"
+        );
+    }
+    assert!(fx.local.calls().is_empty(), "nothing reached the server");
+    let status: String = raw
+        .query_row(
+            "SELECT status FROM pending_approvals WHERE id = ?1",
+            [pending.to_string()],
+            |r| r.get(0),
+        )
+        .expect("status");
+    assert_eq!(status, "approved", "refused, not claimed");
+}

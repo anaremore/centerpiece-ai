@@ -46,6 +46,14 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
 
+# The OS credential store for the master key (Windows Credential Manager, macOS Keychain). Other
+# systems keep the owner-only file; see `keystore.rs`.
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
+
 [dev-dependencies]
 core-e2ee = { path = "../core-e2ee" }
 tempfile = "3.13"

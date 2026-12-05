@@ -20,6 +20,10 @@ pub enum StoreError {
     /// A bounded collection is full (e.g. `MAX_ACTIVE_GOALS`); the caller can act on it.
     #[error("limit reached: {0}")]
     LimitReached(String),
+    /// A row's authentication tag is missing or does not match its columns: it was changed
+    /// outside the store (or written before tags existed). Callers must refuse to act on it.
+    #[error("integrity check failed: {0}")]
+    Integrity(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;

@@ -350,7 +350,8 @@ impl McpHost {
             .inner
             .approvals
             .get_approval(approval_id)
-            .await?
+            .await
+            .map_err(|err| approval_store_error(approval_id, err))?
             .ok_or(McpError::ApprovalNotFound(approval_id))?;
         ensure_executable(&approval)?;
 
@@ -405,12 +406,14 @@ impl McpHost {
             let claimed = inner
                 .approvals
                 .claim_approval_for_execution(approval_id, Utc::now())
-                .await?;
+                .await
+                .map_err(|err| approval_store_error(approval_id, err))?;
             if !claimed {
                 let current = inner
                     .approvals
                     .get_approval(approval_id)
-                    .await?
+                    .await
+                    .map_err(|err| approval_store_error(approval_id, err))?
                     .ok_or(McpError::ApprovalNotFound(approval_id))?;
                 ensure_executable(&current)?;
                 return Err(McpError::ApprovalExpired(approval_id));
@@ -419,6 +422,14 @@ impl McpHost {
         })
         .await
         .map_err(|_| McpError::Internal("the tool call was aborted".to_owned()))?
+    }
+}
+
+/// A tampered approval row is its own refusal, not a generic store failure (Issue #10b).
+fn approval_store_error(id: Uuid, err: core_store::StoreError) -> McpError {
+    match err {
+        core_store::StoreError::Integrity(_) => McpError::ApprovalIntegrity(id),
+        err => McpError::Store(err),
     }
 }
 

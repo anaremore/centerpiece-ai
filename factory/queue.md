@@ -17,7 +17,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ### Issue #10b — `v0.4` Prereq #2: E2EE Companion Ingest, Device Role, Panic Forget, Passkeys & Recovery Kit (`crates/core-store`, `crates/core-api`, `crates/daemon`)
 - **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#10a`)
+- **Status:** `implemented, awaiting Tier A review` on branch `t3/companion-auth-hardening` (not pushed). Contracts in `docs/ARCHITECTURE.md` §3.1, §4, §7, §8, §9 and ADR-017.
 - **Scope:**
   - `POST /api/v1/companion/ingest` (bounded E2EE-authenticated phone/companion ingest for Health/Share/Notification payloads, strictly `UntrustedExternal`, deduped, domain-validated).
   - Device metadata & `role` (`companion | voice_satellite` seam for future Echo-like satellites) + loopback rename/role update; `POST /api/v1/privacy/forget-recent` (`15m`/`1h`, loopback + E2EE paired device, wipes recent captures/memories/turns atomically and logs metadata-only audit).

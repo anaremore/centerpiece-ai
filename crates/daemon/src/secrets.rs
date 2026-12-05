@@ -33,6 +33,16 @@ pub fn read_secret(path: &Path) -> anyhow::Result<Zeroizing<String>> {
 ///
 /// Windows has no mode bits; there the file inherits the access list of the user's profile folder.
 pub fn create_secret(path: &Path, secret: &str) -> anyhow::Result<()> {
+    ensure!(!path.exists(), "{} exists", path.display());
+    write_new_file(path, secret.as_bytes(), false)
+}
+
+/// Writes `bytes` to a new owner-only file; an existing one is replaced only if `replace`.
+pub fn write_new_file(path: &Path, bytes: &[u8], replace: bool) -> anyhow::Result<()> {
+    if path.exists() {
+        ensure!(replace, "{} exists; pass --force to replace it", path.display());
+        fs::remove_file(path).with_context(|| format!("cannot replace {}", path.display()))?;
+    }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
@@ -43,7 +53,7 @@ pub fn create_secret(path: &Path, secret: &str) -> anyhow::Result<()> {
     let mut file = options
         .open(path)
         .with_context(|| format!("cannot create {}", path.display()))?;
-    file.write_all(secret.as_bytes())?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
 }

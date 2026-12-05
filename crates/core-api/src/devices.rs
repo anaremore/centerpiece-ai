@@ -11,10 +11,12 @@ use core_e2ee::{
     DaemonHandshake, DeviceId, DeviceRecord, DeviceRegistry, Identity, IdentityPublicKey, PinOffer,
     QrOffer, RevocationToken, RoomId, RoutingSecret, Session,
 };
-use core_store::{AuditStore, DeviceStore, SecretVaultStore, SqliteStore, StoreError};
-use core_types::PairedDevice;
+use core_store::{
+    AuditStore, DeviceMetadataUpdate, DeviceStore, SecretVaultStore, SqliteStore, StoreError,
+};
+use core_types::{DevicePlatform, DeviceRole, PairedDevice};
 use rand::rngs::OsRng;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use tokio::{
@@ -26,7 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::Actor,
-    error::{ApiError, ApiPath},
+    error::{ApiError, ApiJson, ApiPath},
     records::audit_event,
     to_completion, AppState,
 };
@@ -538,6 +540,7 @@ impl DeviceService {
             name: format!("Device {}", &uuid.simple().to_string()[..6]),
             device_public_key: record.device_pk.to_base64url(),
             platform: "unknown".to_owned(),
+            role: core_types::DeviceRole::Companion,
             paired_at: from_unix(record.paired_at),
             last_seen_at: Some((self.clock)()),
             revoked_at: None,
@@ -733,6 +736,84 @@ pub async fn revoke_all(
     })
     .await
 }
+
+/// Longest device name, in characters.
+pub const MAX_DEVICE_NAME_CHARS: usize = 64;
+
+/// `PATCH /api/v1/devices/:id` (Issue #10b). Every field is optional; at least one is required.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevicePatch {
+    name: Option<String>,
+    platform: Option<DevicePlatform>,
+    role: Option<DeviceRole>,
+}
+
+/// A name a person typed: trimmed, 1..=64 characters, no control, zero-width or
+/// bidirectional-override characters (which could make one entry look like another device).
+fn device_name(name: &str) -> Result<String, ApiError> {
+    let name = name.trim();
+    let count = name.chars().count();
+    if count == 0 || count > MAX_DEVICE_NAME_CHARS {
+        return Err(ApiError::invalid(format!(
+            "a device name has 1 to {MAX_DEVICE_NAME_CHARS} characters"
+        )));
+    }
+    let forbidden = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+            )
+    };
+    if name.chars().any(forbidden) {
+        return Err(ApiError::invalid(
+            "a device name cannot contain control or direction characters",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// Renames a device or changes its platform or role. Only on this machine: the route is absent
+/// from the relay API, so a paired device can never raise its own role.
+pub async fn update(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(patch): ApiJson<DevicePatch>,
+) -> Result<impl IntoResponse, ApiError> {
+    // Defense in depth: the route is not in `remote_app`, but refuse a device session anyway.
+    if matches!(actor, Actor::Device(_)) {
+        return Err(ApiError::not_found("endpoint"));
+    }
+    if patch.name.is_none() && patch.platform.is_none() && patch.role.is_none() {
+        return Err(ApiError::invalid("name, platform or role is required"));
+    }
+    let update = DeviceMetadataUpdate {
+        name: patch.name.as_deref().map(device_name).transpose()?,
+        platform: patch.platform,
+        role: patch.role,
+    };
+    to_completion(async move {
+        let device = state
+            .store
+            .update_device_metadata(id, &update)
+            .await?
+            .ok_or_else(|| ApiError::not_found("device"))?;
+        // Which fields changed and the new enum values; never the name itself.
+        let detail = json!({
+            "device_id": id,
+            "renamed": update.name.is_some(),
+            "platform": update.platform.map(DevicePlatform::as_str),
+            "role": update.role.map(DeviceRole::as_str),
+        });
+        let event = audit_event(actor, "device_updated", "updated", detail);
+        state.store.append_audit_event(&event).await?;
+        Ok(Json(device))
+    })
+    .await
+}
+
 
 #[cfg(test)]
 mod tests {
