@@ -172,6 +172,8 @@ export interface Device {
   paired_at: string;
   last_seen_at: string | null;
   revoked_at: string | null;
+  /** Since #10b. */
+  role?: "companion" | "voice_satellite";
 }
 
 export interface Devices {
@@ -797,6 +799,11 @@ async function send(method: string, path: string, body?: unknown, signal?: Abort
     );
   }
   return response;
+}
+
+/** One JSON request over the active transport (loopback or E2EE relay), for feature modules. */
+export async function apiJson<T>(method: string, path: string, body?: unknown): Promise<T> {
+  return (await send(method, path, body)).json();
 }
 
 async function executeApproval(

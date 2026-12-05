@@ -1,10 +1,10 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type ReactNode, useState } from "react";
 import { useBrand } from "./brand";
 import { Button, ErrorNote, Input } from "./components/ui";
 import { signInWithToken } from "./session";
 
 /** Shown without a session and after the daemon turned one down. */
-export function SignIn({ rejected }: { rejected: boolean }) {
+export function SignIn({ rejected, extra }: { rejected: boolean; extra?: ReactNode }) {
   const brand = useBrand();
   const [token, setToken] = useState("");
   const [refused, setRefused] = useState(false);
@@ -66,6 +66,7 @@ export function SignIn({ rejected }: { rejected: boolean }) {
         <Button type="submit" look="primary" disabled={!token.trim() || busy}>
           Unlock
         </Button>
+        {extra}
       </form>
     </main>
   );

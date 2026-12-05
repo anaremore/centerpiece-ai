@@ -1,5 +1,5 @@
 import { Copy, QrCode, Smartphone, Unplug } from "lucide-react";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { renderSVG } from "uqr";
 import {
   api,
@@ -12,10 +12,25 @@ import {
   type PrivacyPolicy,
   type QrOffer,
 } from "../api";
+import { DEVICE_ROLES, type DeviceRole, type ForgetWindow, passkeysAvailable } from "../apiHardening";
 import { type Column, DataTable, FilterBar, Section } from "../components";
-import { Badge, Button, DomainBadge, ErrorNote, type Tone, toneText } from "../components/ui";
+import {
+  Badge,
+  Button,
+  DomainBadge,
+  ErrorNote,
+  Input,
+  Select,
+  type Tone,
+  toneText,
+} from "../components/ui";
 import { OPEN_SETUP_EVENT, useAction, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel, formatDate, humanize, policyLabel } from "../labels";
+import { hardening } from "../hardeningClient";
+import { useRemote } from "../relay/remote";
+
+// WebAuthn's ceremony and the list load only where passkeys can be used.
+const PasskeyList = lazy(() => import("./Passkeys").then((m) => ({ default: m.PasskeyList })));
 
 const policyTone: Record<DomainPolicy, Tone> = {
   local_only: "local",
@@ -45,6 +60,9 @@ const EVENT_TYPES = [
   "approval",
   "mcp_tool_call",
   "schedule",
+  "privacy_forget_recent",
+  "device_updated",
+  "passkey",
 ];
 
 type PresetId = "open_default" | "balanced_ask" | "strict_local";
@@ -165,8 +183,10 @@ export function Privacy() {
           Run setup wizard
         </Button>
       </div>
+      <ForgetRecent onChange={audit.reload} />
       <PolicyEditor onChange={audit.reload} />
       <Devices onChange={audit.reload} />
+      <Passkeys onChange={audit.reload} />
       <Section
         title="Audit log"
         description="Every routing decision and every change made on this page. Entries cannot be edited or removed."
@@ -376,17 +396,38 @@ function Devices({ onChange }: { onChange: () => void }) {
     });
   }
 
+  // Renaming and roles are for this machine only: the relay API has no such route.
+  const local = useRemote().mode === "local";
+  const updated = () => {
+    onChange();
+    void devices.reload();
+  };
+
   const columns: Column<Device>[] = [
     {
       id: "name",
       header: "Device",
       grow: true,
-      cell: (device) => (
-        <>
-          <span className="block font-medium wrap-anywhere">{device.name}</span>
-          <span className="text-xs text-muted">{device.platform}</span>
-        </>
-      ),
+      cell: (device) =>
+        local && !device.revoked_at ? (
+          <DeviceName device={device} onSaved={updated} />
+        ) : (
+          <>
+            <span className="block font-medium wrap-anywhere">{device.name}</span>
+            <span className="text-xs text-muted">{device.platform}</span>
+          </>
+        ),
+    },
+    {
+      id: "role",
+      header: "Role",
+      secondary: true,
+      cell: (device) =>
+        local && !device.revoked_at ? (
+          <DeviceRoleChoice device={device} onSaved={updated} />
+        ) : (
+          <Badge>{ROLE_LABEL[device.role ?? "companion"]}</Badge>
+        ),
     },
     {
       id: "seen",
@@ -489,6 +530,166 @@ function Devices({ onChange }: { onChange: () => void }) {
         )}
       </div>
     </Section>
+  );
+}
+
+const ROLE_LABEL: Record<DeviceRole, string> = {
+  companion: "Companion",
+  voice_satellite: "Voice satellite",
+};
+
+/** The device's name, with an inline rename. */
+function DeviceName({ device, onSaved }: { device: Device; onSaved: () => void }) {
+  const [draft, setDraft] = useState<string>();
+  const action = useAction();
+  if (draft === undefined) {
+    return (
+      <>
+        <span className="flex items-center gap-1">
+          <span className="font-medium wrap-anywhere">{device.name}</span>
+          <Button
+            look="ghost"
+            className="min-h-7 px-2 text-xs"
+            aria-label={`Rename ${device.name}`}
+            onClick={() => setDraft(device.name)}
+          >
+            Rename
+          </Button>
+        </span>
+        <span className="text-xs text-muted">{device.platform}</span>
+      </>
+    );
+  }
+  const name = draft.trim();
+  return (
+    <form
+      className="flex flex-col gap-1"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!name || name === device.name) return setDraft(undefined);
+        void action.run(async () => {
+          await hardening.patchDevice(device.id, { name });
+          setDraft(undefined);
+          onSaved();
+        });
+      }}
+    >
+      <span className="flex items-center gap-1">
+        <Input
+          autoFocus
+          aria-label="Device name"
+          maxLength={64}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => event.key === "Escape" && setDraft(undefined)}
+        />
+        <Button type="submit" disabled={action.busy || !name}>
+          Save
+        </Button>
+        <Button look="ghost" onClick={() => setDraft(undefined)}>
+          Cancel
+        </Button>
+      </span>
+      <ErrorNote>{action.error}</ErrorNote>
+    </form>
+  );
+}
+
+function DeviceRoleChoice({ device, onSaved }: { device: Device; onSaved: () => void }) {
+  const action = useAction();
+  return (
+    <>
+      <Select
+        aria-label={`Role of ${device.name}`}
+        value={device.role ?? "companion"}
+        disabled={action.busy}
+        onChange={(event) => {
+          const role = event.target.value as DeviceRole;
+          void action.run(async () => {
+            await hardening.patchDevice(device.id, { role });
+            onSaved();
+          });
+        }}
+      >
+        {DEVICE_ROLES.map((role) => (
+          <option key={role} value={role}>
+            {ROLE_LABEL[role]}
+          </option>
+        ))}
+      </Select>
+      <ErrorNote>{action.error}</ErrorNote>
+    </>
+  );
+}
+
+const FORGET_LABEL: Record<ForgetWindow, string> = { "15m": "last 15 min", "1h": "last hour" };
+
+/**
+ * The panic control: wipes what was captured, stored or said in the window. Works from a paired
+ * phone too. One extra tap to confirm, inline.
+ */
+function ForgetRecent({ onChange }: { onChange: () => void }) {
+  const [asking, setAsking] = useState<ForgetWindow>();
+  const [done, setDone] = useState<string>();
+  const action = useAction();
+  const forget = (span: ForgetWindow) =>
+    void action.run(async () => {
+      const result = await hardening.forgetRecent(span);
+      setAsking(undefined);
+      setDone(
+        `Forgot ${result.total} ${result.total === 1 ? "item" : "items"} from the ${FORGET_LABEL[span]}.`,
+      );
+      onChange();
+    });
+  return (
+    <Section
+      title="Forget recent"
+      description="Deletes everything captured, saved or said in the chosen window, on this machine and every device."
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        {asking ? (
+          <>
+            <span>Forget everything from the {FORGET_LABEL[asking]}?</span>
+            <Button look="danger" disabled={action.busy} onClick={() => forget(asking)}>
+              Forget
+            </Button>
+            <Button look="ghost" disabled={action.busy} onClick={() => setAsking(undefined)}>
+              Cancel
+            </Button>
+          </>
+        ) : (
+          (Object.keys(FORGET_LABEL) as ForgetWindow[]).map((span) => (
+            <Button
+              key={span}
+              look="danger"
+              onClick={() => {
+                setDone(undefined);
+                setAsking(span);
+              }}
+            >
+              Forget {FORGET_LABEL[span]}
+            </Button>
+          ))
+        )}
+        {done && !asking && (
+          <span role="status" className="text-muted">
+            {done}
+          </span>
+        )}
+      </div>
+      <ErrorNote>{action.error}</ErrorNote>
+    </Section>
+  );
+}
+
+/** Passkeys to unlock this browser on `localhost`. Hidden on paired devices and without WebAuthn. */
+function Passkeys({ onChange }: { onChange: () => void }) {
+  const local = useRemote().mode === "local";
+  if (!local || !passkeysAvailable()) return null;
+  return (
+    <Suspense fallback={null}>
+      <PasskeyList onChange={onChange} />
+    </Suspense>
   );
 }
 
