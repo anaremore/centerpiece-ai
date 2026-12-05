@@ -331,7 +331,7 @@ fn text(events: &[(String, Value)]) -> String {
         .collect()
 }
 
-const PRIVATE_ROUTES: [(Method, &str); 53] = [
+const PRIVATE_ROUTES: [(Method, &str); 54] = [
     // Issue #21.
     (Method::PATCH, "/api/v1/threads/x"),
     (Method::DELETE, "/api/v1/threads/x"),
@@ -367,6 +367,7 @@ const PRIVATE_ROUTES: [(Method, &str); 53] = [
     (Method::POST, "/api/v1/schedules"),
     (Method::DELETE, "/api/v1/schedules/x"),
     (Method::GET, "/api/v1/schedules/x/runs"),
+    (Method::POST, "/api/v1/schedules/x/run"),
     (Method::GET, "/api/v1/approvals"),
     (Method::POST, "/api/v1/approvals/x/decide"),
     (Method::POST, "/api/v1/approvals/x/execute"),
@@ -2956,4 +2957,180 @@ async fn deleting_a_thread_stops_its_running_turn() {
         .await
         .expect("messages")
         .is_empty());
+}
+
+// ---- Issue #22: briefings with card.v1 cards ----------------------------------------------------
+
+const MORNING: &str = "Give me a concise morning briefing covering today's calendar, \
+                       open/overdue tasks, and recent emails.";
+const EVENING: &str = "Give me a concise evening recap covering today's spending/balances, \
+                       completed or overdue tasks, and tomorrow's calendar.";
+
+/// Two open tasks (one overdue) and ten emails, as `cards_alone_are_a_complete_answer` and
+/// `latest_email_card_survives_consolidation_and_waits_for_consent` store them.
+async fn seed_briefing_records(store: Arc<SqliteStore>) {
+    let now = Utc::now();
+    for (title, due) in [("Pay rent", Some(now - chrono::Duration::days(1))), ("Call mom", None)] {
+        store
+            .upsert_task(&TaskItem {
+                id: Uuid::new_v4(),
+                title: title.to_owned(),
+                notes: None,
+                status: TaskStatus::Open,
+                priority: 1,
+                due_at: due,
+                domain: DomainTag::Tasks,
+                trust: TrustTaint::TrustedUser,
+                source_ref: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("task");
+    }
+    for n in 0..10 {
+        store.insert_raw_capture(&email_capture(n, now)).await.expect("capture");
+    }
+}
+
+impl Daemon {
+    /// A daily briefing at 07:30 that may use the cloud as far as the policy lets it.
+    async fn briefing(&self, name: &str, prompt: &str, domains: Value) -> String {
+        let schedule = self
+            .post(
+                "/api/v1/schedules",
+                json!({
+                    "name": name,
+                    "trigger": { "kind": "wall_clock", "hour": 7, "minute": 30, "weekdays": [], "timezone": "UTC" },
+                    "action": { "kind": "custom_prompt", "prompt": prompt, "domains": domains },
+                    "allow_cloud": true,
+                }),
+            )
+            .await;
+        schedule["id"].as_str().expect("id").to_owned()
+    }
+
+    async fn run_schedule(&self, id: &str) -> Value {
+        self.post(&format!("/api/v1/schedules/{id}/run"), json!({})).await
+    }
+}
+
+/// Issue #22: a Morning Briefing run gets the `card.v1` cards of its domains (calendar, email,
+/// tasks, in `CARD_DOMAINS` order), built from a broad query so the prompt's words filter nothing
+/// out. They reach the local model as a Zone 3 digest and are stored with the answer in the
+/// briefing thread. With `allow_cloud`, the `AskBeforeCloud` email card still keeps the run local:
+/// nobody is there to consent. Fails without the card hydration in `JobRunner::request`.
+#[tokio::test]
+async fn morning_briefing_stores_its_cards_and_never_asks_for_the_cloud() {
+    let daemon = Daemon::start_with(None, seed_briefing_records).await;
+    set_policy(&daemon, PrivacyPreset::BalancedAsk).await;
+    let id = daemon
+        .briefing("Morning Briefing", MORNING, json!(["calendar", "tasks", "email"]))
+        .await;
+
+    let ran = daemon.run_schedule(&id).await;
+    assert_eq!(ran["run"]["outcome"], "succeeded", "{ran}");
+    assert_eq!(ran["run"]["summary"], "local answer");
+    assert_eq!(daemon.cloud.hits(), 0, "an AskBeforeCloud card never leaves unattended");
+    assert_eq!(daemon.local.hits(), 1);
+    let sent = daemon.local.last_body.lock().expect("lock").clone();
+    assert!(sent.contains("<verified_cards>"), "{sent}");
+    assert!(sent.contains("Mail 0") && sent.contains("Pay rent"), "{sent}");
+
+    let thread = ran["thread_id"].as_str().expect("thread id");
+    let stored = daemon.get(&format!("/api/v1/threads/{thread}/messages")).await;
+    assert_eq!(stored["thread"]["title"], "Morning Briefing");
+    let messages = stored["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 2, "{stored}");
+    assert_eq!(messages[0]["role"], "user");
+    assert!(messages[0].get("cards").is_none(), "the prompt has no cards");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"], "local answer");
+    let cards = messages[1]["cards"].as_array().expect("cards");
+    let kinds: Vec<&str> = cards.iter().map(|c| c["card"]["kind"].as_str().expect("kind")).collect();
+    assert_eq!(kinds, ["calendar", "email", "tasks"], "{cards:?}");
+    assert_eq!(cards[0]["card"]["window_label"], "Today");
+    assert_eq!(cards[1]["card"]["messages"].as_array().expect("mail").len(), 5);
+    assert_eq!(cards[1]["card"]["messages"][0]["subject"], "Mail 0");
+    assert_eq!(cards[2]["card"]["total_open"], 2);
+    assert_eq!(cards[2]["card"]["overdue_count"], 1);
+    assert_eq!(cards[2]["card"]["items"][0]["title"], "Pay rent");
+
+    let runs = daemon.get(&format!("/api/v1/schedules/{id}/runs")).await;
+    assert_eq!(runs["runs"].as_array().expect("runs").len(), 1);
+    assert_eq!(runs["runs"][0]["id"], ran["run"]["id"]);
+}
+
+/// Issue #22: under the most open preset, an Evening Recap with a `finance` card (`LocalOnly`)
+/// stays local even though the job may use the cloud. The card is there, says `not_connected`, and
+/// the calendar card covers tomorrow.
+#[tokio::test]
+async fn evening_recap_with_a_finance_card_stays_local_under_open_default() {
+    let daemon = Daemon::start_with(None, seed_briefing_records).await;
+    set_policy(&daemon, PrivacyPreset::OpenDefault).await;
+    let id = daemon
+        .briefing("Evening Recap", EVENING, json!(["finance", "tasks", "calendar"]))
+        .await;
+
+    let ran = daemon.run_schedule(&id).await;
+    assert_eq!(ran["run"]["outcome"], "succeeded", "{ran}");
+    assert_eq!(daemon.cloud.hits(), 0, "a LocalOnly card never leaves");
+    let thread = ran["thread_id"].as_str().expect("thread id");
+    let stored = daemon.get(&format!("/api/v1/threads/{thread}/messages")).await;
+    let cards = stored["messages"][1]["cards"].as_array().expect("cards");
+    let kinds: Vec<&str> = cards.iter().map(|c| c["card"]["kind"].as_str().expect("kind")).collect();
+    assert_eq!(kinds, ["finance", "calendar", "tasks"], "{cards:?}");
+    assert_eq!(cards[0]["sync"]["state"], "not_connected");
+    assert_eq!(cards[1]["card"]["window_label"], "Tomorrow");
+}
+
+/// Issue #22: a `public` job pulls in no personal records, so it gets no cards.
+#[tokio::test]
+async fn a_public_scheduled_prompt_gets_no_cards() {
+    let daemon = Daemon::start_with(None, seed_briefing_records).await;
+    let id = daemon.briefing("Fun fact", "Tell me a fun fact about tasks and email", json!(["public"])).await;
+    let ran = daemon.run_schedule(&id).await;
+    let thread = ran["thread_id"].as_str().expect("thread id");
+    let stored = daemon.get(&format!("/api/v1/threads/{thread}/messages")).await;
+    assert_eq!(stored["messages"][1]["role"], "assistant", "{stored}");
+    assert!(stored["messages"][1].get("cards").is_none(), "{stored}");
+}
+
+/// Issue #22: `POST /schedules/:id/run` runs a job once, records it in `job_runs` and leaves its
+/// next scheduled run alone; an unknown id is `404`. A job that writes no answer has no thread.
+#[tokio::test]
+async fn running_a_schedule_now_records_a_run_and_unknown_ids_are_not_found() {
+    let daemon = Daemon::start().await;
+    let missing = send(
+        daemon
+            .request(Method::POST, &format!("/api/v1/schedules/{}/run", Uuid::new_v4()))
+            .json(&json!({})),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let schedule = daemon
+        .post(
+            "/api/v1/schedules",
+            json!({
+                "name": "Sweep",
+                "trigger": { "kind": "interval", "every_secs": 3600 },
+                "action": { "kind": "heartbeat_sweep" },
+            }),
+        )
+        .await;
+    let id = schedule["id"].as_str().expect("id");
+    let ran = daemon.run_schedule(id).await;
+    assert_eq!(ran["run"]["outcome"], "succeeded", "{ran}");
+    assert_eq!(ran["run"]["job_id"], schedule["id"]);
+    assert!(ran["thread_id"].is_null(), "{ran}");
+
+    let runs = daemon.get(&format!("/api/v1/schedules/{id}/runs")).await;
+    assert_eq!(runs["runs"].as_array().expect("runs").len(), 1);
+    assert_eq!(runs["runs"][0]["id"], ran["run"]["id"]);
+    let schedules = daemon.get("/api/v1/schedules").await;
+    let after = &schedules["schedules"][0];
+    assert_eq!(after["status"]["next_run_at"], schedule["status"]["next_run_at"]);
+    assert_eq!(after["status"]["last_outcome"], "succeeded");
+    assert!(daemon.audit_outcomes().await.contains(&"run_now".to_owned()));
 }

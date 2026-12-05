@@ -1,12 +1,19 @@
-//! What scheduled jobs do when they are due.
+//! What scheduled jobs do when they are due, or when the user runs one now (Issue #22).
+//!
+//! A briefing (`MorningBriefing`, `WeeklyReview`, `CustomPrompt`) gets the deterministic
+//! `card.v1` cards of its card domains, exactly as a chat turn would. They are stored with the
+//! answer, so the briefing thread shows them in Chat, and the router merges their domains and
+//! trust into the turn before it decides where the turn may go: a `LocalOnly` or
+//! `AskBeforeCloud` card keeps the briefing local, and nobody is asked in the background.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc, time::Duration as StdDuration};
 
 use async_trait::async_trait;
+use axum::{extract::State, response::IntoResponse, Json};
 use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc};
 use core_heartbeat::{
-    Consolidator, HeartbeatEngine, HeartbeatResult, JobExecutionContext, JobExecutionOutput,
-    JobExecutor, ProposedMutation,
+    safe_duration_from_u64, Consolidator, HeartbeatEngine, HeartbeatResult, JobExecutionContext,
+    JobExecutionOutput, JobExecutor, ProposedMutation, DEFAULT_RUN_TIMEOUT_SECS,
 };
 use core_mcp::{EffectClass, GateContext, McpHost, McpInvokeOutcome, McpResult, McpServerLocality};
 use core_router::{
@@ -14,22 +21,32 @@ use core_router::{
     RoutingDecision, StreamChunk, ToolCallDelta,
 };
 use core_store::{
-    AuditFilter, AuditStore, InsightFilter, InsightStore, MemoryFilter, MemoryStore, SqliteStore,
-    StoreResult, TaskFilter, TaskStore, ThreadStore,
+    ApprovalStore, AuditFilter, AuditStore, InsightFilter, InsightStore, MemoryFilter, MemoryStore,
+    ScheduledJobStore, SqliteStore, StoreResult, TaskFilter, TaskStore, ThreadStore,
 };
-use core_types::{ChatThread, DomainTag, JobAction, ScheduledJob, TaskStatus, TrustTaint};
-use serde_json::Value;
+use core_types::{
+    ApprovalStatus, ChatThread, DomainTag, JobAction, JobRun, JobRunOutcome, PendingApproval,
+    ScheduledJob, TaskStatus, TrustTaint,
+};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
+    auth::Actor,
+    cards::{hydrate_cards, CalendarWindow, CardSources},
     chat::{memory_context, tainted_call},
-    tools,
+    connectors::ConnectorSupervisor,
+    error::{ApiError, ApiPath},
+    records::audit_event,
+    to_completion, tools, AppState, GoogleOAuth,
 };
 
 const MAX_CONTEXT_ITEMS: usize = 20;
 const MAX_SUMMARY_CHARS: usize = 4000;
 /// Also what the router assumes when it estimates the price of an answer.
 const MAX_TOKENS: u32 = 1024;
+/// How long an approval proposed by a run started on demand stays open, as for scheduled runs.
+const RUN_NOW_APPROVAL_TTL_SECS: u64 = 3600;
 
 /// Carries out job actions. Nobody is watching, so it never changes anything through a tool. It
 /// proposes such calls, and the scheduler puts them into the approval queue.
@@ -39,6 +56,27 @@ pub struct JobRunner {
     pub mcp: McpHost,
     pub heartbeat: Arc<HeartbeatEngine>,
     pub consolidator: Arc<Consolidator>,
+    /// For the sync state shown on a briefing's cards.
+    pub connectors: Arc<ConnectorSupervisor>,
+    pub google: Arc<GoogleOAuth>,
+}
+
+/// What a run did, and the thread its answer was stored in, if one was.
+struct Executed {
+    output: JobExecutionOutput,
+    thread_id: Option<Uuid>,
+}
+
+impl Executed {
+    fn summary(summary: impl Into<String>) -> Self {
+        Self {
+            output: JobExecutionOutput {
+                summary: Some(summary.into()),
+                proposed_mutations: Vec::new(),
+            },
+            thread_id: None,
+        }
+    }
 }
 
 #[async_trait]
@@ -48,6 +86,16 @@ impl JobExecutor for JobRunner {
         job: &ScheduledJob,
         ctx: &JobExecutionContext,
     ) -> HeartbeatResult<JobExecutionOutput> {
+        self.execute_job(job, ctx).await.map(|run| run.output)
+    }
+}
+
+impl JobRunner {
+    async fn execute_job(
+        &self,
+        job: &ScheduledJob,
+        ctx: &JobExecutionContext,
+    ) -> HeartbeatResult<Executed> {
         let now = ctx.started_at;
         let summary = match &job.action {
             JobAction::HeartbeatSweep => {
@@ -99,14 +147,88 @@ impl JobExecutor for JobRunner {
                 return self.run(request).await;
             }
         };
-        Ok(JobExecutionOutput {
-            summary: Some(summary),
-            proposed_mutations: Vec::new(),
-        })
+        Ok(Executed::summary(summary))
     }
-}
 
-impl JobRunner {
+    /// Runs `job` once, now, outside its schedule (`POST /schedules/:id/run`). Like a scheduled
+    /// run: the same executor, timeout and approval queue for proposed changes, and a `job_runs`
+    /// row. The job's next scheduled run stays where it was. Returns the run and the thread with
+    /// the answer, if there is one.
+    pub async fn run_now(&self, job: &ScheduledJob) -> StoreResult<(JobRun, Option<Uuid>)> {
+        let started_at = Utc::now();
+        let ctx = JobExecutionContext {
+            job_id: job.id,
+            scheduled_for: started_at,
+            started_at,
+            allow_cloud: job.allow_cloud,
+            mutating_actions_require_approval: job.mutating_actions_require_approval,
+        };
+        let timeout = StdDuration::from_secs(DEFAULT_RUN_TIMEOUT_SECS);
+        let result = tokio::time::timeout(timeout, self.execute_job(job, &ctx)).await;
+        let finished_at = Utc::now().max(started_at);
+        let mut run = JobRun {
+            id: Uuid::new_v4(),
+            job_id: job.id,
+            scheduled_for: started_at,
+            started_at,
+            finished_at,
+            outcome: JobRunOutcome::Succeeded,
+            summary: None,
+            error: None,
+            approval_ids: Vec::new(),
+        };
+        let mut thread_id = None;
+        match result {
+            Ok(Ok(executed)) => {
+                thread_id = executed.thread_id;
+                run.summary = executed.output.summary;
+                // Never executed here either: every proposed change waits for the user.
+                for mutation in executed.output.proposed_mutations {
+                    let ttl = match mutation.ttl_secs {
+                        0 => RUN_NOW_APPROVAL_TTL_SECS,
+                        ttl => ttl,
+                    };
+                    let approval = PendingApproval {
+                        id: Uuid::new_v4(),
+                        tool_name: mutation.tool_name,
+                        server_name: mutation.server_name,
+                        arguments_json: mutation.arguments_json,
+                        human_diff: mutation.human_diff,
+                        status: ApprovalStatus::Pending,
+                        requested_at: finished_at,
+                        decided_at: None,
+                        expires_at: finished_at + safe_duration_from_u64(ttl),
+                        provenance: None,
+                    };
+                    self.store.create_approval(&approval).await?;
+                    run.approval_ids.push(approval.id);
+                }
+                if !run.approval_ids.is_empty() {
+                    run.outcome = JobRunOutcome::ApprovalQueued;
+                }
+            }
+            Ok(Err(err)) => {
+                run.outcome = JobRunOutcome::Failed;
+                run.error = Some(err.to_string());
+            }
+            Err(_) => {
+                run.outcome = JobRunOutcome::Failed;
+                run.error = Some(format!(
+                    "scheduled job executor timed out after {DEFAULT_RUN_TIMEOUT_SECS}s"
+                ));
+            }
+        }
+        // A job deleted while it ran gets no run: its runs went with it.
+        if self
+            .store
+            .record_scheduled_job_outcome(job.id, finished_at, run.outcome.as_str(), finished_at)
+            .await?
+        {
+            self.store.record_job_run(&run).await?;
+        }
+        Ok((run, thread_id))
+    }
+
     async fn recent_insights(&self, since: DateTime<Utc>) -> StoreResult<Vec<RetrievedContext>> {
         let filter = InsightFilter {
             unacknowledged_only: true,
@@ -182,12 +304,9 @@ impl JobRunner {
         ctx: &JobExecutionContext,
         prompt: &str,
         context: Vec<RetrievedContext>,
-    ) -> HeartbeatResult<JobExecutionOutput> {
+    ) -> HeartbeatResult<Executed> {
         if context.is_empty() {
-            return Ok(JobExecutionOutput {
-                summary: Some("Nothing to report".to_owned()),
-                proposed_mutations: Vec::new(),
-            });
+            return Ok(Executed::summary("Nothing to report"));
         }
         let request = self
             .request(job, ctx, prompt, &[DomainTag::Tasks], context)
@@ -224,6 +343,7 @@ impl JobRunner {
             TrustTaint::TrustedUser,
         );
         request.retrieved_memories = context;
+        request.verified_cards = self.briefing_cards(prompt, domains, &request).await?;
         request.priority = LocalPriority::Background;
         request.surface = core_types::TurnSurface::ScheduledBriefing;
         request.max_tokens = Some(MAX_TOKENS);
@@ -234,6 +354,43 @@ impl JobRunner {
             RouteTarget::ForceLocal
         };
         Ok(request)
+    }
+
+    /// The `card.v1` cards of a briefing, as a chat turn about the same domains would get them.
+    ///
+    /// An explicit `public` job pulls in no personal records, so it gets no cards. The cards are
+    /// built from a broad query (only "today" or "tomorrow" for the calendar window): the words of
+    /// a briefing prompt ("concise", "covering", ...) would otherwise be taken for a filter and
+    /// leave the cards empty. Their domains and trust are merged by the router before it decides
+    /// where the turn may go.
+    async fn briefing_cards(
+        &self,
+        prompt: &str,
+        domains: &[DomainTag],
+        request: &RouteRequest,
+    ) -> StoreResult<Vec<core_types::HydratedCard>> {
+        let public_only = domains.iter().all(|d| *d == DomainTag::Public);
+        if public_only {
+            return Ok(Vec::new());
+        }
+        let sources = CardSources {
+            store: &self.store,
+            connectors: &self.connectors,
+            google: &self.google,
+        };
+        let domains: BTreeSet<DomainTag> = domains.iter().copied().collect();
+        hydrate_cards(
+            sources,
+            briefing_card_query(prompt),
+            &domains,
+            &request.retrieved_memories,
+        )
+        .await
+        // `ApiError::internal` has logged what went wrong. The briefing fails rather than run
+        // without the cards it was set up for.
+        .map_err(|_| {
+            core_store::StoreError::InvalidData("briefing cards could not be built".into())
+        })
     }
 
     /// Whether this month's cloud turns, by the router's estimates, left some of the budget.
@@ -260,8 +417,8 @@ impl JobRunner {
         Ok(spent < self.router.policy().await.monthly_cloud_budget_usd)
     }
 
-    async fn run(&self, request: RouteRequest) -> HeartbeatResult<JobExecutionOutput> {
-        let (mut answer, calls, decision) = self.turn(request.clone()).await?;
+    async fn run(&self, request: RouteRequest) -> HeartbeatResult<Executed> {
+        let (mut answer, calls, decision, stored) = self.turn(request.clone()).await?;
         let mut results = Vec::new();
         let mut proposed_mutations = Vec::new();
         let policy = self.router.policy().await;
@@ -304,21 +461,24 @@ impl JobRunner {
         }
         if !results.is_empty() {
             let next = tools::follow_up(&self.mcp, &request, results);
-            let (more, _, _) = self.turn(next).await?;
+            let (more, _, _, _) = self.turn(next).await?;
             answer.push('\n');
             answer.push_str(&more);
         }
         let summary: String = answer.trim().chars().take(MAX_SUMMARY_CHARS).collect();
-        Ok(JobExecutionOutput {
-            summary: (!summary.is_empty()).then_some(summary),
-            proposed_mutations,
+        Ok(Executed {
+            output: JobExecutionOutput {
+                summary: (!summary.is_empty()).then_some(summary),
+                proposed_mutations,
+            },
+            thread_id: stored.then_some(request.thread_id),
         })
     }
 
     async fn turn(
         &self,
         mut request: RouteRequest,
-    ) -> Result<(String, Vec<ToolCallDelta>, RoutingDecision), RouterError> {
+    ) -> Result<(String, Vec<ToolCallDelta>, RoutingDecision, bool), RouterError> {
         let mut stream = match self.router.route_stream(request.clone()).await {
             // Nobody is there to ask.
             Err(RouterError::ConsentRequired { .. }) => {
@@ -333,10 +493,69 @@ impl JobRunner {
             }
         }
         let answer = stream.accumulated_text().to_owned();
-        if !answer.is_empty() {
+        // Cards with an empty answer are the briefing, as in a chat turn (Issue #17a).
+        let stored = !answer.is_empty() || !stream.cards().is_empty();
+        if stored {
             stream.persist_turn().await?;
         }
         let calls = stream.accumulated_tool_calls().to_vec();
-        Ok((answer, calls, stream.decision))
+        Ok((answer, calls, stream.decision, stored))
+    }
+}
+
+/// The query a briefing's cards are built from: no filter words, only the calendar window the
+/// prompt asks about. A possessive ("today's calendar") names the window too.
+fn briefing_card_query(prompt: &str) -> &'static str {
+    let words = prompt.replace(['\'', '\u{2019}'], " ");
+    match CalendarWindow::of(&words) {
+        CalendarWindow::Today => "today",
+        CalendarWindow::Tomorrow => "tomorrow",
+        CalendarWindow::Week => "",
+    }
+}
+
+/// `POST /schedules/:id/run`: runs a schedule once, now, and answers `{ run, thread_id }`, the
+/// thread being where the answer was stored (`null` if there is none). `404` for an unknown id.
+pub async fn run_now(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    to_completion(async move {
+        let job = state
+            .store
+            .get_scheduled_job(id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("schedule"))?;
+        let (run, thread_id) = state.jobs.run_now(&job).await?;
+        let detail = json!({
+            "schedule_id": id,
+            "run_id": run.id,
+            "run_outcome": run.outcome.as_str(),
+        });
+        let event = audit_event(actor, "schedule", "run_now", detail);
+        state.store.append_audit_event(&event).await?;
+        Ok(Json(json!({ "run": run, "thread_id": thread_id })))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The words of a briefing prompt never become a filter for its cards.
+    #[test]
+    fn briefing_card_query_keeps_only_the_calendar_window() {
+        let morning = "Give me a concise morning briefing covering today's calendar, \
+                       open/overdue tasks, and recent emails.";
+        let evening = "Give me a concise evening recap covering today's spending/balances, \
+                       completed or overdue tasks, and tomorrow's calendar.";
+        assert_eq!(briefing_card_query(morning), "today");
+        assert_eq!(briefing_card_query(evening), "tomorrow");
+        assert_eq!(briefing_card_query("Summarize my week"), "");
+        for query in ["today", "tomorrow", ""] {
+            assert!(crate::cards::filter_tokens(query).is_empty(), "{query}");
+        }
     }
 }

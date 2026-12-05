@@ -130,6 +130,8 @@ pub struct AppState {
     heartbeat: Arc<HeartbeatEngine>,
     consolidator: Arc<Consolidator>,
     scheduler: Arc<SchedulerEngine>,
+    /// What the scheduler's jobs do, also run on demand by `POST /schedules/:id/run` (Issue #22).
+    jobs: Arc<jobs::JobRunner>,
     /// Unix time of the last chat message, or of the start.
     last_active: Arc<AtomicI64>,
     /// Local speech-to-text for voice memos. `None`: `/audio/memo` answers `503`. Replaced live
@@ -184,14 +186,21 @@ impl AppState {
             Consolidator::with_store(Arc::clone(&store), ConsolidatorConfig::default())
                 .with_profile_store(Arc::clone(&store) as _, Arc::clone(&store) as _),
         );
-        let (heartbeat, scheduler) =
-            heartbeat_and_scheduler(&store, &router, &mcp, &consolidator, None);
         let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
         let connectors = Arc::new(ConnectorSupervisor::new(Arc::clone(&router)));
         let google = Arc::new(GoogleOAuth::new(
             &store,
             Arc::new(core_connectors::HttpsGoogleTransport),
         ));
+        let (heartbeat, scheduler, jobs) = heartbeat_and_scheduler(JobParts {
+            store: &store,
+            router: &router,
+            mcp: &mcp,
+            consolidator: &consolidator,
+            connectors: &connectors,
+            google: &google,
+            push: None,
+        });
         let passkeys = match passkey::PasskeyService::new(&access) {
             Ok(service) => Some(Arc::new(service)),
             Err(err) => {
@@ -214,6 +223,7 @@ impl AppState {
             heartbeat,
             consolidator,
             scheduler,
+            jobs,
             last_active: Arc::new(AtomicI64::new(Utc::now().timestamp())),
             audio: Arc::default(),
             tts: Arc::default(),
@@ -236,17 +246,26 @@ impl AppState {
             self.router.shared_policy(),
             Arc::clone(&self.store) as _,
         )?);
-        let (heartbeat, scheduler) = heartbeat_and_scheduler(
-            &self.store,
-            &self.router,
-            &self.mcp,
-            &self.consolidator,
-            Some(Arc::clone(&push)),
-        );
+        self.push = Some(push);
+        self.rebuild_jobs();
+        Ok(self)
+    }
+
+    /// Builds the heartbeat, the scheduler and its job runner again from what the state holds now,
+    /// after a part they use was replaced. Only before the background loops start.
+    fn rebuild_jobs(&mut self) {
+        let (heartbeat, scheduler, jobs) = heartbeat_and_scheduler(JobParts {
+            store: &self.store,
+            router: &self.router,
+            mcp: &self.mcp,
+            consolidator: &self.consolidator,
+            connectors: &self.connectors,
+            google: &self.google,
+            push: self.push.clone(),
+        });
         self.heartbeat = heartbeat;
         self.scheduler = scheduler;
-        self.push = Some(push);
-        Ok(self)
+        self.jobs = jobs;
     }
 
     /// Also sends one metadata-only push per cooldown window when every cloud profile is cooling
@@ -336,6 +355,7 @@ impl AppState {
         transport: Arc<dyn core_connectors::GoogleOAuthTransport>,
     ) -> Self {
         self.google = Arc::new(GoogleOAuth::new(&self.store, transport));
+        self.rebuild_jobs();
         self
     }
 
@@ -349,6 +369,7 @@ impl AppState {
         endpoints: core_connectors::GoogleApiEndpoints,
     ) -> Self {
         self.google = Arc::new(GoogleOAuth::new(&self.store, oauth).with_api(api, endpoints));
+        self.rebuild_jobs();
         self
     }
 
@@ -424,28 +445,39 @@ impl AppState {
     }
 }
 
-/// The heartbeat (with `push`, if any) and the scheduler whose jobs tick it.
-fn heartbeat_and_scheduler(
-    store: &Arc<SqliteStore>,
-    router: &Arc<ModelRouter>,
-    mcp: &McpHost,
-    consolidator: &Arc<Consolidator>,
+/// What the heartbeat, the scheduler and its job runner are built from.
+struct JobParts<'a> {
+    store: &'a Arc<SqliteStore>,
+    router: &'a Arc<ModelRouter>,
+    mcp: &'a McpHost,
+    consolidator: &'a Arc<Consolidator>,
+    /// For the sync state of a briefing's cards (Issue #22).
+    connectors: &'a Arc<ConnectorSupervisor>,
+    google: &'a Arc<GoogleOAuth>,
     push: Option<Arc<PushDispatcher>>,
-) -> (Arc<HeartbeatEngine>, Arc<SchedulerEngine>) {
+}
+
+/// The heartbeat (with `push`, if any), the scheduler whose jobs tick it, and the job runner the
+/// scheduler uses, which `POST /schedules/:id/run` uses as well.
+fn heartbeat_and_scheduler(
+    parts: JobParts<'_>,
+) -> (Arc<HeartbeatEngine>, Arc<SchedulerEngine>, Arc<jobs::JobRunner>) {
     let heartbeat = Arc::new(HeartbeatEngine::with_store(
-        Arc::clone(store),
+        Arc::clone(parts.store),
         RuleRegistry::with_builtin_defaults(),
-        push,
+        parts.push,
     ));
-    let runner = jobs::JobRunner {
-        store: Arc::clone(store),
-        router: Arc::clone(router),
-        mcp: mcp.clone(),
+    let runner = Arc::new(jobs::JobRunner {
+        store: Arc::clone(parts.store),
+        router: Arc::clone(parts.router),
+        mcp: parts.mcp.clone(),
         heartbeat: Arc::clone(&heartbeat),
-        consolidator: Arc::clone(consolidator),
-    };
-    let scheduler = SchedulerEngine::with_store(Arc::clone(store), Arc::new(runner));
-    (heartbeat, Arc::new(scheduler))
+        consolidator: Arc::clone(parts.consolidator),
+        connectors: Arc::clone(parts.connectors),
+        google: Arc::clone(parts.google),
+    });
+    let scheduler = SchedulerEngine::with_store(Arc::clone(parts.store), Arc::clone(&runner) as _);
+    (heartbeat, Arc::new(scheduler), runner)
 }
 
 /// Endpoints for the user, wherever the request comes from. The caller adds the access control.
@@ -509,6 +541,9 @@ fn user_routes() -> Router<AppState> {
         .route("/mcp/tools", get(approvals::list_tools))
         .route("/schedules", get(schedules::list))
         .route("/schedules/:id/runs", get(schedules::runs))
+        // Runs a schedule the owner made once, now (Issue #22). Paired devices may use it: it
+        // creates nothing that goes on running, and the job keeps its own privacy limits.
+        .route("/schedules/:id/run", post(jobs::run_now))
         .route("/audit", get(records::list_audit))
         .route("/devices", get(devices::list))
         .route("/devices/:id/revoke", post(devices::revoke))

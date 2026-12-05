@@ -428,6 +428,12 @@ export interface JobRun {
   approval_ids: string[];
 }
 
+/** `POST /schedules/:id/run` (Issue #22): the run, and the thread its answer was stored in. */
+export interface ScheduleRunResult {
+  run: JobRun;
+  thread_id: string | null;
+}
+
 export interface ChatRequest {
   thread_id: string;
   message: string;
@@ -1081,6 +1087,8 @@ export const api = {
   deleteSchedule: (id: string) => json<{ deleted: boolean }>("DELETE", `/schedules/${id}`),
   listScheduleRuns: async (id: string, limit?: number) =>
     (await json<{ runs: JobRun[] }>("GET", `/schedules/${id}/runs${query({ limit })}`)).runs,
+  /** Runs a schedule once, now; its next scheduled run stays where it was. */
+  runSchedule: (id: string) => json<ScheduleRunResult>("POST", `/schedules/${id}/run`),
   listMcpTools: async () => (await json<{ tools: McpTool[] }>("GET", "/mcp/tools")).tools,
   audit: async (event_type?: string) =>
     (await json<{ events: AuditEvent[] }>("GET", `/audit${query({ event_type })}`)).events,
