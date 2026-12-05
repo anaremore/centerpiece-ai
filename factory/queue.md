@@ -5,15 +5,29 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now
+## Active Now (`v0.5` Structured Domain Responses & Durable Mobile Outbox)
 
-- **Queue Clear (`v0.4` Mobile Companion Codebase + Desktop/Web Polish Complete on Green `main`)!** Ready for live dogfooding or the next polish wave (e.g., zero-config loopback STT/TTS auto-detect + removing `config.toml`-edit UI copy).
+### Issue #17a — Deterministic Structured Domain Cards (`card.v1`), `MIGRATION_V8`, Retrieval Fix & 7B Prompt Grounding (`crates/core-types`, `crates/core-store`, `crates/core-connectors`, `crates/core-router`, `crates/core-api`, `crates/core-audio`)
+- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#16c`)
+- **Scope:**
+  - `core-types::cards`: `HydratedCard`, `ResponseCard` (`Finance`, `Email`, `Calendar`, `Tasks`, `Health`), `DomainSyncState` (`NotConnected`, `ReauthRequired`, `PendingFirstSync`, `Synced`, `LocalOnlyStore`), redacted `Debug`, `MAX_TURN_CARDS = 3`.
+  - `MIGRATION_V8` (`chat_messages.cards_enc` encrypted with row-bound AAD), `RawCaptureFilter::newest_first` (`ORDER BY captured_at DESC`, `unconsolidated_only: false`), domain-scoped salient filtering (fixing Email/Calendar/Tasks blind spots), and structured `metadata_json` on `GoogleCalendarPoller`.
+  - `core-api/src/cards.rs` 5-domain deterministic hydrator + `event: cards` SSE after `event: start`, `TaintedContext` merge before `CloudCleared<T>`, `ConsentStore` card binding (zero cards emitted before consent), empty-prose persistence guard, 7B Zone-3 `<verified_cards>` grounding + conditional tool guardrail, and GFM pipe-table stripping in `strip_markdown_for_speech`.
+
+### Issue #16c — Persistent Encrypted Mobile Outbox & Durable Health Watermarks (`packages/mobile-bridge`, `apps/mobile`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#17a`)
+- **Scope:**
+  - Persist `EncryptedOfflineOutbox` entries and a dedicated AES-GCM-256 outbox wrapping key stored in native Keychain/Keystore (`DeviceSecureStorage`) so queued offline batches and voice memos survive mobile app restarts.
+  - Persist encrypted `HealthDeltaTracker` watermarks + `forgetUntilMs` cutoff alongside the outbox so app restarts never re-send forgotten or already-synced HealthKit/Health Connect records, and `unpair()` / `forget_recent` scrub persisted state atomically.
 
 ---
 
 ## Up Next
 
-- **Zero-Config Voice Auto-Detect & UI Copy Polish:** Auto-detect loopback STT/TTS servers (`speaches`, `whisper.cpp`, `Kokoro-FastAPI`) at daemon startup and remove any "edit `config.toml`" copy from UI error banners.
+- **Issue #17b (Tier B — `apps/web` Structured Domain Cards in `Chat` & `QuickChat` + TTS Pipe-Table Guard):** Presentational micro-primitives (`<CardShell>`, `<StatStrip>`, `<CompactTable>`, `<ItemFeed>`, `<EmptySyncState>`), `event: cards` rendering in `Chat` & `QuickChat`, `SentenceChunker` pipe-table strip (`~3.5 KiB` gzip, stays well under `120 KiB`), ready right after `#17a` merges.
+- **Issue #16b (Tier B — Zero-Config Voice Auto-Detect & Zero-`config.toml` UI Polish):** Auto-detect loopback STT/TTS servers (`speaches`, `whisper.cpp`, `Kokoro-FastAPI`) at daemon startup and remove any "edit `config.toml`" copy from UI error banners.
 - **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
 
 ---
