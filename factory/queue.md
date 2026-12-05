@@ -5,15 +5,28 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now
+## Active Now (`v0.4` Mobile Companion — iOS/Android Capacitor)
 
-- **Queue Clear (`v0.3.10` Complete on Green `main`)!** All `v0.3.x` features, `v0.4` E2EE/Auth prereqs (`#10a`, `#10b`), live E2EE browser-to-daemon E2E verification (`#14a`), and thin web controls (`#14b`) are merged and green. Ready for live dogfooding or **`v0.4` Capacitor Mobile Companion (iOS/Android)**.
+### Issue #15a — Capacitor Mobile Shell, Native Keychain/Keystore `DeviceKeyStore`, Biometric Gate & QR Scanner (`apps/mobile`, `apps/web/src/relay`)
+- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#15b`)
+- **Scope:**
+  - `apps/mobile/` Capacitor project scaffold wrapping `apps/web/dist`, 100% driven by `brand.toml` via `scripts/sync-brand.mjs` (bundle ID, app name, URL scheme — zero hardcoded `"Centerpiece"`).
+  - `CapacitorSecureKeyStore` implementing `#10a`'s `DeviceKeyStore` over iOS Keychain (`AfterFirstUnlockThisDeviceOnly`, no iCloud backup) / Android Keystore, fail-closed with zero `localStorage` fallback, plus pluggable `setDeviceKeyStore` hook in `apps/web/src/relay/`.
+  - Foreground `BiometricGate` (Face ID / Touch ID / Android BiometricPrompt for app foreground & MCP write approvals, while background sync runs headless) and QR scanner bridge validating pairing URLs without logging `psk`.
+
+### Issue #15b — Encrypted Offline Outbox & Mobile Ingest Bridges: HealthKit/Health Connect, Share Sheet, Android Notifications & Action-Button Voice Memo (`packages/mobile-bridge`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Claude 2 Opus implementing in isolated worktree in parallel with `#15a`)
+- **Scope:**
+  - `EncryptedOfflineOutbox` (AES-GCM-256 with fresh 96-bit IV + AAD, bounded `<= 100` items / `<= 16 MiB`, TTL expiry, backoff drain, immediate wipe on unpair / `forget-recent`).
+  - Native ingest bridges matching `#10b`'s `POST /api/v1/companion/ingest` & `#14a`'s `POST /api/v1/audio/memo` schemas byte-for-byte: HealthKit + Android Health Connect delta sync, Share Sheet (`http`/`https` only), default-deny allowlisted Android Notification ingest (skipping OTP/2FA/password managers), and Action-Button Opus/WAV voice memo capture queue.
 
 ---
 
 ## Up Next
 
-- **`v0.4` Mobile Companion (Capacitor iOS/Android):** Native Keychain/Keystore `DeviceKeyStore`, HealthKit/Health Connect, Share Sheet, Action-Button Opus voice notes, Android Notification Ingest (all backend, WASM E2EE, and live E2E prereqs `#10a`, `#10b`, `#14a` are live on `main`).
+- **`v0.4` Native iOS/Android Build & Device Testing:** `npx cap add ios && npx cap add android`, native Swift/Kotlin plugin shims for HealthKit / Health Connect / Share Extension / NotificationListenerService, and TestFlight / APK dogfooding.
 
 ---
 
