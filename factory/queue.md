@@ -7,13 +7,13 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #38 (Tier A — Dispatching, Claude 1):** Seamless Per-Turn Hybrid Local/Cloud Routing within a single thread (`MIGRATION_V10` AEAD-authenticated `pinned_local`, `CloudCleared` history projection, transitive local-model laundering defense, fail-closed back-reference guard & per-turn MCP taint scoping).
+- **Issue #39a (Tier A — Dispatching next, Claude 1):** Inline Web Image Search Wave 1 (`DomainTag::Public`, SSRF-hardened `Zeroizing` RAM `ImageCache` + magic-byte/pixel-bomb raster guard + `GET /api/v1/media/image/:id` local & E2EE RPC, Wikimedia Commons + Openverse zero-key + optional Brave BYOK, `ResponseCard::WebImages` `card.v1`, built-in `web__search_images` tool & `ADR-026`).
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Issue #39a / #39b (Tier A + Tier B — Owner-Approved):** Inline Web Image Search & Rich Media Bento Cards (`DomainTag::Public`, CSP-safe daemon RAM image proxy + `GET /api/v1/media/image/:id`, Wikimedia/Openverse zero-key + optional Brave BYOK, 3-tile `@container` bento collage + native `<dialog>` lightbox).
+- **Issue #39b (Tier B — Owner-Approved, dispatches right after `#39a` merges):** Inline Web Image Search Wave 2 UI (`fetchMediaBlob` across local/E2EE/Tauri, `<WebImagesBody />` 3-tile `@container` bento collage + native `<dialog>` lightbox + Brave BYOK card in `Settings → Connections`).
 - **Native Mobile Build (`apps/mobile` live entrypoint + `Xcode` / `Android Studio`):** Carbon #4 (`startMobileCompanion` in `main.tsx` + physical phone build).
 - **Encrypted Loopback Semantic Recall:** Carbon #5 (`VaultCipher`-encrypted `memories.embedding` + Ollama `/api/embed` hybrid RRF).
 
@@ -44,3 +44,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#35a** | `v0.6` | A | `97053d4` | 1-Click Managed Local Voice Wave 1: `#![forbid(unsafe_code)]` `crates/core-voice` (`ort =2.0.0-rc.10` `load-dynamic` Parakeet TDT 0.6B v3 INT8 + Kokoro-82M v1.0 INT8), Tier A pinned/SHA-256 loopback-only installer (`/api/v1/setup/voice/*`), `centerpieced voice-serve` env-isolated sidecar supervisor, `#16b` 3-layer precedence & `ADR-024` (merges alone; `479/479` tests + live Windows x64 Kokoro WAV synthesis green) |
 | **#35b** | `v0.6` | B | `aff53cd` | 1-Click Managed Local Voice Wave 2 UI: `<VoiceCard />` in Setup & Settings → Models & Voice, live SSE download progress + cancel + reload recovery, RAM-freeing On/Off toggle, `[Test speaker]` & 3s RAM-only `[Test mic]`, `voiceModel.ts` + 21 unit tests (`320/320` web tests, **`92.48 KiB / 120.00 KiB` gzip**) |
 | **#36** | `v0.6` | C | `d94bb03` | Rust test speedup (−48% cold build, −43% cold build+run, −41% incremental, `core-e2ee` 26.5s → 2.6s via `[profile.dev.package]` `opt-level=3` crypto, 67 → 41 merged integration binaries, `live.rs` cached `fake_claude`, 0 deleted tests: `1,143/1,143`), `packages/mobile-bridge` `'media'` fix (`66/66` + `103/103`), JS/mobile/Windows-desktop CI wiring & −52.9% active doc compaction (`382.9 KB → 180.3 KB`) |
+| **#38** | `v0.6` | A | `9baa9f1` | Seamless Per-Turn Hybrid Local/Cloud Routing within a single thread: `MIGRATION_V10` AEAD-bound `pinned_local`, `CloudCleared` clean-room history projection (0 bytes of `LocalOnly`/pinned turns in Cloud), transitive local-model laundering defense, fail-closed back-reference guard, AEAD-backed `continues_clean_turn` tool follow-up, per-turn MCP taint scoping, enabled QuickChat/Chat model picker & `ADR-025` (merges alone; `328/328` web tests, **`92.48 KiB / 120.00 KiB` gzip**) |
