@@ -1,7 +1,7 @@
 //! Tests of the `spotify` tools. Nothing here reaches Spotify.
 
 use core_connectors::spotify::fake::{connected_provider, FakeSpotifyWeb};
-use core_mcp::{GateContext, McpInvokeOutcome};
+use core_mcp::{GateContext, McpInvokeOutcome, McpServerLocality};
 use core_store::{ApprovalFilter, ApprovalStore, SecretVaultStore, StoreKey};
 use core_types::{ApprovalStatus, DomainPolicy, PrivacyPolicy, TaintedContext, TrustTaint};
 

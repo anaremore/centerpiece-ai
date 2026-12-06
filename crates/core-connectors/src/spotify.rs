@@ -734,10 +734,15 @@ impl<S: IngestStore + SyncCursorStore> SpotifyHistoryPoller<S> {
                 continue;
             }
             stats.items_seen += 1;
-            cursor.after_ms = cursor.after_ms.max(play.played_at.timestamp_millis());
             match self.sink.persist_item(self.item(&play, now)).await {
-                Ok(true) => stats.items_ingested += 1,
-                Ok(false) => stats.items_skipped_duplicate += 1,
+                Ok(true) => {
+                    stats.items_ingested += 1;
+                    cursor.after_ms = cursor.after_ms.max(play.played_at.timestamp_millis());
+                }
+                Ok(false) => {
+                    stats.items_skipped_duplicate += 1;
+                    cursor.after_ms = cursor.after_ms.max(play.played_at.timestamp_millis());
+                }
                 Err(err) => stats.errors.push(err.to_string()),
             }
         }

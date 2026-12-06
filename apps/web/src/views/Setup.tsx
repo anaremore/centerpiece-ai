@@ -1475,12 +1475,13 @@ function SpotifyCardLocal(props: { connectors: ConfiguredConnector[]; reload: ()
   const redirectUri = status.data?.redirect_uri ?? "";
   const problem = spotifyClientIdProblem(clientId);
 
+  const { reload } = props;
   // While Spotify's consent page is open, look again now and then and whenever this tab is back.
   useEffect(() => {
     if (!pending) return;
     if (connected.length > 0) {
       setPending(false);
-      props.reload();
+      reload();
       return;
     }
     const started = Date.now();
@@ -1494,7 +1495,7 @@ function SpotifyCardLocal(props: { connectors: ConfiguredConnector[]; reload: ()
       clearInterval(timer);
       window.removeEventListener("focus", look);
     };
-  }, [pending, connected.length, reloadStatus, props]);
+  }, [pending, connected.length, reloadStatus, reload]);
 
   const copy = () => {
     void navigator.clipboard?.writeText(redirectUri).then(() => {

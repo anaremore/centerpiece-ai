@@ -21,7 +21,7 @@ import {
   Speaker,
   Wallet,
 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { api } from "../api";
 import type {
   AccountBalanceItem,
@@ -525,13 +525,24 @@ function MediaBody({
   compact: boolean;
 }) {
   const view = nowPlaying(card);
-  const [playing, setPlaying] = useState(view?.isPlaying ?? false);
+  const viewPlaying = view?.isPlaying ?? false;
+  const [playing, setPlaying] = useState(viewPlaying);
   const [busy, setBusy] = useState<SpotifyControl | null>(null);
   const [note, setNote] = useState<string | null>(
     card.premium_required
       ? "Spotify Premium is needed for playback control — listening history still syncs."
       : null,
   );
+  useEffect(() => {
+    setPlaying(viewPlaying);
+  }, [viewPlaying]);
+  useEffect(() => {
+    setNote(
+      card.premium_required
+        ? "Spotify Premium is needed for playback control — listening history still syncs."
+        : null,
+    );
+  }, [card.premium_required]);
   const send = async (action: SpotifyControl) => {
     setBusy(action);
     setNote(null);

@@ -5,19 +5,16 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.5` Smart Home & Media Roadmap — Wave 3)
+## Active Now
 
-### Issue #26b — Spotify `Now Playing` `card.v1`, History Poller, 4 Multi-Room Connect Tools & Setup UI (`core-types`, `core-router`, `core-connectors`, `core-api`, `daemon`, `apps/web`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree)
-- **Scope:** `SpotifyHistoryPoller` (`recently-played`, `UntrustedExternal`, `DomainTag::Media`), `ResponseCard::Media` `card.v1` (zero external album-art URLs, `<MicroBar />`, deterministic loopback/E2EE playback controls `/api/v1/spotify/player/*`), 4 consolidated Spotify Connect MCP tools (`spotify__status` `ReadOnly`, `spotify__play`/`spotify__control` `EffectClass::LowRisk` with volume cap, `spotify__library` `Mutating` using Feb 2026 `/me/library` & `/playlists/{id}/items` routes + search `limit <= 10`), `Media` lexicon in `classify.rs`, `EffectClass` `"low_risk"` + `Media` preset sync in `apps/web` (`< 120.00 KiB` gzip).
+- *(None — `v0.5` Philips Hue + Spotify Echo-Style Playback roadmap (`#25a`, `#25b`, `#26a`, `#26b`, `#26c`) is 100% merged, verified green, and pushed on `main`! Ready for Owner dogfooding and next priority selection.)*
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Wave 3 — Issue #26b (Tier B — Spotify `Now Playing` `card.v1`, History Poller, Connect Multi-Room Tools & Setup UI) + Issue #26c (Tier B — Echo-Style PTT Music Ducking & Optional `librespot` Sidecar Guide).**
 - **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
+- **Next `v0.5` / `v0.6` Owner Priority:** Ready for Owner direction after dogfooding Philips Hue + Spotify Echo-Style Playback.
 
 ---
 
@@ -90,3 +87,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#25b** | `v0.5` | B | `f9c057b` | Philips Hue `SmartHome` `card.v1`, gated `HueLocalTools` (`LowRiskLocal` lights/rooms/scenes excluding smart plugs + `Mutating` smart plugs/all-off), Mushroom-style `SmartHomeBody` in `cards.tsx`, `< 30s` Link-Button `HueCard` in `Setup.tsx` & `smart_home: "local_only"` preset sync (`243/243` web tests, **`110.92 KiB / 120.00 KiB` gzip**, Rust tests + clippy green) |
 | **#26a** | `v0.5` | A | `d10d89d` | Spotify `DomainTag::Media` (exhaustive `PrivacyPreset::policy_for`, fail-closed `LocalOnly`), BYOC `client_id`-only `S256` PKCE OAuth (`http://127.0.0.1:<port>`, `SHA-256(state)` single-use burn, `accounts.spotify.com` + `api.spotify.com` `PinnedPublicResolver`, `Zeroizing` + singleflight rotated refresh, loopback-only routes `404` on `remote_app`), and `EffectClass::LowRisk` remote-only interactive `TrustedUser` + `CloudCleared` gate (merging `target.domain` on remote `clear()`, `ADR-022`) |
 | **#26c** | `v0.5` | B | `87617a9` | Echo-style zero-config QuickChat PTT music ducking (`ducking.rs`, `<=400ms` fail-open loopback client, serialized turn-generation-guarded pause/resume, TTS-drain restore unless turn altered media or track changed or `>120s` TTL) + hardened `deploy/systemd/spotify-speaker.service.example` & `docs/guides/spotify-speaker.md` (`62/62` `desktop-agent` tests + clippy green) |
+| **#26b** | `v0.5` | B | `df804a2` | Spotify `Now Playing` `card.v1` (zero external album-art URLs, 1-tap `Prev`/`Play-Pause`/`Next`), `SpotifyHistoryPoller` (`recently-played`, `DomainTag::Media` + `UntrustedExternal`), 4 consolidated Connect MCP tools (`spotify__status` `ReadOnly`, `spotify__play`/`spotify__control` `LowRisk`, `spotify__library` `Mutating` on Feb 2026 `/v1/me/library` & `/v1/playlists/{id}/items` routes), local+remote `/api/v1/spotify/player/*`, loopback-only `<60s` Setup card (copyable `redirect_uri`, Client ID only, Preferred Speaker picker) & `EffectClass`/`Media` preset sync (`245/245` web tests, **`112.69 KiB / 120.00 KiB` gzip**, Rust workspace tests + clippy green) |

@@ -22,8 +22,8 @@ use core_connectors::{
     PlayTarget, SpotifyDevice, SpotifyError, SpotifyRepeat, SpotifySearchKind, SpotifyWebApi,
 };
 use core_mcp::{
-    EffectClass, McpHost, McpResult, McpServerConfig, McpServerLocality, McpToolCall,
-    McpToolOutput, RemoteMcpTransport, ToolDescriptor,
+    EffectClass, McpHost, McpResult, McpServerConfig, McpToolCall, McpToolOutput,
+    RemoteMcpTransport, ToolDescriptor,
 };
 use core_store::SqliteStore;
 use core_types::{CloudCleared, DomainTag};
@@ -81,29 +81,30 @@ pub async fn sync_spotify_tools(state: &AppState) {
     if ours.load(Ordering::SeqCst) {
         return;
     }
-    if let Err(err) = register_spotify_tools(&state.mcp, state.spotify.api.clone(), Arc::clone(&state.store)).await {
-        tracing::warn!(error = %err, "the Spotify tools could not be added");
-        return;
-    }
-    if state.mcp.locality(SPOTIFY_SERVER_ID) == Some(McpServerLocality::RemoteCloud) {
-        ours.store(true, Ordering::SeqCst);
+    match register_spotify_tools(&state.mcp, state.spotify.api.clone(), Arc::clone(&state.store)).await {
+        Ok(true) => ours.store(true, Ordering::SeqCst),
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "the Spotify tools could not be added");
+        }
     }
 }
 
 /// Registers the tools on `mcp` and lists them, unless a server with the id `spotify` exists
-/// already (one from `config.toml` is left alone).
+/// already (one from `config.toml` is left alone). Returns `Ok(true)` only when this call
+/// registered the built-in server.
 pub async fn register_spotify_tools(
     mcp: &McpHost,
     api: SpotifyWebApi,
     store: Arc<SqliteStore>,
-) -> McpResult<()> {
+) -> McpResult<bool> {
     if mcp.locality(SPOTIFY_SERVER_ID).is_some() {
         tracing::warn!("an MCP server named spotify is configured; the built-in Spotify tools are not added");
-        return Ok(());
+        return Ok(false);
     }
     mcp.register_remote(spotify_server_config(), Arc::new(SpotifyTools { api, store }))?;
     mcp.refresh_tools(SPOTIFY_SERVER_ID).await?;
-    Ok(())
+    Ok(true)
 }
 
 /// The in-process transport behind the `spotify` tools.
