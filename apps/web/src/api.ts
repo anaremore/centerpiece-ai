@@ -143,6 +143,14 @@ export interface Message {
   created_at: string;
   /** Structured domain cards shown with an assistant reply (`card.v1`). Absent when none. */
   cards?: HydratedCard[];
+  /** What the message touched (`ChatMessage.domains`). Absent from older daemons. */
+  domains?: Domain[];
+  trust?: Trust;
+  /**
+   * Issue #38: the message never leaves this machine. Always sent by daemons that have it, so its
+   * absence means "cannot tell" and the UI treats the message as private.
+   */
+  pinned_local?: boolean;
 }
 
 // ---------------------------------------------------------------------------------------------

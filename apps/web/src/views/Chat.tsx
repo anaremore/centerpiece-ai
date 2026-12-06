@@ -12,6 +12,7 @@ import {
   Cloud,
   FileAudio,
   HardDrive,
+  ListChecks,
   Lock,
   type LucideIcon,
   Mail,
@@ -20,6 +21,7 @@ import {
   PanelLeftOpen,
   Pencil,
   Plus,
+  RotateCcw,
   Square,
   Trash2,
   Volume2,
@@ -27,10 +29,13 @@ import {
   X,
 } from "lucide-react";
 import {
+  Fragment,
   type KeyboardEvent,
   memo,
   type ReactNode,
+  type RefObject,
   useEffect,
+  useId,
   useRef,
   useState,
   useSyncExternalStore,
@@ -79,6 +84,20 @@ import { useRemote } from "../relay/remote";
 import { createStreamStore, statusLabel, type StreamStore } from "../streamStore";
 import { composerRoute } from "./turnRouting";
 import {
+  activityFromMessage,
+  activityFromTurn,
+  activityRows,
+  activitySummary,
+  canRetryOnCloud,
+  canStartTurn,
+  hasActivity,
+  originNote,
+  promptBefore,
+  retryTarget,
+  type TurnActivity,
+  type TurnOrigin,
+} from "./turnActivity";
+import {
   appendTranscript,
   browserMicDeps,
   createReplyPlayer,
@@ -99,7 +118,16 @@ export interface Turn {
   question?: ConsentQuestion;
   /** Structured domain cards (`event: cards`), shown above the answer. */
   cards?: HydratedCard[];
+  /** Set when a message action (Retry) started the turn, for a subtle note on its live bubble. */
+  origin?: TurnOrigin;
 }
+
+/** What a message's action row asks the view to do (Issue #46). */
+export type MessageAction =
+  | { kind: "edit"; message: Message }
+  | { kind: "retry"; message: Message; origin: TurnOrigin };
+
+const NO_MODELS: readonly string[] = [];
 
 /**
  * Read aloud (Issue #44): one spoken reply at a time for the whole view, fetched over the active
@@ -158,6 +186,14 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const [memo, setMemo] = useState<MemoState>();
 
   const [draft, setDraft] = useState("");
+  /** "Edit & resend": the draft from before an earlier message was loaded, for Cancel. */
+  const [editing, setEditing] = useState<{ previousDraft: string }>();
+  const composerInput = useRef<HTMLTextAreaElement>(null);
+  /**
+   * What turns run in this view did behind the scenes, by stored reply id. In memory for this view
+   * only: the daemon stores no trace, so older replies show their route alone.
+   */
+  const [activities, setActivities] = useState<ReadonlyMap<string, TurnActivity>>(() => new Map());
   /** The user's choice for the next message only. `undefined`: the daemon decides. */
   const [override, setOverride] = useState<Domain>();
   const [target, setTarget] = useState<RouteTarget>("auto");
@@ -200,6 +236,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     setError(undefined);
     setApprovals([]);
     setFailover(undefined);
+    setEditing(undefined);
     return shown.current.signal;
   }
 
@@ -328,9 +365,16 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     }
   }
 
-  /** Puts a message that was not stored back into the composer. */
-  function takeBack(request: ChatRequest) {
+  /**
+   * Puts a message that was not stored back into the composer. A retry's prompt never replaces
+   * what the user is typing: it is still in the chat above.
+   */
+  function takeBack(request: ChatRequest, origin?: TurnOrigin) {
     setTurn(undefined);
+    if (origin) {
+      setDraft((current) => (current.trim() ? current : request.message));
+      return;
+    }
     setDraft(request.message);
     setOverride(request.domains?.[0]);
   }
@@ -338,8 +382,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   /** Sends the draft, or `prompt` (a starter) when given. */
   async function submit(prompt?: string) {
     const text = (prompt ?? draft).trim();
-    if (!text || turn) return;
-    const signal = shown.current.signal;
+    if (!canStartTurn(Boolean(turn), text)) return;
     const request: ChatRequest = {
       thread_id: thread?.id ?? "",
       message: text,
@@ -351,14 +394,22 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       surface: "full",
     };
     setDraft("");
+    setEditing(undefined);
     // A one-off "High" must not linger and spend quota on the messages after it.
     setEffort("auto");
-    profile.setUpdate(undefined);
     // A choice like "Public" is about one message and must not cover the next one by accident.
     setOverride(undefined);
+    await begin(request);
+  }
+
+  /** Starts a turn: creates the chat first when there is none yet. */
+  async function begin(request: ChatRequest, origin?: TurnOrigin) {
+    const text = request.message;
+    const signal = shown.current.signal;
+    profile.setUpdate(undefined);
     setError(undefined);
     stream.reset();
-    setTurn({ request });
+    setTurn({ request, origin });
     if (!thread) {
       try {
         const created = await api.createThread(text.replace(/\s+/g, " ").slice(0, 60));
@@ -368,21 +419,95 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       } catch (cause) {
         if (signal.aborted) return;
         setError(errorMessage(cause));
-        takeBack(request);
+        takeBack(request, origin);
         return;
       }
     }
-    await run(request);
+    await run(request, origin);
   }
 
-  async function run(request: ChatRequest) {
+  /**
+   * Retry locally / on cloud (Issue #46): sends the prompt before `reply` again as a new turn, with
+   * the route forced for this turn only. The composer's own choices (route, topic, thinking) are
+   * left alone, and the daemon's privacy router still has the final say on where it goes.
+   */
+  function retry(reply: Message, origin: TurnOrigin) {
+    if (!thread) return;
+    const prompt = promptBefore(messages, messages.findIndex((m) => m.id === reply.id));
+    if (!prompt || !canStartTurn(Boolean(turn), prompt.content)) return;
+    if (
+      origin === "retry_cloud" &&
+      !canRetryOnCloud({
+        cloudModel,
+        prompt,
+        reply,
+        activity: activities.get(reply.id),
+        policy: policy.data,
+      })
+    ) {
+      return;
+    }
+    void begin(
+      {
+        thread_id: thread.id,
+        message: prompt.content,
+        target: retryTarget[origin],
+        use_memory: useMemory,
+        local_model: origin === "retry_local" ? localModel || undefined : undefined,
+        effort: "auto",
+        surface: "full",
+      },
+      origin,
+    );
+  }
+
+  /**
+   * Edit & resend: loads an earlier message into the composer to change and send as a new message.
+   * Stored history is never rewritten (it is authenticated on this machine); Cancel restores the
+   * draft that was there before.
+   */
+  function editAndResend(message: Message) {
+    if (turn) return;
+    setEditing((current) => current ?? { previousDraft: draft });
+    setDraft(message.content);
+    requestAnimationFrame(() => {
+      const input = composerInput.current;
+      if (!input) return;
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    });
+  }
+
+  function cancelEdit() {
+    if (!editing) return;
+    setDraft(editing.previousDraft);
+    setEditing(undefined);
+  }
+
+  // Stable for the memoized messages; always calls the latest handlers.
+  const messageActionRef = useRef<(action: MessageAction) => void>(() => {});
+  messageActionRef.current = (action) => {
+    if (action.kind === "edit") editAndResend(action.message);
+    else retry(action.message, action.origin);
+  };
+  const [onMessageAction] = useState(
+    () => (action: MessageAction) => messageActionRef.current(action),
+  );
+
+  async function run(request: ChatRequest, origin?: TurnOrigin) {
     const signal = shown.current.signal;
     let failure: string | undefined;
+    // What the turn did, for its activity pill once the reply is stored.
+    let started: TurnStart | undefined;
+    let switched: Failover | undefined;
+    let replyId: string | undefined;
+    let shownCards: HydratedCard[] | undefined;
+    const asked: ApprovalPrompt[] = [];
     setError(undefined);
     setApprovals([]);
     setFailover(undefined);
     stream.reset();
-    setTurn({ request });
+    setTurn({ request, origin });
     try {
       for await (const event of streamChat(request, signal)) {
         if (signal.aborted) return;
@@ -391,16 +516,20 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             profile.setUpdate(event.data);
             break;
           case "start":
+            started = event.data;
             setTurn((current) => current && { ...current, start: event.data });
             break;
           case "cards": {
             const next = cardsFromEvent(event.data);
+            shownCards = next;
             setTurn((current) => current && { ...current, cards: next });
             break;
           }
           case "failover": {
-            const switched = event.data;
-            setFailover(switched);
+            switched = event.data;
+            const to = switched;
+            if (started) started = { ...started, model: to.to_model, backend: to.to_backend };
+            setFailover(to);
             // The answer comes from the new backend: label it so.
             setTurn(
               (current) =>
@@ -409,8 +538,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                       ...current,
                       start: {
                         ...current.start,
-                        model: switched.to_model,
-                        backend: switched.to_backend,
+                        model: to.to_model,
+                        backend: to.to_backend,
                       },
                     }
                   : current,
@@ -430,10 +559,11 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             break;
           case "consent_required":
             stream.reset();
-            setTurn({ request, question: event.data });
+            setTurn({ request, question: event.data, origin });
             void threads.reload();
             return;
           case "approval_required":
+            asked.push(event.data);
             setApprovals((current) => [...current, event.data]);
             break;
           case "error":
@@ -444,6 +574,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             stream.flush();
             // Failover may have moved the turn to another model after `start`.
             const model = event.data.model;
+            replyId = event.data.message_id;
+            if (model && started) started = { ...started, model };
             if (model) {
               setTurn(
                 (current) =>
@@ -460,8 +592,21 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     }
     // What arrived stays visible while the stored conversation loads.
     stream.flush();
+    const reasoning = stream.getSnapshot().reasoning;
     const stored = await refresh(request.thread_id, signal);
     if (signal.aborted) return;
+    const reply = replyId
+      ? stored.find((message) => message.id === replyId && message.role === "assistant")
+      : undefined;
+    if (started && reply) {
+      const activity = activityFromTurn(started, {
+        approvals: asked,
+        reasoning,
+        failover: switched,
+        cards: shownCards,
+      });
+      setActivities((current) => new Map(current).set(reply.id, activity));
+    }
     setTurn(undefined);
     void threads.reload();
     void profile.refresh();
@@ -469,7 +614,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       setError(failure);
       // Some refusals come before anything is stored. Then the text goes back for another try.
       const last = stored.findLast((message) => message.role === "user");
-      if (last?.content !== request.message) takeBack(request);
+      if (last?.content !== request.message) takeBack(request, origin);
     }
   }
 
@@ -495,11 +640,12 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     }
   }
 
-  function answerConsent({ request, question }: Turn, allow: boolean) {
+  function answerConsent({ request, question, origin }: Turn, allow: boolean) {
     void run(
       allow
         ? { ...request, consent_token: question?.consent_token }
         : { ...request, consent_token: undefined, target: "force_local" },
+      origin,
     );
   }
 
@@ -515,7 +661,12 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       : route === "force_cloud"
         ? pulse.data?.cloud_effort_support
         : richer(localSupport, pulse.data?.cloud_effort_support);
-  const cloudModels = pulse.data?.cloud_models ?? [];
+  const cloudModels = pulse.data?.cloud_models ?? NO_MODELS;
+  const busy = Boolean(turn);
+  // The live turn's pill: what is known so far (its thinking streams in its own line).
+  const liveActivity = turn?.start
+    ? activityFromTurn(turn.start, { approvals, failover, cards: turn.cards })
+    : undefined;
   const lastModel = messages.findLast((message) => message.role === "assistant")?.model_used;
   const groups = recencyGroups(threads.data ?? []);
 
@@ -714,17 +865,37 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
               <StarterPrompts onPick={(prompt) => void submit(prompt)} />
             </div>
           )}
-          {messages.map((message) => (
-            <HistoryMessage
-              key={message.id}
-              message={message}
-              isRemote={isRemote}
-              onOpenSettings={openConnections}
-            />
-          ))}
+          {messages.map((message, index) => {
+            const prompt =
+              message.role === "assistant" ? promptBefore(messages, index) : undefined;
+            const activity = activities.get(message.id);
+            return (
+              <HistoryMessage
+                key={message.id}
+                message={message}
+                isRemote={isRemote}
+                onOpenSettings={openConnections}
+                activity={activity}
+                cloudModels={cloudModels}
+                busy={busy}
+                canRetry={Boolean(prompt)}
+                canRetryCloud={canRetryOnCloud({
+                  cloudModel,
+                  prompt,
+                  reply: message,
+                  activity,
+                  policy: policy.data,
+                })}
+                onAction={onMessageAction}
+              />
+            );
+          })}
           {turn && (
             <>
               <Bubble mine>{turn.request.message}</Bubble>
+              {turn.origin && (
+                <p className="-mt-5 self-end text-xs text-muted">{originNote[turn.origin]}</p>
+              )}
               {turn.question ? (
                 <ConsentCard
                   question={turn.question}
@@ -735,6 +906,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                 <StreamingReply
                   store={stream}
                   note={turn.start?.model}
+                  activity={liveActivity}
                   cards={turn.cards}
                   isRemote={isRemote}
                   onOpenSettings={openConnections}
@@ -772,6 +944,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
         <Composer
           draft={draft}
           onDraft={setDraft}
+          inputRef={composerInput}
+          editing={Boolean(editing)}
+          onCancelEdit={cancelEdit}
           onSubmit={() => void submit()}
           onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}
           waiting={Boolean(turn)}
@@ -955,21 +1130,80 @@ export const HistoryMessage = memo(function HistoryMessage({
   isRemote,
   compact,
   onOpenSettings,
+  activity,
+  cloudModels = NO_MODELS,
+  busy = false,
+  canRetry = false,
+  canRetryCloud = false,
+  onAction,
 }: {
   message: Message;
   isRemote: boolean;
   compact?: boolean;
   /** Must be stable (not a new function every render), or the memo is moot. */
   onOpenSettings: () => void;
+  /** What the turn did, when it ran in this view. Older replies show their route alone. */
+  activity?: TurnActivity;
+  cloudModels?: readonly string[];
+  /** A turn is streaming or waiting: actions that send are disabled. */
+  busy?: boolean;
+  /** There is a prompt before this reply to send again. */
+  canRetry?: boolean;
+  /** "Retry on cloud" is allowed for this turn (see `canRetryOnCloud`). */
+  canRetryCloud?: boolean;
+  /** Message actions (Issue #46). Must be stable. Without it there are none (Quick Chat). */
+  onAction?: (action: MessageAction) => void;
 }) {
   const mine = message.role === "user";
+  const shownActivity =
+    mine || !onAction ? undefined : (activity ?? activityFromMessage(message, cloudModels));
+  let actions: ReactNode;
+  if (onAction && mine) {
+    actions = (
+      <MessageActionButton
+        label="Edit & resend"
+        title="Edit & resend as a new message"
+        disabled={busy}
+        onClick={() => onAction({ kind: "edit", message })}
+      >
+        <Pencil aria-hidden className="size-3.5" />
+      </MessageActionButton>
+    );
+  } else if (onAction && canRetry) {
+    actions = (
+      <>
+        <MessageActionButton
+          label="Retry locally"
+          title="Retry on this machine"
+          disabled={busy}
+          onClick={() => onAction({ kind: "retry", message, origin: "retry_local" })}
+        >
+          <RotateCcw aria-hidden className="size-3.5" />
+        </MessageActionButton>
+        {canRetryCloud && (
+          <MessageActionButton
+            label="Retry on cloud"
+            title="Retry on the cloud model"
+            disabled={busy}
+            onClick={() => onAction({ kind: "retry", message, origin: "retry_cloud" })}
+          >
+            <Cloud aria-hidden className="size-3.5" />
+          </MessageActionButton>
+        )}
+      </>
+    );
+  }
   return (
     <Bubble
       mine={mine}
       note={message.model_used}
-      copyText={mine ? undefined : message.content}
+      copyText={mine && !onAction ? undefined : message.content}
       // Read aloud is for the main Chat view; the desktop Quick Chat speaks replies natively.
       speakKey={mine || compact ? undefined : message.id}
+      actions={actions}
+      header={
+        hasActivity(shownActivity) ? <TurnActivityPill activity={shownActivity} /> : undefined
+      }
     >
       {mine ? (
         message.content
@@ -995,6 +1229,7 @@ export const HistoryMessage = memo(function HistoryMessage({
 export function StreamingReply({
   store,
   note,
+  activity,
   cards,
   isRemote,
   compact,
@@ -1002,6 +1237,8 @@ export function StreamingReply({
 }: {
   store: StreamStore;
   note?: string | null;
+  /** What the turn has done so far, for its activity pill. */
+  activity?: TurnActivity;
   cards?: HydratedCard[];
   isRemote: boolean;
   compact?: boolean;
@@ -1014,7 +1251,10 @@ export function StreamingReply({
   );
   const waiting = !answer && !reasoning;
   return (
-    <Bubble note={note}>
+    <Bubble
+      note={note}
+      header={hasActivity(activity) ? <TurnActivityPill activity={activity} /> : undefined}
+    >
       <DomainCards cards={cards} isRemote={isRemote} compact={compact} onOpenSettings={onOpenSettings} />
       {reasoning && <Reasoning text={reasoning} thinking={!answer} />}
       {answer ? (
@@ -1299,7 +1539,7 @@ export function PrivacyPill({
   lastModel?: string | null;
   cloudModel: string | null;
   /** Any of these answering means the cloud answered, whichever profile it was. */
-  cloudModels: string[];
+  cloudModels: readonly string[];
   target: RouteTarget;
   /**
    * Inside an `@container` (Quick Chat's narrow window): the secondary text appears only once the
@@ -1462,31 +1702,49 @@ export function Bubble({
   note,
   copyText,
   speakKey,
+  actions,
+  header,
   children,
 }: {
   mine?: boolean;
   note?: string | null;
-  /** The answer's text, for the copy button. No button without it. */
+  /** The message's text, for the copy button. No button without it. */
   copyText?: string;
   /** A stable key for the Read aloud button (the message id). No button without it. */
   speakKey?: string;
+  /** More buttons for the action row (Edit & resend, Retry). */
+  actions?: ReactNode;
+  /** Above an answer: its turn activity pill. */
+  header?: ReactNode;
   children: ReactNode;
 }) {
   if (mine) {
-    return (
+    const bubble = (
       <article className="max-w-[85%] self-end rounded-2xl border border-line bg-raised px-3.5 py-2 text-[0.9375rem] leading-[1.6] whitespace-pre-wrap wrap-anywhere">
         {children}
       </article>
     );
+    if (!copyText && !actions) return bubble;
+    return (
+      <div className="group/answer flex flex-col items-end">
+        {bubble}
+        <div className="mt-1 flex min-h-7 items-center gap-0.5">
+          {copyText && <CopyButton text={copyText} label="Copy message" />}
+          {actions}
+        </div>
+      </div>
+    );
   }
   return (
     <article className="group/answer">
+      {header}
       <div className="text-[0.9375rem] leading-[1.6] wrap-anywhere">{children}</div>
-      {(note || copyText) && (
-        <div className="mt-1.5 flex min-h-7 items-center gap-2">
-          {note && <p className="truncate font-mono text-xs text-muted">{note}</p>}
-          {copyText && <CopyButton text={copyText} />}
+      {(note || copyText || actions) && (
+        <div className="mt-1.5 flex min-h-7 min-w-0 items-center gap-0.5">
+          {note && <p className="mr-1.5 min-w-0 truncate font-mono text-xs text-muted">{note}</p>}
+          {copyText && <CopyButton text={copyText} label="Copy reply" />}
           {copyText && speakKey && <ReadAloudButton speakKey={speakKey} text={copyText} />}
+          {actions}
         </div>
       )}
       {speakKey && <ReadAloudNotice speakKey={speakKey} />}
@@ -1494,7 +1752,99 @@ export function Bubble({
   );
 }
 
-function CopyButton({ text }: { text: string }) {
+/** A quiet icon button of a message's action row: shown on hover and focus, always on touch. */
+const messageAction =
+  "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-[opacity,color,background-color] group-hover/answer:opacity-100 hover:bg-raised hover:text-text focus-visible:opacity-100 disabled:cursor-not-allowed disabled:text-muted/40 disabled:hover:bg-transparent [@media(hover:none)]:opacity-100";
+
+function MessageActionButton({
+  label,
+  title,
+  disabled,
+  onClick,
+  children,
+}: {
+  label: string;
+  title: string;
+  disabled: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={disabled ? `${title} (after the current answer)` : title}
+      disabled={disabled}
+      onClick={onClick}
+      className={messageAction}
+    >
+      {children}
+    </button>
+  );
+}
+
+/**
+ * A turn's behind-the-scenes work in one quiet pill, e.g. `Recalled 2 memories · 1 tool · Stayed
+ * local`. Collapsed by default; opens a short breakdown of the route, privacy, memory and tools.
+ * Everything in it is rendered as text.
+ */
+function TurnActivityPill({ activity }: { activity: TurnActivity }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const summary = activitySummary(activity);
+  if (!summary) return null;
+  const Icon = activity.pinnedLocal ? Lock : activity.backend === "cloud" ? Cloud : ListChecks;
+  return (
+    <div className="mb-2 flex min-w-0 flex-col items-start">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={id}
+        title={open ? "Hide what this turn did" : "Show what this turn did"}
+        onClick={() => setOpen((value) => !value)}
+        className="inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-full border border-line px-2.5 text-xs text-muted transition-colors hover:bg-raised hover:text-text aria-expanded:bg-raised aria-expanded:text-text"
+      >
+        <Icon
+          aria-hidden
+          className={`size-3.5 shrink-0 ${activity.pinnedLocal ? "text-local" : ""}`}
+        />
+        <span className="min-w-0 truncate">{summary}</span>
+        <ChevronDown
+          aria-hidden
+          className={`size-3.5 shrink-0 transition-transform ${open ? "rotate-180" : ""}`}
+        />
+      </button>
+      {open && (
+        <div
+          id={id}
+          className="mt-1.5 w-full max-w-md rounded-xl border border-line bg-panel px-3 py-2 text-xs"
+        >
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+            {activityRows(activity).map((row, index) => (
+              <Fragment key={`${row.label}-${index}`}>
+                <dt className="text-muted">{row.label}</dt>
+                <dd className="wrap-anywhere">{row.value}</dd>
+              </Fragment>
+            ))}
+          </dl>
+          {activity.reasoning && (
+            <div className="mt-2 border-t border-line pt-2">
+              <p className="flex items-center gap-1.5 text-muted">
+                <Brain aria-hidden className="size-3.5" />
+                How it thought it over (the latest part)
+              </p>
+              <p className="mt-1 max-h-40 overflow-y-auto border-l-2 border-line pl-3 whitespace-pre-wrap text-muted">
+                {activity.reasoning}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CopyButton({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -1504,8 +1854,8 @@ function CopyButton({ text }: { text: string }) {
   return (
     <button
       type="button"
-      aria-label={copied ? "Copied" : "Copy reply"}
-      title={copied ? "Copied" : "Copy reply"}
+      aria-label={copied ? "Copied" : label}
+      title={copied ? "Copied" : label}
       onClick={() => {
         void navigator.clipboard?.writeText(text).then(
           () => setCopied(true),
@@ -1659,6 +2009,9 @@ export function ConsentCard({
 function Composer({
   draft,
   onDraft,
+  inputRef,
+  editing,
+  onCancelEdit,
   onSubmit,
   onStop,
   waiting,
@@ -1667,6 +2020,10 @@ function Composer({
 }: {
   draft: string;
   onDraft: (draft: string) => void;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
+  /** An earlier message is loaded for "Edit & resend". */
+  editing: boolean;
+  onCancelEdit: () => void;
   onSubmit: () => void;
   onStop?: () => void;
   waiting: boolean;
@@ -1679,6 +2036,9 @@ function Composer({
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       onSubmit();
+    } else if (event.key === "Escape" && editing) {
+      event.preventDefault();
+      onCancelEdit();
     }
   }
   return (
@@ -1689,6 +2049,24 @@ function Composer({
         onSubmit();
       }}
     >
+      {editing && (
+        <div
+          role="status"
+          className="mb-1.5 flex items-center gap-2 rounded-xl border border-line bg-panel py-1 pr-1 pl-3 text-xs text-muted"
+        >
+          <Pencil aria-hidden className="size-3.5 shrink-0" />
+          <span className="min-w-0 grow">
+            Editing an earlier message. It sends as a new message; the original stays.
+          </span>
+          <button
+            type="button"
+            onClick={onCancelEdit}
+            className="inline-flex min-h-7 shrink-0 items-center rounded-md px-2 font-medium text-text transition-colors hover:bg-raised"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
       {optionsOpen && (
         <div className="mb-1.5 flex flex-wrap items-center gap-1 rounded-xl border border-line bg-panel px-2 py-1.5 shadow-md md:hidden">
           {children}
@@ -1709,6 +2087,7 @@ function Composer({
             />
           </button>
           <textarea
+            ref={inputRef}
             aria-label="Message"
             placeholder="Ask anything…"
             rows={1}

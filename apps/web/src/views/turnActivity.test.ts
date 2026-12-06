@@ -1,0 +1,330 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+import type { Message, PrivacyPolicy, TurnStart } from "../api.ts";
+import {
+  activityFromMessage,
+  activityFromTurn,
+  activityRows,
+  activitySummary,
+  canRetryLocally,
+  canRetryOnCloud,
+  canStartTurn,
+  hasActivity,
+  promptBefore,
+  retryTarget,
+  type TurnActivity,
+} from "./turnActivity.ts";
+
+/** Issue #46: the turn activity pill and the message actions of Chat. */
+
+function start(overrides: Partial<TurnStart> = {}): TurnStart {
+  return {
+    backend: "local",
+    model: "qwen2.5:7b",
+    locked_local: false,
+    pinned_local: false,
+    omitted_turns: 0,
+    domains: ["public"],
+    retrieved_count: 0,
+    ...overrides,
+  };
+}
+
+let nextId = 0;
+function msg(role: Message["role"], overrides: Partial<Message> = {}): Message {
+  nextId += 1;
+  return {
+    id: `m${nextId}`,
+    role,
+    content: role === "user" ? "What's the weather like?" : "Sunny.",
+    model_used: role === "assistant" ? "claude-sonnet" : null,
+    created_at: "2026-12-06T10:00:00Z",
+    domains: ["public"],
+    trust: "trusted_user",
+    pinned_local: false,
+    ...overrides,
+  };
+}
+
+const policy = (overrides: Partial<PrivacyPolicy["domain_policies"]> = {}): PrivacyPolicy => ({
+  domain_policies: {
+    audio: "local_only",
+    health: "local_only",
+    finance: "ask_before_cloud",
+    email: "ask_before_cloud",
+    calendar: "cloud_allowed",
+    notes: "ask_before_cloud",
+    tasks: "cloud_allowed",
+    smart_home: "cloud_allowed",
+    activity: "local_only",
+    public: "cloud_allowed",
+    vision: "local_only",
+    media: "cloud_allowed",
+    ...overrides,
+  },
+  background_allow_cloud: false,
+  monthly_cloud_budget_usd: 5,
+});
+
+describe("activitySummary", () => {
+  it("summarizes memories, tools and a local-only route in one line", () => {
+    const activity = activityFromTurn(start({ pinned_local: true, retrieved_count: 2 }), {
+      approvals: [{ tool_name: "lights_off", server_name: "hue" }],
+    });
+    assert.equal(activitySummary(activity), "Recalled 2 memories · 1 tool · Stayed local");
+  });
+
+  it("says memory in the singular and tools in the plural", () => {
+    const activity = activityFromTurn(start({ backend: "cloud", model: "claude", retrieved_count: 1 }), {
+      approvals: [{ tool_name: "a" }, { tool_name: "b" }],
+    });
+    assert.equal(activitySummary(activity), "Recalled 1 memory · 2 tools · Cloud");
+  });
+
+  it("names the cards' topics, as in `Smart home · Stayed local`", () => {
+    const activity = activityFromTurn(start({ pinned_local: true }), {
+      cards: [
+        { domain: "smart_home", trust: "trusted_user", sync: { state: "local_only_store" }, card: {} as never },
+        { domain: "smart_home", trust: "trusted_user", sync: { state: "local_only_store" }, card: {} as never },
+      ],
+    });
+    assert.deepEqual(activity.cards, ["smart_home"]);
+    assert.equal(activitySummary(activity), "Smart home · Stayed local");
+  });
+
+  it("mentions thinking and a mid-turn switch", () => {
+    const activity = activityFromTurn(start(), {
+      reasoning: "  weighing it up  ",
+      failover: {
+        from_profile: "max",
+        to_profile: "api",
+        to_model: "claude-haiku",
+        to_backend: "cloud",
+        to_provider: "anthropic",
+        reason: "unavailable",
+        paid: true,
+      },
+    });
+    assert.equal(activity.reasoning, "weighing it up");
+    assert.equal(activitySummary(activity), "Thought it over · Switched model · Local");
+  });
+
+  it("shows nothing for a plain turn, so simple answers stay clean", () => {
+    for (const plain of [
+      activityFromTurn(start()),
+      activityFromTurn(start({ backend: "cloud", model: "claude" })),
+      activityFromTurn(start(), { reasoning: "   " }),
+      activityFromMessage(msg("assistant"), ["claude-sonnet"]),
+    ]) {
+      assert.equal(hasActivity(plain), false);
+      assert.equal(activitySummary(plain), undefined);
+    }
+    assert.equal(activitySummary(undefined), undefined);
+  });
+
+  it("keeps a private stored reply's pill even without a trace", () => {
+    const activity = activityFromMessage(msg("assistant", { pinned_local: true, model_used: "qwen2.5:7b" }), []);
+    assert.equal(activitySummary(activity), "Stayed local");
+  });
+
+  it("shows left-out private turns as activity", () => {
+    const activity = activityFromTurn(start({ backend: "cloud", model: "claude", omitted_turns: 2 }));
+    assert.equal(activitySummary(activity), "Cloud");
+    assert.ok(activityRows(activity).some((row) => row.value === "2 earlier private turns kept on this machine"));
+  });
+
+  it("reads the older locked_local field from a daemon without pinned_local", () => {
+    const old = start({ locked_local: true });
+    delete old.pinned_local;
+    assert.equal(activityFromTurn(old).pinnedLocal, true);
+  });
+});
+
+describe("activityFromMessage", () => {
+  it("tells cloud from local by the configured cloud models", () => {
+    assert.equal(activityFromMessage(msg("assistant"), ["claude-sonnet"]).backend, "cloud");
+    assert.equal(activityFromMessage(msg("assistant", { model_used: "qwen2.5:7b" }), ["claude-sonnet"]).backend, "local");
+    assert.equal(activityFromMessage(msg("assistant", { model_used: null }), []).backend, null);
+  });
+
+  it("never calls a pinned reply cloud", () => {
+    const pinned = msg("assistant", { pinned_local: true });
+    assert.equal(activityFromMessage(pinned, ["claude-sonnet"]).backend, "local");
+  });
+});
+
+describe("activityRows", () => {
+  it("breaks a turn down into route, privacy, topics, memory and tools", () => {
+    const activity = activityFromTurn(
+      start({ pinned_local: true, retrieved_count: 3, domains: ["health", "public"], effort: "high", effort_reason: "asked" }),
+      { approvals: [{ tool_name: "lights_off", server_id: "hue" }] },
+    );
+    assert.deepEqual(activityRows(activity), [
+      { label: "Route", value: "Local (qwen2.5:7b)" },
+      { label: "Privacy", value: "Private data in this turn, so it stayed on this machine" },
+      { label: "About", value: "Health" },
+      { label: "Memory", value: "Recalled 3 saved memories and records" },
+      { label: "Tool", value: "lights_off on hue: Asked for your approval" },
+      { label: "Thinking", value: "high (asked)" },
+    ]);
+  });
+
+  it("labels a cloud turn as cleared on this machine", () => {
+    const rows = activityRows(activityFromTurn(start({ backend: "cloud", model: "claude" })));
+    assert.deepEqual(rows.slice(0, 2), [
+      { label: "Route", value: "Cloud (claude)" },
+      { label: "Privacy", value: "Cleared for the cloud on this machine" },
+    ]);
+  });
+});
+
+describe("promptBefore", () => {
+  it("finds the prompt an answer replied to, past tool and system messages", () => {
+    const prompt = msg("user");
+    const list = [msg("user"), msg("assistant"), prompt, msg("tool"), msg("system"), msg("assistant")];
+    assert.equal(promptBefore(list, 5), prompt);
+  });
+
+  it("finds nothing when another answer sits in between, or at the start", () => {
+    const list = [msg("user"), msg("assistant"), msg("assistant")];
+    assert.equal(promptBefore(list, 2), undefined);
+    assert.equal(promptBefore(list, 0), undefined);
+    assert.equal(promptBefore(list, -1), undefined);
+    assert.equal(promptBefore([msg("user", { content: "   " }), msg("assistant")], 1), undefined);
+  });
+});
+
+describe("canRetryOnCloud", () => {
+  const clean = () => ({ cloudModel: "claude", prompt: msg("user"), reply: msg("assistant"), policy: policy() });
+
+  it("is offered only for a clean, non-pinned turn with a cloud model", () => {
+    assert.equal(canRetryOnCloud(clean()), true);
+    const cal = { ...clean(), prompt: msg("user", { domains: ["calendar"] }) };
+    assert.equal(canRetryOnCloud(cal), true);
+    // Ask-first topics: the daemon asks for consent before anything leaves.
+    const fin = { ...clean(), prompt: msg("user", { domains: ["finance"] }) };
+    assert.equal(canRetryOnCloud(fin), true);
+  });
+
+  it("is never offered without a cloud model", () => {
+    assert.equal(canRetryOnCloud({ ...clean(), cloudModel: null }), false);
+    assert.equal(canRetryOnCloud({ ...clean(), cloudModel: undefined }), false);
+    assert.equal(canRetryOnCloud({ ...clean(), cloudModel: "" }), false);
+  });
+
+  it("is never offered for a pinned-local prompt or reply", () => {
+    assert.equal(canRetryOnCloud({ ...clean(), prompt: msg("user", { pinned_local: true }) }), false);
+    assert.equal(canRetryOnCloud({ ...clean(), reply: msg("assistant", { pinned_local: true }) }), false);
+  });
+
+  it("fails closed when the daemon does not say whether a message is pinned", () => {
+    const old = msg("assistant");
+    delete old.pinned_local;
+    assert.equal(canRetryOnCloud({ ...clean(), reply: old }), false);
+  });
+
+  it("is never offered when this view saw the turn run pinned", () => {
+    const activity: TurnActivity = activityFromTurn(start({ pinned_local: true }));
+    assert.equal(canRetryOnCloud({ ...clean(), activity }), false);
+  });
+
+  it("is never offered for a topic the policy keeps local", () => {
+    assert.equal(canRetryOnCloud({ ...clean(), prompt: msg("user", { domains: ["health"] }) }), false);
+    assert.equal(canRetryOnCloud({ ...clean(), reply: msg("assistant", { domains: ["public", "audio"] }) }), false);
+    const activity = activityFromTurn(start({ domains: ["vision"] }));
+    assert.equal(canRetryOnCloud({ ...clean(), activity }), false);
+    // A missing policy entry is local only, as on the daemon.
+    const partial = policy();
+    delete (partial.domain_policies as Partial<PrivacyPolicy["domain_policies"]>).tasks;
+    assert.equal(canRetryOnCloud({ ...clean(), prompt: msg("user", { domains: ["tasks"] }), policy: partial }), false);
+  });
+
+  it("allows only public topics while the policy is still loading", () => {
+    assert.equal(canRetryOnCloud({ ...clean(), policy: undefined }), true);
+    const cal = { ...clean(), prompt: msg("user", { domains: ["calendar"] }), policy: undefined };
+    assert.equal(canRetryOnCloud(cal), false);
+  });
+
+  it("needs a prompt to resend", () => {
+    assert.equal(canRetryOnCloud({ ...clean(), prompt: undefined }), false);
+  });
+});
+
+describe("action guards", () => {
+  it("never starts a turn while another one streams or waits", () => {
+    assert.equal(canStartTurn(true, "hi"), false);
+    assert.equal(canStartTurn(false, "hi"), true);
+    assert.equal(canStartTurn(false, "  "), false);
+    assert.equal(canStartTurn(false, undefined), false);
+  });
+
+  it("offers Retry locally whenever there is a prompt and nothing streams", () => {
+    assert.equal(canRetryLocally(msg("user"), false), true);
+    assert.equal(canRetryLocally(msg("user"), true), false);
+    assert.equal(canRetryLocally(undefined, false), false);
+  });
+
+  it("forces the route of the retried turn only", () => {
+    assert.deepEqual(retryTarget, { retry_local: "force_local", retry_cloud: "force_cloud" });
+  });
+});
+
+describe("Chat wiring", () => {
+  // Checkouts with autocrlf have CRLF line endings.
+  const read = (path: string) =>
+    readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const chat = read("./Chat.tsx");
+  const helper = read("./turnActivity.ts");
+  const body = (name: string) => {
+    const at = chat.indexOf(`function ${name}(`);
+    assert.ok(at >= 0, `${name} exists`);
+    return chat.slice(at, chat.indexOf("\n  }\n", at));
+  };
+
+  it("guards every action that sends against a streaming turn", () => {
+    assert.match(body("submit"), /if \(!canStartTurn\(Boolean\(turn\), text\)\) return;/);
+    assert.match(body("retry"), /!canStartTurn\(Boolean\(turn\), prompt\.content\)/);
+    assert.match(body("editAndResend"), /^function editAndResend\(message: Message\) \{\n\s+if \(turn\) return;/);
+    // The buttons are disabled too, not only guarded.
+    const actionButtons = chat.slice(chat.indexOf("export const HistoryMessage"), chat.indexOf("export function StreamingReply"));
+    assert.equal((actionButtons.match(/disabled=\{busy\}/g) ?? []).length, 3);
+    assert.match(chat, /const busy = Boolean\(turn\);/);
+  });
+
+  it("retries with a forced route without touching the composer's sticky choice", () => {
+    const retry = body("retry");
+    assert.match(retry, /target: retryTarget\[origin\]/);
+    assert.doesNotMatch(retry, /setTarget|setOverride|setEffort|setDraft/);
+  });
+
+  it("re-checks cloud eligibility when Retry on cloud fires, and shows it only when allowed", () => {
+    assert.match(body("retry"), /origin === "retry_cloud" &&\s+!canRetryOnCloud\(/);
+    assert.match(chat, /\{canRetryCloud && \(\s+<MessageActionButton\s+label="Retry on cloud"/);
+  });
+
+  it("never rewrites stored history for Edit & resend", () => {
+    const edit = body("editAndResend");
+    assert.doesNotMatch(edit, /api\.|setMessages/);
+    assert.match(chat, /Editing an earlier message\. It sends as a new message; the original stays\./);
+  });
+
+  it("makes the activity pill an accessible toggle", () => {
+    assert.match(chat, /<button\s+type="button"\s+aria-expanded=\{open\}\s+aria-controls=\{id\}/);
+  });
+
+  it("renders no raw HTML and no hardcoded product name", () => {
+    for (const source of [chat, helper]) {
+      assert.doesNotMatch(source, /dangerouslySetInnerHTML/);
+      assert.doesNotMatch(source, /Centerpiece/);
+    }
+  });
+
+  it("stays in the lazy Chat chunk", () => {
+    for (const entry of ["../main.tsx", "../App.tsx"]) {
+      const source = read(entry);
+      assert.doesNotMatch(source, /turnActivity/);
+      assert.doesNotMatch(source, /from "\.\/views\/Chat"/);
+    }
+  });
+});
