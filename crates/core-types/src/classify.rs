@@ -643,6 +643,91 @@ pub fn follow_up_domains<'a>(
     None
 }
 
+/// Issue #38: how far back a message leans on its thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BackReference {
+    /// The message stands on its own ("What is 3+3?").
+    None,
+    /// It leans on the turn just before it: "why so high?", "summarize that", "draft an email
+    /// about it".
+    PreviousTurn,
+    /// It leans on the whole thread: "summarize our conversation so far", "what did I say
+    /// earlier?".
+    WholeThread,
+}
+
+/// Words that only make sense with the turn before ("that", "it", "why", "summarize").
+const PREVIOUS_TURN_CUES: &[&str] = &[
+    "that", "those", "this", "these", "it", "its", "it's", "they", "them", "their", "theirs",
+    "there", "he", "she", "him", "her", "his", "hers", "why", "same", "again", "more", "else",
+    "instead", "also", "too", "ones", "summarize", "summarise", "summary", "tldr", "recap",
+    "rephrase", "reword", "rewrite", "explain", "elaborate", "expand", "clarify", "translate",
+    "simplify", "shorten", "condense", "continue", "bullet", "bullets", "answer", "result",
+    "results", "number", "numbers", "figure", "figures", "value", "values", "reading",
+    "readings", "level", "levels",
+];
+
+/// Words that reach over the whole thread ("our conversation", "earlier", "so far").
+const WHOLE_THREAD_CUES: &[&str] = &[
+    "conversation", "conversations", "chat", "thread", "discussion", "discussed", "mentioned",
+    "earlier", "above", "previous", "previously", "prior", "before", "everything", "history",
+];
+
+/// Two-word phrases that reach over the whole thread.
+const WHOLE_THREAD_PHRASES: &[(&str, &str)] = &[
+    ("so", "far"),
+    ("we", "talked"),
+    ("we", "discussed"),
+    ("you", "said"),
+    ("i", "said"),
+    ("i", "told"),
+    ("told", "you"),
+];
+
+/// First words that continue the turn before ("And next week?", "But why?").
+const CONTINUING_OPENERS: &[&str] = &["and", "but", "or", "so", "plus", "then", "ok", "okay"];
+
+/// Two-word phrases that lean on the turn before.
+const PREVIOUS_TURN_PHRASES: &[(&str, &str)] = &[
+    ("what", "about"),
+    ("how", "about"),
+    ("how", "come"),
+    ("so", "high"),
+    ("so", "low"),
+    ("so", "much"),
+    ("so", "many"),
+    ("tl", "dr"),
+];
+
+/// Issue #38: whether `text` refers back to earlier turns of its thread, and how far.
+///
+/// Used only to keep a turn local when the turn(s) it leans on never left the device: a false
+/// positive costs a local answer, a false negative could send a follow-up about private data to
+/// the cloud without the data. So the cues are deliberately broad. Linear in the text, like
+/// [`classify_prompt`].
+#[must_use]
+pub fn back_reference(text: &str) -> BackReference {
+    let text = text.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'");
+    let tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .map(|t| t.trim_matches('\''))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let pairs = || tokens.windows(2).map(|w| (w[0], w[1]));
+    if tokens.iter().any(|t| WHOLE_THREAD_CUES.contains(t))
+        || pairs().any(|p| WHOLE_THREAD_PHRASES.contains(&p))
+    {
+        return BackReference::WholeThread;
+    }
+    if tokens.iter().any(|t| PREVIOUS_TURN_CUES.contains(t))
+        || pairs().any(|p| PREVIOUS_TURN_PHRASES.contains(&p))
+        || tokens.first().is_some_and(|t| CONTINUING_OPENERS.contains(t))
+    {
+        return BackReference::PreviousTurn;
+    }
+    BackReference::None
+}
+
 /// `500mg`, `500 mg`, `25mcg`, `25 mcg`.
 fn is_dosage(tok: &str, next: Option<&str>) -> bool {
     let digits = tok.bytes().take_while(u8::is_ascii_digit).count();
@@ -978,6 +1063,53 @@ mod tests {
             per_call < std::time::Duration::from_millis(2),
             "{per_call:?}"
         );
+    }
+
+    /// Issue #38: follow-ups that lean on the turn before, or the whole thread, are recognised;
+    /// self-contained questions are not.
+    #[test]
+    fn back_references_are_recognised() {
+        for text in [
+            "why so high?",
+            "Why so high",
+            "Can you summarize that in three short bullet points?",
+            "Draft an email about that",
+            "draft an email to my doctor about it please, keep it short and friendly",
+            "summarize that",
+            "what about tomorrow?",
+            "tl;dr",
+            "is that normal for someone my age?",
+            "explain the numbers",
+            "And next week?",
+            "but is 6.4 bad",
+        ] {
+            assert_eq!(back_reference(text), BackReference::PreviousTurn, "{text}");
+        }
+        for text in [
+            "Summarize our conversation so far",
+            "what did I say earlier?",
+            "list everything we discussed",
+            "repeat the numbers you said",
+            "go back to the chat above",
+        ] {
+            assert_eq!(back_reference(text), BackReference::WholeThread, "{text}");
+        }
+        for text in [
+            "What is 2+2?",
+            "What is 3+3?",
+            "What is the capital of France?",
+            "How does X25519 work?",
+            "play some jazz on spotify",
+            "",
+        ] {
+            assert_eq!(back_reference(text), BackReference::None, "{text}");
+        }
+        assert!(BackReference::WholeThread > BackReference::PreviousTurn);
+        // Linear even on large input.
+        let text = "what is two plus two ".repeat(20_000);
+        let started = std::time::Instant::now();
+        assert_eq!(back_reference(&text), BackReference::None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

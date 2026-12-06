@@ -76,6 +76,7 @@ async fn reply(store: &SqliteStore, thread_id: Uuid, cards: Vec<HydratedCard>) -
             model_used: Some("m".to_owned()),
             created_at: Utc::now(),
             cards,
+            pinned_local: false,
         })
         .await
         .expect("message");

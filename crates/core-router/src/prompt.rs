@@ -3,10 +3,12 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use core_types::{
-    preset_label, ChatMessage, ChatRole, DomainSyncState, DomainTag, EffectiveEffort, HardPiiScrub,
-    HydratedCard, OsTopology, PrivacyPreset, RedactionKind, ResponseCard, StripTools, TrustTaint,
-    TurnSurface, APP_NAME, ZONE1_MAX_CHARS, ZONE3_GOALS_MAX_CHARS,
+    preset_label, ChatMessage, ChatRole, CloudConsentGrant, DomainPolicy, DomainSyncState,
+    DomainTag, EffectiveEffort, HardPiiScrub, HydratedCard, OsTopology, PrivacyPolicy,
+    PrivacyPreset, RedactionKind, ResponseCard, StripTools, TrustTaint, TurnSurface, APP_NAME,
+    ZONE1_MAX_CHARS, ZONE3_GOALS_MAX_CHARS,
 };
+use uuid::Uuid;
 
 use crate::config::{LocalPriority, ResponseFormat, ToolDefinition};
 
@@ -816,6 +818,239 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
     }
 }
 
+/// Issue #38: whether a stored message may be put into a prompt that leaves the device, under the
+/// live `policy` and this turn's `consent`.
+///
+/// Never for a pinned message (`ChatMessage::pinned_local`), one without domains, or one with a
+/// `LocalOnly` domain. An `AskBeforeCloud` domain needs a valid grant for this thread that covers
+/// it (and allows untrusted context, if the message is untrusted), exactly as the privacy gate
+/// itself would demand.
+#[must_use]
+pub fn message_may_leave(
+    msg: &ChatMessage,
+    policy: &PrivacyPolicy,
+    consent: Option<&CloudConsentGrant>,
+    thread_id: Uuid,
+    now: DateTime<Utc>,
+) -> bool {
+    if msg.pinned_local || msg.domains.is_empty() {
+        return false;
+    }
+    msg.domains.iter().all(|domain| match policy.policy_for(*domain) {
+        DomainPolicy::CloudAllowed => true,
+        DomainPolicy::LocalOnly => false,
+        DomainPolicy::AskBeforeCloud => consent.is_some_and(|grant| {
+            grant.is_valid_at(now)
+                && grant.thread_id.is_none_or(|granted| granted == thread_id)
+                && grant.allowed_domains.contains(domain)
+                && (!msg.trust.is_untrusted() || grant.allow_untrusted_context)
+        }),
+    })
+}
+
+/// Whether a stored message must stay on the device whatever this turn's consent says: pinned,
+/// unclassified, or touching a `LocalOnly` domain under the live `policy`.
+#[must_use]
+pub fn message_is_local_only(msg: &ChatMessage, policy: &PrivacyPolicy) -> bool {
+    msg.pinned_local || msg.domains.is_empty() || policy.contains_local_only(&msg.domains)
+}
+
+/// A thread's stored history cut into turns: each starts at a `User` message and runs up to the
+/// next one. Messages before the first `User` message form a turn of their own.
+#[must_use]
+pub fn history_turns(history: &[ChatMessage]) -> Vec<&[ChatMessage]> {
+    let mut turns = Vec::new();
+    let mut start = 0;
+    for (i, msg) in history.iter().enumerate() {
+        if msg.role == ChatRole::User && i > start {
+            turns.push(&history[start..i]);
+            start = i;
+        }
+    }
+    if start < history.len() {
+        turns.push(&history[start..]);
+    }
+    turns
+}
+
+/// The clean-room history of a cloud-eligible turn (Issue #38).
+#[derive(Clone)]
+pub struct ProjectedHistory {
+    /// Strictly alternating `User`, `Assistant`, ..., `Assistant`; empty or ending with an
+    /// `Assistant` message, so the turn's own Zone 3 `User` message follows it.
+    pub messages: Vec<ChatMessage>,
+    /// Every domain of the turns kept.
+    pub domains: BTreeSet<DomainTag>,
+    /// The combined trust of the turns kept.
+    pub trust: TrustTaint,
+    /// Whole turns left out because one of their messages may not leave the device.
+    pub omitted_turns: usize,
+}
+
+impl fmt::Debug for ProjectedHistory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectedHistory")
+            .field("messages_len", &self.messages.len())
+            .field("domains", &self.domains)
+            .field("trust", &self.trust)
+            .field("omitted_turns", &self.omitted_turns)
+            .finish()
+    }
+}
+
+/// Issue #38: the history a cloud-eligible turn may carry, under the live `policy`.
+///
+/// Keeps a stored turn only if *every* message of it passes [`message_may_leave`]; any other turn
+/// is left out whole (user message and reply alike), so not one byte of a pinned or `LocalOnly`
+/// turn is in the result. What is kept is then made strictly alternating: `System` messages are
+/// dropped, consecutive messages of the same role (a reply split by tool notes) are joined, a
+/// leading reply and a trailing unanswered user message are dropped.
+#[must_use]
+pub fn project_cloud_history(
+    history: &[ChatMessage],
+    policy: &PrivacyPolicy,
+    consent: Option<&CloudConsentGrant>,
+    thread_id: Uuid,
+    now: DateTime<Utc>,
+) -> ProjectedHistory {
+    let mut projected = ProjectedHistory {
+        messages: Vec::new(),
+        domains: BTreeSet::new(),
+        trust: TrustTaint::TrustedUser,
+        omitted_turns: 0,
+    };
+    for turn in history_turns(history) {
+        if !turn
+            .iter()
+            .all(|msg| message_may_leave(msg, policy, consent, thread_id, now))
+        {
+            projected.omitted_turns += 1;
+            continue;
+        }
+        for msg in turn {
+            projected.domains.extend(msg.domains.iter().copied());
+            projected.trust = projected.trust.combine(msg.trust);
+            if msg.role == ChatRole::System {
+                continue;
+            }
+            // `Tool` output is part of the reply it led to.
+            let role = if msg.role == ChatRole::User {
+                ChatRole::User
+            } else {
+                ChatRole::Assistant
+            };
+            match projected.messages.last_mut() {
+                None if role != ChatRole::User => {}
+                Some(last) if last.role == role => {
+                    last.content.push_str("\n\n");
+                    last.content.push_str(&msg.content);
+                    last.domains.extend(msg.domains.iter().copied());
+                    last.trust = last.trust.combine(msg.trust);
+                }
+                _ => {
+                    let mut kept = msg.clone();
+                    kept.role = role;
+                    kept.cards = Vec::new();
+                    projected.messages.push(kept);
+                }
+            }
+        }
+    }
+    if projected
+        .messages
+        .last()
+        .is_some_and(|last| last.role == ChatRole::User)
+    {
+        projected.messages.pop();
+    }
+    projected
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    fn msg(thread_id: Uuid, role: ChatRole, content: &str, domain: DomainTag, pinned: bool) -> ChatMessage {
+        ChatMessage {
+            id: Uuid::new_v4(),
+            thread_id,
+            role,
+            content: content.to_owned(),
+            domains: BTreeSet::from([domain]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: Utc::now(),
+            cards: Vec::new(),
+            pinned_local: pinned,
+        }
+    }
+
+    /// Issue #38: whole turns are kept or left out; what is kept strictly alternates.
+    #[test]
+    fn projection_keeps_whole_cleared_turns_and_alternates() {
+        let t = Uuid::new_v4();
+        let now = Utc::now();
+        let policy = PrivacyPolicy::default();
+        let history = vec![
+            msg(t, ChatRole::Assistant, "orphan greeting", DomainTag::Public, false),
+            msg(t, ChatRole::User, "u1", DomainTag::Public, false),
+            msg(t, ChatRole::Assistant, "a1", DomainTag::Public, false),
+            // A public question whose local reply was pinned: left out whole.
+            msg(t, ChatRole::User, "u2", DomainTag::Public, false),
+            msg(t, ChatRole::Assistant, "SECRET a2", DomainTag::Public, true),
+            // Health under the default policy: out.
+            msg(t, ChatRole::User, "SECRET u3", DomainTag::Health, false),
+            msg(t, ChatRole::Assistant, "SECRET a3", DomainTag::Health, false),
+            // An unanswered question, then a turn whose reply was split by a tool note.
+            msg(t, ChatRole::User, "u4", DomainTag::Public, false),
+            msg(t, ChatRole::User, "u5", DomainTag::Public, false),
+            msg(t, ChatRole::Assistant, "a5", DomainTag::Public, false),
+            msg(t, ChatRole::Tool, "note5", DomainTag::Public, false),
+            // Email asks first: out without a grant.
+            msg(t, ChatRole::User, "EMAIL u6", DomainTag::Email, false),
+            msg(t, ChatRole::Assistant, "EMAIL a6", DomainTag::Email, false),
+            // A trailing unanswered question.
+            msg(t, ChatRole::User, "u7", DomainTag::Public, false),
+        ];
+        let projected = project_cloud_history(&history, &policy, None, t, now);
+        let shape: Vec<(ChatRole, &str)> = projected
+            .messages
+            .iter()
+            .map(|m| (m.role, m.content.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (ChatRole::User, "u1"),
+                (ChatRole::Assistant, "a1"),
+                (ChatRole::User, "u4\n\nu5"),
+                (ChatRole::Assistant, "a5\n\nnote5"),
+            ]
+        );
+        assert_eq!(projected.omitted_turns, 3);
+        assert_eq!(projected.domains, BTreeSet::from([DomainTag::Public]));
+        assert!(!format!("{:?}", projected.messages.iter().map(|m| &m.content).collect::<Vec<_>>()).contains("SECRET"));
+
+        // A grant for this thread that covers `email` brings the email turn back; one for another
+        // thread, an expired one, or one that does not cover it does not.
+        let grant = CloudConsentGrant::new([DomainTag::Email], now, now + chrono::Duration::minutes(5));
+        let with = project_cloud_history(&history, &policy, Some(&grant.clone().for_thread(t)), t, now);
+        assert_eq!(with.omitted_turns, 2);
+        assert!(with.messages.iter().any(|m| m.content == "EMAIL a6"));
+        for other in [
+            grant.clone().for_thread(Uuid::new_v4()),
+            CloudConsentGrant::new([DomainTag::Email], now - chrono::Duration::minutes(10), now - chrono::Duration::minutes(5)),
+            CloudConsentGrant::new([DomainTag::Notes], now, now + chrono::Duration::minutes(5)),
+        ] {
+            let without = project_cloud_history(&history, &policy, Some(&other), t, now);
+            assert_eq!(without.omitted_turns, 3);
+        }
+        // `LocalOnly` and pinned stay out even with a grant naming them.
+        let all = CloudConsentGrant::new(DomainTag::ALL, now, now + chrono::Duration::minutes(5));
+        assert_eq!(project_cloud_history(&history, &policy, Some(&all), t, now).omitted_turns, 2);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1216,6 +1451,7 @@ mod tests {
             model_used: None,
             created_at: Utc::now(),
             cards: hostile_cards(),
+            pinned_local: false,
         };
         let prepared = build(&[], &[], TurnSurface::FullChat, &[earlier], "and now?");
         assert_eq!(prepared.messages[1].content, "You spent a little.");
@@ -1268,6 +1504,7 @@ mod tests {
             model_used: None,
             created_at: Utc::now(),
             cards,
+            pinned_local: false,
         };
         let history = [
             message(ChatRole::User, "what are my open tasks?", Vec::new()),

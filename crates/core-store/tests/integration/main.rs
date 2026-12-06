@@ -4,6 +4,7 @@
 
 mod chat_cards;
 mod hardening;
+mod pinned_messages;
 mod profile_store;
 mod sqlite_store_integration;
 mod thread_lifecycle;

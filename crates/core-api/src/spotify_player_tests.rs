@@ -324,6 +324,7 @@ async fn play_it_after_a_media_turn_stays_media_and_never_pulls_google_play_mail
             model_used: None,
             created_at: now,
             cards: Vec::new(),
+            pinned_local: false,
         })
         .await
         .expect("message");

@@ -822,8 +822,17 @@ export interface PullStatus {
 export interface TurnStart {
   backend: "local" | "cloud";
   model: string;
+  /** Older name of `pinned_local`. */
   locked_local: boolean;
-  /** Everything the turn touches: the message, the thread and the records retrieved for it. */
+  /**
+   * Issue #38: this turn ran locally with local-only data in front of the model, so it never
+   * leaves this machine. Says nothing about the next turn, which is routed on its own.
+   */
+  pinned_local?: boolean;
+  /** Issue #38: earlier turns of the chat its prompt left out because they stay on this machine. */
+  omitted_turns?: number;
+  /** Everything the turn put in front of the model: the message, the records retrieved for it,
+   * and the earlier turns it carried. */
   domains: Domain[];
   /** Saved memories and records the daemon added to this turn. */
   retrieved_count: number;

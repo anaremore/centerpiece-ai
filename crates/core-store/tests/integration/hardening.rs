@@ -452,6 +452,7 @@ async fn seed(store: &SqliteStore, at: DateTime<Utc>, word: &str) -> Seeded {
             model_used: None,
             created_at: at,
             cards: Vec::new(),
+            pinned_local: false,
         })
         .await
         .expect("message");
@@ -498,6 +499,7 @@ async fn forget_since_removes_everything_recent_in_one_go_and_leaves_no_index_gh
             model_used: None,
             created_at: now - Duration::minutes(1),
             cards: Vec::new(),
+            pinned_local: false,
         })
         .await
         .expect("message");

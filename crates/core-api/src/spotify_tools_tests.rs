@@ -313,3 +313,142 @@ async fn status_describes_a_playing_episode() {
     assert!(text.contains("Now playing \"Tides\", an episode of Ocean Pod"), "{text}");
     assert!(!text.contains("scdn") && !text.contains("https"), "{text}");
 }
+
+/// Issue #38: an OpenAI-compatible loopback model that answers `reply` and counts its requests.
+async fn mock_model(reply: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::{extract::State, http::header, response::IntoResponse, routing::post, Router};
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |State(hits): State<Arc<std::sync::atomic::AtomicUsize>>| async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let chunk = json!({ "choices": [{ "delta": { "content": reply } }] });
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                    .into_response()
+            }),
+        )
+        .with_state(Arc::clone(&hits));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, hits)
+}
+
+/// `audio` stays on the device; `media` may use the cloud (and Spotify).
+fn hybrid_policy() -> PrivacyPolicy {
+    let mut policy = media_policy(DomainPolicy::CloudAllowed);
+    policy.set_policy(DomainTag::Audio, DomainPolicy::LocalOnly);
+    policy.set_policy(DomainTag::SmartHome, DomainPolicy::LocalOnly);
+    policy
+}
+
+async fn hybrid_router(store: &Arc<SqliteStore>, with_cloud: bool) -> (core_router::ModelRouter, Arc<std::sync::atomic::AtomicUsize>) {
+    use core_router::{CloudProviderConfig, CloudProviderKind, LocalProviderConfig, ModelRouter, RouterConfig};
+    let (local, _) = mock_model("local answer").await;
+    let (cloud, cloud_hits) = mock_model("cloud answer").await;
+    let config = RouterConfig {
+        local: LocalProviderConfig { base_url: local, ..LocalProviderConfig::default() },
+        cloud: with_cloud.then(|| CloudProviderConfig::new(CloudProviderKind::OpenAiCompatible, &cloud, "cloud-model", "key")),
+        ..RouterConfig::default()
+    };
+    let router = ModelRouter::new(config, hybrid_policy(), Arc::clone(store) as _, Arc::clone(store) as _).expect("router");
+    (router, cloud_hits)
+}
+
+async fn hybrid_thread(store: &SqliteStore) -> uuid::Uuid {
+    use core_store::ThreadStore;
+    let id = uuid::Uuid::new_v4();
+    let now = Utc::now();
+    store
+        .create_thread(&core_types::ChatThread {
+            id,
+            title: "Quick".to_owned(),
+            taint_domains: std::collections::BTreeSet::new(),
+            trust: TrustTaint::TrustedUser,
+            locked_local: false,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .expect("thread");
+    id
+}
+
+async fn routed_turn(router: &core_router::ModelRouter, thread: uuid::Uuid, text: &str) -> core_router::RoutingDecision {
+    let domains = crate::chat::turn_domains(text, None);
+    let req = core_router::RouteRequest::new(thread, text, domains, TrustTaint::TrustedUser);
+    router
+        .route_stream(req)
+        .await
+        .expect("route")
+        .collect_and_persist()
+        .await
+        .expect("collect")
+        .decision
+}
+
+async fn invoke_for(rig: &Rig, decision: &core_router::RoutingDecision, tool: &str, args: Value) -> core_mcp::McpResult<McpInvokeOutcome> {
+    let policy = hybrid_policy();
+    let gate = GateContext { policy: &policy, consent: None, is_unattended: false };
+    rig.mcp.invoke(crate::chat::tainted_call(call(tool, args), decision), gate).await
+}
+
+/// Issue #38: one mixed turn ("summarize my voice memo and play jazz on spotify") keeps `audio`
+/// in its decision, runs pinned local, and neither Spotify tool may run: 0 Spotify requests.
+/// Fails if the turn's own `LocalOnly` domain is dropped from `decision.domains`.
+#[tokio::test]
+async fn a_mixed_audio_and_media_turn_can_reach_no_spotify_tool() {
+    let rig = rig().await;
+    let (router, cloud_hits) = hybrid_router(&rig.store, true).await;
+    let thread = hybrid_thread(&rig.store).await;
+    let text = "summarize my voice memo and play jazz on spotify";
+    let domains = crate::chat::turn_domains(text, None);
+    assert!(domains.contains(&DomainTag::Audio) && domains.contains(&DomainTag::Media), "{domains:?}");
+
+    let decision = routed_turn(&router, thread, text).await;
+    assert_eq!(decision.backend, core_router::SelectedBackend::Local);
+    assert!(decision.domains.contains(&DomainTag::Audio));
+    assert!(decision.locked_local);
+    for (tool, args) in [(PLAY, json!({ "query": "jazz" })), (STATUS, json!({}))] {
+        let outcome = invoke_for(&rig, &decision, tool, args).await;
+        assert!(
+            matches!(outcome, Err(core_mcp::McpError::CloudGate(core_types::CloudGateError::BlockedLocalOnly { .. }))),
+            "{tool}: {:?}",
+            outcome.map(|_| ())
+        );
+    }
+    assert!(rig.web.seen().is_empty(), "{:?}", rig.web.seen());
+    assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
+}
+
+/// Issue #38: a clean `media` turn right after a Hue (`smart_home`, `LocalOnly`) turn in the same
+/// Quick Chat thread may use Spotify, whether the cloud or the local model answers it: the Hue turn
+/// was left out of its prompt, so it is not part of the call's taint. Fails with the old
+/// thread-wide taint.
+#[tokio::test]
+async fn a_clean_media_turn_after_a_hue_turn_may_use_spotify() {
+    for with_cloud in [true, false] {
+        let rig = rig().await;
+        let (router, cloud_hits) = hybrid_router(&rig.store, with_cloud).await;
+        let thread = hybrid_thread(&rig.store).await;
+
+        let hue = routed_turn(&router, thread, "turn off the kitchen lights").await;
+        assert!(hue.domains.contains(&DomainTag::SmartHome), "{:?}", hue.domains);
+        assert!(hue.locked_local);
+
+        let media = routed_turn(&router, thread, "what's playing on spotify?").await;
+        assert_eq!(media.domains, std::collections::BTreeSet::from([DomainTag::Media]), "{with_cloud}");
+        assert!(!media.locked_local);
+        assert_eq!(media.omitted_turns, 1);
+        assert_eq!(cloud_hits.load(Ordering::SeqCst), usize::from(with_cloud));
+        match invoke_for(&rig, &media, STATUS, json!({})).await.expect("status") {
+            McpInvokeOutcome::Completed { output } => {
+                assert!(output.as_local_ref().text().contains("Now playing"), "{with_cloud}");
+            }
+            McpInvokeOutcome::ApprovalRequired { .. } => panic!("status should run at once"),
+        }
+        assert!(!rig.web.seen().is_empty());
+    }
+}

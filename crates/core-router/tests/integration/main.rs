@@ -5,6 +5,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod hybrid_routing;
 mod living_prompts;
 mod local_models;
 mod reasoning_effort;

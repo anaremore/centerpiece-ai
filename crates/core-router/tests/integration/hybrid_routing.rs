@@ -1,0 +1,482 @@
+//! Issue #38: per-turn hybrid local/cloud routing inside one thread.
+//!
+//! Every test drives the real `ModelRouter` and `SqliteStore` against loopback mock servers and
+//! reads what the cloud mock was really sent.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::header;
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use core_router::{
+    CloudProviderConfig, CloudProviderKind, CompletedTurn, LocalBackendKind, LocalProviderConfig,
+    ModelRouter, RetrievedContext, RouteRequest, RouteTarget, RouterConfig, RouterError,
+    SelectedBackend,
+};
+use core_store::{SqliteStore, StoreKey, ThreadStore, VaultCipher};
+use core_types::{
+    ChatThread, DomainPolicy, DomainTag, PrivacyPolicy, TrustTaint,
+};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+const KEY: [u8; 32] = [0x38; 32];
+const A1C: &str = "A1C_SECRET_64";
+const BAL: &str = "BAL_98765";
+
+/// An OpenAI-compatible mock that answers `reply` and keeps every request body.
+#[derive(Clone)]
+struct Mock {
+    reply: String,
+    hits: Arc<AtomicUsize>,
+    bodies: Arc<Mutex<Vec<Value>>>,
+    url: String,
+}
+
+impl Mock {
+    async fn spawn(reply: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let mock = Self {
+            reply: reply.to_owned(),
+            hits: Arc::default(),
+            bodies: Arc::default(),
+            url: format!("http://{}", listener.local_addr().expect("addr")),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(Self::complete))
+            .with_state(mock.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        mock
+    }
+
+    async fn complete(State(mock): State<Self>, Json(body): Json<Value>) -> impl IntoResponse {
+        mock.hits.fetch_add(1, Ordering::SeqCst);
+        mock.bodies.lock().expect("lock").push(body);
+        let chunk = json!({ "choices": [{ "delta": { "content": mock.reply } }] });
+        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        ([(header::CONTENT_TYPE, "text/event-stream")], sse)
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+
+    fn last(&self) -> Value {
+        self.bodies.lock().expect("lock").last().cloned().expect("a request")
+    }
+}
+
+struct Rig {
+    _dir: TempDir,
+    store: Arc<SqliteStore>,
+    router: ModelRouter,
+    local: Mock,
+    cloud: Mock,
+}
+
+fn config(local: &Mock, cloud: &Mock) -> RouterConfig {
+    RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: local.url.clone(),
+            model: "qwen3.5:9b".to_owned(),
+            ..Default::default()
+        },
+        cloud: Some(CloudProviderConfig::new(
+            CloudProviderKind::OpenAiCompatible,
+            &cloud.url,
+            "gpt-4.1",
+            "sk-test-key",
+        )),
+        request_timeout_secs: 30,
+    }
+}
+
+/// Health, Finance, Audio and Smart Home `LocalOnly`, Email asks first, the rest may go to the cloud.
+fn open_policy() -> PrivacyPolicy {
+    let mut policy = PrivacyPolicy::from_preset(core_types::PrivacyPreset::OpenDefault);
+    for domain in [DomainTag::Health, DomainTag::Finance, DomainTag::Audio, DomainTag::SmartHome] {
+        policy.set_policy(domain, DomainPolicy::LocalOnly);
+    }
+    for domain in [DomainTag::Public, DomainTag::Notes, DomainTag::Media] {
+        policy.set_policy(domain, DomainPolicy::CloudAllowed);
+    }
+    policy.set_policy(DomainTag::Email, DomainPolicy::AskBeforeCloud);
+    policy
+}
+
+async fn rig_at(dir: TempDir, local_reply: &str, policy: PrivacyPolicy) -> Rig {
+    let store =
+        Arc::new(SqliteStore::open(dir.path().join("hybrid.db"), StoreKey::from_bytes(KEY)).expect("store"));
+    let local = Mock::spawn(local_reply).await;
+    let cloud = Mock::spawn("cloud answer").await;
+    let router = ModelRouter::new(config(&local, &cloud), policy, store.clone(), store.clone())
+        .expect("router");
+    Rig { _dir: dir, store, router, local, cloud }
+}
+
+async fn rig(local_reply: &str) -> Rig {
+    rig_at(TempDir::new().expect("tempdir"), local_reply, open_policy()).await
+}
+
+async fn new_thread(store: &SqliteStore) -> Uuid {
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    store
+        .create_thread(&ChatThread {
+            id,
+            title: "Hybrid".to_owned(),
+            taint_domains: BTreeSet::new(),
+            trust: TrustTaint::TrustedUser,
+            locked_local: false,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .expect("thread");
+    id
+}
+
+fn request(thread: Uuid, text: &str, domains: &[DomainTag], target: RouteTarget) -> RouteRequest {
+    let mut req = RouteRequest::new(thread, text, domains.iter().copied(), TrustTaint::TrustedUser);
+    req.target = target;
+    req
+}
+
+async fn turn(rig: &Rig, req: RouteRequest) -> CompletedTurn {
+    rig.router
+        .route_stream(req)
+        .await
+        .expect("route")
+        .collect_and_persist()
+        .await
+        .expect("collect")
+}
+
+/// The roles of a request body's messages.
+fn roles(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| m["role"].as_str().expect("role").to_owned())
+        .collect()
+}
+
+/// Strictly `system, user, assistant, user, ..., user`.
+fn assert_alternating(body: &Value) {
+    let roles = roles(body);
+    assert_eq!(roles[0], "system", "{roles:?}");
+    assert_eq!(roles.last().map(String::as_str), Some("user"), "{roles:?}");
+    for (i, role) in roles[1..].iter().enumerate() {
+        let want = if i % 2 == 0 { "user" } else { "assistant" };
+        assert_eq!(role, want, "{roles:?}");
+    }
+}
+
+/// Clean-room cloud projection: Public → Health (LocalOnly) → Finance (LocalOnly) → Public/Auto.
+/// The last turn goes to the cloud with turn 1 and not one byte of turns 2 or 3, user message
+/// or local reply alike. Fails if the cloud prompt carries the raw history, or if the thread
+/// is latched local after turn 2.
+#[tokio::test]
+async fn cloud_turns_carry_only_cloud_cleared_history() {
+    let rig = rig(&format!("Noted {A1C} and {BAL}.")).await;
+    let thread = new_thread(&rig.store).await;
+
+    let t1 = turn(&rig, request(thread, "What is the capital of France?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(t1.decision.backend, SelectedBackend::Cloud);
+
+    let t2 = turn(&rig, request(thread, &format!("My A1C is {A1C}"), &[DomainTag::Health], RouteTarget::Auto)).await;
+    assert_eq!(t2.decision.backend, SelectedBackend::Local);
+    assert!(t2.decision.locked_local);
+
+    let mut t3 = request(thread, "How much is in checking?", &[DomainTag::Public], RouteTarget::Auto);
+    t3.retrieved_memories.push(RetrievedContext {
+        content: format!("Checking balance {BAL}"),
+        domain: DomainTag::Finance,
+        trust: TrustTaint::TrustedUser,
+        source_ref: Some("ledger:1".to_owned()),
+    });
+    let t3 = turn(&rig, t3).await;
+    assert_eq!(t3.decision.backend, SelectedBackend::Local);
+    assert!(t3.decision.locked_local);
+    assert_eq!(rig.cloud.hits(), 1);
+
+    let t4 = turn(&rig, request(thread, "Who painted the Mona Lisa?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(t4.decision.backend, SelectedBackend::Cloud);
+    assert_eq!(t4.decision.omitted_turns, 2);
+    assert!(!t4.decision.locked_local);
+    assert_eq!(t4.decision.domains, BTreeSet::from([DomainTag::Public]));
+    assert_eq!(rig.cloud.hits(), 2);
+
+    let body = rig.cloud.last();
+    let sent = body.to_string();
+    assert!(sent.contains("What is the capital of France?"), "{sent}");
+    assert!(sent.contains("Who painted the Mona Lisa?"), "{sent}");
+    for secret in [A1C, BAL, "My A1C is", "How much is in checking?", "Noted"] {
+        assert!(!sent.contains(secret), "{secret} reached the cloud: {sent}");
+    }
+    assert_alternating(&body);
+    assert_eq!(roles(&body), ["system", "user", "assistant", "user"]);
+
+    // Each message is stored with its own turn's domains, not the thread's union.
+    let stored = rig.store.list_messages(thread, None).await.expect("messages");
+    assert_eq!(stored.len(), 8);
+    assert_eq!(stored[6].domains, BTreeSet::from([DomainTag::Public]));
+    assert_eq!(stored[2].domains, BTreeSet::from([DomainTag::Health]));
+    let pins: Vec<bool> = stored.iter().map(|m| m.pinned_local).collect();
+    assert_eq!(pins, [false, false, true, true, true, true, false, false]);
+    let thread_row = rig.store.get_thread(thread).await.expect("get").expect("thread");
+    assert!(!thread_row.locked_local);
+}
+
+/// Transitive laundering: a local model that saw turn 1 (`health`) echoes it into turn 2 ("What
+/// is 2+2?", `ForceLocal`). Turn 2 is pinned, so turn 3 ("What is 3+3?", `Auto`) goes to the
+/// cloud without it. Fails if turn 2 is stored unpinned.
+#[tokio::test]
+async fn a_local_model_cannot_launder_private_data_into_a_later_cloud_turn() {
+    let rig = rig(&format!("Your earlier value {A1C}; 2+2 is 4")).await;
+    let thread = new_thread(&rig.store).await;
+
+    turn(&rig, request(thread, &format!("My A1C is {A1C}"), &[DomainTag::Health], RouteTarget::Auto)).await;
+    let t2 = turn(&rig, request(thread, "What is 2+2?", &[DomainTag::Public], RouteTarget::ForceLocal)).await;
+    assert_eq!(t2.decision.backend, SelectedBackend::Local);
+    assert!(t2.decision.locked_local, "turn 2 saw turn 1");
+    assert!(t2.content.contains(A1C));
+    let stored = rig.store.list_messages(thread, None).await.expect("messages");
+    assert!(stored[2].pinned_local && stored[3].pinned_local, "turn 2 must be pinned");
+
+    let t3 = turn(&rig, request(thread, "What is 3+3?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(t3.decision.backend, SelectedBackend::Cloud);
+    assert_eq!(t3.decision.omitted_turns, 2);
+    let sent = rig.cloud.last().to_string();
+    assert!(!sent.contains(A1C), "{sent}");
+    assert!(!sent.contains("2+2"), "{sent}");
+    assert_eq!(rig.cloud.hits(), 1);
+
+    // A ForceLocal turn on a clean thread is not pinned, and its pair may go to the cloud later.
+    let clean = new_thread(&rig.store).await;
+    let local = turn(&rig, request(clean, "What is 5+5?", &[DomainTag::Public], RouteTarget::ForceLocal)).await;
+    assert!(!local.decision.locked_local);
+}
+
+/// Back-reference guard: after a local-only turn (Layer A domains, Layer B records, or Keep
+/// Local), a follow-up that leans on it stays local, even with an explicit `public` and
+/// `force_cloud`. Zero cloud requests in all. Fails without `back_reference` in `route_stream`.
+#[tokio::test]
+async fn follow_ups_about_a_local_only_turn_fail_closed() {
+    let rig = rig("local answer").await;
+    let follow_ups = [
+        "why so high?",
+        "Can you summarize that in three short bullet points?",
+        "Draft an email about that",
+        "Summarize our conversation so far",
+    ];
+
+    // The three ways a turn becomes local-only.
+    let layer_a = |thread| request(thread, "My A1C is 6.4", &[DomainTag::Health], RouteTarget::Auto);
+    let layer_b = |thread| {
+        let mut req = request(thread, "lipid panel results?", &[DomainTag::Public], RouteTarget::Auto);
+        req.retrieved_memories.push(RetrievedContext {
+            content: "LDL 190".to_owned(),
+            domain: DomainTag::Health,
+            trust: TrustTaint::TrustedUser,
+            source_ref: Some("memory:1".to_owned()),
+        });
+        req
+    };
+    // Keep Local on an `ask_before_cloud` turn.
+    let keep_local = |thread| request(thread, "I had a fight with my boss today", &[DomainTag::Email], RouteTarget::ForceLocal);
+    let firsts: [&dyn Fn(Uuid) -> RouteRequest; 3] = [&layer_a, &layer_b, &keep_local];
+
+    for first in firsts {
+        for follow_up in follow_ups {
+            let thread = new_thread(&rig.store).await;
+            let t1 = turn(&rig, first(thread)).await;
+            assert!(t1.decision.pinned_local, "{follow_up}");
+
+            let auto = turn(&rig, request(thread, follow_up, &[DomainTag::Public], RouteTarget::Auto)).await;
+            assert_eq!(auto.decision.backend, SelectedBackend::Local, "{follow_up}");
+            assert!(auto.decision.locked_local, "{follow_up}");
+
+            let forced = rig
+                .router
+                .route_stream(request(thread, follow_up, &[DomainTag::Public], RouteTarget::ForceCloud))
+                .await;
+            assert!(
+                matches!(forced, Err(RouterError::PrivacyBlocked { ref reason, .. }) if reason == "back_reference_to_local_turn"),
+                "{follow_up}: {:?}",
+                forced.err()
+            );
+        }
+    }
+    assert_eq!(rig.cloud.hits(), 0);
+}
+
+/// Mid-thread policy changes are applied live, per stored turn. Loosening `health` lets a new
+/// health turn use the cloud while the pinned one stays out; tightening `notes` drops an earlier
+/// cloud turn from the next cloud prompt.
+#[tokio::test]
+async fn policy_changes_mid_thread_apply_to_every_stored_turn() {
+    let rig = rig("local answer").await;
+
+    // Loosening.
+    let thread = new_thread(&rig.store).await;
+    turn(&rig, request(thread, &format!("My A1C is {A1C}"), &[DomainTag::Health], RouteTarget::Auto)).await;
+    rig.router.set_domain_policy(DomainTag::Health, DomainPolicy::CloudAllowed).await;
+    let t2 = turn(&rig, request(thread, "Is fasting glucose of 99 normal for adults?", &[DomainTag::Health], RouteTarget::Auto)).await;
+    assert_eq!(t2.decision.backend, SelectedBackend::Cloud);
+    assert_eq!(t2.decision.omitted_turns, 1);
+    let sent = rig.cloud.last().to_string();
+    assert!(sent.contains("fasting glucose"), "{sent}");
+    assert!(!sent.contains(A1C) && !sent.contains("local answer"), "{sent}");
+    rig.router.set_domain_policy(DomainTag::Health, DomainPolicy::LocalOnly).await;
+
+    // Tightening.
+    let thread = new_thread(&rig.store).await;
+    let t1 = turn(&rig, request(thread, "NOTE_SECRET_11 is my shopping list", &[DomainTag::Notes], RouteTarget::Auto)).await;
+    assert_eq!(t1.decision.backend, SelectedBackend::Cloud);
+    let t2 = turn(&rig, request(thread, "What is the boiling point of water?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(t2.decision.backend, SelectedBackend::Cloud);
+    assert!(rig.cloud.last().to_string().contains("NOTE_SECRET_11"), "still allowed");
+    rig.router.set_domain_policy(DomainTag::Notes, DomainPolicy::LocalOnly).await;
+    let t3 = turn(&rig, request(thread, "What is the melting point of iron?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(t3.decision.backend, SelectedBackend::Cloud);
+    // Turn 1 is out, and turn 2 too: its reply carries the `notes` taint of what it saw.
+    assert_eq!(t3.decision.omitted_turns, 2);
+    let body = rig.cloud.last();
+    assert!(!body.to_string().contains("NOTE_SECRET_11"), "{body}");
+    assert_alternating(&body);
+    assert_eq!(rig.cloud.hits(), 4);
+}
+
+/// The two contexts of a cloud-eligible turn answered locally (no cloud for tools, or no cloud at
+/// all): the clean room, unpinned, with the decision's domains limited to what it carried.
+#[tokio::test]
+async fn cloud_eligible_turns_answered_locally_keep_the_clean_room() {
+    let dir = TempDir::new().expect("tempdir");
+    let store =
+        Arc::new(SqliteStore::open(dir.path().join("local.db"), StoreKey::from_bytes(KEY)).expect("store"));
+    let local = Mock::spawn("local answer").await;
+    let mut cfg = config(&local, &local);
+    cfg.cloud = None;
+    let router = ModelRouter::new(cfg, open_policy(), store.clone(), store.clone()).expect("router");
+    let thread = new_thread(&store).await;
+
+    let hue = request(thread, "turn off the HUE_SECRET lights", &[DomainTag::SmartHome], RouteTarget::Auto);
+    let hue = router.route_stream(hue).await.expect("route").collect_and_persist().await.expect("hue");
+    assert!(hue.decision.locked_local);
+
+    let media = request(thread, "what's playing on spotify?", &[DomainTag::Media], RouteTarget::Auto);
+    let media = router.route_stream(media).await.expect("route").collect_and_persist().await.expect("media");
+    assert_eq!(media.decision.backend, SelectedBackend::Local);
+    assert!(!media.decision.locked_local);
+    assert_eq!(media.decision.domains, BTreeSet::from([DomainTag::Media]));
+    assert_eq!(media.decision.omitted_turns, 1);
+    let sent = local.last().to_string();
+    assert!(!sent.contains("HUE_SECRET"), "{sent}");
+}
+
+/// Builds a version-9 database: the full schema without `MIGRATION_V10`, a thread that the old
+/// latch locked with `aad_version = 0` rows, and an unlocked one.
+fn write_version_9_database(path: &Path) -> (Uuid, Uuid) {
+    drop(SqliteStore::open(path, StoreKey::from_bytes(KEY)).expect("create"));
+    let conn = rusqlite::Connection::open(path).expect("open raw");
+    conn.execute_batch(
+        "ALTER TABLE chat_messages DROP COLUMN aad_version;
+         ALTER TABLE chat_messages DROP COLUMN pinned_local;
+         DELETE FROM schema_migrations WHERE version = 10;",
+    )
+    .expect("back to v9");
+    let cipher = VaultCipher::new(StoreKey::from_bytes(KEY));
+    let now = Utc::now();
+    let ts = |offset: i64| (now + Duration::seconds(offset)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let mut threads = Vec::new();
+    for (locked, domains, user, reply) in [
+        (1, r#"["health"]"#, format!("My A1C is {A1C}"), format!("Noted {A1C}")),
+        (0, r#"["public"]"#, "What is the capital of Peru?".to_owned(), "Lima.".to_owned()),
+    ] {
+        let thread = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO chat_threads (id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'trusted_user', ?4, ?5, ?5)",
+            rusqlite::params![
+                thread,
+                cipher.encrypt_str(&format!("chat_threads:title:{thread}"), "Old chat").expect("title"),
+                domains,
+                locked,
+                ts(0)
+            ],
+        )
+        .expect("thread");
+        for (n, (role, content)) in [("user", &user), ("assistant", &reply)].into_iter().enumerate() {
+            let id = Uuid::new_v4().to_string();
+            let aad = format!("chat_messages:content:{id}:{thread}:trusted_user");
+            conn.execute(
+                "INSERT INTO chat_messages (id, thread_id, role, content_enc, domains_json, trust, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'trusted_user', ?6)",
+                rusqlite::params![
+                    id,
+                    thread,
+                    role,
+                    cipher.encrypt_str(&aad, content).expect("content"),
+                    domains,
+                    ts(n as i64 + 1)
+                ],
+            )
+            .expect("message");
+        }
+        threads.push(Uuid::parse_str(&thread).expect("uuid"));
+    }
+    (threads[0], threads[1])
+}
+
+/// `MIGRATION_V10`: the messages of a thread the old latch locked are pinned and still decrypt
+/// (`aad_version = 0`); the latch is released, so a new turn of that thread uses the cloud while
+/// the old messages stay out of it. Fails without the backfill.
+#[tokio::test]
+async fn version_9_locked_threads_are_pinned_and_released_on_upgrade() {
+    let dir = TempDir::new().expect("tempdir");
+    let (locked, unlocked) = write_version_9_database(&dir.path().join("hybrid.db"));
+    let rig = rig_at(dir, "local answer", open_policy()).await;
+
+    let old = rig.store.list_messages(locked, None).await.expect("old rows decrypt");
+    assert_eq!(old.len(), 2);
+    assert!(old.iter().all(|m| m.pinned_local), "{old:?}");
+    assert_eq!(old[0].content, format!("My A1C is {A1C}"));
+    let clean = rig.store.list_messages(unlocked, None).await.expect("clean rows");
+    assert!(clean.iter().all(|m| !m.pinned_local));
+    let raw = rusqlite::Connection::open(rig._dir.path().join("hybrid.db")).expect("raw");
+    let versions: Vec<i64> = raw
+        .prepare("SELECT DISTINCT aad_version FROM chat_messages")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(versions, [0]);
+    assert!(!rig.store.get_thread(locked).await.expect("get").expect("thread").locked_local);
+
+    let next = turn(&rig, request(locked, "What is the tallest mountain?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(next.decision.backend, SelectedBackend::Cloud);
+    assert_eq!(next.decision.omitted_turns, 1);
+    let sent = rig.cloud.last().to_string();
+    assert!(!sent.contains(A1C), "{sent}");
+    // The unlocked thread's old turn is carried as before.
+    turn(&rig, request(unlocked, "And of Chile?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert!(rig.cloud.last().to_string().contains("capital of Peru"));
+    let new_rows: i64 = raw
+        .query_row("SELECT count(*) FROM chat_messages WHERE aad_version = 1", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(new_rows, 4);
+    assert_eq!(rig.local.hits(), 0);
+}

@@ -7,7 +7,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use core_store::{AuditStore, GoalFilter, ProfileStore, ThreadStore};
 use core_types::{
-    AuditEvent, ChatMessage, ChatRole, CloudConsentGrant, CloudGateError, DomainPolicy, DomainTag,
+    back_reference, AuditEvent, BackReference, ChatMessage, ChatRole, CloudConsentGrant,
+    CloudGateError, DomainPolicy, DomainTag,
     EffectiveEffort, EffortReason, EffortSupport, HydratedCard, OsTopology, PrivacyPolicy, PrivacyPreset,
     ReasoningEffort, RedactionKind, TaintedContext, TrustTaint, TurnSurface, SLUG,
 };
@@ -32,8 +33,9 @@ use crate::local_models::{
     EffortCapabilities, LocalModelInfo,
 };
 use crate::prompt::{
-    build_three_zone_prompt, compile_zone1, render_active_goals, select_goals_for_turn,
-    ActiveGoal, BuildPromptParams, RetrievedContext,
+    build_three_zone_prompt, compile_zone1, history_turns, message_is_local_only,
+    message_may_leave, project_cloud_history, render_active_goals, select_goals_for_turn,
+    ActiveGoal, BuildPromptParams, ProjectedHistory, RetrievedContext,
 };
 use crate::providers::{
     dispatch_local, BackendSwitch, ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics,
@@ -69,9 +71,19 @@ pub struct RoutingDecision {
     pub thread_id: Uuid,
     pub backend: SelectedBackend,
     pub model: String,
+    /// The domains of everything this turn put in front of the model: its own input, retrieved
+    /// records and cards, and the stored history it carried (Issue #38: only the turns kept by
+    /// the clean-room projection on a cloud-eligible turn, all of them on a local-only one).
     pub domains: BTreeSet<DomainTag>,
     pub trust: TrustTaint,
+    /// Issue #38: the model of this turn had `LocalOnly` or pinned data in front of it, so nothing
+    /// it proposes (a tool call) may leave the device. Implies `pinned_local`.
     pub locked_local: bool,
+    /// Issue #38: this turn's stored messages never leave the device, whatever the policy says
+    /// later (`ChatMessage::pinned_local`).
+    pub pinned_local: bool,
+    /// Issue #38: stored turns left out of this turn's prompt by the clean-room projection.
+    pub omitted_turns: usize,
     pub audit_event_id: Uuid,
     /// The reasoning effort the turn runs at (Issue #12e), and why. Metadata only.
     pub effort: EffectiveEffort,
@@ -231,6 +243,74 @@ struct TurnProfile {
     effort: ResolvedEffort,
 }
 
+/// A turn's own taint (Issue #38): its input, retrieved records and cards, and the domains of a
+/// local-only turn it refers back to. What its user message is stored with.
+struct TurnTaint {
+    domains: BTreeSet<DomainTag>,
+    trust: TrustTaint,
+}
+
+/// What one run of a turn puts in front of a model (Issue #38), and so what its reply carries.
+#[derive(Clone)]
+struct TurnContext {
+    /// Zone 2.
+    history: Vec<ChatMessage>,
+    /// The turn's own domains and every domain of `history`.
+    domains: BTreeSet<DomainTag>,
+    trust: TrustTaint,
+    /// The turn's messages never leave the device (`ChatMessage::pinned_local`).
+    pinned: bool,
+    /// The model sees `LocalOnly` or pinned data (`RoutingDecision::locked_local`). Implies
+    /// `pinned`.
+    sees_local_only: bool,
+    /// Stored turns left out of `history`.
+    omitted_turns: usize,
+}
+
+impl TurnContext {
+    /// The whole thread, for a turn that stays local.
+    fn full(
+        history: &[ChatMessage],
+        turn_domains: &BTreeSet<DomainTag>,
+        turn_trust: TrustTaint,
+        pinned: bool,
+        sees_local_only: bool,
+    ) -> Self {
+        let mut domains = turn_domains.clone();
+        let mut trust = turn_trust;
+        for msg in history {
+            domains.extend(msg.domains.iter().copied());
+            trust = trust.combine(msg.trust);
+        }
+        Self {
+            history: history.to_vec(),
+            domains,
+            trust,
+            pinned: pinned || sees_local_only,
+            sees_local_only,
+            omitted_turns: 0,
+        }
+    }
+
+    /// The clean room of a cloud-eligible turn: only stored turns that may leave the device.
+    fn clean(
+        projected: ProjectedHistory,
+        turn_domains: &BTreeSet<DomainTag>,
+        turn_trust: TrustTaint,
+    ) -> Self {
+        let mut domains = turn_domains.clone();
+        domains.extend(projected.domains.iter().copied());
+        Self {
+            history: projected.messages,
+            domains,
+            trust: turn_trust.combine(projected.trust),
+            pinned: false,
+            sees_local_only: false,
+            omitted_turns: projected.omitted_turns,
+        }
+    }
+}
+
 /// Read-only view of what the router would put into prompts now (`GET /profile/prompt-preview`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PromptPreview {
@@ -318,6 +398,31 @@ pub struct RoutedStream {
 const LOCAL_SWITCH_KIND: &str = "local";
 
 impl RoutedStream {
+    fn new(
+        decision: RoutingDecision,
+        stream: ProviderStream,
+        router: &ModelRouter,
+        now: DateTime<Utc>,
+        local_fallback: Option<LocalFallback>,
+        cards: Vec<HydratedCard>,
+    ) -> Self {
+        Self {
+            decision,
+            stream,
+            threads: Arc::clone(&router.threads),
+            audit: Arc::clone(&router.audit),
+            now,
+            accumulated_text: String::new(),
+            accumulated_tool_calls: Vec::new(),
+            usage: UsageMetrics::default(),
+            persisted_message_id: None,
+            switches: Vec::new(),
+            shown: false,
+            local_fallback,
+            cards,
+        }
+    }
+
     /// Audits a failover to another backend and makes the decision (and so the stored
     /// `model_used`) name the backend that really received the prompt. Metadata only.
     async fn record_switch(&mut self, switch: BackendSwitch) -> RouterResult<()> {
@@ -360,8 +465,9 @@ impl RoutedStream {
         Ok(())
     }
 
-    /// Every cloud profile is exhausted and nothing was shown: answer with the local model. The
-    /// thread is not locked local, so the next turn can go back to the cloud.
+    /// Every cloud profile is exhausted and nothing was shown: answer with the local model, from
+    /// the same clean-room context the cloud would have had, so the turn stays unpinned and the
+    /// next turn can go back to the cloud.
     async fn fall_back_local(&mut self, fallback: LocalFallback) -> RouterResult<()> {
         let (stream, model) = fallback.start().await?;
         self.stream = stream;
@@ -489,11 +595,13 @@ impl RoutedStream {
             thread_id: self.decision.thread_id,
             role: ChatRole::Assistant,
             content,
+            // Issue #38: the reply carries the taint of what its model saw, and its pin.
             domains: self.decision.domains.clone(),
             trust: self.decision.trust,
             model_used: Some(self.decision.model.clone()),
             created_at: self.now,
             cards: self.cards.clone(),
+            pinned_local: self.decision.pinned_local,
         };
         self.threads.append_message(&msg).await?;
         self.persisted_message_id = Some(assistant_message_id);
@@ -1003,7 +1111,13 @@ impl ModelRouter {
     /// Evaluates privacy policy, server-authoritative thread state, and guardrails, then
     /// dispatches to either the verified local backend or a `CloudCleared` cloud backend.
     ///
-    /// Serializes concurrent calls on the same `thread_id` across the thread-taint load,
+    /// Issue #38: decided per turn, not per thread. A turn's own taint is its input, retrieved
+    /// records and cards. A cloud-eligible turn carries only the stored turns that may leave the
+    /// device under the live policy (`project_cloud_history`); a turn that must stay local
+    /// (`LocalOnly` data, a back-reference to a local-only turn, `ForceLocal`, an explicitly
+    /// locked thread) carries the whole thread and, if any of it was local-only, is pinned local.
+    ///
+    /// Serializes concurrent calls on the same `thread_id` across the history load,
     /// policy decision, and `append_message` / `update_thread_taint` critical section.
     pub async fn route_stream(&self, req: RouteRequest) -> RouterResult<RoutedStream> {
         let request_id = Uuid::new_v4();
@@ -1017,44 +1131,102 @@ impl ModelRouter {
             .get_thread(req.thread_id)
             .await?
             .ok_or(RouterError::ThreadNotFound(req.thread_id))?;
-        let history = self.threads.list_messages(req.thread_id, None).await?;
+        let mut history = self.threads.list_messages(req.thread_id, None).await?;
 
-        // `RouteRequest::new` promises that a request without input domains stays local. Checked
-        // before the thread's own taint is merged in, which would make the set look classified.
+        // `RouteRequest::new` promises that a request without input domains stays local.
         let unclassified_input = req.input_domains.is_empty();
 
-        // 2. Compute monotonic merged taint across input, thread, history, and retrieved memories.
-        let mut merged_domains = req.input_domains.clone();
-        merged_domains.extend(thread.taint_domains.iter().copied());
-        let mut merged_trust = req.input_trust.combine(thread.trust);
-
-        for msg in &history {
-            merged_domains.extend(msg.domains.iter().copied());
-            merged_trust = merged_trust.combine(msg.trust);
-        }
+        // 2. The turn's own taint: its input, retrieved records and cards. Never the thread's.
+        let mut turn_domains = req.input_domains.clone();
+        let mut turn_trust = req.input_trust;
         for mem in &req.retrieved_memories {
-            merged_domains.insert(mem.domain);
-            merged_trust = merged_trust.combine(mem.trust);
+            turn_domains.insert(mem.domain);
+            turn_trust = turn_trust.combine(mem.trust);
         }
         // Issue #17a: a card counts like a retrieved record, also an empty one (a `finance` card
-        // that only says "not connected" still makes the turn a finance turn). Merged here, before
-        // `force_local_locked` and the `CloudCleared` gate below.
-        // Both the declared domain and the domain of the card's kind count, so a card whose
-        // `domain` was mislabelled (`public` on a finance body) can never escape `LocalOnly`.
+        // that only says "not connected" still makes the turn a finance turn). Both the declared
+        // domain and the domain of the card's kind count, so a card whose `domain` was
+        // mislabelled (`public` on a finance body) can never escape `LocalOnly`.
         for card in &req.verified_cards {
-            merged_domains.insert(card.domain);
-            merged_domains.insert(card.card.domain());
-            merged_trust = merged_trust.combine(card.trust);
+            turn_domains.insert(card.domain);
+            turn_domains.insert(card.card.domain());
+            turn_trust = turn_trust.combine(card.trust);
         }
 
         // A follow-up's user message is already stored, and the prompt adds it again. Strict chat
-        // templates refuse two user messages in a row. Its taint was counted above.
-        let mut history = history;
+        // templates refuse two user messages in a row.
         if req.continues_turn && history.last().is_some_and(|m| m.role == ChatRole::User) {
             history.pop();
         }
 
         let policy = self.policy.read().await.clone();
+
+        // 3. Back-references (Issue #38): "why so high?", "summarize that", "our conversation so
+        // far". A turn that leans on stored turns which must stay on the device stays local with
+        // them, whatever domains or target it was sent with. One that leans on `AskBeforeCloud`
+        // turns takes on their domains, so the consent question covers them.
+        let turns = history_turns(&history);
+        let referenced: &[ChatMessage] = match back_reference(&req.user_message) {
+            BackReference::None => &[],
+            BackReference::PreviousTurn => turns.last().copied().unwrap_or(&[]),
+            BackReference::WholeThread => &history,
+        };
+        let leans_on_local_only = referenced
+            .iter()
+            .any(|msg| message_is_local_only(msg, &policy));
+        if !leans_on_local_only {
+            for msg in referenced {
+                if !message_may_leave(msg, &policy, None, req.thread_id, now) {
+                    turn_domains.extend(msg.domains.iter().copied());
+                    turn_trust = turn_trust.combine(msg.trust);
+                }
+            }
+        }
+
+        // `locked_local` on the thread is now only an explicit lock (a thread created locked);
+        // the router never sets it.
+        let force_local = thread.locked_local
+            || unclassified_input
+            || turn_domains.is_empty()
+            || leans_on_local_only
+            || policy.contains_local_only(&turn_domains);
+        let local_reason = if leans_on_local_only {
+            "back_reference_to_local_turn"
+        } else {
+            "local_only_policy_or_thread_lock"
+        };
+
+        // 4. The two contexts a turn can run with.
+        // The whole thread, for a turn that stays local: pinned if any of it may not leave.
+        let full = TurnContext::full(
+            &history,
+            &turn_domains,
+            turn_trust,
+            history
+                .iter()
+                .any(|msg| !message_may_leave(msg, &policy, None, req.thread_id, now)),
+            force_local
+                || history
+                    .iter()
+                    .any(|msg| message_is_local_only(msg, &policy)),
+        );
+        // The clean room, for a cloud-eligible turn (whichever backend answers it).
+        let clean = TurnContext::clean(
+            project_cloud_history(
+                &history,
+                &policy,
+                req.consent_grant.as_ref(),
+                req.thread_id,
+                now,
+            ),
+            &turn_domains,
+            turn_trust,
+        );
+        let turn = TurnTaint {
+            domains: turn_domains,
+            trust: turn_trust,
+        };
+
         let (zone1, goals) = self.turn_profile(&policy).await;
         // Decided once, before routing, so a failover or a local fallback keeps the same level.
         // Only a `TrustedUser` message is read for cues; retrieved context is only counted.
@@ -1072,25 +1244,36 @@ impl ModelRouter {
             goals,
             effort,
         };
-        let force_local_locked = thread.locked_local
-            || unclassified_input
-            || merged_domains.is_empty()
-            || policy.contains_local_only(&merged_domains);
+        // A cloud-eligible turn that the local model answers keeps the clean room.
+        let local_context = |reason: &'static str| -> (TurnContext, &'static str) {
+            if force_local {
+                (full.clone(), local_reason)
+            } else {
+                (clean.clone(), reason)
+            }
+        };
 
-        // 3. Evaluate route target & privacy gate while holding `thread_guard`.
+        // 5. Evaluate route target & privacy gate while holding `thread_guard`.
         match req.target {
             RouteTarget::ForceLocal => {
+                let reason = if force_local { local_reason } else { "caller_forced_local" };
+                // "Keep Local" on data that may not simply leave (`AskBeforeCloud`): the user
+                // chose the device for it, so its messages stay there (Issue #38). Its own tool
+                // calls still go through the gate (and approval) like before.
+                let mut full = full;
+                full.pinned |= turn
+                    .domains
+                    .iter()
+                    .any(|d| policy.policy_for(*d) != DomainPolicy::CloudAllowed);
                 self.execute_local(
                     request_id,
                     &req,
-                    &history,
                     &profile,
-                    merged_domains,
-                    merged_trust,
-                    force_local_locked,
+                    &turn,
+                    full,
                     now,
                     "routed_local",
-                    "caller_forced_local",
+                    reason,
                     thread_guard,
                 )
                 .await
@@ -1102,8 +1285,8 @@ impl ModelRouter {
                         self.record_audit(
                             request_id,
                             req.thread_id,
-                            &merged_domains,
-                            merged_trust,
+                            &turn.domains,
+                            turn.trust,
                             "privacy_blocked",
                             json!({
                                 "request_id": request_id,
@@ -1115,18 +1298,17 @@ impl ModelRouter {
                         .await?;
                         return Err(RouterError::CloudNotConfigured);
                     }
+                    let (context, reason) = local_context("no_cloud_provider_configured");
                     return self
                         .execute_local(
                             request_id,
                             &req,
-                            &history,
                             &profile,
-                            merged_domains,
-                            merged_trust,
-                            force_local_locked,
+                            &turn,
+                            context,
                             now,
                             "routed_local",
-                            "no_cloud_provider_configured",
+                            reason,
                             thread_guard,
                         )
                         .await;
@@ -1140,18 +1322,17 @@ impl ModelRouter {
                     && !req.tools.is_empty()
                     && !cloud_info.supports_tools
                 {
+                    let (context, reason) = local_context("cloud_backend_cannot_use_tools");
                     return self
                         .execute_local(
                             request_id,
                             &req,
-                            &history,
                             &profile,
-                            merged_domains,
-                            merged_trust,
-                            force_local_locked,
+                            &turn,
+                            context,
                             now,
                             "routed_local",
-                            "cloud_backend_cannot_use_tools",
+                            reason,
                             thread_guard,
                         )
                         .await;
@@ -1169,11 +1350,13 @@ impl ModelRouter {
                     &[]
                 };
 
-                // Build cloud PreparedRequest and wrap in TaintedContext BEFORE evaluation.
+                // Build the cloud PreparedRequest from the clean room ONLY, and wrap it in a
+                // TaintedContext carrying the turn's taint and every kept turn's, BEFORE
+                // evaluation. Not one stored message that may not leave is in it.
                 let cloud_prepared = build_three_zone_prompt(BuildPromptParams {
                     model: cloud_info.model.clone(),
                     system_prompt: Some(&profile.system_prompt),
-                    history: &history,
+                    history: &clean.history,
                     retrieved_memories: &req.retrieved_memories,
                     user_message: &req.user_message,
                     tools: cloud_tools,
@@ -1184,13 +1367,13 @@ impl ModelRouter {
                     priority: req.priority,
                     now,
                     active_goals: &profile.goals,
-                    effective_domains: &merged_domains,
+                    effective_domains: &clean.domains,
                     verified_cards: &req.verified_cards,
                     surface: req.surface,
                 });
                 let mut cloud_prepared = cloud_prepared;
                 cloud_prepared.effort = Some(profile.effort.effort);
-                let goal_count = select_goals_for_turn(&profile.goals, &merged_domains).len();
+                let goal_count = select_goals_for_turn(&profile.goals, &clean.domains).len();
 
                 let est_input_tokens = cloud_prepared.estimated_input_tokens();
                 let est_cost_usd = estimate_cost_usd(
@@ -1201,9 +1384,9 @@ impl ModelRouter {
                 );
 
                 let mut tainted =
-                    TaintedContext::new_multi(cloud_prepared, merged_domains.clone(), merged_trust)
+                    TaintedContext::new_multi(cloud_prepared, clean.domains.clone(), clean.trust)
                         .with_thread_id(req.thread_id);
-                if force_local_locked {
+                if force_local {
                     tainted = tainted.force_local();
                 }
                 if req.priority == LocalPriority::Background {
@@ -1216,20 +1399,17 @@ impl ModelRouter {
                         // Validate the backend BEFORE persisting, spawning, or any network call.
                         if let Err(err) = cloud.check_ready(cleared.payload()).await {
                             // Every cloud profile is cooling down: an `Auto` turn is answered
-                            // locally. The thread is NOT locked local (the gate just cleared it,
-                            // so `force_local_locked` is false), so the next turn can use the
-                            // cloud again once a profile recovers.
+                            // locally, from the same clean room, so it is not pinned and the next
+                            // turn can use the cloud again once a profile recovers.
                             if err.is_cloud_exhausted() && req.target == RouteTarget::Auto {
                                 drop(cleared);
                                 let mut routed = self
                                     .execute_local(
                                         request_id,
                                         &req,
-                                        &history,
                                         &profile,
-                                        merged_domains,
-                                        merged_trust,
-                                        force_local_locked,
+                                        &turn,
+                                        clean,
                                         now,
                                         "routed_local",
                                         "cloud_exhausted",
@@ -1253,22 +1433,16 @@ impl ModelRouter {
                         // outbound copy changes, never the stored turn or a local prompt.
                         let redactions = cleared.scrub_hard_pii();
 
-                        // Persist user message and monotonic thread taint before releasing lock.
-                        self.persist_user_turn(
-                            &req,
-                            &merged_domains,
-                            merged_trust,
-                            force_local_locked,
-                            now,
-                        )
-                        .await?;
+                        // Persist the user message with the turn's own taint before releasing
+                        // the lock.
+                        self.persist_user_turn(&req, &turn, &clean, now).await?;
 
                         let audit_event_id = self
                             .record_audit(
                                 request_id,
                                 req.thread_id,
-                                &merged_domains,
-                                merged_trust,
+                                &clean.domains,
+                                clean.trust,
                                 "routed_cloud",
                                 json!({
                                     "request_id": request_id,
@@ -1281,6 +1455,7 @@ impl ModelRouter {
                                     "consent_grant_id": req.consent_grant.as_ref().map(|g| g.grant_id),
                                     "memory_count": req.retrieved_memories.len(),
                                     "active_goal_count": goal_count,
+                                    "omitted_turns": clean.omitted_turns,
                                     "redactions": redaction_summary(&redactions),
                                     "effort": profile.effort.effort,
                                     "effort_reason": profile.effort.reason,
@@ -1292,6 +1467,20 @@ impl ModelRouter {
                         // Release per-thread critical-section lock before streaming I/O.
                         drop(thread_guard);
 
+                        let decision = RoutingDecision {
+                            request_id,
+                            thread_id: req.thread_id,
+                            backend: SelectedBackend::Cloud,
+                            model: cloud_info.model.clone(),
+                            domains: clean.domains.clone(),
+                            trust: clean.trust,
+                            locked_local: false,
+                            pinned_local: false,
+                            omitted_turns: clean.omitted_turns,
+                            audit_event_id,
+                            effort: profile.effort.effort,
+                            effort_reason: profile.effort.reason,
+                        };
                         let local_fallback =
                             (req.target == RouteTarget::Auto).then(|| LocalFallback {
                                 local: self.local_config(),
@@ -1300,47 +1489,28 @@ impl ModelRouter {
                                 gpu: self.local_gate(),
                                 effort_caps: Arc::clone(&self.effort_caps),
                                 req: req.clone(),
-                                history: history.clone(),
+                                history: clean.history.clone(),
                                 profile: profile.clone(),
-                                effective_domains: merged_domains.clone(),
+                                effective_domains: clean.domains.clone(),
                                 now,
                             });
-                        let stream = cloud.dispatch(cleared).await;
-                        let (stream, decision_backend, decision_model) = match stream {
-                            Ok(stream) => (stream, SelectedBackend::Cloud, cloud_info.model),
+                        let stream = match cloud.dispatch(cleared).await {
+                            Ok(stream) => stream,
                             // Exhausted before anything was even started: same fallback as
                             // in the middle of the stream.
                             Err(err) if err.is_cloud_exhausted() => match local_fallback {
                                 Some(fallback) => {
-                                    let mut routed = RoutedStream {
-                                        decision: RoutingDecision {
-                                            request_id,
-                                            thread_id: req.thread_id,
-                                            backend: SelectedBackend::Cloud,
-                                            model: cloud_info.model,
-                                            domains: merged_domains,
-                                            trust: merged_trust,
-                                            locked_local: force_local_locked,
-                                            audit_event_id,
-                                            effort: profile.effort.effort,
-                                            effort_reason: profile.effort.reason,
-                                        },
-                                        stream: ProviderStream::new(
+                                    let mut routed = RoutedStream::new(
+                                        decision,
+                                        ProviderStream::new(
                                             Box::pin(futures_util::stream::empty()),
                                             None,
                                         ),
-                                        threads: Arc::clone(&self.threads),
-                                        audit: Arc::clone(&self.audit),
+                                        self,
                                         now,
-                                        accumulated_text: String::new(),
-                                        accumulated_tool_calls: Vec::new(),
-                                        usage: UsageMetrics::default(),
-                                        persisted_message_id: None,
-                                        cards: req.verified_cards.clone(),
-                                        switches: Vec::new(),
-                                        shown: false,
-                                        local_fallback: None,
-                                    };
+                                        None,
+                                        req.verified_cards.clone(),
+                                    );
                                     routed.fall_back_local(fallback).await?;
                                     return Ok(routed);
                                 }
@@ -1348,32 +1518,14 @@ impl ModelRouter {
                             },
                             Err(err) => return Err(err),
                         };
-                        Ok(RoutedStream {
-                            decision: RoutingDecision {
-                                request_id,
-                                thread_id: req.thread_id,
-                                backend: decision_backend,
-                                model: decision_model,
-                                domains: merged_domains,
-                                trust: merged_trust,
-                                locked_local: force_local_locked,
-                                audit_event_id,
-                                effort: profile.effort.effort,
-                                effort_reason: profile.effort.reason,
-                            },
+                        Ok(RoutedStream::new(
+                            decision,
                             stream,
-                            threads: Arc::clone(&self.threads),
-                            audit: Arc::clone(&self.audit),
+                            self,
                             now,
-                            accumulated_text: String::new(),
-                            accumulated_tool_calls: Vec::new(),
-                            usage: UsageMetrics::default(),
-                            persisted_message_id: None,
-                            switches: Vec::new(),
-                            shown: false,
                             local_fallback,
-                            cards: req.verified_cards.clone(),
-                        })
+                            req.verified_cards.clone(),
+                        ))
                     }
                     Err(CloudGateError::ConsentRequired { domains, trust }) => {
                         let domain_list: Vec<&str> =
@@ -1389,8 +1541,8 @@ impl ModelRouter {
                         self.record_audit(
                             request_id,
                             req.thread_id,
-                            &merged_domains,
-                            merged_trust,
+                            &clean.domains,
+                            clean.trust,
                             "consent_required",
                             json!({
                                 "request_id": request_id,
@@ -1400,6 +1552,7 @@ impl ModelRouter {
                                 "est_input_tokens": est_input_tokens,
                                 "est_cost_usd": est_cost_usd,
                                 "memory_count": req.retrieved_memories.len(),
+                                "omitted_turns": clean.omitted_turns,
                             }),
                             now,
                         )
@@ -1416,17 +1569,20 @@ impl ModelRouter {
                     }
                     Err(CloudGateError::BlockedLocalOnly { domains }) => {
                         if req.target == RouteTarget::Auto {
+                            // Blocked only for the turn's own taint or a local lock: answered
+                            // with the whole thread, pinned.
+                            let mut context = full;
+                            context.pinned = true;
+                            context.sees_local_only = true;
                             self.execute_local(
                                 request_id,
                                 &req,
-                                &history,
                                 &profile,
-                                merged_domains,
-                                merged_trust,
-                                true,
+                                &turn,
+                                context,
                                 now,
                                 "routed_local",
-                                "local_only_policy_or_thread_lock",
+                                local_reason,
                                 thread_guard,
                             )
                             .await
@@ -1434,37 +1590,36 @@ impl ModelRouter {
                             self.record_audit(
                                 request_id,
                                 req.thread_id,
-                                &merged_domains,
-                                merged_trust,
+                                &turn.domains,
+                                turn.trust,
                                 "privacy_blocked",
                                 json!({
                                     "request_id": request_id,
                                     "thread_id": req.thread_id,
-                                    "reason": "local_only_policy_or_thread_lock",
-                                    "locked_local": force_local_locked,
+                                    "reason": local_reason,
+                                    "locked_local": force_local,
                                 }),
                                 now,
                             )
                             .await?;
                             Err(RouterError::PrivacyBlocked {
-                                reason: "local_only_policy_or_thread_lock".to_owned(),
+                                reason: local_reason.to_owned(),
                                 domains,
                             })
                         }
                     }
                     Err(CloudGateError::BlockedBackgroundPolicy) => {
                         if req.target == RouteTarget::Auto {
+                            let (context, reason) = local_context("background_cloud_disabled");
                             self.execute_local(
                                 request_id,
                                 &req,
-                                &history,
                                 &profile,
-                                merged_domains,
-                                merged_trust,
-                                force_local_locked,
+                                &turn,
+                                context,
                                 now,
                                 "routed_local",
-                                "background_cloud_disabled",
+                                reason,
                                 thread_guard,
                             )
                             .await
@@ -1472,8 +1627,8 @@ impl ModelRouter {
                             self.record_audit(
                                 request_id,
                                 req.thread_id,
-                                &merged_domains,
-                                merged_trust,
+                                &turn.domains,
+                                turn.trust,
                                 "privacy_blocked",
                                 json!({
                                     "request_id": request_id,
@@ -1485,7 +1640,7 @@ impl ModelRouter {
                             .await?;
                             Err(RouterError::PrivacyBlocked {
                                 reason: "background_cloud_disabled".to_owned(),
-                                domains: merged_domains,
+                                domains: clean.domains,
                             })
                         }
                     }
@@ -1499,11 +1654,9 @@ impl ModelRouter {
         &self,
         request_id: Uuid,
         req: &RouteRequest,
-        history: &[ChatMessage],
         profile: &TurnProfile,
-        merged_domains: BTreeSet<DomainTag>,
-        merged_trust: TrustTaint,
-        should_lock_local: bool,
+        turn: &TurnTaint,
+        context: TurnContext,
         now: DateTime<Utc>,
         outcome: &str,
         reason: &str,
@@ -1520,8 +1673,8 @@ impl ModelRouter {
             self.record_audit(
                 request_id,
                 req.thread_id,
-                &merged_domains,
-                merged_trust,
+                &context.domains,
+                context.trust,
                 "guardrail_rejected",
                 json!({
                     "request_id": request_id,
@@ -1552,8 +1705,8 @@ impl ModelRouter {
             self.record_audit(
                 request_id,
                 req.thread_id,
-                &merged_domains,
-                merged_trust,
+                &context.domains,
+                context.trust,
                 "guardrail_rejected",
                 json!({
                     "request_id": request_id,
@@ -1574,7 +1727,7 @@ impl ModelRouter {
         let local_prepared = build_three_zone_prompt(BuildPromptParams {
             model: model.clone(),
             system_prompt: Some(&profile.system_prompt),
-            history,
+            history: &context.history,
             retrieved_memories: &req.retrieved_memories,
             user_message: &req.user_message,
             tools: &req.tools,
@@ -1585,13 +1738,13 @@ impl ModelRouter {
             priority: req.priority,
             now,
             active_goals: &profile.goals,
-            effective_domains: &merged_domains,
+            effective_domains: &context.domains,
             verified_cards: &req.verified_cards,
             surface: req.surface,
         });
         let mut local_prepared = local_prepared;
         local_prepared.effort = Some(profile.effort.effort);
-        let goal_count = select_goals_for_turn(&profile.goals, &merged_domains).len();
+        let goal_count = select_goals_for_turn(&profile.goals, &context.domains).len();
 
         let est_input_tokens = local_prepared.estimated_input_tokens();
         // Probed before anything is stored: a probe that fails just sends no effort.
@@ -1600,16 +1753,15 @@ impl ModelRouter {
             .support(&self.models_http, &local, &model)
             .await;
 
-        // Persist user message and server-authoritative thread taint/lock before releasing lock.
-        self.persist_user_turn(req, &merged_domains, merged_trust, should_lock_local, now)
-            .await?;
+        // Persist the user message with the turn's own taint and pin before releasing the lock.
+        self.persist_user_turn(req, turn, &context, now).await?;
 
         let audit_event_id = self
             .record_audit(
                 request_id,
                 req.thread_id,
-                &merged_domains,
-                merged_trust,
+                &context.domains,
+                context.trust,
                 outcome,
                 json!({
                     "request_id": request_id,
@@ -1619,7 +1771,9 @@ impl ModelRouter {
                     "model": model,
                     "priority": req.priority,
                     "id_slot": req.priority.llama_slot_id(),
-                    "locked_local": should_lock_local,
+                    "locked_local": context.sees_local_only,
+                    "pinned_local": context.pinned,
+                    "omitted_turns": context.omitted_turns,
                     "reason": reason,
                     "est_input_tokens": est_input_tokens,
                     "memory_count": req.retrieved_memories.len(),
@@ -1645,34 +1799,28 @@ impl ModelRouter {
             self.effort_caps
                 .remember(&local, &model, EffortSupport::None);
         }
-        let stream = dispatched.stream;
 
-        Ok(RoutedStream {
-            decision: RoutingDecision {
+        Ok(RoutedStream::new(
+            RoutingDecision {
                 request_id,
                 thread_id: req.thread_id,
                 backend: SelectedBackend::Local,
                 model,
-                domains: merged_domains,
-                trust: merged_trust,
-                locked_local: should_lock_local,
+                domains: context.domains,
+                trust: context.trust,
+                locked_local: context.sees_local_only,
+                pinned_local: context.pinned,
+                omitted_turns: context.omitted_turns,
                 audit_event_id,
                 effort: profile.effort.effort,
                 effort_reason: profile.effort.reason,
             },
-            stream,
-            threads: Arc::clone(&self.threads),
-            audit: Arc::clone(&self.audit),
+            dispatched.stream,
+            self,
             now,
-            accumulated_text: String::new(),
-            accumulated_tool_calls: Vec::new(),
-            usage: UsageMetrics::default(),
-            persisted_message_id: None,
-            switches: Vec::new(),
-            shown: false,
-            local_fallback: None,
-            cards: req.verified_cards.clone(),
-        })
+            None,
+            req.verified_cards.clone(),
+        ))
     }
 
     fn local_gate(&self) -> LocalGate {
@@ -1690,12 +1838,14 @@ impl ModelRouter {
         self.local_gate().acquire(priority).await
     }
 
+    /// Stores the user message with the turn's OWN domains and trust (Issue #38: never the
+    /// thread's union) and the pin of the context it runs with, and adds the context's taint to
+    /// the thread's display summary. Never locks the thread.
     async fn persist_user_turn(
         &self,
         req: &RouteRequest,
-        merged_domains: &BTreeSet<DomainTag>,
-        merged_trust: TrustTaint,
-        should_lock_local: bool,
+        turn: &TurnTaint,
+        context: &TurnContext,
         now: DateTime<Utc>,
     ) -> RouterResult<()> {
         if !req.continues_turn {
@@ -1704,23 +1854,17 @@ impl ModelRouter {
                 thread_id: req.thread_id,
                 role: ChatRole::User,
                 content: req.user_message.clone(),
-                domains: merged_domains.clone(),
-                trust: merged_trust,
+                domains: turn.domains.clone(),
+                trust: turn.trust,
                 model_used: None,
                 created_at: now,
                 cards: Vec::new(),
+                pinned_local: context.pinned,
             };
             self.threads.append_message(&user_msg).await?;
         }
-        // Ensure live PrivacyPolicy local-only lock is reflected authoritatively on the thread.
         self.threads
-            .update_thread_taint(
-                req.thread_id,
-                merged_domains,
-                merged_trust,
-                should_lock_local,
-                now,
-            )
+            .update_thread_taint(req.thread_id, &context.domains, context.trust, false, now)
             .await?;
         Ok(())
     }

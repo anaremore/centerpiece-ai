@@ -29,6 +29,7 @@ import { Button, ErrorNote, Select } from "../components/ui";
 import { message as errorMessage, useResource } from "../hooks";
 import { useRemote } from "../relay/remote";
 import { createStreamStore } from "../streamStore";
+import { composerRoute } from "./turnRouting";
 import {
   Bubble,
   ConsentCard,
@@ -245,7 +246,7 @@ export function QuickChat() {
     const request: ChatRequest = {
       thread_id: thread?.id ?? "",
       message: text,
-      target: thread?.locked_local ? "force_local" : target,
+      target: composerRoute(target).target,
       use_memory: true,
       local_model: localModel || undefined,
       // Quick lookups: the daemon answers fast unless the words ask for more.
@@ -511,6 +512,7 @@ export function QuickChat() {
   const cloudModel = pulse.data?.cloud_model ?? null;
   const cloudModels = pulse.data?.cloud_models ?? [];
   const lastModel = messages.findLast((message) => message.role === "assistant")?.model_used;
+  const route = composerRoute(target, turn?.start);
 
   return (
     <div className="@container flex h-dvh min-w-0 flex-col overflow-hidden overflow-x-hidden bg-bg text-text">
@@ -523,7 +525,7 @@ export function QuickChat() {
           {/* Never truncated: a squeezed header used to show the brand as "C.". */}
           <span className="shrink-0 text-sm font-semibold whitespace-nowrap">{brand.display_name}</span>
           <PrivacyPill
-            locked={turn?.start?.locked_local || thread?.locked_local || false}
+            locked={route.pillLocked}
             start={turn?.start}
             lastModel={lastModel}
             cloudModel={cloudModel}
@@ -657,8 +659,8 @@ export function QuickChat() {
             <Select
               look="ghost"
               aria-label="Model"
-              value={thread?.locked_local ? "force_local" : target}
-              disabled={thread?.locked_local}
+              value={route.target}
+              disabled={route.pickerDisabled}
               onChange={(event) => setTarget(event.target.value as RouteTarget)}
             >
               <option value="auto">Auto</option>
@@ -671,7 +673,7 @@ export function QuickChat() {
               models={localModels.data}
               value={localModel}
               onChange={setLocalModel}
-              hidden={target === "force_cloud" && !thread?.locked_local}
+              hidden={target === "force_cloud"}
             />
             <Button
               look={ptt === "recording" ? "danger" : "ghost"}

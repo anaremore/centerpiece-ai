@@ -238,6 +238,10 @@ pub trait ThreadStore: Send + Sync {
     async fn delete_thread(&self, id: Uuid) -> StoreResult<bool>;
     /// Monotonically adds domains and trust taint to a thread, and optionally locks it local-only.
     /// Once `locked_local` is `true`, it can never be unlocked back to `false`.
+    ///
+    /// Issue #38: the taint is a summary for display. Routing decides per turn from each stored
+    /// message's own `domains` and `pinned_local`; `locked_local` is only an explicit lock (a
+    /// thread created locked), which the router honours but never sets on its own.
     async fn update_thread_taint(
         &self,
         id: Uuid,
@@ -246,6 +250,8 @@ pub trait ThreadStore: Send + Sync {
         lock_local: bool,
         updated_at: DateTime<Utc>,
     ) -> StoreResult<ChatThread>;
+    /// Stores a message with its own domains and `pinned_local`, and adds its taint to the
+    /// thread's summary. Never locks the thread (Issue #38).
     async fn append_message(&self, message: &ChatMessage) -> StoreResult<()>;
     async fn list_messages(&self, thread_id: Uuid, limit: Option<usize>) -> StoreResult<Vec<ChatMessage>>;
 }

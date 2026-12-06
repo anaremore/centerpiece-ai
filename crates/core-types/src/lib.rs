@@ -25,7 +25,8 @@ pub use cards::{
     MAX_SMARTHOME_ROOMS, MAX_SMARTHOME_ROOM_LIGHTS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
 };
 pub use classify::{
-    classify_prompt, follow_up_domains, is_short_follow_up, ClassificationResult,
+    back_reference, classify_prompt, follow_up_domains, is_short_follow_up, BackReference,
+    ClassificationResult,
     MAX_FOLLOW_UP_WORDS,
 };
 pub use config::AppConfig;

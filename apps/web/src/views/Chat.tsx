@@ -74,6 +74,7 @@ import { message as errorMessage, openSettings, useResource, useSecondsLeft } fr
 import { domainLabel } from "../labels";
 import { useRemote } from "../relay/remote";
 import { createStreamStore, statusLabel, type StreamStore } from "../streamStore";
+import { composerRoute } from "./turnRouting";
 
 /**
  * A message that has been sent and is not part of the stored conversation yet. Only its rare
@@ -315,7 +316,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       thread_id: thread?.id ?? "",
       message: text,
       domains: override ? [override] : undefined,
-      target: thread?.locked_local ? "force_local" : target,
+      target: composerRoute(target).target,
       use_memory: useMemory,
       local_model: localModel || undefined,
       effort,
@@ -475,7 +476,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   }
 
   const cloudModel = pulse.data?.cloud_model ?? null;
-  const route = thread?.locked_local ? "force_local" : target;
+  const composer = composerRoute(target, turn?.start);
+  const route = composer.target;
   const localSupport = localModel
     ? localModels.data?.models.find((model) => model.name === localModel)?.effort_support
     : localModels.data?.effort_support;
@@ -661,7 +663,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             )}
           </div>
           <PrivacyPill
-            locked={turn?.start?.locked_local || thread?.locked_local || false}
+            locked={composer.pillLocked}
             start={turn?.start}
             lastModel={lastModel}
             cloudModel={cloudModel}
@@ -754,14 +756,13 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             useMemory={useMemory}
             onUseMemory={setUseMemory}
             policy={policy.data}
-            local={Boolean(thread?.locked_local) || target === "force_local" || !cloudModel}
+            local={target === "force_local" || !cloudModel}
           />
           <Select
             look="ghost"
             aria-label="Model"
-            title={thread?.locked_local ? "This chat contains local-only data." : undefined}
-            value={thread?.locked_local ? "force_local" : target}
-            disabled={thread?.locked_local}
+            value={composer.target}
+            disabled={composer.pickerDisabled}
             onChange={(event) => setTarget(event.target.value as RouteTarget)}
           >
             <option value="auto">Auto</option>
@@ -774,7 +775,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             models={localModels.data}
             value={localModel}
             onChange={setLocalModel}
-            hidden={target === "force_cloud" && !thread?.locked_local}
+            hidden={target === "force_cloud"}
           />
           <EffortSelect support={effortSupport} value={effort} onChange={setEffort} />
           <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />

@@ -1014,8 +1014,11 @@ fn health_memory(title: &str, content: &str) -> MemoryEntry {
     }
 }
 
+/// Issue #38: a retrieved `LocalOnly` record pins its turn, not the thread. A later turn that
+/// stands on its own may use the cloud without one byte of the pinned turn; one that refers back
+/// to it ("summarize that") fails closed even with an explicit `public` and `force_cloud`.
 #[tokio::test]
-async fn retrieved_local_only_memories_lock_the_thread() {
+async fn retrieved_local_only_memories_pin_the_turn_not_the_thread() {
     let daemon = Daemon::start_with(None, |store| async move {
         let memory = health_memory("Lipid panel", "Last result was 190");
         store.upsert_memory(&memory).await.expect("memory");
@@ -1034,18 +1037,36 @@ async fn retrieved_local_only_memories_lock_the_thread() {
         .lock()
         .expect("lock")
         .contains("Last result was 190"));
+    assert_eq!(events[0].1["locked_local"], true);
+    assert_eq!(events[0].1["pinned_local"], true);
     let threads = daemon.get("/api/v1/threads").await;
-    assert_eq!(threads["threads"][0]["locked_local"], true);
+    assert_eq!(threads["threads"][0]["locked_local"], false);
 
-    let follow_up = json!({
+    let fresh = json!({
         "thread_id": thread,
-        "message": "thanks",
+        "message": "What is the capital of France?",
         "domains": ["public"],
         "target": "force_cloud",
     });
-    let events = daemon.chat(&follow_up).await;
-    assert_eq!(events[0].1["code"], "privacy_blocked");
-    assert_eq!(daemon.cloud.hits(), 0);
+    let events = daemon.chat(&fresh).await;
+    assert_eq!(events[0].1["backend"], "cloud", "{events:?}");
+    assert_eq!(events[0].1["omitted_turns"], 1);
+    assert_eq!(daemon.cloud.hits(), 1);
+    let sent = daemon.cloud.last_body.lock().expect("lock").clone();
+    assert!(!sent.contains("Last result was 190"), "{sent}");
+    assert!(!sent.contains("lipid panel results?"), "{sent}");
+    assert!(!sent.contains("local answer"), "{sent}");
+
+    // The previous turn went to the cloud, so the one before it is two turns back: still out.
+    let back = json!({
+        "thread_id": thread,
+        "message": "Summarize our conversation so far",
+        "domains": ["public"],
+        "target": "force_cloud",
+    });
+    let events = daemon.chat(&back).await;
+    assert_eq!(events[0].1["code"], "privacy_blocked", "{events:?}");
+    assert_eq!(daemon.cloud.hits(), 1);
 }
 
 /// Issue #12a: an explicit `public` choice retrieves no personal records, so none can ride along
@@ -1078,7 +1099,7 @@ async fn an_explicit_public_choice_pulls_in_no_personal_records() {
 
 /// Issue #12a: "Costco totals?" says nothing personal by itself. With records turned on (the
 /// default), the matching ledger row is retrieved, the turn becomes `finance` and stays local,
-/// and the thread locks. Fails without the ledger leg of Layer B.
+/// and the turn (not the thread, Issue #38) is pinned. Fails without the ledger leg of Layer B.
 #[tokio::test]
 async fn auto_turn_retrieves_ledger_rows_and_becomes_finance() {
     let daemon = Daemon::start_with(None, |store| async move {
@@ -1133,7 +1154,7 @@ async fn auto_turn_retrieves_ledger_rows_and_becomes_finance() {
         .find(|t| t["id"] == thread)
         .expect("thread")["locked_local"]
         .clone();
-    assert_eq!(locked, true);
+    assert_eq!(locked, false, "Issue #38: the thread itself is never latched local");
 }
 
 fn ledger_row(merchant: String, cents: i64, days_ago: i64) -> LedgerTransaction {
@@ -1427,6 +1448,54 @@ async fn balanced_ask_sends_public_text_and_asks_for_personal_text() {
     assert_eq!(names(&events)[0], "start", "{events:?}");
     assert_eq!(events[0].1["backend"], "cloud");
     assert_eq!(daemon.cloud.hits(), 2);
+}
+
+/// Issue #38: after a local-only turn, a follow-up that leans on it never reaches the cloud, even
+/// sent as `{"domains": ["public"], "target": "force_cloud"}`; a self-contained question in the
+/// same thread does, without the local-only turn. No `+ New` needed.
+#[tokio::test]
+async fn follow_ups_about_a_local_only_turn_stay_local_and_fresh_questions_do_not() {
+    let daemon = Daemon::start().await;
+    set_policy(&daemon, PrivacyPreset::OpenDefault).await;
+    let follow_ups = [
+        json!({ "message": "why so high?" }),
+        json!({ "message": "Can you summarize that in three short bullet points?" }),
+        json!({ "message": "Draft an email about that" }),
+        json!({ "message": "Summarize our conversation so far" }),
+        json!({ "message": "summarize that", "domains": ["public"], "target": "force_cloud" }),
+    ];
+    let mut thread = Value::Null;
+    for follow_up in follow_ups {
+        thread = daemon.new_thread().await;
+        let first = json!({ "thread_id": thread, "message": "My A1C is 6.4%, is metformin common?" });
+        let events = daemon.chat(&first).await;
+        assert_eq!(events[0].1["backend"], "local", "{events:?}");
+        assert_eq!(events[0].1["pinned_local"], true);
+
+        let mut request = follow_up.clone();
+        request["thread_id"] = thread.clone();
+        let events = daemon.chat(&request).await;
+        if follow_up["target"] == "force_cloud" {
+            assert_eq!(events[0].0, "error", "{follow_up}: {events:?}");
+            assert_eq!(events[0].1["code"], "privacy_blocked", "{follow_up}");
+        } else {
+            assert_eq!(events[0].1["backend"], "local", "{follow_up}: {events:?}");
+            assert_eq!(events[0].1["pinned_local"], true, "{follow_up}");
+        }
+    }
+    assert_eq!(daemon.cloud.hits(), 0);
+
+    let fresh = json!({ "thread_id": thread, "message": "What is the capital of France?" });
+    let events = daemon.chat(&fresh).await;
+    assert_eq!(events[0].1["backend"], "cloud", "{events:?}");
+    assert_eq!(events[0].1["pinned_local"], false);
+    assert_eq!(events[0].1["omitted_turns"], 1);
+    assert_eq!(daemon.cloud.hits(), 1);
+    let sent = daemon.cloud.last_body.lock().expect("lock").clone();
+    assert!(
+        !sent.contains("6.4%") && !sent.contains("A1C") && !sent.contains("metformin"),
+        "{sent}"
+    );
 }
 
 /// Issue #12a: text that tells the classifier what to do cannot remove a domain that a retrieved

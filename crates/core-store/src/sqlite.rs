@@ -9,7 +9,7 @@ use core_types::{
     ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DevicePlatform, DeviceRole,
     DomainTag, HealthMetric,
     InsightSeverity, JobAction, JobRun, JobRunOutcome, JobStatus, LedgerTransaction, MemoryEntry,
-    MisfirePolicy, PairedDevice, PendingApproval, PrivacyPolicy, ProactiveInsight, RawCapture,
+    MisfirePolicy, PairedDevice, PendingApproval, ProactiveInsight, RawCapture,
     ScheduledJob, TaskItem, TaskStatus, TriggerSpec, TrustTaint, MAX_SCHEDULER_YEAR,
     MIN_SCHEDULER_YEAR,
 };
@@ -855,22 +855,24 @@ impl ThreadStore for SqliteStore {
         self.with_writer(move |conn, cipher| {
             let id_str = message.id.to_string();
             let thread_id_str = message.thread_id.to_string();
-            let aad = format!(
-                "chat_messages:content:{id_str}:{thread_id_str}:{}",
-                message.trust.as_str()
-            );
-            let content_enc = cipher.encrypt_str(&aad, &message.content)?;
+            let domains_json = serialize_domains(&message.domains)?;
+            // Issue #38: every new row is `aad_version = 1`, bound to its pin and exact domains.
+            let row = MessageAad {
+                version: MESSAGE_AAD_VERSION,
+                id: &id_str,
+                thread_id: &thread_id_str,
+                trust: message.trust.as_str(),
+                pinned_local: message.pinned_local,
+                domains_json: &domains_json,
+            };
+            let content_enc = cipher.encrypt_str(&row.content()?, &message.content)?;
             let cards_enc = if message.cards.is_empty() {
                 None
             } else {
                 let cards_json = serde_json::to_string(&message.cards)
                     .map_err(|err| StoreError::InvalidData(err.to_string()))?;
-                Some(cipher.encrypt_str(
-                    &cards_aad(&id_str, &thread_id_str, message.trust.as_str()),
-                    &cards_json,
-                )?)
+                Some(cipher.encrypt_str(&row.cards()?, &cards_json)?)
             };
-            let domains_json = serialize_domains(&message.domains)?;
 
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let existing = {
@@ -894,16 +896,13 @@ impl ThreadStore for SqliteStore {
             let mut merged_domains = existing.taint_domains;
             merged_domains.extend(message.domains.iter().copied());
             let merged_trust = existing.trust.combine(message.trust);
-            let default_policy = PrivacyPolicy::default();
-            let merged_locked =
-                existing.locked_local || default_policy.contains_local_only(&merged_domains);
             let merged_domains_json = serialize_domains(&merged_domains)?;
 
             tx.execute(
                 "INSERT INTO chat_messages
                     (id, thread_id, role, content_enc, domains_json, trust, model_used, created_at,
-                     cards_enc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     cards_enc, pinned_local, aad_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     id_str,
                     &thread_id_str,
@@ -914,16 +913,21 @@ impl ThreadStore for SqliteStore {
                     message.model_used,
                     fmt_ts(message.created_at),
                     cards_enc,
+                    i64::from(message.pinned_local),
+                    MESSAGE_AAD_VERSION,
                 ],
             )?;
+            // Issue #38: the thread's taint is a summary for display only; routing decides per
+            // turn from each message's own domains and pin. `locked_local` is no longer derived
+            // here (it used to be, from `PrivacyPolicy::default()` instead of the live policy,
+            // and it could never be undone).
             tx.execute(
                 "UPDATE chat_threads
-                 SET taint_domains_json = ?1, trust = ?2, locked_local = ?3, updated_at = ?4
-                 WHERE id = ?5",
+                 SET taint_domains_json = ?1, trust = ?2, updated_at = ?3
+                 WHERE id = ?4",
                 params![
                     merged_domains_json,
                     merged_trust.as_str(),
-                    i64::from(merged_locked),
                     fmt_ts(message.created_at),
                     &thread_id_str,
                 ],
@@ -945,7 +949,7 @@ impl ThreadStore for SqliteStore {
             let (sql, p, needs_reverse) = if let Some(lim) = limit {
                 (
                     "SELECT id, thread_id, role, content_enc, domains_json, trust, model_used, created_at,
-                            cards_enc
+                            cards_enc, pinned_local, aad_version
                      FROM chat_messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
                     vec![
                         Value::Text(thread_id.to_string()),
@@ -956,7 +960,7 @@ impl ThreadStore for SqliteStore {
             } else {
                 (
                     "SELECT id, thread_id, role, content_enc, domains_json, trust, model_used, created_at,
-                            cards_enc
+                            cards_enc, pinned_local, aad_version
                      FROM chat_messages WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC",
                     vec![Value::Text(thread_id.to_string())],
                     false,
@@ -976,16 +980,25 @@ impl ThreadStore for SqliteStore {
                 let model_used: Option<String> = row.get(6)?;
                 let created_at_str: String = row.get(7)?;
                 let cards_enc: Option<Vec<u8>> = row.get(8)?;
+                let pinned_int: i64 = row.get(9)?;
+                let aad_version: i64 = row.get(10)?;
 
-                let aad = format!("chat_messages:content:{id_str}:{thread_id_str}:{trust_str}");
-                let content = cipher.decrypt_str(&aad, &content_enc)?;
-                // Fails closed: cards moved to another row, or a row whose trust was lowered,
-                // do not decrypt.
+                // Fails closed: content or cards moved to another row, or a row whose trust was
+                // lowered, do not decrypt; nor (`aad_version = 1`, Issue #38) does a row whose
+                // pin, domains or `aad_version` were changed outside the store.
+                let aad = MessageAad {
+                    version: aad_version,
+                    id: &id_str,
+                    thread_id: &thread_id_str,
+                    trust: &trust_str,
+                    pinned_local: pinned_int != 0,
+                    domains_json: &domains_json,
+                };
+                let content = cipher.decrypt_str(&aad.content()?, &content_enc)?;
                 let cards = match cards_enc {
                     None => Vec::new(),
                     Some(blob) => {
-                        let json = cipher
-                            .decrypt_str(&cards_aad(&id_str, &thread_id_str, &trust_str), &blob)?;
+                        let json = cipher.decrypt_str(&aad.cards()?, &blob)?;
                         serde_json::from_str(&json)
                             .map_err(|err| StoreError::InvalidData(err.to_string()))?
                     }
@@ -1001,6 +1014,7 @@ impl ThreadStore for SqliteStore {
                     model_used,
                     created_at: parse_ts(&created_at_str)?,
                     cards,
+                    pinned_local: pinned_int != 0,
                 });
             }
             if needs_reverse {
@@ -1012,9 +1026,50 @@ impl ThreadStore for SqliteStore {
     }
 }
 
-/// The row-bound AAD of `chat_messages.cards_enc` (Issue #17a).
-fn cards_aad(id: &str, thread_id: &str, trust: &str) -> String {
-    format!("chat_messages:cards:{id}:{thread_id}:{trust}")
+/// The `aad_version` every new `chat_messages` row is written with (Issue #38).
+const MESSAGE_AAD_VERSION: i64 = 1;
+
+/// The row-bound associated data of a `chat_messages` row's ciphertexts.
+///
+/// - `aad_version = 0` (rows from before `MIGRATION_V10`): `(id, thread_id, trust)`. Their pin
+///   and domains are not bound; a documented limit of old rows (`docs/ARCHITECTURE.md`).
+/// - `aad_version = 1`: also the row's `pinned_local` and its exact `domains_json` text, so
+///   un-pinning a row, relabelling its domains, or rolling its `aad_version` back to `0` with a
+///   raw `UPDATE` makes it fail to decrypt (`StoreError::Crypto`) instead of leaking to the cloud.
+/// - Anything else fails closed.
+struct MessageAad<'a> {
+    version: i64,
+    id: &'a str,
+    thread_id: &'a str,
+    trust: &'a str,
+    pinned_local: bool,
+    domains_json: &'a str,
+}
+
+impl MessageAad<'_> {
+    fn content(&self) -> StoreResult<String> {
+        self.bound("content")
+    }
+
+    /// Of `chat_messages.cards_enc` (Issue #17a).
+    fn cards(&self) -> StoreResult<String> {
+        self.bound("cards")
+    }
+
+    fn bound(&self, column: &str) -> StoreResult<String> {
+        let Self { id, thread_id, trust, .. } = self;
+        match self.version {
+            0 => Ok(format!("chat_messages:{column}:{id}:{thread_id}:{trust}")),
+            1 => Ok(format!(
+                "chat_messages:{column}:v1:{id}:{thread_id}:{trust}:{}:{}",
+                u8::from(self.pinned_local),
+                self.domains_json
+            )),
+            other => Err(StoreError::Crypto(format!(
+                "chat_messages row has unknown aad_version {other}"
+            ))),
+        }
+    }
 }
 
 #[async_trait]

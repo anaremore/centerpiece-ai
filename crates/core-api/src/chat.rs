@@ -708,6 +708,10 @@ async fn offered_tools(state: &AppState, body: &ChatRequest) -> Vec<ToolDefiniti
 }
 
 /// A call proposed by a model may contain anything the model has seen.
+///
+/// Issue #38: that is exactly the turn's own input plus the context it actually carried
+/// (`RoutingDecision::domains`), never stored turns the clean-room projection left out. A turn
+/// whose model saw `LocalOnly` or pinned data (`locked_local`) can send nothing anywhere.
 pub fn tainted_call(call: McpToolCall, decision: &RoutingDecision) -> TaintedContext<McpToolCall> {
     let call = TaintedContext::new_multi(call, decision.domains.iter().copied(), decision.trust)
         .with_thread_id(decision.thread_id);
@@ -934,6 +938,7 @@ async fn use_tools(
             model_used: None,
             created_at: Utc::now(),
             cards: Vec::new(),
+            pinned_local: decision.pinned_local,
         };
         if let Err(err) = state.store.append_message(&note).await {
             return router_error(&err.into());
@@ -1119,6 +1124,9 @@ async fn relay(
             "domains": decision.domains,
             "trust": decision.trust,
             "locked_local": decision.locked_local,
+            // Issue #38: this turn is pinned local, and how many stored turns its prompt left out.
+            "pinned_local": decision.pinned_local,
+            "omitted_turns": decision.omitted_turns,
             "retrieved_count": retrieved_count,
             // Issue #12e: the level the turn runs at and a short reason code. Metadata only.
             "effort": decision.effort,

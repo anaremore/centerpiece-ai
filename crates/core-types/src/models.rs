@@ -211,6 +211,13 @@ pub struct ChatMessage {
     /// only: they are never put back into a later prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<HydratedCard>,
+    /// Issue #38: this message never leaves the device, whatever the policy says later. Set on a
+    /// turn that ran locally with `LocalOnly` data in front of the model (its own, or earlier
+    /// turns'), so a local model can never launder private data into a later cloud prompt. Bound
+    /// into the row's AEAD associated data (`aad_version = 1`), so a raw `UPDATE` of it fails
+    /// closed.
+    #[serde(default)]
+    pub pinned_local: bool,
 }
 
 impl fmt::Debug for ChatMessage {
@@ -225,6 +232,7 @@ impl fmt::Debug for ChatMessage {
             .field("model_used", &self.model_used)
             .field("created_at", &self.created_at)
             .field("cards", &self.cards)
+            .field("pinned_local", &self.pinned_local)
             .finish()
     }
 }
@@ -949,6 +957,7 @@ mod tests {
             model_used: None,
             created_at: now,
             cards: Vec::new(),
+            pinned_local: false,
         };
         assert!(!format!("{msg:?}").contains(sentinel));
 

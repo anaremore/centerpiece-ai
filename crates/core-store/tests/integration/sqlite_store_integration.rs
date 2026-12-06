@@ -428,6 +428,7 @@ async fn chat_thread_persists_locked_local_monotonically() {
         model_used: Some("qwen2.5:14b".to_owned()),
         created_at: now + Duration::seconds(11),
         cards: Vec::new(),
+        pinned_local: false,
     };
     store.append_message(&msg).await.expect("append message");
     drop(store);
@@ -799,18 +800,21 @@ async fn append_message_atomically_taints_thread_and_list_messages_returns_newes
                 model_used: None,
                 created_at: base + Duration::seconds(i),
                 cards: Vec::new(),
+                pinned_local: false,
             })
             .await
             .expect("append");
     }
 
-    // Thread must now be atomically locked_local with Health domain and UntrustedExternal trust
+    // The thread's taint summary gains Health and UntrustedExternal atomically. Issue #38: it is
+    // NOT latched local: `append_message` used to derive the lock from `PrivacyPolicy::default()`
+    // (not the live policy) and it could never be undone.
     let updated = store
         .get_thread(thread_id)
         .await
         .expect("get_thread")
         .expect("exists");
-    assert!(updated.locked_local);
+    assert!(!updated.locked_local);
     assert!(updated.taint_domains.contains(&DomainTag::Health));
     assert_eq!(updated.trust, TrustTaint::UntrustedExternal);
 
@@ -1083,6 +1087,7 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
             model_used: None,
             created_at: now,
             cards: Vec::new(),
+            pinned_local: false,
         })
         .await
         .expect("append message");

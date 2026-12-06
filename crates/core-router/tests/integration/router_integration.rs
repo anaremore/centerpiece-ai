@@ -503,8 +503,11 @@ async fn ask_before_cloud_enforces_consent_grant_thread_scope_and_expiry() {
     assert_eq!(local_mock.hit_count(), 0);
 }
 
+/// Issue #38 (replaces the thread-wide latch): a `LocalOnly` turn pins itself, not its thread.
+/// Loosening the policy afterwards lets later turns (even `health` ones) use the cloud, but the
+/// pinned turn stays out of every cloud prompt; and a live tightening applies at once.
 #[tokio::test]
-async fn server_authoritative_thread_lock_blocks_future_public_turns_from_cloud() {
+async fn pinned_turns_stay_local_after_the_policy_is_loosened() {
     let (_dir, store) = open_test_store().await;
     let thread_id = create_clean_thread(&store).await;
 
@@ -558,37 +561,43 @@ async fn server_authoritative_thread_lock_blocks_future_public_turns_from_cloud(
         .await
         .expect("get_thread")
         .expect("thread exists");
-    assert!(persisted_thread.locked_local);
+    assert!(!persisted_thread.locked_local);
     assert!(persisted_thread.taint_domains.contains(&DomainTag::Health));
+    let stored = store.list_messages(thread_id, None).await.expect("messages");
+    assert!(stored.iter().all(|m| m.pinned_local));
 
-    // S4: Relax Health policy to CloudAllowed AFTER turn 1 — the persisted `locked_local` flag
-    // (via `tainted.force_local()`) MUST STILL block turn 2 & turn 3 from hitting cloud!
+    // Relax Health policy to CloudAllowed AFTER turn 1.
     router
         .set_domain_policy(DomainTag::Health, DomainPolicy::CloudAllowed)
         .await;
 
-    // Turn 2: Clean Public turn on the SAME thread T in Auto -> STILL routes local, cloud_hits == 0!
+    // Turn 2: a health turn of its own may now use the cloud; turn 1 is not in its prompt.
     let turn2 = RouteRequest::new(
         thread_id,
-        "Now tell me a general science fact",
-        [DomainTag::Public],
+        "My A1C is 7.1 now",
+        [DomainTag::Health],
         TrustTaint::TrustedUser,
     );
     let res2 = router
         .route_stream(turn2)
         .await
-        .expect("turn 2 stays local due to server-authoritative thread lock")
+        .expect("turn 2 routes")
         .collect_and_persist()
         .await
         .expect("collect turn 2");
-    assert_eq!(res2.decision.backend, SelectedBackend::Local);
-    assert_eq!(cloud_mock.hit_count(), 0);
-    assert_eq!(local_mock.hit_count(), 2);
+    assert_eq!(res2.decision.backend, SelectedBackend::Cloud);
+    assert_eq!(res2.decision.omitted_turns, 1);
+    assert_eq!(cloud_mock.hit_count(), 1);
+    assert_eq!(local_mock.hit_count(), 1);
+    let sent = cloud_mock.captured_bodies.lock().await[0].to_string();
+    assert!(sent.contains("A1C is 7.1"), "{sent}");
+    assert!(!sent.contains("54 bpm") && !sent.contains("local response"), "{sent}");
 
-    // Turn 3: Clean Public turn on thread T with ForceCloud -> PrivacyBlocked, cloud_hits == 0!
+    // Turn 3: ForceCloud with a back-reference reaching over the whole thread, which still holds
+    // the pinned turn 1 -> PrivacyBlocked.
     let mut turn3 = RouteRequest::new(
         thread_id,
-        "Force cloud on locked thread",
+        "Summarize our conversation so far",
         [DomainTag::Public],
         TrustTaint::TrustedUser,
     );
@@ -597,9 +606,9 @@ async fn server_authoritative_thread_lock_blocks_future_public_turns_from_cloud(
         .route_stream(turn3)
         .await
         .err()
-        .expect("ForceCloud on locked thread must fail");
+        .expect("ForceCloud reaching back to a pinned turn must fail");
     assert!(matches!(err3, RouterError::PrivacyBlocked { .. }));
-    assert_eq!(cloud_mock.hit_count(), 0);
+    assert_eq!(cloud_mock.hit_count(), 1);
 
     // Also test live PrivacyPolicy mutation: locking Notes to LocalOnly takes effect immediately.
     let thread_notes = create_clean_thread(&store).await;
@@ -619,7 +628,7 @@ async fn server_authoritative_thread_lock_blocks_future_public_turns_from_cloud(
         .err()
         .expect("live policy update to LocalOnly must block ForceCloud");
     assert!(matches!(err_notes, RouterError::PrivacyBlocked { .. }));
-    assert_eq!(cloud_mock.hit_count(), 0);
+    assert_eq!(cloud_mock.hit_count(), 1, "only turn 2 went out");
 }
 
 #[tokio::test]
@@ -938,7 +947,7 @@ async fn concurrent_health_and_public_turns_serialize_per_thread_and_block_cloud
         );
         r2.route_stream(req)
             .await
-            .expect("racing public turn must serialize and route local")
+            .expect("racing public turn must serialize")
             .collect_and_persist()
             .await
             .expect("collect public")
@@ -948,10 +957,16 @@ async fn concurrent_health_and_public_turns_serialize_per_thread_and_block_cloud
     let res_health = res_health.expect("health task join");
     let res_public = res_public.expect("public task join");
 
+    // Issue #38: the public turn may use the cloud, but only after the health turn is stored, so
+    // the clean-room projection sees it, and leaves it out.
     assert_eq!(res_health.decision.backend, SelectedBackend::Local);
-    assert_eq!(res_public.decision.backend, SelectedBackend::Local);
-    assert_eq!(cloud_mock.hit_count(), 0);
-    assert_eq!(local_mock.hit_count(), 2);
+    assert!(res_health.decision.locked_local);
+    assert_eq!(res_public.decision.backend, SelectedBackend::Cloud);
+    assert_eq!(res_public.decision.omitted_turns, 1);
+    assert_eq!(cloud_mock.hit_count(), 1);
+    assert_eq!(local_mock.hit_count(), 1);
+    let sent = cloud_mock.captured_bodies.lock().await[0].to_string();
+    assert!(!sent.contains("120/80") && !sent.contains("local serialized"), "{sent}");
 }
 
 #[tokio::test]
@@ -1632,6 +1647,7 @@ async fn follow_ups_of_a_turn_do_not_repeat_its_user_message() {
             model_used: None,
             created_at: Utc::now(),
             cards: Vec::new(),
+            pinned_local: false,
         })
         .await
         .expect("append");
@@ -1729,8 +1745,11 @@ async fn empty_input_domains_stay_local_on_a_public_thread() {
     assert!(turn.decision.locked_local);
     assert_eq!(cloud_mock.hit_count(), 0);
     assert_eq!(local_mock.hit_count(), 1);
+    // Issue #38: the turn is pinned, the thread is not latched.
     let thread = store.get_thread(thread_id).await.expect("get").expect("thread");
-    assert!(thread.locked_local);
+    assert!(!thread.locked_local);
+    let stored = store.list_messages(thread_id, None).await.expect("messages");
+    assert!(stored.iter().all(|m| m.pinned_local), "{stored:?}");
 }
 
 fn empty_card(domain: DomainTag) -> core_types::HydratedCard {
@@ -1799,8 +1818,9 @@ async fn verified_cards_taint_the_turn_before_the_cloud_gate() {
     assert!(turn.decision.locked_local);
     assert!(turn.decision.domains.contains(&DomainTag::Finance));
     let thread = store.get_thread(auto).await.expect("get").expect("thread");
-    assert!(thread.locked_local);
+    assert!(!thread.locked_local, "Issue #38: the turn is pinned, not the thread");
     let stored = store.list_messages(auto, None).await.expect("messages");
+    assert!(stored.iter().all(|m| m.pinned_local), "{stored:?}");
     assert_eq!(stored[1].cards, vec![empty_card(DomainTag::Finance)]);
     assert!(stored[0].cards.is_empty(), "the user message has no cards");
 

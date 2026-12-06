@@ -810,6 +810,7 @@ dependencies = [
  "futures-util",
  "process-wrap",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

@@ -73,6 +73,7 @@ async fn message(store: &SqliteStore, thread_id: Uuid, role: ChatRole, cards: Ve
             model_used: None,
             created_at: Utc::now(),
             cards,
+            pinned_local: false,
         })
         .await
         .expect("message");
@@ -234,6 +235,7 @@ async fn delete_thread_cascades_to_messages_and_cards() {
             model_used: None,
             created_at: Utc::now(),
             cards: Vec::new(),
+            pinned_local: false,
         })
         .await;
     assert!(late.is_err());

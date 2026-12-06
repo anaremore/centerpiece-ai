@@ -29,4 +29,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+# Already in the graph through `core-store`: writes a version-9 database for the Issue #38
+# migration test.
+rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { workspace = true, features = ["test-util"] }

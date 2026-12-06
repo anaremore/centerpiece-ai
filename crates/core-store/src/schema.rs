@@ -373,6 +373,24 @@ ALTER TABLE chat_threads ADD COLUMN archived_at INTEGER;
 CREATE INDEX IF NOT EXISTS idx_chat_threads_archived ON chat_threads(archived_at, updated_at DESC);
 "#;
 
+/// Version 10 (Issue #38): per-turn hybrid routing.
+///
+/// `chat_messages.pinned_local` marks a message that never leaves the device, whatever the policy
+/// says later. `chat_messages.aad_version` says which associated data the row's ciphertexts are
+/// bound to: `0` is the original `(id, thread_id, trust)`, `1` adds `pinned_local` and the exact
+/// `domains_json`, so a raw `UPDATE` of either (or of `aad_version` itself) no longer decrypts.
+///
+/// Every message of a thread that the old thread-wide latch had locked (`locked_local = 1`) is
+/// pinned, keeping `aad_version = 0` so it still decrypts; the latch itself is then released, so new
+/// turns of that thread can use the cloud while its old messages stay out of every cloud prompt.
+const MIGRATION_V10: &str = r#"
+ALTER TABLE chat_messages ADD COLUMN pinned_local INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE chat_messages ADD COLUMN aad_version INTEGER NOT NULL DEFAULT 0;
+UPDATE chat_messages SET pinned_local = 1
+    WHERE thread_id IN (SELECT id FROM chat_threads WHERE locked_local = 1);
+UPDATE chat_threads SET locked_local = 0 WHERE locked_local = 1;
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -469,6 +487,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![9_i64, &now],
+        )?;
+    }
+    let has_v10: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 10)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v10 {
+        tx.execute_batch(MIGRATION_V10)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![10_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -710,5 +740,65 @@ mod tests {
             .query_row("SELECT count(*) FROM schema_migrations WHERE version = 9", [], |r| r.get(0))
             .expect("v9");
         assert_eq!(v9, 1);
+    }
+
+    /// Issue #38: a version-9 database gains `chat_messages.pinned_local` and `aad_version` once.
+    /// Every message of a latched thread is pinned and keeps `aad_version = 0`; the latch itself is
+    /// released. Messages of other threads are untouched.
+    #[test]
+    fn version_9_database_is_upgraded_to_10_and_latched_threads_become_pinned_messages() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, '');
+             INSERT INTO chat_threads (id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at)
+                VALUES ('locked', x'00', '[\"health\"]', 'trusted_user', 1, '', ''),
+                       ('open', x'00', '[]', 'trusted_user', 0, '', '');
+             INSERT INTO chat_messages (id, thread_id, role, content_enc, domains_json, trust, created_at)
+                VALUES ('m1', 'locked', 'user', x'00', '[\"health\"]', 'trusted_user', '1'),
+                       ('m2', 'locked', 'assistant', x'00', '[\"public\"]', 'trusted_user', '2'),
+                       ('m3', 'open', 'user', x'00', '[\"public\"]', 'trusted_user', '3');",
+        )
+        .expect("v9 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let rows: Vec<(String, i64, i64)> = conn
+            .prepare("SELECT id, pinned_local, aad_version FROM chat_messages ORDER BY id")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(
+            rows,
+            [
+                ("m1".to_owned(), 1, 0),
+                ("m2".to_owned(), 1, 0),
+                ("m3".to_owned(), 0, 0),
+            ]
+        );
+        let latched: i64 = conn
+            .query_row("SELECT count(*) FROM chat_threads WHERE locked_local = 1", [], |r| r.get(0))
+            .expect("latched");
+        assert_eq!(latched, 0);
+        let v10: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migrations WHERE version = 10", [], |r| r.get(0))
+            .expect("v10");
+        assert_eq!(v10, 1);
     }
 }
