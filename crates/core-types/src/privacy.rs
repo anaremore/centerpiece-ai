@@ -155,19 +155,19 @@ impl PrivacyPreset {
             DomainTag::Audio | DomainTag::Health | DomainTag::Finance | DomainTag::Vision => {
                 LocalOnly
             }
-            DomainTag::Activity => match self {
+            // Smart-home state (who is home, which lights are on) and the tools that change it stay
+            // on the device unless the user opened the domain on purpose (Issue #25a).
+            DomainTag::Activity | DomainTag::SmartHome => match self {
                 Self::OpenDefault => CloudAllowed,
                 Self::BalancedAsk | Self::StrictLocal => LocalOnly,
             },
-            DomainTag::Email
-            | DomainTag::Calendar
-            | DomainTag::Notes
-            | DomainTag::Tasks
-            | DomainTag::SmartHome => match self {
-                Self::OpenDefault => CloudAllowed,
-                Self::BalancedAsk => AskBeforeCloud,
-                Self::StrictLocal => LocalOnly,
-            },
+            DomainTag::Email | DomainTag::Calendar | DomainTag::Notes | DomainTag::Tasks => {
+                match self {
+                    Self::OpenDefault => CloudAllowed,
+                    Self::BalancedAsk => AskBeforeCloud,
+                    Self::StrictLocal => LocalOnly,
+                }
+            }
             DomainTag::Public => match self {
                 Self::OpenDefault | Self::BalancedAsk => CloudAllowed,
                 Self::StrictLocal => AskBeforeCloud,
@@ -200,13 +200,13 @@ impl Default for PrivacyPolicy {
         domain_policies.insert(DomainTag::Finance, DomainPolicy::LocalOnly);
         domain_policies.insert(DomainTag::Activity, DomainPolicy::LocalOnly);
         domain_policies.insert(DomainTag::Vision, DomainPolicy::LocalOnly);
+        domain_policies.insert(DomainTag::SmartHome, DomainPolicy::LocalOnly);
 
         // AskBeforeCloud by default
         domain_policies.insert(DomainTag::Email, DomainPolicy::AskBeforeCloud);
         domain_policies.insert(DomainTag::Calendar, DomainPolicy::AskBeforeCloud);
         domain_policies.insert(DomainTag::Notes, DomainPolicy::AskBeforeCloud);
         domain_policies.insert(DomainTag::Tasks, DomainPolicy::AskBeforeCloud);
-        domain_policies.insert(DomainTag::SmartHome, DomainPolicy::AskBeforeCloud);
 
         // CloudAllowed by default
         domain_policies.insert(DomainTag::Public, DomainPolicy::CloudAllowed);
@@ -765,6 +765,7 @@ mod tests {
             DomainTag::Finance,
             DomainTag::Activity,
             DomainTag::Vision,
+            DomainTag::SmartHome,
         ] {
             assert_eq!(policy.policy_for(d), DomainPolicy::LocalOnly);
         }
@@ -773,7 +774,6 @@ mod tests {
             DomainTag::Calendar,
             DomainTag::Notes,
             DomainTag::Tasks,
-            DomainTag::SmartHome,
         ] {
             assert_eq!(policy.policy_for(d), DomainPolicy::AskBeforeCloud);
         }
@@ -795,7 +795,7 @@ mod tests {
             (DomainTag::Calendar, Cloud, Ask, Local),
             (DomainTag::Notes, Cloud, Ask, Local),
             (DomainTag::Tasks, Cloud, Ask, Local),
-            (DomainTag::SmartHome, Cloud, Ask, Local),
+            (DomainTag::SmartHome, Cloud, Local, Local),
             (DomainTag::Public, Cloud, Cloud, Ask),
         ];
         assert_eq!(matrix.len(), DomainTag::ALL.len());

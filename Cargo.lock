@@ -644,6 +644,7 @@ dependencies = [
  "core-types",
  "rand 0.8.8",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -657,6 +658,7 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots 1.0.12",
+ "x509-parser",
  "zeroize",
 ]
 

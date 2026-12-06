@@ -24,6 +24,7 @@ mod error;
 mod forget;
 mod google_oauth;
 mod google_photos;
+mod hue;
 mod ingest;
 mod jobs;
 mod models;
@@ -92,6 +93,7 @@ pub use connectors::{
     MAX_SYNC_ERROR_LEN, SIMPLEFIN_POLL_PERIOD, SYNC_NOW_COOLDOWN, sync_error_message,
 };
 pub use google_oauth::{start_google_accounts, GoogleOAuth};
+pub use hue::{start_hue_bridges, HueManager, HueNet};
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
     HttpsSimplefinClaimer, SimplefinClaimer,
@@ -158,6 +160,8 @@ pub struct AppState {
     passkeys: Option<Arc<passkey::PasskeyService>>,
     /// Chat turns running now, by thread, so that deleting a thread can stop them (Issue #21).
     turns: Arc<chat::ActiveTurns>,
+    /// Paired Philips Hue bridges and their live state (Issue #25a).
+    hue: Arc<hue::HueManager>,
 }
 
 impl AppState {
@@ -233,7 +237,24 @@ impl AppState {
             push: None,
             cloud_alert: None,
             turns: Arc::default(),
+            hue: Arc::new(hue::HueManager::new(hue::HueNet::default())),
         }
+    }
+
+    /// Reaches Hue bridges through `net` instead of the production defaults. For tests, with
+    /// [`HueNet::for_tests`]; call it before any bridge starts. Not compiled into production.
+    #[cfg(test)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_hue_net(mut self, net: HueNet) -> Self {
+        self.hue = Arc::new(hue::HueManager::new(net));
+        self
+    }
+
+    /// Paired Philips Hue bridges (Issue #25a). The daemon starts the saved ones and stops them
+    /// all at shutdown; the routes pair and remove them live.
+    pub fn hue(&self) -> &HueManager {
+        &self.hue
     }
 
     /// Sends a redacted push notification for every new insight, through `config`.
@@ -624,6 +645,12 @@ pub fn app(state: AppState) -> Router {
         .route("/connectors/google/oauth/start", post(google_oauth::start))
         .route("/connectors/google/status", get(google_oauth::status))
         .route("/connectors/google/:slug", delete(google_oauth::disconnect))
+        // Philips Hue bridges on the LAN (Issue #25a): this machine only. The static `hue` segment
+        // takes precedence over `/connectors/:kind/:slug` and `/connectors/:slug/sync`.
+        .route("/connectors/hue/discover", get(hue::discover))
+        .route("/connectors/hue/pair", post(hue::pair))
+        .route("/connectors/hue/status", get(hue::status))
+        .route("/connectors/hue/:slug", delete(hue::delete))
         // Google Photos Picker import (Issue #13d): this machine only, like the rest of Google.
         .route(
             "/connectors/google/:slug/photos/session",
@@ -778,6 +805,222 @@ mod tests {
             .expect("request");
         let response = local.oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Issue #25a: Hue discovery, pairing, status and removal are for the browser on this machine
+    /// only. A paired device gets `404` for each, while locally they exist behind the token.
+    #[tokio::test]
+    async fn the_remote_api_has_no_hue_routes() {
+        let routes = [
+            (Method::GET, "/api/v1/connectors/hue/discover"),
+            (Method::POST, "/api/v1/connectors/hue/pair"),
+            (Method::GET, "/api/v1/connectors/hue/status"),
+            (Method::DELETE, "/api/v1/connectors/hue/hue"),
+        ];
+        let body = r#"{"ip":"192.168.1.50"}"#;
+        let remote = remote_app(state().await);
+        for (method, path) in &routes {
+            let mut request = Request::builder()
+                .method(method.clone())
+                .uri(*path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            request
+                .extensions_mut()
+                .insert(auth::RemoteDevice(uuid::Uuid::new_v4()));
+            let response = remote.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        let local = app(state().await);
+        for (method, path) in &routes {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(*path)
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let response = local.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+    }
+
+    /// A request to the local app with the bootstrap token; the answer's status and JSON.
+    async fn hue_call(
+        local: &Router,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(
+                header::AUTHORIZATION,
+                "Bearer 0123456789abcdef0123456789abcdef",
+            );
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = local
+            .clone()
+            .oneshot(request.body(body).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    async fn wait_for(mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Issue #25a: a pairing attempt before the link button is pressed answers `202` and stores
+    /// nothing; after it, the key and pin are sealed, the live state runs and the status lists the
+    /// bridge without secrets; `DELETE` stops the stream, wipes the vault and audits metadata only.
+    #[tokio::test]
+    async fn hue_pairing_seals_the_vault_runs_live_and_deletes_cleanly() {
+        use core_connectors::hue::test_bridge::{
+            test_anchors, TestBridge, TestCert, TEST_APPLICATION_KEY, TEST_BRIDGE_ID,
+            TEST_CLIENT_KEY,
+        };
+        use core_store::{AuditFilter, AuditStore, SecretVaultStore};
+
+        let bridge = TestBridge::start(TestCert::Chained).await;
+        let state = state()
+            .await
+            .with_hue_net(HueNet::for_tests(test_anchors(), bridge.addr));
+        let local = app(state.clone());
+        let pair = |body: serde_json::Value| hue_call(&local, Method::POST, "/api/v1/connectors/hue/pair", Some(body));
+
+        // Never a connection to anything but a LAN address.
+        for ip in ["127.0.0.1", "::1", "[::ffff:127.0.0.1]", "169.254.169.254", "8.8.8.8", "100.64.0.1", "localhost", "bridge.local"] {
+            let (status, body) = pair(serde_json::json!({ "ip": ip })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{ip}: {body}");
+        }
+        let (status, _) = pair(serde_json::json!({ "ip": "192.168.1.50", "bridge_id": "nope" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(bridge.handshakes_ok() + bridge.handshakes_failed(), 0);
+
+        let (status, body) = pair(serde_json::json!({ "ip": "192.168.1.50" })).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "link_button_not_pressed");
+        assert!(state.store.list_secret_keys().await.expect("keys").iter().all(|k| !k.starts_with("connector:hue:")));
+        let (_, listed) = hue_call(&local, Method::GET, "/api/v1/connectors/hue/status", None).await;
+        assert_eq!(listed["bridges"], serde_json::json!([]));
+
+        bridge.press_link_button();
+        let (status, body) = pair(serde_json::json!({ "ip": "192.168.1.50", "bridge_id": TEST_BRIDGE_ID.to_ascii_uppercase() })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "connected");
+        assert_eq!(body["slug"], "hue");
+        assert_eq!(body["bridge_id"], TEST_BRIDGE_ID);
+        assert_eq!(body["rooms_count"], 1);
+        assert_eq!(body["lights_count"], 2);
+        let sealed = state.store.get_secret("connector:hue:hue").await.expect("vault").expect("sealed");
+        assert!(String::from_utf8_lossy(&sealed).contains(TEST_APPLICATION_KEY));
+        assert!(state.hue().snapshot("hue").is_some_and(|s| s.lights_count() == 2));
+        wait_for(|| bridge.open_streams() == 1).await;
+
+        let status_body = loop {
+            let (status, body) = hue_call(&local, Method::GET, "/api/v1/connectors/hue/status", None).await;
+            assert_eq!(status, StatusCode::OK);
+            if body["bridges"][0]["connected"] == true {
+                break body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let listed = &status_body["bridges"][0];
+        assert_eq!(listed["slug"], "hue");
+        assert_eq!(listed["bridge_id"], TEST_BRIDGE_ID);
+        assert_eq!(listed["ip"], "192.168.1.50");
+        assert_eq!(listed["rooms_count"], 1);
+        assert_eq!(listed["lights_count"], 2);
+        let text = status_body.to_string();
+        assert!(!text.contains(TEST_APPLICATION_KEY) && !text.contains(TEST_CLIENT_KEY), "{text}");
+
+        // A second pairing under the same name is refused before any connection.
+        let before = bridge.pair_requests();
+        let (status, _) = pair(serde_json::json!({ "ip": "192.168.1.50" })).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(bridge.pair_requests(), before);
+        // The same bridge under another name is refused, and not saved.
+        let (status, body) = pair(serde_json::json!({ "ip": "192.168.1.50", "slug": "upstairs" })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(state.store.get_secret("connector:hue:upstairs").await.expect("vault").is_none());
+
+        // After a restart, the saved bridge comes back.
+        state.hue().shutdown().await;
+        wait_for(|| bridge.open_streams() == 0).await;
+        start_hue_bridges(&state).await.expect("start");
+        assert_eq!(state.hue().slugs(), vec!["hue".to_owned()]);
+        wait_for(|| bridge.open_streams() == 1).await;
+
+        let (status, body) = hue_call(&local, Method::DELETE, "/api/v1/connectors/hue/hue", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(state.store.get_secret("connector:hue:hue").await.expect("vault").is_none());
+        assert!(state.hue().slugs().is_empty());
+        wait_for(|| bridge.open_streams() == 0).await;
+        let (status, _) = hue_call(&local, Method::DELETE, "/api/v1/connectors/hue/hue", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let events = state
+            .store
+            .query_audit_events(&AuditFilter::default())
+            .await
+            .expect("audit");
+        let outcomes: Vec<&str> = events.iter().filter(|e| e.event_type == "hue_bridge").map(|e| e.outcome.as_str()).collect();
+        assert!(outcomes.contains(&"hue_paired") && outcomes.contains(&"hue_disconnected"), "{outcomes:?}");
+        for event in &events {
+            assert!(!event.detail_json.contains(TEST_APPLICATION_KEY), "{}", event.detail_json);
+            assert!(!event.detail_json.contains(TEST_CLIENT_KEY), "{}", event.detail_json);
+        }
+    }
+
+    /// Issue #25a: a bridge whose certificate names another bridge ID is refused during the TLS
+    /// handshake; nothing is sent to it and nothing is saved.
+    #[tokio::test]
+    async fn hue_pairing_refuses_the_wrong_bridge() {
+        use core_connectors::hue::test_bridge::{test_anchors, TestBridge, TestCert, TEST_BRIDGE_ID};
+        use core_store::SecretVaultStore;
+
+        let bridge = TestBridge::start(TestCert::WrongCn).await;
+        bridge.press_link_button();
+        let state = state()
+            .await
+            .with_hue_net(HueNet::for_tests(test_anchors(), bridge.addr));
+        let local = app(state.clone());
+        let (status, body) = hue_call(
+            &local,
+            Method::POST,
+            "/api/v1/connectors/hue/pair",
+            Some(serde_json::json!({ "ip": "10.0.0.5", "bridge_id": TEST_BRIDGE_ID })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"]["code"], "bridge_untrusted");
+        assert!(bridge.received().is_empty());
+        assert_eq!(bridge.pair_requests(), 0);
+        assert!(state.store.get_secret("connector:hue:hue").await.expect("vault").is_none());
+        assert!(state.hue().slugs().is_empty());
+
+        // The scan answers (here without bridges: the test window is short and nothing is near).
+        let (status, body) = hue_call(&local, Method::GET, "/api/v1/connectors/hue/discover", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["bridges"].is_array(), "{body}");
     }
 
     /// Issue #13a: adding, replacing and removing vault connectors is for the browser on this

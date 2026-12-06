@@ -96,6 +96,20 @@ const MAX_MAILBOX_LEN: usize = 256;
 
 const IMAP_PREFIX: &str = "connector:imap:";
 const CALDAV_PREFIX: &str = "connector:caldav:";
+/// Philips Hue bridges (Issue #25a): not a poller, see [`crate::hue`].
+const HUE_PREFIX: &str = "connector:hue:";
+
+/// Vault key of a paired Hue bridge (Issue #25a).
+#[must_use]
+pub fn hue_vault_key(slug: &str) -> String {
+    format!("{HUE_PREFIX}{slug}")
+}
+
+/// The slug of a key made by [`hue_vault_key`], if it is valid.
+#[must_use]
+pub fn hue_slug_of_vault_key(key: &str) -> Option<&str> {
+    key.strip_prefix(HUE_PREFIX).filter(|slug| valid_slug(slug))
+}
 
 /// What kind of source a connector is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -159,9 +173,13 @@ pub fn connector_vault_key(kind: ConnectorKind, slug: &str) -> String {
     }
 }
 
-/// The kind and slug of a key made by [`connector_vault_key`].
+/// The kind and slug of a key made by [`connector_vault_key`]. Hue bridges are not pollers and
+/// are never returned ([`hue_slug_of_vault_key`]).
 #[must_use]
 pub fn connector_of_vault_key(key: &str) -> Option<(ConnectorKind, &str)> {
+    if key.starts_with(HUE_PREFIX) {
+        return None;
+    }
     if let Some(slug) = simplefin_slug_of_vault_key(key) {
         return Some((ConnectorKind::Simplefin, slug));
     }
@@ -174,7 +192,7 @@ pub fn connector_of_vault_key(key: &str) -> Option<(ConnectorKind, &str)> {
 }
 
 /// Serde for `Zeroizing<String>`: the value is never held in a plain `String` that outlives it.
-mod zstr {
+pub(crate) mod zstr {
     use serde::{Deserialize, Deserializer, Serializer};
     use zeroize::Zeroizing;
 
@@ -1072,7 +1090,7 @@ pub fn poll_error_kind(err: &ConnectorError) -> &'static str {
 // ---------------------------------------------------------------------------------------------
 
 /// A JSON body whose rejection never echoes what was sent (it may hold a password).
-fn body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+pub(crate) fn body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     body.map(|Json(value)| value).map_err(|rejection| {
         ApiError::new(
             rejection.status(),
@@ -1137,7 +1155,7 @@ pub(crate) async fn check_slug_free(
     Ok(())
 }
 
-fn slug_or(slug: Option<&str>, default: &str) -> Result<String, ApiError> {
+pub(crate) fn slug_or(slug: Option<&str>, default: &str) -> Result<String, ApiError> {
     let slug = slug.unwrap_or(default).trim().to_owned();
     if valid_slug(&slug) {
         Ok(slug)
@@ -1678,8 +1696,14 @@ mod tests {
             "connector:caldav:a:b",
             "vault_settings_v1",
             "connector:jmap:x",
+            // Hue bridges (Issue #25a) are never mistaken for pollers.
+            "connector:hue:hue",
         ] {
             assert_eq!(connector_of_vault_key(bad), None, "{bad}");
+        }
+        assert_eq!(hue_slug_of_vault_key(&hue_vault_key("hue")), Some("hue"));
+        for bad in ["connector:hue:", "connector:hue:Hue", "connector:hue:../x", "connector:imap:hue"] {
+            assert_eq!(hue_slug_of_vault_key(bad), None, "{bad}");
         }
     }
 
