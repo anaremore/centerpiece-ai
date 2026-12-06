@@ -258,29 +258,45 @@ impl McpHost {
             call
         };
         let target = self.inner.resolve(call.as_local_ref())?;
-        let runs_directly = match target.tool.effect {
-            EffectClass::ReadOnly => true,
-            EffectClass::LowRiskLocal => {
-                matches!(target.transport, Transport::Local(_))
+        let taint = ApprovalProvenance::capture(&call);
+        match target.tool.effect {
+            EffectClass::ReadOnly => {
+                let dispatch = match clear(call, &target, &gate) {
+                    Ok(dispatch) => dispatch,
+                    Err(err) => return Err(self.inner.blocked(&target, &taint, None, err).await),
+                };
+                let output = self.inner.run(dispatch, target, &taint, None).await?;
+                return Ok(McpInvokeOutcome::Completed { output });
+            }
+            EffectClass::LowRiskLocal
+                if matches!(target.transport, Transport::Local(_))
                     && !call.is_background()
-                    && call.trust() == TrustTaint::TrustedUser
+                    && call.trust() == TrustTaint::TrustedUser =>
+            {
+                let dispatch = match clear(call, &target, &gate) {
+                    Ok(dispatch) => dispatch,
+                    Err(err) => return Err(self.inner.blocked(&target, &taint, None, err).await),
+                };
+                let output = self.inner.run(dispatch, target, &taint, None).await?;
+                return Ok(McpInvokeOutcome::Completed { output });
             }
-            EffectClass::LowRisk => {
-                !call.is_background()
-                    && call.trust() == TrustTaint::TrustedUser
-                    && clears_without_new_consent(&call, &target, &gate)
+            EffectClass::LowRisk
+                if matches!(target.transport, Transport::Remote(_))
+                    && !call.is_background()
+                    && call.trust() == TrustTaint::TrustedUser =>
+            {
+                match clear(call.clone(), &target, &gate) {
+                    Ok(dispatch) => {
+                        let output = self.inner.run(dispatch, target, &taint, None).await?;
+                        return Ok(McpInvokeOutcome::Completed { output });
+                    }
+                    Err(CloudGateError::ConsentRequired { .. }) => {
+                        return self.queue(&call, &target).await;
+                    }
+                    Err(err) => return Err(self.inner.blocked(&target, &taint, None, err).await),
+                }
             }
-            EffectClass::Mutating => false,
-        };
-
-        if runs_directly {
-            let taint = ApprovalProvenance::capture(&call);
-            let dispatch = match clear(call, &target, &gate) {
-                Ok(dispatch) => dispatch,
-                Err(err) => return Err(self.inner.blocked(&target, &taint, None, err).await),
-            };
-            let output = self.inner.run(dispatch, target, &taint, None).await?;
-            return Ok(McpInvokeOutcome::Completed { output });
+            EffectClass::LowRiskLocal | EffectClass::LowRisk | EffectClass::Mutating => {}
         }
 
         // Do not ask the user to approve what the policy forbids anyway. Missing consent is
@@ -288,7 +304,6 @@ impl McpHost {
         match clear(call.clone(), &target, &gate) {
             Ok(_) | Err(CloudGateError::ConsentRequired { .. }) => {}
             Err(err) => {
-                let taint = ApprovalProvenance::capture(&call);
                 return Err(self.inner.blocked(&target, &taint, None, err).await);
             }
         }
@@ -454,21 +469,10 @@ fn ensure_executable(approval: &PendingApproval) -> McpResult<()> {
     Ok(())
 }
 
-/// Whether a `LowRisk` call would pass [`clear`] now. Only a missing consent says no: every
-/// other refusal (`LocalOnly`, background) is final, and [`McpHost::invoke`] reports it as such
-/// on the approval path, so it is never queued and never sent.
-fn clears_without_new_consent(
-    call: &TaintedContext<McpToolCall>,
-    target: &Target,
-    gate: &GateContext<'_>,
-) -> bool {
-    !matches!(
-        clear(call.clone(), target, gate),
-        Err(CloudGateError::ConsentRequired { .. })
-    )
-}
-
-/// Passes a call for a remote server through the privacy gate.
+/// Passes a call for a remote server through the privacy gate, monotonically merging the
+/// server's configured domain so remote tool calls are always governed by the target server's
+/// domain policy (for example `DomainTag::Media` on Spotify even if the chat turn was classified
+/// as `Public`).
 fn clear(
     call: TaintedContext<McpToolCall>,
     target: &Target,
@@ -478,7 +482,8 @@ fn clear(
         Transport::Local(transport) => Dispatch::Local(Arc::clone(transport), call),
         Transport::Remote(transport) => Dispatch::Remote(
             Arc::clone(transport),
-            call.try_into_cloud_payload(gate.policy, gate.consent)?,
+            call.with_domain(target.domain)
+                .try_into_cloud_payload(gate.policy, gate.consent)?,
         ),
     })
 }

@@ -175,6 +175,17 @@ impl ToolRegistry {
                 config.id
             )));
         }
+        if locality == McpServerLocality::LocalStdio
+            && config
+                .tool_effects
+                .values()
+                .any(|effect| *effect == EffectClass::LowRisk)
+        {
+            return Err(McpError::InvalidConfig(format!(
+                "{}: a local server cannot have low_risk tools; use low_risk_local",
+                config.id
+            )));
+        }
         self.servers.insert(
             config.id.clone(),
             ServerEntry {

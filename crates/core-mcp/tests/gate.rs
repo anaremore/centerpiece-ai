@@ -835,3 +835,60 @@ async fn low_risk_remote_tools_queue_without_consent_and_run_with_it() {
     assert!(matches!(outcome, McpInvokeOutcome::Completed { .. }), "{outcome:?}");
     assert_eq!(spotify.calls().len(), 1);
 }
+
+/// Regression for #26a R1 SF1: a remote tool call inherits the target server's configured domain
+/// (`DomainTag::Media`) even when the chat turn itself was classified as `Public`.
+#[tokio::test]
+async fn low_risk_remote_tools_inherit_server_domain_even_from_public_turn() {
+    let public_pause = || from_user(call("spotify", "light_on", json!({})), DomainTag::Public);
+
+    // BalancedAsk: Media is AskBeforeCloud -> must queue, never auto-run.
+    let (fx, spotify) = spotify_fixture(PrivacyPolicy::default()).await;
+    let outcome = fx.invoke(public_pause()).await.expect("invoke");
+    assert!(
+        matches!(outcome, McpInvokeOutcome::ApprovalRequired { .. }),
+        "expected ApprovalRequired under BalancedAsk, got {outcome:?}"
+    );
+    assert!(spotify.calls().is_empty());
+
+    // StrictLocal: Media is LocalOnly -> must be refused outright, never queued or sent.
+    let (fx, spotify) =
+        spotify_fixture(PrivacyPolicy::from_preset(core_types::PrivacyPreset::StrictLocal)).await;
+    let err = fx.invoke(public_pause()).await.expect_err("must block under strict_local");
+    assert!(
+        matches!(
+            &err,
+            McpError::CloudGate(CloudGateError::BlockedLocalOnly { domains })
+                if domains.contains(&DomainTag::Media)
+        ),
+        "expected BlockedLocalOnly(Media), got {err:?}"
+    );
+    assert!(spotify.calls().is_empty());
+    assert!(
+        fx.store
+            .list_approvals(&ApprovalFilter::default())
+            .await
+            .expect("list")
+            .is_empty()
+    );
+
+    // OpenDefault: Media is CloudAllowed -> runs directly.
+    let (fx, spotify) = spotify_fixture(open_policy()).await;
+    let outcome = fx.invoke(public_pause()).await.expect("invoke");
+    assert!(matches!(outcome, McpInvokeOutcome::Completed { .. }), "{outcome:?}");
+    assert_eq!(spotify.calls().len(), 1);
+}
+
+/// Regression for #26a R1 SF2: `EffectClass::LowRisk` is reserved for remote/cloud-backed
+/// servers; local servers must use `EffectClass::LowRiskLocal`.
+#[tokio::test]
+async fn local_server_refuses_low_risk_effect_class() {
+    let fx = fixture().await;
+    let cfg = McpServerConfig::new("local-media", DomainTag::Media)
+        .with_effect("pause", EffectClass::LowRisk);
+    let err = fx
+        .host
+        .register_local(cfg, Arc::new(LocalMock(Arc::new(Mock::default()), "local-a")))
+        .expect_err("local server must reject EffectClass::LowRisk");
+    assert!(matches!(err, McpError::InvalidConfig(_)), "{err:?}");
+}
