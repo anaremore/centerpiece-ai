@@ -3,7 +3,6 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   api,
   type CaldavPreset,
-  type CliProfileSetting,
   type ConfiguredConnector,
   type GoogleAccount,
   type GoogleScope,
@@ -22,9 +21,17 @@ import { uniqueSlug } from "../accountSlug";
 import { useBrand } from "../brand";
 import { relativeAge } from "../components/cardModel";
 import { Badge, Button, ErrorNote, Input, toneText, type Tone } from "../components/ui";
-import { useAction, useResource } from "../hooks";
+import { message, useAction, useResource } from "../hooks";
 import { useRemote } from "../relay/remote";
 import { QrCard } from "./Privacy";
+import {
+  enabledProfiles,
+  type LocalChoice,
+  MAX_CLI_PROFILES,
+  preselect,
+  type ProfileRow,
+  profileRows,
+} from "./setupModel";
 
 /**
  * `discovery.voice` (Issue #16b): the speech servers in use and where each came from. Kept here,
@@ -51,8 +58,6 @@ const GooglePhotosImport = lazy(() =>
 );
 
 const STEPS = ["Models & Voice", "Privacy", "Connect", "Pair phone"] as const;
-/** As many CLI profiles as one failover takes (`MAX_CLI_PROFILES`). */
-const MAX_CLI_PROFILES = 8;
 
 const PRESETS: { id: PrivacyPreset; title: string; text: string }[] = [
   {
@@ -72,14 +77,6 @@ const PRESETS: { id: PrivacyPreset; title: string; text: string }[] = [
   },
 ];
 
-interface LocalChoice {
-  backend: SetupSettings["local_llm_backend"];
-  base_url: string;
-  model: string;
-}
-
-type ProfileRow = CliProfileSetting & { key: string; folder: string; enabled: boolean };
-
 function ManagedBadge() {
   return <Badge tone="ask">Managed by config.toml</Badge>;
 }
@@ -94,10 +91,10 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
   const [step, setStep] = useState(0);
   const [saved, setSaved] = useState(false);
   const discovery = useResource(() => api.discovery());
-  const [local, setLocal] = useState<LocalChoice>();
-  const [profiles, setProfiles] = useState<ProfileRow[]>();
-  const [stt, setStt] = useState<string>();
-  const [tts, setTts] = useState<string>();
+  const { local, setLocal, profiles, setProfiles, stt, setStt, tts, setTts } = useModelChoices(
+    status,
+    discovery.data,
+  );
   // Starts from the policy in force; it is only sent once the user picks a preset, so clicking
   // through never loosens a stricter or custom policy.
   const [preset, setPreset] = useState<PrivacyPreset | undefined>(
@@ -106,30 +103,6 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
   const [presetChosen, setPresetChosen] = useState(false);
   const finish = useAction();
 
-  // Preselects from what discovery found, once.
-  const found = discovery.data;
-  useEffect(() => {
-    if (!found) return;
-    if (local === undefined) setLocal(preselect(found, status));
-    if (profiles === undefined) setProfiles(profileRows(found));
-    // What the daemon already uses comes first, so finishing setup never turns it off.
-    const voice = voiceOf(found);
-    if (stt === undefined) {
-      setStt(
-        voice?.stt_endpoint ??
-          found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "stt")?.base_url ??
-          "",
-      );
-    }
-    if (tts === undefined) {
-      setTts(
-        voice?.tts_endpoint ??
-          found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "tts")?.base_url ??
-          "",
-      );
-    }
-  }, [found]);
-
   const settings = (): SetupSettings => {
     const out: SetupSettings = {};
     if (!managed.local_model && local) {
@@ -137,11 +110,7 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
       out.local_llm_base_url = local.base_url;
       out.local_llm_model = local.model;
     }
-    if (!managed.cloud && profiles) {
-      out.cloud_cli_profiles = profiles
-        .filter((row) => row.enabled)
-        .map(({ provider, label, config_dir }) => ({ provider, label, config_dir }));
-    }
+    if (!managed.cloud && profiles) out.cloud_cli_profiles = enabledProfiles(profiles);
     if (!managed.privacy && presetChosen && preset) out.privacy_preset = preset;
     if (!managed.audio) {
       out.audio_stt_base_url = stt ?? "";
@@ -239,46 +208,145 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
   );
 }
 
-function preselect(found: Discovery, status: SetupStatus): LocalChoice | undefined {
-  const reachable = found.local_servers.filter((server) => server.reachable);
-  const pick = found.recommendation.installed_pick;
-  const pickServer = reachable.find((server) => server.kind === found.recommendation.installed_on);
-  if (pick && pickServer) {
-    return { backend: pickServer.backend, base_url: pickServer.base_url, model: pick };
-  }
-  // Keeps the model in use if it is installed; never pins one that is not.
-  const effective = status.effective;
-  const current = reachable.find(
-    (server) =>
-      server.base_url === effective.local_llm_base_url &&
-      server.models.some((model) => model.name === effective.local_llm_model),
-  );
-  return current
-    ? {
-        backend: effective.local_llm_backend,
-        base_url: effective.local_llm_base_url,
-        model: effective.local_llm_model,
-      }
-    : undefined;
+/**
+ * The Models & Voice choices, preselected once from what discovery found and what the daemon
+ * already uses (so finishing setup, or opening Settings, never turns anything off).
+ */
+function useModelChoices(status: SetupStatus, found: Discovery | undefined) {
+  const [local, setLocal] = useState<LocalChoice>();
+  const [profiles, setProfiles] = useState<ProfileRow[]>();
+  const [stt, setStt] = useState<string>();
+  const [tts, setTts] = useState<string>();
+  useEffect(() => {
+    if (!found) return;
+    if (local === undefined) setLocal(preselect(found, status));
+    if (profiles === undefined) setProfiles(profileRows(found, status));
+    const voice = voiceOf(found);
+    if (stt === undefined) {
+      setStt(
+        voice?.stt_endpoint ??
+          found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "stt")?.base_url ??
+          "",
+      );
+    }
+    if (tts === undefined) {
+      setTts(
+        voice?.tts_endpoint ??
+          found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "tts")?.base_url ??
+          "",
+      );
+    }
+  }, [found]);
+  return { local, setLocal, profiles, setProfiles, stt, setStt, tts, setTts };
 }
 
-function profileRows(found: Discovery): ProfileRow[] {
-  const installed = new Set(found.clis.filter((cli) => cli.installed).map((cli) => cli.provider));
-  let enabled = 0;
-  return found.cli_profiles.map((profile) => {
-    const usable = profile.signed_in && installed.has(profile.provider);
-    const on = usable && enabled < MAX_CLI_PROFILES;
-    if (on) enabled++;
-    return {
-      key: `${profile.provider}:${profile.folder}`,
-      folder: profile.folder,
-      provider: profile.provider,
-      // Folder names are unique, so the labels are too (`claude`, `claude-work`, …).
-      label: profile.folder.replace(/^\./, ""),
-      config_dir: profile.config_dir,
-      enabled: on,
-    };
-  });
+/**
+ * Settings → Connections (Issue #34): the wizard's connector cards without its chrome. Loopback
+ * only; Settings never shows it on a paired device.
+ */
+export function ConnectionsSection() {
+  const status = useResource(api.setupStatus);
+  return (
+    <section className="flex flex-col gap-5">
+      <ConnectStep simplefinConnected={Boolean(status.data?.simplefin_connected)} />
+    </section>
+  );
+}
+
+/**
+ * Settings → Models & Voice (Issue #34): the wizard's first step without its chrome. Every change
+ * is saved at once with `PUT /setup/settings`, carrying only the field that changed, so nothing
+ * else (and never a setting pinned by config.toml) is rewritten.
+ */
+export function ModelsVoiceSection() {
+  const status = useResource(api.setupStatus);
+  if (!status.data) {
+    return status.error ? (
+      <ErrorNote>{status.error}</ErrorNote>
+    ) : (
+      <p className="text-muted">Loading your current settings…</p>
+    );
+  }
+  return <ModelsVoiceEditor status={status.data} />;
+}
+
+function ModelsVoiceEditor({ status }: { status: SetupStatus }) {
+  const managed = status.managed_by_config;
+  const discovery = useResource(() => api.discovery());
+  const choices = useModelChoices(status, discovery.data);
+  const saver = useSerialSave();
+
+  const setLocal = (choice: LocalChoice) => {
+    choices.setLocal(choice);
+    if (managed.local_model) return;
+    saver.save({
+      local_llm_backend: choice.backend,
+      local_llm_base_url: choice.base_url,
+      local_llm_model: choice.model,
+    });
+  };
+  const setProfiles = (rows: ProfileRow[]) => {
+    choices.setProfiles(rows);
+    if (!managed.cloud) saver.save({ cloud_cli_profiles: enabledProfiles(rows) });
+  };
+  const setStt = (url: string) => {
+    choices.setStt(url);
+    if (!managed.audio) saver.save({ audio_stt_base_url: url });
+  };
+  const setTts = (url: string) => {
+    choices.setTts(url);
+    if (!managed.audio) saver.save({ audio_tts_base_url: url });
+  };
+
+  return (
+    <section className="flex flex-col gap-5">
+      <p role="status" aria-live="polite" className="min-h-5 text-sm text-muted">
+        {saver.state === "saving" ? "Saving…" : saver.state === "saved" ? "Saved" : ""}
+      </p>
+      <ErrorNote>{saver.error}</ErrorNote>
+      <ModelsStep
+        discovery={discovery}
+        managed={managed}
+        status={status}
+        local={choices.local}
+        setLocal={setLocal}
+        profiles={choices.profiles ?? []}
+        setProfiles={setProfiles}
+        stt={choices.stt ?? ""}
+        setStt={setStt}
+        tts={choices.tts ?? ""}
+        setTts={setTts}
+      />
+    </section>
+  );
+}
+
+/**
+ * Saves partial settings one request at a time, in the order they were made, so a quick second
+ * change is never lost behind the first and the last one wins.
+ */
+function useSerialSave() {
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const waiting = useRef(0);
+  const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
+  const [error, setError] = useState<string>();
+  const save = (settings: SetupSettings) => {
+    waiting.current += 1;
+    setState("saving");
+    setError(undefined);
+    queue.current = queue.current.then(async () => {
+      try {
+        await api.saveSettings(settings);
+        if (waiting.current === 1) setState("saved");
+      } catch (cause) {
+        setError(message(cause));
+        setState("idle");
+      } finally {
+        waiting.current -= 1;
+      }
+    });
+  };
+  return { state, error, save };
 }
 
 function formatGib(bytes: number | null): string {
@@ -1895,7 +1963,7 @@ function PairStep({ relay }: { relay: boolean }) {
         </>
       ) : (
         <p className="text-muted">
-          Pairing needs a relay, which is not configured. You can pair later under Privacy &amp;
+          Pairing needs a relay, which is not configured. You can pair later under Settings →
           Devices.
         </p>
       )}

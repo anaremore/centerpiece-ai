@@ -1,6 +1,7 @@
 import { Check, MessageSquare, Moon, Play, Plus, Sun, Trash2, X } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import type { ViewId } from "../App";
+import type { SettingsTab } from "../hooks";
 import {
   api,
   type Approval,
@@ -158,7 +159,7 @@ function openInChat(open: (view: ViewId) => void, threadId: string) {
   open("chat");
 }
 
-export function Pulse({ open }: { open: (view: ViewId) => void }) {
+export function Pulse({ open }: { open: (view: ViewId, tab?: SettingsTab) => void }) {
   const pulse = useResource(api.pulse, "", "pulse");
   const schedules = useResource(api.listSchedules);
   const [insightError, setInsightError] = useState<string>();
@@ -206,12 +207,12 @@ export function Pulse({ open }: { open: (view: ViewId) => void }) {
               ? policies && `${local} of ${DOMAINS.length} domains never leave`
               : pulse.data && "No cloud model configured"
           }
-          onOpen={() => open("privacy")}
+          onOpen={() => open("settings", "privacy")}
         />
         <MetricCard
           label="Paired devices"
           value={pulse.data?.active_devices}
-          onOpen={() => open("privacy")}
+          onOpen={() => open("settings", "devices")}
         />
         <MetricCard label="Open tasks" value={count(tasks.data)} onOpen={() => open("memory")} />
         <MetricCard label="Memories" value={count(memories.data)} onOpen={() => open("memory")} />

@@ -67,12 +67,12 @@ import {
 } from "./cardModel";
 
 interface CardContext {
-  /** Connected over the E2EE relay: Setup is out of reach, so it is named, not linked. */
+  /** Connected over the E2EE relay: connectors are out of reach, so they are named, not linked. */
   isRemote: boolean;
   /** The narrow quick chat: fewer columns and rows, whatever the container says. */
   compact?: boolean;
-  /** Opens Setup (loopback only). */
-  onOpenSetup?: () => void;
+  /** Opens Settings → Connections (loopback only). */
+  onOpenSettings?: () => void;
 }
 
 /** The cards of one answer, above its prose. Renders nothing when there are none it can draw. */
@@ -92,7 +92,7 @@ export function DomainCards({ cards, ...context }: { cards: unknown } & CardCont
 export function DomainCard({ card, ...context }: { card: HydratedCard } & CardContext) {
   const empty = emptyNotice(card, context.isRemote);
   const body = empty ? (
-    <EmptySyncState notice={empty} onOpenSetup={context.onOpenSetup} />
+    <EmptySyncState notice={empty} onOpenSettings={context.onOpenSettings} />
   ) : (
     cardBody(card.card, context.compact ?? false)
   );
@@ -285,23 +285,23 @@ export function MicroBar({ value }: { value: number }) {
   );
 }
 
-/** What an empty card says, with a way to Setup where one is in reach. */
+/** What an empty card says, with a way to Settings → Connections where one is in reach. */
 export function EmptySyncState({
   notice,
-  onOpenSetup,
+  onOpenSettings,
 }: {
   notice: NonNullable<ReturnType<typeof emptyNotice>>;
-  onOpenSetup?: () => void;
+  onOpenSettings?: () => void;
 }) {
   const cta = notice.cta;
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 text-muted">
       <p>{notice.text}</p>
       {cta &&
-        (cta.interactive && onOpenSetup ? (
+        (cta.interactive && onOpenSettings ? (
           <button
             type="button"
-            onClick={onOpenSetup}
+            onClick={onOpenSettings}
             className="rounded-md px-2 py-1 text-xs font-medium text-text underline-offset-2 hover:bg-raised hover:underline"
           >
             {cta.label}

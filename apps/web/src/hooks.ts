@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { remoteState } from "./relay/remote.ts";
 
-/** Asks the shell to show the setup wizard again (Privacy & Devices → Run setup wizard). */
-export const OPEN_SETUP_EVENT = "setup:open";
+/** The sections of Settings. `connections` and `models` exist on this machine (loopback) only. */
+export type SettingsTab = "connections" | "models" | "privacy" | "devices";
+
+/** Asks the shell to open Settings, optionally at one tab (`CustomEvent<SettingsTab | undefined>`). */
+export const OPEN_SETTINGS_EVENT = "settings:open";
+
+/**
+ * Opens Settings at `tab`. A stable top-level function, so passing it (or a top-level wrapper) as a
+ * callback never breaks the memoization of the components that receive it.
+ */
+export function openSettings(tab?: SettingsTab) {
+  window.dispatchEvent(new CustomEvent<SettingsTab | undefined>(OPEN_SETTINGS_EVENT, { detail: tab }));
+}
 
 export function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

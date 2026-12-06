@@ -109,7 +109,7 @@ export function QuickChat() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [turn, setTurn] = useState<Turn>();
   const [error, setError] = useState<string>();
-  // Setup changes connectors over loopback only; a paired device is told where to go instead.
+  // Settings changes connectors over loopback only; a paired device is told where to go instead.
   const isRemote = useRemote().mode === "remote";
   /** The text of the answer streaming in. Tokens never touch this component's state. */
   const [stream] = useState(() => createStreamStore());
@@ -455,7 +455,7 @@ export function QuickChat() {
       if (gen !== pttGen.current) return;
       const msg =
         cause instanceof ApiError && cause.code === "audio_unavailable"
-          ? "Push-to-Talk needs a local speech-to-text server (for example, Speaches or whisper.cpp running locally). Open Setup to check voice status."
+          ? "Push-to-Talk needs a local speech-to-text server (for example, Speaches or whisper.cpp running locally). Open Settings to check voice status."
           : errorMessage(cause);
       setError(msg);
     } finally {
@@ -489,14 +489,15 @@ export function QuickChat() {
   }
 
   /**
-   * Setup lives in the full window: the desktop opens it there, a browser goes to Privacy.
+   * Settings lives in the full window: the desktop opens it there, a browser goes to
+   * Settings → Connections.
    * Stable across renders, so memoized messages are not re-rendered for a new callback.
    */
-  const openSetup = useCallback(() => {
+  const openConnections = useCallback(() => {
     if (desktop.isDesktop) {
       void desktop.openControlPlane().catch((cause) => setError(errorMessage(cause)));
     } else {
-      location.assign("/privacy");
+      location.assign("/settings?tab=connections");
     }
   }, []);
 
@@ -577,7 +578,7 @@ export function QuickChat() {
             message={message}
             isRemote={isRemote}
             compact
-            onOpenSetup={openSetup}
+            onOpenSettings={openConnections}
           />
         ))}
         {turn && (
@@ -596,7 +597,7 @@ export function QuickChat() {
                 cards={turn.cards}
                 isRemote={isRemote}
                 compact
-                onOpenSetup={openSetup}
+                onOpenSettings={openConnections}
               />
             )}
           </>

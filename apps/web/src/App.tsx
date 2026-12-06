@@ -10,8 +10,10 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Plug,
   Settings2,
   ShieldCheck,
+  Smartphone,
   Sun,
 } from "lucide-react";
 import { lazy, Suspense, useEffect, useState } from "react";
@@ -21,9 +23,10 @@ import { BrandContext, useDaemonBrand } from "./brand";
 import { type Command, CommandPalette } from "./components/CommandPalette";
 import { ARCHIVE_CHAT_EVENT, NEW_CHAT_EVENT } from "./components/commandPaletteModel";
 import { Button, ErrorNote } from "./components/ui";
-import { OPEN_SETUP_EVENT } from "./hooks";
+import { OPEN_SETTINGS_EVENT, type SettingsTab } from "./hooks";
 import { startRemote, useRemote } from "./relay/remote";
 import { signOut, useSession } from "./session";
+import { routeOf, settingsUrl } from "./settingsRoute";
 import { SignIn } from "./SignIn";
 import { applyTheme, cycleTheme, readTheme, type ThemeChoice, themeLabel } from "./theme";
 
@@ -39,8 +42,9 @@ const Pair = lazy(() => import("./views/Pair").then((module) => ({ default: modu
 // as the shell renders it, so the core bundle keeps headroom under its gzip budget.
 const Chat = lazy(() => import("./views/Chat").then((module) => ({ default: module.Chat })));
 const Pulse = lazy(() => import("./views/Pulse").then((module) => ({ default: module.Pulse })));
-const Privacy = lazy(() =>
-  import("./views/Privacy").then((module) => ({ default: module.Privacy })),
+// Issue #34: Connections, Models & Voice, Privacy and Devices in one tabbed view.
+const Settings = lazy(() =>
+  import("./views/Settings").then((module) => ({ default: module.Settings })),
 );
 const TasksMemory = lazy(() =>
   import("./views/TasksMemory").then((module) => ({ default: module.TasksMemory })),
@@ -72,28 +76,43 @@ const VIEWS = [
   { id: "pulse", label: "Pulse", short: "Pulse", icon: Activity },
   { id: "chat", label: "Chat", short: "Chat", icon: MessageSquare },
   { id: "memory", label: "Tasks & Memory", short: "Memory", icon: ListTodo },
-  { id: "privacy", label: "Privacy & Devices", short: "Privacy", icon: ShieldCheck },
+  { id: "settings", label: "Settings", short: "Settings", icon: Settings2 },
 ] as const;
 
 export type ViewId = (typeof VIEWS)[number]["id"];
 
-function currentView(): ViewId {
-  const id = location.pathname.slice(1);
-  return VIEWS.find((view) => view.id === id)?.id ?? "pulse";
+interface Route {
+  view: ViewId;
+  /** The Settings tab asked for; Settings itself falls back when it is out of reach. */
+  tab?: string;
+}
+
+/** The view (and Settings tab) of the address bar. `/privacy` still opens Settings → Privacy. */
+function currentRoute(): Route {
+  const { id, tab } = routeOf(location.pathname, location.search);
+  const view = VIEWS.find((item) => item.id === id)?.id ?? "pulse";
+  return view === "settings" ? { view, tab } : { view };
 }
 
 function useView() {
-  const [view, setView] = useState(currentView);
+  const [route, setRoute] = useState(currentRoute);
   useEffect(() => {
-    const onPop = () => setView(currentView());
+    const onPop = () => setRoute(currentRoute());
     addEventListener("popstate", onPop);
     return () => removeEventListener("popstate", onPop);
   }, []);
-  const open = (next: ViewId) => {
-    if (next !== currentView()) history.pushState(null, "", `/${next}`);
-    setView(next);
+  const open = (next: ViewId, tab?: SettingsTab) => {
+    const url = next === "settings" && tab ? settingsUrl(tab) : `/${next}`;
+    const here = currentRoute();
+    if (here.view !== next || (tab !== undefined && here.tab !== tab)) history.pushState(null, "", url);
+    setRoute(next === "settings" ? { view: next, tab } : { view: next });
   };
-  return [view, open] as const;
+  /** Switches the Settings tab in place: the tab is part of the address, not of the history. */
+  const selectTab = (tab: SettingsTab) => {
+    history.replaceState(history.state, "", settingsUrl(tab));
+    setRoute({ view: "settings", tab });
+  };
+  return [route, open, selectTab] as const;
 }
 
 function isQuickChatMode(): boolean {
@@ -169,27 +188,26 @@ function RemoteRejected() {
 }
 
 /**
- * Whether the setup wizard shows: on first run, and again whenever it is asked for. Without an
- * answer (an older daemon) it never shows.
+ * Whether the first-run setup wizard shows: on this machine only, until setup is done or skipped.
+ * Without an answer (an older daemon) it never shows. Afterwards everything lives in Settings.
  */
-function useSetup() {
+function useSetup(isRemote: boolean) {
   const [status, setStatus] = useState<SetupStatus>();
   useEffect(() => {
+    if (isRemote) return;
     let current = true;
-    const load = (reopen: boolean) =>
-      api.setupStatus().then(
-        (next) => current && setStatus(reopen ? { ...next, completed: false } : next),
-        () => {},
-      );
-    void load(false);
-    const reopen = () => void load(true);
-    window.addEventListener(OPEN_SETUP_EVENT, reopen);
+    api.setupStatus().then(
+      (next) => current && setStatus(next),
+      () => {},
+    );
     return () => {
       current = false;
-      window.removeEventListener(OPEN_SETUP_EVENT, reopen);
     };
-  }, []);
-  return { status, done: () => setStatus((old) => old && { ...old, completed: true }) };
+  }, [isRemote]);
+  return {
+    status: isRemote ? undefined : status,
+    done: () => setStatus((old) => old && { ...old, completed: true }),
+  };
 }
 
 function readBool(key: string): boolean {
@@ -201,7 +219,8 @@ function readBool(key: string): boolean {
 }
 
 function Shell({ name }: { name: string }) {
-  const [view, open] = useView();
+  const [route, open, selectTab] = useView();
+  const view = route.view;
   const isRemote = useRemote().mode === "remote";
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeChoice>(readTheme);
@@ -236,7 +255,14 @@ function Shell({ name }: { name: string }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  const setup = useSetup();
+  // Deep links (empty cards, voice hints) ask for a Settings tab with `openSettings(tab)`.
+  useEffect(() => {
+    const onOpen = (event: Event) =>
+      open("settings", (event as CustomEvent<SettingsTab | undefined>).detail);
+    window.addEventListener(OPEN_SETTINGS_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
+  });
+  const setup = useSetup(isRemote);
   const ThemeIcon = themeIcon[theme];
 
   const commands: Command[] = [
@@ -268,18 +294,39 @@ function Shell({ name }: { name: string }) {
           },
         ]
       : []),
-    // Setup changes connectors over loopback only.
+    // Connections and models change over loopback only, so a paired device is not offered them.
     ...(isRemote
       ? []
       : [
           {
-            id: "setup",
-            label: "Open Setup & Connectors",
-            keywords: ["settings", "connect", "voice", "models"],
+            id: "settings-connections",
+            label: "Settings: Connections",
+            keywords: ["setup", "connect", "connectors", "accounts", "google", "email", "calendar"],
+            icon: Plug,
+            run: () => open("settings", "connections"),
+          },
+          {
+            id: "settings-models",
+            label: "Settings: Models & Voice",
+            keywords: ["setup", "model", "local", "cloud", "voice", "speech", "ollama"],
             icon: Settings2,
-            run: () => window.dispatchEvent(new Event(OPEN_SETUP_EVENT)),
+            run: () => open("settings", "models"),
           },
         ]),
+    {
+      id: "settings-privacy",
+      label: "Settings: Privacy",
+      keywords: ["forget", "strict local", "policy", "passkeys"],
+      icon: ShieldCheck,
+      run: () => open("settings", "privacy"),
+    },
+    {
+      id: "settings-devices",
+      label: "Settings: Devices",
+      keywords: ["pair", "phone", "revoke", "audit"],
+      icon: Smartphone,
+      run: () => open("settings", "devices"),
+    },
     {
       id: "sidebar",
       label: "Toggle sidebar",
@@ -421,7 +468,7 @@ function Shell({ name }: { name: string }) {
               <Suspense fallback={<ViewLoading />}>
                 {view === "pulse" && <Pulse open={open} />}
                 {view === "memory" && <TasksMemory />}
-                {view === "privacy" && <Privacy />}
+                {view === "settings" && <Settings tab={route.tab} onTab={selectTab} />}
               </Suspense>
             </div>
           </div>

@@ -70,7 +70,7 @@ import type { ApprovalPrompt } from "../components/inlineApprovalModel";
 import { Markdown } from "../components/Markdown";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Badge, Button, ErrorNote, Select, type Tone, toneText } from "../components/ui";
-import { message as errorMessage, OPEN_SETUP_EVENT, useResource, useSecondsLeft } from "../hooks";
+import { message as errorMessage, openSettings, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel } from "../labels";
 import { useRemote } from "../relay/remote";
 import { createStreamStore, statusLabel, type StreamStore } from "../streamStore";
@@ -118,7 +118,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const [messages, setMessages] = useState<Message[]>([]);
   const [turn, setTurn] = useState<Turn>();
   const [error, setError] = useState<string>();
-  // Setup changes connectors over loopback only; a paired device is told where to go instead.
+  // Settings changes connectors over loopback only; a paired device is told where to go instead.
   const isRemote = useRemote().mode === "remote";
   /** The text of the answer streaming in. Tokens never touch this component's state. */
   const [stream] = useState(() => createStreamStore());
@@ -460,7 +460,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     } catch (cause) {
       const message =
         cause instanceof ApiError && cause.code === "audio_unavailable"
-          ? "Voice memos need a local speech-to-text server (for example, Speaches or whisper.cpp running locally). Open Setup to check voice status."
+          ? "Voice memos need a local speech-to-text server (for example, Speaches or whisper.cpp running locally). Open Settings to check voice status."
           : errorMessage(cause);
       setMemo({ kind: "failed", name: file.name, message });
     }
@@ -689,7 +689,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
               key={message.id}
               message={message}
               isRemote={isRemote}
-              onOpenSetup={openSetup}
+              onOpenSettings={openConnections}
             />
           ))}
           {turn && (
@@ -707,7 +707,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                   note={turn.start?.model}
                   cards={turn.cards}
                   isRemote={isRemote}
-                  onOpenSetup={openSetup}
+                  onOpenSettings={openConnections}
                 />
               )}
             </>
@@ -905,8 +905,9 @@ function ThreadRow({
   );
 }
 
-function openSetup() {
-  window.dispatchEvent(new Event(OPEN_SETUP_EVENT));
+/** Top-level, so the memoized messages that receive it never re-render for a new callback. */
+function openConnections() {
+  openSettings("connections");
 }
 
 /**
@@ -917,13 +918,13 @@ export const HistoryMessage = memo(function HistoryMessage({
   message,
   isRemote,
   compact,
-  onOpenSetup,
+  onOpenSettings,
 }: {
   message: Message;
   isRemote: boolean;
   compact?: boolean;
   /** Must be stable (not a new function every render), or the memo is moot. */
-  onOpenSetup: () => void;
+  onOpenSettings: () => void;
 }) {
   const mine = message.role === "user";
   return (
@@ -940,7 +941,7 @@ export const HistoryMessage = memo(function HistoryMessage({
             cards={message.cards}
             isRemote={isRemote}
             compact={compact}
-            onOpenSetup={onOpenSetup}
+            onOpenSettings={onOpenSettings}
           />
           <Markdown text={message.content} />
         </>
@@ -959,14 +960,14 @@ export function StreamingReply({
   cards,
   isRemote,
   compact,
-  onOpenSetup,
+  onOpenSettings,
 }: {
   store: StreamStore;
   note?: string | null;
   cards?: HydratedCard[];
   isRemote: boolean;
   compact?: boolean;
-  onOpenSetup: () => void;
+  onOpenSettings: () => void;
 }) {
   const { answer, reasoning, status } = useSyncExternalStore(
     store.subscribe,
@@ -976,7 +977,7 @@ export function StreamingReply({
   const waiting = !answer && !reasoning;
   return (
     <Bubble note={note}>
-      <DomainCards cards={cards} isRemote={isRemote} compact={compact} onOpenSetup={onOpenSetup} />
+      <DomainCards cards={cards} isRemote={isRemote} compact={compact} onOpenSettings={onOpenSettings} />
       {reasoning && <Reasoning text={reasoning} thinking={!answer} />}
       {answer ? (
         <Markdown text={answer} streaming />

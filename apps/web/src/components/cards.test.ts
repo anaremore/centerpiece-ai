@@ -88,15 +88,15 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
     assert.match(tsx, /if \(body === null\) return null;/u);
   });
 
-  it("offers Setup on loopback and only names the home machine when remote", () => {
+  it("offers Settings on loopback and only names the home machine when remote", () => {
     const local = emptyNotice(emptyTasks({ state: "not_connected" }), false);
-    assert.deepEqual(local?.cta, { label: "Connect in Setup", interactive: true });
+    assert.deepEqual(local?.cta, { label: "Connect in Settings", interactive: true });
     const remote = emptyNotice(emptyTasks({ state: "not_connected" }), true);
     assert.deepEqual(remote?.cta, { label: "Connect on your home machine", interactive: false });
 
     const reauth: DomainSyncState = { state: "reauth_required", source_label: "Todoist" };
     assert.deepEqual(emptyNotice(emptyTasks(reauth), false)?.cta, {
-      label: "Reconnect in Setup",
+      label: "Reconnect in Settings",
       interactive: true,
     });
     assert.deepEqual(emptyNotice(emptyTasks(reauth), true)?.cta, {
@@ -196,13 +196,13 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
     assert.equal(lightsSummary({ ...body, total_on: 0 }), "All 5 lights off");
     assert.equal(syncCaption(home.sync, NOW), "Synced · hue:hue · just now");
 
-    // No bridge: an empty card that offers Setup.
+    // No bridge: an empty card that offers Settings.
     const none = card(
       { kind: "smart_home", rooms: [], total_on: 0, total_lights: 0 },
       { state: "not_connected" },
     );
     assert.equal(itemCount(none.card), 0);
-    assert.deepEqual(emptyNotice(none, false)?.cta, { label: "Connect in Setup", interactive: true });
+    assert.deepEqual(emptyNotice(none, false)?.cta, { label: "Connect in Settings", interactive: true });
 
     // Malformed smart home payloads are skipped.
     assert.equal(knownKind({ ...home, card: { kind: "smart_home", rooms: {} } }), null);

@@ -81,7 +81,7 @@ export function Pair({ problem }: { problem: string | null }) {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Pair with {brand.display_name}</h1>
           <p className="mt-1 text-muted">
-            Open Privacy &amp; Devices on the computer running {brand.daemon_name} and choose to pair a
+            Open Settings → Devices on the computer running {brand.daemon_name} and choose to pair a
             device. Everything between this device and that computer is end-to-end encrypted; the relay
             only passes it on.
           </p>

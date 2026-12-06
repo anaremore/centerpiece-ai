@@ -382,14 +382,14 @@ export function syncCaption(sync: DomainSyncState, now: number = Date.now()): st
   }
 }
 
-/** What an empty card says, and whether it offers a way to Setup. */
+/** What an empty card says, and whether it offers a way to Settings → Connections. */
 export interface EmptyNotice {
   text: string;
   cta: { label: string; interactive: boolean } | null;
 }
 
 /**
- * The notice for a card with nothing to show, or `null` when it has records. Setup changes
+ * The notice for a card with nothing to show, or `null` when it has records. Settings changes
  * connectors over loopback only, so a remote device gets a plain sentence instead of a button.
  */
 export function emptyNotice(card: HydratedCard, isRemote: boolean): EmptyNotice | null {
@@ -397,7 +397,7 @@ export function emptyNotice(card: HydratedCard, isRemote: boolean): EmptyNotice 
   const setup = (verb: "Connect" | "Reconnect") =>
     isRemote
       ? { label: `${verb} on your home machine`, interactive: false }
-      : { label: `${verb} in Setup`, interactive: true };
+      : { label: `${verb} in Settings`, interactive: true };
   switch (card.sync.state) {
     case "not_connected":
       return { text: "Nothing is connected for this yet.", cta: setup("Connect") };

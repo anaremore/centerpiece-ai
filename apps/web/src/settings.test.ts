@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+import type { Discovery, SetupStatus } from "./api.ts";
+import { resolveSettingsTab, routeOf, settingsTabs, settingsUrl } from "./settingsRoute.ts";
+import { enabledProfiles, preselect, profileRows } from "./views/setupModel.ts";
+
+/** Issue #34: Settings replaces Privacy & Devices and the re-opened wizard. */
+
+function discovery(overrides: Partial<Discovery> = {}): Discovery {
+  return {
+    local_servers: [
+      {
+        kind: "ollama",
+        label: "Ollama",
+        backend: "ollama",
+        base_url: "http://127.0.0.1:11434",
+        reachable: true,
+        models: [
+          { name: "qwen3:8b", size_bytes: null },
+          { name: "gemma3:12b", size_bytes: null },
+        ],
+      },
+    ],
+    audio_servers: [],
+    clis: [
+      { provider: "claude", installed: true, version: "1" },
+      { provider: "codex", installed: true, version: "1" },
+    ],
+    cli_profiles: [
+      { provider: "claude", folder: ".claude", config_dir: null, is_default: true, signed_in: true },
+      { provider: "codex", folder: ".codex", config_dir: null, is_default: true, signed_in: true },
+      {
+        provider: "claude",
+        folder: ".claude-work",
+        config_dir: "/home/u/.claude-work",
+        is_default: false,
+        signed_in: true,
+      },
+    ],
+    hardware: { gpu_name: null, memory_gib: null, unified_memory: false },
+    recommendation: { models: ["qwen3:8b"], installed_pick: "qwen3:8b", installed_on: "ollama" },
+    ...overrides,
+  };
+}
+
+function status(overrides: Partial<SetupStatus> = {}, saved: SetupStatus["settings"]["cloud_cli_profiles"] | null = null): SetupStatus {
+  return {
+    completed: true,
+    active_preset: "balanced_ask",
+    managed_by_config: { local_model: false, cloud: false, privacy: false, audio: false },
+    // The daemon sends `null` for a field never saved.
+    settings: { completed: true, cloud_cli_profiles: saved as never },
+    effective: {
+      local_llm_backend: "ollama",
+      local_llm_base_url: "http://127.0.0.1:11434",
+      local_llm_model: "gemma3:12b",
+      cloud_models: [],
+      audio_stt: false,
+    },
+    relay_configured: false,
+    ...overrides,
+  };
+}
+
+describe("Day-2 Settings never silently overwrite what is in use", () => {
+  it("shows the model in use, not discovery's pick, once setup is done", () => {
+    assert.deepEqual(preselect(discovery(), status()), {
+      backend: "ollama",
+      base_url: "http://127.0.0.1:11434",
+      model: "gemma3:12b",
+    });
+  });
+
+  it("still starts from discovery's installed pick on first run", () => {
+    assert.equal(preselect(discovery(), status({ completed: false }))?.model, "qwen3:8b");
+  });
+
+  it("hydrates saved CLI profiles in their order and appends new ones unchecked", () => {
+    const rows = profileRows(
+      discovery(),
+      status({}, [
+        { provider: "claude", label: "claude-work", config_dir: "/home/u/.claude-work" },
+        { provider: "codex", label: "codex", config_dir: null },
+      ]),
+    );
+    assert.deepEqual(
+      rows.map((row) => [row.folder, row.enabled]),
+      [
+        [".claude-work", true],
+        [".codex", true],
+        [".claude", false],
+      ],
+    );
+    // Saving them again sends back exactly the saved failover order.
+    assert.deepEqual(enabledProfiles(rows), [
+      { provider: "claude", label: "claude-work", config_dir: "/home/u/.claude-work" },
+      { provider: "codex", label: "codex", config_dir: null },
+    ]);
+  });
+
+  it("keeps a saved empty list (no cloud model) and a saved profile discovery no longer finds", () => {
+    assert.deepEqual(
+      profileRows(discovery(), status({}, [])).map((row) => row.enabled),
+      [false, false, false],
+    );
+    const gone = profileRows(discovery(), status({}, [{ provider: "gemini", label: "gemini", config_dir: null }]));
+    assert.deepEqual(enabledProfiles(gone), [{ provider: "gemini", label: "gemini", config_dir: null }]);
+  });
+
+  it("enables every signed-in profile when nothing was saved yet", () => {
+    assert.deepEqual(
+      profileRows(discovery(), status({ completed: false })).map((row) => row.enabled),
+      [true, true, true],
+    );
+  });
+});
+
+describe("Settings tabs and routes", () => {
+  it("maps the former /privacy view to Settings → Privacy", () => {
+    assert.deepEqual(routeOf("/privacy", ""), { id: "settings", tab: "privacy" });
+    assert.deepEqual(routeOf("/settings", "?tab=devices"), { id: "settings", tab: "devices" });
+    assert.deepEqual(routeOf("/settings", ""), { id: "settings", tab: undefined });
+    assert.deepEqual(routeOf("/pulse", "?tab=devices"), { id: "pulse" });
+    assert.equal(settingsUrl("models"), "/settings?tab=models");
+  });
+
+  it("offers all four tabs on loopback, starting at Connections", () => {
+    assert.deepEqual(
+      settingsTabs(false).map((tab) => tab.id),
+      ["connections", "models", "privacy", "devices"],
+    );
+    assert.equal(resolveSettingsTab(undefined, false), "connections");
+    assert.equal(resolveSettingsTab("models", false), "models");
+    assert.equal(resolveSettingsTab("nonsense", false), "connections");
+  });
+
+  it("offers a paired device only Privacy (first) and Devices, never a loopback-only tab", () => {
+    assert.deepEqual(
+      settingsTabs(true).map((tab) => tab.id),
+      ["privacy", "devices"],
+    );
+    assert.equal(resolveSettingsTab(undefined, true), "privacy");
+    assert.equal(resolveSettingsTab("connections", true), "privacy");
+    assert.equal(resolveSettingsTab("models", true), "privacy");
+    assert.equal(resolveSettingsTab("devices", true), "devices");
+  });
+});
+
+describe("Settings source invariants", () => {
+  const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+
+  it("loads Settings lazily and drops the wizard re-open hack", () => {
+    const app = source("./App.tsx");
+    assert.match(app, /lazy\(\(\) =>\s*import\("\.\/views\/Settings"\)/u);
+    assert.doesNotMatch(app, /completed: false/u);
+    assert.doesNotMatch(app, /OPEN_SETUP_EVENT/u);
+    assert.doesNotMatch(source("./views/Privacy.tsx"), /Run setup wizard/u);
+  });
+
+  it("is an accessible, brand-neutral tab list without raw HTML", () => {
+    const settings = source("./views/Settings.tsx");
+    assert.match(settings, /role="tablist"/u);
+    assert.match(settings, /role="tab"/u);
+    assert.match(settings, /aria-selected=/u);
+    assert.match(settings, /flex-wrap/u, "the tabs wrap at 320px instead of scrolling sideways");
+    assert.doesNotMatch(settings, /dangerouslySetInnerHTML/u);
+    assert.doesNotMatch(settings, /centerpiece/iu);
+  });
+
+  it("saves Models & Voice field by field through PUT /setup/settings", () => {
+    const setup = source("./views/Setup.tsx");
+    const editor = setup.slice(setup.indexOf("function ModelsVoiceEditor"), setup.indexOf("function useSerialSave"));
+    assert.ok(editor.length > 0);
+    assert.match(setup, /api\.saveSettings\(settings\)/u);
+    assert.doesNotMatch(editor, /completeSetup/u);
+    for (const field of ["local_llm_model", "cloud_cli_profiles", "audio_stt_base_url", "audio_tts_base_url"]) {
+      assert.match(editor, new RegExp(field, "u"));
+    }
+  });
+});

@@ -25,7 +25,7 @@ import {
   type Tone,
   toneText,
 } from "../components/ui";
-import { message, OPEN_SETUP_EVENT, useAction, useResource, useSecondsLeft } from "../hooks";
+import { message, useAction, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel, formatDate, humanize, policyLabel } from "../labels";
 import { hardening } from "../hardeningClient";
 import { useRemote } from "../relay/remote";
@@ -178,24 +178,33 @@ function formatDetailJson(raw: string): string {
   }
 }
 
-export function Privacy() {
+/** Nothing to refresh: the audit log lives on the Devices tab and reloads when it opens. */
+const noop = () => {};
+
+/**
+ * Settings → Privacy (Issue #34): the 1-tap forget buttons and Strict Local first, then the policy
+ * and passkeys. Works on a paired device too.
+ */
+export function PrivacySection({ onChange = noop }: { onChange?: () => void }) {
+  return (
+    <>
+      <ForgetRecent onChange={onChange} />
+      <PolicyEditor onChange={onChange} />
+      <Passkeys onChange={onChange} />
+    </>
+  );
+}
+
+/** Settings → Devices (Issue #34): paired devices and the audit log. */
+export function DevicesSection() {
   const [eventType, setEventType] = useState("");
   const audit = useResource(() => api.audit(eventType || undefined), eventType, "audit");
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold tracking-tight">Privacy & Devices</h1>
-        <Button look="ghost" onClick={() => window.dispatchEvent(new Event(OPEN_SETUP_EVENT))}>
-          Run setup wizard
-        </Button>
-      </div>
-      <ForgetRecent onChange={audit.reload} />
-      <PolicyEditor onChange={audit.reload} />
       <Devices onChange={audit.reload} />
-      <Passkeys onChange={audit.reload} />
       <Section
         title="Audit log"
-        description="Every routing decision and every change made on this page. Entries cannot be edited or removed."
+        description="Every routing decision and every change made in Settings. Entries cannot be edited or removed."
         actions={
           <FilterBar
             filters={[
