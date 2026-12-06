@@ -244,9 +244,10 @@ impl McpHost {
     /// Runs a call that only reads, and queues everything else for approval.
     ///
     /// A `LowRiskLocal` call also runs directly if a person is waiting for it and nothing
-    /// untrusted had a part in it. So does a `LowRisk` call (`ADR-022`), on any server, but only
-    /// if it also clears the privacy gate as it stands, without a consent it does not have: a
-    /// `LocalOnly` taint refuses it outright, and a missing consent queues it for approval.
+    /// untrusted had a part in it. So does a `LowRisk` call (`ADR-022`), on a remote server, but
+    /// only if it also clears the privacy gate as it stands (with the server's domain merged in),
+    /// without a consent it does not have: a `LocalOnly` taint refuses it outright, and a missing
+    /// consent queues it for approval.
     pub async fn invoke(
         &self,
         call: TaintedContext<McpToolCall>,
