@@ -253,6 +253,18 @@ impl<T: MediaTransport> MusicDucker<T> {
         })
     }
 
+    /// Cancels only if `expected` is still the active turn (used when a slow empty/failed
+    /// transcription finishes after a newer Push-to-Talk press has already started).
+    pub fn cancel_turn_if(&self, expected: u64) -> Option<u64> {
+        self.with_inner(|inner| {
+            if inner.turn != expected {
+                return None;
+            }
+            inner.turn = inner.turn.wrapping_add(1);
+            Some(inner.turn)
+        })
+    }
+
     /// Completed turn: waits for `drained` (spoken replies finished, or nothing to say), then
     /// restores unless a new Push-to-Talk turn began meanwhile. If several callers finish the same
     /// turn, the first restore wins and any `altered_media: true` among them is honoured.
@@ -273,13 +285,31 @@ impl<T: MediaTransport> MusicDucker<T> {
         // A new press during the reply owns the resume now.
         let altered_media =
             self.with_inner(|inner| (inner.turn == turn).then_some(inner.altered_media))?;
-        Some(self.restore(TurnEnd::Completed { altered_media }).await)
+        Some(
+            self.restore_turn(turn, TurnEnd::Completed { altered_media })
+                .await,
+        )
+    }
+
+    /// Applies the restore policy only if `expected_turn` is still current, preventing a late
+    /// cancel or completed turn from resuming Spotify during a newly started Push-to-Talk press.
+    pub async fn restore_turn(&self, expected_turn: u64, end: TurnEnd) -> RestoreOutcome {
+        self.restore_inner(Some(expected_turn), end).await
     }
 
     /// Applies the restore policy and forgets the duck.
     pub async fn restore(&self, end: TurnEnd) -> RestoreOutcome {
+        self.restore_inner(None, end).await
+    }
+
+    async fn restore_inner(&self, expected_turn: Option<u64>, end: TurnEnd) -> RestoreOutcome {
         let _op = self.op.lock().await;
         let Some(session) = self.with_inner(|inner| {
+            if let Some(expected) = expected_turn {
+                if inner.turn != expected {
+                    return None;
+                }
+            }
             inner.altered_media = false;
             inner.session.take()
         }) else {
@@ -301,7 +331,8 @@ impl<T: MediaTransport> MusicDucker<T> {
         };
         let same_track = match (&state.track_uri, &session.track_uri) {
             (Some(now), Some(then)) => now == then,
-            _ => true,
+            (None, None) => true,
+            _ => false,
         };
         if !state.connected || state.is_playing || !same_track {
             return RestoreOutcome::LeftAlone;

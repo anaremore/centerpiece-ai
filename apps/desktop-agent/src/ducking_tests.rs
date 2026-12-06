@@ -609,3 +609,49 @@ async fn quiet_wait_gives_up_at_the_cap() {
     assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 }
+
+#[tokio::test]
+async fn stale_cancel_does_not_unpause_a_new_ptt_turn() {
+    let mock = MockDaemon::start(Script::default());
+    let ducker = mock.ducker();
+    let t1 = ducker.begin_turn();
+    assert!(ducker.duck(t1).await);
+
+    // Path A: cancel races ahead of a quick re-press before restore_turn runs.
+    let cancelled = ducker.cancel_turn();
+    let t2 = ducker.begin_turn();
+    assert_eq!(
+        ducker.restore_turn(cancelled, TurnEnd::Cancelled).await,
+        RestoreOutcome::NothingDucked
+    );
+    assert_eq!(mock.count(PLAY_PATH), 0);
+    assert!(ducker.session().is_some(), "new turn keeps the ducked session");
+
+    // Path B: slow empty/failed ptt_stop from t1 cannot cancel t2.
+    assert_eq!(ducker.cancel_turn_if(t1), None);
+    assert_eq!(ducker.current_turn(), t2);
+
+    // Cancelling the current turn t2 still resumes normally.
+    let c2 = ducker.cancel_turn_if(t2).expect("current turn cancels");
+    assert_eq!(
+        ducker.restore_turn(c2, TurnEnd::Cancelled).await,
+        RestoreOutcome::Resumed
+    );
+    assert_eq!(mock.count(PLAY_PATH), 1);
+}
+
+#[tokio::test]
+async fn dropped_track_context_is_left_alone_on_restore() {
+    let mock = MockDaemon::start(Script::default());
+    let ducker = mock.ducker();
+    let t1 = ducker.begin_turn();
+    assert!(ducker.duck(t1).await);
+
+    // Spotify drops the active track context while paused.
+    mock.script.lock().expect("script").track_uri = None;
+    assert_eq!(
+        ducker.restore(TurnEnd::Cancelled).await,
+        RestoreOutcome::LeftAlone
+    );
+    assert_eq!(mock.count(PLAY_PATH), 0);
+}

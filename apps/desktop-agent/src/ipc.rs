@@ -95,9 +95,22 @@ impl AgentState {
     /// Cancelled turn (Escape, hide, empty or failed transcription): resumes ducked music now.
     fn cancel_voice_turn(&self) {
         let ducker = Arc::clone(&self.ducker);
-        ducker.cancel_turn();
+        let turn = ducker.cancel_turn();
         tauri::async_runtime::spawn(async move {
-            let outcome = ducker.restore(TurnEnd::Cancelled).await;
+            let outcome = ducker.restore_turn(turn, TurnEnd::Cancelled).await;
+            tracing::debug!(?outcome, "voice turn cancelled");
+        });
+    }
+
+    /// Cancels only if `expected_turn` is still current (so a slow empty/failed `ptt_stop`
+    /// cannot clobber a newer Push-to-Talk press).
+    fn cancel_voice_turn_if(&self, expected_turn: u64) {
+        let ducker = Arc::clone(&self.ducker);
+        let Some(turn) = ducker.cancel_turn_if(expected_turn) else {
+            return;
+        };
+        tauri::async_runtime::spawn(async move {
+            let outcome = ducker.restore_turn(turn, TurnEnd::Cancelled).await;
             tracing::debug!(?outcome, "voice turn cancelled");
         });
     }
@@ -539,10 +552,12 @@ pub async fn ptt_preview(
 
 #[tauri::command]
 pub async fn ptt_stop(state: State<'_, AgentState>) -> Result<EphemeralTranscript, String> {
+    let turn = state.ducker.current_turn();
     let result = stop_and_transcribe(&state).await;
-    // Nothing to answer: the turn is over, so ducked music comes back now.
+    // Nothing to answer: the turn is over, so ducked music comes back now (unless a newer press
+    // already started while transcription was in flight).
     if result.as_ref().map_or(true, |t| t.text.trim().is_empty()) {
-        state.cancel_voice_turn();
+        state.cancel_voice_turn_if(turn);
     }
     result
 }

@@ -9,13 +9,8 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ### Issue #26b — Spotify `Now Playing` `card.v1`, History Poller, 4 Multi-Room Connect Tools & Setup UI (`core-types`, `core-router`, `core-connectors`, `core-api`, `daemon`, `apps/web`)
 - **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `queued` (dispatching on Claude 1 Opus in isolated worktree once `#26a` verification pushes)
+- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree)
 - **Scope:** `SpotifyHistoryPoller` (`recently-played`, `UntrustedExternal`, `DomainTag::Media`), `ResponseCard::Media` `card.v1` (zero external album-art URLs, `<MicroBar />`, deterministic loopback/E2EE playback controls `/api/v1/spotify/player/*`), 4 consolidated Spotify Connect MCP tools (`spotify__status` `ReadOnly`, `spotify__play`/`spotify__control` `EffectClass::LowRisk` with volume cap, `spotify__library` `Mutating` using Feb 2026 `/me/library` & `/playlists/{id}/items` routes + search `limit <= 10`), `Media` lexicon in `classify.rs`, `EffectClass` `"low_risk"` + `Media` preset sync in `apps/web` (`< 120.00 KiB` gzip).
-
-### Issue #26c — Echo-Style QuickChat PTT Music Ducking & Optional `librespot` Standalone Speaker Guide (`apps/desktop-agent`, `deploy/systemd`, `docs`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `queued` (dispatching in parallel with `#26b` on Claude 1 Opus in isolated worktree; zero file overlap)
-- **Scope:** QuickChat PTT (`ptt_start`) ducks/pauses active Spotify playback via daemon local transport and restores it cleanly after TTS drain if the turn itself did not alter playback, optional `preferred_device_name` setting, plus `deploy/systemd/spotify-speaker.service.example` & standalone speaker setup guide (using `brand.toml` / `APP_NAME`, zero hardcoded `"Centerpiece"`).
 
 ---
 
@@ -94,3 +89,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#25a** | `v0.5` | A | `33af456` | Philips Hue LAN-pinned CLIP v2 client (zero new crates; isolated `lan_guard` leaving `netguard.rs` untouched, Signify Root CA + constant-time `CN == bridge_id` + SPKI TLS pinning, 800 ms mDNS `_hue._tcp.local`, CLIP v2 SSE `HueSnapshot`, loopback-only Link-Button vault pairing, `SmartHome` `LocalOnly` in `BalancedAsk`, local routing for tool-bearing `Auto` turns, `ADR-021`; `644/644` tests + clippy green) |
 | **#25b** | `v0.5` | B | `f9c057b` | Philips Hue `SmartHome` `card.v1`, gated `HueLocalTools` (`LowRiskLocal` lights/rooms/scenes excluding smart plugs + `Mutating` smart plugs/all-off), Mushroom-style `SmartHomeBody` in `cards.tsx`, `< 30s` Link-Button `HueCard` in `Setup.tsx` & `smart_home: "local_only"` preset sync (`243/243` web tests, **`110.92 KiB / 120.00 KiB` gzip**, Rust tests + clippy green) |
 | **#26a** | `v0.5` | A | `d10d89d` | Spotify `DomainTag::Media` (exhaustive `PrivacyPreset::policy_for`, fail-closed `LocalOnly`), BYOC `client_id`-only `S256` PKCE OAuth (`http://127.0.0.1:<port>`, `SHA-256(state)` single-use burn, `accounts.spotify.com` + `api.spotify.com` `PinnedPublicResolver`, `Zeroizing` + singleflight rotated refresh, loopback-only routes `404` on `remote_app`), and `EffectClass::LowRisk` remote-only interactive `TrustedUser` + `CloudCleared` gate (merging `target.domain` on remote `clear()`, `ADR-022`) |
+| **#26c** | `v0.5` | B | `87617a9` | Echo-style zero-config QuickChat PTT music ducking (`ducking.rs`, `<=400ms` fail-open loopback client, serialized turn-generation-guarded pause/resume, TTS-drain restore unless turn altered media or track changed or `>120s` TTL) + hardened `deploy/systemd/spotify-speaker.service.example` & `docs/guides/spotify-speaker.md` (`62/62` `desktop-agent` tests + clippy green) |
