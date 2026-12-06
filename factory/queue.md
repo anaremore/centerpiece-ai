@@ -7,14 +7,15 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #35a (Tier A — Implementing, Claude 1):** 1-Click Managed Local Voice Wave 1 (`crates/core-voice` `#![forbid(unsafe_code)]` with `ort` `load-dynamic` Parakeet TDT 0.6B v3 INT8 + Kokoro-82M v1.0 INT8, Tier A pinned/SHA-256 loopback-only installer, `centerpieced voice-serve` sidecar supervisor & `#16b` 3-layer precedence).
+- **Issue #35b (Tier B — Dispatching next, Claude 1):** 1-Click Managed Local Voice Wave 2 UI (`<VoiceCard />` in Setup & Settings → Models & Voice with exact MB upfront, live SSE progress + cancel, instant `Ready` toggle, `[Test speaker]` + RAM-only 3s `[Test mic]` preview, 0 B core bundle growth).
+- **Issue #36 (Tier C/B — Dispatching next in parallel, Claude 1):** 65–75% Rust test speedup (`[profile.dev.package]` `opt-level = 3` crypto + dev-bin `fake_cli` + merged integration binaries), ~52% active doc compaction, `packages/mobile-bridge/src/wire.ts` `'media'` parity fix, and JS/desktop CI wiring.
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Issue #35b (Tier B — Owner-Approved, dispatches right after `#35a` merges):** 1-Click Managed Local Voice Wave 2 UI (`<VoiceCard />` in Setup & Settings → Models & Voice with exact MB upfront, live SSE progress + cancel, instant `Ready` toggle, `[Test speaker]` + RAM-only 3s `[Test mic]` preview, 0 B core bundle growth).
-- **Issue #36 (Tier C/B — Owner-Approved):** Targeted Test Speedup (`[profile.dev.package]` `opt-level = 3` crypto + dev-bin `fake_cli` + merged integration binaries), ~52% active doc compaction, `packages/mobile-bridge/src/wire.ts` `'media'` parity fix, and JS/desktop CI wiring.
+- **Issue #38 (Tier A — Owner-Approved, Carbon plan complete):** Seamless Per-Turn Hybrid Local/Cloud Routing within a single thread (`MIGRATION_V10` AEAD-authenticated `pinned_local`, `CloudCleared` history projection, transitive local-model laundering defense, fail-closed back-reference guard & per-turn MCP taint scoping).
+- **Issue #39a / #39b (Tier A + Tier B — Owner-Approved):** Inline Web Image Search & Rich Media Bento Cards (`DomainTag::Public`, CSP-safe daemon RAM image proxy + `GET /api/v1/media/image/:id`, Wikimedia/Openverse zero-key + optional Brave BYOK, 3-tile `@container` bento collage + native `<dialog>` lightbox).
 - **Native Mobile Build (`apps/mobile` live entrypoint + `Xcode` / `Android Studio`):** Carbon #4 (`startMobileCompanion` in `main.tsx` + physical phone build).
 - **Encrypted Loopback Semantic Recall:** Carbon #5 (`VaultCipher`-encrypted `memories.embedding` + Ollama `/api/embed` hybrid RRF).
 
@@ -100,3 +101,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#33** | `v0.6` | B | `c91baf0` | Responsive Design & Desktop Window Bounds (`tauri.conf.json` `minWidth: 420`, `minHeight: 360`, default `680×480` + Rust test; `@container`-first `QuickChat` header with shrinkable compact `PrivacyPill`, `CardShell` `wrap-normal`, responsive `SmartHome`/`StatStrip`/`LightControl` grids & `responsive.test.ts`; `288/288` web + `66/66` desktop tests) |
 | **#34** | `v0.6` | B | `e34631b` | Settings vs. Setup Wizard IA Consolidation (first-run-only `<SetupWizard>`, 4-tab lazy `Settings` replacing `Privacy & Devices` with `/privacy` alias & 2-tab remote gating, live `PUT /setup/settings` auto-save with rollback + Day-2 hydration fixes; `299/299` web tests, **`92.11 KiB / 120.00 KiB` gzip**) |
 | **#37** | `v0.6` | B | `cbfb85d` | Spotify `Content-Length: 0` 411 transport fix (`Prev`/`Play-Pause`/`Next`/`Volume`/`Shuffle`/`Repeat`), live podcast `Now Playing` (`additional_types=track,episode`) + `/v1/me/episodes` sync, `"play something"` fallback, plain-English MCP privacy refusals, short follow-up domain continuity + generic-verb FTS5 filter & `Music → Media` label (`299/299` web tests, **`92.11 KiB / 120.00 KiB` gzip**) |
+| **#35a** | `v0.6` | A | `97053d4` | 1-Click Managed Local Voice Wave 1: `#![forbid(unsafe_code)]` `crates/core-voice` (`ort =2.0.0-rc.10` `load-dynamic` Parakeet TDT 0.6B v3 INT8 + Kokoro-82M v1.0 INT8), Tier A pinned/SHA-256 loopback-only installer (`/api/v1/setup/voice/*`), `centerpieced voice-serve` env-isolated sidecar supervisor, `#16b` 3-layer precedence & `ADR-024` (merges alone; `479/479` tests + live Windows x64 Kokoro WAV synthesis green) |
