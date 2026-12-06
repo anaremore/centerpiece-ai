@@ -1,0 +1,778 @@
+//! In-process Philips Hue tools (Issue #25b), registered on the [`McpHost`] as the local server
+//! `hue`, so every call goes through the approval gate like any other MCP tool.
+//!
+//! | Tool | Effect | Runs |
+//! |---|---|---|
+//! | `hue__set_room_light` | `LowRiskLocal` | at once for the user in person; else approval |
+//! | `hue__activate_scene` | `LowRiskLocal` | the same |
+//! | `hue__set_light` | `LowRiskLocal` | the same; refuses a smart plug |
+//! | `hue__set_plug` | `Mutating` | always after a 1-tap approval |
+//! | `hue__all_lights_off` | `Mutating` | always after a 1-tap approval |
+//!
+//! A plug can power anything (a heater, an iron, a server), so switching one is never treated as
+//! a low-risk light: `set_light` refuses it and points to `set_plug`, which always asks.
+//!
+//! Rooms, lights and scenes are named, not identified: names are matched against the live
+//! snapshot of every paired bridge (case and spacing ignored; a unique partial match is accepted),
+//! and an unknown or ambiguous name answers with the names there are. Every write goes to the
+//! bridge's own LAN address through its pinned client ([`core_connectors::HueBridgeClient`]).
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use core_connectors::{HueError, HueSnapshot};
+use core_mcp::{
+    EffectClass, LocalMcpTransport, McpHost, McpResult, McpServerConfig, McpToolCall,
+    McpToolOutput, ToolDescriptor,
+};
+use core_types::DomainTag;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::hue::{BridgeView, HueManager};
+
+/// The server id: tools are offered as `hue__<tool>`.
+pub const HUE_SERVER_ID: &str = "hue";
+
+const SET_ROOM_LIGHT: &str = "set_room_light";
+const ACTIVATE_SCENE: &str = "activate_scene";
+const SET_LIGHT: &str = "set_light";
+const SET_PLUG: &str = "set_plug";
+const ALL_LIGHTS_OFF: &str = "all_lights_off";
+/// The archetype of a smart plug's `light` resource.
+const PLUG_ARCHETYPE: &str = "plug";
+/// Most names listed when a name is unknown or ambiguous.
+const MAX_LISTED_NAMES: usize = 8;
+/// Most lights switched off by one `all_lights_off`.
+const MAX_ALL_OFF: usize = 200;
+
+/// The tools' effects: what may run at once and what always asks.
+#[must_use]
+pub fn hue_server_config() -> McpServerConfig {
+    McpServerConfig::new(HUE_SERVER_ID, DomainTag::SmartHome)
+        .with_effect(SET_ROOM_LIGHT, EffectClass::LowRiskLocal)
+        .with_effect(ACTIVATE_SCENE, EffectClass::LowRiskLocal)
+        .with_effect(SET_LIGHT, EffectClass::LowRiskLocal)
+        .with_effect(SET_PLUG, EffectClass::Mutating)
+        .with_effect(ALL_LIGHTS_OFF, EffectClass::Mutating)
+        .with_keywords([
+            "lamp", "lamps", "bulb", "bulbs", "dim", "brighten", "brightness", "turn", "switch",
+            "scene", "philips",
+        ])
+}
+
+/// Registers the tools on `mcp` and lists them, unless a server with the id `hue` exists already
+/// (one from `config.toml` is left alone).
+pub async fn register_hue_tools(mcp: &McpHost, hue: Arc<HueManager>) -> McpResult<()> {
+    if mcp.locality(HUE_SERVER_ID).is_some() {
+        tracing::warn!("an MCP server named hue is configured; the built-in Hue tools are not added");
+        return Ok(());
+    }
+    mcp.register_local(hue_server_config(), Arc::new(HueLocalTools { hue }))?;
+    mcp.refresh_tools(HUE_SERVER_ID).await?;
+    Ok(())
+}
+
+/// The in-process transport behind the `hue` tools.
+pub struct HueLocalTools {
+    hue: Arc<HueManager>,
+}
+
+fn descriptors() -> Vec<ToolDescriptor> {
+    let brightness = json!({
+        "type": "integer", "minimum": 1, "maximum": 100,
+        "description": "Brightness in percent, 1-100. Only used when switching on."
+    });
+    let tool = |name: &str, description: &str, schema: Value| ToolDescriptor {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        input_schema: schema,
+    };
+    vec![
+        tool(
+            SET_ROOM_LIGHT,
+            "Turn all lights of a Hue room or zone on or off, optionally dimming them.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "room": { "type": "string", "description": "Room or zone name, e.g. Office" },
+                    "on": { "type": "boolean" },
+                    "brightness": brightness,
+                },
+                "required": ["room", "on"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            ACTIVATE_SCENE,
+            "Activate a Hue scene, such as Relax or Concentrate, optionally in a given room.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scene": { "type": "string", "description": "Scene name" },
+                    "room": { "type": "string", "description": "Room or zone of the scene" },
+                },
+                "required": ["scene"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            SET_LIGHT,
+            "Turn one Hue light or lamp on or off, optionally dimming it. Not for smart plugs.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "light": { "type": "string", "description": "Light name, e.g. Desk lamp" },
+                    "on": { "type": "boolean" },
+                    "brightness": brightness,
+                },
+                "required": ["light", "on"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            SET_PLUG,
+            "Turn a Hue smart plug on or off. Always asks the user to approve first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "plug": { "type": "string", "description": "Plug name" },
+                    "on": { "type": "boolean" },
+                },
+                "required": ["plug", "on"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            ALL_LIGHTS_OFF,
+            "Turn off all Hue lights in the home (not plugs). Always asks the user to approve first.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+    ]
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoomArgs {
+    room: String,
+    on: bool,
+    brightness: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SceneArgs {
+    scene: String,
+    room: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LightArgs {
+    light: String,
+    on: bool,
+    brightness: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlugArgs {
+    plug: String,
+    on: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+
+/// What a tool tells the model.
+fn answer(text: impl Into<String>, is_error: bool) -> McpToolOutput {
+    McpToolOutput {
+        content: vec![json!({ "type": "text", "text": text.into() })],
+        structured_content: None,
+        is_error,
+    }
+}
+
+type ToolResult = Result<String, String>;
+
+fn parse<T: for<'de> Deserialize<'de>>(call: &McpToolCall) -> Result<T, String> {
+    serde_json::from_str(call.arguments_json())
+        .map_err(|_| format!("The arguments of {} are not valid.", call.tool_name()))
+}
+
+/// A whole percentage 1–100, or why not.
+fn brightness(raw: Option<f64>) -> Result<Option<u8>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) if value.is_finite() && (1.0..=100.0).contains(&value.round()) => {
+            // In 1..=100 after rounding, so the cast is exact.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let pct = value.round() as u8;
+            Ok(Some(pct))
+        }
+        Some(_) => Err("brightness must be a whole percentage from 1 to 100.".to_owned()),
+    }
+}
+
+fn write_error(err: HueError) -> String {
+    format!("The Hue bridge did not do it: {err}.")
+}
+
+/// Lowercase, single-spaced, without a leading "the".
+fn normalize(name: &str) -> String {
+    let joined = name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    joined.strip_prefix("the ").map_or(joined.clone(), str::to_owned)
+}
+
+/// Picks the one candidate named `wanted`: an exact (normalized) match first, else a unique
+/// candidate whose name contains it or is contained in it. `what` names the kind in errors.
+fn pick<'a, T>(candidates: &'a [(String, T)], wanted: &str, what: &str) -> Result<&'a T, String> {
+    let wanted = normalize(wanted);
+    if wanted.is_empty() {
+        return Err(format!("Name the {what}."));
+    }
+    let exact: Vec<&(String, T)> = candidates
+        .iter()
+        .filter(|(name, _)| normalize(name) == wanted)
+        .collect();
+    let matches = if exact.is_empty() {
+        candidates
+            .iter()
+            .filter(|(name, _)| {
+                let name = normalize(name);
+                !name.is_empty() && (name.contains(&wanted) || wanted.contains(&name))
+            })
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [(_, one)] => Ok(one),
+        [] => Err(format!(
+            "No {what} is named \"{wanted}\". There are: {}.",
+            listed(candidates.iter().map(|(name, _)| name.as_str()))
+        )),
+        many => Err(format!(
+            "More than one {what} matches \"{wanted}\": {}. Say which one.",
+            listed(many.iter().map(|(name, _)| name.as_str()))
+        )),
+    }
+}
+
+fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let mut names: Vec<&str> = names.filter(|n| !n.is_empty()).collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.is_empty() {
+        return "none".to_owned();
+    }
+    let more = names.len().saturating_sub(MAX_LISTED_NAMES);
+    let mut text = names
+        .into_iter()
+        .take(MAX_LISTED_NAMES)
+        .map(|n| format!("\"{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if more > 0 {
+        text.push_str(&format!(" and {more} more"));
+    }
+    text
+}
+
+/// A room or zone of one bridge.
+struct GroupRef {
+    bridge: usize,
+    id: String,
+    name: String,
+    grouped_light: Option<String>,
+}
+
+/// A light of one bridge.
+struct LightRef {
+    bridge: usize,
+    id: String,
+    name: String,
+    is_plug: bool,
+}
+
+fn is_plug(archetype: Option<&str>) -> bool {
+    archetype.is_some_and(|a| a.eq_ignore_ascii_case(PLUG_ARCHETYPE))
+}
+
+fn groups(bridges: &[BridgeView]) -> Vec<(String, GroupRef)> {
+    bridges
+        .iter()
+        .enumerate()
+        .flat_map(|(bridge, view)| {
+            view.snapshot
+                .rooms
+                .values()
+                .chain(view.snapshot.zones.values())
+                .map(move |group| {
+                    (
+                        group.name.clone(),
+                        GroupRef {
+                            bridge,
+                            id: group.id.clone(),
+                            name: group.name.clone(),
+                            grouped_light: group.grouped_light.clone(),
+                        },
+                    )
+                })
+        })
+        .collect()
+}
+
+fn lights(bridges: &[BridgeView]) -> Vec<(String, LightRef)> {
+    bridges
+        .iter()
+        .enumerate()
+        .flat_map(|(bridge, view)| {
+            view.snapshot.lights.values().map(move |light| {
+                (
+                    light.name.clone(),
+                    LightRef {
+                        bridge,
+                        id: light.id.clone(),
+                        name: light.name.clone(),
+                        is_plug: is_plug(light.archetype.as_deref()),
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+fn switched(name: &str, on: bool, pct: Option<u8>) -> String {
+    match (on, pct) {
+        (true, Some(pct)) => format!("Turned {name} on at {pct}%."),
+        (true, None) => format!("Turned {name} on."),
+        (false, _) => format!("Turned {name} off."),
+    }
+}
+
+impl HueLocalTools {
+    fn bridges(&self) -> Result<Vec<BridgeView>, String> {
+        let bridges = self.hue.bridges();
+        if bridges.is_empty() {
+            return Err("No Hue bridge is connected. The user can connect one in Setup.".to_owned());
+        }
+        Ok(bridges)
+    }
+
+    async fn set_room_light(&self, call: &McpToolCall) -> ToolResult {
+        let args: RoomArgs = parse(call)?;
+        let pct = brightness(args.brightness)?;
+        let bridges = self.bridges()?;
+        let all = groups(&bridges);
+        let group = pick(&all, &args.room, "room or zone")?;
+        let Some(grouped_light) = &group.grouped_light else {
+            return Err(format!("{} has no lights to switch.", group.name));
+        };
+        bridges[group.bridge]
+            .control
+            .set_grouped_light(grouped_light, args.on, pct)
+            .await
+            .map_err(write_error)?;
+        Ok(switched(&group.name, args.on, pct.filter(|_| args.on)))
+    }
+
+    async fn activate_scene(&self, call: &McpToolCall) -> ToolResult {
+        let args: SceneArgs = parse(call)?;
+        let bridges = self.bridges()?;
+        let room = match &args.room {
+            Some(room) => {
+                let all = groups(&bridges);
+                let group = pick(&all, room, "room or zone")?;
+                Some((group.bridge, group.id.clone(), group.name.clone()))
+            }
+            None => None,
+        };
+        // (name, (bridge, scene id, room or zone name)), only those of `room` when one is named.
+        let mut scenes: Vec<(String, (usize, String, String))> = Vec::new();
+        for (bridge, view) in bridges.iter().enumerate() {
+            for scene in view.snapshot.scenes.values() {
+                let in_room = room.as_ref().is_none_or(|(b, id, _)| {
+                    *b == bridge && scene.group.as_deref() == Some(id.as_str())
+                });
+                if in_room {
+                    let group = scene
+                        .group
+                        .as_deref()
+                        .and_then(|g| group_name(&view.snapshot, g))
+                        .unwrap_or_default();
+                    scenes.push((scene.name.clone(), (bridge, scene.id.clone(), group)));
+                }
+            }
+        }
+        let what = match &room {
+            Some((_, _, name)) => format!("scene in {name}"),
+            None => "scene".to_owned(),
+        };
+        // The same scene name in several rooms: say which rooms.
+        let (bridge, id, group) = pick(&scenes, &args.scene, &what).map_err(|err| {
+            if err.starts_with("More than one") {
+                let wanted = normalize(&args.scene);
+                let rooms = listed(
+                    scenes
+                        .iter()
+                        .filter(|(name, _)| normalize(name) == wanted)
+                        .map(|(_, (_, _, group))| group.as_str()),
+                );
+                format!("{err} It exists in: {rooms}.")
+            } else {
+                err
+            }
+        })?;
+        bridges[*bridge]
+            .control
+            .activate_scene(id)
+            .await
+            .map_err(write_error)?;
+        let name = scenes
+            .iter()
+            .find(|(_, (b, i, _))| b == bridge && i == id)
+            .map_or("the scene", |(n, _)| n.as_str());
+        Ok(if group.is_empty() {
+            format!("Activated {name}.")
+        } else {
+            format!("Activated {name} in {group}.")
+        })
+    }
+
+    async fn set_light(&self, call: &McpToolCall) -> ToolResult {
+        let args: LightArgs = parse(call)?;
+        let pct = brightness(args.brightness)?;
+        let bridges = self.bridges()?;
+        let all = lights(&bridges);
+        let light = pick(&all, &args.light, "light")?;
+        if light.is_plug {
+            return Err(format!(
+                "{} is a smart plug, not a light. Use hue__set_plug, which asks the user to approve.",
+                light.name
+            ));
+        }
+        bridges[light.bridge]
+            .control
+            .set_light(&light.id, args.on, pct)
+            .await
+            .map_err(write_error)?;
+        Ok(switched(&light.name, args.on, pct.filter(|_| args.on)))
+    }
+
+    async fn set_plug(&self, call: &McpToolCall) -> ToolResult {
+        let args: PlugArgs = parse(call)?;
+        let bridges = self.bridges()?;
+        let plugs: Vec<(String, LightRef)> =
+            lights(&bridges).into_iter().filter(|(_, l)| l.is_plug).collect();
+        let plug = pick(&plugs, &args.plug, "smart plug")?;
+        bridges[plug.bridge]
+            .control
+            .set_light(&plug.id, args.on, None)
+            .await
+            .map_err(write_error)?;
+        Ok(switched(&plug.name, args.on, None))
+    }
+
+    async fn all_lights_off(&self, call: &McpToolCall) -> ToolResult {
+        let NoArgs {} = parse(call)?;
+        let bridges = self.bridges()?;
+        let mut switched_off = 0usize;
+        let mut failed = 0usize;
+        for view in &bridges {
+            let on = view
+                .snapshot
+                .lights
+                .values()
+                .filter(|light| light.on && !is_plug(light.archetype.as_deref()));
+            for light in on {
+                if switched_off + failed >= MAX_ALL_OFF {
+                    break;
+                }
+                match view.control.set_light(&light.id, false, None).await {
+                    Ok(()) => switched_off += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+        match (switched_off, failed) {
+            (0, 0) => Ok("All lights were already off.".to_owned()),
+            (n, 0) => Ok(format!("Turned off {n} light{}.", if n == 1 { "" } else { "s" })),
+            (n, f) => Err(format!("Turned off {n} lights; {f} did not answer.")),
+        }
+    }
+}
+
+fn group_name(snapshot: &HueSnapshot, id: &str) -> Option<String> {
+    snapshot
+        .rooms
+        .get(id)
+        .or_else(|| snapshot.zones.get(id))
+        .map(|group| group.name.clone())
+}
+
+#[async_trait]
+impl LocalMcpTransport for HueLocalTools {
+    fn fingerprint(&self) -> String {
+        // Built in: the same across restarts, and changes when the tools' contract does.
+        "in-process:hue-local-tools:v1".to_owned()
+    }
+
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+        Ok(descriptors())
+    }
+
+    async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput> {
+        let result = match call.tool_name() {
+            SET_ROOM_LIGHT => self.set_room_light(call).await,
+            ACTIVATE_SCENE => self.activate_scene(call).await,
+            SET_LIGHT => self.set_light(call).await,
+            SET_PLUG => self.set_plug(call).await,
+            ALL_LIGHTS_OFF => self.all_lights_off(call).await,
+            _ => return Err(core_mcp::McpError::UnknownTool),
+        };
+        Ok(match result {
+            Ok(text) => answer(text, false),
+            Err(text) => answer(text, true),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_connectors::hue::test_bridge::{
+        test_anchors, TestBridge, TestCert, COFFEE_PLUG, LIVING_ROOM_LIGHTS, RELAX_SCENE,
+        SOFA_LAMP,
+    };
+    use core_mcp::{GateContext, McpInvokeOutcome};
+    use core_store::{ApprovalFilter, ApprovalStore, SqliteStore, StoreKey};
+    use core_types::{ApprovalStatus, PrivacyPolicy, TaintedContext, TrustTaint};
+
+    use crate::hue::HueNet;
+
+    struct Rig {
+        bridge: TestBridge,
+        hue: Arc<HueManager>,
+        mcp: McpHost,
+        store: Arc<SqliteStore>,
+    }
+
+    async fn rig() -> Rig {
+        let bridge = TestBridge::start(TestCert::SelfSigned).await;
+        let hue = Arc::new(HueManager::new(HueNet::for_tests(test_anchors(), bridge.addr)));
+        hue.start_test_bridge("hue").await;
+        let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([5; 32])).expect("store"));
+        let mcp = McpHost::new(Arc::clone(&store));
+        register_hue_tools(&mcp, Arc::clone(&hue)).await.expect("register");
+        Rig { bridge, hue, mcp, store }
+    }
+
+    fn call(tool: &str, args: Value) -> McpToolCall {
+        McpToolCall::new(HUE_SERVER_ID, tool, args.as_object().expect("object")).expect("call")
+    }
+
+    /// The user asked in person: a trusted, attended turn.
+    async fn invoke(mcp: &McpHost, tool: &str, args: Value) -> McpInvokeOutcome {
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext { policy: &policy, consent: None, is_unattended: false };
+        let tainted = TaintedContext::new(call(tool, args), DomainTag::SmartHome, TrustTaint::TrustedUser);
+        mcp.invoke(tainted, gate).await.expect("invoke")
+    }
+
+    fn completed_text(outcome: McpInvokeOutcome) -> (String, bool) {
+        match outcome {
+            McpInvokeOutcome::Completed { output } => {
+                let output = output.as_local_ref();
+                (output.text(), output.is_error)
+            }
+            McpInvokeOutcome::ApprovalRequired { .. } => panic!("expected the call to run at once"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tools_are_registered_with_their_effects() {
+        let rig = rig().await;
+        let mut tools: Vec<(String, EffectClass)> = rig
+            .mcp
+            .tools()
+            .into_iter()
+            .map(|t| (t.qualified_name(), t.effect))
+            .collect();
+        tools.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            tools,
+            [
+                ("hue__activate_scene".to_owned(), EffectClass::LowRiskLocal),
+                ("hue__all_lights_off".to_owned(), EffectClass::Mutating),
+                ("hue__set_light".to_owned(), EffectClass::LowRiskLocal),
+                ("hue__set_plug".to_owned(), EffectClass::Mutating),
+                ("hue__set_room_light".to_owned(), EffectClass::LowRiskLocal),
+            ]
+        );
+        assert_eq!(rig.mcp.domain(HUE_SERVER_ID), Some(DomainTag::SmartHome));
+        // A second registration leaves the first alone.
+        register_hue_tools(&rig.mcp, Arc::clone(&rig.hue)).await.expect("again");
+        assert_eq!(rig.mcp.tools().len(), 5);
+        let offered = rig.mcp.select_tools_for_turn("dim the office lights to 30%", 4);
+        assert!(offered.iter().any(|t| t.name == SET_ROOM_LIGHT), "{offered:?}");
+        rig.hue.shutdown().await;
+    }
+
+    /// `LowRiskLocal`: the user's own request runs at once, with no approval, and the bridge
+    /// receives exactly the room's grouped-light write.
+    #[tokio::test]
+    async fn set_room_light_runs_at_once_for_the_user() {
+        let rig = rig().await;
+        let outcome = invoke(
+            &rig.mcp,
+            SET_ROOM_LIGHT,
+            json!({ "room": "living ROOM", "on": true, "brightness": 30 }),
+        )
+        .await;
+        let (text, is_error) = completed_text(outcome);
+        assert!(!is_error, "{text}");
+        assert_eq!(text, "Turned Living room on at 30%.");
+        assert_eq!(
+            rig.bridge.writes(),
+            [(
+                format!("/clip/v2/resource/grouped_light/{LIVING_ROOM_LIGHTS}"),
+                json!({ "on": { "on": true }, "dimming": { "brightness": 30.0 } })
+            )]
+        );
+        assert!(rig.store.list_approvals(&ApprovalFilter::default()).await.expect("approvals").is_empty());
+
+        // The same call from an untrusted source waits for approval and sends nothing.
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext { policy: &policy, consent: None, is_unattended: false };
+        let tainted = TaintedContext::new(
+            call(SET_ROOM_LIGHT, json!({ "room": "Living room", "on": false })),
+            DomainTag::SmartHome,
+            TrustTaint::UntrustedExternal,
+        );
+        let outcome = rig.mcp.invoke(tainted, gate).await.expect("invoke");
+        assert!(matches!(outcome, McpInvokeOutcome::ApprovalRequired { .. }));
+        assert_eq!(rig.bridge.writes().len(), 1);
+        rig.hue.shutdown().await;
+    }
+
+    /// A smart plug is never switched as a light: `set_light` refuses it, names `set_plug`, and
+    /// sends nothing to the bridge. Fails without the archetype check in `set_light`.
+    #[tokio::test]
+    async fn set_light_refuses_a_smart_plug() {
+        let rig = rig().await;
+        let (text, is_error) = completed_text(
+            invoke(&rig.mcp, SET_LIGHT, json!({ "light": "Coffee machine", "on": true })).await,
+        );
+        assert!(is_error, "{text}");
+        assert!(text.contains("smart plug") && text.contains("hue__set_plug"), "{text}");
+        assert!(rig.bridge.writes().is_empty(), "{:?}", rig.bridge.writes());
+
+        // An ordinary lamp still works, and the brightness bounds hold.
+        let (text, is_error) = completed_text(
+            invoke(&rig.mcp, SET_LIGHT, json!({ "light": "sofa", "on": true, "brightness": 101 })).await,
+        );
+        assert!(is_error && text.contains("1 to 100"), "{text}");
+        let (text, is_error) = completed_text(
+            invoke(&rig.mcp, SET_LIGHT, json!({ "light": "Sofa lamp", "on": false })).await,
+        );
+        assert!(!is_error, "{text}");
+        assert_eq!(
+            rig.bridge.writes(),
+            [(format!("/clip/v2/resource/light/{SOFA_LAMP}"), json!({ "on": { "on": false } }))]
+        );
+        rig.hue.shutdown().await;
+    }
+
+    /// `Mutating`: a plug and all-lights-off always queue a pending approval, even for the user in
+    /// person, and send nothing until approved. Fails if either is classed `LowRiskLocal`.
+    #[tokio::test]
+    async fn plugs_and_all_off_always_queue_an_approval() {
+        let rig = rig().await;
+        for (tool, args) in [
+            (SET_PLUG, json!({ "plug": "Coffee machine", "on": true })),
+            (ALL_LIGHTS_OFF, json!({})),
+        ] {
+            let outcome = invoke(&rig.mcp, tool, args).await;
+            assert!(
+                matches!(outcome, McpInvokeOutcome::ApprovalRequired { .. }),
+                "{tool} ran without approval"
+            );
+        }
+        assert!(rig.bridge.writes().is_empty(), "{:?}", rig.bridge.writes());
+        let approvals = rig.store.list_approvals(&ApprovalFilter::default()).await.expect("approvals");
+        assert_eq!(approvals.len(), 2);
+        assert!(approvals.iter().all(|a| a.status == ApprovalStatus::Pending));
+        let plug = approvals.iter().find(|a| a.tool_name == SET_PLUG).expect("plug approval");
+        assert!(plug.human_diff.contains("Coffee machine"), "{}", plug.human_diff);
+
+        // Approved, the plug call runs exactly as shown.
+        rig.store
+            .decide_approval(plug.id, ApprovalStatus::Approved, chrono::Utc::now())
+            .await
+            .expect("approve");
+        let output = rig
+            .mcp
+            .execute_approved(plug.id, &PrivacyPolicy::default(), None)
+            .await
+            .expect("execute");
+        assert!(!output.as_local_ref().is_error, "{}", output.as_local_ref().text());
+        assert_eq!(
+            rig.bridge.writes(),
+            [(format!("/clip/v2/resource/light/{COFFEE_PLUG}"), json!({ "on": { "on": true } }))]
+        );
+        rig.hue.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scenes_and_unknown_names_answer_helpfully() {
+        let rig = rig().await;
+        let (text, is_error) = completed_text(
+            invoke(&rig.mcp, ACTIVATE_SCENE, json!({ "scene": "relax" })).await,
+        );
+        assert!(!is_error, "{text}");
+        assert_eq!(text, "Activated Relax in Living room.");
+        assert_eq!(
+            rig.bridge.writes(),
+            [(format!("/clip/v2/resource/scene/{RELAX_SCENE}"), json!({ "recall": { "action": "active" } }))]
+        );
+        // Not in that room: nothing matches.
+        let (text, is_error) = completed_text(
+            invoke(&rig.mcp, ACTIVATE_SCENE, json!({ "scene": "Relax", "room": "Upstairs" })).await,
+        );
+        assert!(is_error && text.contains("No scene in Upstairs"), "{text}");
+        let (text, is_error) = completed_text(
+            invoke(&rig.mcp, SET_ROOM_LIGHT, json!({ "room": "Garage", "on": true })).await,
+        );
+        assert!(is_error, "{text}");
+        assert!(text.contains("\"Living room\"") && text.contains("\"Upstairs\""), "{text}");
+        assert_eq!(rig.bridge.writes().len(), 1);
+        rig.hue.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn without_a_bridge_the_tools_say_so() {
+        let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([6; 32])).expect("store"));
+        let mcp = McpHost::new(Arc::clone(&store));
+        let hue = Arc::new(HueManager::new(HueNet::default()));
+        register_hue_tools(&mcp, hue).await.expect("register");
+        let (text, is_error) = completed_text(
+            invoke(&mcp, SET_ROOM_LIGHT, json!({ "room": "Office", "on": true })).await,
+        );
+        assert!(is_error && text.contains("No Hue bridge is connected"), "{text}");
+    }
+
+    #[test]
+    fn names_match_exactly_then_uniquely() {
+        let names: Vec<(String, u8)> =
+            vec![("Office".to_owned(), 1), ("Office lamp".to_owned(), 2), ("Bedroom".to_owned(), 3)];
+        assert_eq!(pick(&names, "the office", "room"), Ok(&1));
+        assert_eq!(pick(&names, "bed", "room"), Ok(&3));
+        assert!(pick(&names, "off", "room").unwrap_err().starts_with("More than one"));
+        assert!(pick(&names, "  ", "room").is_err());
+        assert_eq!(brightness(Some(29.6)), Ok(Some(30)));
+        assert!(brightness(Some(0.2)).is_err());
+        assert!(brightness(Some(f64::NAN)).is_err());
+    }
+}

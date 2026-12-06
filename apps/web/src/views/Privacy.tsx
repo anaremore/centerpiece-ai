@@ -92,7 +92,8 @@ const PRESET_DOMAINS: Record<PresetId, Record<Domain, DomainPolicy>> = {
     calendar: "ask_before_cloud",
     notes: "ask_before_cloud",
     tasks: "ask_before_cloud",
-    smart_home: "ask_before_cloud",
+    // Issue #25a: device state and control stay on this machine in the balanced preset.
+    smart_home: "local_only",
     public: "cloud_allowed",
   },
   strict_local: {

@@ -112,6 +112,17 @@ const EXCLUDED_BIGRAMS: &[(&str, &str)] = &[
     ("std", "net"),
     ("std", "process"),
     ("std", "lib"),
+    // Graphics and software terms that share a word with lighting (Issue #25b).
+    ("scene", "graph"),
+    ("scene", "tree"),
+    ("hue", "rotate"),
+    ("hue", "rotation"),
+    ("hue", "shift"),
+    ("hue", "saturation"),
+    ("lamp", "stack"),
+    ("dim", "sum"),
+    ("tensor", "dim"),
+    ("dim", "argument"),
 ];
 
 /// Technical words that look like a domain cue but are not one.
@@ -312,13 +323,21 @@ const TASKS_WORDS: &[&str] = &[
     "todos",
 ];
 const SMART_HOME_WORDS: &[&str] = &[
+    "brighten",
+    "bulb",
+    "bulbs",
+    "dehumidifier",
+    "dim",
     "doorbell",
     "heater",
+    "hue",
     "hvac",
+    "lamp",
+    "lamps",
     "lights",
     "roomba",
+    "scene",
     "thermostat",
-    "dehumidifier",
 ];
 const SMART_HOME_BIGRAMS: &[(&str, &str)] = &[
     ("smart", "home"),
@@ -326,6 +345,9 @@ const SMART_HOME_BIGRAMS: &[(&str, &str)] = &[
     ("living", "room"),
     ("home", "assistant"),
     ("front", "door"),
+    ("smart", "plug"),
+    ("light", "on"),
+    ("light", "off"),
 ];
 const AUDIO_WORDS: &[&str] = &["dictation", "voicemail", "recordings"];
 const AUDIO_BIGRAMS: &[(&str, &str)] = &[
@@ -591,6 +613,13 @@ mod tests {
             "explain SQL transaction isolation levels",
             "why does my sqlite transaction deadlock",
             "how does the load balancer split balances between nodes",
+            // Issue #25b: graphics and software terms that share a word with lighting.
+            "how do I build a scene graph in three.js",
+            "use CSS hue rotate on the logo",
+            "convert RGB to hue saturation values",
+            "deploy a LAMP stack on Ubuntu",
+            "where is the best dim sum in town",
+            "what does the dim argument do in torch.sum",
         ] {
             let result = classify_prompt(text);
             assert_eq!(result.domains, vec![Public], "{text}");
@@ -645,6 +674,17 @@ mod tests {
         assert!(domains("move my dentist appointment").contains(&Calendar));
         assert!(domains("add a reminder to buy milk").contains(&Tasks));
         assert!(domains("set the thermostat to 20").contains(&SmartHome));
+        for text in [
+            "dim the office lights to 30%",
+            "turn off the bedroom lamp",
+            "activate relax scene",
+            "brighten the kitchen",
+            "are any bulbs on upstairs?",
+            "turn the hall light on",
+            "set Hue to concentrate",
+        ] {
+            assert!(domains(text).contains(&SmartHome), "{text}");
+        }
         assert!(domains("summarize yesterday's voice memo").contains(&Audio));
         assert!(domains("how was my screen time this week").contains(&Activity));
         assert!(domains("find the photos from the beach").contains(&Vision));

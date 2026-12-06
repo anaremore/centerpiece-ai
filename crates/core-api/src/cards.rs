@@ -15,6 +15,9 @@
 //!
 //! Only records stored under the card's own domain are shown, so a card can never carry data of
 //! a domain it does not declare.
+//!
+//! Issue #25b: the `smart_home` card is not read from the store but from the live state (in RAM)
+//! of the paired Hue bridges: rooms and zones, how many lights are on, and their brightness.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -30,14 +33,19 @@ use core_store::{
 };
 use core_types::{
     AccountBalanceItem, CalendarCardItem, DomainSyncState, DomainTag, EmailCardItem,
-    HealthMetricItem, HydratedCard, RawCapture, ResponseCard, TaskCardItem, TaskStatus,
-    TransactionItem, TrustTaint, WorkoutCardItem, CARD_DOMAINS, MAX_CALENDAR_EVENTS,
+    HealthMetricItem, HydratedCard, RawCapture, ResponseCard, SmartHomeRoomItem, TaskCardItem,
+    TaskStatus, TransactionItem, TrustTaint, WorkoutCardItem, CARD_DOMAINS, MAX_CALENDAR_EVENTS,
     MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES, MAX_FINANCE_TRANSACTIONS,
-    MAX_HEALTH_METRICS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
+    MAX_HEALTH_METRICS, MAX_SMARTHOME_ROOMS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
 };
 use serde_json::Value;
 
-use crate::{connectors::ConnectorSupervisor, error::ApiError, AppState, GoogleOAuth};
+use crate::{
+    connectors::ConnectorSupervisor,
+    error::ApiError,
+    hue::{BridgeView, HueManager},
+    AppState, GoogleOAuth,
+};
 
 /// Generic words that say which kind of record is wanted, not which record. They are dropped
 /// before deciding between a filtered and a broad (latest records) query.
@@ -148,6 +156,9 @@ pub struct CardSources<'a> {
     pub store: &'a SqliteStore,
     pub connectors: &'a ConnectorSupervisor,
     pub google: &'a GoogleOAuth,
+    /// The paired Hue bridges, for the `smart_home` card (Issue #25b). `None` where they are not
+    /// known (a scheduled briefing): no `smart_home` card is built then.
+    pub hue: Option<&'a HueManager>,
 }
 
 /// Builds the cards of a turn. Never called for an explicit `public` choice.
@@ -161,6 +172,7 @@ pub async fn hydrate_turn_cards(
         store: &state.store,
         connectors: state.connectors(),
         google: &state.google,
+        hue: Some(state.hue.as_ref()),
     };
     hydrate_cards(sources, message, domains, retrieved).await
 }
@@ -179,6 +191,14 @@ pub async fn hydrate_cards(
     let now = Utc::now();
     let mut cards = Vec::new();
     for domain in wanted {
+        if domain == DomainTag::SmartHome {
+            if let Some(hue) = sources.hue {
+                let mut card = smart_home_card(&hue.bridges());
+                card.enforce_bounds();
+                cards.push(card);
+            }
+            continue;
+        }
         let (card, trust) = build_card(sources.store, domain, message, now).await?;
         let facts = sync_facts(sources, domain).await?;
         let mut card = HydratedCard {
@@ -256,6 +276,80 @@ async fn sync_facts(sources: CardSources<'_>, domain: DomainTag) -> Result<SyncF
         reauth,
         configured,
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Smart home (Issue #25b)
+// ---------------------------------------------------------------------------------------------
+
+/// The `smart_home` card of the running bridges: rooms, then zones, of every bridge in slug
+/// order, at most [`MAX_SMARTHOME_ROOMS`]. Smart plugs are not lights and are not counted.
+///
+/// Its trust is `TrustedUser`: the names are the user's own Hue configuration, read over the LAN
+/// from the bridge whose certificate the pairing pinned, and the digest escapes every one. Sync:
+/// `not_connected` without a bridge, `synced` once a bridge's state was read, else pending.
+#[must_use]
+pub(crate) fn smart_home_card(bridges: &[BridgeView]) -> HydratedCard {
+    let mut rooms = Vec::new();
+    let mut total_on = 0;
+    let mut total_lights = 0;
+    for view in bridges {
+        let snapshot = &view.snapshot;
+        let is_light = |light: &&core_connectors::hue::HueLight| {
+            !light
+                .archetype
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case("plug"))
+        };
+        let lights = snapshot.lights.values().filter(is_light);
+        total_lights += lights.clone().count();
+        total_on += lights.filter(|light| light.on).count();
+        for group in snapshot.rooms.values().chain(snapshot.zones.values()) {
+            if rooms.len() >= MAX_SMARTHOME_ROOMS {
+                break;
+            }
+            let members: Vec<_> = snapshot
+                .lights_in(&group.id)
+                .into_iter()
+                .filter(is_light)
+                .collect();
+            let on: Vec<_> = members.iter().filter(|light| light.on).collect();
+            let levels: Vec<f64> = on.iter().filter_map(|light| light.brightness).collect();
+            let brightness_pct = (!levels.is_empty()).then(|| {
+                let mean = levels.iter().sum::<f64>() / levels.len() as f64;
+                // Clamped to 1..=100 first, so the cast is exact.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let pct = mean.round().clamp(1.0, 100.0) as u8;
+                pct
+            });
+            rooms.push(SmartHomeRoomItem {
+                name: group.name.clone(),
+                on: !on.is_empty(),
+                lights_on: on.len(),
+                lights_total: members.len(),
+                brightness_pct,
+            });
+        }
+    }
+    let sync = if bridges.is_empty() {
+        DomainSyncState::NotConnected
+    } else {
+        let sources: Vec<String> = bridges.iter().map(|view| format!("hue:{}", view.slug)).collect();
+        match bridges.iter().filter_map(|view| view.snapshot.updated_at).max() {
+            Some(last_synced_at) => DomainSyncState::Synced { sources, last_synced_at },
+            None => DomainSyncState::PendingFirstSync { sources },
+        }
+    };
+    HydratedCard {
+        domain: DomainTag::SmartHome,
+        trust: TrustTaint::TrustedUser,
+        sync,
+        card: ResponseCard::SmartHome {
+            rooms,
+            total_on,
+            total_lights,
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -969,6 +1063,71 @@ mod tests {
             [DomainTag::Finance, DomainTag::Calendar, DomainTag::Email]
         );
         assert!(card_domains(&BTreeSet::from([DomainTag::Public]), &[]).is_empty());
+        assert_eq!(
+            card_domains(&BTreeSet::from([DomainTag::SmartHome]), &[]),
+            [DomainTag::SmartHome]
+        );
+    }
+
+    /// Issue #25b: without a paired bridge the card says `not_connected` and shows nothing.
+    #[test]
+    fn smart_home_card_without_a_bridge_is_not_connected() {
+        let card = smart_home_card(&[]);
+        assert_eq!(card.sync, DomainSyncState::NotConnected);
+        assert_eq!(card.domain, DomainTag::SmartHome);
+        assert!(card.card.is_empty());
+    }
+
+    /// Issue #25b: the card is hydrated from the live state of a running bridge: rooms and zones
+    /// with their lights on and mean brightness, plugs left out, totals across the bridge.
+    #[tokio::test]
+    async fn smart_home_card_hydrates_live_rooms_and_lights() {
+        use core_connectors::hue::test_bridge::{test_anchors, TestBridge, TestCert, SOFA_LAMP};
+        let bridge = TestBridge::start(TestCert::SelfSigned).await;
+        let hue = HueManager::new(crate::hue::HueNet::for_tests(test_anchors(), bridge.addr));
+        hue.start_test_bridge("hue").await;
+
+        let card = smart_home_card(&hue.bridges());
+        assert_eq!(card.trust, TrustTaint::TrustedUser);
+        assert!(
+            matches!(&card.sync, DomainSyncState::Synced { sources, .. } if sources == &["hue:hue".to_owned()]),
+            "{:?}",
+            card.sync
+        );
+        let ResponseCard::SmartHome { rooms, total_on, total_lights } = &card.card else {
+            panic!("smart home card");
+        };
+        // Sofa lamp (on, 80%) and desk lamp (off); the coffee plug is not a light.
+        assert_eq!((*total_on, *total_lights), (1, 2));
+        let shown: Vec<(&str, bool, usize, usize, Option<u8>)> = rooms
+            .iter()
+            .map(|r| (r.name.as_str(), r.on, r.lights_on, r.lights_total, r.brightness_pct))
+            .collect();
+        assert_eq!(
+            shown,
+            [("Living room", true, 1, 1, Some(80)), ("Upstairs", false, 0, 1, None)]
+        );
+
+        // A live event switches the sofa lamp off: the next card shows the room off.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while bridge.open_streams() == 0 {
+            assert!(std::time::Instant::now() < deadline, "the event stream never opened");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        bridge.push_event(&serde_json::json!([{ "type": "update", "data": [
+            { "id": SOFA_LAMP, "type": "light", "on": { "on": false } }
+        ] }]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let card = smart_home_card(&hue.bridges());
+            if let ResponseCard::SmartHome { total_on: 0, rooms, .. } = &card.card {
+                assert!(!rooms[0].on && rooms[0].brightness_pct.is_none());
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the event never arrived");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        hue.shutdown().await;
     }
 
     #[test]

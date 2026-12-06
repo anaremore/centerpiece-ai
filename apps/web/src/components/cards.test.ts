@@ -11,7 +11,9 @@ import {
   eventWhen,
   itemCount,
   knownKind,
+  lightsSummary,
   metricProgress,
+  roomTiles,
   shellBorder,
   shortDate,
   syncCaption,
@@ -150,6 +152,51 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
       assert.doesNotMatch(text, /\[daemon\.audio\]/u, file);
       assert.match(text, /local speech-to-text server \(for example, Speaches or whisper\.cpp/u);
     }
+  });
+
+  it("draws smart home cards as calm off rooms and warm lit ones (Issue #25b)", () => {
+    const body: Extract<ResponseCard, { kind: "smart_home" }> = {
+      kind: "smart_home",
+      rooms: [
+        { name: "Office", on: true, lights_on: 2, lights_total: 3, brightness_pct: 30 },
+        { name: "Bedroom", on: false, lights_on: 0, lights_total: 1 },
+        { name: "<img src=x>", on: true, lights_on: 9, lights_total: 1, brightness_pct: 250 },
+      ],
+      total_on: 3,
+      total_lights: 5,
+    };
+    const home = card(body, {
+      state: "synced",
+      sources: ["hue:hue"],
+      last_synced_at: "2026-12-05T11:59:30Z",
+    });
+    assert.equal(knownKind(home), "smart_home");
+    assert.equal(itemCount(home.card), 3);
+    assert.equal(emptyNotice(home, false), null);
+    assert.deepEqual(roomTiles(body), [
+      { name: "Office", on: true, status: "2 of 3 on · 30%", level: 0.3 },
+      { name: "Bedroom", on: false, status: "Off", level: null },
+      { name: "<img src=x>", on: true, status: "On · 100%", level: 1 },
+    ]);
+    assert.equal(lightsSummary(body), "3 of 5 lights on");
+    assert.equal(lightsSummary({ ...body, total_on: 0 }), "All 5 lights off");
+    assert.equal(syncCaption(home.sync, NOW), "Synced · hue:hue · just now");
+
+    // No bridge: an empty card that offers Setup.
+    const none = card(
+      { kind: "smart_home", rooms: [], total_on: 0, total_lights: 0 },
+      { state: "not_connected" },
+    );
+    assert.equal(itemCount(none.card), 0);
+    assert.deepEqual(emptyNotice(none, false)?.cta, { label: "Connect in Setup", interactive: true });
+
+    // Malformed smart home payloads are skipped.
+    assert.equal(knownKind({ ...home, card: { kind: "smart_home", rooms: {} } }), null);
+    assert.equal(knownKind({ ...home, card: { kind: "smart_home", rooms: [] } }), null);
+
+    const tsx = source("./cards.tsx");
+    assert.match(tsx, /case "smart_home":\s*return <SmartHomeBody/u);
+    assert.match(tsx, /tile\.level !== null && <WarmBar/u, "the warm bar shows only when on");
   });
 
   it("drops unsupported schema versions and malformed card envelopes", () => {

@@ -6,7 +6,14 @@
 import type { DomainSyncState, HydratedCard, ResponseCard } from "../api.ts";
 
 /** The card kinds this build knows how to draw. A newer daemon may send others. */
-export const KNOWN_CARD_KINDS = ["finance", "email", "calendar", "tasks", "health"] as const;
+export const KNOWN_CARD_KINDS = [
+  "finance",
+  "email",
+  "calendar",
+  "tasks",
+  "health",
+  "smart_home",
+] as const;
 export type KnownCardKind = (typeof KNOWN_CARD_KINDS)[number];
 
 /**
@@ -37,6 +44,12 @@ export function knownKind(card: unknown): KnownCardKind | null {
       return Array.isArray(record.items) ? "tasks" : null;
     case "health":
       return Array.isArray(record.metrics) ? "health" : null;
+    case "smart_home":
+      return Array.isArray(record.rooms) &&
+        typeof record.total_on === "number" &&
+        typeof record.total_lights === "number"
+        ? "smart_home"
+        : null;
   }
 }
 
@@ -65,9 +78,47 @@ export function itemCount(card: ResponseCard): number {
       return card.items.length || card.total_open;
     case "health":
       return card.metrics.length + (card.latest_workout ? 1 : 0);
+    case "smart_home":
+      return card.rooms.length || card.total_lights;
     default:
       return 0;
   }
+}
+
+/** One Hue room as a Mushroom-style tile: its state line and, only when on, a brightness level. */
+export interface RoomTile {
+  name: string;
+  on: boolean;
+  /** `Off`, `2 of 3 on · 30%`, `On`. */
+  status: string;
+  /** 0–1 for the warm bar, or `null` when the room is off (no bar, calm neutral tile). */
+  level: number | null;
+}
+
+/** The tiles of a `smart_home` card. Counts from the wire are clamped, never trusted. */
+export function roomTiles(card: Extract<ResponseCard, { kind: "smart_home" }>): RoomTile[] {
+  return card.rooms.map((room) => {
+    const total = Math.max(0, Math.floor(Number(room.lights_total) || 0));
+    const lit = Math.min(total, Math.max(0, Math.floor(Number(room.lights_on) || 0)));
+    const pct = Number(room.brightness_pct);
+    const brightness = Number.isFinite(pct) && pct > 0 ? Math.min(100, Math.round(pct)) : null;
+    const on = room.on === true && (lit > 0 || total === 0);
+    if (!on) return { name: room.name, on: false, status: "Off", level: null };
+    const parts = [
+      total > 1 && lit < total ? `${lit} of ${total} on` : "On",
+      brightness !== null ? `${brightness}%` : null,
+    ].filter(Boolean);
+    return { name: room.name, on: true, status: parts.join(" · "), level: (brightness ?? 100) / 100 };
+  });
+}
+
+/** `3 of 8 lights on` for a smart home card's summary. */
+export function lightsSummary(card: Extract<ResponseCard, { kind: "smart_home" }>): string {
+  const total = Math.max(0, Math.floor(Number(card.total_lights) || 0));
+  const on = Math.min(total, Math.max(0, Math.floor(Number(card.total_on) || 0)));
+  if (total === 0) return "No lights";
+  if (on === 0) return total === 1 ? "The light is off" : `All ${total} lights off`;
+  return `${on} of ${total} light${total === 1 ? "" : "s"} on`;
 }
 
 /** `3m ago`-style age of `iso` at `now`. Unparseable times give an empty string. */
