@@ -6,11 +6,19 @@
  * so the rest of the chat view never re-renders while an answer streams.
  */
 
+/** What a turn is doing before its first chunk (`event: status`, Issue #28). Metadata only. */
+export interface TurnStatus {
+  phase: "loading_model";
+  model?: string;
+}
+
 /** What subscribers see. The same object until the next commit, as `useSyncExternalStore` needs. */
 export interface StreamSnapshot {
   answer: string;
   /** Only the tail is kept: it is shown as progress, never stored. */
   reasoning: string;
+  /** Until the first answer or reasoning chunk, e.g. a cold local model loading. */
+  status: TurnStatus | null;
   /** Bumped on every commit. */
   version: number;
 }
@@ -26,6 +34,8 @@ export interface StreamStore {
   reset(): void;
   appendAnswer(chunk: string): void;
   appendReasoning(chunk: string): void;
+  /** Shows what the turn is doing now, at once. The first answer or reasoning chunk clears it. */
+  setStatus(status: TurnStatus | null): void;
   /** Commits whatever is pending now and drops the pending frame. */
   flush(): void;
   subscribe(listener: () => void): () => void;
@@ -44,7 +54,12 @@ const browserFrames: FrameScheduler = {
     typeof cancelAnimationFrame === "function" ? cancelAnimationFrame(handle) : clearTimeout(handle),
 };
 
-const EMPTY: StreamSnapshot = Object.freeze({ answer: "", reasoning: "", version: 0 });
+const EMPTY: StreamSnapshot = Object.freeze({ answer: "", reasoning: "", status: null, version: 0 });
+
+/** The words shown for a status, e.g. `Loading qwen3.5:9b…`. */
+export function statusLabel(status: TurnStatus): string {
+  return `Loading ${status.model?.trim() || "local model"}…`;
+}
 
 export function createStreamStore(frames: FrameScheduler = browserFrames): StreamStore {
   const listeners = new Set<() => void>();
@@ -52,6 +67,7 @@ export function createStreamStore(frames: FrameScheduler = browserFrames): Strea
   // What subscribers will see on the next commit.
   let answer = "";
   let reasoning = "";
+  let status: TurnStatus | null = null;
   let frame: number | undefined;
 
   function cancelFrame() {
@@ -67,8 +83,9 @@ export function createStreamStore(frames: FrameScheduler = browserFrames): Strea
 
   function commit() {
     cancelFrame();
-    if (answer === snapshot.answer && reasoning === snapshot.reasoning) return;
-    snapshot = { answer, reasoning, version: snapshot.version + 1 };
+    if (answer === snapshot.answer && reasoning === snapshot.reasoning && status === snapshot.status)
+      return;
+    snapshot = { answer, reasoning, status, version: snapshot.version + 1 };
     notify();
   }
 
@@ -85,19 +102,28 @@ export function createStreamStore(frames: FrameScheduler = browserFrames): Strea
       cancelFrame();
       answer = "";
       reasoning = "";
-      if (snapshot.answer === "" && snapshot.reasoning === "") return;
-      snapshot = { answer, reasoning, version: snapshot.version + 1 };
+      status = null;
+      if (snapshot.answer === "" && snapshot.reasoning === "" && snapshot.status === null) return;
+      snapshot = { answer, reasoning, status, version: snapshot.version + 1 };
       notify();
     },
     appendAnswer(chunk) {
       if (!chunk) return;
       answer += chunk;
+      status = null;
       schedule();
     },
     appendReasoning(chunk) {
       if (!chunk) return;
       reasoning = (reasoning + chunk).slice(-REASONING_TAIL_CHARS);
+      status = null;
       schedule();
+    },
+    setStatus(next) {
+      // Too late once the model has started to answer.
+      if (next && (answer || reasoning)) return;
+      status = next;
+      commit();
     },
     flush: commit,
     subscribe(listener) {

@@ -40,6 +40,8 @@ const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
 struct Ollama {
     hits: Arc<AtomicUsize>,
     models_seen: Arc<Mutex<Vec<String>>>,
+    /// What `/api/ps` lists as loaded (Issue #28). `None` answers 404, like an old server.
+    loaded: Arc<Mutex<Option<Vec<String>>>>,
 }
 
 impl Ollama {
@@ -48,6 +50,7 @@ impl Ollama {
         let app = Router::new()
             .route("/v1/chat/completions", post(Self::complete))
             .route("/api/tags", get(Self::tags))
+            .route("/api/ps", get(Self::ps))
             .with_state(mock.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("addr"));
@@ -64,6 +67,24 @@ impl Ollama {
             {"name": "deepseek-v3.1:671b", "remote_host": "https://ollama.com:443",
              "remote_model": "deepseek-v3.1:671b", "size": 384},
         ]}))
+    }
+
+    async fn ps(State(mock): State<Self>) -> axum::response::Response {
+        match mock.loaded.lock().expect("lock").clone() {
+            Some(names) => {
+                let models: Vec<Value> = names
+                    .iter()
+                    .map(|name| json!({"name": name, "model": name, "size_vram": 1}))
+                    .collect();
+                Json(json!({ "models": models })).into_response()
+            }
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    fn set_loaded(&self, names: &[&str]) {
+        *self.loaded.lock().expect("lock") =
+            Some(names.iter().map(|name| (*name).to_owned()).collect());
     }
 
     async fn complete(
@@ -474,4 +495,46 @@ async fn pulse_names_the_cloud_model_in_use_now_and_every_one_that_may_answer() 
     let body = pulse(&daemon).await;
     assert_eq!(body["cloud_model"], "gpt-5");
     assert_eq!(body["cloud_models"], json!(["sonnet", "gpt-5"]));
+}
+
+/// Issue #28: a cold local model is announced with `event: status` before the turn starts, and a
+/// warm one (or a server without `/api/ps`) is not.
+#[tokio::test]
+async fn a_cold_local_model_is_announced_as_loading() {
+    let (url, ollama) = Ollama::spawn().await;
+    let daemon = Daemon::start(&url).await;
+    let thread = daemon.new_thread().await;
+    let turn = json!({ "thread_id": thread, "message": "hi", "target": "force_local" });
+
+    // Cold: something else is loaded.
+    ollama.set_loaded(&["llama3.2:3b"]);
+    let (status, events) = daemon.chat(&turn).await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(
+        names(&events),
+        ["status", "start", "reasoning", "reasoning", "delta", "delta", "done"]
+    );
+    assert_eq!(
+        events[0].1,
+        json!({"phase": "loading_model", "model": "qwen3:8b"})
+    );
+
+    // A chosen model is the one asked about.
+    let (_, events) = daemon
+        .chat(&json!({
+            "thread_id": thread, "message": "hi", "target": "force_local",
+            "local_model": "llama3.2:3b",
+        }))
+        .await;
+    assert_eq!(events[0].0, "start", "llama3.2:3b is warm");
+
+    // Warm.
+    ollama.set_loaded(&["qwen3:8b"]);
+    let (_, events) = daemon.chat(&turn).await;
+    assert!(!names(&events).contains(&"status"), "{events:?}");
+
+    // Unknown (no `/api/ps`): nothing is said.
+    *ollama.loaded.lock().expect("lock") = None;
+    let (_, events) = daemon.chat(&turn).await;
+    assert!(!names(&events).contains(&"status"), "{events:?}");
 }

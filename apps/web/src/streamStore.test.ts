@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createStreamStore, type FrameScheduler, REASONING_TAIL_CHARS } from "./streamStore.ts";
+import {
+  createStreamStore,
+  type FrameScheduler,
+  REASONING_TAIL_CHARS,
+  statusLabel,
+} from "./streamStore.ts";
 
 /** A frame clock the test advances by hand. */
 function manualFrames() {
@@ -121,5 +126,52 @@ describe("streamStore", () => {
     store.appendAnswer("b");
     clock.tick();
     assert.equal(calls, 1);
+  });
+
+  describe("status (Issue #28)", () => {
+    const loading = { phase: "loading_model", model: "qwen3.5:9b" } as const;
+
+    it("shows a status at once, without waiting for a frame", () => {
+      const { clock, store, notified } = setup();
+      store.setStatus(loading);
+      assert.equal(notified(), 1);
+      assert.equal(clock.pending, 0);
+      assert.deepEqual(store.getSnapshot().status, loading);
+      assert.equal(statusLabel(store.getSnapshot().status!), "Loading qwen3.5:9b…");
+      assert.equal(statusLabel({ phase: "loading_model" }), "Loading local model…");
+    });
+
+    it("is cleared by the first answer chunk", () => {
+      const { clock, store } = setup();
+      store.setStatus(loading);
+      store.appendAnswer("Hi");
+      clock.tick();
+      assert.equal(store.getSnapshot().status, null);
+      assert.equal(store.getSnapshot().answer, "Hi");
+    });
+
+    it("is cleared by the first reasoning chunk", () => {
+      const { clock, store } = setup();
+      store.setStatus(loading);
+      store.appendReasoning("Hmm");
+      clock.tick();
+      assert.equal(store.getSnapshot().status, null);
+    });
+
+    it("is cleared by reset", () => {
+      const { store, notified } = setup();
+      store.setStatus(loading);
+      store.reset();
+      assert.equal(notified(), 2);
+      assert.equal(store.getSnapshot().status, null);
+    });
+
+    it("is ignored once the model has started to answer", () => {
+      const { clock, store } = setup();
+      store.appendReasoning("Hmm");
+      store.setStatus(loading);
+      clock.tick();
+      assert.equal(store.getSnapshot().status, null);
+    });
   });
 });

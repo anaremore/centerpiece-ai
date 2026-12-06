@@ -1,4 +1,5 @@
 import { CSRF_HEADERS, currentEpoch, markSignedOut } from "./session";
+import type { TurnStatus } from "./streamStore";
 import {
   openTauriChannel,
   streamTauriChat,
@@ -786,6 +787,8 @@ export type ChatEvent =
   | { type: "failover"; data: Failover }
   | { type: "delta"; data: { text: string } }
   | { type: "reasoning"; data: { text: string } }
+  /** Before the first chunk, e.g. `{phase: "loading_model", model}` for a cold local model. */
+  | { type: "status"; data: TurnStatus }
   | { type: "consent_required"; data: ConsentQuestion }
   | { type: "approval_required"; data: ApprovalQuestion }
   | { type: "done"; data: { message_id: string; model?: string } }
