@@ -217,7 +217,8 @@ impl fmt::Debug for ObservedBridge {
 }
 
 /// The subject CN and SPKI hash of a DER certificate. `None` unless the certificate parses
-/// completely and has exactly one `CN`, which is a valid bridge ID.
+/// completely and has exactly one `CN`, which is 16 ASCII hex digits (real Hue bridges emit
+/// uppercase hex like `001788FFFE6CD52C`; stored normalized to lowercase).
 #[must_use]
 pub fn bridge_identity_of_cert(der: &[u8]) -> Option<ObservedBridge> {
     let (rest, cert) = x509_parser::parse_x509_certificate(der).ok()?;
@@ -226,12 +227,16 @@ pub fn bridge_identity_of_cert(der: &[u8]) -> Option<ObservedBridge> {
     }
     let mut names = cert.subject().iter_common_name();
     let cn = names.next()?.as_str().ok()?;
-    if names.next().is_some() || !valid_bridge_id(cn) {
+    if names.next().is_some() {
+        return None;
+    }
+    let bridge_id = cn.to_ascii_lowercase();
+    if !valid_bridge_id(&bridge_id) {
         return None;
     }
     let spki_sha256: [u8; 32] = Sha256::digest(cert.tbs_certificate.subject_pki.raw).into();
     Some(ObservedBridge {
-        bridge_id: cn.to_owned(),
+        bridge_id,
         spki_sha256,
     })
 }
@@ -579,6 +584,18 @@ mod tests {
             Err(TlsError::InvalidCertificate(CertificateError::BadEncoding))
         );
         assert!(HueCertVerifier::new(Some("001788FFFE000001"), None, test_anchors()).is_err());
+
+        // Real Hue bridges emit uppercase hex in the certificate CN (e.g. `001788FFFE6CD52C`);
+        // `bridge_identity_of_cert` must accept it and normalize to lowercase.
+        let mut upper_der = chained.to_vec();
+        let needle = b"001788fffe000001";
+        let pos = upper_der
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("CN present in test cert");
+        upper_der[pos..pos + needle.len()].copy_from_slice(b"001788FFFE000001");
+        let observed = bridge_identity_of_cert(&upper_der).expect("uppercase CN accepted");
+        assert_eq!(observed.bridge_id, "001788fffe000001");
     }
 
     #[tokio::test]
