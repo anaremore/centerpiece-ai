@@ -153,13 +153,9 @@ async fn local_only_data_never_spawns_the_cli() {
 
     assert_eq!(cli.spawn_count(), 0, "the CLI must never have started");
 
-    // Control: the same setup does start the CLI for data that is allowed to leave.
-    let mut request = harness.request(DomainTag::Public, RouteTarget::Auto).await;
-    request.tools.push(ToolDefinition {
-        name: "lookup".to_owned(),
-        description: "d".to_owned(),
-        parameters: json!({}),
-    });
+    // Control: the same setup does start the CLI for data that is allowed to leave. (Without
+    // tools: since Issue #25a an `Auto` turn with tools stays local while the cloud is text-only.)
+    let request = harness.request(DomainTag::Public, RouteTarget::Auto).await;
     let turn = harness
         .router
         .route_stream(request)

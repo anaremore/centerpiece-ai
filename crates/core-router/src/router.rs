@@ -1072,6 +1072,29 @@ impl ModelRouter {
                 };
 
                 let cloud_info = cloud.info();
+                // Issue #25a: a text-only cloud backend (a subscription CLI) would get this turn's
+                // tools stripped, and the lights or MCP tools the user asked for would never run.
+                // On `Auto` the local model takes such a turn instead, tools and all.
+                if req.target == RouteTarget::Auto
+                    && !req.tools.is_empty()
+                    && !cloud_info.supports_tools
+                {
+                    return self
+                        .execute_local(
+                            request_id,
+                            &req,
+                            &history,
+                            &profile,
+                            merged_domains,
+                            merged_trust,
+                            force_local_locked,
+                            now,
+                            "routed_local",
+                            "cloud_backend_cannot_use_tools",
+                            thread_guard,
+                        )
+                        .await;
+                }
                 let cloud_tools: &[ToolDefinition] = if cloud_info.supports_tools {
                     &req.tools
                 } else {

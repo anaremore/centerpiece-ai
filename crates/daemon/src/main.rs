@@ -699,6 +699,11 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     core_api::start_google_accounts(&state)
         .await
         .context("cannot read the connected Google accounts")?;
+    // Philips Hue bridges paired in the web app (Issue #25a): their live state over the LAN only.
+    // `POST /connectors/hue/pair` and `DELETE /connectors/hue/:slug` start and stop them live.
+    core_api::start_hue_bridges(&state)
+        .await
+        .context("cannot read the paired Hue bridges")?;
 
     // The pull connectors of `config.toml` run under the same supervisor, so that every source
     // reports its live sync state and can be synced now (Issue #24). They keep their own periods.
@@ -752,6 +757,7 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     }
     info!("stopping");
     stopping.connectors().shutdown().await;
+    stopping.hue().shutdown().await;
     background.shutdown().await;
     if let Some(remote) = remote {
         remote.shutdown().await;

@@ -10,7 +10,8 @@
 //! - IMAP (`RFC 3501`/`9051`) read-only mail poller (`imap`), and
 //! - Google BYOC OAuth 2.0 (`S256` PKCE, singleflight refresh, revocation) (`oauth`), and
 //! - Google Workspace pull sync: Gmail, Calendar, Tasks and Contacts (`google_workspace`),
-//! - Google Health API pull sync (`google_health`) and the Google Photos Picker (`google_photos`).
+//! - Google Health API pull sync (`google_health`) and the Google Photos Picker (`google_photos`),
+//! - the Philips Hue bridge's local CLIP v2 API (`hue`), reached only on the LAN (`lan_guard`).
 
 pub mod caldav;
 pub mod drop_folder;
@@ -21,8 +22,10 @@ pub mod google_workspace;
 #[cfg(test)]
 mod google_test_support;
 mod http;
+pub mod hue;
 pub mod imap;
 pub mod ingest;
+pub mod lan_guard;
 pub mod mail;
 pub mod netguard;
 pub mod oauth;
@@ -52,6 +55,11 @@ pub use google_workspace::{
     GoogleTasksPoller, GoogleWorkspaceConfig, GoogleWorkspacePoller, GoogleWorkspaceSource,
     HttpsGoogleApiTransport, MAX_GMAIL_INITIAL_MESSAGES, MAX_GOOGLE_BODY_BYTES,
 };
+pub use hue::{
+    device_type as hue_device_type, discover_bridges, spawn_live, DiscoveredBridge, HueBridgeClient,
+    HueCredentials, HueEndpoint, HueError, HueLiveHandle, HueLiveState, HuePairOutcome,
+    HueSnapshot, DISCOVERY_WINDOW,
+};
 pub use http::{DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL, MAX_POLL_ERRORS};
 pub use imap::{
     check_imap_connection, clean_stored_mime_body, decode_rfc2047_header, extract_mime_body_text,
@@ -65,6 +73,10 @@ pub use ingest::{
 pub use mail::{
     JmapMailConfig, JmapMailPoller, JmapSessionConfig, JmapSessionPoller, MAX_JMAP_BACKFILL_PAGES,
     MAX_JMAP_BATCH_SIZE, MAX_JMAP_CHANGES_PAGES,
+};
+pub use lan_guard::{
+    is_lan_unicast_ip, parse_lan_ip, valid_bridge_id, HueCertVerifier, HueTrustAnchors,
+    PinnedBridgeResolver,
 };
 pub use netguard::{is_public_host, is_public_host_str, is_public_ip, PublicOnlyResolver};
 pub use oauth::{

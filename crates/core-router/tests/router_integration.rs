@@ -1874,3 +1874,104 @@ async fn a_mislabelled_card_is_tainted_by_its_kind() {
     assert_eq!(cloud_mock.hit_count(), 0);
     assert_eq!(local_mock.hit_count(), 1);
 }
+
+/// The HTTP backend, but declaring itself text-only like a subscription CLI profile.
+struct TextOnlyCloud(core_router::HttpCloudDispatcher);
+
+#[async_trait]
+impl core_router::CloudDispatcher for TextOnlyCloud {
+    fn info(&self) -> core_router::CloudBackendInfo {
+        core_router::CloudBackendInfo {
+            supports_tools: false,
+            ..self.0.info()
+        }
+    }
+
+    fn preflight(&self) -> core_router::RouterResult<()> {
+        self.0.preflight()
+    }
+
+    async fn dispatch(
+        &self,
+        cleared: core_types::CloudCleared<PreparedRequest>,
+    ) -> core_router::RouterResult<core_router::ProviderStream> {
+        self.0.dispatch(cleared).await
+    }
+}
+
+/// Issue #25a: on `Auto`, a turn that offers tools goes to the local model when the cloud backend
+/// cannot take tools, instead of reaching the cloud with its tools stripped. The same turn without
+/// tools still goes to the cloud.
+#[tokio::test]
+async fn auto_turns_with_tools_stay_local_when_the_cloud_cannot_use_them() {
+    let (_dir, store) = open_test_store().await;
+    let (local_url, local_mock) = spawn_mock_openai_server(&["lights on"]).await;
+    let (cloud_url, cloud_mock) = spawn_mock_openai_server(&["cloud says hi"]).await;
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: local_url,
+            model: "qwen3.5:9b".to_owned(),
+            ..Default::default()
+        },
+        cloud: None,
+        request_timeout_secs: 30,
+    };
+    let http = core_router::HttpCloudDispatcher::new(
+        reqwest::Client::new(),
+        CloudProviderConfig::new(CloudProviderKind::OpenAiCompatible, cloud_url, "gpt-4.1", "sk-test"),
+    );
+    let router = ModelRouter::new(config, PrivacyPolicy::default(), store.clone(), store.clone())
+        .expect("create router")
+        .with_cloud_dispatcher(Arc::new(TextOnlyCloud(http)));
+
+    let request = |thread_id, with_tools: bool| {
+        let mut req = RouteRequest::new(
+            thread_id,
+            "Turn on the lights in the living room",
+            [DomainTag::Public],
+            TrustTaint::TrustedUser,
+        );
+        if with_tools {
+            req.tools.push(ToolDefinition {
+                name: "hue__light_on".to_owned(),
+                description: "Turns a light on".to_owned(),
+                parameters: json!({"type": "object"}),
+            });
+        }
+        req
+    };
+
+    let thread = create_clean_thread(&store).await;
+    let turn = router
+        .route_stream(request(thread, true))
+        .await
+        .expect("route")
+        .collect_and_persist()
+        .await
+        .expect("reply");
+    assert_eq!(turn.decision.backend, SelectedBackend::Local);
+    assert_eq!((local_mock.hit_count(), cloud_mock.hit_count()), (1, 0));
+    // The local model was offered the tools.
+    let sent = local_mock.captured_bodies.lock().await[0].to_string();
+    assert!(sent.contains("hue__light_on"), "{sent}");
+    let events = store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("audit");
+    let detail: Value = serde_json::from_str(&events[0].detail_json).expect("detail");
+    assert_eq!(events[0].outcome, "routed_local");
+    assert_eq!(detail["reason"], "cloud_backend_cannot_use_tools");
+
+    // Without tools, the same turn goes to the cloud as before.
+    let thread = create_clean_thread(&store).await;
+    let turn = router
+        .route_stream(request(thread, false))
+        .await
+        .expect("route")
+        .collect_and_persist()
+        .await
+        .expect("reply");
+    assert_eq!(turn.decision.backend, SelectedBackend::Cloud);
+    assert_eq!((local_mock.hit_count(), cloud_mock.hit_count()), (1, 1));
+}

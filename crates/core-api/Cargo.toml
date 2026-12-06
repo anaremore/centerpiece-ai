@@ -48,6 +48,8 @@ webauthn-rs = { version = "0.6.2", default-features = false }
 zeroize.workspace = true
 
 [dev-dependencies]
+# The local TLS stand-in bridge for the Hue route tests (Issue #25a).
+core-connectors = { path = "../core-connectors", features = ["test-support"] }
 # A software authenticator for the passkey tests.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
 serde_cbor_2 = "0.13"
