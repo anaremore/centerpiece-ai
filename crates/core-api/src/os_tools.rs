@@ -335,17 +335,23 @@ fn store_error(err: &core_store::StoreError) -> String {
     "The local store could not be used just now; nothing was changed.".to_owned()
 }
 
-/// Control characters (except a newline or tab where `multiline`), and the invisible and
-/// direction-changing characters that make text read differently than it is stored.
+/// Control characters (except a newline or tab where `multiline`), and the invisible, tag, and
+/// direction-changing characters (matching `core-mcp`'s `reveal_invisible` set) that make text
+/// read differently than it is stored or hide prompt-injection instructions.
 fn is_forbidden(c: char, multiline: bool) -> bool {
     (c.is_control() && !(multiline && matches!(c, '\n' | '\t')))
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
                 | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
@@ -518,22 +524,113 @@ const fn is_open(status: TaskStatus) -> bool {
     matches!(status, TaskStatus::Open | TaskStatus::InProgress)
 }
 
+/// Sensitivity-preserving provenance carried from `TaintedContext<McpToolCall>` into storage.
+struct CallOrigin<'a> {
+    trust: TrustTaint,
+    domains: &'a [DomainTag],
+    force_local_only: bool,
+}
+
+impl<'a> CallOrigin<'a> {
+    const fn untrusted_default() -> Self {
+        Self {
+            trust: TrustTaint::UntrustedExternal,
+            domains: &[],
+            force_local_only: false,
+        }
+    }
+}
+
+/// Strictest-first domain selection so `LocalOnly` data (e.g. `Health`, `Finance`, `Audio`)
+/// can never silently downgrade to `Tasks` or `Notes` (`AskBeforeCloud`).
+fn storage_domain(default: DomainTag, origin: &CallOrigin<'_>) -> Result<DomainTag, String> {
+    const LOCAL_ONLY_PRIORITY: [DomainTag; 6] = [
+        DomainTag::Health,
+        DomainTag::Finance,
+        DomainTag::Audio,
+        DomainTag::Vision,
+        DomainTag::SmartHome,
+        DomainTag::Activity,
+    ];
+    for domain in LOCAL_ONLY_PRIORITY {
+        if origin.domains.contains(&domain) {
+            return Ok(domain);
+        }
+    }
+    if origin.force_local_only {
+        return Err(
+            "This conversation is locked to this device only; nothing was saved outside it."
+                .to_owned(),
+        );
+    }
+    const OTHER_PERSONAL_PRIORITY: [DomainTag; 3] = [
+        DomainTag::Email,
+        DomainTag::Calendar,
+        DomainTag::Media,
+    ];
+    for domain in OTHER_PERSONAL_PRIORITY {
+        if origin.domains.contains(&domain) {
+            return Ok(domain);
+        }
+    }
+    Ok(default)
+}
+
 impl PersonalLocalTools {
+    /// Open (or, with `open: false`, closed) tasks of `domain`, filtering by status in SQL so
+    /// historical closed rows never consume the open-task scan limit.
+    async fn tasks_in(&self, domain: DomainTag, open: bool) -> Result<Vec<TaskItem>, String> {
+        let statuses: &[TaskStatus] = if open {
+            &[TaskStatus::Open, TaskStatus::InProgress]
+        } else {
+            &[TaskStatus::Done, TaskStatus::Cancelled]
+        };
+        let mut out = Vec::new();
+        for &status in statuses {
+            let filter = TaskFilter {
+                domain: Some(domain),
+                status: Some(status),
+                limit: Some(TASK_SCAN_LIMIT),
+                ..TaskFilter::default()
+            };
+            out.extend(
+                self.store
+                    .list_tasks(&filter)
+                    .await
+                    .map_err(|err| store_error(&err))?
+                    .into_iter()
+                    .filter(|t| t.domain == domain && is_open(t.status) == open),
+            );
+        }
+        Ok(out)
+    }
+
     /// Open (or, with `open: false`, closed) tasks of the `tasks` domain.
     async fn tasks(&self, open: bool) -> Result<Vec<TaskItem>, String> {
-        let filter = TaskFilter {
-            domain: Some(DomainTag::Tasks),
-            limit: Some(TASK_SCAN_LIMIT),
-            ..TaskFilter::default()
-        };
-        Ok(self
-            .store
-            .list_tasks(&filter)
-            .await
-            .map_err(|err| store_error(&err))?
-            .into_iter()
-            .filter(|t| t.domain == DomainTag::Tasks && is_open(t.status) == open)
-            .collect())
+        self.tasks_in(DomainTag::Tasks, open).await
+    }
+
+    /// Open reminder tasks across all domains (SQL-filtered by open status) so closed tasks
+    /// never crowd out the 50-reminder cap and sensitive reminders still count toward it.
+    async fn open_reminders(&self) -> Result<Vec<TaskItem>, String> {
+        let mut out = Vec::new();
+        for status in [TaskStatus::Open, TaskStatus::InProgress] {
+            let filter = TaskFilter {
+                domain: None,
+                status: Some(status),
+                limit: Some(TASK_SCAN_LIMIT),
+                ..TaskFilter::default()
+            };
+            out.extend(
+                self.store
+                    .list_tasks(&filter)
+                    .await
+                    .map_err(|err| store_error(&err))?
+                    .into_iter()
+                    .filter(|t| t.source_ref.as_deref() == Some(REMINDER_REF)),
+            );
+        }
+        Ok(out)
     }
 
     /// Refuses a new row if [`MAX_CREATIONS_PER_WINDOW`] were created in the last window.
@@ -562,7 +659,7 @@ impl PersonalLocalTools {
             .push_back(Instant::now());
     }
 
-    async fn create_task(&self, call: &McpToolCall, trust: TrustTaint) -> ToolResult {
+    async fn create_task(&self, call: &McpToolCall, origin: &CallOrigin<'_>) -> ToolResult {
         let args: CreateTaskArgs = parse(call)?;
         let now = Utc::now();
         let title = clean_text("title", &args.title, MAX_TITLE_CHARS, false)?;
@@ -573,9 +670,10 @@ impl PersonalLocalTools {
             .map(|n| clean_text("notes", n, MAX_TEXT_CHARS, true))
             .transpose()?;
         let due_at = args.due_at.as_deref().map(|d| parse_due(d, now)).transpose()?;
+        let domain = storage_domain(DomainTag::Tasks, origin)?;
 
         let _write = self.write.lock().await;
-        let open = self.tasks(true).await?;
+        let open = self.tasks_in(domain, true).await?;
         if open
             .iter()
             .any(|t| normalize(&t.title) == normalize(&title) && t.due_at == due_at)
@@ -590,8 +688,8 @@ impl PersonalLocalTools {
             status: TaskStatus::Open,
             priority: 0,
             due_at,
-            domain: DomainTag::Tasks,
-            trust,
+            domain,
+            trust: origin.trust,
             source_ref: None,
             created_at: now,
             updated_at: now,
@@ -687,7 +785,7 @@ impl PersonalLocalTools {
         })
     }
 
-    async fn remember_note(&self, call: &McpToolCall, trust: TrustTaint) -> ToolResult {
+    async fn remember_note(&self, call: &McpToolCall, origin: &CallOrigin<'_>) -> ToolResult {
         let args: RememberNoteArgs = parse(call)?;
         let content = clean_text("note", &args.content, MAX_TEXT_CHARS, true)?;
         let title = match args.title.as_deref().filter(|t| !t.trim().is_empty()) {
@@ -702,14 +800,15 @@ impl PersonalLocalTools {
             }
         };
         let now = Utc::now();
+        let domain = storage_domain(DomainTag::Notes, origin)?;
         let _write = self.write.lock().await;
         self.admit()?;
         let entry = MemoryEntry {
             id: Uuid::new_v4(),
             title,
             content,
-            domain: DomainTag::Notes,
-            trust,
+            domain,
+            trust: origin.trust,
             source_refs: vec![format!("{PERSONAL_SERVER_ID}:{REMEMBER_NOTE}")],
             embedding: None,
             created_at: now,
@@ -723,22 +822,18 @@ impl PersonalLocalTools {
         Ok(format!("Saved a note: {}.", quoted(&entry.title)))
     }
 
-    async fn schedule_reminder(&self, call: &McpToolCall, trust: TrustTaint) -> ToolResult {
+    async fn schedule_reminder(&self, call: &McpToolCall, origin: &CallOrigin<'_>) -> ToolResult {
         let args: ReminderArgs = parse(call)?;
         let now = Utc::now();
         let message = clean_text("message", &args.message, MAX_TITLE_CHARS, false)?;
         let at = parse_remind_at(&args.remind_at, now)?;
+        let domain = storage_domain(DomainTag::Tasks, origin)?;
 
         let _write = self.write.lock().await;
-        let reminders: Vec<TaskItem> = self
-            .tasks(true)
-            .await?
-            .into_iter()
-            .filter(|t| t.source_ref.as_deref() == Some(REMINDER_REF))
-            .collect();
+        let reminders = self.open_reminders().await?;
         if reminders
             .iter()
-            .any(|t| t.due_at == Some(at) && normalize(&t.title) == normalize(&message))
+            .any(|t| t.domain == domain && t.due_at == Some(at) && normalize(&t.title) == normalize(&message))
         {
             return Ok(format!(
                 "That reminder is already set for {}; nothing was added.",
@@ -759,8 +854,8 @@ impl PersonalLocalTools {
             status: TaskStatus::Open,
             priority: 0,
             due_at: Some(at),
-            domain: DomainTag::Tasks,
-            trust,
+            domain,
+            trust: origin.trust,
             source_ref: Some(REMINDER_REF.to_owned()),
             created_at: now,
             updated_at: now,
@@ -777,12 +872,12 @@ impl PersonalLocalTools {
         ))
     }
 
-    async fn dispatch(&self, call: &McpToolCall, trust: TrustTaint) -> McpResult<McpToolOutput> {
+    async fn dispatch(&self, call: &McpToolCall, origin: &CallOrigin<'_>) -> McpResult<McpToolOutput> {
         let result = match call.tool_name() {
-            CREATE_TASK => self.create_task(call, trust).await,
-            UPDATE_TASK => self.update_task(call, trust).await,
-            REMEMBER_NOTE => self.remember_note(call, trust).await,
-            SCHEDULE_REMINDER => self.schedule_reminder(call, trust).await,
+            CREATE_TASK => self.create_task(call, origin).await,
+            UPDATE_TASK => self.update_task(call, origin.trust).await,
+            REMEMBER_NOTE => self.remember_note(call, origin).await,
+            SCHEDULE_REMINDER => self.schedule_reminder(call, origin).await,
             _ => return Err(McpError::UnknownTool),
         };
         Ok(match result {
@@ -805,14 +900,20 @@ impl LocalMcpTransport for PersonalLocalTools {
 
     /// Without its provenance, a call is assumed to come from untrusted content.
     async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput> {
-        self.dispatch(call, TrustTaint::UntrustedExternal).await
+        self.dispatch(call, &CallOrigin::untrusted_default()).await
     }
 
     async fn call_tool_tainted(
         &self,
         call: &TaintedContext<McpToolCall>,
     ) -> McpResult<McpToolOutput> {
-        self.dispatch(call.as_local_ref(), call.trust()).await
+        let domains: Vec<DomainTag> = call.domains().iter().copied().collect();
+        let origin = CallOrigin {
+            trust: call.trust(),
+            domains: &domains,
+            force_local_only: call.is_force_local_only(),
+        };
+        self.dispatch(call.as_local_ref(), &origin).await
     }
 }
 

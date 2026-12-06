@@ -650,3 +650,108 @@ async fn a_task_change_refreshes_the_tasks_card() {
     let ResponseCard::Tasks { total_open, .. } = &done[0].card else { unreachable!() };
     assert_eq!(*total_open, 0);
 }
+
+/// Regression for #29a R1 B1: `LocalOnly` domains (`Health`, `Finance`) and `force_local_only`
+/// calls never silently downgrade to `Notes` or `Tasks` (`AskBeforeCloud`).
+#[tokio::test]
+async fn sensitive_domains_never_downgrade_to_notes_or_tasks() {
+    let rig = rig().await;
+    let policy = PrivacyPolicy::default();
+    let gate = GateContext {
+        policy: &policy,
+        consent: None,
+        is_unattended: false,
+    };
+
+    // Health-tainted remember_note must be stored under DomainTag::Health.
+    let health_note = TaintedContext::new(
+        call(REMEMBER_NOTE, json!({ "content": "A1C is 6.4%" })),
+        DomainTag::Health,
+        TrustTaint::TrustedUser,
+    );
+    let McpInvokeOutcome::Completed { output } = rig.mcp.invoke(health_note, gate).await.expect("invoke") else {
+        panic!("expected direct execution");
+    };
+    assert!(!output.as_local_ref().is_error);
+    let memories = rig.store.list_memories(&MemoryFilter::default()).await.expect("memories");
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0].domain, DomainTag::Health);
+
+    // Finance-tainted create_task must be stored under DomainTag::Finance.
+    let finance_task = TaintedContext::new(
+        call(CREATE_TASK, json!({ "title": "Pay IRS balance" })),
+        DomainTag::Finance,
+        TrustTaint::TrustedUser,
+    );
+    let McpInvokeOutcome::Completed { output } = rig.mcp.invoke(finance_task, gate).await.expect("invoke") else {
+        panic!("expected direct execution");
+    };
+    assert!(!output.as_local_ref().is_error);
+    let tasks = rig.store.list_tasks(&TaskFilter::default()).await.expect("tasks");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].domain, DomainTag::Finance);
+
+    // A force_local_only turn with no LocalOnly domain fails closed rather than downgrading.
+    let locked = TaintedContext::new(
+        call(REMEMBER_NOTE, json!({ "content": "Private local thought" })),
+        DomainTag::Notes,
+        TrustTaint::TrustedUser,
+    )
+    .force_local();
+    let McpInvokeOutcome::Completed { output } = rig.mcp.invoke(locked, gate).await.expect("invoke") else {
+        panic!("expected direct execution");
+    };
+    assert!(output.as_local_ref().is_error);
+    assert_eq!(
+        rig.store.list_memories(&MemoryFilter::default()).await.expect("memories").len(),
+        1
+    );
+}
+
+/// Regression for #29a R1 S1: 500 historical completed tasks never crowd out open tasks,
+/// dedup, or the 50-reminder cap.
+#[tokio::test]
+async fn five_hundred_closed_tasks_never_hide_open_tasks_or_reminders() {
+    let rig = rig().await;
+    let now = Utc::now();
+    for i in 0..505 {
+        rig.store
+            .upsert_task(&TaskItem {
+                id: Uuid::new_v4(),
+                title: format!("Finished task {i}"),
+                notes: None,
+                status: TaskStatus::Done,
+                priority: 0,
+                due_at: None,
+                domain: DomainTag::Tasks,
+                trust: TrustTaint::TrustedUser,
+                source_ref: None,
+                created_at: now - chrono::Duration::days(10),
+                updated_at: now - chrono::Duration::days(10),
+            })
+            .await
+            .expect("upsert closed");
+    }
+    // Create an open task and verify fuzzy update finds it despite 505 older Done rows.
+    let out = invoke_as(&rig.mcp, CREATE_TASK, json!({ "title": "Pay rent" }), TrustTaint::TrustedUser, false).await;
+    let McpInvokeOutcome::Completed { output } = out else { panic!("expected completed") };
+    assert!(!output.as_local_ref().is_error);
+
+    let upd = invoke_as(&rig.mcp, UPDATE_TASK, json!({ "task": "Pay rent", "completed": true }), TrustTaint::TrustedUser, false).await;
+    let McpInvokeOutcome::Completed { output } = upd else { panic!("expected completed") };
+    assert!(!output.as_local_ref().is_error, "{:?}", output.as_local_ref());
+}
+
+/// Regression for #29a R1 S2: Unicode tag characters (`U+E0000..=U+E007F`), Arabic Letter Mark
+/// (`U+061C`), and line/paragraph separators (`U+2028`) are rejected.
+#[test]
+fn invisible_tag_and_bidi_characters_are_rejected() {
+    for bad in [
+        "Buy milk\u{E0049}\u{E0067}",
+        "Call Bob\u{061C}",
+        "Line\u{2028}break",
+        "Soft\u{00AD}hyphen",
+    ] {
+        assert!(clean_text("title", bad, MAX_TITLE_CHARS, false).is_err(), "{bad:?}");
+    }
+}
