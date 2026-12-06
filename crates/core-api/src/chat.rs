@@ -26,7 +26,7 @@ use core_router::{
 };
 use core_store::{
     salient_tokens, HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
-    AuditStore, RawCaptureStore, TaskFilter, TaskStore, ThreadArchiveFilter, ThreadStore,
+    ApprovalStore, AuditStore, RawCaptureStore, TaskFilter, TaskStore, ThreadArchiveFilter, ThreadStore,
     TimeSeriesStore,
 };
 use core_types::{
@@ -852,12 +852,9 @@ async fn use_tools(
                 expires_at,
             }) => {
                 notes.push(format!("Waiting for your approval: {name}."));
-                let question = json!({
-                    "approval_id": approval_id,
-                    "expires_at": expires_at,
-                    "server_name": call.server_id(),
-                    "tool_name": call.tool_name(),
-                });
+                let question =
+                    approval_question(&state.mcp, &state.store, &call, approval_id, expires_at)
+                        .await;
                 // If the client is gone, the approval still waits in the queue.
                 let _ = events.send(event("approval_required", question)).await;
             }
@@ -925,6 +922,40 @@ async fn use_tools(
         },
         Err(err) => router_error(&err),
     }
+}
+
+/// The `approval_required` payload (Issue #30): everything the client needs to show the call and
+/// decide it right in the conversation, without a trip to Pulse.
+///
+/// `human_diff` is the text stored with the approval, which is exactly what Pulse shows and what
+/// [`core_mcp::McpHost::execute_approved`] checks. Only if that cannot be read is it rendered again
+/// from the call; if neither works it is empty and the client falls back to Pulse.
+async fn approval_question(
+    mcp: &core_mcp::McpHost,
+    store: &core_store::SqliteStore,
+    call: &McpToolCall,
+    approval_id: Uuid,
+    expires_at: DateTime<Utc>,
+) -> serde_json::Value {
+    let stored = match store.get_approval(approval_id).await {
+        Ok(approval) => approval.map(|approval| approval.human_diff),
+        Err(err) => {
+            warn!(error = %err, "could not read a pending approval back");
+            None
+        }
+    };
+    let human_diff = stored
+        .or_else(|| mcp.approval_text(call).ok())
+        .unwrap_or_default();
+    json!({
+        "approval_id": approval_id,
+        "expires_at": expires_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "server_id": call.server_id(),
+        // Older clients read `server_name`.
+        "server_name": call.server_id(),
+        "tool_name": call.tool_name(),
+        "human_diff": human_diff,
+    })
 }
 
 /// How long Spotify gets to apply a command before the `media` card reads the player again.
@@ -1702,4 +1733,48 @@ mod tests {
         c.await.expect("other turn");
         assert!(!turns.is_running(other));
     }
+
+    /// Issue #30: the `approval_required` event carries what the user must see to decide inline:
+    /// the id, the tool, the stored human-readable diff and an RFC 3339 expiry. Fails if any of
+    /// them is missing or if `human_diff` is not the text stored with the approval.
+    #[tokio::test]
+    async fn an_approval_question_carries_the_stored_diff_and_expiry() {
+        use crate::os_tools::{register_personal_tools, PERSONAL_SERVER_ID};
+        use core_store::{SqliteStore, StoreKey};
+        use core_types::PrivacyPolicy;
+
+        let store = Arc::new(
+            SqliteStore::open_in_memory(StoreKey::from_bytes([30; 32])).expect("store"),
+        );
+        let mcp = core_mcp::McpHost::new(Arc::clone(&store));
+        assert!(register_personal_tools(&mcp, Arc::clone(&store)).await.expect("register"));
+        let args = json!({ "title": "Call the dentist" });
+        let call = McpToolCall::new(PERSONAL_SERVER_ID, "create_task", args.as_object().expect("object"))
+            .expect("call");
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext { policy: &policy, consent: None, is_unattended: false };
+        // Untrusted, so it is queued rather than run.
+        let tainted = TaintedContext::new(call.clone(), DomainTag::Tasks, TrustTaint::UntrustedExternal);
+        let McpInvokeOutcome::ApprovalRequired { approval_id, expires_at } =
+            mcp.invoke(tainted, gate).await.expect("invoke")
+        else {
+            panic!("an untrusted call ran at once");
+        };
+
+        let question = approval_question(&mcp, &store, &call, approval_id, expires_at).await;
+
+        let stored = store.get_approval(approval_id).await.expect("read").expect("stored");
+        assert_eq!(question["approval_id"], json!(approval_id.to_string()));
+        assert_eq!(question["tool_name"], json!("create_task"));
+        assert_eq!(question["server_id"], json!(PERSONAL_SERVER_ID));
+        assert_eq!(question["server_name"], json!(PERSONAL_SERVER_ID));
+        let diff = question["human_diff"].as_str().expect("human_diff is text");
+        assert!(!diff.is_empty());
+        assert_eq!(diff, stored.human_diff);
+        assert!(diff.contains("Call the dentist"), "{diff}");
+        let expiry = question["expires_at"].as_str().expect("expires_at is text");
+        let parsed = DateTime::parse_from_rfc3339(expiry).expect("RFC 3339");
+        assert_eq!(parsed.timestamp_millis(), expires_at.timestamp_millis());
+    }
+
 }

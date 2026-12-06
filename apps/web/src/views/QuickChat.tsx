@@ -1,9 +1,8 @@
-import { ExternalLink, Mic, Plus, Volume2, VolumeX } from "lucide-react";
+import { ExternalLink, Mic, Plus, Send, Volume2, VolumeX } from "lucide-react";
 import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   ApiError,
-  type ApprovalQuestion,
   type ChatRequest,
   type Failover,
   desktop,
@@ -16,6 +15,14 @@ import { useBrand } from "../brand";
 import { SentenceChunker } from "../speech";
 import { cardsFromEvent } from "../components/cardModel";
 import { FailoverBanner } from "../components/failover";
+import { InlineApprovals } from "../components/InlineApproval";
+import {
+  type ApprovalPrompt,
+  mergeDraft,
+  parseAutoSend,
+  PTT_AUTO_SEND_KEY,
+  pttReleaseAction,
+} from "../components/inlineApprovalModel";
 import { ShortcutRecorder } from "../components/ShortcutRecorder";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Button, ErrorNote, Select } from "../components/ui";
@@ -23,7 +30,6 @@ import { message as errorMessage, useResource } from "../hooks";
 import { useRemote } from "../relay/remote";
 import { createStreamStore } from "../streamStore";
 import {
-  ApprovalNotice,
   Bubble,
   ConsentCard,
   followKey,
@@ -62,6 +68,22 @@ function saveSpeakChoice(on: boolean) {
   }
 }
 
+function readAutoSend(): boolean {
+  try {
+    return parseAutoSend(localStorage.getItem(PTT_AUTO_SEND_KEY));
+  } catch {
+    return true;
+  }
+}
+
+function saveAutoSend(on: boolean) {
+  try {
+    localStorage.setItem(PTT_AUTO_SEND_KEY, on ? "on" : "off");
+  } catch {
+    // Not remembered; still applies until the window reloads.
+  }
+}
+
 /** A small, calm voice level indicator: five bars following the microphone level. */
 function LevelBars({ level }: { level: number }) {
   return (
@@ -91,7 +113,7 @@ export function QuickChat() {
   const isRemote = useRemote().mode === "remote";
   /** The text of the answer streaming in. Tokens never touch this component's state. */
   const [stream] = useState(() => createStreamStore());
-  const [approvals, setApprovals] = useState<ApprovalQuestion[]>([]);
+  const [approvals, setApprovals] = useState<ApprovalPrompt[]>([]);
   /** The last backend switch, until dismissed or the next turn starts. */
   const [failover, setFailover] = useState<Failover>();
 
@@ -102,6 +124,10 @@ export function QuickChat() {
   const [level, setLevel] = useState(0);
   const [partial, setPartial] = useState("");
   const [speakReplies, setSpeakReplies] = useState(readSpeakChoice);
+  /** Hands-free (Issue #30): a finished recording is sent at once unless Shift is held. */
+  const [autoSend, setAutoSend] = useState(readAutoSend);
+  /** A transcript to send at once, picked up by the effect below. */
+  const [voiceSend, setVoiceSend] = useState<string>();
   const profile = useProfileInline();
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -115,6 +141,11 @@ export function QuickChat() {
   const voiceDraft = useRef(false);
   /** Whether the turn being streamed is spoken. */
   const speakTurn = useRef(false);
+  /** The composer held text when the current recording started: then it is never auto-sent. */
+  const hadDraftAtPtt = useRef(false);
+  /** Mirrors `turn` for the end of a recording, which resolves after later renders. */
+  const busyRef = useRef(false);
+  busyRef.current = Boolean(turn);
 
   function setPttState(next: PttState) {
     pttRef.current = next;
@@ -161,6 +192,15 @@ export function QuickChat() {
     };
   }, []);
 
+  useEffect(() => {
+    if (voiceSend === undefined) return;
+    setVoiceSend(undefined);
+    // A turn began meanwhile: nothing is lost, the words wait in the composer.
+    if (turn) setDraft((current) => mergeDraft(current, voiceSend));
+    else void submit(voiceSend);
+    // Runs only for a new transcript; `submit` is this render's.
+  }, [voiceSend]);
+
   function leave(): AbortSignal {
     void desktop.stopSpeaking();
     shown.current.abort();
@@ -198,8 +238,8 @@ export function QuickChat() {
     setDraft(request.message);
   }
 
-  async function submit() {
-    const text = draft.trim();
+  async function submit(spoken?: string) {
+    const text = (spoken ?? draft).trim();
     if (!text || turn) return;
     const signal = shown.current.signal;
     const request: ChatRequest = {
@@ -360,6 +400,7 @@ export function QuickChat() {
     setPartial("");
     setLevel(0);
     setPttState("recording");
+    hadDraftAtPtt.current = draft.trim() !== "";
     const startedAt = performance.now();
     // Starting to talk interrupts the assistant (the companion stops speaking too).
     const starting = desktop.pttStart((next) => {
@@ -386,7 +427,8 @@ export function QuickChat() {
     }
   }
 
-  async function stopPtt() {
+  /** Ends the recording. `review`: put the words in the composer even when auto-send is on. */
+  async function stopPtt(review = false) {
     if (pttRef.current !== "recording") return;
     const gen = pttGen.current;
     setPttState("transcribing");
@@ -397,10 +439,18 @@ export function QuickChat() {
       const result = await desktop.pttStop();
       if (gen !== pttGen.current) return;
       const spoken = result.text.trim();
-      if (spoken) {
-        voiceDraft.current = true;
-        setDraft((current) => (current.trim() ? `${current.trimEnd()} ${spoken}` : spoken));
-      }
+      const action = pttReleaseAction({
+        spoken,
+        hadDraft: hadDraftAtPtt.current,
+        autoSend,
+        shiftHeld: review,
+        busy: busyRef.current,
+      });
+      if (action !== "nothing") voiceDraft.current = true;
+      // Zero-bounce: the reply (and any ducked playback) does not wait for Enter. Sent from an
+      // effect, so it sees this moment's thread and turn rather than those of the release.
+      if (action === "send") setVoiceSend(spoken);
+      if (action === "draft") setDraft((current) => mergeDraft(current, spoken));
     } catch (cause) {
       if (gen !== pttGen.current) return;
       const msg =
@@ -422,6 +472,12 @@ export function QuickChat() {
     setSpeakReplies(next);
     saveSpeakChoice(next);
     if (!next) void desktop.stopSpeaking();
+  }
+
+  function toggleAutoSend() {
+    const next = !autoSend;
+    setAutoSend(next);
+    saveAutoSend(next);
   }
 
   function openControlPlane() {
@@ -549,7 +605,7 @@ export function QuickChat() {
           <FailoverBanner failover={failover} onDismiss={() => setFailover(undefined)} />
         )}
         {approvals.length > 0 && (
-          <ApprovalNotice approvals={approvals} onOpen={openControlPlane} />
+          <InlineApprovals approvals={approvals} onOpenPulse={openControlPlane} />
         )}
         <ErrorNote>{error}</ErrorNote>
       </Transcript>
@@ -627,8 +683,8 @@ export function QuickChat() {
                 event.currentTarget.setPointerCapture(event.pointerId);
                 void startPtt();
               }}
-              onPointerUp={() => void stopPtt()}
-              onPointerCancel={() => void stopPtt()}
+              onPointerUp={(event) => void stopPtt(event.shiftKey)}
+              onPointerCancel={() => void stopPtt(true)}
             >
               <Mic aria-hidden className="size-3.5" />
               {ptt === "recording" ? (
@@ -639,6 +695,22 @@ export function QuickChat() {
                 "Hold"
               )}
             </Button>
+            {desktop.isDesktop && (
+              <Button
+                look="ghost"
+                className={`min-h-11 px-2 md:min-h-9 ${autoSend ? "text-text" : "text-muted"}`}
+                aria-pressed={autoSend}
+                aria-label={autoSend ? "Send speech at once: on" : "Send speech at once: off"}
+                title={
+                  autoSend
+                    ? "Speech is sent when you release. Hold Shift on release to edit first. Click to review every time."
+                    : "Speech goes to the composer for review. Click to send it when you release."
+                }
+                onClick={toggleAutoSend}
+              >
+                <Send aria-hidden className="size-3.5" />
+              </Button>
+            )}
             {desktop.isDesktop && (
               <Button
                 look="ghost"
