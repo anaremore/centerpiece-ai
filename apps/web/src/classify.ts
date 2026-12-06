@@ -54,7 +54,7 @@ const LEXICON: [Domain, Set<string>, Set<string>][] = [
   [
     "media",
     words(
-      "album albums music playback playlist playlists podcast podcasts song songs speaker speakers spotify unpause volume",
+      "album albums episode episodes music playback playlist playlists podcast podcasts song songs speaker speakers spotify unpause volume",
     ),
     words(
       "now_playing what_playing currently_playing next_track previous_track skip_track this_track next_song skip_song pause_playback pause_music resume_playback resume_music resume_spotify pause_spotify",
