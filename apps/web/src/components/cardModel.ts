@@ -13,6 +13,7 @@ export const KNOWN_CARD_KINDS = [
   "tasks",
   "health",
   "smart_home",
+  "media",
 ] as const;
 export type KnownCardKind = (typeof KNOWN_CARD_KINDS)[number];
 
@@ -50,6 +51,15 @@ export function knownKind(card: unknown): KnownCardKind | null {
         typeof record.total_lights === "number"
         ? "smart_home"
         : null;
+    case "media":
+      return Array.isArray(record.devices) &&
+        Array.isArray(record.recent) &&
+        typeof record.is_playing === "boolean" &&
+        (record.now_playing === null ||
+          (typeof record.now_playing === "object" &&
+            typeof (record.now_playing as { name?: unknown }).name === "string"))
+        ? "media"
+        : null;
   }
 }
 
@@ -80,6 +90,8 @@ export function itemCount(card: ResponseCard): number {
       return card.metrics.length + (card.latest_workout ? 1 : 0);
     case "smart_home":
       return card.rooms.length || card.total_lights;
+    case "media":
+      return (card.now_playing ? 1 : 0) + card.recent.length + card.devices.length;
     default:
       return 0;
   }
@@ -119,6 +131,56 @@ export function lightsSummary(card: Extract<ResponseCard, { kind: "smart_home" }
   if (total === 0) return "No lights";
   if (on === 0) return total === 1 ? "The light is off" : `All ${total} lights off`;
   return `${on} of ${total} light${total === 1 ? "" : "s"} on`;
+}
+
+/** `1:01` from milliseconds; `null` for anything that is not a sane duration. */
+export function trackTime(ms: unknown): string | null {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value < 0 || value > 86_400_000) return null;
+  const secs = Math.floor(value / 1000);
+  return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+}
+
+/** What the `Now Playing` card shows, with every number from the wire clamped. */
+export interface NowPlayingView {
+  title: string;
+  /** `Artist · Album`, or empty. */
+  subtitle: string;
+  isPlaying: boolean;
+  /** 0–1, or `null` without a known duration. */
+  progress: number | null;
+  /** `1:01 / 3:20`, or `null`. */
+  times: string | null;
+  /** `Kitchen · 40%`, or `null` without an active device. */
+  speaker: string | null;
+}
+
+/** The `Now Playing` view of a `media` card, or `null` when nothing is loaded. */
+export function nowPlaying(
+  card: Extract<ResponseCard, { kind: "media" }>,
+): NowPlayingView | null {
+  const track = card.now_playing;
+  if (!track) return null;
+  const duration = Number(card.duration_ms);
+  const at = Math.max(0, Number(card.progress_ms) || 0);
+  const known = Number.isFinite(duration) && duration > 0;
+  const progress = known ? Math.min(1, at / duration) : null;
+  const start = trackTime(known ? Math.min(at, duration) : at);
+  const end = known ? trackTime(duration) : null;
+  const volume = card.volume_percent == null ? NaN : Number(card.volume_percent);
+  const speaker = card.device_name
+    ? [card.device_name, Number.isFinite(volume) ? `${Math.min(100, Math.max(0, Math.round(volume)))}%` : null]
+        .filter(Boolean)
+        .join(" · ")
+    : null;
+  return {
+    title: track.name,
+    subtitle: [track.artists, track.album].filter(Boolean).join(" · "),
+    isPlaying: card.is_playing === true,
+    progress,
+    times: start && end ? `${start} / ${end}` : null,
+    speaker,
+  };
 }
 
 /** `3m ago`-style age of `iso` at `now`. Unparseable times give an empty string. */

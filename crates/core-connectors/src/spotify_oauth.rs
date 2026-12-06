@@ -77,7 +77,8 @@ const VAULT_PREFIX: &str = "connector:spotify:";
 // Scopes
 // ---------------------------------------------------------------------------------------------
 
-/// The Spotify scopes a user can grant: playback state and control, and listening history.
+/// The Spotify scopes a user can grant: playback state and control, listening history, and
+/// (Issue #26b) saving to the library and adding to playlists, which always ask for approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpotifyScope {
@@ -85,14 +86,22 @@ pub enum SpotifyScope {
     UserModifyPlaybackState,
     UserReadCurrentlyPlaying,
     UserReadRecentlyPlayed,
+    UserLibraryModify,
+    PlaylistReadPrivate,
+    PlaylistModifyPrivate,
+    PlaylistModifyPublic,
 }
 
 impl SpotifyScope {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 8] = [
         Self::UserReadPlaybackState,
         Self::UserModifyPlaybackState,
         Self::UserReadCurrentlyPlaying,
         Self::UserReadRecentlyPlayed,
+        Self::UserLibraryModify,
+        Self::PlaylistReadPrivate,
+        Self::PlaylistModifyPrivate,
+        Self::PlaylistModifyPublic,
     ];
 
     /// The OAuth scope string Spotify knows this choice by.
@@ -103,6 +112,10 @@ impl SpotifyScope {
             Self::UserModifyPlaybackState => "user-modify-playback-state",
             Self::UserReadCurrentlyPlaying => "user-read-currently-playing",
             Self::UserReadRecentlyPlayed => "user-read-recently-played",
+            Self::UserLibraryModify => "user-library-modify",
+            Self::PlaylistReadPrivate => "playlist-read-private",
+            Self::PlaylistModifyPrivate => "playlist-modify-private",
+            Self::PlaylistModifyPublic => "playlist-modify-public",
         }
     }
 
@@ -955,6 +968,19 @@ impl SpotifyTokenProvider {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// A playback command succeeded, so the account can control playback (Issue #26b, #26a Note
+    /// 5): a persisted `premium_required` goes back to `active`. Never lifts `reauth_required`.
+    pub async fn note_playback_ok(&self, slug: &str) -> Result<(), ConnectorError> {
+        let _guard = self.lock(slug).await;
+        if let Some(mut tokens) = self.load_tokens(slug).await? {
+            if tokens.status == SpotifyTokenStatus::PremiumRequired {
+                tokens.status = SpotifyTokenStatus::Active;
+                self.store_tokens(slug, &tokens).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Sets the status of a stored, active grant. Never lifts `reauth_required`.

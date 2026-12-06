@@ -30,6 +30,10 @@ pub const MAX_TASK_ITEMS: usize = 8;
 pub const MAX_HEALTH_METRICS: usize = 4;
 /// Most rooms and zones a smart home card lists (Issue #25b).
 pub const MAX_SMARTHOME_ROOMS: usize = 12;
+/// Most Spotify Connect devices a media card lists (Issue #26b).
+pub const MAX_MEDIA_DEVICES: usize = 8;
+/// Most recently played tracks a media card lists (Issue #26b).
+pub const MAX_MEDIA_RECENT: usize = 5;
 /// Longest email snippet, in characters (plain text).
 pub const MAX_EMAIL_SNIPPET_CHARS: usize = 180;
 /// Longest single text field of a card item, in characters.
@@ -38,13 +42,14 @@ pub const MAX_CARD_FIELD_CHARS: usize = 160;
 pub const MAX_SYNC_SOURCES: usize = 8;
 
 /// The domains that have a card kind, in the order cards are offered when a turn touches several.
-pub const CARD_DOMAINS: [DomainTag; 6] = [
+pub const CARD_DOMAINS: [DomainTag; 7] = [
     DomainTag::Finance,
     DomainTag::Calendar,
     DomainTag::Email,
     DomainTag::Tasks,
     DomainTag::Health,
     DomainTag::SmartHome,
+    DomainTag::Media,
 ];
 
 /// A card with what it is about, how far it can be trusted and where its data comes from.
@@ -169,6 +174,26 @@ pub enum ResponseCard {
         total_on: usize,
         total_lights: usize,
     },
+    /// Issue #26b: Spotify "Now Playing", read live from the Web API, with the Connect devices
+    /// and, as a fallback, the most recently played tracks synced into the store. Never an image
+    /// or any other external URL: the web app's CSP is `img-src 'self' data: blob:`.
+    Media {
+        /// What plays (or is paused) now. `None` when nothing is loaded on any device.
+        now_playing: Option<MediaTrackItem>,
+        is_playing: bool,
+        progress_ms: Option<u64>,
+        duration_ms: Option<u64>,
+        /// The active Connect device, if any.
+        device_name: Option<String>,
+        /// 0–100.
+        volume_percent: Option<u8>,
+        devices: Vec<MediaDeviceItem>,
+        /// Newest first.
+        recent: Vec<MediaTrackItem>,
+        /// Playback control needs Spotify Premium (listening history still syncs).
+        #[serde(default)]
+        premium_required: bool,
+    },
 }
 
 impl ResponseCard {
@@ -182,6 +207,7 @@ impl ResponseCard {
             Self::Tasks { .. } => "tasks",
             Self::Health { .. } => "health",
             Self::SmartHome { .. } => "smart_home",
+            Self::Media { .. } => "media",
         }
     }
 
@@ -195,6 +221,7 @@ impl ResponseCard {
             Self::Tasks { .. } => DomainTag::Tasks,
             Self::Health { .. } => DomainTag::Health,
             Self::SmartHome { .. } => DomainTag::SmartHome,
+            Self::Media { .. } => DomainTag::Media,
         }
     }
 
@@ -222,6 +249,12 @@ impl ResponseCard {
                 total_lights,
                 ..
             } => rooms.is_empty() && *total_lights == 0,
+            Self::Media {
+                now_playing,
+                devices,
+                recent,
+                ..
+            } => now_playing.is_none() && devices.is_empty() && recent.is_empty(),
         }
     }
 
@@ -336,6 +369,37 @@ impl ResponseCard {
                     r.brightness_pct = r.brightness_pct.map(|b| b.min(100));
                 }
             }
+            Self::Media {
+                now_playing,
+                progress_ms,
+                duration_ms,
+                device_name,
+                volume_percent,
+                devices,
+                recent,
+                ..
+            } => {
+                if let Some(track) = now_playing {
+                    track.enforce_bounds();
+                }
+                if let (Some(progress), Some(duration)) = (progress_ms.as_mut(), *duration_ms) {
+                    *progress = (*progress).min(duration);
+                }
+                if let Some(name) = device_name {
+                    clamp(name, MAX_CARD_FIELD_CHARS);
+                }
+                *volume_percent = volume_percent.map(|v| v.min(100));
+                devices.truncate(MAX_MEDIA_DEVICES);
+                for d in devices {
+                    clamp(&mut d.name, MAX_CARD_FIELD_CHARS);
+                    clamp(&mut d.device_type, MAX_CARD_FIELD_CHARS);
+                    d.volume_percent = d.volume_percent.map(|v| v.min(100));
+                }
+                recent.truncate(MAX_MEDIA_RECENT);
+                for t in recent {
+                    t.enforce_bounds();
+                }
+            }
         }
     }
 }
@@ -380,6 +444,19 @@ impl fmt::Debug for ResponseCard {
                 .field("rooms_len", &rooms.len())
                 .field("total_on", total_on)
                 .field("total_lights", total_lights),
+            Self::Media {
+                now_playing,
+                is_playing,
+                devices,
+                recent,
+                premium_required,
+                ..
+            } => s
+                .field("has_now_playing", &now_playing.is_some())
+                .field("is_playing", is_playing)
+                .field("devices_len", &devices.len())
+                .field("recent_len", &recent.len())
+                .field("premium_required", premium_required),
         };
         s.finish()
     }
@@ -484,6 +561,40 @@ pub struct SmartHomeRoomItem {
     pub brightness_pct: Option<u8>,
 }
 
+/// A track on a media card. Plain text only: no URI, no image.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaTrackItem {
+    pub name: String,
+    /// Artist names, joined with `, `.
+    pub artists: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    /// When it was played, for a recently played track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub played_at: Option<DateTime<Utc>>,
+}
+
+impl MediaTrackItem {
+    fn enforce_bounds(&mut self) {
+        clamp(&mut self.name, MAX_CARD_FIELD_CHARS);
+        clamp(&mut self.artists, MAX_CARD_FIELD_CHARS);
+        if let Some(album) = &mut self.album {
+            clamp(album, MAX_CARD_FIELD_CHARS);
+        }
+    }
+}
+
+/// A Spotify Connect device on a media card.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaDeviceItem {
+    pub name: String,
+    /// Spotify's device type (`Computer`, `Smartphone`, `Speaker`, ...).
+    pub device_type: String,
+    pub is_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_percent: Option<u8>,
+}
+
 macro_rules! redacted_debug {
     ($($ty:ident),*) => {
         $(impl fmt::Debug for $ty {
@@ -502,7 +613,9 @@ redacted_debug!(
     TaskCardItem,
     HealthMetricItem,
     WorkoutCardItem,
-    SmartHomeRoomItem
+    SmartHomeRoomItem,
+    MediaTrackItem,
+    MediaDeviceItem
 );
 
 impl HydratedCard {
@@ -647,6 +760,70 @@ mod tests {
         let empty = ResponseCard::SmartHome { rooms: Vec::new(), total_on: 0, total_lights: 0 };
         assert!(empty.is_empty());
         assert!(CARD_DOMAINS.contains(&DomainTag::SmartHome));
+    }
+
+    /// Issue #26b: a media card never prints track or device names, is bounded, keeps progress
+    /// within the track, has no field that could carry an image URL, and is `media` on the wire.
+    #[test]
+    fn media_card_is_redacted_bounded_and_has_no_image() {
+        let track = |i: usize| MediaTrackItem {
+            name: format!("Secret song {i} {}", "x".repeat(300)),
+            artists: "Hidden artist".to_owned(),
+            album: Some("Private album".to_owned()),
+            played_at: None,
+        };
+        let device = |i: usize| MediaDeviceItem {
+            name: format!("Bedroom speaker {i}"),
+            device_type: "Speaker".to_owned(),
+            is_active: i == 0,
+            volume_percent: Some(200),
+        };
+        let mut card = ResponseCard::Media {
+            now_playing: Some(track(0)),
+            is_playing: true,
+            progress_ms: Some(900_000),
+            duration_ms: Some(200_000),
+            device_name: Some("Bedroom speaker 0".to_owned()),
+            volume_percent: Some(140),
+            devices: (0..20).map(device).collect(),
+            recent: (0..20).map(track).collect(),
+            premium_required: false,
+        };
+        let printed = format!("{card:?}");
+        for secret in ["Secret song", "Hidden artist", "Private album", "Bedroom"] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+        assert_eq!(card.domain(), DomainTag::Media);
+        assert!(!card.is_empty());
+        card.enforce_bounds();
+        let ResponseCard::Media { now_playing, progress_ms, volume_percent, devices, recent, .. } = &card else {
+            panic!("media");
+        };
+        assert_eq!(now_playing.as_ref().expect("track").name.chars().count(), MAX_CARD_FIELD_CHARS);
+        assert_eq!(*progress_ms, Some(200_000));
+        assert_eq!(*volume_percent, Some(100));
+        assert_eq!(devices.len(), MAX_MEDIA_DEVICES);
+        assert_eq!(devices[0].volume_percent, Some(100));
+        assert_eq!(recent.len(), MAX_MEDIA_RECENT);
+        let json = serde_json::to_value(&card).expect("json");
+        assert_eq!(json["kind"], "media");
+        let text = json.to_string();
+        assert!(!text.contains("http") && !text.contains("image") && !text.contains("scdn"), "{text}");
+        let back: ResponseCard = serde_json::from_value(json).expect("round trip");
+        assert_eq!(back, card);
+        let empty = ResponseCard::Media {
+            now_playing: None,
+            is_playing: false,
+            progress_ms: None,
+            duration_ms: None,
+            device_name: None,
+            volume_percent: None,
+            devices: Vec::new(),
+            recent: Vec::new(),
+            premium_required: false,
+        };
+        assert!(empty.is_empty());
+        assert!(CARD_DOMAINS.contains(&DomainTag::Media));
     }
 
     #[test]

@@ -13,10 +13,12 @@ import {
   knownKind,
   lightsSummary,
   metricProgress,
+  nowPlaying,
   roomTiles,
   shellBorder,
   shortDate,
   syncCaption,
+  trackTime,
 } from "./cardModel.ts";
 
 const NOW = Date.parse("2026-12-05T12:00:00Z");
@@ -197,6 +199,85 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
     const tsx = source("./cards.tsx");
     assert.match(tsx, /case "smart_home":\s*return <SmartHomeBody/u);
     assert.match(tsx, /tile\.level !== null && <WarmBar/u, "the warm bar shows only when on");
+  });
+
+  it("renders the media Now Playing card from clamped wire numbers, without images (Issue #26b)", () => {
+    const body: Extract<ResponseCard, { kind: "media" }> = {
+      kind: "media",
+      now_playing: { name: "<b>Song</b>", artists: "Ana, Bo", album: "LP", played_at: null },
+      is_playing: true,
+      progress_ms: 61_000,
+      duration_ms: 200_000,
+      device_name: "Kitchen",
+      volume_percent: 40,
+      devices: [{ name: "Kitchen", device_type: "Speaker", is_active: true, volume_percent: 40 }],
+      recent: [],
+      premium_required: false,
+    };
+    const media = card(
+      body,
+      { state: "synced", sources: ["spotify:spotify"], last_synced_at: "2026-12-05T11:57:00Z" },
+      "untrusted_external",
+    );
+    assert.equal(knownKind(media), "media");
+    assert.deepEqual(nowPlaying(body), {
+      title: "<b>Song</b>",
+      subtitle: "Ana, Bo · LP",
+      isPlaying: true,
+      progress: 0.305,
+      times: "1:01 / 3:20",
+      speaker: "Kitchen · 40%",
+    });
+    // Hostile numbers are clamped; a missing volume is not shown as 0%.
+    const wild = nowPlaying({ ...body, progress_ms: 9e9, volume_percent: 250 });
+    assert.equal(wild?.progress, 1);
+    assert.equal(wild?.times, "3:20 / 3:20");
+    assert.equal(wild?.speaker, "Kitchen · 100%");
+    assert.equal(nowPlaying({ ...body, volume_percent: null })?.speaker, "Kitchen");
+    assert.equal(nowPlaying({ ...body, duration_ms: null })?.progress, null);
+    assert.equal(trackTime(-1), null);
+    assert.equal(trackTime(5_000), "0:05");
+
+    // Nothing playing: the recent list is the body.
+    const idle = {
+      ...body,
+      now_playing: null,
+      is_playing: false,
+      recent: [{ name: "Old", artists: "Cy", album: null, played_at: "2026-12-05T11:00:00Z" }],
+    };
+    assert.equal(nowPlaying(idle), null);
+    assert.equal(itemCount(idle), 2, "one recent play and one speaker");
+
+    // Malformed media payloads are skipped.
+    assert.equal(knownKind({ ...media, card: { kind: "media", devices: {}, recent: [] } }), null);
+    assert.equal(knownKind({ ...media, card: { kind: "media", devices: [] } }), null);
+
+    const tsx = source("./cards.tsx");
+    assert.match(tsx, /case "media":\s*return <MediaBody/u);
+    assert.match(tsx, /api\.spotifyPlayerAction\(/u, "the buttons are deterministic, not a chat turn");
+    assert.doesNotMatch(tsx, /<img/u, "no album art: CSP is img-src 'self' data: blob:");
+    assert.doesNotMatch(tsx, /dangerouslySetInnerHTML/u);
+    assert.doesNotMatch(tsx, /scdn\.co/u);
+  });
+
+  it("keeps Spotify setup loopback-only, secret-free and brand-neutral (Issue #26b)", () => {
+    const setup = source("../views/Setup.tsx");
+    assert.match(
+      setup,
+      /function SpotifyCard\(.*\) \{\s*\/\/[^\n]*\n\s*if \(useRemote\(\)\.mode === "remote"\) return null;/u,
+    );
+    assert.match(setup, /<SpotifyCard connectors=/u);
+    assert.match(setup, /href=\{SPOTIFY_DASHBOARD\}\s*target="_blank"\s*rel="noopener noreferrer"/u);
+    assert.match(setup, /navigator\.clipboard\?\.writeText\(redirectUri\)/u);
+    assert.match(setup, /api\.spotifySetPreferredDevice\(/u);
+    assert.match(setup, /Spotify Premium is needed for playback control — listening history still syncs/u);
+    const card = setup.slice(setup.indexOf("const SPOTIFY_DASHBOARD"), setup.indexOf("function HueCard()"));
+    assert.ok(card.length > 0);
+    assert.doesNotMatch(card, /client_secret|type="password"/u, "PKCE: no secret field");
+    assert.doesNotMatch(card, /Centerpiece/u);
+    assert.doesNotMatch(card, /dangerouslySetInnerHTML/u);
+    // "Sync now" must hit the static `/connectors/spotify/sync` route, whatever the account slug.
+    assert.match(card, /return found && \{ \.\.\.found, slug: "spotify" \};/u);
   });
 
   it("drops unsupported schema versions and malformed card envelopes", () => {

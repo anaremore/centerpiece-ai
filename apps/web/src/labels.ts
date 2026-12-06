@@ -12,6 +12,7 @@ export const domainLabel: Record<Domain, string> = {
   activity: "Activity",
   public: "Public",
   vision: "Vision",
+  media: "Music",
 };
 
 export const policyLabel: Record<DomainPolicy, string> = {

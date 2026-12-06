@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Check, Download, Lightbulb, RefreshCw } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, Copy, Download, Lightbulb, Music, RefreshCw } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   api,
@@ -16,11 +16,12 @@ import {
   type QrOffer,
   type SetupSettings,
   type SetupStatus,
+  type SpotifyAccount,
 } from "../api";
 import { uniqueSlug } from "../accountSlug";
 import { useBrand } from "../brand";
 import { relativeAge } from "../components/cardModel";
-import { Badge, Button, ErrorNote, Input } from "../components/ui";
+import { Badge, Button, ErrorNote, Input, toneText, type Tone } from "../components/ui";
 import { useAction, useResource } from "../hooks";
 import { useRemote } from "../relay/remote";
 import { QrCard } from "./Privacy";
@@ -731,6 +732,7 @@ function ConnectStep({ simplefinConnected }: { simplefinConnected: boolean }) {
         reload={reload}
       />
       <HueCard />
+      <SpotifyCard connectors={configured.filter((c) => c.kind === "spotify")} reload={reload} />
       <ErrorNote>{status.error}</ErrorNote>
     </>
   );
@@ -1421,6 +1423,243 @@ function bridgeName(bridgeId: string): string {
  * then a pairing attempt runs every 2 s while the user presses the bridge's round button, for up
  * to 30 s. Keys never reach the browser: the daemon seals them in the vault.
  */
+const SPOTIFY_DASHBOARD = "https://developer.spotify.com/dashboard";
+const SPOTIFY_CLIENT_ID = /^[0-9a-f]{32}$/i;
+
+/** Plain-English words for a Spotify account's state. */
+export const SPOTIFY_STATUS_TEXT: Record<SpotifyAccount["status"], [string, Tone]> = {
+  active: ["Connected", "local"],
+  premium_required: [
+    "Spotify Premium is needed for playback control — listening history still syncs",
+    "ask",
+  ],
+  reauth_required: ["Spotify asked to sign in again", "ask"],
+  client_only: ["Waiting for you to approve in Spotify", "neutral"],
+};
+
+/** Why a pasted Client ID will not work, or `undefined` when it looks right. */
+export function spotifyClientIdProblem(raw: string): string | undefined {
+  const id = raw.trim();
+  if (!id) return undefined;
+  if (SPOTIFY_CLIENT_ID.test(id)) return undefined;
+  return "That doesn't look like a Client ID — it is 32 letters and numbers (0–9, a–f) from your app's Settings page.";
+}
+
+/**
+ * The account's history-sync line. "Sync now" posts to `/connectors/spotify/sync`, which wakes
+ * every Spotify account, so the slug it sends is always `spotify`.
+ */
+export function spotifySyncConnector(
+  connectors: ConfiguredConnector[],
+  account: string,
+): ConfiguredConnector | undefined {
+  const found = connectors.find((c) => c.slug === account);
+  return found && { ...found, slug: "spotify" };
+}
+
+function SpotifyCard(props: { connectors: ConfiguredConnector[]; reload: () => void }) {
+  // Spotify sign-in and the preferred speaker are loopback-only on the local daemon.
+  if (useRemote().mode === "remote") return null;
+  return <SpotifyCardLocal {...props} />;
+}
+
+function SpotifyCardLocal(props: { connectors: ConfiguredConnector[]; reload: () => void }) {
+  const status = useResource(api.spotifyStatus);
+  const reloadStatus = status.reload;
+  const [clientId, setClientId] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [pending, setPending] = useState(false);
+  const action = useAction();
+  const accounts = status.data?.accounts ?? [];
+  const connected = accounts.filter((a) => a.status !== "client_only");
+  const redirectUri = status.data?.redirect_uri ?? "";
+  const problem = spotifyClientIdProblem(clientId);
+
+  // While Spotify's consent page is open, look again now and then and whenever this tab is back.
+  useEffect(() => {
+    if (!pending) return;
+    if (connected.length > 0) {
+      setPending(false);
+      props.reload();
+      return;
+    }
+    const started = Date.now();
+    const look = () => {
+      if (Date.now() - started > 600_000) setPending(false);
+      else void reloadStatus();
+    };
+    const timer = setInterval(look, 3000);
+    window.addEventListener("focus", look);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", look);
+    };
+  }, [pending, connected.length, reloadStatus, props]);
+
+  const copy = () => {
+    void navigator.clipboard?.writeText(redirectUri).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
+  const connect = () =>
+    void action.run(async () => {
+      const id = clientId.trim();
+      if (!SPOTIFY_CLIENT_ID.test(id)) throw new Error(spotifyClientIdProblem(id) ?? "Paste your Client ID first.");
+      const started = await api.spotifyStart(id);
+      setClientId("");
+      setPending(true);
+      window.open(started.auth_url, "_blank", "noopener,noreferrer");
+    });
+
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
+      <p className="flex items-center gap-1.5 font-medium">
+        <Music aria-hidden className="size-4 text-muted" /> Spotify
+      </p>
+      {connected.length > 0 ? (
+        <ul className="flex flex-col divide-y divide-line">
+          {connected.map((account) => (
+            <SpotifyAccountRow
+              key={account.slug}
+              account={account}
+              connector={spotifySyncConnector(props.connectors, account.slug)}
+              busy={action.busy}
+              onSynced={props.reload}
+              onDisconnect={() =>
+                void action.run(async () => {
+                  await api.spotifyDisconnect(account.slug);
+                  await reloadStatus();
+                  props.reload();
+                })
+              }
+            />
+          ))}
+        </ul>
+      ) : (
+        <>
+          <p className="text-xs text-muted">
+            Your own free Spotify app keeps this private — it takes under a minute.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="min-w-0 break-all rounded bg-bg px-2 py-1 text-xs">{redirectUri || "…"}</code>
+            <Button look="ghost" disabled={!redirectUri} onClick={copy}>
+              {copied ? (
+                <>
+                  <Check aria-hidden className="inline size-3" /> Copied
+                </>
+              ) : (
+                <>
+                  <Copy aria-hidden className="inline size-3" /> Copy
+                </>
+              )}
+            </Button>
+          </div>
+          <ol className="list-decimal pl-5 text-xs text-muted">
+            <li>
+              <a
+                className="underline"
+                href={SPOTIFY_DASHBOARD}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Create an app
+              </a>{" "}
+              &amp; paste the Redirect URI above (check Web API).
+            </li>
+            <li>Copy the Client ID — no secret needed.</li>
+            <li>Paste below and click Connect Spotify.</li>
+          </ol>
+          <Input
+            aria-label="Spotify Client ID"
+            placeholder="Client ID"
+            autoComplete="off"
+            spellCheck={false}
+            value={clientId}
+            onChange={(e) => setClientId(e.target.value)}
+          />
+          {problem && (
+            <p role="status" className="text-xs text-ask">
+              {problem}
+            </p>
+          )}
+          <Button disabled={action.busy || !SPOTIFY_CLIENT_ID.test(clientId.trim())} onClick={connect}>
+            Connect Spotify
+          </Button>
+          {pending && (
+            <p role="status" aria-live="polite" className="text-xs text-muted">
+              Approve access in the Spotify tab, then come back here.
+            </p>
+          )}
+        </>
+      )}
+      <ErrorNote>{action.error ?? status.error}</ErrorNote>
+    </div>
+  );
+}
+
+function SpotifyAccountRow(props: {
+  account: SpotifyAccount;
+  connector: ConfiguredConnector | undefined;
+  busy: boolean;
+  onSynced: () => void;
+  onDisconnect: () => void;
+}) {
+  const [text, tone] = SPOTIFY_STATUS_TEXT[props.account.status];
+  return (
+    <li className="flex flex-col gap-1 py-2 first:pt-0">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p role="status" className={`min-w-0 text-sm ${toneText[tone]}`}>
+          {text}
+        </p>
+        <Button look="ghost" disabled={props.busy} onClick={props.onDisconnect}>
+          Disconnect
+        </Button>
+      </div>
+      <PreferredSpeaker />
+      <SyncLine connector={props.connector} onSynced={props.onSynced} />
+    </li>
+  );
+}
+
+/** The speaker "play …" uses when none is named; saved as soon as it is picked. */
+function PreferredSpeaker() {
+  const player = useResource(api.spotifyPlayer);
+  const save = useAction();
+  const [chosen, setChosen] = useState<string>();
+  const devices = player.data?.devices ?? [];
+  const current = chosen ?? player.data?.preferred_device_name ?? "";
+  const names = [...new Set(devices.map((d) => d.name))];
+  if (current && !names.includes(current)) names.unshift(current);
+  return (
+    <label className="flex flex-wrap items-center gap-2 text-xs text-muted">
+      Preferred speaker
+      <select
+        className="min-w-0 rounded border border-line bg-bg px-2 py-1 text-text"
+        value={current}
+        disabled={save.busy}
+        onChange={(e) => {
+          const name = e.target.value;
+          setChosen(name);
+          void save.run(async () => {
+            await api.spotifySetPreferredDevice(name || null);
+          });
+        }}
+      >
+        <option value="">Whichever is playing</option>
+        {names.map((name) => (
+          <option key={name} value={name}>
+            {name}
+          </option>
+        ))}
+      </select>
+      {names.length === 0 && <span>Open Spotify on a speaker to list it here.</span>}
+      <ErrorNote>{save.error ?? player.error}</ErrorNote>
+    </label>
+  );
+}
+
 function HueCard() {
   // Hue pairing & bridge routes are loopback-only on the local daemon.
   if (useRemote().mode === "remote") return null;

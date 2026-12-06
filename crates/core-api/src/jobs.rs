@@ -398,6 +398,7 @@ impl JobRunner {
             connectors: &self.connectors,
             google: &self.google,
             hue: None,
+            spotify: None,
         };
         let domains: BTreeSet<DomainTag> = domains.iter().copied().collect();
         hydrate_cards(

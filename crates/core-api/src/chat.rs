@@ -872,7 +872,18 @@ async fn use_tools(
     if results.is_empty() {
         return last;
     }
+    // Issue #26b: after a Spotify tool ran, the `media` card is read again, so the turn shows
+    // what plays now. It replaces the turn's cards on the client, so the others come along.
+    let touched_spotify = results
+        .iter()
+        .any(|(call, _)| call.server_id() == crate::spotify_tools::SPOTIFY_SERVER_ID);
     let mut next = tools::follow_up(&state.mcp, request, results);
+    if touched_spotify {
+        if let Some(cards) = refreshed_media_cards(state, &next.verified_cards).await {
+            let _ = events.send(cards_event(&cards)).await;
+            next.verified_cards = cards;
+        }
+    }
     // The answer to the tool results runs at the level the turn already resolved: tool output is
     // untrusted, so it is never re-read for cues (Issue #12e).
     next.effort = decision.effort.into();
@@ -887,6 +898,38 @@ async fn use_tools(
         },
         Err(err) => router_error(&err),
     }
+}
+
+/// How long Spotify gets to apply a command before the `media` card reads the player again.
+const SPOTIFY_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// `cards` with a freshly read `media` card in place of any older one, or `None` if it cannot be
+/// read.
+async fn refreshed_media_cards(state: &AppState, cards: &[HydratedCard]) -> Option<Vec<HydratedCard>> {
+    tokio::time::sleep(SPOTIFY_SETTLE).await;
+    let sources = crate::cards::CardSources {
+        store: &state.store,
+        connectors: state.connectors(),
+        google: &state.google,
+        hue: None,
+        spotify: Some(state.spotify.as_ref()),
+    };
+    let mut media = match crate::cards::media_card(sources, state.spotify.as_ref()).await {
+        Ok(card) => card,
+        Err(err) => {
+            tracing::warn!(?err, "the media card could not be read after a Spotify tool");
+            return None;
+        }
+    };
+    media.enforce_bounds();
+    let mut out: Vec<HydratedCard> = cards
+        .iter()
+        .filter(|card| card.domain != DomainTag::Media)
+        .cloned()
+        .collect();
+    out.truncate(core_types::MAX_TURN_CARDS - 1);
+    out.push(media);
+    Some(out)
 }
 
 enum Relayed {
