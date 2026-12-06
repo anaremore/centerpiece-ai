@@ -5,20 +5,15 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.6` Daily-Driver Autonomy & Polish — Wave 2)
+## Active Now
 
-### Issue #29b — Interactive `Tasks`/`SmartHome` `card.v1` Actions, `due_at` UI & Lazy-Split Bundle (`apps/web`, `core-api`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree)
-- **Scope:** 1-tap task checkboxes on `TasksBody` and 1-tap room on/off toggles on `SmartHomeBody` (`cards.tsx`, backed by deterministic `POST /api/v1/hue/room` route), `due_at` input/editing in `TasksMemory.tsx`, and lazy-splitting `Chat.tsx`/`cards.tsx` in `App.tsx` to reclaim ~25 KiB of the 120 KiB core bundle budget.
+- *(None — `v0.6` Daily-Driver Autonomy & Polish roadmap (**Carbon #1 → #2 → #3**: `#29a`, `#29b`, `#30`, `#31`) is 100% merged, verified green, and pushed on `main`! Ready for Owner dogfooding and next priority selection.)*
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Wave 2 (`#29b` + `#30`, Tier B, parallel after `#29a` merges alone):**
-  - **Issue #29b:** 1-tap task checkboxes on `TasksBody` & room toggles on `SmartHomeBody` (`cards.tsx`), `due_at` editing in `TasksMemory.tsx`, and lazy-splitting `Chat.tsx`/`cards.tsx` in `App.tsx` to reclaim ~25 KiB of the 120 KiB core bundle budget.
-  - **Issue #30:** Zero-bounce hands-free PTT auto-submit in `QuickChat.tsx` (with Shift-to-edit / toggle) + inline `[Approve & Run]` / `[Reject]` tool approvals right inside `Chat` & `QuickChat` (including `human_diff` + `expires_at` on `event: approval_required` and inline `409 consent_required`).
+- **Follow-up (`hue__set_room_light` smart-plug parity):** Apply `#29b`'s per-light plug-skipping guard to `HueLocalTools::set_room_light` in `crates/core-api/src/hue_tools.rs`.
 - **Native Mobile Build (`apps/mobile` live entrypoint + `Xcode` / `Android Studio`):** Carbon #4 (`startMobileCompanion` in `main.tsx` + physical phone build).
 - **Encrypted Loopback Semantic Recall:** Carbon #5 (`VaultCipher`-encrypted `memories.embedding` + Ollama `/api/embed` hybrid RRF).
 
@@ -99,3 +94,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#31** | `v0.6` | B | `174c984` | Anti-Noise Stage-3 Consolidation (`is_card_served_capture` marks Gmail/IMAP/JMAP/Calendar/Spotify/Health rows consolidated without polluting `memories`, archived LLM triage threads), `LowSleepRecoveryRule` `sleep_minutes`+`sleep_hours` fix, and scheduled briefing Hue/Spotify cards + deduplicated metadata-only Pulse insight & `PushDispatcher` notification |
 | **#29a** | `v0.6` | A | `8b4e79e` | Built-in Personal OS local MCP tools (`personal__create_task`, `personal__update_task`, `personal__remember_note`, `personal__schedule_reminder` as `EffectClass::LowRiskLocal`), `LocalMcpTransport::call_tool_tainted` (preserving trust + strictest `LocalOnly` domain + fail-closed `force_local_only`), `McpServerConfig::required_keywords`, SQL status filtering, `Tasks` card live refresh & `ADR-023` |
 | **#30** | `v0.6` | B | `4dac6bc` | Zero-bounce hands-free PTT auto-submit (`cp.pttAutoSend` default `true`, Shift-to-edit) in `QuickChat.tsx` + inline 1-tap `[Approve & Run]` / `[Reject]` tool approvals (`InlineApproval.tsx` + `inlineApprovalModel.ts`, inline `409 consent_required` flow, `human_diff` + `expires_at` on SSE `event: approval_required`; `268/268` web tests, `113.95 KiB / 120.00 KiB` gzip) |
+| **#29b** | `v0.6` | B | `792a481` | 1-tap interactive `Tasks` checkboxes (`PATCH /api/v1/tasks/:id`) & `SmartHome` Mushroom room toggles (`POST /api/v1/hue/room` with per-light smart-plug guard, local + remote), inline `due_at` picker/editor in `TasksMemory.tsx`, and lazy-split `Chat` in `App.tsx` dropping core bundle from `113.95 KiB` → **`91.16 KiB / 120.00 KiB` gzip** (`275/275` web tests) |
