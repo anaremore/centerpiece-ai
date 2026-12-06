@@ -19,7 +19,6 @@ import {
   PanelLeftOpen,
   Pencil,
   Plus,
-  ShieldAlert,
   Square,
   Trash2,
   Wallet,
@@ -36,7 +35,6 @@ import {
 import {
   api,
   ApiError,
-  type ApprovalQuestion,
   type ChatRequest,
   type Failover,
   type ConsentQuestion,
@@ -67,6 +65,8 @@ import {
 } from "../components/commandPaletteModel";
 import { cardsFromEvent } from "../components/cardModel";
 import { FailoverBanner } from "../components/failover";
+import { InlineApprovals } from "../components/InlineApproval";
+import type { ApprovalPrompt } from "../components/inlineApprovalModel";
 import { Markdown } from "../components/Markdown";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
 import { Badge, Button, ErrorNote, Select, type Tone, toneText } from "../components/ui";
@@ -123,7 +123,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   /** The text of the answer streaming in. Tokens never touch this component's state. */
   const [stream] = useState(() => createStreamStore());
   // Tool calls of the latest turn that wait for a decision in Pulse.
-  const [approvals, setApprovals] = useState<ApprovalQuestion[]>([]);
+  const [approvals, setApprovals] = useState<ApprovalPrompt[]>([]);
   /** The last backend switch, until dismissed or the next turn starts. */
   const [failover, setFailover] = useState<Failover>();
   const [memo, setMemo] = useState<MemoState>();
@@ -722,7 +722,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           {failover && (
             <FailoverBanner failover={failover} onDismiss={() => setFailover(undefined)} />
           )}
-          {approvals.length > 0 && <ApprovalNotice approvals={approvals} onOpen={openApprovals} />}
+          {approvals.length > 0 && (
+            <InlineApprovals approvals={approvals} onOpenPulse={openApprovals} />
+          )}
           {memo && <MemoNote memo={memo} onClose={() => setMemo(undefined)} />}
           <ErrorNote>{error}</ErrorNote>
         </Transcript>
@@ -1629,30 +1631,6 @@ export function SendButton({
     >
       <ArrowUp aria-hidden className={small ? "size-3.5" : "size-4"} strokeWidth={2.5} />
     </button>
-  );
-}
-
-export function ApprovalNotice({
-  approvals,
-  onOpen,
-}: {
-  approvals: ApprovalQuestion[];
-  onOpen: () => void;
-}) {
-  const only = approvals.length === 1 ? approvals[0] : undefined;
-  return (
-    <section
-      aria-label="Waiting for approval"
-      className="flex flex-wrap items-center gap-3 rounded-xl border border-ask/50 bg-panel p-3"
-    >
-      <ShieldAlert aria-hidden className="size-4 shrink-0 text-ask" />
-      <p className="min-w-0 grow">
-        {only
-          ? `${only.tool_name} on ${only.server_name} waits for your approval.`
-          : `${approvals.length} tool calls wait for your approval.`}
-      </p>
-      <Button onClick={onOpen}>Open Pending Approvals</Button>
-    </section>
   );
 }
 
