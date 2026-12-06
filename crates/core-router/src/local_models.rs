@@ -353,6 +353,69 @@ pub async fn probe_effort_support(
     Ok(parse_effort_support(&parsed))
 }
 
+/// Deadline for Ollama's `/api/ps` loaded-model check (Issue #28). It runs right before a local
+/// turn is dispatched, so it must never hold the turn up noticeably.
+pub const LOCAL_PS_TIMEOUT: Duration = Duration::from_millis(200);
+/// Largest `/api/ps` answer read.
+pub const MAX_PS_BODY_BYTES: usize = 256 * 1024;
+
+fn ps_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{root}/api/ps")
+}
+
+/// Whether an Ollama `/api/ps` answer lists `model` as loaded in memory. `llama3` matches
+/// `llama3:latest`. `None` if the answer does not have the expected shape.
+#[must_use]
+pub fn parse_model_loaded(ps: &Value, model: &str) -> Option<bool> {
+    let entries = ps.get("models")?.as_array()?;
+    let wanted = with_latest(model.trim());
+    Some(entries.iter().any(|entry| {
+        ["name", "model"]
+            .iter()
+            .filter_map(|key| entry.get(*key).and_then(Value::as_str))
+            .any(|name| with_latest(name.trim()).eq_ignore_ascii_case(&wanted))
+    }))
+}
+
+/// Asks Ollama's `GET /api/ps` whether `model` is already loaded in memory (Issue #28).
+///
+/// Fail-open: `Some(true)` if it is loaded, `Some(false)` if Ollama answered cleanly and it is not
+/// (the next turn will wait for it to load), and `None` for any other backend, an invalid tag or
+/// endpoint, an error, an unexpected answer, or no answer within [`LOCAL_PS_TIMEOUT`]. Same
+/// isolated client and endpoint checks as the model list, at most [`MAX_PS_BODY_BYTES`] read.
+pub async fn probe_local_model_loaded(
+    client: &reqwest::Client,
+    config: &LocalProviderConfig,
+    model: &str,
+) -> Option<bool> {
+    if config.backend != LocalBackendKind::Ollama || validate_local_model_tag(model).is_err() {
+        return None;
+    }
+    let base_url = validate_local_endpoint(&config.base_url, config.allow_non_loopback).ok()?;
+    let probe = async {
+        let response = client
+            .get(ps_url(base_url.as_str()))
+            .timeout(LOCAL_PS_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body = read_bounded(response, MAX_PS_BODY_BYTES, "local loaded-model list")
+            .await
+            .ok()?;
+        let parsed: Value = serde_json::from_slice(&body).ok()?;
+        parse_model_loaded(&parsed, model)
+    };
+    tokio::time::timeout(LOCAL_PS_TIMEOUT, probe)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Per-model reasoning capabilities, keyed by endpoint and tag, probed once and remembered.
 ///
 /// A failed probe is not remembered (the server may just be starting) and counts as `none`, which
@@ -547,6 +610,98 @@ mod tests {
         );
         assert!(is_local_model_installed(&[info("llama3:latest")], "llama3"));
         assert!(!is_local_model_installed(&[info("llama3:8b")], "llama3"));
+    }
+
+    #[test]
+    fn ps_answers_say_whether_a_model_is_loaded() {
+        let ps = json!({"models": [
+            {"name": "qwen2.5:latest", "model": "qwen2.5:latest", "size_vram": 5_000_000_000_u64},
+            {"name": "Llama3.2:3B", "model": "llama3.2:3b"},
+        ]});
+        // `:latest` normalization in both directions.
+        assert_eq!(parse_model_loaded(&ps, "qwen2.5"), Some(true));
+        assert_eq!(parse_model_loaded(&ps, "qwen2.5:latest"), Some(true));
+        assert_eq!(parse_model_loaded(&ps, " qwen2.5 "), Some(true));
+        assert_eq!(parse_model_loaded(&ps, "llama3.2:3b"), Some(true));
+        // Cold: another tag of the same family is not this model.
+        assert_eq!(parse_model_loaded(&ps, "qwen2.5:14b"), Some(false));
+        assert_eq!(parse_model_loaded(&ps, "qwen3.5:9b"), Some(false));
+        assert_eq!(parse_model_loaded(&json!({"models": []}), "qwen2.5"), Some(false));
+        let bare = json!({"models": [{"name": "qwen3"}]});
+        assert_eq!(parse_model_loaded(&bare, "qwen3:latest"), Some(true));
+        // An unexpected shape is unknown, not cold.
+        assert_eq!(parse_model_loaded(&json!({"error": "x"}), "qwen2.5"), None);
+        assert_eq!(parse_model_loaded(&json!({"models": {}}), "qwen2.5"), None);
+        assert_eq!(parse_model_loaded(&json!([]), "qwen2.5"), None);
+        assert_eq!(
+            ps_url("http://127.0.0.1:11434/v1/"),
+            "http://127.0.0.1:11434/api/ps"
+        );
+    }
+
+    /// A one-route stand-in for Ollama's `/api/ps`, answering after `delay`.
+    async fn ps_server(status: u16, body: &'static str, delay: Duration) -> String {
+        use axum::{http::StatusCode, routing::get, Router};
+        let app = Router::new().route(
+            "/api/ps",
+            get(move || async move {
+                tokio::time::sleep(delay).await;
+                (StatusCode::from_u16(status).expect("status"), body)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    }
+
+    fn ollama_at(base_url: &str) -> LocalProviderConfig {
+        LocalProviderConfig {
+            backend: LocalBackendKind::Ollama,
+            base_url: base_url.to_owned(),
+            ..LocalProviderConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_ps_probe_is_fail_open() {
+        let client = local_models_client().expect("client");
+        let loaded = r#"{"models":[{"name":"qwen2.5:latest","model":"qwen2.5:latest"}]}"#;
+        let url = ps_server(200, loaded, Duration::ZERO).await;
+        let config = ollama_at(&url);
+        assert_eq!(probe_local_model_loaded(&client, &config, "qwen2.5").await, Some(true));
+        assert_eq!(probe_local_model_loaded(&client, &config, "qwen3:8b").await, Some(false));
+        // A cloud tag or a malformed one is never asked about.
+        assert_eq!(probe_local_model_loaded(&client, &config, "gpt-oss:120b-cloud").await, None);
+
+        // Only Ollama has `/api/ps`.
+        let llama = LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            ..ollama_at(&url)
+        };
+        assert_eq!(probe_local_model_loaded(&client, &llama, "qwen2.5").await, None);
+
+        // Errors, garbage and slowness are all unknown.
+        let error = ps_server(500, loaded, Duration::ZERO).await;
+        assert_eq!(probe_local_model_loaded(&client, &ollama_at(&error), "qwen2.5").await, None);
+        let garbage = ps_server(200, "not json", Duration::ZERO).await;
+        assert_eq!(probe_local_model_loaded(&client, &ollama_at(&garbage), "qwen2.5").await, None);
+        let slow = ps_server(200, loaded, Duration::from_secs(2)).await;
+        let started = std::time::Instant::now();
+        assert_eq!(probe_local_model_loaded(&client, &ollama_at(&slow), "qwen2.5").await, None);
+        assert!(started.elapsed() < Duration::from_secs(1), "gave up after {:?}", started.elapsed());
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            format!("http://{}", listener.local_addr().expect("addr"))
+        };
+        assert_eq!(probe_local_model_loaded(&client, &ollama_at(&closed), "qwen2.5").await, None);
+        // A non-loopback endpoint is refused before any request.
+        assert_eq!(
+            probe_local_model_loaded(&client, &ollama_at("http://192.0.2.1:11434"), "qwen2.5").await,
+            None
+        );
     }
 
     #[test]

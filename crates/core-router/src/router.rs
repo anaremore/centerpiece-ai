@@ -28,8 +28,8 @@ use crate::cooldown::{CloudProfileHealth, CooldownStore, ProfileState};
 use crate::effort::{resolve_effort, EffortSignals, ResolvedEffort};
 use crate::error::{RouterError, RouterResult};
 use crate::local_models::{
-    list_local_models, local_models_client, verify_local_model, EffortCapabilities,
-    LocalModelInfo,
+    list_local_models, local_models_client, probe_local_model_loaded, verify_local_model,
+    EffortCapabilities, LocalModelInfo,
 };
 use crate::prompt::{
     build_three_zone_prompt, compile_zone1, render_active_goals, select_goals_for_turn,
@@ -78,6 +78,53 @@ pub struct RoutingDecision {
     pub effort_reason: EffortReason,
 }
 
+/// What a turn is doing before its first chunk arrives (Issue #28). Metadata only: never a prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum TurnStatus {
+    /// The local server reported the turn's model as not in memory: it loads it first, which can
+    /// take many seconds.
+    LoadingModel { model: String },
+}
+
+/// Receives the [`TurnStatus`] of a turn as it happens. Called synchronously from the router, so it
+/// must not block.
+#[derive(Clone)]
+pub struct TurnStatusSink(Arc<dyn Fn(TurnStatus) + Send + Sync>);
+
+impl TurnStatusSink {
+    #[must_use]
+    pub fn new(sink: impl Fn(TurnStatus) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(sink))
+    }
+
+    pub fn emit(&self, status: TurnStatus) {
+        (self.0)(status);
+    }
+}
+
+impl fmt::Debug for TurnStatusSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TurnStatusSink")
+    }
+}
+
+/// Tells `sink` that `model` is about to be loaded, if the local server says it is cold. Fail-open
+/// and bounded by [`crate::LOCAL_PS_TIMEOUT`]: an unknown answer says nothing.
+async fn announce_cold_load(
+    sink: Option<&TurnStatusSink>,
+    client: &reqwest::Client,
+    local: &LocalProviderConfig,
+    model: &str,
+) {
+    let Some(sink) = sink else { return };
+    if probe_local_model_loaded(client, local, model).await == Some(false) {
+        sink.emit(TurnStatus::LoadingModel {
+            model: model.to_owned(),
+        });
+    }
+}
+
 /// Input to `ModelRouter::route_stream`.
 ///
 /// Requires explicit `input_domains` and `input_trust` (no silent `Public` default)
@@ -111,6 +158,9 @@ pub struct RouteRequest {
     /// merged into the turn's taint before any privacy decision, like a retrieved record. Rendered
     /// as a Zone 3 `<verified_cards>` digest and stored with the assistant reply.
     pub verified_cards: Vec<HydratedCard>,
+    /// Where to report progress before the first chunk, such as a cold model load (Issue #28).
+    /// Only a local turn reports anything.
+    pub status: Option<TurnStatusSink>,
 }
 
 impl fmt::Debug for RouteRequest {
@@ -130,6 +180,7 @@ impl fmt::Debug for RouteRequest {
             .field("effort", &self.effort)
             .field("surface", &self.surface)
             .field("verified_cards", &self.verified_cards)
+            .field("has_status_sink", &self.status.is_some())
             .finish()
     }
 }
@@ -164,6 +215,7 @@ impl RouteRequest {
             effort: ReasoningEffort::Auto,
             surface: TurnSurface::FullChat,
             verified_cards: Vec::new(),
+            status: None,
         }
     }
 }
@@ -875,6 +927,15 @@ impl ModelRouter {
         verify_local_model(&self.models_http, &local, model, local_model.is_some()).await
     }
 
+    /// Whether the local `model` (default: the configured one) is already loaded in memory, from
+    /// Ollama's `/api/ps` (Issue #28). `None` for `llama-server`, on any error, or after
+    /// [`crate::LOCAL_PS_TIMEOUT`]: it never holds a turn up.
+    pub async fn is_local_model_loaded(&self, model: Option<&str>) -> Option<bool> {
+        let local = self.local_config();
+        let model = model.unwrap_or(&local.model);
+        probe_local_model_loaded(&self.models_http, &local, model).await
+    }
+
     /// Asks the local server which models it has. Never fails: an unreachable server gives an
     /// empty list with `reachable: false`.
     pub async fn local_models(&self) -> LocalModelsReport {
@@ -1575,6 +1636,8 @@ impl ModelRouter {
         drop(thread_guard);
 
         let permit = self.acquire_local_permit(req.priority).await?;
+        // Asked once the turn holds the GPU, right before the request that would load the model.
+        announce_cold_load(req.status.as_ref(), &self.models_http, &local, &model).await;
         let dispatched =
             dispatch_local(&self.local_http, &local, local_prepared, permit, effort_support)
                 .await?;
@@ -1809,6 +1872,7 @@ impl LocalFallback {
         prepared.effort = Some(profile.effort.effort);
         let support = effort_caps.support(&models_http, &local, &model).await;
         let permit = gpu.acquire(req.priority).await?;
+        announce_cold_load(req.status.as_ref(), &models_http, &local, &model).await;
         let dispatched = dispatch_local(&local_http, &local, prepared, permit, support).await?;
         if dispatched.effort_rejected {
             effort_caps.remember(&local, &model, EffortSupport::None);

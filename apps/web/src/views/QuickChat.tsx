@@ -290,6 +290,10 @@ export function QuickChat() {
             // Speech follows the raw tokens, not the frame-batched screen.
             if (chunker) say(chunker.push(event.data.text));
             break;
+          case "status":
+            // Shown until the first chunk, which clears it (a cold local model loading).
+            stream.setStatus(event.data);
+            break;
           case "reasoning":
             stream.appendReasoning(event.data.text);
             break;

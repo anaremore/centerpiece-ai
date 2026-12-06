@@ -22,7 +22,7 @@ use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
 use core_router::{
     validate_local_model_tag, BackendSwitch, CliFailureKind, CloudProfileHealth, ProfileState,
     RetrievedContext, RouteRequest, RouteTarget, RoutedStream, RouterError, RoutingDecision,
-    StreamChunk, ToolCallDelta, ToolDefinition,
+    StreamChunk, ToolCallDelta, ToolDefinition, TurnStatus, TurnStatusSink,
 };
 use core_store::{
     salient_tokens, HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
@@ -143,8 +143,9 @@ pub fn turn_domains(message: &str, chosen: Option<&BTreeSet<DomainTag>>) -> BTre
 }
 
 /// Streams one turn as server-sent events: an optional `profile_updated` (a loopback profile
-/// instruction was applied), `start`, any number of `reasoning` (a thinking model's
-/// progress, never stored) and `delta`, then `done`. An `error` can
+/// instruction was applied), an optional `status` (Issue #28: `{"phase": "loading_model", "model"}`
+/// while the local server loads a cold model; it can come before `start`), `start`, any number of
+/// `reasoning` (a thinking model's progress, never stored) and `delta`, then `done`. An `error` can
 /// end the stream at any point. A `consent_required` means that nothing was sent or stored yet,
 /// apart from a loopback profile instruction, which a `profile_updated` before it confirms.
 ///
@@ -689,6 +690,18 @@ fn event(name: &str, data: impl Serialize) -> Event {
         .expect("event payloads are plain JSON")
 }
 
+/// Forwards a turn's [`TurnStatus`] as `event: status` (Issue #28). Holds the stream only weakly,
+/// so a request kept for later (a consent question) never keeps a finished stream open, and drops
+/// a status rather than wait when the stream is full.
+fn status_sink(events: &mpsc::Sender<Event>) -> TurnStatusSink {
+    let events = events.downgrade();
+    TurnStatusSink::new(move |status: TurnStatus| {
+        if let Some(events) = events.upgrade() {
+            let _ = events.try_send(event("status", status));
+        }
+    })
+}
+
 fn error_event(code: &str, message: impl Into<String>) -> Event {
     event("error", json!({ "code": code, "message": message.into() }))
 }
@@ -751,11 +764,14 @@ async fn run_turn(
     }
     let retrieved = request.retrieved_memories.len();
     let failovers = Failovers::starting_on(&state);
-    let last = match state.router.route_stream(request.clone()).await {
+    // The request without the sink is what a consent question keeps.
+    let mut routed = request.clone();
+    routed.status = Some(status_sink(&events));
+    let last = match state.router.route_stream(routed.clone()).await {
         Ok(stream) => match relay(&state, stream, &events, retrieved, failovers, true).await {
             Relayed::Finished(last) => last,
             Relayed::WantsTools(decision, calls, persisted) => {
-                let mut request = request.clone();
+                let mut request = routed;
                 // The cards were stored with the first part of the answer and are shown already:
                 // the answer to the tool results is not given them a second time.
                 if persisted {
@@ -1514,6 +1530,27 @@ mod tests {
 
     /// Metadata only: the payload has exactly these keys, so no CLI output, prompt text or
     /// credentials can ride along.
+    /// Issue #28: the status payload is metadata only, and a sink never keeps the stream open.
+    #[tokio::test]
+    async fn a_status_is_forwarded_as_metadata_only_and_held_weakly() {
+        let status = TurnStatus::LoadingModel {
+            model: "qwen3.5:9b".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&status).expect("json"),
+            json!({"phase": "loading_model", "model": "qwen3.5:9b"})
+        );
+
+        let (events, mut receiver) = mpsc::channel(4);
+        let sink = status_sink(&events);
+        sink.emit(status.clone());
+        assert!(receiver.recv().await.is_some(), "the status is sent");
+        drop(events);
+        // Only the sink is left: the stream ends, and a late status goes nowhere.
+        assert!(receiver.recv().await.is_none(), "the sink holds the stream weakly");
+        sink.emit(status);
+    }
+
     #[test]
     fn a_failover_payload_has_only_metadata_keys() {
         let payload = failover_payload(

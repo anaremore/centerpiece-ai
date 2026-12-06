@@ -73,7 +73,7 @@ import { Badge, Button, ErrorNote, Select, type Tone, toneText } from "../compon
 import { message as errorMessage, OPEN_SETUP_EVENT, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel } from "../labels";
 import { useRemote } from "../relay/remote";
-import { createStreamStore, type StreamStore } from "../streamStore";
+import { createStreamStore, statusLabel, type StreamStore } from "../streamStore";
 
 /**
  * A message that has been sent and is not part of the stored conversation yet. Only its rare
@@ -390,6 +390,10 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           }
           case "delta":
             stream.appendAnswer(event.data.text);
+            break;
+          case "status":
+            // Shown until the first chunk, which clears it (a cold local model loading).
+            stream.setStatus(event.data);
             break;
           case "reasoning":
             // Only the tail is ever shown, so the store keeps only that.
@@ -962,19 +966,24 @@ export function StreamingReply({
   compact?: boolean;
   onOpenSetup: () => void;
 }) {
-  const { answer, reasoning } = useSyncExternalStore(
+  const { answer, reasoning, status } = useSyncExternalStore(
     store.subscribe,
     store.getSnapshot,
     store.getSnapshot,
   );
+  const waiting = !answer && !reasoning;
   return (
     <Bubble note={note}>
       <DomainCards cards={cards} isRemote={isRemote} compact={compact} onOpenSetup={onOpenSetup} />
       {reasoning && <Reasoning text={reasoning} thinking={!answer} />}
       {answer ? (
         <Markdown text={answer} streaming />
+      ) : waiting && status ? (
+        <span className="text-muted motion-safe:animate-pulse" role="status">
+          {statusLabel(status)}
+        </span>
       ) : (
-        !reasoning &&
+        waiting &&
         !cards?.length && <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
       )}
     </Bubble>

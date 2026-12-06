@@ -38,8 +38,9 @@ pub use effort::{
 pub use error::{CliFailureKind, RouterError, RouterResult};
 pub use local_models::{
     is_local_model_installed, list_local_models, local_models_client, parse_effort_support,
-    pick_installed_local_model, probe_effort_support, verify_local_model, EffortCapabilities,
-    LocalModelInfo, LOCAL_MODELS_TIMEOUT, MAX_LOCAL_MODELS_BODY_BYTES, MAX_SHOW_BODY_BYTES,
+    parse_model_loaded, pick_installed_local_model, probe_effort_support, probe_local_model_loaded,
+    verify_local_model, EffortCapabilities, LocalModelInfo, LOCAL_MODELS_TIMEOUT, LOCAL_PS_TIMEOUT,
+    MAX_LOCAL_MODELS_BODY_BYTES, MAX_PS_BODY_BYTES, MAX_SHOW_BODY_BYTES,
 };
 pub use prompt::{
     build_three_zone_prompt, compile_zone1, default_static_system_prompt, render_active_goals,
@@ -55,7 +56,8 @@ pub use providers::{
 };
 pub use router::{
     Clock, CompletedTurn, LocalModelsReport, ModelRouter, PromptPreview, RouteRequest,
-    RoutedStream, RoutingDecision, SelectedBackend, SystemClock, Zone3Preview,
+    RoutedStream, RoutingDecision, SelectedBackend, SystemClock, TurnStatus, TurnStatusSink,
+    Zone3Preview,
 };
 pub use subscription_cli::{
     FailoverCloudDispatcher, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
