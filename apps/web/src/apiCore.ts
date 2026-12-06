@@ -261,3 +261,33 @@ export async function fetchMediaBlobOver(
   signal?.throwIfAborted();
   return imageBlob(bytes);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Spoken replies (Issue #44)
+// ---------------------------------------------------------------------------------------------
+
+/** Same limit as the daemon's `MAX_TTS_RESPONSE_BYTES`: a spoken reply is never larger. */
+export const MAX_TTS_RESPONSE_BYTES = 24 * 1024 * 1024;
+
+/**
+ * `POST /audio/tts` over any transport whose responses have a `body` (loopback `fetch` or the
+ * E2EE relay): the spoken `text` as an `audio/wav` Blob. Nothing is stored on the daemon.
+ */
+export async function speakReplyOver(
+  transport: Pick<ApiTransport, "request">,
+  text: string,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  signal?.throwIfAborted();
+  const response = await transport.request("POST", "/audio/tts", { text }, signal);
+  if (!response.ok) throw await responseError(response);
+  // Read `body` once: the relay transport hands its stream out a single time.
+  const body = response.body;
+  if (!body) throw new ApiError("tts_unavailable", "No audio came back.");
+  const bytes = await readCapped(body, MAX_TTS_RESPONSE_BYTES);
+  signal?.throwIfAborted();
+  if (!bytes || bytes.byteLength === 0) {
+    throw new ApiError("tts_failed", "The spoken reply could not be read.");
+  }
+  return new Blob([bytes], { type: "audio/wav" });
+}

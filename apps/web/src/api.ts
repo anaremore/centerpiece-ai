@@ -13,6 +13,7 @@ import {
   fetchMediaBlobOver,
   readSse,
   responseError,
+  speakReplyOver,
   streamSseChat,
   uploadVoiceMemoOver,
   type VoiceMemoOptions,
@@ -1388,10 +1389,15 @@ async function startVoiceInstall(
 
 /** `POST /audio/tts`: the spoken `text` as `audio/wav` bytes. Nothing is stored. */
 async function testVoiceTts(text: string, signal?: AbortSignal): Promise<ArrayBuffer> {
-  const response = await bodyTransport().request("POST", "/audio/tts", { text }, signal);
-  if (!response.ok) throw await responseError(response);
-  if (!response.body) throw new ApiError("tts_unavailable", "No audio came back.");
-  return new Response(response.body).arrayBuffer();
+  return (await speakReplyOver(bodyTransport(), text, signal)).arrayBuffer();
+}
+
+/**
+ * Reads a reply aloud (Issue #44): `POST /audio/tts` over the relay when this is a paired device,
+ * else same-origin `fetch`. The `audio/wav` Blob lives only in this tab's memory.
+ */
+function speakReply(text: string, signal?: AbortSignal): Promise<Blob> {
+  return speakReplyOver(bodyTransport(), text, signal);
 }
 
 /** `POST /audio/transcribe`: a WAV transcribed in RAM, never written to `raw_captures`. */
@@ -1511,6 +1517,7 @@ export const api = {
   /** Stops the running voice install; staged files are removed. */
   cancelVoiceInstall: () => json<{ cancelled: boolean }>("DELETE", "/setup/voice/install"),
   testVoiceTts,
+  speakReply,
   transcribeEphemeral,
   profile: () => json<Profile>("GET", "/profile"),
   decideProposal: (id: string, decision: "approve" | "dismiss") =>

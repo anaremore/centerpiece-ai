@@ -10,6 +10,7 @@ import {
   ChevronDown,
   Copy,
   Cloud,
+  FileAudio,
   HardDrive,
   Lock,
   type LucideIcon,
@@ -21,7 +22,9 @@ import {
   Plus,
   Square,
   Trash2,
+  Volume2,
   Wallet,
+  X,
 } from "lucide-react";
 import {
   type KeyboardEvent,
@@ -75,6 +78,15 @@ import { domainLabel } from "../labels";
 import { useRemote } from "../relay/remote";
 import { createStreamStore, statusLabel, type StreamStore } from "../streamStore";
 import { composerRoute } from "./turnRouting";
+import {
+  appendTranscript,
+  browserMicDeps,
+  createReplyPlayer,
+  formatElapsed,
+  type MicRecording,
+  micRecorderErrorText,
+  startMicRecording,
+} from "../micRecorder";
 
 /**
  * A message that has been sent and is not part of the stored conversation yet. Only its rare
@@ -88,6 +100,17 @@ export interface Turn {
   /** Structured domain cards (`event: cards`), shown above the answer. */
   cards?: HydratedCard[];
 }
+
+/**
+ * Read aloud (Issue #44): one spoken reply at a time for the whole view, fetched over the active
+ * transport (loopback or the E2EE relay) and played from an object URL that is always revoked.
+ */
+const replyPlayer = createReplyPlayer({
+  speak: (text, signal) => api.speakReply(text, signal),
+  createUrl: (blob) => URL.createObjectURL(blob),
+  revokeUrl: (url) => URL.revokeObjectURL(url),
+  createAudio: (url) => new Audio(url),
+});
 
 /** The last voice memo sent from this view. */
 type MemoState =
@@ -123,6 +146,11 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const isRemote = useRemote().mode === "remote";
   /** The text of the answer streaming in. Tokens never touch this component's state. */
   const [stream] = useState(() => createStreamStore());
+  // A reply read aloud stops when the view is hidden or goes away; its object URL is revoked.
+  useEffect(() => {
+    if (!active) replyPlayer.stop();
+  }, [active]);
+  useEffect(() => () => replyPlayer.stop(), []);
   // Tool calls of the latest turn that wait for a decision in Pulse.
   const [approvals, setApprovals] = useState<ApprovalPrompt[]>([]);
   /** The last backend switch, until dismissed or the next turn starts. */
@@ -748,9 +776,13 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}
           waiting={Boolean(turn)}
           trailing={
-            <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />
+            <LiveMicButton
+              onTranscript={(text) => setDraft((current) => appendTranscript(current, text))}
+              onError={(message) => setMemo({ kind: "failed", name: "recording", message })}
+            />
           }
         >
+          <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />
           <TopicPill
             draft={draft}
             start={turn?.start}
@@ -935,6 +967,8 @@ export const HistoryMessage = memo(function HistoryMessage({
       mine={mine}
       note={message.model_used}
       copyText={mine ? undefined : message.content}
+      // Read aloud is for the main Chat view; the desktop Quick Chat speaks replies natively.
+      speakKey={mine || compact ? undefined : message.id}
     >
       {mine ? (
         message.content
@@ -1426,12 +1460,15 @@ export function Bubble({
   mine = false,
   note,
   copyText,
+  speakKey,
   children,
 }: {
   mine?: boolean;
   note?: string | null;
   /** The answer's text, for the copy button. No button without it. */
   copyText?: string;
+  /** A stable key for the Read aloud button (the message id). No button without it. */
+  speakKey?: string;
   children: ReactNode;
 }) {
   if (mine) {
@@ -1448,8 +1485,10 @@ export function Bubble({
         <div className="mt-1.5 flex min-h-7 items-center gap-2">
           {note && <p className="truncate font-mono text-xs text-muted">{note}</p>}
           {copyText && <CopyButton text={copyText} />}
+          {copyText && speakKey && <ReadAloudButton speakKey={speakKey} text={copyText} />}
         </div>
       )}
+      {speakKey && <ReadAloudNotice speakKey={speakKey} />}
     </article>
   );
 }
@@ -1480,6 +1519,52 @@ function CopyButton({ text }: { text: string }) {
         <Copy aria-hidden className="size-3.5" />
       )}
     </button>
+  );
+}
+
+/** Reads a reply aloud through the daemon's local voice, or stops it. */
+function ReadAloudButton({ speakKey, text }: { speakKey: string; text: string }) {
+  const player = useSyncExternalStore(replyPlayer.subscribe, replyPlayer.getSnapshot);
+  const mine = player.key === speakKey ? player.phase : "idle";
+  const label =
+    mine === "playing" ? "Stop reading aloud" : mine === "loading" ? "Preparing audio…" : "Read aloud";
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      aria-pressed={mine !== "idle"}
+      onClick={() => void replyPlayer.toggle(speakKey, text)}
+      className={`inline-flex size-7 items-center justify-center rounded-md transition-[opacity,color,background-color] hover:bg-raised hover:text-text focus-visible:opacity-100 [@media(hover:none)]:opacity-100 ${mine === "idle" ? "text-muted opacity-0 group-hover/answer:opacity-100" : "text-text opacity-100"}`}
+    >
+      {mine === "playing" ? (
+        <Square aria-hidden className="size-3 fill-current" />
+      ) : (
+        <Volume2
+          aria-hidden
+          className={`size-3.5 ${mine === "loading" ? "motion-safe:animate-pulse" : ""}`}
+        />
+      )}
+    </button>
+  );
+}
+
+/** The calm line under a reply that could not be read aloud (for example, the voice is off). */
+function ReadAloudNotice({ speakKey }: { speakKey: string }) {
+  const player = useSyncExternalStore(replyPlayer.subscribe, replyPlayer.getSnapshot);
+  if (player.notice?.key !== speakKey) return null;
+  return (
+    <p role="status" className="mt-1 flex items-start gap-2 text-xs text-muted">
+      <span className="min-w-0 flex-1">{player.notice.text}</span>
+      <button
+        type="button"
+        aria-label="Dismiss"
+        onClick={() => replyPlayer.dismiss()}
+        className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-text"
+      >
+        <X aria-hidden className="size-3" />
+      </button>
+    </p>
   );
 }
 
@@ -1680,6 +1765,145 @@ export function SendButton({
   );
 }
 
+type MicPhase =
+  | { kind: "idle" }
+  | { kind: "starting" }
+  | { kind: "recording"; startedAt: number }
+  | { kind: "transcribing" };
+
+/**
+ * Tap-to-speak (Issue #44): tap to record into RAM, tap again to transcribe it on the user's own
+ * computer (loopback or the E2EE relay) and put the words into the draft for review. Nothing is
+ * stored; the mic is released and the samples zeroed on stop, cancel, error and unmount.
+ */
+function LiveMicButton({
+  onTranscript,
+  onError,
+}: {
+  onTranscript: (text: string) => void;
+  onError: (message: string) => void;
+}) {
+  const [phase, setPhase] = useState<MicPhase>({ kind: "idle" });
+  const [now, setNow] = useState(0);
+  const recording = useRef<MicRecording | undefined>(undefined);
+  const upload = useRef<AbortController | undefined>(undefined);
+  const mounted = useRef(true);
+  const callbacks = useRef({ onTranscript, onError });
+  callbacks.current = { onTranscript, onError };
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      recording.current?.cancel();
+      recording.current = undefined;
+      upload.current?.abort();
+      upload.current = undefined;
+    };
+  }, []);
+
+  const startedAt = phase.kind === "recording" ? phase.startedAt : undefined;
+  useEffect(() => {
+    if (startedAt === undefined) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, [startedAt]);
+
+  async function finish() {
+    const current = recording.current;
+    if (!current) return;
+    recording.current = undefined;
+    const wav = current.stop();
+    const controller = new AbortController();
+    upload.current = controller;
+    setPhase({ kind: "transcribing" });
+    try {
+      const result = await api.transcribeEphemeral(wav, controller.signal);
+      if (controller.signal.aborted) return;
+      if (result.text.trim()) callbacks.current.onTranscript(result.text);
+      else callbacks.current.onError("No speech was heard. Try again a little closer to the mic.");
+    } catch (cause) {
+      if (!controller.signal.aborted) callbacks.current.onError(micRecorderErrorText(cause));
+    } finally {
+      wav.fill(0);
+      if (upload.current === controller) upload.current = undefined;
+      if (mounted.current) setPhase({ kind: "idle" });
+    }
+  }
+
+  async function start() {
+    replyPlayer.stop();
+    setPhase({ kind: "starting" });
+    try {
+      const started = await startMicRecording(browserMicDeps(), { onLimit: () => void finish() });
+      if (!mounted.current) {
+        started.cancel();
+        return;
+      }
+      recording.current = started;
+      setPhase({ kind: "recording", startedAt: Date.now() });
+    } catch (cause) {
+      if (!mounted.current) return;
+      setPhase({ kind: "idle" });
+      callbacks.current.onError(micRecorderErrorText(cause));
+    }
+  }
+
+  function cancel() {
+    recording.current?.cancel();
+    recording.current = undefined;
+    setPhase({ kind: "idle" });
+  }
+
+  if (phase.kind === "recording") {
+    return (
+      <div className="flex items-center gap-0.5" role="group" aria-label="Recording">
+        <button
+          type="button"
+          aria-label="Cancel recording"
+          title="Cancel recording"
+          onClick={cancel}
+          className="inline-flex size-8 items-center justify-center rounded-full text-muted transition-colors hover:bg-raised hover:text-text"
+        >
+          <X aria-hidden className="size-4" />
+        </button>
+        <span
+          role="timer"
+          aria-label="Recording time"
+          className="flex items-center gap-1 px-1 font-mono text-xs text-danger tabular-nums"
+        >
+          <span aria-hidden className="size-1.5 rounded-full bg-danger motion-safe:animate-pulse" />
+          {formatElapsed(now - phase.startedAt)}
+        </span>
+        <button
+          type="button"
+          aria-label="Stop recording and transcribe"
+          title="Stop and transcribe"
+          onClick={() => void finish()}
+          className="inline-flex size-8 items-center justify-center rounded-full border border-danger/60 text-danger transition-colors hover:bg-danger/10"
+        >
+          <Square aria-hidden className="size-3 fill-current" />
+        </button>
+      </div>
+    );
+  }
+  const busy = phase.kind !== "idle";
+  const label = phase.kind === "transcribing" ? "Transcribing…" : "Record a voice message";
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={busy ? label : "Tap to speak; tap again to transcribe on your computer"}
+      disabled={busy}
+      onClick={() => void start()}
+      className="inline-flex size-8 items-center justify-center rounded-full text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-60"
+    >
+      <Mic aria-hidden className={`size-4 ${busy ? "motion-safe:animate-pulse" : ""}`} />
+    </button>
+  );
+}
+
 /** Picks a WAV file and hands it over. */
 function MemoButton({ busy, onFile }: { busy: boolean; onFile: (file: File) => void }) {
   const input = useRef<HTMLInputElement>(null);
@@ -1704,7 +1928,7 @@ function MemoButton({ busy, onFile }: { busy: boolean; onFile: (file: File) => v
         onClick={() => input.current?.click()}
         className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-50"
       >
-        <Mic aria-hidden className="size-4" />
+        <FileAudio aria-hidden className="size-4" />
       </button>
     </>
   );

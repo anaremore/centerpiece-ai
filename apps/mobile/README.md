@@ -50,7 +50,8 @@ npm run cap:sync
    (`asleepCore`/`asleepDeep`/`asleepREM`, `asleepUnspecified`) and `HKWorkout.statistics(for:)`.
 4. Capabilities: **HealthKit** (read only) and **App Groups** with `group.<bundle id>`.
 5. `Info.plist`: `NSFaceIDUsageDescription`, `NSCameraUsageDescription`,
-   `NSHealthShareUsageDescription` (texts from your brand; no write usage key is needed).
+   `NSMicrophoneUsageDescription` (tap-to-speak in Chat), `NSHealthShareUsageDescription`
+   (texts from your brand; no write usage key is needed).
 6. Share Extension: add a Share Extension target, give it the same App Group, add
    `ShareExtensionBridge.swift` to it too and call `ShareInbox.write(url:title:text:)` from its
    view controller, then complete the request.
@@ -87,6 +88,10 @@ npm run cap:sync
      </service>
    </application>
    <uses-permission android:name="android.permission.CAMERA" />
+   <!-- Tap-to-speak in Chat: Capacitor's WebChromeClient asks for both at runtime and denies the
+        WebView's mic if either is missing from the manifest. -->
+   <uses-permission android:name="android.permission.RECORD_AUDIO" />
+   <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
    <uses-permission android:name="android.health.permission.READ_STEPS" />
    <uses-permission android:name="android.health.permission.READ_SLEEP" />

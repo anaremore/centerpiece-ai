@@ -27,10 +27,11 @@ use core_api::{
         MAX_CONCURRENT_REQUESTS,
     },
     AccessPolicy, AppState, AudioMemoService, DeviceService, DeviceServiceError, PairingConfig,
-    RelayClient, MAX_ADMITTED_MEMOS, MAX_AUDIO_MEMO_BYTES,
+    RelayClient, TtsService, MAX_ADMITTED_MEMOS, MAX_AUDIO_MEMO_BYTES,
 };
 use core_audio::{
-    AsrEngine, AudioPipelineConfig, AudioResult, EnergyVad, FixtureAsrEngine, TranscriptResult,
+    AsrEngine, AudioPipelineConfig, AudioResult, EnergyVad, FixtureAsrEngine, LocalHttpTtsConfig,
+    LocalHttpTtsEngine, TranscriptResult,
 };
 use core_e2ee::{
     ClientHandshake, Error, Event, Identity, ManualCode, PairedDaemon, QrInvite, RoomId, Session,
@@ -114,14 +115,26 @@ impl Daemon {
         let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
         let time = Time(Arc::new(AtomicI64::new(START + 600)));
         let audio = memo_service(asr, &store);
-        let daemon = Self::on_store_with(store, relay_url, time, audio.clone()).await;
+        let daemon = Self::on_store_with(store, relay_url, time, audio.clone(), None).await;
         (daemon, dir, audio)
     }
 
     async fn on_store(store: Arc<SqliteStore>, relay_url: &str, time: Time) -> Self {
         let asr = Arc::new(FixtureAsrEngine::fixed(MEMO_TRANSCRIPT));
         let audio = memo_service(asr, &store);
-        Self::on_store_with(store, relay_url, time, audio).await
+        Self::on_store_with(store, relay_url, time, audio, None).await
+    }
+
+    /// With `tts_url` as the local text-to-speech server.
+    async fn start_with_tts(relay_url: &str, tts_url: &str) -> (Self, TempDir) {
+        let dir = TempDir::new().expect("tempdir");
+        let key = StoreKey::from_bytes([7; 32]);
+        let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
+        let time = Time(Arc::new(AtomicI64::new(START + 600)));
+        let audio = memo_service(Arc::new(FixtureAsrEngine::fixed(MEMO_TRANSCRIPT)), &store);
+        let engine = LocalHttpTtsEngine::new(&LocalHttpTtsConfig::new(tts_url)).expect("tts");
+        let tts = Some(TtsService::new(engine));
+        (Self::on_store_with(store, relay_url, time, audio, tts).await, dir)
     }
 
     async fn on_store_with(
@@ -129,6 +142,7 @@ impl Daemon {
         relay_url: &str,
         time: Time,
         audio: AudioMemoService,
+        tts: Option<TtsService>,
     ) -> Self {
         let config = RouterConfig {
             local: LocalProviderConfig {
@@ -164,6 +178,10 @@ impl Daemon {
             AccessPolicy::new(TOKEN, addr).expect("token"),
         )
         .with_audio(audio);
+        let state = match tts {
+            Some(tts) => state.with_tts(tts),
+            None => state,
+        };
         let relay_client = RelayClient::spawn(state.clone());
         let mcp = state.mcp().clone();
         assert!(relay_client.is_some());
@@ -1570,6 +1588,75 @@ async fn ephemeral_audio_transcribe_works_over_remote_rpc_and_shares_admission_c
         assert_eq!(event.outcome, "transcribed");
         assert!(!event.detail_json.contains("dry cleaning"));
     }
+}
+
+/// A loopback OpenAI-compatible `/v1/audio/speech` server answering every request with the same
+/// 24 kHz mono 16-bit WAV of `samples` samples (a ramp, so a reordered chunk would show).
+async fn mock_tts(samples: usize) -> (String, Vec<u8>) {
+    let data_len = u32::try_from(samples * 2).expect("len");
+    let mut wav = Vec::with_capacity(44 + samples * 2);
+    wav.extend(b"RIFF");
+    wav.extend((36 + data_len).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(24_000_u32.to_le_bytes());
+    wav.extend(48_000_u32.to_le_bytes());
+    wav.extend(2_u16.to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(data_len.to_le_bytes());
+    for i in 0..samples {
+        wav.extend(((i % 30_000) as i16).to_le_bytes());
+    }
+    let served = wav.clone();
+    let app = Router::new().route(
+        "/v1/audio/speech",
+        post(move || {
+            let wav = served.clone();
+            async move { ([(header::CONTENT_TYPE, "audio/wav")], wav) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, wav)
+}
+
+/// Issue #44: a paired phone gets a spoken reply over the encrypted session. The WAV is larger
+/// than one frame, arrives whole and in order as `audio/wav`, and without an engine the device
+/// gets `503 tts_unavailable` instead of `404`.
+#[tokio::test(flavor = "multi_thread")]
+async fn tts_streams_wav_over_the_encrypted_session() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (url, wav) = mock_tts(60_000).await;
+    assert!(wav.len() > 2 * MAX_CHUNK_LEN);
+    let (daemon, _dir) = Daemon::start_with_tts(&relay.ws_url(), &url).await;
+    let (_, mut remote) = daemon.pair().await;
+
+    let answer = remote
+        .request("POST", core_api::AUDIO_TTS_PATH, json!({ "text": "Hello there." }))
+        .await;
+    assert_eq!(answer.status(), 200, "{:?}", String::from_utf8_lossy(&answer.body));
+    let head = answer.head.as_ref().expect("head");
+    assert_eq!(head.content_type.as_deref(), Some("audio/wav"));
+    assert!(answer.chunks >= 3, "{} chunks", answer.chunks);
+    assert_eq!(answer.body, wav);
+
+    // Unknown fields are still refused for devices.
+    let refused = remote
+        .request("POST", core_api::AUDIO_TTS_PATH, json!({ "text": "Hi.", "extra": 1 }))
+        .await;
+    assert_eq!(refused.status(), 422);
+
+    let (plain, _plain_dir) = Daemon::start(&relay.ws_url()).await;
+    let (_, mut remote) = plain.pair().await;
+    let answer = remote
+        .request("POST", core_api::AUDIO_TTS_PATH, json!({ "text": "Hello." }))
+        .await;
+    assert_eq!(answer.status(), 503);
+    assert_eq!(answer.json()["error"]["code"], "tts_unavailable");
 }
 
 /// Issue #10b, end to end through the encrypted session: a paired companion sends items that are

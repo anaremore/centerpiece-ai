@@ -668,6 +668,9 @@ fn user_routes() -> Router<AppState> {
             "/audio/transcribe",
             post(audio::transcribe).layer(DefaultBodyLimit::max(MAX_AUDIO_MEMO_BYTES)),
         )
+        // Spoken replies (Issue #11b; paired devices since Issue #44): it only reads text the
+        // caller already holds aloud, stores nothing, and `MAX_RUNNING_TTS` bounds it daemon-wide.
+        .route("/audio/tts", post(audio::tts))
         .route("/approvals", get(approvals::list))
         .route("/approvals/:id/decide", post(approvals::decide))
         .route("/approvals/:id/execute", post(approvals::execute))
@@ -739,8 +742,6 @@ pub fn app(state: AppState) -> Router {
         // Ending a cooldown sends the next turn to that account again: this machine only.
         .route("/models/cloud/retry", post(models::retry))
         .route("/auth/session", get(session::current))
-        // Spoken replies (Issue #11b): for the desktop companion and browser on this machine only.
-        .route("/audio/tts", post(audio::tts))
         // First-run setup and live settings: for the browser on this machine only (ADR-014).
         .route("/setup/status", get(setup::status))
         .route("/setup/discovery", get(discovery::discovery))
@@ -1193,8 +1194,6 @@ mod tests {
             (Method::POST, "/api/v1/connectors/simplefin/claim"),
             (Method::POST, "/api/v1/connectors/google/google/photos/session"),
             (Method::POST, "/api/v1/connectors/google/google/photos/session/abc/import"),
-            // Spoken replies (Issue #11b) are for this machine only.
-            (Method::POST, "/api/v1/audio/tts"),
             // `Sync now` (Issue #24) too.
             (Method::POST, "/api/v1/connectors/gmail/sync"),
             (Method::POST, "/api/v1/connectors/google/sync"),
@@ -1233,6 +1232,27 @@ mod tests {
             .insert(auth::RemoteDevice(uuid::Uuid::new_v4()));
         let response = remote.oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Issue #44: spoken replies are mounted for paired devices too. Without an engine the
+    /// remote API answers `503 tts_unavailable` (the route exists), never `404`.
+    #[tokio::test]
+    async fn the_remote_api_speaks_replies() {
+        let remote = remote_app(state().await);
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(AUDIO_TTS_PATH)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"text":"Hello."}"#))
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(auth::RemoteDevice(uuid::Uuid::new_v4()));
+        let response = remote.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(body["error"]["code"], "tts_unavailable");
     }
 
     /// Issue #24: `POST /connectors/:slug/sync` wakes the poller (`202`), refuses a second click
