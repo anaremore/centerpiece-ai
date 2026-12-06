@@ -7,13 +7,12 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #39a (Tier A — Dispatching next, Claude 1):** Inline Web Image Search Wave 1 (`DomainTag::Public`, SSRF-hardened `Zeroizing` RAM `ImageCache` + magic-byte/pixel-bomb raster guard + `GET /api/v1/media/image/:id` local & E2EE RPC, Wikimedia Commons + Openverse zero-key + optional Brave BYOK, `ResponseCard::WebImages` `card.v1`, built-in `web__search_images` tool & `ADR-026`).
+- **Issue #39b (Tier B — Dispatched to Claude 1):** Inline Web Image Search Wave 2 UI (`fetchMediaBlob` across local/E2EE/Tauri + `blob:` CSP in `tauri.conf.json`, `<WebImagesBody />` 3-tile `@container` bento collage + native `<dialog>` lightbox + expired-cache fallback, and optional Brave Search BYOK API key card in `Settings → Connections`).
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Issue #39b (Tier B — Owner-Approved, dispatches right after `#39a` merges):** Inline Web Image Search Wave 2 UI (`fetchMediaBlob` across local/E2EE/Tauri, `<WebImagesBody />` 3-tile `@container` bento collage + native `<dialog>` lightbox + Brave BYOK card in `Settings → Connections`).
 - **Native Mobile Build (`apps/mobile` live entrypoint + `Xcode` / `Android Studio`):** Carbon #4 (`startMobileCompanion` in `main.tsx` + physical phone build).
 - **Encrypted Loopback Semantic Recall:** Carbon #5 (`VaultCipher`-encrypted `memories.embedding` + Ollama `/api/embed` hybrid RRF).
 
@@ -45,3 +44,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#35b** | `v0.6` | B | `aff53cd` | 1-Click Managed Local Voice Wave 2 UI: `<VoiceCard />` in Setup & Settings → Models & Voice, live SSE download progress + cancel + reload recovery, RAM-freeing On/Off toggle, `[Test speaker]` & 3s RAM-only `[Test mic]`, `voiceModel.ts` + 21 unit tests (`320/320` web tests, **`92.48 KiB / 120.00 KiB` gzip**) |
 | **#36** | `v0.6` | C | `d94bb03` | Rust test speedup (−48% cold build, −43% cold build+run, −41% incremental, `core-e2ee` 26.5s → 2.6s via `[profile.dev.package]` `opt-level=3` crypto, 67 → 41 merged integration binaries, `live.rs` cached `fake_claude`, 0 deleted tests: `1,143/1,143`), `packages/mobile-bridge` `'media'` fix (`66/66` + `103/103`), JS/mobile/Windows-desktop CI wiring & −52.9% active doc compaction (`382.9 KB → 180.3 KB`) |
 | **#38** | `v0.6` | A | `9baa9f1` | Seamless Per-Turn Hybrid Local/Cloud Routing within a single thread: `MIGRATION_V10` AEAD-bound `pinned_local`, `CloudCleared` clean-room history projection (0 bytes of `LocalOnly`/pinned turns in Cloud), transitive local-model laundering defense, fail-closed back-reference guard, AEAD-backed `continues_clean_turn` tool follow-up, per-turn MCP taint scoping, enabled QuickChat/Chat model picker & `ADR-025` (merges alone; `328/328` web tests, **`92.48 KiB / 120.00 KiB` gzip**) |
+| **#39a** | `v0.6` | A | `1683326` | Inline Web Image Search Wave 1: `DomainTag::Public` world-image vs. personal-photo classifier, SSRF-hardened `Zeroizing` RAM `ImageCache` + magic-byte/pixel-bomb raster guard + `GET /api/v1/media/image/:id` (local + E2EE RPC) + thread/forget erasure, zero-key Wikimedia Commons + Openverse + optional Brave Search BYOK (`/api/v1/connectors/brave-search/*`), `ResponseCard::WebImages` `card.v1`, built-in `web__search_images` tool, text-only cloud pre-hydration & `ADR-026` (merges alone; `331/331` web tests, **`92.48 KiB / 120.00 KiB` gzip**) |
