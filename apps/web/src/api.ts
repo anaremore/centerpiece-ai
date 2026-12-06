@@ -35,6 +35,7 @@ export const DOMAINS = [
   "activity",
   "public",
   "vision",
+  "media",
 ] as const;
 
 export type Domain = (typeof DOMAINS)[number];
@@ -44,7 +45,7 @@ export type TaskStatus = "open" | "in_progress" | "done" | "cancelled";
 export type RouteTarget = "auto" | "force_local" | "force_cloud";
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "executed";
 export type ApprovalDecision = "approved" | "rejected";
-export type EffectClass = "read_only" | "low_risk_local" | "mutating";
+export type EffectClass = "read_only" | "low_risk_local" | "low_risk" | "mutating";
 export type McpServerLocality = "local_stdio" | "remote_cloud";
 export type JobRunOutcome = "succeeded" | "failed" | "skipped_stale" | "approval_queued";
 
@@ -233,6 +234,24 @@ export interface SmartHomeRoomItem {
   brightness_pct?: number | null;
 }
 
+/** A track on a `media` card (Issue #26b). Plain text only: never a URI or an image. */
+export interface MediaTrackItem {
+  name: string;
+  /** Artist names, joined with `, `. */
+  artists: string;
+  album?: string | null;
+  /** When it was played (recently played tracks only). */
+  played_at?: string | null;
+}
+
+/** A Spotify Connect device on a `media` card. */
+export interface MediaDeviceItem {
+  name: string;
+  device_type: string;
+  is_active: boolean;
+  volume_percent?: number | null;
+}
+
 /** The body of a card, one kind per domain. Tagged by `kind`. */
 export type ResponseCard =
   | {
@@ -252,7 +271,20 @@ export type ResponseCard =
       metrics: HealthMetricItem[];
       latest_workout: WorkoutCardItem | null;
     }
-  | { kind: "smart_home"; rooms: SmartHomeRoomItem[]; total_on: number; total_lights: number };
+  | { kind: "smart_home"; rooms: SmartHomeRoomItem[]; total_on: number; total_lights: number }
+  | {
+      kind: "media";
+      now_playing: MediaTrackItem | null;
+      is_playing: boolean;
+      progress_ms: number | null;
+      duration_ms: number | null;
+      device_name: string | null;
+      volume_percent: number | null;
+      devices: MediaDeviceItem[];
+      /** Newest first. */
+      recent: MediaTrackItem[];
+      premium_required?: boolean;
+    };
 
 export type CardKind = ResponseCard["kind"];
 
@@ -515,7 +547,7 @@ export interface SetupStatus {
   simplefin_connected?: boolean;
 }
 
-export type ConnectorKind = "imap" | "caldav" | "simplefin" | "jmap" | "google";
+export type ConnectorKind = "imap" | "caldav" | "simplefin" | "jmap" | "google" | "spotify";
 export type ImapPreset = "gmail" | "icloud" | "custom";
 export type CaldavPreset = "google_ics" | "icloud_ics" | "custom";
 
@@ -556,6 +588,53 @@ export interface GoogleAccount {
   scopes: GoogleScope[];
   has_client: boolean;
 }
+
+/** A connected Spotify account as `/connectors/spotify/status` lists it: never a token. */
+export interface SpotifyAccount {
+  slug: string;
+  status: "active" | "reauth_required" | "premium_required" | "client_only";
+  scopes: string[];
+  redirect_uri: string;
+}
+
+/** `GET /connectors/spotify/status` (Issue #26a/#26b). */
+export interface SpotifyStatus {
+  accounts: SpotifyAccount[];
+  /** The exact redirect URI to register in the Spotify dashboard. */
+  redirect_uri: string;
+}
+
+/** A Spotify Connect device as `GET /spotify/player` lists it. */
+export interface SpotifyDevice {
+  id: string | null;
+  name: string;
+  device_type: string;
+  is_active: boolean;
+  volume_percent: number | null;
+}
+
+/** `GET /spotify/player` (Issue #26b): the live player, plain text only. */
+export interface SpotifyPlayer {
+  connected: boolean;
+  status?: string;
+  is_playing: boolean;
+  track_uri: string | null;
+  track_name: string | null;
+  artists: string[];
+  album_name: string | null;
+  progress_ms: number | null;
+  duration_ms: number | null;
+  device_id: string | null;
+  device_name: string | null;
+  device_type: string | null;
+  volume_percent: number | null;
+  preferred_device_name: string | null;
+  devices: SpotifyDevice[];
+  premium_required: boolean;
+}
+
+/** The deterministic 1-tap player commands. */
+export type SpotifyPlayerAction = "pause" | "play" | "next" | "previous" | "transfer";
 
 /** A Hue bridge that answered the LAN scan (`GET /connectors/hue/discover`). */
 export interface HueDiscoveredBridge {
@@ -1241,6 +1320,28 @@ export const api = {
   /** Stops following the bridge and wipes its key from the vault. */
   hueDisconnect: (slug: string) =>
     json<{ deleted: boolean }>("DELETE", `/connectors/hue/${encodeURIComponent(slug)}`),
+  /** Spotify (Issue #26a/#26b, loopback only): accounts and the exact redirect URI. */
+  spotifyStatus: () => json<SpotifyStatus>("GET", "/connectors/spotify/status"),
+  /** Starts PKCE sign-in with the owner's own Client ID; returns Spotify's consent URL to open. */
+  spotifyStart: (client_id: string) =>
+    json<{ auth_url: string; redirect_uri: string; slug: string; expires_at: string }>(
+      "POST",
+      "/connectors/spotify/oauth/start",
+      { client_id },
+    ),
+  /** Wipes the account's client and tokens and stops its history sync. */
+  spotifyDisconnect: (slug: string) =>
+    json<{ deleted: boolean }>("DELETE", `/connectors/spotify/${encodeURIComponent(slug)}`),
+  /** The live player and Connect devices (also for paired devices). */
+  spotifyPlayer: () => json<SpotifyPlayer>("GET", "/spotify/player"),
+  /** A 1-tap player command; `{ ok: false }` when no account is connected. */
+  spotifyPlayerAction: (action: SpotifyPlayerAction, body?: { device_id?: string; play?: boolean }) =>
+    json<{ ok: boolean }>("POST", `/spotify/player/${action}`, body ?? {}),
+  /** The speaker `spotify__play` uses when none is named (loopback only). */
+  spotifySetPreferredDevice: (device_name: string | null) =>
+    json<{ preferred_device_name: string | null }>("PUT", "/spotify/preferred-device", {
+      device_name,
+    }),
   disconnect: (kind: ConnectorKind, slug: string) =>
     json<{ deleted: boolean }>(
       "DELETE",

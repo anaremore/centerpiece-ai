@@ -704,6 +704,11 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     core_api::start_hue_bridges(&state)
         .await
         .context("cannot read the paired Hue bridges")?;
+    // Spotify accounts connected in the web app (Issue #26b): their listening-history pollers and
+    // the built-in `spotify` tools. The OAuth callback and disconnect start and stop them live.
+    core_api::start_spotify_accounts(&state)
+        .await
+        .context("cannot read the connected Spotify accounts")?;
 
     // The pull connectors of `config.toml` run under the same supervisor, so that every source
     // reports its live sync state and can be synced now (Issue #24). They keep their own periods.

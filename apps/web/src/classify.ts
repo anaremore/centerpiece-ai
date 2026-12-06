@@ -15,7 +15,7 @@ const words = (list: string) => new Set(list.split(" "));
 
 const EXCLUDED_WORDS = words("healthcheck healthchecks calver heartbleed taskmgr");
 const EXCLUDED_BIGRAMS = words(
-  "database_transaction database_transactions sql_transaction sql_transactions sqlite_transaction sqlite_transactions db_transaction db_transactions transaction_isolation transaction_log transaction_rollback transaction_commit transaction_deadlock load_balancer load_balances health_check health_checks health_endpoint health_probe bank_conflict bank_conflicts memory_bank memory_banks register_bank tokio_task tokio_tasks async_task async_tasks background_task background_tasks celery_task gradle_task task_manager task_queue task_runner task_scheduler mail_server smtp_server email_validation validate_email email_regex email_template email_templates calendar_versioning screenshot_test screenshot_tests smoke_test pain_point pain_points sleep_sort thread_sleep std_vector std_string std_map std_cout std_cin std_move std_thread std_io std_fs std_sync std_collections std_env std_mem std_ptr std_fmt std_unique_ptr std_shared_ptr std_optional std_array std_net std_process std_lib",
+  "database_transaction database_transactions sql_transaction sql_transactions sqlite_transaction sqlite_transactions db_transaction db_transactions transaction_isolation transaction_log transaction_rollback transaction_commit transaction_deadlock load_balancer load_balances health_check health_checks health_endpoint health_probe bank_conflict bank_conflicts memory_bank memory_banks register_bank tokio_task tokio_tasks async_task async_tasks background_task background_tasks celery_task gradle_task task_manager task_queue task_runner task_scheduler mail_server smtp_server email_validation validate_email email_regex email_template email_templates calendar_versioning screenshot_test screenshot_tests smoke_test docker_volume docker_volumes persistent_volume volume_mount volume_mounts volume_claim ebs_volume speaker_notes speaker_diarization pain_point pain_points sleep_sort thread_sleep std_vector std_string std_map std_cout std_cin std_move std_thread std_io std_fs std_sync std_collections std_env std_mem std_ptr std_fmt std_unique_ptr std_shared_ptr std_optional std_array std_net std_process std_lib",
 );
 
 const LEXICON: [Domain, Set<string>, Set<string>][] = [
@@ -50,6 +50,15 @@ const LEXICON: [Domain, Set<string>, Set<string>][] = [
     "smart_home",
     words("doorbell heater hvac lights roomba thermostat dehumidifier"),
     words("smart_home garage_door living_room home_assistant front_door"),
+  ],
+  [
+    "media",
+    words(
+      "album albums music playback playlist playlists podcast podcasts song songs speaker speakers spotify unpause volume",
+    ),
+    words(
+      "now_playing what_playing currently_playing next_track previous_track skip_track this_track next_song skip_song pause_playback pause_music resume_playback resume_music resume_spotify pause_spotify",
+    ),
   ],
   [
     "audio",

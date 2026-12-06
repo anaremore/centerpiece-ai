@@ -33,6 +33,7 @@ use core_connectors::spotify_oauth::{
     SpotifyApiTransport, SpotifyClient, SpotifyOAuthTransport, SpotifyPendingAuthorizations,
     SpotifyScope, SpotifyTokenProvider, SpotifyVaultPart, SPOTIFY_CALLBACK_PATH,
 };
+use core_connectors::SpotifyWebApi;
 use core_store::{AuditStore, SecretVaultStore, SqliteStore};
 use serde::Deserialize;
 use serde_json::json;
@@ -53,6 +54,10 @@ const DEFAULT_SLUG: &str = "spotify";
 pub struct SpotifyOAuth {
     pub(crate) pending: SpotifyPendingAuthorizations,
     pub(crate) provider: Arc<SpotifyTokenProvider>,
+    /// Web API requests through `provider` (Issue #26b).
+    pub(crate) api: SpotifyWebApi,
+    /// Whether the built-in `spotify` tools are registered on the MCP host now (Issue #26b).
+    pub(crate) tools_registered: std::sync::atomic::AtomicBool,
 }
 
 impl SpotifyOAuth {
@@ -61,14 +66,17 @@ impl SpotifyOAuth {
         transport: Arc<dyn SpotifyOAuthTransport>,
         api: Arc<dyn SpotifyApiTransport>,
     ) -> Self {
+        let provider = Arc::new(SpotifyTokenProvider::new(
+            Arc::clone(store) as _,
+            Arc::clone(store) as _,
+            transport,
+            api,
+        ));
         Self {
             pending: SpotifyPendingAuthorizations::default(),
-            provider: Arc::new(SpotifyTokenProvider::new(
-                Arc::clone(store) as _,
-                Arc::clone(store) as _,
-                transport,
-                api,
-            )),
+            api: SpotifyWebApi::new(Arc::clone(&provider)),
+            provider,
+            tools_registered: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -317,6 +325,10 @@ async fn finish(
     if let Err(err) = audit(state, Actor::LocalUser, outcome, &slug, &scopes).await {
         warn!(%slug, ?err, "could not record the Spotify OAuth audit event");
     }
+    // Issue #26b: listening history and the `spotify` tools follow the account at once.
+    if page == CallbackPage::Connected {
+        crate::spotify_player::sync_spotify_live(state, &slug, true).await;
+    }
     page
 }
 
@@ -376,6 +388,9 @@ pub async fn disconnect(
             .unwrap_or_default();
         // Always both entries, whatever is (or is not) there.
         let existed = provider.forget(&slug).await.map_err(ApiError::internal)?;
+        // Issue #26b: the history poller, its cursor and (with the last account) the tools go too,
+        // whatever was in the vault.
+        crate::spotify_player::sync_spotify_live(&state, &slug, false).await;
         if !existed {
             return Err(ApiError::not_found("Spotify account"));
         }

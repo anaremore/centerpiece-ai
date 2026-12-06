@@ -12,7 +12,8 @@
 //! - Google Workspace pull sync: Gmail, Calendar, Tasks and Contacts (`google_workspace`),
 //! - Google Health API pull sync (`google_health`) and the Google Photos Picker (`google_photos`),
 //! - the Philips Hue bridge's local CLIP v2 API (`hue`), reached only on the LAN (`lan_guard`),
-//! - Spotify BYOC OAuth 2.0 (public `S256` PKCE, host-pinned, rotated refresh) (`spotify_oauth`).
+//! - Spotify BYOC OAuth 2.0 (public `S256` PKCE, host-pinned, rotated refresh) (`spotify_oauth`),
+//! - the Spotify Web API (Connect control, library) and recently-played history sync (`spotify`).
 
 pub mod caldav;
 pub mod drop_folder;
@@ -31,6 +32,7 @@ pub mod mail;
 pub mod netguard;
 pub mod oauth;
 pub mod simplefin;
+pub mod spotify;
 pub mod spotify_oauth;
 pub mod takeout;
 pub mod webhook;
@@ -91,6 +93,11 @@ pub use simplefin::{
     is_simplefin_balance_ref, parse_simplefin_balance_memory, simplefin_balance_ref,
     SimplefinBalance, SimplefinConfig, SimplefinPoller,
     SIMPLEFIN_BALANCE_REF_PREFIX, SIMPLEFIN_LOOKBACK_SECS,
+};
+pub use spotify::{
+    spotify_cursor_slug, PlayTarget, SpotifyDevice, SpotifyHistoryPoller, SpotifyPlay,
+    SpotifyPlayback, SpotifyRepeat, SpotifySearchHit, SpotifySearchKind, SpotifyTrack,
+    SpotifyWebApi, MAX_SEARCH_LIMIT,
 };
 pub use spotify_oauth::{
     HttpsSpotifyApiTransport, HttpsSpotifyTransport, SpotifyApiTransport, SpotifyClient,

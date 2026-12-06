@@ -80,6 +80,7 @@ const PRESET_DOMAINS: Record<PresetId, Record<Domain, DomainPolicy>> = {
     notes: "cloud_allowed",
     tasks: "cloud_allowed",
     smart_home: "cloud_allowed",
+    media: "cloud_allowed",
     public: "cloud_allowed",
   },
   balanced_ask: {
@@ -94,6 +95,8 @@ const PRESET_DOMAINS: Record<PresetId, Record<Domain, DomainPolicy>> = {
     tasks: "ask_before_cloud",
     // Issue #25a: device state and control stay on this machine in the balanced preset.
     smart_home: "local_only",
+    // Issue #26b: Spotify is a third party; playback asks first in the balanced preset.
+    media: "ask_before_cloud",
     public: "cloud_allowed",
   },
   strict_local: {
@@ -107,6 +110,7 @@ const PRESET_DOMAINS: Record<PresetId, Record<Domain, DomainPolicy>> = {
     notes: "local_only",
     tasks: "local_only",
     smart_home: "local_only",
+    media: "local_only",
     public: "ask_before_cloud",
   },
 };

@@ -39,6 +39,8 @@ mod session;
 mod setup;
 mod simplefin_claim;
 mod spotify_oauth;
+mod spotify_player;
+mod spotify_tools;
 mod tools;
 
 use std::sync::{
@@ -97,6 +99,8 @@ pub use connectors::{
 pub use google_oauth::{start_google_accounts, GoogleOAuth};
 pub use hue::{start_hue_bridges, HueManager, HueNet};
 pub use spotify_oauth::SpotifyOAuth;
+pub use spotify_player::{start_spotify_accounts, PREFERRED_DEVICE_KEY};
+pub use spotify_tools::SPOTIFY_SERVER_ID;
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
     HttpsSimplefinClaimer, SimplefinClaimer,
@@ -596,6 +600,10 @@ fn user_routes() -> Router<AppState> {
         .route("/devices", get(devices::list))
         .route("/devices/:id/revoke", post(devices::revoke))
         .route("/devices/revoke-all", post(devices::revoke_all))
+        // Spotify "Now Playing" (Issue #26b): the live player and the card's 1-tap controls, for
+        // paired devices too. They only read or steer the owner's own playback.
+        .route("/spotify/player", get(spotify_player::player))
+        .route("/spotify/player/:action", post(spotify_player::control))
 }
 
 /// The API as paired devices see it, to be served only inside their encrypted sessions.
@@ -681,6 +689,10 @@ pub fn app(state: AppState) -> Router {
         // outside, below.
         .route("/connectors/spotify/oauth/start", post(spotify_oauth::start))
         .route("/connectors/spotify/status", get(spotify_oauth::status))
+        // `Sync now` of the listening history (Issue #26b); the static route takes precedence.
+        .route("/connectors/spotify/sync", post(connectors::sync_now_spotify))
+        // The speaker `spotify__play` prefers (Issue #26b): this machine only.
+        .route("/spotify/preferred-device", put(spotify_player::put_preferred_device))
         .route("/connectors/spotify/:slug", delete(spotify_oauth::disconnect))
         // Google Photos Picker import (Issue #13d): this machine only, like the rest of Google.
         .route(

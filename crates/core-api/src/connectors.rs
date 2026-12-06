@@ -16,7 +16,9 @@
 //! [`ConnectorSupervisor`] runs the pollers of vault connectors: adding, replacing or deleting
 //! one starts or stops its poller at once and updates the Zone 1 [`OsTopology`] connector domains.
 //! It also runs the Google Workspace pollers of connected Google accounts (Issue #13c), one per
-//! granted service, keyed by their namespaced cursor slug `google:<account>:<service>`.
+//! granted service, keyed by their namespaced cursor slug `google:<account>:<service>`, and the
+//! Spotify listening-history poller of each connected Spotify account (Issue #26b), keyed
+//! `spotify:<account>`.
 //!
 //! It runs the pull connectors of `config.toml` too, so that every poller reports the same live
 //! sync health (Issue #24): whether it is syncing now, when it last tried and succeeded, and a
@@ -42,7 +44,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use core_connectors::{
-    CaldavConfig, CaldavPoller, ConnectorError, GoogleService, GoogleWorkspacePoller,
+    spotify_cursor_slug, CaldavConfig, CaldavPoller, ConnectorError, GoogleService,
+    GoogleWorkspacePoller, SpotifyHistoryPoller,
     GoogleWorkspaceSource, ImapAuth, ImapConfig, ImapPoller, IngestSink, IngestSourceConfig,
     IngestStats, JmapSessionConfig, JmapSessionPoller, SimplefinConfig, SimplefinPoller,
     DEFAULT_IMAPS_PORT,
@@ -79,6 +82,8 @@ pub const GOOGLE_TASKS_POLL_PERIOD: Duration = Duration::from_secs(900);
 pub const GOOGLE_CONTACTS_POLL_PERIOD: Duration = Duration::from_secs(3_600);
 /// Google Health (Issue #13d): watch data reaches Google in batches, so hourly is enough.
 pub const GOOGLE_HEALTH_POLL_PERIOD: Duration = Duration::from_secs(3_600);
+/// Spotify listening history (Issue #26b): 20 plays per poll, more than 10 minutes of music.
+pub const SPOTIFY_HISTORY_POLL_PERIOD: Duration = Duration::from_secs(600);
 /// Least time between two manual syncs of one connector (Issue #24). More often answers `429`.
 pub const SYNC_NOW_COOLDOWN: Duration = Duration::from_secs(15);
 /// Longest `last_error` the status API reports.
@@ -123,6 +128,9 @@ pub enum ConnectorKind {
     /// A Google Workspace poller of a connected Google account (Issue #13c). Its account lives
     /// under the Google OAuth vault keys, not under a connector key.
     Google,
+    /// The listening-history poller of a connected Spotify account (Issue #26b). Its account
+    /// lives under the Spotify OAuth vault keys.
+    Spotify,
 }
 
 impl ConnectorKind {
@@ -134,6 +142,7 @@ impl ConnectorKind {
             Self::Simplefin => "simplefin",
             Self::Jmap => "jmap",
             Self::Google => "google",
+            Self::Spotify => "spotify",
         }
     }
 
@@ -144,6 +153,7 @@ impl ConnectorKind {
             Self::Imap | Self::Jmap | Self::Google => DomainTag::Email,
             Self::Caldav => DomainTag::Calendar,
             Self::Simplefin => DomainTag::Finance,
+            Self::Spotify => DomainTag::Media,
         }
     }
 
@@ -170,6 +180,7 @@ pub fn connector_vault_key(kind: ConnectorKind, slug: &str) -> String {
         ConnectorKind::Caldav => format!("{CALDAV_PREFIX}{slug}"),
         ConnectorKind::Simplefin | ConnectorKind::Jmap => simplefin_vault_key(slug),
         ConnectorKind::Google => core_connectors::oauth::google_tokens_key(slug),
+        ConnectorKind::Spotify => core_connectors::spotify_oauth::spotify_tokens_key(slug),
     }
 }
 
@@ -390,6 +401,13 @@ pub enum LiveSource {
         key: String,
         source: Box<GoogleWorkspaceSource>,
     },
+    /// The listening history of a connected Spotify account (Issue #26b). `key` is
+    /// `spotify:<account>`, also its sync cursor slug.
+    Spotify {
+        key: String,
+        account: String,
+        provider: Arc<core_connectors::SpotifyTokenProvider>,
+    },
 }
 
 impl LiveSource {
@@ -410,6 +428,17 @@ impl LiveSource {
             Self::Simplefin(_) => ConnectorKind::Simplefin,
             Self::Jmap(_) => ConnectorKind::Jmap,
             Self::Google { .. } => ConnectorKind::Google,
+            Self::Spotify { .. } => ConnectorKind::Spotify,
+        }
+    }
+
+    /// The listening history of the Spotify account `account`.
+    #[must_use]
+    pub fn spotify(account: &str, provider: Arc<core_connectors::SpotifyTokenProvider>) -> Self {
+        Self::Spotify {
+            key: spotify_cursor_slug(account),
+            account: account.to_owned(),
+            provider,
         }
     }
 
@@ -421,7 +450,7 @@ impl LiveSource {
             Self::Caldav(config) => &config.source.slug,
             Self::Simplefin(config) => &config.source.slug,
             Self::Jmap(config) => &config.source.slug,
-            Self::Google { key, .. } => key,
+            Self::Google { key, .. } | Self::Spotify { key, .. } => key,
         }
     }
 
@@ -447,6 +476,7 @@ impl LiveSource {
                 GoogleService::Contacts => GOOGLE_CONTACTS_POLL_PERIOD,
                 GoogleService::Health => GOOGLE_HEALTH_POLL_PERIOD,
             },
+            Self::Spotify { .. } => SPOTIFY_HISTORY_POLL_PERIOD,
         }
     }
 
@@ -457,6 +487,7 @@ impl LiveSource {
             Self::Simplefin(config) => config.validate(),
             Self::Jmap(config) => config.validate(),
             Self::Google { source, .. } => source.validate(),
+            Self::Spotify { account, .. } => check_spotify_account(account),
         }
     }
 
@@ -467,7 +498,19 @@ impl LiveSource {
             Self::Simplefin(config) => LivePoller::Simplefin(SimplefinPoller::new(config, sink)?),
             Self::Jmap(config) => LivePoller::Jmap(JmapSessionPoller::new(config, sink)?),
             Self::Google { source, .. } => LivePoller::Google(Box::new((*source).poller(sink)?)),
+            Self::Spotify { account, provider, .. } => {
+                check_spotify_account(&account)?;
+                LivePoller::Spotify(Box::new(SpotifyHistoryPoller::new(provider, &account, sink)))
+            }
         })
+    }
+}
+
+fn check_spotify_account(account: &str) -> Result<(), ConnectorError> {
+    if core_connectors::spotify_oauth::valid_spotify_slug(account) {
+        Ok(())
+    } else {
+        Err(ConnectorError::InvalidConfig("invalid Spotify account name".to_owned()))
     }
 }
 
@@ -529,7 +572,7 @@ fn live_source(kind: ConnectorKind, slug: &str, value: &[u8]) -> Result<LiveSour
                 .map(LiveSource::Simplefin)
                 .map_err(|_| "invalid")
         }
-        ConnectorKind::Jmap | ConnectorKind::Google => Err("not a vault kind"),
+        ConnectorKind::Jmap | ConnectorKind::Google | ConnectorKind::Spotify => Err("not a vault kind"),
     }
 }
 
@@ -596,6 +639,7 @@ enum LivePoller {
     Simplefin(SimplefinPoller<SqliteStore>),
     Jmap(JmapSessionPoller<SqliteStore>),
     Google(Box<GoogleWorkspacePoller<SqliteStore>>),
+    Spotify(Box<SpotifyHistoryPoller<SqliteStore>>),
 }
 
 impl LivePoller {
@@ -606,6 +650,7 @@ impl LivePoller {
             Self::Simplefin(poller) => poller.poll().await,
             Self::Jmap(poller) => poller.poll().await,
             Self::Google(poller) => poller.poll().await,
+            Self::Spotify(poller) => poller.poll().await,
         }
     }
 }
@@ -1545,6 +1590,43 @@ pub async fn sync_now_google(state: State<AppState>) -> Result<impl IntoResponse
     sync_now(state, ApiPath("google".to_owned())).await
 }
 
+/// `POST /connectors/spotify/sync` (Issue #26b): wakes the history poller of every connected
+/// Spotify account at once, with the same cooldown as [`sync_now`].
+pub async fn sync_now_spotify(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let keys: Vec<String> = state
+        .connectors
+        .running()
+        .into_iter()
+        .filter(|(kind, _)| *kind == ConnectorKind::Spotify)
+        .map(|(_, key)| key)
+        .collect();
+    let mut pollers = 0;
+    for key in &keys {
+        match state.connectors.sync_now(key) {
+            Ok(n) => pollers += n,
+            Err(SyncNowError::NotFound) => {}
+            Err(SyncNowError::Cooldown(wait)) => {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    format!(
+                        "Spotify was synced moments ago. Try again in {} s.",
+                        wait.as_secs().max(1)
+                    ),
+                ))
+            }
+        }
+    }
+    if pollers == 0 {
+        return Err(ApiError::not_found("connector"));
+    }
+    info!(pollers, "Spotify sync requested");
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "triggered": true, "slug": "spotify", "pollers": pollers })),
+    ))
+}
+
 /// Live sync facts of one connector: its poller's health merged with its sync cursor.
 #[derive(Default)]
 struct LiveFacts {
@@ -1674,6 +1756,21 @@ pub(crate) async fn configured(state: &AppState) -> StoreResult<Vec<Value>> {
             "running": true,
         });
         live.write(&mut entry);
+        out.push(entry);
+    }
+    // Issue #26b: the listening history of each connected Spotify account.
+    for key in &running {
+        let Some(account) = key.strip_prefix("spotify:") else {
+            continue;
+        };
+        let mut entry = json!({
+            "kind": ConnectorKind::Spotify,
+            "slug": account,
+            "origin": "vault",
+            "preset": "spotify",
+            "running": true,
+        });
+        facts(key).write(&mut entry);
         out.push(entry);
     }
     Ok(out)
@@ -1830,7 +1927,7 @@ mod tests {
             // Never loaded from connector vault keys.
             LiveSource::Jmap(_) => false,
             // Never loaded from connector vault keys.
-            LiveSource::Google { .. } => false,
+            LiveSource::Google { .. } | LiveSource::Spotify { .. } => false,
         }));
 
         let logs = String::from_utf8(logs.0.lock().expect("logs").clone()).expect("utf8");

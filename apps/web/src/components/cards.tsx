@@ -13,9 +13,16 @@ import {
   Lightbulb,
   type LucideIcon,
   Mail,
+  Music,
+  Pause,
+  Play,
+  SkipBack,
+  SkipForward,
+  Speaker,
   Wallet,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
+import { api } from "../api";
 import type {
   AccountBalanceItem,
   CalendarCardItem,
@@ -39,6 +46,7 @@ import {
   localDay,
   metricLabel,
   metricProgress,
+  nowPlaying,
   roomTiles,
   shellBorder,
   shortDate,
@@ -93,6 +101,8 @@ function cardBody(card: ResponseCard, compact: boolean): ReactNode {
       return <HealthBody card={card} />;
     case "smart_home":
       return <SmartHomeBody card={card} compact={compact} />;
+    case "media":
+      return <MediaBody card={card} compact={compact} />;
     default:
       // Adaptive Cards rule: an unknown schema fails silently instead of breaking the thread.
       return null;
@@ -111,6 +121,7 @@ const kindIcon: Partial<Record<string, LucideIcon>> = {
   tasks: CheckSquare,
   health: HeartPulse,
   smart_home: Lightbulb,
+  media: Music,
 };
 
 /** The frame: domain, then a quiet line on where the data comes from. */
@@ -496,5 +507,129 @@ function WarmBar({ value }: { value: number }) {
       <rect width="100" height="4" rx="2" className="fill-raised" />
       <rect width={width} height="4" rx="2" className="fill-ask" />
     </svg>
+  );
+}
+
+type SpotifyControl = "previous" | "play" | "pause" | "next";
+
+/**
+ * Issue #26b: Spotify `Now Playing`. Track, artist and album as plain text, the active speaker as
+ * a pill, a progress bar and 1-tap Prev / Play-Pause / Next that call the daemon directly (no
+ * model). Never an album image or any other external URL. With nothing playing, the recent plays.
+ */
+function MediaBody({
+  card,
+  compact,
+}: {
+  card: Extract<ResponseCard, { kind: "media" }>;
+  compact: boolean;
+}) {
+  const view = nowPlaying(card);
+  const [playing, setPlaying] = useState(view?.isPlaying ?? false);
+  const [busy, setBusy] = useState<SpotifyControl | null>(null);
+  const [note, setNote] = useState<string | null>(
+    card.premium_required
+      ? "Spotify Premium is needed for playback control — listening history still syncs."
+      : null,
+  );
+  const send = async (action: SpotifyControl) => {
+    setBusy(action);
+    setNote(null);
+    try {
+      const result = await api.spotifyPlayerAction(action);
+      if (!result.ok) setNote("Spotify is not connected.");
+      else if (action === "play" || action === "pause") setPlaying(action === "play");
+      else setNote(action === "next" ? "Skipped." : "Went back.");
+    } catch (error) {
+      setNote(error instanceof Error ? error.message : "Spotify did not answer.");
+    } finally {
+      setBusy(null);
+    }
+  };
+  const recent = compact ? card.recent.slice(0, 3) : card.recent;
+  return (
+    <div className="flex flex-col gap-2.5">
+      {view ? (
+        <div className="flex flex-col gap-2 rounded-lg bg-raised px-3 py-2.5 ring-1 ring-line ring-inset">
+          <div className="flex min-w-0 items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="truncate font-medium">{view.title}</p>
+              {view.subtitle && <p className="truncate text-xs text-muted">{view.subtitle}</p>}
+            </div>
+            {view.speaker && (
+              <span className="flex shrink-0 items-center gap-1 rounded-full bg-panel px-2 py-0.5 text-xs text-muted ring-1 ring-line">
+                <Speaker aria-hidden className="size-3" />
+                <span className="max-w-32 truncate">{view.speaker}</span>
+              </span>
+            )}
+          </div>
+          {view.progress !== null && <MicroBar value={view.progress} />}
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-muted tabular-nums">{view.times ?? (playing ? "Playing" : "Paused")}</span>
+            <div className="flex items-center gap-1">
+              <ControlButton label="Previous track" busy={busy === "previous"} onClick={() => void send("previous")}>
+                <SkipBack aria-hidden className="size-4" />
+              </ControlButton>
+              <ControlButton
+                label={playing ? "Pause" : "Play"}
+                busy={busy === "play" || busy === "pause"}
+                primary
+                onClick={() => void send(playing ? "pause" : "play")}
+              >
+                {playing ? <Pause aria-hidden className="size-4" /> : <Play aria-hidden className="size-4" />}
+              </ControlButton>
+              <ControlButton label="Next track" busy={busy === "next"} onClick={() => void send("next")}>
+                <SkipForward aria-hidden className="size-4" />
+              </ControlButton>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <p className="text-xs text-muted">Nothing is playing on Spotify right now.</p>
+      )}
+      {note && (
+        <p role="status" className="text-xs text-muted">
+          {note}
+        </p>
+      )}
+      {!view && recent.length > 0 && (
+        <ItemFeed
+          rows={recent.map((track) => ({
+            primary: track.name,
+            meta: track.played_at ? (clockTime(track.played_at) ?? undefined) : undefined,
+            secondary: [track.artists, track.album].filter(Boolean).join(" · "),
+          }))}
+        />
+      )}
+    </div>
+  );
+}
+
+function ControlButton({
+  label,
+  busy,
+  primary = false,
+  onClick,
+  children,
+}: {
+  label: string;
+  busy: boolean;
+  primary?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      disabled={busy}
+      onClick={onClick}
+      className={`grid size-8 place-items-center rounded-full transition-colors disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text ${
+        primary ? "bg-text text-bg hover:opacity-90" : "text-muted hover:bg-panel hover:text-text"
+      }`}
+    >
+      {children}
+    </button>
   );
 }

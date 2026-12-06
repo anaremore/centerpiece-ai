@@ -151,7 +151,7 @@ fn begin_builds_a_public_s256_url_and_refuses_non_ip_loopback_redirects() {
     assert!(!query.contains_key("client_secret"));
     assert_eq!(
         query["scope"],
-        "user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-recently-played"
+        "user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-recently-played user-library-modify playlist-read-private playlist-modify-private playlist-modify-public"
     );
     assert_eq!(query["state"].len(), 43);
     let taken = pending.take(&query["state"], now).expect("pending");

@@ -18,11 +18,16 @@
 //!
 //! Issue #25b: the `smart_home` card is not read from the store but from the live state (in RAM)
 //! of the paired Hue bridges: rooms and zones, how many lights are on, and their brightness.
+//!
+//! Issue #26b: the `media` card reads Spotify's live player and Connect devices (bounded by
+//! [`PLAYER_READ_TIMEOUT`]) and the plays the history poller stored. Plain text only: no image or
+//! other URL is ever put into it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use core_connectors::oauth::{google_of_vault_key, GoogleTokenStatus, GoogleVaultPart};
+use core_connectors::spotify_oauth::SpotifyTokenStatus;
 use core_connectors::{parse_simplefin_balance_memory, GoogleService};
 use core_router::RetrievedContext;
 use core_store::salient::{min_overlap, overlap, tokenize};
@@ -33,7 +38,8 @@ use core_store::{
 };
 use core_types::{
     AccountBalanceItem, CalendarCardItem, DomainSyncState, DomainTag, EmailCardItem,
-    HealthMetricItem, HydratedCard, RawCapture, ResponseCard, SmartHomeRoomItem, TaskCardItem,
+    HealthMetricItem, HydratedCard, MediaDeviceItem, MediaTrackItem, RawCapture, ResponseCard,
+    SmartHomeRoomItem, TaskCardItem, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT,
     TaskStatus, TransactionItem, TrustTaint, WorkoutCardItem, CARD_DOMAINS, MAX_CALENDAR_EVENTS,
     MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES, MAX_FINANCE_TRANSACTIONS,
     MAX_HEALTH_METRICS, MAX_SMARTHOME_ROOMS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
@@ -44,7 +50,8 @@ use crate::{
     connectors::ConnectorSupervisor,
     error::ApiError,
     hue::{BridgeView, HueManager},
-    AppState, GoogleOAuth,
+    spotify_player::{primary_slug, PLAYER_READ_TIMEOUT},
+    AppState, GoogleOAuth, SpotifyOAuth,
 };
 
 /// Generic words that say which kind of record is wanted, not which record. They are dropped
@@ -159,6 +166,9 @@ pub struct CardSources<'a> {
     /// The paired Hue bridges, for the `smart_home` card (Issue #25b). `None` where they are not
     /// known (a scheduled briefing): no `smart_home` card is built then.
     pub hue: Option<&'a HueManager>,
+    /// Spotify, for the `media` card (Issue #26b). `None` where it is not known (a scheduled
+    /// briefing): no `media` card is built then.
+    pub spotify: Option<&'a SpotifyOAuth>,
 }
 
 /// Builds the cards of a turn. Never called for an explicit `public` choice.
@@ -173,6 +183,7 @@ pub async fn hydrate_turn_cards(
         connectors: state.connectors(),
         google: &state.google,
         hue: Some(state.hue.as_ref()),
+        spotify: Some(state.spotify.as_ref()),
     };
     hydrate_cards(sources, message, domains, retrieved).await
 }
@@ -194,6 +205,14 @@ pub async fn hydrate_cards(
         if domain == DomainTag::SmartHome {
             if let Some(hue) = sources.hue {
                 let mut card = smart_home_card(&hue.bridges());
+                card.enforce_bounds();
+                cards.push(card);
+            }
+            continue;
+        }
+        if domain == DomainTag::Media {
+            if let Some(spotify) = sources.spotify {
+                let mut card = media_card(sources, spotify).await?;
                 card.enforce_bounds();
                 cards.push(card);
             }
@@ -350,6 +369,156 @@ pub(crate) fn smart_home_card(bridges: &[BridgeView]) -> HydratedCard {
             total_lights,
         },
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Media (Issue #26b)
+// ---------------------------------------------------------------------------------------------
+
+/// Media captures read for the recently played list.
+const MEDIA_SCAN_LIMIT: usize = 50;
+
+/// The plays the history poller stored, newest first, at most [`MAX_MEDIA_RECENT`].
+async fn recent_plays(store: &SqliteStore) -> Result<Vec<MediaTrackItem>, ApiError> {
+    let captures = store
+        .list_raw_captures(&RawCaptureFilter {
+            domain: Some(DomainTag::Media),
+            limit: Some(MEDIA_SCAN_LIMIT),
+            newest_first: true,
+            ..RawCaptureFilter::default()
+        })
+        .await?;
+    Ok(captures
+        .iter()
+        .filter_map(core_connectors::spotify::play_of_capture)
+        .take(MAX_MEDIA_RECENT)
+        .map(|play| MediaTrackItem {
+            name: play.track_name,
+            artists: play.artists,
+            album: play.album,
+            played_at: Some(play.played_at),
+        })
+        .collect())
+}
+
+/// The `media` card: what plays now on the connected Spotify account and its Connect devices
+/// (live, within [`PLAYER_READ_TIMEOUT`]; left out if Spotify does not answer), and the plays
+/// stored by the history poller. Its trust is `untrusted_external`: names come from Spotify.
+pub(crate) async fn media_card(
+    sources: CardSources<'_>,
+    spotify: &SpotifyOAuth,
+) -> Result<HydratedCard, ApiError> {
+    let recent = recent_plays(sources.store).await?;
+    let slug = primary_slug(sources.store).await?;
+    let status = match &slug {
+        Some(slug) => spotify
+            .provider
+            .summary(slug)
+            .await
+            .map_err(ApiError::internal)?
+            .map(|summary| summary.status),
+        None => None,
+    };
+    let mut card = ResponseCard::Media {
+        now_playing: None,
+        is_playing: false,
+        progress_ms: None,
+        duration_ms: None,
+        device_name: None,
+        volume_percent: None,
+        devices: Vec::new(),
+        recent,
+        premium_required: status == Some(SpotifyTokenStatus::PremiumRequired),
+    };
+    if let (Some(slug), Some(status)) = (&slug, status) {
+        if status != SpotifyTokenStatus::ReauthRequired {
+            let read = async { tokio::join!(spotify.api.playback(slug), spotify.api.devices(slug)) };
+            if let Ok((playback, devices)) = tokio::time::timeout(PLAYER_READ_TIMEOUT, read).await {
+                fill_live(&mut card, playback.ok().flatten(), devices.unwrap_or_default());
+            }
+        }
+    }
+    let running = sources.connectors.sources_for(DomainTag::Media);
+    let synced = sources
+        .store
+        .list_sync_cursor_statuses()
+        .await?
+        .into_iter()
+        .filter(|status| running.contains(&status.source_slug))
+        .map(|status| (status.source_slug, status.last_synced_at))
+        .collect();
+    let facts = SyncFacts {
+        running,
+        synced,
+        reauth: slug
+            .as_ref()
+            .filter(|_| status == Some(SpotifyTokenStatus::ReauthRequired))
+            .map(|slug| format!("spotify:{slug}")),
+        configured: false,
+    };
+    let sync = if slug.is_none() && card.is_empty() {
+        DomainSyncState::NotConnected
+    } else {
+        resolve_sync_state(&facts, !card.is_empty())
+    };
+    Ok(HydratedCard {
+        domain: DomainTag::Media,
+        trust: if card.is_empty() {
+            TrustTaint::TrustedUser
+        } else {
+            TrustTaint::UntrustedExternal
+        },
+        sync,
+        card,
+    })
+}
+
+/// Puts the live player state into a `media` card.
+fn fill_live(
+    card: &mut ResponseCard,
+    playback: Option<core_connectors::SpotifyPlayback>,
+    devices: Vec<core_connectors::SpotifyDevice>,
+) {
+    let ResponseCard::Media {
+        now_playing,
+        is_playing,
+        progress_ms,
+        duration_ms,
+        device_name,
+        volume_percent,
+        devices: listed,
+        ..
+    } = card
+    else {
+        return;
+    };
+    if let Some(playback) = playback {
+        *is_playing = playback.is_playing;
+        *progress_ms = playback.progress_ms;
+        if let Some(track) = playback.track {
+            *duration_ms = track.duration_ms;
+            *now_playing = Some(MediaTrackItem {
+                artists: track.artists_text(),
+                name: track.name,
+                album: track.album,
+                played_at: None,
+            });
+        }
+        if let Some(device) = playback.device {
+            *device_name = Some(device.name);
+            *volume_percent = device.volume_percent;
+        }
+    }
+    *listed = devices
+        .into_iter()
+        .take(MAX_MEDIA_DEVICES)
+        .map(|d| MediaDeviceItem {
+            name: d.name,
+            device_type: d.device_type,
+            is_active: d.is_active,
+            volume_percent: d.volume_percent,
+        })
+        .collect();
 }
 
 // ---------------------------------------------------------------------------------------------

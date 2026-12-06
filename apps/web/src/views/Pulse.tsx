@@ -46,6 +46,8 @@ const severityTone: Record<Insight["severity"], Tone> = {
 const effectTone: Record<EffectClass, Tone> = {
   read_only: "local",
   low_risk_local: "neutral",
+  // Issue #26b (#26a Note 6): small actions on an external service, like pausing Spotify.
+  low_risk: "neutral",
   mutating: "ask",
 };
 

@@ -58,6 +58,16 @@ const EXCLUDED_BIGRAMS: &[(&str, &str)] = &[
     ("health", "endpoint"),
     ("health", "probe"),
     ("bank", "conflict"),
+    // Storage and slide terms, not music (Issue #26b).
+    ("docker", "volume"),
+    ("docker", "volumes"),
+    ("persistent", "volume"),
+    ("volume", "mount"),
+    ("volume", "mounts"),
+    ("volume", "claim"),
+    ("ebs", "volume"),
+    ("speaker", "notes"),
+    ("speaker", "diarization"),
     ("bank", "conflicts"),
     ("memory", "bank"),
     ("memory", "banks"),
@@ -349,6 +359,43 @@ const SMART_HOME_BIGRAMS: &[(&str, &str)] = &[
     ("light", "on"),
     ("light", "off"),
 ];
+/// Issue #26b: music and Spotify playback. Ambiguous verbs ("play", "pause", "resume", "skip",
+/// "track") only count next to a media word, so "play around with rust", "track this bug", "skip
+/// the tests" and "my resume" stay out.
+const MEDIA_WORDS: &[&str] = &[
+    "album",
+    "albums",
+    "music",
+    "playback",
+    "playlist",
+    "playlists",
+    "podcast",
+    "podcasts",
+    "song",
+    "songs",
+    "speaker",
+    "speakers",
+    "spotify",
+    "unpause",
+    "volume",
+];
+const MEDIA_BIGRAMS: &[(&str, &str)] = &[
+    ("now", "playing"),
+    ("what", "playing"),
+    ("currently", "playing"),
+    ("next", "track"),
+    ("previous", "track"),
+    ("skip", "track"),
+    ("this", "track"),
+    ("next", "song"),
+    ("skip", "song"),
+    ("pause", "playback"),
+    ("pause", "music"),
+    ("resume", "playback"),
+    ("resume", "music"),
+    ("resume", "spotify"),
+    ("pause", "spotify"),
+];
 const AUDIO_WORDS: &[&str] = &["dictation", "voicemail", "recordings"];
 const AUDIO_BIGRAMS: &[(&str, &str)] = &[
     ("voice", "memo"),
@@ -499,6 +546,9 @@ pub fn classify_prompt(text: &str) -> ClassificationResult {
         }
         if SMART_HOME_WORDS.contains(tok) || bigram(SMART_HOME_BIGRAMS) {
             mark(DomainTag::SmartHome);
+        }
+        if MEDIA_WORDS.contains(tok) || bigram(MEDIA_BIGRAMS) {
+            mark(DomainTag::Media);
         }
         if AUDIO_WORDS.contains(tok) || bigram(AUDIO_BIGRAMS) {
             mark(DomainTag::Audio);
@@ -688,6 +738,34 @@ mod tests {
         assert!(domains("summarize yesterday's voice memo").contains(&Audio));
         assert!(domains("how was my screen time this week").contains(&Activity));
         assert!(domains("find the photos from the beach").contains(&Vision));
+    }
+
+    /// Issue #26b: playback requests are `Media`; coding talk with the same words is not.
+    #[test]
+    fn media_lexicon_and_its_technical_exclusions() {
+        for text in [
+            "play some jazz on spotify",
+            "pause the music",
+            "skip this song",
+            "what's playing?",
+            "next track please",
+            "set the volume to 30",
+            "play my discover weekly playlist on the kitchen speaker",
+            "save this song to my library",
+        ] {
+            assert!(domains(text).contains(&Media), "{text}");
+        }
+        for text in [
+            "how do I fix this audio buffer underrun",
+            "track this bug in the issue tracker",
+            "let's play around with rust lifetimes",
+            "mount a docker volume in compose",
+            "add speaker notes to the slides",
+            "skip the flaky tests in CI",
+            "how do I pause a thread in python",
+        ] {
+            assert!(!domains(text).contains(&Media), "{text}");
+        }
     }
 
     #[test]
