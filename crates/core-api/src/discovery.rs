@@ -855,6 +855,10 @@ fn printable(text: &str, max: usize) -> String {
         .collect()
 }
 
+/// `CREATE_NO_WINDOW` from the Windows process creation flags.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 async fn run_probe(program: &str, args: &[&str]) -> Option<String> {
     let mut command = tokio::process::Command::new(program);
     command
@@ -863,6 +867,9 @@ async fn run_probe(program: &str, args: &[&str]) -> Option<String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    // A console program started from the windowless desktop agent would flash a console window.
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     let output = tokio::time::timeout(HARDWARE_PROBE_TIMEOUT, command.output())
         .await
         .ok()?
