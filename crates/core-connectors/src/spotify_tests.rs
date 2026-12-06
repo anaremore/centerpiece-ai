@@ -266,7 +266,132 @@ async fn history_poller_ingests_media_captures_with_a_cursor() {
     // The next poll asks only for later plays; an overlapping answer stores nothing twice.
     let stats = poller.poll().await.expect("poll again");
     assert_eq!(stats.items_ingested, 0, "{stats:?}");
-    assert_eq!(web.seen()[1].path, format!("/v1/me/player/recently-played?limit=20&after={newest}"));
+    let history_paths: Vec<String> = web
+        .seen()
+        .into_iter()
+        .map(|r| r.path)
+        .filter(|p| p.starts_with("/v1/me/player/recently-played"))
+        .collect();
+    assert_eq!(history_paths[1], format!("/v1/me/player/recently-played?limit=20&after={newest}"));
+}
+
+const EPISODE_PLAYER: &str = r#"{
+  "is_playing": true,
+  "progress_ms": 1000,
+  "currently_playing_type": "episode",
+  "item": {
+    "type": "episode",
+    "uri": "spotify:episode:512ojhOuo1ktJprKbVcKyQ",
+    "name": "Episode 12: Tides",
+    "duration_ms": 3600000,
+    "images": [{"url": "https://i.scdn.co/image/ep"}],
+    "show": {"name": "Ocean Pod", "publisher": "Sea", "images": [{"url": "https://i.scdn.co/image/show"}]}
+  }
+}"#;
+
+/// Issue #37: the player is asked for episodes too, and an episode shows its title and show,
+/// without any image URL.
+#[tokio::test]
+async fn playback_asks_for_and_parses_podcast_episodes() {
+    let parsed = parse_playback(200, EPISODE_PLAYER.as_bytes()).expect("parse").expect("some");
+    let track = parsed.track.expect("episode");
+    assert!(track.is_episode);
+    assert_eq!(track.name, "Episode 12: Tides");
+    assert_eq!(track.artists_text(), "Ocean Pod");
+    assert_eq!(track.album, None);
+    let printed = format!("{track:?}");
+    assert!(!printed.contains("scdn") && !printed.contains("https"), "{printed}");
+    let music = parse_playback(200, PLAYER.as_bytes()).expect("parse").expect("some");
+    assert!(!music.track.expect("track").is_episode);
+
+    let store = store();
+    let web = FakeSpotifyWeb::new();
+    web.on("GET", "/v1/me/player", 200, EPISODE_PLAYER);
+    let api = SpotifyWebApi::new(connected_provider(&store, &web).await);
+    let playback = api.playback("spotify").await.expect("playback").expect("some");
+    assert!(playback.track.expect("episode").is_episode);
+    assert_eq!(web.seen()[0].path, "/v1/me/player?additional_types=track,episode");
+}
+
+const SAVED_EPISODES: &str = r#"{"items": [
+  {"added_at": "2026-12-01T09:00:00Z", "episode": {"id": "512ojhOuo1ktJprKbVcKyQ", "uri": "spotify:episode:512ojhOuo1ktJprKbVcKyQ",
+    "name": "Episode 12: Tides", "images": [{"url": "https://i.scdn.co/image/ep"}],
+    "resume_point": {"fully_played": false, "resume_position_ms": 120000},
+    "show": {"name": "Ocean Pod", "images": [{"url": "https://i.scdn.co/image/show"}]}}},
+  {"added_at": "2026-11-30T09:00:00Z", "episode": {"id": "0Q86acNRm6V9GYx55SXKwf", "name": "Pilot",
+    "resume_point": {"fully_played": true, "resume_position_ms": 0}, "show": {"name": "Other Show"}}},
+  {"added_at": "2026-11-29T09:00:00Z", "episode": null},
+  {"added_at": "2026-11-29T09:00:00Z", "episode": {"id": "bad/id", "name": "Steered"}}
+]}"#;
+
+/// Issue #37: saved podcast episodes become `media` captures of `untrusted_external` trust, in
+/// plain text, deduplicated by episode id and progress, with no image URL.
+#[tokio::test]
+async fn history_poller_stores_saved_episodes_once() {
+    let store = store();
+    let web = FakeSpotifyWeb::new();
+    web.on("GET", "/v1/me/player/recently-played", 200, r#"{"items":[]}"#);
+    web.on("GET", "/v1/me/episodes", 200, SAVED_EPISODES);
+    let provider = connected_provider(&store, &web).await;
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let poller = SpotifyHistoryPoller::new(provider, "spotify", Arc::clone(&sink));
+    let stats = poller.poll().await.expect("poll");
+    assert_eq!(stats.items_ingested, 2, "{stats:?}");
+    assert!(web.seen().iter().any(|r| r.path == "/v1/me/episodes?limit=20"));
+    let captures = store
+        .list_raw_captures(&RawCaptureFilter {
+            domain: Some(DomainTag::Media),
+            ..RawCaptureFilter::default()
+        })
+        .await
+        .expect("captures");
+    let mut contents: Vec<&str> = captures.iter().map(|c| c.content.as_str()).collect();
+    contents.sort_unstable();
+    assert_eq!(
+        contents,
+        [
+            "Episode: Episode 12: Tides — Ocean Pod (in progress) on Spotify",
+            "Episode: Pilot — Other Show (played) on Spotify",
+        ]
+    );
+    for capture in &captures {
+        assert_eq!(capture.trust, TrustTaint::UntrustedExternal);
+        let all = format!("{} {}", capture.content, capture.metadata_json.as_deref().unwrap_or_default());
+        assert!(!all.contains("scdn") && !all.contains("https"), "{all}");
+        assert!(play_of_capture(capture).is_none(), "an episode is not a play");
+    }
+    let stats = poller.poll().await.expect("poll again");
+    assert_eq!(stats.items_ingested, 0, "{stats:?}");
+    assert_eq!(stats.items_skipped_duplicate, 2, "{stats:?}");
+}
+
+/// Issue #37: a grant made before `user-library-read` was asked for gets `403` from
+/// `/v1/me/episodes`. The poll still succeeds, the plays are stored, and the account is neither
+/// `reauth_required` nor `premium_required`.
+#[tokio::test]
+async fn saved_episodes_403_is_skipped_quietly() {
+    let store = store();
+    let web = FakeSpotifyWeb::new();
+    web.on(
+        "GET",
+        "/v1/me/player/recently-played",
+        200,
+        &history(&[("2026-12-01T10:00:00.000Z", "One")]),
+    );
+    web.on(
+        "GET",
+        "/v1/me/episodes",
+        403,
+        r#"{"error":{"status":403,"message":"Insufficient client scope"}}"#,
+    );
+    let provider = connected_provider(&store, &web).await;
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let poller = SpotifyHistoryPoller::new(Arc::clone(&provider), "spotify", sink);
+    let stats = poller.poll().await.expect("a 403 on episodes is not fatal");
+    assert_eq!(stats.items_ingested, 1, "{stats:?}");
+    assert!(stats.errors.is_empty(), "{stats:?}");
+    let summary = provider.summary("spotify").await.expect("summary").expect("some");
+    assert_eq!(summary.status, SpotifyTokenStatus::Active);
 }
 
 /// A refused grant stops the poller as `ReauthRequired` and saves no cursor.

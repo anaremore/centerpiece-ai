@@ -95,9 +95,9 @@ pub use simplefin::{
     SIMPLEFIN_BALANCE_REF_PREFIX, SIMPLEFIN_LOOKBACK_SECS,
 };
 pub use spotify::{
-    spotify_cursor_slug, PlayTarget, SpotifyDevice, SpotifyHistoryPoller, SpotifyPlay,
-    SpotifyPlayback, SpotifyRepeat, SpotifySearchHit, SpotifySearchKind, SpotifyTrack,
-    SpotifyWebApi, MAX_SEARCH_LIMIT,
+    spotify_cursor_slug, EpisodeProgress, PlayTarget, SpotifyDevice, SpotifyHistoryPoller,
+    SpotifyPlay, SpotifyPlayback, SpotifyRepeat, SpotifySavedEpisode, SpotifySearchHit,
+    SpotifySearchKind, SpotifyTrack, SpotifyWebApi, MAX_SEARCH_LIMIT,
 };
 pub use spotify_oauth::{
     HttpsSpotifyApiTransport, HttpsSpotifyTransport, SpotifyApiTransport, SpotifyClient,

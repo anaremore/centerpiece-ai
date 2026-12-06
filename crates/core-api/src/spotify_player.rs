@@ -113,7 +113,13 @@ pub(crate) async fn sync_spotify_live(state: &AppState, slug: &str, connected: b
 }
 
 /// How a Web API failure is answered: plain English, never Spotify's own text.
+///
+/// Issue #37: an HTTP status from Spotify is logged (the status only: never a token, a query or
+/// Spotify's answer), so an unexpected one such as `411` shows in the logs at once.
 pub(crate) fn api_error(err: &SpotifyError) -> ApiError {
+    if let SpotifyError::Api(status) = err {
+        warn!(status = *status, "Spotify playback command failed");
+    }
     match err {
         SpotifyError::PremiumRequired => ApiError::new(
             StatusCode::FORBIDDEN,

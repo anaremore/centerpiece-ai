@@ -285,3 +285,80 @@ async fn media_card_is_live_and_falls_back_to_recent_plays() {
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].name, "Earlier");
 }
+
+/// Issue #37: "play it" after a `media` turn stays `media`. The generic verb "play" matches no
+/// stored record, so a "Google Play" email is neither retrieved nor shown as an `email` card.
+/// Fails without the fix: "play it" alone classifies as `public`, Layer B matches "play" in the
+/// email, and the email card is promoted into the turn.
+#[tokio::test]
+async fn play_it_after_a_media_turn_stays_media_and_never_pulls_google_play_mail() {
+    use core_store::{RawCaptureStore, ThreadStore};
+    use core_types::{ChatMessage, ChatRole, ChatThread, RawCapture, TrustTaint};
+
+    let (state, _web) = setup().await;
+    let now = chrono::Utc::now();
+    let thread_id = uuid::Uuid::new_v4();
+    state
+        .store
+        .create_thread(&ChatThread {
+            id: thread_id,
+            title: "t".to_owned(),
+            taint_domains: BTreeSet::new(),
+            trust: TrustTaint::TrustedUser,
+            locked_local: false,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .expect("thread");
+    state
+        .store
+        .append_message(&ChatMessage {
+            id: uuid::Uuid::new_v4(),
+            thread_id,
+            role: ChatRole::User,
+            content: "play some jazz on spotify".to_owned(),
+            domains: BTreeSet::from([DomainTag::Media]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: now,
+            cards: Vec::new(),
+        })
+        .await
+        .expect("message");
+    state
+        .store
+        .insert_raw_capture(&RawCapture {
+            id: uuid::Uuid::new_v4(),
+            source: "google:me:gmail".to_owned(),
+            content: "Your Google Play order receipt: play pass monthly".to_owned(),
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: None,
+            captured_at: now,
+            expires_at: now + chrono::Duration::days(30),
+            consolidated: false,
+        })
+        .await
+        .expect("capture");
+
+    let body: crate::chat::ChatRequest =
+        serde_json::from_value(json!({ "thread_id": thread_id, "message": "play it" })).expect("body");
+    let (request, _) = crate::chat::build_request(&state, &body).await.expect("request");
+    assert_eq!(request.input_domains, BTreeSet::from([DomainTag::Media]));
+    assert!(
+        request.retrieved_memories.iter().all(|c| c.domain != DomainTag::Email),
+        "{:?}",
+        request.retrieved_memories.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    let cards: Vec<DomainTag> = request.verified_cards.iter().map(|c| c.domain).collect();
+    assert_eq!(cards, [DomainTag::Media]);
+
+    // A message with its own topic is left alone.
+    let body: crate::chat::ChatRequest =
+        serde_json::from_value(json!({ "thread_id": thread_id, "message": "what is the capital of australia?" }))
+            .expect("body");
+    let (request, _) = crate::chat::build_request(&state, &body).await.expect("request");
+    assert!(!request.input_domains.contains(&DomainTag::Media), "{:?}", request.input_domains);
+}

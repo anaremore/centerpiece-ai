@@ -133,6 +133,44 @@ async fn the_https_api_transport_refuses_foreign_urls_before_connecting() {
     }
 }
 
+/// Issue #37: Spotify answers a `PUT`/`POST` without a length with `411 Length Required`, so every
+/// bodyless write (pause, resume, next, previous, volume, shuffle, repeat) carries
+/// `Content-Length: 0`. Reads carry none, and a JSON body keeps its own length.
+#[test]
+fn bodyless_writes_carry_content_length_zero() {
+    let client = reqwest::Client::new();
+    let url = Url::parse("https://api.spotify.com/v1/me/player/pause").expect("url");
+    for method in [reqwest::Method::PUT, reqwest::Method::POST] {
+        let request = api_request_builder(&client, method.clone(), &url, ACCESS, None)
+            .expect("builder")
+            .build()
+            .expect("request");
+        assert_eq!(
+            request.headers().get(CONTENT_LENGTH).map(|v| v.to_str().expect("ascii")),
+            Some("0"),
+            "{method} without a body must say Content-Length: 0"
+        );
+        assert_eq!(request.body().and_then(reqwest::Body::as_bytes), Some(&b""[..]), "{method}");
+    }
+    let get = api_request_builder(&client, reqwest::Method::GET, &url, ACCESS, None)
+        .expect("builder")
+        .build()
+        .expect("request");
+    assert!(get.headers().get(CONTENT_LENGTH).is_none());
+    assert!(get.body().is_none());
+    let body = serde_json::json!({ "uris": ["spotify:track:abc"] });
+    let put = api_request_builder(&client, reqwest::Method::PUT, &url, ACCESS, Some(&body))
+        .expect("builder")
+        .build()
+        .expect("request");
+    assert_eq!(put.headers()[CONTENT_TYPE], "application/json");
+    assert_ne!(put.headers().get(CONTENT_LENGTH).map(|v| v.to_str().expect("ascii")), Some("0"));
+    assert_eq!(
+        put.body().and_then(reqwest::Body::as_bytes),
+        Some(body.to_string().as_bytes())
+    );
+}
+
 #[test]
 fn begin_builds_a_public_s256_url_and_refuses_non_ip_loopback_redirects() {
     let pending = SpotifyPendingAuthorizations::default();
@@ -151,7 +189,7 @@ fn begin_builds_a_public_s256_url_and_refuses_non_ip_loopback_redirects() {
     assert!(!query.contains_key("client_secret"));
     assert_eq!(
         query["scope"],
-        "user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-recently-played user-library-modify playlist-read-private playlist-modify-private playlist-modify-public"
+        "user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-recently-played user-library-modify playlist-read-private playlist-modify-private playlist-modify-public user-library-read"
     );
     assert_eq!(query["state"].len(), 43);
     let taken = pending.take(&query["state"], now).expect("pending");

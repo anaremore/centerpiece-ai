@@ -18,6 +18,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use core_connectors::{
     PlayTarget, SpotifyDevice, SpotifyError, SpotifyRepeat, SpotifySearchKind, SpotifyWebApi,
 };
@@ -56,7 +57,7 @@ pub fn spotify_server_config() -> McpServerConfig {
         .with_keywords([
             "spotify", "music", "song", "songs", "track", "album", "artist", "playlist", "play",
             "playing", "pause", "resume", "skip", "next", "previous", "volume", "louder",
-            "quieter", "speaker", "shuffle", "repeat", "save", "like",
+            "quieter", "speaker", "shuffle", "repeat", "save", "like", "podcast", "episode",
         ])
 }
 
@@ -128,7 +129,7 @@ fn descriptors() -> Vec<ToolDescriptor> {
         ),
         tool(
             PLAY,
-            "Play a song, album, playlist or artist on Spotify, optionally on a named speaker. Without a query it resumes.",
+            "Play a song, album, playlist or artist on Spotify, optionally on a named speaker. Without a query (or for \"something\" or \"a random song\") it resumes what is loaded, or plays a track from the recent listening history.",
             json!({
                 "type": "object",
                 "properties": {
@@ -158,7 +159,7 @@ fn descriptors() -> Vec<ToolDescriptor> {
         ),
         tool(
             LIBRARY,
-            "Save the current Spotify track to the library, remove it, or add it to a playlist. Always asks the user to approve first.",
+            "Save or remove a track/episode or add to a playlist (write-only — do NOT use to check listening history or search). Acts on what plays now and always asks the user to approve first.",
             json!({
                 "type": "object",
                 "properties": {
@@ -238,8 +239,12 @@ fn parse<T: for<'de> Deserialize<'de>>(call: &McpToolCall) -> Result<T, String> 
         .map_err(|_| format!("The arguments of {} are not valid.", call.tool_name()))
 }
 
-/// What a Web API failure tells the model. Plain English, never Spotify's text.
+/// What a Web API failure tells the model. Plain English, never Spotify's text. An HTTP status
+/// is logged (the status only), so an unexpected one shows in the logs (Issue #37).
 fn say(err: &SpotifyError) -> String {
+    if let SpotifyError::Api(status) = err {
+        tracing::warn!(status = *status, "Spotify playback command failed");
+    }
     match err {
         SpotifyError::PremiumRequired => {
             "Spotify Premium is needed for playback control. Listening history still syncs.".to_owned()
@@ -256,6 +261,20 @@ fn say(err: &SpotifyError) -> String {
         SpotifyError::Api(status) => format!("Spotify did not do it (HTTP {status})."),
         _ => "Spotify could not be reached.".to_owned(),
     }
+}
+
+/// A `play` query that names nothing to search for: empty, or only words like "something",
+/// "random", "a song", "music" (Issue #37).
+fn is_vague_query(query: &str) -> bool {
+    const FILLER: &[&str] = &[
+        "a", "an", "any", "anything", "me", "music", "random", "randomly", "some", "something",
+        "song", "songs", "the", "track", "tracks", "tune", "tunes", "please", "spotify", "on",
+        "play", "else", "whatever",
+    ];
+    normalize(query)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .all(|w| FILLER.contains(&w))
 }
 
 const fn no_device() -> &'static str {
@@ -390,7 +409,9 @@ impl SpotifyTools {
                     if p.is_playing { "Now playing" } else { "Paused:" },
                     track.name
                 );
-                if !track.artists.is_empty() {
+                if track.is_episode && !track.artists.is_empty() {
+                    line.push_str(&format!(", an episode of {}", track.artists_text()));
+                } else if !track.artists.is_empty() {
                     line.push_str(&format!(" by {}", track.artists_text()));
                 }
                 if let Some(album) = &track.album {
@@ -470,6 +491,51 @@ impl SpotifyTools {
         }
     }
 
+    /// Issue #37: no query (or a vague one: "something", "a random song") resumes what is
+    /// loaded; with nothing loaded it plays a track from the recent listening history, so "play
+    /// something" never fails for want of a search term.
+    async fn play_anything(&self, slug: &str, device_id: Option<&str>, on: &str) -> ToolResult {
+        let loaded = self
+            .api
+            .playback(slug)
+            .await
+            .map_err(|e| say(&e))?
+            .is_some_and(|p| p.track.is_some());
+        if !loaded {
+            let recent = self.api.recently_played(slug, None).await.map_err(|e| say(&e))?;
+            let mut tracks: Vec<_> = recent
+                .into_iter()
+                .map(|play| play.track)
+                .filter(|t| !t.is_episode && t.uri.is_some())
+                .collect();
+            tracks.dedup_by(|a, b| a.uri == b.uri);
+            if !tracks.is_empty() {
+                // Not cryptographic: just not always the newest one.
+                let nanos = usize::try_from(Utc::now().timestamp_subsec_nanos()).unwrap_or(0);
+                let track = tracks.swap_remove(nanos % tracks.len());
+                let uri = track.uri.clone().unwrap_or_default();
+                self.api
+                    .play(slug, &PlayTarget::Track(uri), device_id)
+                    .await
+                    .map_err(|e| say(&e))?;
+                let by = if track.artists.is_empty() {
+                    String::new()
+                } else {
+                    format!(" by {}", track.artists_text())
+                };
+                return Ok(format!(
+                    "Playing \"{}\"{by}{on}, from your recent listening.",
+                    track.name
+                ));
+            }
+        }
+        self.api
+            .play(slug, &PlayTarget::Resume, device_id)
+            .await
+            .map_err(|e| say(&e))?;
+        Ok(format!("Resumed playback{on}."))
+    }
+
     async fn play(&self, call: &McpToolCall) -> ToolResult {
         let args: PlayArgs = parse(call)?;
         let slug = self.slug().await?;
@@ -477,12 +543,8 @@ impl SpotifyTools {
         let (device_id, device_name) = self.play_device(&devices, args.device_name.as_deref()).await?;
         let on = device_name.map(|n| format!(" on {n}")).unwrap_or_default();
         let query = args.query.as_deref().map(str::trim).unwrap_or_default();
-        if query.is_empty() {
-            self.api
-                .play(&slug, &PlayTarget::Resume, device_id.as_deref())
-                .await
-                .map_err(|e| say(&e))?;
-            return Ok(format!("Resumed playback{on}."));
+        if is_vague_query(query) {
+            return self.play_anything(&slug, device_id.as_deref(), &on).await;
         }
         let kind = args.kind.unwrap_or(SpotifySearchKind::Track);
         let hits = self

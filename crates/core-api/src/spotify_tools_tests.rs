@@ -254,3 +254,62 @@ fn volume_math_is_bounded() {
     assert_eq!(target_volume(&args(None, Some(-1e12)), Some(10)), Ok(0));
     assert!(target_volume(&args(None, Some(5.0)), None).is_err());
 }
+
+/// Issue #37: "play something" / "a random song" never fails for want of a query. With a track
+/// loaded it resumes; with nothing loaded it plays a track from the recent listening history.
+#[tokio::test]
+async fn play_without_a_real_query_resumes_or_picks_from_history() {
+    assert!(is_vague_query(""));
+    assert!(is_vague_query("a random song"));
+    assert!(is_vague_query("Something"));
+    assert!(is_vague_query("play anything please"));
+    assert!(!is_vague_query("kind of blue"));
+    assert!(!is_vague_query("random access memories"));
+
+    let rig = rig().await;
+    let (text, is_error) = run(&rig, PLAY, json!({ "query": "a random song" })).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "Resumed playback on Office.");
+    assert!(rig.web.seen().iter().all(|r| !r.path.starts_with("/v1/search")));
+
+    // Nothing loaded anywhere: a track from the recent history.
+    rig.web.on("GET", "/v1/me/player", 204, "");
+    rig.web.on(
+        "GET",
+        "/v1/me/player/recently-played",
+        200,
+        r#"{"items":[{"played_at":"2026-12-01T10:00:00Z","track":{"uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC","name":"Earlier","artists":[{"name":"Band"}]}}]}"#,
+    );
+    let (text, is_error) = run(&rig, PLAY, json!({})).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "Playing \"Earlier\" by Band on Office, from your recent listening.");
+    let last = rig.web.writes().pop().expect("write");
+    assert_eq!(last.path, "/v1/me/player/play");
+    assert_eq!(last.body, Some(json!({ "uris": ["spotify:track:4uLU6hMCjMI75M1A2tKUQC"] })));
+}
+
+/// Issue #37: the library tool says it only writes, so a small model does not call it to read the
+/// listening history.
+#[test]
+fn library_description_says_write_only() {
+    let library = descriptors().into_iter().find(|d| d.name == LIBRARY).expect("library");
+    assert!(library.description.contains("write-only"), "{}", library.description);
+    assert!(library.description.contains("do NOT use to check listening history"), "{}", library.description);
+}
+
+/// Issue #37: a podcast episode that plays is described as an episode of its show.
+#[tokio::test]
+async fn status_describes_a_playing_episode() {
+    let rig = rig().await;
+    rig.web.on(
+        "GET",
+        "/v1/me/player",
+        200,
+        r#"{"is_playing": true, "item": {"type": "episode", "uri": "spotify:episode:512ojhOuo1ktJprKbVcKyQ",
+            "name": "Tides", "show": {"name": "Ocean Pod", "images": [{"url": "https://i.scdn.co/image/x"}]}}}"#,
+    );
+    let (text, is_error) = run(&rig, STATUS, json!({})).await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Now playing \"Tides\", an episode of Ocean Pod"), "{text}");
+    assert!(!text.contains("scdn") && !text.contains("https"), "{text}");
+}

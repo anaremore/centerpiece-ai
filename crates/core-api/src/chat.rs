@@ -25,7 +25,7 @@ use core_router::{
     StreamChunk, ToolCallDelta, ToolDefinition, TurnStatus, TurnStatusSink,
 };
 use core_store::{
-    salient_tokens, HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
+    HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
     ApprovalStore, AuditStore, RawCaptureStore, TaskFilter, TaskStore, ThreadArchiveFilter, ThreadStore,
     TimeSeriesStore,
 };
@@ -248,7 +248,7 @@ pub async fn chat(
 }
 
 /// The request for a new turn, and when its thread last changed (for a consent question).
-async fn build_request(
+pub(crate) async fn build_request(
     state: &AppState,
     body: &ChatRequest,
 ) -> Result<(RouteRequest, DateTime<Utc>), ApiError> {
@@ -257,7 +257,13 @@ async fn build_request(
         .get_thread(body.thread_id)
         .await?
         .ok_or_else(|| ApiError::not_found("thread"))?;
-    let domains = turn_domains(&body.message, body.domains.as_ref());
+    let mut domains = turn_domains(&body.message, body.domains.as_ref());
+    if body.domains.is_none() {
+        if let Some(carried) = follow_up_carry(state, body.thread_id, &body.message).await? {
+            domains.remove(&DomainTag::Public);
+            domains.extend(carried);
+        }
+    }
     let mut request = RouteRequest::new(
         body.thread_id,
         body.message.clone(),
@@ -292,6 +298,34 @@ async fn build_request(
     request.effort = body.effort;
     request.surface = body.surface;
     Ok((request, thread.updated_at))
+}
+
+/// Earlier user messages read to find the topic a short follow-up continues.
+const FOLLOW_UP_LOOKBACK_MESSAGES: usize = 8;
+
+/// Issue #37: the topical domains a short follow-up ("play it", "what about now?", "turn them
+/// off") carries forward from the earlier user messages of its thread
+/// ([`core_types::follow_up_domains`]). Only ever adds domains to a turn.
+async fn follow_up_carry(
+    state: &AppState,
+    thread_id: Uuid,
+    message: &str,
+) -> Result<Option<Vec<DomainTag>>, ApiError> {
+    if !core_types::is_short_follow_up(message) {
+        return Ok(None);
+    }
+    let earlier = state
+        .store
+        .list_messages(thread_id, Some(FOLLOW_UP_LOOKBACK_MESSAGES))
+        .await?;
+    Ok(core_types::follow_up_domains(
+        message,
+        earlier
+            .iter()
+            .rev()
+            .filter(|m| m.role == ChatRole::User)
+            .map(|m| m.content.as_str()),
+    ))
 }
 
 /// A chosen local model must be well formed (`validate_local_model_tag`) and, for Ollama, listed by
@@ -334,7 +368,8 @@ pub async fn retrieve_turn_context(
     domains: &BTreeSet<DomainTag>,
     public_only: bool,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
-    let tokens = salient_tokens(message);
+    // Issue #37: generic action verbs ("play", "turn", "check", ...) never match records.
+    let tokens = crate::cards::retrieval_tokens(message);
     let broad_finance = !public_only && domains.contains(&DomainTag::Finance);
     let broad_health = !public_only && domains.contains(&DomainTag::Health);
     if tokens.is_empty() && !broad_finance && !broad_health {
@@ -349,7 +384,7 @@ pub async fn retrieve_turn_context(
         ..MemoryFilter::default()
     };
     if !tokens.is_empty() {
-        let memories = store.search_memories_salient(message, &filter).await?;
+        let memories = store.search_memories_salient(&tokens.join(" "), &filter).await?;
         out.extend(memories.into_iter().map(|hit| memory_context(hit.entry)));
     }
 
@@ -819,6 +854,31 @@ async fn run_turn(
     state.check_cloud_exhaustion();
 }
 
+/// What the user reads when a tool call fails (Issue #37). A privacy-gate refusal is calm, plain
+/// English that says what to do; it never echoes the gate's internal wording or domain sets.
+fn tool_failure_note(call: &McpToolCall, err: &core_mcp::McpError) -> String {
+    use core_mcp::McpError;
+    use core_types::CloudGateError;
+    let (tool, server) = (call.tool_name(), call.server_id());
+    match err {
+        McpError::CloudGate(CloudGateError::BlockedLocalOnly { .. }) => format!(
+            "Paused by your Privacy settings: {tool} on {server} needs cloud access, which is \
+             currently blocked for this chat's privacy level. You can adjust domain rules in \
+             Settings → Privacy (and start a new chat)."
+        ),
+        McpError::CloudGate(CloudGateError::BlockedBackgroundPolicy) => format!(
+            "Paused by your Privacy settings: {tool} on {server} needs cloud access, which is \
+             turned off for background work. You can change this in Settings → Privacy."
+        ),
+        McpError::CloudGate(CloudGateError::ConsentRequired { .. }) => format!(
+            "Paused by your Privacy settings: {tool} on {server} needs cloud access, and this \
+             chat's privacy level asks for your permission first. You can adjust domain rules in \
+             Settings → Privacy."
+        ),
+        other => format!("{tool} on {server} could not be used: {other}."),
+    }
+}
+
 /// Carries out the calls of a model as far as the host permits, and returns the final event.
 async fn use_tools(
     state: &AppState,
@@ -858,7 +918,7 @@ async fn use_tools(
                 // If the client is gone, the approval still waits in the queue.
                 let _ = events.send(event("approval_required", question)).await;
             }
-            Err(err) => notes.push(format!("{name} could not be used: {err}.")),
+            Err(err) => notes.push(tool_failure_note(&call, &err)),
         }
     }
 
@@ -1686,6 +1746,34 @@ mod tests {
 
         let short = memory_context(memory("short".to_owned()));
         assert_eq!(short.content, "Notes\nshort");
+    }
+
+    /// Issue #37: a privacy-gate refusal reads as calm guidance and never echoes the gate's
+    /// internal wording (`MCP call refused`, `LocalOnly`) or a debug-printed domain set.
+    #[test]
+    fn privacy_refusals_are_plain_english() {
+        use core_mcp::McpError;
+        use core_types::CloudGateError;
+        let call = McpToolCall::new("spotify", "play", json!({}).as_object().expect("object"))
+            .expect("call");
+        let domains = BTreeSet::from([DomainTag::Media]);
+        for err in [
+            McpError::CloudGate(CloudGateError::BlockedLocalOnly { domains: domains.clone() }),
+            McpError::CloudGate(CloudGateError::BlockedBackgroundPolicy),
+            McpError::CloudGate(CloudGateError::ConsentRequired {
+                domains,
+                trust: TrustTaint::TrustedUser,
+            }),
+        ] {
+            let note = tool_failure_note(&call, &err);
+            assert!(note.starts_with("Paused by your Privacy settings: play on spotify"), "{note}");
+            assert!(note.contains("Settings → Privacy"), "{note}");
+            for raw in ["MCP call refused", "privacy gate", "LocalOnly", "{Media}", "Media", "{", "}", "payload"] {
+                assert!(!note.contains(raw), "{raw:?} leaked into {note:?}");
+            }
+        }
+        let other = tool_failure_note(&call, &McpError::Timeout);
+        assert!(other.starts_with("play on spotify could not be used"), "{other}");
     }
 
     #[test]

@@ -24,7 +24,10 @@ pub use cards::{
     MAX_FINANCE_TRANSACTIONS, MAX_HEALTH_METRICS, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT,
     MAX_SMARTHOME_ROOMS, MAX_SMARTHOME_ROOM_LIGHTS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
 };
-pub use classify::{classify_prompt, ClassificationResult};
+pub use classify::{
+    classify_prompt, follow_up_domains, is_short_follow_up, ClassificationResult,
+    MAX_FOLLOW_UP_WORDS,
+};
 pub use config::AppConfig;
 pub use logfile::{create_log_dir, log_dir, RotatingLogFile, MAX_LOG_BYTES};
 pub use effort::{EffectiveEffort, EffortReason, EffortSupport, ReasoningEffort, TurnSurface};

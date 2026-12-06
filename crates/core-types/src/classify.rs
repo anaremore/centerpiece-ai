@@ -365,6 +365,8 @@ const SMART_HOME_BIGRAMS: &[(&str, &str)] = &[
 const MEDIA_WORDS: &[&str] = &[
     "album",
     "albums",
+    "episode",
+    "episodes",
     "music",
     "playback",
     "playlist",
@@ -588,6 +590,59 @@ pub fn classify_prompt(text: &str) -> ClassificationResult {
     }
 }
 
+/// Longest text, in words, that counts as a short follow-up ("play it", "what about now?",
+/// "turn them off", "skip it").
+pub const MAX_FOLLOW_UP_WORDS: usize = 5;
+
+/// Whether `text` is a short follow-up: one to [`MAX_FOLLOW_UP_WORDS`] words.
+#[must_use]
+pub fn is_short_follow_up(text: &str) -> bool {
+    let words = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .count();
+    (1..=MAX_FOLLOW_UP_WORDS).contains(&words)
+}
+
+/// A domain that says what a turn is about (not `Public`, and not the catch-all `Notes`).
+const fn is_topical(domain: DomainTag) -> bool {
+    !matches!(domain, DomainTag::Public | DomainTag::Notes)
+}
+
+/// Issue #37: the domains a short follow-up carries forward from earlier in its thread.
+///
+/// `text` is the new message; `earlier_user_messages` are the thread's earlier user messages,
+/// newest first. When `text` is a short follow-up ([`is_short_follow_up`]) and Layer A finds no
+/// topical domain in it ("play it", "what about now?", "turn them off"), the topical domains of
+/// the most recent earlier message that has any are returned, stepping back only over earlier
+/// short follow-ups. Anything else (a long message, a message with its own topic, an earlier
+/// message that changed the subject to something public) returns `None`.
+///
+/// This only ever *adds* domains to a turn, so it can never make a turn less private.
+#[must_use]
+pub fn follow_up_domains<'a>(
+    text: &str,
+    earlier_user_messages: impl IntoIterator<Item = &'a str>,
+) -> Option<Vec<DomainTag>> {
+    if !is_short_follow_up(text) || classify_prompt(text).domains.into_iter().any(is_topical) {
+        return None;
+    }
+    for earlier in earlier_user_messages {
+        let topical: Vec<DomainTag> = classify_prompt(earlier)
+            .domains
+            .into_iter()
+            .filter(|d| is_topical(*d))
+            .collect();
+        if !topical.is_empty() {
+            return Some(topical);
+        }
+        if !is_short_follow_up(earlier) {
+            return None;
+        }
+    }
+    None
+}
+
 /// `500mg`, `500 mg`, `25mcg`, `25 mcg`.
 fn is_dosage(tok: &str, next: Option<&str>) -> bool {
     let digits = tok.bytes().take_while(u8::is_ascii_digit).count();
@@ -640,6 +695,49 @@ mod tests {
 
     fn domains(text: &str) -> Vec<DomainTag> {
         classify_prompt(text).domains
+    }
+
+    /// Issue #37: a short follow-up with no topic of its own carries the topic of the turn
+    /// before it; a message with its own topic, a long one, or a thread that moved on does not.
+    #[test]
+    fn short_follow_ups_carry_the_previous_topic() {
+        assert!(is_short_follow_up("play it"));
+        assert!(is_short_follow_up("what about now?"));
+        assert!(!is_short_follow_up(""));
+        assert!(!is_short_follow_up("tell me more about the history of the roman empire"));
+
+        for follow_up in ["play it", "skip it", "what about now?", "pause"] {
+            assert_eq!(
+                follow_up_domains(follow_up, ["play some jazz on spotify"]),
+                Some(vec![Media]),
+                "{follow_up}"
+            );
+        }
+        assert_eq!(
+            follow_up_domains("turn them off", ["are the living room lights on?"]),
+            Some(vec![SmartHome])
+        );
+        // Steps back over earlier short follow-ups, newest first.
+        assert_eq!(
+            follow_up_domains("play it", ["what about now?", "what's playing on spotify?"]),
+            Some(vec![Media])
+        );
+        // Its own topic wins; a long message or a change of subject stops the carry.
+        assert_eq!(follow_up_domains("check my email", ["play some jazz on spotify"]), None);
+        assert_eq!(
+            follow_up_domains(
+                "and then what happened after the fall of the western half",
+                ["play some jazz on spotify"]
+            ),
+            None
+        );
+        assert_eq!(
+            follow_up_domains("play it", ["what is the capital of australia?", "play some jazz on spotify"]),
+            None
+        );
+        assert_eq!(follow_up_domains("play it", std::iter::empty()), None);
+        // Never a carry of `Public` or `Notes` alone.
+        assert_eq!(follow_up_domains("play it", ["hello"]), None);
     }
 
     #[test]

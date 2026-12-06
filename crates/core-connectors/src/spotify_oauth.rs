@@ -35,7 +35,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use core_store::{InsightStore, SecretVaultStore};
 use core_types::{DomainTag, InsightSeverity, ProactiveInsight, TrustTaint};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -79,6 +79,8 @@ const VAULT_PREFIX: &str = "connector:spotify:";
 
 /// The Spotify scopes a user can grant: playback state and control, listening history, and
 /// (Issue #26b) saving to the library and adding to playlists, which always ask for approval.
+/// Issue #37 adds `user-library-read`, for the saved podcast episodes the history poller reads.
+/// Grants made before it lack that scope; the poller then skips episodes quietly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpotifyScope {
@@ -90,10 +92,12 @@ pub enum SpotifyScope {
     PlaylistReadPrivate,
     PlaylistModifyPrivate,
     PlaylistModifyPublic,
+    UserLibraryRead,
 }
 
 impl SpotifyScope {
-    pub const ALL: [Self; 8] = [
+    /// Every scope, which is also what a connect asks for when the client names none.
+    pub const ALL: [Self; 9] = [
         Self::UserReadPlaybackState,
         Self::UserModifyPlaybackState,
         Self::UserReadCurrentlyPlaying,
@@ -102,6 +106,7 @@ impl SpotifyScope {
         Self::PlaylistReadPrivate,
         Self::PlaylistModifyPrivate,
         Self::PlaylistModifyPublic,
+        Self::UserLibraryRead,
     ];
 
     /// The OAuth scope string Spotify knows this choice by.
@@ -116,6 +121,7 @@ impl SpotifyScope {
             Self::PlaylistReadPrivate => "playlist-read-private",
             Self::PlaylistModifyPrivate => "playlist-modify-private",
             Self::PlaylistModifyPublic => "playlist-modify-public",
+            Self::UserLibraryRead => "user-library-read",
         }
     }
 
@@ -594,6 +600,31 @@ impl fmt::Debug for HttpsSpotifyApiTransport {
     }
 }
 
+/// The Web API request: bearer token, `Accept: application/json`, and the JSON body if any.
+///
+/// Issue #37: a `PUT` or `POST` without a body (`pause`, `play` to resume, `next`, `previous`,
+/// `volume`, `shuffle`, `repeat`) carries an explicit `Content-Length: 0`. Without it the request
+/// goes out with no length at all, and `api.spotify.com` answers `411 Length Required`.
+fn api_request_builder(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &Url,
+    access_token: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<reqwest::RequestBuilder, ConnectorError> {
+    let bodyless_write = body.is_none() && matches!(method, reqwest::Method::PUT | reqwest::Method::POST);
+    let mut request = client
+        .request(method, url.clone())
+        .header(AUTHORIZATION, crate::http::build_bearer_header(access_token)?)
+        .header(ACCEPT, "application/json");
+    if let Some(body) = body {
+        request = request.json(body);
+    } else if bodyless_write {
+        request = request.header(CONTENT_LENGTH, 0).body(Vec::<u8>::new());
+    }
+    Ok(request)
+}
+
 #[async_trait]
 impl SpotifyApiTransport for HttpsSpotifyApiTransport {
     async fn send(
@@ -605,14 +636,7 @@ impl SpotifyApiTransport for HttpsSpotifyApiTransport {
     ) -> Result<SpotifyApiResponse, ConnectorError> {
         require_spotify_url(SpotifyHost::Api, url)?;
         let client = pinned_client(&self.client, API_HOSTS, API_TIMEOUT)?;
-        let mut request = client
-            .request(method, url.clone())
-            .header(AUTHORIZATION, crate::http::build_bearer_header(access_token)?)
-            .header(ACCEPT, "application/json");
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = request
+        let response = api_request_builder(client, method, url, access_token, body)?
             .send()
             .await
             .map_err(|err| crate::http::map_reqwest_error("Spotify API request failed", err))?;

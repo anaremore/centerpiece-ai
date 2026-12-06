@@ -39,6 +39,11 @@ use crate::spotify_oauth::{SpotifyError, SpotifyTokenProvider};
 pub const MAX_SEARCH_LIMIT: u8 = 10;
 /// Recently played tracks asked for per poll (Spotify's maximum is 50).
 pub const RECENTLY_PLAYED_LIMIT: u8 = 20;
+/// Saved podcast episodes asked for per poll (Issue #37).
+pub const SAVED_EPISODES_LIMIT: u8 = 20;
+/// The player path: `additional_types` makes Spotify describe a podcast episode that plays (it
+/// otherwise answers `item: null` for one).
+pub const PLAYER_PATH: &str = "/v1/me/player?additional_types=track,episode";
 /// Longest text field kept from a Spotify answer, in characters.
 const MAX_TEXT_CHARS: usize = 200;
 /// Most artists kept per track.
@@ -92,6 +97,8 @@ fn query_value(raw: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// A track (or podcast episode). Plain text and a validated URI: no image, no other URL.
+///
+/// For an episode, `artists` holds the show's name and `album` is `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SpotifyTrack {
     pub uri: Option<String>,
@@ -99,6 +106,8 @@ pub struct SpotifyTrack {
     pub artists: Vec<String>,
     pub album: Option<String>,
     pub duration_ms: Option<u64>,
+    /// A podcast episode rather than a music track.
+    pub is_episode: bool,
 }
 
 impl SpotifyTrack {
@@ -209,6 +218,13 @@ fn text_of(value: &Value, key: &str) -> Option<String> {
 
 fn parse_track(value: &Value) -> Option<SpotifyTrack> {
     let name = text_of(value, "name")?;
+    let uri = value
+        .get("uri")
+        .and_then(Value::as_str)
+        .filter(|uri| valid_spotify_uri(uri))
+        .map(str::to_owned);
+    let is_episode = value.get("type").and_then(Value::as_str) == Some("episode")
+        || uri.as_deref().is_some_and(|u| u.starts_with("spotify:episode:"));
     let mut artists: Vec<String> = value
         .get("artists")
         .and_then(Value::as_array)
@@ -221,17 +237,13 @@ fn parse_track(value: &Value) -> Option<SpotifyTrack> {
         }
     }
     let album = value.get("album").and_then(|album| text_of(album, "name"));
-    let uri = value
-        .get("uri")
-        .and_then(Value::as_str)
-        .filter(|uri| valid_spotify_uri(uri))
-        .map(str::to_owned);
     Some(SpotifyTrack {
         uri,
         name,
         artists,
         album,
         duration_ms: value.get("duration_ms").and_then(Value::as_u64),
+        is_episode,
     })
 }
 
@@ -313,6 +325,91 @@ pub fn parse_recently_played(body: &[u8]) -> Result<Vec<SpotifyPlay>, SpotifyErr
                     Some(SpotifyPlay { track, played_at })
                 })
                 .take(usize::from(RECENTLY_PLAYED_LIMIT) * 2)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// A saved podcast episode (`GET /v1/me/episodes`, Issue #37). Plain text and a validated id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotifySavedEpisode {
+    pub id: String,
+    pub uri: Option<String>,
+    pub name: String,
+    pub show: Option<String>,
+    /// When the user saved it.
+    pub added_at: DateTime<Utc>,
+    pub progress: EpisodeProgress,
+}
+
+/// How far the user got through an episode, from its `resume_point`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeProgress {
+    Played,
+    InProgress,
+    /// Saved but not started (or Spotify did not say).
+    Saved,
+}
+
+impl EpisodeProgress {
+    #[must_use]
+    pub const fn as_text(self) -> &'static str {
+        match self {
+            Self::Played => "played",
+            Self::InProgress => "in progress",
+            Self::Saved => "saved",
+        }
+    }
+}
+
+/// `GET /v1/me/episodes`, as Spotify lists them (most recently saved first).
+pub fn parse_saved_episodes(body: &[u8]) -> Result<Vec<SpotifySavedEpisode>, SpotifyError> {
+    let value = parse_json(body)?;
+    Ok(value
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let added_at = item
+                        .get("added_at")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())?
+                        .with_timezone(&Utc);
+                    let episode = item.get("episode").filter(|e| e.is_object())?;
+                    let id = episode
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| valid_spotify_id(id))?
+                        .to_owned();
+                    let name = text_of(episode, "name")?;
+                    let uri = episode
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .filter(|uri| valid_spotify_uri(uri))
+                        .map(str::to_owned);
+                    let show = episode.get("show").and_then(|show| text_of(show, "name"));
+                    let resume = episode.get("resume_point");
+                    let fully_played = resume
+                        .and_then(|r| r.get("fully_played"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let position = resume
+                        .and_then(|r| r.get("resume_position_ms"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let progress = if fully_played {
+                        EpisodeProgress::Played
+                    } else if position > 0 {
+                        EpisodeProgress::InProgress
+                    } else {
+                        EpisodeProgress::Saved
+                    };
+                    Some(SpotifySavedEpisode { id, uri, name, show, added_at, progress })
+                })
+                .take(usize::from(SAVED_EPISODES_LIMIT) * 2)
                 .collect()
         })
         .unwrap_or_default())
@@ -459,9 +556,10 @@ impl SpotifyWebApi {
         Ok(())
     }
 
-    /// `GET /v1/me/player`: `None` when nothing is loaded on any device (`204`).
+    /// `GET /v1/me/player` (tracks and podcast episodes): `None` when nothing is loaded on any
+    /// device (`204`).
     pub async fn playback(&self, slug: &str) -> Result<Option<SpotifyPlayback>, SpotifyError> {
-        let response = self.get(slug, "/v1/me/player").await?;
+        let response = self.get(slug, PLAYER_PATH).await?;
         parse_playback(response.status, &response.body)
     }
 
@@ -599,6 +697,17 @@ impl SpotifyWebApi {
         Ok(())
     }
 
+    /// `GET /v1/me/episodes`: the saved podcast episodes. Needs `user-library-read`; a grant
+    /// made before Issue #37 lacks it and gets `Api(403)`, which callers treat as "no episodes".
+    pub async fn saved_episodes(&self, slug: &str) -> Result<Vec<SpotifySavedEpisode>, SpotifyError> {
+        let path = format!("/v1/me/episodes?limit={SAVED_EPISODES_LIMIT}");
+        let response = self.get(slug, &path).await?;
+        if response.status == 204 {
+            return Ok(Vec::new());
+        }
+        parse_saved_episodes(&response.body)
+    }
+
     /// `GET /v1/me/player/recently-played`, after `after_ms` if given.
     pub async fn recently_played(
         &self,
@@ -629,6 +738,8 @@ pub fn spotify_cursor_slug(account: &str) -> String {
 
 /// The record kind of a play, in capture metadata.
 pub const SPOTIFY_PLAY_KIND: &str = "spotify_play";
+/// The record kind of a saved podcast episode, in capture metadata (Issue #37).
+pub const SPOTIFY_EPISODE_KIND: &str = "spotify_episode";
 
 #[derive(Serialize, Deserialize, Default)]
 struct HistoryCursor {
@@ -647,6 +758,18 @@ pub struct SpotifyPlayMetadata {
     #[serde(default)]
     pub track_uri: Option<String>,
     pub played_at: DateTime<Utc>,
+}
+
+/// The metadata of a stored saved episode: plain text and the episode id, never an image or URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotifyEpisodeMetadata {
+    pub kind: String,
+    pub episode_id: String,
+    pub episode_name: String,
+    #[serde(default)]
+    pub show: Option<String>,
+    pub progress: EpisodeProgress,
+    pub added_at: DateTime<Utc>,
 }
 
 fn connector_error(err: SpotifyError) -> ConnectorError {
@@ -747,7 +870,73 @@ impl<S: IngestStore + SyncCursorStore> SpotifyHistoryPoller<S> {
             }
         }
         self.save_cursor(&cursor).await?;
+        self.poll_episodes(now, &mut stats).await;
         Ok(stats)
+    }
+
+    /// Issue #37: the saved podcast episodes, as `media` captures deduplicated by episode id and
+    /// progress (an episode stored as "in progress" is stored again once "played"). Never fatal:
+    /// a grant without `user-library-read` (made before #37) answers `403` and is skipped
+    /// quietly, without touching the account's status, and so is any other failure.
+    async fn poll_episodes(&self, now: DateTime<Utc>, stats: &mut IngestStats) {
+        let episodes = match self.api.saved_episodes(&self.account).await {
+            Ok(episodes) => episodes,
+            Err(SpotifyError::Api(403)) => {
+                tracing::debug!(account = %self.account, "Spotify saved episodes need user-library-read; skipped");
+                return;
+            }
+            Err(err) => {
+                let status = match &err {
+                    SpotifyError::Api(status) => Some(*status),
+                    _ => None,
+                };
+                tracing::warn!(account = %self.account, status, "Spotify saved episodes could not be read; skipped");
+                return;
+            }
+        };
+        for episode in episodes {
+            if episode.added_at > now + chrono::Duration::minutes(5) {
+                continue;
+            }
+            stats.items_seen += 1;
+            match self.sink.persist_item(self.episode_item(&episode, now)).await {
+                Ok(true) => stats.items_ingested += 1,
+                Ok(false) => stats.items_skipped_duplicate += 1,
+                Err(err) => stats.errors.push(err.to_string()),
+            }
+        }
+    }
+
+    fn episode_item(&self, episode: &SpotifySavedEpisode, now: DateTime<Utc>) -> IngestItem {
+        let identity = format!("episode|{}|{}", episode.id, episode.progress.as_text());
+        let dedup_key = compute_dedup_key(&self.cursor_slug, SPOTIFY_EPISODE_KIND, identity.as_bytes());
+        let mut content = format!("Episode: {}", episode.name);
+        if let Some(show) = &episode.show {
+            content.push_str(&format!(" — {show}"));
+        }
+        content.push_str(&format!(" ({}) on Spotify", episode.progress.as_text()));
+        let metadata = SpotifyEpisodeMetadata {
+            kind: SPOTIFY_EPISODE_KIND.to_owned(),
+            episode_id: episode.id.clone(),
+            episode_name: episode.name.clone(),
+            show: episode.show.clone(),
+            progress: episode.progress,
+            added_at: episode.added_at,
+        };
+        IngestItem::new(
+            dedup_key.clone(),
+            IngestRecord::RawCapture(RawCapture {
+                id: deterministic_uuid(&dedup_key),
+                source: self.cursor_slug.clone(),
+                content,
+                domain: DomainTag::Media,
+                trust: TrustTaint::UntrustedExternal,
+                metadata_json: serde_json::to_string(&metadata).ok(),
+                captured_at: episode.added_at,
+                expires_at: capture_expiry(episode.added_at, now),
+                consolidated: false,
+            }),
+        )
     }
 
     fn item(&self, play: &SpotifyPlay, now: DateTime<Utc>) -> IngestItem {

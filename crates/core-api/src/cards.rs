@@ -125,10 +125,28 @@ pub fn resolve_sync_state(facts: &SyncFacts, has_records: bool) -> DomainSyncSta
     }
 }
 
-/// The salient words of `message` without the generic [`INTENT_WORDS`]. Empty: a broad question.
+/// Issue #37: action verbs that say what to do, never what to look for. They are not used to
+/// match stored records, so "play it" never pulls up a "Google Play" email and "turn them off"
+/// never a message that mentions a turn.
+pub const GENERIC_ACTION_WORDS: &[&str] = &[
+    "check", "next", "open", "pause", "play", "playing", "show", "skip", "start", "stop", "turn",
+];
+
+/// The salient words of `message` that may match stored records (Layer B): without the
+/// [`GENERIC_ACTION_WORDS`].
+#[must_use]
+pub fn retrieval_tokens(message: &str) -> Vec<String> {
+    salient_tokens(message)
+        .into_iter()
+        .filter(|tok| !GENERIC_ACTION_WORDS.contains(&tok.as_str()))
+        .collect()
+}
+
+/// The salient words of `message` without the generic [`INTENT_WORDS`] and
+/// [`GENERIC_ACTION_WORDS`]. Empty: a broad question.
 #[must_use]
 pub fn filter_tokens(message: &str) -> Vec<String> {
-    salient_tokens(message)
+    retrieval_tokens(message)
         .into_iter()
         .filter(|tok| !INTENT_WORDS.contains(&tok.as_str()))
         .collect()
@@ -1177,6 +1195,18 @@ mod tests {
             );
         }
         assert_eq!(filter_tokens("latest email from Alice"), ["alice"]);
+    }
+
+    /// Issue #37: generic action verbs never match stored records, so "play it" finds nothing
+    /// (and so never a "Google Play" email), while a real name next to them still does.
+    #[test]
+    fn generic_action_verbs_are_not_retrieval_words() {
+        for text in ["play it", "skip it", "turn them off", "stop", "pause it", "show me", "check it"] {
+            assert!(retrieval_tokens(text).is_empty(), "{text}: {:?}", retrieval_tokens(text));
+            assert!(filter_tokens(text).is_empty(), "{text}");
+        }
+        assert_eq!(retrieval_tokens("play it on google play"), ["google"]);
+        assert_eq!(filter_tokens("check the email from Alice"), ["alice"]);
     }
 
     #[test]
