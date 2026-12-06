@@ -7,7 +7,8 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #45 (Tier A — In Progress on Claude 1):** Drag-and-Drop & Clipboard `Ctrl+V` Paste-to-Attach (images, PDFs, text/CSV/Markdown, `.wav` memos) with automatic `Vision` / `LocalOnly` privacy tainting, bounded magic-byte/size validation, removable chips in the composer pill, and local-model multimodal/text extraction.
+- **Carbon Audit (In Progress):** Local model tool-calling reliability ("promise without acting") & multi-turn context architecture (benchmarking `qwen3:8b` / `qwen2.5:7b` + prior-art synthesis).
+- **Issue #47 (Tier C — Up Next):** Refresh `README.md` and desktop + Pixel 8 mobile screenshots showcasing the full `v0.6` feature set.
 
 ---
 
@@ -51,3 +52,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#43** | `v0.6` | B | `d125f59` | Mobile Polish & Cloud Image Routing: Capacitor 8 `SystemBars` CSS safe-area insets (`--safe-top/bottom/left/right`) across shell/Pair/LockScreen/BottomSheet, in-app native QR scanner button in `Pair.tsx` (registered before `<App />`), and clearing stray tools after pre-hydrating `WebImages` so `Auto` routes public image turns to text-only Cloud CLIs (`407/407` web, `108/108` mobile, **`94.09 KiB / 120.00 KiB` gzip**) |
 | **#44** | `v0.6` | B | `389a5d0` | Live Tap-to-Speak Mobile & Web STT + E2EE Reply TTS: RAM-only 16 kHz mono WAV `micRecorder.ts` (`<= 55s`, zeroed buffers on stop/cancel/unmount/tab-hide, synchronous double-tap guard), live `LiveMicButton` in `Chat.tsx` over local & E2EE `/audio/transcribe`, remote `POST /api/v1/audio/tts` on `user_routes()` with `RIFF....WAVE` validation & `<ReadAloudButton />` (`436/436` web, **`94.38 KiB / 120.00 KiB` gzip**, `core-api` 14+6 audio/TTS tests) |
 | **#46** | `v0.6` | B | `46b6efc` | T3 Code-style Compact Collapsible Turn Activity Pill (`turnActivity.ts` + accessible toggle hidden on plain turns) & Message Actions (Copy + non-destructive Edit & resend on user messages; Copy, Read aloud, Retry locally, and fail-closed Retry on cloud on assistant replies; `468/468` web, **`94.49 KiB / 120.00 KiB` gzip**) |
+| **#45** | `v0.6` | A | `a7f4f56` | Drag-and-Drop & Clipboard `Ctrl+V` Paste-to-Attach with Automatic Local Privacy Tainting: magic-byte PNG/JPEG/WebP + pixel-bomb & UTF-8 text validation (4 files / 4 MiB img / 256 KiB text / 8 MiB total, `<= 256 KiB` typed message cap, bidi/invisible filename sanitization, 415 on PDF), `TaintedContext::force_local()` + `pinned_local = true` (0 bytes to Cloud or future `CloudCleared`), OpenAI-compat `image_url` local vision + `vision_unsupported` error, `/chat`-scoped body limit + E2EE RPC concurrency cap, drag overlay/paste/chips/thumbnail revocation, `.wav` ephemeral STT routing & `ADR-028` (merges alone; `499/499` web, **`94.59 KiB / 120.00 KiB` gzip**) |
