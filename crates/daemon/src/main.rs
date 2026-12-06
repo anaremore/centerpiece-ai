@@ -7,6 +7,7 @@ mod integrations;
 mod keystore;
 mod launch;
 mod secrets;
+mod voice;
 
 use std::{
     future::{Future, IntoFuture},
@@ -67,6 +68,22 @@ enum Command {
     RecoveryKit(RecoveryKitArgs),
     /// Put the master key back from the recovery kit, reading the recovery code from standard input.
     Recover(RecoverArgs),
+    /// The managed local voice sidecar, started by `serve` (Issue #35a). Not for direct use.
+    #[command(hide = true)]
+    VoiceServe(VoiceServeArgs),
+}
+
+#[derive(Args)]
+struct VoiceServeArgs {
+    /// `<data_dir>/voice`, where the installer put the runtime and the models.
+    #[arg(long)]
+    voice_dir: std::path::PathBuf,
+    /// A loopback address; port 0 picks a free one, printed on the `READY` line.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    bind: std::net::SocketAddr,
+    /// Also stop when standard input is closed, as when the daemon goes away.
+    #[arg(long)]
+    stop_on_stdin_close: bool,
 }
 
 #[derive(Args)]
@@ -142,6 +159,7 @@ fn main() -> ExitCode {
         Command::Pair(args) => run(pair(&args)),
         Command::RecoveryKit(args) => recovery_kit(&args),
         Command::Recover(args) => recover(&args),
+        Command::VoiceServe(args) => run(voice_serve(args)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -158,6 +176,17 @@ fn run(serve: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
     // Reading a large folder, for example, cannot be cancelled and is not worth waiting for.
     runtime.shutdown_timeout(Duration::from_secs(2));
     result
+}
+
+/// The sidecar logs to standard error only; standard output carries the `READY` line.
+async fn voice_serve(args: VoiceServeArgs) -> anyhow::Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(LevelFilter::INFO)
+        .try_init();
+    core_voice::serve_voice(args.voice_dir, args.bind, args.stop_on_stdin_close)
+        .await
+        .context("the voice sidecar stopped")
 }
 
 fn recovery_kit(args: &RecoveryKitArgs) -> anyhow::Result<()> {
@@ -633,6 +662,14 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
         );
     }
     let access = AccessPolicy::new(&token, addr)?;
+    let voice_dir = config.data_dir.join("voice");
+    let voice_sidecar = match voice::SidecarCommand::voice_serve(&voice_dir) {
+        Ok(command) => Some(Arc::new(voice::VoiceSidecarSupervisor::new(command))),
+        Err(err) => {
+            warn!(error = %err, "the managed local voice cannot start: no path to this program");
+            None
+        }
+    };
     let state = AppState::new(
         Arc::clone(&store),
         Arc::new(router),
@@ -650,6 +687,15 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
         audio_factory: Some(audio_factory(&config, &store)),
         voice: active_voice,
         simplefin: Arc::new(HttpsSimplefinClaimer),
+        // The managed local voice (Issue #35a): installed only when the owner asks, started only
+        // when installed, not turned off and not overridden by `[daemon.audio]`.
+        voice_dir: Some(voice_dir),
+        voice_sidecar: voice_sidecar.map(|sidecar| sidecar as Arc<dyn core_api::ManagedVoiceControl>),
+        voice_managed_enabled: vault
+            .as_ref()
+            .and_then(|vault| vault.voice_managed_enabled)
+            != Some(false),
+        ..SetupOptions::default()
     });
     // Before anything else takes a copy of the state: it replaces the heartbeat.
     let state = match config.push.take() {
@@ -708,6 +754,8 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     for server in &integrations.mcp_servers {
         server.register(state.mcp())?;
     }
+    // In the background: the roles are taken over when the sidecar prints `READY`.
+    core_api::start_managed_voice(&state).await;
     // Built-in tasks, notes and reminders (Issue #29a). After the servers of `config.toml`, so
     // that one of them named `personal` is left alone.
     core_api::start_personal_tools(&state).await;
@@ -790,6 +838,8 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
         () = stdin_closed(), if args.stop_on_stdin_close => {}
     }
     info!("stopping");
+    // Closes its standard input; killed if it is not gone within 1.5 s.
+    core_api::stop_managed_voice(&stopping).await;
     stopping.connectors().shutdown().await;
     stopping.hue().shutdown().await;
     background.shutdown().await;

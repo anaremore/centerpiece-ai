@@ -1,0 +1,31 @@
+[package]
+name = "core-voice"
+description = "Managed local voice sidecar: Parakeet TDT speech-to-text and Kokoro text-to-speech on a dynamically loaded ONNX Runtime, served on loopback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["multipart"] }
+core-audio = { path = "../core-audio" }
+# ONNX Runtime loaded at run time from the pinned, SHA-256-verified library the installer put in
+# `<voice_dir>/lib/`: no `download-binaries`, no `copy-dylibs`, so builds and tests never download or
+# link anything native. `2.0.0-rc.10` is the release built against ONNX Runtime 1.22, the pinned
+# version (rc.15 capped with `api-22` crashed creating a session on 1.22: measured, see ADR-024).
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic", "ndarray"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# Pure-Rust English G2P for Kokoro (misaki's dictionaries, embedded). Its espeak-ng fallback is
+# disabled in code; see `kokoro::g2p`.
+voice-g2p = "=0.2.2"
+# Reads the `.npz` voice pack. Pure Rust (zlib-rs), no C.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3.13"
+tower = { version = "0.5", default-features = false, features = ["util"] }
