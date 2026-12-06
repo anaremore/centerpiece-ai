@@ -208,6 +208,7 @@ impl AppState {
             &store,
             Arc::new(core_connectors::HttpsGoogleTransport),
         ));
+        let hue = Arc::new(hue::HueManager::new(hue::HueNet::default()));
         let (heartbeat, scheduler, jobs) = heartbeat_and_scheduler(JobParts {
             store: &store,
             router: &router,
@@ -215,6 +216,8 @@ impl AppState {
             consolidator: &consolidator,
             connectors: &connectors,
             google: &google,
+            hue: &hue,
+            spotify: &spotify,
             push: None,
         });
         let passkeys = match passkey::PasskeyService::new(&access) {
@@ -248,7 +251,7 @@ impl AppState {
             push: None,
             cloud_alert: None,
             turns: Arc::default(),
-            hue: Arc::new(hue::HueManager::new(hue::HueNet::default())),
+            hue,
             spotify,
         }
     }
@@ -260,6 +263,7 @@ impl AppState {
     #[must_use]
     pub fn with_hue_net(mut self, net: HueNet) -> Self {
         self.hue = Arc::new(hue::HueManager::new(net));
+        self.rebuild_jobs();
         self
     }
 
@@ -295,6 +299,8 @@ impl AppState {
             consolidator: &self.consolidator,
             connectors: &self.connectors,
             google: &self.google,
+            hue: &self.hue,
+            spotify: &self.spotify,
             push: self.push.clone(),
         });
         self.heartbeat = heartbeat;
@@ -421,6 +427,7 @@ impl AppState {
         api: Arc<dyn core_connectors::SpotifyApiTransport>,
     ) -> Self {
         self.spotify = Arc::new(SpotifyOAuth::new(&self.store, oauth, api));
+        self.rebuild_jobs();
         self
     }
 
@@ -505,6 +512,9 @@ struct JobParts<'a> {
     /// For the sync state of a briefing's cards (Issue #22).
     connectors: &'a Arc<ConnectorSupervisor>,
     google: &'a Arc<GoogleOAuth>,
+    /// For a briefing's `smart_home` and `media` cards (Issue #31).
+    hue: &'a Arc<hue::HueManager>,
+    spotify: &'a Arc<SpotifyOAuth>,
     push: Option<Arc<PushDispatcher>>,
 }
 
@@ -516,7 +526,7 @@ fn heartbeat_and_scheduler(
     let heartbeat = Arc::new(HeartbeatEngine::with_store(
         Arc::clone(parts.store),
         RuleRegistry::with_builtin_defaults(),
-        parts.push,
+        parts.push.clone(),
     ));
     let runner = Arc::new(jobs::JobRunner {
         store: Arc::clone(parts.store),
@@ -526,6 +536,9 @@ fn heartbeat_and_scheduler(
         consolidator: Arc::clone(parts.consolidator),
         connectors: Arc::clone(parts.connectors),
         google: Arc::clone(parts.google),
+        hue: Arc::clone(parts.hue),
+        spotify: Arc::clone(parts.spotify),
+        push: parts.push,
         running: Arc::default(),
     });
     let scheduler = SchedulerEngine::with_store(Arc::clone(parts.store), Arc::clone(&runner) as _);

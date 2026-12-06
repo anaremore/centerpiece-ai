@@ -21,7 +21,7 @@ use core_router::{
 use core_store::{
     AuditFilter, AuditStore, InsightFilter, InsightStore, LedgerStore, MemoryFilter, MemoryStore,
     RawCaptureFilter, RawCaptureStore, SqliteStore, StoreError, StoreKey, StoreResult, TaskFilter,
-    TaskStore, TimeSeriesStore,
+    TaskStore, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
     DomainPolicy, DomainTag, HealthMetric, InsightSeverity, LedgerTransaction, PrivacyPolicy,
@@ -806,6 +806,10 @@ async fn consolidator_optional_local_llm_triage_uses_force_local_background() {
         .expect("memory exists");
     assert_eq!(mem.content, "- Concise local triage summary of voice note.");
     assert_eq!(mem.domain, DomainTag::Audio);
+
+    // Issue #31: the triage turn's thread is internal and never shows in the user's chat list.
+    let visible = store.list_threads(50).await.expect("list threads");
+    assert!(visible.is_empty(), "triage thread leaked into the chat list: {visible:?}");
 
     // Verify llama-server received background slot `id_slot = 1`.
     let bodies = captured_bodies.lock().await;

@@ -3084,6 +3084,35 @@ async fn evening_recap_with_a_finance_card_stays_local_under_open_default() {
     assert_eq!(cards[1]["card"]["window_label"], "Tomorrow");
 }
 
+/// Issue #31: a briefing that stored an answer shows in Pulse as one "ready" insight per day, even
+/// when it is run twice, and the insight names neither the schedule nor anything of the answer.
+/// Fails without the announcement in `JobRunner::execute_job`.
+#[tokio::test]
+async fn a_finished_briefing_is_announced_once_in_pulse() {
+    let daemon = Daemon::start_with(None, seed_briefing_records).await;
+    let id = daemon
+        .briefing("Rent and mom", MORNING, json!(["tasks", "calendar"]))
+        .await;
+    for _ in 0..2 {
+        let ran = daemon.run_schedule(&id).await;
+        assert_eq!(ran["run"]["outcome"], "succeeded", "{ran}");
+        assert!(ran["thread_id"].is_string(), "{ran}");
+    }
+    let pulse = daemon.get("/api/v1/pulse").await;
+    let ready: Vec<&Value> = pulse["insights"]
+        .as_array()
+        .expect("insights")
+        .iter()
+        .filter(|i| i["fingerprint"].as_str().is_some_and(|f| f.starts_with("briefing_ready:")))
+        .collect();
+    assert_eq!(ready.len(), 1, "{pulse}");
+    assert_eq!(ready[0]["title"], "Your scheduled briefing is ready");
+    let text = ready[0].to_string();
+    for private in ["Rent and mom", "Pay rent", "Call mom"] {
+        assert!(!text.contains(private), "{private:?} in {text}");
+    }
+}
+
 /// Issue #22: a `public` job pulls in no personal records, so it gets no cards.
 #[tokio::test]
 async fn a_public_scheduled_prompt_gets_no_cards() {

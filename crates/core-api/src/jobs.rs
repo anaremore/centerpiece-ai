@@ -5,6 +5,12 @@
 //! answer, so the briefing thread shows them in Chat, and the router merges their domains and
 //! trust into the turn before it decides where the turn may go: a `LocalOnly` or
 //! `AskBeforeCloud` card keeps the briefing local, and nobody is asked in the background.
+//!
+//! Issue #31: the briefing's `smart_home` and `media` cards read the live Hue bridges and Spotify,
+//! as in a chat turn. A briefing that stored an answer is announced once a day per schedule: a
+//! `ProactiveInsight` for Pulse and, if push is configured, a notification through the
+//! `PushDispatcher`'s privacy gate. Neither carries anything of the briefing, not even the
+//! schedule's name: only which kind of briefing is ready.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -17,7 +23,7 @@ use axum::{extract::State, response::IntoResponse, Json};
 use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc};
 use core_heartbeat::{
     safe_duration_from_u64, Consolidator, HeartbeatEngine, HeartbeatResult, JobExecutionContext,
-    JobExecutionOutput, JobExecutor, ProposedMutation, DEFAULT_RUN_TIMEOUT_SECS,
+    JobExecutionOutput, JobExecutor, ProposedMutation, PushDispatcher, DEFAULT_RUN_TIMEOUT_SECS,
 };
 use core_mcp::{EffectClass, GateContext, McpHost, McpInvokeOutcome, McpResult, McpServerLocality};
 use core_router::{
@@ -29,8 +35,8 @@ use core_store::{
     ScheduledJobStore, SqliteStore, StoreResult, TaskFilter, TaskStore, ThreadStore,
 };
 use core_types::{
-    ApprovalStatus, ChatThread, DomainTag, JobAction, JobRun, JobRunOutcome, PendingApproval,
-    ScheduledJob, TaskStatus, TrustTaint,
+    ApprovalStatus, ChatThread, DomainTag, InsightSeverity, JobAction, JobRun, JobRunOutcome,
+    PendingApproval, ProactiveInsight, ScheduledJob, TaskStatus, TrustTaint,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -41,8 +47,9 @@ use crate::{
     chat::{memory_context, tainted_call},
     connectors::ConnectorSupervisor,
     error::{ApiError, ApiPath},
+    hue::HueManager,
     records::audit_event,
-    to_completion, tools, AppState, GoogleOAuth,
+    to_completion, tools, AppState, GoogleOAuth, SpotifyOAuth,
 };
 
 const MAX_CONTEXT_ITEMS: usize = 20;
@@ -51,6 +58,9 @@ const MAX_SUMMARY_CHARS: usize = 4000;
 const MAX_TOKENS: u32 = 1024;
 /// How long an approval proposed by a run started on demand stays open, as for scheduled runs.
 const RUN_NOW_APPROVAL_TTL_SECS: u64 = 3600;
+/// How long a schedule's "briefing ready" announcement holds off another one. Its fingerprint
+/// also carries the day, so this only keeps a second run on the same day quiet.
+const BRIEFING_READY_COOLDOWN_HOURS: i64 = 24;
 
 /// Carries out job actions. Nobody is watching, so it never changes anything through a tool. It
 /// proposes such calls, and the scheduler puts them into the approval queue.
@@ -63,6 +73,13 @@ pub struct JobRunner {
     /// For the sync state shown on a briefing's cards.
     pub connectors: Arc<ConnectorSupervisor>,
     pub google: Arc<GoogleOAuth>,
+    /// The paired Hue bridges, for a briefing's `smart_home` card (Issue #31).
+    pub hue: Arc<HueManager>,
+    /// Spotify, for a briefing's `media` card (Issue #31).
+    pub spotify: Arc<SpotifyOAuth>,
+    /// Announces a finished briefing, redacted by the privacy gate (Issue #31). `None` without
+    /// push.
+    pub push: Option<Arc<PushDispatcher>>,
     /// Per-schedule single-flight guard for on-demand `POST /schedules/:id/run`.
     pub running: Arc<Mutex<HashSet<Uuid>>>,
 }
@@ -110,7 +127,25 @@ impl JobExecutor for JobRunner {
 }
 
 impl JobRunner {
+    /// Runs the job's action and announces a briefing that stored an answer. A failed
+    /// announcement is logged and never fails the briefing.
     async fn execute_job(
+        &self,
+        job: &ScheduledJob,
+        ctx: &JobExecutionContext,
+    ) -> HeartbeatResult<Executed> {
+        let executed = self.execute_action(job, ctx).await?;
+        if executed.thread_id.is_some() {
+            if let Err(err) =
+                announce_briefing(&*self.store, self.push.as_deref(), job, ctx.started_at).await
+            {
+                tracing::warn!(error = %err, job_id = %job.id, "a finished briefing could not be announced");
+            }
+        }
+        Ok(executed)
+    }
+
+    async fn execute_action(
         &self,
         job: &ScheduledJob,
         ctx: &JobExecutionContext,
@@ -397,8 +432,8 @@ impl JobRunner {
             store: &self.store,
             connectors: &self.connectors,
             google: &self.google,
-            hue: None,
-            spotify: None,
+            hue: Some(&self.hue),
+            spotify: Some(&self.spotify),
         };
         let domains: BTreeSet<DomainTag> = domains.iter().copied().collect();
         hydrate_cards(
@@ -525,6 +560,61 @@ impl JobRunner {
     }
 }
 
+/// What kind of briefing `action` is, as an announcement names it. `None` for jobs that are not
+/// briefings. The schedule's own name is never used: the user may have put anything in it.
+fn briefing_kind(action: &JobAction) -> Option<&'static str> {
+    match action {
+        JobAction::MorningBriefing => Some("morning briefing"),
+        JobAction::WeeklyReview => Some("weekly review"),
+        JobAction::CustomPrompt { .. } => Some("scheduled briefing"),
+        JobAction::HeartbeatSweep | JobAction::ConsolidateMemories => None,
+    }
+}
+
+/// Announces that `job`, a briefing, stored an answer at `now`: one `ProactiveInsight` per
+/// schedule and day (`InsightStore::check_and_record_fingerprint`), shown in Pulse, and one push
+/// through `push`'s privacy gate. Title, body and redacted summary are fixed text naming only the
+/// kind of briefing, so the push is metadata-only whichever way the gate decides. Returns the new
+/// insight, or `None` for a job that is no briefing or was announced already today.
+pub(crate) async fn announce_briefing(
+    insights: &dyn InsightStore,
+    push: Option<&PushDispatcher>,
+    job: &ScheduledJob,
+    now: DateTime<Utc>,
+) -> StoreResult<Option<ProactiveInsight>> {
+    let Some(kind) = briefing_kind(&job.action) else {
+        return Ok(None);
+    };
+    let fingerprint = format!("briefing_ready:{}:{}", job.id, now.format("%Y-%m-%d"));
+    let cooldown = Duration::hours(BRIEFING_READY_COOLDOWN_HOURS);
+    if !insights
+        .check_and_record_fingerprint(&fingerprint, now, cooldown)
+        .await?
+    {
+        return Ok(None);
+    }
+    let title = format!("Your {kind} is ready");
+    let insight = ProactiveInsight {
+        id: Uuid::new_v4(),
+        fingerprint,
+        body: "Open its thread in Chat to read it.".to_owned(),
+        redacted_summary: title.clone(),
+        title,
+        domain: DomainTag::Tasks,
+        trust: TrustTaint::TrustedUser,
+        severity: InsightSeverity::Info,
+        acknowledged: false,
+        created_at: now,
+    };
+    insights.insert_insight(&insight).await?;
+    if let Some(push) = push {
+        if let Err(err) = push.dispatch(&insight).await {
+            tracing::warn!(error = %err, "the briefing announcement could not be pushed");
+        }
+    }
+    Ok(Some(insight))
+}
+
 /// The query a briefing's cards are built from: no filter words, only the calendar window the
 /// prompt asks about. A possessive ("today's calendar") names the window too.
 fn briefing_card_query(prompt: &str) -> &'static str {
@@ -583,7 +673,210 @@ pub async fn run_now(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex as StdMutex;
+
+    use axum::{http::HeaderMap, routing::post, Router};
+    use core_heartbeat::NtfyConfig;
+    use core_store::StoreKey;
+    use core_types::{DomainPolicy, MisfirePolicy, PrivacyPolicy, TriggerSpec, APP_NAME};
+
     use super::*;
+
+    /// Text the user put into a schedule, which no announcement may carry.
+    const PRIVATE_NAME: &str = "Biopsy results prep";
+    const PRIVATE_PROMPT: &str = "Summarize the oncologist emails about my biopsy";
+
+    fn briefing_job(action: JobAction) -> ScheduledJob {
+        let now = Utc::now();
+        ScheduledJob {
+            id: Uuid::new_v4(),
+            name: PRIVATE_NAME.to_owned(),
+            trigger: TriggerSpec::Interval { every_secs: 3600 },
+            misfire_policy: MisfirePolicy::default(),
+            action,
+            status: core_types::JobStatus::default(),
+            allow_cloud: false,
+            mutating_actions_require_approval: true,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn custom_prompt() -> JobAction {
+        JobAction::CustomPrompt {
+            prompt: PRIVATE_PROMPT.to_owned(),
+            domains: vec![DomainTag::Health, DomainTag::Email],
+        }
+    }
+
+    type Pushed = Arc<StdMutex<Vec<(String, String)>>>;
+
+    /// A loopback `ntfy` that records each push's `Title` header and body.
+    async fn mock_ntfy() -> (String, Pushed) {
+        let pushed: Pushed = Arc::default();
+        let sink = Arc::clone(&pushed);
+        let app = Router::new().route(
+            "/:topic",
+            post(move |headers: HeaderMap, body: String| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    let title = headers
+                        .get("Title")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    sink.lock().expect("lock").push((title, body));
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        (format!("http://{addr}"), pushed)
+    }
+
+    async fn dispatcher(store: &Arc<SqliteStore>, policy: PrivacyPolicy) -> (PushDispatcher, Pushed) {
+        let (url, pushed) = mock_ntfy().await;
+        let push = PushDispatcher::new(
+            NtfyConfig::new(url, "briefings"),
+            Arc::new(tokio::sync::RwLock::new(policy)),
+            Arc::clone(store) as _,
+        )
+        .expect("dispatcher");
+        (push, pushed)
+    }
+
+    fn store() -> Arc<SqliteStore> {
+        Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([3; 32])).expect("store"))
+    }
+
+    /// Issue #31: a finished briefing is announced once per schedule and day in Pulse, and the
+    /// push carries nothing but the kind of briefing, whichever way the privacy gate decides.
+    #[tokio::test]
+    async fn a_finished_briefing_is_announced_once_and_metadata_only() {
+        let mut open = PrivacyPolicy::default();
+        open.set_policy(DomainTag::Tasks, DomainPolicy::CloudAllowed);
+        open.background_allow_cloud = true;
+        for policy in [PrivacyPolicy::default(), open] {
+            let store = store();
+            let (push, pushed) = dispatcher(&store, policy).await;
+            let job = briefing_job(custom_prompt());
+            let now = Utc::now();
+
+            let first = announce_briefing(&*store, Some(&push), &job, now)
+                .await
+                .expect("announce")
+                .expect("first run is announced");
+            assert_eq!(first.title, "Your scheduled briefing is ready");
+            assert!(first.fingerprint.starts_with("briefing_ready:"));
+            let again = announce_briefing(&*store, Some(&push), &job, now + Duration::hours(2))
+                .await
+                .expect("announce again");
+            assert!(again.is_none(), "a second run the same day is deduplicated");
+
+            let pulse = store
+                .list_insights(&InsightFilter {
+                    unacknowledged_only: true,
+                    ..InsightFilter::default()
+                })
+                .await
+                .expect("insights");
+            assert_eq!(pulse.len(), 1);
+            assert_eq!(pulse[0].id, first.id);
+
+            let pushed = pushed.lock().expect("lock").clone();
+            assert_eq!(pushed.len(), 1, "one push for one announcement");
+            let (title, body) = &pushed[0];
+            let sent = format!("{title}\n{body}");
+            for secret in [PRIVATE_NAME, PRIVATE_PROMPT, "biopsy", "oncologist"] {
+                assert!(!sent.contains(secret), "{secret:?} leaked: {sent}");
+            }
+            assert!(
+                sent.contains("scheduled briefing is ready"),
+                "the push says what is ready: {sent}"
+            );
+            assert!(title == APP_NAME || title == "Your scheduled briefing is ready", "{title}");
+        }
+    }
+
+    /// Other kinds of briefing are named by kind; maintenance jobs are never announced.
+    #[tokio::test]
+    async fn only_briefings_are_announced() {
+        let store = store();
+        let now = Utc::now();
+        let morning = announce_briefing(&*store, None, &briefing_job(JobAction::MorningBriefing), now)
+            .await
+            .expect("announce")
+            .expect("morning");
+        assert_eq!(morning.title, "Your morning briefing is ready");
+        for action in [JobAction::HeartbeatSweep, JobAction::ConsolidateMemories] {
+            let none = announce_briefing(&*store, None, &briefing_job(action), now)
+                .await
+                .expect("announce");
+            assert!(none.is_none());
+        }
+    }
+
+    /// Issue #31: the slugs `core-connectors` writes are the ones the consolidator recognizes as
+    /// `card.v1` rows, and after a consolidation pass the email and calendar cards still show
+    /// those rows while no memory dump was made of them.
+    #[tokio::test]
+    async fn consolidated_connector_rows_stay_on_their_cards_without_memory_dumps() {
+        use core_connectors::{google_cursor_slug, spotify::spotify_cursor_slug, GoogleService};
+        use core_heartbeat::{is_card_served_capture, ConsolidatorConfig};
+        use core_store::RawCaptureStore;
+        use core_types::{RawCapture, ResponseCard};
+
+        let now = Utc::now();
+        let capture = |source: String, domain: DomainTag, content: &str, minutes: i64| RawCapture {
+            id: Uuid::new_v4(),
+            source,
+            content: content.to_owned(),
+            domain,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: None,
+            captured_at: now - Duration::minutes(minutes),
+            expires_at: now + Duration::days(7),
+            consolidated: false,
+        };
+        let rows = [
+            capture(google_cursor_slug("me@example.com", GoogleService::Gmail), DomainTag::Email, "Subject: Lease renewal\nFrom: a\n\nBody", 5),
+            capture("imap:work".to_owned(), DomainTag::Email, "Subject: Quarterly numbers\nFrom: b\n\nBody", 6),
+            capture(google_cursor_slug("me@example.com", GoogleService::Calendar), DomainTag::Calendar, "Dentist", 7),
+            capture(spotify_cursor_slug("me"), DomainTag::Media, "Played", 8),
+            capture(google_cursor_slug("me@example.com", GoogleService::Health), DomainTag::Health, "Run", 9),
+        ];
+        for row in &rows {
+            assert!(is_card_served_capture(row), "{}", row.source);
+        }
+
+        let store = store();
+        for row in &rows {
+            store.insert_raw_capture(row).await.expect("insert");
+        }
+        let consolidator =
+            Consolidator::with_store(Arc::clone(&store), ConsolidatorConfig::default());
+        let report = consolidator.consolidate_once().await.expect("consolidate");
+        assert_eq!(report.card_served_captures, rows.len());
+        assert!(report.memories_created.is_empty(), "{report:?}");
+        let memories = store
+            .list_memories(&MemoryFilter::default())
+            .await
+            .expect("memories");
+        assert!(memories.is_empty(), "no dump rows: {memories:?}");
+
+        let (card, _) = crate::cards::build_card(&store, DomainTag::Email, "", now)
+            .await
+            .expect("email card");
+        let ResponseCard::Email { messages } = card else {
+            panic!("not an email card");
+        };
+        let subjects: Vec<&str> = messages.iter().map(|m| m.subject.as_str()).collect();
+        assert_eq!(subjects, ["Lease renewal", "Quarterly numbers"]);
+    }
 
     /// The words of a briefing prompt never become a filter for its cards.
     #[test]

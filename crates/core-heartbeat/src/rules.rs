@@ -215,11 +215,17 @@ impl RuleRegistry {
     }
 }
 
-/// Built-in rule #1: detects low sleep in the last 24h (`sleep_hours < min_sleep_hours`).
+/// Metric types the low-sleep rule reads, with the factor that turns a value into hours.
+///
+/// Connectors store sleep in minutes (`sleep_minutes`, unit `min`: the Google Health poller and
+/// the mobile health bridge); older or hand-written rows may use `sleep_hours`. Both are read.
+pub const SLEEP_METRIC_TYPES: [(&str, f64); 2] = [("sleep_minutes", 60.0), ("sleep_hours", 1.0)];
+
+/// Built-in rule #1: detects low sleep in the last 24h (fewer than `min_sleep_hours` hours, read
+/// from `sleep_minutes` and `sleep_hours` rows alike).
 #[derive(Debug, Clone)]
 pub struct LowSleepRecoveryRule {
     spec: RuleSpec,
-    pub metric_type: String,
     pub min_sleep_hours: f64,
     pub lookback_hours: i64,
 }
@@ -246,11 +252,18 @@ impl LowSleepRecoveryRule {
                 enabled: true,
                 system_seeded: true,
             },
-            metric_type: "sleep_hours".to_owned(),
             min_sleep_hours,
             lookback_hours: lookback_hours.clamp(1, MAX_SAFE_LOOKBACK_HOURS),
         }
     }
+}
+
+/// One sleep reading in hours, whatever unit it was stored in.
+struct SleepReading {
+    hours: f64,
+    recorded_at: DateTime<Utc>,
+    domain: DomainTag,
+    trust: TrustTaint,
 }
 
 #[async_trait]
@@ -264,51 +277,56 @@ impl HeartbeatRule for LowSleepRecoveryRule {
             .unwrap_or_else(|| TimeDelta::hours(24));
         let since = ctx.now.checked_sub_signed(lookback).unwrap_or(ctx.now);
 
-        let metrics = ctx
-            .time_series
-            .query_health_metrics(&HealthMetricFilter {
-                metric_type: Some(self.metric_type.clone()),
-                domain: Some(DomainTag::Health),
-                since: Some(since),
-                until: Some(ctx.now),
-                limit: Some(16),
-                ..Default::default()
-            })
-            .await?;
+        let mut readings = Vec::new();
+        for (metric_type, per_hour) in SLEEP_METRIC_TYPES {
+            let metrics = ctx
+                .time_series
+                .query_health_metrics(&HealthMetricFilter {
+                    metric_type: Some(metric_type.to_owned()),
+                    domain: Some(DomainTag::Health),
+                    since: Some(since),
+                    until: Some(ctx.now),
+                    limit: Some(16),
+                    ..Default::default()
+                })
+                .await?;
+            readings.extend(
+                metrics
+                    .iter()
+                    .filter(|m| m.value.is_finite() && m.value >= 0.0)
+                    .map(|m| SleepReading {
+                        hours: m.value / per_hour,
+                        recorded_at: m.recorded_at,
+                        domain: m.domain,
+                        trust: m.trust,
+                    }),
+            );
+        }
 
-        // `query_health_metrics` orders by `recorded_at DESC`, so the first finite,
-        // non-negative reading is the most recent measurement in the window.
-        let Some(latest) = metrics
-            .iter()
-            .find(|m| m.value.is_finite() && m.value >= 0.0)
-        else {
+        // The most recent reading of all of them decides, so a night stored both in minutes and
+        // in hours is one night: one candidate at most, fingerprinted by its day.
+        let Some(latest) = readings.into_iter().max_by_key(|r| r.recorded_at) else {
             return Ok(Vec::new());
         };
 
-        if latest.value >= self.min_sleep_hours {
+        if latest.hours >= self.min_sleep_hours {
             return Ok(Vec::new());
         }
 
         let date = latest.recorded_at.format("%Y-%m-%d");
         let fingerprint = format!("sleep:{date}");
-        let severity = if latest.value < (self.min_sleep_hours - 1.5).max(0.0) {
+        let severity = if latest.hours < (self.min_sleep_hours - 1.5).max(0.0) {
             InsightSeverity::Warning
         } else {
             InsightSeverity::Info
         };
 
-        let unit = if latest.unit.trim().is_empty() {
-            "hours"
-        } else {
-            latest.unit.trim()
-        };
-
         Ok(vec![RuleCandidate {
             fingerprint,
-            title: format!("Low sleep recovery note ({:.1}h)", latest.value),
+            title: format!("Low sleep recovery note ({:.1}h)", latest.hours),
             body: format!(
-                "Recorded {:.1} {unit} of sleep on {date}, below your {:.1}h target. Consider a lighter recovery schedule today.",
-                latest.value, self.min_sleep_hours
+                "Recorded {:.1} hours of sleep on {date}, below your {:.1}h target. Consider a lighter recovery schedule today.",
+                latest.hours, self.min_sleep_hours
             ),
             redacted_summary: Self::REDACTED_SUMMARY.to_owned(),
             domain: DomainTag::Health,
@@ -553,5 +571,91 @@ impl HeartbeatRule for OverdueTasksRule {
         }
 
         Ok(candidates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core_store::{SqliteStore, StoreKey};
+    use core_types::HealthMetric;
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn sleep(metric_type: &str, value: f64, unit: &str, at: DateTime<Utc>) -> HealthMetric {
+        HealthMetric {
+            id: Uuid::new_v4(),
+            metric_type: metric_type.to_owned(),
+            value,
+            unit: unit.to_owned(),
+            source: "google:me:health".to_owned(),
+            recorded_at: at,
+            domain: DomainTag::Health,
+            trust: TrustTaint::UntrustedExternal,
+        }
+    }
+
+    async fn evaluate(rows: &[HealthMetric], now: DateTime<Utc>) -> Vec<RuleCandidate> {
+        let store = SqliteStore::open_in_memory(StoreKey::from_bytes([1; 32])).expect("store");
+        for row in rows {
+            store.insert_health_metric(row).await.expect("insert");
+        }
+        let ctx = RuleContext {
+            now,
+            time_series: &store,
+            ledger: &store,
+            tasks: &store,
+            memories: &store,
+        };
+        LowSleepRecoveryRule::default()
+            .evaluate(&ctx)
+            .await
+            .expect("evaluate")
+    }
+
+    /// Issue #31: connectors store sleep as `sleep_minutes` (unit `min`). 300 min (5h) is low
+    /// sleep; 480 min (8h) is not.
+    #[tokio::test]
+    async fn sleep_minutes_rows_trigger_the_low_sleep_note() {
+        let now = Utc::now();
+        let short = evaluate(&[sleep("sleep_minutes", 300.0, "min", now - Duration::hours(3))], now).await;
+        assert_eq!(short.len(), 1, "{short:?}");
+        assert!(short[0].title.contains("5.0h"), "{}", short[0].title);
+        assert!(short[0].body.contains("5.0 hours"), "{}", short[0].body);
+        assert!(short[0].fingerprint.starts_with("sleep:"));
+        assert_eq!(short[0].trust, TrustTaint::UntrustedExternal);
+
+        let enough = evaluate(&[sleep("sleep_minutes", 480.0, "min", now - Duration::hours(3))], now).await;
+        assert!(enough.is_empty(), "{enough:?}");
+    }
+
+    /// `sleep_hours` rows still work, and one night stored in both units yields one candidate,
+    /// decided by the most recent reading.
+    #[tokio::test]
+    async fn one_night_in_both_units_is_one_candidate() {
+        let now = Utc::now();
+        let hours_only = evaluate(&[sleep("sleep_hours", 4.5, "hours", now - Duration::hours(2))], now).await;
+        assert_eq!(hours_only.len(), 1, "{hours_only:?}");
+
+        let both = evaluate(
+            &[
+                sleep("sleep_minutes", 300.0, "min", now - Duration::hours(2)),
+                sleep("sleep_hours", 5.0, "hours", now - Duration::hours(2)),
+            ],
+            now,
+        )
+        .await;
+        assert_eq!(both.len(), 1, "{both:?}");
+
+        // A later 8h reading in hours outweighs an earlier 5h reading in minutes.
+        let later_enough = evaluate(
+            &[
+                sleep("sleep_minutes", 300.0, "min", now - Duration::hours(5)),
+                sleep("sleep_hours", 8.0, "hours", now - Duration::hours(1)),
+            ],
+            now,
+        )
+        .await;
+        assert!(later_enough.is_empty(), "{later_enough:?}");
     }
 }
