@@ -1,3 +1,4 @@
+import type { ChatAttachmentInput } from "./attachments.ts";
 import { CSRF_HEADERS, currentEpoch, markSignedOut } from "./session";
 import type { TurnStatus } from "./streamStore";
 import type { RelayState } from "./relayUrl";
@@ -584,6 +585,11 @@ export interface ChatRequest {
   /** Left out: `auto`. A consent answer must repeat the effort it was asked about. */
   effort?: ReasoningEffort;
   surface?: TurnSurface;
+  /**
+   * Issue #45: files attached to this turn (at most 4). Any of them keeps the turn on this
+   * machine; the daemon stores only a badge per file.
+   */
+  attachments?: ChatAttachmentInput[];
 }
 
 /** What `GET /models/local` reports about the local inference server. */

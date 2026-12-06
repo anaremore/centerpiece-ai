@@ -6,6 +6,7 @@
 //! prompt assembly with `<context_data>` escape defense, direct SSE streaming, and
 //! immutable redacted `AuditEvent` logging.
 
+pub mod attachments;
 pub mod budget;
 pub mod cloud;
 pub mod config;
@@ -19,6 +20,10 @@ pub mod providers;
 pub mod router;
 pub mod subscription_cli;
 
+pub use attachments::{
+    content_with_images, wipe_image_urls, AttachedImage, AttachedText, TurnAttachments,
+    ATTACHMENT_DATA_NOTE,
+};
 pub use budget::{spent_this_month, AuditBudgetGate, PaidBudgetGate, SPENDING_OUTCOMES};
 pub use cloud::{CloudBackendInfo, CloudDispatcher, HttpCloudDispatcher};
 pub use config::{
@@ -57,7 +62,8 @@ pub use prompt::{
     TRAILING_GUARDRAIL_INSTRUCTION, ZONE3_CARDS_MAX_CHARS,
 };
 pub use providers::{
-    dispatch_cloud, dispatch_cloud_anthropic, dispatch_cloud_openai, dispatch_local, BackendSwitch,
+    dispatch_cloud, dispatch_cloud_anthropic, dispatch_cloud_openai, dispatch_local,
+    dispatch_local_with_images, BackendSwitch,
     LocalDispatch,
     ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics, MAX_SSE_LINE_BYTES,
 };

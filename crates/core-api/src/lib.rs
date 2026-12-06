@@ -11,6 +11,7 @@
 
 mod approvals;
 mod assets;
+mod attachments;
 mod audio;
 mod auth;
 mod cards;
@@ -77,6 +78,7 @@ pub use audio::{
     MAX_RUNNING_TTS, MAX_TTS_RESPONSE_BYTES,
 };
 pub use auth::{AccessPolicy, WeakToken, MIN_TOKEN_LEN};
+pub use attachments::MAX_CHAT_BODY_BYTES;
 pub use companion::{MAX_COMPANION_BODY_BYTES, MAX_COMPANION_ITEMS};
 pub use consent::CONSENT_TTL_SECS;
 pub use passkey::{PasskeyService, MAX_PASSKEY_CHALLENGES, PASSKEY_CHALLENGE_TTL, PASSKEY_RP_ID};
@@ -636,7 +638,11 @@ fn user_routes() -> Router<AppState> {
             patch(chat::update_thread).delete(chat::delete_thread),
         )
         .route("/threads/:id/messages", get(records::list_messages))
-        .route("/chat", post(chat::chat))
+        // Issue #45: a turn may carry attached files, so its body may be larger than the rest.
+        .route(
+            "/chat",
+            post(chat::chat).layer(DefaultBodyLimit::max(attachments::MAX_CHAT_BODY_BYTES)),
+        )
         .route("/models/local", get(models::local))
         .route("/models/cloud", get(models::cloud))
         .route(

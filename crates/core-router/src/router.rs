@@ -11,6 +11,7 @@ use core_types::{
     CloudGateError, DomainPolicy, DomainTag,
     EffectiveEffort, EffortReason, EffortSupport, HydratedCard, OsTopology, PrivacyPolicy, PrivacyPreset,
     ReasoningEffort, RedactionKind, TaintedContext, TrustTaint, TurnSurface, SLUG,
+    with_attachment_badges,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ use serde_json::json;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
+use crate::attachments::TurnAttachments;
 use crate::budget::AuditBudgetGate;
 use crate::cloud::{CloudBackendInfo, CloudDispatcher, HttpCloudDispatcher};
 use crate::config::{
@@ -38,7 +40,8 @@ use crate::prompt::{
     ActiveGoal, BuildPromptParams, ProjectedHistory, RetrievedContext,
 };
 use crate::providers::{
-    dispatch_local, BackendSwitch, ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics,
+    dispatch_local, dispatch_local_with_images, BackendSwitch, ProviderStream, StreamChunk,
+    ToolCallDelta, UsageMetrics,
 };
 
 /// Server-authoritative clock abstraction for consent grant expiry and audit timestamps.
@@ -173,6 +176,11 @@ pub struct RouteRequest {
     /// Where to report progress before the first chunk, such as a cold model load (Issue #28).
     /// Only a local turn reports anything.
     pub status: Option<TurnStatusSink>,
+    /// Files the user attached to this turn (Issue #45), already validated. Their taint (`vision`
+    /// / `notes`, untrusted) joins the turn's, and **any** attachment keeps the turn on this
+    /// device: run locally, pinned, never in a cloud prompt (a `force_cloud` turn is refused). Read
+    /// only by the local path, so the cloud prompt is built without them.
+    pub attachments: Option<TaintedContext<Arc<TurnAttachments>>>,
 }
 
 impl fmt::Debug for RouteRequest {
@@ -193,6 +201,10 @@ impl fmt::Debug for RouteRequest {
             .field("surface", &self.surface)
             .field("verified_cards", &self.verified_cards)
             .field("has_status_sink", &self.status.is_some())
+            .field(
+                "attachments",
+                &self.attachments.as_ref().map(|a| a.as_local_ref().summaries.len()),
+            )
             .finish()
     }
 }
@@ -228,6 +240,7 @@ impl RouteRequest {
             surface: TurnSurface::FullChat,
             verified_cards: Vec::new(),
             status: None,
+            attachments: None,
         }
     }
 }
@@ -1152,6 +1165,12 @@ impl ModelRouter {
             turn_domains.insert(card.card.domain());
             turn_trust = turn_trust.combine(card.trust);
         }
+        // Issue #45: attached files count like retrieved records, and lock the turn local below.
+        let attached = req.attachments.is_some();
+        if let Some(files) = &req.attachments {
+            turn_domains.extend(files.domains().iter().copied());
+            turn_trust = turn_trust.combine(files.trust());
+        }
 
         // A follow-up's user message is already stored, and the prompt adds it again. Strict chat
         // templates refuse two user messages in a row.
@@ -1195,8 +1214,11 @@ impl ModelRouter {
             || unclassified_input
             || turn_domains.is_empty()
             || leans_on_local_only
+            || attached
             || policy.contains_local_only(&turn_domains);
-        let local_reason = if leans_on_local_only {
+        let local_reason = if attached {
+            "attachments_stay_local"
+        } else if leans_on_local_only {
             "back_reference_to_local_turn"
         } else {
             "local_only_policy_or_thread_lock"
@@ -1684,6 +1706,13 @@ impl ModelRouter {
         reason: &str,
         thread_guard: tokio::sync::MutexGuard<'_, ()>,
     ) -> RouterResult<RoutedStream> {
+        let mut context = context;
+        // Issue #45: whatever path got here, a turn with attachments is pinned and its model
+        // counts as having seen local-only data (no tool call it proposes may leave).
+        if req.attachments.is_some() {
+            context.pinned = true;
+            context.sees_local_only = true;
+        }
         // One snapshot for the whole turn, even if the settings change while it runs.
         let local = self.local_config();
         let model = req
@@ -1746,11 +1775,12 @@ impl ModelRouter {
             return Err(err);
         }
 
+        let retrieved = local_context_items(req);
         let local_prepared = build_three_zone_prompt(BuildPromptParams {
             model: model.clone(),
             system_prompt: Some(&profile.system_prompt),
             history: &context.history,
-            retrieved_memories: &req.retrieved_memories,
+            retrieved_memories: &retrieved,
             user_message: &req.user_message,
             tools: &req.tools,
             is_local: true,
@@ -1799,6 +1829,10 @@ impl ModelRouter {
                     "reason": reason,
                     "est_input_tokens": est_input_tokens,
                     "memory_count": req.retrieved_memories.len(),
+                    "attachment_count": req
+                        .attachments
+                        .as_ref()
+                        .map_or(0, |a| a.as_local_ref().summaries.len()),
                     "active_goal_count": goal_count,
                     "effort": profile.effort.effort,
                     "effort_reason": profile.effort.reason,
@@ -1814,9 +1848,19 @@ impl ModelRouter {
         let permit = self.acquire_local_permit(req.priority).await?;
         // Asked once the turn holds the GPU, right before the request that would load the model.
         announce_cold_load(req.status.as_ref(), &self.models_http, &local, &model).await;
-        let dispatched =
-            dispatch_local(&self.local_http, &local, local_prepared, permit, effort_support)
-                .await?;
+        let images = req
+            .attachments
+            .as_ref()
+            .map_or(&[][..], |a| a.as_local_ref().images.as_slice());
+        let dispatched = dispatch_local_with_images(
+            &self.local_http,
+            &local,
+            local_prepared,
+            permit,
+            effort_support,
+            images,
+        )
+        .await?;
         if dispatched.effort_rejected {
             self.effort_caps
                 .remember(&local, &model, EffortSupport::None);
@@ -1871,11 +1915,18 @@ impl ModelRouter {
         now: DateTime<Utc>,
     ) -> RouterResult<()> {
         if !req.continues_turn {
+            // Issue #45: a badge per attached file, never its bytes.
+            let content = match &req.attachments {
+                Some(files) => {
+                    with_attachment_badges(&req.user_message, &files.as_local_ref().summaries)
+                }
+                None => req.user_message.clone(),
+            };
             let user_msg = ChatMessage {
                 id: Uuid::new_v4(),
                 thread_id: req.thread_id,
                 role: ChatRole::User,
-                content: req.user_message.clone(),
+                content,
                 domains: turn.domains.clone(),
                 trust: turn.trust,
                 model_used: None,
@@ -2044,6 +2095,19 @@ impl LocalFallback {
             effort_caps.remember(&local, &model, EffortSupport::None);
         }
         Ok((dispatched.stream, model))
+    }
+}
+
+/// Zone 3 context of a local turn: the retrieved records and, after them, the turn's attached
+/// files as untrusted `<context_data>` (Issue #45).
+fn local_context_items(req: &RouteRequest) -> std::borrow::Cow<'_, [RetrievedContext]> {
+    match &req.attachments {
+        None => std::borrow::Cow::Borrowed(&req.retrieved_memories),
+        Some(files) => {
+            let mut all = req.retrieved_memories.clone();
+            all.extend(files.as_local_ref().context_items());
+            std::borrow::Cow::Owned(all)
+        }
     }
 }
 

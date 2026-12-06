@@ -33,7 +33,7 @@ use core_store::{
 use core_types::{
     classify_prompt, scrub_hard_pii, ChatMessage, ChatRole, DomainPolicy, DomainTag, HealthMetric,
     HydratedCard, CARD_SCHEMA,
-    LedgerTransaction, MemoryEntry, ReasoningEffort,
+    LedgerTransaction, MemoryEntry, ReasoningEffort, ATTACHMENT_ONLY_PROMPT,
     RedactionKind, TaintedContext, TaskStatus, TrustTaint, TurnSurface,
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
+    attachments::{rejection_error, validate_attachments, ChatAttachmentInput},
     auth::Actor,
     cards::hydrate_turn_cards,
     consent::{Asked, Claim},
@@ -114,6 +115,10 @@ pub struct ChatRequest {
     /// Where the message was typed: `full` (default) or `quick`. Shapes `auto` only.
     #[serde(default)]
     surface: TurnSurface,
+    /// Issue #45: files attached to this turn (at most 4). Any of them keeps the whole turn on
+    /// this device; only a badge per file is stored with the message.
+    #[serde(default)]
+    attachments: Vec<ChatAttachmentInput>,
 }
 
 const fn yes() -> bool {
@@ -155,8 +160,20 @@ pub fn turn_domains(message: &str, chosen: Option<&BTreeSet<DomainTag>>) -> BTre
 pub async fn chat(
     State(state): State<AppState>,
     actor: Actor,
-    ApiJson(body): ApiJson<ChatRequest>,
+    ApiJson(mut body): ApiJson<ChatRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // Issue #45: validated (and the request's copy wiped) before anything else is looked at.
+    let attachments = validate_attachments(&mut body.attachments).map_err(rejection_error)?;
+    if attachments.is_some() {
+        if body.consent_token.is_some() {
+            return Err(ApiError::invalid(
+                "attachments stay on this machine and never need a consent_token",
+            ));
+        }
+        if body.message.trim().is_empty() {
+            ATTACHMENT_ONLY_PROMPT.clone_into(&mut body.message);
+        }
+    }
     if body.message.trim().is_empty() {
         return Err(ApiError::invalid("message must not be empty"));
     }
@@ -210,7 +227,11 @@ pub async fn chat(
             });
             (request, thread.updated_at)
         }
-        None => build_request(&state, &body).await?,
+        None => {
+            let (mut request, updated_at) = build_request(&state, &body).await?;
+            request.attachments = attachments;
+            (request, updated_at)
+        }
     };
 
     // An explicit profile instruction typed on this machine ("Remember my goal: ...") is applied
@@ -1411,6 +1432,7 @@ fn router_error(err: &RouterError) -> Event {
         | RouterError::CloudPassthroughModelRejected { .. }
         | RouterError::InvalidCliConfig(_) => "model_misconfigured",
         RouterError::LocalModelNotFound { .. } => "model_not_found",
+        RouterError::LocalVisionUnsupported { .. } => "vision_unsupported",
         RouterError::CloudRateLimited { .. } | RouterError::CloudExhausted { .. } => "rate_limited",
         RouterError::SubscriptionCliFailed { kind, .. } => match kind {
             CliFailureKind::RateLimited => "rate_limited",

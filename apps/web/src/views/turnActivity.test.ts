@@ -283,7 +283,7 @@ describe("Chat wiring", () => {
   };
 
   it("guards every action that sends against a streaming turn", () => {
-    assert.match(body("submit"), /if \(!canStartTurn\(Boolean\(turn\), text\)\) return;/);
+    assert.match(body("submit"), /if \(!canStartTurn\(Boolean\(turn\), sending\) \|\| /);
     assert.match(body("retry"), /!canStartTurn\(Boolean\(turn\), prompt\.content\)/);
     assert.match(body("editAndResend"), /^function editAndResend\(message: Message\) \{\n\s+if \(turn\) return;/);
     // The buttons are disabled too, not only guarded.
@@ -297,7 +297,7 @@ describe("Chat wiring", () => {
     assert.match(retry, /target: retryTarget\[origin\]/);
     assert.doesNotMatch(retry, /setTarget|setOverride|setEffort|setDraft/);
     // Canceling a consent prompt on a retried turn must pass `turn.origin` so it doesn't clobber the user's draft.
-    assert.match(chat, /onCancel=\{\(\) => takeBack\(turn\.request, turn\.origin\)\}/);
+    assert.match(chat, /onCancel=\{\(\) => takeBack\(turn\.request, turn\.origin, turn\.files\)\}/);
   });
 
   it("re-checks cloud eligibility when Retry on cloud fires, and shows it only when allowed", () => {

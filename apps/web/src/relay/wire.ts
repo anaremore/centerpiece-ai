@@ -14,8 +14,15 @@ export type Kind = typeof KIND_HEAD | typeof KIND_BODY | typeof KIND_END | typeo
 export const MAX_CHUNK_LEN = 48 * 1024;
 /** Requests the daemon serves at once per connection (`rpc::MAX_CONCURRENT_REQUESTS`). */
 export const MAX_CONCURRENT_REQUESTS = 16;
-/** Largest request body the daemon accepts: a voice memo (`MAX_AUDIO_MEMO_BYTES`). */
-export const MAX_REQUEST_BODY = 2 * 1024 * 1024;
+/** Largest voice memo upload (`MAX_AUDIO_MEMO_BYTES`). */
+export const MAX_MEMO_REQUEST_BODY = 2 * 1024 * 1024;
+/**
+ * Largest `POST /chat` body (`core_api::MAX_CHAT_BODY_BYTES`, Issue #45): 8 MiB of attached files
+ * as base64, plus 256 KiB for the rest of the turn.
+ */
+export const MAX_CHAT_REQUEST_BODY = Math.ceil((8 * 1024 * 1024) / 3) * 4 + 256 * 1024;
+/** Largest request body the daemon accepts on any route: a chat turn with attachments. */
+export const MAX_REQUEST_BODY = Math.max(MAX_MEMO_REQUEST_BODY, MAX_CHAT_REQUEST_BODY);
 export const MAX_REQUEST_ID = 0xffff_ffff;
 const PREFIX_LEN = 5;
 

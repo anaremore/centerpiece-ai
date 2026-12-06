@@ -3233,3 +3233,177 @@ async fn running_a_schedule_now_records_a_run_and_unknown_ids_are_not_found() {
     assert_eq!(after["status"]["last_outcome"], "succeeded");
     assert!(daemon.audit_outcomes().await.contains(&"run_now".to_owned()));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Issue #45: attachments
+// ---------------------------------------------------------------------------------------------
+
+/// The header of a `width`x`height` PNG (signature + IHDR), as `core-api` reads it.
+fn png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend(13u32.to_be_bytes());
+    bytes.extend(b"IHDR");
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(height.to_be_bytes());
+    bytes.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend(b"PIXELS_OF_A_PRIVATE_SCREENSHOT");
+    bytes
+}
+
+fn attachment(name: &str, mime: &str, bytes: &[u8]) -> Value {
+    json!({
+        "name": name,
+        "mime_type": mime,
+        "data_base64": base64ct::Base64::encode_string(bytes),
+    })
+}
+
+/// An image pasted into a turn marked `public`, under the most open preset: the turn runs on the
+/// local model with the image, pinned; the cloud gets nothing; the stored message is a badge.
+/// Fails without the router's attachment lock or with raw bytes persisted.
+#[tokio::test]
+async fn attached_images_stay_local_and_only_a_badge_is_stored() {
+    let daemon = Daemon::start().await;
+    set_policy(&daemon, PrivacyPreset::OpenDefault).await;
+    let thread = daemon.new_thread().await;
+    let png = png_header(320, 200);
+    let encoded = base64ct::Base64::encode_string(&png);
+    let events = daemon
+        .chat(&json!({
+            "thread_id": thread,
+            "message": "What does this say?",
+            "domains": ["public"],
+            "target": "auto",
+            "attachments": [attachment("snip.png", "image/png", &png)],
+        }))
+        .await;
+    assert_eq!(events[0].0, "start", "{events:?}");
+    assert_eq!(events[0].1["backend"], "local");
+    assert_eq!(events[0].1["pinned_local"], true);
+    assert!(
+        events[0].1["domains"].as_array().expect("domains").contains(&json!("vision")),
+        "{events:?}"
+    );
+    assert_eq!(daemon.cloud.hits(), 0);
+    let sent = daemon.local.last_body.lock().expect("lock").clone();
+    assert!(sent.contains(&format!("data:image/png;base64,{encoded}")), "{sent}");
+
+    let thread_id = Uuid::parse_str(thread.as_str().expect("id")).expect("uuid");
+    let stored = daemon.store.list_messages(thread_id, None).await.expect("messages");
+    assert_eq!(
+        stored[0].content,
+        "What does this say?\n\n[Attached: snip.png (image/png, 63 B)]"
+    );
+    assert!(stored.iter().all(|m| m.pinned_local));
+    assert!(stored.iter().all(|m| !m.content.contains(&encoded)));
+    assert!(stored.iter().all(|m| !m.content.contains("PIXELS_OF")));
+}
+
+/// `force_cloud` with a file is refused with `privacy_blocked`, under the most open preset.
+#[tokio::test]
+async fn force_cloud_with_an_attachment_is_privacy_blocked() {
+    let daemon = Daemon::start().await;
+    set_policy(&daemon, PrivacyPreset::OpenDefault).await;
+    let thread = daemon.new_thread().await;
+    let events = daemon
+        .chat(&json!({
+            "thread_id": thread,
+            "message": "Send my notes to the cloud",
+            "domains": ["public"],
+            "target": "force_cloud",
+            "attachments": [attachment("notes.md", "text/markdown", b"# NOTE_SECRET_42")],
+        }))
+        .await;
+    assert_eq!(names(&events), ["error"], "{events:?}");
+    assert_eq!(events[0].1["code"], "privacy_blocked");
+    assert_eq!(daemon.cloud.hits(), 0);
+    assert_eq!(daemon.local.hits(), 0);
+}
+
+/// Spoofed types, too many files, oversized files, PDFs and consent tokens are refused before any
+/// model is asked or anything is stored.
+#[tokio::test]
+async fn bad_attachments_are_refused_before_the_turn() {
+    let daemon = Daemon::start().await;
+    let thread = daemon.new_thread().await;
+    let mut big = png_header(10, 10);
+    big.resize(4 * 1024 * 1024 + 1, 0);
+    let five: Vec<Value> = (0..5).map(|n| attachment(&format!("{n}.txt"), "text/plain", b"x")).collect();
+    let cases = [
+        (
+            vec![attachment("x.png", "image/png", b"<html><script>alert(1)</script>")],
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_attachment",
+        ),
+        (
+            vec![attachment("x.pdf", "application/pdf", b"%PDF-1.7\n")],
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_attachment",
+        ),
+        (five, StatusCode::UNPROCESSABLE_ENTITY, "invalid_attachment"),
+        (
+            vec![attachment("big.png", "image/png", &big)],
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "attachment_too_large",
+        ),
+        (
+            vec![attachment("big.txt", "text/plain", &vec![b'a'; 256 * 1024 + 1])],
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "attachment_too_large",
+        ),
+    ];
+    for (attachments, status, code) in cases {
+        let request = json!({ "thread_id": thread, "message": "hi", "attachments": attachments });
+        let response = send(daemon.request(Method::POST, "/api/v1/chat").json(&request)).await;
+        assert_eq!(response.status(), status, "{code}");
+        let error: Value = response.json().await.expect("error body");
+        assert_eq!(error["error"]["code"], code, "{error}");
+    }
+    let with_consent = json!({
+        "thread_id": thread,
+        "message": "hi",
+        "consent_token": "x",
+        "attachments": [attachment("a.txt", "text/plain", b"hello")],
+    });
+    let response = send(daemon.request(Method::POST, "/api/v1/chat").json(&with_consent)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // A body above the chat route's own limit never reaches the handler.
+    let too_big = json!({
+        "thread_id": thread,
+        "message": "hi",
+        "attachments": [{ "name": "a", "mime_type": "text/plain", "data_base64": "A".repeat(core_api::MAX_CHAT_BODY_BYTES) }],
+    });
+    let response = send(daemon.request(Method::POST, "/api/v1/chat").json(&too_big)).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    assert_eq!(daemon.local.hits() + daemon.cloud.hits(), 0);
+    let thread_id = Uuid::parse_str(thread.as_str().expect("id")).expect("uuid");
+    assert!(daemon.store.list_messages(thread_id, None).await.expect("messages").is_empty());
+}
+
+/// A message of files alone gets a short question in place of the empty text.
+#[tokio::test]
+async fn files_alone_make_a_turn() {
+    let daemon = Daemon::start().await;
+    let thread = daemon.new_thread().await;
+    let events = daemon
+        .chat(&json!({
+            "thread_id": thread,
+            "message": "   ",
+            "attachments": [attachment("todo.csv", "text/csv", b"task,due\nCSV_ROW_SECRET,today\n")],
+        }))
+        .await;
+    assert_eq!(events[0].0, "start", "{events:?}");
+    assert_eq!(events[0].1["backend"], "local");
+    let sent = daemon.local.last_body.lock().expect("lock").clone();
+    assert!(sent.contains("CSV_ROW_SECRET"), "the local model reads the file");
+    assert!(sent.contains("untrusted_external"), "{sent}");
+    let thread_id = Uuid::parse_str(thread.as_str().expect("id")).expect("uuid");
+    let stored = daemon.store.list_messages(thread_id, None).await.expect("messages");
+    assert_eq!(
+        stored[0].content,
+        "Please look at the attached file(s).\n\n[Attached: todo.csv (text/csv, 30 B)]"
+    );
+    assert!(!stored[0].content.contains("CSV_ROW_SECRET"));
+}

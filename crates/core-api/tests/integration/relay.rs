@@ -1798,3 +1798,34 @@ async fn a_companion_ingests_cannot_raise_its_role_and_can_forget_from_the_phone
     assert_eq!(events[0].actor, format!("device:{device}"));
     assert!(events[0].detail_json.contains("\"window\":\"15m\""));
 }
+
+/// Issue #45: a paired phone can attach files to a turn. Its body is larger than the general
+/// 256 KiB cap and is accepted only on `POST /api/v1/chat`; the turn stays on the local model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_can_attach_files_to_a_chat_turn() {
+    let relay = relayd::spawn_local().await.expect("relay");
+    let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
+    let (_, mut remote) = daemon.pair().await;
+
+    let thread = json!({ "title": "Chat" });
+    let thread = remote.request("POST", "/api/v1/threads", thread).await;
+    // Two text files of 200 KiB: 400 KiB of file, ~533 KiB of base64.
+    let file = <base64ct::Base64 as base64ct::Encoding>::encode_string(&vec![b'z'; 200 * 1024]);
+    let attachment = json!({ "name": "notes.txt", "mime_type": "text/plain", "data_base64": file });
+    let turn = json!({
+        "thread_id": thread.json()["id"],
+        "message": "summarize",
+        "attachments": [attachment.clone(), attachment],
+    });
+    assert!(turn.to_string().len() > 512 * 1024);
+    let chat = remote.request("POST", "/api/v1/chat", turn.clone()).await;
+    assert_eq!(chat.status(), 200);
+    let text = String::from_utf8(chat.body).expect("text");
+    assert!(text.contains("\"backend\":\"local\""), "{text}");
+    assert!(text.contains("\"pinned_local\":true"), "{text}");
+    assert!(text.contains("remote hello") && text.contains("event: done"), "{text}");
+
+    // Any other route keeps the general limit.
+    let answer = remote.request("POST", "/api/v1/tasks", turn).await;
+    assert_eq!(answer.status(), 413);
+}

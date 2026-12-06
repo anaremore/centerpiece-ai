@@ -1309,7 +1309,8 @@ pub(crate) async fn prehydrate_for_text_only_cloud(
     request: &RouteRequest,
 ) -> Option<HydratedCard> {
     let service = &state.web_images;
-    if !service.is_registered() {
+    // Issue #45: a turn with attached files stays local; nothing about it is searched for.
+    if !service.is_registered() || request.attachments.is_some() {
         return None;
     }
     let cloud_takes_tools = state.router.cloud_info().map(|cloud| cloud.supports_tools);

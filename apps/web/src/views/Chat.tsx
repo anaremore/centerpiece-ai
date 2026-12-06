@@ -11,6 +11,7 @@ import {
   Copy,
   Cloud,
   FileAudio,
+  FileText,
   HardDrive,
   ListChecks,
   Lock,
@@ -19,6 +20,7 @@ import {
   Mic,
   PanelLeftClose,
   PanelLeftOpen,
+  Paperclip,
   Pencil,
   Plus,
   RotateCcw,
@@ -98,6 +100,21 @@ import {
   type TurnOrigin,
 } from "./turnActivity";
 import {
+  ATTACHMENT_ONLY_PROMPT,
+  attachmentDomains,
+  createAttachmentTray,
+  createDragCounter,
+  DROP_HINT,
+  dragHasFiles,
+  encodeAttachments,
+  filesOf,
+  formatSize,
+  pastedFiles,
+  type PendingAttachment,
+  sortFiles,
+  splitAttachmentBadges,
+} from "../attachments";
+import {
   appendTranscript,
   browserMicDeps,
   createReplyPlayer,
@@ -120,6 +137,8 @@ export interface Turn {
   cards?: HydratedCard[];
   /** Set when a message action (Retry) started the turn, for a subtle note on its live bubble. */
   origin?: TurnOrigin;
+  /** Files sent with the message (Issue #45), put back in the composer if it is not stored. */
+  files?: readonly PendingAttachment[];
 }
 
 /** What a message's action row asks the view to do (Issue #46). */
@@ -221,6 +240,49 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     });
   const profile = useProfileInline();
 
+  /**
+   * Files attached to the next message (Issue #45). Image thumbnails are object URLs, revoked when a
+   * chip is removed, when the message is sent and when the view goes away.
+   */
+  const [tray] = useState(() =>
+    createAttachmentTray({
+      createUrl: (blob) => URL.createObjectURL(blob),
+      revokeUrl: (url) => URL.revokeObjectURL(url),
+    }),
+  );
+  useEffect(() => () => tray.dispose(), [tray]);
+  const files = useSyncExternalStore(tray.subscribe, tray.getSnapshot);
+  /** Why a dropped, pasted or picked file was not added. */
+  const [fileNote, setFileNote] = useState<string>();
+  const dragDepth = useRef(createDragCounter());
+  /** Set while the files of a message are read, so a second Enter does not send them twice. */
+  const encoding = useRef(false);
+  const [dropping, setDropping] = useState(false);
+
+  /** Attaches images and text files; `.wav` memos are transcribed in RAM into the draft instead. */
+  function addFiles(list: readonly File[]) {
+    if (list.length === 0) return;
+    const { attach, wav, rejected } = sortFiles(list);
+    const refused = [...rejected, ...tray.add(attach).rejected];
+    setFileNote(refused.length > 0 ? refused.join(" ") : undefined);
+    for (const file of wav) void transcribeWav(file);
+  }
+
+  async function transcribeWav(file: File) {
+    setMemo({ kind: "uploading", name: file.name });
+    try {
+      const result = await api.transcribeEphemeral(new Blob([file], { type: "audio/wav" }));
+      if (result.text.trim()) {
+        setDraft((current) => appendTranscript(current, result.text));
+        setMemo(undefined);
+      } else {
+        setMemo({ kind: "failed", name: file.name, message: `No speech was heard in ${file.name}.` });
+      }
+    } catch (cause) {
+      setMemo({ kind: "failed", name: file.name, message: micRecorderErrorText(cause) });
+    }
+  }
+
   // Stands for what is on screen. Anything that belongs to an earlier one is dropped on arrival.
   const shown = useRef(new AbortController());
   useEffect(() => {
@@ -244,6 +306,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     leave();
     setThread(undefined);
     setMessages([]);
+    tray.clear();
+    setFileNote(undefined);
   }
 
   // "New clean chat" from the command palette. A ref, so the listener always calls the latest.
@@ -376,10 +440,14 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   }
 
   /**
-   * Puts a message that was not stored back into the composer. A retry's prompt never replaces
-   * what the user is typing: it is still in the chat above.
+   * Puts a message that was not stored back into the composer, with its files. A retry's prompt
+   * never replaces what the user is typing: it is still in the chat above (and never has files).
    */
-  function takeBack(request: ChatRequest, origin?: TurnOrigin) {
+  function takeBack(
+    request: ChatRequest,
+    origin?: TurnOrigin,
+    sent?: readonly PendingAttachment[],
+  ) {
     setTurn(undefined);
     if (origin) {
       setDraft((current) => (current.trim() ? current : request.message));
@@ -387,12 +455,33 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     }
     setDraft(request.message);
     setOverride(request.domains?.[0]);
+    if (sent?.length) tray.add(sent);
   }
 
-  /** Sends the draft, or `prompt` (a starter) when given. */
+  /** Sends the draft, or `prompt` (a starter) when given, with the attached files. */
   async function submit(prompt?: string) {
     const text = (prompt ?? draft).trim();
-    if (!canStartTurn(Boolean(turn), text)) return;
+    const sent = tray.getSnapshot();
+    // Files alone may start a turn: the daemon then asks about them with ATTACHMENT_ONLY_PROMPT.
+    const sending = text || (sent.length > 0 ? ATTACHMENT_ONLY_PROMPT : "");
+    if (!canStartTurn(Boolean(turn), sending) || filesBlocked || encoding.current) return;
+    const signal = shown.current.signal;
+    let attachments;
+    if (sent.length > 0) {
+      encoding.current = true;
+      try {
+        attachments = await encodeAttachments(sent);
+      } catch {
+        setFileNote("A file could not be read. Remove it and attach it again.");
+        return;
+      } finally {
+        encoding.current = false;
+      }
+      if (signal.aborted) return;
+      // Their thumbnails' object URLs are revoked now; files added meanwhile stay for the next one.
+      for (const file of sent) tray.remove(file.id);
+      setFileNote(undefined);
+    }
     const request: ChatRequest = {
       thread_id: thread?.id ?? "",
       message: text,
@@ -402,6 +491,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       local_model: localModel || undefined,
       effort,
       surface: "full",
+      attachments,
     };
     setDraft("");
     setEditing(undefined);
@@ -409,31 +499,36 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     setEffort("auto");
     // A choice like "Public" is about one message and must not cover the next one by accident.
     setOverride(undefined);
-    await begin(request);
+    await begin(request, undefined, sent.length > 0 ? sent : undefined);
   }
 
   /** Starts a turn: creates the chat first when there is none yet. */
-  async function begin(request: ChatRequest, origin?: TurnOrigin) {
+  async function begin(
+    request: ChatRequest,
+    origin?: TurnOrigin,
+    files?: readonly PendingAttachment[],
+  ) {
     const text = request.message;
     const signal = shown.current.signal;
     profile.setUpdate(undefined);
     setError(undefined);
     stream.reset();
-    setTurn({ request, origin });
+    setTurn({ request, origin, files });
     if (!thread) {
+      const title = text || (files ?? []).map((file) => file.name).join(", ");
       try {
-        const created = await api.createThread(text.replace(/\s+/g, " ").slice(0, 60));
+        const created = await api.createThread(title.replace(/\s+/g, " ").slice(0, 60));
         if (signal.aborted) return;
         request.thread_id = created.id;
         setThread(created);
       } catch (cause) {
         if (signal.aborted) return;
         setError(errorMessage(cause));
-        takeBack(request, origin);
+        takeBack(request, origin, files);
         return;
       }
     }
-    await run(request, origin);
+    await run(request, origin, files);
   }
 
   /**
@@ -504,7 +599,11 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     () => (action: MessageAction) => messageActionRef.current(action),
   );
 
-  async function run(request: ChatRequest, origin?: TurnOrigin) {
+  async function run(
+    request: ChatRequest,
+    origin?: TurnOrigin,
+    files?: readonly PendingAttachment[],
+  ) {
     const signal = shown.current.signal;
     let failure: string | undefined;
     // What the turn did, for its activity pill once the reply is stored.
@@ -517,7 +616,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     setApprovals([]);
     setFailover(undefined);
     stream.reset();
-    setTurn({ request, origin });
+    setTurn({ request, origin, files });
     try {
       for await (const event of streamChat(request, signal)) {
         if (signal.aborted) return;
@@ -569,7 +668,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             break;
           case "consent_required":
             stream.reset();
-            setTurn({ request, question: event.data, origin });
+            setTurn({ request, origin, files, question: event.data });
             void threads.reload();
             return;
           case "approval_required":
@@ -599,6 +698,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     } catch (cause) {
       if (signal.aborted) return;
       failure = cause instanceof ApiError ? cause.message : "The connection to the daemon was lost.";
+    } finally {
+      // The encoded files are not needed once sent; the daemon keeps only a badge per file.
+      request.attachments = undefined;
     }
     // What arrived stays visible while the stored conversation loads.
     stream.flush();
@@ -624,7 +726,10 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       setError(failure);
       // Some refusals come before anything is stored. Then the text goes back for another try.
       const last = stored.findLast((message) => message.role === "user");
-      if (last?.content !== request.message) takeBack(request, origin);
+      const sentText = request.message || (files ? ATTACHMENT_ONLY_PROMPT : "");
+      if (last === undefined || splitAttachmentBadges(last.content).text !== sentText) {
+        takeBack(request, origin, files);
+      }
     }
   }
 
@@ -650,12 +755,13 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     }
   }
 
-  function answerConsent({ request, question, origin }: Turn, allow: boolean) {
+  function answerConsent({ request, question, origin, files }: Turn, allow: boolean) {
     void run(
       allow
         ? { ...request, consent_token: question?.consent_token }
         : { ...request, consent_token: undefined, target: "force_local" },
       origin,
+      files,
     );
   }
 
@@ -679,6 +785,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     : undefined;
   const lastModel = messages.findLast((message) => message.role === "assistant")?.model_used;
   const groups = recencyGroups(threads.data ?? []);
+  // Attached files keep the message on this machine: the preview says so before it is sent.
+  const attachedDomains = attachmentDomains(files);
+  const filesBlocked = files.length > 0 && target === "force_cloud";
 
   return (
     <div className="flex h-full flex-col md:flex-row">
@@ -793,7 +902,38 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
         }
       />
 
-      <section aria-label="Conversation" className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <section
+        aria-label="Conversation"
+        className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+        onDragEnter={(event) => {
+          if (!dragHasFiles(event.dataTransfer?.types)) return;
+          event.preventDefault();
+          setDropping(dragDepth.current.enter());
+        }}
+        onDragOver={(event) => {
+          if (!dragHasFiles(event.dataTransfer?.types)) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+        }}
+        onDragLeave={(event) => {
+          if (dragHasFiles(event.dataTransfer?.types)) setDropping(dragDepth.current.leave());
+        }}
+        onDrop={(event) => {
+          if (!dragHasFiles(event.dataTransfer?.types)) return;
+          event.preventDefault();
+          setDropping(dragDepth.current.reset());
+          addFiles(filesOf(event.dataTransfer));
+        }}
+      >
+        {dropping && (
+          <div
+            role="status"
+            className="pointer-events-none absolute inset-2 z-20 flex items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-local/60 bg-bg/85 px-6 text-center text-sm font-medium text-local backdrop-blur-sm"
+          >
+            <Paperclip aria-hidden className="size-4 shrink-0" />
+            {DROP_HINT}
+          </div>
+        )}
         <header className="flex min-h-12 min-w-0 items-center justify-between gap-3 border-b border-line px-3 py-1.5 sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
             <button
@@ -852,7 +992,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             )}
           </div>
           <PrivacyPill
-            locked={composer.pillLocked}
+            locked={composer.pillLocked || (!turn && files.length > 0)}
             start={turn?.start}
             lastModel={lastModel}
             cloudModel={cloudModel}
@@ -902,7 +1042,14 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           })}
           {turn && (
             <>
-              <Bubble mine>{turn.request.message}</Bubble>
+              <Bubble mine>
+                {turn.request.message}
+                {turn.files && (
+                  <SentFiles
+                    files={turn.files.map((file) => ({ name: file.name, size: formatSize(file.size) }))}
+                  />
+                )}
+              </Bubble>
               {turn.origin && (
                 <p className="-mt-5 self-end text-xs text-muted">{originNote[turn.origin]}</p>
               )}
@@ -910,7 +1057,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                 <ConsentCard
                   question={turn.question}
                   onAnswer={(allow) => answerConsent(turn, allow)}
-                  onCancel={() => takeBack(turn.request, turn.origin)}
+                  onCancel={() => takeBack(turn.request, turn.origin, turn.files)}
                 />
               ) : (
                 <StreamingReply
@@ -960,6 +1107,15 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           onSubmit={() => void submit()}
           onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}
           waiting={Boolean(turn)}
+          files={files}
+          onRemoveFile={(id) => tray.remove(id)}
+          onFiles={addFiles}
+          canSend={(Boolean(draft.trim()) || files.length > 0) && !filesBlocked}
+          notice={
+            filesBlocked
+              ? "Attached files stay on this machine, so this message can't go to the cloud model. Choose Auto or Local model."
+              : fileNote
+          }
           trailing={
             <LiveMicButton
               active={active}
@@ -977,7 +1133,8 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             useMemory={useMemory}
             onUseMemory={setUseMemory}
             policy={policy.data}
-            local={target === "force_local" || !cloudModel}
+            local={target === "force_local" || !cloudModel || attachedDomains.length > 0}
+            attached={attachedDomains}
           />
           <Select
             look="ghost"
@@ -1216,7 +1373,7 @@ export const HistoryMessage = memo(function HistoryMessage({
       }
     >
       {mine ? (
-        message.content
+        <UserText content={message.content} />
       ) : (
         <>
           <DomainCards
@@ -1231,6 +1388,35 @@ export const HistoryMessage = memo(function HistoryMessage({
     </Bubble>
   );
 });
+
+/** What the user wrote, with the daemon's `[Attached: …]` badge lines shown as file chips. */
+function UserText({ content }: { content: string }) {
+  const { text, badges } = splitAttachmentBadges(content);
+  return (
+    <>
+      {text}
+      {badges.length > 0 && <SentFiles files={badges} />}
+    </>
+  );
+}
+
+/** The files sent with a message: names and sizes only, the content never comes back. */
+function SentFiles({ files }: { files: readonly { name: string; size: string }[] }) {
+  return (
+    <ul aria-label="Attached files" className="mt-1.5 flex flex-wrap gap-1.5 whitespace-normal">
+      {files.map((file, n) => (
+        <li
+          key={`${n}:${file.name}`}
+          className="inline-flex max-w-full items-center gap-1 rounded-md bg-panel px-1.5 py-0.5 text-xs text-muted ring-1 ring-line ring-inset"
+        >
+          <Paperclip aria-hidden className="size-3 shrink-0" />
+          <span className="min-w-0 truncate">{file.name}</span>
+          <span className="shrink-0 tabular-nums">{file.size}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 /**
  * The answer streaming in. The only component subscribed to the `StreamStore`: it re-renders at
@@ -1307,6 +1493,7 @@ function TopicPill({
   onUseMemory,
   policy,
   local,
+  attached = [],
 }: {
   draft: string;
   start?: TurnStart;
@@ -1317,6 +1504,8 @@ function TopicPill({
   policy?: PrivacyPolicy;
   /** The turn cannot go to the cloud whatever it is about. */
   local: boolean;
+  /** The domains of the files attached to the next message (`vision`, `notes`). */
+  attached?: Domain[];
 }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -1337,9 +1526,10 @@ function TopicPill({
   }, [open]);
 
   const guess = previewTopic(draft);
-  if (!start && !override && !draft.trim() && !open) return null;
+  if (!start && !override && !draft.trim() && !open && attached.length === 0) return null;
 
-  const domains = start?.domains ?? (override ? [override] : guess.domains);
+  const typed = override ? [override] : draft.trim() ? guess.domains : [];
+  const domains = start?.domains ?? [...new Set([...typed, ...attached])];
   let route: DomainPolicy;
   if (start) {
     route = start.backend === "cloud" ? "cloud_allowed" : "local_only";
@@ -1350,7 +1540,7 @@ function TopicPill({
     const policies = domains.map((d) => policy?.domain_policies[d] ?? "local_only");
     route = strictness[Math.max(...policies.map((p) => strictness.indexOf(p)))] ?? "local_only";
   }
-  const personal = !start && !override && guess.personal;
+  const personal = !start && !override && attached.length === 0 && guess.personal;
   const shown = domains.filter((d) => d !== "public" || domains.length === 1);
   const topic = personal
     ? "Personal"
@@ -2025,6 +2215,11 @@ function Composer({
   onSubmit,
   onStop,
   waiting,
+  files,
+  onRemoveFile,
+  onFiles,
+  canSend,
+  notice,
   trailing,
   children,
 }: {
@@ -2037,6 +2232,12 @@ function Composer({
   onSubmit: () => void;
   onStop?: () => void;
   waiting: boolean;
+  files: readonly PendingAttachment[];
+  onRemoveFile: (id: string) => void;
+  /** Files pasted or picked here (images and text attach; `.wav` memos are transcribed). */
+  onFiles: (files: File[]) => void;
+  canSend: boolean;
+  notice?: string;
   trailing?: ReactNode;
   children: ReactNode;
 }) {
@@ -2082,7 +2283,41 @@ function Composer({
           {children}
         </div>
       )}
+      {notice && (
+        <p role="status" className="mb-1.5 px-2 text-xs text-ask">
+          {notice}
+        </p>
+      )}
       <div className="rounded-[24px] border border-line bg-panel shadow-lg transition-colors focus-within:border-text/30 md:rounded-2xl">
+        {files.length > 0 && (
+          <ul aria-label="Files to send" className="flex flex-wrap gap-1.5 px-2.5 pt-2 md:px-3">
+            {files.map((file) => (
+              <li
+                key={file.id}
+                className="flex max-w-60 items-center gap-1.5 rounded-xl border border-line bg-raised py-1 pr-1 pl-1 text-xs"
+              >
+                {file.previewUrl ? (
+                  <img src={file.previewUrl} alt="" className="size-7 shrink-0 rounded-md object-cover" />
+                ) : (
+                  <FileText aria-hidden className="ml-1 size-4 shrink-0 text-muted" />
+                )}
+                <span className="min-w-0 truncate" title={file.name}>
+                  {file.name}
+                </span>
+                <span className="shrink-0 text-muted tabular-nums">{formatSize(file.size)}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${file.name}`}
+                  title="Remove"
+                  onClick={() => onRemoveFile(file.id)}
+                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-panel hover:text-text"
+                >
+                  <X aria-hidden className="size-3.5" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
         <div className="flex items-end gap-1 px-1.5 py-1 md:block md:p-0">
           <button
             type="button"
@@ -2105,16 +2340,25 @@ function Composer({
             value={draft}
             onChange={(event) => onDraft(event.target.value)}
             onKeyDown={onKeyDown}
+            onPaste={(event) => {
+              // Only a paste of files (a screenshot, a copied image or file) attaches; text pastes.
+              const pasted = pastedFiles(event.clipboardData);
+              if (pasted.length === 0) return;
+              event.preventDefault();
+              onFiles(pasted);
+            }}
           />
           <div className="flex shrink-0 items-center gap-0.5 md:hidden">
+            <AttachButton onFiles={onFiles} />
             {trailing}
-            <SendButton onStop={onStop} disabled={waiting || !draft.trim()} />
+            <SendButton onStop={onStop} disabled={waiting || !canSend} />
           </div>
         </div>
         <div className="hidden flex-wrap items-center gap-0.5 px-2 pb-2 md:flex">
           {children}
+          <AttachButton onFiles={onFiles} />
           {trailing}
-          <SendButton onStop={onStop} disabled={waiting || !draft.trim()} />
+          <SendButton onStop={onStop} disabled={waiting || !canSend} />
         </div>
       </div>
     </form>
@@ -2321,6 +2565,36 @@ function LiveMicButton({
     >
       <Mic aria-hidden className={`size-4 ${busy ? "motion-safe:animate-pulse" : ""}`} />
     </button>
+  );
+}
+
+/** The paperclip: picks images, text files or `.wav` memos to add to the next message. */
+function AttachButton({ onFiles }: { onFiles: (files: File[]) => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <input
+        ref={input}
+        type="file"
+        multiple
+        accept="image/png,image/jpeg,image/webp,text/*,.md,.csv,.tsv,.json,.txt,.wav,audio/wav"
+        hidden
+        onChange={(event) => {
+          const picked = Array.from(event.target.files ?? []);
+          event.target.value = "";
+          onFiles(picked);
+        }}
+      />
+      <button
+        type="button"
+        aria-label="Attach files"
+        title="Attach images or text files. They stay on this machine."
+        onClick={() => input.current?.click()}
+        className="inline-flex size-8 items-center justify-center rounded-full text-muted transition-colors hover:bg-raised hover:text-text"
+      >
+        <Paperclip aria-hidden className="size-4" />
+      </button>
+    </>
   );
 }
 

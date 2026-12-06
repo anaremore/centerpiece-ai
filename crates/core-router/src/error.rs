@@ -96,6 +96,13 @@ pub enum RouterError {
     #[error("local model '{model}' was not found on the local server (check installed models)")]
     LocalModelNotFound { model: String },
 
+    /// The local server refused a turn that carried attached images (Issue #45): the model is
+    /// most likely text-only. Only the model name is kept, never the server's answer.
+    #[error(
+        "the local model '{model}' cannot read images; choose a vision model (for example llava,          gemma3, qwen2.5vl or llama3.2-vision) and send the image again"
+    )]
+    LocalVisionUnsupported { model: String },
+
     /// Target chat thread was not found in `ThreadStore`.
     #[error("chat thread not found: {0}")]
     ThreadNotFound(Uuid),

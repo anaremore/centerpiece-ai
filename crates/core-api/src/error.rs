@@ -34,6 +34,12 @@ impl ApiError {
         self.code
     }
 
+    /// The HTTP status it answers with.
+    #[cfg(test)]
+    pub const fn status(&self) -> StatusCode {
+        self.status
+    }
+
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
     }

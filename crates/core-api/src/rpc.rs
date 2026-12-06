@@ -16,9 +16,13 @@
 //!
 //! The device numbers its requests in increasing order and never uses a number twice. A reset from the
 //! device cancels a request; parts of its answer may still arrive. Request bodies are JSON and at most
-//! 256 KiB, with one exception: a `POST` to [`AUDIO_MEMO_PATH`] carries a voice memo of up to
+//! 256 KiB, with two exceptions: a `POST` to [`AUDIO_MEMO_PATH`] carries a voice memo of up to
 //! [`MAX_AUDIO_MEMO_BYTES`], typed by [`RequestHead::content_type`] and attributed by
 //! [`RequestHead::audio_source`]. At most [`MAX_CONCURRENT_MEMOS`] of those may be open at once.
+//! And a `POST` to [`CHAT_PATH`] may carry attached files (Issue #45), up to [`MAX_CHAT_BODY_BYTES`];
+//! once such a body passes 256 KiB it needs one of [`MAX_CONCURRENT_LARGE_CHATS`] slots, held
+//! until its answer ends. Every request body grows by copying into a fresh buffer and wiping the
+//! old one, so no attachment bytes are left behind in freed memory.
 //!
 //! Being inside a session is what authorises a request: the handshake proved which paired device it is
 //! from, and the session stops working when that device is revoked. Loopback checks (`Host`, `Origin`,
@@ -62,7 +66,14 @@ use crate::{
     error::ApiError,
     relay::{Ws, PING_EVERY, SILENCE_LIMIT},
     AUDIO_MEMO_PATH, AUDIO_TRANSCRIBE_PATH, MAX_AUDIO_MEMO_BYTES, MAX_BODY_BYTES,
+    MAX_CHAT_BODY_BYTES,
 };
+
+/// Path of the chat route, the one JSON request that may carry attached files (Issue #45).
+pub const CHAT_PATH: &str = "/api/v1/chat";
+/// Chat requests with a body above 256 KiB (attached files) a device may have open at once.
+/// Further ones are answered with 429.
+pub const MAX_CONCURRENT_LARGE_CHATS: usize = 2;
 
 /// Largest payload of one message. Leaves ample room in a 64 KiB frame.
 pub const MAX_CHUNK_LEN: usize = 48 * 1024;
@@ -166,10 +177,17 @@ impl RequestHead {
             && (self.path == AUDIO_MEMO_PATH || self.path == AUDIO_TRANSCRIBE_PATH)
     }
 
+    /// Whether this is a chat turn, which may carry attached files (Issue #45).
+    fn is_chat(&self) -> bool {
+        self.method == "POST" && self.path == CHAT_PATH
+    }
+
     /// Largest body this request may have.
     fn body_limit(&self) -> usize {
         if self.is_memo() {
             MAX_AUDIO_MEMO_BYTES
+        } else if self.is_chat() {
+            MAX_CHAT_BODY_BYTES
         } else {
             MAX_BODY_BYTES
         }
@@ -307,8 +325,24 @@ struct Incoming {
     body: Zeroizing<Vec<u8>>,
     limit: usize,
     slot: OwnedSemaphorePermit,
-    /// Held by voice memo uploads until they are answered.
+    /// Held by voice memo uploads, and by chat turns whose body passed 256 KiB (attached files),
+    /// until they are answered.
     memo_slot: Option<OwnedSemaphorePermit>,
+}
+
+/// Appends `chunk` to `body`. When the buffer must grow, the bytes move to a new buffer (at least
+/// double the size, at most `limit`) and the old one is wiped, so a growing body leaves no copies
+/// behind.
+fn extend_wiped(body: &mut Zeroizing<Vec<u8>>, chunk: &[u8], limit: usize) {
+    let needed = body.len() + chunk.len();
+    if needed > body.capacity() {
+        let capacity = needed.max(body.capacity().saturating_mul(2)).min(limit.max(needed));
+        let mut grown = Zeroizing::new(Vec::with_capacity(capacity));
+        grown.extend_from_slice(body);
+        // The old buffer is wiped when it is dropped here.
+        *body = grown;
+    }
+    body.extend_from_slice(chunk);
 }
 
 enum Progress {
@@ -323,6 +357,7 @@ struct Requests {
     out: mpsc::Sender<Vec<u8>>,
     slots: Arc<Semaphore>,
     memo_slots: Arc<Semaphore>,
+    large_chat_slots: Arc<Semaphore>,
     answers: JoinSet<()>,
     open: HashMap<u32, Progress>,
     last_id: Option<u32>,
@@ -336,6 +371,7 @@ impl Requests {
             out,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             memo_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MEMOS)),
+            large_chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LARGE_CHATS)),
             answers: JoinSet::new(),
             open: HashMap::new(),
             last_id: None,
@@ -371,8 +407,28 @@ impl Requests {
                         "The request body is too large.",
                     );
                     self.refuse(id, refusal);
+                } else if request.head.is_chat()
+                    && request.memo_slot.is_none()
+                    && request.body.len() + payload.len() > MAX_BODY_BYTES
+                {
+                    // Issue #45: a chat turn with attached files takes a large-body slot.
+                    match Arc::clone(&self.large_chat_slots).try_acquire_owned() {
+                        Ok(large) => {
+                            request.memo_slot = Some(large);
+                            extend_wiped(&mut request.body, payload, request.limit);
+                            self.open.insert(id, Progress::Receiving(request));
+                        }
+                        Err(_) => self.refuse(
+                            id,
+                            ApiError::new(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                "too_many_requests",
+                                "Too many messages with attachments at once.",
+                            ),
+                        ),
+                    }
                 } else {
-                    request.body.extend(payload);
+                    extend_wiped(&mut request.body, payload, request.limit);
                     self.open.insert(id, Progress::Receiving(request));
                 }
             }
@@ -809,6 +865,56 @@ mod tests {
             ..memo
         };
         assert!(to_http(&smuggled, Zeroizing::default()).is_err());
+    }
+
+    /// Issue #45: only `POST /api/v1/chat` gets the attachment-sized JSON body, and it is still JSON.
+    #[test]
+    fn only_chat_turns_get_the_attachment_body_limit() {
+        let chat = RequestHead {
+            method: "POST".to_owned(),
+            path: CHAT_PATH.to_owned(),
+            ..RequestHead::default()
+        };
+        assert_eq!(chat.body_limit(), MAX_CHAT_BODY_BYTES);
+        assert!(
+            MAX_CHAT_BODY_BYTES > core_types::base64_len(core_types::MAX_TOTAL_ATTACHMENT_BYTES)
+        );
+        assert_eq!(MAX_CHAT_BODY_BYTES, 11_446_956);
+        let request = to_http(&chat, Zeroizing::new(b"{}".to_vec())).expect("chat");
+        assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
+        for (method, path) in [
+            ("GET", CHAT_PATH),
+            ("POST", "/api/v1/chat?x=1"),
+            ("POST", "/api/v1/threads"),
+        ] {
+            let other = RequestHead {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                ..RequestHead::default()
+            };
+            assert_eq!(other.body_limit(), MAX_BODY_BYTES, "{method} {path}");
+        }
+        let typed = RequestHead {
+            content_type: Some("image/png".to_owned()),
+            ..chat
+        };
+        assert!(
+            to_http(&typed, Zeroizing::default()).is_err(),
+            "chat bodies are always JSON"
+        );
+    }
+
+    /// A growing body moves to a new buffer and never grows past what the limit allows.
+    #[test]
+    fn bodies_grow_into_fresh_buffers() {
+        let mut body = Zeroizing::new(Vec::new());
+        let limit = 10_000;
+        for _ in 0..100 {
+            extend_wiped(&mut body, &[7u8; 100], limit);
+        }
+        assert_eq!(body.len(), limit);
+        assert!(body.iter().all(|&b| b == 7));
+        assert!(body.capacity() <= limit, "capacity {} > limit", body.capacity());
     }
 
     #[test]

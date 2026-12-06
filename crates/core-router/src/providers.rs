@@ -18,6 +18,7 @@ use crate::config::{
 use crate::cooldown::{retry_after_from_headers, CooldownHint, CooldownKind};
 use crate::effort::{claude_model_takes_effort, local_reasoning_effort, openai_cloud_reasoning_effort};
 use crate::error::{RouterError, RouterResult};
+use crate::attachments::{content_with_images, wipe_image_urls, AttachedImage};
 use crate::prompt::PreparedRequest;
 
 /// Hard per-line byte cap for incoming SSE streams (`1 MiB`) to prevent OOM from
@@ -250,12 +251,65 @@ pub async fn dispatch_local(
     permit: OwnedSemaphorePermit,
     support: EffortSupport,
 ) -> RouterResult<LocalDispatch> {
+    dispatch_local_with_images(client, config, request, permit, support, &[]).await
+}
+
+/// [`dispatch_local`] with a turn's attached images (Issue #45) as base64 `image_url` parts of the
+/// last user message, for a local multimodal model. Only ever called by the router's local path:
+/// a [`CloudCleared`] payload has no place for images at all.
+///
+/// If the server refuses a request that carried images, the error says that the model cannot
+/// read images ([`RouterError::LocalVisionUnsupported`]). The data URIs in the request body are
+/// wiped once it was sent.
+pub async fn dispatch_local_with_images(
+    client: &reqwest::Client,
+    config: &LocalProviderConfig,
+    request: PreparedRequest,
+    permit: OwnedSemaphorePermit,
+    support: EffortSupport,
+    images: &[AttachedImage],
+) -> RouterResult<LocalDispatch> {
     let base_url = validate_local_endpoint(&config.base_url, config.allow_non_loopback)?;
     validate_local_model_tag(&request.model)?;
 
     let endpoint = openai_chat_completions_url(base_url.as_str());
     let mut body = build_openai_request_body(&request);
+    if !images.is_empty() {
+        let last_user = request
+            .messages
+            .iter()
+            .rposition(|m| m.role == ChatRole::User);
+        if let (Some(at), Some(messages)) = (
+            last_user,
+            body.get_mut("messages").and_then(Value::as_array_mut),
+        ) {
+            if let Some(slot) = messages.get_mut(at) {
+                slot["content"] = content_with_images(&request.messages[at], images);
+            }
+        }
+    }
+    let has_images = !images.is_empty();
+    let result =
+        send_local(client, config, &endpoint, &request, &mut body, support, has_images).await;
+    wipe_image_urls(&mut body);
+    let (response, effort_rejected) = result?;
+    Ok(LocalDispatch {
+        stream: parse_openai_sse_stream(response, Some(permit)),
+        effort_rejected,
+    })
+}
 
+/// Sends a local request, once more without `reasoning_effort` if the server refuses it. Returns
+/// the successful response and whether the effort was refused.
+async fn send_local(
+    client: &reqwest::Client,
+    config: &LocalProviderConfig,
+    endpoint: &str,
+    request: &PreparedRequest,
+    body: &mut Value,
+    support: EffortSupport,
+    has_images: bool,
+) -> RouterResult<(reqwest::Response, bool)> {
     let caps = config.backend.capabilities();
     let wire_effort = request
         .effort
@@ -286,20 +340,20 @@ pub async fn dispatch_local(
     }
 
     let send = |body: &Value| {
-        let pending = client.post(&endpoint).json(body).send();
+        let pending = client.post(endpoint).json(body).send();
         async move {
             pending.await.map_err(|err| {
                 RouterError::Http(format!("local request failed: {}", err.without_url()))
             })
         }
     };
-    let mut response = send(&body).await?;
+    let mut response = send(body).await?;
     let mut effort_rejected = false;
     if response.status() == reqwest::StatusCode::BAD_REQUEST && wire_effort.is_some() {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("reasoning_effort");
         }
-        response = send(&body).await?;
+        response = send(body).await?;
         effort_rejected = response.status().is_success();
         if effort_rejected {
             tracing::info!(
@@ -318,15 +372,19 @@ pub async fn dispatch_local(
                 model: request.model.clone(),
             });
         }
+        // A text-only model refuses image parts (Ollama: "does not support images"). The body is
+        // not read: it can quote the prompt.
+        if has_images {
+            return Err(RouterError::LocalVisionUnsupported {
+                model: request.model.clone(),
+            });
+        }
         return Err(RouterError::Http(format!(
             "local provider returned HTTP {status}"
         )));
     }
 
-    Ok(LocalDispatch {
-        stream: parse_openai_sse_stream(response, Some(permit)),
-        effort_rejected,
-    })
+    Ok((response, effort_rejected))
 }
 
 /// Dispatches a cloud request to the configured cloud provider.
