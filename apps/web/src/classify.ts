@@ -80,12 +80,16 @@ const LEXICON: [Domain, Set<string>, Set<string>][] = [
 ];
 
 /**
- * Issue #39a: image nouns are `vision` only with a personal cue nearby (see `is_personal_photo`
- * in Rust); images of the world ("show me photos of nudibranchs") stay `public`.
+ * Issue #39a: image nouns are `vision` (local only) by default, exactly like the daemon
+ * (`is_world_photo_shape` / `has_photo_personal_cue` in Rust). One is `public` only when it is
+ * followed by `of <topic>` or ends the prompt ("show me pics"), and the prompt has no personal cue.
  */
 const PHOTO_NOUNS = words("photo photos picture pictures pic pics");
-const PHOTO_CUE_WINDOW = 3;
 const PHOTO_FIRST_PERSON = words("my our i i've i'd im i'm we we've we're mine ours myself");
+const PHOTO_PLACE_WORDS = words("from at in on during");
+const PHOTO_EVENT_WORDS = words(
+  "yesterday today tonight weekend weekends last night christmas wedding birthday party vacation trip beach holiday holidays honeymoon graduation anniversary reunion",
+);
 const PHOTO_DEFINITES = words("the those these that this");
 
 const RELATIONS = words(
@@ -116,20 +120,39 @@ function hasHardPii(text: string): boolean {
   return false;
 }
 
-function isPersonalPhoto(tokens: string[], excluded: boolean[], i: number): boolean {
-  const start = Math.max(0, i - PHOTO_CUE_WINDOW);
-  const end = Math.min(tokens.length - 1, i + PHOTO_CUE_WINDOW);
-  for (let j = start; j <= end; j++) {
-    if (j === i || excluded[j]) continue;
-    const token = tokens[j] ?? "";
-    if (RELATIONS.has(token)) return true;
-    if (PHOTO_FIRST_PERSON.has(token)) {
-      const genericI = token === "i" && j > 0 && GENERIC_I.has(tokens[j - 1] ?? "");
-      if (!genericI) return true;
+function isWorldPhotoShape(tokens: string[], i: number): boolean {
+  if (tokens[i + 1] === "of") return i + 2 < tokens.length;
+  return i + 1 === tokens.length && !(i > 0 && PHOTO_DEFINITES.has(tokens[i - 1] ?? ""));
+}
+
+/** A capitalized word that does not start a sentence ("pictures of Sarah"). */
+function hasProperName(text: string): boolean {
+  let sentenceStart = true;
+  for (const [piece] of text.matchAll(/[\p{L}\p{N}']+|[.?!\n]/gu)) {
+    if (/^[.?!\n]$/.test(piece)) {
+      sentenceStart = true;
+      continue;
     }
+    const word = piece.replace(/^'+|'+$/g, "");
+    if (!word) continue;
+    const firstPerson = PHOTO_FIRST_PERSON.has(word.toLowerCase().replace(/'s$/, ""));
+    if (/^\p{Uppercase}/u.test(word) && !sentenceStart && !firstPerson) return true;
+    sentenceStart = false;
   }
-  const definite = i > 0 && PHOTO_DEFINITES.has(tokens[i - 1] ?? "");
-  return definite && tokens[i + 1] !== "of";
+  return false;
+}
+
+function hasPhotoPersonalCue(text: string, tokens: string[], excluded: boolean[]): boolean {
+  const wordCue = tokens.some((token, j) => {
+    if (excluded[j]) return false;
+    if (RELATIONS.has(token) || PHOTO_PLACE_WORDS.has(token) || PHOTO_EVENT_WORDS.has(token)) {
+      return true;
+    }
+    return (
+      PHOTO_FIRST_PERSON.has(token) && !(token === "i" && j > 0 && GENERIC_I.has(tokens[j - 1] ?? ""))
+    );
+  });
+  return wordCue || hasProperName(text);
 }
 
 function isDosage(token: string, next?: string): boolean {
@@ -153,6 +176,7 @@ export function previewTopic(text: string): TopicPreview {
 
   const found = new Set<Domain>();
   if (hasHardPii(text)) found.add("finance");
+  const photoCue = hasPhotoPersonalCue(text, tokens, excluded);
   tokens.forEach((token, i) => {
     if (excluded[i]) return;
     const next = i + 1 < tokens.length && !excluded[i + 1] ? tokens[i + 1] : undefined;
@@ -162,7 +186,7 @@ export function previewTopic(text: string): TopicPreview {
       }
     }
     if (isDosage(token, next)) found.add("health");
-    if (PHOTO_NOUNS.has(token) && isPersonalPhoto(tokens, excluded, i)) found.add("vision");
+    if (PHOTO_NOUNS.has(token) && (!isWorldPhotoShape(tokens, i) || photoCue)) found.add("vision");
   });
   if (found.size > 0) return { domains: [...found], personal: false };
 

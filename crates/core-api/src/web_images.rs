@@ -226,6 +226,10 @@ fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
             return None;
         }
         if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            // Length, precision, height and width: a shorter frame header has no size.
+            if len < 7 {
+                return None;
+            }
             let height = be16(bytes, at + 3)?;
             let width = be16(bytes, at + 5)?;
             return Some((u32::from(width), u32::from(height)));
@@ -292,6 +296,28 @@ struct CacheInner {
     entries: HashMap<String, CachedImage>,
     bytes: usize,
     tick: u64,
+    /// Threads deleted within the last [`CACHE_TTL`]: a search still in flight for one of them
+    /// cannot leave an image behind (see [`ImageCache::insert`]).
+    forgotten: HashMap<Uuid, Instant>,
+}
+
+/// At most this many deleted threads are remembered; the oldest is dropped first.
+const MAX_FORGOTTEN_THREADS: usize = 1024;
+
+tokio::task_local! {
+    /// The chat thread whose turn is running in this task (see [`in_turn_of`]).
+    static TURN_THREAD: Uuid;
+}
+
+/// Runs `turn` as a turn of `thread_id`: every image cached while it runs, by a tool call or a
+/// pre-hydration, belongs to that thread from the moment it is stored, so deleting the thread
+/// wipes it even if no card ever showed it.
+pub(crate) async fn in_turn_of<F: std::future::Future>(thread_id: Uuid, turn: F) -> F::Output {
+    TURN_THREAD.scope(thread_id, turn).await
+}
+
+fn turn_thread() -> Option<Uuid> {
+    TURN_THREAD.try_with(|thread_id| *thread_id).ok()
 }
 
 impl CacheInner {
@@ -353,8 +379,17 @@ impl ImageCache {
 
     /// Stores validated bytes and returns their new id. `None` if they are over
     /// [`MAX_IMAGE_BYTES`] or not a valid raster image (checked again here, so nothing else can
-    /// ever be served).
+    /// ever be served). Inside [`in_turn_of`] the image belongs to that turn's thread at once,
+    /// and is refused if the thread was deleted meanwhile.
     pub fn insert(&self, bytes: Zeroizing<Vec<u8>>) -> Option<(String, RasterInfo)> {
+        self.insert_for(bytes, turn_thread())
+    }
+
+    fn insert_for(
+        &self,
+        bytes: Zeroizing<Vec<u8>>,
+        thread_id: Option<Uuid>,
+    ) -> Option<(String, RasterInfo)> {
         if bytes.len() > MAX_IMAGE_BYTES {
             return None;
         }
@@ -363,6 +398,12 @@ impl ImageCache {
         let mut inner = self.lock();
         let ttl = self.ttl;
         inner.remove_where(|entry| now.duration_since(entry.fetched) >= ttl);
+        inner
+            .forgotten
+            .retain(|_, at| now.duration_since(*at) < ttl);
+        if thread_id.is_some_and(|thread_id| inner.forgotten.contains_key(&thread_id)) {
+            return None;
+        }
         while !inner.entries.is_empty()
             && (inner.entries.len() >= MAX_CACHE_ENTRIES
                 || inner.bytes + bytes.len() > MAX_CACHE_BYTES)
@@ -385,7 +426,7 @@ impl ImageCache {
                 format: info.format,
                 created_at: Utc::now(),
                 fetched: now,
-                thread_id: None,
+                thread_id,
                 last_used,
             },
         );
@@ -414,11 +455,15 @@ impl ImageCache {
         Some((entry.bytes.to_vec(), entry.format))
     }
 
-    /// Ties the images `ids` to the chat thread that shows them (the first thread wins).
+    /// Ties the images `ids` to the chat thread that shows them (the first thread wins). Images
+    /// for a thread deleted meanwhile are wiped instead.
     pub fn bind_thread<'a>(&self, ids: impl IntoIterator<Item = &'a str>, thread_id: Uuid) {
         let mut inner = self.lock();
+        let deleted = inner.forgotten.contains_key(&thread_id);
         for id in ids {
-            if let Some(entry) = inner.entries.get_mut(id) {
+            if deleted {
+                inner.remove(id);
+            } else if let Some(entry) = inner.entries.get_mut(id) {
                 entry.thread_id.get_or_insert(thread_id);
             }
         }
@@ -429,10 +474,22 @@ impl ImageCache {
         self.lock().remove_where(|entry| entry.created_at >= since)
     }
 
-    /// Wipes every image shown in `thread_id`. Returns how many.
+    /// Wipes every image shown in `thread_id`, and refuses any that a search still running for
+    /// it would add later (for [`CACHE_TTL`]). Returns how many were wiped.
     pub fn forget_thread(&self, thread_id: Uuid) -> usize {
-        self.lock()
-            .remove_where(|entry| entry.thread_id == Some(thread_id))
+        let mut inner = self.lock();
+        if inner.forgotten.len() >= MAX_FORGOTTEN_THREADS {
+            let oldest = inner
+                .forgotten
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(id, _)| *id);
+            if let Some(oldest) = oldest {
+                inner.forgotten.remove(&oldest);
+            }
+        }
+        inner.forgotten.insert(thread_id, Instant::now());
+        inner.remove_where(|entry| entry.thread_id == Some(thread_id))
     }
 
     #[must_use]
@@ -611,7 +668,11 @@ impl WebImagesNet for HttpsWebImagesNet {
             .get(url.clone())
             .header(reqwest::header::ACCEPT, "application/json");
         for (name, value) in headers {
-            request = request.header(*name, value.as_str());
+            // A credential: kept out of `Debug` output and HPACK tables.
+            let mut value = reqwest::header::HeaderValue::from_str(value.as_str())
+                .map_err(|_| WebImageError::Refused)?;
+            value.set_sensitive(true);
+            request = request.header(*name, value);
         }
         let body = Self::get_capped(request, MAX_SEARCH_JSON_BYTES).await?;
         serde_json::from_slice(&body).map_err(|_| WebImageError::Malformed)
@@ -844,7 +905,14 @@ impl WebImages {
             .get_secret(BRAVE_VAULT_KEY)
             .await
             .map_err(|_| "The saved search settings could not be read.".to_owned())?
-            .and_then(|key| String::from_utf8(key.to_vec()).ok().map(Zeroizing::new));
+            .and_then(|key| match String::from_utf8(key.to_vec()) {
+                Ok(key) => Some(Zeroizing::new(key)),
+                Err(err) => {
+                    // Not a usable key: its bytes are still wiped.
+                    drop(Zeroizing::new(err.into_bytes()));
+                    None
+                }
+            });
         let mut providers = Vec::new();
         if brave_key.is_some() {
             providers.push(Provider::Brave);
@@ -1046,10 +1114,13 @@ impl RemoteMcpTransport for WebImageTools {
         let Some(query) = outbound_query(&args.query) else {
             return Ok(answer("There is nothing to search for.", true));
         };
-        let card = match self.service.search(&self.store, &query).await {
+        let mut card = match self.service.search(&self.store, &query).await {
             Ok(card) => card,
             Err(text) => return Ok(answer(text, true)),
         };
+        // Provider titles are untrusted: cleaned (controls, bidi and zero-width characters out,
+        // bounded) before the model reads them.
+        card.enforce_bounds();
         let ResponseCard::WebImages { items, provider, .. } = &card else {
             unreachable!("search returns a web_images card");
         };
@@ -1068,8 +1139,7 @@ impl RemoteMcpTransport for WebImageTools {
             )
         };
         for (n, item) in items.iter().enumerate() {
-            let host = https_host(&item.source_url).unwrap_or_default();
-            text.push_str(&format!("\n{}. {} ({host})", n + 1, item.title));
+            text.push_str(&format!("\n{}. {} ({})", n + 1, item.title, item.source_host));
         }
         Ok(McpToolOutput {
             content: vec![json!({ "type": "text", "text": text })],
@@ -1113,7 +1183,8 @@ pub async fn start_web_tools(state: &AppState) {
 }
 
 /// The `web_images` card of a turn's finished tool calls, if the built-in `web__search_images`
-/// ran and found images. Its images are tied to `thread_id`, so deleting the thread wipes them.
+/// ran and found images: the last successful search is shown. The images of EVERY successful
+/// search are tied to `thread_id`, so deleting the thread wipes them all.
 pub(crate) fn card_from_results(
     service: &WebImages,
     results: &[(McpToolCall, TaintedContext<McpToolOutput>)],
@@ -1122,24 +1193,25 @@ pub(crate) fn card_from_results(
     if !service.is_registered() {
         return None;
     }
-    let output = results
+    let cards: Vec<ResponseCard> = results
         .iter()
-        .rev()
         .filter(|(call, _)| call.server_id() == WEB_SERVER_ID && call.tool_name() == SEARCH_IMAGES)
         .map(|(_, output)| output.as_local_ref())
-        .find(|output| !output.is_error)?;
-    let mut card: ResponseCard =
-        serde_json::from_value(output.structured_content.as_ref()?.get("card")?.clone()).ok()?;
-    card.enforce_bounds();
-    let ResponseCard::WebImages { items, .. } = &card else {
-        return None;
-    };
-    if items.is_empty() {
-        return None;
-    }
-    service
-        .cache
-        .bind_thread(items.iter().map(|item| item.id.as_str()), thread_id);
+        .filter(|output| !output.is_error)
+        .filter_map(|output| {
+            let card = output.structured_content.as_ref()?.get("card")?.clone();
+            let mut card: ResponseCard = serde_json::from_value(card).ok()?;
+            card.enforce_bounds();
+            let ResponseCard::WebImages { items, .. } = &card else {
+                return None;
+            };
+            service
+                .cache
+                .bind_thread(items.iter().map(|item| item.id.as_str()), thread_id);
+            (!items.is_empty()).then_some(card)
+        })
+        .collect();
+    let card = cards.into_iter().last()?;
     Some(HydratedCard {
         domain: DomainTag::Public,
         trust: TrustTaint::UntrustedExternal,
@@ -1195,24 +1267,32 @@ pub fn explicit_image_query(message: &str) -> Option<String> {
 
 /// What to search for before a turn, or `None` when [`prehydrate_for_text_only_cloud`] must not:
 /// the built-in tool is registered, a cloud backend exists that cannot use tools
-/// (`cloud_takes_tools == Some(false)`), the turn may go to it, everything it carries is `public`,
-/// `public` is `CloudAllowed`, and the message explicitly asks to see images.
+/// (`cloud_takes_tools == Some(false)`), the turn may go to it, its thread is not locked to this
+/// device (`locked_local`), the message does not lean on earlier turns (which may hold private
+/// data the query would be about), everything it carries is `public`, `public` is
+/// `CloudAllowed`, and the message explicitly asks to see images.
 pub(crate) fn prehydration_query(
     registered: bool,
     cloud_takes_tools: Option<bool>,
     public_policy: DomainPolicy,
+    locked_local: bool,
     request: &RouteRequest,
 ) -> Option<String> {
     if !registered
         || cloud_takes_tools != Some(false)
         || request.target == core_router::RouteTarget::ForceLocal
         || public_policy != DomainPolicy::CloudAllowed
+        || locked_local
+        || core_types::back_reference(&request.user_message) != core_types::BackReference::None
     {
         return None;
     }
     let only_public = request.input_domains.iter().all(|d| *d == DomainTag::Public)
         && request.retrieved_memories.iter().all(|r| r.domain == DomainTag::Public)
-        && request.verified_cards.iter().all(|c| c.domain == DomainTag::Public);
+        && request
+            .verified_cards
+            .iter()
+            .all(|c| c.domain == DomainTag::Public && c.card.domain() == DomainTag::Public);
     if !only_public {
         return None;
     }
@@ -1229,23 +1309,36 @@ pub(crate) async fn prehydrate_for_text_only_cloud(
     request: &RouteRequest,
 ) -> Option<HydratedCard> {
     let service = &state.web_images;
+    if !service.is_registered() {
+        return None;
+    }
     let cloud_takes_tools = state.router.cloud_info().map(|cloud| cloud.supports_tools);
     let policy = state.router.policy().await;
+    // A thread that cannot be read (or was deleted) is treated as locked.
+    let locked_local = match core_store::ThreadStore::get_thread(state.store.as_ref(), request.thread_id).await {
+        Ok(Some(thread)) => thread.locked_local,
+        _ => true,
+    };
     let query = prehydration_query(
         service.is_registered(),
         cloud_takes_tools,
         policy.policy_for(DomainTag::Public),
+        locked_local,
         request,
     )?;
     let mut arguments = serde_json::Map::new();
     arguments.insert("query".to_owned(), Value::String(query));
     let call = McpToolCall::new(WEB_SERVER_ID, SEARCH_IMAGES, &arguments).ok()?;
-    let tainted = TaintedContext::new_multi(
+    let mut tainted = TaintedContext::new_multi(
         call.clone(),
         request.input_domains.iter().copied(),
         request.input_trust,
     )
     .with_thread_id(request.thread_id);
+    if locked_local {
+        // Unreachable through `prehydration_query`; kept so a locked thread can never send.
+        tainted = tainted.force_local();
+    }
     let gate = GateContext {
         policy: &policy,
         consent: None,
@@ -1261,6 +1354,24 @@ pub(crate) async fn prehydrate_for_text_only_cloud(
             None
         }
     }
+}
+
+/// The full name under which the model sees the built-in search.
+fn search_tool_name() -> String {
+    format!("{WEB_SERVER_ID}__{SEARCH_IMAGES}")
+}
+
+/// Issue #39a: the turn `request` with its pre-hydrated `web_images` card, if
+/// [`prehydrate_for_text_only_cloud`] found one. The search tool is then no longer offered: the
+/// images are already there, and a tool left on the turn would keep it from the text-only cloud
+/// (`cloud_backend_cannot_use_tools`). Runs inside the turn's cancellable task.
+pub(crate) async fn with_prehydrated_card(state: &AppState, mut request: RouteRequest) -> RouteRequest {
+    if let Some(card) = prehydrate_for_text_only_cloud(state, &request).await {
+        request.verified_cards = with_web_card(&request.verified_cards, card);
+        let name = search_tool_name();
+        request.tools.retain(|tool| tool.name != name);
+    }
+    request
 }
 
 // ---------------------------------------------------------------------------------------------

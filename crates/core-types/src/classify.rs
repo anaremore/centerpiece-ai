@@ -436,46 +436,90 @@ const VISION_BIGRAMS: &[(&str, &str)] = &[
     ("apple", "photos"),
     ("amazon", "photos"),
 ];
-/// Nouns for images in general. Issue #39a: they are `Vision` only with a personal cue nearby
-/// ([`is_personal_photo`]): "my photos", "photos I took", "pictures of mom", "the photos from the
-/// beach". A request for images of the world ("show me photos of nudibranchs", "pictures of
-/// Japanese joinery") stays `Public`, so a web image search can answer it.
+/// Nouns for images in general. Issue #39a: they are `Vision` (local only) by default. One is
+/// `Public`, so a web image search can answer it, only when it is shaped like a request for images
+/// of the world, directly followed by `of <topic>` ("show me photos of nudibranchs") or ending the
+/// prompt ("show me pics"), AND the prompt has no personal cue at all ([`has_photo_personal_cue`]).
+/// Anything else ("show me photos from last weekend", "pictures of Sarah at the party") is the
+/// user's own photos. Erring towards `Vision` only costs a cloud answer; erring the other way
+/// would send a private request to a cloud model.
 const PHOTO_NOUNS: &[&str] = &["photo", "photos", "picture", "pictures", "pic", "pics"];
-/// How many words on either side of a photo noun are searched for a personal cue.
-const PHOTO_CUE_WINDOW: usize = 3;
-/// First-person words that make a nearby photo noun personal ("me" is left out: "show me photos
-/// of ..." is a generic request).
+/// First-person words that make a photo request personal ("me" is left out: "show me photos of
+/// ..." is a generic request; "I" right after [`GENERIC_I_AUX`] means "one").
 const PHOTO_FIRST_PERSON: &[&str] = &[
     "my", "our", "i", "i've", "i'd", "im", "i'm", "we", "we've", "we're", "mine", "ours", "myself",
 ];
-/// Definite words right before a photo noun that point at a particular set of images ("the photos
-/// from the beach", "those pictures"), unless `of` follows ("the photos of the Eiffel Tower").
+/// Prepositions that tie photos to a time, place or event ("photos from the beach", "pictures of
+/// mom at the party").
+const PHOTO_PLACE_WORDS: &[&str] = &["from", "at", "in", "on", "during"];
+/// Times and occasions people take their own photos at.
+const PHOTO_EVENT_WORDS: &[&str] = &[
+    "yesterday", "today", "tonight", "weekend", "weekends", "last", "night", "christmas", "wedding",
+    "birthday", "party", "vacation", "trip", "beach", "holiday", "holidays", "honeymoon",
+    "graduation", "anniversary", "reunion",
+];
+
+/// Definite words that point at a particular set of images when no `of <topic>` follows ("show me
+/// the photos", "those pictures").
 const PHOTO_DEFINITES: &[&str] = &["the", "those", "these", "that", "this"];
 
-/// Issue #39a: whether the photo noun at `i` is about the user's own images (see [`PHOTO_NOUNS`]).
-fn is_personal_photo(tokens: &[&str], excluded: &[bool], i: usize) -> bool {
-    let start = i.saturating_sub(PHOTO_CUE_WINDOW);
-    let end = (i + PHOTO_CUE_WINDOW).min(tokens.len().saturating_sub(1));
-    for j in start..=end {
-        if j == i || excluded[j] {
-            continue;
+/// Issue #39a: whether a photo noun at `i` is shaped like a request for images of the world:
+/// `of <topic>` follows, or it ends the prompt without a definite word before it ("show me pics",
+/// not "show me the pics").
+fn is_world_photo_shape(tokens: &[&str], i: usize) -> bool {
+    if tokens.get(i + 1) == Some(&"of") {
+        return i + 2 < tokens.len();
+    }
+    i + 1 == tokens.len() && !(i > 0 && PHOTO_DEFINITES.contains(&tokens[i - 1]))
+}
+
+/// Issue #39a: whether anything in the prompt ties a photo request to the user's own life: a
+/// first-person or family word, a place/time preposition, a time or event word, or a capitalized
+/// name that does not start a sentence ("Sarah").
+fn has_photo_personal_cue(text: &str, tokens: &[&str], excluded: &[bool]) -> bool {
+    let word_cue = tokens.iter().enumerate().any(|(j, tok)| {
+        if excluded[j] {
+            return false;
         }
-        let tok = tokens[j];
-        if RELATION_WORDS.contains(&tok) {
+        if RELATION_WORDS.contains(tok)
+            || PHOTO_PLACE_WORDS.contains(tok)
+            || PHOTO_EVENT_WORDS.contains(tok)
+        {
             return true;
         }
-        if PHOTO_FIRST_PERSON.contains(&tok) {
-            // "how do I find photos of ..." / "can I see pictures of ...": "I" means "one".
-            let generic_i = tok == "i"
-                && j > 0
-                && GENERIC_I_AUX.contains(&tokens[j - 1]);
-            if !generic_i {
-                return true;
+        PHOTO_FIRST_PERSON.contains(tok)
+            && !(*tok == "i" && j > 0 && GENERIC_I_AUX.contains(&tokens[j - 1]))
+    });
+    word_cue || has_proper_name(text)
+}
+
+/// Whether `text` has a capitalized word that does not start a sentence ("pictures of Sarah").
+/// First-person words ("I", "I'm") are left to [`has_photo_personal_cue`]'s own rule.
+fn has_proper_name(text: &str) -> bool {
+    let mut sentence_start = true;
+    let mut word_start: Option<usize> = None;
+    for (at, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        if c.is_alphanumeric() || c == '\'' {
+            word_start.get_or_insert(at);
+            continue;
+        }
+        if let Some(from) = word_start.take() {
+            let word = text[from..at].trim_matches('\'');
+            if !word.is_empty() {
+                let capitalized = word.chars().next().is_some_and(char::is_uppercase);
+                let first_person = PHOTO_FIRST_PERSON
+                    .contains(&word.to_lowercase().trim_end_matches("'s"));
+                if capitalized && !sentence_start && !first_person {
+                    return true;
+                }
+                sentence_start = false;
             }
         }
+        if matches!(c, '.' | '?' | '!' | '\n') {
+            sentence_start = true;
+        }
     }
-    let definite = i > 0 && PHOTO_DEFINITES.contains(&tokens[i - 1]);
-    definite && tokens.get(i + 1).copied() != Some("of")
+    false
 }
 
 /// People in the writer's life. Always a personal anchor.
@@ -579,6 +623,7 @@ pub fn classify_prompt(text: &str) -> ClassificationResult {
     }
 
     // 4. Domain lexicons.
+    let photo_cue = has_photo_personal_cue(text, &tokens, &excluded);
     for (i, tok) in tokens.iter().enumerate() {
         let next = tokens.get(i + 1).copied().filter(|_| !excluded[i + 1]);
         if excluded[i] {
@@ -614,7 +659,8 @@ pub fn classify_prompt(text: &str) -> ClassificationResult {
         }
         if VISION_WORDS.contains(tok)
             || bigram(VISION_BIGRAMS)
-            || (PHOTO_NOUNS.contains(tok) && is_personal_photo(&tokens, &excluded, i))
+            || (PHOTO_NOUNS.contains(tok)
+                && (!is_world_photo_shape(&tokens, i) || photo_cue))
         {
             mark(DomainTag::Vision);
         }
@@ -986,13 +1032,34 @@ mod tests {
     fn world_images_are_public_and_personal_photos_are_vision() {
         for text in [
             "show me photos of nudibranchs",
-            "pictures of Japanese joinery",
-            "show me a picture of the Eiffel Tower",
+            "show me pictures of red pandas",
+            "pictures of japanese joinery",
             "what does a pangolin look like? show me pics",
+            "Show me pics",
             "can I see some photos of the aurora borealis",
-            "show me the photos of the Apollo 11 landing",
+            "Photos of tardigrades, please",
         ] {
             assert_eq!(domains(text), vec![Public], "{text}");
+        }
+        // Issue #39a review B1: photo nouns default to `Vision`; a time, place, event or name cue
+        // anywhere keeps them local.
+        for text in [
+            "show me photos from last weekend",
+            "show me pics from the wedding",
+            "show me photos from the beach",
+            "pictures from Sarah's birthday party",
+            "show me pictures of Sarah at the party",
+            "photos from yesterday",
+            "show me the photos of the party last night",
+            "any pictures from Christmas?",
+            "show me the photos",
+            "send those pics to the group chat",
+            "show me pictures of",
+            // Conservative by design: a proper name may be a person, so these stay local too.
+            "show me a picture of the Eiffel Tower",
+            "pictures of Japanese joinery",
+        ] {
+            assert!(domains(text).contains(&Vision), "{text}");
         }
         for text in [
             "show me my photos from Hawaii",

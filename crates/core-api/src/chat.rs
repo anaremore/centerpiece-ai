@@ -294,15 +294,6 @@ pub(crate) async fn build_request(
         }
     }
     request.tools = offered_tools(state, body).await;
-    // Issue #39a: a text-only cloud backend cannot call `web__search_images`, so an explicit
-    // request to see images of a public topic gets its card before the model answers.
-    if request.tools.is_empty() {
-        if let Some(card) =
-            crate::web_images::prehydrate_for_text_only_cloud(state, &request).await
-        {
-            request.verified_cards = crate::web_images::with_web_card(&request.verified_cards, card);
-        }
-    }
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
     request.effort = body.effort;
     request.surface = body.surface;
@@ -778,13 +769,19 @@ async fn run_cancellable_turn(
         // `Err` only if the registry dropped the sender, which it does not while `guard` lives.
         let _ = cancelled.wait_for(|stop| *stop).await;
     };
-    let turn = run_turn(
-        state,
-        request,
-        asked,
-        thread_updated_at,
-        profile_update,
-        events.clone(),
+    let thread_id = request.thread_id;
+    // Issue #39a: every web image cached during the turn belongs to its thread from the start,
+    // so a delete that races a search cannot leave one behind.
+    let turn = crate::web_images::in_turn_of(
+        thread_id,
+        run_turn(
+            state,
+            request,
+            asked,
+            thread_updated_at,
+            profile_update,
+            events.clone(),
+        ),
     );
     tokio::select! {
         biased;
@@ -810,6 +807,10 @@ async fn run_turn(
     if let Some(update) = profile_update {
         let _ = events.send(event("profile_updated", update)).await;
     }
+    // Issue #39a: a text-only cloud backend cannot call `web__search_images`, so an explicit
+    // request to see images of a public topic gets its card before the model answers. Here, in
+    // the cancellable turn, so deleting the thread stops the search too.
+    let request = crate::web_images::with_prehydrated_card(&state, request).await;
     let retrieved = request.retrieved_memories.len();
     let failovers = Failovers::starting_on(&state);
     // The request without the sink is what a consent question keeps.

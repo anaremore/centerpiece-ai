@@ -19,7 +19,9 @@ use core_mcp::{
     RemoteMcpTransport, ToolDescriptor,
 };
 use core_router::{
-    CloudProviderConfig, CloudProviderKind, LocalProviderConfig, ModelRouter, RouterConfig,
+    CloudBackendInfo, CloudDispatcher, CloudProviderConfig, CloudProviderKind,
+    HttpCloudDispatcher, LocalProviderConfig, ModelRouter, PreparedRequest, ProviderStream,
+    RouterConfig, RouterResult,
 };
 use core_store::{
     AuditFilter, AuditStore, RawCaptureFilter, RawCaptureStore, SecretVaultStore, SqliteStore,
@@ -167,6 +169,16 @@ impl Daemon {
 
     /// Like [`Self::with_policy`], with `hook` applied to the state before the app is built.
     async fn with_policy_and(policy: PrivacyPolicy, hook: impl FnOnce(AppState) -> AppState) -> Self {
+        Self::with_setup(policy, false, hook).await
+    }
+
+    /// Like [`Self::with_policy_and`]; with `text_only_cloud`, the cloud cannot use tools (like a
+    /// subscription CLI) but still answers over HTTP.
+    async fn with_setup(
+        policy: PrivacyPolicy,
+        text_only_cloud: bool,
+        hook: impl FnOnce(AppState) -> AppState,
+    ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let key = StoreKey::from_bytes([7; 32]);
         let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
@@ -184,13 +196,19 @@ impl Daemon {
             )),
             ..RouterConfig::default()
         };
-        let router = ModelRouter::new(
+        let cloud_config = config.cloud.clone();
+        let mut router = ModelRouter::new(
             config,
             policy,
             Arc::clone(&store) as _,
             Arc::clone(&store) as _,
         )
         .expect("router");
+        if text_only_cloud {
+            let client = reqwest::Client::builder().no_proxy().build().expect("client");
+            let http = HttpCloudDispatcher::new(client, cloud_config.expect("cloud"));
+            router = router.with_cloud_dispatcher(Arc::new(TextOnly(http)));
+        }
         let pairing = PairingConfig {
             app_url: "https://app.example".to_owned(),
             relay_url: None,
@@ -1215,4 +1233,57 @@ async fn a_web_image_search_shows_a_same_origin_card_and_local_only_turns_send_n
     assert!(!raw.contains("web_images"), "{events:?}");
     assert!(raw.contains("Paused by your Privacy settings"), "{raw}");
     assert_eq!(net.0.lock().expect("lock").len(), before);
+}
+
+/// The HTTP cloud of the tests, presented as one that cannot use tools (like a subscription CLI).
+struct TextOnly(HttpCloudDispatcher);
+
+#[async_trait]
+impl CloudDispatcher for TextOnly {
+    fn info(&self) -> CloudBackendInfo {
+        CloudBackendInfo {
+            supports_tools: false,
+            ..self.0.info()
+        }
+    }
+
+    fn preflight(&self) -> RouterResult<()> {
+        self.0.preflight()
+    }
+
+    async fn dispatch(&self, request: CloudCleared<PreparedRequest>) -> RouterResult<ProviderStream> {
+        self.0.dispatch(request).await
+    }
+}
+
+/// Issue #39a review SF1: on `auto` with a cloud that cannot use tools, an explicit request for
+/// images of a public topic is pre-hydrated even though the search tool was offered, and the
+/// turn then goes to that cloud with the card (the tool is not offered again).
+#[tokio::test]
+async fn a_text_only_cloud_on_auto_gets_a_pre_hydrated_web_images_card() {
+    let net = Arc::new(FakeImages::default());
+    let hooked = Arc::clone(&net);
+    let daemon = Daemon::with_setup(PrivacyPolicy::default(), true, move |state| {
+        state.with_web_images_net(hooked)
+    })
+    .await;
+    core_api::start_web_tools(&daemon.state).await;
+
+    let (_, thread) = daemon.post("threads", json!({ "title": "Sea" })).await;
+    let id = thread["id"].as_str().expect("id").to_owned();
+    let body = json!({ "thread_id": id, "message": "Show me photos of nudibranchs", "target": "auto" });
+    let (events, raw) = daemon.chat_body(body).await;
+    let cards = events
+        .iter()
+        .find(|(name, _)| name == "cards")
+        .unwrap_or_else(|| panic!("no cards: {raw}"));
+    assert_eq!(cards.1["cards"][0]["card"]["kind"], "web_images", "{raw}");
+    assert!(daemon.local.requests().is_empty(), "the turn stayed local: {raw}");
+    let asked = daemon.cloud.requests();
+    assert_eq!(asked.len(), 1, "{raw}");
+    let prompt = asked[0].to_string();
+    assert!(prompt.contains("Nudibranch 0"), "{prompt}");
+    assert!(offered(&asked[0]).is_empty(), "{prompt}");
+    assert!(!prompt.contains("upload.wikimedia.org"), "{prompt}");
+    assert!(net.0.lock().expect("lock").iter().any(|hit| hit.starts_with("search ")));
 }

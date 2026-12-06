@@ -640,19 +640,27 @@ fn pre_hydration_is_only_for_public_turns_to_text_only_clouds() {
     };
     let public = request("show me photos of nudibranchs", &[DomainTag::Public]);
     let allowed = DomainPolicy::CloudAllowed;
-    assert_eq!(prehydration_query(true, Some(false), allowed, &public).as_deref(), Some("nudibranchs"));
+    let query = |cloud: Option<bool>, policy: DomainPolicy, locked: bool, request: &RouteRequest| {
+        prehydration_query(true, cloud, policy, locked, request)
+    };
+    assert_eq!(query(Some(false), allowed, false, &public).as_deref(), Some("nudibranchs"));
     // Not registered, no cloud, a cloud that takes tools, or `public` not cleared: nothing.
-    assert_eq!(prehydration_query(false, Some(false), allowed, &public), None);
-    assert_eq!(prehydration_query(true, None, allowed, &public), None);
-    assert_eq!(prehydration_query(true, Some(true), allowed, &public), None);
-    assert_eq!(prehydration_query(true, Some(false), DomainPolicy::AskBeforeCloud, &public), None);
-    assert_eq!(prehydration_query(true, Some(false), DomainPolicy::LocalOnly, &public), None);
+    assert_eq!(prehydration_query(false, Some(false), allowed, false, &public), None);
+    assert_eq!(query(None, allowed, false, &public), None);
+    assert_eq!(query(Some(true), allowed, false, &public), None);
+    assert_eq!(query(Some(false), DomainPolicy::AskBeforeCloud, false, &public), None);
+    assert_eq!(query(Some(false), DomainPolicy::LocalOnly, false, &public), None);
     let mut local = public.clone();
     local.target = RouteTarget::ForceLocal;
-    assert_eq!(prehydration_query(true, Some(false), allowed, &local), None);
+    assert_eq!(query(Some(false), allowed, false, &local), None);
+    // Review B2: a thread locked to this device, or a turn leaning on earlier turns: nothing.
+    assert_eq!(query(Some(false), allowed, true, &public), None);
+    for leaning in ["show me more photos of nudibranchs", "and pictures of those?", "show me photos of what we discussed"] {
+        assert_eq!(query(Some(false), allowed, false, &request(leaning, &[DomainTag::Public])), None, "{leaning}");
+    }
     // Anything personal in the turn: nothing.
     let mixed = request("show me photos of nudibranchs", &[DomainTag::Public, DomainTag::Health]);
-    assert_eq!(prehydration_query(true, Some(false), allowed, &mixed), None);
+    assert_eq!(query(Some(false), allowed, false, &mixed), None);
     let mut retrieved = public.clone();
     retrieved.retrieved_memories.push(RetrievedContext {
         content: "x".to_owned(),
@@ -660,23 +668,201 @@ fn pre_hydration_is_only_for_public_turns_to_text_only_clouds() {
         trust: TrustTaint::TrustedUser,
         source_ref: None,
     });
-    assert_eq!(prehydration_query(true, Some(false), allowed, &retrieved), None);
+    assert_eq!(query(Some(false), allowed, false, &retrieved), None);
+    // Review N2: a card labelled `public` whose content is not is not trusted for its label.
+    let mut mislabelled = public.clone();
+    mislabelled.verified_cards.push(HydratedCard {
+        domain: DomainTag::Public,
+        trust: TrustTaint::TrustedUser,
+        sync: DomainSyncState::LiveWeb,
+        card: ResponseCard::Email { messages: Vec::new() },
+    });
+    assert_eq!(query(Some(false), allowed, false, &mislabelled), None);
     // Not an explicit image request: nothing.
     let plain = request("what is a nudibranch", &[DomainTag::Public]);
-    assert_eq!(prehydration_query(true, Some(false), allowed, &plain), None);
+    assert_eq!(query(Some(false), allowed, false, &plain), None);
+}
+
+/// Review SF2: every successful search of a turn is tied to its thread, not only the one shown.
+#[tokio::test]
+async fn several_searches_in_one_turn_are_all_wiped_with_their_thread() {
+    let rig = make_rig().await;
+    let first = completed(&rig, "nudibranchs").await;
+    let second = completed(&rig, "sea slugs").await;
+    let failed = {
+        let empty = make_rig().await;
+        empty.net.answer(WIKIMEDIA_HOST, json!({ "query": { "pages": [] } }));
+        completed(&empty, "nothing").await
+    };
+    assert!(rig.service.cache.len() >= 2);
+    let thread = Uuid::new_v4();
+    let card = card_from_results(&rig.service, &[first, failed, second], thread).expect("card");
+    assert!(matches!(card.card, ResponseCard::WebImages { ref query, .. } if query == "sea slugs"));
+    rig.service.cache.forget_thread(thread);
+    assert!(rig.service.cache.is_empty(), "{} images outlived their thread", rig.service.cache.len());
+}
+
+/// Review SF3: images cached while a turn runs belong to its thread from the start, so a delete
+/// racing the search (or a cancelled turn that never shows a card) leaves none behind; a search
+/// that finishes after the delete stores nothing.
+#[tokio::test]
+async fn images_cached_during_a_turn_belong_to_its_thread_even_before_a_card() {
+    let rig = make_rig().await;
+    let thread = Uuid::new_v4();
+    let _ = in_turn_of(thread, completed(&rig, "nudibranchs")).await;
+    assert!(!rig.service.cache.is_empty());
+    rig.service.cache.forget_thread(thread);
+    assert!(rig.service.cache.is_empty());
+
+    // The search still in flight when the thread went: refused at insert and at bind.
+    let (call, output) = in_turn_of(thread, completed(&rig, "sea slugs")).await;
+    assert!(rig.service.cache.is_empty());
+    assert!(card_from_results(&rig.service, &[(call, output)], thread).is_none());
+    let (id, _) = rig.service.cache.insert(z(png(4, 4))).expect("outside a turn");
+    rig.service.cache.bind_thread([id.as_str()], thread);
+    assert!(rig.service.cache.get(&id).is_none());
+
+    // Another thread is unaffected.
+    let other = Uuid::new_v4();
+    let _ = in_turn_of(other, completed(&rig, "nudibranchs")).await;
+    assert!(!rig.service.cache.is_empty());
+}
+
+/// A cloud backend that cannot use tools (like a subscription CLI). Never actually dispatched to.
+struct TextOnlyCloud;
+
+#[async_trait]
+impl core_router::CloudDispatcher for TextOnlyCloud {
+    fn info(&self) -> core_router::CloudBackendInfo {
+        core_router::CloudBackendInfo {
+            provider_kind: "claude_cli",
+            model: "sonnet".to_owned(),
+            input_cost_per_million_usd: 0.0,
+            output_cost_per_million_usd: 0.0,
+            supports_tools: false,
+        }
+    }
+
+    fn preflight(&self) -> core_router::RouterResult<()> {
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        _: CloudCleared<core_router::PreparedRequest>,
+    ) -> core_router::RouterResult<core_router::ProviderStream> {
+        Err(core_router::RouterError::CloudNotConfigured)
+    }
+}
+
+async fn new_thread(state: &AppState, locked_local: bool) -> Uuid {
+    let now = Utc::now();
+    let thread = core_types::ChatThread {
+        id: Uuid::new_v4(),
+        title: "t".to_owned(),
+        taint_domains: [DomainTag::Public].into(),
+        trust: TrustTaint::TrustedUser,
+        locked_local,
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+    };
+    state.store.create_thread(&thread).await.expect("thread");
+    thread.id
+}
+
+/// Review B2: before a text-only cloud turn, a thread locked to this device or a turn leaning on
+/// earlier ones makes no request at all; a plain public one does, and its search tool is dropped.
+#[tokio::test]
+async fn pre_hydration_sends_nothing_for_locked_threads_or_back_references() {
+    let net = fake_net();
+    let state = app_state_with(Arc::clone(&net), Some(Arc::new(TextOnlyCloud))).await;
+    let turn = |thread: Uuid, message: &str| {
+        let mut request =
+            RouteRequest::new(thread, message.to_owned(), [DomainTag::Public], TrustTaint::TrustedUser);
+        request.tools.push(core_router::ToolDefinition {
+            name: "web__search_images".to_owned(),
+            description: String::new(),
+            parameters: json!({ "type": "object" }),
+        });
+        request
+    };
+
+    let locked = new_thread(&state, true).await;
+    let request = with_prehydrated_card(&state, turn(locked, "show me photos of nudibranchs")).await;
+    assert!(request.verified_cards.is_empty());
+    assert_eq!(request.tools.len(), 1);
+    assert_eq!(net.hits(), Vec::<String>::new(), "a locked thread sent something");
+
+    let open = new_thread(&state, false).await;
+    for leaning in ["show me more photos of nudibranchs", "and pictures of those?"] {
+        let request = with_prehydrated_card(&state, turn(open, leaning)).await;
+        assert!(request.verified_cards.is_empty(), "{leaning}");
+    }
+    assert_eq!(net.hits(), Vec::<String>::new(), "a back-reference sent something");
+    // A thread that does not exist is treated as locked.
+    let request = with_prehydrated_card(&state, turn(Uuid::new_v4(), "show me photos of nudibranchs")).await;
+    assert!(request.verified_cards.is_empty());
+    assert_eq!(net.hits(), Vec::<String>::new());
+
+    // The control: the same request in a plain thread is pre-hydrated, once.
+    let request = in_turn_of(open, with_prehydrated_card(&state, turn(open, "show me photos of nudibranchs"))).await;
+    assert_eq!(request.verified_cards.len(), 1);
+    assert!(request.tools.is_empty(), "the search tool is not offered again");
+    assert!(!net.hits().is_empty());
+    state.web_images.cache.forget_thread(open);
+    assert!(state.web_images.cache.is_empty());
+}
+
+#[test]
+fn a_jpeg_frame_header_too_short_for_a_size_is_refused() {
+    // `SOF0` that claims 2 bytes, followed by bytes that would read as a 640x480 size.
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x02, 0x08, 0x01, 0xE0, 0x02, 0x80];
+    bytes.extend([3, 1, 0x22, 0, 0xFF, 0xD9]);
+    assert_eq!(validate_raster_image(&bytes).err(), Some(ImageRejection::Truncated));
+    bytes[5] = 0x06;
+    assert_eq!(validate_raster_image(&bytes).err(), Some(ImageRejection::Truncated));
+    bytes[5] = 0x11;
+    assert!(validate_raster_image(&bytes).is_ok());
+}
+
+/// Review N6: provider titles reach the model cleaned.
+#[tokio::test]
+async fn provider_titles_are_cleaned_before_the_model_reads_them() {
+    let rig = make_rig().await;
+    rig.net.answer(WIKIMEDIA_HOST, json!({ "query": { "pages": [{
+        "index": 1,
+        "title": "File:Sea\u{202E}gnols\u{200B}\u{0007} slug.jpg",
+        "imageinfo": [{
+            "thumburl": "https://upload.wikimedia.org/thumb/Nudibranch_0.jpg",
+            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Sea.jpg"
+        }]
+    }] } }));
+    let (_, output) = completed(&rig, "sea slug").await;
+    let text = output.as_local_ref().content[0]["text"].as_str().expect("text").to_owned();
+    assert!(text.contains("Seagnols slug"), "{text}");
+    assert!(!text.contains(['\u{202E}', '\u{200B}', '\u{0007}']), "{text:?}");
+    assert!(text.contains("(commons.wikimedia.org)"), "{text}");
 }
 
 // --- Routes ---------------------------------------------------------------------------------------
 
 async fn app_state(net: Arc<FakeNet>) -> AppState {
+    app_state_with(net, None).await
+}
+
+async fn app_state_with(net: Arc<FakeNet>, cloud: Option<Arc<dyn core_router::CloudDispatcher>>) -> AppState {
     let store = store();
-    let router = ModelRouter::new(
+    let mut router = ModelRouter::new(
         RouterConfig::default(),
         PrivacyPolicy::default(),
         Arc::clone(&store) as _,
         Arc::clone(&store) as _,
     )
     .expect("router");
+    if let Some(cloud) = cloud {
+        router = router.with_cloud_dispatcher(cloud);
+    }
     let pairing = PairingConfig { app_url: "https://app.example".to_owned(), relay_url: None };
     let devices = DeviceService::load(Arc::clone(&store), pairing).await.expect("devices");
     let access = AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
