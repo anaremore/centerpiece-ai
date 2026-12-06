@@ -9,8 +9,8 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ### Issue #29a — Built-In Personal OS Local Tools (`tasks`, `notes`, `reminders`) (`core-api`, `core-mcp`)
 - **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree)
-- **Scope:** In-process `LocalMcpTransport` toolset (`personal__create_task`, `personal__complete_task`, `personal__update_task_due`, `personal__remember_note` as `EffectClass::LowRiskLocal`, plus `personal__schedule_reminder` for bounded one-shot reminders/insights). Interactive `TrustedUser` turns execute immediately and re-hydrate `Tasks` cards; `UntrustedExternal`-tainted or background turns route to `PendingApproval`.
+- **Status:** `in-review` (implemented on `t3/personal-os-local-tools`; awaiting 2 cross-provider Tier A reviews)
+- **Scope:** In-process `LocalMcpTransport` toolset (`personal__create_task`, `personal__update_task` (complete/reopen/due/rename), `personal__remember_note`, `personal__schedule_reminder`, all `EffectClass::LowRiskLocal`; 4 tools = one local turn's budget). Reminders are tagged `tasks` tasks (ADR-023); `core-mcp` gains `call_tool_tainted` (provenance kept on stored rows) and `required_keywords`. Interactive `TrustedUser` turns execute immediately and re-hydrate `Tasks` cards; `UntrustedExternal`-tainted or background turns route to `PendingApproval`.
 
 ### Issue #31 — Anti-Noise Stage-3 Consolidation + Heartbeat & Briefing Bugfixes (`core-heartbeat`, `core-api`)
 - **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)

@@ -893,9 +893,20 @@ async fn use_tools(
     let touched_spotify = results
         .iter()
         .any(|(call, _)| call.server_id() == crate::spotify_tools::SPOTIFY_SERVER_ID);
+    // Issue #29a: after a personal tool created, finished or moved a task, the `tasks` card is
+    // read again, so the user sees the change above the answer.
+    let touched_tasks = results
+        .iter()
+        .any(|(call, output)| crate::os_tools::touches_tasks(call, output.as_local_ref()));
     let mut next = tools::follow_up(&state.mcp, request, results);
     if touched_spotify {
         if let Some(cards) = refreshed_media_cards(state, &next.verified_cards).await {
+            let _ = events.send(cards_event(&cards)).await;
+            next.verified_cards = cards;
+        }
+    }
+    if touched_tasks {
+        if let Some(cards) = refreshed_tasks_cards(state, &next.verified_cards).await {
             let _ = events.send(cards_event(&cards)).await;
             next.verified_cards = cards;
         }
@@ -945,6 +956,37 @@ async fn refreshed_media_cards(state: &AppState, cards: &[HydratedCard]) -> Opti
         .collect();
     out.truncate(core_types::MAX_TURN_CARDS - 1);
     out.push(media);
+    Some(out)
+}
+
+/// `cards` with a freshly read `tasks` card (all open tasks, not filtered by the message) in place
+/// of any older one, or `None` if it cannot be read.
+pub(crate) async fn refreshed_tasks_cards(
+    state: &AppState,
+    cards: &[HydratedCard],
+) -> Option<Vec<HydratedCard>> {
+    let sources = crate::cards::CardSources {
+        store: &state.store,
+        connectors: state.connectors(),
+        google: &state.google,
+        hue: None,
+        spotify: None,
+    };
+    let domains = BTreeSet::from([DomainTag::Tasks]);
+    let tasks = match crate::cards::hydrate_cards(sources, "", &domains, &[]).await {
+        Ok(mut hydrated) => hydrated.pop().filter(|card| card.domain == DomainTag::Tasks)?,
+        Err(err) => {
+            tracing::warn!(?err, "the tasks card could not be read after a personal tool");
+            return None;
+        }
+    };
+    let mut out = cards.to_vec();
+    if let Some(at) = out.iter().position(|card| card.domain == DomainTag::Tasks) {
+        out[at] = tasks;
+    } else {
+        out.truncate(core_types::MAX_TURN_CARDS - 1);
+        out.push(tasks);
+    }
     Some(out)
 }
 

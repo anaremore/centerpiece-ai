@@ -1,0 +1,821 @@
+//! Built-in personal tools (Issue #29a): tasks, notes and reminders, registered on the
+//! [`McpHost`] as the in-process local server `personal`, so every call goes through the approval
+//! gate like any other MCP tool.
+//!
+//! | Tool | Effect | Runs |
+//! |---|---|---|
+//! | `personal__create_task` | `LowRiskLocal` | at once for the user in person; else approval |
+//! | `personal__update_task` | `LowRiskLocal` | the same (complete, reopen, due date, rename) |
+//! | `personal__remember_note` | `LowRiskLocal` | the same |
+//! | `personal__schedule_reminder` | `LowRiskLocal` | the same |
+//!
+//! Four tools, so all of them fit the four-tool budget of a local turn. They are offered only for
+//! a request that says "task", "todo", "remind", "remember", "note" or a form of them
+//! ([`McpServerConfig::required_keywords`]), so a general question is never pulled to the local
+//! model just because it says "create" or "update".
+//!
+//! What the gate guarantees: a call proposed while anything untrusted had a part in the turn (an
+//! email, a calendar invite, a web page), or with nobody waiting (a scheduled job), is queued for
+//! a 1-tap approval and changes nothing until then. What this module adds:
+//!
+//! - Every row keeps the provenance of the call that wrote it ([`LocalMcpTransport::
+//!   call_tool_tainted`]): an approved proposal from untrusted content is stored as
+//!   `UntrustedExternal`, never laundered into `TrustedUser`.
+//! - Only `tasks` tasks are read or changed: a task another domain owns (health, finance) is never
+//!   matched, so its title cannot show up in this server's `tasks` output.
+//! - Bounded text without control or invisible characters, bounded dates, a cap on active
+//!   reminders and a rolling cap on new rows per minute.
+//!
+//! A reminder is a task tagged [`REMINDER_REF`] and due at the reminder time: it shows in the
+//! `tasks` card at once, and the heartbeat's overdue-tasks rule raises it once the time has passed
+//! (see `docs/ARCHITECTURE.md`, "Personal tools", for what that does and does not deliver).
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::{Duration as StdDuration, Instant};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
+use core_mcp::{
+    EffectClass, LocalMcpTransport, McpError, McpHost, McpResult, McpServerConfig, McpToolCall,
+    McpToolOutput, ToolDescriptor,
+};
+use core_store::{MemoryStore, SqliteStore, TaskFilter, TaskStore};
+use core_types::{DomainTag, MemoryEntry, TaintedContext, TaskItem, TaskStatus, TrustTaint};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+/// The server id: tools are offered as `personal__<tool>`.
+pub const PERSONAL_SERVER_ID: &str = "personal";
+
+pub(crate) const CREATE_TASK: &str = "create_task";
+pub(crate) const UPDATE_TASK: &str = "update_task";
+pub(crate) const REMEMBER_NOTE: &str = "remember_note";
+pub(crate) const SCHEDULE_REMINDER: &str = "schedule_reminder";
+
+/// `source_ref` of a task that is a reminder (shown as its source label on the `tasks` card).
+pub const REMINDER_REF: &str = "reminder";
+
+/// Longest task title or reminder message, in characters.
+pub(crate) const MAX_TITLE_CHARS: usize = 200;
+/// Longest task notes or note content, in characters.
+pub(crate) const MAX_TEXT_CHARS: usize = 1000;
+/// Longest date argument, in bytes, before it is parsed at all.
+const MAX_DATE_BYTES: usize = 40;
+/// Characters of a note's content that become its title when none is given.
+const DERIVED_TITLE_CHARS: usize = 80;
+/// Furthest a reminder may be set ahead.
+pub(crate) const MAX_REMINDER_DAYS: i64 = 365;
+/// Furthest back and ahead a task's due date may lie.
+const MAX_DUE_PAST_DAYS: i64 = 365;
+const MAX_DUE_AHEAD_DAYS: i64 = 3650;
+/// Most reminders waiting at once.
+pub(crate) const MAX_ACTIVE_REMINDERS: usize = 50;
+/// Most new rows (tasks, notes, reminders) in any [`CREATION_WINDOW`]. A turn carries out at most
+/// four calls anyway; this also bounds a burst of approvals executed one after another.
+pub(crate) const MAX_CREATIONS_PER_WINDOW: usize = 10;
+const CREATION_WINDOW: StdDuration = StdDuration::from_secs(60);
+/// Tasks read to find one by name.
+const TASK_SCAN_LIMIT: usize = 500;
+/// Most candidates named when a title is ambiguous or unknown.
+const MAX_LISTED: usize = 8;
+/// Longest title quoted back in such a list.
+const MAX_LISTED_TITLE_CHARS: usize = 60;
+
+/// The tools' effects and when they are offered.
+#[must_use]
+pub fn personal_server_config() -> McpServerConfig {
+    McpServerConfig::new(PERSONAL_SERVER_ID, DomainTag::Tasks)
+        .with_effect(CREATE_TASK, EffectClass::LowRiskLocal)
+        .with_effect(UPDATE_TASK, EffectClass::LowRiskLocal)
+        .with_effect(REMEMBER_NOTE, EffectClass::LowRiskLocal)
+        .with_effect(SCHEDULE_REMINDER, EffectClass::LowRiskLocal)
+        .with_keywords([
+            "task", "tasks", "todo", "todos", "remind", "reminder", "reminders", "remember",
+            "note", "notes", "mark", "complete", "completed", "done", "finished", "due",
+            "deadline", "reopen",
+        ])
+        .with_required_keywords([
+            "task", "tasks", "todo", "todos", "remind", "reminder", "reminders", "remember",
+            "note", "notes",
+        ])
+}
+
+/// Registers the tools on `mcp` and lists them, unless a server with the id `personal` exists
+/// already (one from `config.toml` is left alone). Returns `Ok(true)` only when this call
+/// registered the built-in server.
+pub async fn register_personal_tools(mcp: &McpHost, store: Arc<SqliteStore>) -> McpResult<bool> {
+    if mcp.locality(PERSONAL_SERVER_ID).is_some() {
+        tracing::warn!(
+            "an MCP server named personal is configured; the built-in personal tools are not added"
+        );
+        return Ok(false);
+    }
+    mcp.register_local(
+        personal_server_config(),
+        Arc::new(PersonalLocalTools::new(store)),
+    )?;
+    mcp.refresh_tools(PERSONAL_SERVER_ID).await?;
+    Ok(true)
+}
+
+/// Registers the built-in personal tools on the daemon's MCP host. Called after the servers of
+/// `config.toml` are registered, so one of them named `personal` wins and is left alone.
+pub async fn start_personal_tools(state: &crate::AppState) {
+    match register_personal_tools(&state.mcp, Arc::clone(&state.store)).await {
+        Ok(true) => tracing::info!("personal tools (tasks, notes, reminders) added"),
+        Ok(false) => {}
+        Err(err) => tracing::warn!(error = %err, "the personal tools could not be added"),
+    }
+}
+
+/// Whether a finished call may have changed what the `tasks` card shows.
+pub(crate) fn touches_tasks(call: &McpToolCall, output: &McpToolOutput) -> bool {
+    call.server_id() == PERSONAL_SERVER_ID
+        && !output.is_error
+        && matches!(
+            call.tool_name(),
+            CREATE_TASK | UPDATE_TASK | SCHEDULE_REMINDER
+        )
+}
+
+/// The in-process transport behind the `personal` tools.
+pub struct PersonalLocalTools {
+    store: Arc<SqliteStore>,
+    /// Held from the first read to the last write of every call, so caps and duplicate checks
+    /// cannot be raced by a concurrent call.
+    write: Mutex<()>,
+    /// When the rows of the last [`CREATION_WINDOW`] were created.
+    created: StdMutex<VecDeque<Instant>>,
+}
+
+impl fmt::Debug for PersonalLocalTools {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersonalLocalTools").finish_non_exhaustive()
+    }
+}
+
+impl PersonalLocalTools {
+    #[must_use]
+    pub fn new(store: Arc<SqliteStore>) -> Self {
+        Self {
+            store,
+            write: Mutex::new(()),
+            created: StdMutex::new(VecDeque::new()),
+        }
+    }
+}
+
+fn descriptors() -> Vec<ToolDescriptor> {
+    let tool = |name: &str, description: &str, schema: Value| ToolDescriptor {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        input_schema: schema,
+    };
+    let due = "Date (2026-12-24) or time with offset (2026-12-24T17:00:00-06:00)";
+    vec![
+        tool(
+            CREATE_TASK,
+            "Add a task to the user's own to-do list, optionally with a due date and notes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "maxLength": MAX_TITLE_CHARS, "description": "What to do, e.g. Buy milk" },
+                    "due_at": { "type": "string", "description": due },
+                    "notes": { "type": "string", "maxLength": MAX_TEXT_CHARS },
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            UPDATE_TASK,
+            "Change one task: mark it done (completed true), reopen it (completed false), set or clear (null) its due date, or rename it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Task title (a unique part is enough) or id" },
+                    "completed": { "type": "boolean" },
+                    "due_at": { "type": ["string", "null"], "description": due },
+                    "title": { "type": "string", "maxLength": MAX_TITLE_CHARS, "description": "New title" },
+                },
+                "required": ["task"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            REMEMBER_NOTE,
+            "Save a note the user wants remembered, e.g. a fact, idea or preference.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "maxLength": MAX_TEXT_CHARS },
+                    "title": { "type": "string", "maxLength": MAX_TITLE_CHARS },
+                },
+                "required": ["content"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            SCHEDULE_REMINDER,
+            "Set a one-time reminder at a future time (within a year). It shows as a task due then.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "maxLength": MAX_TITLE_CHARS, "description": "What to remind about, e.g. Call Sam" },
+                    "remind_at": { "type": "string", "description": "Time with offset, e.g. 2026-12-24T09:00:00-06:00" },
+                },
+                "required": ["message", "remind_at"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// The arguments of the tools. No derived `Debug`: what the user wrote never reaches a log.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateTaskArgs {
+    title: String,
+    due_at: Option<String>,
+    notes: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateTaskArgs {
+    task: String,
+    completed: Option<bool>,
+    /// Absent: unchanged. `null`: cleared.
+    #[serde(default, deserialize_with = "present")]
+    due_at: Option<Option<String>>,
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RememberNoteArgs {
+    content: String,
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReminderArgs {
+    message: String,
+    remind_at: String,
+}
+
+/// Tells a field given as `null` (`Some(None)`) from one left out (`None`, by `default`).
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+const REDACTED: &str = "[REDACTED]";
+
+impl fmt::Debug for CreateTaskArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateTaskArgs")
+            .field("title", &REDACTED)
+            .field("due_at", &self.due_at.as_ref().map(|_| REDACTED))
+            .field("notes", &self.notes.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+impl fmt::Debug for UpdateTaskArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateTaskArgs")
+            .field("task", &REDACTED)
+            .field("completed", &self.completed)
+            .field("due_at", &self.due_at.as_ref().map(|d| d.as_ref().map(|_| REDACTED)))
+            .field("title", &self.title.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+impl fmt::Debug for RememberNoteArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RememberNoteArgs")
+            .field("content", &REDACTED)
+            .field("title", &self.title.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+impl fmt::Debug for ReminderArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReminderArgs")
+            .field("message", &REDACTED)
+            .field("remind_at", &REDACTED)
+            .finish()
+    }
+}
+
+type ToolResult = Result<String, String>;
+
+fn answer(text: impl Into<String>, is_error: bool) -> McpToolOutput {
+    McpToolOutput {
+        content: vec![json!({ "type": "text", "text": text.into() })],
+        structured_content: None,
+        is_error,
+    }
+}
+
+pub(crate) fn parse<T: for<'de> Deserialize<'de>>(call: &McpToolCall) -> Result<T, String> {
+    serde_json::from_str(call.arguments_json())
+        .map_err(|_| format!("The arguments of {} are not valid.", call.tool_name()))
+}
+
+fn store_error(err: &core_store::StoreError) -> String {
+    tracing::warn!(error = %err, "a personal tool could not use the store");
+    "The local store could not be used just now; nothing was changed.".to_owned()
+}
+
+/// Control characters (except a newline or tab where `multiline`), and the invisible and
+/// direction-changing characters that make text read differently than it is stored.
+fn is_forbidden(c: char, multiline: bool) -> bool {
+    (c.is_control() && !(multiline && matches!(c, '\n' | '\t')))
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// `raw` trimmed, if it is not empty, at most `max` characters and free of forbidden characters.
+pub(crate) fn clean_text(field: &str, raw: &str, max: usize, multiline: bool) -> Result<String, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(format!("The {field} must not be empty."));
+    }
+    if text.chars().count() > max {
+        return Err(format!("The {field} is too long: at most {max} characters."));
+    }
+    if text.chars().any(|c| is_forbidden(c, multiline)) {
+        return Err(format!(
+            "The {field} contains control or invisible characters; nothing was saved."
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+/// A due date: a time with an offset, or a date, which means the end of that day on this machine.
+pub(crate) fn parse_due(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    let raw = raw.trim();
+    let invalid = || {
+        "due_at must be a date like 2026-12-24 or a time with offset like 2026-12-24T17:00:00-06:00."
+            .to_owned()
+    };
+    if raw.len() > MAX_DATE_BYTES {
+        return Err(invalid());
+    }
+    let due = if let Ok(at) = DateTime::parse_from_rfc3339(raw) {
+        at.with_timezone(&Utc)
+    } else if let Ok(day) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        let end = day.and_hms_opt(23, 59, 59).ok_or_else(invalid)?;
+        Local
+            .from_local_datetime(&end)
+            .earliest()
+            .map_or_else(|| Utc.from_utc_datetime(&end), |at| at.with_timezone(&Utc))
+    } else {
+        return Err(invalid());
+    };
+    if due < now - Duration::days(MAX_DUE_PAST_DAYS) || due > now + Duration::days(MAX_DUE_AHEAD_DAYS)
+    {
+        return Err("due_at must lie within a year back and ten years ahead.".to_owned());
+    }
+    Ok(due)
+}
+
+/// A reminder time: RFC 3339 with an offset, after `now` and at most a year ahead.
+pub(crate) fn parse_remind_at(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    let raw = raw.trim();
+    let at = if raw.len() <= MAX_DATE_BYTES {
+        DateTime::parse_from_rfc3339(raw).ok()
+    } else {
+        None
+    }
+    .ok_or_else(|| {
+        "remind_at must be a time with offset, like 2026-12-24T09:00:00-06:00.".to_owned()
+    })?
+    .with_timezone(&Utc);
+    if at <= now {
+        return Err("That time has already passed; a reminder must be in the future.".to_owned());
+    }
+    if at > now + Duration::days(MAX_REMINDER_DAYS) {
+        return Err(format!(
+            "A reminder can be at most {MAX_REMINDER_DAYS} days ahead."
+        ));
+    }
+    Ok(at)
+}
+
+fn day(at: DateTime<Utc>) -> String {
+    at.with_timezone(&Local).format("%a %-d %b %Y").to_string()
+}
+
+fn day_and_time(at: DateTime<Utc>) -> String {
+    at.with_timezone(&Local).format("%a %-d %b %Y, %H:%M").to_string()
+}
+
+/// Lowercase, single-spaced, without a leading "the".
+fn normalize(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    joined.strip_prefix("the ").map_or(joined.clone(), str::to_owned)
+}
+
+fn quoted(title: &str) -> String {
+    let mut short: String = title.chars().take(MAX_LISTED_TITLE_CHARS).collect();
+    if title.chars().count() > MAX_LISTED_TITLE_CHARS {
+        short.push('…');
+    }
+    format!("\"{short}\"")
+}
+
+/// Candidates named in an answer: each with its due date, and with its id when titles repeat, so
+/// the model can say which one.
+fn listed(tasks: &[&TaskItem]) -> String {
+    if tasks.is_empty() {
+        return "none".to_owned();
+    }
+    let repeated = |t: &TaskItem| {
+        tasks
+            .iter()
+            .filter(|o| normalize(&o.title) == normalize(&t.title))
+            .count()
+            > 1
+    };
+    let mut text = tasks
+        .iter()
+        .take(MAX_LISTED)
+        .map(|t| {
+            let mut item = quoted(&t.title);
+            if let Some(due) = t.due_at {
+                item.push_str(&format!(" (due {})", day(due)));
+            }
+            if repeated(t) {
+                item.push_str(&format!(" [id {}]", t.id));
+            }
+            item
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = tasks.len().saturating_sub(MAX_LISTED);
+    if more > 0 {
+        text.push_str(&format!(" and {more} more"));
+    }
+    text
+}
+
+/// The one task named `wanted`: an exact (normalized) title first, else a unique title that
+/// contains it or is contained in it.
+fn pick<'a>(candidates: &'a [TaskItem], wanted: &str, what: &str) -> Result<&'a TaskItem, String> {
+    let wanted = normalize(wanted);
+    if wanted.is_empty() {
+        return Err("Name the task.".to_owned());
+    }
+    let exact: Vec<&TaskItem> = candidates
+        .iter()
+        .filter(|t| normalize(&t.title) == wanted)
+        .collect();
+    let matches = if exact.is_empty() {
+        candidates
+            .iter()
+            .filter(|t| {
+                let title = normalize(&t.title);
+                !title.is_empty() && (title.contains(&wanted) || wanted.contains(&title))
+            })
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [one] => Ok(one),
+        [] => {
+            let all: Vec<&TaskItem> = candidates.iter().collect();
+            Err(format!(
+                "No {what} is called {}. There are: {}.",
+                quoted(&wanted),
+                listed(&all)
+            ))
+        }
+        many => Err(format!(
+            "More than one {what} matches {}: {}. Nothing was changed; say which one.",
+            quoted(&wanted),
+            listed(many)
+        )),
+    }
+}
+
+const fn is_open(status: TaskStatus) -> bool {
+    matches!(status, TaskStatus::Open | TaskStatus::InProgress)
+}
+
+impl PersonalLocalTools {
+    /// Open (or, with `open: false`, closed) tasks of the `tasks` domain.
+    async fn tasks(&self, open: bool) -> Result<Vec<TaskItem>, String> {
+        let filter = TaskFilter {
+            domain: Some(DomainTag::Tasks),
+            limit: Some(TASK_SCAN_LIMIT),
+            ..TaskFilter::default()
+        };
+        Ok(self
+            .store
+            .list_tasks(&filter)
+            .await
+            .map_err(|err| store_error(&err))?
+            .into_iter()
+            .filter(|t| t.domain == DomainTag::Tasks && is_open(t.status) == open)
+            .collect())
+    }
+
+    /// Refuses a new row if [`MAX_CREATIONS_PER_WINDOW`] were created in the last window.
+    fn admit(&self) -> Result<(), String> {
+        let mut created = self.created.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        while created
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= CREATION_WINDOW)
+        {
+            created.pop_front();
+        }
+        if created.len() >= MAX_CREATIONS_PER_WINDOW {
+            return Err(format!(
+                "Too many new tasks, notes and reminders in the last minute (at most \
+                 {MAX_CREATIONS_PER_WINDOW}); nothing was saved. Try again in a minute."
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_creation(&self) {
+        self.created
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(Instant::now());
+    }
+
+    async fn create_task(&self, call: &McpToolCall, trust: TrustTaint) -> ToolResult {
+        let args: CreateTaskArgs = parse(call)?;
+        let now = Utc::now();
+        let title = clean_text("title", &args.title, MAX_TITLE_CHARS, false)?;
+        let notes = args
+            .notes
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| clean_text("notes", n, MAX_TEXT_CHARS, true))
+            .transpose()?;
+        let due_at = args.due_at.as_deref().map(|d| parse_due(d, now)).transpose()?;
+
+        let _write = self.write.lock().await;
+        let open = self.tasks(true).await?;
+        if open
+            .iter()
+            .any(|t| normalize(&t.title) == normalize(&title) && t.due_at == due_at)
+        {
+            return Ok(format!("{} is already on the list; nothing was added.", quoted(&title)));
+        }
+        self.admit()?;
+        let task = TaskItem {
+            id: Uuid::new_v4(),
+            title,
+            notes,
+            status: TaskStatus::Open,
+            priority: 0,
+            due_at,
+            domain: DomainTag::Tasks,
+            trust,
+            source_ref: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.store
+            .upsert_task(&task)
+            .await
+            .map_err(|err| store_error(&err))?;
+        self.record_creation();
+        Ok(match due_at {
+            Some(due) => format!("Added {} to the tasks, due {}.", quoted(&task.title), day(due)),
+            None => format!("Added {} to the tasks.", quoted(&task.title)),
+        })
+    }
+
+    async fn update_task(&self, call: &McpToolCall, trust: TrustTaint) -> ToolResult {
+        let args: UpdateTaskArgs = parse(call)?;
+        let now = Utc::now();
+        if args.completed.is_none() && args.due_at.is_none() && args.title.is_none() {
+            return Err("Say what to change: completed, due_at or title.".to_owned());
+        }
+        let new_title = args
+            .title
+            .as_deref()
+            .map(|t| clean_text("title", t, MAX_TITLE_CHARS, false))
+            .transpose()?;
+        let new_due = match &args.due_at {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => Some(Some(parse_due(raw, now)?)),
+        };
+        let wanted = clean_text("task", &args.task, MAX_TITLE_CHARS, false)?;
+
+        let _write = self.write.lock().await;
+        let mut task = if let Ok(id) = Uuid::parse_str(&wanted) {
+            self.store
+                .get_task(id)
+                .await
+                .map_err(|err| store_error(&err))?
+                .filter(|t| t.domain == DomainTag::Tasks)
+                .ok_or_else(|| "No task has that id.".to_owned())?
+        } else {
+            // Reopening looks among finished tasks; everything else among open ones.
+            let reopening = args.completed == Some(false);
+            let candidates = self.tasks(!reopening).await?;
+            let what = if reopening { "finished task" } else { "open task" };
+            pick(&candidates, &wanted, what)?.clone()
+        };
+
+        let mut said = Vec::new();
+        let name = quoted(new_title.as_deref().unwrap_or(&task.title));
+        if let Some(title) = new_title {
+            if title != task.title {
+                said.push(format!("Renamed {} to {}.", quoted(&task.title), quoted(&title)));
+                task.title = title;
+            }
+        }
+        match args.completed {
+            Some(true) if is_open(task.status) => {
+                task.status = TaskStatus::Done;
+                said.push(format!("Marked {name} as done."));
+            }
+            Some(false) if !is_open(task.status) => {
+                task.status = TaskStatus::Open;
+                said.push(format!("Reopened {name}."));
+            }
+            Some(true) => said.push(format!("{name} was already done.")),
+            Some(false) => said.push(format!("{name} was already open.")),
+            None => {}
+        }
+        match new_due {
+            Some(Some(due)) if task.due_at != Some(due) => {
+                task.due_at = Some(due);
+                said.push(format!("{name} is now due {}.", day(due)));
+            }
+            Some(None) if task.due_at.is_some() => {
+                task.due_at = None;
+                said.push(format!("Cleared the due date of {name}."));
+            }
+            _ => {}
+        }
+        // The row now also holds what this call wrote: it is at most as trusted as the call.
+        task.trust = task.trust.combine(trust);
+        task.updated_at = now;
+        self.store
+            .upsert_task(&task)
+            .await
+            .map_err(|err| store_error(&err))?;
+        Ok(if said.is_empty() {
+            format!("{name} already looked like that; nothing changed.")
+        } else {
+            said.join(" ")
+        })
+    }
+
+    async fn remember_note(&self, call: &McpToolCall, trust: TrustTaint) -> ToolResult {
+        let args: RememberNoteArgs = parse(call)?;
+        let content = clean_text("note", &args.content, MAX_TEXT_CHARS, true)?;
+        let title = match args.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            Some(title) => clean_text("title", title, MAX_TITLE_CHARS, false)?,
+            None => {
+                let first = content.lines().next().unwrap_or_default().trim();
+                let mut title: String = first.chars().take(DERIVED_TITLE_CHARS).collect();
+                if first.chars().count() > DERIVED_TITLE_CHARS {
+                    title.push('…');
+                }
+                title
+            }
+        };
+        let now = Utc::now();
+        let _write = self.write.lock().await;
+        self.admit()?;
+        let entry = MemoryEntry {
+            id: Uuid::new_v4(),
+            title,
+            content,
+            domain: DomainTag::Notes,
+            trust,
+            source_refs: vec![format!("{PERSONAL_SERVER_ID}:{REMEMBER_NOTE}")],
+            embedding: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.store
+            .upsert_memory(&entry)
+            .await
+            .map_err(|err| store_error(&err))?;
+        self.record_creation();
+        Ok(format!("Saved a note: {}.", quoted(&entry.title)))
+    }
+
+    async fn schedule_reminder(&self, call: &McpToolCall, trust: TrustTaint) -> ToolResult {
+        let args: ReminderArgs = parse(call)?;
+        let now = Utc::now();
+        let message = clean_text("message", &args.message, MAX_TITLE_CHARS, false)?;
+        let at = parse_remind_at(&args.remind_at, now)?;
+
+        let _write = self.write.lock().await;
+        let reminders: Vec<TaskItem> = self
+            .tasks(true)
+            .await?
+            .into_iter()
+            .filter(|t| t.source_ref.as_deref() == Some(REMINDER_REF))
+            .collect();
+        if reminders
+            .iter()
+            .any(|t| t.due_at == Some(at) && normalize(&t.title) == normalize(&message))
+        {
+            return Ok(format!(
+                "That reminder is already set for {}; nothing was added.",
+                day_and_time(at)
+            ));
+        }
+        if reminders.len() >= MAX_ACTIVE_REMINDERS {
+            return Err(format!(
+                "There are already {MAX_ACTIVE_REMINDERS} reminders waiting; finish or remove \
+                 some first. Nothing was added."
+            ));
+        }
+        self.admit()?;
+        let task = TaskItem {
+            id: Uuid::new_v4(),
+            title: message,
+            notes: None,
+            status: TaskStatus::Open,
+            priority: 0,
+            due_at: Some(at),
+            domain: DomainTag::Tasks,
+            trust,
+            source_ref: Some(REMINDER_REF.to_owned()),
+            created_at: now,
+            updated_at: now,
+        };
+        self.store
+            .upsert_task(&task)
+            .await
+            .map_err(|err| store_error(&err))?;
+        self.record_creation();
+        Ok(format!(
+            "Reminder set for {}: {}.",
+            day_and_time(at),
+            quoted(&task.title)
+        ))
+    }
+
+    async fn dispatch(&self, call: &McpToolCall, trust: TrustTaint) -> McpResult<McpToolOutput> {
+        let result = match call.tool_name() {
+            CREATE_TASK => self.create_task(call, trust).await,
+            UPDATE_TASK => self.update_task(call, trust).await,
+            REMEMBER_NOTE => self.remember_note(call, trust).await,
+            SCHEDULE_REMINDER => self.schedule_reminder(call, trust).await,
+            _ => return Err(McpError::UnknownTool),
+        };
+        Ok(match result {
+            Ok(text) => answer(text, false),
+            Err(text) => answer(text, true),
+        })
+    }
+}
+
+#[async_trait]
+impl LocalMcpTransport for PersonalLocalTools {
+    fn fingerprint(&self) -> String {
+        // Built in: the same across restarts, and changes when the tools' contract does.
+        "in-process:personal-local-tools:v1".to_owned()
+    }
+
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+        Ok(descriptors())
+    }
+
+    /// Without its provenance, a call is assumed to come from untrusted content.
+    async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput> {
+        self.dispatch(call, TrustTaint::UntrustedExternal).await
+    }
+
+    async fn call_tool_tainted(
+        &self,
+        call: &TaintedContext<McpToolCall>,
+    ) -> McpResult<McpToolOutput> {
+        self.dispatch(call.as_local_ref(), call.trust()).await
+    }
+}
+
+#[cfg(test)]
+#[path = "os_tools_tests.rs"]
+mod tests;
