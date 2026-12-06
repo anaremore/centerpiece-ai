@@ -11,7 +11,8 @@
 //! - Google BYOC OAuth 2.0 (`S256` PKCE, singleflight refresh, revocation) (`oauth`), and
 //! - Google Workspace pull sync: Gmail, Calendar, Tasks and Contacts (`google_workspace`),
 //! - Google Health API pull sync (`google_health`) and the Google Photos Picker (`google_photos`),
-//! - the Philips Hue bridge's local CLIP v2 API (`hue`), reached only on the LAN (`lan_guard`).
+//! - the Philips Hue bridge's local CLIP v2 API (`hue`), reached only on the LAN (`lan_guard`),
+//! - Spotify BYOC OAuth 2.0 (public `S256` PKCE, host-pinned, rotated refresh) (`spotify_oauth`).
 
 pub mod caldav;
 pub mod drop_folder;
@@ -30,6 +31,7 @@ pub mod mail;
 pub mod netguard;
 pub mod oauth;
 pub mod simplefin;
+pub mod spotify_oauth;
 pub mod takeout;
 pub mod webhook;
 
@@ -78,7 +80,9 @@ pub use lan_guard::{
     is_lan_unicast_ip, parse_lan_ip, valid_bridge_id, HueCertVerifier, HueTrustAnchors,
     PinnedBridgeResolver,
 };
-pub use netguard::{is_public_host, is_public_host_str, is_public_ip, PublicOnlyResolver};
+pub use netguard::{
+    is_public_host, is_public_host_str, is_public_ip, PinnedPublicResolver, PublicOnlyResolver,
+};
 pub use oauth::{
     GoogleClient, GoogleOAuthTransport, GoogleScope, GoogleTokenError, GoogleTokenProvider,
     GoogleTokenStatus, GoogleTokens, HttpsGoogleTransport, PendingAuthorizations,
@@ -87,6 +91,10 @@ pub use simplefin::{
     is_simplefin_balance_ref, parse_simplefin_balance_memory, simplefin_balance_ref,
     SimplefinBalance, SimplefinConfig, SimplefinPoller,
     SIMPLEFIN_BALANCE_REF_PREFIX, SIMPLEFIN_LOOKBACK_SECS,
+};
+pub use spotify_oauth::{
+    HttpsSpotifyApiTransport, HttpsSpotifyTransport, SpotifyApiTransport, SpotifyClient,
+    SpotifyError, SpotifyOAuthTransport, SpotifyScope, SpotifyTokenProvider, SpotifyTokenStatus,
 };
 pub use webhook::{
     extract_bearer_token, WebhookIngestEngine, WebhookPreset, WebhookSourceConfig,

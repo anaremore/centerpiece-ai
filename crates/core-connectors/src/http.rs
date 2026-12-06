@@ -167,13 +167,22 @@ pub(crate) fn require_public_https(url: &Url) -> Result<(), ConnectorError> {
 /// through [`crate::netguard::PublicOnlyResolver`] and no proxy, so that no connection, redirect or DNS answer
 /// can reach a loopback, private, link-local or metadata address.
 pub(crate) fn build_public_http_client(timeout: Duration) -> Result<reqwest::Client, ConnectorError> {
+    build_public_http_client_with(timeout, std::sync::Arc::new(crate::netguard::PublicOnlyResolver))
+}
+
+/// Like [`build_public_http_client`], resolving names through `resolver` instead, which must itself
+/// return public addresses only (such as [`crate::netguard::PinnedPublicResolver`]).
+pub(crate) fn build_public_http_client_with<R: reqwest::dns::Resolve + 'static>(
+    timeout: Duration,
+    resolver: std::sync::Arc<R>,
+) -> Result<reqwest::Client, ConnectorError> {
     let connect_timeout = timeout.min(DEFAULT_CONNECT_TIMEOUT);
     let user_agent = format!("{}/0.1", core_types::SLUG);
     reqwest::Client::builder()
         .https_only(true)
         // A proxy would resolve the name itself, past the resolver.
         .no_proxy()
-        .dns_resolver(std::sync::Arc::new(crate::netguard::PublicOnlyResolver))
+        .dns_resolver(resolver)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .connect_timeout(connect_timeout)

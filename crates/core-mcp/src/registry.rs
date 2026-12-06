@@ -30,6 +30,13 @@ pub enum EffectClass {
     /// Small, reversible action on a local server, such as switching a light. Runs immediately
     /// when the user asked for it in person, and needs approval otherwise.
     LowRiskLocal,
+    /// Small, reversible action on an external service the owner configured, such as pausing,
+    /// skipping or changing the volume of Spotify Connect playback (`ADR-022`). Unlike
+    /// [`Self::LowRiskLocal`] it may live on a remote server, so it runs immediately only when the
+    /// user asked for it in person, nothing untrusted had a part in it, **and** the call passes
+    /// the privacy gate (`TaintedContext` -> `CloudCleared`) without needing consent. A call
+    /// tainted by a `LocalOnly` domain is refused, never queued; any other case needs approval.
+    LowRisk,
     /// Changes something. Always needs approval.
     #[default]
     Mutating,
@@ -41,6 +48,7 @@ impl EffectClass {
         match self {
             Self::ReadOnly => "read_only",
             Self::LowRiskLocal => "low_risk_local",
+            Self::LowRisk => "low_risk",
             Self::Mutating => "mutating",
         }
     }
@@ -164,6 +172,17 @@ impl ToolRegistry {
         {
             return Err(McpError::InvalidConfig(format!(
                 "{}: a remote server cannot have low_risk_local tools",
+                config.id
+            )));
+        }
+        if locality == McpServerLocality::LocalStdio
+            && config
+                .tool_effects
+                .values()
+                .any(|effect| *effect == EffectClass::LowRisk)
+        {
+            return Err(McpError::InvalidConfig(format!(
+                "{}: a local server cannot have low_risk tools; use low_risk_local",
                 config.id
             )));
         }
@@ -467,6 +486,17 @@ mod tests {
         assert!(registry
             .register_server(low_risk, McpServerLocality::RemoteCloud)
             .is_err());
+        // `low_risk` (ADR-022) is meant for remote services and stays behind the privacy gate.
+        let external = McpServerConfig::new("spotify", DomainTag::Media)
+            .with_effect("pause", EffectClass::LowRisk);
+        assert!(registry
+            .register_server(external, McpServerLocality::RemoteCloud)
+            .is_ok());
+        assert_eq!(EffectClass::LowRisk.as_str(), "low_risk");
+        assert_eq!(
+            serde_json::from_value::<EffectClass>(json!("low_risk")).expect("parse"),
+            EffectClass::LowRisk
+        );
 
         registry
             .register_server(

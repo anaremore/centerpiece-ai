@@ -122,6 +122,46 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
     }
 }
 
+/// [`PublicOnlyResolver`] restricted to a fixed list of host names: any other name fails before
+/// a DNS query is made, so a client built with it can only ever connect to those hosts (Issue
+/// #26a pins Spotify to `accounts.spotify.com` and `api.spotify.com`).
+#[derive(Debug, Clone, Copy)]
+pub struct PinnedPublicResolver {
+    allowed: &'static [&'static str],
+}
+
+impl PinnedPublicResolver {
+    #[must_use]
+    pub const fn new(allowed: &'static [&'static str]) -> Self {
+        Self { allowed }
+    }
+
+    /// Whether `host` (case-insensitive, without a trailing dot) is on the list.
+    #[must_use]
+    pub fn allows(&self, host: &str) -> bool {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        self.allowed.iter().any(|allowed| allowed.eq_ignore_ascii_case(host))
+    }
+}
+
+impl reqwest::dns::Resolve for PinnedPublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let allowed = self.allows(&host);
+        Box::pin(async move {
+            if !allowed {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "host is not pinned",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs = resolve_public(&host, 0).await?;
+            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +224,28 @@ mod tests {
         assert!(resolve_public("127.0.0.1", 993).await.is_err());
         let name: reqwest::dns::Name = "localhost".parse().expect("name");
         assert!(PublicOnlyResolver.resolve(name).await.is_err());
+    }
+
+    /// Issue #26a: a pinned resolver refuses every other name before any DNS query, including
+    /// look-alikes and the loopback names a public-only resolver would also refuse.
+    #[tokio::test]
+    async fn pinned_resolver_refuses_names_off_its_list() {
+        use reqwest::dns::Resolve;
+        const HOSTS: &[&str] = &["accounts.spotify.com", "api.spotify.com"];
+        let pinned = PinnedPublicResolver::new(HOSTS);
+        assert!(pinned.allows("accounts.spotify.com"));
+        assert!(pinned.allows("API.Spotify.com."));
+        for host in [
+            "evil.example",
+            "accounts.spotify.com.evil.example",
+            "evilaccounts.spotify.com",
+            "spotify.com",
+            "localhost",
+            "127.0.0.1",
+        ] {
+            assert!(!pinned.allows(host), "{host}");
+            let name: reqwest::dns::Name = host.parse().expect("name");
+            assert!(pinned.resolve(name).await.is_err(), "{host}");
+        }
     }
 }

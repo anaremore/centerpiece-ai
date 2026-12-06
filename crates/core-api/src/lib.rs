@@ -38,6 +38,7 @@ mod schedules;
 mod session;
 mod setup;
 mod simplefin_claim;
+mod spotify_oauth;
 mod tools;
 
 use std::sync::{
@@ -95,6 +96,7 @@ pub use connectors::{
 };
 pub use google_oauth::{start_google_accounts, GoogleOAuth};
 pub use hue::{start_hue_bridges, HueManager, HueNet};
+pub use spotify_oauth::SpotifyOAuth;
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
     HttpsSimplefinClaimer, SimplefinClaimer,
@@ -163,6 +165,9 @@ pub struct AppState {
     turns: Arc<chat::ActiveTurns>,
     /// Paired Philips Hue bridges and their live state (Issue #25a).
     hue: Arc<hue::HueManager>,
+    /// Spotify BYOC PKCE OAuth: started authorizations (RAM only) and the token provider (Issue
+    /// #26a).
+    spotify: Arc<SpotifyOAuth>,
 }
 
 impl AppState {
@@ -186,6 +191,7 @@ impl AppState {
         access: AccessPolicy,
     ) -> Self {
         let mcp = McpHost::new(Arc::clone(&store));
+        let spotify = Arc::new(SpotifyOAuth::production(&store));
         // Zone 1 style and Zone 3 goals come from the store on every turn (Issue #12d).
         router.set_profile_store(Arc::clone(&store) as _);
         let consolidator = Arc::new(
@@ -239,6 +245,7 @@ impl AppState {
             cloud_alert: None,
             turns: Arc::default(),
             hue: Arc::new(hue::HueManager::new(hue::HueNet::default())),
+            spotify,
         }
     }
 
@@ -399,6 +406,23 @@ impl AppState {
     /// Google OAuth accounts and their access tokens (Issue #13b).
     pub fn google(&self) -> &GoogleOAuth {
         &self.google
+    }
+
+    /// Sends Spotify OAuth requests through `oauth` and Web API requests through `api` instead of
+    /// to Spotify. For tests.
+    #[must_use]
+    pub fn with_spotify_transports(
+        mut self,
+        oauth: Arc<dyn core_connectors::SpotifyOAuthTransport>,
+        api: Arc<dyn core_connectors::SpotifyApiTransport>,
+    ) -> Self {
+        self.spotify = Arc::new(SpotifyOAuth::new(&self.store, oauth, api));
+        self
+    }
+
+    /// Spotify OAuth accounts, their access tokens and Web API requests (Issue #26a).
+    pub fn spotify(&self) -> &SpotifyOAuth {
+        &self.spotify
     }
 
     fn audio_service(&self) -> Option<AudioMemoService> {
@@ -652,6 +676,12 @@ pub fn app(state: AppState) -> Router {
         .route("/connectors/hue/pair", post(hue::pair))
         .route("/connectors/hue/status", get(hue::status))
         .route("/connectors/hue/:slug", delete(hue::delete))
+        // Spotify BYOC PKCE OAuth (Issue #26a): this machine only, like Google and Hue. The static
+        // `spotify` segment takes precedence over `/connectors/:kind/:slug`. The callback is
+        // outside, below.
+        .route("/connectors/spotify/oauth/start", post(spotify_oauth::start))
+        .route("/connectors/spotify/status", get(spotify_oauth::status))
+        .route("/connectors/spotify/:slug", delete(spotify_oauth::disconnect))
         // Google Photos Picker import (Issue #13d): this machine only, like the rest of Google.
         .route(
             "/connectors/google/:slug/photos/session",
@@ -699,12 +729,18 @@ pub fn app(state: AppState) -> Router {
         core_connectors::oauth::GOOGLE_CALLBACK_PATH,
         get(google_oauth::callback),
     );
+    // The same for Spotify's redirect back (Issue #26a).
+    let spotify_callback = Router::new().route(
+        core_connectors::spotify_oauth::SPOTIFY_CALLBACK_PATH,
+        get(spotify_oauth::callback),
+    );
     Router::new()
         .nest("/api", api)
         .fallback(assets::serve)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .merge(webhooks)
         .merge(google_callback)
+        .merge(spotify_callback)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_known_host,

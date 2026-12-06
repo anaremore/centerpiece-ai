@@ -708,3 +708,187 @@ async fn an_approval_forged_in_sqlite_is_never_executed() {
         .expect("status");
     assert_eq!(status, "approved", "refused, not claimed");
 }
+
+/// A fixture with one more remote server, `spotify` (Media), whose `pause` tool is `low_risk`
+/// (ADR-022), under the given policy.
+async fn spotify_fixture(policy: PrivacyPolicy) -> (Fixture, Arc<Mock>) {
+    let mut fx = fixture().await;
+    fx.policy = policy;
+    let spotify = Arc::new(Mock::default());
+    let config = McpServerConfig::new("spotify", DomainTag::Media)
+        .with_effect("light_on", EffectClass::LowRisk);
+    fx.host
+        .register_remote(config, Arc::new(RemoteMock(Arc::clone(&spotify), "spotify-a")))
+        .expect("spotify");
+    assert_eq!(fx.host.refresh_tools("spotify").await.expect("tools"), 4);
+    (fx, spotify)
+}
+
+fn open_policy() -> PrivacyPolicy {
+    PrivacyPolicy::from_preset(core_types::PrivacyPreset::OpenDefault)
+}
+
+/// Issue #26a / ADR-022: a `low_risk` tool on a remote server runs at once for a present,
+/// trusted user whose call clears the privacy gate (`Media` and `Public` are cloud-allowed in
+/// the open preset), and is sent only as a `CloudCleared` call.
+#[tokio::test]
+async fn low_risk_remote_tools_run_for_a_present_trusted_user_on_cloud_allowed_data() {
+    let (fx, spotify) = spotify_fixture(open_policy()).await;
+    for domain in [DomainTag::Media, DomainTag::Public] {
+        let request = from_user(call("spotify", "light_on", json!({"volume": 30})), domain);
+        let outcome = fx.invoke(request).await.expect("invoke");
+        assert!(
+            matches!(outcome, McpInvokeOutcome::Completed { .. }),
+            "{domain}: {outcome:?}"
+        );
+    }
+    assert_eq!(spotify.calls().len(), 2);
+    assert!(fx.store.list_approvals(&ApprovalFilter::default()).await.expect("list").is_empty());
+}
+
+/// An untrusted or unattended `low_risk` call is queued, never run: an email that says "turn it
+/// up" waits for the owner.
+#[tokio::test]
+async fn low_risk_remote_tools_queue_for_untrusted_or_background_calls() {
+    let mut policy = open_policy();
+    // With background cloud allowed, a scheduled call can be approved later; otherwise it is
+    // refused (see below).
+    policy.background_allow_cloud = true;
+    let (fx, spotify) = spotify_fixture(policy).await;
+    let pause = || from_user(call("spotify", "light_on", json!({})), DomainTag::Media);
+    let outcomes = [
+        fx.invoke(pause().with_trust(TrustTaint::UntrustedExternal))
+            .await,
+        fx.host.invoke(pause(), fx.gate(true)).await,
+        fx.host.invoke(pause().as_background(), fx.gate(false)).await,
+    ];
+    for outcome in outcomes {
+        let outcome = outcome.expect("invoke");
+        assert!(
+            matches!(outcome, McpInvokeOutcome::ApprovalRequired { .. }),
+            "{outcome:?}"
+        );
+    }
+    assert!(spotify.calls().is_empty());
+    assert_eq!(
+        fx.store.list_approvals(&ApprovalFilter::default()).await.expect("list").len(),
+        3
+    );
+
+    // Without background cloud use, a scheduled call is refused outright, not run.
+    let (fx, spotify) = spotify_fixture(open_policy()).await;
+    let err = fx.host.invoke(pause(), fx.gate(true)).await.expect_err("refused");
+    assert!(
+        matches!(err, McpError::CloudGate(CloudGateError::BlockedBackgroundPolicy)),
+        "{err:?}"
+    );
+    assert!(spotify.calls().is_empty());
+}
+
+/// A thread tainted by a `LocalOnly` domain (finance, health, audio) can never call an external
+/// `low_risk` tool: refused at once, not even queued, even from a present and trusted user.
+#[tokio::test]
+async fn low_risk_remote_tools_are_blocked_by_local_only_taint() {
+    let (fx, spotify) = spotify_fixture(open_policy()).await;
+    for domain in [DomainTag::Finance, DomainTag::Health, DomainTag::Audio] {
+        for trust in [TrustTaint::TrustedUser, TrustTaint::UntrustedExternal] {
+            let request = TaintedContext::new(
+                call("spotify", "light_on", json!({})),
+                DomainTag::Media,
+                trust,
+            )
+            .with_domain(domain);
+            let err = fx.invoke(request).await.expect_err("blocked");
+            assert!(
+                matches!(&err, McpError::CloudGate(CloudGateError::BlockedLocalOnly { domains })
+                    if domains.contains(&domain)),
+                "{domain} {trust}: {err:?}"
+            );
+        }
+    }
+    assert!(spotify.calls().is_empty());
+    assert!(fx.store.list_approvals(&ApprovalFilter::default()).await.expect("list").is_empty());
+}
+
+/// Under the balanced preset `Media` needs consent: a `low_risk` call without it is queued (the
+/// consent can come with the approval), and runs at once with a covering grant.
+#[tokio::test]
+async fn low_risk_remote_tools_queue_without_consent_and_run_with_it() {
+    let (fx, spotify) = spotify_fixture(PrivacyPolicy::default()).await;
+    let pause = || from_user(call("spotify", "light_on", json!({})), DomainTag::Media);
+    let outcome = fx.invoke(pause()).await.expect("invoke");
+    assert!(matches!(outcome, McpInvokeOutcome::ApprovalRequired { .. }), "{outcome:?}");
+    assert!(spotify.calls().is_empty());
+
+    let now = Utc::now();
+    let grant = CloudConsentGrant::new(
+        [DomainTag::Media],
+        now - TimeDelta::seconds(5),
+        now + TimeDelta::minutes(5),
+    );
+    let gate = GateContext {
+        policy: &fx.policy,
+        consent: Some(&grant),
+        is_unattended: false,
+    };
+    let outcome = fx.host.invoke(pause(), gate).await.expect("invoke");
+    assert!(matches!(outcome, McpInvokeOutcome::Completed { .. }), "{outcome:?}");
+    assert_eq!(spotify.calls().len(), 1);
+}
+
+/// Regression for #26a R1 SF1: a remote tool call inherits the target server's configured domain
+/// (`DomainTag::Media`) even when the chat turn itself was classified as `Public`.
+#[tokio::test]
+async fn low_risk_remote_tools_inherit_server_domain_even_from_public_turn() {
+    let public_pause = || from_user(call("spotify", "light_on", json!({})), DomainTag::Public);
+
+    // BalancedAsk: Media is AskBeforeCloud -> must queue, never auto-run.
+    let (fx, spotify) = spotify_fixture(PrivacyPolicy::default()).await;
+    let outcome = fx.invoke(public_pause()).await.expect("invoke");
+    assert!(
+        matches!(outcome, McpInvokeOutcome::ApprovalRequired { .. }),
+        "expected ApprovalRequired under BalancedAsk, got {outcome:?}"
+    );
+    assert!(spotify.calls().is_empty());
+
+    // StrictLocal: Media is LocalOnly -> must be refused outright, never queued or sent.
+    let (fx, spotify) =
+        spotify_fixture(PrivacyPolicy::from_preset(core_types::PrivacyPreset::StrictLocal)).await;
+    let err = fx.invoke(public_pause()).await.expect_err("must block under strict_local");
+    assert!(
+        matches!(
+            &err,
+            McpError::CloudGate(CloudGateError::BlockedLocalOnly { domains })
+                if domains.contains(&DomainTag::Media)
+        ),
+        "expected BlockedLocalOnly(Media), got {err:?}"
+    );
+    assert!(spotify.calls().is_empty());
+    assert!(
+        fx.store
+            .list_approvals(&ApprovalFilter::default())
+            .await
+            .expect("list")
+            .is_empty()
+    );
+
+    // OpenDefault: Media is CloudAllowed -> runs directly.
+    let (fx, spotify) = spotify_fixture(open_policy()).await;
+    let outcome = fx.invoke(public_pause()).await.expect("invoke");
+    assert!(matches!(outcome, McpInvokeOutcome::Completed { .. }), "{outcome:?}");
+    assert_eq!(spotify.calls().len(), 1);
+}
+
+/// Regression for #26a R1 SF2: `EffectClass::LowRisk` is reserved for remote/cloud-backed
+/// servers; local servers must use `EffectClass::LowRiskLocal`.
+#[tokio::test]
+async fn local_server_refuses_low_risk_effect_class() {
+    let fx = fixture().await;
+    let cfg = McpServerConfig::new("local-media", DomainTag::Media)
+        .with_effect("pause", EffectClass::LowRisk);
+    let err = fx
+        .host
+        .register_local(cfg, Arc::new(LocalMock(Arc::new(Mock::default()), "local-a")))
+        .expect_err("local server must reject EffectClass::LowRisk");
+    assert!(matches!(err, McpError::InvalidConfig(_)), "{err:?}");
+}
