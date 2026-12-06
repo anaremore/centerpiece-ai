@@ -16,7 +16,7 @@ import {
   Smartphone,
   Sun,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { api, type SetupStatus } from "./api";
 import { passkeysAvailable } from "./apiHardening";
 import { BrandContext, useDaemonBrand } from "./brand";
@@ -101,12 +101,12 @@ function useView() {
     addEventListener("popstate", onPop);
     return () => removeEventListener("popstate", onPop);
   }, []);
-  const open = (next: ViewId, tab?: SettingsTab) => {
+  const open = useCallback((next: ViewId, tab?: SettingsTab) => {
     const url = next === "settings" && tab ? settingsUrl(tab) : `/${next}`;
     const here = currentRoute();
     if (here.view !== next || (tab !== undefined && here.tab !== tab)) history.pushState(null, "", url);
     setRoute(next === "settings" ? { view: next, tab } : { view: next });
-  };
+  }, []);
   /** Switches the Settings tab in place: the tab is part of the address, not of the history. */
   const selectTab = (tab: SettingsTab) => {
     history.replaceState(history.state, "", settingsUrl(tab));
@@ -261,7 +261,7 @@ function Shell({ name }: { name: string }) {
       open("settings", (event as CustomEvent<SettingsTab | undefined>).detail);
     window.addEventListener(OPEN_SETTINGS_EVENT, onOpen);
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
-  });
+  }, [open]);
   const setup = useSetup(isRemote);
   const ThemeIcon = themeIcon[theme];
 

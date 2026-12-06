@@ -34,7 +34,7 @@ export function Settings({
   useEffect(() => {
     const url = settingsUrl(active);
     if (`${location.pathname}${location.search}` !== url) history.replaceState(history.state, "", url);
-  }, [active]);
+  }, [active, requested]);
 
   const select = (tab: SettingsTab, focus = false) => {
     onTab(tab);

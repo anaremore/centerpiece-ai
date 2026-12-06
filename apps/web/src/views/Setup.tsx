@@ -224,16 +224,20 @@ function useModelChoices(status: SetupStatus, found: Discovery | undefined) {
     const voice = voiceOf(found);
     if (stt === undefined) {
       setStt(
-        voice?.stt_endpoint ??
-          found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "stt")?.base_url ??
-          "",
+        status.completed && voice
+          ? (voice.stt_endpoint ?? "")
+          : (voice?.stt_endpoint ??
+              found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "stt")?.base_url ??
+              ""),
       );
     }
     if (tts === undefined) {
       setTts(
-        voice?.tts_endpoint ??
-          found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "tts")?.base_url ??
-          "",
+        status.completed && voice
+          ? (voice.tts_endpoint ?? "")
+          : (voice?.tts_endpoint ??
+              found.audio_servers.find((s) => s.openai_compatible && s.role_hint === "tts")?.base_url ??
+              ""),
       );
     }
   }, [found]);
@@ -277,25 +281,32 @@ function ModelsVoiceEditor({ status }: { status: SetupStatus }) {
   const saver = useSerialSave();
 
   const setLocal = (choice: LocalChoice) => {
+    const prev = choices.local;
     choices.setLocal(choice);
     if (managed.local_model) return;
-    saver.save({
-      local_llm_backend: choice.backend,
-      local_llm_base_url: choice.base_url,
-      local_llm_model: choice.model,
-    });
+    saver.save(
+      {
+        local_llm_backend: choice.backend,
+        local_llm_base_url: choice.base_url,
+        local_llm_model: choice.model,
+      },
+      () => choices.setLocal(prev),
+    );
   };
   const setProfiles = (rows: ProfileRow[]) => {
+    const prev = choices.profiles;
     choices.setProfiles(rows);
-    if (!managed.cloud) saver.save({ cloud_cli_profiles: enabledProfiles(rows) });
+    if (!managed.cloud) saver.save({ cloud_cli_profiles: enabledProfiles(rows) }, () => choices.setProfiles(prev));
   };
   const setStt = (url: string) => {
+    const prev = choices.stt;
     choices.setStt(url);
-    if (!managed.audio) saver.save({ audio_stt_base_url: url });
+    if (!managed.audio) saver.save({ audio_stt_base_url: url }, () => choices.setStt(prev));
   };
   const setTts = (url: string) => {
+    const prev = choices.tts;
     choices.setTts(url);
-    if (!managed.audio) saver.save({ audio_tts_base_url: url });
+    if (!managed.audio) saver.save({ audio_tts_base_url: url }, () => choices.setTts(prev));
   };
 
   return (
@@ -323,24 +334,29 @@ function ModelsVoiceEditor({ status }: { status: SetupStatus }) {
 
 /**
  * Saves partial settings one request at a time, in the order they were made, so a quick second
- * change is never lost behind the first and the last one wins.
+ * change is never lost behind the first and the last one wins. A rejected save rolls its field
+ * back and keeps the error visible instead of flashing "Saved".
  */
 function useSerialSave() {
   const queue = useRef<Promise<void>>(Promise.resolve());
   const waiting = useRef(0);
+  const failedInBatch = useRef(false);
   const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
   const [error, setError] = useState<string>();
-  const save = (settings: SetupSettings) => {
+  const save = (settings: SetupSettings, rollback?: () => void) => {
+    if (waiting.current === 0) failedInBatch.current = false;
     waiting.current += 1;
     setState("saving");
-    setError(undefined);
+    if (!failedInBatch.current) setError(undefined);
     queue.current = queue.current.then(async () => {
       try {
         await api.saveSettings(settings);
-        if (waiting.current === 1) setState("saved");
+        if (waiting.current === 1) setState(failedInBatch.current ? "idle" : "saved");
       } catch (cause) {
+        rollback?.();
+        failedInBatch.current = true;
         setError(message(cause));
-        setState("idle");
+        if (waiting.current === 1) setState("idle");
       } finally {
         waiting.current -= 1;
       }
