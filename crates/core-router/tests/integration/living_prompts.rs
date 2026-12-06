@@ -1,5 +1,4 @@
 //! Issue #12d: Living System Prompts through the real router.
-
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

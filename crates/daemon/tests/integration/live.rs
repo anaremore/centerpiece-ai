@@ -2,10 +2,13 @@
 //! it does on its own runs, and ends when the daemon is told to stop.
 
 use std::{
+    collections::hash_map::DefaultHasher,
     env, fs,
+    hash::{Hash, Hasher},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -34,20 +37,49 @@ fn binary() -> PathBuf {
         .join(format!("{DAEMON_NAME}{}", env::consts::EXE_SUFFIX))
 }
 
-/// Compiles the stand-in that the router's own tests use. It only needs `std`.
+/// The stand-in that the router's own tests use. It only needs `std`. Compiled once per source
+/// version into the target directory, instead of once per test and run (Issue #36).
+fn fake_cli_binary() -> &'static Path {
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY.get_or_init(|| {
+        const SOURCE: &str = include_str!("../../../core-router/tests/support/fake_cli.rs");
+        let mut hasher = DefaultHasher::new();
+        SOURCE.hash(&mut hasher);
+        let name = format!(
+            "daemon-fake-cli-{:016x}{}",
+            hasher.finish(),
+            env::consts::EXE_SUFFIX
+        );
+        let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let binary = target_dir.join(&name);
+        if binary.exists() {
+            return binary;
+        }
+
+        // Built elsewhere and then moved, so that another test process never sees half a file.
+        let build_dir = tempfile::TempDir::new_in(target_dir).expect("build dir");
+        let unfinished = build_dir.path().join(&name);
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../core-router/tests/support/fake_cli.rs");
+        let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compiled = Command::new(rustc)
+            .args(["--edition=2021", "--crate-name=fake_cli", "-o"])
+            .arg(&unfinished)
+            .arg(source)
+            .status()
+            .expect("run rustc");
+        assert!(compiled.success());
+        let moved = fs::rename(&unfinished, &binary);
+        assert!(moved.is_ok() || binary.exists(), "{moved:?}");
+        binary
+    })
+}
+
+/// A private copy of the fake CLI under the real `claude` name.
 fn fake_claude(dir: &Path) -> PathBuf {
     fs::create_dir(dir).expect("directory");
     let program = dir.join(format!("claude{}", env::consts::EXE_SUFFIX));
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../core-router/tests/support/fake_cli.rs");
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let compiled = Command::new(rustc)
-        .args(["--edition=2021", "--crate-name=fake_cli", "-o"])
-        .arg(&program)
-        .arg(source)
-        .status()
-        .expect("run rustc");
-    assert!(compiled.success());
+    fs::copy(fake_cli_binary(), &program).expect("copy fake CLI");
     fs::write(dir.join("scenario"), "reply").expect("scenario");
     program
 }

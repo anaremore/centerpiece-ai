@@ -1,5 +1,4 @@
 //! The remote transport against a local mock server.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

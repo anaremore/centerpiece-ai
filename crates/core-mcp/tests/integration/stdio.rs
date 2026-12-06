@@ -1,6 +1,5 @@
 //! The stdio transport against a real child process.
-
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

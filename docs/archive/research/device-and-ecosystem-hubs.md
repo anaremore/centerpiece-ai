@@ -1,10 +1,10 @@
-Below is the read-only research memo formatted to drop directly into `docs/research/device-and-ecosystem-hubs.md` (matching the house conventions in [README.md](../../docs/research/README.md) and [extensibility.md](../../docs/research/extensibility.md)). Zero files in the workspace were created or modified.
+Below is the read-only research memo formatted to drop directly into `docs/research/device-and-ecosystem-hubs.md` (matching the house conventions in [README.md](../../../docs/archive/research/README.md) and [extensibility.md](../../../docs/archive/research/extensibility.md)). Zero files in the workspace were created or modified.
 
 ---
 
 # Architectural & Product Research Memo: Device & Ecosystem Integration Strategy ("Hub-of-Hubs")
 
-> **Scope:** Read-only ecosystem & ingestion architecture synthesis informing [ARCHITECTURE.md](../../docs/ARCHITECTURE.md) (`v0.3` `core-connectors` + `core-mcp`, `v0.4` Mobile Companion) and [DECISIONS.md](../../docs/DECISIONS.md).  
+> **Scope:** Read-only ecosystem & ingestion architecture synthesis informing [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) (`v0.3` `core-connectors` + `core-mcp`, `v0.4` Mobile Companion) and [DECISIONS.md](../../../docs/DECISIONS.md).  
 > **Core Thesis:** **Integrate With Aggregators and Open Protocols, Never Per-Vendor Silos.**  
 > Six universal "Super-Hubs" cover **>90% of daily-life devices and personal data** across phones, wearables, smart homes, EVs, PCs, comms, and finance with **<3,500 LoC of deterministic Rust** in `core-connectors`. Everything proprietary, reverse-engineered, or low-frequency belongs behind Home Assistant, OS health buses, scoped webhooks/App Intents, Wasm file parsers, or Approval-Gated MCP (`<= 4` tools/turn).
 
@@ -12,11 +12,11 @@ Below is the read-only research memo formatted to drop directly into `docs/resea
 
 ## 0. Epistemic Grounding (Measured vs. Read)
 
-Per [AGENTS.md](../../AGENTS.md#L15-L23) §2.3:
+Per [AGENTS.md](../../../AGENTS.md#L15-L23) §2.3:
 - **Measured locally:** Verified workspace at `HEAD = b1dda3f90741696b90665e9bbc3ed09cf2b11688` (`git status --short` reported only untracked `?? docs/mockups/`). Zero files were created or modified during this pass.
 - **Read in repository:**
-  - Architecture & contracts: [ARCHITECTURE.md](../../docs/ARCHITECTURE.md#L1-L175), [DECISIONS.md](../../docs/DECISIONS.md#L1-L49), [extensibility.md](../../docs/research/extensibility.md#L1-L172), [queue.md](../../factory/queue.md#L1-L66), [brand.toml](../../brand.toml#L1-L12).
-  - Live `v0.1` Rust implementations: [privacy.rs](../../crates/core-types/src/privacy.rs#L10-L601) (`DomainTag`, `DomainPolicy`, `TrustTaint`, `TaintedContext<T>`, `CloudCleared<T>`), [models.rs](../../crates/core-types/src/models.rs#L177-L512) (`HealthMetric`, `LedgerTransaction`, `RawCapture`, `TaskItem`, `MemoryEntry`), [schema.rs](../../crates/core-store/src/schema.rs#L5-L222), [traits.rs](../../crates/core-store/src/traits.rs#L15-L241), [auth.rs](../../crates/core-api/src/auth.rs#L24-L155), and [lib.rs](../../crates/core-api/src/lib.rs#L38-L148).
+  - Architecture & contracts: [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#L1-L175), [DECISIONS.md](../../../docs/DECISIONS.md#L1-L49), [extensibility.md](../../../docs/archive/research/extensibility.md#L1-L172), [queue.md](../../../factory/queue.md#L1-L66), [brand.toml](../../../brand.toml#L1-L12).
+  - Live `v0.1` Rust implementations: [privacy.rs](../../../crates/core-types/src/privacy.rs#L10-L601) (`DomainTag`, `DomainPolicy`, `TrustTaint`, `TaintedContext<T>`, `CloudCleared<T>`), [models.rs](../../../crates/core-types/src/models.rs#L177-L512) (`HealthMetric`, `LedgerTransaction`, `RawCapture`, `TaskItem`, `MemoryEntry`), [schema.rs](../../../crates/core-store/src/schema.rs#L5-L222), [traits.rs](../../../crates/core-store/src/traits.rs#L15-L241), [auth.rs](../../../crates/core-api/src/auth.rs#L24-L155), and [lib.rs](../../../crates/core-api/src/lib.rs#L38-L148).
 - **Verified against 2025–2026 external ecosystem state:** Apple HealthKit & Android Health Connect sync schemas; Oura API v2 PAT deprecation; Garmin Connect Personal API launch; WHOOP HRV export restrictions; Eight Sleep cloud lock-in; Dexcom/Libre/Nightscout lag & sharing; Home Assistant WebSocket API, Voice PE, and Tesla Fleet API vs. local ESPHome BLE control; Microsoft Outlook/M365 Basic Auth/App Password removal; Proton Mail Bridge & Proton Calendar `.ics` sharing; Stalwart Rust crates (`jmap-client`, `async-imap`, `calcard`); SimpleFIN Bridge vs. GoCardless signup closure vs. Enable Banking PSD2; `Health Auto Export`, `@capgo/capacitor-health`, and `open-wearables`.
 - **Not tested:** No live OAuth handshakes, hardware BLE pairings, or third-party REST endpoints were called from this machine.
 
@@ -78,10 +78,10 @@ Several popular ecosystems deliberately withhold metrics or block standard hubs.
 ## 2. Concrete Ingestion Contract for `core-connectors` (`v0.3`) & `core-api`
 
 Inspecting the live `v0.1` codebase reveals **four critical structural constraints** that `v0.3` must address cleanly:
-1. **Loopback-only daemon & single master token ([auth.rs:24-155](../../crates/core-api/src/auth.rs#L24-L155), [ARCHITECTURE.md:65-70](../../docs/ARCHITECTURE.md#L65-L70)):** `AccessPolicy` currently validates a single admin `bootstrap.token` that grants full access to `/privacy/policy`, `/chat`, and `/devices/revoke-all`. Handing `bootstrap.token` to *Health Auto Export*, *Apple Shortcuts*, or *Tasker* would violate least privilege.
-2. **`256 KiB` global request body cap ([lib.rs:39](../../crates/core-api/src/lib.rs#L39)):** Multi-day *Health Auto Export* JSON batches and bank CSVs routinely run `512 KiB – 5 MiB` and will fail with `413 Payload Too Large` unless `/api/v1/ingest/*` uses a dedicated route body cap.
-3. **Random UUIDs without upstream idempotency ([schema.rs:130-166](../../crates/core-store/src/schema.rs#L130-L166)):** `health_metrics` and `ledger_transactions` currently key only on `id TEXT PRIMARY KEY` (`Uuid::new_v4()`). Without a deterministic `(connector_id, external_id)` unique key, retrying a webhook or overlapping a 7-day SimpleFIN sync window will insert duplicate rows.
-4. **Missing `connector_cursors`, `ingest_sources`, and `calendar_events` tables ([schema.rs:5-210](../../crates/core-store/src/schema.rs#L5-L210)):** Referenced conceptually in [ARCHITECTURE.md:152](../../docs/ARCHITECTURE.md#L152) (`sync_cursors`), these belong in `MIGRATION_V2` before `core-connectors` lands.
+1. **Loopback-only daemon & single master token ([auth.rs:24-155](../../../crates/core-api/src/auth.rs#L24-L155), [ARCHITECTURE.md:65-70](../../../docs/ARCHITECTURE.md#L65-L70)):** `AccessPolicy` currently validates a single admin `bootstrap.token` that grants full access to `/privacy/policy`, `/chat`, and `/devices/revoke-all`. Handing `bootstrap.token` to *Health Auto Export*, *Apple Shortcuts*, or *Tasker* would violate least privilege.
+2. **`256 KiB` global request body cap ([lib.rs:39](../../../crates/core-api/src/lib.rs#L39)):** Multi-day *Health Auto Export* JSON batches and bank CSVs routinely run `512 KiB – 5 MiB` and will fail with `413 Payload Too Large` unless `/api/v1/ingest/*` uses a dedicated route body cap.
+3. **Random UUIDs without upstream idempotency ([schema.rs:130-166](../../../crates/core-store/src/schema.rs#L130-L166)):** `health_metrics` and `ledger_transactions` currently key only on `id TEXT PRIMARY KEY` (`Uuid::new_v4()`). Without a deterministic `(connector_id, external_id)` unique key, retrying a webhook or overlapping a 7-day SimpleFIN sync window will insert duplicate rows.
+4. **Missing `connector_cursors`, `ingest_sources`, and `calendar_events` tables ([schema.rs:5-210](../../../crates/core-store/src/schema.rs#L5-L210)):** Referenced conceptually in [ARCHITECTURE.md:152](../../../docs/ARCHITECTURE.md#L152) (`sync_cursors`), these belong in `MIGRATION_V2` before `core-connectors` lands.
 
 ### 2.1 The 4 Minimal Rust Ingest Primitives (`crates/core-connectors`)
 
@@ -108,7 +108,7 @@ pub enum IngestPayload {
 }
 ```
 - **Idempotency by construction:** `IngestSink` computes `id = Uuid::new_v5(&INGEST_NS, format!("{connector_id}\0{kind}\0{external_id}").as_bytes())` (plus a `dedup_hash` column in `MIGRATION_V2`) and executes `INSERT ... ON CONFLICT(id) DO UPDATE` inside **one SQLite transaction** alongside `connector_cursors`. Crash mid-sync or webhook retry = **zero duplicate rows**.
-- **Automatic `.as_background()` tagging:** `IngestSink` calls `.as_background()` on every `TaintedContext` ([privacy.rs:399](../../crates/core-types/src/privacy.rs#L399)), guaranteeing background sync and consolidation can **never** pass `try_into_cloud_payload()` while `background_allow_cloud == false`.
+- **Automatic `.as_background()` tagging:** `IngestSink` calls `.as_background()` on every `TaintedContext` ([privacy.rs:399](../../../crates/core-types/src/privacy.rs#L399)), guaranteeing background sync and consolidation can **never** pass `try_into_cloud_payload()` while `background_allow_cloud == false`.
 
 #### Primitive 2: `CursorPullConnector` Trait (Scheduled Incremental Pull)
 Used by **SimpleFIN**, **JMAP/IMAP**, **CalDAV/ICS**, and optional **Nightscout**:
@@ -131,34 +131,34 @@ Used by **Home Assistant WebSocket**, **Local Obsidian/Markdown `notify` Watcher
 - Includes a **RAM-only Edge Coalescer** (configurable per-key debounce, e.g., `500ms` for filesystem saves, `30s` / deadband for chatty smart-home power sensors) so noisy hardware never bloats SQLite WAL or `raw_captures`.
 
 #### Primitive 4: Write-Only Scoped `/api/v1/ingest/:source_slug` + Built-In Presets (`core-api`)
-Mounted as a sibling route to `/v1` in [crates/core-api/src/lib.rs](../../crates/core-api/src/lib.rs#L110-L120) with four Tier A guardrails:
+Mounted as a sibling route to `/v1` in [crates/core-api/src/lib.rs](../../../crates/core-api/src/lib.rs#L110-L120) with four Tier A guardrails:
 1. **Write-only per-source tokens (`<slug>_ing_<32B_b64url>`, sourced from `core_types::APP_SLUG`):** Stored as SHA-256 digests in `ingest_sources`, verified in constant time (`subtle::ConstantTimeEq`). Can **only** append to that single `source_slug` — zero read, chat, policy, or device-revocation privileges.
 2. **Server-pinned `(DomainTag, TrustTaint)`:** Set when the user creates the webhook in the UI and stored on `ingest_sources`. Caller-supplied `domain` or `trust` fields in JSON payloads are ignored so an external script can never self-upgrade to `TrustedUser` or `Public`.
 3. **Scoped body limit (`8 MiB` + `Content-Encoding: gzip` decompression cap):** Applied solely to `/api/v1/ingest/:source_slug` while keeping `/api/v1/*` at `256 KiB`.
 4. **Zero-VPS reachability across `v0.3` and `v0.4`:**
    - **`v0.3` (Local / LAN / Tailscale):** Co-hosted processes hit `127.0.0.1`; phone webhooks (*Health Auto Export*, *Shortcuts*, *Tasker*) use `tailscale serve` -> `127.0.0.1` (allowing a user-configured Tailscale MagicDNS `Host` header strictly on `/api/v1/ingest/*`).
    - **`v0.4` (Zero-Tailscale Mobile Companion):** The Capacitor app registers native **iOS App Intents (Apple Shortcuts actions)** + **Android Intents / Share Sheet**, accepting payloads locally on the phone and shipping them over the existing **PQ E2EE `relayd` WebSocket** — works on cellular anywhere with zero open ports.
-5. **4 Built-in Normalizer Presets (`preset_kind`):** `health_auto_export_v2`, `activitywatch_v1`, `bank_csv_ofx_v1`, and `generic_capture_v1` (with Layer 3A `.wasm` / Layer 4 `MappingSpec` hook per [extensibility.md](../../docs/research/extensibility.md#L64-L67)).
+5. **4 Built-in Normalizer Presets (`preset_kind`):** `health_auto_export_v2`, `activitywatch_v1`, `bank_csv_ofx_v1`, and `generic_capture_v1` (with Layer 3A `.wasm` / Layer 4 `MappingSpec` hook per [extensibility.md](../../../docs/archive/research/extensibility.md#L64-L67)).
 
 ---
 
 ### 2.2 Exact `DomainTag` × `DomainPolicy` × `TrustTaint` Hub Mapping
 
-All defaults preserve `PrivacyPolicy::default()` ([privacy.rs:114-140](../../crates/core-types/src/privacy.rs#L114-L140)) without silent cloud leaks or prompt-injection escalation:
+All defaults preserve `PrivacyPolicy::default()` ([privacy.rs:114-140](../../../crates/core-types/src/privacy.rs#L114-L140)) without silent cloud leaks or prompt-injection escalation:
 
 | Hub / Data Stream | Kernel-Assigned `DomainTag` | Default `DomainPolicy` | Kernel-Assigned `TrustTaint` | Critical Security / Privacy Nuance |
 |---|---|---|---|---|
 | **HealthKit / Health Connect / `Health Auto Export` / CGMs** | `DomainTag::Health` | **`LocalOnly`** | `TrustedUser` *(numeric)*<br>`UntrustedExternal` *(free-text notes)* | Numeric vitals (`f64` + unit enum) are safe; third-party app workout notes carry `UntrustedExternal`. |
-| **SimpleFIN / Actual Budget / CSV & OFX Statements** | `DomainTag::Finance` | **`LocalOnly`** | **`UntrustedExternal`** | **Crucial Tier A rule:** Merchant strings and Venmo/Zelle/wire memos are **attacker-controlled external text** (a $0.01 transfer memo can carry prompt injection). `LedgerTransaction.trust` ([models.rs:390](../../crates/core-types/src/models.rs#L390)) MUST be `UntrustedExternal`. |
-| **JMAP / IMAP Email** *(Gmail, Outlook, iCloud, Fastmail)* | `DomainTag::Email` | `AskBeforeCloud` | **`UntrustedExternal`** | Strip HTML/scripts/remote `<img>` beacons at ingest. Note `CloudConsentGrant` defaults `allow_untrusted_context = false` ([privacy.rs:254](../../crates/core-types/src/privacy.rs#L254)), forcing explicit untrusted-context consent before cloud LLM routing. |
+| **SimpleFIN / Actual Budget / CSV & OFX Statements** | `DomainTag::Finance` | **`LocalOnly`** | **`UntrustedExternal`** | **Crucial Tier A rule:** Merchant strings and Venmo/Zelle/wire memos are **attacker-controlled external text** (a $0.01 transfer memo can carry prompt injection). `LedgerTransaction.trust` ([models.rs:390](../../../crates/core-types/src/models.rs#L390)) MUST be `UntrustedExternal`. |
+| **JMAP / IMAP Email** *(Gmail, Outlook, iCloud, Fastmail)* | `DomainTag::Email` | `AskBeforeCloud` | **`UntrustedExternal`** | Strip HTML/scripts/remote `<img>` beacons at ingest. Note `CloudConsentGrant` defaults `allow_untrusted_context = false` ([privacy.rs:254](../../../crates/core-types/src/privacy.rs#L254)), forcing explicit untrusted-context consent before cloud LLM routing. |
 | **Proton Mail Bridge & Proton `.ics` Calendar** | `Email` / `Calendar` | **`LocalOnly`** *(setup preset)* | **`UntrustedExternal`** | Auto-toggle `Email`/`Calendar` policy to `LocalOnly` (or `force_local_only = true` on Proton records) so decrypted Proton E2EE data never leaves the box unless explicitly reconfigured. |
 | **CalDAV & `.ics` Calendars** | `DomainTag::Calendar` | `AskBeforeCloud` | `TrustedUser` *(solo self-events)*<br>**`UntrustedExternal`** *(external invites / `.ics`)* | Unsolicited calendar invites are a classic prompt-injection vector; any `VEVENT` with external `ORGANIZER`/`ATTENDEE` or from a URL feed gets `UntrustedExternal`. |
 | **Home Assistant** *(Lights, Climate, Locks, EVs)* | `DomainTag::SmartHome` | `AskBeforeCloud` | `TrustedUser` *(state enums)* | **Meta-Hub Domain Promotion Rule:** HA entities matching `person.*`, `device_tracker.*`, or occupancy -> promote to **`Activity` (`LocalOnly`)**; `sensor.*glucose*`/`weight`/`heart_rate` -> **`Health` (`LocalOnly`)**; Frigate/camera descriptions -> **`Vision` (`LocalOnly` + `UntrustedExternal`)**. Never flatten all of HA into `SmartHome`! |
 | **Local Obsidian / Markdown Vault** | `DomainTag::Notes` *(or `Tasks`)* | `AskBeforeCloud` | `TrustedUser` *(authored)*<br>**`UntrustedExternal`** *(web clippings)* | Notes inside `Clippings/` or bearing external `source: http...` YAML frontmatter are automatically tainted `UntrustedExternal`. |
 | **PC Window Timeline & Browser Tab Context** | `DomainTag::Activity` | **`LocalOnly`** | **`UntrustedExternal`** | Window titles and web DOM contain arbitrary `<title>`/page text; hard password-manager / private-browsing blocklist drops sensitive titles before SQLite. |
 | **PC Screen OCR (`v0.2+`)** | `DomainTag::Vision` | **`LocalOnly`** + `force_local` | **`UntrustedExternal`** | TOCTOU before/after window blocklist + `WDA_EXCLUDEFROMCAPTURE` / `kCGWindowSharingNone` + OTP/PAN regex scrubber prior to `raw_captures`. |
-| **Android Notification Ingest (`v0.4`)** | `DomainTag::Activity` *(or app-mapped `Finance`/`Email`)* | **`LocalOnly`** + `force_local` | **`UntrustedExternal`** | Drop `Notification.VISIBILITY_SECRET` and 2FA/OTP codes **on the phone** before E2EE transmission ([ARCHITECTURE.md:164](../../docs/ARCHITECTURE.md#L164)). |
-| **Generic `/api/v1/ingest/:slug` Webhooks** | Pinned per token | Inherits domain (`LocalOnly` default if unset) | **`UntrustedExternal`** *(hard-locked)* | Automations triggered by `UntrustedExternal` webhooks can **never** auto-execute external MCP mutations ([extensibility.md:106](../../docs/research/extensibility.md#L106)). |
+| **Android Notification Ingest (`v0.4`)** | `DomainTag::Activity` *(or app-mapped `Finance`/`Email`)* | **`LocalOnly`** + `force_local` | **`UntrustedExternal`** | Drop `Notification.VISIBILITY_SECRET` and 2FA/OTP codes **on the phone** before E2EE transmission ([ARCHITECTURE.md:164](../../../docs/ARCHITECTURE.md#L164)). |
+| **Generic `/api/v1/ingest/:slug` Webhooks** | Pinned per token | Inherits domain (`LocalOnly` default if unset) | **`UntrustedExternal`** *(hard-locked)* | Automations triggered by `UntrustedExternal` webhooks can **never** auto-execute external MCP mutations ([extensibility.md:106](../../../docs/archive/research/extensibility.md#L106)). |
 
 ---
 
@@ -175,7 +175,7 @@ Ranked by **Leverage Score = $\frac{\text{User Coverage (1–5)} \times \text{Da
 | **5** | **JMAP (`jmap-client`) + IMAP (`async-imap` w/ App Passwords, PKCE `XOAUTH2` & Proton Bridge)** | **`v0.3` (Build #5)** | 5.0 | 5.0 | 2.0 | **12.5** | **Build Fifth.** Covers Gmail, Outlook/M365, iCloud, Fastmail, Proton Bridge, and Stalwart for receipts, travel, bills, and action items. |
 | **6** | **Capacitor Mobile Companion Sensors** (`@capgo/capacitor-health` HealthKit/Health Connect, Share Sheet, App Intents, Geofence, Android Notifications) | **`v0.4` Core** | 5.0 | 5.0 | 2.0 | **12.5** | **Primary `v0.4` Pillar.** Eliminates third-party helper apps on iOS/Android and tunnels mobile health, notifications, and Shortcuts natively over PQ E2EE. |
 | **7** | **Home Assistant Outbound WS Stream + `ha-mcp`** (`ws://.../api/websocket` + entity domain promotion) | **`v0.3` / `v0.4` Fast-Follow** | 4.0 | 4.5 | 1.5 | **12.0** | **High-Leverage Bridge.** One WebSocket subscriber + MCP gate unlocks 2,800+ smart-home devices, HA Voice PE pucks, Frigate events, EVs, and CGMs. |
-| **8** | **PC Companion (`desktop-agent`) + Chord Browser Extension** (Window spans, quick-capture, RAM OCR) | **`v0.2` / `v0.3`** | 4.5 | 4.5 | 2.0 | **10.1** | Already scoped in `v0.2` ([ARCHITECTURE.md:163](../../docs/ARCHITECTURE.md#L163)); feeds `Activity` & `Vision` (`LocalOnly` + `UntrustedExternal`). |
+| **8** | **PC Companion (`desktop-agent`) + Chord Browser Extension** (Window spans, quick-capture, RAM OCR) | **`v0.2` / `v0.3`** | 4.5 | 4.5 | 2.0 | **10.1** | Already scoped in `v0.2` ([ARCHITECTURE.md:163](../../../docs/ARCHITECTURE.md#L163)); feeds `Activity` & `Vision` (`LocalOnly` + `UntrustedExternal`). |
 | **9** | **Gated MCP Host (`core-mcp` via `rmcp`)** (`actual-budget-mcp`, Notion, Slack, GitHub, Linear, `open-wearables`) | **`v0.3` Core** | 4.5 | 4.0 | 2.0 | **9.0** | Unlocks the entire SaaS & self-hosted long tail on-demand (`<= 4` tools/turn + 1-tap `pending_approvals`) without background sync bloat. |
 | **10** | **Telegram Bot / Local `signal-cli` Sidecar Bridge** | **`v0.4+` Opt-In** | 3.0 | 3.5 | 2.0 | **5.3** | Cleanest ToS-safe bidirectional messaging backchannel for users who want chat outside the PWA. |
 | — | **Direct Per-Vendor Smart Home / EV Clients** *(Tesla Fleet API, Rivian, Hue, Nest, Ecobee, Ring, RTSP video)* | **Never Native** | 2.5 | 3.0 | 5.0 | **1.5** | **Leave to Home Assistant + Frigate.** Tesla Fleet domain-key hosting, EV wake limits, and camera codecs are massive maintenance traps. |

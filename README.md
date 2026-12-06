@@ -91,7 +91,7 @@ Captured directly against a live `centerpieced serve --local-relay` instance:
 ## Documentation
 - [Architecture Blueprint](docs/ARCHITECTURE.md)
 - [Architecture Decision Records (ADRs)](docs/DECISIONS.md)
-- [Research Memos Index](docs/research/README.md) — [Extensibility](docs/research/extensibility.md) · [Local Inference & Post-Training](docs/research/local-inference-and-post-training.md) · [UI/UX & Performance](docs/research/ui-ux-and-performance.md) · [Device & Ecosystem Hubs](docs/research/device-and-ecosystem-hubs.md)
+- [Archived Research Memos](docs/archive/README.md) (shipped; read-only history)
 - [Software Factory Contract](AGENTS.md)
 - [Active Issue Queue](factory/queue.md)
 - [Review Log & Scoreboard](factory/reviews.md)

@@ -1,6 +1,6 @@
 //! The relay's own rules: routing, size and rate limits, eviction, and serving nothing else.
 
-mod support;
+use crate::support;
 
 use std::time::{Duration, Instant};
 

@@ -56,3 +56,79 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test (default features)
         run: cargo test --workspace --locked
+
+  web:
+    name: Web app (typecheck + tests + build with gzip budget)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install
+        working-directory: apps/web
+        run: npm ci
+      - name: Typecheck
+        working-directory: apps/web
+        run: npx tsc --noEmit
+      - name: Test
+        working-directory: apps/web
+        run: npm test
+      # Fails the job when the core JS+CSS bundle exceeds the 120 KiB gzip budget (vite.config.ts).
+      - name: Build
+        working-directory: apps/web
+        run: npm run build
+
+  mobile:
+    name: Mobile bridge + mobile shell (typecheck + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/mobile-bridge/package-lock.json
+            apps/mobile/package-lock.json
+      - name: Install mobile-bridge
+        working-directory: packages/mobile-bridge
+        run: npm ci
+      - name: Test mobile-bridge
+        working-directory: packages/mobile-bridge
+        run: npm test
+      - name: Install mobile
+        working-directory: apps/mobile
+        run: npm ci
+      - name: Test mobile
+        working-directory: apps/mobile
+        run: npm test
+
+  desktop-agent-windows:
+    # Windows only: the Tauri shell needs WebKitGTK system libraries on Linux.
+    name: Desktop agent (Windows MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Build web app (bundled into the desktop shell)
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-agent -> target
+      - name: Clippy
+        run: cargo clippy --manifest-path apps/desktop-agent/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --manifest-path apps/desktop-agent/Cargo.toml --locked
