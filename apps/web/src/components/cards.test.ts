@@ -6,14 +6,20 @@ import {
   amountClass,
   amountTone,
   cardsFromEvent,
+  displayedTile,
   drawableCards,
+  dueAtFromInput,
+  dueDateInput,
   emptyNotice,
   eventWhen,
   itemCount,
   knownKind,
   lightsSummary,
   metricProgress,
+  nextTaskStatus,
   nowPlaying,
+  optimisticToggle,
+  roomTarget,
   roomTiles,
   shellBorder,
   shortDate,
@@ -176,9 +182,9 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
     assert.equal(itemCount(home.card), 3);
     assert.equal(emptyNotice(home, false), null);
     assert.deepEqual(roomTiles(body), [
-      { name: "Office", on: true, status: "2 of 3 on · 30%", level: 0.3 },
-      { name: "Bedroom", on: false, status: "Off", level: null },
-      { name: "<img src=x>", on: true, status: "On · 100%", level: 1 },
+      { name: "Office", target: "Office", on: true, status: "2 of 3 on · 30%", level: 0.3 },
+      { name: "Bedroom", target: "Bedroom", on: false, status: "Off", level: null },
+      { name: "<img src=x>", target: "<img src=x>", on: true, status: "On · 100%", level: 1 },
     ]);
     assert.equal(lightsSummary(body), "3 of 5 lights on");
     assert.equal(lightsSummary({ ...body, total_on: 0 }), "All 5 lights off");
@@ -198,7 +204,7 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
 
     const tsx = source("./cards.tsx");
     assert.match(tsx, /case "smart_home":\s*return <SmartHomeBody/u);
-    assert.match(tsx, /tile\.level !== null && <WarmBar/u, "the warm bar shows only when on");
+    assert.match(tsx, /shown\.level !== null && <WarmBar/u, "the warm bar shows only when on");
   });
 
   it("renders the media Now Playing card from clamped wire numbers, without images (Issue #26b)", () => {
@@ -287,5 +293,116 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
     assert.equal(knownKind({ card: { kind: "tasks", items: [] } }), null);
     assert.equal(knownKind({ sync: { state: "local_only_store" }, card: { kind: "tasks" } }), null);
     assert.equal(itemCount(valid.card), 2);
+  });
+});
+
+describe("interactive task and smart home cards (Issue #29b)", () => {
+  it("applies a 1-tap change at once and keeps it when the daemon agrees", async () => {
+    const seen: boolean[] = [];
+    let committedWhileShown = false;
+    const held = await optimisticToggle(false, true, (v) => seen.push(v), async () => {
+      committedWhileShown = seen.at(-1) === true;
+      return true;
+    });
+    assert.equal(held, true);
+    assert.ok(committedWhileShown, "the new state shows before the request finishes");
+    assert.deepEqual(seen, [true]);
+  });
+
+  it("rolls a 1-tap change back on an error or a refused answer", async () => {
+    const seen: string[] = [];
+    const failed = await optimisticToggle("open", "done", (v) => seen.push(v), async () => {
+      throw new Error("offline");
+    });
+    assert.equal(failed, false);
+    assert.deepEqual(seen, ["done", "open"]);
+    const refused: boolean[] = [];
+    assert.equal(await optimisticToggle(true, false, (v) => refused.push(v), async () => false), false);
+    assert.deepEqual(refused, [false, true]);
+  });
+
+  it("ticks open tasks done and reopens done ones", () => {
+    assert.equal(nextTaskStatus("open"), "done");
+    assert.equal(nextTaskStatus("in_progress"), "done");
+    assert.equal(nextTaskStatus("done"), "open");
+  });
+
+  it("targets a room by its grouped-light id, falling back to its name", () => {
+    const id = "88888888-8888-4888-8888-888888888888";
+    assert.equal(roomTarget({ name: "Living room", grouped_light_id: id }), id);
+    assert.equal(roomTarget({ name: "Living room" }), "Living room");
+    assert.equal(roomTarget({ name: "Den", grouped_light_id: "../../config" }), "Den");
+    assert.equal(roomTarget({ name: "Den", grouped_light_id: "x".repeat(65) }), "Den");
+    const tiles = roomTiles({
+      kind: "smart_home",
+      rooms: [
+        { name: "Office", on: true, lights_on: 1, lights_total: 2, brightness_pct: 30, grouped_light_id: id },
+        { name: "Bedroom", on: false, lights_on: 0, lights_total: 1 },
+      ],
+      total_on: 1,
+      total_lights: 3,
+    });
+    assert.deepEqual(
+      tiles.map((t) => [t.target, t.on]),
+      [
+        [id, true],
+        ["Bedroom", false],
+      ],
+    );
+    // While a tap is pending the tile shows the flipped state, without a stale brightness bar.
+    const [office, bedroom] = tiles;
+    assert.ok(office && bedroom);
+    assert.deepEqual(displayedTile(office, false), { ...office, on: false, status: "Off", level: null });
+    assert.equal(displayedTile(office, true), office);
+    assert.deepEqual(displayedTile(bedroom, true), { ...bedroom, on: true, status: "On", level: null });
+  });
+
+  it("round-trips a due date through the date picker as the end of that local day", () => {
+    const iso = dueAtFromInput("2026-12-24");
+    assert.ok(iso);
+    const at = new Date(iso);
+    assert.deepEqual([at.getFullYear(), at.getMonth(), at.getDate(), at.getHours()], [2026, 11, 24, 23]);
+    assert.equal(dueDateInput(iso), "2026-12-24");
+    assert.equal(dueAtFromInput(""), null);
+    assert.equal(dueAtFromInput("2026-02-30"), null);
+    assert.equal(dueAtFromInput("24/12/2026"), null);
+    assert.equal(dueDateInput(null), "");
+    assert.equal(dueDateInput("not a date"), "");
+  });
+
+  it("wires the tiles and checkboxes to the daemon, accessibly and as plain text", () => {
+    const tsx = source("./cards.tsx");
+    const tasks = tsx.slice(tsx.indexOf("function TaskCheckRow"), tsx.indexOf("function MetricTile"));
+    assert.match(tasks, /api\.updateTask\(id, \{ status: nextTaskStatus\(status\) \}\)/u);
+    assert.match(tasks, /role="checkbox"/u);
+    assert.match(tasks, /aria-checked=\{done\}/u);
+    assert.match(tasks, /aria-label=\{/u);
+    assert.match(tasks, /min-h-9/u);
+    assert.match(tasks, /optimisticToggle\(/u);
+    const home = tsx.slice(tsx.indexOf("function SmartHomeBody"), tsx.indexOf("function WarmBar"));
+    assert.match(home, /api\.toggleHueRoom\(tile\.target, !on\)/u);
+    assert.match(home, /aria-pressed=\{shown\.on\}/u);
+    assert.match(home, /disabled=\{busy\}/u);
+    assert.match(home, /min-h-9/u);
+    assert.match(home, /optimisticToggle\(/u);
+    for (const part of [tasks, home]) {
+      assert.doesNotMatch(part, /dangerouslySetInnerHTML|<img|<a |href=|https?:/u);
+      assert.doesNotMatch(part, /Centerpiece/u);
+    }
+  });
+
+  it("edits due dates in Tasks & Memory and keeps Chat out of the core bundle", () => {
+    const view = source("../views/TasksMemory.tsx");
+    assert.match(view, /api\.createTask\(\{ title, domain, due_at: dueAtFromInput\(due\) \}\)/u);
+    assert.match(view, /api\.updateTask\(task\.id, \{ due_at: next \}\)/u);
+    assert.match(view, /type="date"/u);
+    assert.doesNotMatch(view, /dangerouslySetInnerHTML/u);
+    const app = source("../App.tsx");
+    assert.match(app, /const Chat = lazy\(\(\) => import\("\.\/views\/Chat"\)/u);
+    assert.doesNotMatch(app, /import \{ Chat \} from "\.\/views\/Chat"/u);
+    assert.match(app, /<Suspense fallback=\{<ViewLoading \/>\}>\s*<Chat /u);
+    const api = source("../api.ts");
+    assert.match(api, /json<Task>\("PATCH", `\/tasks\/\$\{encodeURIComponent\(id\)\}`, patch\)/u);
+    assert.match(api, /"POST", "\/hue\/room"/u);
   });
 });

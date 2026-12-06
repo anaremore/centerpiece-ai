@@ -226,6 +226,49 @@ pub async fn set_task_status(
     Ok(Json(task))
 }
 
+/// `PATCH /tasks/:id` (Issue #29b): any of the status and the due date. `due_at: null` clears the
+/// due date; leaving it out keeps it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskPatch {
+    status: Option<TaskStatus>,
+    #[serde(default, deserialize_with = "present")]
+    due_at: Option<Option<DateTime<Utc>>>,
+}
+
+/// A field that is present, even as `null`, is `Some`; an absent one stays `None` (by `default`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+pub async fn update_task(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<TaskPatch>,
+) -> Result<impl IntoResponse, ApiError> {
+    if body.status.is_none() && body.due_at.is_none() {
+        return Err(ApiError::invalid("nothing to change: send status or due_at"));
+    }
+    let mut task = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("task"))?;
+    if let Some(status) = body.status {
+        task.status = status;
+    }
+    if let Some(due_at) = body.due_at {
+        task.due_at = due_at;
+    }
+    task.updated_at = Utc::now();
+    state.store.upsert_task(&task).await?;
+    Ok(Json(task))
+}
+
 /// A memory without its embedding, which is large and of no use to a client.
 #[derive(Serialize)]
 pub struct MemoryView {

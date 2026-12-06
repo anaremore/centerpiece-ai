@@ -1,6 +1,7 @@
 import { type FormEvent, useState } from "react";
 import { api, type Domain, DOMAINS, type Task, type TaskStatus } from "../api";
 import { type Column, DataTable, FilterBar, Section, Timeline } from "../components";
+import { dueAtFromInput, dueDateInput } from "../components/cardModel";
 import {
   Button,
   DomainBadge,
@@ -29,6 +30,8 @@ function Tasks() {
   const [status, setStatus] = useState<TaskStatus | "">("");
   const [title, setTitle] = useState("");
   const [domain, setDomain] = useState<Domain>("tasks");
+  // `YYYY-MM-DD` from the date picker, or "" for no due date (Issue #29b).
+  const [due, setDue] = useState("");
   const tasks = useResource(
     () => api.tasks({ status: status || undefined, limit: 500 }),
     status,
@@ -42,8 +45,9 @@ function Tasks() {
   function add(event: FormEvent) {
     event.preventDefault();
     void action.run(async () => {
-      await api.createTask({ title, domain });
+      await api.createTask({ title, domain, due_at: dueAtFromInput(due) });
       setTitle("");
+      setDue("");
       await tasks.reload();
     });
   }
@@ -53,11 +57,45 @@ function Tasks() {
       rows?.map((row) => (row.id === id ? { ...row, status: next } : row));
   }
 
+  function setDueOf(id: string, dueAt: string | null) {
+    return (rows: Task[] | undefined) =>
+      rows?.map((row) => (row.id === id ? { ...row, due_at: dueAt } : row));
+  }
+
+  function lock(id: string) {
+    setPendingTaskIds((ids) => new Set(ids).add(id));
+    setRowError(undefined);
+  }
+
+  function unlock(id: string) {
+    setPendingTaskIds((ids) => {
+      const rest = new Set(ids);
+      rest.delete(id);
+      return rest;
+    });
+  }
+
+  /** Sets or clears a task's due date in place, taken back if the daemon refuses. */
+  function changeDue(task: Task, value: string) {
+    if (pendingTaskIds.has(task.id)) return;
+    const next = dueAtFromInput(value);
+    if (value && next === null) return;
+    if (dueDateInput(next) === dueDateInput(task.due_at)) return;
+    lock(task.id);
+    optimistic(
+      tasks.mutate,
+      setDueOf(task.id, next),
+      setDueOf(task.id, task.due_at ?? null),
+      () => api.updateTask(task.id, { due_at: next }),
+    )
+      .catch((cause) => setRowError(message(cause)))
+      .finally(() => unlock(task.id));
+  }
+
   function toggle(task: Task) {
     if (pendingTaskIds.has(task.id)) return;
     const next: TaskStatus = task.status === "done" ? "open" : "done";
-    setPendingTaskIds((ids) => new Set(ids).add(task.id));
-    setRowError(undefined);
+    lock(task.id);
     optimistic(
       tasks.mutate,
       setStatusOf(task.id, next),
@@ -65,13 +103,7 @@ function Tasks() {
       () => api.setTaskStatus(task.id, next),
     )
       .catch((cause) => setRowError(message(cause)))
-      .finally(() =>
-        setPendingTaskIds((ids) => {
-          const rest = new Set(ids);
-          rest.delete(task.id);
-          return rest;
-        }),
-      );
+      .finally(() => unlock(task.id));
   }
 
   const columns: Column<Task>[] = [
@@ -101,6 +133,11 @@ function Tasks() {
           {task.title}
         </span>
       ),
+    },
+    {
+      id: "due",
+      header: "Due",
+      cell: (task) => <DueEditor task={task} busy={pendingTaskIds.has(task.id)} onChange={changeDue} />,
     },
     { id: "domain", header: "Domain", cell: (task) => <DomainBadge domain={task.domain} /> },
     {
@@ -136,6 +173,14 @@ function Tasks() {
           value={title}
           onChange={(event) => setTitle(event.target.value)}
         />
+        <Input
+          type="date"
+          aria-label="Due date of the new task (optional)"
+          title="Due date (optional)"
+          className="w-40"
+          value={due}
+          onChange={(event) => setDue(event.target.value)}
+        />
         <DomainSelect label="Domain of the new task" value={domain} onChange={setDomain} />
         <Button type="submit" look="primary" disabled={!title.trim() || action.busy}>
           Add task
@@ -150,6 +195,51 @@ function Tasks() {
         empty={status ? "No tasks with this status." : "No tasks yet. Add the first one above."}
       />
     </Section>
+  );
+}
+
+/**
+ * A task's due date, edited in place (Issue #29b): a date picker that saves on change, tinted when
+ * an open task is past due, and a clear button while one is set.
+ */
+function DueEditor({
+  task,
+  busy,
+  onChange,
+}: {
+  task: Task;
+  busy: boolean;
+  onChange: (task: Task, value: string) => void;
+}) {
+  const value = dueDateInput(task.due_at);
+  const open = task.status === "open" || task.status === "in_progress";
+  const overdue = open && !!task.due_at && Date.parse(task.due_at) < Date.now();
+  return (
+    <span className="inline-flex items-center gap-1">
+      <input
+        type="date"
+        aria-label={`Due date: ${task.title}`}
+        value={value}
+        disabled={busy}
+        aria-busy={busy || undefined}
+        onChange={(event) => onChange(task, event.target.value)}
+        className={`min-h-9 rounded-md border bg-transparent px-1.5 text-xs tabular-nums disabled:opacity-60 ${
+          overdue ? "border-ask/40 text-ask" : value ? "border-line text-text" : "border-line text-muted"
+        }`}
+      />
+      {value && (
+        <button
+          type="button"
+          aria-label={`Clear the due date of ${task.title}`}
+          title="Clear due date"
+          disabled={busy}
+          onClick={() => onChange(task, "")}
+          className="grid size-7 place-items-center rounded-md text-muted hover:bg-raised hover:text-text disabled:opacity-60"
+        >
+          ×
+        </button>
+      )}
+    </span>
   );
 }
 
