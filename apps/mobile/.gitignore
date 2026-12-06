@@ -1,4 +1,4 @@
 node_modules
 brand.generated.json
-android
-ios
+/android
+/ios
