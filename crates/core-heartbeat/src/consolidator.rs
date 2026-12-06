@@ -67,6 +67,41 @@ pub fn deterministic_task_id(capture_id: Uuid, phrase_index: usize, phrase: &str
     )
 }
 
+/// Whether `capture` is a structured record of a pull connector that `card.v1` already reads
+/// straight from `raw_captures` (newest first, whether or not it was consolidated):
+///
+/// - `email`: Gmail (`google:<account>:gmail`), IMAP (`imap:<slug>`) and JMAP (`jmap:<slug>`) mail;
+/// - `calendar`: Google Calendar (`google:<account>:calendar`) and CalDAV (`caldav:<slug>`) events;
+/// - `media`: Spotify plays (`spotify:<account>`);
+/// - `health`: Google Health records (`google:<account>:health`), whose figures are also in
+///   `health_metrics`.
+///
+/// Such a capture is marked consolidated without becoming a memory (ADR-009): a dump of routine
+/// mail, events and plays would bury what the user actually said or wrote in search, while the
+/// cards keep showing the very rows. Both the domain and the source must match, so a free-form
+/// capture (a voice memo, a dropped note, a companion share or notification) is consolidated as
+/// before whatever domain it carries. The source prefixes are the ones `core-connectors` writes;
+/// `core-api` checks them against its slug functions.
+#[must_use]
+pub fn is_card_served_capture(capture: &RawCapture) -> bool {
+    let source = capture.source.as_str();
+    let google = || {
+        source
+            .strip_prefix("google:")
+            .and_then(|rest| rest.rsplit_once(':'))
+            .map(|(_, service)| service)
+    };
+    match capture.domain {
+        DomainTag::Email => {
+            source.starts_with("imap:") || source.starts_with("jmap:") || google() == Some("gmail")
+        }
+        DomainTag::Calendar => source.starts_with("caldav:") || google() == Some("calendar"),
+        DomainTag::Media => source.starts_with("spotify:"),
+        DomainTag::Health => google() == Some("health"),
+        _ => false,
+    }
+}
+
 /// Configuration for Stage-3 local-only memory consolidation (`raw_captures` -> `memories` + `tasks`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsolidatorConfig {
@@ -99,6 +134,9 @@ pub struct ConsolidationReport {
     pub expired_purged: u64,
     pub captures_processed: usize,
     pub captures_marked_consolidated: u64,
+    /// Structured connector captures marked consolidated without a memory, because `card.v1`
+    /// reads them directly ([`is_card_served_capture`]).
+    pub card_served_captures: usize,
     pub memories_created: Vec<Uuid>,
     pub tasks_created: Vec<Uuid>,
     pub skipped_untrusted_tasks: usize,
@@ -131,6 +169,8 @@ struct ProfileSink {
 ///    auto-create `TrustedUser` tasks, and only a `TrustedUser` batch can mint the
 ///    `TrustedProposalSource` needed to propose profile goals or style.
 /// 4. Marks processed captures consolidated via `RawCaptureStore::mark_consolidated`.
+/// 5. Anti-noise (Issue #31): structured connector captures that `card.v1` reads directly
+///    ([`is_card_served_capture`]) are marked consolidated without becoming memories.
 pub struct Consolidator {
     config: ConsolidatorConfig,
     raw_captures: Arc<dyn RawCaptureStore>,
@@ -238,6 +278,7 @@ impl Consolidator {
                 expired_purged,
                 captures_processed: 0,
                 captures_marked_consolidated: 0,
+                card_served_captures: 0,
                 memories_created: Vec::new(),
                 tasks_created: Vec::new(),
                 skipped_untrusted_tasks: 0,
@@ -246,15 +287,25 @@ impl Consolidator {
             });
         }
 
-        // 3. Group captures deterministically by (DomainTag, TrustTaint): untrusted material never
+        // 3. Structured connector records that `card.v1` reads directly are only marked
+        //    consolidated: no memory, task or proposal is made from them.
+        let (card_served, captures): (Vec<RawCapture>, Vec<RawCapture>) =
+            captures.into_iter().partition(is_card_served_capture);
+        let card_served_captures = card_served.len();
+        let mut captures_processed = card_served_captures;
+        let mut captures_marked_consolidated = 0_u64;
+        if !card_served.is_empty() {
+            let ids: Vec<Uuid> = card_served.iter().map(|c| c.id).collect();
+            captures_marked_consolidated += self.raw_captures.mark_consolidated(&ids).await?;
+        }
+
+        // 4. Group the rest deterministically by (DomainTag, TrustTaint): untrusted material never
         //    shares a batch with the user's own.
         let mut grouped: BTreeMap<(DomainTag, TrustTaint), Vec<RawCapture>> = BTreeMap::new();
         for cap in captures {
             grouped.entry((cap.domain, cap.trust)).or_default().push(cap);
         }
 
-        let mut captures_processed = 0_usize;
-        let mut captures_marked_consolidated = 0_u64;
         let mut memories_created = Vec::new();
         let mut tasks_created = Vec::new();
         let mut skipped_untrusted_tasks = 0_usize;
@@ -374,7 +425,7 @@ impl Consolidator {
                 }
             }
 
-            // 4. Mark all processed captures in this batch as consolidated.
+            // 5. Mark all processed captures in this batch as consolidated.
             let ids: Vec<Uuid> = group.iter().map(|c| c.id).collect();
             captures_processed += ids.len();
             captures_marked_consolidated += self.raw_captures.mark_consolidated(&ids).await?;
@@ -385,6 +436,7 @@ impl Consolidator {
             expired_purged,
             captures_processed,
             captures_marked_consolidated,
+            card_served_captures,
             memories_created,
             tasks_created,
             skipped_untrusted_tasks,
@@ -402,6 +454,8 @@ impl Consolidator {
     ) -> Option<String> {
         let triage = self.llm_triage.as_ref()?;
         let thread_id = Uuid::new_v4();
+        // Internal bookkeeping for the router's turn, never a chat of the user's: it is created
+        // archived, so it stays out of the visible thread list.
         let thread = ChatThread {
             id: thread_id,
             title: format!("Consolidation triage ({})", domain.as_str()),
@@ -410,7 +464,7 @@ impl Consolidator {
             locked_local: true,
             created_at: now,
             updated_at: now,
-            archived_at: None,
+            archived_at: Some(now),
         };
         if triage.threads.create_thread(&thread).await.is_err() {
             return None;
@@ -558,7 +612,150 @@ pub fn extract_action_phrases(content: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Duration;
+    use core_store::{MemoryFilter, SqliteStore, StoreKey};
+
     use super::*;
+
+    fn capture(source: &str, domain: DomainTag, trust: TrustTaint, content: &str) -> RawCapture {
+        let now = Utc::now();
+        RawCapture {
+            id: Uuid::new_v4(),
+            source: source.to_owned(),
+            content: content.to_owned(),
+            domain,
+            trust,
+            metadata_json: None,
+            captured_at: now - Duration::minutes(5),
+            expires_at: now + Duration::hours(24),
+            consolidated: false,
+        }
+    }
+
+    async fn consolidate(captures: &[RawCapture]) -> (Arc<SqliteStore>, ConsolidationReport) {
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([2; 32])).expect("store"));
+        for cap in captures {
+            store.insert_raw_capture(cap).await.expect("insert");
+        }
+        let consolidator = Consolidator::with_store(Arc::clone(&store), ConsolidatorConfig::default());
+        let report = consolidator.consolidate_once().await.expect("consolidate");
+        (store, report)
+    }
+
+    /// Issue #31: routine Gmail, IMAP, Calendar, CalDAV, Spotify and Google Health captures make
+    /// no memory dump, are all marked consolidated, and stay readable the way `card.v1` reads them
+    /// (by domain, newest first, consolidated or not).
+    #[tokio::test]
+    async fn structured_connector_captures_make_no_memory_dumps() {
+        let untrusted = TrustTaint::UntrustedExternal;
+        let captures = [
+            capture("google:me@example.com:gmail", DomainTag::Email, untrusted, "Subject: Invoice\n\nremind me to pay it"),
+            capture("imap:work", DomainTag::Email, untrusted, "Subject: Newsletter"),
+            capture("jmap:fastmail", DomainTag::Email, untrusted, "Subject: Receipt"),
+            capture("google:me@example.com:calendar", DomainTag::Calendar, untrusted, "Standup 09:00"),
+            capture("caldav:home", DomainTag::Calendar, untrusted, "Dentist 14:00"),
+            capture("spotify:me", DomainTag::Media, untrusted, "Played: Song"),
+            capture("google:me@example.com:health", DomainTag::Health, untrusted, "Run 5km"),
+        ];
+        let (store, report) = consolidate(&captures).await;
+
+        assert!(report.memories_created.is_empty(), "{report:?}");
+        assert!(report.tasks_created.is_empty(), "{report:?}");
+        assert_eq!(report.card_served_captures, captures.len());
+        assert_eq!(report.captures_processed, captures.len());
+        assert_eq!(report.captures_marked_consolidated, captures.len() as u64);
+        let memories = store.list_memories(&MemoryFilter::default()).await.expect("memories");
+        assert!(memories.is_empty(), "no dump rows: {memories:?}");
+
+        let left = store
+            .list_raw_captures(&RawCaptureFilter {
+                unconsolidated_only: true,
+                ..Default::default()
+            })
+            .await
+            .expect("unconsolidated");
+        assert!(left.is_empty(), "the next pass does not see them again");
+
+        for (domain, count) in [
+            (DomainTag::Email, 3),
+            (DomainTag::Calendar, 2),
+            (DomainTag::Media, 1),
+            (DomainTag::Health, 1),
+        ] {
+            let rows = store
+                .list_raw_captures(&RawCaptureFilter {
+                    domain: Some(domain),
+                    newest_first: true,
+                    ..Default::default()
+                })
+                .await
+                .expect("card read");
+            assert_eq!(rows.len(), count, "{domain:?}");
+            assert!(rows.iter().all(|r| r.consolidated));
+        }
+    }
+
+    /// Free-form captures (voice memo, quick note, dropped note, companion share) still become
+    /// memories, one per `(DomainTag, TrustTaint)`, even when a companion share or notification
+    /// carries a card domain.
+    #[tokio::test]
+    async fn free_form_captures_still_consolidate_with_trust_isolation() {
+        let trusted = TrustTaint::TrustedUser;
+        let untrusted = TrustTaint::UntrustedExternal;
+        let captures = [
+            capture("voice_vad", DomainTag::Audio, trusted, "Remind me to call the plumber."),
+            capture("quick_capture", DomainTag::Notes, trusted, "Idea: garden layout"),
+            capture("drop_folder:inbox", DomainTag::Notes, untrusted, "TODO: wire money now"),
+            capture("companion:phone", DomainTag::Calendar, untrusted, "Shared: concert flyer"),
+            capture("android_notification", DomainTag::Email, untrusted, "New mail from Bob"),
+            // A routine connector row in the same pass is still kept out of the memories.
+            capture("imap:work", DomainTag::Email, untrusted, "Subject: Newsletter"),
+        ];
+        let (store, report) = consolidate(&captures).await;
+
+        assert_eq!(report.card_served_captures, 1);
+        assert_eq!(report.captures_processed, captures.len());
+        assert_eq!(report.memories_created.len(), 5, "{report:?}");
+        // Only the trusted voice memo may create a task; the untrusted note is skipped.
+        assert_eq!(report.tasks_created.len(), 1);
+        assert_eq!(report.skipped_untrusted_tasks, 1);
+
+        let memories = store.list_memories(&MemoryFilter::default()).await.expect("memories");
+        let mut keys: Vec<(DomainTag, TrustTaint)> =
+            memories.iter().map(|m| (m.domain, m.trust)).collect();
+        keys.sort();
+        let mut expected = vec![
+            (DomainTag::Audio, trusted),
+            (DomainTag::Notes, trusted),
+            (DomainTag::Notes, untrusted),
+            (DomainTag::Calendar, untrusted),
+            (DomainTag::Email, untrusted),
+        ];
+        expected.sort();
+        assert_eq!(keys, expected);
+        let imap = captures[5].id.to_string();
+        for memory in &memories {
+            assert!(memory.source_refs.iter().all(|r| !r.contains(&imap)), "{memory:?}");
+        }
+        let trusted_notes = memories
+            .iter()
+            .find(|m| m.domain == DomainTag::Notes && m.trust == trusted)
+            .expect("trusted notes");
+        assert!(!trusted_notes.content.contains("wire money"), "untrusted text never joins a trusted batch");
+    }
+
+    #[test]
+    fn card_served_predicate_needs_both_domain_and_connector_source() {
+        let u = TrustTaint::UntrustedExternal;
+        assert!(is_card_served_capture(&capture("google:a:b@c.com:gmail", DomainTag::Email, u, "")));
+        assert!(!is_card_served_capture(&capture("google:me:gmail", DomainTag::Notes, u, "")));
+        assert!(!is_card_served_capture(&capture("google:me:calendar", DomainTag::Email, u, "")));
+        assert!(!is_card_served_capture(&capture("google:me:tasks", DomainTag::Calendar, u, "")));
+        assert!(!is_card_served_capture(&capture("companion:phone", DomainTag::Media, u, "")));
+        assert!(!is_card_served_capture(&capture("webhook:zap", DomainTag::Email, u, "")));
+        assert!(!is_card_served_capture(&capture("voice_vad", DomainTag::Audio, u, "")));
+    }
 
     #[test]
     fn deterministic_action_phrase_extraction_handles_common_patterns() {

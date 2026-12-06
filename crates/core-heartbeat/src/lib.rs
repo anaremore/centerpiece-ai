@@ -20,8 +20,8 @@ pub mod scheduler;
 
 pub use cloud_alert::{CloudExhaustionAlert, CLOUD_EXHAUSTED_BODY, CLOUD_EXHAUSTED_TITLE};
 pub use consolidator::{
-    deterministic_memory_id, deterministic_task_id, extract_action_phrases, ConsolidationReport,
-    Consolidator, ConsolidatorConfig,
+    deterministic_memory_id, deterministic_task_id, extract_action_phrases,
+    is_card_served_capture, ConsolidationReport, Consolidator, ConsolidatorConfig,
 };
 pub use engine::{HeartbeatEngine, HeartbeatTickReport};
 pub use error::{HeartbeatError, HeartbeatResult};
