@@ -113,6 +113,10 @@ pub struct Discovery {
     /// What the voice fingerprinting found, for the route to adopt.
     #[serde(skip)]
     pub detected_voice: DetectedVoice,
+    /// The managed local voice (Issue #35a): installed, enabled, and the exact bytes an install
+    /// would download. Reported by the route only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_voice: Option<crate::voice_install::ManagedVoiceStatus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -185,6 +189,7 @@ pub async fn discovery(State(state): State<AppState>) -> Json<Discovery> {
     let mut found = discover(&state.setup.targets).await;
     // A server started after the daemon is taken into use here, unless something else is set.
     found.voice = crate::setup::adopt_detected_voice(&state, &found.detected_voice).status();
+    found.managed_voice = Some(crate::voice_install::managed_status(&state));
     Json(found)
 }
 
@@ -268,6 +273,7 @@ pub async fn discover(targets: &DiscoveryTargets) -> Discovery {
         recommendation,
         voice: ActiveVoice::detected(&detected_voice).status(),
         detected_voice,
+        managed_voice: None,
     }
 }
 
@@ -421,6 +427,8 @@ pub enum VoiceSource {
     Settings,
     /// Found running on this machine, nothing else being set.
     AutoDetected,
+    /// The managed local voice sidecar the daemon runs (Issue #35a).
+    Managed,
     #[default]
     None,
 }

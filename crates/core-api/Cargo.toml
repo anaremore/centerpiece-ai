@@ -19,6 +19,8 @@ core-mcp = { path = "../core-mcp" }
 core-router = { path = "../core-router" }
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
+# The managed local voice (Issue #35a): its file layout. The sidecar itself runs in its own process.
+core-voice = { path = "../core-voice" }
 futures-util = { workspace = true, features = ["sink"] }
 # Same version as axum 0.7 uses; for the request body that is wiped when dropped unread.
 http-body = "1"
@@ -46,6 +48,8 @@ webpki-roots = "1"
 # Passkeys for the local web app (Issue #10b). Pure Rust (RustCrypto backend), no OpenSSL.
 webauthn-rs = { version = "0.6.2", default-features = false }
 zeroize.workspace = true
+# Extracts the one ONNX Runtime library from its pinned archive (Issue #35a). Pure Rust, no C.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 # The local TLS stand-in bridge for the Hue route tests (Issue #25a).

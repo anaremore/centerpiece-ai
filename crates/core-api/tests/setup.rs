@@ -300,6 +300,7 @@ impl Daemon {
                 slug: "from-config".to_owned(),
             }],
             connector_tester: Arc::clone(&tester) as _,
+            ..SetupOptions::default()
         });
         if let Some(url) = &voice.running_stt {
             state = state.with_audio(memo_service(url, &store).expect("audio"));

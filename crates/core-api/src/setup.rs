@@ -14,7 +14,7 @@
 use std::{
     collections::BTreeSet,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{atomic::AtomicBool, Arc, Mutex as StdMutex},
     time::Duration,
 };
 
@@ -39,8 +39,11 @@ use crate::{
     discovery::{ActiveVoice, DetectedVoice, DiscoveryTargets, VoiceEndpoint, VoiceSource},
     error::{ApiError, ApiJson},
     records::{audit_event, save_policy},
+    managed_voice::ManagedVoiceControl,
     simplefin_claim::{HttpsSimplefinClaimer, SimplefinClaimer},
-    to_completion, AppState,
+    to_completion,
+    voice_install::{ArtifactSource, HttpsArtifactSource, VoiceInstaller, VoicePins},
+    AppState,
 };
 
 /// Vault key of the settings the web app saved.
@@ -104,6 +107,10 @@ pub struct VaultSettings {
     pub privacy_preset: Option<PrivacyPreset>,
     pub audio_stt_base_url: Option<String>,
     pub audio_tts_base_url: Option<String>,
+    /// The managed local voice (Issue #35a). `None`: on whenever it is installed; `Some(false)`:
+    /// turned off, so the sidecar is never started.
+    #[serde(default)]
+    pub voice_managed_enabled: Option<bool>,
 }
 
 impl VaultSettings {
@@ -203,6 +210,17 @@ pub struct SetupOptions {
     pub config_connectors: Vec<ConfiguredConnector>,
     /// Tries a mailbox or calendar before it is saved (Issue #13a).
     pub connector_tester: Arc<dyn ConnectorTester>,
+    /// `<data_dir>/voice`, where the managed local voice is installed (Issue #35a). `None`: the
+    /// managed voice is unavailable.
+    pub voice_dir: Option<PathBuf>,
+    /// The daemon's sidecar supervisor. `None`: installs work, nothing is started.
+    pub voice_sidecar: Option<Arc<dyn ManagedVoiceControl>>,
+    /// Where the installer downloads from: the pinned HTTPS hosts unless a test says otherwise.
+    pub voice_source: Arc<dyn ArtifactSource>,
+    /// The compiled-in pins for this platform, unless a test says otherwise.
+    pub voice_pins: Option<VoicePins>,
+    /// `voice_managed_enabled != Some(false)` in the saved settings.
+    pub voice_managed_enabled: bool,
 }
 
 impl Default for SetupOptions {
@@ -217,6 +235,11 @@ impl Default for SetupOptions {
             taken_slugs: BTreeSet::new(),
             config_connectors: Vec::new(),
             connector_tester: Arc::new(LiveConnectorTester),
+            voice_dir: None,
+            voice_sidecar: None,
+            voice_source: Arc::new(HttpsArtifactSource),
+            voice_pins: VoicePins::official(),
+            voice_managed_enabled: true,
         }
     }
 }
@@ -232,6 +255,9 @@ pub(crate) struct SetupContext {
     pub config_connectors: Vec<ConfiguredConnector>,
     pub connector_tester: Arc<dyn ConnectorTester>,
     pub(crate) pull: StdMutex<Option<PullStatus>>,
+    pub(crate) voice_install: VoiceInstaller,
+    pub(crate) voice_sidecar: Option<Arc<dyn ManagedVoiceControl>>,
+    pub(crate) voice_enabled: AtomicBool,
 }
 
 impl From<SetupOptions> for SetupContext {
@@ -247,6 +273,13 @@ impl From<SetupOptions> for SetupContext {
             config_connectors: options.config_connectors,
             connector_tester: options.connector_tester,
             pull: StdMutex::new(None),
+            voice_install: VoiceInstaller::new(
+                options.voice_dir.map(core_voice::VoiceLayout::new),
+                options.voice_pins,
+                options.voice_source,
+            ),
+            voice_sidecar: options.voice_sidecar,
+            voice_enabled: AtomicBool::new(options.voice_managed_enabled),
         }
     }
 }
@@ -314,6 +347,8 @@ pub struct SettingsRequest {
     audio_stt_base_url: Option<String>,
     /// An empty string removes the setting.
     audio_tts_base_url: Option<String>,
+    /// Turns the managed local voice on or off (Issue #35a).
+    voice_managed_enabled: Option<bool>,
 }
 
 impl SettingsRequest {
@@ -324,7 +359,9 @@ impl SettingsRequest {
     }
 
     fn touches_audio(&self) -> bool {
-        self.audio_stt_base_url.is_some() || self.audio_tts_base_url.is_some()
+        self.audio_stt_base_url.is_some()
+            || self.audio_tts_base_url.is_some()
+            || self.voice_managed_enabled.is_some()
     }
 
     /// Names of the fields sent, for the audit log. Never their values.
@@ -337,6 +374,7 @@ impl SettingsRequest {
             ("privacy_preset", self.privacy_preset.is_some()),
             ("audio_stt_base_url", self.audio_stt_base_url.is_some()),
             ("audio_tts_base_url", self.audio_tts_base_url.is_some()),
+            ("voice_managed_enabled", self.voice_managed_enabled.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, sent)| sent.then_some(name))
@@ -442,10 +480,13 @@ fn merged(
     if let Some(url) = &request.audio_tts_base_url {
         next.audio_tts_base_url = optional_loopback_url("audio_tts_base_url", url)?;
     }
+    if let Some(on) = request.voice_managed_enabled {
+        next.voice_managed_enabled = Some(on);
+    }
     Ok(next)
 }
 
-fn lock_voice(state: &AppState) -> std::sync::MutexGuard<'_, ActiveVoice> {
+pub(crate) fn lock_voice(state: &AppState) -> std::sync::MutexGuard<'_, ActiveVoice> {
     state
         .setup
         .voice
@@ -672,6 +713,9 @@ async fn save(
                 );
                 state.set_tts_service(tts);
             }
+        }
+        if let Some(on) = request.voice_managed_enabled {
+            crate::managed_voice::set_enabled(&state, on).await;
         }
         if let Some(policy) = prepared.policy {
             state.router.update_policy(policy.clone()).await;

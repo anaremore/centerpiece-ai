@@ -1,0 +1,618 @@
+//! The managed local voice sidecar process (Issue #35a, ADR-024).
+//!
+//! [`VoiceSidecarSupervisor`] runs `<daemon> voice-serve --voice-dir <dir> --bind 127.0.0.1:0
+//! --stop-on-stdin-close` as a child:
+//!
+//! - on Windows in a Job Object that kills it when the daemon goes away, without a console window
+//!   (`CREATE_NO_WINDOW`); on Unix as the leader of its own process group, killed on drop;
+//! - holding its standard input, so that it also stops by itself when the daemon dies;
+//! - ready once it prints `READY http://127.0.0.1:<port>` (a loopback URL, checked) within
+//!   [`READY_TIMEOUT`];
+//! - stopped by closing standard input, then killed if it is not gone after [`GRACEFUL_STOP`];
+//! - restarted after a crash at most three times, after 1 s, 5 s and 15 s, then given up.
+
+use std::{
+    ffi::OsString,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use core_api::{ManagedVoiceControl, VoiceReadyCallback};
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::ChildStdin,
+    sync::{mpsc, oneshot, Mutex},
+};
+use tracing::{info, warn};
+
+/// How long the sidecar may take to load its models and print `READY`.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a stop waits for the sidecar to exit after its standard input closes.
+pub const GRACEFUL_STOP: Duration = Duration::from_millis(1500);
+/// Delays before the restarts after a crash; one restart per entry.
+pub const RESTART_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+const MAX_READY_LINE: usize = 256;
+
+/// The program and arguments of the sidecar. The daemon's own executable in production.
+#[derive(Debug, Clone)]
+pub struct SidecarCommand {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+impl SidecarCommand {
+    /// `<this executable> voice-serve --voice-dir <voice_dir> --bind 127.0.0.1:0 --stop-on-stdin-close`.
+    pub fn voice_serve(voice_dir: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self {
+            program: std::env::current_exe()?,
+            args: vec![
+                "voice-serve".into(),
+                "--voice-dir".into(),
+                voice_dir.as_os_str().to_owned(),
+                "--bind".into(),
+                "127.0.0.1:0".into(),
+                "--stop-on-stdin-close".into(),
+            ],
+        })
+    }
+}
+
+/// One running sidecar.
+struct Spawned {
+    child: Box<dyn ChildWrapper>,
+    stdin: Option<ChildStdin>,
+    url: String,
+}
+
+/// The wrapped command: no console window and a kill-on-close Job Object on Windows, its own
+/// process group on Unix, killed on drop everywhere.
+fn wrapped(command: &SidecarCommand) -> CommandWrap {
+    let mut cmd = tokio::process::Command::new(&command.program);
+    cmd.args(&command.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut wrap = CommandWrap::from(cmd);
+    #[cfg(windows)]
+    {
+        use process_wrap::tokio::{CreationFlags, JobObject, KillOnDrop};
+        wrap.wrap(CreationFlags(
+            windows::Win32::System::Threading::CREATE_NO_WINDOW,
+        ));
+        wrap.wrap(JobObject);
+        wrap.wrap(KillOnDrop);
+    }
+    #[cfg(unix)]
+    {
+        use process_wrap::tokio::{KillOnDrop, ProcessGroup};
+        wrap.wrap(ProcessGroup::leader());
+        wrap.wrap(KillOnDrop);
+    }
+    wrap
+}
+
+/// `READY http://127.0.0.1:<port>` → the base URL, if it is plain `http` on a loopback address
+/// with a port and nothing else.
+pub fn parse_ready_line(line: &str) -> Option<String> {
+    let url = line.trim().strip_prefix(core_voice::READY_PREFIX)?.trim();
+    let parsed = url::Url::parse(url).ok()?;
+    let loopback = match parsed.host()? {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(_) => false,
+    };
+    (parsed.scheme() == "http"
+        && loopback
+        && parsed.port().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && matches!(parsed.path(), "" | "/")
+        && parsed.query().is_none()
+        && parsed.fragment().is_none())
+    .then(|| url.trim_end_matches('/').to_owned())
+}
+
+async fn spawn_once(command: &SidecarCommand, ready_timeout: Duration) -> Result<Spawned, String> {
+    let mut child = wrapped(command)
+        .spawn()
+        .map_err(|err| format!("cannot start the voice sidecar: {err}"))?;
+    let stdin = child.stdin().take();
+    let Some(stdout) = child.stdout().take() else {
+        let _ = Box::into_pin(child.kill()).await;
+        return Err("the voice sidecar has no standard output".to_owned());
+    };
+    let mut lines = BufReader::new(stdout).lines();
+    let ready = tokio::time::timeout(ready_timeout, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.len() <= MAX_READY_LINE {
+                if let Some(url) = parse_ready_line(&line) {
+                    return Some(url);
+                }
+            }
+        }
+        None
+    })
+    .await;
+    match ready {
+        Ok(Some(url)) => {
+            // Keep reading so that the pipe never fills; nothing is printed after `READY`.
+            tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+            Ok(Spawned { child, stdin, url })
+        }
+        Ok(None) => {
+            let status = child.wait().await.ok();
+            Err(format!(
+                "the voice sidecar exited before it was ready ({status:?})"
+            ))
+        }
+        Err(_) => {
+            let _ = Box::into_pin(child.kill()).await;
+            Err("the voice sidecar was not ready in time".to_owned())
+        }
+    }
+}
+
+/// Closes standard input, waits up to `grace`, then kills.
+async fn stop_child(mut spawned: Spawned, grace: Duration) {
+    drop(spawned.stdin.take());
+    let exited = tokio::time::timeout(grace, spawned.child.wait()).await;
+    if exited.is_err() {
+        warn!("the voice sidecar did not stop in time; killing it");
+        let _ = Box::into_pin(spawned.child.kill()).await;
+    }
+}
+
+struct Running {
+    url: String,
+    /// The child's process id, for tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pid: Option<u32>,
+    stop: mpsc::Sender<oneshot::Sender<()>>,
+}
+
+/// Starts, supervises and stops the voice sidecar.
+pub struct VoiceSidecarSupervisor {
+    command: SidecarCommand,
+    ready_timeout: Duration,
+    grace: Duration,
+    backoff: Vec<Duration>,
+    /// Serializes starts and stops.
+    op: Mutex<()>,
+    running: Arc<StdMutex<Option<Running>>>,
+}
+
+impl VoiceSidecarSupervisor {
+    #[must_use]
+    pub fn new(command: SidecarCommand) -> Self {
+        Self {
+            command,
+            ready_timeout: READY_TIMEOUT,
+            grace: GRACEFUL_STOP,
+            backoff: RESTART_BACKOFF.to_vec(),
+            op: Mutex::new(()),
+            running: Arc::default(),
+        }
+    }
+
+    /// Other timings, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_timings(
+        mut self,
+        ready: Duration,
+        grace: Duration,
+        backoff: Vec<Duration>,
+    ) -> Self {
+        self.ready_timeout = ready;
+        self.grace = grace;
+        self.backoff = backoff;
+        self
+    }
+
+    #[cfg(test)]
+    fn running_pid(&self) -> Option<u32> {
+        self.lock().as_ref().and_then(|running| running.pid)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Running>> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// How the monitor (re)starts and stops the child.
+struct Plan {
+    command: SidecarCommand,
+    ready_timeout: Duration,
+    grace: Duration,
+    backoff: Vec<Duration>,
+}
+
+/// Owns the child: restarts it after a crash, stops it on request.
+async fn monitor(
+    first: Spawned,
+    plan: Plan,
+    running: Arc<StdMutex<Option<Running>>>,
+    mut stop_rx: mpsc::Receiver<oneshot::Sender<()>>,
+    on_ready: VoiceReadyCallback,
+) {
+    let Plan {
+        command,
+        ready_timeout,
+        grace,
+        backoff,
+    } = plan;
+    let set_url = |url: Option<(String, Option<u32>)>| {
+        let mut slot = running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (url, slot.as_mut()) {
+            (Some((url, pid)), Some(current)) => {
+                current.url = url;
+                current.pid = pid;
+            }
+            (None, _) => *slot = None,
+            (Some(_), None) => {}
+        }
+    };
+    let mut current = Some(first);
+    let mut restarts = 0_usize;
+    loop {
+        if let Some(mut spawned) = current.take() {
+            tokio::select! {
+                status = spawned.child.wait() => {
+                    warn!(?status, "the voice sidecar exited");
+                }
+                reply = stop_rx.recv() => {
+                    stop_child(spawned, grace).await;
+                    set_url(None);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(());
+                    }
+                    return;
+                }
+            }
+        }
+        // It crashed, or a restart failed.
+        let Some(delay) = backoff.get(restarts).copied() else {
+            warn!("the voice sidecar keeps crashing; giving up until it is started again");
+            set_url(None);
+            on_ready(None);
+            return;
+        };
+        restarts += 1;
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            reply = stop_rx.recv() => {
+                set_url(None);
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                }
+                return;
+            }
+        }
+        match spawn_once(&command, ready_timeout).await {
+            Ok(spawned) => {
+                info!(restart = restarts, "the voice sidecar is running again");
+                set_url(Some((spawned.url.clone(), spawned.child.id())));
+                on_ready(Some(spawned.url.clone()));
+                current = Some(spawned);
+            }
+            Err(err) => warn!(%err, "restarting the voice sidecar failed"),
+        }
+    }
+}
+
+#[async_trait]
+impl ManagedVoiceControl for VoiceSidecarSupervisor {
+    async fn start(&self, on_ready: VoiceReadyCallback) -> Result<String, String> {
+        let _op = self.op.lock().await;
+        if let Some(running) = self.lock().as_ref() {
+            return Ok(running.url.clone());
+        }
+        let spawned = spawn_once(&self.command, self.ready_timeout).await?;
+        let url = spawned.url.clone();
+        let (stop_tx, stop_rx) = mpsc::channel(1);
+        *self.lock() = Some(Running {
+            url: url.clone(),
+            pid: spawned.child.id(),
+            stop: stop_tx,
+        });
+        info!(endpoint = %url, "the managed local voice is running");
+        on_ready(Some(url.clone()));
+        tokio::spawn(monitor(
+            spawned,
+            Plan {
+                command: self.command.clone(),
+                ready_timeout: self.ready_timeout,
+                grace: self.grace,
+                backoff: self.backoff.clone(),
+            },
+            Arc::clone(&self.running),
+            stop_rx,
+            on_ready,
+        ));
+        Ok(url)
+    }
+
+    async fn stop(&self) {
+        let _op = self.op.lock().await;
+        let stop = self.lock().as_ref().map(|running| running.stop.clone());
+        if let Some(stop) = stop {
+            let (done_tx, done_rx) = oneshot::channel();
+            if stop.send(done_tx).await.is_ok() {
+                let _ = done_rx.await;
+            }
+            info!("the managed local voice is stopped");
+        }
+        *self.lock() = None;
+    }
+
+    fn running_url(&self) -> Option<String> {
+        self.lock().as_ref().map(|running| running.url.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A stand-in sidecar: prints `READY <url>`, then waits for its standard input to close
+    /// (`exit_after_ready`: exits at once, like a crash).
+    fn mock(url: &str, exit_after_ready: bool) -> SidecarCommand {
+        if cfg!(windows) {
+            let wait = if exit_after_ready {
+                "exit 3"
+            } else {
+                "$null = [Console]::In.ReadToEnd()"
+            };
+            SidecarCommand {
+                program: "powershell".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    format!(
+                        "[Console]::Out.WriteLine('READY {url}'); [Console]::Out.Flush(); {wait}"
+                    )
+                    .into(),
+                ],
+            }
+        } else {
+            let wait = if exit_after_ready {
+                "exit 3"
+            } else {
+                "cat >/dev/null"
+            };
+            SidecarCommand {
+                program: "sh".into(),
+                args: vec!["-c".into(), format!("echo 'READY {url}'; {wait}").into()],
+            }
+        }
+    }
+
+    /// A stand-in that ignores its standard input closing, like a hung sidecar.
+    fn stubborn(url: &str) -> SidecarCommand {
+        if cfg!(windows) {
+            SidecarCommand {
+                program: "powershell".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    format!("[Console]::Out.WriteLine('READY {url}'); [Console]::Out.Flush(); Start-Sleep -Seconds 120").into(),
+                ],
+            }
+        } else {
+            SidecarCommand {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("echo 'READY {url}'; exec sleep 120").into(),
+                ],
+            }
+        }
+    }
+
+    fn alive(pid: u32) -> bool {
+        if cfg!(windows) {
+            let out = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .output()
+                .expect("tasklist");
+            String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+        } else {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+    }
+
+    async fn gone(pid: u32) -> bool {
+        for _ in 0..100 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    fn counting() -> (VoiceReadyCallback, Arc<StdMutex<Vec<Option<String>>>>) {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        (Arc::new(move |url| log.lock().unwrap().push(url)), seen)
+    }
+
+    #[test]
+    fn only_a_loopback_ready_line_counts() {
+        assert_eq!(
+            parse_ready_line("READY http://127.0.0.1:41234\n").as_deref(),
+            Some("http://127.0.0.1:41234")
+        );
+        assert_eq!(
+            parse_ready_line("READY http://[::1]:8000").as_deref(),
+            Some("http://[::1]:8000")
+        );
+        for bad in [
+            "READY http://192.168.1.4:8000",
+            "READY http://0.0.0.0:8000",
+            "READY https://127.0.0.1:8000",
+            "READY http://localhost:8000",
+            "READY http://127.0.0.1",
+            "READY http://127.0.0.1:8000/v1",
+            "READY http://user@127.0.0.1:8000",
+            "READY http://evil.example:80",
+            "ready http://127.0.0.1:8000",
+            "http://127.0.0.1:8000",
+        ] {
+            assert_eq!(parse_ready_line(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sidecar_reports_ready_and_stops_when_its_stdin_closes() {
+        let supervisor = VoiceSidecarSupervisor::new(mock("http://127.0.0.1:45678", false))
+            .with_timings(Duration::from_secs(30), Duration::from_secs(10), vec![]);
+        let (on_ready, seen) = counting();
+        let url = supervisor
+            .start(Arc::clone(&on_ready))
+            .await
+            .expect("ready");
+        assert_eq!(url, "http://127.0.0.1:45678");
+        assert_eq!(
+            supervisor.running_url().as_deref(),
+            Some("http://127.0.0.1:45678")
+        );
+        // A second start reuses the running one.
+        assert_eq!(supervisor.start(on_ready).await.unwrap(), url);
+        // The grace is 10 s: a stop well within it proves the child exited on its own when its
+        // standard input closed, without being killed.
+        let started = std::time::Instant::now();
+        supervisor.stop().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(supervisor.running_url().is_none());
+        assert_eq!(seen.lock().unwrap().clone(), vec![Some(url)]);
+    }
+
+    #[tokio::test]
+    async fn a_non_loopback_ready_line_or_no_ready_line_is_refused() {
+        let supervisor = VoiceSidecarSupervisor::new(mock("http://10.0.0.3:8000", false))
+            .with_timings(Duration::from_secs(3), Duration::from_millis(200), vec![]);
+        let (on_ready, seen) = counting();
+        assert!(supervisor.start(on_ready).await.is_err());
+        assert!(supervisor.running_url().is_none());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_that_ignores_its_stdin_is_killed_after_the_grace() {
+        let supervisor = VoiceSidecarSupervisor::new(stubborn("http://127.0.0.1:45680"))
+            .with_timings(Duration::from_secs(30), Duration::from_millis(300), vec![]);
+        let (on_ready, _) = counting();
+        supervisor.start(on_ready).await.expect("ready");
+        let pid = supervisor.running_pid().expect("pid");
+        assert!(alive(pid));
+        let started = std::time::Instant::now();
+        supervisor.stop().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(gone(pid).await, "the sidecar {pid} still runs after stop");
+    }
+
+    /// The daemon exiting without a clean stop (a crash, or its runtime torn down) takes the
+    /// sidecar with it: the Job Object / process group is killed when the child handle drops.
+    #[test]
+    fn the_sidecar_dies_with_the_daemon() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let supervisor = VoiceSidecarSupervisor::new(stubborn("http://127.0.0.1:45681"))
+            .with_timings(Duration::from_secs(30), Duration::from_secs(30), vec![]);
+        let (on_ready, _) = counting();
+        runtime.block_on(supervisor.start(on_ready)).expect("ready");
+        let pid = supervisor.running_pid().expect("pid");
+        assert!(alive(pid));
+        // No `stop()`: the monitor task, and with it the child, is dropped with the runtime, the
+        // way `run()` tears the daemon down.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        let check = tokio::runtime::Runtime::new().unwrap();
+        assert!(
+            check.block_on(gone(pid)),
+            "the sidecar {pid} outlived the daemon"
+        );
+    }
+
+    /// `CREATE_NO_WINDOW`: the child has no console window of its own, even when the daemon has
+    /// one (it would inherit it) or has none (Windows would open a new one).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_sidecar_has_no_console_window() {
+        let script = "Add-Type -Namespace W -Name C -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern System.IntPtr GetConsoleWindow();';                       $port = if ([W.C]::GetConsoleWindow() -eq [System.IntPtr]::Zero) { 45682 } else { 45683 };                       [Console]::Out.WriteLine(\"READY http://127.0.0.1:$port\"); [Console]::Out.Flush();                       $null = [Console]::In.ReadToEnd()";
+        let supervisor = VoiceSidecarSupervisor::new(SidecarCommand {
+            program: "powershell".into(),
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script.into(),
+            ],
+        })
+        .with_timings(Duration::from_secs(60), Duration::from_secs(5), vec![]);
+        let (on_ready, _) = counting();
+        let url = supervisor.start(on_ready).await.expect("ready");
+        supervisor.stop().await;
+        assert_eq!(
+            url, "http://127.0.0.1:45682",
+            "the sidecar has a console window"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crashing_sidecar_is_restarted_with_backoff_then_given_up() {
+        let supervisor = VoiceSidecarSupervisor::new(mock("http://127.0.0.1:45679", true))
+            .with_timings(
+                Duration::from_secs(30),
+                Duration::from_millis(200),
+                vec![Duration::from_millis(10); 3],
+            );
+        let readies = Arc::new(AtomicUsize::new(0));
+        let gave_up = Arc::new(AtomicUsize::new(0));
+        let (r, g) = (Arc::clone(&readies), Arc::clone(&gave_up));
+        let on_ready: VoiceReadyCallback = Arc::new(move |url| {
+            if url.is_some() {
+                r.fetch_add(1, Ordering::SeqCst);
+            } else {
+                g.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        supervisor.start(on_ready).await.expect("first start");
+        for _ in 0..600 {
+            if gave_up.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The first start and exactly three restarts, then it gives up.
+        assert_eq!(readies.load(Ordering::SeqCst), 4);
+        assert_eq!(gave_up.load(Ordering::SeqCst), 1);
+        assert!(supervisor.running_url().is_none());
+    }
+}

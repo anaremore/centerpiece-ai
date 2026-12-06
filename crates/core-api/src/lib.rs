@@ -28,6 +28,7 @@ mod hue;
 mod hue_tools;
 mod ingest;
 mod jobs;
+mod managed_voice;
 mod models;
 mod os_tools;
 mod passkey;
@@ -43,6 +44,7 @@ mod spotify_oauth;
 mod spotify_player;
 mod spotify_tools;
 mod tools;
+mod voice_install;
 
 use std::sync::{
     atomic::{AtomicI64, Ordering},
@@ -102,6 +104,15 @@ pub use hue::{start_hue_bridges, HueManager, HueNet};
 pub use spotify_oauth::SpotifyOAuth;
 pub use spotify_player::{start_spotify_accounts, PREFERRED_DEVICE_KEY};
 pub use spotify_tools::SPOTIFY_SERVER_ID;
+pub use managed_voice::{
+    start_managed_voice, stop_managed_voice, ManagedVoiceControl, VoiceReadyCallback,
+};
+pub use voice_install::{
+    check_cdn_url, installed_voice, voice_download_client, ArtifactSource, ArtifactStream,
+    Components as VoiceComponents, HttpsArtifactSource, InstallError, InstalledVoice,
+    ManagedVoiceStatus, PinnedFile, PinnedRuntime, VoicePins, MAX_REDIRECTS,
+    ONNXRUNTIME_VERSION, PINNED_VOICE_CDN_HOSTS, PINNED_VOICE_CDN_SUFFIXES,
+};
 pub use os_tools::{start_personal_tools, PERSONAL_SERVER_ID};
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
@@ -683,6 +694,13 @@ pub fn app(state: AppState) -> Router {
             "/setup/ollama/pull",
             get(setup::pull_status).post(setup::pull),
         )
+        // The managed local voice (Issue #35a): installed, cancelled and reported on this machine
+        // only. Nothing is ever downloaded unless the user asks here.
+        .route(
+            "/setup/voice/install",
+            post(voice_install::install).delete(voice_install::cancel),
+        )
+        .route("/setup/voice/status", get(voice_install::status))
         .route(
             "/connectors/simplefin/claim",
             post(simplefin_claim::claim),
@@ -853,6 +871,10 @@ mod tests {
             (Method::GET, "/api/v1/setup/ollama/pull"),
             (Method::POST, "/api/v1/setup/ollama/pull"),
             (Method::POST, "/api/v1/connectors/simplefin/claim"),
+            // Issue #35a: the managed local voice installer.
+            (Method::POST, "/api/v1/setup/voice/install"),
+            (Method::DELETE, "/api/v1/setup/voice/install"),
+            (Method::GET, "/api/v1/setup/voice/status"),
         ] {
             let request = Request::builder()
                 .method(method.clone())
