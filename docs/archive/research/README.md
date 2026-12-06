@@ -13,4 +13,4 @@ Durable, deep-dive design memos that inform `docs/ARCHITECTURE.md` and `docs/DEC
 
 ## Operating Rule
 - **Before implementing** a feature in a mapped crate/milestone, read the relevant memo so you don't violate a downstream invariant.
-- **When reality changes** (measured benchmark contradicts an assumption, or a decision is superseded), update the memo's status/tables and record the final decision in [docs/DECISIONS.md](../DECISIONS.md).
+- **When reality changes** (measured benchmark contradicts an assumption, or a decision is superseded), update the memo's status/tables and record the final decision in [docs/DECISIONS.md](../../DECISIONS.md).

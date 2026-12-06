@@ -1,8 +1,8 @@
 # Research Memo: Local Inference Optimization & Post-Training Readiness (`v0.1`–`v0.6`)
 
-> **Verification Status (per [AGENTS.md](../../AGENTS.md#L17)):**
+> **Verification Status (per [AGENTS.md](../../../AGENTS.md#L17)):**
 > - **Measured / Executed locally:** Read-only repo state check (`git ls-files; git rev-parse --short HEAD` -> commit `fee0dfd`). Zero local LLM benchmarks or training runs were executed on this machine.
-> - **Read:** [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md), [docs/DECISIONS.md](../../docs/DECISIONS.md), [factory/queue.md](../../factory/queue.md), [factory/reviews.md](../../factory/reviews.md), [Cargo.toml](../../Cargo.toml), [brand.toml](../../brand.toml), [README.md](../../README.md), plus 2025/2026 upstream documentation/benchmarks for `llama.cpp` (`llama-server`), Ollama, `mistral.rs`, `vLLM`, Unsloth GRPO/LoRA, Ghost Core hardware specs, and Qwen 3.5/3.8 & Gemma 4 open weights.
+> - **Read:** [docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md), [docs/DECISIONS.md](../../../docs/DECISIONS.md), [factory/queue.md](../../../factory/queue.md), [factory/reviews.md](../../../factory/reviews.md), [Cargo.toml](../../../Cargo.toml), [brand.toml](../../../brand.toml), [README.md](../../../README.md), plus 2025/2026 upstream documentation/benchmarks for `llama.cpp` (`llama-server`), Ollama, `mistral.rs`, `vLLM`, Unsloth GRPO/LoRA, Ghost Core hardware specs, and Qwen 3.5/3.8 & Gemma 4 open weights.
 > - **Not tested:** Actual TTFT/tok/s numbers, KV-cache hit ratios, and quantization perplexity on target hardware tiers (must be measured once `core-router` lands in Issue #3).
 
 ---
@@ -13,7 +13,7 @@ Ghost’s $3,499 appliance packs an RTX Pro 4000 Blackwell SFF (**24 GB GDDR7 @ 
 1. **VRAM & Bandwidth Physics:** A dense 31B `Q4_K_M` model consumes ~18.5–19.5 GB of weights alone—leaving <4.5 GB for OS overhead + KV cache, capping raw single-stream decode around `432 GB/s / 19 GB ≈ 20–22 tok/s`, and OOMing if audio/embeddings/background agents share the GPU.
 2. **Harness Bloat:** Teaching a local model to navigate general OS GUIs or 40+ tool schemas requires custom SFT + RL just to stop tool-argument hallucinations.
 
-Our locked architecture in [docs/DECISIONS.md](../../docs/DECISIONS.md#L23-L34) **already eliminates 80% of that pressure without training a single weight**: CPU ONNX speech (`0 MB` VRAM), deterministic Rust Tier-1 sync (`0` background LLM tokens), a ~900-token direct router, and `<= 4` gated MCP tools per turn. Our goal in `v0.1`–`v0.3` is to capture the remaining **zero-training systems multipliers** while laying **three cheap architectural hooks** for evals, prefix caching, and future lightweight adapters.
+Our locked architecture in [docs/DECISIONS.md](../../../docs/DECISIONS.md#L23-L34) **already eliminates 80% of that pressure without training a single weight**: CPU ONNX speech (`0 MB` VRAM), deterministic Rust Tier-1 sync (`0` background LLM tokens), a ~900-token direct router, and `<= 4` gated MCP tools per turn. Our goal in `v0.1`–`v0.3` is to capture the remaining **zero-training systems multipliers** while laying **three cheap architectural hooks** for evals, prefix caching, and future lightweight adapters.
 
 ---
 
@@ -22,7 +22,7 @@ Our locked architecture in [docs/DECISIONS.md](../../docs/DECISIONS.md#L23-L34) 
 ### What Is Premature (Skip in `v0.1`–`v0.3`)
 - **Custom SFT / RL Weight Training:** Zero ROI before `<context_data>` framing, `<=4` MCP tool schemas, Stage-3 memory consolidation schemas, and `v0.5` declarative UI specs stabilize. Any checkpoint trained now breaks when prompts evolve or upstream drops new weights in 90 days.
 - **Separate Neural Draft Models (`--model-draft`) by Default:** Loading a 0.6B–1.5B draft GGUF steals **1.0–2.0 GB of scarce VRAM**, requires strict tokenizer/template lockstep, gives negligible gains on MoE models that already decode fast, and suffers from a known `llama-server` edge case where `--slot-save-path` restores target KV (`ctx_tgt`) while dropping draft KV (`ctx_dft`).
-- **`vLLM` as a Default Local Backend:** Pulls in heavy Python/CUDA/PyTorch dependencies (violating [ADR-001](../../docs/DECISIONS.md#L7-L10)), pre-allocates VRAM aggressively, treats GGUF dynamic quants as second-class, and optimizes for `concurrency >= 8` rather than `1 Daemon = 1 Principal`.
+- **`vLLM` as a Default Local Backend:** Pulls in heavy Python/CUDA/PyTorch dependencies (violating [ADR-001](../../../docs/DECISIONS.md#L7-L10)), pre-allocates VRAM aggressively, treats GGUF dynamic quants as second-class, and optimizes for `concurrency >= 8` rather than `1 Daemon = 1 Principal`.
 - **Aggressive 4-Bit Value Cache (`-ctv q4_0`) by Default:** Quantizing the **V-cache** to `q4_0` measurably degrades exact string copying (UUIDs, dollar amounts, JSON tool args) over long contexts. Reserve `-ctv q4_0` strictly as an opt-in overflow valve for 8 GB GPUs.
 
 ### What Pays Off Immediately (`v0.1`–`v0.3`, Zero Training)
@@ -45,7 +45,7 @@ Our locked architecture in [docs/DECISIONS.md](../../docs/DECISIONS.md#L23-L34) 
    - Costs **`0 MB` VRAM** and needs no second model. Because MCP tool calls, `<context_data>` quotes, and `v0.5` UI view specs heavily repeat schema keys and identifiers already in the prompt, context n-gram lookup yields **1.3x–1.7x decode speedups on structured JSON/tool calls** for free.
    - Pair with `response_format: { type: "json_schema", ... }` (`--jinja` enabled) on all consolidation, intent-routing, and declarative view calls for **0% malformed JSON** even on 4B models.
 
-5. **Extend the "Zero GPU Contention" Rule Beyond Audio ([ADR-006](../../docs/DECISIONS.md#L27-L30)):**
+5. **Extend the "Zero GPU Contention" Rule Beyond Audio ([ADR-006](../../../docs/DECISIONS.md#L27-L30)):**
    - Speech is already locked to CPU ONNX (`parakeet-rs` + Silero VAD). **Lock `sqlite-vec` embeddings (`Issue #2`) and Screen OCR (`v0.2`) to CPU ONNX / OS-native NPU as well** (e.g., quantized `bge-small` / `snowflake-arctic-embed-s` via CPU `ort`, ~100 MB RAM, <15ms/chunk; `Windows.Media.Ocr` / Apple `Vision` for OCR).
    - *Trap avoided:* Calling Ollama's `/api/embeddings` alongside `/api/chat` on an 8–24 GB card forces Ollama to swap models in and out of VRAM on every RAG turn (3–10s stall).
 
@@ -71,7 +71,7 @@ Build a lightweight Rust eval runner against loopback `core-router` using versio
 4. **`declarative_view_json` (20 cases, ready for `v0.5`):** Natural-language dashboard requests -> typed view JSON validated against Rust `serde` + read-only SQL/widget safety constraints.
 
 ### Hook B: Reconciling KV-Cache Prefix Reuse with Chord's "Critical Instruction Last" Rule
-`llama-server` and Ollama match KV cache strictly via **Longest Common Prefix (LCP)** from token `0` up to the first changed token. Meanwhile, [ADR-005](../../docs/DECISIONS.md#L23-L25) and [ARCHITECTURE.md](../../docs/ARCHITECTURE.md#L124) require `<context_data>` in a `User` block and the critical anti-injection instruction **last**.
+`llama-server` and Ollama match KV cache strictly via **Longest Common Prefix (LCP)** from token `0` up to the first changed token. Meanwhile, [ADR-005](../../../docs/DECISIONS.md#L23-L25) and [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#L124) require `<context_data>` in a `User` block and the critical anti-injection instruction **last**.
 
 `core-router` (`Issue #3`) reconciles **both** via a **3-Zone Prefix-Stable Sandwich**:
 
@@ -100,7 +100,7 @@ Build a lightweight Rust eval runner against loopback `core-router` using versio
 - **Log Cache Hit Telemetry:** Parse `timings.cache_n` / `timings.prompt_n` (`llama-server`) and `prompt_eval_count` (`Ollama`) into tracing/metrics so CI immediately catches accidental prefix-busting changes.
 
 ### Hook C: Turning the Approval Queue into Zero-Upload Local Preference Data
-Our `pending_approvals` table ([ARCHITECTURE.md](../../docs/ARCHITECTURE.md#L136), [factory/queue.md](../../factory/queue.md#L35)) naturally captures the highest-signal supervision in agentic ML without asking users to label data:
+Our `pending_approvals` table ([ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#L136), [factory/queue.md](../../../factory/queue.md#L35)) naturally captures the highest-signal supervision in agentic ML without asking users to label data:
 - **`Approved` unchanged:** Verified positive trajectory $(x \to y^+)$ for SFT.
 - **`Edited` before approval:** **Clean DPO preference pair** $(x,\; y_{\text{chosen}} = y_{\text{user\_edited}},\; y_{\text{rejected}} = y_{\text{model\_proposed}})$ where the diff isolates the exact parameter error (e.g., wrong account, wrong duration, hallucinated attendee).
 - **`Rejected` (+ optional 1-tap chip: `Wrong Tool | Bad Args | Not Asked`):** Unpaired negative signal for KTO / GRPO reward penalties.
@@ -131,11 +131,11 @@ Never overwrite the model's original proposal in place when a user edits an appr
 
 ---
 
-## Concrete Action Items for [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md) & [factory/queue.md](../../factory/queue.md)
+## Concrete Action Items for [docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) & [factory/queue.md](../../../factory/queue.md)
 
 | Target | Risk Tier | Minimal Addition (Zero Scope Creep on `v0.1` Core) |
 |---|---|---|
-| **Issue #2 (`core-store`)** in [factory/queue.md](../../factory/queue.md#L29-L36) | **A** | 1. Keep `sqlite-vec` local embeddings strictly on **CPU ONNX** (never GPU Ollama `/api/embeddings`) to prevent VRAM contention/model-swap thrashing.<br>2. On `pending_approvals`, preserve immutable `proposed_args_json` alongside `final_args_json`, `resolution` (`approved\|edited\|rejected\|expired`), `model_id`, and `taint_mask` (`LocalOnly` forever). |
-| **Issue #3 (`core-router`)** in [factory/queue.md](../../factory/queue.md#L37-L46) & Pillar 4 in [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md#L118-L125) | **A** | 1. Implement the **3-Zone Prefix-Stable Sandwich** (static System + sorted sticky `<=4` tools in Zone 1; immutable prior turns in Zone 2; timestamp + escaped `<context_data>` + user turn + trailing anti-injection guardrail in Zone 3).<br>2. Escape/strip literal `</context_data>` in Rust on untrusted inputs.<br>3. Add `LocalPriority { Interactive, Background }` semaphore + `llama-server` `id_slot` (`0` = chat, `1` = background) + `cache_prompt: true` + Ollama fixed `num_ctx` / `keep_alive` + cache-hit telemetry (`cache_n / prompt_n`). |
+| **Issue #2 (`core-store`)** in [factory/queue.md](../../../factory/queue.md#L29-L36) | **A** | 1. Keep `sqlite-vec` local embeddings strictly on **CPU ONNX** (never GPU Ollama `/api/embeddings`) to prevent VRAM contention/model-swap thrashing.<br>2. On `pending_approvals`, preserve immutable `proposed_args_json` alongside `final_args_json`, `resolution` (`approved\|edited\|rejected\|expired`), `model_id`, and `taint_mask` (`LocalOnly` forever). |
+| **Issue #3 (`core-router`)** in [factory/queue.md](../../../factory/queue.md#L37-L46) & Pillar 4 in [docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#L118-L125) | **A** | 1. Implement the **3-Zone Prefix-Stable Sandwich** (static System + sorted sticky `<=4` tools in Zone 1; immutable prior turns in Zone 2; timestamp + escaped `<context_data>` + user turn + trailing anti-injection guardrail in Zone 3).<br>2. Escape/strip literal `</context_data>` in Rust on untrusted inputs.<br>3. Add `LocalPriority { Interactive, Background }` semaphore + `llama-server` `id_slot` (`0` = chat, `1` = background) + `cache_prompt: true` + Ollama fixed `num_ctx` / `keep_alive` + cache-hit telemetry (`cache_n / prompt_n`). |
 | **`deploy/systemd/` (`v0.1`/0.2)** | **C** | Ship reference llama-server unit template with -fa on -ctk q8_0 -ctv q8_0 -np 2 --kv-unified --jinja --spec-type ngram-mod --slot-save-path ... and hardware-tier presets (8 GB / 12 GB / 24 GB MoE 26B-A4B & Dense 27B / Apple Silicon). |
-| **New Tier-C Issue (0.2, alongside Issue #5)** | **C** | Add cpctl eval (crates/core-eval) with the 4 deterministic local JSONL mini-suites (injection_boundary, mcp_tools_le4, mbient_consolidation, declarative_view_json) + ADR-011 in [docs/DECISIONS.md](../DECISIONS.md) recording CPU-only auxiliary ML, 3-Zone prefix caching, and verifier-first micro-LoRAs over full fine-tunes. |
+| **New Tier-C Issue (0.2, alongside Issue #5)** | **C** | Add cpctl eval (crates/core-eval) with the 4 deterministic local JSONL mini-suites (injection_boundary, mcp_tools_le4, mbient_consolidation, declarative_view_json) + ADR-011 in [docs/DECISIONS.md](../../DECISIONS.md) recording CPU-only auxiliary ML, 3-Zone prefix caching, and verifier-first micro-LoRAs over full fine-tunes. |
