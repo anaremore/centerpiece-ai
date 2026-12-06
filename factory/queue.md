@@ -7,13 +7,15 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #33 (Tier B — Dispatching, Claude 1):** Responsive Design & Desktop Window Bounds (`tauri.conf.json` `minWidth: 420`, `minHeight: 360`, default `680 × 480`; `@container`-first `QuickChat.tsx` header & `cards.tsx` grids; `wrap-normal` on `CardShell`; full-app responsive polish + regression tests).
+- **Issue #34 (Tier B — Dispatching, Claude 1):** Settings vs. Setup Wizard IA Consolidation (keep `<SetupWizard>` first-run only; replace `Privacy & Devices` nav with 4-tab `Settings` (`/settings?tab=...`: `Connections`, `Models & Voice`, `Privacy`, `Devices` on loopback; `Privacy`, `Devices` on paired remote phones); wire live `PUT /api/v1/setup/settings` auto-save and fix Day-2 `preselect`/`profileRows` hydration bugs; alias `/privacy` → `/settings?tab=privacy`).
+- **Issue #35a (Tier A — Implementing, Claude 1):** 1-Click Managed Local Voice Wave 1 (`crates/core-voice` `#![forbid(unsafe_code)]` with `ort` `load-dynamic` Parakeet TDT 0.6B v3 INT8 + Kokoro-82M v1.0 INT8, Tier A pinned/SHA-256 loopback-only installer, `centerpieced voice-serve` sidecar supervisor & `#16b` 3-layer precedence).
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Issue #34 (Tier B — Owner-Approved, dispatches right after `#33` merges):** Settings vs. Setup Wizard IA Consolidation (keep `<SetupWizard>` first-run only; replace `Privacy & Devices` nav with 4-tab `Settings` (`/settings?tab=...`: `Connections`, `Models & Voice`, `Privacy`, `Devices` on loopback; `Privacy`, `Devices` on paired remote phones); wire live `PUT /api/v1/setup/settings` auto-save and fix Day-2 `preselect`/`profileRows` hydration bugs; alias `/privacy` → `/settings?tab=privacy`).
+- **Issue #35b (Tier B — Owner-Approved, dispatches right after `#34` & `#35a` merge):** 1-Click Managed Local Voice Wave 2 UI (`<VoiceCard />` in Setup & Settings → Models & Voice with exact MB upfront, live SSE progress + cancel, instant `Ready` toggle, `[Test speaker]` + RAM-only 3s `[Test mic]` preview, 0 B core bundle growth).
+- **Issue #36 (Tier C/B — Owner-Approved):** Targeted Test Speedup (`[profile.dev.package]` `opt-level = 3` crypto + dev-bin `fake_cli` + merged integration binaries), ~52% active doc compaction, `packages/mobile-bridge/src/wire.ts` `'media'` parity fix, and JS/desktop CI wiring.
 - **Native Mobile Build (`apps/mobile` live entrypoint + `Xcode` / `Android Studio`):** Carbon #4 (`startMobileCompanion` in `main.tsx` + physical phone build).
 - **Encrypted Loopback Semantic Recall:** Carbon #5 (`VaultCipher`-encrypted `memories.embedding` + Ollama `/api/embed` hybrid RRF).
 
@@ -96,3 +98,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#30** | `v0.6` | B | `4dac6bc` | Zero-bounce hands-free PTT auto-submit (`cp.pttAutoSend` default `true`, Shift-to-edit) in `QuickChat.tsx` + inline 1-tap `[Approve & Run]` / `[Reject]` tool approvals (`InlineApproval.tsx` + `inlineApprovalModel.ts`, inline `409 consent_required` flow, `human_diff` + `expires_at` on SSE `event: approval_required`; `268/268` web tests, `113.95 KiB / 120.00 KiB` gzip) |
 | **#29b** | `v0.6` | B | `792a481` | 1-tap interactive `Tasks` checkboxes (`PATCH /api/v1/tasks/:id`) & `SmartHome` Mushroom room toggles (`POST /api/v1/hue/room` with per-light smart-plug guard, local + remote), inline `due_at` picker/editor in `TasksMemory.tsx`, and lazy-split `Chat` in `App.tsx` dropping core bundle from `113.95 KiB` → **`91.16 KiB / 120.00 KiB` gzip** (`275/275` web tests) |
 | **#32** | `v0.6` | B | `a29a705` | Hue color (`xy`, named colors, `#rrggbb`), color-temperature (`mirek`/Kelvin), live dimmer slider, per-light room drawer (`POST /api/v1/hue/light`, local + remote), and shared `write_room` smart-plug guard parity on `hue__set_room_light` (`279/279` web tests, **`91.24 KiB / 120.00 KiB` gzip**) |
+| **#33** | `v0.6` | B | `c91baf0` | Responsive Design & Desktop Window Bounds (`tauri.conf.json` `minWidth: 420`, `minHeight: 360`, default `680×480` + Rust test; `@container`-first `QuickChat` header with shrinkable compact `PrivacyPill`, `CardShell` `wrap-normal`, responsive `SmartHome`/`StatStrip`/`LightControl` grids & `responsive.test.ts`; `288/288` web + `66/66` desktop tests) |

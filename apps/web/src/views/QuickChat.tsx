@@ -539,7 +539,7 @@ export function QuickChat() {
           </span>
           <Button
             look="ghost"
-            className="min-h-8 px-1.5 text-xs @[560px]:px-2"
+            className="min-h-8 px-1.5! text-xs @[560px]:px-2!"
             aria-label="New quick chat"
             title="New quick chat"
             onClick={startClean}
@@ -549,7 +549,7 @@ export function QuickChat() {
           </Button>
           <Button
             look="ghost"
-            className="min-h-8 px-1.5 text-xs @[560px]:px-2"
+            className="min-h-8 px-1.5! text-xs @[560px]:px-2!"
             aria-label="Open Control Plane"
             onClick={openControlPlane}
             title="Open the full control plane in your default browser"

@@ -13,10 +13,18 @@ export const toneText: Record<Tone, string> = {
   danger: "text-danger",
 };
 
-export function Badge({ tone = "neutral", children }: { tone?: Tone; children: ReactNode }) {
+export function Badge({
+  tone = "neutral",
+  className = "",
+  children,
+}: {
+  tone?: Tone;
+  className?: string;
+  children: ReactNode;
+}) {
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-md bg-raised px-1.5 py-0.5 text-xs font-medium whitespace-nowrap tabular-nums ring-1 ring-line ring-inset ${toneText[tone]}`}
+      className={`inline-flex items-center gap-1 rounded-md bg-raised px-1.5 py-0.5 text-xs font-medium whitespace-nowrap tabular-nums ring-1 ring-line ring-inset ${toneText[tone]} ${className}`}
     >
       {children}
     </span>

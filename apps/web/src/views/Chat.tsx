@@ -1270,14 +1270,15 @@ export function PrivacyPill({
 }) {
   const model = start?.model ?? lastModel;
   const detail = compact ? "hidden @[520px]:inline" : "";
+  const badgeClass = compact ? "min-w-0 max-w-full overflow-hidden" : "";
   const cloud = start
     ? start.backend === "cloud"
     : Boolean(lastModel) && (lastModel === cloudModel || cloudModels.includes(lastModel ?? ""));
   let pill: ReactNode;
   if (locked) {
     pill = (
-      <Badge tone="local">
-        <Lock aria-hidden className="size-3.5" />
+      <Badge tone="local" className={badgeClass}>
+        <Lock aria-hidden className="size-3.5 shrink-0" />
         Local
         <span className={`font-normal ${detail}`}>Privacy locked</span>
       </Badge>
@@ -1285,19 +1286,25 @@ export function PrivacyPill({
   } else if (!model) {
     // Nothing has been decided yet.
     const local = target === "force_local" || !cloudModel;
-    pill = <Badge tone={local ? "local" : "neutral"}>{local ? "Local" : "Local or cloud"}</Badge>;
+    pill = (
+      <Badge tone={local ? "local" : "neutral"} className={badgeClass}>
+        {local ? "Local" : "Local or cloud"}
+      </Badge>
+    );
   } else {
     const Icon = cloud ? Cloud : HardDrive;
     pill = (
-      <Badge tone={cloud ? "cloud" : "local"}>
-        <Icon aria-hidden className="size-3.5" />
+      <Badge tone={cloud ? "cloud" : "local"} className={badgeClass}>
+        <Icon aria-hidden className="size-3.5 shrink-0" />
         {cloud ? "Cloud" : "Local"}
-        <span className={`max-w-40 truncate font-normal ${compact ? detail : "max-sm:hidden"}`}>{model}</span>
+        <span className={`min-w-0 max-w-40 truncate font-normal ${compact ? detail : "max-sm:hidden"}`}>
+          {model}
+        </span>
       </Badge>
     );
   }
   return (
-    <span role="status" className="shrink-0">
+    <span role="status" className={compact ? "min-w-0 max-w-full" : "shrink-0"}>
       {pill}
     </span>
   );
