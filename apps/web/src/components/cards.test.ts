@@ -608,6 +608,12 @@ describe("web image cards (card.v1 `web_images`, Issue #39b)", () => {
     };
     assert.equal(webImageItems(many).length, 6);
     assert.equal(webLinks(many).length, 4);
+    assert.deepEqual(
+      webImageItems({
+        items: [item("dup", "https://e.org/1"), item("dup", "https://e.org/2"), item("ok", "https://e.org/3")],
+      }).map((v) => v.id),
+      ["dup", "ok"],
+    );
     assert.deepEqual(webImageItems({ items: [null, 7, { id: "a" }] }), []);
     // An empty card falls back to the plain empty notice.
     const empty = card({ ...body, items: [], links: [] });

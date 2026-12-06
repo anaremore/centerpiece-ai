@@ -304,10 +304,15 @@ function Lightbox({
               draggable={false}
               className="max-h-[70dvh] w-auto max-w-full object-contain"
             />
-          ) : (
+          ) : media[item.id]?.state === "missing" ? (
             <div className="aspect-[4/3] w-full text-text">
               <MissingImage item={item} large />
             </div>
+          ) : (
+            <span
+              aria-hidden
+              className="block aspect-[4/3] w-full animate-pulse bg-raised"
+            />
           )}
           {many && (
             <>

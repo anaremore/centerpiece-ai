@@ -2499,7 +2499,9 @@ function BraveSearchCardLocal() {
         no key needed. Adding your own Brave Search API key is optional and broadens the results.
         The key is stored encrypted on this machine and never shown again.
       </p>
-      {configured ? (
+      {status.data === undefined && status.error === undefined ? (
+        <p className="text-muted">Checking status…</p>
+      ) : configured ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p role="status">
             <Check aria-hidden className="inline size-4" /> Brave Search key saved.

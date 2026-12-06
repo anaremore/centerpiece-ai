@@ -7,7 +7,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #39b (Tier B — Dispatched to Claude 1):** Inline Web Image Search Wave 2 UI (`fetchMediaBlob` across local/E2EE/Tauri + `blob:` CSP in `tauri.conf.json`, `<WebImagesBody />` 3-tile `@container` bento collage + native `<dialog>` lightbox + expired-cache fallback, and optional Brave Search BYOK API key card in `Settings → Connections`).
+- *Queue clear — awaiting Owner direction on next wave (Carbon #4 Native Mobile Build, Carbon #5 Encrypted Loopback Semantic Recall, or live dogfooding of `#32`–`#39b`).*
 
 ---
 
@@ -45,3 +45,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#36** | `v0.6` | C | `d94bb03` | Rust test speedup (−48% cold build, −43% cold build+run, −41% incremental, `core-e2ee` 26.5s → 2.6s via `[profile.dev.package]` `opt-level=3` crypto, 67 → 41 merged integration binaries, `live.rs` cached `fake_claude`, 0 deleted tests: `1,143/1,143`), `packages/mobile-bridge` `'media'` fix (`66/66` + `103/103`), JS/mobile/Windows-desktop CI wiring & −52.9% active doc compaction (`382.9 KB → 180.3 KB`) |
 | **#38** | `v0.6` | A | `9baa9f1` | Seamless Per-Turn Hybrid Local/Cloud Routing within a single thread: `MIGRATION_V10` AEAD-bound `pinned_local`, `CloudCleared` clean-room history projection (0 bytes of `LocalOnly`/pinned turns in Cloud), transitive local-model laundering defense, fail-closed back-reference guard, AEAD-backed `continues_clean_turn` tool follow-up, per-turn MCP taint scoping, enabled QuickChat/Chat model picker & `ADR-025` (merges alone; `328/328` web tests, **`92.48 KiB / 120.00 KiB` gzip**) |
 | **#39a** | `v0.6` | A | `1683326` | Inline Web Image Search Wave 1: `DomainTag::Public` world-image vs. personal-photo classifier, SSRF-hardened `Zeroizing` RAM `ImageCache` + magic-byte/pixel-bomb raster guard + `GET /api/v1/media/image/:id` (local + E2EE RPC) + thread/forget erasure, zero-key Wikimedia Commons + Openverse + optional Brave Search BYOK (`/api/v1/connectors/brave-search/*`), `ResponseCard::WebImages` `card.v1`, built-in `web__search_images` tool, text-only cloud pre-hydration & `ADR-026` (merges alone; `331/331` web tests, **`92.48 KiB / 120.00 KiB` gzip**) |
+| **#39b** | `v0.6` | B | `04dda05` | Inline Web Image Search Wave 2 UI: `fetchMediaBlob` (local CSRF, E2EE binary, Tauri `media_image` command with 1 MiB cap + `is_opaque_id`), `blob:` CSP in `tauri.conf.json`, `<WebImagesBody />` 3-tile `@container` bento collage + native `<dialog>` lightbox + `404` fallback + `URL.revokeObjectURL`, and optional Brave Search BYOK card in `Settings → Connections` (`350/350` web tests, **`93.45 KiB / 120.00 KiB` gzip**, `68/68` desktop tests) |

@@ -601,12 +601,14 @@ function dimension(value: unknown): number {
 export function webImageItems(card: { items?: unknown }): WebImageView[] {
   if (!Array.isArray(card.items)) return [];
   const views: WebImageView[] = [];
+  const seen = new Set<string>();
   for (const raw of card.items) {
     if (views.length >= MAX_WEB_IMAGE_ITEMS) break;
     if (!raw || typeof raw !== "object") continue;
     const item = raw as Record<string, unknown>;
     const url = safeHttpsUrl(item.source_url);
-    if (!isMediaImageId(item.id) || !url) continue;
+    if (!isMediaImageId(item.id) || !url || seen.has(item.id)) continue;
+    seen.add(item.id);
     const host = httpsHostOf(url);
     views.push({
       id: item.id,
