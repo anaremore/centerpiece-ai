@@ -223,6 +223,16 @@ export interface WorkoutCardItem {
   calories: string | null;
 }
 
+/** A Hue room or zone on a `smart_home` card (Issue #25b). `name` is plain text. */
+export interface SmartHomeRoomItem {
+  name: string;
+  on: boolean;
+  lights_on: number;
+  lights_total: number;
+  /** 1–100, the mean of the lights that are on; absent when all are off. */
+  brightness_pct?: number | null;
+}
+
 /** The body of a card, one kind per domain. Tagged by `kind`. */
 export type ResponseCard =
   | {
@@ -241,7 +251,8 @@ export type ResponseCard =
       as_of_date: string;
       metrics: HealthMetricItem[];
       latest_workout: WorkoutCardItem | null;
-    };
+    }
+  | { kind: "smart_home"; rooms: SmartHomeRoomItem[]; total_on: number; total_lights: number };
 
 export type CardKind = ResponseCard["kind"];
 
@@ -545,6 +556,37 @@ export interface GoogleAccount {
   scopes: GoogleScope[];
   has_client: boolean;
 }
+
+/** A Hue bridge that answered the LAN scan (`GET /connectors/hue/discover`). */
+export interface HueDiscoveredBridge {
+  /** 16 lowercase hex digits. */
+  bridge_id: string;
+  /** Its private LAN address. */
+  ip: string;
+  model_id?: string;
+}
+
+/** A paired Hue bridge as `/connectors/hue/status` lists it: never a key. */
+export interface HueBridgeStatus {
+  slug: string;
+  bridge_id: string;
+  ip: string;
+  /** Its live event stream is open now. */
+  connected: boolean;
+  rooms_count: number;
+  lights_count: number;
+}
+
+/** One link-button pairing attempt: ask again every 2 s until `connected`. */
+export type HuePairResult =
+  | { status: "link_button_not_pressed" }
+  | {
+      status: "connected";
+      slug: string;
+      bridge_id: string;
+      rooms_count: number;
+      lights_count: number;
+    };
 
 export interface ConnectorAdded {
   stored: boolean;
@@ -1186,6 +1228,19 @@ export const api = {
       "DELETE",
       `/connectors/google/${encodeURIComponent(slug)}`,
     ),
+  /** Philips Hue (Issue #25a/#25b, loopback only): an 800 ms LAN scan for bridges. */
+  hueDiscover: () => json<{ bridges: HueDiscoveredBridge[] }>("GET", "/connectors/hue/discover"),
+  /** One link-button pairing attempt; nothing is stored until the button was pressed. */
+  huePair: (ip: string, bridge_id?: string, slug?: string) =>
+    json<HuePairResult>("POST", "/connectors/hue/pair", {
+      ip,
+      ...(bridge_id ? { bridge_id } : {}),
+      ...(slug ? { slug } : {}),
+    }),
+  hueStatus: () => json<{ bridges: HueBridgeStatus[] }>("GET", "/connectors/hue/status"),
+  /** Stops following the bridge and wipes its key from the vault. */
+  hueDisconnect: (slug: string) =>
+    json<{ deleted: boolean }>("DELETE", `/connectors/hue/${encodeURIComponent(slug)}`),
   disconnect: (kind: ConnectorKind, slug: string) =>
     json<{ deleted: boolean }>(
       "DELETE",

@@ -7,7 +7,8 @@ use serde_json::json;
 use super::test_bridge::{
     self_signed_pin, test_anchors, TestBridge, TestCert, CHAINED_SPKI_SHA256_HEX, DESK_LAMP,
     LIVING_ROOM, SELF_SIGNED_SPKI_SHA256_HEX, SOFA_LAMP, TEST_APPLICATION_KEY, TEST_BRIDGE_ID,
-    TEST_CLIENT_KEY, UPSTAIRS_ZONE,
+    TEST_CLIENT_KEY, UPSTAIRS_ZONE, COFFEE_PLUG, LIVING_ROOM_LIGHTS, RELAX_SCENE,
+    UPSTAIRS_LIGHTS,
 };
 use super::*;
 use crate::ingest::hex_encode;
@@ -134,7 +135,7 @@ async fn a_pinned_certificate_with_the_right_cn_is_accepted() {
     )
     .expect("client");
     let snapshot = client.fetch_snapshot().await.expect("snapshot");
-    assert_eq!(snapshot.lights_count(), 2);
+    assert_eq!(snapshot.lights_count(), 3);
     assert!(bridge.handshakes_ok() >= 1);
     assert_eq!(bridge.handshakes_failed(), 0);
 }
@@ -224,7 +225,7 @@ async fn the_live_snapshot_hydrates_follows_events_and_stops() {
     assert_eq!(initial.zones.len(), 1);
     assert_eq!(initial.scenes.len(), 1);
     assert_eq!(initial.lights[SOFA_LAMP].brightness, Some(80.0));
-    assert_eq!(initial.lights_in(LIVING_ROOM).len(), 1);
+    assert_eq!(initial.lights_in(LIVING_ROOM).len(), 2);
     assert_eq!(initial.lights_in(LIVING_ROOM)[0].id, SOFA_LAMP);
     assert_eq!(initial.lights_in(UPSTAIRS_ZONE)[0].id, DESK_LAMP);
 
@@ -306,6 +307,58 @@ fn snapshot_updates_ignore_garbage_and_bound_text() {
     // An update for an unknown light adds nothing.
     snapshot.apply_event(r#"[{"type":"update","data":[{"id":"zzz","type":"light","on":{"on":true}}]}]"#);
     assert!(!snapshot.lights.contains_key("zzz"));
+}
+
+/// Issue #25b: writes are `PUT`s of the right resource with the right body, through the pinned
+/// client with the key; brightness is clamped and sent only when switching on; a malformed ID is
+/// refused before anything is sent; and a client without a key sends nothing.
+#[tokio::test]
+async fn writes_put_the_right_resource_through_the_pinned_client() {
+    let bridge = TestBridge::start(TestCert::SelfSigned).await;
+    let client = HueBridgeClient::connected(
+        endpoint(&bridge),
+        &credentials(self_signed_pin()),
+        test_anchors(),
+    )
+    .expect("client");
+    let snapshot = client.fetch_snapshot().await.expect("snapshot");
+    assert_eq!(snapshot.rooms[LIVING_ROOM].grouped_light.as_deref(), Some(LIVING_ROOM_LIGHTS));
+    assert_eq!(snapshot.zones[UPSTAIRS_ZONE].grouped_light.as_deref(), Some(UPSTAIRS_LIGHTS));
+    assert_eq!(snapshot.lights[COFFEE_PLUG].archetype.as_deref(), Some("plug"));
+
+    client.set_grouped_light(LIVING_ROOM_LIGHTS, true, Some(30)).await.expect("room");
+    client.set_light(SOFA_LAMP, true, Some(250)).await.expect("light");
+    client.set_light(COFFEE_PLUG, false, Some(50)).await.expect("plug");
+    client.activate_scene(RELAX_SCENE).await.expect("scene");
+    assert_eq!(
+        client.set_light("../bridge", true, None).await,
+        Err(HueError::InvalidResource)
+    );
+    assert_eq!(
+        bridge.writes(),
+        vec![
+            (
+                format!("/clip/v2/resource/grouped_light/{LIVING_ROOM_LIGHTS}"),
+                json!({ "on": { "on": true }, "dimming": { "brightness": 30.0 } })
+            ),
+            (
+                format!("/clip/v2/resource/light/{SOFA_LAMP}"),
+                json!({ "on": { "on": true }, "dimming": { "brightness": 100.0 } })
+            ),
+            (
+                format!("/clip/v2/resource/light/{COFFEE_PLUG}"),
+                json!({ "on": { "on": false } })
+            ),
+            (
+                format!("/clip/v2/resource/scene/{RELAX_SCENE}"),
+                json!({ "recall": { "action": "active" } })
+            ),
+        ]
+    );
+
+    let pairing = HueBridgeClient::for_pairing(endpoint(&bridge), None, test_anchors()).expect("client");
+    assert_eq!(pairing.set_light(SOFA_LAMP, true, None).await, Err(HueError::Unauthorized));
+    assert_eq!(bridge.writes().len(), 4);
 }
 
 async fn wait_until(mut done: impl FnMut() -> bool) {

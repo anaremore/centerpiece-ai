@@ -6,7 +6,15 @@
  * Layout follows the container, not the viewport (`@container`): the same card is 2-across in
  * the narrow quick chat and 4-across in the full chat.
  */
-import { Calendar, CheckSquare, HeartPulse, type LucideIcon, Mail, Wallet } from "lucide-react";
+import {
+  Calendar,
+  CheckSquare,
+  HeartPulse,
+  Lightbulb,
+  type LucideIcon,
+  Mail,
+  Wallet,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import type {
   AccountBalanceItem,
@@ -27,9 +35,11 @@ import {
   emptyNotice,
   eventWhen,
   isExternal,
+  lightsSummary,
   localDay,
   metricLabel,
   metricProgress,
+  roomTiles,
   shellBorder,
   shortDate,
   syncCaption,
@@ -81,6 +91,8 @@ function cardBody(card: ResponseCard, compact: boolean): ReactNode {
       return <TasksBody card={card} compact={compact} />;
     case "health":
       return <HealthBody card={card} />;
+    case "smart_home":
+      return <SmartHomeBody card={card} compact={compact} />;
     default:
       // Adaptive Cards rule: an unknown schema fails silently instead of breaking the thread.
       return null;
@@ -98,6 +110,7 @@ const kindIcon: Partial<Record<string, LucideIcon>> = {
   calendar: Calendar,
   tasks: CheckSquare,
   health: HeartPulse,
+  smart_home: Lightbulb,
 };
 
 /** The frame: domain, then a quiet line on where the data comes from. */
@@ -426,5 +439,62 @@ function HealthBody({ card }: { card: Extract<ResponseCard, { kind: "health" }> 
         <p className="text-xs text-muted">As of {shortDate(card.as_of_date)}</p>
       )}
     </div>
+  );
+}
+
+/**
+ * Issue #25b: Mushroom-style room tiles. An `Off` room is a calm neutral tile; a lit one gets a
+ * warm bulb and a warm brightness bar. Switching happens by asking in the chat, so the tiles
+ * only show state.
+ */
+function SmartHomeBody({
+  card,
+  compact,
+}: {
+  card: Extract<ResponseCard, { kind: "smart_home" }>;
+  compact: boolean;
+}) {
+  const tiles = roomTiles(card);
+  const shown = compact ? tiles.slice(0, 4) : tiles;
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-xs text-muted">{lightsSummary(card)}</p>
+      {shown.length > 0 && (
+        <ul className="grid grid-cols-2 gap-2 @[460px]:grid-cols-3">
+          {shown.map((tile, index) => (
+            <li
+              key={index}
+              className={`flex min-w-0 items-center gap-2 rounded-lg px-2.5 py-2 ring-1 ring-inset ${
+                tile.on ? "bg-ask/10 ring-ask/30" : "bg-raised ring-line"
+              }`}
+            >
+              <span
+                className={`grid size-7 shrink-0 place-items-center rounded-full ${
+                  tile.on ? "bg-ask/20 text-ask" : "bg-panel text-muted"
+                }`}
+              >
+                <Lightbulb aria-hidden className="size-3.5" />
+              </span>
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="truncate text-sm font-medium">{tile.name}</span>
+                <span className="truncate text-xs text-muted tabular-nums">{tile.status}</span>
+                {tile.level !== null && <WarmBar value={tile.level} />}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** The brightness of a lit room: a warm bar, shown only when the room is on. */
+function WarmBar({ value }: { value: number }) {
+  const width = Math.round(Math.min(1, Math.max(0, value)) * 100);
+  return (
+    <svg viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true" className="h-1 w-full">
+      <rect width="100" height="4" rx="2" className="fill-raised" />
+      <rect width={width} height="4" rx="2" className="fill-ask" />
+    </svg>
   );
 }

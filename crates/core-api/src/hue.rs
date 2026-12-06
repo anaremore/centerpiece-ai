@@ -10,12 +10,15 @@
 //! devices reach through the relay (`remote_app` answers `404`). Connections go only to private
 //! LAN addresses ([`core_connectors::lan_guard`]), and only to the bridge whose certificate the
 //! pairing pinned.
+//!
+//! Issue #25b: each running bridge also keeps a second client of its own for writes, used by the
+//! in-process `hue` tools ([`crate::hue_tools`]) behind the MCP approval gate.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 #[cfg(test)]
 use std::net::SocketAddr;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use axum::{
@@ -101,6 +104,16 @@ struct RunningBridge {
     bridge_id: String,
     ip: IpAddr,
     live: HueLiveHandle,
+    /// A client of its own for writes (the live task owns the other one).
+    control: Arc<HueBridgeClient>,
+}
+
+/// A running bridge as the tools and cards see it: its slug, a client for writes and its live
+/// state now.
+pub(crate) struct BridgeView {
+    pub slug: String,
+    pub control: Arc<HueBridgeClient>,
+    pub snapshot: HueSnapshot,
 }
 
 /// Paired bridges and their live state tasks.
@@ -141,6 +154,18 @@ impl HueManager {
         self.running()
             .get(slug)
             .map(|bridge| bridge.live.state().snapshot())
+    }
+
+    /// Every running bridge with its client for writes and its live state, in slug order.
+    pub(crate) fn bridges(&self) -> Vec<BridgeView> {
+        self.running()
+            .iter()
+            .map(|(slug, bridge)| BridgeView {
+                slug: slug.clone(),
+                control: Arc::clone(&bridge.control),
+                snapshot: bridge.live.state().snapshot(),
+            })
+            .collect()
     }
 
     /// Slugs of the bridges whose live task runs.
@@ -243,19 +268,30 @@ impl StoredHue {
     }
 }
 
-/// A client for a stored bridge, or why not.
-fn stored_client(net: &HueNet, value: &[u8]) -> Result<(HueBridgeClient, String, IpAddr), &'static str> {
+/// Two clients for a stored bridge (one for its live task, one for writes), or why not.
+fn stored_clients(
+    net: &HueNet,
+    value: &[u8],
+) -> Result<(HueBridgeClient, HueBridgeClient, String, IpAddr), &'static str> {
     let stored: StoredHue = serde_json::from_slice(value).map_err(|_| "unreadable")?;
     let credentials = stored.credentials().ok_or("invalid")?;
     let endpoint = net.endpoint(stored.ip).map_err(|_| "not a LAN address")?;
-    let client = HueBridgeClient::connected(endpoint, &credentials, net.anchors.clone())
-        .map_err(|_| "invalid")?;
-    Ok((client, credentials.bridge_id, stored.ip))
+    let client = || {
+        HueBridgeClient::connected(endpoint, &credentials, net.anchors.clone())
+            .map_err(|_| "invalid")
+    };
+    Ok((client()?, client()?, credentials.bridge_id.clone(), stored.ip))
 }
 
 /// Starts the live state of every bridge paired in the vault. Logs slugs and reasons, never
 /// secrets; a bridge that cannot start is left out.
+///
+/// Also registers the in-process `hue` tools on the MCP host (Issue #25b), unless a server of
+/// that id is configured already.
 pub async fn start_hue_bridges(state: &AppState) -> StoreResult<()> {
+    if let Err(err) = crate::hue_tools::register_hue_tools(&state.mcp, Arc::clone(&state.hue)).await {
+        warn!(error = %err, "the Hue tools could not be registered");
+    }
     let _ordered = state.hue.write.lock().await;
     for key in state.store.list_secret_keys().await? {
         let Some(slug) = hue_slug_of_vault_key(&key) else {
@@ -264,11 +300,12 @@ pub async fn start_hue_bridges(state: &AppState) -> StoreResult<()> {
         let Some(value) = state.store.get_secret(&key).await? else {
             continue;
         };
-        match stored_client(&state.hue.net, &value) {
-            Ok((client, bridge_id, ip)) => {
+        match stored_clients(&state.hue.net, &value) {
+            Ok((client, control, bridge_id, ip)) => {
                 info!(%slug, "following the paired Hue bridge");
                 let live = spawn_live(client, None);
-                if let Some(old) = state.hue.insert(slug.to_owned(), RunningBridge { bridge_id, ip, live }) {
+                let control = Arc::new(control);
+                if let Some(old) = state.hue.insert(slug.to_owned(), RunningBridge { bridge_id, ip, live, control }) {
                     old.live.stop().await;
                 }
             }
@@ -305,7 +342,10 @@ fn hue_error(err: HueError) -> ApiError {
             "bridge_unreachable",
             "The Hue bridge could not be reached. Check that it is on and on this network.",
         ),
-        HueError::Unauthorized | HueError::BadAnswer | HueError::TooLarge => ApiError::new(
+        HueError::Unauthorized
+        | HueError::BadAnswer
+        | HueError::TooLarge
+        | HueError::InvalidResource => ApiError::new(
             StatusCode::BAD_GATEWAY,
             "bridge_bad_answer",
             "The Hue bridge answered unexpectedly. Nothing was saved.",
@@ -400,6 +440,10 @@ pub async fn pair(
         }
         let client = HueBridgeClient::connected(endpoint, &credentials, net.anchors.clone())
             .map_err(hue_error)?;
+        let control = Arc::new(
+            HueBridgeClient::connected(endpoint, &credentials, net.anchors.clone())
+                .map_err(hue_error)?,
+        );
         let sealed = Zeroizing::new(
             serde_json::to_vec(&StoredHue::of(&credentials, ip)).map_err(ApiError::internal)?,
         );
@@ -415,7 +459,7 @@ pub async fn pair(
         let bridge_id = credentials.bridge_id.clone();
         if let Some(old) = state.hue.insert(
             slug.clone(),
-            RunningBridge { bridge_id: bridge_id.clone(), ip, live },
+            RunningBridge { bridge_id: bridge_id.clone(), ip, live, control },
         ) {
             old.live.stop().await;
         }
@@ -502,6 +546,31 @@ pub async fn delete(
         Ok(Json(json!({ "deleted": true, "slug": slug })))
     })
     .await
+}
+
+#[cfg(test)]
+impl HueManager {
+    /// For tests: follows the stand-in bridge at `net`'s test address (presenting
+    /// `TestCert::SelfSigned`) as `slug`, hydrated, without the vault.
+    pub(crate) async fn start_test_bridge(&self, slug: &str) {
+        use core_connectors::hue::test_bridge::{self_signed_pin, TEST_APPLICATION_KEY, TEST_BRIDGE_ID};
+        let credentials = HueCredentials {
+            bridge_id: TEST_BRIDGE_ID.to_owned(),
+            application_key: Zeroizing::new(TEST_APPLICATION_KEY.to_owned()),
+            client_key: None,
+            pinned_spki_sha256: self_signed_pin(),
+        };
+        let ip: IpAddr = "192.168.1.50".parse().expect("ip");
+        let endpoint = self.net.endpoint(ip).expect("endpoint");
+        let client = || HueBridgeClient::connected(endpoint, &credentials, self.net.anchors.clone()).expect("client");
+        let initial = client().fetch_snapshot().await.expect("snapshot");
+        let live = spawn_live(client(), Some(initial));
+        let control = Arc::new(client());
+        self.insert(
+            slug.to_owned(),
+            RunningBridge { bridge_id: TEST_BRIDGE_ID.to_owned(), ip, live, control },
+        );
+    }
 }
 
 #[cfg(test)]

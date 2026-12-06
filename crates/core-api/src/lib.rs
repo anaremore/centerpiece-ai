@@ -25,6 +25,7 @@ mod forget;
 mod google_oauth;
 mod google_photos;
 mod hue;
+mod hue_tools;
 mod ingest;
 mod jobs;
 mod models;
@@ -929,10 +930,10 @@ mod tests {
         assert_eq!(body["slug"], "hue");
         assert_eq!(body["bridge_id"], TEST_BRIDGE_ID);
         assert_eq!(body["rooms_count"], 1);
-        assert_eq!(body["lights_count"], 2);
+        assert_eq!(body["lights_count"], 3);
         let sealed = state.store.get_secret("connector:hue:hue").await.expect("vault").expect("sealed");
         assert!(String::from_utf8_lossy(&sealed).contains(TEST_APPLICATION_KEY));
-        assert!(state.hue().snapshot("hue").is_some_and(|s| s.lights_count() == 2));
+        assert!(state.hue().snapshot("hue").is_some_and(|s| s.lights_count() == 3));
         wait_for(|| bridge.open_streams() == 1).await;
 
         let status_body = loop {
@@ -948,7 +949,7 @@ mod tests {
         assert_eq!(listed["bridge_id"], TEST_BRIDGE_ID);
         assert_eq!(listed["ip"], "192.168.1.50");
         assert_eq!(listed["rooms_count"], 1);
-        assert_eq!(listed["lights_count"], 2);
+        assert_eq!(listed["lights_count"], 3);
         let text = status_body.to_string();
         assert!(!text.contains(TEST_APPLICATION_KEY) && !text.contains(TEST_CLIENT_KEY), "{text}");
 

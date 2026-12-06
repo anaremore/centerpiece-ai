@@ -88,6 +88,8 @@ pub struct TestBridgeLog {
     pair_requests: AtomicUsize,
     open_streams: AtomicUsize,
     link_pressed: AtomicBool,
+    /// `(path, JSON body)` of every authorized `PUT` (Issue #25b).
+    writes: Mutex<Vec<(String, Value)>>,
 }
 
 /// A running stand-in bridge.
@@ -168,6 +170,12 @@ impl TestBridge {
         self.log.pair_requests.load(Ordering::SeqCst)
     }
 
+    /// `(path, JSON body)` of every authorized write so far, oldest first.
+    #[must_use]
+    pub fn writes(&self) -> Vec<(String, Value)> {
+        self.log.writes.lock().expect("lock").clone()
+    }
+
     /// Event streams open now.
     #[must_use]
     pub fn open_streams(&self) -> usize {
@@ -217,7 +225,14 @@ impl TestBridge {
             ("GET", path) if authorized && path.starts_with("/clip/v2/resource/") => {
                 json!({ "errors": [], "data": resources(&path["/clip/v2/resource/".len()..]) })
             }
-            ("GET", _) => {
+            ("PUT", path) if authorized && path.starts_with("/clip/v2/resource/") => {
+                let rest = &path["/clip/v2/resource/".len()..];
+                let (rtype, rid) = rest.split_once('/').unwrap_or((rest, ""));
+                let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                self.log.writes.lock().expect("lock").push((path.to_owned(), request));
+                json!({ "errors": [], "data": [{ "rid": rid, "rtype": rtype }] })
+            }
+            ("GET" | "PUT", _) => {
                 let _ = write_response(&mut tls, "403 Forbidden", &json!({"errors": [{"description": "unauthorized user"}], "data": []})).await;
                 return;
             }
@@ -323,19 +338,26 @@ pub const DESK_LAMP: &str = "44444444-4444-4444-8444-444444444444";
 pub const RELAX_SCENE: &str = "55555555-5555-4555-8555-555555555555";
 const SOFA_DEVICE: &str = "66666666-6666-4666-8666-666666666666";
 const DESK_DEVICE: &str = "77777777-7777-4777-8777-777777777777";
+/// A smart plug (a `light` of archetype `plug`) in the living room (Issue #25b).
+pub const COFFEE_PLUG: &str = "99999999-9999-4999-8999-999999999999";
+const COFFEE_DEVICE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+/// The `grouped_light` services of the living room and the upstairs zone.
+pub const LIVING_ROOM_LIGHTS: &str = "88888888-8888-4888-8888-888888888888";
+pub const UPSTAIRS_LIGHTS: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 fn resources(kind: &str) -> Value {
     match kind {
         "room" => json!([{
             "id": LIVING_ROOM, "type": "room",
             "metadata": { "name": "Living room", "archetype": "living_room" },
-            "children": [{ "rid": SOFA_DEVICE, "rtype": "device" }],
-            "services": [{ "rid": "88888888-8888-4888-8888-888888888888", "rtype": "grouped_light" }]
+            "children": [{ "rid": SOFA_DEVICE, "rtype": "device" }, { "rid": COFFEE_DEVICE, "rtype": "device" }],
+            "services": [{ "rid": LIVING_ROOM_LIGHTS, "rtype": "grouped_light" }]
         }]),
         "zone" => json!([{
             "id": UPSTAIRS_ZONE, "type": "zone",
             "metadata": { "name": "Upstairs", "archetype": "upstairs" },
-            "children": [{ "rid": DESK_LAMP, "rtype": "light" }]
+            "children": [{ "rid": DESK_LAMP, "rtype": "light" }],
+            "services": [{ "rid": UPSTAIRS_LIGHTS, "rtype": "grouped_light" }]
         }]),
         "light" => json!([
             {
@@ -349,6 +371,12 @@ fn resources(kind: &str) -> Value {
                 "owner": { "rid": DESK_DEVICE, "rtype": "device" },
                 "metadata": { "name": "Desk lamp", "archetype": "desk_lamp" },
                 "on": { "on": false }, "dimming": { "brightness": 20.0 }
+            },
+            {
+                "id": COFFEE_PLUG, "type": "light",
+                "owner": { "rid": COFFEE_DEVICE, "rtype": "device" },
+                "metadata": { "name": "Coffee machine", "archetype": "plug" },
+                "on": { "on": false }
             }
         ]),
         "scene" => json!([{

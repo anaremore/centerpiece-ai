@@ -11,6 +11,9 @@
 //!   `GET /clip/v2/resource/{room,zone,light,scene}` and kept current from the
 //!   `GET /eventstream/clip/v2` server-sent events by [`spawn_live`], which reconnects with backoff
 //!   and stops cleanly.
+//! - Writes (Issue #25b): [`HueBridgeClient::set_grouped_light`], [`HueBridgeClient::set_light`]
+//!   and [`HueBridgeClient::activate_scene`], one bounded `PUT /clip/v2/resource/…` each, through
+//!   the same pinned client and [`HUE_REQUEST_TIMEOUT`].
 //!
 //! Application and client keys live in `Zeroizing` memory, are sent only in a sensitive
 //! `hue-application-key` header after the bridge's certificate was accepted, and never appear in
@@ -62,6 +65,8 @@ pub const MAX_RESOURCES_PER_TYPE: usize = 1000;
 pub const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PAIR_BODY_BYTES: usize = 16 * 1024;
+/// Longest answer to a write.
+const MAX_WRITE_BODY_BYTES: usize = 64 * 1024;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_ID_LEN: usize = 64;
 const MAX_KEY_LEN: usize = 128;
@@ -88,6 +93,8 @@ pub enum HueError {
     BadAnswer,
     #[error("the bridge answer is too large")]
     TooLarge,
+    #[error("the light, room or scene ID is not valid")]
+    InvalidResource,
 }
 
 /// Where a bridge is: the LAN address that was checked, and the socket address connected to,
@@ -359,6 +366,64 @@ impl HueBridgeClient {
         serde_json::from_slice(&bytes).map_err(|_| HueError::BadAnswer)
     }
 
+    /// One `PUT` of a CLIP v2 resource. A `2xx` answer that lists errors is a failure.
+    async fn put_json(&self, kind: &str, id: &str, body: &Value) -> Result<(), HueError> {
+        if !valid_id(id) {
+            return Err(HueError::InvalidResource);
+        }
+        let Some(key) = &self.key else {
+            return Err(HueError::Unauthorized);
+        };
+        let response = self
+            .http
+            .put(Self::url(&format!("/clip/v2/resource/{kind}/{id}")))
+            .header(HUE_APPLICATION_KEY_HEADER, key.clone())
+            .timeout(HUE_REQUEST_TIMEOUT)
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| self.send_error(err))?;
+        check_status(response.status())?;
+        let bytes = read_body(response, MAX_WRITE_BODY_BYTES).await?;
+        let answer: Value = serde_json::from_slice(&bytes).map_err(|_| HueError::BadAnswer)?;
+        match answer.get("errors") {
+            Some(Value::Array(errors)) if !errors.is_empty() => Err(HueError::BadAnswer),
+            _ => Ok(()),
+        }
+    }
+
+    /// Switches every light of a room or zone through its `grouped_light` service, and sets their
+    /// brightness (1–100) when switching on.
+    ///
+    /// # Errors
+    /// [`HueError::InvalidResource`] for a malformed ID, and transport, status and answer failures.
+    pub async fn set_grouped_light(
+        &self,
+        id: &str,
+        on: bool,
+        brightness: Option<u8>,
+    ) -> Result<(), HueError> {
+        self.put_json("grouped_light", id, &switch_body(on, brightness))
+            .await
+    }
+
+    /// Switches one light, and sets its brightness (1–100) when switching on.
+    ///
+    /// # Errors
+    /// As [`Self::set_grouped_light`].
+    pub async fn set_light(&self, id: &str, on: bool, brightness: Option<u8>) -> Result<(), HueError> {
+        self.put_json("light", id, &switch_body(on, brightness)).await
+    }
+
+    /// Recalls a scene.
+    ///
+    /// # Errors
+    /// As [`Self::set_grouped_light`].
+    pub async fn activate_scene(&self, id: &str) -> Result<(), HueError> {
+        let body = serde_json::json!({ "recall": { "action": "active" } });
+        self.put_json("scene", id, &body).await
+    }
+
     /// The `data` array of `GET /clip/v2/resource/<kind>`.
     ///
     /// # Errors
@@ -406,6 +471,21 @@ impl HueBridgeClient {
         check_status(response.status())?;
         Ok(response)
     }
+}
+
+/// `{"on": {"on": …}}`, with `{"dimming": {"brightness": …}}` (clamped to 1–100) when switching on.
+fn switch_body(on: bool, brightness: Option<u8>) -> Value {
+    let mut body = serde_json::json!({ "on": { "on": on } });
+    if let (true, Some(brightness)) = (on, brightness) {
+        body["dimming"] = serde_json::json!({ "brightness": f64::from(brightness.clamp(1, 100)) });
+    }
+    body
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn check_status(status: reqwest::StatusCode) -> Result<(), HueError> {
@@ -547,6 +627,9 @@ pub struct HueGroup {
     pub archetype: Option<String>,
     /// Devices (rooms) or lights (zones) in the group.
     pub children: Vec<HueRef>,
+    /// The `grouped_light` service that switches all of the group's lights at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grouped_light: Option<String>,
 }
 
 /// A light.
@@ -587,10 +670,17 @@ pub struct HueSnapshot {
 
 fn clean_id(value: Option<&Value>) -> Option<String> {
     let id = value?.as_str()?;
-    (!id.is_empty()
-        && id.len() <= MAX_ID_LEN
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-    .then(|| id.to_owned())
+    valid_id(id).then(|| id.to_owned())
+}
+
+/// The `grouped_light` service among a room's or zone's `services`.
+fn grouped_light(value: Option<&Value>) -> Option<String> {
+    value?
+        .as_array()?
+        .iter()
+        .take(MAX_RESOURCES_PER_TYPE)
+        .find(|service| service.get("rtype").and_then(Value::as_str) == Some("grouped_light"))
+        .and_then(|service| clean_id(service.get("rid")))
 }
 
 fn clean_text(value: Option<&Value>) -> Option<String> {
@@ -667,6 +757,7 @@ impl HueSnapshot {
                     name,
                     archetype,
                     children: refs(item.get("children")),
+                    grouped_light: grouped_light(item.get("services")),
                 };
                 let map = if kind == ResourceKind::Room {
                     &mut self.rooms
@@ -727,6 +818,9 @@ impl HueSnapshot {
                     }
                     if item.get("children").is_some() {
                         group.children = refs(item.get("children"));
+                    }
+                    if item.get("services").is_some() {
+                        group.grouped_light = grouped_light(item.get("services"));
                     }
                 }
             }

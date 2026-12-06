@@ -28,6 +28,8 @@ pub const MAX_EMAIL_MESSAGES: usize = 5;
 pub const MAX_CALENDAR_EVENTS: usize = 6;
 pub const MAX_TASK_ITEMS: usize = 8;
 pub const MAX_HEALTH_METRICS: usize = 4;
+/// Most rooms and zones a smart home card lists (Issue #25b).
+pub const MAX_SMARTHOME_ROOMS: usize = 12;
 /// Longest email snippet, in characters (plain text).
 pub const MAX_EMAIL_SNIPPET_CHARS: usize = 180;
 /// Longest single text field of a card item, in characters.
@@ -36,12 +38,13 @@ pub const MAX_CARD_FIELD_CHARS: usize = 160;
 pub const MAX_SYNC_SOURCES: usize = 8;
 
 /// The domains that have a card kind, in the order cards are offered when a turn touches several.
-pub const CARD_DOMAINS: [DomainTag; 5] = [
+pub const CARD_DOMAINS: [DomainTag; 6] = [
     DomainTag::Finance,
     DomainTag::Calendar,
     DomainTag::Email,
     DomainTag::Tasks,
     DomainTag::Health,
+    DomainTag::SmartHome,
 ];
 
 /// A card with what it is about, how far it can be trusted and where its data comes from.
@@ -159,6 +162,13 @@ pub enum ResponseCard {
         metrics: Vec<HealthMetricItem>,
         latest_workout: Option<WorkoutCardItem>,
     },
+    /// Issue #25b: the rooms and zones of the paired Hue bridges, from their live state in RAM.
+    SmartHome {
+        rooms: Vec<SmartHomeRoomItem>,
+        /// Lights on, across every bridge (not only the rooms listed).
+        total_on: usize,
+        total_lights: usize,
+    },
 }
 
 impl ResponseCard {
@@ -171,6 +181,7 @@ impl ResponseCard {
             Self::Calendar { .. } => "calendar",
             Self::Tasks { .. } => "tasks",
             Self::Health { .. } => "health",
+            Self::SmartHome { .. } => "smart_home",
         }
     }
 
@@ -183,6 +194,7 @@ impl ResponseCard {
             Self::Calendar { .. } => DomainTag::Calendar,
             Self::Tasks { .. } => DomainTag::Tasks,
             Self::Health { .. } => DomainTag::Health,
+            Self::SmartHome { .. } => DomainTag::SmartHome,
         }
     }
 
@@ -205,6 +217,11 @@ impl ResponseCard {
                 latest_workout,
                 ..
             } => metrics.is_empty() && latest_workout.is_none(),
+            Self::SmartHome {
+                rooms,
+                total_lights,
+                ..
+            } => rooms.is_empty() && *total_lights == 0,
         }
     }
 
@@ -311,6 +328,14 @@ impl ResponseCard {
                     }
                 }
             }
+            Self::SmartHome { rooms, .. } => {
+                rooms.truncate(MAX_SMARTHOME_ROOMS);
+                for r in rooms {
+                    clamp(&mut r.name, MAX_CARD_FIELD_CHARS);
+                    r.lights_on = r.lights_on.min(r.lights_total);
+                    r.brightness_pct = r.brightness_pct.map(|b| b.min(100));
+                }
+            }
         }
     }
 }
@@ -347,6 +372,14 @@ impl fmt::Debug for ResponseCard {
             } => s
                 .field("metrics_len", &metrics.len())
                 .field("has_workout", &latest_workout.is_some()),
+            Self::SmartHome {
+                rooms,
+                total_on,
+                total_lights,
+            } => s
+                .field("rooms_len", &rooms.len())
+                .field("total_on", total_on)
+                .field("total_lights", total_lights),
         };
         s.finish()
     }
@@ -438,6 +471,19 @@ pub struct WorkoutCardItem {
     pub calories: Option<String>,
 }
 
+/// A Hue room or zone: how many of its lights are on, and their mean brightness when any is.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartHomeRoomItem {
+    pub name: String,
+    /// Any light of the room is on.
+    pub on: bool,
+    pub lights_on: usize,
+    pub lights_total: usize,
+    /// 1–100, the mean of the dimmable lights that are on. `None` when all are off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness_pct: Option<u8>,
+}
+
 macro_rules! redacted_debug {
     ($($ty:ident),*) => {
         $(impl fmt::Debug for $ty {
@@ -455,7 +501,8 @@ redacted_debug!(
     CalendarCardItem,
     TaskCardItem,
     HealthMetricItem,
-    WorkoutCardItem
+    WorkoutCardItem,
+    SmartHomeRoomItem
 );
 
 impl HydratedCard {
@@ -564,6 +611,42 @@ mod tests {
         let json = serde_json::to_value(&card).expect("json");
         let account = json["messages"][0]["account"].as_str().expect("account");
         assert_eq!(account.chars().count(), MAX_CARD_FIELD_CHARS);
+    }
+
+    /// Issue #25b: a smart home card never prints room names, is bounded and keeps its counts
+    /// consistent, and is `smart_home` on the wire.
+    #[test]
+    fn smart_home_card_is_redacted_bounded_and_tagged() {
+        let room = |i: usize| SmartHomeRoomItem {
+            name: format!("Secret den {i} {}", "x".repeat(300)),
+            on: true,
+            lights_on: 9,
+            lights_total: 3,
+            brightness_pct: Some(250),
+        };
+        let mut card = ResponseCard::SmartHome {
+            rooms: (0..20).map(room).collect(),
+            total_on: 4,
+            total_lights: 9,
+        };
+        let printed = format!("{card:?}");
+        assert!(!printed.contains("Secret den"), "{printed}");
+        assert!(!card.is_empty());
+        assert_eq!(card.domain(), DomainTag::SmartHome);
+        card.enforce_bounds();
+        let ResponseCard::SmartHome { rooms, .. } = &card else {
+            panic!("smart home");
+        };
+        assert_eq!(rooms.len(), MAX_SMARTHOME_ROOMS);
+        assert_eq!(rooms[0].name.chars().count(), MAX_CARD_FIELD_CHARS);
+        assert_eq!((rooms[0].lights_on, rooms[0].brightness_pct), (3, Some(100)));
+        let json = serde_json::to_value(&card).expect("json");
+        assert_eq!(json["kind"], "smart_home");
+        let back: ResponseCard = serde_json::from_value(json).expect("round trip");
+        assert_eq!(back, card);
+        let empty = ResponseCard::SmartHome { rooms: Vec::new(), total_on: 0, total_lights: 0 };
+        assert!(empty.is_empty());
+        assert!(CARD_DOMAINS.contains(&DomainTag::SmartHome));
     }
 
     #[test]

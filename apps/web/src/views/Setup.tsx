@@ -1,5 +1,5 @@
-import { ArrowDown, ArrowUp, Check, Download, RefreshCw } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { ArrowDown, ArrowUp, Check, Download, Lightbulb, RefreshCw } from "lucide-react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   api,
   type CaldavPreset,
@@ -7,6 +7,8 @@ import {
   type ConfiguredConnector,
   type GoogleAccount,
   type GoogleScope,
+  type HueBridgeStatus,
+  type HueDiscoveredBridge,
   type ImapPreset,
   type Discovery,
   type PrivacyPreset,
@@ -728,6 +730,7 @@ function ConnectStep({ simplefinConnected }: { simplefinConnected: boolean }) {
         connectors={simplefin}
         reload={reload}
       />
+      <HueCard />
       <ErrorNote>{status.error}</ErrorNote>
     </>
   );
@@ -1400,6 +1403,217 @@ function SimplefinCard({
         <ErrorNote>{claim.error}</ErrorNote>
       </div>
     </>
+  );
+}
+
+/** How often a Hue pairing attempt is repeated while the user walks to the bridge. */
+const HUE_PAIR_EVERY_MS = 2000;
+/** How long the link button is waited for. */
+const HUE_PAIR_FOR_MS = 30_000;
+
+/** A short, readable bridge name: `Hue Bridge ·  …a1b2c3` (the ID's last six digits). */
+function bridgeName(bridgeId: string): string {
+  return `Hue Bridge · …${bridgeId.slice(-6)}`;
+}
+
+/**
+ * Issue #25b: Philips Hue in under 30 s. The LAN is scanned at once (or the address is typed),
+ * then a pairing attempt runs every 2 s while the user presses the bridge's round button, for up
+ * to 30 s. Keys never reach the browser: the daemon seals them in the vault.
+ */
+function HueCard() {
+  const status = useResource(api.hueStatus);
+  const bridges = status.data?.bridges ?? [];
+  const reloadStatus = status.reload;
+  const [found, setFound] = useState<HueDiscoveredBridge[]>();
+  const [manualIp, setManualIp] = useState("");
+  const [adding, setAdding] = useState(false);
+  // Seconds left while waiting for the link button, or `undefined` when not pairing.
+  const [waiting, setWaiting] = useState<number>();
+  const scan = useAction();
+  const pairing = useAction();
+  const removing = useAction();
+  const cancelled = useRef(false);
+  const loaded = status.data !== undefined;
+  const showForm = loaded && (bridges.length === 0 || adding);
+
+  const runScan = scan.run;
+  useEffect(() => {
+    if (!showForm || found !== undefined) return;
+    void runScan(async () => {
+      const result = await api.hueDiscover();
+      const paired = new Set(bridges.map((b) => b.bridge_id));
+      setFound(result.bridges.filter((b) => !paired.has(b.bridge_id)));
+    });
+  }, [showForm, found, bridges, runScan]);
+  // Leaving Setup stops the polling.
+  useEffect(
+    () => () => {
+      cancelled.current = true;
+    },
+    [],
+  );
+
+  const pair = (ip: string, bridgeId?: string) =>
+    void pairing.run(async () => {
+      cancelled.current = false;
+      const slug = uniqueSlug("", "hue", bridges.map((b) => b.slug));
+      const deadline = Date.now() + HUE_PAIR_FOR_MS;
+      try {
+        for (;;) {
+          setWaiting(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
+          const result = await api.huePair(ip, bridgeId, slug);
+          if (result.status === "connected") {
+            setAdding(false);
+            setFound(undefined);
+            setManualIp("");
+            await reloadStatus();
+            return;
+          }
+          if (cancelled.current) return;
+          if (Date.now() + HUE_PAIR_EVERY_MS > deadline) {
+            throw new Error(
+              "The button was not pressed within 30 seconds. Press it, then try again.",
+            );
+          }
+          await new Promise((resolve) => setTimeout(resolve, HUE_PAIR_EVERY_MS));
+          if (cancelled.current) return;
+        }
+      } finally {
+        setWaiting(undefined);
+      }
+    });
+
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
+      <p className="flex items-center gap-1.5 font-medium">
+        <Lightbulb aria-hidden className="size-4 text-muted" /> Philips Hue
+      </p>
+      {bridges.length > 0 && (
+        <ul className="flex flex-col gap-1">
+          {bridges.map((bridge) => (
+            <HueBridgeRow
+              key={bridge.slug}
+              bridge={bridge}
+              busy={removing.busy || pairing.busy}
+              onDisconnect={() =>
+                void removing.run(async () => {
+                  await api.hueDisconnect(bridge.slug);
+                  setFound(undefined);
+                  await reloadStatus();
+                })
+              }
+            />
+          ))}
+        </ul>
+      )}
+      {waiting !== undefined ? (
+        <div role="status" className="flex flex-col gap-2 rounded-md bg-raised p-3">
+          <p className="font-medium">Press the round button on top of your Hue Bridge</p>
+          <p className="text-muted tabular-nums">Waiting for it… {waiting}s left</p>
+          <div>
+            <Button
+              look="ghost"
+              onClick={() => {
+                cancelled.current = true;
+              }}
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
+      ) : showForm ? (
+        <div className="flex flex-col gap-2">
+          <p className="text-muted">
+            Lights stay on your home network: the bridge is reached on your LAN only, and its key
+            is stored encrypted on this machine.
+          </p>
+          {scan.busy && <p className="text-muted">Looking for bridges on your network…</p>}
+          {found && found.length > 0 && (
+            <ul className="flex flex-col gap-1">
+              {found.map((bridge) => (
+                <li key={bridge.bridge_id} className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    {bridgeName(bridge.bridge_id)} <span className="text-muted">({bridge.ip})</span>
+                  </span>
+                  <Button disabled={pairing.busy} onClick={() => pair(bridge.ip, bridge.bridge_id)}>
+                    Connect
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {found && found.length === 0 && !scan.busy && (
+            <div className="flex flex-wrap items-center gap-2 text-muted">
+              <span>No bridge answered.</span>
+              <Button look="ghost" disabled={scan.busy} onClick={() => setFound(undefined)}>
+                Search again
+              </Button>
+            </div>
+          )}
+          <details className="text-muted">
+            <summary className="cursor-pointer">Enter the bridge’s address instead</summary>
+            <form
+              className="mt-2 flex flex-wrap gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                pair(manualIp.trim());
+              }}
+            >
+              <Input
+                className="min-w-0 flex-1 font-mono"
+                aria-label="Hue Bridge IP address"
+                autoComplete="off"
+                spellCheck={false}
+                inputMode="decimal"
+                value={manualIp}
+                onChange={(event) => setManualIp(event.target.value)}
+                placeholder="192.168.1.20"
+              />
+              <Button type="submit" disabled={pairing.busy || manualIp.trim() === ""}>
+                Connect
+              </Button>
+            </form>
+          </details>
+          {adding && (
+            <div>
+              <Button look="ghost" disabled={pairing.busy} onClick={() => setAdding(false)}>
+                Cancel
+              </Button>
+            </div>
+          )}
+        </div>
+      ) : (
+        bridges.length > 0 && (
+          <div>
+            <Button look="ghost" disabled={pairing.busy} onClick={() => setAdding(true)}>
+              + Add another bridge
+            </Button>
+          </div>
+        )
+      )}
+      <ErrorNote>{pairing.error ?? removing.error ?? scan.error ?? status.error}</ErrorNote>
+    </div>
+  );
+}
+
+function HueBridgeRow(props: { bridge: HueBridgeStatus; busy: boolean; onDisconnect: () => void }) {
+  const { bridge } = props;
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  return (
+    <li className="flex flex-wrap items-center justify-between gap-2">
+      <p role="status">
+        <Check aria-hidden className="inline size-4" /> Connected: {bridgeName(bridge.bridge_id)}
+        <span className="text-muted">
+          {" "}
+          · {plural(bridge.rooms_count, "room")} · {plural(bridge.lights_count, "light")}
+          {!bridge.connected && " · reconnecting"}
+        </span>
+      </p>
+      <Button look="ghost" disabled={props.busy} onClick={props.onDisconnect}>
+        Disconnect
+      </Button>
+    </li>
   );
 }
 
