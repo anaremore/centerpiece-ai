@@ -6,7 +6,7 @@ use rust_embed::RustEmbed;
 
 /// Sent with every response. Keeps the page from loading or posting anything to another HTTP origin,
 /// so that rendered content cannot leak data through images, fonts, styles or forms.
-pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 
 /// Output of `npm run build` in `apps/web`. Empty if it was not run before compiling this crate.
 #[derive(RustEmbed)]

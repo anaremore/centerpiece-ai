@@ -276,18 +276,19 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    /// The `img-src` sources of the WebView's CSP in `tauri.conf.json`.
-    fn img_src() -> Vec<String> {
+    /// The sources of one directive in the WebView's CSP in `tauri.conf.json`.
+    fn csp_sources(directive_name: &str) -> Vec<String> {
         let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
             .expect("tauri.conf.json parses");
         let csp = config["app"]["security"]["csp"]
             .as_str()
             .expect("app.security.csp is a string");
+        let prefix = format!("{directive_name} ");
         let directive = csp
             .split(';')
             .map(str::trim)
-            .find(|directive| directive.starts_with("img-src "))
-            .expect("the CSP has an img-src directive");
+            .find(|directive| directive.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("the CSP has a {directive_name} directive"));
         directive
             .split_whitespace()
             .skip(1)
@@ -300,7 +301,7 @@ mod tests {
     /// can never request a third-party image.
     #[test]
     fn csp_img_src_allows_blob_but_no_network_images() {
-        let sources = img_src();
+        let sources = csp_sources("img-src");
         for wanted in ["'self'", "data:", "blob:"] {
             assert!(
                 sources.iter().any(|s| s == wanted),
@@ -316,6 +317,30 @@ mod tests {
             assert!(
                 !lower.starts_with("http") && !lower.contains('*') && !lower.contains('.'),
                 "img-src allows a network source {source}"
+            );
+        }
+    }
+
+    /// Spoken replies and speaker tests play local WAV bytes via `URL.createObjectURL`, so
+    /// `media-src` allows `blob:` and `'self'` only — never a network scheme or host.
+    #[test]
+    fn csp_media_src_allows_blob_but_no_network_media() {
+        let sources = csp_sources("media-src");
+        for wanted in ["'self'", "blob:"] {
+            assert!(
+                sources.iter().any(|s| s == wanted),
+                "media-src lacks {wanted}: {sources:?}"
+            );
+        }
+        for source in &sources {
+            assert!(
+                ["'self'", "blob:"].contains(&source.as_str()),
+                "media-src allows {source}: {sources:?}"
+            );
+            let lower = source.to_ascii_lowercase();
+            assert!(
+                !lower.starts_with("http") && !lower.contains('*') && !lower.contains('.'),
+                "media-src allows a network source {source}"
             );
         }
     }

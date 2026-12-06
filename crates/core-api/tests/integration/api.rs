@@ -536,6 +536,7 @@ async fn web_app_is_embedded_and_locked_down() {
     for directive in [
         "default-src 'self'",
         "img-src 'self' data: blob:",
+        "media-src 'self' blob:",
         "style-src 'self' 'unsafe-inline'",
         "font-src 'self'",
         "connect-src 'self'",
