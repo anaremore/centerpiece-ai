@@ -1,7 +1,8 @@
 /**
  * Structured domain cards (`card.v1`, Issue #17b): the records behind an answer, drawn by the
  * daemon from stored data rather than by a model. Every field is untrusted plain text, so it is
- * only ever a React text node here — no HTML, no links, no images.
+ * only ever a React text node here — no HTML, no links, no images. The one exception, the
+ * `web_images` card, lives in `WebImages.tsx` under its own stricter rules (Issue #39b).
  *
  * Layout follows the container, not the viewport (`@container`): the same card is 2-across in
  * the narrow quick chat and 4-across in the full chat.
@@ -11,6 +12,7 @@ import {
   Check,
   CheckSquare,
   HeartPulse,
+  Image,
   Lightbulb,
   type LucideIcon,
   Mail,
@@ -65,6 +67,7 @@ import {
   shortDate,
   syncCaption,
 } from "./cardModel";
+import { WebImagesBody } from "./WebImages";
 
 interface CardContext {
   /** Connected over the E2EE relay: connectors are out of reach, so they are named, not linked. */
@@ -116,6 +119,8 @@ function cardBody(card: ResponseCard, compact: boolean): ReactNode {
       return <SmartHomeBody card={card} compact={compact} />;
     case "media":
       return <MediaBody card={card} compact={compact} />;
+    case "web_images":
+      return <WebImagesBody card={card} />;
     default:
       // Adaptive Cards rule: an unknown schema fails silently instead of breaking the thread.
       return null;
@@ -135,21 +140,28 @@ const kindIcon: Partial<Record<string, LucideIcon>> = {
   health: HeartPulse,
   smart_home: Lightbulb,
   media: Music,
+  web_images: Image,
+};
+
+/** A header title per kind where the domain's own name says too little. */
+const kindTitle: Partial<Record<string, string>> = {
+  web_images: "Images",
 };
 
 /** The frame: domain, then a quiet line on where the data comes from. */
 export function CardShell({ card, children }: { card: HydratedCard; children: ReactNode }) {
   const caption = syncCaption(card.sync);
   const Icon = kindIcon[card.card.kind];
+  const title = kindTitle[card.card.kind] ?? domainLabel[card.domain] ?? card.card.kind;
   return (
     <section
-      aria-label={`${domainLabel[card.domain] ?? card.card.kind} card`}
+      aria-label={`${title} card`}
       className={`@container hairline-top min-w-0 overflow-hidden rounded-xl bg-panel wrap-normal ${shellBorder(card)}`}
     >
       <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 border-b border-line px-3 py-2">
         <h3 className="flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wide whitespace-nowrap text-text uppercase">
           {Icon && <Icon aria-hidden className="size-3.5 shrink-0 text-muted" />}
-          {domainLabel[card.domain] ?? card.card.kind}
+          {title}
         </h3>
         <p className="min-w-0 truncate text-xs text-muted">
           {isExternal(card) && <span>External{caption && " · "}</span>}

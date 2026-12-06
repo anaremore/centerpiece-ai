@@ -5,6 +5,7 @@ import type { DomainSyncState, HydratedCard, ResponseCard, SmartHomeRoomItem } f
 import {
   amountClass,
   amountTone,
+  bentoLayout,
   cardsFromEvent,
   clampPercent,
   dimmedTile,
@@ -14,6 +15,8 @@ import {
   dueDateInput,
   emptyNotice,
   eventWhen,
+  httpsHostOf,
+  isBlobUrl,
   isHexColor,
   itemCount,
   knownKind,
@@ -26,11 +29,16 @@ import {
   optimisticToggle,
   ROOM_SWATCHES,
   roomTarget,
+  providerLabel,
   roomTiles,
+  safeHttpsUrl,
   shellBorder,
+  stepIndex,
   shortDate,
   syncCaption,
   trackTime,
+  webImageItems,
+  webLinks,
 } from "./cardModel.ts";
 
 const NOW = Date.parse("2026-12-05T12:00:00Z");
@@ -40,7 +48,7 @@ function card(
   sync: DomainSyncState = { state: "local_only_store" },
   trust: HydratedCard["trust"] = "trusted_user",
 ): HydratedCard {
-  const domain = body.kind;
+  const domain = body.kind === "web_images" ? "public" : body.kind;
   return { domain, trust, sync, card: body };
 }
 
@@ -513,5 +521,164 @@ describe("Hue dimmer, colors and per-light drawer (Issue #32)", () => {
     const api = source("../api.ts");
     assert.match(api, /json<HueControlResult>\("POST", "\/hue\/room", \{ room, \.\.\.patch \}\)/u);
     assert.match(api, /json<HueControlResult>\("POST", "\/hue\/light", \{ light, \.\.\.patch \}\)/u);
+  });
+});
+
+describe("web image cards (card.v1 `web_images`, Issue #39b)", () => {
+  const item = (id: string, source_url: string, title = "Red fox") => ({
+    id,
+    title,
+    source_host: "ignored.example",
+    source_url,
+    width: 800,
+    height: 600,
+    alt: "A fox",
+  });
+  const body: Extract<ResponseCard, { kind: "web_images" }> = {
+    kind: "web_images",
+    query: "red fox",
+    provider: "wikimedia",
+    items: [
+      item("a1", "https://commons.wikimedia.org/wiki/File:Fox.jpg"),
+      item("../x", "https://commons.wikimedia.org/wiki/File:Bad.jpg"),
+      item("a2", "javascript:alert(1)"),
+      item("a3", "https://Upload.Example.ORG:8443/p?q=1#f", "<img src=x onerror=alert(1)>"),
+    ],
+    links: [
+      { title: "More on Commons", host: "x", url: "https://commons.wikimedia.org/w/index.php?search=fox" },
+      { title: "Bad", host: "x", url: "http://example.com/" },
+    ],
+  };
+  const images = card(body, { state: "local_only_store" }, "untrusted_external");
+
+  it("draws only well-formed web_images cards", () => {
+    assert.equal(knownKind(images), "web_images");
+    assert.equal(knownKind({ ...images, card: { kind: "web_images", items: [] } }), null);
+    assert.equal(knownKind({ ...images, card: { kind: "web_images", items: {}, links: [] } }), null);
+    assert.equal(cardsFromEvent({ schema: "card.v1", cards: [images] }).length, 1);
+  });
+
+  it("refuses every source link that is not a plain https:// page", () => {
+    assert.equal(safeHttpsUrl("https://example.com/a?b=c#d"), "https://example.com/a?b=c#d");
+    for (const bad of [
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      "data:text/html,<script>x</script>",
+      "http://example.com/",
+      "HTTPS://example.com/",
+      "//example.com/",
+      "https://user:pass@example.com/",
+      "https://user@example.com/",
+      "https:///path",
+      "https://",
+      "https://exa mple.com/",
+      "https://example.com/\n",
+      "https://example.com/\u0000",
+      "https://example.com\\@evil.com/",
+      "https://exämple.com/",
+      ` https://example.com/`,
+      `https://example.com/${"a".repeat(2048)}`,
+      "blob:https://example.com/x",
+      42,
+      null,
+    ]) {
+      assert.equal(safeHttpsUrl(bad), null, String(bad));
+    }
+    assert.equal(httpsHostOf("https://Upload.Example.ORG:8443/p"), "upload.example.org");
+    assert.equal(httpsHostOf("javascript:alert(1)"), "");
+  });
+
+  it("drops items with a bad id or link and derives each host itself", () => {
+    const shown = webImageItems(body);
+    assert.deepEqual(
+      shown.map((view) => [view.id, view.host, view.title]),
+      [
+        ["a1", "commons.wikimedia.org", "Red fox"],
+        ["a3", "upload.example.org", "<img src=x onerror=alert(1)>"],
+      ],
+    );
+    assert.deepEqual(webLinks(body).map((link) => link.url), [
+      "https://commons.wikimedia.org/w/index.php?search=fox",
+    ]);
+    assert.equal(itemCount(body), 3);
+    // At most six images and four links, whatever the wire says.
+    const many = {
+      items: Array.from({ length: 10 }, (_, i) => item(`i${i}`, "https://e.org/")),
+      links: Array.from({ length: 9 }, () => ({ title: "t", host: "e.org", url: "https://e.org/" })),
+    };
+    assert.equal(webImageItems(many).length, 6);
+    assert.equal(webLinks(many).length, 4);
+    assert.deepEqual(webImageItems({ items: [null, 7, { id: "a" }] }), []);
+    // An empty card falls back to the plain empty notice.
+    const empty = card({ ...body, items: [], links: [] });
+    assert.equal(emptyNotice(empty, false)?.text, "Nothing to show here.");
+  });
+
+  it("lays out 1, 2, 3 and more images, with +N on the last tile", () => {
+    assert.deepEqual(bentoLayout(0), { tiles: 0, overflow: 0, shape: "none" });
+    assert.deepEqual(bentoLayout(1), { tiles: 1, overflow: 0, shape: "single" });
+    assert.deepEqual(bentoLayout(2), { tiles: 2, overflow: 0, shape: "pair" });
+    assert.deepEqual(bentoLayout(3), { tiles: 3, overflow: 0, shape: "trio" });
+    assert.deepEqual(bentoLayout(6), { tiles: 3, overflow: 3, shape: "trio" });
+    assert.equal(stepIndex(0, -1, 4), 3);
+    assert.equal(stepIndex(3, 1, 4), 0);
+    assert.equal(stepIndex(0, 1, 0), 0);
+    assert.equal(providerLabel("openverse"), "Openverse");
+    assert.equal(providerLabel("other <b>"), "other <b>");
+  });
+
+  it("shows only blob: URLs in <img> and only validated https:// links, in a new tab", () => {
+    assert.equal(isBlobUrl("blob:http://127.0.0.1/abc"), true);
+    for (const bad of ["https://e.org/x.png", "data:image/png;base64,AA", "javascript:x", "", null]) {
+      assert.equal(isBlobUrl(bad), false, String(bad));
+    }
+    const tsx = source("./WebImages.tsx");
+    assert.match(source("./cards.tsx"), /case "web_images":\s*return <WebImagesBody card=\{card\} \/>;/u);
+    assert.doesNotMatch(tsx, /dangerouslySetInnerHTML|innerHTML|srcSet|srcset/u);
+    assert.doesNotMatch(tsx, /centerpiece/iu);
+    // Every image source is the `blob:` URL checked by `blobOf`, made from `fetchMediaBlob` bytes.
+    const sources = [...tsx.matchAll(/\bsrc=\{?([^\s}>]+)/gu)].map((m) => m[1]);
+    assert.deepEqual(sources, ["url", "url"]);
+    assert.equal((tsx.match(/<img\s/gu) ?? []).length, 2);
+    assert.equal((tsx.match(/const url = blobOf\(media(?:\[item\.id\])?\);/gu) ?? []).length, 2);
+    assert.match(tsx, /return state\?\.state === "ready" && isBlobUrl\(state\.url\) \? state\.url : null;/u);
+    assert.match(tsx, /const url = URL\.createObjectURL\(blob\);/u);
+    assert.match(tsx, /fetchMediaBlob\(id, controller\.signal\)/u);
+    // Cleanup: every load aborted and every object URL revoked.
+    assert.match(tsx, /for \(const controller of controllers\) controller\.abort\(\);/u);
+    assert.match(tsx, /for \(const url of made\) URL\.revokeObjectURL\(url\);/u);
+    // One anchor, fed only by `safeHttpsUrl`, opened in a new tab without opener or referrer.
+    assert.equal((tsx.match(/<a\s/gu) ?? []).length, 1);
+    assert.deepEqual([...tsx.matchAll(/\bhref=\{?([^\s}>]+)/gu)].map((m) => m[1]), ["href"]);
+    assert.match(tsx, /const href = safeHttpsUrl\(url\);\s*if \(!href\) return <span/u);
+    assert.match(tsx, /href=\{href\}\s*target="_blank"\s*rel="noopener noreferrer"/u);
+    // The lightbox is a native dialog: Esc, ← / →, and a backdrop press that started there.
+    assert.match(tsx, /<dialog/u);
+    assert.match(tsx, /element\.showModal\(\)/u);
+    assert.match(tsx, /event\.key === "ArrowLeft"/u);
+    assert.match(tsx, /event\.key === "ArrowRight"/u);
+    assert.match(tsx, /pressedBackdrop\.current = event\.target === event\.currentTarget;/u);
+    // An expired image is words, never a broken image icon.
+    assert.match(tsx, /media\?\.state === "missing"/u);
+    assert.match(tsx, /<MissingImage item=\{item\}/u);
+  });
+
+  it("offers an optional, loopback-only Brave Search key that is never kept in the browser", () => {
+    const setup = source("../views/Setup.tsx");
+    assert.match(setup, /<BraveSearchCard \/>/u);
+    assert.match(
+      setup,
+      /function BraveSearchCard\(\) \{\s*\/\/[^\n]*\n\s*if \(useRemote\(\)\.mode === "remote"\) return null;/u,
+    );
+    const brave = setup.slice(setup.indexOf("function BraveSearchCardLocal"), setup.indexOf("function PairStep"));
+    assert.ok(brave.length > 0);
+    assert.match(brave, /type="password"/u);
+    assert.match(brave, /autoComplete="off"/u);
+    assert.match(brave, /Wikimedia Commons and Openverse for free, with\s+no key needed/u);
+    assert.match(brave, /api\.saveBraveSearchKey\(apiKey\)/u);
+    assert.match(brave, /api\.deleteBraveSearchKey\(\)/u);
+    assert.match(brave, /"Connected" : "Not configured"/u);
+    assert.doesNotMatch(brave, /localStorage|sessionStorage|indexedDB/u);
+    assert.doesNotMatch(brave, /Centerpiece/u);
   });
 });

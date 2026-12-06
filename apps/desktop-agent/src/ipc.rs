@@ -357,6 +357,23 @@ pub async fn api_request(
     state.daemon.api_request(&method, &path, body).await
 }
 
+/// What [`media_image`] fails with for an image the daemon no longer holds; the web app reads it
+/// as "expired" (`null`), not as an error.
+pub const MEDIA_NOT_FOUND: &str = "not_found";
+
+/// One cached web image (Issue #39b) as raw bytes (an `ArrayBuffer` in the WebView), so the Quick
+/// Chat can show it from a `blob:` URL. `api_request` carries JSON text only.
+#[tauri::command]
+pub async fn media_image(
+    state: State<'_, AgentState>,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    match state.daemon.media_image(&id).await? {
+        Some(bytes) => Ok(tauri::ipc::Response::new(bytes)),
+        None => Err(MEDIA_NOT_FOUND.to_owned()),
+    }
+}
+
 #[tauri::command]
 pub async fn api_chat_stream(
     state: State<'_, AgentState>,

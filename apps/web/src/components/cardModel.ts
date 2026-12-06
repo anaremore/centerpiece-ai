@@ -4,6 +4,7 @@
  * untrusted plain text: nothing here builds HTML or a URL from one.
  */
 import type { DomainSyncState, HydratedCard, ResponseCard, TaskStatus } from "../api.ts";
+import { isMediaImageId } from "../apiCore.ts";
 
 /** The card kinds this build knows how to draw. A newer daemon may send others. */
 export const KNOWN_CARD_KINDS = [
@@ -14,6 +15,7 @@ export const KNOWN_CARD_KINDS = [
   "health",
   "smart_home",
   "media",
+  "web_images",
 ] as const;
 export type KnownCardKind = (typeof KNOWN_CARD_KINDS)[number];
 
@@ -60,6 +62,8 @@ export function knownKind(card: unknown): KnownCardKind | null {
             typeof (record.now_playing as { name?: unknown }).name === "string"))
         ? "media"
         : null;
+    case "web_images":
+      return Array.isArray(record.items) && Array.isArray(record.links) ? "web_images" : null;
   }
 }
 
@@ -92,6 +96,8 @@ export function itemCount(card: ResponseCard): number {
       return card.rooms.length || card.total_lights;
     case "media":
       return (card.now_playing ? 1 : 0) + card.recent.length + card.devices.length;
+    case "web_images":
+      return webImageItems(card).length + webLinks(card).length;
     default:
       return 0;
   }
@@ -507,4 +513,161 @@ export function metricProgress(label: string, value: string): number | null {
 /** Sentence-case a metric label (`resting heart rate` → `Resting heart rate`). */
 export function metricLabel(label: string): string {
   return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Web images (Issue #39b)
+// ---------------------------------------------------------------------------------------------
+
+/** Same bounds as `core_types::cards` (`MAX_WEB_*`). */
+export const MAX_WEB_IMAGE_ITEMS = 6;
+export const MAX_WEB_IMAGE_LINKS = 4;
+export const MAX_WEB_URL_CHARS = 2048;
+/** How many tiles the collage shows; the rest open from the last tile's `+N`. */
+export const WEB_IMAGE_TILES = 3;
+
+/**
+ * `url` when it is a plain `https://` link a card may open, else `null`: at most
+ * [`MAX_WEB_URL_CHARS`], printable ASCII only (no spaces, controls or backslashes), no user info,
+ * a non-empty host. The same rule as `core_types::https_host`, checked again here because a card
+ * on the wire is never trusted: `javascript:`, `data:`, `http:` and the rest are refused.
+ */
+export function safeHttpsUrl(url: unknown): string | null {
+  if (typeof url !== "string" || url.length > MAX_WEB_URL_CHARS) return null;
+  if (!/^[!-~]+$/u.test(url) || url.includes("\\")) return null;
+  if (!url.startsWith("https://")) return null;
+  const authority = url.slice("https://".length).split(/[/?#]/u, 1)[0] ?? "";
+  if (authority === "" || authority.includes("@")) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || !parsed.hostname) {
+    return null;
+  }
+  return url;
+}
+
+/** The lowercase host of a safe `https://` URL (no port), or `""`. */
+export function httpsHostOf(url: string): string {
+  if (!safeHttpsUrl(url)) return "";
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/** Whether `url` is an object URL this page made (`URL.createObjectURL`): the only image source a card shows. */
+export function isBlobUrl(url: unknown): url is string {
+  return typeof url === "string" && url.startsWith("blob:");
+}
+
+/** One image of a `web_images` card as drawn: every field checked, nothing taken on trust. */
+export interface WebImageView {
+  id: string;
+  title: string;
+  alt: string;
+  /** Derived here from `url`, never the wire's `source_host`. */
+  host: string;
+  /** A safe `https://` page URL. */
+  url: string;
+  width: number;
+  height: number;
+}
+
+/** One plain link of a `web_images` card as drawn. */
+export interface WebLinkView {
+  title: string;
+  host: string;
+  url: string;
+}
+
+function plainText(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function dimension(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.min(4096, Math.round(n)) : 0;
+}
+
+/**
+ * The images of a `web_images` card that can be drawn: a well-formed opaque id and a safe source
+ * page, at most [`MAX_WEB_IMAGE_ITEMS`]. Anything else is dropped, never repaired.
+ */
+export function webImageItems(card: { items?: unknown }): WebImageView[] {
+  if (!Array.isArray(card.items)) return [];
+  const views: WebImageView[] = [];
+  for (const raw of card.items) {
+    if (views.length >= MAX_WEB_IMAGE_ITEMS) break;
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const url = safeHttpsUrl(item.source_url);
+    if (!isMediaImageId(item.id) || !url) continue;
+    const host = httpsHostOf(url);
+    views.push({
+      id: item.id,
+      title: plainText(item.title).trim() || host,
+      alt: plainText(item.alt).trim(),
+      host,
+      url,
+      width: dimension(item.width),
+      height: dimension(item.height),
+    });
+  }
+  return views;
+}
+
+/** The plain links of a `web_images` card with a safe `https://` URL, at most four. */
+export function webLinks(card: { links?: unknown }): WebLinkView[] {
+  if (!Array.isArray(card.links)) return [];
+  const views: WebLinkView[] = [];
+  for (const raw of card.links) {
+    if (views.length >= MAX_WEB_IMAGE_LINKS) break;
+    if (!raw || typeof raw !== "object") continue;
+    const link = raw as Record<string, unknown>;
+    const url = safeHttpsUrl(link.url);
+    if (!url) continue;
+    const host = httpsHostOf(url);
+    views.push({ title: plainText(link.title).trim() || host, host, url });
+  }
+  return views;
+}
+
+/** How the collage is laid out: how many tiles, and the `+N` on the last one. */
+export interface BentoLayout {
+  tiles: number;
+  overflow: number;
+  /** `single` (one wide tile), `pair` (two side by side) or `trio` (one large, two stacked). */
+  shape: "none" | "single" | "pair" | "trio";
+}
+
+export function bentoLayout(count: number): BentoLayout {
+  const total = Math.max(0, Math.floor(count));
+  const tiles = Math.min(total, WEB_IMAGE_TILES);
+  const shape = tiles === 0 ? "none" : tiles === 1 ? "single" : tiles === 2 ? "pair" : "trio";
+  return { tiles, overflow: total - tiles, shape };
+}
+
+/** The search backend's name for the attribution line; an unknown one as plain text. */
+export function providerLabel(provider: unknown): string {
+  switch (provider) {
+    case "wikimedia":
+      return "Wikimedia Commons";
+    case "openverse":
+      return "Openverse";
+    case "brave":
+      return "Brave Search";
+    default:
+      return plainText(provider).trim();
+  }
+}
+
+/** The index after `index` moving by `step` through `count` images, wrapping around. */
+export function stepIndex(index: number, step: number, count: number): number {
+  if (count <= 0) return 0;
+  return (((index + step) % count) + count) % count;
 }

@@ -8,6 +8,7 @@ fn main() {
                 "api_request",
                 "api_chat_stream",
                 "api_chat_cancel",
+                "media_image",
                 "ptt_start",
                 "ptt_preview",
                 "ptt_stop",

@@ -226,6 +226,22 @@ pub fn validate_api_path(path: &str) -> Result<&str, String> {
     Ok(path)
 }
 
+/// Same limit as the daemon's `MAX_IMAGE_BYTES`: its image proxy never serves more.
+pub const MAX_MEDIA_IMAGE_BYTES: usize = 1024 * 1024;
+
+/// How long one cached web image may take to arrive over loopback.
+const MEDIA_IMAGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The `/api/v1` path of a cached web image (Issue #39b), or an error for an id that is not an
+/// opaque cache id (`core_types::is_opaque_id`), so nothing else can be reached through it.
+pub fn media_image_path(id: &str) -> Result<String, String> {
+    if core_types::is_opaque_id(id) {
+        Ok(format!("/media/image/{id}"))
+    } else {
+        Err("invalid image id".to_owned())
+    }
+}
+
 /// Validates that an IPC HTTP method is one of the allowed REST verbs.
 pub fn parse_api_method(method: &str) -> Result<Method, String> {
     match method.to_ascii_uppercase().as_str() {
@@ -406,6 +422,50 @@ impl DaemonHandle {
             .await
             .map_err(|_| "Failed to read response from the daemon.".to_owned())?;
         Ok(TauriApiResponse { status, body: text })
+    }
+
+    /// Reads one cached web image from `GET /api/v1/media/image/:id` (Issue #39b), at most
+    /// [`MAX_MEDIA_IMAGE_BYTES`]. `Ok(None)` when the daemon no longer holds it (`404`).
+    pub async fn media_image(&self, id: &str) -> Result<Option<Vec<u8>>, String> {
+        let path = media_image_path(id)?;
+        let url = build_api_url(&self.settings.base_url(), &path)?;
+        let token = self.settings.read_token()?;
+        let mut response = self
+            .http
+            .get(url)
+            .bearer_auth(token.as_str())
+            .timeout(MEDIA_IMAGE_TIMEOUT)
+            .send()
+            .await
+            .map_err(|_| "The daemon is not answering. Check that it is running.".to_owned())?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "image request failed with status {}",
+                status.as_u16()
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_MEDIA_IMAGE_BYTES as u64)
+        {
+            return Err("image is too large".to_owned());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Failed to read the image.".to_owned())?
+        {
+            if bytes.len() + chunk.len() > MAX_MEDIA_IMAGE_BYTES {
+                return Err("image is too large".to_owned());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Some(bytes))
     }
 
     /// Uploads a RAM-only 16 kHz mono PCM16 LE recording to `POST /api/v1/audio/transcribe`.
@@ -637,6 +697,37 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// Issue #39b: the `media_image` command reaches only `/media/image/<opaque id>`; anything
+    /// that could leave that route (traversal, a query, another scheme) is refused before a request.
+    #[test]
+    fn media_image_path_accepts_only_opaque_ids() {
+        assert_eq!(
+            media_image_path("a1_B-2").as_deref(),
+            Ok("/media/image/a1_B-2")
+        );
+        assert!(media_image_path(&"x".repeat(64)).is_ok());
+        let too_long = "x".repeat(65);
+        for bad in [
+            "",
+            "../health",
+            "..",
+            "a/b",
+            "a?b=1",
+            "a#b",
+            "a%2e",
+            "a b",
+            "a\\b",
+            "https://evil.example/x.png",
+            "\u{e9}",
+            too_long.as_str(),
+        ] {
+            assert!(media_image_path(bad).is_err(), "accepted {bad:?}");
+        }
+        let url =
+            build_api_url("http://127.0.0.1:4317", &media_image_path("abc").unwrap()).unwrap();
+        assert_eq!(url.as_str(), "http://127.0.0.1:4317/api/v1/media/image/abc");
     }
 
     #[test]

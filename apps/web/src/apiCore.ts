@@ -145,3 +145,117 @@ export async function uploadVoiceMemoOver(
   if (!response.ok) throw await responseError(response);
   return response.json<VoiceMemoResult>();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Web images (Issue #39b)
+// ---------------------------------------------------------------------------------------------
+
+/** Same limit as the daemon's `MAX_IMAGE_BYTES`: the image proxy never serves more. */
+export const MAX_MEDIA_IMAGE_BYTES = 1024 * 1024;
+
+/** An opaque image id as `core_types::is_opaque_id` accepts it: 1 to 64 of `[0-9A-Za-z_-]`. */
+const MEDIA_ID = /^[A-Za-z0-9_-]{1,64}$/u;
+
+/** Whether `id` names an image of the daemon's RAM image cache (and is safe in a URL path). */
+export function isMediaImageId(id: unknown): id is string {
+  return typeof id === "string" && MEDIA_ID.test(id);
+}
+
+/** The raster types the image proxy serves, by their magic bytes; `null` for anything else. */
+export function sniffImageType(bytes: Uint8Array): "image/png" | "image/jpeg" | "image/webp" | null {
+  const at = (index: number) => bytes[index];
+  if (
+    bytes.length >= 8 &&
+    at(0) === 0x89 &&
+    at(1) === 0x50 &&
+    at(2) === 0x4e &&
+    at(3) === 0x47 &&
+    at(4) === 0x0d &&
+    at(5) === 0x0a &&
+    at(6) === 0x1a &&
+    at(7) === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (bytes.length >= 3 && at(0) === 0xff && at(1) === 0xd8 && at(2) === 0xff) return "image/jpeg";
+  if (
+    bytes.length >= 12 &&
+    String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF" &&
+    String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+/** All of `body`, or `null` once it grows past `cap` bytes (the rest is not read). */
+async function readCapped(
+  body: ReadableStream<Uint8Array>,
+  cap: number,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > cap) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+/** A `Blob` of validated raster bytes with their sniffed type, or `null` when they are not one. */
+function imageBlob(bytes: Uint8Array<ArrayBuffer> | null): Blob | null {
+  if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_MEDIA_IMAGE_BYTES) return null;
+  const type = sniffImageType(bytes);
+  return type ? new Blob([bytes], { type }) : null;
+}
+
+/**
+ * `GET /media/image/:id` over `transport`: the image as a `Blob` (for `URL.createObjectURL`), or
+ * `null` when the id is malformed, the daemon no longer holds it (`404`: the RAM cache expired) or
+ * the bytes are not a PNG, JPEG or WebP of at most [`MAX_MEDIA_IMAGE_BYTES`]. Other failures
+ * throw. Only ever the daemon's own same-origin route: there is no third-party image URL to fetch.
+ */
+export async function fetchMediaBlobOver(
+  transport: Pick<ApiTransport, "request" | "mediaImage">,
+  id: string,
+  signal?: AbortSignal,
+): Promise<Blob | null> {
+  if (!isMediaImageId(id)) return null;
+  signal?.throwIfAborted();
+  if (transport.mediaImage) {
+    const bytes = await transport.mediaImage(id, signal);
+    signal?.throwIfAborted();
+    return imageBlob(bytes);
+  }
+  const response = await transport.request(
+    "GET",
+    `/media/image/${encodeURIComponent(id)}`,
+    undefined,
+    signal,
+  );
+  if (response.status === 404) return null;
+  if (!response.ok) throw await responseError(response);
+  // Read `body` once: the relay transport hands its stream out a single time.
+  const body = response.body;
+  if (!body) return null;
+  const bytes = await readCapped(body, MAX_MEDIA_IMAGE_BYTES);
+  signal?.throwIfAborted();
+  return imageBlob(bytes);
+}

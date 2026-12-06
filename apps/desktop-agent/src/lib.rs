@@ -104,6 +104,7 @@ pub fn run() {
             ipc::api_request,
             ipc::api_chat_stream,
             ipc::api_chat_cancel,
+            ipc::media_image,
             ipc::ptt_start,
             ipc::ptt_preview,
             ipc::ptt_stop,
@@ -275,6 +276,50 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    /// The `img-src` sources of the WebView's CSP in `tauri.conf.json`.
+    fn img_src() -> Vec<String> {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("tauri.conf.json parses");
+        let csp = config["app"]["security"]["csp"]
+            .as_str()
+            .expect("app.security.csp is a string");
+        let directive = csp
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("img-src "))
+            .expect("the CSP has an img-src directive");
+        directive
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Issue #39b: web images reach the Quick Chat only as `blob:` URLs of bytes read from the
+    /// daemon, so `img-src` allows `blob:` and never a network scheme or host: the WebView itself
+    /// can never request a third-party image.
+    #[test]
+    fn csp_img_src_allows_blob_but_no_network_images() {
+        let sources = img_src();
+        for wanted in ["'self'", "data:", "blob:"] {
+            assert!(
+                sources.iter().any(|s| s == wanted),
+                "img-src lacks {wanted}: {sources:?}"
+            );
+        }
+        for source in &sources {
+            assert!(
+                ["'self'", "data:", "blob:"].contains(&source.as_str()),
+                "img-src allows {source}: {sources:?}"
+            );
+            let lower = source.to_ascii_lowercase();
+            assert!(
+                !lower.starts_with("http") && !lower.contains('*') && !lower.contains('.'),
+                "img-src allows a network source {source}"
+            );
+        }
+    }
+
     /// Issue #33: the Quick Chat header and composer are laid out for a window at least 420x360
     /// (every header control on one row). A config without those floors lets the user shrink the
     /// window until controls clip or collide.

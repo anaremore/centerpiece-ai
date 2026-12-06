@@ -9,6 +9,7 @@ import {
 import {
   ApiError,
   type AudioSource,
+  fetchMediaBlobOver,
   readSse,
   responseError,
   streamSseChat,
@@ -20,6 +21,8 @@ import {
 export {
   ApiError,
   type AudioSource,
+  isMediaImageId,
+  MAX_MEDIA_IMAGE_BYTES,
   MAX_VOICE_MEMO_BYTES,
   streamSseChat,
   type VoiceMemoOptions,
@@ -324,7 +327,45 @@ export type ResponseCard =
       /** Newest first. */
       recent: MediaTrackItem[];
       premium_required?: boolean;
+    }
+  | {
+      kind: "web_images";
+      /** The search as it was sent (after the hard-PII scrub). Plain text. */
+      query: string;
+      /** Which backend answered: `wikimedia`, `openverse` or `brave`. */
+      provider: string;
+      items: WebImageItem[];
+      links: WebLinkItem[];
     };
+
+/**
+ * One image of a `web_images` card (Issue #39a). There is deliberately no image URL: `id` names
+ * the copy the daemon holds in RAM, loaded with `fetchMediaBlob` from `GET /media/image/:id`.
+ */
+export interface WebImageItem {
+  id: string;
+  title: string;
+  /** The host of `source_url`, as the daemon derived it. */
+  source_host: string;
+  /** The page the image comes from (`https://` only). Validated again before it is a link. */
+  source_url: string;
+  width: number;
+  height: number;
+  alt: string;
+}
+
+/** A plain web link of a `web_images` card (Issue #39a). */
+export interface WebLinkItem {
+  title: string;
+  host: string;
+  /** `https://` only. Validated again before it is a link. */
+  url: string;
+}
+
+/** `GET /connectors/brave-search/status`: whether a Brave Search key is saved (never the key). */
+export interface BraveSearchStatus {
+  configured: boolean;
+}
 
 export type CardKind = ResponseCard["kind"];
 
@@ -956,6 +997,12 @@ export interface ApiTransport {
   openControlPlane?(): Promise<void>;
   quickChatShortcut?(): Promise<ShortcutStatus>;
   setQuickChatShortcut?(shortcut: string): Promise<ShortcutStatus>;
+  /**
+   * The bytes of a cached web image (`GET /media/image/:id`), `null` when the daemon no longer
+   * holds it. Only where `request` cannot carry a binary body (Tauri); elsewhere the image is
+   * read from `request`'s `body`.
+   */
+  mediaImage?(id: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer> | null>;
 }
 
 /** The desktop companion's Quick Chat global shortcut. */
@@ -1038,6 +1085,9 @@ function closeLevelChannel() {
   levelChannel = undefined;
 }
 
+/** What the desktop companion's `media_image` command fails with for an unknown or expired id. */
+const TAURI_MEDIA_NOT_FOUND = "not_found";
+
 /** Native Tauri desktop transport: routes loopback API calls through Rust `reqwest` with zero CORS. */
 const tauriTransport: ApiTransport = {
   async request(method, path, body) {
@@ -1093,6 +1143,24 @@ const tauriTransport: ApiTransport = {
     } finally {
       closeLevelChannel();
     }
+  },
+  // A raw `tauri::ipc::Response`: the bytes arrive as an `ArrayBuffer`, not JSON.
+  async mediaImage(id, signal) {
+    signal?.throwIfAborted();
+    let bytes: unknown;
+    try {
+      bytes = await tauri().invoke<unknown>("media_image", { id });
+    } catch (cause) {
+      if (cause === TAURI_MEDIA_NOT_FOUND) return null;
+      throw new ApiError(
+        "unreachable",
+        typeof cause === "string" ? cause : "The daemon is not answering. Check that it is running.",
+      );
+    }
+    signal?.throwIfAborted();
+    if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+    if (Array.isArray(bytes)) return Uint8Array.from(bytes as number[]);
+    throw new ApiError("http", "The image came back in an unexpected shape.");
   },
   speak: (text) => tauri().invoke<boolean>("tts_speak", { text }),
   stopSpeaking: () => tauri().invoke<void>("tts_stop"),
@@ -1545,12 +1613,31 @@ export const api = {
     json<{ preferred_device_name: string | null }>("PUT", "/spotify/preferred-device", {
       device_name,
     }),
+  /** Brave Search (Issue #39b, loopback only): whether a key is saved, never the key itself. */
+  braveSearchStatus: () => json<BraveSearchStatus>("GET", "/connectors/brave-search/status"),
+  /** Saves the owner's Brave Search API key, encrypted in the vault. It is never echoed back. */
+  saveBraveSearchKey: (apiKey: string) =>
+    json<BraveSearchStatus>("POST", "/connectors/brave-search", { api_key: apiKey }),
+  /** Forgets the key (`204`); searches use Wikimedia Commons and Openverse again. */
+  deleteBraveSearchKey: async () => {
+    await send("DELETE", "/connectors/brave-search");
+  },
   disconnect: (kind: ConnectorKind, slug: string) =>
     json<{ deleted: boolean }>(
       "DELETE",
       `/connectors/${encodeURIComponent(kind)}/${encodeURIComponent(slug)}`,
     ),
 };
+
+/**
+ * A web image of a `web_images` card (Issue #39b) as a `Blob` for `URL.createObjectURL`, from the
+ * daemon's same-origin `GET /media/image/:id`: loopback `fetch` (with `X-CP-CSRF`), the E2EE relay
+ * or the desktop companion's native transport, whichever is active. `null` for a malformed id or
+ * an image the daemon no longer holds (`404`).
+ */
+export function fetchMediaBlob(id: string, signal?: AbortSignal): Promise<Blob | null> {
+  return fetchMediaBlobOver(activeTransport, id, signal);
+}
 
 /** Runs one chat turn. Aborting it stops the model; the daemon keeps what was written so far. */
 export async function* streamChat(
