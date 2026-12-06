@@ -591,6 +591,7 @@ function SmartHomeBody({
       )}
       {open && (
         <RoomDrawer
+          key={open.target}
           id={drawerId}
           tile={open}
           state={stateOf(open)}
@@ -672,18 +673,9 @@ function RoomToggle({
     if (busy) return;
     setBusy(true);
     onNote(null);
-    let note = "The Hue bridge did not answer.";
-    const held = await optimisticToggle(on, !on, (next) => onState({ ...state, on: next }), async () => {
-      try {
-        const result = await api.toggleHueRoom(tile.target, !on);
-        if (!result.ok) note = "No Hue bridge is connected.";
-        return result.ok;
-      } catch (error) {
-        note = errorText(error, note);
-        return false;
-      }
-    });
-    if (!held) onNote(note);
+    await optimisticToggle(on, !on, (next) => onState({ ...state, on: next }), () =>
+      hueDone(() => api.toggleHueRoom(tile.target, !on), onNote),
+    );
     setBusy(false);
   };
   const dim = async (pct: number) => {
@@ -744,6 +736,7 @@ function RoomToggle({
         disabled={busy}
         onInput={setDraft}
         onCommit={(pct) => void dim(pct)}
+        onCancel={() => setDraft(null)}
       />
     </div>
   );
@@ -752,6 +745,7 @@ function RoomToggle({
 /**
  * A live 1–100 dimmer. Its own events never reach the tile (a drag never toggles the room); it
  * reports the level while dragged (`onInput`) and sends it once on release or after a key.
+ * Cancelled gestures (e.g. touch scroll takeover) discard the draft without committing.
  */
 function Dimmer({
   label,
@@ -760,6 +754,7 @@ function Dimmer({
   disabled,
   onInput,
   onCommit,
+  onCancel,
 }: {
   label: string;
   value: number;
@@ -767,13 +762,27 @@ function Dimmer({
   disabled: boolean;
   onInput: (pct: number) => void;
   onCommit: (pct: number) => void;
+  onCancel?: () => void;
 }) {
   const dragging = useRef(false);
+  const dirty = useRef(false);
   const latest = useRef(value);
+  if (!dragging.current) latest.current = value;
   const release = () => {
     if (!dragging.current) return;
     dragging.current = false;
-    onCommit(latest.current);
+    if (dirty.current) {
+      dirty.current = false;
+      onCommit(latest.current);
+    } else {
+      onCancel?.();
+    }
+  };
+  const cancel = () => {
+    if (!dragging.current) return;
+    dragging.current = false;
+    dirty.current = false;
+    onCancel?.();
   };
   return (
     <input
@@ -789,21 +798,26 @@ function Dimmer({
       onPointerDown={(event) => {
         event.stopPropagation();
         dragging.current = true;
+        dirty.current = false;
         latest.current = value;
         event.currentTarget.setPointerCapture?.(event.pointerId);
       }}
       onChange={(event) => {
         const pct = clampPercent(event.currentTarget.value) ?? 1;
         latest.current = pct;
+        dirty.current = true;
         onInput(pct);
       }}
       onPointerUp={(event) => {
         event.stopPropagation();
         release();
       }}
-      onPointerCancel={release}
+      onPointerCancel={cancel}
       onKeyUp={(event) => {
-        if (SLIDER_KEYS.has(event.key)) onCommit(latest.current);
+        if (SLIDER_KEYS.has(event.key) && dirty.current) {
+          dirty.current = false;
+          onCommit(latest.current);
+        }
       }}
       className={`h-5 w-full min-w-0 cursor-pointer disabled:cursor-default disabled:opacity-60 ${
         lit ? "accent-ask" : "accent-muted"
@@ -813,8 +827,18 @@ function Dimmer({
 }
 
 /** A native color picker that sends its color once the user stops moving it. */
-function ColorPicker({ label, onPick }: { label: string; onPick: (hex: string) => void }) {
+function ColorPicker({
+  label,
+  disabled,
+  onPick,
+}: {
+  label: string;
+  disabled?: boolean;
+  onPick: (hex: string) => void;
+}) {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onPickRef = useRef(onPick);
+  onPickRef.current = onPick;
   useEffect(
     () => () => {
       if (timer.current) clearTimeout(timer.current);
@@ -827,14 +851,15 @@ function ColorPicker({ label, onPick }: { label: string; onPick: (hex: string) =
       aria-label={label}
       title={label}
       defaultValue="#ffb46b"
+      disabled={disabled}
       onClick={(event) => event.stopPropagation()}
       onChange={(event) => {
         const hex = event.currentTarget.value;
         if (!isHexColor(hex)) return;
         if (timer.current) clearTimeout(timer.current);
-        timer.current = setTimeout(() => onPick(hex.toLowerCase()), COLOR_SETTLE_MS);
+        timer.current = setTimeout(() => onPickRef.current(hex.toLowerCase()), COLOR_SETTLE_MS);
       }}
-      className="h-8 w-9 shrink-0 cursor-pointer rounded-md bg-transparent p-0.5 ring-1 ring-inset ring-line focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+      className="h-8 w-9 shrink-0 cursor-pointer rounded-md bg-transparent p-0.5 ring-1 ring-inset ring-line disabled:cursor-default disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
     />
   );
 }
@@ -853,12 +878,19 @@ function RoomDrawer({
   onState: (next: RoomState) => void;
   onNote: (note: string | null) => void;
 }) {
+  const [busy, setBusy] = useState(false);
   const paint = async (color: string) => {
+    if (busy) return;
+    setBusy(true);
     onNote(null);
     // A color switches the room on.
-    await optimisticToggle(state, { ...state, on: true }, onState, () =>
-      hueDone(() => api.controlHueRoom(tile.target, { color }), onNote),
-    );
+    try {
+      await optimisticToggle(state, { ...state, on: true }, onState, () =>
+        hueDone(() => api.controlHueRoom(tile.target, { color }), onNote),
+      );
+    } finally {
+      setBusy(false);
+    }
   };
   return (
     <section
@@ -875,12 +907,17 @@ function RoomDrawer({
               type="button"
               aria-label={`${tile.name}: ${swatch.label}`}
               title={swatch.label}
+              disabled={busy}
               onClick={() => void paint(swatch.color)}
               style={{ backgroundColor: swatch.css }}
-              className="size-8 shrink-0 rounded-full ring-1 ring-inset ring-line hover:ring-2 hover:ring-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+              className="size-8 shrink-0 rounded-full ring-1 ring-inset ring-line hover:ring-2 hover:ring-text disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
             />
           ))}
-          <ColorPicker label={`${tile.name}: custom color`} onPick={(hex) => void paint(hex)} />
+          <ColorPicker
+            label={`${tile.name}: custom color`}
+            disabled={busy}
+            onPick={(hex) => void paint(hex)}
+          />
         </div>
       </div>
       {tile.lights.length > 0 && (
@@ -948,6 +985,7 @@ function LightControl({ light, onNote }: { light: LightRow; onNote: (note: strin
           if (state.on && pct === state.level) return;
           void send({ on: true, level: pct }, { brightness: pct });
         }}
+        onCancel={() => setDraft(null)}
       />
       <span className="w-8 shrink-0 text-right text-xs text-muted tabular-nums">
         {lit ? `${level}%` : "Off"}
@@ -955,6 +993,7 @@ function LightControl({ light, onNote }: { light: LightRow; onNote: (note: strin
       {light.supportsColor && (
         <ColorPicker
           label={`${light.name}: color`}
+          disabled={busy}
           onPick={(hex) => void send({ ...state, on: true }, { color: hex })}
         />
       )}
