@@ -747,6 +747,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           onSubmit={() => void submit()}
           onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}
           waiting={Boolean(turn)}
+          trailing={
+            <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />
+          }
         >
           <TopicPill
             draft={draft}
@@ -778,7 +781,6 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             hidden={target === "force_cloud"}
           />
           <EffortSelect support={effortSupport} value={effort} onChange={setEffort} />
-          <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />
         </Composer>
       </section>
     </div>
@@ -1574,6 +1576,7 @@ function Composer({
   onSubmit,
   onStop,
   waiting,
+  trailing,
   children,
 }: {
   draft: string;
@@ -1581,8 +1584,11 @@ function Composer({
   onSubmit: () => void;
   onStop?: () => void;
   waiting: boolean;
+  trailing?: ReactNode;
   children: ReactNode;
 }) {
+  const [optionsOpen, setOptionsOpen] = useState(false);
+
   function onKeyDown(event: KeyboardEvent) {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
@@ -1591,24 +1597,48 @@ function Composer({
   }
   return (
     <form
-      className="mx-auto w-full max-w-3xl px-4 pt-1 pb-4"
+      className="mx-auto w-full max-w-3xl px-2.5 pt-1 pb-2 md:px-4 md:pb-4"
       onSubmit={(event) => {
         event.preventDefault();
         onSubmit();
       }}
     >
-      <div className="rounded-2xl border border-line bg-panel shadow-lg transition-colors focus-within:border-text/30">
-        <textarea
-          aria-label="Message"
-          placeholder="Ask anything…"
-          rows={2}
-          className="field-sizing-content max-h-48 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[0.9375rem] leading-[1.6] outline-none placeholder:text-muted"
-          value={draft}
-          onChange={(event) => onDraft(event.target.value)}
-          onKeyDown={onKeyDown}
-        />
-        <div className="flex flex-wrap items-center gap-0.5 px-2 pb-2">
+      {optionsOpen && (
+        <div className="mb-1.5 flex flex-wrap items-center gap-1 rounded-xl border border-line bg-panel px-2 py-1.5 shadow-md md:hidden">
           {children}
+        </div>
+      )}
+      <div className="rounded-[24px] border border-line bg-panel shadow-lg transition-colors focus-within:border-text/30 md:rounded-2xl">
+        <div className="flex items-end gap-1 px-1.5 py-1 md:block md:p-0">
+          <button
+            type="button"
+            onClick={() => setOptionsOpen((open) => !open)}
+            aria-label="Chat options"
+            aria-expanded={optionsOpen}
+            className={`inline-flex size-8 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-raised hover:text-text md:hidden ${optionsOpen ? "bg-raised text-text" : ""}`}
+          >
+            <Plus
+              aria-hidden
+              className={`size-4 transition-transform duration-150 ${optionsOpen ? "rotate-45" : ""}`}
+            />
+          </button>
+          <textarea
+            aria-label="Message"
+            placeholder="Ask anything…"
+            rows={1}
+            className="field-sizing-content max-h-36 min-h-8 w-full flex-1 resize-none bg-transparent px-1.5 py-1 text-[0.9375rem] leading-[1.5] outline-none placeholder:text-muted md:max-h-48 md:min-h-[3.25rem] md:px-4 md:pt-3 md:pb-1 md:leading-[1.6]"
+            value={draft}
+            onChange={(event) => onDraft(event.target.value)}
+            onKeyDown={onKeyDown}
+          />
+          <div className="flex shrink-0 items-center gap-0.5 md:hidden">
+            {trailing}
+            <SendButton onStop={onStop} disabled={waiting || !draft.trim()} />
+          </div>
+        </div>
+        <div className="hidden flex-wrap items-center gap-0.5 px-2 pb-2 md:flex">
+          {children}
+          {trailing}
           <SendButton onStop={onStop} disabled={waiting || !draft.trim()} />
         </div>
       </div>
