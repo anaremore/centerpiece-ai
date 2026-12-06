@@ -7,15 +7,10 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now (`v0.5` Smart Home & Media Roadmap — Wave 2)
 
-### Issue #25b — Hue `SmartHome` `card.v1`, Gated `HueLocalTools`, Mushroom UI & `< 30s` Link-Button Setup (`core-types`, `core-router`, `core-api`, `apps/web`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree)
-- **Scope:** In-process `HueLocalTools` on `McpHost` (`LowRiskLocal` lights/rooms/scenes excluding smart plugs + `Mutating` smart plugs/all-off), `ResponseCard::SmartHome` `card.v1` + Zone-3 digest + post-tool hydration, expanded `SMART_HOME_WORDS` in `classify.rs`, Mushroom-style `SmartHomeBody` in `cards.tsx`, `< 30s` Link-Button Hue Bridge card in `Setup.tsx`, and `smart_home: "local_only"` preset sync in `Privacy.tsx`.
-
 ### Issue #26a — Spotify `DomainTag::Media`, BYOC PKCE OAuth & Reversible Playback Gate (`core-types`, `core-connectors`, `core-mcp`, `core-api`)
 - **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
-- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree)
-- **Scope:** `DomainTag::Media` (exhaustive `PrivacyPreset::policy_for`), `spotify_oauth.rs` (`client_id`-only `S256` PKCE, `http://127.0.0.1:<port>`, `SHA-256(state)` single-use burn, `accounts.spotify.com` + `api.spotify.com` host-pinned `PublicOnlyResolver`, `Zeroizing` tokens + singleflight rotated-refresh persistence), loopback-only `/api/v1/connectors/spotify/{oauth/start,oauth/callback,status,:slug}` (`404` on `remote_app`), and `EffectClass::LowRisk` interactive `TrustedUser` + `CloudCleared` gate in `core-mcp`.
+- **Status:** `in-recheck` (R1 fixes for Claude 1 SF1/SF2 + Neon Note 3 applied; fresh Tier A re-check next)
+- **Scope:** `DomainTag::Media` (exhaustive `PrivacyPreset::policy_for`), `spotify_oauth.rs` (`client_id`-only `S256` PKCE, `http://127.0.0.1:<port>`, `SHA-256(state)` single-use burn, `accounts.spotify.com` + `api.spotify.com` host-pinned `PublicOnlyResolver`, `Zeroizing` tokens + singleflight rotated-refresh persistence), loopback-only `/api/v1/connectors/spotify/{oauth/start,oauth/callback,status,:slug}` (`404` on `remote_app`), and `EffectClass::LowRisk` interactive `TrustedUser` + `CloudCleared` gate in `core-mcp` (merging `target.domain` on remote `clear()` and refusing `LowRisk` on `LocalStdio`).
 
 ---
 
@@ -92,3 +87,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#22** | `v0.5` | B | `d072c51` | Proactive Morning & Evening Briefings with `card.v1` cards (`hydrate_cards`, encrypted `cards_enc` persistence on briefing threads, single-flight `409`-guarded `POST /api/v1/schedules/:id/run`, 1-click 7:30 AM Morning / 8:30 PM Evening presets + **Run now** + **Open in Chat** in `Pulse.tsx`) |
 | **#24** | `v0.5` | B | `1a71e8e` | Connector `Sync Now` & live sync diagnostics (secret-free `<=160B` sanitized `last_error`, `syncing` & `last_synced_at` in `GET /connectors/status`, loopback-only `15s`-debounced `POST /connectors/:slug/sync` & `/connectors/google/sync`, unified `config.toml` + vault pollers in `ConnectorSupervisor`, live status + **Sync now** in `Setup.tsx`; **`110.18 KiB / 120.00 KiB` gzip**) |
 | **#25a** | `v0.5` | A | `33af456` | Philips Hue LAN-pinned CLIP v2 client (zero new crates; isolated `lan_guard` leaving `netguard.rs` untouched, Signify Root CA + constant-time `CN == bridge_id` + SPKI TLS pinning, 800 ms mDNS `_hue._tcp.local`, CLIP v2 SSE `HueSnapshot`, loopback-only Link-Button vault pairing, `SmartHome` `LocalOnly` in `BalancedAsk`, local routing for tool-bearing `Auto` turns, `ADR-021`; `644/644` tests + clippy green) |
+| **#25b** | `v0.5` | B | `f9c057b` | Philips Hue `SmartHome` `card.v1`, gated `HueLocalTools` (`LowRiskLocal` lights/rooms/scenes excluding smart plugs + `Mutating` smart plugs/all-off), Mushroom-style `SmartHomeBody` in `cards.tsx`, `< 30s` Link-Button `HueCard` in `Setup.tsx` & `smart_home: "local_only"` preset sync (`243/243` web tests, **`110.92 KiB / 120.00 KiB` gzip**, Rust tests + clippy green) |

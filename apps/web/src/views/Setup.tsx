@@ -1422,6 +1422,12 @@ function bridgeName(bridgeId: string): string {
  * to 30 s. Keys never reach the browser: the daemon seals them in the vault.
  */
 function HueCard() {
+  // Hue pairing & bridge routes are loopback-only on the local daemon.
+  if (useRemote().mode === "remote") return null;
+  return <HueCardLocal />;
+}
+
+function HueCardLocal() {
   const status = useResource(api.hueStatus);
   const bridges = status.data?.bridges ?? [];
   const reloadStatus = status.reload;
@@ -1434,8 +1440,15 @@ function HueCard() {
   const pairing = useAction();
   const removing = useAction();
   const cancelled = useRef(false);
+  const cancelTimer = useRef<(() => void) | null>(null);
   const loaded = status.data !== undefined;
   const showForm = loaded && (bridges.length === 0 || adding);
+
+  const stopPairing = () => {
+    cancelled.current = true;
+    cancelTimer.current?.();
+    cancelTimer.current = null;
+  };
 
   const runScan = scan.run;
   useEffect(() => {
@@ -1446,13 +1459,8 @@ function HueCard() {
       setFound(result.bridges.filter((b) => !paired.has(b.bridge_id)));
     });
   }, [showForm, found, bridges, runScan]);
-  // Leaving Setup stops the polling.
-  useEffect(
-    () => () => {
-      cancelled.current = true;
-    },
-    [],
-  );
+  // Leaving Setup stops polling and clears any pending sleep timer.
+  useEffect(() => () => stopPairing(), []);
 
   const pair = (ip: string, bridgeId?: string) =>
     void pairing.run(async () => {
@@ -1476,10 +1484,20 @@ function HueCard() {
               "The button was not pressed within 30 seconds. Press it, then try again.",
             );
           }
-          await new Promise((resolve) => setTimeout(resolve, HUE_PAIR_EVERY_MS));
+          await new Promise<void>((resolve) => {
+            const id = window.setTimeout(() => {
+              cancelTimer.current = null;
+              resolve();
+            }, HUE_PAIR_EVERY_MS);
+            cancelTimer.current = () => {
+              window.clearTimeout(id);
+              resolve();
+            };
+          });
           if (cancelled.current) return;
         }
       } finally {
+        cancelTimer.current = null;
         setWaiting(undefined);
       }
     });
@@ -1512,12 +1530,7 @@ function HueCard() {
           <p className="font-medium">Press the round button on top of your Hue Bridge</p>
           <p className="text-muted tabular-nums">Waiting for it… {waiting}s left</p>
           <div>
-            <Button
-              look="ghost"
-              onClick={() => {
-                cancelled.current = true;
-              }}
-            >
+            <Button look="ghost" onClick={stopPairing}>
               Cancel
             </Button>
           </div>
