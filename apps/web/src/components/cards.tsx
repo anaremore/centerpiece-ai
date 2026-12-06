@@ -19,16 +19,18 @@ import {
   Play,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Speaker,
   Wallet,
 } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { api } from "../api";
 import type {
   AccountBalanceItem,
   CalendarCardItem,
   EmailCardItem,
   HealthMetricItem,
+  HueLightPatch,
   HydratedCard,
   ResponseCard,
   TaskCardItem,
@@ -39,12 +41,16 @@ import type {
 import { domainLabel } from "../labels";
 import {
   amountClass,
+  clampPercent,
   clockTime,
+  dimmedTile,
   displayedTile,
   drawableCards,
   emptyNotice,
   eventWhen,
   isExternal,
+  isHexColor,
+  type LightRow,
   lightsSummary,
   localDay,
   metricLabel,
@@ -52,6 +58,7 @@ import {
   nextTaskStatus,
   nowPlaying,
   optimisticToggle,
+  ROOM_SWATCHES,
   type RoomTile,
   roomTiles,
   shellBorder,
@@ -534,8 +541,10 @@ function HealthBody({ card }: { card: Extract<ResponseCard, { kind: "health" }> 
 
 /**
  * Issue #25b: Mushroom-style room tiles. An `Off` room is a calm neutral tile; a lit one gets a
- * warm bulb and a warm brightness bar. Issue #29b: each tile is a 1-tap toggle that calls the
- * daemon directly (no model); a smart plug in the room is never switched from here.
+ * warm bulb and a warm dimmer. Issue #29b: each tile is a 1-tap toggle that calls the daemon
+ * directly (no model); a smart plug in the room is never switched from here. Issue #32: each tile
+ * also has a live dimmer, and its controls button opens a drawer under the grid with the room's
+ * colors and a row per light.
  */
 function SmartHomeBody({
   card,
@@ -547,6 +556,19 @@ function SmartHomeBody({
   const tiles = roomTiles(card);
   const shown = compact ? tiles.slice(0, 8) : tiles;
   const [note, setNote] = useState<string | null>(null);
+  const [states, setStates] = useState<Record<string, RoomState>>({});
+  const [openTarget, setOpenTarget] = useState<string | null>(null);
+  const drawerId = useId();
+  const signature = tiles.map((tile) => `${tile.target}:${tile.on}:${tile.brightness}`).join("|");
+  useEffect(() => {
+    // A card with a new state is the bridge's own word: local changes give way to it.
+    setStates({});
+  }, [signature]);
+  const stateOf = (tile: RoomTile): RoomState =>
+    states[tile.target] ?? { on: tile.on, level: tile.brightness };
+  const setStateOf = (tile: RoomTile) => (next: RoomState) =>
+    setStates((all) => ({ ...all, [tile.target]: next }));
+  const open = shown.find((tile) => tile.target === openTarget) ?? null;
   return (
     <div className="flex flex-col gap-2">
       <p className="text-xs text-muted">{lightsSummary(card)}</p>
@@ -554,10 +576,27 @@ function SmartHomeBody({
         <ul className="grid grid-cols-2 gap-2 @[460px]:grid-cols-3">
           {shown.map((tile, index) => (
             <li key={`${tile.target}-${index}`} className="min-w-0">
-              <RoomToggle tile={tile} onNote={setNote} />
+              <RoomToggle
+                tile={tile}
+                state={stateOf(tile)}
+                onState={setStateOf(tile)}
+                open={open === tile}
+                drawerId={drawerId}
+                onOpen={() => setOpenTarget(open === tile ? null : tile.target)}
+                onNote={setNote}
+              />
             </li>
           ))}
         </ul>
+      )}
+      {open && (
+        <RoomDrawer
+          id={drawerId}
+          tile={open}
+          state={stateOf(open)}
+          onState={setStateOf(open)}
+          onNote={setNote}
+        />
       )}
       {note && (
         <p role="status" className="text-xs text-muted">
@@ -568,20 +607,73 @@ function SmartHomeBody({
   );
 }
 
-/** One room tile as a 1-tap toggle: flips at once, flips back if the bridge does not do it. */
-function RoomToggle({ tile, onNote }: { tile: RoomTile; onNote: (note: string | null) => void }) {
-  const [on, setOn] = useState(tile.on);
+/** What a room tile shows until the next card: on or off, and its dimmer level. */
+interface RoomState {
+  on: boolean;
+  level: number | null;
+}
+
+/** How long a native color picker must rest before its color is sent (it fires while dragged). */
+const COLOR_SETTLE_MS = 250;
+/** Keys that move a range input. */
+const SLIDER_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
+
+/** Runs one Hue control; on failure tells `onNote` why. Resolves whether the bridge did it. */
+async function hueDone(
+  call: () => Promise<{ ok: boolean }>,
+  onNote: (note: string | null) => void,
+): Promise<boolean> {
+  try {
+    const result = await call();
+    if (!result.ok) onNote("No Hue bridge is connected.");
+    return result.ok;
+  } catch (error) {
+    onNote(errorText(error, "The Hue bridge did not answer."));
+    return false;
+  }
+}
+
+/** A room as shown: a level being dragged or held reads `On · 40%`; else the card's own state. */
+function shownRoom(tile: RoomTile, state: RoomState, draft: number | null): RoomTile {
+  if (draft !== null) return dimmedTile(tile, draft);
+  if (state.on && state.level !== null && state.level !== tile.brightness) {
+    return dimmedTile(tile, state.level);
+  }
+  return displayedTile(tile, state.on);
+}
+
+/**
+ * One room tile: the bulb and name are a 1-tap toggle that flips at once and flips back if the
+ * bridge does not do it; the dimmer below shows its level live while dragged and sends it on
+ * release (or a key); the controls button opens the room's drawer.
+ */
+function RoomToggle({
+  tile,
+  state,
+  onState,
+  open,
+  drawerId,
+  onOpen,
+  onNote,
+}: {
+  tile: RoomTile;
+  state: RoomState;
+  onState: (next: RoomState) => void;
+  open: boolean;
+  drawerId: string;
+  onOpen: () => void;
+  onNote: (note: string | null) => void;
+}) {
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    setOn(tile.on);
-  }, [tile.on]);
-  const shown = displayedTile(tile, on);
+  const [draft, setDraft] = useState<number | null>(null);
+  const on = state.on;
+  const shown = shownRoom(tile, state, draft);
   const toggle = async () => {
     if (busy) return;
     setBusy(true);
     onNote(null);
     let note = "The Hue bridge did not answer.";
-    const held = await optimisticToggle(on, !on, setOn, async () => {
+    const held = await optimisticToggle(on, !on, (next) => onState({ ...state, on: next }), async () => {
       try {
         const result = await api.toggleHueRoom(tile.target, !on);
         if (!result.ok) note = "No Hue bridge is connected.";
@@ -594,41 +686,279 @@ function RoomToggle({ tile, onNote }: { tile: RoomTile; onNote: (note: string | 
     if (!held) onNote(note);
     setBusy(false);
   };
+  const dim = async (pct: number) => {
+    setDraft(null);
+    if (busy || (on && pct === state.level)) return;
+    setBusy(true);
+    onNote(null);
+    // Dimming switches the room on; a refusal puts both back.
+    await optimisticToggle(state, { on: true, level: pct }, onState, () =>
+      hueDone(() => api.controlHueRoom(tile.target, { brightness: pct }), onNote),
+    );
+    setBusy(false);
+  };
   return (
-    <button
-      type="button"
-      aria-pressed={shown.on}
-      aria-label={`${tile.name}: ${shown.on ? "on, turn off" : "off, turn on"}`}
-      disabled={busy}
-      onClick={() => void toggle()}
-      className={`flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-2 text-left ring-1 ring-inset transition-colors disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text ${
-        shown.on ? "bg-ask/10 ring-ask/30 hover:bg-ask/15" : "bg-raised ring-line hover:bg-panel"
+    <div
+      className={`flex min-w-0 flex-col gap-1 rounded-lg px-2 py-1.5 ring-1 ring-inset transition-colors ${
+        shown.on ? "bg-ask/10 ring-ask/30" : "bg-raised ring-line"
       }`}
     >
-      <span
-        className={`grid size-7 shrink-0 place-items-center rounded-full ${
-          shown.on ? "bg-ask/20 text-ask" : "bg-panel text-muted"
-        }`}
-      >
-        <Lightbulb aria-hidden className="size-3.5" />
-      </span>
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="truncate text-sm font-medium">{shown.name}</span>
-        <span className="truncate text-xs text-muted tabular-nums">{shown.status}</span>
-        {shown.level !== null && <WarmBar value={shown.level} />}
-      </span>
-    </button>
+      <div className="flex min-w-0 items-center gap-1">
+        <button
+          type="button"
+          aria-pressed={shown.on}
+          aria-label={`${tile.name}: ${shown.on ? "on, turn off" : "off, turn on"}`}
+          disabled={busy}
+          onClick={() => void toggle()}
+          className="flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-md text-left disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+        >
+          <span
+            className={`grid size-7 shrink-0 place-items-center rounded-full ${
+              shown.on ? "bg-ask/20 text-ask" : "bg-panel text-muted"
+            }`}
+          >
+            <Lightbulb aria-hidden className="size-3.5" />
+          </span>
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="truncate text-sm font-medium">{shown.name}</span>
+            <span className="truncate text-xs text-muted tabular-nums">{shown.status}</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={open ? drawerId : undefined}
+          aria-label={`${tile.name}: colors and lights`}
+          onClick={onOpen}
+          className={`grid size-9 shrink-0 place-items-center rounded-md hover:bg-panel focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text ${
+            open ? "text-text" : "text-muted"
+          }`}
+        >
+          <SlidersHorizontal aria-hidden className="size-4" />
+        </button>
+      </div>
+      <Dimmer
+        label={`${tile.name} brightness`}
+        value={shown.level !== null ? Math.round(shown.level * 100) : (state.level ?? 100)}
+        lit={shown.on}
+        disabled={busy}
+        onInput={setDraft}
+        onCommit={(pct) => void dim(pct)}
+      />
+    </div>
   );
 }
 
-/** The brightness of a lit room: a warm bar, shown only when the room is on. */
-function WarmBar({ value }: { value: number }) {
-  const width = Math.round(Math.min(1, Math.max(0, value)) * 100);
+/**
+ * A live 1–100 dimmer. Its own events never reach the tile (a drag never toggles the room); it
+ * reports the level while dragged (`onInput`) and sends it once on release or after a key.
+ */
+function Dimmer({
+  label,
+  value,
+  lit,
+  disabled,
+  onInput,
+  onCommit,
+}: {
+  label: string;
+  value: number;
+  lit: boolean;
+  disabled: boolean;
+  onInput: (pct: number) => void;
+  onCommit: (pct: number) => void;
+}) {
+  const dragging = useRef(false);
+  const latest = useRef(value);
+  const release = () => {
+    if (!dragging.current) return;
+    dragging.current = false;
+    onCommit(latest.current);
+  };
   return (
-    <svg viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true" className="h-1 w-full">
-      <rect width="100" height="4" rx="2" className="fill-raised" />
-      <rect width={width} height="4" rx="2" className="fill-ask" />
-    </svg>
+    <input
+      type="range"
+      min={1}
+      max={100}
+      step={1}
+      value={value}
+      aria-label={label}
+      aria-valuetext={`${value}%`}
+      disabled={disabled}
+      onClick={(event) => event.stopPropagation()}
+      onPointerDown={(event) => {
+        event.stopPropagation();
+        dragging.current = true;
+        latest.current = value;
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+      }}
+      onChange={(event) => {
+        const pct = clampPercent(event.currentTarget.value) ?? 1;
+        latest.current = pct;
+        onInput(pct);
+      }}
+      onPointerUp={(event) => {
+        event.stopPropagation();
+        release();
+      }}
+      onPointerCancel={release}
+      onKeyUp={(event) => {
+        if (SLIDER_KEYS.has(event.key)) onCommit(latest.current);
+      }}
+      className={`h-5 w-full min-w-0 cursor-pointer disabled:cursor-default disabled:opacity-60 ${
+        lit ? "accent-ask" : "accent-muted"
+      }`}
+    />
+  );
+}
+
+/** A native color picker that sends its color once the user stops moving it. */
+function ColorPicker({ label, onPick }: { label: string; onPick: (hex: string) => void }) {
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
+  return (
+    <input
+      type="color"
+      aria-label={label}
+      title={label}
+      defaultValue="#ffb46b"
+      onClick={(event) => event.stopPropagation()}
+      onChange={(event) => {
+        const hex = event.currentTarget.value;
+        if (!isHexColor(hex)) return;
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = setTimeout(() => onPick(hex.toLowerCase()), COLOR_SETTLE_MS);
+      }}
+      className="h-8 w-9 shrink-0 cursor-pointer rounded-md bg-transparent p-0.5 ring-1 ring-inset ring-line focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+    />
+  );
+}
+
+/** A room's drawer: 1-tap colors and a custom color for the whole room, then each light. */
+function RoomDrawer({
+  id,
+  tile,
+  state,
+  onState,
+  onNote,
+}: {
+  id: string;
+  tile: RoomTile;
+  state: RoomState;
+  onState: (next: RoomState) => void;
+  onNote: (note: string | null) => void;
+}) {
+  const paint = async (color: string) => {
+    onNote(null);
+    // A color switches the room on.
+    await optimisticToggle(state, { ...state, on: true }, onState, () =>
+      hueDone(() => api.controlHueRoom(tile.target, { color }), onNote),
+    );
+  };
+  return (
+    <section
+      id={id}
+      aria-label={`${tile.name}: colors and lights`}
+      className="flex flex-col gap-3 rounded-lg bg-raised p-2.5 ring-1 ring-inset ring-line"
+    >
+      <div className="flex flex-col gap-1.5">
+        <p className="text-xs font-medium text-muted">{tile.name} color</p>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {ROOM_SWATCHES.map((swatch) => (
+            <button
+              key={swatch.color}
+              type="button"
+              aria-label={`${tile.name}: ${swatch.label}`}
+              title={swatch.label}
+              onClick={() => void paint(swatch.color)}
+              style={{ backgroundColor: swatch.css }}
+              className="size-8 shrink-0 rounded-full ring-1 ring-inset ring-line hover:ring-2 hover:ring-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+            />
+          ))}
+          <ColorPicker label={`${tile.name}: custom color`} onPick={(hex) => void paint(hex)} />
+        </div>
+      </div>
+      {tile.lights.length > 0 && (
+        <div className="flex flex-col gap-1.5">
+          <p className="text-xs font-medium text-muted">Lights</p>
+          <ul className="flex flex-col gap-1.5">
+            {tile.lights.map((light, index) => (
+              <li key={`${light.target}-${index}`}>
+                <LightControl light={light} onNote={onNote} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** One light of a drawer: a 1-tap toggle, a dimmer and, for a color light, a color picker. */
+function LightControl({ light, onNote }: { light: LightRow; onNote: (note: string | null) => void }) {
+  const [state, setState] = useState<RoomState>({ on: light.on, level: light.brightness });
+  const [draft, setDraft] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setState({ on: light.on, level: light.brightness });
+  }, [light.on, light.brightness]);
+  const send = async (next: RoomState, patch: HueLightPatch) => {
+    if (busy) return;
+    setBusy(true);
+    onNote(null);
+    await optimisticToggle(state, next, setState, () =>
+      hueDone(() => api.controlHueLight(light.target, patch), onNote),
+    );
+    setBusy(false);
+  };
+  const level = draft ?? state.level ?? 100;
+  const lit = draft !== null || state.on;
+  return (
+    <div className="flex min-w-0 items-center gap-2">
+      <button
+        type="button"
+        aria-pressed={lit}
+        aria-label={`${light.name}: ${lit ? "on, turn off" : "off, turn on"}`}
+        disabled={busy}
+        onClick={() => void send({ ...state, on: !state.on }, { on: !state.on })}
+        className="flex min-h-9 w-32 min-w-0 shrink-0 items-center gap-2 rounded-md text-left disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text @[460px]:w-44"
+      >
+        <span
+          className={`grid size-6 shrink-0 place-items-center rounded-full ${
+            lit ? "bg-ask/20 text-ask" : "bg-panel text-muted"
+          }`}
+        >
+          <Lightbulb aria-hidden className="size-3" />
+        </span>
+        <span className="truncate text-xs">{light.name}</span>
+      </button>
+      <Dimmer
+        label={`${light.name} brightness`}
+        value={level}
+        lit={lit}
+        disabled={busy}
+        onInput={setDraft}
+        onCommit={(pct) => {
+          setDraft(null);
+          if (state.on && pct === state.level) return;
+          void send({ on: true, level: pct }, { brightness: pct });
+        }}
+      />
+      <span className="w-8 shrink-0 text-right text-xs text-muted tabular-nums">
+        {lit ? `${level}%` : "Off"}
+      </span>
+      {light.supportsColor && (
+        <ColorPicker
+          label={`${light.name}: color`}
+          onPick={(hex) => void send({ ...state, on: true }, { color: hex })}
+        />
+      )}
+    </div>
   );
 }
 

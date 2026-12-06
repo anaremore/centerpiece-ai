@@ -364,13 +364,18 @@ fn resources(kind: &str) -> Value {
                 "id": SOFA_LAMP, "type": "light",
                 "owner": { "rid": SOFA_DEVICE, "rtype": "device" },
                 "metadata": { "name": "Sofa lamp", "archetype": "floor_shade" },
-                "on": { "on": true }, "dimming": { "brightness": 80.0 }
+                "on": { "on": true }, "dimming": { "brightness": 80.0 },
+                // A color lamp (Issue #32): full color and tunable white.
+                "color": { "xy": { "x": 0.4573, "y": 0.41 } },
+                "color_temperature": { "mirek": 366, "mirek_valid": true }
             },
             {
                 "id": DESK_LAMP, "type": "light",
                 "owner": { "rid": DESK_DEVICE, "rtype": "device" },
                 "metadata": { "name": "Desk lamp", "archetype": "desk_lamp" },
-                "on": { "on": false }, "dimming": { "brightness": 20.0 }
+                "on": { "on": false }, "dimming": { "brightness": 20.0 },
+                // Tunable white only (Issue #32).
+                "color_temperature": { "mirek": 250, "mirek_valid": true }
             },
             {
                 "id": COFFEE_PLUG, "type": "light",

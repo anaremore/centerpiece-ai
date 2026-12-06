@@ -14,6 +14,9 @@
 //! - Writes (Issue #25b): [`HueBridgeClient::set_grouped_light`], [`HueBridgeClient::set_light`]
 //!   and [`HueBridgeClient::activate_scene`], one bounded `PUT /clip/v2/resource/…` each, through
 //!   the same pinned client and [`HUE_REQUEST_TIMEOUT`].
+//! - Colors (Issue #32): a [`HueLightCommand`] switches, dims and colors in one write; colors are
+//!   parsed from a name or `#rrggbb` ([`parse_hue_color`]) or a white temperature in kelvin
+//!   ([`kelvin_to_mirek`]), with no dependency: plain sRGB → CIE 1931 `xy` math.
 //!
 //! Application and client keys live in `Zeroizing` memory, are sent only in a sensitive
 //! `hue-application-key` header after the bridge's certificate was accepted, and never appear in
@@ -95,6 +98,8 @@ pub enum HueError {
     TooLarge,
     #[error("the light, room or scene ID is not valid")]
     InvalidResource,
+    #[error("the light command is empty")]
+    EmptyCommand,
 }
 
 /// Where a bridge is: the LAN address that was checked, and the socket address connected to,
@@ -392,27 +397,24 @@ impl HueBridgeClient {
         }
     }
 
-    /// Switches every light of a room or zone through its `grouped_light` service, and sets their
-    /// brightness (1–100) when switching on.
+    /// Switches, dims and colors every light of a room or zone through its `grouped_light`
+    /// service, in one write ([`HueLightCommand::body`]).
     ///
     /// # Errors
-    /// [`HueError::InvalidResource`] for a malformed ID, and transport, status and answer failures.
-    pub async fn set_grouped_light(
-        &self,
-        id: &str,
-        on: bool,
-        brightness: Option<u8>,
-    ) -> Result<(), HueError> {
-        self.put_json("grouped_light", id, &switch_body(on, brightness))
-            .await
+    /// [`HueError::InvalidResource`] for a malformed ID, [`HueError::EmptyCommand`] for a command
+    /// that changes nothing (nothing is sent then), and transport, status and answer failures.
+    pub async fn set_grouped_light(&self, id: &str, command: &HueLightCommand) -> Result<(), HueError> {
+        let body = command.body().ok_or(HueError::EmptyCommand)?;
+        self.put_json("grouped_light", id, &body).await
     }
 
-    /// Switches one light, and sets its brightness (1–100) when switching on.
+    /// Switches, dims and colors one light, in one write.
     ///
     /// # Errors
     /// As [`Self::set_grouped_light`].
-    pub async fn set_light(&self, id: &str, on: bool, brightness: Option<u8>) -> Result<(), HueError> {
-        self.put_json("light", id, &switch_body(on, brightness)).await
+    pub async fn set_light(&self, id: &str, command: &HueLightCommand) -> Result<(), HueError> {
+        let body = command.body().ok_or(HueError::EmptyCommand)?;
+        self.put_json("light", id, &body).await
     }
 
     /// Recalls a scene.
@@ -473,13 +475,206 @@ impl HueBridgeClient {
     }
 }
 
-/// `{"on": {"on": …}}`, with `{"dimming": {"brightness": …}}` (clamped to 1–100) when switching on.
-fn switch_body(on: bool, brightness: Option<u8>) -> Value {
-    let mut body = serde_json::json!({ "on": { "on": on } });
-    if let (true, Some(brightness)) = (on, brightness) {
-        body["dimming"] = serde_json::json!({ "brightness": f64::from(brightness.clamp(1, 100)) });
+// ---------------------------------------------------------------------------------------------
+// Light commands and colors (Issue #32)
+// ---------------------------------------------------------------------------------------------
+
+/// A color a light can be set to: a CIE 1931 chromaticity (color lights) or a white temperature
+/// in mirek (`1_000_000 / kelvin`, for lights with tunable white).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HueColor {
+    Xy { x: f64, y: f64 },
+    Mirek(u16),
+}
+
+/// The mirek range CLIP v2 accepts (6500 K to 2000 K).
+pub const MIREK_MIN: u16 = 153;
+pub const MIREK_MAX: u16 = 500;
+/// The white temperatures, in kelvin, a caller may ask for.
+pub const KELVIN_RANGE: std::ops::RangeInclusive<u16> = 2000..=6500;
+/// Longest color text [`parse_hue_color`] looks at.
+const MAX_COLOR_CHARS: usize = 32;
+/// The D65 white point: the chromaticity of a color with no light in it (`#000000`).
+const D65_WHITE: (f64, f64) = (0.3127, 0.3290);
+
+/// The named colors [`parse_hue_color`] knows, by their key (lowercase, no spaces, `-` or `_`).
+/// Whites are temperatures; the rest are `#rrggbb` turned into `xy`.
+const NAMED_WHITES: &[(&str, u16)] = &[
+    ("warmwhite", 370),
+    ("warm", 370),
+    ("softwhite", 370),
+    ("candlelight", 454),
+    ("candle", 454),
+    ("coolwhite", 250),
+    ("cool", 250),
+    ("white", 250),
+    ("daylight", 167),
+];
+const NAMED_HUES: &[(&str, &str)] = &[
+    ("red", "#ff0000"),
+    ("orange", "#ff7f00"),
+    ("amber", "#ffbf00"),
+    ("yellow", "#ffff00"),
+    ("green", "#00ff00"),
+    ("cyan", "#00ffff"),
+    ("teal", "#00c0a0"),
+    ("blue", "#0000ff"),
+    ("indigo", "#4b0082"),
+    ("purple", "#8000ff"),
+    ("violet", "#9400d3"),
+    ("magenta", "#ff00ff"),
+    ("pink", "#ff4fa0"),
+];
+
+/// The key a color name is looked up by: lowercase ASCII letters only.
+fn color_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// A color from a name (`purple`, `Warm white`; case, spaces, `-` and `_` ignored) or a
+/// `#rrggbb` hex code. `None` for anything else.
+#[must_use]
+pub fn parse_hue_color(raw: &str) -> Option<HueColor> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().count() > MAX_COLOR_CHARS {
+        return None;
     }
-    body
+    if raw.starts_with('#') {
+        let (x, y) = hex_to_xy(raw)?;
+        return Some(HueColor::Xy { x, y });
+    }
+    let key = color_key(raw);
+    if let Some((_, mirek)) = NAMED_WHITES.iter().find(|(name, _)| *name == key) {
+        return Some(HueColor::Mirek(*mirek));
+    }
+    let (_, hex) = NAMED_HUES.iter().find(|(name, _)| *name == key)?;
+    let (x, y) = hex_to_xy(hex)?;
+    Some(HueColor::Xy { x, y })
+}
+
+/// A white temperature: `kelvin` in [`KELVIN_RANGE`] as mirek, within the bridge's range.
+#[must_use]
+pub fn kelvin_to_mirek(kelvin: u16) -> Option<HueColor> {
+    if !KELVIN_RANGE.contains(&kelvin) {
+        return None;
+    }
+    let mirek = (1_000_000 / u32::from(kelvin)).clamp(u32::from(MIREK_MIN), u32::from(MIREK_MAX));
+    u16::try_from(mirek).ok().map(HueColor::Mirek)
+}
+
+/// The CIE 1931 chromaticity of an sRGB `#rrggbb` color: gamma-decoded, then through Philips'
+/// Wide RGB D65 matrix, each coordinate within `0.0..=1.0`. Black has no chromaticity and maps
+/// to the D65 white point instead of dividing by zero.
+#[must_use]
+pub fn hex_to_xy(hex: &str) -> Option<(f64, f64)> {
+    let digits = hex.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |at: usize| -> Option<f64> {
+        let value = u8::from_str_radix(digits.get(at..at + 2)?, 16).ok()?;
+        let c = f64::from(value) / 255.0;
+        Some(if c > 0.04045 {
+            ((c + 0.055) / 1.055).powf(2.4)
+        } else {
+            c / 12.92
+        })
+    };
+    let (r, g, b) = (channel(0)?, channel(2)?, channel(4)?);
+    let x = r * 0.649_926 + g * 0.103_455 + b * 0.197_109;
+    let y = r * 0.234_327 + g * 0.743_075 + b * 0.022_598;
+    let z = g * 0.053_077 + b * 1.035_763;
+    let sum = x + y + z;
+    if !sum.is_finite() || sum <= f64::EPSILON {
+        return Some(D65_WHITE);
+    }
+    Some(((x / sum).clamp(0.0, 1.0), (y / sum).clamp(0.0, 1.0)))
+}
+
+/// One write to a light or a room's `grouped_light`: any of on/off, brightness and color.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HueLightCommand {
+    pub on: Option<bool>,
+    /// 1–100 (clamped).
+    pub brightness: Option<u8>,
+    pub color: Option<HueColor>,
+}
+
+impl HueLightCommand {
+    /// Only switches on or off.
+    #[must_use]
+    pub const fn switch(on: bool) -> Self {
+        Self {
+            on: Some(on),
+            brightness: None,
+            color: None,
+        }
+    }
+
+    /// Whether switching off: brightness and color are then left out of the write.
+    const fn switches_off(&self) -> bool {
+        matches!(self.on, Some(false))
+    }
+
+    /// The CLIP v2 body: `on`, then `dimming` and `color` (`xy`, rounded to 4 decimals) or
+    /// `color_temperature` (`mirek`), never both colors, and neither when switching off. `None` if
+    /// it changes nothing.
+    #[must_use]
+    pub fn body(&self) -> Option<Value> {
+        let mut body = serde_json::Map::new();
+        if let Some(on) = self.on {
+            body.insert("on".to_owned(), serde_json::json!({ "on": on }));
+        }
+        if !self.switches_off() {
+            if let Some(brightness) = self.brightness {
+                body.insert(
+                    "dimming".to_owned(),
+                    serde_json::json!({ "brightness": f64::from(brightness.clamp(1, 100)) }),
+                );
+            }
+            match self.color {
+                Some(HueColor::Xy { x, y }) if x.is_finite() && y.is_finite() => {
+                    // Four decimals, the bridge's own precision.
+                    let round = |v: f64| (v.clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
+                    let (x, y) = (round(x), round(y));
+                    body.insert("color".to_owned(), serde_json::json!({ "xy": { "x": x, "y": y } }));
+                }
+                Some(HueColor::Mirek(mirek)) => {
+                    let mirek = mirek.clamp(MIREK_MIN, MIREK_MAX);
+                    body.insert(
+                        "color_temperature".to_owned(),
+                        serde_json::json!({ "mirek": mirek }),
+                    );
+                }
+                Some(HueColor::Xy { .. }) | None => {}
+            }
+        }
+        (!body.is_empty()).then_some(Value::Object(body))
+    }
+
+    /// Whether `light` can show this command's color (a command without one always fits).
+    #[must_use]
+    pub fn color_fits(&self, light: &HueLight) -> bool {
+        match self.color {
+            None => true,
+            Some(HueColor::Xy { .. }) => light.supports_color,
+            Some(HueColor::Mirek(_)) => light.supports_color_temp,
+        }
+    }
+
+    /// This command for one `light`: without a color it cannot show (the bridge would refuse the
+    /// whole write), so a room switched light by light still switches and dims every lamp.
+    #[must_use]
+    pub fn for_light(&self, light: &HueLight) -> Self {
+        let mut command = *self;
+        if !command.color_fits(light) {
+            command.color = None;
+        }
+        command
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -646,6 +841,20 @@ pub struct HueLight {
     /// The device that owns the light; rooms list devices.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// It has a CLIP v2 `color` service: it can show any `xy` color (Issue #32).
+    pub supports_color: bool,
+    /// It has a `color_temperature` service: tunable white (Issue #32).
+    pub supports_color_temp: bool,
+}
+
+impl HueLight {
+    /// A smart plug: a `light` resource of archetype `plug`, which may power anything.
+    #[must_use]
+    pub fn is_plug(&self) -> bool {
+        self.archetype
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("plug"))
+    }
 }
 
 /// A scene.
@@ -780,6 +989,8 @@ impl HueSnapshot {
                         .and_then(Value::as_f64)
                         .map(|b| b.clamp(0.0, 100.0)),
                     owner: clean_id(item.pointer("/owner/rid")),
+                    supports_color: item.get("color").is_some_and(Value::is_object),
+                    supports_color_temp: item.get("color_temperature").is_some_and(Value::is_object),
                 };
                 insert_bounded(&mut self.lights, id, light);
             }
@@ -837,6 +1048,13 @@ impl HueSnapshot {
                     }
                     if let Some(b) = item.pointer("/dimming/brightness").and_then(Value::as_f64) {
                         light.brightness = Some(b.clamp(0.0, 100.0));
+                    }
+                    // An update names only what changed: a color service seen is kept.
+                    if item.get("color").is_some_and(Value::is_object) {
+                        light.supports_color = true;
+                    }
+                    if item.get("color_temperature").is_some_and(Value::is_object) {
+                        light.supports_color_temp = true;
                     }
                 }
             }

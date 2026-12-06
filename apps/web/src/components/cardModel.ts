@@ -107,6 +107,53 @@ export interface RoomTile {
   status: string;
   /** 0–1 for the warm bar, or `null` when the room is off (no bar, calm neutral tile). */
   level: number | null;
+  /** 1–100, what the dimmer shows (Issue #32); `null` when the card has no level. */
+  brightness: number | null;
+  /** The room's lights for the drawer (Issue #32), never its smart plugs. */
+  lights: LightRow[];
+}
+
+/** One light of a room's drawer (Issue #32). */
+export interface LightRow {
+  /** What `POST /hue/light` names: the light's id when it is a sane one, else its name. */
+  target: string;
+  name: string;
+  on: boolean;
+  /** 1–100, or `null` when unknown. */
+  brightness: number | null;
+  supportsColor: boolean;
+}
+
+/** Most lights a room's drawer lists (the daemon sends at most as many). */
+export const MAX_ROOM_LIGHTS = 16;
+
+/** A whole percentage 1–100 from anything; `null` for what is not a positive finite number. */
+export function clampPercent(value: unknown): number | null {
+  const pct = Number(value);
+  if (value === null || value === undefined || !Number.isFinite(pct) || pct <= 0) return null;
+  return Math.min(100, Math.max(1, Math.round(pct)));
+}
+
+/** The drawer rows of a room. Anything malformed on the wire is skipped, never trusted. */
+export function lightRows(room: { lights?: unknown }): LightRow[] {
+  if (!Array.isArray(room.lights)) return [];
+  const rows: LightRow[] = [];
+  for (const raw of room.lights.slice(0, MAX_ROOM_LIGHTS)) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const light = raw as Record<string, unknown>;
+    if (typeof light.name !== "string") continue;
+    const id = light.id;
+    const target = typeof id === "string" && HUE_ID.test(id) ? id : light.name;
+    if (!target.trim()) continue;
+    rows.push({
+      target,
+      name: light.name,
+      on: light.on === true,
+      brightness: clampPercent(light.brightness),
+      supportsColor: light.supports_color === true,
+    });
+  }
+  return rows;
 }
 
 /** The tiles of a `smart_home` card. Counts from the wire are clamped, never trusted. */
@@ -118,7 +165,10 @@ export function roomTiles(card: Extract<ResponseCard, { kind: "smart_home" }>): 
     const brightness = Number.isFinite(pct) && pct > 0 ? Math.min(100, Math.round(pct)) : null;
     const on = room.on === true && (lit > 0 || total === 0);
     const target = roomTarget(room);
-    if (!on) return { name: room.name, target, on: false, status: "Off", level: null };
+    const lights = lightRows(room);
+    if (!on) {
+      return { name: room.name, target, on: false, status: "Off", level: null, brightness, lights };
+    }
     const parts = [
       total > 1 && lit < total ? `${lit} of ${total} on` : "On",
       brightness !== null ? `${brightness}%` : null,
@@ -129,6 +179,8 @@ export function roomTiles(card: Extract<ResponseCard, { kind: "smart_home" }>): 
       on: true,
       status: parts.join(" · "),
       level: (brightness ?? 100) / 100,
+      brightness,
+      lights,
     };
   });
 }
@@ -149,6 +201,42 @@ export function roomTarget(room: { name: string; grouped_light_id?: string | nul
 export function displayedTile(tile: RoomTile, on: boolean): RoomTile {
   if (on === tile.on) return tile;
   return { ...tile, on, status: on ? "On" : "Off", level: null };
+}
+
+/**
+ * A room tile as shown while its dimmer is dragged or a level is pending (Issue #32): dimming
+ * switches the room on, so it reads `On · 40%` with a bar at that level.
+ */
+export function dimmedTile(tile: RoomTile, pct: number): RoomTile {
+  const level = clampPercent(pct) ?? 100;
+  return { ...tile, on: true, status: `On · ${level}%`, level: level / 100, brightness: level };
+}
+
+/** A room color swatch (Issue #32): `color` is what the daemon parses, `css` only draws it. */
+export interface ColorSwatch {
+  label: string;
+  color: string;
+  css: string;
+}
+
+/** The 1-tap colors of a room's drawer: three whites, then the hues. */
+export const ROOM_SWATCHES: readonly ColorSwatch[] = [
+  { label: "Warm", color: "warm white", css: "#ffb46b" },
+  { label: "Daylight", color: "daylight", css: "#eef2ff" },
+  { label: "Candle", color: "candlelight", css: "#ff9a3c" },
+  { label: "Red", color: "red", css: "#ff3b30" },
+  { label: "Orange", color: "orange", css: "#ff8a00" },
+  { label: "Yellow", color: "yellow", css: "#ffd60a" },
+  { label: "Green", color: "green", css: "#34c759" },
+  { label: "Cyan", color: "cyan", css: "#32d2f5" },
+  { label: "Blue", color: "blue", css: "#2f6bff" },
+  { label: "Purple", color: "purple", css: "#8e44ff" },
+  { label: "Pink", color: "pink", css: "#ff4fa0" },
+];
+
+/** A `#rrggbb` code, as `<input type="color">` gives and the daemon accepts. */
+export function isHexColor(value: unknown): value is string {
+  return typeof value === "string" && /^#[0-9a-f]{6}$/iu.test(value);
 }
 
 /** The status a task card checkbox sets: a done task reopens, anything else is done. */

@@ -31,6 +31,8 @@ pub const MAX_TASK_ITEMS: usize = 8;
 pub const MAX_HEALTH_METRICS: usize = 4;
 /// Most rooms and zones a smart home card lists (Issue #25b).
 pub const MAX_SMARTHOME_ROOMS: usize = 12;
+/// Most lights listed under one room of a smart home card (Issue #32).
+pub const MAX_SMARTHOME_ROOM_LIGHTS: usize = 16;
 /// Most Spotify Connect devices a media card lists (Issue #26b).
 pub const MAX_MEDIA_DEVICES: usize = 8;
 /// Most recently played tracks a media card lists (Issue #26b).
@@ -371,6 +373,12 @@ impl ResponseCard {
                     if let Some(id) = &mut r.grouped_light_id {
                         clamp(id, MAX_CARD_FIELD_CHARS);
                     }
+                    r.lights.truncate(MAX_SMARTHOME_ROOM_LIGHTS);
+                    for light in &mut r.lights {
+                        clamp(&mut light.id, MAX_CARD_FIELD_CHARS);
+                        clamp(&mut light.name, MAX_CARD_FIELD_CHARS);
+                        light.brightness = light.brightness.map(|b| b.min(100));
+                    }
                 }
             }
             Self::Media {
@@ -570,6 +578,26 @@ pub struct SmartHomeRoomItem {
     /// tap (Issue #29b). Never put in a prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grouped_light_id: Option<String>,
+    /// The room's lights (never its smart plugs), for the per-light drawer of the tile
+    /// (Issue #32). At most [`MAX_SMARTHOME_ROOM_LIGHTS`]. Never put in a prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lights: Vec<SmartHomeLightItem>,
+}
+
+/// One light of a smart home room (Issue #32): what its row in the tile's drawer shows and
+/// switches through `POST /hue/light`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartHomeLightItem {
+    /// The bridge's `light` id. Never put in a prompt.
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+    /// 0–100, the light's last dimming level (kept while it is off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<u8>,
+    /// It can show any color (else only white, or plain on/off).
+    #[serde(default)]
+    pub supports_color: bool,
 }
 
 /// A track on a media card. Plain text only: no URI, no image.
@@ -625,6 +653,7 @@ redacted_debug!(
     HealthMetricItem,
     WorkoutCardItem,
     SmartHomeRoomItem,
+    SmartHomeLightItem,
     MediaTrackItem,
     MediaDeviceItem
 );
@@ -748,6 +777,15 @@ mod tests {
             lights_total: 3,
             brightness_pct: Some(250),
             grouped_light_id: Some("g".repeat(300)),
+            lights: (0..40)
+                .map(|j| SmartHomeLightItem {
+                    id: format!("light-{j}-{}", "i".repeat(300)),
+                    name: format!("Hidden lamp {j} {}", "y".repeat(300)),
+                    on: true,
+                    brightness: Some(200),
+                    supports_color: j % 2 == 0,
+                })
+                .collect(),
         };
         let mut card = ResponseCard::SmartHome {
             rooms: (0..20).map(room).collect(),
@@ -755,7 +793,8 @@ mod tests {
             total_lights: 9,
         };
         let printed = format!("{card:?}");
-        assert!(!printed.contains("Secret den"), "{printed}");
+        assert!(!printed.contains("Secret den") && !printed.contains("Hidden lamp"), "{printed}");
+        assert!(!format!("{:?}", room(0).lights[0]).contains("light-0"));
         assert!(!card.is_empty());
         assert_eq!(card.domain(), DomainTag::SmartHome);
         card.enforce_bounds();
@@ -769,6 +808,11 @@ mod tests {
             rooms[0].grouped_light_id.as_deref().map(|id| id.chars().count()),
             Some(MAX_CARD_FIELD_CHARS)
         );
+        // Issue #32: the per-light list is bounded too.
+        assert_eq!(rooms[0].lights.len(), MAX_SMARTHOME_ROOM_LIGHTS);
+        assert_eq!(rooms[0].lights[0].id.chars().count(), MAX_CARD_FIELD_CHARS);
+        assert_eq!(rooms[0].lights[0].name.chars().count(), MAX_CARD_FIELD_CHARS);
+        assert_eq!(rooms[0].lights[0].brightness, Some(100));
         let json = serde_json::to_value(&card).expect("json");
         assert_eq!(json["kind"], "smart_home");
         let back: ResponseCard = serde_json::from_value(json).expect("round trip");
@@ -860,6 +904,9 @@ mod tests {
         let room: SmartHomeRoomItem = serde_json::from_value(old_room).expect("older room parses");
         assert_eq!(room.grouped_light_id, None);
         assert!(serde_json::to_value(&room).expect("json").get("grouped_light_id").is_none());
+        // Issue #32: nor `lights`, which is left off the wire when empty.
+        assert!(room.lights.is_empty());
+        assert!(serde_json::to_value(&room).expect("json").get("lights").is_none());
         // Never printed.
         let room = SmartHomeRoomItem { grouped_light_id: Some("abc-123".to_owned()), ..room };
         assert!(!format!("{room:?}").contains("abc-123"));

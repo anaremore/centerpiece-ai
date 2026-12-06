@@ -310,8 +310,10 @@ fn snapshot_updates_ignore_garbage_and_bound_text() {
 }
 
 /// Issue #25b: writes are `PUT`s of the right resource with the right body, through the pinned
-/// client with the key; brightness is clamped and sent only when switching on; a malformed ID is
-/// refused before anything is sent; and a client without a key sends nothing.
+/// client with the key; brightness is clamped and sent only when not switching off; a malformed
+/// ID is refused before anything is sent; and a client without a key sends nothing.
+/// Issue #32: a command also carries a color (`xy`) or a white temperature (`mirek`), never both,
+/// and none when switching off; an empty command sends nothing.
 #[tokio::test]
 async fn writes_put_the_right_resource_through_the_pinned_client() {
     let bridge = TestBridge::start(TestCert::SelfSigned).await;
@@ -325,15 +327,41 @@ async fn writes_put_the_right_resource_through_the_pinned_client() {
     assert_eq!(snapshot.rooms[LIVING_ROOM].grouped_light.as_deref(), Some(LIVING_ROOM_LIGHTS));
     assert_eq!(snapshot.zones[UPSTAIRS_ZONE].grouped_light.as_deref(), Some(UPSTAIRS_LIGHTS));
     assert_eq!(snapshot.lights[COFFEE_PLUG].archetype.as_deref(), Some("plug"));
+    assert!(snapshot.lights[COFFEE_PLUG].is_plug() && !snapshot.lights[SOFA_LAMP].is_plug());
+    // Issue #32: the color services each light has.
+    let caps = |id: &str| (snapshot.lights[id].supports_color, snapshot.lights[id].supports_color_temp);
+    assert_eq!(caps(SOFA_LAMP), (true, true));
+    assert_eq!(caps(DESK_LAMP), (false, true));
+    assert_eq!(caps(COFFEE_PLUG), (false, false));
 
-    client.set_grouped_light(LIVING_ROOM_LIGHTS, true, Some(30)).await.expect("room");
-    client.set_light(SOFA_LAMP, true, Some(250)).await.expect("light");
-    client.set_light(COFFEE_PLUG, false, Some(50)).await.expect("plug");
+    let dim = |on: bool, brightness: u8| HueLightCommand { on: Some(on), brightness: Some(brightness), color: None };
+    client.set_grouped_light(LIVING_ROOM_LIGHTS, &dim(true, 30)).await.expect("room");
+    client.set_light(SOFA_LAMP, &dim(true, 250)).await.expect("light");
+    client.set_light(COFFEE_PLUG, &dim(false, 50)).await.expect("plug");
     client.activate_scene(RELAX_SCENE).await.expect("scene");
+    let purple = parse_hue_color("purple").expect("purple");
+    client
+        .set_grouped_light(UPSTAIRS_LIGHTS, &HueLightCommand { on: Some(true), brightness: Some(40), color: Some(purple) })
+        .await
+        .expect("purple room");
+    client
+        .set_light(DESK_LAMP, &HueLightCommand { on: None, brightness: None, color: kelvin_to_mirek(2700) })
+        .await
+        .expect("warm desk");
+    // Switching off drops the color and the brightness.
+    client
+        .set_light(SOFA_LAMP, &HueLightCommand { on: Some(false), brightness: Some(10), color: Some(purple) })
+        .await
+        .expect("off");
     assert_eq!(
-        client.set_light("../bridge", true, None).await,
+        client.set_light("../bridge", &HueLightCommand::switch(true)).await,
         Err(HueError::InvalidResource)
     );
+    assert_eq!(
+        client.set_light(SOFA_LAMP, &HueLightCommand::default()).await,
+        Err(HueError::EmptyCommand)
+    );
+    let HueColor::Xy { x, y } = purple else { panic!("purple is a color") };
     assert_eq!(
         bridge.writes(),
         vec![
@@ -353,12 +381,160 @@ async fn writes_put_the_right_resource_through_the_pinned_client() {
                 format!("/clip/v2/resource/scene/{RELAX_SCENE}"),
                 json!({ "recall": { "action": "active" } })
             ),
+            (
+                format!("/clip/v2/resource/grouped_light/{UPSTAIRS_LIGHTS}"),
+                json!({ "on": { "on": true }, "dimming": { "brightness": 40.0 }, "color": { "xy": { "x": xy4(x), "y": xy4(y) } } })
+            ),
+            (
+                format!("/clip/v2/resource/light/{DESK_LAMP}"),
+                json!({ "color_temperature": { "mirek": 370 } })
+            ),
+            (format!("/clip/v2/resource/light/{SOFA_LAMP}"), json!({ "on": { "on": false } })),
         ]
     );
 
     let pairing = HueBridgeClient::for_pairing(endpoint(&bridge), None, test_anchors()).expect("client");
-    assert_eq!(pairing.set_light(SOFA_LAMP, true, None).await, Err(HueError::Unauthorized));
-    assert_eq!(bridge.writes().len(), 4);
+    assert_eq!(
+        pairing.set_light(SOFA_LAMP, &HueLightCommand::switch(true)).await,
+        Err(HueError::Unauthorized)
+    );
+    assert_eq!(bridge.writes().len(), 7);
+}
+
+/// `xy` as sent: four decimals.
+fn xy4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn assert_close(actual: (f64, f64), expected: (f64, f64)) {
+    assert!(
+        (actual.0 - expected.0).abs() < 0.002 && (actual.1 - expected.1).abs() < 0.002,
+        "{actual:?} is not {expected:?}"
+    );
+}
+
+/// Issue #32: sRGB hex → CIE 1931 `xy` through the Wide RGB D65 matrix (its primaries and white
+/// point come out exactly); black and garbage never produce NaN.
+#[test]
+fn hex_to_xy_matches_the_wide_rgb_d65_reference() {
+    // The Wide RGB D65 primaries, and white is the D65 white point.
+    assert_close(hex_to_xy("#ff0000").expect("red"), (0.7350, 0.2650));
+    assert_close(hex_to_xy("#00ff00").expect("green"), (0.1150, 0.8260));
+    assert_close(hex_to_xy("#0000ff").expect("blue"), (0.1570, 0.0180));
+    assert_close(hex_to_xy("#FFFFFF").expect("white"), (0.3127, 0.3290));
+    // Black has no chromaticity: the D65 white point, never a division by zero.
+    assert_eq!(hex_to_xy("#000000"), Some((0.3127, 0.3290)));
+    // The brightness of a color does not change its chromaticity.
+    assert_close(hex_to_xy("#800000").expect("dark red"), hex_to_xy("#ff0000").expect("red"));
+    for bad in ["ff0000", "#ff000", "#ff00000", "#gg0000", "#", "", "#ff 000", "#ff00é0"] {
+        assert_eq!(hex_to_xy(bad), None, "{bad}");
+    }
+    for r in (0..=255).step_by(51) {
+        for g in (0..=255).step_by(51) {
+            for b in (0..=255).step_by(51) {
+                let (x, y) = hex_to_xy(&format!("#{r:02x}{g:02x}{b:02x}")).expect("hex");
+                assert!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y), "{r} {g} {b}: {x} {y}");
+            }
+        }
+    }
+}
+
+/// Issue #32: names (case, spaces, `-`, `_` ignored) and `#rrggbb` parse; whites are
+/// temperatures; anything else (CSS functions, overlong text, unknown names) does not.
+#[test]
+fn parse_hue_color_knows_names_whites_and_hex() {
+    assert_eq!(parse_hue_color("Warm White"), Some(HueColor::Mirek(370)));
+    assert_eq!(parse_hue_color("  soft-white "), Some(HueColor::Mirek(370)));
+    assert_eq!(parse_hue_color("candlelight"), Some(HueColor::Mirek(454)));
+    assert_eq!(parse_hue_color("COOL_WHITE"), Some(HueColor::Mirek(250)));
+    assert_eq!(parse_hue_color("daylight"), Some(HueColor::Mirek(167)));
+    assert_eq!(parse_hue_color("white"), Some(HueColor::Mirek(250)));
+    for name in [
+        "red", "orange", "amber", "yellow", "green", "cyan", "teal", "blue", "indigo", "purple",
+        "violet", "magenta", "pink", "Purple", " PINK ",
+    ] {
+        let Some(HueColor::Xy { x, y }) = parse_hue_color(name) else {
+            panic!("{name} is not a color");
+        };
+        assert!(x.is_finite() && y.is_finite() && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y));
+    }
+    // Hues land where they should: red is reddest, blue is lowest in y, green is highest.
+    let xy = |name: &str| match parse_hue_color(name) {
+        Some(HueColor::Xy { x, y }) => (x, y),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert!(xy("red").0 > xy("orange").0 && xy("orange").0 > xy("yellow").0);
+    assert!(xy("blue").1 < xy("purple").1 && xy("green").1 > xy("yellow").1);
+    match parse_hue_color("#FF6600") {
+        Some(HueColor::Xy { x, y }) => assert_close((x, y), hex_to_xy("#ff6600").expect("hex")),
+        other => panic!("{other:?}"),
+    }
+    for bad in ["", "   ", "rgb(255,0,0)", "ultraviolet", "#12345", "red; drop", &"r".repeat(40)] {
+        assert_eq!(parse_hue_color(bad), None, "{bad}");
+    }
+}
+
+/// Issue #32: kelvin in 2000–6500 becomes mirek within the bridge's 153–500.
+#[test]
+fn kelvin_to_mirek_validates_and_clamps() {
+    assert_eq!(kelvin_to_mirek(2000), Some(HueColor::Mirek(500)));
+    assert_eq!(kelvin_to_mirek(2700), Some(HueColor::Mirek(370)));
+    assert_eq!(kelvin_to_mirek(4000), Some(HueColor::Mirek(250)));
+    assert_eq!(kelvin_to_mirek(6500), Some(HueColor::Mirek(153)));
+    for bad in [0, 1999, 6501, u16::MAX] {
+        assert_eq!(kelvin_to_mirek(bad), None, "{bad}");
+    }
+}
+
+/// Issue #32: the CLIP v2 body of a command; a color a light cannot show is left out of that
+/// light's write (so a room switched lamp by lamp still switches the plain ones).
+#[test]
+fn light_commands_serialize_to_clip_v2() {
+    assert_eq!(HueLightCommand::default().body(), None);
+    assert_eq!(HueLightCommand::switch(false).body(), Some(json!({ "on": { "on": false } })));
+    let warm = HueLightCommand { on: None, brightness: Some(0), color: Some(HueColor::Mirek(9)) };
+    assert_eq!(
+        warm.body(),
+        Some(json!({ "dimming": { "brightness": 1.0 }, "color_temperature": { "mirek": 153 } }))
+    );
+    let xy = HueLightCommand { on: Some(true), brightness: None, color: Some(HueColor::Xy { x: 1.5, y: -0.2 }) };
+    assert_eq!(xy.body(), Some(json!({ "on": { "on": true }, "color": { "xy": { "x": 1.0, "y": 0.0 } } })));
+    let nan = HueLightCommand { on: None, brightness: None, color: Some(HueColor::Xy { x: f64::NAN, y: 0.3 }) };
+    assert_eq!(nan.body(), None);
+    let off = HueLightCommand { on: Some(false), brightness: Some(50), color: Some(HueColor::Mirek(300)) };
+    assert_eq!(off.body(), Some(json!({ "on": { "on": false } })));
+
+    let mut lamp = HueLight {
+        id: "a".to_owned(),
+        name: "Lamp".to_owned(),
+        archetype: None,
+        on: false,
+        brightness: None,
+        owner: None,
+        supports_color: false,
+        supports_color_temp: true,
+    };
+    let purple = HueLightCommand { on: Some(true), brightness: Some(20), color: parse_hue_color("purple") };
+    assert!(!purple.color_fits(&lamp));
+    assert_eq!(purple.for_light(&lamp), HueLightCommand { color: None, ..purple });
+    assert!(xy.for_light(&lamp).color.is_none() && warm.for_light(&lamp) == warm);
+    lamp.supports_color = true;
+    assert_eq!(purple.for_light(&lamp), purple);
+}
+
+/// Issue #32: an event naming a color service marks the light as able to show it.
+#[test]
+fn events_learn_color_services() {
+    let mut snapshot = HueSnapshot::default();
+    snapshot.apply_event(r#"[{"type":"add","data":[{"id":"abc","type":"light","on":{"on":true}}]}]"#);
+    assert!(!snapshot.lights["abc"].supports_color && !snapshot.lights["abc"].supports_color_temp);
+    snapshot.apply_event(
+        r#"[{"type":"update","data":[{"id":"abc","type":"light","color":{"xy":{"x":0.3,"y":0.3}},"color_temperature":{"mirek":null}}]}]"#,
+    );
+    assert!(snapshot.lights["abc"].supports_color && snapshot.lights["abc"].supports_color_temp);
+    // A later update without them keeps what was learned.
+    snapshot.apply_event(r#"[{"type":"update","data":[{"id":"abc","type":"light","on":{"on":false}}]}]"#);
+    assert!(snapshot.lights["abc"].supports_color);
 }
 
 async fn wait_until(mut done: impl FnMut() -> bool) {

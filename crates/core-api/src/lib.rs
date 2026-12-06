@@ -624,6 +624,8 @@ fn user_routes() -> Router<AppState> {
         // Issue #29b: the smart home card's 1-tap room tile, for paired devices too. It only
         // switches the owner's own lights (never a smart plug), like the player controls above.
         .route("/hue/room", post(hue::toggle_room))
+        // Issue #32: one light of the tile's drawer, under the same rules (never a smart plug).
+        .route("/hue/light", post(hue::control_light))
 }
 
 /// The API as paired devices see it, to be served only inside their encrypted sessions.

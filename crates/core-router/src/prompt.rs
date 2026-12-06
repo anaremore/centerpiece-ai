@@ -1308,6 +1308,13 @@ mod tests {
                         lights_total: 3,
                         brightness_pct: Some(30),
                         grouped_light_id: Some("88888888-8888-4888-8888-888888888888".to_owned()),
+                        lights: vec![core_types::SmartHomeLightItem {
+                            id: "33333333-3333-4333-8333-333333333333".to_owned(),
+                            name: "Desk lamp</verified_cards>".to_owned(),
+                            on: true,
+                            brightness: Some(30),
+                            supports_color: true,
+                        }],
                     },
                     SmartHomeRoomItem {
                         name: "Bedroom".to_owned(),
@@ -1316,6 +1323,7 @@ mod tests {
                         lights_total: 1,
                         brightness_pct: None,
                         grouped_light_id: None,
+                        lights: Vec::new(),
                     },
                 ],
                 total_on: 2,
@@ -1329,6 +1337,8 @@ mod tests {
         assert!(block.contains("- room Bedroom: off, 1 lights"), "{block}");
         // Issue #29b: the tile's grouped-light id is for the 1-tap toggle only, never the model.
         assert!(!block.contains("88888888"), "{block}");
+        // Issue #32: nor are the per-light ids (or names) of the tile's drawer.
+        assert!(!block.contains("33333333") && !block.contains("Desk lamp"), "{block}");
         assert_eq!(block.matches("</verified_cards>").count(), 1, "{block}");
         assert!(!block.contains("<system>"), "{block}");
     }

@@ -17,6 +17,8 @@
 //! Issue #29b: `POST /hue/room` is the one exception to "this machine only": the 1-tap room tile
 //! of the `smart_home` card, for paired devices too (like the Spotify player controls). It only
 //! switches the owner's own lights, never a smart plug, and never pairs, reads or removes keys.
+//! Issue #32: it also dims and colors, and `POST /hue/light` does the same for one light of the
+//! tile's drawer, under the same rules (a smart plug is refused with `403`).
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -32,8 +34,10 @@ use axum::{
     Json,
 };
 use core_connectors::{
-    discover_bridges, hue_device_type, lan_guard::normalize_bridge_id, parse_lan_ip, spawn_live,
-    HueBridgeClient, HueCredentials, HueEndpoint, HueError, HueLiveHandle, HuePairOutcome,
+    discover_bridges,
+    hue::{kelvin_to_mirek, parse_hue_color, HueGroup, HueLight},
+    hue_device_type, lan_guard::normalize_bridge_id, parse_lan_ip, spawn_live, HueBridgeClient,
+    HueCredentials, HueEndpoint, HueError, HueLightCommand, HueLiveHandle, HuePairOutcome,
     HueSnapshot, HueTrustAnchors, DISCOVERY_WINDOW,
 };
 use core_store::{AuditStore, SecretVaultStore, StoreResult};
@@ -56,8 +60,6 @@ use crate::{
 const MAX_ROOM_LIGHTS: usize = 64;
 /// Longest room name or id a room toggle accepts.
 const MAX_ROOM_CHARS: usize = 200;
-/// The archetype of a smart plug's `light` resource.
-const PLUG_ARCHETYPE: &str = "plug";
 
 /// How long one pairing attempt may take.
 const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
@@ -356,7 +358,8 @@ fn hue_error(err: HueError) -> ApiError {
         HueError::Unauthorized
         | HueError::BadAnswer
         | HueError::TooLarge
-        | HueError::InvalidResource => ApiError::new(
+        | HueError::InvalidResource
+        | HueError::EmptyCommand => ApiError::new(
             StatusCode::BAD_GATEWAY,
             "bridge_bad_answer",
             "The Hue bridge answered unexpectedly. Nothing was saved.",
@@ -559,15 +562,126 @@ pub async fn delete(
     .await
 }
 
-/// `POST /hue/room`: the 1-tap room tile of the `smart_home` card (Issue #29b).
+/// `POST /hue/room`: the room tile of the `smart_home` card (Issue #29b): 1-tap on/off, and
+/// (Issue #32) its dimmer and colors.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomToggle {
     /// The room's or zone's `grouped_light` id (from the card), or its exact name.
     room: String,
-    on: bool,
-    /// 1–100, only used when switching on.
+    /// Omitted with a brightness or color: switches on.
+    on: Option<bool>,
+    /// 1–100, not used when switching off.
     brightness: Option<u8>,
+    /// A color name (`purple`, `warm white`) or `#rrggbb`.
+    color: Option<String>,
+    /// A white temperature, 2000–6500 K.
+    color_temp_k: Option<u16>,
+}
+
+/// `POST /hue/light`: one light's row in the tile's drawer (Issue #32).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightControl {
+    /// The light's id (from the card), or its exact name.
+    light: String,
+    on: Option<bool>,
+    brightness: Option<u8>,
+    color: Option<String>,
+    color_temp_k: Option<u16>,
+}
+
+/// A validated light or room write (Issue #32): the bridge command, whose `on` is always set.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LightRequest {
+    pub command: HueLightCommand,
+    /// Whether the write switches on (`on` given, or implied by a brightness or color).
+    pub on: bool,
+}
+
+impl LightRequest {
+    /// The brightness actually sent: none when switching off.
+    pub(crate) fn sent_brightness(&self) -> Option<u8> {
+        self.command.brightness.filter(|_| self.on)
+    }
+}
+
+/// Validates what a caller asked for. At least one of `on`, `brightness`, `color` and
+/// `color_temp_k`; a brightness or color without `on` switches on ("make the office purple");
+/// `color` and `color_temp_k` are exclusive. The message says what was wrong.
+pub(crate) fn light_request(
+    on: Option<bool>,
+    brightness: Option<u8>,
+    color: Option<&str>,
+    color_temp_k: Option<u16>,
+) -> Result<LightRequest, String> {
+    if on.is_none() && brightness.is_none() && color.is_none() && color_temp_k.is_none() {
+        return Err("Say on or off, a brightness, a color or a white temperature.".to_owned());
+    }
+    if brightness.is_some_and(|pct| !(1..=100).contains(&pct)) {
+        return Err("brightness must be a whole percentage from 1 to 100.".to_owned());
+    }
+    let color = match (color, color_temp_k) {
+        (Some(_), Some(_)) => {
+            return Err("Give either a color or a white temperature (color_temp_k), not both.".to_owned())
+        }
+        (Some(raw), None) => Some(parse_hue_color(raw).ok_or_else(|| {
+            "color must be a color name such as purple or warm white, or a #rrggbb code.".to_owned()
+        })?),
+        (None, Some(kelvin)) => Some(
+            kelvin_to_mirek(kelvin)
+                .ok_or_else(|| "color_temp_k must be from 2000 to 6500 kelvin.".to_owned())?,
+        ),
+        (None, None) => None,
+    };
+    let on = on.unwrap_or(true);
+    Ok(LightRequest {
+        command: HueLightCommand { on: Some(on), brightness, color },
+        on,
+    })
+}
+
+/// Why a room write did not happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoomWriteError {
+    /// No light to switch (only plugs, or no `grouped_light`).
+    NoLights,
+    Hue(HueError),
+}
+
+/// Writes `command` to every light of `group`. A smart plug is never switched with a room (it may
+/// power a heater): a room with one in it is written light by light, leaving the plug alone, each
+/// light without a color it cannot show; else the room's `grouped_light` takes it all at once.
+/// Shared by the tile (`POST /hue/room`) and the chat tool `hue__set_room_light` (Issue #32).
+pub(crate) async fn write_room(
+    view: &BridgeView,
+    group: &HueGroup,
+    command: &HueLightCommand,
+) -> Result<(), RoomWriteError> {
+    let members = view.snapshot.lights_in(&group.id);
+    if members.iter().any(|light| light.is_plug()) {
+        let lights: Vec<&HueLight> = members
+            .into_iter()
+            .filter(|light| !light.is_plug())
+            .take(MAX_ROOM_LIGHTS)
+            .collect();
+        if lights.is_empty() {
+            return Err(RoomWriteError::NoLights);
+        }
+        for light in lights {
+            view.control
+                .set_light(&light.id, &command.for_light(light))
+                .await
+                .map_err(RoomWriteError::Hue)?;
+        }
+        Ok(())
+    } else {
+        let grouped_light = group.grouped_light.as_deref().ok_or(RoomWriteError::NoLights)?;
+        view.control
+            .set_grouped_light(grouped_light, command)
+            .await
+            .map_err(RoomWriteError::Hue)
+    }
 }
 
 /// The one room or zone `wanted` names across the running bridges: its `grouped_light` id first,
@@ -575,7 +689,7 @@ pub struct RoomToggle {
 fn find_room<'a>(
     bridges: &'a [BridgeView],
     wanted: &str,
-) -> Result<(&'a BridgeView, &'a core_connectors::hue::HueGroup), ApiError> {
+) -> Result<(&'a BridgeView, &'a HueGroup), ApiError> {
     let groups = || {
         bridges.iter().flat_map(|view| {
             view.snapshot
@@ -588,9 +702,8 @@ fn find_room<'a>(
     if let Some(found) = groups().find(|(_, g)| g.grouped_light.as_deref() == Some(wanted)) {
         return Ok(found);
     }
-    let key = |name: &str| name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let wanted = key(wanted);
-    let mut named = groups().filter(|(_, g)| key(&g.name) == wanted);
+    let wanted = name_key(wanted);
+    let mut named = groups().filter(|(_, g)| name_key(&g.name) == wanted);
     match (named.next(), named.next()) {
         (Some(one), None) => Ok(one),
         (Some(_), Some(_)) => Err(ApiError::new(
@@ -602,63 +715,127 @@ fn find_room<'a>(
     }
 }
 
-fn is_plug(light: &core_connectors::hue::HueLight) -> bool {
-    light
-        .archetype
-        .as_deref()
-        .is_some_and(|a| a.eq_ignore_ascii_case(PLUG_ARCHETYPE))
+/// The one light `wanted` names: its id first, else its exact name (case and spacing ignored).
+fn find_light<'a>(
+    bridges: &'a [BridgeView],
+    wanted: &str,
+) -> Result<(&'a BridgeView, &'a HueLight), ApiError> {
+    let lights = || {
+        bridges
+            .iter()
+            .flat_map(|view| view.snapshot.lights.values().map(move |light| (view, light)))
+    };
+    if let Some(found) = lights().find(|(_, light)| light.id == wanted) {
+        return Ok(found);
+    }
+    let wanted = name_key(wanted);
+    let mut named = lights().filter(|(_, light)| name_key(&light.name) == wanted);
+    match (named.next(), named.next()) {
+        (Some(one), None) => Ok(one),
+        (Some(_), Some(_)) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "light_ambiguous",
+            "More than one Hue light has this name.",
+        )),
+        (None, _) => Err(ApiError::not_found("Hue light")),
+    }
 }
 
-/// `POST /hue/room`: switches every light of one room or zone on or off. A smart plug is never
-/// switched from a tile (it may power a heater): a room with one in it is switched light by
-/// light, leaving the plug alone; else the room's `grouped_light` switches all at once.
+fn name_key(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// The name or id a tile sent, trimmed and bounded.
+fn target(raw: &str, what: &str) -> Result<String, ApiError> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().count() > MAX_ROOM_CHARS {
+        return Err(ApiError::invalid(format!("{what} must name a Hue {what}")));
+    }
+    Ok(raw.to_owned())
+}
+
+/// `POST /hue/room`: switches, dims or colors every light of one room or zone ([`write_room`]:
+/// never a smart plug).
 ///
 /// Without a running bridge it is a `200` no-op with `ok: false`, like the Spotify controls.
 pub async fn toggle_room(
     State(state): State<AppState>,
     ApiJson(request): ApiJson<RoomToggle>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let room = request.room.trim();
-    if room.is_empty() || room.chars().count() > MAX_ROOM_CHARS {
-        return Err(ApiError::invalid("room must name a Hue room"));
-    }
-    if request.brightness.is_some_and(|pct| !(1..=100).contains(&pct)) {
-        return Err(ApiError::invalid("brightness must be a whole percentage from 1 to 100"));
-    }
-    let pct = request.brightness.filter(|_| request.on);
+    let room = target(&request.room, "room")?;
+    let wanted = light_request(
+        request.on,
+        request.brightness,
+        request.color.as_deref(),
+        request.color_temp_k,
+    )
+    .map_err(ApiError::invalid)?;
     let bridges = state.hue.bridges();
     if bridges.is_empty() {
         return Ok(Json(json!({
-            "ok": false, "connected": false, "on": request.on, "brightness": null
+            "ok": false, "connected": false, "on": wanted.on, "brightness": null
         })));
     }
-    let (view, group) = find_room(&bridges, room)?;
-    let members = view.snapshot.lights_in(&group.id);
-    let no_lights = || {
-        ApiError::new(StatusCode::CONFLICT, "room_has_no_lights", "This Hue room has no lights to switch.")
-    };
-    if members.iter().any(|light| is_plug(light)) {
-        let lights: Vec<&str> = members
-            .iter()
-            .filter(|light| !is_plug(light))
-            .take(MAX_ROOM_LIGHTS)
-            .map(|light| light.id.as_str())
-            .collect();
-        if lights.is_empty() {
-            return Err(no_lights());
-        }
-        for id in lights {
-            view.control.set_light(id, request.on, pct).await.map_err(hue_error)?;
-        }
-    } else {
-        let grouped_light = group.grouped_light.as_deref().ok_or_else(no_lights)?;
-        view.control
-            .set_grouped_light(grouped_light, request.on, pct)
-            .await
-            .map_err(hue_error)?;
-    }
+    let (view, group) = find_room(&bridges, &room)?;
+    write_room(view, group, &wanted.command)
+        .await
+        .map_err(|err| match err {
+            RoomWriteError::NoLights => ApiError::new(
+                StatusCode::CONFLICT,
+                "room_has_no_lights",
+                "This Hue room has no lights to switch.",
+            ),
+            RoomWriteError::Hue(err) => hue_error(err),
+        })?;
     Ok(Json(json!({
-        "ok": true, "connected": true, "on": request.on, "brightness": pct
+        "ok": true, "connected": true, "on": wanted.on, "brightness": wanted.sent_brightness()
+    })))
+}
+
+/// `POST /hue/light`: switches, dims or colors one light (Issue #32). A smart plug is refused
+/// (`403`): plugs are only switched from chat, after a 1-tap approval. A color the light cannot
+/// show is refused (`422`) before anything is sent.
+///
+/// Without a running bridge it is a `200` no-op with `ok: false`, like `POST /hue/room`.
+pub async fn control_light(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<LightControl>,
+) -> Result<impl IntoResponse, ApiError> {
+    let wanted_light = target(&request.light, "light")?;
+    let wanted = light_request(
+        request.on,
+        request.brightness,
+        request.color.as_deref(),
+        request.color_temp_k,
+    )
+    .map_err(ApiError::invalid)?;
+    let bridges = state.hue.bridges();
+    if bridges.is_empty() {
+        return Ok(Json(json!({
+            "ok": false, "connected": false, "on": wanted.on, "brightness": null
+        })));
+    }
+    let (view, light) = find_light(&bridges, &wanted_light)?;
+    if light.is_plug() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "smart_plug",
+            "Smart plugs are not switched from a light control. Ask in chat; it asks you to approve.",
+        ));
+    }
+    if !wanted.command.color_fits(light) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "color_unsupported",
+            "This Hue light cannot show that color.",
+        ));
+    }
+    view.control
+        .set_light(&light.id, &wanted.command)
+        .await
+        .map_err(hue_error)?;
+    Ok(Json(json!({
+        "ok": true, "connected": true, "on": wanted.on, "brightness": wanted.sent_brightness()
     })))
 }
 
@@ -718,8 +895,10 @@ mod tests {
             Router,
         };
         use core_connectors::hue::test_bridge::{
-            test_anchors, TestBridge, TestCert, LIVING_ROOM_LIGHTS, SOFA_LAMP, UPSTAIRS_LIGHTS,
+            test_anchors, TestBridge, TestCert, COFFEE_PLUG, DESK_LAMP, LIVING_ROOM_LIGHTS, SOFA_LAMP,
+            UPSTAIRS_LIGHTS,
         };
+        use core_connectors::hue::{hex_to_xy, parse_hue_color, HueColor};
         use core_router::{ModelRouter, RouterConfig};
         use core_store::{SqliteStore, StoreKey};
         use core_types::PrivacyPolicy;
@@ -730,6 +909,12 @@ mod tests {
 
         const TOKEN: &str = "0123456789abcdef0123456789abcdef";
         const ROOM: &str = "/api/v1/hue/room";
+        const LIGHT: &str = "/api/v1/hue/light";
+
+        /// `xy` as sent: four decimals.
+        fn xy4(v: f64) -> f64 {
+            (v * 10_000.0).round() / 10_000.0
+        }
 
         async fn state(net: HueNet) -> AppState {
             let store = std::sync::Arc::new(
@@ -752,9 +937,13 @@ mod tests {
         }
 
         async fn post(app: &Router, body: &str) -> (StatusCode, Value) {
+            post_to(app, ROOM, body).await
+        }
+
+        async fn post_to(app: &Router, uri: &str, body: &str) -> (StatusCode, Value) {
             let request = Request::builder()
                 .method(Method::POST)
-                .uri(ROOM)
+                .uri(uri)
                 .header(header::HOST, "127.0.0.1:8420")
                 .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
                 .header(header::CONTENT_TYPE, "application/json")
@@ -773,6 +962,10 @@ mod tests {
             let state = state(HueNet::default()).await;
             for app in [crate::app(state.clone()), crate::remote_app(state.clone())] {
                 let (status, body) = post(&app, r#"{"room":"Office","on":true}"#).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body, json!({ "ok": false, "connected": false, "on": true, "brightness": null }));
+                // Issue #32: the light route and a color alone behave the same.
+                let (status, body) = post_to(&app, LIGHT, r#"{"light":"Desk lamp","color":"purple"}"#).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
                 assert_eq!(body, json!({ "ok": false, "connected": false, "on": true, "brightness": null }));
             }
@@ -795,6 +988,13 @@ mod tests {
                 r#"{"room":"Upstairs","on":true,"brightness":101}"#,
                 r#"{"room":"Upstairs","on":true,"brightness":300}"#,
                 overlong.as_str(),
+                // Issue #32: colors are validated too.
+                r#"{"room":"Upstairs","color":"ultraviolet"}"#,
+                r#"{"room":"Upstairs","color":"rgb(255,0,0)"}"#,
+                r#"{"room":"Upstairs","color_temp_k":1500}"#,
+                r#"{"room":"Upstairs","color_temp_k":7000}"#,
+                r#"{"room":"Upstairs","color":"red","color_temp_k":3000}"#,
+                r#"{"room":"Upstairs","color":"red","hue":10}"#,
             ] {
                 let (status, answer) = post(&app, body).await;
                 assert!(
@@ -807,7 +1007,119 @@ mod tests {
                 let (status, answer) = post(&app, &format!(r#"{{"room":"{room}","on":true}}"#)).await;
                 assert_eq!(status, StatusCode::NOT_FOUND, "{room}: {answer}");
             }
+            // The light route refuses the same way.
+            for body in [
+                r#"{"light":"Desk lamp","on":true,"room":"Upstairs"}"#,
+                r#"{"light":"  ","on":true}"#,
+                r#"{"light":"Desk lamp"}"#,
+                r#"{"light":"Desk lamp","brightness":0}"#,
+                r##"{"light":"Desk lamp","color":"#12345"}"##,
+                r#"{"light":"Desk lamp","color_temp_k":9000}"#,
+            ] {
+                let (status, answer) = post_to(&app, LIGHT, body).await;
+                assert!(
+                    matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY),
+                    "{body}: {status} {answer}"
+                );
+            }
+            for light in ["Desk", "Garage lamp", "00000000-0000-4000-8000-000000000000"] {
+                let (status, answer) = post_to(&app, LIGHT, &format!(r#"{{"light":"{light}","on":true}}"#)).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{light}: {answer}");
+            }
             assert!(bridge.writes().is_empty(), "{:?}", bridge.writes());
+            state.hue.shutdown().await;
+        }
+
+        /// Issue #32: a room tile dims and colors; a brightness or color alone switches on; the
+        /// living room (which holds the coffee plug) gets each lamp's write, never the plug's.
+        #[tokio::test]
+        async fn rooms_dim_and_color_but_never_a_plug() {
+            let bridge = TestBridge::start(TestCert::SelfSigned).await;
+            let state = state(HueNet::for_tests(test_anchors(), bridge.addr)).await;
+            state.hue.start_test_bridge("hue").await;
+            let remote = crate::remote_app(state.clone());
+
+            let (status, body) = post(&remote, &format!(r#"{{"room":"{UPSTAIRS_LIGHTS}","brightness":55}}"#)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, json!({ "ok": true, "connected": true, "on": true, "brightness": 55 }));
+            let (status, body) = post(&remote, r#"{"room":"Upstairs","color_temp_k":6500}"#).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (status, body) = post(&remote, &format!(r#"{{"room":"{LIVING_ROOM_LIGHTS}","color":"Purple"}}"#)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let Some(HueColor::Xy { x, y }) = parse_hue_color("purple") else { panic!("purple") };
+            assert_eq!(
+                bridge.writes(),
+                [
+                    (
+                        format!("/clip/v2/resource/grouped_light/{UPSTAIRS_LIGHTS}"),
+                        json!({ "on": { "on": true }, "dimming": { "brightness": 55.0 } })
+                    ),
+                    (
+                        format!("/clip/v2/resource/grouped_light/{UPSTAIRS_LIGHTS}"),
+                        json!({ "on": { "on": true }, "color_temperature": { "mirek": 153 } })
+                    ),
+                    (
+                        format!("/clip/v2/resource/light/{SOFA_LAMP}"),
+                        json!({ "on": { "on": true }, "color": { "xy": { "x": xy4(x), "y": xy4(y) } } })
+                    ),
+                ]
+            );
+            assert!(bridge.writes().iter().all(|(path, _)| !path.contains(COFFEE_PLUG)));
+            state.hue.shutdown().await;
+        }
+
+        /// Issue #32: `POST /hue/light` switches, dims and colors one lamp, locally and remotely,
+        /// by id or exact name; a smart plug is refused with `403` (by id and by name) and a color
+        /// the lamp cannot show with `422`, both before anything is sent. Fails without the plug
+        /// check in `control_light` (the coffee machine would be switched).
+        #[tokio::test]
+        async fn single_lights_switch_dim_and_color_but_never_a_plug() {
+            let bridge = TestBridge::start(TestCert::SelfSigned).await;
+            let state = state(HueNet::for_tests(test_anchors(), bridge.addr)).await;
+            state.hue.start_test_bridge("hue").await;
+            let local = crate::app(state.clone());
+            let remote = crate::remote_app(state.clone());
+
+            for (app, body) in [
+                (&remote, format!(r#"{{"light":"{COFFEE_PLUG}","on":true}}"#)),
+                (&local, r#"{"light":"coffee  MACHINE","on":false}"#.to_owned()),
+                (&local, r#"{"light":"Coffee machine","brightness":40}"#.to_owned()),
+            ] {
+                let (status, answer) = post_to(app, LIGHT, &body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{body}: {answer}");
+                assert_eq!(answer["error"]["code"], "smart_plug", "{answer}");
+            }
+            // The desk lamp is white only.
+            let (status, answer) = post_to(&local, LIGHT, r##"{"light":"Desk lamp","color":"#ff0000"}"##).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            assert!(bridge.writes().is_empty(), "{:?}", bridge.writes());
+
+            let (status, body) =
+                post_to(&remote, LIGHT, &format!(r##"{{"light":"{SOFA_LAMP}","color":"#00ff00","brightness":70}}"##)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, json!({ "ok": true, "connected": true, "on": true, "brightness": 70 }));
+            let (status, body) =
+                post_to(&local, LIGHT, r#"{"light":" desk lamp ","color_temp_k":2700}"#).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (status, body) =
+                post_to(&local, LIGHT, &format!(r#"{{"light":"{DESK_LAMP}","on":false,"brightness":10}}"#)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, json!({ "ok": true, "connected": true, "on": false, "brightness": null }));
+            let (gx, gy) = hex_to_xy("#00ff00").expect("green");
+            assert_eq!(
+                bridge.writes(),
+                [
+                    (
+                        format!("/clip/v2/resource/light/{SOFA_LAMP}"),
+                        json!({ "on": { "on": true }, "dimming": { "brightness": 70.0 }, "color": { "xy": { "x": xy4(gx), "y": xy4(gy) } } })
+                    ),
+                    (
+                        format!("/clip/v2/resource/light/{DESK_LAMP}"),
+                        json!({ "on": { "on": true }, "color_temperature": { "mirek": 370 } })
+                    ),
+                    (format!("/clip/v2/resource/light/{DESK_LAMP}"), json!({ "on": { "on": false } })),
+                ]
+            );
             state.hue.shutdown().await;
         }
 

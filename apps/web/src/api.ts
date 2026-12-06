@@ -237,6 +237,39 @@ export interface SmartHomeRoomItem {
   brightness_pct?: number | null;
   /** The room's grouped-light id, for the tile's 1-tap toggle (Issue #29b). */
   grouped_light_id?: string | null;
+  /** The room's lights, never its smart plugs, for the tile's drawer (Issue #32). */
+  lights?: SmartHomeLightItem[];
+}
+
+/** One light of a smart home room (Issue #32). `name` is plain text. */
+export interface SmartHomeLightItem {
+  /** The bridge's light id, for `POST /hue/light`. */
+  id: string;
+  name: string;
+  on: boolean;
+  /** 0–100, its last dimming level (kept while off). */
+  brightness?: number | null;
+  /** It can show any color (else white only, or plain on/off). */
+  supports_color?: boolean;
+}
+
+/**
+ * What a room tile or light row asks the bridge for (Issue #32). A brightness or color without
+ * `on` switches on; `color` is a name (`purple`, `warm white`) or `#rrggbb`, exclusive with
+ * `color_temp_k` (2000–6500).
+ */
+export interface HueLightPatch {
+  on?: boolean;
+  brightness?: number;
+  color?: string;
+  color_temp_k?: number;
+}
+
+/** The answer to a room or light control: `ok: false` when no bridge is connected. */
+export interface HueControlResult {
+  ok: boolean;
+  on: boolean;
+  brightness: number | null;
 }
 
 /** A track on a `media` card (Issue #26b). Plain text only: never a URI or an image. */
@@ -1352,11 +1385,17 @@ export const api = {
     json<{ ok: boolean }>("POST", `/spotify/player/${action}`, body ?? {}),
   /** The smart home card's 1-tap room tile (Issue #29b); `{ ok: false }` without a bridge. */
   toggleHueRoom: (room: string, on: boolean, brightness?: number) =>
-    json<{ ok: boolean; on: boolean; brightness: number | null }>("POST", "/hue/room", {
+    json<HueControlResult>("POST", "/hue/room", {
       room,
       on,
       ...(brightness === undefined ? {} : { brightness }),
     }),
+  /** The room tile's dimmer and colors (Issue #32): never switches a smart plug. */
+  controlHueRoom: (room: string, patch: HueLightPatch) =>
+    json<HueControlResult>("POST", "/hue/room", { room, ...patch }),
+  /** One light of the tile's drawer (Issue #32); a smart plug is refused with `403`. */
+  controlHueLight: (light: string, patch: HueLightPatch) =>
+    json<HueControlResult>("POST", "/hue/light", { light, ...patch }),
   /** The speaker `spotify__play` uses when none is named (loopback only). */
   spotifySetPreferredDevice: (device_name: string | null) =>
     json<{ preferred_device_name: string | null }>("PUT", "/spotify/preferred-device", {

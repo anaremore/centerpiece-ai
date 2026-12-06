@@ -18,11 +18,11 @@ pub use brand::{
 };
 pub use cards::{
     AccountBalanceItem, CalendarCardItem, DomainSyncState, EmailCardItem, HealthMetricItem,
-    HydratedCard, MediaDeviceItem, MediaTrackItem, ResponseCard, SmartHomeRoomItem, TaskCardItem,
-    TransactionItem, WorkoutCardItem, CARD_DOMAINS, CARD_SCHEMA, MAX_CALENDAR_EVENTS,
-    MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES, MAX_FINANCE_TRANSACTIONS,
-    MAX_HEALTH_METRICS, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT, MAX_SMARTHOME_ROOMS, MAX_TASK_ITEMS,
-    MAX_TURN_CARDS,
+    HydratedCard, MediaDeviceItem, MediaTrackItem, ResponseCard, SmartHomeLightItem,
+    SmartHomeRoomItem, TaskCardItem, TransactionItem, WorkoutCardItem, CARD_DOMAINS, CARD_SCHEMA,
+    MAX_CALENDAR_EVENTS, MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES,
+    MAX_FINANCE_TRANSACTIONS, MAX_HEALTH_METRICS, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT,
+    MAX_SMARTHOME_ROOMS, MAX_SMARTHOME_ROOM_LIGHTS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
 };
 pub use classify::{classify_prompt, ClassificationResult};
 pub use config::AppConfig;

@@ -39,10 +39,11 @@ use core_store::{
 use core_types::{
     AccountBalanceItem, CalendarCardItem, DomainSyncState, DomainTag, EmailCardItem,
     HealthMetricItem, HydratedCard, MediaDeviceItem, MediaTrackItem, RawCapture, ResponseCard,
-    SmartHomeRoomItem, TaskCardItem, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT,
+    SmartHomeLightItem, SmartHomeRoomItem, TaskCardItem, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT,
     TaskStatus, TransactionItem, TrustTaint, WorkoutCardItem, CARD_DOMAINS, MAX_CALENDAR_EVENTS,
     MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES, MAX_FINANCE_TRANSACTIONS,
-    MAX_HEALTH_METRICS, MAX_SMARTHOME_ROOMS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
+    MAX_HEALTH_METRICS, MAX_SMARTHOME_ROOMS, MAX_SMARTHOME_ROOM_LIGHTS, MAX_TASK_ITEMS,
+    MAX_TURN_CARDS,
 };
 use serde_json::Value;
 
@@ -314,12 +315,7 @@ pub(crate) fn smart_home_card(bridges: &[BridgeView]) -> HydratedCard {
     let mut total_lights = 0;
     for view in bridges {
         let snapshot = &view.snapshot;
-        let is_light = |light: &&core_connectors::hue::HueLight| {
-            !light
-                .archetype
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case("plug"))
-        };
+        let is_light = |light: &&core_connectors::hue::HueLight| !light.is_plug();
         let lights = snapshot.lights.values().filter(is_light);
         total_lights += lights.clone().count();
         total_on += lights.filter(|light| light.on).count();
@@ -341,6 +337,20 @@ pub(crate) fn smart_home_card(bridges: &[BridgeView]) -> HydratedCard {
                 let pct = mean.round().clamp(1.0, 100.0) as u8;
                 pct
             });
+            // Issue #32: each light of the room for the tile's drawer, plugs left out.
+            let lights = members
+                .iter()
+                .take(MAX_SMARTHOME_ROOM_LIGHTS)
+                .map(|light| SmartHomeLightItem {
+                    id: light.id.clone(),
+                    name: light.name.clone(),
+                    on: light.on,
+                    // Clamped to 0..=100 first, so the cast is exact.
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    brightness: light.brightness.map(|b| b.round().clamp(0.0, 100.0) as u8),
+                    supports_color: light.supports_color,
+                })
+                .collect();
             rooms.push(SmartHomeRoomItem {
                 name: group.name.clone(),
                 on: !on.is_empty(),
@@ -348,6 +358,7 @@ pub(crate) fn smart_home_card(bridges: &[BridgeView]) -> HydratedCard {
                 lights_total: members.len(),
                 brightness_pct,
                 grouped_light_id: group.grouped_light.clone(),
+                lights,
             });
         }
     }
@@ -1284,6 +1295,25 @@ mod tests {
             [
                 Some(core_connectors::hue::test_bridge::LIVING_ROOM_LIGHTS),
                 Some(core_connectors::hue::test_bridge::UPSTAIRS_LIGHTS)
+            ]
+        );
+
+        // Issue #32: each room lists its lights (never the coffee plug) for the drawer.
+        type Row<'a> = (&'a str, &'a str, bool, Option<u8>, bool);
+        let listed: Vec<Vec<Row>> = rooms
+            .iter()
+            .map(|r| {
+                r.lights
+                    .iter()
+                    .map(|l| (l.id.as_str(), l.name.as_str(), l.on, l.brightness, l.supports_color))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                vec![(SOFA_LAMP, "Sofa lamp", true, Some(80), true)],
+                vec![(core_connectors::hue::test_bridge::DESK_LAMP, "Desk lamp", false, Some(20), false)],
             ]
         );
 

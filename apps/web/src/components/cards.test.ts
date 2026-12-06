@@ -1,24 +1,30 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import type { DomainSyncState, HydratedCard, ResponseCard } from "../api.ts";
+import type { DomainSyncState, HydratedCard, ResponseCard, SmartHomeRoomItem } from "../api.ts";
 import {
   amountClass,
   amountTone,
   cardsFromEvent,
+  clampPercent,
+  dimmedTile,
   displayedTile,
   drawableCards,
   dueAtFromInput,
   dueDateInput,
   emptyNotice,
   eventWhen,
+  isHexColor,
   itemCount,
   knownKind,
+  lightRows,
   lightsSummary,
+  MAX_ROOM_LIGHTS,
   metricProgress,
   nextTaskStatus,
   nowPlaying,
   optimisticToggle,
+  ROOM_SWATCHES,
   roomTarget,
   roomTiles,
   shellBorder,
@@ -182,9 +188,9 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
     assert.equal(itemCount(home.card), 3);
     assert.equal(emptyNotice(home, false), null);
     assert.deepEqual(roomTiles(body), [
-      { name: "Office", target: "Office", on: true, status: "2 of 3 on · 30%", level: 0.3 },
-      { name: "Bedroom", target: "Bedroom", on: false, status: "Off", level: null },
-      { name: "<img src=x>", target: "<img src=x>", on: true, status: "On · 100%", level: 1 },
+      { name: "Office", target: "Office", on: true, status: "2 of 3 on · 30%", level: 0.3, brightness: 30, lights: [] },
+      { name: "Bedroom", target: "Bedroom", on: false, status: "Off", level: null, brightness: null, lights: [] },
+      { name: "<img src=x>", target: "<img src=x>", on: true, status: "On · 100%", level: 1, brightness: 100, lights: [] },
     ]);
     assert.equal(lightsSummary(body), "3 of 5 lights on");
     assert.equal(lightsSummary({ ...body, total_on: 0 }), "All 5 lights off");
@@ -204,7 +210,9 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
 
     const tsx = source("./cards.tsx");
     assert.match(tsx, /case "smart_home":\s*return <SmartHomeBody/u);
-    assert.match(tsx, /shown\.level !== null && <WarmBar/u, "the warm bar shows only when on");
+    // The dimmer is warm only when the room is on (Issue #32 replaced the warm bar with it).
+    assert.match(tsx, /lit=\{shown\.on\}/u);
+    assert.match(tsx, /lit \? "accent-ask" : "accent-muted"/u);
   });
 
   it("renders the media Now Playing card from clamped wire numbers, without images (Issue #26b)", () => {
@@ -379,7 +387,7 @@ describe("interactive task and smart home cards (Issue #29b)", () => {
     assert.match(tasks, /aria-label=\{/u);
     assert.match(tasks, /min-h-9/u);
     assert.match(tasks, /optimisticToggle\(/u);
-    const home = tsx.slice(tsx.indexOf("function SmartHomeBody"), tsx.indexOf("function WarmBar"));
+    const home = tsx.slice(tsx.indexOf("function SmartHomeBody"), tsx.indexOf("type SpotifyControl"));
     assert.match(home, /api\.toggleHueRoom\(tile\.target, !on\)/u);
     assert.match(home, /aria-pressed=\{shown\.on\}/u);
     assert.match(home, /disabled=\{busy\}/u);
@@ -404,5 +412,106 @@ describe("interactive task and smart home cards (Issue #29b)", () => {
     const api = source("../api.ts");
     assert.match(api, /json<Task>\("PATCH", `\/tasks\/\$\{encodeURIComponent\(id\)\}`, patch\)/u);
     assert.match(api, /"POST", "\/hue\/room"/u);
+  });
+});
+
+describe("Hue dimmer, colors and per-light drawer (Issue #32)", () => {
+  // Wire data, hostile in places: typed loosely on purpose.
+  const office: SmartHomeRoomItem = {
+    name: "Office",
+    on: true,
+    lights_on: 1,
+    lights_total: 2,
+    brightness_pct: 40,
+    grouped_light_id: "88888888-8888-4888-8888-888888888888",
+    lights: [
+      { id: "33333333-3333-4333-8333-333333333333", name: "Desk lamp", on: true, brightness: 40, supports_color: true },
+      { id: "../../bridge", name: "Shelf strip", on: false, brightness: 250 },
+      { id: "44444444-4444-4444-8444-444444444444", name: "Floor lamp", on: false, brightness: 0, supports_color: "yes" as unknown as boolean },
+    ],
+  };
+
+  it("lists each room's lights, clamped and with sane targets only", () => {
+    const [tile] = roomTiles({ kind: "smart_home", rooms: [office], total_on: 1, total_lights: 3 });
+    assert.ok(tile);
+    assert.equal(tile.brightness, 40);
+    assert.deepEqual(tile.lights, [
+      { target: "33333333-3333-4333-8333-333333333333", name: "Desk lamp", on: true, brightness: 40, supportsColor: true },
+      // A hostile id falls back to the name; a level over 100 is clamped.
+      { target: "Shelf strip", name: "Shelf strip", on: false, brightness: 100, supportsColor: false },
+      // Only a literal `true` means color; a zero level is unknown.
+      { target: "44444444-4444-4444-8444-444444444444", name: "Floor lamp", on: false, brightness: null, supportsColor: false },
+    ]);
+    // Malformed rows are skipped; the list is bounded.
+    assert.deepEqual(lightRows({ lights: "nope" }), []);
+    assert.deepEqual(lightRows({ lights: [null, 7, { id: "a" }, { id: "", name: "  " }] }), []);
+    const many = Array.from({ length: 40 }, (_, i) => ({ id: `light-${i}`, name: `Lamp ${i}`, on: false }));
+    assert.equal(lightRows({ lights: many }).length, MAX_ROOM_LIGHTS);
+  });
+
+  it("shows a dragged or pending level as an on room at that level", () => {
+    const [tile] = roomTiles({ kind: "smart_home", rooms: [{ ...office, on: false, lights_on: 0, brightness_pct: null }], total_on: 0, total_lights: 3 });
+    assert.ok(tile && !tile.on);
+    assert.deepEqual(dimmedTile(tile, 64.4), { ...tile, on: true, status: "On · 64%", level: 0.64, brightness: 64 });
+    assert.equal(dimmedTile(tile, 0).brightness, 100);
+    assert.equal(dimmedTile(tile, 500).status, "On · 100%");
+    assert.equal(clampPercent("37.6"), 38);
+    assert.equal(clampPercent(0), null);
+    assert.equal(clampPercent(null), null);
+    assert.equal(clampPercent(Number.NaN), null);
+    assert.equal(clampPercent(0.2), 1);
+  });
+
+  it("offers curated swatches the daemon can parse, and only #rrggbb custom colors", () => {
+    assert.deepEqual(
+      ROOM_SWATCHES.map((s) => s.label),
+      ["Warm", "Daylight", "Candle", "Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "Pink"],
+    );
+    // The names the daemon's `parse_hue_color` knows (crates/core-connectors/src/hue.rs).
+    const hue = source("../../../../crates/core-connectors/src/hue.rs");
+    for (const swatch of ROOM_SWATCHES) {
+      assert.ok(isHexColor(swatch.css), swatch.label);
+      const key = swatch.color.replace(/[\s_-]/gu, "").toLowerCase();
+      assert.match(hue, new RegExp(`\\("${key}", `, "u"), `${swatch.label} is not a color the daemon knows`);
+    }
+    assert.ok(isHexColor("#FF6600"));
+    for (const bad of ["ff6600", "#ff660", "#ff66001", "red", "#ggg000", null, 7]) {
+      assert.equal(isHexColor(bad), false, String(bad));
+    }
+  });
+
+  it("wires the dimmer, swatches and light rows to the daemon, accessibly", () => {
+    const tsx = source("./cards.tsx");
+    const home = tsx.slice(tsx.indexOf("function SmartHomeBody"), tsx.indexOf("type SpotifyControl"));
+    // The 1-tap toggle stays; the dimmer and colors go to the room route, lights to their own.
+    assert.match(home, /api\.toggleHueRoom\(tile\.target, !on\)/u);
+    assert.match(home, /api\.controlHueRoom\(tile\.target, \{ brightness: pct \}\)/u);
+    assert.match(home, /api\.controlHueRoom\(tile\.target, \{ color \}\)/u);
+    assert.match(home, /api\.controlHueLight\(light\.target, patch\)/u);
+    // A live dimmer: shows while dragged, sends on release or a key, never toggles the tile.
+    const dimmer = home.slice(home.indexOf("function Dimmer"), home.indexOf("function ColorPicker"));
+    assert.match(dimmer, /type="range"/u);
+    assert.match(dimmer, /min=\{1\}/u);
+    assert.match(dimmer, /max=\{100\}/u);
+    assert.match(dimmer, /onPointerDown=\{\(event\) => \{\s*event\.stopPropagation\(\)/u);
+    assert.match(dimmer, /onClick=\{\(event\) => event\.stopPropagation\(\)\}/u);
+    assert.match(dimmer, /onInput\(pct\)/u);
+    assert.match(dimmer, /onPointerUp=/u);
+    assert.match(dimmer, /onKeyUp=/u);
+    assert.match(dimmer, /aria-label=\{label\}/u);
+    // Failed changes roll back.
+    assert.ok((home.match(/optimisticToggle\(/gu) ?? []).length >= 4);
+    // The drawer: an expand button that says so, swatches, a native picker for room and lights.
+    assert.match(home, /aria-expanded=\{open\}/u);
+    assert.match(home, /aria-controls=/u);
+    assert.match(home, /<SlidersHorizontal/u);
+    assert.match(home, /ROOM_SWATCHES\.map/u);
+    assert.match(home, /type="color"/u);
+    assert.match(home, /light\.supportsColor && \(\s*<ColorPicker/u);
+    assert.match(home, /tile\.lights\.map/u);
+    assert.doesNotMatch(home, /dangerouslySetInnerHTML|<img|<a |href=|https?:|Centerpiece/u);
+    const api = source("../api.ts");
+    assert.match(api, /json<HueControlResult>\("POST", "\/hue\/room", \{ room, \.\.\.patch \}\)/u);
+    assert.match(api, /json<HueControlResult>\("POST", "\/hue\/light", \{ light, \.\.\.patch \}\)/u);
   });
 });

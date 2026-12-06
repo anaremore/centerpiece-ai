@@ -10,7 +10,13 @@
 //! | `hue__all_lights_off` | `Mutating` | always after a 1-tap approval |
 //!
 //! A plug can power anything (a heater, an iron, a server), so switching one is never treated as
-//! a low-risk light: `set_light` refuses it and points to `set_plug`, which always asks.
+//! a low-risk light: `set_light` refuses it and points to `set_plug`, which always asks, and
+//! `set_room_light` switches a room with a plug in it light by light, leaving the plug alone
+//! (Issue #32, the same guard as the card's room tile).
+//!
+//! Issue #32: `set_room_light` and `set_light` also take a `color` (a name such as `purple` or
+//! `warm white`, or `#rrggbb`) or a white temperature `color_temp_k`; a brightness or color
+//! without `on` switches on, so "make the office purple" does what it says.
 //!
 //! Rooms, lights and scenes are named, not identified: names are matched against the live
 //! snapshot of every paired bridge (case and spacing ignored; a unique partial match is accepted),
@@ -20,7 +26,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use core_connectors::{HueError, HueSnapshot};
+use core_connectors::{HueError, HueLightCommand, HueSnapshot};
 use core_mcp::{
     EffectClass, LocalMcpTransport, McpHost, McpResult, McpServerConfig, McpToolCall,
     McpToolOutput, ToolDescriptor,
@@ -29,7 +35,7 @@ use core_types::DomainTag;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::hue::{BridgeView, HueManager};
+use crate::hue::{light_request, write_room, BridgeView, HueManager, LightRequest, RoomWriteError};
 
 /// The server id: tools are offered as `hue__<tool>`.
 pub const HUE_SERVER_ID: &str = "hue";
@@ -57,7 +63,8 @@ pub fn hue_server_config() -> McpServerConfig {
         .with_effect(ALL_LIGHTS_OFF, EffectClass::Mutating)
         .with_keywords([
             "lamp", "lamps", "bulb", "bulbs", "dim", "brighten", "brightness", "turn", "switch",
-            "scene", "philips",
+            "scene", "philips", "color", "colour", "red", "orange", "yellow", "green", "cyan",
+            "blue", "purple", "violet", "pink", "warm", "cool", "daylight", "white",
         ])
 }
 
@@ -81,7 +88,19 @@ pub struct HueLocalTools {
 fn descriptors() -> Vec<ToolDescriptor> {
     let brightness = json!({
         "type": "integer", "minimum": 1, "maximum": 100,
-        "description": "Brightness in percent, 1-100. Only used when switching on."
+        "description": "Brightness in percent, 1-100. Switches on unless on is false."
+    });
+    let on = json!({
+        "type": "boolean",
+        "description": "On or off. Leave out to switch on with a brightness or color."
+    });
+    let color = json!({
+        "type": "string",
+        "description": "A color name (red, orange, amber, yellow, green, cyan, teal, blue, indigo, purple, violet, magenta, pink, warm white, soft white, candlelight, cool white, daylight) or a #rrggbb code."
+    });
+    let color_temp_k = json!({
+        "type": "integer", "minimum": 2000, "maximum": 6500,
+        "description": "White color temperature in kelvin, 2000 (warm) to 6500 (cool). Not with color."
     });
     let tool = |name: &str, description: &str, schema: Value| ToolDescriptor {
         name: name.to_owned(),
@@ -91,15 +110,17 @@ fn descriptors() -> Vec<ToolDescriptor> {
     vec![
         tool(
             SET_ROOM_LIGHT,
-            "Turn all lights of a Hue room or zone on or off, optionally dimming them.",
+            "Turn all lights of a Hue room or zone on or off, dim them, or set their color or white temperature, e.g. make the office purple.",
             json!({
                 "type": "object",
                 "properties": {
                     "room": { "type": "string", "description": "Room or zone name, e.g. Office" },
-                    "on": { "type": "boolean" },
+                    "on": on,
                     "brightness": brightness,
+                    "color": color,
+                    "color_temp_k": color_temp_k,
                 },
-                "required": ["room", "on"],
+                "required": ["room"],
                 "additionalProperties": false
             }),
         ),
@@ -118,15 +139,17 @@ fn descriptors() -> Vec<ToolDescriptor> {
         ),
         tool(
             SET_LIGHT,
-            "Turn one Hue light or lamp on or off, optionally dimming it. Not for smart plugs.",
+            "Turn one Hue light or lamp on or off, dim it, or set its color or white temperature. Not for smart plugs.",
             json!({
                 "type": "object",
                 "properties": {
                     "light": { "type": "string", "description": "Light name, e.g. Desk lamp" },
-                    "on": { "type": "boolean" },
+                    "on": on,
                     "brightness": brightness,
+                    "color": color,
+                    "color_temp_k": color_temp_k,
                 },
-                "required": ["light", "on"],
+                "required": ["light"],
                 "additionalProperties": false
             }),
         ),
@@ -155,8 +178,10 @@ fn descriptors() -> Vec<ToolDescriptor> {
 #[serde(deny_unknown_fields)]
 struct RoomArgs {
     room: String,
-    on: bool,
+    on: Option<bool>,
     brightness: Option<f64>,
+    color: Option<String>,
+    color_temp_k: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -170,8 +195,10 @@ struct SceneArgs {
 #[serde(deny_unknown_fields)]
 struct LightArgs {
     light: String,
-    on: bool,
+    on: Option<bool>,
     brightness: Option<f64>,
+    color: Option<String>,
+    color_temp_k: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +240,37 @@ fn brightness(raw: Option<f64>) -> Result<Option<u8>, String> {
         }
         Some(_) => Err("brightness must be a whole percentage from 1 to 100.".to_owned()),
     }
+}
+
+/// A whole number of kelvin, or why not (the range is checked by [`light_request`]).
+fn kelvin(raw: Option<f64>) -> Result<Option<u16>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) if value.is_finite() && (0.0..=f64::from(u16::MAX)).contains(&value.round()) => {
+            // In 0..=u16::MAX after rounding, so the cast is exact.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let k = value.round() as u16;
+            Ok(Some(k))
+        }
+        Some(_) => Err("color_temp_k must be from 2000 to 6500 kelvin.".to_owned()),
+    }
+}
+
+/// The validated write of a room or light tool call.
+fn request_of(
+    on: Option<bool>,
+    raw_brightness: Option<f64>,
+    color: Option<&str>,
+    raw_kelvin: Option<f64>,
+) -> Result<LightRequest, String> {
+    light_request(on, brightness(raw_brightness)?, color, kelvin(raw_kelvin)?)
+}
+
+/// What a color was asked as, for the answer: the name or code, or `2700 K`.
+fn color_label(color: Option<&str>, kelvin: Option<f64>) -> Option<String> {
+    color
+        .map(|c| c.trim().to_owned())
+        .or_else(|| kelvin.map(|k| format!("{} K", k.round())))
 }
 
 fn write_error(err: HueError) -> String {
@@ -285,7 +343,6 @@ struct GroupRef {
     bridge: usize,
     id: String,
     name: String,
-    grouped_light: Option<String>,
 }
 
 /// A light of one bridge.
@@ -316,7 +373,6 @@ fn groups(bridges: &[BridgeView]) -> Vec<(String, GroupRef)> {
                             bridge,
                             id: group.id.clone(),
                             name: group.name.clone(),
-                            grouped_light: group.grouped_light.clone(),
                         },
                     )
                 })
@@ -345,11 +401,17 @@ fn lights(bridges: &[BridgeView]) -> Vec<(String, LightRef)> {
 }
 
 fn switched(name: &str, on: bool, pct: Option<u8>) -> String {
-    match (on, pct) {
-        (true, Some(pct)) => format!("Turned {name} on at {pct}%."),
-        (true, None) => format!("Turned {name} on."),
-        (false, _) => format!("Turned {name} off."),
+    switched_to(name, on, pct, None)
+}
+
+/// "Turned Office on at 30%, purple." (the color only when switching on).
+fn switched_to(name: &str, on: bool, pct: Option<u8>, color: Option<&str>) -> String {
+    if !on {
+        return format!("Turned {name} off.");
     }
+    let pct = pct.map(|pct| format!(" at {pct}%")).unwrap_or_default();
+    let color = color.map(|c| format!(", {c}")).unwrap_or_default();
+    format!("Turned {name} on{pct}{color}.")
 }
 
 impl HueLocalTools {
@@ -363,19 +425,24 @@ impl HueLocalTools {
 
     async fn set_room_light(&self, call: &McpToolCall) -> ToolResult {
         let args: RoomArgs = parse(call)?;
-        let pct = brightness(args.brightness)?;
+        let wanted = request_of(args.on, args.brightness, args.color.as_deref(), args.color_temp_k)?;
         let bridges = self.bridges()?;
         let all = groups(&bridges);
-        let group = pick(&all, &args.room, "room or zone")?;
-        let Some(grouped_light) = &group.grouped_light else {
-            return Err(format!("{} has no lights to switch.", group.name));
-        };
-        bridges[group.bridge]
-            .control
-            .set_grouped_light(grouped_light, args.on, pct)
-            .await
-            .map_err(write_error)?;
-        Ok(switched(&group.name, args.on, pct.filter(|_| args.on)))
+        let found = pick(&all, &args.room, "room or zone")?;
+        let view = &bridges[found.bridge];
+        let group = view
+            .snapshot
+            .rooms
+            .get(&found.id)
+            .or_else(|| view.snapshot.zones.get(&found.id))
+            .ok_or_else(|| format!("{} has no lights to switch.", found.name))?;
+        // Never a smart plug: a room with one in it is switched light by light (Issue #32).
+        write_room(view, group, &wanted.command).await.map_err(|err| match err {
+            RoomWriteError::NoLights => format!("{} has no lights to switch.", found.name),
+            RoomWriteError::Hue(err) => write_error(err),
+        })?;
+        let label = color_label(args.color.as_deref(), args.color_temp_k);
+        Ok(switched_to(&found.name, wanted.on, wanted.sent_brightness(), label.as_deref()))
     }
 
     async fn activate_scene(&self, call: &McpToolCall) -> ToolResult {
@@ -443,7 +510,7 @@ impl HueLocalTools {
 
     async fn set_light(&self, call: &McpToolCall) -> ToolResult {
         let args: LightArgs = parse(call)?;
-        let pct = brightness(args.brightness)?;
+        let wanted = request_of(args.on, args.brightness, args.color.as_deref(), args.color_temp_k)?;
         let bridges = self.bridges()?;
         let all = lights(&bridges);
         let light = pick(&all, &args.light, "light")?;
@@ -453,12 +520,18 @@ impl HueLocalTools {
                 light.name
             ));
         }
+        if let Some(hue_light) = bridges[light.bridge].snapshot.lights.get(&light.id) {
+            if !wanted.command.color_fits(hue_light) {
+                return Err(format!("{} cannot show that color.", light.name));
+            }
+        }
         bridges[light.bridge]
             .control
-            .set_light(&light.id, args.on, pct)
+            .set_light(&light.id, &wanted.command)
             .await
             .map_err(write_error)?;
-        Ok(switched(&light.name, args.on, pct.filter(|_| args.on)))
+        let label = color_label(args.color.as_deref(), args.color_temp_k);
+        Ok(switched_to(&light.name, wanted.on, wanted.sent_brightness(), label.as_deref()))
     }
 
     async fn set_plug(&self, call: &McpToolCall) -> ToolResult {
@@ -469,7 +542,7 @@ impl HueLocalTools {
         let plug = pick(&plugs, &args.plug, "smart plug")?;
         bridges[plug.bridge]
             .control
-            .set_light(&plug.id, args.on, None)
+            .set_light(&plug.id, &HueLightCommand::switch(args.on))
             .await
             .map_err(write_error)?;
         Ok(switched(&plug.name, args.on, None))
@@ -490,7 +563,7 @@ impl HueLocalTools {
                 if switched_off + failed >= MAX_ALL_OFF {
                     break;
                 }
-                match view.control.set_light(&light.id, false, None).await {
+                match view.control.set_light(&light.id, &HueLightCommand::switch(false)).await {
                     Ok(()) => switched_off += 1,
                     Err(_) => failed += 1,
                 }
@@ -543,9 +616,10 @@ impl LocalMcpTransport for HueLocalTools {
 mod tests {
     use super::*;
     use core_connectors::hue::test_bridge::{
-        test_anchors, TestBridge, TestCert, COFFEE_PLUG, LIVING_ROOM_LIGHTS, RELAX_SCENE,
-        SOFA_LAMP,
+        test_anchors, TestBridge, TestCert, COFFEE_PLUG, DESK_LAMP, RELAX_SCENE, SOFA_LAMP,
+        UPSTAIRS_LIGHTS,
     };
+    use core_connectors::hue::{hex_to_xy, parse_hue_color, HueColor};
     use core_mcp::{GateContext, McpInvokeOutcome};
     use core_store::{ApprovalFilter, ApprovalStore, SqliteStore, StoreKey};
     use core_types::{ApprovalStatus, PrivacyPolicy, TaintedContext, TrustTaint};
@@ -620,8 +694,10 @@ mod tests {
         rig.hue.shutdown().await;
     }
 
-    /// `LowRiskLocal`: the user's own request runs at once, with no approval, and the bridge
-    /// receives exactly the room's grouped-light write.
+    /// `LowRiskLocal`: the user's own request runs at once, with no approval. The living room
+    /// holds the coffee plug, so (Issue #32, the tile's guard) it is switched light by light and
+    /// the bridge receives exactly the sofa lamp's write, never the plug's or the room's grouped
+    /// light. Fails without the plug guard in `write_room`.
     #[tokio::test]
     async fn set_room_light_runs_at_once_for_the_user() {
         let rig = rig().await;
@@ -637,7 +713,7 @@ mod tests {
         assert_eq!(
             rig.bridge.writes(),
             [(
-                format!("/clip/v2/resource/grouped_light/{LIVING_ROOM_LIGHTS}"),
+                format!("/clip/v2/resource/light/{SOFA_LAMP}"),
                 json!({ "on": { "on": true }, "dimming": { "brightness": 30.0 } })
             )]
         );
@@ -682,6 +758,73 @@ mod tests {
             rig.bridge.writes(),
             [(format!("/clip/v2/resource/light/{SOFA_LAMP}"), json!({ "on": { "on": false } }))]
         );
+        rig.hue.shutdown().await;
+    }
+
+    /// Issue #32: "make upstairs purple" switches on and colors the room in one grouped write;
+    /// a white temperature in a room with a plug reaches each lamp, never the plug; a light that
+    /// cannot show a color is told so and nothing is sent; bad colors are refused.
+    #[tokio::test]
+    async fn colors_and_white_temperatures_reach_the_right_lights() {
+        let rig = rig().await;
+        let xy4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+        let (text, is_error) =
+            completed_text(invoke(&rig.mcp, SET_ROOM_LIGHT, json!({ "room": "upstairs", "color": "purple" })).await);
+        assert!(!is_error, "{text}");
+        assert_eq!(text, "Turned Upstairs on, purple.");
+        let Some(HueColor::Xy { x, y }) = parse_hue_color("purple") else { panic!("purple") };
+        let (text, is_error) = completed_text(
+            invoke(&rig.mcp, SET_ROOM_LIGHT, json!({ "room": "Living room", "color_temp_k": 2700, "brightness": 60 })).await,
+        );
+        assert!(!is_error, "{text}");
+        assert_eq!(text, "Turned Living room on at 60%, 2700 K.");
+        let (text, is_error) =
+            completed_text(invoke(&rig.mcp, SET_LIGHT, json!({ "light": "Sofa lamp", "color": "#FF6600" })).await);
+        assert!(!is_error, "{text}");
+        let (ox, oy) = hex_to_xy("#ff6600").expect("hex");
+        // The desk lamp is white only.
+        let (text, is_error) =
+            completed_text(invoke(&rig.mcp, SET_LIGHT, json!({ "light": "Desk lamp", "color": "red" })).await);
+        assert!(is_error && text.contains("cannot show that color"), "{text}");
+        let (text, is_error) = completed_text(
+            invoke(&rig.mcp, SET_LIGHT, json!({ "light": "Desk lamp", "on": false, "color": "warm white" })).await,
+        );
+        assert!(!is_error, "{text}");
+        assert_eq!(text, "Turned Desk lamp off.");
+        for bad in [
+            json!({ "room": "Upstairs", "color": "ultraviolet" }),
+            json!({ "room": "Upstairs", "color_temp_k": 9000 }),
+            json!({ "room": "Upstairs", "color": "red", "color_temp_k": 3000 }),
+            json!({ "room": "Upstairs" }),
+        ] {
+            let (text, is_error) = completed_text(invoke(&rig.mcp, SET_ROOM_LIGHT, bad.clone()).await);
+            assert!(is_error, "{bad}: {text}");
+        }
+        assert_eq!(
+            rig.bridge.writes(),
+            [
+                (
+                    format!("/clip/v2/resource/grouped_light/{UPSTAIRS_LIGHTS}"),
+                    json!({ "on": { "on": true }, "color": { "xy": { "x": xy4(x), "y": xy4(y) } } })
+                ),
+                (
+                    format!("/clip/v2/resource/light/{SOFA_LAMP}"),
+                    json!({ "on": { "on": true }, "dimming": { "brightness": 60.0 }, "color_temperature": { "mirek": 370 } })
+                ),
+                (
+                    format!("/clip/v2/resource/light/{SOFA_LAMP}"),
+                    json!({ "on": { "on": true }, "color": { "xy": { "x": xy4(ox), "y": xy4(oy) } } })
+                ),
+                (format!("/clip/v2/resource/light/{DESK_LAMP}"), json!({ "on": { "on": false } })),
+            ]
+        );
+        assert!(rig.bridge.writes().iter().all(|(path, _)| !path.contains(COFFEE_PLUG)));
+        let offered = rig.mcp.select_tools_for_turn("make the office purple", 4);
+        assert!(offered.iter().any(|t| t.name == SET_ROOM_LIGHT), "{offered:?}");
+        // A color word alone is enough to offer the Hue tools (the server's keywords).
+        for request in ["purple please", "warm white", "colour me blue"] {
+            assert!(!rig.mcp.select_tools_for_turn(request, 4).is_empty(), "{request}");
+        }
         rig.hue.shutdown().await;
     }
 
