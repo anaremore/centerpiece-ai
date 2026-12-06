@@ -5,17 +5,23 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now (`v0.5` Research)
+## Active Now (`v0.5` Smart Home & Media Roadmap — Wave 2)
 
-### Research — Spotify Integration & Echo-Style Playback Study (Gemini 4 Carbon `high`)
-- **Scope:** Spotify Web API 2025/2026 reality check, Echo-style playback paths (Spotify Connect remote vs. embedded `librespot` speaker vs. OS media keys), privacy/taint & `EffectClass` gating, and QuickChat voice UX.
+### Issue #25b — Hue `SmartHome` `card.v1`, Gated `HueLocalTools`, Mushroom UI & `< 30s` Link-Button Setup (`core-types`, `core-router`, `core-api`, `apps/web`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree)
+- **Scope:** In-process `HueLocalTools` on `McpHost` (`LowRiskLocal` lights/rooms/scenes excluding smart plugs + `Mutating` smart plugs/all-off), `ResponseCard::SmartHome` `card.v1` + Zone-3 digest + post-tool hydration, expanded `SMART_HOME_WORDS` in `classify.rs`, Mushroom-style `SmartHomeBody` in `cards.tsx`, `< 30s` Link-Button Hue Bridge card in `Setup.tsx`, and `smart_home: "local_only"` preset sync in `Privacy.tsx`.
+
+### Issue #26a — Spotify `DomainTag::Media`, BYOC PKCE OAuth & Reversible Playback Gate (`core-types`, `core-connectors`, `core-mcp`, `core-api`)
+- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
+- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree)
+- **Scope:** `DomainTag::Media` (exhaustive `PrivacyPreset::policy_for`), `spotify_oauth.rs` (`client_id`-only `S256` PKCE, `http://127.0.0.1:<port>`, `SHA-256(state)` single-use burn, `accounts.spotify.com` + `api.spotify.com` host-pinned `PublicOnlyResolver`, `Zeroizing` tokens + singleflight rotated-refresh persistence), loopback-only `/api/v1/connectors/spotify/{oauth/start,oauth/callback,status,:slug}` (`404` on `remote_app`), and `EffectClass::LowRisk` interactive `TrustedUser` + `CloudCleared` gate in `core-mcp`.
 
 ---
 
-## Up Next
+## Up Next (Ordered Execution Plan)
 
-- **Issue #25a (Tier A — Hue LAN-Pinned CLIP v2 Client, mDNS/Link-Button Vault Pairing & Privacy Alignment):** Per Carbon's study (`0` new crates; `lan_guard` + Signify `root-bridge` CA / bridge-ID CN / SPKI pinning, 800ms mDNS `_hue._tcp.local`, CLIP v2 SSE, `SmartHome` `LocalOnly` in `BalancedAsk`, local routing for tool-bearing `Auto` turns). Ready on Owner's go!
-- **Issue #25b (Tier B — `SmartHome` `card.v1`, Gated `HueLocalTools`, Mushroom UI & `< 30s` Link-Button Setup):** `LowRiskLocal` lights/rooms/scenes + `Mutating` smart plugs/all-off, `ResponseCard::SmartHome`, expanded `SMART_HOME_WORDS`, and `< 30s` Link-Button Setup card.
+- **Wave 3 — Issue #26b (Tier B — Spotify `Now Playing` `card.v1`, History Poller, Connect Multi-Room Tools & Setup UI) + Issue #26c (Tier B — Echo-Style PTT Music Ducking & Optional `librespot` Sidecar Guide).**
 - **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
 
 ---
@@ -85,3 +91,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#21** | `v0.5` | B | `5488ef9` | Thread Archive, Permanent Delete & Rename (`MIGRATION_V9` `chat_threads.archived_at`, `GET /threads?archived=...`, `PATCH`/`DELETE /threads/:id` with `ActiveTurns` cancel, `ON DELETE CASCADE`, `forget_thread_turns`, E2EE RPC `PATCH`/`DELETE`, metadata-only audit, 1-click hover Archive, collapsible `Archived` drawer, inline Rename & `<BottomSheet>` confirmation; **`109.94 KiB / 120.00 KiB` gzip**) |
 | **#22** | `v0.5` | B | `d072c51` | Proactive Morning & Evening Briefings with `card.v1` cards (`hydrate_cards`, encrypted `cards_enc` persistence on briefing threads, single-flight `409`-guarded `POST /api/v1/schedules/:id/run`, 1-click 7:30 AM Morning / 8:30 PM Evening presets + **Run now** + **Open in Chat** in `Pulse.tsx`) |
 | **#24** | `v0.5` | B | `1a71e8e` | Connector `Sync Now` & live sync diagnostics (secret-free `<=160B` sanitized `last_error`, `syncing` & `last_synced_at` in `GET /connectors/status`, loopback-only `15s`-debounced `POST /connectors/:slug/sync` & `/connectors/google/sync`, unified `config.toml` + vault pollers in `ConnectorSupervisor`, live status + **Sync now** in `Setup.tsx`; **`110.18 KiB / 120.00 KiB` gzip**) |
+| **#25a** | `v0.5` | A | `33af456` | Philips Hue LAN-pinned CLIP v2 client (zero new crates; isolated `lan_guard` leaving `netguard.rs` untouched, Signify Root CA + constant-time `CN == bridge_id` + SPKI TLS pinning, 800 ms mDNS `_hue._tcp.local`, CLIP v2 SSE `HueSnapshot`, loopback-only Link-Button vault pairing, `SmartHome` `LocalOnly` in `BalancedAsk`, local routing for tool-bearing `Auto` turns, `ADR-021`; `644/644` tests + clippy green) |
