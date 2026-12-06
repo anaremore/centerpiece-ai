@@ -177,7 +177,7 @@ pub fn google_of_vault_key(key: &str) -> Option<(&str, GoogleVaultPart)> {
 }
 
 /// Serde for `Zeroizing<String>`.
-mod zstr {
+pub(crate) mod zstr {
     use serde::{Deserialize, Deserializer, Serializer};
     use zeroize::Zeroizing;
 
@@ -191,7 +191,7 @@ mod zstr {
 }
 
 /// Serde for `Option<Zeroizing<String>>`.
-mod zstr_opt {
+pub(crate) mod zstr_opt {
     use serde::{Deserialize, Deserializer};
     use zeroize::Zeroizing;
 
@@ -374,7 +374,7 @@ pub struct GoogleTokenSummary {
 // PKCE and state
 // ---------------------------------------------------------------------------------------------
 
-fn random_b64url_32() -> Zeroizing<String> {
+pub(crate) fn random_b64url_32() -> Zeroizing<String> {
     let mut bytes = Zeroizing::new([0_u8; 32]);
     rand::rngs::OsRng.fill_bytes(bytes.as_mut());
     Zeroizing::new(Base64UrlUnpadded::encode_string(bytes.as_ref()))
@@ -554,7 +554,7 @@ impl PendingAuthorizations {
 }
 
 /// `http://127.0.0.1:<port>/...` or `http://[::1]:<port>/...`, with an explicit port.
-fn is_loopback_redirect(url: &Url) -> bool {
+pub(crate) fn is_loopback_redirect(url: &Url) -> bool {
     use url::Host;
     let loopback_ip = match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -680,13 +680,13 @@ impl From<core_store::StoreError> for GoogleTokenError {
 }
 
 /// A short OAuth error code from Google, kept only if it looks like one (`invalid_grant`).
-fn oauth_error_code(body: &[u8]) -> Option<String> {
+pub(crate) fn oauth_error_code(body: &[u8]) -> Option<String> {
     let code = serde_json::from_slice::<ErrorResponse>(body).ok()?.error?;
     (code.len() <= 64 && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
         .then_some(code)
 }
 
-fn token_text_ok(value: &str) -> bool {
+pub(crate) fn token_text_ok(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_TOKEN_LEN && value.bytes().all(|b| b.is_ascii_graphic())
 }
 

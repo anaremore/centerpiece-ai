@@ -244,7 +244,9 @@ impl McpHost {
     /// Runs a call that only reads, and queues everything else for approval.
     ///
     /// A `LowRiskLocal` call also runs directly if a person is waiting for it and nothing
-    /// untrusted had a part in it.
+    /// untrusted had a part in it. So does a `LowRisk` call (`ADR-022`), on any server, but only
+    /// if it also clears the privacy gate as it stands, without a consent it does not have: a
+    /// `LocalOnly` taint refuses it outright, and a missing consent queues it for approval.
     pub async fn invoke(
         &self,
         call: TaintedContext<McpToolCall>,
@@ -262,6 +264,11 @@ impl McpHost {
                 matches!(target.transport, Transport::Local(_))
                     && !call.is_background()
                     && call.trust() == TrustTaint::TrustedUser
+            }
+            EffectClass::LowRisk => {
+                !call.is_background()
+                    && call.trust() == TrustTaint::TrustedUser
+                    && clears_without_new_consent(&call, &target, &gate)
             }
             EffectClass::Mutating => false,
         };
@@ -445,6 +452,20 @@ fn ensure_executable(approval: &PendingApproval) -> McpResult<()> {
         return Err(McpError::ApprovalExpired(approval.id));
     }
     Ok(())
+}
+
+/// Whether a `LowRisk` call would pass [`clear`] now. Only a missing consent says no: every
+/// other refusal (`LocalOnly`, background) is final, and [`McpHost::invoke`] reports it as such
+/// on the approval path, so it is never queued and never sent.
+fn clears_without_new_consent(
+    call: &TaintedContext<McpToolCall>,
+    target: &Target,
+    gate: &GateContext<'_>,
+) -> bool {
+    !matches!(
+        clear(call.clone(), target, gate),
+        Err(CloudGateError::ConsentRequired { .. })
+    )
 }
 
 /// Passes a call for a remote server through the privacy gate.

@@ -24,11 +24,14 @@ pub enum DomainTag {
     Activity,
     Public,
     Vision,
+    /// What the user listens to and the playback devices it plays on (Spotify Connect, Issue
+    /// #26a). Personal, but far less sensitive than health or money.
+    Media,
 }
 
 impl DomainTag {
     /// All supported domain tags in canonical order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Audio,
         Self::Health,
         Self::Finance,
@@ -40,6 +43,7 @@ impl DomainTag {
         Self::Activity,
         Self::Public,
         Self::Vision,
+        Self::Media,
     ];
 
     /// Stable snake_case identifier suitable for SQLite storage and audit logs.
@@ -57,6 +61,7 @@ impl DomainTag {
             Self::Activity => "activity",
             Self::Public => "public",
             Self::Vision => "vision",
+            Self::Media => "media",
         }
     }
 }
@@ -88,6 +93,7 @@ impl FromStr for DomainTag {
             "activity" => Ok(Self::Activity),
             "public" => Ok(Self::Public),
             "vision" => Ok(Self::Vision),
+            "media" => Ok(Self::Media),
             other => Err(ParseDomainTagError(other.to_owned())),
         }
     }
@@ -161,7 +167,13 @@ impl PrivacyPreset {
                 Self::OpenDefault => CloudAllowed,
                 Self::BalancedAsk | Self::StrictLocal => LocalOnly,
             },
-            DomainTag::Email | DomainTag::Calendar | DomainTag::Notes | DomainTag::Tasks => {
+            // Listening history and playback devices (Issue #26a): like the everyday productivity
+            // domains, asked about under the balanced preset and kept local under the strict one.
+            DomainTag::Email
+            | DomainTag::Calendar
+            | DomainTag::Notes
+            | DomainTag::Tasks
+            | DomainTag::Media => {
                 match self {
                     Self::OpenDefault => CloudAllowed,
                     Self::BalancedAsk => AskBeforeCloud,
@@ -207,6 +219,7 @@ impl Default for PrivacyPolicy {
         domain_policies.insert(DomainTag::Calendar, DomainPolicy::AskBeforeCloud);
         domain_policies.insert(DomainTag::Notes, DomainPolicy::AskBeforeCloud);
         domain_policies.insert(DomainTag::Tasks, DomainPolicy::AskBeforeCloud);
+        domain_policies.insert(DomainTag::Media, DomainPolicy::AskBeforeCloud);
 
         // CloudAllowed by default
         domain_policies.insert(DomainTag::Public, DomainPolicy::CloudAllowed);
@@ -774,6 +787,7 @@ mod tests {
             DomainTag::Calendar,
             DomainTag::Notes,
             DomainTag::Tasks,
+            DomainTag::Media,
         ] {
             assert_eq!(policy.policy_for(d), DomainPolicy::AskBeforeCloud);
         }
@@ -797,6 +811,7 @@ mod tests {
             (DomainTag::Tasks, Cloud, Ask, Local),
             (DomainTag::SmartHome, Cloud, Local, Local),
             (DomainTag::Public, Cloud, Cloud, Ask),
+            (DomainTag::Media, Cloud, Ask, Local),
         ];
         assert_eq!(matrix.len(), DomainTag::ALL.len());
         let [open, balanced, strict] = PrivacyPreset::ALL.map(PrivacyPolicy::from_preset);
@@ -1080,6 +1095,58 @@ mod tests {
         let policy = PrivacyPolicy::default();
         assert!(matches!(
             still_untrusted.try_into_cloud_payload(&policy, None),
+            Err(CloudGateError::BlockedLocalOnly { .. })
+        ));
+    }
+
+    /// Issue #26a: `media` round-trips, maps to Cloud / Ask / Local across the three presets, and
+    /// fails closed to `LocalOnly` when a stored policy predates it.
+    #[test]
+    fn media_domain_follows_the_presets_and_fails_closed_when_missing() {
+        assert_eq!(DomainTag::Media.as_str(), "media");
+        assert_eq!("media".parse::<DomainTag>(), Ok(DomainTag::Media));
+        assert_eq!(
+            serde_json::to_value(DomainTag::Media).expect("serialize"),
+            "media"
+        );
+        assert!(DomainTag::ALL.contains(&DomainTag::Media));
+
+        assert_eq!(
+            PrivacyPreset::OpenDefault.policy_for(DomainTag::Media),
+            DomainPolicy::CloudAllowed
+        );
+        assert_eq!(
+            PrivacyPreset::BalancedAsk.policy_for(DomainTag::Media),
+            DomainPolicy::AskBeforeCloud
+        );
+        assert_eq!(
+            PrivacyPreset::StrictLocal.policy_for(DomainTag::Media),
+            DomainPolicy::LocalOnly
+        );
+
+        // A policy saved before `media` existed has no entry for it: local only, never cloud.
+        let mut saved = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+        saved.domain_policies.remove(&DomainTag::Media);
+        assert_eq!(saved.policy_for(DomainTag::Media), DomainPolicy::LocalOnly);
+        let ctx = TaintedContext::new("play jazz", DomainTag::Media, TrustTaint::TrustedUser);
+        assert_eq!(
+            ctx.try_into_cloud_payload(&saved, None),
+            Err(CloudGateError::BlockedLocalOnly {
+                domains: BTreeSet::from([DomainTag::Media]),
+            })
+        );
+        // Under the balanced preset, media needs consent like email does.
+        let ctx = TaintedContext::new("play jazz", DomainTag::Media, TrustTaint::TrustedUser);
+        assert!(matches!(
+            ctx.try_into_cloud_payload(&PrivacyPolicy::default(), None),
+            Err(CloudGateError::ConsentRequired { .. })
+        ));
+        // Mixed with a local-only domain, media never clears.
+        let open = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+        let ctx = TaintedContext::new("play jazz", DomainTag::Media, TrustTaint::TrustedUser)
+            .with_domain(DomainTag::Finance);
+        assert!(matches!(
+            ctx.try_into_cloud_payload(&open, None),
             Err(CloudGateError::BlockedLocalOnly { .. })
         ));
     }
