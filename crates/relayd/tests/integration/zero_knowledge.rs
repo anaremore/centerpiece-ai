@@ -1,6 +1,6 @@
 //! What the relay gets to see. Lives in its own process because it captures all logging.
 
-mod support;
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 

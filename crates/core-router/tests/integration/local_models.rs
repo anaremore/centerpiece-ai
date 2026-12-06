@@ -1,5 +1,4 @@
 //! Issue #9d: local model discovery and choice, reasoning progress, and actionable local errors.
-
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;

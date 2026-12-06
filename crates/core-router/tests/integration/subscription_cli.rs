@@ -1,6 +1,5 @@
 //! Adversarial tests for the subscription CLI backends, run against a real child process.
-
-mod support;
+use crate::support;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

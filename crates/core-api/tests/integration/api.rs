@@ -513,7 +513,7 @@ async fn private_routes_need_the_exact_bearer_token() {
 #[tokio::test]
 async fn brand_comes_from_brand_toml() {
     let daemon = Daemon::start().await;
-    let file: toml::Table = include_str!("../../../brand.toml").parse().expect("TOML");
+    let file: toml::Table = include_str!("../../../../brand.toml").parse().expect("TOML");
     let expected = serde_json::to_value(&file["brand"]).expect("brand");
     let served = body(daemon.anonymous(Method::GET, "/api/v1/brand")).await;
     assert_eq!(served, expected);

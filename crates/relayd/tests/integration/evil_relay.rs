@@ -1,7 +1,6 @@
 //! The merge gate for remote connect: everything a malicious relay can do, over real sockets.
 
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 use std::{
     sync::Arc,

@@ -1,6 +1,5 @@
 //! The approval and privacy gates, with the encrypted store and recording mock transports.
-
-mod support;
+use crate::support;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
