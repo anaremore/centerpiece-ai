@@ -113,7 +113,13 @@ export function ShortcutRecorder() {
         }`}
       >
         {conflict && !capturing && <TriangleAlert aria-hidden className="size-3" />}
-        {capturing ? "Press shortcut… (Esc to cancel)" : status.shortcut}
+        {capturing ? (
+          <>
+            Press shortcut…<span className="hidden @[560px]:inline"> (Esc to cancel)</span>
+          </>
+        ) : (
+          status.shortcut
+        )}
       </button>
       {customized && !capturing && (
         <button
@@ -122,7 +128,7 @@ export function ShortcutRecorder() {
           onClick={() => void apply(status.default_shortcut)}
           aria-label={`Reset to ${status.default_shortcut}`}
           title={`Reset to ${status.default_shortcut}`}
-          className="flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:text-text disabled:opacity-50"
+          className="hidden size-7 items-center justify-center rounded-md text-muted @[520px]:flex transition-colors hover:text-text disabled:opacity-50"
         >
           <RotateCcw aria-hidden className="size-3" />
         </button>
@@ -130,7 +136,7 @@ export function ShortcutRecorder() {
       {error && (
         <p
           role="alert"
-          className="absolute top-full right-0 z-10 mt-1 w-64 rounded-md border border-line bg-panel px-2 py-1.5 text-xs text-ask shadow-lg"
+          className="absolute top-full right-0 z-10 mt-1 w-64 max-w-[calc(100vw-1.5rem)] rounded-md border border-line bg-panel px-2 py-1.5 text-xs text-ask shadow-lg"
         >
           {error}
         </p>

@@ -170,7 +170,7 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-bg">
       <div className="mx-auto flex min-h-full max-w-2xl flex-col gap-6 px-4 py-8 md:py-12">
         <header className="flex items-start justify-between gap-4">
-          <div>
+          <div className="min-w-0">
             <h1 className="text-xl font-semibold">Welcome to {brand.display_name}</h1>
             <p className="text-muted">Four quick steps. Everything can be changed later.</p>
           </div>
@@ -178,7 +178,7 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
             Skip
           </Button>
         </header>
-        <ol className="grid grid-cols-4 gap-2 text-xs" aria-label="Setup steps">
+        <ol className="grid grid-cols-2 gap-2 text-xs min-[420px]:grid-cols-4" aria-label="Setup steps">
           {STEPS.map((label, index) => (
             <li
               key={label}
@@ -334,7 +334,7 @@ function ModelsStep(props: {
   return (
     <>
       <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <h2 className="font-medium">Local model</h2>
           {managed.local_model ? (
             <ManagedBadge />
@@ -421,7 +421,7 @@ function ModelsStep(props: {
       </div>
 
       <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <h2 className="font-medium">Cloud model (signed-in CLI accounts)</h2>
           {managed.cloud && <ManagedBadge />}
         </div>
@@ -473,7 +473,7 @@ function ModelsStep(props: {
       </div>
 
       <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <h2 className="font-medium">Voice</h2>
           {managed.audio && <ManagedBadge />}
         </div>
@@ -636,7 +636,7 @@ function PrivacyStep(props: {
 }) {
   return (
     <>
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
         <h2 className="font-medium">How private should answers be?</h2>
         {props.managed && <ManagedBadge />}
       </div>

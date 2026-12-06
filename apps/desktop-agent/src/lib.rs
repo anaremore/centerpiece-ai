@@ -272,3 +272,38 @@ pub fn run() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// Issue #33: the Quick Chat header and composer are laid out for a window at least 420x360
+    /// (every header control on one row). A config without those floors lets the user shrink the
+    /// window until controls clip or collide.
+    #[test]
+    fn quick_chat_window_bounds_hold_the_responsive_floor() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("tauri.conf.json parses");
+        let windows = config["app"]["windows"]
+            .as_array()
+            .expect("app.windows is an array");
+        let quick = windows
+            .iter()
+            .find(|window| window["label"] == "quick-chat")
+            .expect("a quick-chat window is configured");
+        let number = |key: &str| {
+            quick[key]
+                .as_f64()
+                .unwrap_or_else(|| panic!("quick-chat window has a numeric `{key}`"))
+        };
+        let (min_width, min_height) = (number("minWidth"), number("minHeight"));
+        assert!(min_width >= 420.0, "minWidth {min_width} is below 420");
+        assert!(min_height >= 360.0, "minHeight {min_height} is below 360");
+        assert!(
+            number("width") >= min_width,
+            "default width is below minWidth"
+        );
+        assert!(
+            number("height") >= min_height,
+            "default height is below minHeight"
+        );
+    }
+}

@@ -624,8 +624,8 @@ function DeviceName({ device, onSaved }: { device: Device; onSaved: () => void }
   if (draft === undefined) {
     return (
       <>
-        <span className="flex items-center gap-1">
-          <span className="font-medium wrap-anywhere">{device.name}</span>
+        <span className="flex min-w-0 flex-wrap items-center gap-1">
+          <span className="min-w-0 font-medium wrap-anywhere">{device.name}</span>
           <Button
             look="ghost"
             className="min-h-7 px-2 text-xs"
@@ -653,7 +653,7 @@ function DeviceName({ device, onSaved }: { device: Device; onSaved: () => void }
         });
       }}
     >
-      <span className="flex items-center gap-1">
+      <span className="flex min-w-0 flex-wrap items-center gap-1">
         <Input
           autoFocus
           aria-label="Device name"
@@ -790,7 +790,7 @@ export function QrCard({ offer }: { offer: QrOffer }) {
         alt="Pairing QR code"
         className="w-full max-w-60 rounded-lg bg-white"
       />
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <Button onClick={() => void copy.run(() => navigator.clipboard.writeText(offer.url))}>
           <Copy aria-hidden className="size-4" />
           Copy link

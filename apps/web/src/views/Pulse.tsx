@@ -465,7 +465,7 @@ function PendingApprovals() {
               <span className="font-medium">{lastResult.label}</span>
             </div>
             {lastResult.output.text && (
-              <p className="mt-1 text-xs whitespace-pre-wrap text-muted">
+              <p className="mt-1 text-xs whitespace-pre-wrap text-muted wrap-anywhere">
                 {lastResult.output.text}
               </p>
             )}

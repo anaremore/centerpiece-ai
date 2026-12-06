@@ -144,10 +144,10 @@ export function CardShell({ card, children }: { card: HydratedCard; children: Re
   return (
     <section
       aria-label={`${domainLabel[card.domain] ?? card.card.kind} card`}
-      className={`hairline-top overflow-hidden rounded-xl bg-panel ${shellBorder(card)}`}
+      className={`@container hairline-top min-w-0 overflow-hidden rounded-xl bg-panel wrap-normal ${shellBorder(card)}`}
     >
-      <header className="flex items-center justify-between gap-3 border-b border-line px-3 py-2">
-        <h3 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-text uppercase">
+      <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 border-b border-line px-3 py-2">
+        <h3 className="flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wide whitespace-nowrap text-text uppercase">
           {Icon && <Icon aria-hidden className="size-3.5 shrink-0 text-muted" />}
           {domainLabel[card.domain] ?? card.card.kind}
         </h3>
@@ -172,7 +172,7 @@ export interface Stat {
 export function StatStrip({ stats }: { stats: Stat[] }) {
   if (stats.length === 0) return null;
   return (
-    <dl className="grid grid-cols-2 gap-2 @[460px]:grid-cols-4">
+    <dl className="grid grid-cols-1 gap-2 @[280px]:grid-cols-2 @[520px]:grid-cols-4">
       {stats.slice(0, 4).map((stat, index) => (
         <div key={index} className="min-w-0 rounded-lg bg-raised px-2.5 py-2 ring-1 ring-line ring-inset">
           <dt className="truncate text-xs text-muted">{stat.label}</dt>
@@ -525,7 +525,7 @@ function HealthBody({ card }: { card: Extract<ResponseCard, { kind: "health" }> 
   return (
     <div className="flex flex-col gap-2.5">
       {card.metrics.length > 0 && (
-        <div className="grid grid-cols-2 gap-2 @[460px]:grid-cols-4">
+        <div className="grid grid-cols-1 gap-2 @[280px]:grid-cols-2 @[520px]:grid-cols-4">
           {card.metrics.slice(0, 4).map((metric, index) => (
             <MetricTile key={index} metric={metric} />
           ))}
@@ -573,7 +573,7 @@ function SmartHomeBody({
     <div className="flex flex-col gap-2">
       <p className="text-xs text-muted">{lightsSummary(card)}</p>
       {shown.length > 0 && (
-        <ul className="grid grid-cols-2 gap-2 @[460px]:grid-cols-3">
+        <ul className="grid grid-cols-1 gap-2 @[340px]:grid-cols-2 @[520px]:grid-cols-3">
           {shown.map((tile, index) => (
             <li key={`${tile.target}-${index}`} className="min-w-0">
               <RoomToggle
@@ -956,14 +956,14 @@ function LightControl({ light, onNote }: { light: LightRow; onNote: (note: strin
   const level = draft ?? state.level ?? 100;
   const lit = draft !== null || state.on;
   return (
-    <div className="flex min-w-0 items-center gap-2">
+    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 @[380px]:flex-nowrap">
       <button
         type="button"
         aria-pressed={lit}
         aria-label={`${light.name}: ${lit ? "on, turn off" : "off, turn on"}`}
         disabled={busy}
         onClick={() => void send({ ...state, on: !state.on }, { on: !state.on })}
-        className="flex min-h-9 w-32 min-w-0 shrink-0 items-center gap-2 rounded-md text-left disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text @[460px]:w-44"
+        className="flex min-h-9 w-full min-w-0 shrink-0 items-center gap-2 rounded-md text-left disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text @[380px]:w-32 @[460px]:w-44"
       >
         <span
           className={`grid size-6 shrink-0 place-items-center rounded-full ${
@@ -974,29 +974,32 @@ function LightControl({ light, onNote }: { light: LightRow; onNote: (note: strin
         </span>
         <span className="truncate text-xs">{light.name}</span>
       </button>
-      <Dimmer
-        label={`${light.name} brightness`}
-        value={level}
-        lit={lit}
-        disabled={busy}
-        onInput={setDraft}
-        onCommit={(pct) => {
-          setDraft(null);
-          if (state.on && pct === state.level) return;
-          void send({ on: true, level: pct }, { brightness: pct });
-        }}
-        onCancel={() => setDraft(null)}
-      />
-      <span className="w-8 shrink-0 text-right text-xs text-muted tabular-nums">
-        {lit ? `${level}%` : "Off"}
-      </span>
-      {light.supportsColor && (
-        <ColorPicker
-          label={`${light.name}: color`}
+      {/* Below 380px the name takes its own line and the dimmer row gets the full width. */}
+      <div className="flex min-w-0 grow basis-full items-center gap-2 @[380px]:basis-0">
+        <Dimmer
+          label={`${light.name} brightness`}
+          value={level}
+          lit={lit}
           disabled={busy}
-          onPick={(hex) => void send({ ...state, on: true }, { color: hex })}
+          onInput={setDraft}
+          onCommit={(pct) => {
+            setDraft(null);
+            if (state.on && pct === state.level) return;
+            void send({ on: true, level: pct }, { brightness: pct });
+          }}
+          onCancel={() => setDraft(null)}
         />
-      )}
+        <span className="w-8 shrink-0 text-right text-xs text-muted tabular-nums">
+          {lit ? `${level}%` : "Off"}
+        </span>
+        {light.supportsColor && (
+          <ColorPicker
+            label={`${light.name}: color`}
+            disabled={busy}
+            onPick={(hex) => void send({ ...state, on: true }, { color: hex })}
+          />
+        )}
+      </div>
     </div>
   );
 }

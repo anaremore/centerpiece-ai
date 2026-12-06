@@ -603,7 +603,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       />
 
       <section aria-label="Conversation" className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="flex min-h-12 items-center justify-between gap-3 border-b border-line px-4 py-1.5">
+        <header className="flex min-h-12 min-w-0 items-center justify-between gap-3 border-b border-line px-3 py-1.5 sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
             <button
               type="button"
@@ -1253,6 +1253,7 @@ export function PrivacyPill({
   cloudModel,
   cloudModels,
   target,
+  compact = false,
 }: {
   locked: boolean;
   start?: TurnStart;
@@ -1261,8 +1262,14 @@ export function PrivacyPill({
   /** Any of these answering means the cloud answered, whichever profile it was. */
   cloudModels: string[];
   target: RouteTarget;
+  /**
+   * Inside an `@container` (Quick Chat's narrow window): the secondary text appears only once the
+   * container is 520px wide, so the pill never crowds the header at the 420px minimum.
+   */
+  compact?: boolean;
 }) {
   const model = start?.model ?? lastModel;
+  const detail = compact ? "hidden @[520px]:inline" : "";
   const cloud = start
     ? start.backend === "cloud"
     : Boolean(lastModel) && (lastModel === cloudModel || cloudModels.includes(lastModel ?? ""));
@@ -1272,7 +1279,7 @@ export function PrivacyPill({
       <Badge tone="local">
         <Lock aria-hidden className="size-3.5" />
         Local
-        <span className="font-normal">Privacy locked</span>
+        <span className={`font-normal ${detail}`}>Privacy locked</span>
       </Badge>
     );
   } else if (!model) {
@@ -1285,7 +1292,7 @@ export function PrivacyPill({
       <Badge tone={cloud ? "cloud" : "local"}>
         <Icon aria-hidden className="size-3.5" />
         {cloud ? "Cloud" : "Local"}
-        <span className="max-w-40 truncate font-normal max-sm:hidden">{model}</span>
+        <span className={`max-w-40 truncate font-normal ${compact ? detail : "max-sm:hidden"}`}>{model}</span>
       </Badge>
     );
   }
@@ -1688,7 +1695,7 @@ function MemoNote({ memo, onClose }: { memo: MemoState; onClose: () => void }) {
   }
   return (
     <section aria-label="Voice memo" className="rounded-xl border border-line bg-panel p-3">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="flex items-center gap-2 font-medium">
           <Mic aria-hidden className="size-4 text-local" />
           Voice memo

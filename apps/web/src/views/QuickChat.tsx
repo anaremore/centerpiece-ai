@@ -512,14 +512,15 @@ export function QuickChat() {
   const lastModel = messages.findLast((message) => message.role === "assistant")?.model_used;
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-bg text-text">
+    <div className="@container flex h-dvh min-w-0 flex-col overflow-hidden overflow-x-hidden bg-bg text-text">
       <header
         data-tauri-drag-region
-        className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-panel px-3 py-1.5 select-none"
+        className="flex min-h-11 min-w-0 shrink-0 flex-nowrap items-center justify-between gap-1.5 border-b border-line bg-panel px-2 py-1.5 select-none @[520px]:gap-2 @[520px]:px-3"
       >
-        <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
+        <div data-tauri-drag-region className="flex min-w-0 items-center gap-1.5 @[520px]:gap-2">
           <img src="/icon.svg" alt="" className="size-5 shrink-0" />
-          <span className="truncate text-sm font-semibold">{brand.display_name}</span>
+          {/* Never truncated: a squeezed header used to show the brand as "C.". */}
+          <span className="shrink-0 text-sm font-semibold whitespace-nowrap">{brand.display_name}</span>
           <PrivacyPill
             locked={turn?.start?.locked_local || thread?.locked_local || false}
             start={turn?.start}
@@ -527,28 +528,34 @@ export function QuickChat() {
             cloudModel={cloudModel}
             cloudModels={cloudModels}
             target={target}
+            compact
           />
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <ShortcutRecorder />
+        {/* Labels appear as the window widens: at the 420px minimum every control is an icon or a
+            short pill on one row; full labels from 560px (New) and 680px (Open Control Plane). */}
+        <div className="flex shrink-0 items-center gap-0.5 @[520px]:gap-1">
+          <span className="hidden @[420px]:contents">
+            <ShortcutRecorder />
+          </span>
           <Button
             look="ghost"
-            className="min-h-8 px-2 text-xs"
+            className="min-h-8 px-1.5 text-xs @[560px]:px-2"
             aria-label="New quick chat"
             title="New quick chat"
             onClick={startClean}
           >
             <Plus aria-hidden className="size-3.5" />
-            New
+            <span className="hidden @[560px]:inline">New</span>
           </Button>
           <Button
             look="ghost"
-            className="min-h-8 px-2 text-xs"
+            className="min-h-8 px-1.5 text-xs @[560px]:px-2"
+            aria-label="Open Control Plane"
             onClick={openControlPlane}
             title="Open the full control plane in your default browser"
           >
             <ExternalLink aria-hidden className="size-3.5" />
-            Open Control Plane
+            <span className="hidden whitespace-nowrap @[680px]:inline">Open Control Plane</span>
           </Button>
         </div>
       </header>
@@ -645,7 +652,7 @@ export function QuickChat() {
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={onComposerKeyDown}
           />
-          <div className="flex flex-wrap items-center gap-0.5 pt-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-0.5 pt-1">
             <Select
               look="ghost"
               aria-label="Model"
