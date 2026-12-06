@@ -5,16 +5,27 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
-## Active Now
+## Active Now (`v0.6` Daily-Driver Autonomy & Polish — Wave 1)
 
-- *(None — `v0.5` Philips Hue + Spotify Echo-Style Playback roadmap (`#25a`, `#25b`, `#26a`, `#26b`, `#26c`) is 100% merged, verified green, and pushed on `main`! Ready for Owner dogfooding and next priority selection.)*
+### Issue #29a — Built-In Personal OS Local Tools (`tasks`, `notes`, `reminders`) (`core-api`, `core-mcp`)
+- **Risk Tier:** **A** (2 fresh cross-provider reviewers + re-check; merges **alone** on green `main`)
+- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree)
+- **Scope:** In-process `LocalMcpTransport` toolset (`personal__create_task`, `personal__complete_task`, `personal__update_task_due`, `personal__remember_note` as `EffectClass::LowRiskLocal`, plus `personal__schedule_reminder` for bounded one-shot reminders/insights). Interactive `TrustedUser` turns execute immediately and re-hydrate `Tasks` cards; `UntrustedExternal`-tainted or background turns route to `PendingApproval`.
+
+### Issue #31 — Anti-Noise Stage-3 Consolidation + Heartbeat & Briefing Bugfixes (`core-heartbeat`, `core-api`)
+- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
+- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree; zero file overlap with `#29a`)
+- **Scope:** Stop synthetic raw dump memories for structured-card connector captures (`gmail`/`imap`, `calendar`, `spotify_play`, `google_health_*`) while keeping `card.v1` reading `raw_captures`; fix `LowSleepRecoveryRule` to evaluate `"sleep_minutes"` (`< 360.0` min) alongside `"sleep_hours"`; wire `hue` + `spotify` into `JobRunner::briefing_cards` and emit a deduplicated `ProactiveInsight` + `PushDispatcher` notification when a scheduled briefing completes.
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Native Mobile Build (`Xcode` / `Android Studio`):** Run `npx cap add ios && npx cap add android` following `apps/mobile/README.md` to compile & test `#15c`'s Swift/Kotlin shims on real devices.
-- **Next `v0.5` / `v0.6` Owner Priority:** Ready for Owner direction after dogfooding Philips Hue + Spotify Echo-Style Playback.
+- **Wave 2 (`#29b` + `#30`, Tier B, parallel after `#29a` merges alone):**
+  - **Issue #29b:** 1-tap task checkboxes on `TasksBody` & room toggles on `SmartHomeBody` (`cards.tsx`), `due_at` editing in `TasksMemory.tsx`, and lazy-splitting `Chat.tsx`/`cards.tsx` in `App.tsx` to reclaim ~25 KiB of the 120 KiB core bundle budget.
+  - **Issue #30:** Zero-bounce hands-free PTT auto-submit in `QuickChat.tsx` (with Shift-to-edit / toggle) + inline `[Approve & Run]` / `[Reject]` tool approvals right inside `Chat` & `QuickChat` (including `human_diff` + `expires_at` on `event: approval_required` and inline `409 consent_required`).
+- **Native Mobile Build (`apps/mobile` live entrypoint + `Xcode` / `Android Studio`):** Carbon #4 (`startMobileCompanion` in `main.tsx` + physical phone build).
+- **Encrypted Loopback Semantic Recall:** Carbon #5 (`VaultCipher`-encrypted `memories.embedding` + Ollama `/api/embed` hybrid RRF).
 
 ---
 
