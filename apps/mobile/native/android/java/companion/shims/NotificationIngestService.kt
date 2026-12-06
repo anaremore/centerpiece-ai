@@ -83,7 +83,9 @@ class NotificationIngestService : NotificationListenerService() {
         if (Build.VERSION.SDK_INT >= 35) {
             val ranking = Ranking()
             if (currentRanking?.getRanking(sbn.key, ranking) == true) {
-                item.put("hasSensitiveContent", ranking.hasSensitiveContent())
+                val secretOverride =
+                    ranking.lockscreenVisibilityOverride == Notification.VISIBILITY_SECRET
+                item.put("hasSensitiveContent", secretOverride)
             }
         }
         synchronized(buffer) {
