@@ -110,6 +110,68 @@ pub struct MemorySearchHit {
     pub vector_rank: Option<usize>,
 }
 
+/// A query vector for the semantic leg of [`MemoryStore::search_memories_hybrid`] (Issue #41).
+///
+/// Only memories embedded by the same `model` are compared with it. A memory whose cosine
+/// similarity is below `min_similarity` (or not above zero) is not a semantic hit, so a query
+/// with nothing related in the store pulls in nothing. The vector is zeroized on drop and never
+/// printed.
+#[derive(Clone)]
+pub struct QueryEmbedding {
+    model: String,
+    vector: Vec<f32>,
+    min_similarity: f64,
+}
+
+impl QueryEmbedding {
+    #[must_use]
+    pub fn new(model: impl Into<String>, vector: Vec<f32>) -> Self {
+        Self {
+            model: model.into(),
+            vector,
+            min_similarity: 0.0,
+        }
+    }
+
+    /// Semantic hits must reach `min_similarity` (cosine, `-1.0..=1.0`).
+    #[must_use]
+    pub fn with_min_similarity(mut self, min_similarity: f64) -> Self {
+        self.min_similarity = min_similarity;
+        self
+    }
+
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    #[must_use]
+    pub fn vector(&self) -> &[f32] {
+        &self.vector
+    }
+
+    #[must_use]
+    pub fn min_similarity(&self) -> f64 {
+        self.min_similarity
+    }
+}
+
+impl Drop for QueryEmbedding {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.vector);
+    }
+}
+
+impl std::fmt::Debug for QueryEmbedding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryEmbedding")
+            .field("model", &self.model)
+            .field("dims", &self.vector.len())
+            .field("min_similarity", &self.min_similarity)
+            .finish()
+    }
+}
+
 /// Filter parameters for querying `raw_captures` (pushed into SQL `WHERE`).
 #[derive(Debug, Clone, Default)]
 pub struct RawCaptureFilter {
@@ -303,13 +365,37 @@ pub trait MemoryStore: Send + Sync {
         query: &str,
         filter: &MemoryFilter,
     ) -> StoreResult<Vec<MemorySearchHit>>;
-    /// Hybrid FTS5 BM25 + float32 cosine-similarity vector search fused via Reciprocal Rank Fusion (RRF).
+    /// Hybrid lexical + semantic search fused via Reciprocal Rank Fusion (`1 / (60 + rank)`).
+    ///
+    /// The lexical leg is [`Self::search_memories_fts`] (FTS5 BM25 under `sqlcipher`, the
+    /// decrypted-token scan otherwise); an empty or all-punctuation `query` skips it. The
+    /// semantic leg runs only with `query_embedding`: it decrypts the AEAD-sealed embeddings of
+    /// that model's rows (filters applied in SQL), skips any that fail to decrypt, differ in
+    /// length or hold a non-finite value, and ranks the rest by cosine similarity. With `None`
+    /// the result is the lexical leg alone.
     async fn search_memories_hybrid(
         &self,
         query: &str,
-        query_embedding: Option<&[f32]>,
+        query_embedding: Option<&QueryEmbedding>,
         filter: &MemoryFilter,
     ) -> StoreResult<Vec<MemorySearchHit>>;
+    /// Seals `embedding` (made by the local `model`) for memory `id` with the vault AEAD, bound
+    /// to `memories:embedding:{id}:{domain}:{trust}:{model}`, replacing any earlier one. The
+    /// plaintext `embedding` column stays `NULL`. Returns `false` if there is no such memory.
+    /// Refuses an empty, oversized or non-finite vector and a malformed model name.
+    async fn set_memory_embedding(
+        &self,
+        id: Uuid,
+        model: &str,
+        embedding: &[f32],
+    ) -> StoreResult<bool>;
+    /// Newest first, up to `limit` memories with no embedding by `model` (none at all, or one
+    /// by another model), for a bounded backfill.
+    async fn list_unembedded_memories(
+        &self,
+        model: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<MemoryEntry>>;
 }
 
 #[async_trait]

@@ -391,6 +391,20 @@ UPDATE chat_messages SET pinned_local = 1
 UPDATE chat_threads SET locked_local = 0 WHERE locked_local = 1;
 "#;
 
+/// Version 11 (Issue #41, ADR-027): encrypted loopback semantic recall.
+///
+/// `memories.embedding_enc` holds a memory's embedding sealed with the vault AEAD, bound to
+/// `memories:embedding:{id}:{domain}:{trust}:{model}`; `memories.embedding_model` names the local
+/// model that produced it, so only vectors of the query's own model are ever compared. The legacy
+/// `memories.embedding` column held plaintext `f32` bytes, which can be inverted back towards the
+/// text: every such value is wiped here, and the column is never written again.
+const MIGRATION_V11: &str = r#"
+ALTER TABLE memories ADD COLUMN embedding_enc BLOB;
+ALTER TABLE memories ADD COLUMN embedding_model TEXT;
+UPDATE memories SET embedding = NULL WHERE embedding IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_memories_embedding_model ON memories(embedding_model);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -499,6 +513,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![10_i64, &now],
+        )?;
+    }
+    let has_v11: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 11)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v11 {
+        tx.execute_batch(MIGRATION_V11)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![11_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -800,5 +826,54 @@ mod tests {
             .query_row("SELECT count(*) FROM schema_migrations WHERE version = 10", [], |r| r.get(0))
             .expect("v10");
         assert_eq!(v10, 1);
+    }
+
+    /// Issue #41: a version-10 database gains `memories.embedding_enc` and `embedding_model`
+    /// once, and every legacy plaintext `memories.embedding` is wiped.
+    #[test]
+    fn version_10_database_is_upgraded_to_11_and_plaintext_embeddings_are_wiped() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, '');
+             INSERT INTO memories (id, title_enc, fts_title, fts_body, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at)
+                VALUES ('m1', x'00', '', '', x'00', 'health', 'trusted_user', '[]', x'0000803f0000003f', '1', '1'),
+                       ('m2', x'00', '', '', x'00', 'notes', 'trusted_user', '[]', NULL, '2', '2');",
+        )
+        .expect("v10 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let plaintext: i64 = conn
+            .query_row("SELECT count(*) FROM memories WHERE embedding IS NOT NULL", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(plaintext, 0);
+        let rows: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM memories WHERE embedding_enc IS NULL AND embedding_model IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .expect("new columns");
+        assert_eq!(rows, 2, "the memories themselves stay");
+        let v11: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migrations WHERE version = 11", [], |r| r.get(0))
+            .expect("v11");
+        assert_eq!(v11, 1);
     }
 }

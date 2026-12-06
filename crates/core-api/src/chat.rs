@@ -25,7 +25,8 @@ use core_router::{
     StreamChunk, ToolCallDelta, ToolDefinition, TurnStatus, TurnStatusSink,
 };
 use core_store::{
-    HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
+    HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit, MemoryStore,
+    RawCaptureFilter,
     ApprovalStore, AuditStore, RawCaptureStore, TaskFilter, TaskStore, ThreadArchiveFilter, ThreadStore,
     TimeSeriesStore,
 };
@@ -384,8 +385,9 @@ pub async fn retrieve_turn_context(
         ..MemoryFilter::default()
     };
     if !tokens.is_empty() {
-        let memories = store.search_memories_salient(&tokens.join(" "), &filter).await?;
-        out.extend(memories.into_iter().map(|hit| memory_context(hit.entry)));
+        let memories = recall_memories(state, message, &tokens, &filter).await?;
+        // Each keeps its own stored domain and trust, however it was found (Issue #41).
+        out.extend(memories.into_iter().map(memory_context));
     }
 
     if public_only {
@@ -443,6 +445,66 @@ pub async fn retrieve_turn_context(
     }
     out.extend(tasks_and_captures(state, &tokens, None).await?);
     Ok(out)
+}
+
+/// Memories for a turn (Issue #41): the salient-word matches, fused by Reciprocal Rank Fusion with
+/// the memories closest in meaning to `message` when the loopback Ollama server has a local
+/// embedding model. The prompt is embedded on this machine only, within 2 s; without a model, or
+/// on any failure, the result is the salient matches alone. `filter` applies to both legs in SQL.
+async fn recall_memories(
+    state: &AppState,
+    message: &str,
+    tokens: &[String],
+    filter: &MemoryFilter,
+) -> Result<Vec<MemoryEntry>, ApiError> {
+    let lexical = state
+        .store
+        .search_memories_salient(&tokens.join(" "), filter)
+        .await?;
+    let Some(query) = state.memory_embeddings().embed_query(message).await else {
+        return Ok(lexical.into_iter().map(|hit| hit.entry).collect());
+    };
+    // The semantic leg alone: the salient search above is the lexical one for chat.
+    let semantic = match state.store.search_memories_hybrid("", Some(&query), filter).await {
+        Ok(hits) => hits,
+        Err(_) => {
+            tracing::warn!("semantic memory recall failed; using lexical recall");
+            Vec::new()
+        }
+    };
+    let limit = filter.limit.unwrap_or(MAX_RETRIEVED_MEMORIES);
+    Ok(fuse_recall(lexical, semantic, limit))
+}
+
+/// Reciprocal Rank Fusion (`1 / (60 + rank)`) of the lexical and the semantic hits, best first;
+/// ties go to the better lexical rank, then the id.
+fn fuse_recall(
+    lexical: Vec<MemorySearchHit>,
+    semantic: Vec<MemorySearchHit>,
+    limit: usize,
+) -> Vec<MemoryEntry> {
+    const RRF_K: f64 = 60.0;
+    let mut fused: Vec<(MemoryEntry, f64, usize)> = Vec::new();
+    for (idx, hit) in lexical.into_iter().enumerate() {
+        fused.push((hit.entry, 1.0 / (RRF_K + (idx + 1) as f64), idx + 1));
+    }
+    let semantic_ranked = semantic
+        .into_iter()
+        .filter_map(|hit| hit.vector_rank.map(|rank| (hit.entry, rank)));
+    for (entry, rank) in semantic_ranked {
+        let score = 1.0 / (RRF_K + rank as f64);
+        match fused.iter_mut().find(|(e, _, _)| e.id == entry.id) {
+            Some(slot) => slot.1 += score,
+            None => fused.push((entry, score, usize::MAX)),
+        }
+    }
+    fused.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then(a.2.cmp(&b.2))
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    fused.truncate(limit);
+    fused.into_iter().map(|(entry, _, _)| entry).collect()
 }
 
 fn transaction_context(tx: &LedgerTransaction) -> RetrievedContext {
@@ -1812,6 +1874,29 @@ mod tests {
             turn_domains("SSN 123-45-6789", Some(&notes)),
             BTreeSet::from([DomainTag::Finance, DomainTag::Notes])
         );
+    }
+
+    /// Issue #41: lexical and semantic hits are fused by RRF; a memory found both ways wins, a
+    /// semantic-only one is kept, the limit holds, and only ranked semantic hits count.
+    #[test]
+    fn recall_fuses_lexical_and_semantic_ranks() {
+        let hit = |entry: &MemoryEntry, vector_rank: Option<usize>| MemorySearchHit {
+            entry: entry.clone(),
+            score: 0.0,
+            bm25_rank: None,
+            vector_rank,
+        };
+        let mk = |text: &str| MemoryEntry {
+            id: Uuid::new_v4(),
+            ..memory(text.to_owned())
+        };
+        let (a, b, c, d) = (mk("a"), mk("b"), mk("c"), mk("d"));
+        let lexical = vec![hit(&a, None), hit(&b, None)];
+        let semantic = vec![hit(&c, Some(1)), hit(&b, Some(2)), hit(&d, None)];
+        let ids = |entries: Vec<MemoryEntry>| entries.into_iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids(fuse_recall(lexical.clone(), semantic.clone(), 4)), [b.id, a.id, c.id]);
+        assert_eq!(ids(fuse_recall(lexical.clone(), semantic, 2)), [b.id, a.id]);
+        assert_eq!(ids(fuse_recall(lexical, Vec::new(), 4)), [a.id, b.id]);
     }
 
     /// Issue #21: deleting a thread stops its running turns, and only those, and waits for them

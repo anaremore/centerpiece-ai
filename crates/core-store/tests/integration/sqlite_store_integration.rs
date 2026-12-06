@@ -4,7 +4,7 @@ use chrono::{Duration, Utc};
 use core_store::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceStore, HealthMetricFilter,
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore,
-    RawCaptureFilter, RawCaptureStore, ScheduledJobStore, SecretVaultStore, SqliteStore, StoreKey,
+    QueryEmbedding, RawCaptureFilter, RawCaptureStore, ScheduledJobStore, SecretVaultStore, SqliteStore, StoreKey,
     SyncCursor, SyncCursorStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
@@ -240,8 +240,15 @@ async fn fts5_bm25_and_hybrid_rrf_vector_search() {
         updated_at: now,
     };
 
+    // Issue #41: `MemoryEntry::embedding` is never persisted; embeddings are sealed through
+    // `set_memory_embedding`, tagged with the local model that made them.
     for m in [&m_exact, &m_partial, &m_semantic, &m_other_domain] {
         store.upsert_memory(m).await.expect("upsert memory");
+        let vector = m.embedding.as_deref().expect("fixture vector");
+        assert!(store
+            .set_memory_embedding(m.id, "test-embed", vector)
+            .await
+            .expect("seal embedding"));
     }
 
     // FTS5 search filtered to Notes domain
@@ -266,7 +273,7 @@ async fn fts5_bm25_and_hybrid_rrf_vector_search() {
     let hybrid_hits = store
         .search_memories_hybrid(
             "SQLite FTS5",
-            Some(&[1.0_f32, 0.0, 0.0]),
+            Some(&QueryEmbedding::new("test-embed", vec![1.0_f32, 0.0, 0.0])),
             &MemoryFilter {
                 domain: Some(DomainTag::Notes),
                 limit: Some(5),

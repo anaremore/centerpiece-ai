@@ -106,18 +106,22 @@ pub fn personal_server_config() -> McpServerConfig {
 
 /// Registers the tools on `mcp` and lists them, unless a server with the id `personal` exists
 /// already (one from `config.toml` is left alone). Returns `Ok(true)` only when this call
-/// registered the built-in server.
+/// registered the built-in server. The daemon uses [`start_personal_tools`], which also embeds
+/// saved notes locally; this is the same without embeddings, for tests.
+#[cfg(test)]
 pub async fn register_personal_tools(mcp: &McpHost, store: Arc<SqliteStore>) -> McpResult<bool> {
+    register_personal_tools_with(mcp, PersonalLocalTools::new(store)).await
+}
+
+/// Like [`register_personal_tools`], with `tools` as built by the caller.
+async fn register_personal_tools_with(mcp: &McpHost, tools: PersonalLocalTools) -> McpResult<bool> {
     if mcp.locality(PERSONAL_SERVER_ID).is_some() {
         tracing::warn!(
             "an MCP server named personal is configured; the built-in personal tools are not added"
         );
         return Ok(false);
     }
-    mcp.register_local(
-        personal_server_config(),
-        Arc::new(PersonalLocalTools::new(store)),
-    )?;
+    mcp.register_local(personal_server_config(), Arc::new(tools))?;
     mcp.refresh_tools(PERSONAL_SERVER_ID).await?;
     Ok(true)
 }
@@ -125,7 +129,9 @@ pub async fn register_personal_tools(mcp: &McpHost, store: Arc<SqliteStore>) -> 
 /// Registers the built-in personal tools on the daemon's MCP host. Called after the servers of
 /// `config.toml` are registered, so one of them named `personal` wins and is left alone.
 pub async fn start_personal_tools(state: &crate::AppState) {
-    match register_personal_tools(&state.mcp, Arc::clone(&state.store)).await {
+    let tools = PersonalLocalTools::new(Arc::clone(&state.store))
+        .with_embeddings(Arc::clone(state.memory_embeddings()));
+    match register_personal_tools_with(&state.mcp, tools).await {
         Ok(true) => tracing::info!("personal tools (tasks, notes, reminders) added"),
         Ok(false) => {}
         Err(err) => tracing::warn!(error = %err, "the personal tools could not be added"),
@@ -150,6 +156,8 @@ pub struct PersonalLocalTools {
     write: Mutex<()>,
     /// When the rows of the last [`CREATION_WINDOW`] were created.
     created: StdMutex<VecDeque<Instant>>,
+    /// Embeds a saved note locally, in the background (Issue #41).
+    embeddings: Option<Arc<crate::MemoryEmbeddings>>,
 }
 
 impl fmt::Debug for PersonalLocalTools {
@@ -165,7 +173,15 @@ impl PersonalLocalTools {
             store,
             write: Mutex::new(()),
             created: StdMutex::new(VecDeque::new()),
+            embeddings: None,
         }
+    }
+
+    /// Saved notes are embedded locally through `embeddings` (Issue #41).
+    #[must_use]
+    pub fn with_embeddings(mut self, embeddings: Arc<crate::MemoryEmbeddings>) -> Self {
+        self.embeddings = Some(embeddings);
+        self
     }
 }
 
@@ -822,6 +838,9 @@ impl PersonalLocalTools {
             .await
             .map_err(|err| store_error(&err))?;
         self.record_creation();
+        if let Some(embeddings) = &self.embeddings {
+            embeddings.nudge();
+        }
         Ok(format!("Saved a note: {}.", quoted(&entry.title)))
     }
 

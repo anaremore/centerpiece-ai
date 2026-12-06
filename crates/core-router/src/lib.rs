@@ -11,6 +11,7 @@ pub mod cloud;
 pub mod config;
 pub mod cooldown;
 pub mod effort;
+pub mod embed;
 pub mod error;
 pub mod local_models;
 pub mod prompt;
@@ -34,6 +35,10 @@ pub use cooldown::{
 pub use effort::{
     claude_model_takes_effort, local_reasoning_effort, openai_cloud_reasoning_effort,
     resolve_effort, EffortSignals, ResolvedEffort,
+};
+pub use embed::{
+    choose_embedding_model, embedder_root, LocalEmbedder, EMBED_MODEL_CACHE_TTL, MAX_EMBED_BODY_BYTES,
+    MAX_EMBED_INPUT_CHARS, MEMORY_EMBED_TIMEOUT, PREFERRED_EMBEDDING_MODELS, QUERY_EMBED_TIMEOUT,
 };
 pub use error::{CliFailureKind, RouterError, RouterResult};
 pub use local_models::{

@@ -25,6 +25,10 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSOLIDATION_PERIOD: Duration = Duration::from_secs(15 * 60);
 /// Most batches consolidated in one go, so that a huge import does not take the machine for long.
 const MAX_CONSOLIDATION_BATCHES: usize = 20;
+/// How often memories without a local embedding are embedded (Issue #41), and how many
+/// batches of `core_api::EMBED_BACKFILL_BATCH` one run may embed.
+const EMBED_BACKFILL_PERIOD: Duration = Duration::from_secs(5 * 60);
+const EMBED_BACKFILL_MAX_BATCHES: usize = 8;
 const TOOL_REFRESH_PERIOD: Duration = Duration::from_secs(60 * 60);
 const TOOL_RETRY_PERIOD: Duration = Duration::from_secs(60);
 
@@ -89,6 +93,12 @@ impl Background {
         let consolidator = state.clone();
         tasks.spawn(every(stopped.clone(), CONSOLIDATION_PERIOD, move || {
             consolidate(consolidator.clone())
+        }));
+        // Issue #41: memories from connectors and consolidation are embedded on the loopback
+        // Ollama server, a bounded batch at a time; nothing happens without a local model.
+        let embeddings = state.clone();
+        tasks.spawn(every(stopped.clone(), EMBED_BACKFILL_PERIOD, move || {
+            embed_memories(embeddings.clone())
         }));
 
         for folder in drop_folders.into_iter().filter(|f| f.source.enabled) {
@@ -227,11 +237,20 @@ async fn check_rules(state: AppState) {
 async fn consolidate(state: AppState) {
     for _ in 0..MAX_CONSOLIDATION_BATCHES {
         match state.consolidator().consolidate_once().await {
-            Ok(report) if report.captures_marked_consolidated == 0 => return,
+            Ok(report) if report.captures_marked_consolidated == 0 => break,
             Ok(report) => debug!(count = report.captures_processed, "captures consolidated"),
-            Err(_) => return warn!("captures could not be consolidated"),
+            Err(_) => {
+                warn!("captures could not be consolidated");
+                break;
+            }
         }
     }
+    // New Stage-3 memories are embedded locally in the background (Issue #41).
+    state.memory_embeddings().nudge();
+}
+
+async fn embed_memories(state: AppState) {
+    state.memory_embeddings().backfill(EMBED_BACKFILL_MAX_BATCHES).await;
 }
 
 async fn scan(watcher: Arc<DropFolderWatcher<SqliteStore>>) {

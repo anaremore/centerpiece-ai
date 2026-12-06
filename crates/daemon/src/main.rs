@@ -676,6 +676,7 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
         Arc::new(devices),
         access,
     )
+    .with_embedding_model(config.daemon.local_embedding_model.clone())
     .with_webhooks(webhooks)
     .with_setup(SetupOptions {
         managed: config.managed,

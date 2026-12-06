@@ -29,6 +29,7 @@ mod hue_tools;
 mod ingest;
 mod jobs;
 mod managed_voice;
+mod memory_embed;
 mod models;
 mod os_tools;
 mod passkey;
@@ -114,6 +115,7 @@ pub use voice_install::{
     ManagedVoiceStatus, PinnedFile, PinnedRuntime, VoicePins, MAX_REDIRECTS,
     ONNXRUNTIME_VERSION, PINNED_VOICE_CDN_HOSTS, PINNED_VOICE_CDN_SUFFIXES,
 };
+pub use memory_embed::{MemoryEmbeddings, EMBED_BACKFILL_BATCH, SEMANTIC_MIN_SIMILARITY};
 pub use os_tools::{start_personal_tools, PERSONAL_SERVER_ID};
 pub use web_images::{
     check_fetch_url, read_capped, start_web_tools, validate_raster_image, HttpsWebImagesNet,
@@ -193,6 +195,8 @@ pub struct AppState {
     spotify: Arc<SpotifyOAuth>,
     /// Web image search and its RAM-only image cache (Issue #39a).
     web_images: Arc<web_images::WebImages>,
+    /// Loopback-only local embeddings for semantic memory recall (Issue #41).
+    memory_embeddings: Arc<MemoryEmbeddings>,
 }
 
 impl AppState {
@@ -216,6 +220,11 @@ impl AppState {
         access: AccessPolicy,
     ) -> Self {
         let mcp = McpHost::new(Arc::clone(&store));
+        let memory_embeddings = Arc::new(MemoryEmbeddings::new(
+            Arc::clone(&store),
+            Arc::clone(&router),
+            None,
+        ));
         let spotify = Arc::new(SpotifyOAuth::production(&store));
         // Zone 1 style and Zone 3 goals come from the store on every turn (Issue #12d).
         router.set_profile_store(Arc::clone(&store) as _);
@@ -275,7 +284,26 @@ impl AppState {
             hue,
             spotify,
             web_images: Arc::new(web_images::WebImages::production()),
+            memory_embeddings,
         }
+    }
+
+    /// Uses the local embedding model `model` (`daemon.local_embedding_model`) when the loopback
+    /// Ollama server has it installed (Issue #41). Call it before anything takes a copy.
+    #[must_use]
+    pub fn with_embedding_model(mut self, model: Option<String>) -> Self {
+        self.memory_embeddings = Arc::new(MemoryEmbeddings::new(
+            Arc::clone(&self.store),
+            Arc::clone(&self.router),
+            model,
+        ));
+        self
+    }
+
+    /// Local memory embeddings (Issue #41). The daemon runs [`MemoryEmbeddings::backfill`] on a
+    /// timer; memory writes call [`MemoryEmbeddings::nudge`].
+    pub fn memory_embeddings(&self) -> &Arc<MemoryEmbeddings> {
+        &self.memory_embeddings
     }
 
     /// Reaches the image search APIs and image hosts through `net` instead of the internet. For

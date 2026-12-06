@@ -356,6 +356,8 @@ pub async fn create_memory(
         updated_at: now,
     };
     state.store.upsert_memory(&entry).await?;
+    // Issue #41: embedded locally in the background, if at all; the write never waits for it.
+    state.memory_embeddings().nudge();
     Ok((StatusCode::CREATED, Json(MemoryView::from(entry))))
 }
 

@@ -493,6 +493,9 @@ pub struct MemoryEntry {
     pub domain: DomainTag,
     pub trust: TrustTaint,
     pub source_refs: Vec<String>,
+    /// Never persisted from here (Issue #41, ADR-027): `SqliteStore` ignores it on write and
+    /// returns `None` on read. Embeddings are stored only AEAD-sealed, bound to the row and the
+    /// model that made them, through `MemoryStore::set_memory_embedding`.
     pub embedding: Option<Vec<f32>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

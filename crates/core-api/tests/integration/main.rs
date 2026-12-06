@@ -7,6 +7,7 @@ mod failover;
 mod local_models;
 mod passkey;
 mod relay;
+mod semantic_recall;
 mod session;
 mod setup;
 mod voice_detect;

@@ -157,6 +157,11 @@ pub struct DaemonSection {
     /// (`serve --rotate-token` replaces it).
     pub bootstrap_token_file: Option<PathBuf>,
     pub local_llm_backend: LocalBackendKind,
+    /// Local Ollama embedding model for semantic memory recall (Issue #41), such as
+    /// `nomic-embed-text`. Used only if that loopback server has it installed; without it, the
+    /// first installed of the preferred embedding families is used, and with none, recall stays
+    /// lexical. Never a cloud tag.
+    pub local_embedding_model: Option<String>,
     pub cloud: Option<CloudSection>,
     /// Signed-in CLI to use as the cloud model. Needs no API key.
     pub cloud_cli_provider: Option<CloudCliChoice>,
@@ -194,6 +199,7 @@ impl Default for DaemonSection {
             bootstrap_token_file: None,
             // Matches the default URL in `AppConfig`.
             local_llm_backend: LocalBackendKind::Ollama,
+            local_embedding_model: None,
             cloud: None,
             cloud_cli_provider: None,
             cloud_cli_model: None,
@@ -421,6 +427,9 @@ impl Config {
 
         validate_local_endpoint(&app.local_llm_base_url, false)?;
         validate_local_model_tag(&app.local_llm_model)?;
+        if let Some(model) = &daemon.local_embedding_model {
+            validate_local_model_tag(model).context("daemon.local_embedding_model")?;
+        }
         let cloud = match &daemon.cloud {
             Some(cloud) => Some(cloud_provider(cloud, &env)?),
             None => None,
