@@ -92,7 +92,9 @@ import {
   activitySummary,
   canRetryOnCloud,
   canStartTurn,
+  editableText,
   hasActivity,
+  isRetryablePrompt,
   originNote,
   promptBefore,
   retryTarget,
@@ -250,7 +252,9 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
       revokeUrl: (url) => URL.revokeObjectURL(url),
     }),
   );
-  useEffect(() => () => tray.dispose(), [tray]);
+  // Revokes the thumbnails' object URLs on unmount. `clear`, not `dispose`: the listeners belong to
+  // `useSyncExternalStore`, which unsubscribes itself (and resubscribes after a StrictMode remount).
+  useEffect(() => () => void tray.clear(), [tray]);
   const files = useSyncExternalStore(tray.subscribe, tray.getSnapshot);
   /** Why a dropped, pasted or picked file was not added. */
   const [fileNote, setFileNote] = useState<string>();
@@ -258,6 +262,17 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   /** Set while the files of a message are read, so a second Enter does not send them twice. */
   const encoding = useRef(false);
   const [dropping, setDropping] = useState(false);
+  // A drag can end without a `dragleave`/`drop` on the section (dropped elsewhere, Esc, the window
+  // losing focus): the overlay must not stay up then.
+  useEffect(() => {
+    if (!dropping) return;
+    const reset = () => setDropping(dragDepth.current.reset());
+    const events = ["blur", "dragend", "drop"] as const;
+    for (const name of events) window.addEventListener(name, reset);
+    return () => {
+      for (const name of events) window.removeEventListener(name, reset);
+    };
+  }, [dropping]);
 
   /** Attaches images and text files; `.wav` memos are transcribed in RAM into the draft instead. */
   function addFiles(list: readonly File[]) {
@@ -290,7 +305,11 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     return () => shown.current.abort();
   }, []);
 
-  function leave(): AbortSignal {
+  /**
+   * Drops what belongs to the chat on screen. The files waiting in the composer go too (their
+   * thumbnails revoked) unless `keepFiles`: Stop stays in the same chat.
+   */
+  function leave({ keepFiles = false }: { keepFiles?: boolean } = {}): AbortSignal {
     shown.current.abort();
     shown.current = new AbortController();
     stream.reset();
@@ -299,6 +318,10 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     setApprovals([]);
     setFailover(undefined);
     setEditing(undefined);
+    if (!keepFiles) {
+      tray.clear();
+      setFileNote(undefined);
+    }
     return shown.current.signal;
   }
 
@@ -306,8 +329,6 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     leave();
     setThread(undefined);
     setMessages([]);
-    tray.clear();
-    setFileNote(undefined);
   }
 
   // "New clean chat" from the command palette. A ref, so the listener always calls the latest.
@@ -535,11 +556,15 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
    * Retry locally / on cloud (Issue #46): sends the prompt before `reply` again as a new turn, with
    * the route forced for this turn only. The composer's own choices (route, topic, thinking) are
    * left alone, and the daemon's privacy router still has the final say on where it goes.
+   *
+   * Never for a prompt that had files (Issue #45): they are not stored, so a retry would send only
+   * the text and the badge lines, not what the model was asked to look at.
    */
   function retry(reply: Message, origin: TurnOrigin) {
     if (!thread) return;
     const prompt = promptBefore(messages, messages.findIndex((m) => m.id === reply.id));
     if (!prompt || !canStartTurn(Boolean(turn), prompt.content)) return;
+    if (!isRetryablePrompt(prompt)) return;
     if (
       origin === "retry_cloud" &&
       !canRetryOnCloud({
@@ -569,12 +594,13 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   /**
    * Edit & resend: loads an earlier message into the composer to change and send as a new message.
    * Stored history is never rewritten (it is authenticated on this machine); Cancel restores the
-   * draft that was there before.
+   * draft that was there before. Only what the user typed comes back: the `[Attached: …]` badge
+   * lines of its files are not text to resend.
    */
   function editAndResend(message: Message) {
     if (turn) return;
     setEditing((current) => current ?? { previousDraft: draft });
-    setDraft(message.content);
+    setDraft(editableText(message));
     requestAnimationFrame(() => {
       const input = composerInput.current;
       if (!input) return;
@@ -734,7 +760,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   }
 
   async function stop(id: string) {
-    const signal = leave();
+    const signal = leave({ keepFiles: true });
     // Gives the daemon a moment to notice and to store what was written so far.
     await new Promise((resolve) => setTimeout(resolve, 300));
     await refresh(id, signal);
@@ -1028,7 +1054,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                 activity={activity}
                 cloudModels={cloudModels}
                 busy={busy}
-                canRetry={Boolean(prompt)}
+                canRetry={isRetryablePrompt(prompt)}
                 canRetryCloud={canRetryOnCloud({
                   cloudModel,
                   prompt,
@@ -1364,7 +1390,7 @@ export const HistoryMessage = memo(function HistoryMessage({
     <Bubble
       mine={mine}
       note={message.model_used}
-      copyText={mine && !onAction ? undefined : message.content}
+      copyText={mine ? (onAction ? editableText(message) : undefined) : message.content}
       // Read aloud is for the main Chat view; the desktop Quick Chat speaks replies natively.
       speakKey={mine || compact ? undefined : message.id}
       actions={actions}

@@ -99,8 +99,12 @@ fn validate_inner(
     if inputs.len() > MAX_ATTACHMENTS_PER_TURN {
         return Err(AttachmentRejection::TooMany);
     }
+    // A coarse bound before decoding. Each file is padded to a multiple of 4 on its own, so files
+    // that add up to exactly the decoded total can encode to up to 4 bytes more per extra file.
+    // The exact decoded total is checked below.
     let encoded: usize = inputs.iter().map(|i| i.data_base64.len()).sum();
-    if encoded > base64_len(MAX_TOTAL_ATTACHMENT_BYTES) {
+    let slack = 4 * inputs.len().saturating_sub(1);
+    if encoded > base64_len(MAX_TOTAL_ATTACHMENT_BYTES) + slack {
         return Err(AttachmentRejection::TotalTooLarge);
     }
     let mut files = TurnAttachments::default();
@@ -282,6 +286,26 @@ mod tests {
         image.resize(MAX_IMAGE_ATTACHMENT_BYTES, 0);
         let mut three: Vec<_> = (0..3).map(|n| input(&format!("{n}.png"), "image/png", &image)).collect();
         assert_eq!(rejected(&mut three), AttachmentRejection::TotalTooLarge);
+
+        // Two images of exactly 4 MiB are exactly 8 MiB: allowed, although each is padded on its
+        // own and the two encode to more than `base64_len(8 MiB)`.
+        let mut two: Vec<_> = (0..2).map(|n| input(&format!("{n}.png"), "image/png", &image)).collect();
+        let encoded: usize = two.iter().map(|i| i.data_base64.len()).sum();
+        assert!(encoded > base64_len(MAX_TOTAL_ATTACHMENT_BYTES), "{encoded}");
+        let files = validate_attachments(&mut two).expect("valid").expect("some");
+        assert_eq!(files.as_local_ref().images.len(), 2);
+        assert_eq!(
+            files.as_local_ref().summaries.iter().map(|s| s.size_bytes).sum::<usize>(),
+            MAX_TOTAL_ATTACHMENT_BYTES
+        );
+
+        // One byte more decoded is refused, by the exact check after decoding.
+        let mut over = [
+            input("a.png", "image/png", &image),
+            input("b.png", "image/png", &image),
+            input("c.txt", "text/plain", b"a"),
+        ];
+        assert_eq!(rejected(&mut over), AttachmentRejection::TotalTooLarge);
 
         let mut four: Vec<_> = (0..4).map(|n| input(&format!("{n}.md"), "text/markdown", b"# hi")).collect();
         let files = validate_attachments(&mut four).expect("valid").expect("some");

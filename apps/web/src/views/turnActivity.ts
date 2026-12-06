@@ -10,6 +10,7 @@ import type {
   RouteTarget,
   TurnStart,
 } from "../api.ts";
+import { splitAttachmentBadges } from "../attachments.ts";
 import type { ApprovalPrompt } from "../components/inlineApprovalModel.ts";
 import { domainLabel } from "../labels.ts";
 
@@ -234,7 +235,7 @@ export interface CloudRetryInput {
  * A UI hint only: the daemon's privacy router still decides, and asks before anything consented.
  */
 export function canRetryOnCloud({ cloudModel, prompt, reply, activity, policy }: CloudRetryInput): boolean {
-  if (!cloudModel || !prompt) return false;
+  if (!cloudModel || !isRetryablePrompt(prompt)) return false;
   if (activity?.pinnedLocal) return false;
   for (const message of [prompt, reply]) {
     // `pinned_local` is always sent by daemons that have it; its absence means "cannot tell".
@@ -255,9 +256,30 @@ export function canRetryOnCloud({ cloudModel, prompt, reply, activity, policy }:
   return true;
 }
 
-/** Whether "Retry locally" may be offered: there is a prompt to resend and nothing streaming. */
+/**
+ * What the user typed in a stored message, without the daemon's `[Attached: …]` badge lines
+ * (Issue #45). For Edit & resend and Copy: a badge names a file that is not stored, so it is not
+ * text to send again, and would come back as a fake file chip if it were.
+ */
+export function editableText(message: Message): string {
+  return splitAttachmentBadges(message.content).text;
+}
+
+/**
+ * Whether a stored prompt can be sent again as it was. Not when it had files (Issue #45): only
+ * their badges are stored, so a retry would send the text without what the model was asked to
+ * look at.
+ */
+export function isRetryablePrompt(prompt: Message | undefined): prompt is Message {
+  return Boolean(prompt) && splitAttachmentBadges(prompt?.content ?? "").badges.length === 0;
+}
+
+/**
+ * Whether "Retry locally" may be offered: there is a prompt to resend (one without files) and
+ * nothing streaming.
+ */
 export function canRetryLocally(prompt: Message | undefined, busy: boolean): boolean {
-  return Boolean(prompt) && !busy;
+  return isRetryablePrompt(prompt) && !busy;
 }
 
 /** How a turn was started from a message action, for the subtle note on its live bubble. */

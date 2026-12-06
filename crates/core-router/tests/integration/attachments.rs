@@ -350,6 +350,11 @@ async fn a_text_only_local_model_says_it_cannot_read_images() {
         "{err:?}"
     );
     assert!(err.to_string().contains("cannot read images"));
+    // One space between the examples: the message is shown to the user as is.
+    assert!(
+        err.to_string().contains("(for example llava, gemma3, qwen2.5vl or llama3.2-vision)"),
+        "{err}"
+    );
     assert_eq!(rig.cloud.hits(), 0);
     // The request that was refused did carry the image, only to the loopback server.
     assert_eq!(

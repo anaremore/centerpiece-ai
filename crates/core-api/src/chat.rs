@@ -162,6 +162,19 @@ pub async fn chat(
     actor: Actor,
     ApiJson(mut body): ApiJson<ChatRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // The route's body limit makes room for attached files (`MAX_CHAT_BODY_BYTES`, ~11 MiB); the
+    // typed text keeps the usual request cap, so a turn without files cannot carry megabytes of
+    // text to a model or hold a large relay slot. (The files' base64 is `Zeroizing`: wiped on drop.)
+    if body.message.len() > crate::MAX_BODY_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "message_too_large",
+            format!(
+                "message is too long: at most {} KiB of text per turn; attach longer text as a file",
+                crate::MAX_BODY_BYTES / 1024
+            ),
+        ));
+    }
     // Issue #45: validated (and the request's copy wiped) before anything else is looked at.
     let attachments = validate_attachments(&mut body.attachments).map_err(rejection_error)?;
     if attachments.is_some() {

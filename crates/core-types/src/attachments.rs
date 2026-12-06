@@ -202,7 +202,9 @@ pub fn sanitize_attachment_name(raw: &str) -> String {
     let cleaned: String = base
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '[' | ']' | '<' | '>' | '"' | '`' | '\u{FF1C}' | '\u{FF1E}')
+            if c.is_control()
+                || is_invisible_format(c)
+                || matches!(c, '[' | ']' | '<' | '>' | '"' | '`' | '\u{FF1C}' | '\u{FF1E}')
             {
                 '_'
             } else {
@@ -217,6 +219,16 @@ pub fn sanitize_attachment_name(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// The invisible format and separator characters that can reorder or split what a name shows:
+/// zero-width and directional marks, line/paragraph separators, bidi embeddings and overrides,
+/// word joiner and bidi isolates, and the BOM.
+const fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+    )
 }
 
 /// `999 B`, `42 KiB`, `3.4 MiB`.
@@ -340,6 +352,19 @@ mod tests {
             "context_data_.png"
         );
         assert_eq!(sanitize_attachment_name("  ...  "), "attachment");
+        // Bidi overrides/isolates, zero-width and line separators cannot reorder or split a badge.
+        assert_eq!(sanitize_attachment_name("invoice\u{202e}gpj.exe"), "invoice_gpj.exe");
+        assert_eq!(
+            sanitize_attachment_name("a\u{2028}[Attached: x.png"),
+            "a__Attached: x.png"
+        );
+        assert_eq!(sanitize_attachment_name("pho\u{200b}to.png"), "pho_to.png");
+        assert_eq!(sanitize_attachment_name("\u{2066}evil\u{2069}.txt"), "_evil_.txt");
+        assert_eq!(sanitize_attachment_name("x\u{feff}\u{2029}\u{2060}y"), "x___y");
+        let every = "\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202b}\
+                     \u{202c}\u{202d}\u{202e}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}";
+        let shown = sanitize_attachment_name(&format!("a{every}b"));
+        assert_eq!(shown, format!("a{}b", "_".repeat(every.chars().count())));
         assert_eq!(
             sanitize_attachment_name(&"x".repeat(500)).chars().count(),
             MAX_ATTACHMENT_NAME_CHARS

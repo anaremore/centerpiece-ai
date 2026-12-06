@@ -343,11 +343,30 @@ describe("Chat wiring", () => {
     assert.match(chat, /const pasted = pastedFiles\(event\.clipboardData\);\s+if \(pasted\.length === 0\) return;\s+event\.preventDefault\(\);/);
   });
 
-  it("revokes thumbnails on remove, send and unmount", () => {
+  it("revokes thumbnails on remove, send, chat switch and unmount", () => {
     assert.match(chat, /revokeUrl: \(url\) => URL\.revokeObjectURL\(url\)/);
-    assert.match(chat, /useEffect\(\(\) => \(\) => tray\.dispose\(\), \[tray\]\)/);
+    // `clear`, not `dispose`: `useSyncExternalStore` owns the listeners (StrictMode remounts).
+    assert.match(chat, /useEffect\(\(\) => \(\) => void tray\.clear\(\), \[tray\]\)/);
+    assert.doesNotMatch(chat, /tray\.dispose\(\)/);
     assert.match(chat, /for \(const file of sent\) tray\.remove\(file\.id\)/);
     assert.match(chat, /onRemoveFile=\{\(id\) => tray\.remove\(id\)\}/);
+    // Leaving a chat (another chat, "Open in Chat", a new chat) drops its pending files; Stop keeps them.
+    // Checkouts with autocrlf have CRLF line endings.
+    const lf = chat.replace(/\r\n/g, "\n");
+    const at = lf.indexOf("function leave(");
+    const end = lf.indexOf("\n  }\n", at);
+    assert.ok(at >= 0 && end > at, "leave() exists");
+    const leave = lf.slice(at, end);
+    assert.match(leave, /if \(!keepFiles\) \{\s+tray\.clear\(\);\s+setFileNote\(undefined\);/);
+    assert.match(chat, /async function stop\(id: string\) \{\s+const signal = leave\(\{ keepFiles: true \}\);/);
+    assert.equal((chat.match(/= leave\(\);|\bleave\(\);/g) ?? []).length, 3);
+  });
+
+  it("takes the drop overlay down when a drag ends anywhere", () => {
+    assert.match(chat, /const events = \["blur", "dragend", "drop"\] as const;/);
+    assert.match(chat, /window\.addEventListener\(name, reset\)/);
+    assert.match(chat, /window\.removeEventListener\(name, reset\)/);
+    assert.match(chat, /const reset = \(\) => setDropping\(dragDepth\.current\.reset\(\)\);/);
   });
 
   it("sends the files with the message and never renders stored content as HTML", () => {

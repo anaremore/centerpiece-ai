@@ -10,7 +10,9 @@ import {
   canRetryLocally,
   canRetryOnCloud,
   canStartTurn,
+  editableText,
   hasActivity,
+  isRetryablePrompt,
   promptBefore,
   retryTarget,
   type TurnActivity,
@@ -265,6 +267,41 @@ describe("action guards", () => {
     assert.equal(canRetryLocally(undefined, false), false);
   });
 
+  it("never offers a retry for a prompt that had files (Issue #45)", () => {
+    // Only the badges of the files are stored: a retry would send the text without them.
+    const withFile = msg("user", {
+      content: "What is in this?\n[Attached: photo.png (image/png, 1.2 MiB)]",
+    });
+    const filesOnly = msg("user", {
+      content:
+        "Please look at the attached file(s).\n[Attached: a.txt (text/plain, 12 B)]\n[Attached: b.png (image/png, 3.0 KiB)]",
+    });
+    // Cloud-eligible in every other way, so only the files can make it refuse.
+    const cloud = { cloudModel: "claude", reply: msg("assistant"), policy: policy() };
+    for (const prompt of [withFile, filesOnly]) {
+      assert.equal(isRetryablePrompt(prompt), false);
+      assert.equal(canRetryLocally(prompt, false), false);
+      assert.equal(canRetryOnCloud({ ...cloud, prompt }), false);
+    }
+    // Text that only looks like a badge mid-message is typed text, and retries as usual.
+    const typed = msg("user", { content: "[Attached: x.png (image/png, 1 B)]\nis what the log said" });
+    assert.equal(isRetryablePrompt(typed), true);
+    assert.equal(canRetryLocally(typed, false), true);
+    assert.equal(canRetryOnCloud({ ...cloud, prompt: typed }), true);
+    assert.equal(isRetryablePrompt(undefined), false);
+  });
+
+  it("loads only the typed text for Edit & resend, never the badge lines (Issue #45)", () => {
+    const withFile = msg("user", {
+      content:
+        "Summarize these notes\n[Attached: notes.md (text/markdown, 2.0 KiB)]\n[Attached: shot.png (image/png, 40.0 KiB)]",
+    });
+    assert.equal(editableText(withFile), "Summarize these notes");
+    assert.doesNotMatch(editableText(withFile), /Attached|notes\.md|shot\.png/);
+    const plain = msg("user", { content: "Just text\nover two lines" });
+    assert.equal(editableText(plain), "Just text\nover two lines");
+  });
+
   it("forces the route of the retried turn only", () => {
     assert.deepEqual(retryTarget, { retry_local: "force_local", retry_cloud: "force_cloud" });
   });
@@ -298,6 +335,12 @@ describe("Chat wiring", () => {
     assert.doesNotMatch(retry, /setTarget|setOverride|setEffort|setDraft/);
     // Canceling a consent prompt on a retried turn must pass `turn.origin` so it doesn't clobber the user's draft.
     assert.match(chat, /onCancel=\{\(\) => takeBack\(turn\.request, turn\.origin, turn\.files\)\}/);
+  });
+
+  it("keeps the files of a message out of Retry and Edit & resend (Issue #45)", () => {
+    assert.match(body("retry"), /if \(!isRetryablePrompt\(prompt\)\) return;/);
+    assert.match(body("editAndResend"), /setDraft\(editableText\(message\)\);/);
+    assert.match(chat, /canRetry=\{isRetryablePrompt\(prompt\)\}/);
   });
 
   it("re-checks cloud eligibility when Retry on cloud fires, and shows it only when allowed", () => {

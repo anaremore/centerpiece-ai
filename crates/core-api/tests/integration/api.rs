@@ -3382,6 +3382,47 @@ async fn bad_attachments_are_refused_before_the_turn() {
     assert!(daemon.store.list_messages(thread_id, None).await.expect("messages").is_empty());
 }
 
+/// The chat route's body limit is raised for files (~11 MiB), but the typed text keeps the usual
+/// 256 KiB cap: an oversized message without files is refused with `413` before any model is asked
+/// or anything is stored. Fails without the cap (the 300 KiB message would reach the model).
+#[tokio::test]
+async fn typed_message_keeps_its_cap_on_the_attachment_chat_route() {
+    let daemon = Daemon::start().await;
+    set_policy(&daemon, PrivacyPreset::OpenDefault).await;
+    let thread = daemon.new_thread().await;
+    for (message, attachments) in [
+        ("a".repeat(256 * 1024 + 1), json!([])),
+        ("a".repeat(300 * 1024), json!([])),
+        // With files too: the files have their own budget, the text does not grow into it.
+        ("a".repeat(256 * 1024 + 1), json!([attachment("a.txt", "text/plain", b"hello")])),
+    ] {
+        let request = json!({
+            "thread_id": thread,
+            "message": message,
+            "domains": ["public"],
+            "attachments": attachments,
+        });
+        let response = send(daemon.request(Method::POST, "/api/v1/chat").json(&request)).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let error: Value = response.json().await.expect("error body");
+        assert_eq!(error["error"]["code"], "message_too_large", "{error}");
+    }
+    assert_eq!(daemon.local.hits() + daemon.cloud.hits(), 0);
+    let thread_id = Uuid::parse_str(thread.as_str().expect("id")).expect("uuid");
+    assert!(daemon.store.list_messages(thread_id, None).await.expect("messages").is_empty());
+
+    // Exactly at the cap is still a turn.
+    let events = daemon
+        .chat(&json!({
+            "thread_id": thread,
+            "message": "a".repeat(256 * 1024),
+            "domains": ["public"],
+            "target": "force_local",
+        }))
+        .await;
+    assert_eq!(events[0].0, "start", "{events:?}");
+}
+
 /// A message of files alone gets a short question in place of the empty text.
 #[tokio::test]
 async fn files_alone_make_a_turn() {
