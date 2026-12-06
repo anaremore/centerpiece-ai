@@ -7,13 +7,14 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *Queue clear — Carbon #1–#5 (`#29a`–`#41`) 100% shipped on `main`! Awaiting Owner direction for next wave or live dogfooding.*
+- **Issue #45 (Tier A — Dispatching to Claude 1):** Drag-and-Drop & Clipboard `Ctrl+V` Paste-to-Attach (images, PDFs, text/CSV/Markdown, `.wav` memos) with automatic `Vision` / `LocalOnly` privacy tainting, bounded magic-byte/size validation, removable chips in the composer pill, and local-model multimodal/text extraction.
+- **Issue #46 (Tier B — Dispatching to Claude 1):** T3 Code-style Compact Collapsible Turn Activity Pill (`"Recalled N memories · Tool · Stayed Local"`) + Message Actions (**Edit & resend** on user messages, **Retry Locally / Retry on Cloud** on assistant replies).
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- *Awaiting Owner direction after `#40` & `#41` ship.*
+- *(Next wave queued after `#45` & `#46` land.)*
 
 ---
 
@@ -49,3 +50,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#41** | `v0.6` | A | `4dde9e5` | Encrypted Loopback Semantic Recall (Carbon #5): `MIGRATION_V11` `VaultCipher`-encrypted `memories.embedding_enc` + `embedding_model` with row-bound AAD (`memories:embedding:{id}:{domain}:{trust}:{model}`) + legacy plaintext wipe, `set_memory_embedding_if_unchanged` `updated_at` CAS, strictly loopback local Ollama `/api/embed` `LocalEmbedder`, `search_memories_hybrid` RRF in `chat.rs` + memory writes + resilient 5-min backfill & `ADR-027` (merges alone) |
 | **#42** | `v0.6` | B | `257c801` | Live Relay URL in Settings → Devices: `RwLock` `DeviceService::set_relay_url` (`wss://`/loopback-only), encrypted `VaultSettings.relay_url`, `config.toml`/`--local-relay` pinning (`409`), live `RelayClient` supervisor restart, and lazy `RelaySettings.tsx` (`1.89 KiB` gzip) card — zero manual `config.toml` editing (`391/391` web tests, **`93.94 KiB / 120.00 KiB` gzip**) |
 | **#43** | `v0.6` | B | `d125f59` | Mobile Polish & Cloud Image Routing: Capacitor 8 `SystemBars` CSS safe-area insets (`--safe-top/bottom/left/right`) across shell/Pair/LockScreen/BottomSheet, in-app native QR scanner button in `Pair.tsx` (registered before `<App />`), and clearing stray tools after pre-hydrating `WebImages` so `Auto` routes public image turns to text-only Cloud CLIs (`407/407` web, `108/108` mobile, **`94.09 KiB / 120.00 KiB` gzip**) |
+| **#44** | `v0.6` | B | `389a5d0` | Live Tap-to-Speak Mobile & Web STT + E2EE Reply TTS: RAM-only 16 kHz mono WAV `micRecorder.ts` (`<= 55s`, zeroed buffers on stop/cancel/unmount/tab-hide, synchronous double-tap guard), live `LiveMicButton` in `Chat.tsx` over local & E2EE `/audio/transcribe`, remote `POST /api/v1/audio/tts` on `user_routes()` with `RIFF....WAVE` validation & `<ReadAloudButton />` (`436/436` web, **`94.38 KiB / 120.00 KiB` gzip**, `core-api` 14+6 audio/TTS tests) |

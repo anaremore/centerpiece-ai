@@ -269,6 +269,21 @@ export async function fetchMediaBlobOver(
 /** Same limit as the daemon's `MAX_TTS_RESPONSE_BYTES`: a spoken reply is never larger. */
 export const MAX_TTS_RESPONSE_BYTES = 24 * 1024 * 1024;
 
+/** Minimum WAV header check (`RIFF....WAVE`, >= 44 bytes) so non-WAV error pages fail cleanly. */
+function isWavBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 44 &&
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46 && // F
+    bytes[8] === 0x57 && // W
+    bytes[9] === 0x41 && // A
+    bytes[10] === 0x56 && // V
+    bytes[11] === 0x45 // E
+  );
+}
+
 /**
  * `POST /audio/tts` over any transport whose responses have a `body` (loopback `fetch` or the
  * E2EE relay): the spoken `text` as an `audio/wav` Blob. Nothing is stored on the daemon.
@@ -286,7 +301,7 @@ export async function speakReplyOver(
   if (!body) throw new ApiError("tts_unavailable", "No audio came back.");
   const bytes = await readCapped(body, MAX_TTS_RESPONSE_BYTES);
   signal?.throwIfAborted();
-  if (!bytes || bytes.byteLength === 0) {
+  if (!bytes || !isWavBytes(bytes)) {
     throw new ApiError("tts_failed", "The spoken reply could not be read.");
   }
   return new Blob([bytes], { type: "audio/wav" });

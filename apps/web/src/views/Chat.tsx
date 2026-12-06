@@ -777,6 +777,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
           waiting={Boolean(turn)}
           trailing={
             <LiveMicButton
+              active={active}
               onTranscript={(text) => setDraft((current) => appendTranscript(current, text))}
               onError={(message) => setMemo({ kind: "failed", name: "recording", message })}
             />
@@ -1777,9 +1778,11 @@ type MicPhase =
  * stored; the mic is released and the samples zeroed on stop, cancel, error and unmount.
  */
 function LiveMicButton({
+  active,
   onTranscript,
   onError,
 }: {
+  active: boolean;
   onTranscript: (text: string) => void;
   onError: (message: string) => void;
 }) {
@@ -1788,19 +1791,37 @@ function LiveMicButton({
   const recording = useRef<MicRecording | undefined>(undefined);
   const upload = useRef<AbortController | undefined>(undefined);
   const mounted = useRef(true);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  // Synchronous guard + generation token so rapid double-taps or tab switches can never leak a
+  // MediaStream/AudioContext or un-wiped RAM buffers before React commits the next render.
+  const busyRef = useRef(false);
+  const gen = useRef(0);
   const callbacks = useRef({ onTranscript, onError });
   callbacks.current = { onTranscript, onError };
+
+  function resetLive() {
+    gen.current += 1;
+    busyRef.current = false;
+    recording.current?.cancel();
+    recording.current = undefined;
+    upload.current?.abort();
+    upload.current = undefined;
+  }
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      recording.current?.cancel();
-      recording.current = undefined;
-      upload.current?.abort();
-      upload.current = undefined;
+      resetLive();
     };
   }, []);
+
+  useEffect(() => {
+    if (active) return;
+    resetLive();
+    setPhase({ kind: "idle" });
+  }, [active]);
 
   const startedAt = phase.kind === "recording" ? phase.startedAt : undefined;
   useEffect(() => {
@@ -1813,6 +1834,7 @@ function LiveMicButton({
   async function finish() {
     const current = recording.current;
     if (!current) return;
+    const myGen = gen.current;
     recording.current = undefined;
     const wav = current.stop();
     const controller = new AbortController();
@@ -1820,30 +1842,40 @@ function LiveMicButton({
     setPhase({ kind: "transcribing" });
     try {
       const result = await api.transcribeEphemeral(wav, controller.signal);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || gen.current !== myGen) return;
       if (result.text.trim()) callbacks.current.onTranscript(result.text);
       else callbacks.current.onError("No speech was heard. Try again a little closer to the mic.");
     } catch (cause) {
-      if (!controller.signal.aborted) callbacks.current.onError(micRecorderErrorText(cause));
+      if (!controller.signal.aborted && gen.current === myGen) {
+        callbacks.current.onError(micRecorderErrorText(cause));
+      }
     } finally {
       wav.fill(0);
       if (upload.current === controller) upload.current = undefined;
-      if (mounted.current) setPhase({ kind: "idle" });
+      if (gen.current === myGen) {
+        busyRef.current = false;
+        if (mounted.current) setPhase({ kind: "idle" });
+      }
     }
   }
 
   async function start() {
+    if (busyRef.current || !activeRef.current) return;
+    busyRef.current = true;
+    const myGen = ++gen.current;
     replyPlayer.stop();
     setPhase({ kind: "starting" });
     try {
       const started = await startMicRecording(browserMicDeps(), { onLimit: () => void finish() });
-      if (!mounted.current) {
+      if (!mounted.current || !activeRef.current || gen.current !== myGen) {
         started.cancel();
         return;
       }
       recording.current = started;
       setPhase({ kind: "recording", startedAt: Date.now() });
     } catch (cause) {
+      if (gen.current !== myGen) return;
+      busyRef.current = false;
       if (!mounted.current) return;
       setPhase({ kind: "idle" });
       callbacks.current.onError(micRecorderErrorText(cause));
@@ -1851,8 +1883,7 @@ function LiveMicButton({
   }
 
   function cancel() {
-    recording.current?.cancel();
-    recording.current = undefined;
+    resetLive();
     setPhase({ kind: "idle" });
   }
 

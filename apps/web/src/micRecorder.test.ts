@@ -365,9 +365,12 @@ describe("tap-to-speak and read aloud wiring in Chat.tsx (Issue #44)", () => {
     assert.match(chat, /finally \{\s*wav\.fill\(0\);/u);
   });
 
-  it("releases the mic on unmount and stops a reply when recording starts", () => {
-    assert.match(chat, /return \(\) => \{\s*mounted\.current = false;\s*recording\.current\?\.cancel\(\);/u);
-    assert.match(chat, /async function start\(\) \{\s*replyPlayer\.stop\(\);/u);
+  it("releases the mic on unmount and tab hide, guards double-tap, and stops a reply when recording starts", () => {
+    assert.match(chat, /function resetLive\(\) \{[\s\S]*?recording\.current\?\.cancel\(\);/u);
+    assert.match(chat, /return \(\) => \{\s*mounted\.current = false;\s*resetLive\(\);/u);
+    assert.match(chat, /useEffect\(\(\) => \{\s*if \(active\) return;\s*resetLive\(\);/u);
+    assert.match(chat, /async function start\(\) \{\s*if \(busyRef\.current \|\| !activeRef\.current\) return;[\s\S]*?replyPlayer\.stop\(\);/u);
+    assert.match(chat, /if \(!mounted\.current \|\| !activeRef\.current \|\| gen\.current !== myGen\) \{\s*started\.cancel\(\);/u);
     assert.match(chat, /useEffect\(\(\) => \(\) => replyPlayer\.stop\(\), \[\]\);/u);
   });
 

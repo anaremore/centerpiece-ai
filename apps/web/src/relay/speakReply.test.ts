@@ -97,14 +97,27 @@ describe("speakReplyOver (Issue #44)", () => {
     assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), clip);
   });
 
-  it("refuses an empty answer or one larger than the daemon ever sends", async () => {
+  it("refuses an empty answer, non-WAV bytes, or one larger than the daemon ever sends", async () => {
     const answer = (body: BodyInit | null): Pick<ApiTransport, "request"> => ({
       request: async () => new Response(body) as unknown as TransportResponse,
     });
-    await assert.rejects(speakReplyOver(answer(new Uint8Array()), "Hi."), /could not be read/u);
+    const checkFailed = (error: unknown) => {
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.code, "tts_failed");
+      return true;
+    };
+    await assert.rejects(speakReplyOver(answer(new Uint8Array()), "Hi."), checkFailed);
+    await assert.rejects(
+      speakReplyOver(answer(new TextEncoder().encode("<html>502 Bad Gateway</html>")), "Hi."),
+      checkFailed,
+    );
+    await assert.rejects(
+      speakReplyOver(answer(new TextEncoder().encode("RIFF1234WAVE")), "Hi."),
+      checkFailed,
+    );
     await assert.rejects(
       speakReplyOver(answer(new Uint8Array(MAX_TTS_RESPONSE_BYTES + 1)), "Hi."),
-      /could not be read/u,
+      checkFailed,
     );
   });
 
