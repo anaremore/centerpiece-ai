@@ -9,6 +9,8 @@ import {
 import {
   ApiError,
   type AudioSource,
+  readSse,
+  responseError,
   streamSseChat,
   uploadVoiceMemoOver,
   type VoiceMemoOptions,
@@ -561,6 +563,8 @@ export interface SetupSettings {
   privacy_preset?: PrivacyPreset;
   audio_stt_base_url?: string;
   audio_tts_base_url?: string;
+  /** The managed local voice (Issue #35a). Left out: on whenever installed; `false` stops it. */
+  voice_managed_enabled?: boolean;
 }
 
 export interface ManagedByConfig {
@@ -743,7 +747,69 @@ export interface Discovery {
     installed_pick: string | null;
     installed_on: string | null;
   };
+  /** The speech servers in use and where each came from (Issue #16b). Absent on older daemons. */
+  voice?: VoiceStatus;
+  /** The managed local voice (Issue #35a). Absent on older daemons. */
+  managed_voice?: ManagedVoiceStatus;
 }
+
+/** Where a speech endpoint in use came from (ADR-014). */
+export type VoiceSource = "config" | "settings" | "auto_detected" | "managed" | "none";
+
+/** `discovery.voice`: the speech servers in use. */
+export interface VoiceStatus {
+  stt_available: boolean;
+  stt_endpoint: string | null;
+  stt_source: VoiceSource;
+  stt_server?: string | null;
+  tts_available: boolean;
+  tts_endpoint: string | null;
+  tts_source: VoiceSource;
+  tts_server?: string | null;
+}
+
+/** Which parts of the managed voice an install asks for. */
+export type VoiceComponents = "both" | "stt" | "tts";
+
+/** Which parts of the managed voice are installed. */
+export interface InstalledVoice {
+  runtime: boolean;
+  stt: boolean;
+  tts: boolean;
+}
+
+/** The one managed voice install: the SSE `progress` payload and `GET /setup/voice/status`'s `install`. */
+export interface VoiceInstallProgress {
+  state: "idle" | "running" | "done" | "failed" | "cancelled";
+  components: VoiceComponents | null;
+  /** The file being downloaded (`stt/encoder-model.int8.onnx`). */
+  file: string | null;
+  completed_bytes: number;
+  total_bytes: number;
+  error: string | null;
+}
+
+/** `GET /setup/voice/status` (Issue #35a). */
+export interface ManagedVoiceStatus {
+  /** There are pins for this platform and a voice directory. */
+  available: boolean;
+  installed: InstalledVoice;
+  /** The sidecar can serve something (the runtime and at least one model). */
+  managed_installed: boolean;
+  managed_enabled: boolean;
+  managed_running: boolean;
+  /** `[daemon.audio]` in `config.toml` wins; the managed voice is never started. */
+  managed_by_config: boolean;
+  /** Bytes still to download, per choice. */
+  installable_bytes: Record<VoiceComponents, number>;
+  install: VoiceInstallProgress;
+}
+
+/** One event of `POST /setup/voice/install`. */
+export type VoiceInstallEvent =
+  | { type: "progress"; data: VoiceInstallProgress }
+  | { type: "ready"; data: { installed: InstalledVoice } }
+  | { type: "error"; data: { code: string; message: string } };
 
 export interface PullStatus {
   model: string;
@@ -1194,6 +1260,68 @@ async function json<T>(method: string, path: string, body?: unknown): Promise<T>
   return (await send(method, path, body)).json();
 }
 
+/**
+ * A transport that carries binary and streamed bodies: the active one, or same-origin `fetch`
+ * inside the desktop app, whose native transport has neither (as for voice memos).
+ */
+function bodyTransport(): ApiTransport {
+  return activeTransport.uploadAudio ? activeTransport : fetchTransport;
+}
+
+/**
+ * `POST /setup/voice/install`: streams `progress`, then `ready` or `error`, to `onEvent`, and
+ * resolves when the stream ends. Aborting `signal` only stops listening: the install goes on
+ * (`GET /setup/voice/status` reports it; `cancelVoiceInstall` stops it).
+ */
+async function startVoiceInstall(
+  components: VoiceComponents,
+  onEvent: (event: VoiceInstallEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await bodyTransport().request(
+    "POST",
+    "/setup/voice/install",
+    { components },
+    signal,
+  );
+  if (!response.ok) throw await responseError(response);
+  if (!response.body) return;
+  for await (const event of readSse(response.body)) {
+    if (event.type === "error" && !event.data) {
+      onEvent({ type: "error", data: { code: "install_failed", message: "The install failed." } });
+    } else if (event.type === "progress" || event.type === "ready" || event.type === "error") {
+      onEvent(event as VoiceInstallEvent);
+    }
+  }
+}
+
+/** `POST /audio/tts`: the spoken `text` as `audio/wav` bytes. Nothing is stored. */
+async function testVoiceTts(text: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+  const response = await bodyTransport().request("POST", "/audio/tts", { text }, signal);
+  if (!response.ok) throw await responseError(response);
+  if (!response.body) throw new ApiError("tts_unavailable", "No audio came back.");
+  return new Response(response.body).arrayBuffer();
+}
+
+/** `POST /audio/transcribe`: a WAV transcribed in RAM, never written to `raw_captures`. */
+async function transcribeEphemeral(
+  wav: Blob | Uint8Array<ArrayBuffer>,
+  signal?: AbortSignal,
+): Promise<EphemeralTranscript> {
+  const transport = bodyTransport();
+  if (!transport.uploadAudio) throw new ApiError("unsupported", "Audio upload is unavailable.");
+  const audio = wav instanceof Blob ? wav : new Blob([wav], { type: "audio/wav" });
+  const response = await transport.uploadAudio(
+    "/audio/transcribe",
+    audio,
+    "audio/wav",
+    undefined,
+    signal,
+  );
+  if (!response.ok) throw await responseError(response);
+  return response.json<EphemeralTranscript>();
+}
+
 function query(params: Record<string, string | number | undefined>): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -1286,6 +1414,13 @@ export const api = {
   pullModel: (model: string) =>
     json<{ pull: PullStatus | null }>("POST", "/setup/ollama/pull", { model }),
   pullStatus: () => json<{ pull: PullStatus | null }>("GET", "/setup/ollama/pull"),
+  /** The managed local voice (Issue #35a): installed, enabled, running, and its download size. */
+  voiceInstallStatus: () => json<ManagedVoiceStatus>("GET", "/setup/voice/status"),
+  startVoiceInstall,
+  /** Stops the running voice install; staged files are removed. */
+  cancelVoiceInstall: () => json<{ cancelled: boolean }>("DELETE", "/setup/voice/install"),
+  testVoiceTts,
+  transcribeEphemeral,
   profile: () => json<Profile>("GET", "/profile"),
   decideProposal: (id: string, decision: "approve" | "dismiss") =>
     json<{ revision: ProfileUpdate | null }>("POST", `/profile/proposals/${id}/decide`, {

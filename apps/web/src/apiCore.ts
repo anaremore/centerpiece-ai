@@ -35,29 +35,43 @@ export async function* streamSseChat(
 ): AsyncGenerator<ChatEvent> {
   const response = await transport.request("POST", "/chat", request, signal);
   if (!response.ok) throw await responseError(response);
-  const body = response.body;
-  if (!body) return;
-  let buffer = "";
-  for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
-    buffer += chunk;
-    const blocks = buffer.split("\n\n");
-    buffer = blocks.pop() ?? "";
-    for (const block of blocks) {
-      const event = parseEvent(block);
-      if (event) yield event;
-    }
+  if (!response.body) return;
+  for await (const event of readSse(response.body)) {
+    if (event.data !== null) yield event as ChatEvent;
   }
 }
 
-function parseEvent(block: string): ChatEvent | null {
+/** One server-sent event: its `event:` name and its `data:` lines parsed as JSON (`null` if none). */
+export interface SseEvent {
+  type: string;
+  data: unknown;
+}
+
+/** Parses one blank-line-separated SSE block. Keep-alive comments (no `event:`) give `null`. */
+export function parseSseBlock(block: string): SseEvent | null {
   let type = "";
   let data = "";
   for (const line of block.split("\n")) {
     if (line.startsWith("event: ")) type = line.slice(7);
     if (line.startsWith("data: ")) data += line.slice(6);
   }
-  // Keep-alive comments have neither.
-  return type && data ? ({ type, data: JSON.parse(data) } as ChatEvent) : null;
+  return type ? { type, data: data ? JSON.parse(data) : null } : null;
+}
+
+/** The events of a `text/event-stream` body, in order. */
+export async function* readSse(
+  body: ReadableStream<Uint8Array<ArrayBuffer>>,
+): AsyncGenerator<SseEvent> {
+  let buffer = "";
+  for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
+    for (const block of blocks) {
+      const event = parseSseBlock(block);
+      if (event) yield event;
+    }
+  }
 }
 
 /** Same limit as the daemon's `MAX_AUDIO_MEMO_BYTES`. */

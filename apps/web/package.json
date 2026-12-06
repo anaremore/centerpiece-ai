@@ -8,7 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "build:wasm": "node scripts/build-wasm.mjs",
-    "test": "node --test --test-timeout=10000 src/*.test.ts src/components/*.test.ts src/relay/*.test.ts",
+    "test": "node --test --test-timeout=10000 src/*.test.ts src/components/*.test.ts src/relay/*.test.ts src/views/*.test.ts",
     "test:e2e": "node --test --test-concurrency=1 --test-timeout=180000 scripts/e2ee-e2e.mjs"
   },
   "dependencies": {
