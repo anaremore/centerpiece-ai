@@ -721,6 +721,7 @@ function VoiceCard(props: {
 
   const setEnabled = (on: boolean) =>
     void toggle.run(async () => {
+      setInstallError(undefined);
       await api.saveSettings({ voice_managed_enabled: on });
       await refresh();
       onChanged.current();
@@ -918,6 +919,7 @@ function VoiceChecks() {
   const [micError, setMicError] = useState<string>();
   const [listening, setListening] = useState(false);
   const playing = useRef<{ audio: HTMLAudioElement; url: string } | undefined>(undefined);
+  const speakAbort = useRef<AbortController | undefined>(undefined);
   const capture = useRef<AbortController | undefined>(undefined);
 
   const release = () => {
@@ -931,6 +933,7 @@ function VoiceChecks() {
   };
   useEffect(
     () => () => {
+      speakAbort.current?.abort();
       release();
       capture.current?.abort();
     },
@@ -939,18 +942,28 @@ function VoiceChecks() {
 
   const testSpeaker = () =>
     void speaker.run(async () => {
+      speakAbort.current?.abort();
       release();
-      const wav = await api.testVoiceTts(SPEAKER_TEST_TEXT);
-      const url = URL.createObjectURL(new Blob([wav], { type: "audio/wav" }));
-      const audio = new Audio(url);
-      playing.current = { audio, url };
-      audio.onended = release;
-      audio.onerror = release;
+      const controller = new AbortController();
+      speakAbort.current = controller;
       try {
-        await audio.play();
+        const wav = await api.testVoiceTts(SPEAKER_TEST_TEXT, controller.signal);
+        if (controller.signal.aborted) return;
+        const url = URL.createObjectURL(new Blob([wav], { type: "audio/wav" }));
+        const audio = new Audio(url);
+        playing.current = { audio, url };
+        audio.onended = release;
+        audio.onerror = release;
+        try {
+          await audio.play();
+        } catch (cause) {
+          release();
+          throw cause;
+        }
       } catch (cause) {
-        release();
-        throw cause;
+        if (!controller.signal.aborted) throw cause;
+      } finally {
+        if (speakAbort.current === controller) speakAbort.current = undefined;
       }
     });
 
@@ -970,6 +983,7 @@ function VoiceChecks() {
             () => true,
             () => false,
           );
+          if (!controller.signal.aborted) setListening(false);
           const result = await desktop.pttStop().catch((cause: unknown) => {
             if (waited) throw cause;
             return null;
@@ -978,9 +992,12 @@ function VoiceChecks() {
           text = result.text;
         } else {
           const wav = await captureMicWav(MIC_TEST_SECONDS, controller.signal);
-          setListening(false);
-          text = (await api.transcribeEphemeral(wav)).text;
-          wav.fill(0);
+          try {
+            if (!controller.signal.aborted) setListening(false);
+            text = (await api.transcribeEphemeral(wav, controller.signal)).text;
+          } finally {
+            wav.fill(0);
+          }
         }
         if (!controller.signal.aborted) setHeard(text.trim());
       } catch (cause) {
@@ -1046,9 +1063,12 @@ async function captureMicWav(seconds: number, signal: AbortSignal): Promise<Uint
   const media = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
   });
-  const context = new AudioContext();
+  let context: AudioContext | undefined;
   const chunks: Float32Array[] = [];
   try {
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    context = new AudioContext();
+    if (context.state === "suspended") await context.resume();
     const source = context.createMediaStreamSource(media);
     // A ScriptProcessor needs no worklet module, which a strict CSP may refuse to load.
     const processor = context.createScriptProcessor(4096, 1, 1);
@@ -1068,7 +1088,7 @@ async function captureMicWav(seconds: number, signal: AbortSignal): Promise<Uint
   } finally {
     for (const chunk of chunks) chunk.fill(0);
     for (const track of media.getTracks()) track.stop();
-    void context.close();
+    void context?.close();
   }
 }
 
