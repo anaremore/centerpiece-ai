@@ -296,6 +296,8 @@ describe("Chat wiring", () => {
     const retry = body("retry");
     assert.match(retry, /target: retryTarget\[origin\]/);
     assert.doesNotMatch(retry, /setTarget|setOverride|setEffort|setDraft/);
+    // Canceling a consent prompt on a retried turn must pass `turn.origin` so it doesn't clobber the user's draft.
+    assert.match(chat, /onCancel=\{\(\) => takeBack\(turn\.request, turn\.origin\)\}/);
   });
 
   it("re-checks cloud eligibility when Retry on cloud fires, and shows it only when allowed", () => {

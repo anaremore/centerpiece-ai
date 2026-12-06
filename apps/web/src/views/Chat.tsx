@@ -304,7 +304,17 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     setRailError(undefined);
     try {
       await api.deleteThread(item.id);
-      if (item.id === thread?.id) startClean();
+      if (item.id === thread?.id) {
+        const ids = new Set(messages.map((m) => m.id));
+        if (ids.size > 0) {
+          setActivities((prev) => {
+            const next = new Map(prev);
+            for (const id of ids) next.delete(id);
+            return next;
+          });
+        }
+        startClean();
+      }
     } catch (cause) {
       setRailError(errorMessage(cause));
     } finally {
@@ -900,7 +910,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                 <ConsentCard
                   question={turn.question}
                   onAnswer={(allow) => answerConsent(turn, allow)}
-                  onCancel={() => takeBack(turn.request)}
+                  onCancel={() => takeBack(turn.request, turn.origin)}
                 />
               ) : (
                 <StreamingReply
@@ -1862,7 +1872,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
           () => {},
         );
       }}
-      className="inline-flex size-7 items-center justify-center rounded-md text-muted opacity-0 transition-[opacity,color,background-color] group-hover/answer:opacity-100 hover:bg-raised hover:text-text focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+      className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-[opacity,color,background-color] group-hover/answer:opacity-100 hover:bg-raised hover:text-text focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
     >
       {copied ? (
         <Check aria-hidden className="size-3.5 text-local" />
@@ -1886,7 +1896,7 @@ function ReadAloudButton({ speakKey, text }: { speakKey: string; text: string })
       title={label}
       aria-pressed={mine !== "idle"}
       onClick={() => void replyPlayer.toggle(speakKey, text)}
-      className={`inline-flex size-7 items-center justify-center rounded-md transition-[opacity,color,background-color] hover:bg-raised hover:text-text focus-visible:opacity-100 [@media(hover:none)]:opacity-100 ${mine === "idle" ? "text-muted opacity-0 group-hover/answer:opacity-100" : "text-text opacity-100"}`}
+      className={`inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-[opacity,color,background-color] hover:bg-raised hover:text-text focus-visible:opacity-100 [@media(hover:none)]:opacity-100 ${mine === "idle" ? "text-muted opacity-0 group-hover/answer:opacity-100" : "text-text opacity-100"}`}
     >
       {mine === "playing" ? (
         <Square aria-hidden className="size-3 fill-current" />

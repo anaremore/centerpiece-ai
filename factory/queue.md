@@ -7,14 +7,13 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #45 (Tier A — Dispatching to Claude 1):** Drag-and-Drop & Clipboard `Ctrl+V` Paste-to-Attach (images, PDFs, text/CSV/Markdown, `.wav` memos) with automatic `Vision` / `LocalOnly` privacy tainting, bounded magic-byte/size validation, removable chips in the composer pill, and local-model multimodal/text extraction.
-- **Issue #46 (Tier B — Dispatching to Claude 1):** T3 Code-style Compact Collapsible Turn Activity Pill (`"Recalled N memories · Tool · Stayed Local"`) + Message Actions (**Edit & resend** on user messages, **Retry Locally / Retry on Cloud** on assistant replies).
+- **Issue #45 (Tier A — In Progress on Claude 1):** Drag-and-Drop & Clipboard `Ctrl+V` Paste-to-Attach (images, PDFs, text/CSV/Markdown, `.wav` memos) with automatic `Vision` / `LocalOnly` privacy tainting, bounded magic-byte/size validation, removable chips in the composer pill, and local-model multimodal/text extraction.
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- *(Next wave queued after `#45` & `#46` land.)*
+- **Issue #47 (Tier C — Owner-Requested, after `#45` & `#46` land):** Refresh `README.md` and desktop + Pixel 8 mobile screenshots to showcase the new capabilities (1-Click Local Voice Parakeet STT + Kokoro TTS, Seamless Per-Turn Hybrid Routing, Inline Web Image Search collages, Encrypted Semantic Recall, Live Tap-to-Speak & Read Aloud, Drag/Paste Attachments, Slim T3 Code-style Composer, Collapsible Turn Activity Pill & Message Actions, and Live Relay URL Pairing).
 
 ---
 
@@ -51,3 +50,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#42** | `v0.6` | B | `257c801` | Live Relay URL in Settings → Devices: `RwLock` `DeviceService::set_relay_url` (`wss://`/loopback-only), encrypted `VaultSettings.relay_url`, `config.toml`/`--local-relay` pinning (`409`), live `RelayClient` supervisor restart, and lazy `RelaySettings.tsx` (`1.89 KiB` gzip) card — zero manual `config.toml` editing (`391/391` web tests, **`93.94 KiB / 120.00 KiB` gzip**) |
 | **#43** | `v0.6` | B | `d125f59` | Mobile Polish & Cloud Image Routing: Capacitor 8 `SystemBars` CSS safe-area insets (`--safe-top/bottom/left/right`) across shell/Pair/LockScreen/BottomSheet, in-app native QR scanner button in `Pair.tsx` (registered before `<App />`), and clearing stray tools after pre-hydrating `WebImages` so `Auto` routes public image turns to text-only Cloud CLIs (`407/407` web, `108/108` mobile, **`94.09 KiB / 120.00 KiB` gzip**) |
 | **#44** | `v0.6` | B | `389a5d0` | Live Tap-to-Speak Mobile & Web STT + E2EE Reply TTS: RAM-only 16 kHz mono WAV `micRecorder.ts` (`<= 55s`, zeroed buffers on stop/cancel/unmount/tab-hide, synchronous double-tap guard), live `LiveMicButton` in `Chat.tsx` over local & E2EE `/audio/transcribe`, remote `POST /api/v1/audio/tts` on `user_routes()` with `RIFF....WAVE` validation & `<ReadAloudButton />` (`436/436` web, **`94.38 KiB / 120.00 KiB` gzip**, `core-api` 14+6 audio/TTS tests) |
+| **#46** | `v0.6` | B | `46b6efc` | T3 Code-style Compact Collapsible Turn Activity Pill (`turnActivity.ts` + accessible toggle hidden on plain turns) & Message Actions (Copy + non-destructive Edit & resend on user messages; Copy, Read aloud, Retry locally, and fail-closed Retry on cloud on assistant replies; `468/468` web, **`94.49 KiB / 120.00 KiB` gzip**) |
