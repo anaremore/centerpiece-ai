@@ -314,17 +314,28 @@ async fn status_describes_a_playing_episode() {
     assert!(!text.contains("scdn") && !text.contains("https"), "{text}");
 }
 
-/// Issue #38: an OpenAI-compatible loopback model that answers `reply` and counts its requests.
-async fn mock_model(reply: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+/// The request bodies a mock model received, in order.
+type Bodies = Arc<std::sync::Mutex<Vec<String>>>;
+
+fn count(bodies: &Bodies) -> usize {
+    bodies.lock().expect("lock").len()
+}
+
+fn last_body(bodies: &Bodies) -> String {
+    bodies.lock().expect("lock").last().cloned().unwrap_or_default()
+}
+
+/// Issue #38: an OpenAI-compatible loopback model that answers `reply` and keeps every request.
+async fn mock_model(reply: &'static str) -> (String, Bodies) {
     use axum::{extract::State, http::header, response::IntoResponse, routing::post, Router};
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits: Bodies = Arc::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let app = Router::new()
         .route(
             "/v1/chat/completions",
-            post(move |State(hits): State<Arc<std::sync::atomic::AtomicUsize>>| async move {
-                hits.fetch_add(1, Ordering::SeqCst);
+            post(move |State(hits): State<Bodies>, body: String| async move {
+                hits.lock().expect("lock").push(body);
                 let chunk = json!({ "choices": [{ "delta": { "content": reply } }] });
                 ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
                     .into_response()
@@ -343,17 +354,18 @@ fn hybrid_policy() -> PrivacyPolicy {
     policy
 }
 
-async fn hybrid_router(store: &Arc<SqliteStore>, with_cloud: bool) -> (core_router::ModelRouter, Arc<std::sync::atomic::AtomicUsize>) {
+/// The router, and what its local and cloud models received.
+async fn hybrid_router(store: &Arc<SqliteStore>, with_cloud: bool) -> (core_router::ModelRouter, Bodies, Bodies) {
     use core_router::{CloudProviderConfig, CloudProviderKind, LocalProviderConfig, ModelRouter, RouterConfig};
-    let (local, _) = mock_model("local answer").await;
-    let (cloud, cloud_hits) = mock_model("cloud answer").await;
+    let (local, local_bodies) = mock_model("local answer").await;
+    let (cloud, cloud_bodies) = mock_model("cloud answer").await;
     let config = RouterConfig {
         local: LocalProviderConfig { base_url: local, ..LocalProviderConfig::default() },
         cloud: with_cloud.then(|| CloudProviderConfig::new(CloudProviderKind::OpenAiCompatible, &cloud, "cloud-model", "key")),
         ..RouterConfig::default()
     };
     let router = ModelRouter::new(config, hybrid_policy(), Arc::clone(store) as _, Arc::clone(store) as _).expect("router");
-    (router, cloud_hits)
+    (router, local_bodies, cloud_bodies)
 }
 
 async fn hybrid_thread(store: &SqliteStore) -> uuid::Uuid {
@@ -401,7 +413,7 @@ async fn invoke_for(rig: &Rig, decision: &core_router::RoutingDecision, tool: &s
 #[tokio::test]
 async fn a_mixed_audio_and_media_turn_can_reach_no_spotify_tool() {
     let rig = rig().await;
-    let (router, cloud_hits) = hybrid_router(&rig.store, true).await;
+    let (router, _, cloud_hits) = hybrid_router(&rig.store, true).await;
     let thread = hybrid_thread(&rig.store).await;
     let text = "summarize my voice memo and play jazz on spotify";
     let domains = crate::chat::turn_domains(text, None);
@@ -420,7 +432,7 @@ async fn a_mixed_audio_and_media_turn_can_reach_no_spotify_tool() {
         );
     }
     assert!(rig.web.seen().is_empty(), "{:?}", rig.web.seen());
-    assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(count(&cloud_hits), 0);
 }
 
 /// Issue #38: a clean `media` turn right after a Hue (`smart_home`, `LocalOnly`) turn in the same
@@ -431,7 +443,7 @@ async fn a_mixed_audio_and_media_turn_can_reach_no_spotify_tool() {
 async fn a_clean_media_turn_after_a_hue_turn_may_use_spotify() {
     for with_cloud in [true, false] {
         let rig = rig().await;
-        let (router, cloud_hits) = hybrid_router(&rig.store, with_cloud).await;
+        let (router, _, cloud_hits) = hybrid_router(&rig.store, with_cloud).await;
         let thread = hybrid_thread(&rig.store).await;
 
         let hue = routed_turn(&router, thread, "turn off the kitchen lights").await;
@@ -442,7 +454,7 @@ async fn a_clean_media_turn_after_a_hue_turn_may_use_spotify() {
         assert_eq!(media.domains, std::collections::BTreeSet::from([DomainTag::Media]), "{with_cloud}");
         assert!(!media.locked_local);
         assert_eq!(media.omitted_turns, 1);
-        assert_eq!(cloud_hits.load(Ordering::SeqCst), usize::from(with_cloud));
+        assert_eq!(count(&cloud_hits), usize::from(with_cloud));
         match invoke_for(&rig, &media, STATUS, json!({})).await.expect("status") {
             McpInvokeOutcome::Completed { output } => {
                 assert!(output.as_local_ref().text().contains("Now playing"), "{with_cloud}");
@@ -450,5 +462,86 @@ async fn a_clean_media_turn_after_a_hue_turn_may_use_spotify() {
             McpInvokeOutcome::ApprovalRequired { .. } => panic!("status should run at once"),
         }
         assert!(!rig.web.seen().is_empty());
+    }
+}
+
+/// Issue #38 (review S1): the tool follow-up round of a clean turn stays in the clean room. Turn 1
+/// is a Hue turn (`smart_home`, `LocalOnly`, pinned). Turn 2 ("what's playing on spotify?") runs
+/// clean, calls `spotify__status`, and its follow-up round (`tools::follow_up`: `ForceLocal`,
+/// `continues_turn`) must neither see turn 1 nor pin turn 2, so turn 3 in the cloud carries turn 2
+/// and not one byte of turn 1. Fails when the follow-up takes in the whole thread.
+#[tokio::test]
+async fn the_tool_follow_up_of_a_clean_turn_keeps_the_clean_room() {
+    use core_store::ThreadStore;
+    for with_cloud in [true, false] {
+        let rig = rig().await;
+        rig.web.on(
+            "GET",
+            "/v1/me/player",
+            200,
+            r#"{"is_playing": true, "item": {"type": "track", "uri": "spotify:track:6rqhFgbbKwnb9MLmUQDhG6",
+                "name": "Blue in Green", "artists": [{"name": "Miles Davis"}]}}"#,
+        );
+        let (router, local, cloud) = hybrid_router(&rig.store, with_cloud).await;
+        let thread = hybrid_thread(&rig.store).await;
+
+        let hue = routed_turn(&router, thread, "turn off the kitchen lights").await;
+        assert!(hue.pinned_local && hue.locked_local, "{with_cloud}");
+
+        // Round 1: the model asks for a tool. As in `chat.rs`, a round that only asks for tools
+        // stores nothing but the user message.
+        let text = "what's playing on spotify?";
+        let first = core_router::RouteRequest::new(
+            thread,
+            text,
+            crate::chat::turn_domains(text, None),
+            TrustTaint::TrustedUser,
+        );
+        let round_one = router.route_stream(first.clone()).await.expect("route");
+        let decision = round_one.decision.clone();
+        drop(round_one);
+        assert!(!decision.pinned_local && !decision.locked_local, "{with_cloud}");
+        assert_eq!(decision.omitted_turns, 1, "{with_cloud}");
+
+        let call = call(STATUS, json!({}));
+        let output = match invoke_for(&rig, &decision, STATUS, json!({})).await.expect("status") {
+            McpInvokeOutcome::Completed { output } => output,
+            McpInvokeOutcome::ApprovalRequired { .. } => panic!("status should run at once"),
+        };
+        let next = crate::tools::follow_up(&rig.mcp, &first, vec![(call, output)]);
+        assert!(next.continues_turn && next.target == core_router::RouteTarget::ForceLocal);
+        let local_before = count(&local);
+        let round_two = router
+            .route_stream(next)
+            .await
+            .expect("route")
+            .collect_and_persist()
+            .await
+            .expect("collect")
+            .decision;
+        assert_eq!(round_two.backend, core_router::SelectedBackend::Local, "{with_cloud}");
+        assert!(!round_two.pinned_local && !round_two.locked_local, "{with_cloud}: {round_two:?}");
+        assert!(!round_two.domains.contains(&DomainTag::SmartHome), "{:?}", round_two.domains);
+        assert_eq!(count(&local), local_before + 1);
+        let seen = last_body(&local);
+        assert!(seen.contains("Blue in Green"), "{seen}");
+        assert!(!seen.contains("kitchen"), "{with_cloud}: {seen}");
+
+        let stored = rig.store.list_messages(thread, None).await.expect("messages");
+        let reply = stored.last().expect("reply");
+        assert_eq!(reply.role, core_types::ChatRole::Assistant);
+        assert!(!reply.pinned_local, "{with_cloud}");
+
+        let third = routed_turn(&router, thread, "Who painted the Mona Lisa?").await;
+        assert!(!third.pinned_local, "{with_cloud}");
+        assert_eq!(third.omitted_turns, 1, "{with_cloud}");
+        let sent = if with_cloud {
+            assert_eq!(third.backend, core_router::SelectedBackend::Cloud);
+            last_body(&cloud)
+        } else {
+            last_body(&local)
+        };
+        assert!(sent.contains("what's playing on spotify?"), "{with_cloud}: {sent}");
+        assert!(!sent.contains("kitchen"), "{with_cloud}: {sent}");
     }
 }

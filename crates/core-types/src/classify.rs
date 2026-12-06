@@ -658,8 +658,8 @@ pub enum BackReference {
 
 /// Words that only make sense with the turn before ("that", "it", "why", "summarize").
 const PREVIOUS_TURN_CUES: &[&str] = &[
-    "that", "those", "this", "these", "it", "its", "it's", "they", "them", "their", "theirs",
-    "there", "he", "she", "him", "her", "his", "hers", "why", "same", "again", "more", "else",
+    "that", "that's", "those", "this", "these", "it", "its", "it's", "they", "they're", "them",
+    "their", "theirs", "there", "there's", "he", "he's", "she", "she's", "him", "her", "his", "hers", "why", "same", "again", "more", "else",
     "instead", "also", "too", "ones", "summarize", "summarise", "summary", "tldr", "recap",
     "rephrase", "reword", "rewrite", "explain", "elaborate", "expand", "clarify", "translate",
     "simplify", "shorten", "condense", "continue", "bullet", "bullets", "answer", "result",
@@ -1082,6 +1082,12 @@ mod tests {
             "explain the numbers",
             "And next week?",
             "but is 6.4 bad",
+            "that's odd",
+            "that’s odd",
+            "there's a problem",
+            "they're fine?",
+            "he's right",
+            "she's late?",
         ] {
             assert_eq!(back_reference(text), BackReference::PreviousTurn, "{text}");
         }

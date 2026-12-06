@@ -868,7 +868,7 @@ fn tool_failure_note(call: &McpToolCall, err: &core_mcp::McpError) -> String {
         McpError::CloudGate(CloudGateError::BlockedLocalOnly { .. }) => format!(
             "Paused by your Privacy settings: {tool} on {server} needs cloud access, which is \
              currently blocked for this chat's privacy level. You can adjust domain rules in \
-             Settings → Privacy (and start a new chat)."
+             Settings → Privacy."
         ),
         McpError::CloudGate(CloudGateError::BlockedBackgroundPolicy) => format!(
             "Paused by your Privacy settings: {tool} on {server} needs cloud access, which is \

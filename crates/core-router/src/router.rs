@@ -1155,8 +1155,14 @@ impl ModelRouter {
 
         // A follow-up's user message is already stored, and the prompt adds it again. Strict chat
         // templates refuse two user messages in a row.
+        //
+        // Issue #38: that stored message also says how the first round ran. Unpinned means it
+        // ran in the clean room, so the tool follow-up (always `ForceLocal`) stays there too,
+        // instead of taking in the whole thread and pinning a clean turn. Read from the stored,
+        // AEAD-bound row, not from anything the caller sets; no such message fails closed.
+        let mut continues_clean_turn = false;
         if req.continues_turn && history.last().is_some_and(|m| m.role == ChatRole::User) {
-            history.pop();
+            continues_clean_turn = history.pop().is_some_and(|m| !m.pinned_local);
         }
 
         let policy = self.policy.read().await.clone();
@@ -1255,6 +1261,22 @@ impl ModelRouter {
 
         // 5. Evaluate route target & privacy gate while holding `thread_guard`.
         match req.target {
+            // The tool follow-up of a clean turn: local, with the clean room, unpinned. Not when
+            // the tool output itself is local-only (that one runs with the whole thread, pinned).
+            RouteTarget::ForceLocal if continues_clean_turn && !force_local => {
+                self.execute_local(
+                    request_id,
+                    &req,
+                    &profile,
+                    &turn,
+                    clean,
+                    now,
+                    "routed_local",
+                    "tool_follow_up_clean_room",
+                    thread_guard,
+                )
+                .await
+            }
             RouteTarget::ForceLocal => {
                 let reason = if force_local { local_reason } else { "caller_forced_local" };
                 // "Keep Local" on data that may not simply leave (`AskBeforeCloud`): the user
