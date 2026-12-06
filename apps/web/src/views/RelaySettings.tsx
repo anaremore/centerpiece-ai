@@ -25,13 +25,14 @@ export function RelaySettings({ onSaved }: { onSaved: () => void }) {
   const changed = value.trim().replace(/\/+$/, "") !== (current ?? "");
 
   function save(relayUrl: string) {
+    setInvalid(undefined);
     void action.run(async () => {
       try {
         await api.saveSettings({ relay_url: relayUrl });
         setDraft(undefined);
+        onSaved();
       } finally {
         await status.reload();
-        onSaved();
       }
     });
   }

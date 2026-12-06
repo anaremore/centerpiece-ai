@@ -109,8 +109,8 @@ pub async fn start_relay(state: &AppState) -> bool {
 /// Ends every session through the relay and leaves all rooms. At shutdown, and when the relay is
 /// removed in Settings.
 pub async fn stop_relay(state: &AppState) {
-    let old = state.relay.client.lock().await.take();
-    if let Some(old) = old {
+    let mut client = state.relay.client.lock().await;
+    if let Some(old) = client.take() {
         old.shutdown().await;
     }
 }
