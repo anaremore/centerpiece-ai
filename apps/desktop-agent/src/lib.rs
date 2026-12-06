@@ -5,6 +5,7 @@
 pub mod daemon;
 pub mod ducking;
 pub mod ipc;
+pub mod logging;
 pub mod ptt;
 pub mod shortcut;
 pub mod speech;
@@ -19,7 +20,6 @@ use tauri::{
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
 use tauri_plugin_global_shortcut::ShortcutState as KeyState;
-use tracing_subscriber::EnvFilter;
 
 use crate::{
     daemon::{DaemonHandle, DaemonSettings},
@@ -31,6 +31,7 @@ const MENU_QUICK_CHAT: &str = "quick_chat";
 const MENU_OPEN_CONTROL_PLANE: &str = "open_control_plane";
 const MENU_STRICT_LOCAL: &str = "strict_local";
 const MENU_AUTOSTART: &str = "start_at_login";
+const MENU_OPEN_LOGS: &str = "open_logs";
 const MENU_QUIT: &str = "quit";
 
 /// Toggles visibility of the single pre-warmed Quick Chat spotlight window.
@@ -52,13 +53,15 @@ pub fn toggle_quick_chat(app: &AppHandle) {
 
 /// Starts the Tauri v2 desktop tray application.
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .try_init();
+    // The settings name the data directory, which holds the log file, so they are read first.
+    let settings = DaemonSettings::load();
+    let log_data_dir = settings
+        .as_ref()
+        .map(|settings| settings.data_dir.clone())
+        .unwrap_or_else(|_| core_types::data_dir());
+    logging::init(&log_data_dir, logging::verbose_requested(std::env::args()));
 
-    let settings = match DaemonSettings::load() {
+    let settings = match settings {
         Ok(settings) => settings,
         Err(err) => {
             tracing::error!(error = %err, "failed to load daemon settings");
@@ -165,6 +168,8 @@ pub fn run() {
                 autostart_enabled,
                 None::<&str>,
             )?;
+            let open_logs_item =
+                MenuItem::with_id(app, MENU_OPEN_LOGS, "Open Logs", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
 
@@ -176,6 +181,7 @@ pub fn run() {
                     &strict_local_item,
                     &sep1,
                     &autostart_item,
+                    &open_logs_item,
                     &sep2,
                     &quit_item,
                 ],
@@ -230,6 +236,11 @@ pub fn run() {
                                 tracing::warn!(error = %err, "failed to toggle Start at Login");
                             }
                         }
+                    }
+                    MENU_OPEN_LOGS => {
+                        let data_dir = app.state::<AgentState>().daemon.settings().data_dir.clone();
+                        // `open_logs` logs only the error kind; the menu has nowhere to show it.
+                        let _ = logging::open_logs(&data_dir);
                     }
                     MENU_QUIT => {
                         app.state::<AgentState>().daemon.shutdown_managed();

@@ -128,6 +128,9 @@ struct ServeArgs {
     /// Replace the generated access token in `<data_dir>/bootstrap.token` and sign out every browser.
     #[arg(long)]
     rotate_token: bool,
+    /// Log at debug level (the default is info). `<ENV_PREFIX>_LOG` can still ask for more.
+    #[arg(short, long)]
+    verbose: bool,
 }
 
 fn main() -> ExitCode {
@@ -449,8 +452,31 @@ async fn cloud_cli(choice: CloudCli) -> anyhow::Result<Option<Arc<dyn CloudDispa
 }
 
 async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
-    init_logging()?;
-    let mut config = Config::load(&args.overrides)?;
+    // The configuration names the data directory, and with it the log file, so it is read first.
+    // When it cannot be read, the log goes where the data directory would be by default.
+    let config = Config::load(&args.overrides);
+    let data_dir = match &config {
+        Ok(config) => config.data_dir.clone(),
+        Err(_) => args
+            .overrides
+            .data_dir
+            .clone()
+            .unwrap_or_else(core_types::data_dir),
+    };
+    init_logging(&data_dir, args.verbose)?;
+    // A parent process such as the desktop agent discards standard error, so a fatal error must
+    // also reach the log file.
+    let result = match config {
+        Ok(config) => serve_with(args, config).await,
+        Err(err) => Err(err),
+    };
+    if let Err(err) = &result {
+        tracing::error!("{DAEMON_NAME} stopped: {err:#}");
+    }
+    result
+}
+
+async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> {
 
     // First of all, so that a second instance fails here and leaves the first one's files alone.
     let listener = TcpListener::bind(config.bind)
@@ -887,19 +913,53 @@ fn audio_service(
 
 /// Only the project's own crates may log. HTTP and WebSocket libraries print headers and payloads at
 /// their verbose levels.
-fn init_logging() -> anyhow::Result<()> {
+///
+/// Events go to standard error and to `<data_dir>/logs/<daemon_name>.log` (rotating, see
+/// [`core_types::RotatingLogFile`]). A log file that cannot be opened is reported on standard error
+/// and startup goes on without it.
+fn init_logging(data_dir: &std::path::Path, verbose: bool) -> anyhow::Result<()> {
     let variable = env_var_name("LOG");
-    let level: LevelFilter = match std::env::var(&variable) {
-        Ok(level) => level.parse().with_context(|| {
+    let from_env = match std::env::var(&variable) {
+        Ok(level) => Some(level.parse().with_context(|| {
             format!("{variable} must be off, error, warn, info, debug or trace")
-        })?,
-        Err(_) => LevelFilter::INFO,
+        })?),
+        Err(_) => None,
     };
+    let level = log_level(from_env, verbose);
+    let file = match core_types::RotatingLogFile::open(
+        &core_types::log_dir(data_dir),
+        &format!("{DAEMON_NAME}.log"),
+    ) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            eprintln!(
+                "{DAEMON_NAME}: cannot open the log file in {}: {err}; logging to standard error only",
+                core_types::log_dir(data_dir).display()
+            );
+            None
+        }
+    };
+    let file_layer = file.map(|file| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+    });
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(file_layer)
         .with(log_targets(level))
         .init();
     Ok(())
+}
+
+/// `--verbose` raises the default `info` to `debug`; a more verbose `<ENV_PREFIX>_LOG` still wins.
+fn log_level(from_env: Option<LevelFilter>, verbose: bool) -> LevelFilter {
+    let base = from_env.unwrap_or(LevelFilter::INFO);
+    if verbose {
+        base.max(LevelFilter::DEBUG)
+    } else {
+        base
+    }
 }
 
 fn log_targets(level: LevelFilter) -> Targets {
@@ -975,6 +1035,34 @@ mod tests {
         ] {
             assert!(!ipv6_unavailable(&fatal), "{fatal}");
         }
+    }
+
+    #[test]
+    fn verbose_flag_parses_on_serve() {
+        for flag in ["--verbose", "-v"] {
+            let cli = Cli::try_parse_from([DAEMON_NAME, "serve", flag]).expect(flag);
+            let Command::Serve(args) = cli.command else {
+                panic!("expected serve");
+            };
+            assert!(args.verbose, "{flag}");
+        }
+        let cli = Cli::try_parse_from([DAEMON_NAME, "serve"]).unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve");
+        };
+        assert!(!args.verbose);
+    }
+
+    #[test]
+    fn verbose_raises_default_level_to_debug() {
+        assert_eq!(log_level(None, false), LevelFilter::INFO);
+        assert_eq!(log_level(None, true), LevelFilter::DEBUG);
+        assert_eq!(log_level(Some(LevelFilter::TRACE), true), LevelFilter::TRACE);
+        assert_eq!(log_level(Some(LevelFilter::WARN), false), LevelFilter::WARN);
+        assert_eq!(log_level(Some(LevelFilter::WARN), true), LevelFilter::DEBUG);
+        let targets = log_targets(log_level(None, true));
+        assert!(targets.would_enable("core_router::cloud", &Level::DEBUG));
+        assert!(!targets.would_enable("hyper::proto", &Level::ERROR));
     }
 
     #[test]

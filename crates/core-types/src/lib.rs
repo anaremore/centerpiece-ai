@@ -5,6 +5,7 @@ pub mod cards;
 pub mod classify;
 pub mod config;
 pub mod effort;
+pub mod logfile;
 pub mod models;
 pub mod privacy;
 pub mod profile;
@@ -25,6 +26,7 @@ pub use cards::{
 };
 pub use classify::{classify_prompt, ClassificationResult};
 pub use config::AppConfig;
+pub use logfile::{create_log_dir, log_dir, RotatingLogFile, MAX_LOG_BYTES};
 pub use effort::{EffectiveEffort, EffortReason, EffortSupport, ReasoningEffort, TurnSurface};
 pub use models::{
     DevicePlatform, DeviceRole, UnknownName,
