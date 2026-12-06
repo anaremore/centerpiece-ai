@@ -17,7 +17,7 @@ import type { CapacitorBridge } from "../../../mobile/src/runtime.ts";
 import { activeApiTransport } from "../api";
 import { privacyEvents } from "../relay/privacyEvents.ts";
 import { remoteState, subscribeRemote } from "../relay/remote.ts";
-import { setDeviceKeyStore } from "../relay/runtime.ts";
+import { setDeviceKeyStore, setPairingQrScanner } from "../relay/runtime.ts";
 import { openIdbStorage } from "./idbStorage.ts";
 import { capacitorLifecycle, wireBackgroundSync } from "./lifecycle.ts";
 import { LockScreen } from "./LockScreen";
@@ -38,6 +38,8 @@ export async function bootMobileCompanion(options: { render: () => void }) {
     bridge,
     lifecycle,
     register: setDeviceKeyStore,
+    // Only with the native CameraX/AVFoundation scanner plugin: Pair then offers "Scan QR code".
+    registerQrScanner: setPairingQrScanner,
     brand,
     privacyEvents,
     // Ciphertext only; without IndexedDB the outbox stays in memory for this run.

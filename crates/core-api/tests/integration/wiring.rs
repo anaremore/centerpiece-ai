@@ -1287,3 +1287,78 @@ async fn a_text_only_cloud_on_auto_gets_a_pre_hydrated_web_images_card() {
     assert!(!prompt.contains("upload.wikimedia.org"), "{prompt}");
     assert!(net.0.lock().expect("lock").iter().any(|hit| hit.starts_with("search ")));
 }
+
+/// Issue #43 (live dogfooding on a subscription CLI): "Show me images from the web" on `auto`
+/// must go to the text-only cloud with the pre-hydrated card, not to the local model
+/// (`cloud_backend_cannot_use_tools`) because a tool was still on the turn. With Spotify connected,
+/// "from" in the request matched `spotify__play` ("… plays a track from the recent listening
+/// history"), so stripping only `web__search_images` was not enough.
+#[tokio::test]
+async fn a_text_only_cloud_on_auto_answers_a_public_web_image_request_from_the_cloud() {
+    for message in [
+        "Show me images from the web",
+        "Show me images of the Golden Gate Bridge from the web",
+    ] {
+        let net = Arc::new(FakeImages::default());
+        let hooked = Arc::clone(&net);
+        let daemon = Daemon::with_setup(PrivacyPolicy::default(), true, move |state| {
+            state.with_web_images_net(hooked)
+        })
+        .await;
+        core_api::start_web_tools(&daemon.state).await;
+        // The built-in tools a real daemon has too: their descriptions match words of the request.
+        core_api::start_personal_tools(&daemon.state).await;
+        daemon
+            .state
+            .mcp()
+            .register_local(
+                McpServerConfig::new("media", DomainTag::Media)
+                    .with_effect("play", EffectClass::LowRiskLocal)
+                    .with_keywords(["music", "play", "song"]),
+                Arc::new(Player),
+            )
+            .expect("media");
+        daemon.state.mcp().refresh_tools("media").await.expect("tools");
+
+        let (_, thread) = daemon.post("threads", json!({ "title": "Web" })).await;
+        let id = thread["id"].as_str().expect("id").to_owned();
+        let body = json!({ "thread_id": id, "message": message, "target": "auto" });
+        let (events, raw) = daemon.chat_body(body).await;
+        let local = daemon.local.requests();
+        let stayed: Vec<Vec<&str>> = local.iter().map(offered).collect();
+        assert!(local.is_empty(), "{message}: the turn stayed local with {stayed:?}: {raw}");
+        let cards = events
+            .iter()
+            .find(|(name, _)| name == "cards")
+            .unwrap_or_else(|| panic!("{message}: no cards: {raw}"));
+        assert_eq!(cards.1["cards"][0]["card"]["kind"], "web_images", "{message}: {raw}");
+        let asked = daemon.cloud.requests();
+        assert_eq!(asked.len(), 1, "{message}: {raw}");
+        assert!(offered(&asked[0]).is_empty(), "{message}: {}", asked[0]);
+        let start = events
+            .iter()
+            .find(|(name, _)| name == "start")
+            .unwrap_or_else(|| panic!("{message}: no start: {raw}"));
+        assert_eq!(start.1["backend"], "cloud", "{message}: {raw}");
+    }
+}
+
+/// A music tool whose description, like Spotify's, has everyday words in it.
+struct Player;
+
+#[async_trait]
+impl LocalMcpTransport for Player {
+    fn fingerprint(&self) -> String {
+        "player".to_owned()
+    }
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+        Ok(vec![ToolDescriptor {
+            name: "play".to_owned(),
+            description: "Play a song, or a track from the recent listening history.".to_owned(),
+            input_schema: json!({ "type": "object" }),
+        }])
+    }
+    async fn call_tool(&self, _call: &McpToolCall) -> McpResult<McpToolOutput> {
+        panic!("never called");
+    }
+}

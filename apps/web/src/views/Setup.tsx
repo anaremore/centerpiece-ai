@@ -150,7 +150,7 @@ export function SetupWizard({ status, onDone }: { status: SetupStatus; onDone: (
     });
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-bg">
+    <div className="safe-pt safe-px safe-pb fixed inset-0 z-50 overflow-y-auto bg-bg">
       <div className="mx-auto flex min-h-full max-w-2xl flex-col gap-6 px-4 py-8 md:py-12">
         <header className="flex items-start justify-between gap-4">
           <div className="min-w-0">

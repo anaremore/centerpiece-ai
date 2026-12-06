@@ -97,3 +97,19 @@ export async function scanPairingQr(plugin: NativeQrScannerPlugin): Promise<stri
   if (result.cancelled === true) throw new QrScanError("cancelled");
   return validatePairingUrl(result.value);
 }
+
+/**
+ * The scanner the web app's Pair view calls (`setPairingQrScanner`): a checked pairing URL, `null`
+ * when the user cancelled, or an `Error` whose message is one of `QrScanError`'s fixed sentences.
+ * Nothing scanned ever reaches an error.
+ */
+export function pairingQrScanner(plugin: NativeQrScannerPlugin): () => Promise<string | null> {
+  return async () => {
+    try {
+      return await scanPairingQr(plugin);
+    } catch (error) {
+      if (error instanceof QrScanError && error.code === "cancelled") return null;
+      throw error instanceof QrScanError ? error : new QrScanError("unavailable");
+    }
+  };
+}

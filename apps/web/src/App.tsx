@@ -170,7 +170,7 @@ export function App() {
 function RemoteRejected() {
   const session = () => import("./relay/remoteSession");
   return (
-    <main className="flex min-h-dvh items-center justify-center p-4">
+    <main className="page-safe flex min-h-dvh items-center justify-center">
       <div className="flex w-full max-w-sm flex-col gap-4">
         <ErrorNote>
           The daemon did not accept this device. It may have been revoked, or something between them
@@ -355,7 +355,7 @@ function Shell({ name }: { name: string }) {
     "hidden min-h-9 items-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:flex";
 
   return (
-    <div className="flex h-dvh flex-col md:flex-row">
+    <div className="safe-pt safe-px flex h-dvh flex-col md:flex-row md:safe-pb">
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
@@ -374,7 +374,7 @@ function Shell({ name }: { name: string }) {
       )}
       <nav
         aria-label="Main"
-        className={`order-last flex shrink-0 border-t border-line bg-panel pb-[env(safe-area-inset-bottom)] transition-[width] duration-150 md:order-first md:flex-col md:gap-0.5 md:border-t-0 md:border-r md:p-2 ${navCollapsed ? "md:w-14" : "md:w-56 md:p-3"}`}
+        className={`order-last flex shrink-0 border-t border-line bg-panel safe-pb transition-[width] duration-150 md:order-first md:flex-col md:gap-0.5 md:border-t-0 md:border-r md:p-2 ${navCollapsed ? "md:w-14" : "md:w-56 md:p-3"}`}
       >
         <div
           className={`hidden items-center pt-1 pb-2 md:flex ${navCollapsed ? "justify-center" : "justify-between gap-2 px-2"}`}

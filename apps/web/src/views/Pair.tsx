@@ -1,9 +1,12 @@
+import { ScanQrCode } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { useBrand } from "../brand";
 import { Button, ErrorNote, Input } from "../components/ui";
 import { type Paired, PairingError, browserSocketFactory, pairWithPin, pairWithQr } from "../relay/connector";
 import { E2eeUnavailableError, e2eeCode, loadE2ee } from "../relay/e2ee";
 import { takePairUrl } from "../relay/fragment";
+import { scanForPairing } from "../relay/qrPairing";
+import { registeredPairingQrScanner } from "../relay/runtime";
 import { RelayError } from "../relay/transport";
 import { completePairing } from "../relay/remoteSession";
 import { RelayUrlError, isValidRelayUrl } from "../relay/relayUrl";
@@ -43,6 +46,8 @@ export function Pair({ problem }: { problem: string | null }) {
   const [code, setCode] = useState("");
   const [failure, setFailure] = useState<string | null>(problem);
   const [busy, setBusy] = useState(false);
+  // Only inside the iOS/Android app, and only with its native camera scanner plugin.
+  const [scanner] = useState(registeredPairingQrScanner);
 
   async function run(pair: () => Promise<Paired>) {
     setBusy(true);
@@ -65,6 +70,19 @@ export function Pair({ problem }: { problem: string | null }) {
     if (url) void run(async () => pairWithQr(await loadE2ee(), url, browserSocketFactory));
   }
 
+  /** Opens the native scanner and pairs with what it read; cancelling is not an error. */
+  async function scanAndPair() {
+    if (!scanner || busy) return;
+    setBusy(true);
+    setFailure(null);
+    const outcome = await scanForPairing(scanner);
+    setBusy(false);
+    if (outcome.kind === "failed") setFailure(outcome.message);
+    if (outcome.kind !== "url") return;
+    const url = outcome.url;
+    await run(async () => pairWithQr(await loadE2ee(), url, browserSocketFactory));
+  }
+
   function pairTyped(event: FormEvent) {
     event.preventDefault();
     const typed = code.trim();
@@ -75,7 +93,7 @@ export function Pair({ problem }: { problem: string | null }) {
 
   const relayOk = isValidRelayUrl(relay.trim().replace(/\/+$/, ""));
   return (
-    <main className="flex min-h-dvh items-center justify-center p-4">
+    <main className="page-safe flex min-h-dvh items-center justify-center">
       <div className="flex w-full max-w-sm flex-col gap-4">
         <img src="/icon.svg" alt="" className="size-10" />
         <div>
@@ -105,6 +123,15 @@ export function Pair({ problem }: { problem: string | null }) {
           </div>
         ) : (
           <form onSubmit={pairTyped} className="flex flex-col gap-4">
+            {scanner && (
+              <>
+                <Button type="button" look="primary" disabled={busy} onClick={() => void scanAndPair()}>
+                  <ScanQrCode aria-hidden className="size-4" />
+                  {busy ? "Pairing…" : "Scan QR code"}
+                </Button>
+                <p className="text-center text-muted">or type the relay address and code</p>
+              </>
+            )}
             <label className="flex flex-col gap-1.5">
               Relay address
               <Input

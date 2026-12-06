@@ -49,6 +49,17 @@ const config: CapacitorConfig = {
     allowMixedContent: false,
     webContentsDebuggingEnabled: false,
   },
+  plugins: {
+    // Capacitor 8 has no `android.adjustMarginsForEdgeToEdge` (that was Capacitor 7); SystemBars
+    // replaces it. On Android 15+ edge-to-edge, "css" pads the WebView natively on WebViews before
+    // Chromium 140 and injects `--safe-area-inset-*` (used by `apps/web/src/index.css`) everywhere,
+    // so the app never draws under the status bar or the gesture bar.
+    SystemBars: {
+      insetsHandling: "css",
+      // `apps/web/index.html` is `viewport-fit=cover`; saying so up front avoids a layout jump.
+      initialViewportFitValueHint: "cover",
+    },
+  },
 };
 
 export default config;

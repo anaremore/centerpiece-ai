@@ -122,7 +122,8 @@ describe("bottom sheet source invariants", () => {
     const tsx = source("./components/BottomSheet.tsx");
     assert.match(tsx, /<dialog/u);
     assert.match(tsx, /showModal\(\)/u);
-    assert.match(tsx, /env\(safe-area-inset-bottom\)/u);
+    // Issue #43: through the shared inset variable (Capacitor-injected first, then env()).
+    assert.match(tsx, /var\(--safe-bottom\)/u);
     for (const file of ["./components/BottomSheet.tsx", "./bundleBudget.ts"]) {
       const text = source(file);
       assert.doesNotMatch(text, /dangerouslySetInnerHTML/u, file);

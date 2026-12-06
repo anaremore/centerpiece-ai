@@ -70,3 +70,28 @@ export function registeredDeviceKeyStore(): DeviceKeyStore | null {
 export function resetDeviceKeyStoreForTests(): void {
   registered = null;
 }
+
+/**
+ * Opens the native camera scanner (registered by the mobile shell only). Resolves a checked pairing
+ * URL, or `null` when the user cancelled. Rejects with an `Error` whose message is plain English and
+ * never includes any of the scanned text.
+ */
+export type PairingQrScanner = () => Promise<string | null>;
+
+let qrScanner: PairingQrScanner | null = null;
+
+/** Called once by the mobile shell when its native QR scanner plugin is present. Same swap rule as the key store. */
+export function setPairingQrScanner(scan: PairingQrScanner): void {
+  if (qrScanner !== null && qrScanner !== scan) throw new Error("a QR scanner is already registered");
+  qrScanner = scan;
+}
+
+/** The native scanner, or `null` in a browser, the PWA, the desktop app, or without the plugin. */
+export function registeredPairingQrScanner(): PairingQrScanner | null {
+  return qrScanner;
+}
+
+/** Tests only. */
+export function resetPairingQrScannerForTests(): void {
+  qrScanner = null;
+}

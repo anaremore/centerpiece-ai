@@ -54,7 +54,7 @@ export function BottomSheet({
       }}
       className="fixed inset-x-0 bottom-0 m-0 mt-auto w-full max-w-none rounded-t-2xl border-t border-line-strong bg-panel p-0 text-text shadow-2xl backdrop:bg-black/40 backdrop:backdrop-blur-[2px] md:m-auto md:w-[calc(100%-2rem)] md:max-w-md md:rounded-2xl md:border"
     >
-      <div className="flex flex-col gap-4 px-4 pt-5 pb-[calc(1rem+env(safe-area-inset-bottom))] md:p-5">
+      <div className="flex flex-col gap-4 px-4 pt-5 pb-[calc(1rem+var(--safe-bottom))] md:p-5">
         <div aria-hidden className="mx-auto -mt-2 h-1 w-10 rounded-full bg-line-strong md:hidden" />
         <div className="flex flex-col gap-1.5">
           <h2 id={titleId} className="text-base font-semibold text-balance">

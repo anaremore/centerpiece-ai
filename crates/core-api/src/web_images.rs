@@ -1356,20 +1356,21 @@ pub(crate) async fn prehydrate_for_text_only_cloud(
     }
 }
 
-/// The full name under which the model sees the built-in search.
-fn search_tool_name() -> String {
-    format!("{WEB_SERVER_ID}__{SEARCH_IMAGES}")
-}
-
 /// Issue #39a: the turn `request` with its pre-hydrated `web_images` card, if
-/// [`prehydrate_for_text_only_cloud`] found one. The search tool is then no longer offered: the
-/// images are already there, and a tool left on the turn would keep it from the text-only cloud
-/// (`cloud_backend_cannot_use_tools`). Runs inside the turn's cancellable task.
+/// [`prehydrate_for_text_only_cloud`] found one. No tool is offered then: the images are already
+/// there, the text-only cloud could not call any tool, and any tool left on the turn would move it
+/// to the local model (`cloud_backend_cannot_use_tools`).
+///
+/// Issue #43: not only the search tool. Tools are picked by word overlap, so "Show me images from
+/// the web" also drew `spotify__play` (its description says "from") and the turn stayed local.
+/// Pre-hydration only runs when everything the turn carries is `public` and the message explicitly
+/// asks to see images, so another tool on it was matched by chance. Nothing about privacy changes:
+/// the router still applies the turn's domains, taint and pins. Runs inside the turn's
+/// cancellable task.
 pub(crate) async fn with_prehydrated_card(state: &AppState, mut request: RouteRequest) -> RouteRequest {
     if let Some(card) = prehydrate_for_text_only_cloud(state, &request).await {
         request.verified_cards = with_web_card(&request.verified_cards, card);
-        let name = search_tool_name();
-        request.tools.retain(|tool| tool.name != name);
+        request.tools.clear();
     }
     request
 }

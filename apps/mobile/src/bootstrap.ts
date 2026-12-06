@@ -46,6 +46,7 @@ import {
 } from "../../../packages/mobile-bridge/src/index.ts";
 import type { AppLifecycle } from "./biometricGate.ts";
 import { deleteOutboxKey, loadOrCreateOutboxKey } from "./outboxKey.ts";
+import { pairingQrScanner } from "./qrScanner.ts";
 import { type CapacitorBridge, type MobileRuntime, installMobileRuntime } from "./runtime.ts";
 
 /** Names the ingest shims register under. Generic: no brand in plugin names. */
@@ -115,6 +116,11 @@ export interface MobileCompanionOptions {
   lifecycle: AppLifecycle;
   /** `setDeviceKeyStore` from `apps/web/src/relay/runtime.ts`. */
   register: (store: DeviceKeyStore) => void;
+  /**
+   * `setPairingQrScanner` from `apps/web/src/relay/runtime.ts`. Called before `startWebApp`, and
+   * only when the native QR scanner plugin is present, so the Pair view can offer "Scan QR code".
+   */
+  registerQrScanner?: (scan: () => Promise<string | null>) => void;
   /** From `brand.generated.json`; never hardcoded. */
   brand: { display_name: string; bundle_id: string };
   privacyEvents: PrivacyEvents;
@@ -229,6 +235,7 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
     unlockReason: options.brand.display_name,
   });
   const native = runtime.gate !== null;
+  if (runtime.qrScanner && options.registerQrScanner) options.registerQrScanner(pairingQrScanner(runtime.qrScanner));
 
   // 2. Outbox. Without a usable key nothing is queued, but the app still opens.
   const files = options.persistentStorage ?? null;

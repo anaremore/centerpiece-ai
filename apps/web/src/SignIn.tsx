@@ -31,7 +31,7 @@ export function SignIn({ rejected, extra }: { rejected: boolean; extra?: ReactNo
   }
 
   return (
-    <main className="flex min-h-dvh items-center justify-center p-4">
+    <main className="page-safe flex min-h-dvh items-center justify-center">
       <form onSubmit={submit} className="flex w-full max-w-sm flex-col gap-4">
         <img src="/icon.svg" alt="" className="size-10" />
         <div>

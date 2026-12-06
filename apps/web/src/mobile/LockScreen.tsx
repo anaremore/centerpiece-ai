@@ -56,7 +56,7 @@ export function LockScreen({ gate, appName, appRoot }: { gate: LockGate; appName
       role="dialog"
       aria-modal="true"
       aria-labelledby="lock-title"
-      className="fixed inset-0 z-[1000] flex flex-col items-center justify-center gap-4 bg-bg px-6 text-center"
+      className="fixed inset-0 z-[1000] flex flex-col items-center justify-center gap-4 bg-bg page-safe text-center"
     >
       <LockKeyhole aria-hidden="true" className="size-8 text-muted" />
       <h1 id="lock-title" className="text-base font-semibold text-text">

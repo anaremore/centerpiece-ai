@@ -100,6 +100,34 @@
   }
 }
 
+/* Safe areas: Android 15+ edge-to-edge status/gesture bars, the iOS notch, Dynamic Island and home
+   indicator. Capacitor's SystemBars plugin (`insetsHandling: "css"`) injects `--safe-area-inset-*`
+   with the right values on every Android WebView (0 on older ones, which it pads natively instead);
+   iOS and newer WebViews report `env(safe-area-inset-*)` because of `viewport-fit=cover`. In a
+   desktop browser, the PWA on a plain screen and the desktop app all of these are 0px. */
+:root {
+  --safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+  --safe-right: var(--safe-area-inset-right, env(safe-area-inset-right, 0px));
+  --safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+  --safe-left: var(--safe-area-inset-left, env(safe-area-inset-left, 0px));
+}
+
+@utility safe-pt {
+  padding-top: var(--safe-top);
+}
+@utility safe-pb {
+  padding-bottom: var(--safe-bottom);
+}
+@utility safe-px {
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+/* A full-screen page (pairing, lock, sign-in): 1rem all round, plus the insets. */
+@utility page-safe {
+  padding: calc(1rem + var(--safe-top)) calc(1rem + var(--safe-right)) calc(1rem + var(--safe-bottom))
+    calc(1rem + var(--safe-left));
+}
+
 /* A one-pixel light edge along the top of a raised surface. */
 @utility hairline-top {
   box-shadow: inset 0 1px 0 0 var(--highlight);
