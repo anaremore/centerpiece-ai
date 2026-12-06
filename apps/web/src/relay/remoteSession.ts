@@ -14,6 +14,7 @@ import {
   deviceKeyStoreFor,
   indexedDbBackend,
 } from "./keyStore.ts";
+import { clearPairing } from "./privacyEvents.ts";
 import { setRemoteState } from "./remote.ts";
 import { type Connection, RelayRpcTransport } from "./transport.ts";
 
@@ -110,7 +111,8 @@ export function retry() {
 /** Forgets the pairing on this device. The daemon keeps listing it until it is revoked there. */
 export async function forget() {
   stop();
-  await keyStore().clear();
+  // The phone companion listens: it wipes its outbox, sync state and outbox key too.
+  await clearPairing(() => keyStore().clear());
   history.replaceState(null, "", "/pair");
   setRemoteState({ mode: "pair" });
 }

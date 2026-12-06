@@ -99,9 +99,29 @@ npm run cap:sync
 
 ## Entry point
 
-The mobile entry calls `startMobileCompanion` with `window.Capacitor`, the `@capacitor/app`
-lifecycle, `setDeviceKeyStore` from `apps/web/src/relay/runtime.ts`, the brand from
-`brand.generated.json`, the web app's privacy events, and `startWebApp: () => import("../../web/src/main.tsx")`,
-so the key store is registered before any web code runs. Pass `persistentStorage` (a
-`KeyValueFileStorage` over app-private files, IndexedDB or SQLite) so queued entries and the health
-sync state survive restarts; it only ever receives ciphertext.
+Nothing to wire by hand: the web app boots the companion itself. `apps/web/src/main.tsx` calls
+`boot()` (`apps/web/src/boot.ts`), which, only when `window.Capacitor.isNativePlatform()` is `true`,
+loads `apps/web/src/mobile/nativeEntry.ts` with a dynamic `import()` (its own chunk; the web, PWA and
+desktop bundles never load it) and runs `bootMobileCompanion`. That calls `startMobileCompanion` with:
+
+- `window.Capacitor` and a lifecycle from its `App` plugin (`appStateChange`/`pause`/`resume`;
+  `visibilitychange` if the plugin is missing);
+- `register: setDeviceKeyStore` and `startWebApp: render`, so the Keychain/Keystore key store is in
+  place before `<App />` renders;
+- the brand from `brand.toml` (`VITE_APP_NAME`, `VITE_BUNDLE_ID` in `apps/web/vite.config.ts`);
+- the web app's privacy events (`apps/web/src/relay/privacyEvents.ts`: panic forget → `forget_recent`,
+  unpair → `unpair`);
+- `persistentStorage`: an IndexedDB `KeyValueFileStorage` (`apps/web/src/mobile/idbStorage.ts`) that
+  only ever receives ciphertext;
+- an outbox sender and voice uploader over the E2EE relay session (`outboxSender.ts`).
+
+It then shows a lock overlay whenever the `BiometricGate` is locked (an explicit "Unlock" tap opens
+the system prompt) and runs background sync on start, on foreground, on reconnect and when the relay
+session comes up, never through the gate.
+
+Before `npm run cap:sync`:
+
+```sh
+npm --prefix apps/web run build
+npm --prefix apps/mobile run prepare:native   # checks the build, syncs the brand, typechecks and tests
+```

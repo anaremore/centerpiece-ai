@@ -47,13 +47,13 @@ export function remoteState(): RemoteState {
   return state;
 }
 
-function subscribe(listener: () => void) {
+export function subscribeRemote(listener: () => void): () => void {
   listeners.add(listener);
-  return () => listeners.delete(listener);
+  return () => void listeners.delete(listener);
 }
 
 export function useRemote(): RemoteState {
-  return useSyncExternalStore(subscribe, () => state);
+  return useSyncExternalStore(subscribeRemote, () => state);
 }
 
 /** Resumes a stored pairing, once, if this is the remote web app. */

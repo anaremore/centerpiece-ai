@@ -8,7 +8,7 @@ import { type BundleItem, checkBundleBudget, formatReport } from "./src/bundleBu
 
 const brandFile = fileURLToPath(new URL("../../brand.toml", import.meta.url));
 const { brand } = parse(readFileSync(brandFile, "utf8")) as {
-  brand: Record<"display_name" | "slug" | "daemon_name" | "tagline", string>;
+  brand: Record<"display_name" | "slug" | "daemon_name" | "tagline" | "bundle_id", string>;
 };
 
 // Vite exposes VITE_* variables as import.meta.env.* and as %NAME% in index.html.
@@ -17,6 +17,8 @@ Object.assign(process.env, {
   VITE_SLUG: brand.slug,
   VITE_DAEMON_NAME: brand.daemon_name,
   VITE_TAGLINE: brand.tagline,
+  // The phone companion drops its own app's notifications by this id.
+  VITE_BUNDLE_ID: brand.bundle_id,
 });
 
 /** Writes the web app manifest from brand.toml, so that no static file repeats the name. */

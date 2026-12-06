@@ -1176,6 +1176,11 @@ const tauriTransport: ApiTransport = {
 
 let activeTransport: ApiTransport = isTauri() ? tauriTransport : fetchTransport;
 
+/** The transport requests go over now (the phone companion's outbox sends on it). */
+export function activeApiTransport(): ApiTransport {
+  return activeTransport;
+}
+
 export function setApiTransport(next: ApiTransport) {
   activeTransport = next;
 }

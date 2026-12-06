@@ -8,6 +8,7 @@
  */
 
 import type { Device } from "./api.ts";
+import { emitPrivacyEvent, FORGET_WINDOW_MS } from "./relay/privacyEvents.ts";
 
 /** One JSON request: `method`, path below `/api/v1`, optional body. Throws on a non-2xx answer. */
 export type JsonCall = <T>(method: string, path: string, body?: unknown) => Promise<T>;
@@ -290,7 +291,11 @@ export function createHardeningApi(call: JsonCall, ownPage: JsonCall = call) {
       if (!FORGET_WINDOWS.includes(window)) {
         return Promise.reject(new Error("Only 15m or 1h can be forgotten."));
       }
-      return call<ForgetResult>("POST", "/privacy/forget-recent", { window });
+      return call<ForgetResult>("POST", "/privacy/forget-recent", { window }).then((result) => {
+        // Only once the daemon forgot: the phone then wipes the same window of what it still holds.
+        emitPrivacyEvent({ type: "forget_recent", windowMs: FORGET_WINDOW_MS[window] });
+        return result;
+      });
     },
     patchDevice: async (id: string, patch: DevicePatch): Promise<Device> =>
       call<Device>("PATCH", `/devices/${seg(id)}`, devicePatchBody(patch)),

@@ -1,0 +1,71 @@
+/**
+ * The iOS/Android entry, loaded by `boot.ts` with a dynamic `import()` only when Capacitor's native
+ * bridge says this is the app. Nothing here is in the web, PWA or desktop bundle.
+ *
+ * `startMobileCompanion` (`apps/mobile/src/bootstrap.ts`) fixes the order: Keychain/Keystore key
+ * store registered (`setDeviceKeyStore`) → encrypted outbox, persisted in IndexedDB as ciphertext
+ * and wiped on privacy events → `render` (the web app). Then:
+ * - the lock overlay covers the app whenever the `BiometricGate` is locked;
+ * - background sync (health, shares, notifications → outbox → relay) runs on foreground, on
+ *   reconnect and when the relay session starts, never through the gate.
+ */
+
+import { createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { startMobileCompanion } from "../../../mobile/src/bootstrap.ts";
+import type { CapacitorBridge } from "../../../mobile/src/runtime.ts";
+import { activeApiTransport } from "../api";
+import { privacyEvents } from "../relay/privacyEvents.ts";
+import { remoteState, subscribeRemote } from "../relay/remote.ts";
+import { setDeviceKeyStore } from "../relay/runtime.ts";
+import { openIdbStorage } from "./idbStorage.ts";
+import { capacitorLifecycle, wireBackgroundSync } from "./lifecycle.ts";
+import { LockScreen } from "./LockScreen";
+import { transportAudioUploader, transportOutboxSender, type TransportSource } from "./outboxSender.ts";
+
+/** The relay session's transport once paired and connected; `null` before (nothing to send on). */
+const relayTransport: TransportSource = () => (remoteState().mode === "remote" ? activeApiTransport() : null);
+
+const isOnline = () => relayTransport() !== null && navigator.onLine !== false;
+
+export async function bootMobileCompanion(options: { render: () => void }) {
+  const bridge = (window as unknown as { Capacitor: CapacitorBridge }).Capacitor;
+  const lifecycle = capacitorLifecycle(bridge.Plugins, document);
+  // From `brand.toml` through `vite.config.ts`; never a literal name.
+  const brand = { display_name: import.meta.env.VITE_APP_NAME, bundle_id: import.meta.env.VITE_BUNDLE_ID };
+
+  const companion = await startMobileCompanion({
+    bridge,
+    lifecycle,
+    register: setDeviceKeyStore,
+    brand,
+    privacyEvents,
+    // Ciphertext only; without IndexedDB the outbox stays in memory for this run.
+    persistentStorage: openIdbStorage(`${import.meta.env.VITE_SLUG}-mobile-outbox`) ?? undefined,
+    voice: { upload: transportAudioUploader(relayTransport), isOnline },
+    startWebApp: options.render,
+  });
+
+  const gate = companion.runtime.gate;
+  if (gate) {
+    const host = document.createElement("div");
+    document.body.append(host);
+    createRoot(host).render(
+      createElement(LockScreen, { gate, appName: brand.display_name, appRoot: document.getElementById("root") }),
+    );
+    // Taps and keys keep an unlocked app open past the idle timeout.
+    const active = () => gate.noteActivity();
+    document.addEventListener("pointerdown", active, { passive: true });
+    document.addEventListener("keydown", active);
+  }
+
+  const send = transportOutboxSender(relayTransport);
+  wireBackgroundSync({
+    lifecycle,
+    online: window,
+    onReadyChange: subscribeRemote,
+    ready: () => relayTransport() !== null,
+    sync: () => companion.syncInBackground(send),
+  });
+  return companion;
+}

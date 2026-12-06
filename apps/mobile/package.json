@@ -7,6 +7,7 @@
     "sync-brand": "node ../../scripts/sync-brand.mjs",
     "typecheck": "node ../../scripts/sync-brand.mjs && tsc --noEmit",
     "test": "node ../../scripts/sync-brand.mjs && node --test --test-timeout=10000 src/*.test.ts",
+    "prepare:native": "node ../../scripts/mobile-prepare.mjs",
     "cap:sync": "node ../../scripts/sync-brand.mjs && cap sync"
   },
   "devDependencies": {
