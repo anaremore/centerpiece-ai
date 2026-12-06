@@ -23,7 +23,7 @@ use clap::{Args, Parser, Subcommand};
 use core_api::{
     AccessPolicy, AppState, AudioFactory, AudioMemoService, DetectedVoice, DeviceService,
     DiscoveryTargets, HttpsSimplefinClaimer, LiveConnectorTester, LiveSource, PairingConfig,
-    RelayClient, SetupOptions, TtsService, VoiceCandidates, VoiceSource,
+    SetupOptions, TtsService, VoiceCandidates, VoiceSource,
 };
 use core_audio::{AudioPipelineConfig, LocalHttpAsrEngine, LocalHttpTtsEngine};
 use core_connectors::{IngestSink, WebhookIngestEngine};
@@ -679,7 +679,11 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     .with_embedding_model(config.daemon.local_embedding_model.clone())
     .with_webhooks(webhooks)
     .with_setup(SetupOptions {
-        managed: config.managed,
+        // `--local-relay` pins the relay like `relay_url` in the file (Issue #42).
+        managed: core_api::ManagedByConfig {
+            relay: config.managed.relay || args.local_relay,
+            ..config.managed
+        },
         pinned_policy: config.managed.privacy.then(|| config.app.privacy.clone()),
         taken_slugs: integrations.slugs.clone(),
         config_connectors,
@@ -808,7 +812,8 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
         integrations.mcp_servers,
         &config.periods(),
     )?;
-    let remote = RelayClient::spawn(state.clone());
+    // Under a supervisor: Settings → Devices restarts or stops it live (Issue #42).
+    core_api::start_relay(&state).await;
     let stopping = state.clone();
 
     // The token itself stays out of terminals, scrollback and service logs.
@@ -847,9 +852,7 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     stopping.connectors().shutdown().await;
     stopping.hue().shutdown().await;
     background.shutdown().await;
-    if let Some(remote) = remote {
-        remote.shutdown().await;
-    }
+    core_api::stop_relay(&stopping).await;
     drop(relay);
     store.checkpoint_wal().await?;
     Ok(())

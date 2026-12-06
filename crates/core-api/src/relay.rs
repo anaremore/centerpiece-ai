@@ -30,6 +30,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     devices::{Admission, DeviceService, RelayStatus, RoomPurpose, RoomState},
+    error::ApiError,
     remote_app, rpc, AppState,
 };
 
@@ -78,8 +79,64 @@ impl RelayClient {
     /// Ends every session with an encrypted close, and leaves all rooms.
     pub async fn shutdown(mut self) {
         self.stop.send_replace(true);
-        let _ = timeout(SHUTDOWN_TIMEOUT, &mut self.manager).await;
+        if timeout(SHUTDOWN_TIMEOUT, &mut self.manager).await.is_err() {
+            // Waits for the abort too, so that the manager has marked the relay as stopped before
+            // a client that replaces it marks it as running (Issue #42).
+            self.manager.abort();
+            let _ = (&mut self.manager).await;
+        }
     }
+}
+
+/// The one relay client of a running daemon (Issue #42). Settings → Devices replaces it live when
+/// the relay URL changes, so pairing works without a restart.
+#[derive(Default)]
+pub(crate) struct RelaySupervisor {
+    client: tokio::sync::Mutex<Option<RelayClient>>,
+}
+
+/// Starts the relay client for the relay in force, replacing one that runs. With no relay, only
+/// stops it. Returns whether a client runs afterwards.
+pub async fn start_relay(state: &AppState) -> bool {
+    let mut client = state.relay.client.lock().await;
+    if let Some(old) = client.take() {
+        old.shutdown().await;
+    }
+    *client = RelayClient::spawn(state.clone());
+    client.is_some()
+}
+
+/// Ends every session through the relay and leaves all rooms. At shutdown, and when the relay is
+/// removed in Settings.
+pub async fn stop_relay(state: &AppState) {
+    let old = state.relay.client.lock().await.take();
+    if let Some(old) = old {
+        old.shutdown().await;
+    }
+}
+
+/// Switches to `url` (`None`: no relay) and restarts the relay client on it, all under the
+/// supervisor's lock, so two changes cannot interleave. The old client stops before the URL
+/// changes, so it never dials the new relay with the old rooms. Does nothing if `url` is the relay
+/// in force and its client runs.
+pub(crate) async fn apply_relay_url(state: &AppState, url: Option<String>) -> Result<(), ApiError> {
+    let mut client = state.relay.client.lock().await;
+    if let Some(url) = &url {
+        state.devices.check_relay_url(url)?;
+    }
+    if state.devices.relay_url() == url && client.is_some() == url.is_some() {
+        return Ok(());
+    }
+    if let Some(old) = client.take() {
+        old.shutdown().await;
+    }
+    state.devices.set_relay_url(url)?;
+    *client = RelayClient::spawn(state.clone());
+    match &*client {
+        Some(_) => info!("relay changed in Settings; the relay client restarted"),
+        None => info!("relay removed in Settings; remote access through it has stopped"),
+    }
+    Ok(())
 }
 
 impl Drop for RelayClient {

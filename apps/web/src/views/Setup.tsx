@@ -2578,8 +2578,8 @@ function PairStep({ relay }: { relay: boolean }) {
         </>
       ) : (
         <p className="text-muted">
-          Pairing needs a relay, which is not configured. You can pair later under Settings →
-          Devices.
+          Pairing needs a relay, which is not configured yet. You can add one and pair later under
+          Settings → Devices → Remote relay.
         </p>
       )}
     </>

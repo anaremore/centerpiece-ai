@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
     time::Duration,
 };
 
@@ -97,7 +97,12 @@ pub enum DeviceServiceError {
 pub struct DeviceService {
     store: Arc<SqliteStore>,
     identity: Identity,
-    config: PairingConfig,
+    /// `https` base URL of the web app that remote devices load.
+    app_url: String,
+    /// The relay pairing and reconnects go through (Issue #42): from `config.toml`, `--local-relay`
+    /// or Settings → Devices. Changed live by [`set_relay_url`](Self::set_relay_url), which
+    /// validates it first, so it always holds a URL that [`PairingConfig::validate`] accepts.
+    relay_url: RwLock<Option<String>>,
     clock: Clock,
     live: Mutex<Live>,
     /// Held while stored devices change. A pairing that is being saved and a revocation would
@@ -230,10 +235,12 @@ impl DeviceService {
                 revoked_at: revoked_at.map(unix),
             });
         }
+        let PairingConfig { app_url, relay_url } = config;
         Ok(Self {
             store,
             identity,
-            config,
+            app_url,
+            relay_url: RwLock::new(relay_url.map(|url| normalized_relay_url(&url))),
             clock,
             live: Mutex::new(Live {
                 registry: DeviceRegistry::from_records(records)?,
@@ -272,16 +279,78 @@ impl DeviceService {
         )
     }
 
-    pub(crate) fn relay_url(&self) -> Option<&str> {
-        self.config.relay_url.as_deref()
+    /// The relay in force, if any.
+    pub fn relay_url(&self) -> Option<String> {
+        self.relay_url
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    fn require_relay(&self) -> Result<&str, ApiError> {
+    /// Checks a relay URL against the rules of `core-e2ee` (`wss://`, or `ws://` on this machine
+    /// only), together with the app URL that pairing links point to. `url` must already be
+    /// [`normalized_relay_url`]. The error never echoes the URL.
+    pub fn check_relay_url(&self, url: &str) -> Result<(), ApiError> {
+        let config = PairingConfig {
+            app_url: self.app_url.clone(),
+            relay_url: Some(url.to_owned()),
+        };
+        if url.len() > MAX_RELAY_URL_LEN
+            || url != normalized_relay_url(url)
+            || config.validate().is_err()
+        {
+            return Err(ApiError::invalid(
+                "relay_url must be a wss:// URL (plain ws:// only to this machine: 127.0.0.1, ::1 or localhost)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Replaces the relay in force (Issue #42), after checking it like
+    /// [`check_relay_url`](Self::check_relay_url). A pairing code that is open points at the old
+    /// relay, so a change closes it. Returns whether anything changed. The relay client is not
+    /// restarted here; [`crate::relay::apply_relay_url`] does both.
+    pub(crate) fn set_relay_url(&self, url: Option<String>) -> Result<bool, ApiError> {
+        if let Some(url) = &url {
+            self.check_relay_url(url)?;
+        }
+        {
+            let mut current = self.relay_url.write().unwrap_or_else(PoisonError::into_inner);
+            if *current == url {
+                return Ok(false);
+            }
+            *current = url;
+        }
+        {
+            let mut live = self.live();
+            live.qr = None;
+            live.pin = None;
+        }
+        self.rooms_changed.notify_one();
+        Ok(true)
+    }
+
+    /// How the relay client is doing, for Settings → Devices: `not_configured`, `connected` (in at
+    /// least one room at the relay), `ready` (running, or not started) or `stopped`.
+    pub(crate) fn relay_state(&self) -> &'static str {
+        if self.relay_url().is_none() {
+            return "not_configured";
+        }
+        match &*self.relay_status.borrow() {
+            RelayStatus::Running(rooms) if rooms.values().any(|s| *s == RoomState::Open) => {
+                "connected"
+            }
+            RelayStatus::Running(_) | RelayStatus::Unattached => "ready",
+            RelayStatus::Stopped => "stopped",
+        }
+    }
+
+    fn require_relay(&self) -> Result<String, ApiError> {
         self.relay_url().ok_or_else(|| {
             ApiError::new(
                 StatusCode::CONFLICT,
                 "relay_not_configured",
-                "Pairing needs a relay. Set relay_url in the configuration or start the daemon with --local-relay.",
+                "Pairing needs a relay. Add one in Settings → Devices → Remote relay, or start the daemon with --local-relay.",
             )
         })
     }
@@ -302,15 +371,11 @@ impl DeviceService {
         let mut live = self.live();
         let offer = QrOffer::issue(&live.registry, self.now(), &mut OsRng);
         let url = offer
-            .url(
-                &self.config.app_url,
-                relay_url,
-                &self.identity.public_key(),
-            )
+            .url(&self.app_url, &relay_url, &self.identity.public_key())
             .map_err(ApiError::internal)?;
         let response = QrResponse {
             url: url.to_string(),
-            relay_url: relay_url.to_owned(),
+            relay_url,
             expires_at: from_unix(offer.expires_at()),
         };
         let room = *offer.room();
@@ -355,7 +420,7 @@ impl DeviceService {
         let response = PinResponse {
             code: code.to_string(),
             nameplate: offer.nameplate().to_string(),
-            relay_url: relay_url.to_owned(),
+            relay_url,
             expires_at: from_unix(offer.expires_at()),
         };
         let rooms = *offer.rooms();
@@ -625,6 +690,14 @@ enum RoomFault {
     Unreachable,
 }
 
+/// Longest relay URL accepted from Settings.
+pub(crate) const MAX_RELAY_URL_LEN: usize = 512;
+
+/// A relay URL as it is stored and compared: trimmed, without a trailing `/`.
+pub(crate) fn normalized_relay_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_owned()
+}
+
 fn relay_unavailable() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -671,7 +744,7 @@ pub async fn list(State(state): State<AppState>) -> Result<impl IntoResponse, Ap
     Ok(Json(json!({
         "devices": state.store.list_devices(true).await?,
         "pairing": {
-            "relay_url": state.devices.config.relay_url,
+            "relay_url": state.devices.relay_url(),
             "qr_open": qr_open,
             "pin_open": pin_open,
         },
@@ -904,6 +977,45 @@ mod tests {
         let second = devices.answer(&rooms[0], RoomPurpose::Pin, b"junk");
         assert_eq!(second.err(), Some(core_e2ee::Error::PairingConsumed));
         assert!(!devices.withdraw_pin(&rooms));
+    }
+
+    /// Issue #42: a relay changed live is checked first, and the codes that point at the old one
+    /// stop working.
+    #[tokio::test]
+    async fn a_live_relay_change_is_checked_and_closes_open_offers() {
+        let (devices, _dir) = service().await;
+        for bad in [
+            "ws://relay.example",
+            "http://relay.example",
+            "wss://relay.example/?x=1",
+            "wss://relay.example/",
+            " wss://relay.example",
+        ] {
+            let err = devices.set_relay_url(Some(bad.to_owned())).expect_err(bad);
+            assert_eq!(err.code(), "invalid_request", "{bad}");
+        }
+        assert_eq!(devices.relay_url().as_deref(), Some("ws://127.0.0.1:9"));
+
+        devices.issue_qr().expect("offer");
+        devices.issue_pin().expect("offer");
+        assert_eq!(devices.open_offers(), (true, true));
+        // The same relay again changes nothing.
+        assert!(!devices.set_relay_url(Some("ws://127.0.0.1:9".to_owned())).expect("same"));
+        assert_eq!(devices.open_offers(), (true, true));
+
+        assert!(devices.set_relay_url(Some("wss://relay.example".to_owned())).expect("valid"));
+        assert_eq!(devices.open_offers(), (false, false));
+        let (qr, _) = devices.issue_qr().expect("offer");
+        assert_eq!(qr.relay_url, "wss://relay.example");
+
+        assert!(devices.set_relay_url(None).expect("removed"));
+        assert_eq!(devices.open_offers(), (false, false));
+        assert_eq!(devices.relay_state(), "not_configured");
+        // Matched, because a QR response holds the pairing secret and has no `Debug`.
+        let Err(err) = devices.issue_qr() else {
+            panic!("a QR offer without a relay")
+        };
+        assert_eq!(err.code(), "relay_not_configured");
     }
 
     #[tokio::test]

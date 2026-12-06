@@ -1,5 +1,6 @@
 import { CSRF_HEADERS, currentEpoch, markSignedOut } from "./session";
 import type { TurnStatus } from "./streamStore";
+import type { RelayState } from "./relayUrl";
 import {
   openTauriChannel,
   streamTauriChat,
@@ -606,6 +607,8 @@ export interface SetupSettings {
   audio_tts_base_url?: string;
   /** The managed local voice (Issue #35a). Left out: on whenever installed; `false` stops it. */
   voice_managed_enabled?: boolean;
+  /** The relay for pairing (Issue #42): `wss://`, or `ws://` on this machine. Empty removes it. */
+  relay_url?: string | null;
 }
 
 export interface ManagedByConfig {
@@ -613,6 +616,8 @@ export interface ManagedByConfig {
   cloud: boolean;
   privacy: boolean;
   audio: boolean;
+  /** `relay_url` in config.toml or `--local-relay` (Issue #42); left out by older daemons. */
+  relay?: boolean;
 }
 
 export interface SetupStatus {
@@ -629,6 +634,10 @@ export interface SetupStatus {
     audio_stt: boolean;
   };
   relay_configured: boolean;
+  /** The relay in force (Issue #42); left out by older daemons. */
+  relay_url?: string | null;
+  relay_pinned?: boolean;
+  relay_state?: RelayState;
   simplefin_connected?: boolean;
 }
 

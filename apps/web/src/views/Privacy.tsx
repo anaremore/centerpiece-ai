@@ -32,6 +32,10 @@ import { useRemote } from "../relay/remote";
 
 // WebAuthn's ceremony and the list load only where passkeys can be used.
 const PasskeyList = lazy(() => import("./Passkeys").then((m) => ({ default: m.PasskeyList })));
+// Issue #42: the relay is set on this machine only, so a paired device never downloads the card.
+const RelaySettings = lazy(() =>
+  import("./RelaySettings").then((m) => ({ default: m.RelaySettings })),
+);
 
 const policyTone: Record<DomainPolicy, Tone> = {
   local_only: "local",
@@ -574,12 +578,25 @@ function Devices({ onChange }: { onChange: () => void }) {
         rowKey={(device) => device.id}
         empty="No device is paired."
       />
+      {local && (
+        <Suspense fallback={<div aria-busy="true" className="min-h-24" />}>
+          <RelaySettings
+            onSaved={() => {
+              // A new relay closes open codes; pairing is ready again at once.
+              setQr(undefined);
+              setPin(undefined);
+              onChange();
+              void devices.reload();
+            }}
+          />
+        </Suspense>
+      )}
       <div className="flex flex-col gap-4 rounded-xl border border-line bg-panel p-4">
         <div>
           <h3 className="font-medium">Pair a device</h3>
           <p className="max-w-prose text-muted">
             {devices.data && !relay
-              ? "Pairing needs a relay. Set relay_url in the configuration or start the daemon with --local-relay."
+              ? "Pairing needs a relay. Add one under Remote relay above, or start the daemon with --local-relay."
               : "Codes work once and expire quickly. Devices connect end-to-end encrypted through your configured relay."}
           </p>
         </div>

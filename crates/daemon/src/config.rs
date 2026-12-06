@@ -501,6 +501,7 @@ impl Config {
                 || !daemon.cloud_cli_profiles.is_empty(),
             privacy: privacy_pinned,
             audio: daemon.audio.is_some(),
+            relay: app.relay_url.is_some(),
         };
         Ok(Self {
             app,
@@ -558,6 +559,22 @@ impl Config {
                 match tts.validate() {
                     Ok(_) => self.tts = Some(tts),
                     Err(err) => skipped.push(format!("saved text-to-speech: {err}")),
+                }
+            }
+        }
+        // Issue #42: the relay saved in Settings → Devices, checked again by the rules of
+        // `core-e2ee`, so that a remote `ws://` never reaches the relay client.
+        if !self.managed.relay {
+            if let Some(url) = &settings.relay_url {
+                let pairing = PairingConfig {
+                    app_url: self.daemon.app_url.clone(),
+                    relay_url: Some(url.trim().trim_end_matches('/').to_owned()),
+                };
+                match pairing.validate() {
+                    Ok(()) => self.app.relay_url = pairing.relay_url,
+                    Err(_) => skipped.push(
+                        "saved relay: it must be wss:// (or ws:// on this machine)".to_owned(),
+                    ),
                 }
             }
         }
@@ -981,6 +998,33 @@ notify_on_cloud_exhausted = \"yes\"
             assert!(parse(text).is_err(), "{text}");
         }
         assert!(parse("relay_url = \"wss://relay.example\"").is_ok());
+    }
+
+    /// Issue #42: a relay saved in Settings is used at start unless `config.toml` pins one, and a
+    /// saved relay that breaks the rules is left out instead of dialled.
+    #[test]
+    fn a_saved_relay_is_used_unless_the_file_pins_one() {
+        let saved = |url: &str| VaultSettings {
+            relay_url: Some(url.to_owned()),
+            ..VaultSettings::default()
+        };
+        let mut open = parse("").expect("defaults");
+        assert!(!open.managed.relay);
+        assert!(open.apply_vault(&saved("wss://relay.example/")).is_empty());
+        assert_eq!(open.app.relay_url.as_deref(), Some("wss://relay.example"));
+
+        for bad in ["ws://relay.example", "http://relay.example", "wss://relay.example?x=1"] {
+            let mut config = parse("").expect("defaults");
+            let skipped = config.apply_vault(&saved(bad));
+            assert_eq!(skipped.len(), 1, "{bad}");
+            assert!(!skipped[0].contains("relay.example"), "the URL is not echoed");
+            assert_eq!(config.app.relay_url, None, "{bad}");
+        }
+
+        let mut pinned = parse("relay_url = \"wss://pinned.example\"").expect("pinned");
+        assert!(pinned.managed.relay);
+        assert!(pinned.apply_vault(&saved("wss://relay.example")).is_empty());
+        assert_eq!(pinned.app.relay_url.as_deref(), Some("wss://pinned.example"));
     }
 
     #[test]

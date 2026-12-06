@@ -88,7 +88,7 @@ pub use discovery::{
     VOICE_DETECT_TIMEOUT, WHISPER_CPP,
 };
 pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};
-pub use relay::RelayClient;
+pub use relay::{start_relay, stop_relay, RelayClient};
 pub use session::{is_secret_shaped, LAUNCH_TICKET_TTL, MAX_LAUNCH_TICKETS, SESSION_TTL_DAYS};
 pub use setup::{
     load_vault_settings, AudioFactory, CliProfileSetting, CliProvider, ManagedByConfig,
@@ -152,6 +152,8 @@ pub struct AppState {
     store: Arc<SqliteStore>,
     router: Arc<ModelRouter>,
     devices: Arc<DeviceService>,
+    /// The relay client, replaced live when Settings changes the relay (Issue #42).
+    relay: Arc<relay::RelaySupervisor>,
     access: Arc<AccessPolicy>,
     consents: Arc<ConsentStore>,
     /// Keeps the stored and the live privacy policy in the same order.
@@ -264,6 +266,7 @@ impl AppState {
             store,
             router,
             devices,
+            relay: Arc::default(),
             access: Arc::new(access),
             consents: Arc::default(),
             policy_write: Arc::default(),

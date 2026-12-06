@@ -36,6 +36,7 @@ use crate::{
     audio::{AudioMemoService, TtsService},
     auth::Actor,
     connectors::{ConfiguredConnector, ConnectorTester, LiveConnectorTester},
+    devices::{normalized_relay_url, MAX_RELAY_URL_LEN},
     discovery::{ActiveVoice, DetectedVoice, DiscoveryTargets, VoiceEndpoint, VoiceSource},
     error::{ApiError, ApiJson},
     records::{audit_event, save_policy},
@@ -62,6 +63,8 @@ pub struct ManagedByConfig {
     pub privacy: bool,
     /// `[daemon.audio]`.
     pub audio: bool,
+    /// `relay_url`, or the daemon runs with `--local-relay` (Issue #42).
+    pub relay: bool,
 }
 
 /// A signed-in subscription CLI account, in failover order.
@@ -111,6 +114,10 @@ pub struct VaultSettings {
     /// turned off, so the sidecar is never started.
     #[serde(default)]
     pub voice_managed_enabled: Option<bool>,
+    /// The relay for pairing and remote access, set in Settings → Devices (Issue #42). Validated
+    /// before it is saved and again at every start.
+    #[serde(default)]
+    pub relay_url: Option<String>,
 }
 
 impl VaultSettings {
@@ -317,6 +324,11 @@ pub async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, 
             audio_stt: state.audio_service().is_some(),
         },
         "relay_configured": state.devices.relay_url().is_some(),
+        // Issue #42: the relay in force, whether `config.toml` or `--local-relay` pins it, and how
+        // its client is doing. Only on this machine: the setup routes are not in the relay API.
+        "relay_url": state.devices.relay_url(),
+        "relay_pinned": state.setup.managed.relay,
+        "relay_state": state.devices.relay_state(),
         "simplefin_connected": simplefin_connected,
     })))
 }
@@ -349,6 +361,8 @@ pub struct SettingsRequest {
     audio_tts_base_url: Option<String>,
     /// Turns the managed local voice on or off (Issue #35a).
     voice_managed_enabled: Option<bool>,
+    /// The relay for pairing (Issue #42). An empty string removes it.
+    relay_url: Option<String>,
 }
 
 impl SettingsRequest {
@@ -375,6 +389,7 @@ impl SettingsRequest {
             ("audio_stt_base_url", self.audio_stt_base_url.is_some()),
             ("audio_tts_base_url", self.audio_tts_base_url.is_some()),
             ("voice_managed_enabled", self.voice_managed_enabled.is_some()),
+            ("relay_url", self.relay_url.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, sent)| sent.then_some(name))
@@ -447,6 +462,13 @@ fn merged(
     if managed.audio && request.touches_audio() {
         return Err(managed_error("Speech-to-text"));
     }
+    if managed.relay && request.relay_url.is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "managed_by_config",
+            "The relay is set in config.toml or by --local-relay, which take precedence. Change it there.",
+        ));
+    }
     let mut next = current.clone();
     if let Some(backend) = request.local_llm_backend {
         next.local_llm_backend = Some(backend);
@@ -482,6 +504,14 @@ fn merged(
     }
     if let Some(on) = request.voice_managed_enabled {
         next.voice_managed_enabled = Some(on);
+    }
+    if let Some(url) = &request.relay_url {
+        // Checked against the rules of `core-e2ee` in [`prepare`], which knows the app URL.
+        let url = normalized_relay_url(url);
+        if url.len() > MAX_RELAY_URL_LEN {
+            return Err(ApiError::invalid("relay_url is too long"));
+        }
+        next.relay_url = (!url.is_empty()).then_some(url);
     }
     Ok(next)
 }
@@ -560,6 +590,8 @@ struct Prepared {
     audio: Option<Option<AudioMemoService>>,
     tts: Option<Option<TtsService>>,
     policy: Option<PrivacyPolicy>,
+    /// The relay to switch to (Issue #42), already checked.
+    relay: Option<Option<String>>,
 }
 
 async fn prepare(
@@ -630,12 +662,23 @@ async fn prepare(
         monthly_cloud_budget_usd: budget,
         ..PrivacyPolicy::from_preset(preset)
     });
+    // Never `ws://` to another machine, nor anything that is not a plain relay URL: refused here,
+    // before anything is saved.
+    let relay = if request.relay_url.is_some() {
+        if let Some(url) = &next.relay_url {
+            state.devices.check_relay_url(url)?;
+        }
+        Some(next.relay_url.clone())
+    } else {
+        None
+    };
     Ok(Prepared {
         local,
         cloud,
         audio,
         tts,
         policy,
+        relay,
     })
 }
 
@@ -717,6 +760,10 @@ async fn save(
         if let Some(on) = request.voice_managed_enabled {
             crate::managed_voice::set_enabled(&state, on).await;
         }
+        if let Some(relay) = prepared.relay {
+            // Live: the relay client restarts on the new relay, or stops (Issue #42).
+            crate::relay::apply_relay_url(&state, relay).await?;
+        }
         if let Some(policy) = prepared.policy {
             state.router.update_policy(policy.clone()).await;
             let event = audit_event(actor, "privacy_policy", "updated", json!(policy));
@@ -728,6 +775,7 @@ async fn save(
             "completed": next.completed,
             "cloud_cli_profiles": next.cloud_cli_profiles.as_ref().map(Vec::len),
             "privacy_preset": next.privacy_preset,
+            "relay_configured": next.relay_url.is_some(),
         });
         let outcome = if complete { "completed" } else { "updated" };
         let event = audit_event(actor, "setup_settings", outcome, detail);
@@ -1023,6 +1071,7 @@ mod tests {
             cloud: true,
             privacy: true,
             audio: true,
+            relay: true,
         };
         let current = VaultSettings::default();
         for pinned in [
@@ -1031,6 +1080,8 @@ mod tests {
             json!({"cloud_cli_profiles": []}),
             json!({"privacy_preset": "open_default"}),
             json!({"audio_tts_base_url": ""}),
+            json!({"relay_url": "wss://relay.example"}),
+            json!({"relay_url": ""}),
         ] {
             let err = merged(managed, &current, &request(pinned.clone())).expect_err("managed");
             assert_eq!(err.code(), "managed_by_config", "{pinned}");
