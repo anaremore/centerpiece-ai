@@ -87,6 +87,11 @@ pub struct McpServerConfig {
     /// Extra words that make this server's tools relevant to a request.
     #[serde(default)]
     pub keywords: Vec<String>,
+    /// If not empty, this server's tools are offered only for a request that contains one of
+    /// these words exactly (case ignored, no prefix matching). Keeps a server whose tool names
+    /// are everyday verbs ("create", "update") from being offered for unrelated questions.
+    #[serde(default)]
+    pub required_keywords: Vec<String>,
 }
 
 impl McpServerConfig {
@@ -97,6 +102,7 @@ impl McpServerConfig {
             domain,
             tool_effects: BTreeMap::new(),
             keywords: Vec::new(),
+            required_keywords: Vec::new(),
         }
     }
 
@@ -109,6 +115,17 @@ impl McpServerConfig {
     #[must_use]
     pub fn with_keywords(mut self, words: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.keywords.extend(words.into_iter().map(Into::into));
+        self
+    }
+
+    /// See [`Self::required_keywords`].
+    #[must_use]
+    pub fn with_required_keywords(
+        mut self,
+        words: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.required_keywords
+            .extend(words.into_iter().map(Into::into));
         self
     }
 }
@@ -359,6 +376,14 @@ fn matches_word(words: &BTreeSet<String>, wanted: &str) -> bool {
 /// Each word of the request counts once, by the best place it appears in. What the server wrote
 /// about a tool counts least, so stuffing a description with keywords gains little.
 fn relevance(request: &BTreeSet<String>, config: &McpServerConfig, tool: &RegisteredTool) -> u32 {
+    if !config.required_keywords.is_empty()
+        && !config
+            .required_keywords
+            .iter()
+            .any(|word| request.contains(&word.to_lowercase()))
+    {
+        return 0;
+    }
     let name = words(&tool.name);
     let keywords = words(&config.keywords.join(" "));
     let server = words(&config.id);
@@ -444,6 +469,46 @@ mod tests {
         assert!(registry
             .select_tools_for_turn("tell me a joke", 4)
             .is_empty());
+    }
+
+    /// A server with required keywords is offered only when the request says one of them, as a
+    /// whole word: its everyday tool names ("create", "update") or a word sharing a prefix with a
+    /// keyword ("notebook") do not count. Fails without the check in `relevance`.
+    #[test]
+    fn required_keywords_gate_a_server_on_an_exact_word() {
+        let mut registry = ToolRegistry::default();
+        registry
+            .register_server(
+                McpServerConfig::new("personal", DomainTag::Tasks)
+                    .with_keywords(["due", "note", "task"])
+                    .with_required_keywords(["task", "note"]),
+                McpServerLocality::LocalStdio,
+            )
+            .expect("personal");
+        registry
+            .set_tools(
+                "personal",
+                [
+                    descriptor("create_task", "Adds the user's own to-do item"),
+                    descriptor("update_task", "Changes the user's to-do item"),
+                ],
+            )
+            .expect("tools");
+        for request in [
+            "create a poem about the sea",
+            "give me an update on the news",
+            "what is due to the rain in Spain",
+            "which notebook should I buy",
+            "what is the capital of France",
+        ] {
+            assert!(
+                registry.select_tools_for_turn(request, 4).is_empty(),
+                "{request}"
+            );
+        }
+        let tools = registry.select_tools_for_turn("Create a TASK to buy milk", 4);
+        assert_eq!(tools[0].qualified_name(), "personal__create_task");
+        assert_eq!(registry.select_tools_for_turn("note this down", 4).len(), 2);
     }
 
     #[test]

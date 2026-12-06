@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use core_types::{CloudCleared, ENV_PREFIX};
+use core_types::{CloudCleared, TaintedContext, ENV_PREFIX};
 #[cfg(windows)]
 use process_wrap::tokio::JobObject;
 #[cfg(unix)]
@@ -76,6 +76,17 @@ pub trait LocalMcpTransport: Send + Sync {
     async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>>;
     /// Sends the call at most once. After an error it is unknown whether the server acted on it.
     async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput>;
+
+    /// [`Self::call_tool`], with where the call came from: its trust, domains and whether a
+    /// person was waiting. The gate always calls this one. An in-process server that stores what
+    /// it is given overrides it to keep that provenance (a call proposed by untrusted content and
+    /// then approved is still untrusted content); every other server can ignore it.
+    async fn call_tool_tainted(
+        &self,
+        call: &TaintedContext<McpToolCall>,
+    ) -> McpResult<McpToolOutput> {
+        self.call_tool(call.as_local_ref()).await
+    }
 }
 
 /// A server that passes data on to a third party.

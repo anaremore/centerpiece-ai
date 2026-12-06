@@ -433,6 +433,7 @@ fn mcp_server(
         domain: section.domain,
         tool_effects: section.tool_effects.clone(),
         keywords: section.keywords.clone(),
+        required_keywords: Vec::new(),
     };
     let transport = match (&section.program, &section.url) {
         (Some(program), None) => {

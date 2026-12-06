@@ -551,7 +551,7 @@ impl Inner {
         .await?;
 
         let result = match dispatch {
-            Dispatch::Local(transport, call) => transport.call_tool(call.as_local_ref()).await,
+            Dispatch::Local(transport, call) => transport.call_tool_tainted(&call).await,
             Dispatch::Remote(transport, call) => transport.call_tool(call).await,
         };
 

@@ -29,6 +29,7 @@ mod hue_tools;
 mod ingest;
 mod jobs;
 mod models;
+mod os_tools;
 mod passkey;
 mod profile;
 mod records;
@@ -101,6 +102,7 @@ pub use hue::{start_hue_bridges, HueManager, HueNet};
 pub use spotify_oauth::SpotifyOAuth;
 pub use spotify_player::{start_spotify_accounts, PREFERRED_DEVICE_KEY};
 pub use spotify_tools::SPOTIFY_SERVER_ID;
+pub use os_tools::{start_personal_tools, PERSONAL_SERVER_ID};
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
     HttpsSimplefinClaimer, SimplefinClaimer,

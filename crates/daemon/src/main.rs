@@ -708,6 +708,9 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     for server in &integrations.mcp_servers {
         server.register(state.mcp())?;
     }
+    // Built-in tasks, notes and reminders (Issue #29a). After the servers of `config.toml`, so
+    // that one of them named `personal` is left alone.
+    core_api::start_personal_tools(&state).await;
     // Mailboxes, calendars and bank feeds added in the web app (Issue #13a). Started, replaced and
     // stopped live by the connector routes from here on.
     state.connectors().enable_polling(Arc::clone(&sink));
