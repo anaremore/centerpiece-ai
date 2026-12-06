@@ -53,10 +53,10 @@ export async function bootMobileCompanion(options: { render: () => void }) {
     createRoot(host).render(
       createElement(LockScreen, { gate, appName: brand.display_name, appRoot: document.getElementById("root") }),
     );
-    // Taps and keys keep an unlocked app open past the idle timeout.
+    // Taps and keys keep an unlocked app open past the idle timeout; capture phase runs before child handlers.
     const active = () => gate.noteActivity();
-    document.addEventListener("pointerdown", active, { passive: true });
-    document.addEventListener("keydown", active);
+    document.addEventListener("pointerdown", active, { capture: true, passive: true });
+    document.addEventListener("keydown", active, { capture: true });
   }
 
   const send = transportOutboxSender(relayTransport);

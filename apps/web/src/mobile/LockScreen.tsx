@@ -28,7 +28,13 @@ export function LockScreen({ gate, appName, appRoot }: { gate: LockGate; appName
     // Nothing behind the lock can be focused, read out or tapped.
     if (appRoot) appRoot.inert = !unlocked;
     if (unlocked) setFailed(false);
-  }, [appRoot, unlocked]);
+    if (!unlocked) return;
+    // Proactively poll `isUnlocked()` so foreground idle expiry locks without waiting for a touch.
+    const timer = window.setInterval(() => {
+      gate.isUnlocked();
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [appRoot, gate, unlocked]);
 
   if (unlocked) return null;
 

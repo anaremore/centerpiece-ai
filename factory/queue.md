@@ -7,14 +7,13 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *Queue clear — awaiting Owner direction on next wave (Carbon #4 Native Mobile Build, Carbon #5 Encrypted Loopback Semantic Recall, or live dogfooding of `#32`–`#39b`).*
+- **Issue #41 (Tier A — Dispatched to Claude 1):** Encrypted Loopback Semantic Recall (Carbon #5: `MIGRATION_V11` `VaultCipher`-encrypted `memories.embedding_enc` + `embedding_model` with row-bound AAD, zero plaintext embeddings on disk, strictly loopback-only local Ollama `/api/embed` client with `:cloud`/remote refusal, `search_memories_hybrid` encrypted vector leg + salient/FTS5 RRF, `chat.rs` + memory-insert + Stage-3 wiring with silent fail-open fallback & `ADR-027`).
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Native Mobile Build (`apps/mobile` live entrypoint + `Xcode` / `Android Studio`):** Carbon #4 (`startMobileCompanion` in `main.tsx` + physical phone build).
-- **Encrypted Loopback Semantic Recall:** Carbon #5 (`VaultCipher`-encrypted `memories.embedding` + Ollama `/api/embed` hybrid RRF).
+- *Awaiting Owner direction after `#40` & `#41` ship.*
 
 ---
 
@@ -46,3 +45,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#38** | `v0.6` | A | `9baa9f1` | Seamless Per-Turn Hybrid Local/Cloud Routing within a single thread: `MIGRATION_V10` AEAD-bound `pinned_local`, `CloudCleared` clean-room history projection (0 bytes of `LocalOnly`/pinned turns in Cloud), transitive local-model laundering defense, fail-closed back-reference guard, AEAD-backed `continues_clean_turn` tool follow-up, per-turn MCP taint scoping, enabled QuickChat/Chat model picker & `ADR-025` (merges alone; `328/328` web tests, **`92.48 KiB / 120.00 KiB` gzip**) |
 | **#39a** | `v0.6` | A | `1683326` | Inline Web Image Search Wave 1: `DomainTag::Public` world-image vs. personal-photo classifier, SSRF-hardened `Zeroizing` RAM `ImageCache` + magic-byte/pixel-bomb raster guard + `GET /api/v1/media/image/:id` (local + E2EE RPC) + thread/forget erasure, zero-key Wikimedia Commons + Openverse + optional Brave Search BYOK (`/api/v1/connectors/brave-search/*`), `ResponseCard::WebImages` `card.v1`, built-in `web__search_images` tool, text-only cloud pre-hydration & `ADR-026` (merges alone; `331/331` web tests, **`92.48 KiB / 120.00 KiB` gzip**) |
 | **#39b** | `v0.6` | B | `04dda05` | Inline Web Image Search Wave 2 UI: `fetchMediaBlob` (local CSRF, E2EE binary, Tauri `media_image` command with 1 MiB cap + `is_opaque_id`), `blob:` CSP in `tauri.conf.json`, `<WebImagesBody />` 3-tile `@container` bento collage + native `<dialog>` lightbox + `404` fallback + `URL.revokeObjectURL`, and optional Brave Search BYOK card in `Settings → Connections` (`350/350` web tests, **`93.45 KiB / 120.00 KiB` gzip**, `68/68` desktop tests) |
+| **#40** | `v0.6` | B | `1b56da9` | Native Mobile Companion Live Entrypoint & Build Readiness (Carbon #4): lazy `boot()` -> `startMobileCompanion` before `<App />` mounts (`+0.48 KiB` core, `16.21 KiB` lazy `nativeEntry`), ciphertext-only IndexedDB `idbStorage`, `forget_recent`/`unpair` privacy event bus, `LockScreen` `BiometricGate` overlay, background sync & `prepare:native` (`386/386` web, `66/66` `mobile-bridge`, `103/103` `apps/mobile`, **`93.93 KiB / 120.00 KiB` gzip**) |

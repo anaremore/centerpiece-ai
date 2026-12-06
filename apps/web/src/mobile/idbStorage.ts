@@ -94,7 +94,13 @@ export function indexedDbRecordBackend(dbName: string, factory: IdbFactoryLike):
         return;
       }
       request.onupgradeneeded = () => request.result.createObjectStore(OBJECT_STORE);
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        const database = request.result;
+        database.onclose = database.onversionchange = () => {
+          opened = null;
+        };
+        resolve(database);
+      };
       request.onerror = request.onblocked = () => {
         opened = null;
         reject(new IdbStorageError("unavailable"));
@@ -107,6 +113,7 @@ export function indexedDbRecordBackend(dbName: string, factory: IdbFactoryLike):
       transaction = (await db()).transaction(OBJECT_STORE, mode);
       request = act(transaction.objectStore(OBJECT_STORE));
     } catch {
+      opened = null;
       throw new IdbStorageError("unavailable");
     }
     // Resolved on commit, so a write is durable before the outbox counts it as queued.
@@ -125,14 +132,12 @@ export function indexedDbRecordBackend(dbName: string, factory: IdbFactoryLike):
 }
 
 /** IndexedDB storage, or `null` when this WebView has none (the companion then keeps it in memory). */
-export function openIdbStorage(
-  dbName: string,
-  factory: unknown = (globalThis as { indexedDB?: unknown }).indexedDB,
-): KeyValueFileStorage | null {
+export function openIdbStorage(dbName: string, factory?: unknown): KeyValueFileStorage | null {
   try {
-    if (typeof factory !== "object" || factory === null) return null;
-    if (typeof (factory as { open?: unknown }).open !== "function") return null;
-    return new IdbKeyValueFileStorage(indexedDbRecordBackend(dbName, factory as IdbFactoryLike));
+    const resolved = arguments.length >= 2 ? factory : (globalThis as { indexedDB?: unknown }).indexedDB;
+    if (typeof resolved !== "object" || resolved === null) return null;
+    if (typeof (resolved as { open?: unknown }).open !== "function") return null;
+    return new IdbKeyValueFileStorage(indexedDbRecordBackend(dbName, resolved as IdbFactoryLike));
   } catch {
     return null;
   }

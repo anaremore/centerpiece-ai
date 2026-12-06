@@ -37,9 +37,13 @@ function checkWebBuild() {
 /** Runs a fixed command from the repo root; stops at the first failure. */
 function run(label, command, args) {
   console.log(`mobile-prepare: ${label}`);
-  // `shell` only for npm, so it resolves to `npm.cmd` on Windows; every argument is a fixed literal.
-  const shell = command === "npm" && process.platform === "win32";
-  const result = spawnSync(command, args, { cwd: ROOT, stdio: "inherit", shell });
+  const result =
+    command === "npm" && process.env.npm_execpath
+      ? spawnSync(process.execPath, [process.env.npm_execpath, ...args], { cwd: ROOT, stdio: "inherit" })
+      : spawnSync(command === "npm" && process.platform === "win32" ? "npm.cmd" : command, args, {
+          cwd: ROOT,
+          stdio: "inherit",
+        });
   if (result.status !== 0) fail(`${label} failed`);
 }
 
