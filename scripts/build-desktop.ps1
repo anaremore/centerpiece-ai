@@ -48,7 +48,7 @@ function Invoke-Step {
 
 $DaemonName = Read-BrandValue 'daemon_name'
 $DisplayName = Read-BrandValue 'display_name'
-$Exe = if ($IsWindows -or $env:OS -eq 'Windows_NT') { '.exe' } else { '' }
+$Exe = if (((Test-Path Variable:IsWindows) -and $IsWindows) -or $env:OS -eq 'Windows_NT') { '.exe' } else { '' }
 
 Push-Location $Root
 try {

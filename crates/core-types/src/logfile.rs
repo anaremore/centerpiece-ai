@@ -82,14 +82,14 @@ impl RotatingLogFile {
 
     fn rotate(&mut self) -> io::Result<()> {
         self.file.flush()?;
-        match fs::remove_file(&self.rotated) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-        // If another process holds the file in a way that prevents the rename, truncating in place
-        // still keeps the bound; only the older half of the history is lost.
-        let renamed = fs::rename(&self.path, &self.rotated).is_ok();
+        // If another process holds `.log.1` or `.log` in a way that prevents remove/rename,
+        // truncating in place still keeps the disk bound; only the older half is lost.
+        let removed_old = match fs::remove_file(&self.rotated) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        let renamed = removed_old && fs::rename(&self.path, &self.rotated).is_ok();
         self.file = open_log(&self.path, !renamed)?;
         self.len = 0;
         Ok(())
