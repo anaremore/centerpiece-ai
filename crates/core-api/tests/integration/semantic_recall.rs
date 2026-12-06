@@ -97,6 +97,9 @@ impl Ollama {
         let request: Value = serde_json::from_str(&body).expect("embed json");
         assert_eq!(request["model"], EMBED_MODEL);
         let input = request["input"].as_str().expect("input").to_owned();
+        if input.contains("FAIL_EMBED") {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         let vector = toy_vector(&input);
         mock.embedded.lock().expect("lock").push(input);
         let answer = json!({ "model": EMBED_MODEL, "embeddings": [vector] });
@@ -391,4 +394,46 @@ async fn an_unreachable_ollama_changes_nothing() {
     assert!(daemon.state.memory_embeddings().embed_query("oat milk").await.is_none());
     assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
     assert_eq!(daemon.ollama.embed_hits.load(Ordering::SeqCst), 0);
+}
+
+/// Review S2: one memory that fails to embed must not starve older memories in the same batch.
+#[tokio::test]
+async fn one_failing_memory_does_not_block_older_memories_in_backfill() {
+    let daemon = Daemon::start(200).await;
+    let now = chrono::Utc::now();
+    // Insert directly into the store (no `nudge()` race) with the failing row newer than the healthy one.
+    let older = core_types::MemoryEntry {
+        id: uuid::Uuid::new_v4(),
+        title: "Older".to_owned(),
+        content: "passport renewal".to_owned(),
+        domain: core_types::DomainTag::Notes,
+        trust: core_types::TrustTaint::TrustedUser,
+        source_refs: Vec::new(),
+        embedding: None,
+        created_at: now - chrono::Duration::seconds(10),
+        updated_at: now - chrono::Duration::seconds(10),
+    };
+    let poison = core_types::MemoryEntry {
+        id: uuid::Uuid::new_v4(),
+        title: "Poison".to_owned(),
+        content: "FAIL_EMBED note".to_owned(),
+        domain: core_types::DomainTag::Notes,
+        trust: core_types::TrustTaint::TrustedUser,
+        source_refs: Vec::new(),
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    };
+    daemon.store.upsert_memory(&older).await.expect("older");
+    daemon.store.upsert_memory(&poison).await.expect("poison");
+
+    let embedded = daemon.state.memory_embeddings().backfill_once().await;
+    assert_eq!(embedded, 1, "older healthy memory must still be embedded despite newer failure");
+    let remaining = daemon
+        .store
+        .list_unembedded_memories(EMBED_MODEL, 10)
+        .await
+        .expect("list");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].title, "Poison");
 }

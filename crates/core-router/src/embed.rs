@@ -96,7 +96,11 @@ pub fn choose_embedding_model(installed: &[LocalModelInfo], configured: Option<&
             let tagged = if wanted.contains(':') { wanted.to_owned() } else { format!("{wanted}:latest") };
             return installed
                 .iter()
-                .find(|info| info.name == wanted || info.name == tagged)
+                .find(|info| {
+                    info.name == wanted
+                        || info.name == tagged
+                        || format!("{}:latest", info.name) == tagged
+                })
                 .map(|info| info.name.clone());
         }
     }

@@ -444,3 +444,48 @@ async fn migration_11_wipes_legacy_plaintext_embeddings_on_disk() {
         assert!(!contains(&bytes, window), "legacy plaintext embedding bytes survived migration");
     }
 }
+
+/// Review S1: a background backfill write computed for pre-edit text is refused once the memory
+/// has been updated, leaving it pending so the edited text gets embedded on the next pass.
+#[tokio::test]
+async fn stale_embedding_after_edit_is_rejected() {
+    let store = SqliteStore::open_in_memory(StoreKey::generate()).expect("store");
+    let mut entry = memory("Original", "old text before edit", DomainTag::Notes);
+    let listed_updated_at = entry.updated_at;
+    store.upsert_memory(&entry).await.expect("insert");
+
+    // User edits the memory while the embedder is still computing a vector for the old text.
+    entry.content = "brand new text after edit".to_owned();
+    entry.updated_at = listed_updated_at + chrono::Duration::seconds(1);
+    store.upsert_memory(&entry).await.expect("edit");
+
+    let wrote = store
+        .set_memory_embedding_if_unchanged(entry.id, MODEL, &[1.0, 0.0, 0.0], listed_updated_at)
+        .await
+        .expect("cas write");
+    assert!(!wrote, "stale embedding must not overwrite an edited memory");
+
+    // Memory stays pending for the next backfill pass, and the old vector does not match it.
+    let pending = store.list_unembedded_memories(MODEL, 10).await.expect("list");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, entry.id);
+
+    let hits = store
+        .search_memories_hybrid(
+            "zzz",
+            Some(&QueryEmbedding::new(MODEL, vec![1.0, 0.0, 0.0]).with_min_similarity(0.5)),
+            &MemoryFilter::default(),
+        )
+        .await
+        .expect("search");
+    assert!(hits.is_empty(), "stale pre-edit vector must not steer recall");
+
+    // Writing with the current `updated_at` succeeds.
+    assert!(
+        store
+            .set_memory_embedding_if_unchanged(entry.id, MODEL, &[0.0, 1.0, 0.0], entry.updated_at)
+            .await
+            .expect("fresh write")
+    );
+    assert!(store.list_unembedded_memories(MODEL, 10).await.expect("list").is_empty());
+}

@@ -389,6 +389,16 @@ pub trait MemoryStore: Send + Sync {
         model: &str,
         embedding: &[f32],
     ) -> StoreResult<bool>;
+    /// Same as [`Self::set_memory_embedding`], but succeeds only if the memory's `updated_at`
+    /// still equals `expected_updated_at` inside the write transaction. Prevents a slow background
+    /// embed pass from storing an embedding of pre-edit text over a newer edit.
+    async fn set_memory_embedding_if_unchanged(
+        &self,
+        id: Uuid,
+        model: &str,
+        embedding: &[f32],
+        expected_updated_at: DateTime<Utc>,
+    ) -> StoreResult<bool>;
     /// Newest first, up to `limit` memories with no embedding by `model` (none at all, or one
     /// by another model), for a bounded backfill.
     async fn list_unembedded_memories(

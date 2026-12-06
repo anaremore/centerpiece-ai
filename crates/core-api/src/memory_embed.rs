@@ -13,6 +13,9 @@ use zeroize::Zeroizing;
 
 /// Memories embedded per backfill pass.
 pub const EMBED_BACKFILL_BATCH: usize = 32;
+/// Stop a backfill pass after this many consecutive embed failures (e.g. Ollama offline),
+/// so one bad/slow memory does not starve older memories in the batch.
+const MAX_CONSECUTIVE_EMBED_FAILURES: usize = 3;
 /// Cosine similarity a memory must reach to be recalled by meaning alone. Keeps a turn about
 /// nothing in particular from pulling in (and being pinned local by) unrelated memories.
 pub const SEMANTIC_MIN_SIMILARITY: f64 = 0.55;
@@ -23,6 +26,7 @@ pub struct MemoryEmbeddings {
     router: Arc<ModelRouter>,
     /// `None` only if the HTTP client could not be built: embeddings are then off.
     embedder: Option<LocalEmbedder>,
+    backfill_lock: tokio::sync::Mutex<()>,
     running: AtomicBool,
     again: AtomicBool,
 }
@@ -49,6 +53,7 @@ impl MemoryEmbeddings {
             store,
             router,
             embedder,
+            backfill_lock: tokio::sync::Mutex::new(()),
             running: AtomicBool::new(false),
             again: AtomicBool::new(false),
         }
@@ -63,15 +68,21 @@ impl MemoryEmbeddings {
     }
 
     /// Embeds up to [`EMBED_BACKFILL_BATCH`] memories that have no embedding by the current local
-    /// model, newest first. Stops at the first failure (the server went away or is busy).
-    /// Returns how many were sealed and stored.
+    /// model, newest first. Returns how many were sealed and stored.
     pub async fn backfill_once(&self) -> usize {
-        let Some(embedder) = self.embedder.as_ref() else {
+        let Ok(_guard) = self.backfill_lock.try_lock() else {
             return 0;
+        };
+        self.backfill_batch().await.0
+    }
+
+    async fn backfill_batch(&self) -> (usize, usize) {
+        let Some(embedder) = self.embedder.as_ref() else {
+            return (0, 0);
         };
         let local = self.router.local_config();
         let Some(model) = embedder.model(&local).await else {
-            return 0;
+            return (0, 0);
         };
         let Ok(pending) = self
             .store
@@ -79,21 +90,33 @@ impl MemoryEmbeddings {
             .await
         else {
             tracing::warn!("memories to embed could not be listed");
-            return 0;
+            return (0, 0);
         };
+        let pending_len = pending.len();
         let mut stored = 0;
+        let mut consecutive_failures = 0;
         for entry in pending {
             let text = Zeroizing::new(format!("{}\n{}", entry.title, entry.content));
             let Some(vector) = embedder.embed(&local, &text, MEMORY_EMBED_TIMEOUT).await else {
-                break;
+                consecutive_failures += 1;
+                if consecutive_failures >= MAX_CONSECUTIVE_EMBED_FAILURES {
+                    break;
+                }
+                continue;
             };
+            consecutive_failures = 0;
             // The model changed under us: the next pass lists again for the new one.
             if vector.model() != model {
                 break;
             }
             match self
                 .store
-                .set_memory_embedding(entry.id, vector.model(), vector.vector())
+                .set_memory_embedding_if_unchanged(
+                    entry.id,
+                    vector.model(),
+                    vector.vector(),
+                    entry.updated_at,
+                )
                 .await
             {
                 Ok(true) => stored += 1,
@@ -107,16 +130,19 @@ impl MemoryEmbeddings {
         if stored > 0 {
             tracing::debug!(count = stored, "memories embedded locally");
         }
-        stored
+        (stored, pending_len)
     }
 
     /// Embeds what is pending, a batch at a time, up to `max_batches`.
     pub async fn backfill(&self, max_batches: usize) -> usize {
+        let Ok(_guard) = self.backfill_lock.try_lock() else {
+            return 0;
+        };
         let mut total = 0;
         for _ in 0..max_batches {
-            let stored = self.backfill_once().await;
+            let (stored, pending_len) = self.backfill_batch().await;
             total += stored;
-            if stored < EMBED_BACKFILL_BATCH {
+            if pending_len < EMBED_BACKFILL_BATCH || stored == 0 {
                 break;
             }
         }

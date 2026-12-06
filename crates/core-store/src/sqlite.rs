@@ -174,6 +174,60 @@ impl SqliteStore {
         })
     }
 
+    async fn write_memory_embedding(
+        &self,
+        id: Uuid,
+        model: &str,
+        embedding: &[f32],
+        expected_updated_at: Option<DateTime<Utc>>,
+    ) -> StoreResult<bool> {
+        if !is_valid_embedding_model(model) {
+            return Err(StoreError::InvalidData(
+                "embedding model must be 1-256 printable ASCII characters".to_owned(),
+            ));
+        }
+        if !is_valid_embedding(embedding) {
+            return Err(StoreError::InvalidData(format!(
+                "embedding must have 1-{MAX_EMBEDDING_DIMS} finite values"
+            )));
+        }
+        let model = model.to_owned();
+        let vector = Zeroizing::new(embedding.to_vec());
+        self.with_writer(move |conn, cipher| {
+            let id_str = id.to_string();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT domain, trust, updated_at FROM memories WHERE id = ?1",
+                    params![&id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((domain, trust, updated_at)) = row else {
+                return Ok(false);
+            };
+            if let Some(expected) = expected_updated_at {
+                if parse_ts(&updated_at)? != expected {
+                    return Ok(false);
+                }
+            }
+            let sealed = seal_embedding(
+                cipher,
+                &embedding_aad(&id_str, &domain, &trust, &model),
+                &vector,
+            )?;
+            // Bound to the domain, trust, and updated_at just read, inside the same write transaction.
+            let changed = tx.execute(
+                "UPDATE memories SET embedding = NULL, embedding_enc = ?1, embedding_model = ?2
+                 WHERE id = ?3 AND domain = ?4 AND trust = ?5 AND updated_at = ?6",
+                params![sealed, model, id_str, domain, trust, updated_at],
+            )?;
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
     /// Returns the active SQLite `journal_mode` pragma on the writer connection.
     pub async fn journal_mode(&self) -> StoreResult<String> {
         self.with_writer(|conn, _| {
@@ -2149,46 +2203,18 @@ impl MemoryStore for SqliteStore {
         model: &str,
         embedding: &[f32],
     ) -> StoreResult<bool> {
-        if !is_valid_embedding_model(model) {
-            return Err(StoreError::InvalidData(
-                "embedding model must be 1-256 printable ASCII characters".to_owned(),
-            ));
-        }
-        if !is_valid_embedding(embedding) {
-            return Err(StoreError::InvalidData(format!(
-                "embedding must have 1-{MAX_EMBEDDING_DIMS} finite values"
-            )));
-        }
-        let model = model.to_owned();
-        let vector = Zeroizing::new(embedding.to_vec());
-        self.with_writer(move |conn, cipher| {
-            let id_str = id.to_string();
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let row: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT domain, trust FROM memories WHERE id = ?1",
-                    params![&id_str],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((domain, trust)) = row else {
-                return Ok(false);
-            };
-            let sealed = seal_embedding(
-                cipher,
-                &embedding_aad(&id_str, &domain, &trust, &model),
-                &vector,
-            )?;
-            // Bound to the domain and trust just read, inside the same write transaction.
-            let changed = tx.execute(
-                "UPDATE memories SET embedding = NULL, embedding_enc = ?1, embedding_model = ?2
-                 WHERE id = ?3 AND domain = ?4 AND trust = ?5",
-                params![sealed, model, id_str, domain, trust],
-            )?;
-            tx.commit()?;
-            Ok(changed == 1)
-        })
-        .await
+        self.write_memory_embedding(id, model, embedding, None).await
+    }
+
+    async fn set_memory_embedding_if_unchanged(
+        &self,
+        id: Uuid,
+        model: &str,
+        embedding: &[f32],
+        expected_updated_at: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        self.write_memory_embedding(id, model, embedding, Some(expected_updated_at))
+            .await
     }
 
     async fn list_unembedded_memories(
