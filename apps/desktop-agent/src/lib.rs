@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod daemon;
+pub mod ducking;
 pub mod ipc;
 pub mod ptt;
 pub mod shortcut;
@@ -105,6 +106,7 @@ pub fn run() {
             ipc::ptt_stop,
             ipc::tts_speak,
             ipc::tts_stop,
+            ipc::finish_voice_turn,
             ipc::hide_quick_chat,
             ipc::open_control_plane,
             ipc::get_quick_chat_shortcut,
@@ -132,7 +134,8 @@ pub fn run() {
             if let Some(jobs) = agent.take_speak_queue() {
                 let daemon = Arc::clone(&agent.daemon);
                 let player = Arc::clone(&agent.speech);
-                tauri::async_runtime::spawn(ipc::speech_worker(jobs, daemon, player));
+                let pending = Arc::clone(&agent.speech_pending);
+                tauri::async_runtime::spawn(ipc::speech_worker(jobs, daemon, player, pending));
             }
 
             // Register the saved Quick Chat shortcut; if another app holds it, startup goes on and

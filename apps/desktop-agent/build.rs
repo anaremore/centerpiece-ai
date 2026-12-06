@@ -13,6 +13,7 @@ fn main() {
                 "ptt_stop",
                 "tts_speak",
                 "tts_stop",
+                "finish_voice_turn",
                 "hide_quick_chat",
                 "open_control_plane",
                 "get_quick_chat_shortcut",

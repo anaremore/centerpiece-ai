@@ -1,0 +1,69 @@
+# Optional always-on Spotify Connect speaker (librespot), run as a systemd *user* service.
+#
+# Install (see docs/guides/spotify-speaker.md):
+#   mkdir -p ~/.config/systemd/user
+#   cp spotify-speaker.service.example ~/.config/systemd/user/spotify-speaker.service
+#   # edit SPEAKER_NAME below, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now spotify-speaker.service
+#   loginctl enable-linger "$USER"   # keep it running when nobody is logged in
+#
+# No passwords or tokens live here. The speaker advertises itself on your home network
+# (Zeroconf / Spotify Connect); the first time you pick it in a Spotify app on the same network,
+# that app hands it a session, which librespot caches in ~/.cache/spotify-speaker (mode 0700).
+# Requires Spotify Premium.
+
+[Unit]
+Description=Spotify Connect speaker (librespot)
+Documentation=https://github.com/librespot-org/librespot/wiki
+Wants=network-online.target sound.target
+After=network-online.target sound.target pipewire.service pulseaudio.service
+
+[Service]
+Type=simple
+# The name shown in Spotify's device list; pick it as your Preferred Speaker in Setup.
+# `${SPEAKER_NAME}` (with braces) reaches librespot as one argument, spaces included.
+Environment="SPEAKER_NAME=<Your Assistant> Speaker"
+# Created by systemd as $XDG_CACHE_HOME/spotify-speaker (usually ~/.cache/spotify-speaker).
+CacheDirectory=spotify-speaker
+CacheDirectoryMode=0700
+# Adjust the path if librespot is not in /usr/bin (for `cargo install`: %h/.cargo/bin/librespot).
+# Audio backend: add `--backend alsa` (direct to hardware) or `--backend pulseaudio` (PipeWire or
+# PulseAudio desktops) if the built-in default does not reach your speaker.
+ExecStart=/usr/bin/librespot \
+    --name ${SPEAKER_NAME} \
+    --device-type speaker \
+    --bitrate 320 \
+    --initial-volume 50 \
+    --enable-volume-normalisation \
+    --system-cache %C/spotify-speaker \
+    --disable-audio-cache \
+    --quiet
+Restart=on-failure
+RestartSec=5
+
+# Hardening. Works on systemd 247+ with unprivileged user namespaces; if your distro refuses a
+# line (the unit fails with "Failed to set up user namespacing"), comment that line out.
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Zeroconf (mDNS) and Spotify need IPv4/IPv6; netlink lists network interfaces; unix sockets reach
+# PipeWire / PulseAudio.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=default.target

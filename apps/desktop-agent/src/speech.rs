@@ -175,6 +175,9 @@ pub struct SpeechQueue {
     generation: Arc<AtomicU64>,
     clips: Mutex<VecDeque<Queued>>,
     wake: Condvar,
+    /// Set (under the `clips` lock) when the playback thread takes a clip, cleared once that clip
+    /// is fully in the output ring, so "queued or being pushed" never has a gap.
+    pushing: AtomicBool,
 }
 
 impl SpeechQueue {
@@ -240,6 +243,15 @@ impl SpeechQueue {
         self.len() == 0
     }
 
+    /// Whether a clip is waiting or still being fed to the speaker. Once this turns `false`, at
+    /// most one output ring (about 250 ms) of audio is left to play.
+    pub fn is_busy(&self) -> bool {
+        self.clips
+            .lock()
+            .map(|clips| !clips.is_empty() || self.pushing.load(Ordering::Acquire))
+            .unwrap_or(false)
+    }
+
     /// Waits up to `timeout` for the next clip of the current generation.
     fn next(&self, timeout: Duration) -> Option<(u64, SpeechClip)> {
         let mut clips = self.clips.lock().ok()?;
@@ -248,6 +260,7 @@ impl SpeechQueue {
         }
         while let Some(item) = clips.pop_front() {
             if item.generation == self.generation() {
+                self.pushing.store(true, Ordering::Release);
                 return Some((item.generation, item.clip));
             }
         }
@@ -375,6 +388,11 @@ impl SpeechPlayer {
         self.queue.barge_in()
     }
 
+    /// Whether a spoken reply is queued or still being fed to the speaker.
+    pub fn is_speaking(&self) -> bool {
+        self.queue.is_busy()
+    }
+
     /// Decodes `wav` and queues it for playback if `generation` is still current. Returns whether
     /// it was queued.
     pub fn play_wav(&self, generation: u64, wav: &[u8]) -> Result<bool, String> {
@@ -448,11 +466,15 @@ fn playback_thread(queue: &SpeechQueue, shutdown: &AtomicBool) {
                 Ok(opened) => output = Some(opened),
                 Err(err) => {
                     tracing::warn!(error = %err, "could not open the speaker");
+                    queue.pushing.store(false, Ordering::Release);
                     continue;
                 }
             }
         }
-        let Some(out) = output.as_mut() else { continue };
+        let Some(out) = output.as_mut() else {
+            queue.pushing.store(false, Ordering::Release);
+            continue;
+        };
         if out.ring_generation.load(Ordering::Acquire) != generation {
             // Wait until the callback has discarded the previous generation's audio, so it can
             // never play under the new one. A stream that cannot drain is replaced.
@@ -464,6 +486,7 @@ fn playback_thread(queue: &SpeechQueue, shutdown: &AtomicBool) {
                 DRAIN_TIMEOUT,
             ) {
                 output = None;
+                queue.pushing.store(false, Ordering::Release);
                 continue;
             }
             out.ring_generation.store(generation, Ordering::Release);
@@ -471,14 +494,15 @@ fn playback_thread(queue: &SpeechQueue, shutdown: &AtomicBool) {
         let samples = resample_linear(&clip.samples, clip.rate_hz, out.rate_hz);
         drop(clip);
         let keep_going = || queue.generation() == generation && !shutdown.load(Ordering::Acquire);
-        if push_clip(
+        let pushed = push_clip(
             &mut out.producer,
             &samples,
             &out.healthy,
             keep_going,
             DRAIN_TIMEOUT,
-        ) == PushOutcome::Dead
-        {
+        );
+        queue.pushing.store(false, Ordering::Release);
+        if pushed == PushOutcome::Dead {
             tracing::warn!("the speaker stopped playing; it will be reopened");
             output = None;
         }
@@ -763,5 +787,20 @@ mod tests {
         assert_eq!(player.play_wav(old, &wav(24_000, 1, &[1, 2, 3])), Ok(false));
         assert!(player.play_wav(new, b"junk").is_err());
         assert!(player.thread.lock().unwrap().is_none(), "no device opened");
+    }
+
+    #[test]
+    fn busy_covers_queued_and_in_flight_clips_without_a_gap() {
+        let queue = SpeechQueue::new();
+        assert!(!queue.is_busy());
+        let generation = queue.generation();
+        assert!(queue.enqueue(generation, clip(10)));
+        assert!(queue.is_busy(), "queued");
+        let taken = queue.next(Duration::from_millis(1));
+        assert!(taken.is_some());
+        assert!(queue.is_empty());
+        assert!(queue.is_busy(), "taken but not yet pushed to the speaker");
+        queue.pushing.store(false, Ordering::Release);
+        assert!(!queue.is_busy(), "fully pushed");
     }
 }

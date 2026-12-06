@@ -317,6 +317,12 @@ impl DaemonHandle {
         &self.stream_http
     }
 
+    /// The authenticated-loopback request client (no proxy, no redirects). Callers with a tighter
+    /// latency budget set a per-request `timeout`.
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// Checks whether a local daemon is already healthy on the configured loopback address.
     pub async fn is_healthy(&self) -> bool {
         let url = format!("{}/api/v1/health", self.settings.base_url());
