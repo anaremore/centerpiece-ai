@@ -466,7 +466,7 @@ function SmartHomeBody({
   compact: boolean;
 }) {
   const tiles = roomTiles(card);
-  const shown = compact ? tiles.slice(0, 4) : tiles;
+  const shown = compact ? tiles.slice(0, 8) : tiles;
   return (
     <div className="flex flex-col gap-2">
       <p className="text-xs text-muted">{lightsSummary(card)}</p>
