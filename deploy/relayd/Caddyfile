@@ -1,0 +1,4 @@
+# Replace with your relay hostname (DNS A/AAAA pointed at this server, ports 80/443 open).
+relay.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
