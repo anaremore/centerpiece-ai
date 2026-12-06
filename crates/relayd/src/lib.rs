@@ -166,6 +166,7 @@ async fn accept_loop(listener: TcpListener, relay: Arc<Relay>) {
     let router = Router::new()
         .route("/v1/room/:room/:role", get(join_room))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .with_state(relay.clone())
         .layer(map_response(without_body));
     loop {
