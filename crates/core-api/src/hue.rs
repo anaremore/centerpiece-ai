@@ -12,7 +12,9 @@
 //! pairing pinned.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
@@ -55,6 +57,7 @@ const MAX_BRIDGES: usize = 16;
 #[derive(Debug, Clone)]
 pub struct HueNet {
     anchors: HueTrustAnchors,
+    #[cfg(test)]
     test_dial: Option<SocketAddr>,
     discovery_window: Duration,
 }
@@ -63,6 +66,7 @@ impl Default for HueNet {
     fn default() -> Self {
         Self {
             anchors: HueTrustAnchors::signify(),
+            #[cfg(test)]
             test_dial: None,
             discovery_window: DISCOVERY_WINDOW,
         }
@@ -71,8 +75,8 @@ impl Default for HueNet {
 
 impl HueNet {
     /// For tests only: trusts `anchors` instead of the Signify roots, and connects every bridge
-    /// address to `dial` (a stand-in on loopback). The address in a request is still checked as a
-    /// LAN address first; nothing reachable from the API sets this.
+    /// address to `dial` (a stand-in on loopback). Not compiled into production builds.
+    #[cfg(test)]
     #[doc(hidden)]
     #[must_use]
     pub fn for_tests(anchors: HueTrustAnchors, dial: SocketAddr) -> Self {
@@ -85,10 +89,11 @@ impl HueNet {
 
     fn endpoint(&self, ip: IpAddr) -> Result<HueEndpoint, HueError> {
         let endpoint = HueEndpoint::lan(ip)?;
-        Ok(match self.test_dial {
-            Some(dial) => endpoint.with_test_dial(dial),
-            None => endpoint,
-        })
+        #[cfg(test)]
+        if let Some(dial) = self.test_dial {
+            return Ok(endpoint.with_test_dial(dial));
+        }
+        Ok(endpoint)
     }
 }
 
@@ -359,6 +364,15 @@ pub async fn pair(
         if paired.len() >= MAX_BRIDGES {
             return Err(ApiError::new(StatusCode::CONFLICT, "too_many", "Too many Hue bridges are connected."));
         }
+        if let Some(expected_id) = expected.as_deref() {
+            if paired.iter().any(|(_, meta)| meta.bridge_id == expected_id) {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "already_connected",
+                    "This Hue bridge is already connected.",
+                ));
+            }
+        }
         let net = &state.hue.net;
         let endpoint = net.endpoint(ip).map_err(hue_error)?;
         let client = HueBridgeClient::for_pairing(endpoint, expected.as_deref(), net.anchors.clone())
@@ -384,13 +398,12 @@ pub async fn pair(
                 "This Hue bridge is already connected.",
             ));
         }
+        let client = HueBridgeClient::connected(endpoint, &credentials, net.anchors.clone())
+            .map_err(hue_error)?;
         let sealed = Zeroizing::new(
             serde_json::to_vec(&StoredHue::of(&credentials, ip)).map_err(ApiError::internal)?,
         );
         state.store.put_secret(&key, &sealed).await?;
-
-        let client = HueBridgeClient::connected(endpoint, &credentials, net.anchors.clone())
-            .map_err(hue_error)?;
         let initial = timeout(HYDRATE_TIMEOUT, client.fetch_snapshot())
             .await
             .ok()

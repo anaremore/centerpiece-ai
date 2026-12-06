@@ -242,7 +242,8 @@ impl AppState {
     }
 
     /// Reaches Hue bridges through `net` instead of the production defaults. For tests, with
-    /// [`HueNet::for_tests`]; call it before any bridge starts.
+    /// [`HueNet::for_tests`]; call it before any bridge starts. Not compiled into production.
+    #[cfg(test)]
     #[doc(hidden)]
     #[must_use]
     pub fn with_hue_net(mut self, net: HueNet) -> Self {

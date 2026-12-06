@@ -114,7 +114,8 @@ impl HueEndpoint {
     }
 
     /// Connects to `dial` instead of `<ip>:443`, keeping `ip` as the bridge's address. Only for
-    /// tests, whose stand-in bridges listen on loopback; nothing reachable from the API sets it.
+    /// tests, whose stand-in bridges listen on loopback; not compiled into production builds.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     #[must_use]
     pub const fn with_test_dial(mut self, dial: SocketAddr) -> Self {
@@ -391,14 +392,17 @@ impl HueBridgeClient {
         let Some(key) = &self.key else {
             return Err(HueError::Unauthorized);
         };
-        let response = self
-            .http
-            .get(Self::url("/eventstream/clip/v2"))
-            .header(HUE_APPLICATION_KEY_HEADER, key.clone())
-            .header(ACCEPT, "text/event-stream")
-            .send()
-            .await
-            .map_err(|err| self.send_error(err))?;
+        let response = tokio::time::timeout(
+            HUE_REQUEST_TIMEOUT,
+            self.http
+                .get(Self::url("/eventstream/clip/v2"))
+                .header(HUE_APPLICATION_KEY_HEADER, key.clone())
+                .header(ACCEPT, "text/event-stream")
+                .send(),
+        )
+        .await
+        .map_err(|_| HueError::Timeout)?
+        .map_err(|err| self.send_error(err))?;
         check_status(response.status())?;
         Ok(response)
     }
