@@ -9,13 +9,8 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ### Issue #29b — Interactive `Tasks`/`SmartHome` `card.v1` Actions, `due_at` UI & Lazy-Split Bundle (`apps/web`, `core-api`)
 - **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `queued` (dispatching on Claude 1 Opus once `#29a` verification pushes)
-- **Scope:** 1-tap task checkboxes on `TasksBody` and 1-tap room on/off toggles on `SmartHomeBody` (`cards.tsx`, backed by deterministic `POST /api/v1/hue/rooms/:id/toggle` or `/api/v1/hue/room` route), `due_at` input/editing in `TasksMemory.tsx`, and lazy-splitting `Chat.tsx`/`cards.tsx` in `App.tsx` to reclaim ~25 KiB of the 120 KiB core bundle budget.
-
-### Issue #30 — Zero-Bounce Hands-Free PTT Auto-Submit & Inline 1-Tap Tool Approvals (`core-api`, `apps/web`)
-- **Risk Tier:** **B** (1 fresh outside reviewer + Planner diff read)
-- **Status:** `queued` (dispatching in parallel with `#29b` on Claude 1 Opus)
-- **Scope:** Include `human_diff` + `expires_at` on SSE `event: approval_required` (`chat.rs`), upgrade `<ApprovalNotice />` in `Chat.tsx` & `QuickChat.tsx` to inline `[Approve & Run]` / `[Reject]` (handling `409 consent_required` inline like `Pulse.tsx`), and auto-submit on PTT release in `QuickChat.tsx` when the composer started empty (with Shift-release to edit / quiet toggle) so Echo-style music ducking flows hands-free.
+- **Status:** `in-progress` (Claude 1 Opus implementing in isolated worktree)
+- **Scope:** 1-tap task checkboxes on `TasksBody` and 1-tap room on/off toggles on `SmartHomeBody` (`cards.tsx`, backed by deterministic `POST /api/v1/hue/room` route), `due_at` input/editing in `TasksMemory.tsx`, and lazy-splitting `Chat.tsx`/`cards.tsx` in `App.tsx` to reclaim ~25 KiB of the 120 KiB core bundle budget.
 
 ---
 
@@ -103,3 +98,4 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 | **#28** | `v0.5` | B | `76117d1` | Local model cold-load status indicator: bounded (`<=200ms`, `<=256 KiB`, fail-open) loopback Ollama `GET /api/ps` check, `TurnStatusSink` -> weak-sender metadata-only `event: status` (`{"phase":"loading_model","model":"..."}`), and `Loading <model>…` indicator in `Chat` & `QuickChat` (`250/250` web tests, **`112.82 KiB / 120.00 KiB` gzip**, Rust tests + clippy green) |
 | **#31** | `v0.6` | B | `174c984` | Anti-Noise Stage-3 Consolidation (`is_card_served_capture` marks Gmail/IMAP/JMAP/Calendar/Spotify/Health rows consolidated without polluting `memories`, archived LLM triage threads), `LowSleepRecoveryRule` `sleep_minutes`+`sleep_hours` fix, and scheduled briefing Hue/Spotify cards + deduplicated metadata-only Pulse insight & `PushDispatcher` notification |
 | **#29a** | `v0.6` | A | `8b4e79e` | Built-in Personal OS local MCP tools (`personal__create_task`, `personal__update_task`, `personal__remember_note`, `personal__schedule_reminder` as `EffectClass::LowRiskLocal`), `LocalMcpTransport::call_tool_tainted` (preserving trust + strictest `LocalOnly` domain + fail-closed `force_local_only`), `McpServerConfig::required_keywords`, SQL status filtering, `Tasks` card live refresh & `ADR-023` |
+| **#30** | `v0.6` | B | `4dac6bc` | Zero-bounce hands-free PTT auto-submit (`cp.pttAutoSend` default `true`, Shift-to-edit) in `QuickChat.tsx` + inline 1-tap `[Approve & Run]` / `[Reject]` tool approvals (`InlineApproval.tsx` + `inlineApprovalModel.ts`, inline `409 consent_required` flow, `human_diff` + `expires_at` on SSE `event: approval_required`; `268/268` web tests, `113.95 KiB / 120.00 KiB` gzip) |
