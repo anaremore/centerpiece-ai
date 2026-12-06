@@ -763,6 +763,9 @@ pub(crate) struct VoiceInstaller {
     source: Arc<dyn ArtifactSource>,
     status: StdMutex<VoiceInstallStatus>,
     cancel: StdMutex<Option<watch::Sender<bool>>>,
+    /// Holds a finished install task after it has published its outcome, for tests.
+    #[cfg(test)]
+    finish_gate: StdMutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl VoiceInstaller {
@@ -780,7 +783,16 @@ impl VoiceInstaller {
                 ..VoiceInstallStatus::default()
             }),
             cancel: StdMutex::new(None),
+            #[cfg(test)]
+            finish_gate: StdMutex::new(None),
         }
+    }
+
+    fn clear_cancel(&self) {
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     fn status(&self) -> std::sync::MutexGuard<'_, VoiceInstallStatus> {
@@ -867,8 +879,9 @@ enum InstallEvent {
     Error(InstallError),
 }
 
-/// Downloads, verifies and installs `wanted` into `layout`. Everything is staged and verified
-/// before the first rename; `manifest.json` is written last.
+/// Downloads, verifies and installs `wanted` into `layout`: [`stage_install`], `before_commit`,
+/// then [`commit_install`].
+#[cfg(test)]
 async fn run_install(
     installer: &VoiceInstaller,
     layout: &VoiceLayout,
@@ -877,6 +890,35 @@ async fn run_install(
     events: &mpsc::Sender<InstallEvent>,
     before_commit: impl std::future::Future<Output = ()>,
 ) -> Result<InstalledVoice, InstallError> {
+    match stage_install(installer, layout, pins, wanted, events).await? {
+        None => Ok(installed_voice(layout, Some(pins))),
+        Some(plan) => {
+            before_commit.await;
+            commit_install(layout, pins, plan)
+        }
+    }
+}
+
+/// Everything downloaded and verified, waiting to be renamed into place. Dropping it removes the
+/// staged files.
+struct StagedInstall {
+    staged: Staged,
+    /// (staged file, final path) pairs.
+    ready: Vec<(PathBuf, PathBuf)>,
+    runtime: bool,
+    stt: bool,
+    tts: bool,
+}
+
+/// Downloads and verifies what `wanted` still lacks into `.staging/`, touching nothing installed.
+/// `None` when nothing is missing. Safe to cancel (drop) at any point.
+async fn stage_install(
+    installer: &VoiceInstaller,
+    layout: &VoiceLayout,
+    pins: &VoicePins,
+    wanted: Components,
+    events: &mpsc::Sender<InstallEvent>,
+) -> Result<Option<StagedInstall>, InstallError> {
     let installed = installed_voice(layout, Some(pins));
     let stt = wanted.stt() && !installed.stt;
     let tts = wanted.tts() && !installed.tts;
@@ -890,7 +932,7 @@ async fn run_install(
         }
     }
     if steps.is_empty() {
-        return Ok(installed);
+        return Ok(None);
     }
     let total = pins.installable_bytes(installed, wanted);
     {
@@ -947,8 +989,29 @@ async fn run_install(
             Step::File(file) => ready.push((part, layout.root().join(&file.dest))),
         }
     }
-    // Files in use (the running sidecar maps them) cannot be replaced on Windows.
-    before_commit.await;
+    Ok(Some(StagedInstall {
+        staged,
+        ready,
+        runtime: steps.iter().any(|step| matches!(step, Step::Runtime)),
+        stt,
+        tts,
+    }))
+}
+
+/// Renames the verified files into place and writes `manifest.json` last. The sidecar must have
+/// let go of the files first: files in use cannot be replaced on Windows.
+fn commit_install(
+    layout: &VoiceLayout,
+    pins: &VoicePins,
+    plan: StagedInstall,
+) -> Result<InstalledVoice, InstallError> {
+    let StagedInstall {
+        mut staged,
+        ready,
+        runtime,
+        stt,
+        tts,
+    } = plan;
     for (from, to) in &ready {
         if let Some(parent) = to.parent() {
             create_private_dir(parent).map_err(|err| InstallError::disk(&err))?;
@@ -960,7 +1023,7 @@ async fn run_install(
         version: VOICE_MANIFEST_VERSION,
         ..VoiceManifest::default()
     });
-    if steps.iter().any(|step| matches!(step, Step::Runtime)) {
+    if runtime {
         manifest.onnxruntime = Some(runtime_entry(pins));
         manifest.onnxruntime_version = Some(ONNXRUNTIME_VERSION.to_owned());
     }
@@ -1036,7 +1099,10 @@ pub async fn install(
         json!({ "components": wanted.as_str() }),
     );
     if let Err(err) = state.store.append_audit_event(&started).await {
-        installer.status().state = "failed";
+        // Both under the status lock, so a newer install's cancel handle is never cleared.
+        let mut status = installer.status();
+        status.state = "failed";
+        installer.clear_cancel();
         return Err(err.into());
     }
     info!(
@@ -1047,14 +1113,30 @@ pub async fn install(
     let task_state = state.clone();
     tokio::spawn(async move {
         let installer = &task_state.setup.voice_install;
-        let stop_sidecar = crate::managed_voice::stop_for_install(&task_state);
-        let work = run_install(installer, &layout, &pins, wanted, &events_tx, stop_sidecar);
-        let outcome = tokio::select! {
+        // Downloading and verifying can be cancelled; nothing installed is touched yet.
+        let staged = tokio::select! {
             biased;
             _ = cancel_rx.wait_for(|cancelled| *cancelled) => Err(InstallError::new("cancelled", "the install was cancelled")),
-            result = work => result,
+            result = stage_install(installer, &layout, &pins, wanted, &events_tx) => result,
         };
-        // A cancelled `run_install` was dropped, and its staged files with it.
+        // Whether the sidecar was stopped for the commit: then it is restarted whatever happens.
+        let mut committed = false;
+        let outcome = match staged {
+            Err(err) => Err(err),
+            Ok(None) => Ok(installer.installed()),
+            Ok(Some(plan)) => {
+                // The commit point: from here on a cancel no longer applies, so the sidecar is
+                // never left stopped by a cancel that lands between its stop and the renames.
+                {
+                    let _status = installer.status();
+                    installer.clear_cancel();
+                }
+                committed = true;
+                crate::managed_voice::stop_for_install(&task_state).await;
+                commit_install(&layout, &pins, plan)
+            }
+        };
+        // A cancelled `stage_install` was dropped, and its staged files with it.
         clean_staging(&layout);
         let (state_name, audit_outcome, detail) = match &outcome {
             Ok(installed) => (
@@ -1074,15 +1156,25 @@ pub async fn install(
             ),
         };
         {
+            // The cancel handle is cleared before the status says "not running": once it does, a
+            // new install may store its own handle, which must not be cleared here.
             let mut status = installer.status();
+            installer.clear_cancel();
             status.state = state_name;
             status.file = None;
             status.error = outcome.as_ref().err().map(|err| err.code);
         }
-        *installer
-            .cancel
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        #[cfg(test)]
+        {
+            let gate = installer
+                .finish_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(gate) = gate {
+                let _ = gate.acquire().await;
+            }
+        }
         let event = audit_event(actor, "voice_install", audit_outcome, detail);
         if let Err(err) = task_state.store.append_audit_event(&event).await {
             warn!(error = %err, "the voice install could not be audited");
@@ -1099,6 +1191,10 @@ pub async fn install(
             }
             Err(err) => {
                 warn!(code = err.code, "installing the managed local voice failed");
+                if committed {
+                    // What was installed before is still there: serve it again.
+                    crate::managed_voice::restart_after_install(&task_state).await;
+                }
                 let _ = events_tx.send(InstallEvent::Error(err)).await;
             }
         }
@@ -2056,6 +2152,149 @@ pub(crate) mod tests {
             // Shutdown stops it.
             crate::stop_managed_voice(&state).await;
             assert!(sidecar.running_url().is_none());
+        }
+
+        async fn post_head(state: &AppState, components: &str) -> StatusCode {
+            // Only the head: the SSE body ends when the install task does.
+            crate::app(state.clone())
+                .oneshot(request(
+                    Method::POST,
+                    "/api/v1/setup/voice/install",
+                    Some(json!({ "components": components })),
+                ))
+                .await
+                .unwrap()
+                .status()
+        }
+
+        async fn wait_for(mut done: impl FnMut() -> bool) {
+            for _ in 0..300 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out");
+        }
+
+        /// An install that finishes must not clear the cancel handle of the install started right
+        /// after it reported "not running".
+        #[tokio::test]
+        async fn a_finishing_install_never_clears_the_next_installs_cancel() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pins, mut source) = fake_pins();
+            source.stall.push(pins.tts[0].url.clone());
+            let installer = super::installer(fake_pins().1, &pins, dir.path());
+            install_into(&installer, &pins, Components::Stt)
+                .await
+                .unwrap();
+            let state = state(options(dir.path(), source, &pins)).await;
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            *state.setup.voice_install.finish_gate.lock().unwrap() = Some(Arc::clone(&gate));
+
+            // Already installed: done at once, then held right after it published "done".
+            assert_eq!(post_head(&state, "stt").await, StatusCode::OK);
+            assert_eq!(
+                wait_until_not_running(&state).await["install"]["state"],
+                "done"
+            );
+            // The next install starts (and stalls) while the first task is still finishing.
+            assert_eq!(post_head(&state, "tts").await, StatusCode::OK);
+            gate.add_permits(1);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (status, body) = call(
+                &state,
+                request(Method::DELETE, "/api/v1/setup/voice/install", None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["cancelled"],
+                true,
+                "the second install can no longer be cancelled"
+            );
+            assert_eq!(
+                wait_until_not_running(&state).await["install"]["state"],
+                "cancelled"
+            );
+        }
+
+        /// After the sidecar was stopped for the commit, a failed commit starts it again with what
+        /// was installed before; a cancel during the download never stops it.
+        #[tokio::test]
+        async fn a_failed_commit_restarts_the_managed_voice() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pins, mut source) = fake_pins();
+            let installer = super::installer(fake_pins().1, &pins, dir.path());
+            install_into(&installer, &pins, Components::Stt)
+                .await
+                .unwrap();
+            // The first TTS file cannot be renamed into place: a folder is in the way.
+            let blocked = dir.path().join(&pins.tts[0].dest);
+            std::fs::create_dir_all(blocked.join("in-the-way")).unwrap();
+            source.stall.clear();
+            let sidecar = Arc::new(FakeSidecar::default());
+            let state = state(SetupOptions {
+                voice_sidecar: Some(Arc::clone(&sidecar) as _),
+                ..options(dir.path(), source, &pins)
+            })
+            .await;
+            crate::start_managed_voice(&state).await;
+            wait_for(|| sidecar.running_url().is_some()).await;
+
+            let (status, body) = call(
+                &state,
+                request(
+                    Method::POST,
+                    "/api/v1/setup/voice/install",
+                    Some(json!({"components": "tts"})),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&body).contains("event: error"));
+            let after = voice_status(&state).await;
+            assert_eq!(after["install"]["state"], "failed");
+            assert_eq!(after["install"]["error"], "disk_error");
+            // Stopped for the commit, then started again for the speech-to-text still installed.
+            assert_eq!(sidecar.stops.load(Ordering::SeqCst), 1);
+            wait_for(|| sidecar.running_url().is_some()).await;
+            assert_eq!(sidecar.starts.load(Ordering::SeqCst), 2);
+            assert_eq!(after["managed_installed"], true);
+            assert!(state.setup.voice_install.installed().stt);
+        }
+
+        /// A cancel during the download never stops the running sidecar.
+        #[tokio::test]
+        async fn a_cancelled_download_leaves_the_sidecar_running() {
+            let dir = tempfile::tempdir().unwrap();
+            let (pins, mut source) = fake_pins();
+            source.stall.push(pins.tts[0].url.clone());
+            let installer = super::installer(fake_pins().1, &pins, dir.path());
+            install_into(&installer, &pins, Components::Stt)
+                .await
+                .unwrap();
+            let sidecar = Arc::new(FakeSidecar::default());
+            let state = state(SetupOptions {
+                voice_sidecar: Some(Arc::clone(&sidecar) as _),
+                ..options(dir.path(), source, &pins)
+            })
+            .await;
+            crate::start_managed_voice(&state).await;
+            wait_for(|| sidecar.running_url().is_some()).await;
+            assert_eq!(post_head(&state, "tts").await, StatusCode::OK);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            call(
+                &state,
+                request(Method::DELETE, "/api/v1/setup/voice/install", None),
+            )
+            .await;
+            assert_eq!(
+                wait_until_not_running(&state).await["install"]["state"],
+                "cancelled"
+            );
+            assert_eq!(sidecar.stops.load(Ordering::SeqCst), 0);
+            assert!(sidecar.running_url().is_some());
         }
 
         #[tokio::test]

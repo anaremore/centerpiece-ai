@@ -144,10 +144,20 @@ async fn loopback_only(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+/// `Host` is `name`, `name:port`, `[v6]` or `[v6]:port`, and nothing else.
 fn is_loopback_host(host: &str) -> bool {
+    let valid_port = |port: &str| port.parse::<u16>().is_ok();
     let name = match host.strip_prefix('[') {
-        Some(rest) => rest.split_once(']').map_or("", |(inside, _)| inside),
-        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+        Some(rest) => match rest.split_once(']') {
+            Some((inside, "")) => inside,
+            Some((inside, after)) if after.strip_prefix(':').is_some_and(valid_port) => inside,
+            _ => return false,
+        },
+        None => match host.rsplit_once(':') {
+            Some((name, port)) if valid_port(port) => name,
+            Some(_) => return false,
+            None => host,
+        },
     };
     name.eq_ignore_ascii_case("localhost")
         || name
@@ -257,7 +267,11 @@ async fn transcriptions(State(state): State<VoiceServerState>, mut form: Multipa
     let Some(wav) = wav else {
         return invalid("a WAV file is required in the `file` field");
     };
-    let Ok(Ok(_permit)) = tokio::time::timeout(QUEUE_WAIT, state.stt_permit.acquire()).await else {
+    // The permit moves into the blocking task: a client that hangs up cannot free it while the
+    // inference still runs, so blocking jobs never pile up behind the engine.
+    let Ok(Ok(permit)) =
+        tokio::time::timeout(QUEUE_WAIT, Arc::clone(&state.stt_permit).acquire_owned()).await
+    else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "busy",
@@ -265,6 +279,7 @@ async fn transcriptions(State(state): State<VoiceServerState>, mut form: Multipa
         );
     };
     let result = tokio::task::spawn_blocking(move || -> VoiceResult<String> {
+        let _permit = permit;
         let pcm = decode_wav_16k(&wav)?;
         drop(wav);
         let mut engine = stt
@@ -381,7 +396,9 @@ async fn speech(State(state): State<VoiceServerState>, body: Bytes) -> Response 
     };
     drop(Zeroizing::new(request.input));
     let text = Zeroizing::new(text);
-    let Ok(Ok(_permit)) = tokio::time::timeout(QUEUE_WAIT, state.tts_permit.acquire()).await else {
+    let Ok(Ok(permit)) =
+        tokio::time::timeout(QUEUE_WAIT, Arc::clone(&state.tts_permit).acquire_owned()).await
+    else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "busy",
@@ -390,6 +407,7 @@ async fn speech(State(state): State<VoiceServerState>, body: Bytes) -> Response 
     };
     let rate = state.tts_rate;
     let result = tokio::task::spawn_blocking(move || -> VoiceResult<Zeroizing<Vec<u8>>> {
+        let _permit = permit;
         let mut engine = tts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -571,6 +589,97 @@ mod tests {
         ) -> VoiceResult<Zeroizing<Vec<f32>>> {
             Ok(Zeroizing::new(vec![0.25; text.len() * 10]))
         }
+    }
+
+    #[test]
+    fn the_host_header_must_be_exactly_a_loopback_name_and_port() {
+        for good in [
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "localhost",
+            "LOCALHOST:1",
+            "[::1]",
+            "[::1]:8080",
+        ] {
+            assert!(is_loopback_host(good), "{good}");
+        }
+        for bad in [
+            "[::1]evil.example",
+            "[::1]:evil",
+            "[::1]:8080x",
+            "[::1]:99999",
+            "[::1",
+            "127.0.0.1:",
+            "127.0.0.1:port",
+            "evil.example",
+            "evil.example:80",
+            "10.0.0.1:80",
+            "",
+        ] {
+            assert!(!is_loopback_host(bad), "{bad}");
+        }
+    }
+
+    /// Takes `delay` per call and counts the calls that reached the engine.
+    struct SlowTts {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        delay: std::time::Duration,
+    }
+
+    impl TextToSpeech for SlowTts {
+        fn voices(&self) -> Vec<String> {
+            vec!["af_heart".to_owned()]
+        }
+
+        fn sample_rate_hz(&self) -> u32 {
+            24_000
+        }
+
+        fn synthesize(
+            &mut self,
+            _text: &str,
+            _voice: &str,
+            _speed: f32,
+        ) -> VoiceResult<Zeroizing<Vec<f32>>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            Ok(Zeroizing::new(vec![0.0; 240]))
+        }
+    }
+
+    /// Clients that hang up while a synthesis runs must not leave blocking jobs queued behind the
+    /// engine: the permit is held by the running job, not by the request.
+    #[tokio::test]
+    async fn clients_that_hang_up_do_not_queue_blocking_jobs() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = router(VoiceServerState::new(
+            None,
+            Some(Box::new(SlowTts {
+                calls: Arc::clone(&calls),
+                delay: std::time::Duration::from_millis(800),
+            })),
+        ));
+        let speak = || {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let request = req(Method::POST, "/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"input":"hello"}"#))
+                    .unwrap();
+                let _ = app.oneshot(request).await;
+            })
+        };
+        let first = speak();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        first.abort();
+        for _ in 0..5 {
+            let next = speak();
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            next.abort();
+        }
+        // Long enough for every queued job to have run.
+        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     fn app(stt: bool, tts: bool) -> Router {
