@@ -2,7 +2,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{atomic::AtomicU32, Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -15,6 +18,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     daemon::{DaemonHandle, EphemeralTranscript, TauriApiResponse},
+    ducking::{
+        event_touches_media, wait_until_quiet, MusicDucker, TurnEnd, MAX_SPEECH_WAIT, SPEECH_QUIET,
+    },
     ptt::{AudioLevel, LevelCallback, PttRecorder, MIN_PREVIEW_PCM_BYTES, PTT_CONTENT_TYPE},
     shortcut::{Accelerator, HotkeyBackend, QuickChatShortcut, ShortcutStatus},
     speech::{SpeechPlayer, MAX_QUEUED_CLIPS},
@@ -37,6 +43,10 @@ pub struct AgentState {
     pub ptt: Arc<PttRecorder>,
     pub speech: Arc<SpeechPlayer>,
     pub streams: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    /// Pauses Spotify while the user talks and resumes it after the turn (Issue #26c).
+    pub ducker: Arc<MusicDucker<DaemonHandle>>,
+    /// Sentences accepted by `tts_speak` and not yet synthesized or skipped by [`speech_worker`].
+    pub speech_pending: Arc<AtomicUsize>,
     speak_tx: mpsc::Sender<SpeakJob>,
     speak_rx: Mutex<Option<mpsc::Receiver<SpeakJob>>>,
 }
@@ -45,10 +55,12 @@ impl AgentState {
     pub fn new(daemon: Arc<DaemonHandle>) -> Self {
         let (speak_tx, speak_rx) = mpsc::channel(MAX_QUEUED_CLIPS);
         Self {
+            ducker: Arc::new(MusicDucker::new(Arc::clone(&daemon))),
             daemon,
             ptt: Arc::new(PttRecorder::new()),
             speech: Arc::new(SpeechPlayer::new()),
             streams: Arc::new(Mutex::new(HashMap::new())),
+            speech_pending: Arc::new(AtomicUsize::new(0)),
             speak_tx,
             speak_rx: Mutex::new(Some(speak_rx)),
         }
@@ -68,6 +80,56 @@ impl AgentState {
         let ptt = Arc::clone(&self.ptt);
         let through = ptt.request_cancel();
         tauri::async_runtime::spawn_blocking(move || ptt.cancel_through(through));
+        self.cancel_voice_turn();
+    }
+
+    /// Push-to-Talk pressed: pauses Spotify in the background if it is playing. Never waits.
+    fn begin_voice_turn(&self) {
+        let ducker = Arc::clone(&self.ducker);
+        let turn = ducker.begin_turn();
+        tauri::async_runtime::spawn(async move {
+            ducker.duck(turn).await;
+        });
+    }
+
+    /// Cancelled turn (Escape, hide, empty or failed transcription): resumes ducked music now.
+    fn cancel_voice_turn(&self) {
+        let ducker = Arc::clone(&self.ducker);
+        ducker.cancel_turn();
+        tauri::async_runtime::spawn(async move {
+            let outcome = ducker.restore(TurnEnd::Cancelled).await;
+            tracing::debug!(?outcome, "voice turn cancelled");
+        });
+    }
+
+    /// Completed turn `turn`: once spoken replies drain, resumes ducked music unless the turn
+    /// changed it. Never waits.
+    fn complete_voice_turn(&self, turn: u64, altered_media: bool) {
+        if self.ducker.session().is_none() {
+            return;
+        }
+        let ducker = Arc::clone(&self.ducker);
+        let speech = Arc::clone(&self.speech);
+        let pending = Arc::clone(&self.speech_pending);
+        tauri::async_runtime::spawn(async move {
+            let drained = wait_until_quiet(
+                move || pending.load(Ordering::Acquire) > 0 || speech.is_speaking(),
+                SPEECH_QUIET,
+                MAX_SPEECH_WAIT,
+            );
+            let outcome = ducker.finish_turn(turn, altered_media, drained).await;
+            tracing::debug!(?outcome, altered_media, "voice turn finished");
+        });
+    }
+}
+
+/// Counts one accepted sentence as handled when dropped, whichever way [`speech_worker`] ends it.
+struct PendingSpeech(Arc<AtomicUsize>);
+
+impl Drop for PendingSpeech {
+    fn drop(&mut self) {
+        // Paired with exactly one increment in `tts_speak`.
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -78,8 +140,10 @@ pub async fn speech_worker(
     mut jobs: mpsc::Receiver<SpeakJob>,
     daemon: Arc<DaemonHandle>,
     player: Arc<SpeechPlayer>,
+    pending: Arc<AtomicUsize>,
 ) {
     while let Some(job) = jobs.recv().await {
+        let _handled = PendingSpeech(Arc::clone(&pending));
         if job.generation != player.generation() {
             continue;
         }
@@ -287,6 +351,21 @@ pub async fn api_chat_stream(
     request: serde_json::Value,
     on_event: Channel<TauriStreamPacket>,
 ) -> Result<(), String> {
+    // A press during the reply starts a new turn, which then owns the resume.
+    let turn = state.ducker.current_turn();
+    let mut touched_media = false;
+    let result = run_chat_stream(&state, request_id, request, on_event, &mut touched_media).await;
+    state.complete_voice_turn(turn, touched_media);
+    result
+}
+
+async fn run_chat_stream(
+    state: &AgentState,
+    request_id: String,
+    request: serde_json::Value,
+    on_event: Channel<TauriStreamPacket>,
+    touched_media: &mut bool,
+) -> Result<(), String> {
     let token = match state.daemon.settings().read_token() {
         Ok(token) => token,
         Err(message) => {
@@ -373,6 +452,7 @@ pub async fn api_chat_stream(
                     Ok(bytes) => {
                         buffer.extend_from_slice(&bytes);
                         for event in drain_sse_frames(&mut buffer) {
+                            *touched_media |= event_touches_media(&event);
                             if on_event.send(TauriStreamPacket::Event { event }).is_err() {
                                 return Ok(());
                             }
@@ -411,14 +491,20 @@ pub async fn ptt_start(
 ) -> Result<(), String> {
     // Barge-in: the user starts talking, so the assistant stops at once.
     state.speech.stop_speaking();
+    // Music pauses alongside the microphone opening, never in front of it.
+    state.begin_voice_turn();
     let ptt = Arc::clone(&state.ptt);
     let levels: LevelCallback = Box::new(move |level| {
         let _ = on_level.send(level);
     });
-    tokio::task::spawn_blocking(move || ptt.start(Some(levels)))
+    let started = tokio::task::spawn_blocking(move || ptt.start(Some(levels)))
         .await
-        .map_err(|_| "push-to-talk start task panicked".to_owned())?
-        .map(|_| ())
+        .map_err(|_| "push-to-talk start task panicked".to_owned())
+        .and_then(|started| started.map(|_| ()));
+    if started.is_err() {
+        state.cancel_voice_turn();
+    }
+    started
 }
 
 /// Live transcription preview of the recording in progress. `None` when there is nothing to
@@ -453,6 +539,15 @@ pub async fn ptt_preview(
 
 #[tauri::command]
 pub async fn ptt_stop(state: State<'_, AgentState>) -> Result<EphemeralTranscript, String> {
+    let result = stop_and_transcribe(&state).await;
+    // Nothing to answer: the turn is over, so ducked music comes back now.
+    if result.as_ref().map_or(true, |t| t.text.trim().is_empty()) {
+        state.cancel_voice_turn();
+    }
+    result
+}
+
+async fn stop_and_transcribe(state: &AgentState) -> Result<EphemeralTranscript, String> {
     let empty = EphemeralTranscript {
         text: String::new(),
         duration_ms: 0,
@@ -508,11 +603,21 @@ pub fn tts_speak(state: State<'_, AgentState>, text: String) -> Result<bool, Str
         generation: state.speech.generation(),
         text: Zeroizing::new(trimmed.to_owned()),
     };
-    state
-        .speak_tx
-        .try_send(job)
-        .map(|()| true)
-        .map_err(|_| "Too much is waiting to be spoken.".to_owned())
+    state.speech_pending.fetch_add(1, Ordering::AcqRel);
+    state.speak_tx.try_send(job).map(|()| true).map_err(|_| {
+        drop(PendingSpeech(Arc::clone(&state.speech_pending)));
+        "Too much is waiting to be spoken.".to_owned()
+    })
+}
+
+/// Ends a voice turn for ducking: once spoken replies drain, resumes music that Push-to-Talk paused
+/// unless `altered_media` (the turn itself played, paused or changed music). Returns at once.
+/// Optional: the end of every chat stream already does this, with `altered_media` inferred from
+/// the stream's media cards and Spotify tool approvals. `altered_media: true` from either wins.
+#[tauri::command]
+pub fn finish_voice_turn(state: State<'_, AgentState>, altered_media: bool) -> Result<(), String> {
+    state.complete_voice_turn(state.ducker.current_turn(), altered_media);
+    Ok(())
 }
 
 /// Stops speaking now and discards everything queued or being synthesized (barge-in).

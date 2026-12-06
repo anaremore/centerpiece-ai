@@ -13,6 +13,7 @@
     "allow-ptt-stop",
     "allow-tts-speak",
     "allow-tts-stop",
+    "allow-finish-voice-turn",
     "allow-hide-quick-chat",
     "allow-open-control-plane",
     "allow-get-quick-chat-shortcut",
