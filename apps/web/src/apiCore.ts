@@ -35,8 +35,10 @@ export async function* streamSseChat(
 ): AsyncGenerator<ChatEvent> {
   const response = await transport.request("POST", "/chat", request, signal);
   if (!response.ok) throw await responseError(response);
-  if (!response.body) return;
-  for await (const event of readSse(response.body)) {
+  // Read `body` once: the relay transport hands its stream out a single time.
+  const body = response.body;
+  if (!body) return;
+  for await (const event of readSse(body)) {
     if (event.data !== null) yield event as ChatEvent;
   }
 }
