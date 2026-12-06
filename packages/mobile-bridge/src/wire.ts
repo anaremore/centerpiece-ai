@@ -64,6 +64,7 @@ export const COMPANION_DOMAINS = [
   "smart_home",
   "activity",
   "vision",
+  "media",
 ] as const;
 export type CompanionDomain = (typeof COMPANION_DOMAINS)[number];
 
