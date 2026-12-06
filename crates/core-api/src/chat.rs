@@ -294,6 +294,15 @@ pub(crate) async fn build_request(
         }
     }
     request.tools = offered_tools(state, body).await;
+    // Issue #39a: a text-only cloud backend cannot call `web__search_images`, so an explicit
+    // request to see images of a public topic gets its card before the model answers.
+    if request.tools.is_empty() {
+        if let Some(card) =
+            crate::web_images::prehydrate_for_text_only_cloud(state, &request).await
+        {
+            request.verified_cards = crate::web_images::with_web_card(&request.verified_cards, card);
+        }
+    }
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
     request.effort = body.effort;
     request.surface = body.surface;
@@ -960,7 +969,14 @@ async fn use_tools(
     let touched_tasks = results
         .iter()
         .any(|(call, output)| crate::os_tools::touches_tasks(call, output.as_local_ref()));
+    // Issue #39a: the images `web__search_images` found are shown as a `web_images` card.
+    let web_card = crate::web_images::card_from_results(&state.web_images, &results, decision.thread_id);
     let mut next = tools::follow_up(&state.mcp, request, results);
+    if let Some(card) = web_card {
+        let cards = crate::web_images::with_web_card(&next.verified_cards, card);
+        let _ = events.send(cards_event(&cards)).await;
+        next.verified_cards = cards;
+    }
     if touched_spotify {
         if let Some(cards) = refreshed_media_cards(state, &next.verified_cards).await {
             let _ = events.send(cards_event(&cards)).await;
@@ -1576,6 +1592,8 @@ pub async fn delete_thread(
         }
         state.turns.cancel_and_wait(id, CANCEL_WAIT).await;
         state.consents.forget_thread_turns(id);
+        // Issue #39a: the web images the thread showed leave RAM with it.
+        state.web_images.cache.forget_thread(id);
         if !state.store.delete_thread(id).await? {
             return Err(ApiError::not_found("thread"));
         }

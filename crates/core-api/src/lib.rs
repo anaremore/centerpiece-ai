@@ -45,6 +45,7 @@ mod spotify_player;
 mod spotify_tools;
 mod tools;
 mod voice_install;
+mod web_images;
 
 use std::sync::{
     atomic::{AtomicI64, Ordering},
@@ -114,6 +115,11 @@ pub use voice_install::{
     ONNXRUNTIME_VERSION, PINNED_VOICE_CDN_HOSTS, PINNED_VOICE_CDN_SUFFIXES,
 };
 pub use os_tools::{start_personal_tools, PERSONAL_SERVER_ID};
+pub use web_images::{
+    check_fetch_url, read_capped, start_web_tools, validate_raster_image, HttpsWebImagesNet,
+    ImageCache, ImageFormat, ImageRejection, RasterInfo, WebImageError, WebImages, WebImagesNet,
+    BRAVE_VAULT_KEY, WEB_SERVER_ID,
+};
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
     HttpsSimplefinClaimer, SimplefinClaimer,
@@ -185,6 +191,8 @@ pub struct AppState {
     /// Spotify BYOC PKCE OAuth: started authorizations (RAM only) and the token provider (Issue
     /// #26a).
     spotify: Arc<SpotifyOAuth>,
+    /// Web image search and its RAM-only image cache (Issue #39a).
+    web_images: Arc<web_images::WebImages>,
 }
 
 impl AppState {
@@ -266,7 +274,21 @@ impl AppState {
             turns: Arc::default(),
             hue,
             spotify,
+            web_images: Arc::new(web_images::WebImages::production()),
         }
+    }
+
+    /// Reaches the image search APIs and image hosts through `net` instead of the internet. For
+    /// tests; call it before [`start_web_tools`].
+    #[must_use]
+    pub fn with_web_images_net(mut self, net: Arc<dyn WebImagesNet>) -> Self {
+        self.web_images = Arc::new(web_images::WebImages::new(net));
+        self
+    }
+
+    /// Web image search and its RAM-only image cache (Issue #39a).
+    pub fn web_images(&self) -> &WebImages {
+        &self.web_images
     }
 
     /// Reaches Hue bridges through `net` instead of the production defaults. For tests, with
@@ -637,6 +659,9 @@ fn user_routes() -> Router<AppState> {
         .route("/hue/room", post(hue::toggle_room))
         // Issue #32: one light of the tile's drawer, under the same rules (never a smart plug).
         .route("/hue/light", post(hue::control_light))
+        // Issue #39a: a validated web image held in RAM, by opaque id, for the `web_images` card.
+        // Same-origin, so the web app never requests a third-party image; paired devices too.
+        .route("/media/image/:id", get(web_images::serve_image))
 }
 
 /// The API as paired devices see it, to be served only inside their encrypted sessions.
@@ -734,6 +759,13 @@ pub fn app(state: AppState) -> Router {
         // The speaker `spotify__play` prefers (Issue #26b): this machine only.
         .route("/spotify/preferred-device", put(spotify_player::put_preferred_device))
         .route("/connectors/spotify/:slug", delete(spotify_oauth::disconnect))
+        // The owner's Brave Search key for web image search (Issue #39a): this machine only.
+        // Never echoed back; the static segment takes precedence over `/connectors/:kind/:slug`.
+        .route("/connectors/brave-search/status", get(web_images::brave_status))
+        .route(
+            "/connectors/brave-search",
+            post(web_images::brave_save).delete(web_images::brave_delete),
+        )
         // Google Photos Picker import (Issue #13d): this machine only, like the rest of Google.
         .route(
             "/connectors/google/:slug/photos/session",

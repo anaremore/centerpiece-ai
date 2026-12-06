@@ -57,11 +57,14 @@ pub async fn forget_recent(
         let since = Utc::now() - request.window.duration();
         let counts = state.store.forget_since(since).await?;
         let consents = state.consents.forget_turns();
+        // Issue #39a: web images fetched in the window leave RAM at once.
+        let web_images = state.web_images.cache.forget_since(since);
         let detail = json!({
             "window": request.window.as_str(),
             "since": since,
             "counts": counts,
             "pending_consents": consents,
+            "web_images": web_images,
         });
         let event = audit_event(actor, "privacy_forget_recent", "forgotten", detail);
         state.store.append_audit_event(&event).await?;

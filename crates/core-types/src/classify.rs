@@ -413,16 +413,70 @@ const ACTIVITY_BIGRAMS: &[(&str, &str)] = &[
     ("browsing", "history"),
     ("focus", "time"),
 ];
+/// Words that always mean the user's own images (Issue #39a).
 const VISION_WORDS: &[&str] = &[
-    "photo",
-    "photos",
-    "picture",
-    "pictures",
     "screenshot",
     "screenshots",
     "selfie",
+    "selfies",
     "webcam",
 ];
+/// Phrases that always name the user's own photo collection (Issue #39a).
+const VISION_BIGRAMS: &[(&str, &str)] = &[
+    ("camera", "roll"),
+    ("photo", "library"),
+    ("photo", "libraries"),
+    ("photos", "library"),
+    ("photo", "album"),
+    ("photo", "albums"),
+    ("photo", "gallery"),
+    ("photos", "app"),
+    ("google", "photos"),
+    ("icloud", "photos"),
+    ("apple", "photos"),
+    ("amazon", "photos"),
+];
+/// Nouns for images in general. Issue #39a: they are `Vision` only with a personal cue nearby
+/// ([`is_personal_photo`]): "my photos", "photos I took", "pictures of mom", "the photos from the
+/// beach". A request for images of the world ("show me photos of nudibranchs", "pictures of
+/// Japanese joinery") stays `Public`, so a web image search can answer it.
+const PHOTO_NOUNS: &[&str] = &["photo", "photos", "picture", "pictures", "pic", "pics"];
+/// How many words on either side of a photo noun are searched for a personal cue.
+const PHOTO_CUE_WINDOW: usize = 3;
+/// First-person words that make a nearby photo noun personal ("me" is left out: "show me photos
+/// of ..." is a generic request).
+const PHOTO_FIRST_PERSON: &[&str] = &[
+    "my", "our", "i", "i've", "i'd", "im", "i'm", "we", "we've", "we're", "mine", "ours", "myself",
+];
+/// Definite words right before a photo noun that point at a particular set of images ("the photos
+/// from the beach", "those pictures"), unless `of` follows ("the photos of the Eiffel Tower").
+const PHOTO_DEFINITES: &[&str] = &["the", "those", "these", "that", "this"];
+
+/// Issue #39a: whether the photo noun at `i` is about the user's own images (see [`PHOTO_NOUNS`]).
+fn is_personal_photo(tokens: &[&str], excluded: &[bool], i: usize) -> bool {
+    let start = i.saturating_sub(PHOTO_CUE_WINDOW);
+    let end = (i + PHOTO_CUE_WINDOW).min(tokens.len().saturating_sub(1));
+    for j in start..=end {
+        if j == i || excluded[j] {
+            continue;
+        }
+        let tok = tokens[j];
+        if RELATION_WORDS.contains(&tok) {
+            return true;
+        }
+        if PHOTO_FIRST_PERSON.contains(&tok) {
+            // "how do I find photos of ..." / "can I see pictures of ...": "I" means "one".
+            let generic_i = tok == "i"
+                && j > 0
+                && GENERIC_I_AUX.contains(&tokens[j - 1]);
+            if !generic_i {
+                return true;
+            }
+        }
+    }
+    let definite = i > 0 && PHOTO_DEFINITES.contains(&tokens[i - 1]);
+    definite && tokens.get(i + 1).copied() != Some("of")
+}
 
 /// People in the writer's life. Always a personal anchor.
 const RELATION_WORDS: &[&str] = &[
@@ -558,7 +612,10 @@ pub fn classify_prompt(text: &str) -> ClassificationResult {
         if ACTIVITY_WORDS.contains(tok) || bigram(ACTIVITY_BIGRAMS) {
             mark(DomainTag::Activity);
         }
-        if VISION_WORDS.contains(tok) {
+        if VISION_WORDS.contains(tok)
+            || bigram(VISION_BIGRAMS)
+            || (PHOTO_NOUNS.contains(tok) && is_personal_photo(&tokens, &excluded, i))
+        {
             mark(DomainTag::Vision);
         }
     }
@@ -921,6 +978,37 @@ mod tests {
         assert!(domains("summarize yesterday's voice memo").contains(&Audio));
         assert!(domains("how was my screen time this week").contains(&Activity));
         assert!(domains("find the photos from the beach").contains(&Vision));
+    }
+
+    /// Issue #39a: images of the world are `Public` (a web image search may answer them); the
+    /// user's own photos, screenshots and photo library stay `Vision` (`LocalOnly` by default).
+    #[test]
+    fn world_images_are_public_and_personal_photos_are_vision() {
+        for text in [
+            "show me photos of nudibranchs",
+            "pictures of Japanese joinery",
+            "show me a picture of the Eiffel Tower",
+            "what does a pangolin look like? show me pics",
+            "can I see some photos of the aurora borealis",
+            "show me the photos of the Apollo 11 landing",
+        ] {
+            assert_eq!(domains(text), vec![Public], "{text}");
+        }
+        for text in [
+            "show me my photos from Hawaii",
+            "find my vacation pictures",
+            "photos I took last weekend",
+            "pictures of mom at the party",
+            "find the photos from the beach",
+            "what's in my camera roll",
+            "search my photo library for receipts",
+            "open google photos",
+            "describe this screenshot",
+            "pictures of our dog",
+            "take a selfie",
+        ] {
+            assert!(domains(text).contains(&Vision), "{text}");
+        }
     }
 
     /// Issue #26b: playback requests are `Media`; coding talk with the same words is not.

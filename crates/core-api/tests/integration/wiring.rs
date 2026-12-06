@@ -162,6 +162,11 @@ impl Daemon {
     }
 
     async fn with_policy(policy: PrivacyPolicy) -> Self {
+        Self::with_policy_and(policy, |state| state).await
+    }
+
+    /// Like [`Self::with_policy`], with `hook` applied to the state before the app is built.
+    async fn with_policy_and(policy: PrivacyPolicy, hook: impl FnOnce(AppState) -> AppState) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let key = StoreKey::from_bytes([7; 32]);
         let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
@@ -217,6 +222,7 @@ impl Daemon {
             AccessPolicy::new(TOKEN, addr).expect("token"),
         )
         .with_webhooks(webhooks);
+        let state = hook(state);
         let home = Server::default();
         let config = McpServerConfig::new("home", DomainTag::SmartHome)
             .with_effect("read_lamp", EffectClass::ReadOnly);
@@ -1074,4 +1080,139 @@ async fn dogfood_read_and_insight_acknowledge_endpoints_work_and_enforce_bounds(
         .call(Method::GET, "health/metrics?bogus=true", None)
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Issue #39a: web image search without the internet. Records every request.
+#[derive(Default)]
+struct FakeImages(Mutex<Vec<String>>);
+
+fn test_jpeg() -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0xE0, 0x02, 0x80];
+    out.extend([3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xFF, 0xD9]);
+    out
+}
+
+#[async_trait]
+impl core_api::WebImagesNet for FakeImages {
+    async fn search_json(
+        &self,
+        url: &url::Url,
+        _: &[(&'static str, zeroize::Zeroizing<String>)],
+    ) -> Result<Value, core_api::WebImageError> {
+        self.0.lock().expect("lock").push(format!("search {url}"));
+        let pages: Vec<Value> = (0..3)
+            .map(|i| json!({
+                "index": i,
+                "title": format!("File:Nudibranch_{i}.jpg"),
+                "imageinfo": [{
+                    "thumburl": format!("https://upload.wikimedia.org/thumb/{i}.jpg"),
+                    "descriptionurl": format!("https://commons.wikimedia.org/wiki/File:Nudibranch_{i}.jpg"),
+                }]
+            }))
+            .collect();
+        Ok(json!({ "query": { "pages": pages } }))
+    }
+
+    async fn fetch_image(&self, url: &url::Url) -> Result<zeroize::Zeroizing<Vec<u8>>, core_api::WebImageError> {
+        self.0.lock().expect("lock").push(format!("fetch {url}"));
+        Ok(zeroize::Zeroizing::new(test_jpeg()))
+    }
+}
+
+impl Daemon {
+    async fn chat_body(&self, body: Value) -> (Vec<(String, Value)>, String) {
+        let (status, stream) = self.post("chat", body).await;
+        assert_eq!(status, StatusCode::OK, "{stream}");
+        let text = stream.as_str().expect("stream").to_owned();
+        let events = text
+            .split("\n\n")
+            .filter_map(|block| {
+                let (event, data) = block.split_once('\n')?;
+                let data = serde_json::from_str(data.strip_prefix("data: ")?);
+                let event = event.strip_prefix("event: ")?;
+                Some((event.to_owned(), data.expect("event data")))
+            })
+            .collect();
+        (events, text)
+    }
+}
+
+/// Issue #39a, end to end: a local model calls `web__search_images`; the turn shows a
+/// `web_images` card whose images load same-origin by opaque id (no third-party URL reaches the
+/// client), and the card is stored with the answer. A turn that carries `finance` sends nothing.
+#[tokio::test]
+async fn a_web_image_search_shows_a_same_origin_card_and_local_only_turns_send_nothing() {
+    let net = Arc::new(FakeImages::default());
+    let hooked = Arc::clone(&net);
+    let daemon = Daemon::with_policy_and(PrivacyPolicy::default(), move |state| {
+        state.with_web_images_net(hooked)
+    })
+    .await;
+    core_api::start_web_tools(&daemon.state).await;
+
+    daemon.local.will_call("web__search_images", &json!({ "query": "nudibranchs" }));
+    let (_, thread) = daemon.post("threads", json!({ "title": "Sea" })).await;
+    let id = thread["id"].as_str().expect("id").to_owned();
+    let body = json!({ "thread_id": id, "message": "Show me photos of nudibranchs", "target": "force_local" });
+    let (events, raw) = daemon.chat_body(body).await;
+    let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["start", "cards", "start", "delta", "done"], "{events:?}");
+    assert!(offered(&daemon.local.requests()[0]).contains(&"web__search_images"));
+    assert!(!raw.contains("upload.wikimedia.org"), "{raw}");
+    let cards = &events[1].1;
+    assert_eq!(cards["schema"], "card.v1");
+    let card = &cards["cards"][0];
+    assert_eq!(card["domain"], "public");
+    assert_eq!(card["sync"]["state"], "live_web");
+    assert_eq!(card["card"]["kind"], "web_images");
+    let items = card["card"]["items"].as_array().expect("items");
+    assert_eq!(items.len(), 3);
+    // The model's follow-up saw titles, never the opaque ids.
+    let follow_up = daemon.local.requests()[1].to_string();
+    assert!(follow_up.contains("Nudibranch 0"), "{follow_up}");
+    let image_id = items[0]["id"].as_str().expect("id");
+    assert!(!follow_up.contains(image_id), "{follow_up}");
+
+    let response = daemon
+        .anonymous(Method::GET, &format!("media/image/{image_id}"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .expect("image");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(response.bytes().await.expect("bytes").as_ref(), test_jpeg().as_slice());
+
+    let stored = daemon.get(&format!("threads/{id}/messages")).await;
+    let last = stored["messages"].as_array().expect("messages").last().expect("answer").clone();
+    assert_eq!(last["cards"][0]["card"]["kind"], "web_images", "{last}");
+
+    // Deleting the thread wipes its images.
+    let (status, _) = daemon.call(Method::DELETE, &format!("threads/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let gone = daemon
+        .anonymous(Method::GET, &format!("media/image/{image_id}"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .expect("image");
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    // A turn about money: the call is refused by the gate and nothing goes out.
+    let before = net.0.lock().expect("lock").len();
+    daemon.local.will_call("web__search_images", &json!({ "query": "nudibranchs" }));
+    let (_, thread) = daemon.post("threads", json!({ "title": "Money" })).await;
+    let id = thread["id"].as_str().expect("id").to_owned();
+    let body = json!({
+        "thread_id": id,
+        "message": "Show me photos of nudibranchs",
+        "target": "force_local",
+        "domains": ["finance"],
+    });
+    let (events, raw) = daemon.chat_body(body).await;
+    assert!(!raw.contains("web_images"), "{events:?}");
+    assert!(raw.contains("Paused by your Privacy settings"), "{raw}");
+    assert_eq!(net.0.lock().expect("lock").len(), before);
 }

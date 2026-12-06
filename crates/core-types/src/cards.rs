@@ -43,6 +43,16 @@ pub const MAX_EMAIL_SNIPPET_CHARS: usize = 180;
 pub const MAX_CARD_FIELD_CHARS: usize = 160;
 /// Most source labels a sync state lists.
 pub const MAX_SYNC_SOURCES: usize = 8;
+/// Most images a `web_images` card shows (Issue #39a).
+pub const MAX_WEB_IMAGE_ITEMS: usize = 6;
+/// Most plain links a `web_images` card lists (Issue #39a).
+pub const MAX_WEB_IMAGE_LINKS: usize = 4;
+/// Longest page URL on a `web_images` card, in characters.
+pub const MAX_WEB_URL_CHARS: usize = 2048;
+/// Longest opaque image id on a `web_images` card.
+pub const MAX_WEB_IMAGE_ID_CHARS: usize = 64;
+/// Largest width or height a `web_images` card may state (the image proxy accepts 4096 at most).
+pub const MAX_WEB_IMAGE_DIMENSION: u32 = 4096;
 
 /// The domains that have a card kind, in the order cards are offered when a turn touches several.
 pub const CARD_DOMAINS: [DomainTag; 7] = [
@@ -93,6 +103,9 @@ pub enum DomainSyncState {
     },
     /// The records were entered on this machine or sent by a companion; nothing to sync.
     LocalOnlyStore,
+    /// Issue #39a: read live from the public web for this turn (a web image search). Nothing
+    /// is synced or stored but the card itself.
+    LiveWeb,
 }
 
 impl DomainSyncState {
@@ -105,6 +118,7 @@ impl DomainSyncState {
             Self::PendingFirstSync { .. } => "pending_first_sync",
             Self::Synced { .. } => "synced",
             Self::LocalOnlyStore => "local_only_store",
+            Self::LiveWeb => "live_web",
         }
     }
 
@@ -117,7 +131,7 @@ impl DomainSyncState {
                     clamp(source, MAX_CARD_FIELD_CHARS);
                 }
             }
-            Self::NotConnected | Self::LocalOnlyStore => {}
+            Self::NotConnected | Self::LocalOnlyStore | Self::LiveWeb => {}
         }
     }
 }
@@ -197,6 +211,18 @@ pub enum ResponseCard {
         #[serde(default)]
         premium_required: bool,
     },
+    /// Issue #39a: the result of a web image search (`web__search_images`), `public` data. It
+    /// carries **no** third-party image URL: the web app loads each thumbnail by its opaque `id`
+    /// from the daemon's own `GET /api/v1/media/image/:id`, which serves a validated raster copy
+    /// held in RAM. Page URLs (`source_url`, `url`) are `https://` links for the user to open.
+    WebImages {
+        /// The search as it was sent (after the hard-PII scrub).
+        query: String,
+        /// Which search backend answered (`wikimedia`, `openverse`, `brave`).
+        provider: String,
+        items: Vec<WebImageItem>,
+        links: Vec<WebLinkItem>,
+    },
 }
 
 impl ResponseCard {
@@ -211,6 +237,7 @@ impl ResponseCard {
             Self::Health { .. } => "health",
             Self::SmartHome { .. } => "smart_home",
             Self::Media { .. } => "media",
+            Self::WebImages { .. } => "web_images",
         }
     }
 
@@ -225,6 +252,7 @@ impl ResponseCard {
             Self::Health { .. } => DomainTag::Health,
             Self::SmartHome { .. } => DomainTag::SmartHome,
             Self::Media { .. } => DomainTag::Media,
+            Self::WebImages { .. } => DomainTag::Public,
         }
     }
 
@@ -258,6 +286,7 @@ impl ResponseCard {
                 recent,
                 ..
             } => now_playing.is_none() && devices.is_empty() && recent.is_empty(),
+            Self::WebImages { items, links, .. } => items.is_empty() && links.is_empty(),
         }
     }
 
@@ -412,6 +441,20 @@ impl ResponseCard {
                     t.enforce_bounds();
                 }
             }
+            Self::WebImages {
+                query,
+                provider,
+                items,
+                links,
+            } => {
+                clean_text(query, MAX_CARD_FIELD_CHARS);
+                clean_text(provider, MAX_CARD_FIELD_CHARS);
+                // An item or link that fails validation is dropped, never repaired into a link.
+                items.retain_mut(WebImageItem::enforce_bounds);
+                items.truncate(MAX_WEB_IMAGE_ITEMS);
+                links.retain_mut(WebLinkItem::enforce_bounds);
+                links.truncate(MAX_WEB_IMAGE_LINKS);
+            }
         }
     }
 }
@@ -469,6 +512,10 @@ impl fmt::Debug for ResponseCard {
                 .field("devices_len", &devices.len())
                 .field("recent_len", &recent.len())
                 .field("premium_required", premium_required),
+            Self::WebImages { items, links, .. } => s
+                .field("query", &"[REDACTED]")
+                .field("items_len", &items.len())
+                .field("links_len", &links.len()),
         };
         s.finish()
     }
@@ -634,6 +681,111 @@ pub struct MediaDeviceItem {
     pub volume_percent: Option<u8>,
 }
 
+/// One image of a `web_images` card (Issue #39a). There is deliberately no image URL: `id` names
+/// the validated copy the daemon holds in RAM, served same-origin by `GET /api/v1/media/image/:id`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebImageItem {
+    /// Opaque cache id: 1 to [`MAX_WEB_IMAGE_ID_CHARS`] of `[0-9A-Za-z_-]`. Never put in a prompt.
+    pub id: String,
+    pub title: String,
+    /// The host of `source_url`, derived from it by [`ResponseCard::enforce_bounds`].
+    pub source_host: String,
+    /// The page the image comes from (`https://` only, no user info). Never put in a prompt.
+    pub source_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub alt: String,
+}
+
+impl WebImageItem {
+    /// Whether the item is valid; cleans and bounds its text on the way.
+    fn enforce_bounds(&mut self) -> bool {
+        if !is_opaque_id(&self.id) {
+            return false;
+        }
+        let Some(host) = https_host(&self.source_url) else {
+            return false;
+        };
+        self.source_host = host;
+        clean_text(&mut self.title, MAX_CARD_FIELD_CHARS);
+        clean_text(&mut self.alt, MAX_CARD_FIELD_CHARS);
+        self.width = self.width.min(MAX_WEB_IMAGE_DIMENSION);
+        self.height = self.height.min(MAX_WEB_IMAGE_DIMENSION);
+        true
+    }
+}
+
+/// A plain web link of a `web_images` card (Issue #39a).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebLinkItem {
+    pub title: String,
+    /// The host of `url`, derived from it by [`ResponseCard::enforce_bounds`].
+    pub host: String,
+    /// `https://` only, no user info. Never put in a prompt.
+    pub url: String,
+}
+
+impl WebLinkItem {
+    fn enforce_bounds(&mut self) -> bool {
+        let Some(host) = https_host(&self.url) else {
+            return false;
+        };
+        self.host = host;
+        clean_text(&mut self.title, MAX_CARD_FIELD_CHARS);
+        true
+    }
+}
+
+/// An opaque id: 1 to [`MAX_WEB_IMAGE_ID_CHARS`] ASCII letters, digits, `_` or `-`.
+#[must_use]
+pub fn is_opaque_id(id: &str) -> bool {
+    (1..=MAX_WEB_IMAGE_ID_CHARS).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The lowercase host of `url` if it is a plain `https://` URL a card may link to: at most
+/// [`MAX_WEB_URL_CHARS`], printable ASCII only (no spaces, controls or backslashes), no user info
+/// (`@` in the authority), a non-empty host. `None` otherwise.
+#[must_use]
+pub fn https_host(url: &str) -> Option<String> {
+    if url.len() > MAX_WEB_URL_CHARS
+        || !url.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+    {
+        return None;
+    }
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return None;
+    }
+    let host = match authority.strip_prefix('[') {
+        // An IPv6 literal: `[...]` with an optional port after it.
+        Some(v6) => format!("[{}]", v6.split_once(']')?.0),
+        None => authority.split(':').next().unwrap_or_default().to_owned(),
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host == "[]" {
+        return None;
+    }
+    Some(host)
+}
+
+/// Removes control and invisible formatting characters (bidi overrides, zero-width), squeezes
+/// whitespace and cuts to `max` characters.
+fn clean_text(text: &mut String, max: usize) {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{00AD}')
+        })
+        .collect();
+    *text = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    clamp(text, max);
+}
+
 macro_rules! redacted_debug {
     ($($ty:ident),*) => {
         $(impl fmt::Debug for $ty {
@@ -655,7 +807,9 @@ redacted_debug!(
     SmartHomeRoomItem,
     SmartHomeLightItem,
     MediaTrackItem,
-    MediaDeviceItem
+    MediaDeviceItem,
+    WebImageItem,
+    WebLinkItem
 );
 
 impl HydratedCard {
@@ -930,5 +1084,108 @@ mod tests {
         assert_eq!(json["domain"], "tasks");
         let back: HydratedCard = serde_json::from_value(json).expect("round trip");
         assert_eq!(back, card);
+    }
+
+    fn web_item(id: &str, source_url: &str) -> WebImageItem {
+        WebImageItem {
+            id: id.to_owned(),
+            title: "Nudibranch\u{202E}gpj.exe \u{0007}on a reef".to_owned(),
+            source_host: "spoofed.example".to_owned(),
+            source_url: source_url.to_owned(),
+            width: 99_999,
+            height: 480,
+            alt: "x".repeat(400),
+        }
+    }
+
+    /// Issue #39a: a `web_images` card is `public`, carries no image URL, drops any item whose id
+    /// is not opaque or whose page URL is not plain `https://` without user info, derives the host
+    /// from the URL, strips control and bidi characters, and is bounded.
+    #[test]
+    fn web_images_card_is_validated_bounded_and_redacted() {
+        let good = "https://commons.wikimedia.org/wiki/File:Nudibranch.jpg";
+        let mut items: Vec<WebImageItem> = (0..10)
+            .map(|i| web_item(&format!("{i:032x}"), good))
+            .collect();
+        let long_id = "a".repeat(65);
+        for (id, url) in [
+            ("../etc/passwd", good),
+            ("a b", good),
+            ("", good),
+            (long_id.as_str(), good),
+            ("ok1", "http://commons.wikimedia.org/x"),
+            ("ok2", "https://user:pw@evil.example/x"),
+            ("ok3", "https://@evil.example/x"),
+            ("ok4", "javascript:alert(1)"),
+            ("ok5", "https:///nohost"),
+            ("ok6", "https://evil.example/a b"),
+            ("ok7", "https://evil.example\\@good.example/"),
+            ("ok8", "//evil.example/x"),
+        ] {
+            items.insert(0, web_item(id, url));
+        }
+        let mut card = ResponseCard::WebImages {
+            query: "photos of\u{0000} nudibranchs".to_owned(),
+            provider: "wikimedia".to_owned(),
+            items,
+            links: (0..9)
+                .map(|i| WebLinkItem {
+                    title: format!("Link {i}"),
+                    host: "spoofed".to_owned(),
+                    url: if i == 0 {
+                        "https://a:b@evil.example/".to_owned()
+                    } else {
+                        format!("https://en.wikipedia.org/wiki/Nudibranch?{i}")
+                    },
+                })
+                .collect(),
+        };
+        assert_eq!(card.domain(), DomainTag::Public);
+        assert_eq!(card.kind(), "web_images");
+        let printed = format!("{card:?}");
+        assert!(!printed.contains("nudibranchs") && !printed.contains("wikimedia.org"), "{printed}");
+        card.enforce_bounds();
+        let ResponseCard::WebImages { query, items, links, .. } = &card else {
+            panic!("web images");
+        };
+        assert_eq!(query, "photos of nudibranchs");
+        assert_eq!(items.len(), MAX_WEB_IMAGE_ITEMS);
+        assert_eq!(links.len(), MAX_WEB_IMAGE_LINKS);
+        for item in items {
+            assert!(is_opaque_id(&item.id), "{}", item.id);
+            assert_eq!(item.source_url, good);
+            assert_eq!(item.source_host, "commons.wikimedia.org");
+            assert!(!item.title.contains('\u{202E}') && !item.title.contains('\u{0007}'));
+            assert_eq!(item.alt.chars().count(), MAX_CARD_FIELD_CHARS);
+            assert_eq!(item.width, MAX_WEB_IMAGE_DIMENSION);
+        }
+        assert!(links.iter().all(|l| l.host == "en.wikipedia.org" && !l.url.contains('@')));
+        let json = serde_json::to_value(&card).expect("json");
+        assert_eq!(json["kind"], "web_images");
+        // No field anywhere names an image file URL: thumbnails are loaded by id only.
+        let text = json.to_string();
+        assert!(!text.contains("upload.wikimedia.org") && !text.contains("thumb"), "{text}");
+        let back: ResponseCard = serde_json::from_value(json).expect("round trip");
+        assert_eq!(back, card);
+        assert!(!CARD_DOMAINS.contains(&DomainTag::Public));
+        let sync = serde_json::to_value(DomainSyncState::LiveWeb).expect("json");
+        assert_eq!(sync["state"], "live_web");
+    }
+
+    #[test]
+    fn https_host_accepts_only_plain_https() {
+        assert_eq!(https_host("https://Example.ORG./a?b#c").as_deref(), Some("example.org"));
+        assert_eq!(https_host("https://example.org:8443/").as_deref(), Some("example.org"));
+        assert_eq!(https_host("https://[2001:db8::1]:443/").as_deref(), Some("[2001:db8::1]"));
+        for bad in [
+            "http://example.org",
+            "HTTPS://x.org",
+            "https://u@x.org",
+            "https://",
+            "https://:80/",
+            "ftp://x",
+        ] {
+            assert_eq!(https_host(bad), None, "{bad}");
+        }
     }
 }

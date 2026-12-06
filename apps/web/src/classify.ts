@@ -70,8 +70,23 @@ const LEXICON: [Domain, Set<string>, Set<string>][] = [
     words("activitywatch screentime"),
     words("screen_time app_usage browsing_history focus_time"),
   ],
-  ["vision", words("photo photos picture pictures screenshot screenshots selfie webcam"), new Set()],
+  [
+    "vision",
+    words("screenshot screenshots selfie selfies webcam"),
+    words(
+      "camera_roll photo_library photo_libraries photos_library photo_album photo_albums photo_gallery photos_app google_photos icloud_photos apple_photos amazon_photos",
+    ),
+  ],
 ];
+
+/**
+ * Issue #39a: image nouns are `vision` only with a personal cue nearby (see `is_personal_photo`
+ * in Rust); images of the world ("show me photos of nudibranchs") stay `public`.
+ */
+const PHOTO_NOUNS = words("photo photos picture pictures pic pics");
+const PHOTO_CUE_WINDOW = 3;
+const PHOTO_FIRST_PERSON = words("my our i i've i'd im i'm we we've we're mine ours myself");
+const PHOTO_DEFINITES = words("the those these that this");
 
 const RELATIONS = words(
   "baby boss boyfriend brother coworker coworkers dad daughter family father fiance fiancee girlfriend grandma grandpa husband kid kids mom mother partner roommate sister son wife",
@@ -99,6 +114,22 @@ function hasHardPii(text: string): boolean {
     if (sum % 10 === 0) return true;
   }
   return false;
+}
+
+function isPersonalPhoto(tokens: string[], excluded: boolean[], i: number): boolean {
+  const start = Math.max(0, i - PHOTO_CUE_WINDOW);
+  const end = Math.min(tokens.length - 1, i + PHOTO_CUE_WINDOW);
+  for (let j = start; j <= end; j++) {
+    if (j === i || excluded[j]) continue;
+    const token = tokens[j] ?? "";
+    if (RELATIONS.has(token)) return true;
+    if (PHOTO_FIRST_PERSON.has(token)) {
+      const genericI = token === "i" && j > 0 && GENERIC_I.has(tokens[j - 1] ?? "");
+      if (!genericI) return true;
+    }
+  }
+  const definite = i > 0 && PHOTO_DEFINITES.has(tokens[i - 1] ?? "");
+  return definite && tokens[i + 1] !== "of";
 }
 
 function isDosage(token: string, next?: string): boolean {
@@ -131,6 +162,7 @@ export function previewTopic(text: string): TopicPreview {
       }
     }
     if (isDosage(token, next)) found.add("health");
+    if (PHOTO_NOUNS.has(token) && isPersonalPhoto(tokens, excluded, i)) found.add("vision");
   });
   if (found.size > 0) return { domains: [...found], personal: false };
 
