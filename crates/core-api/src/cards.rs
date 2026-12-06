@@ -347,6 +347,7 @@ pub(crate) fn smart_home_card(bridges: &[BridgeView]) -> HydratedCard {
                 lights_on: on.len(),
                 lights_total: members.len(),
                 brightness_pct,
+                grouped_light_id: group.grouped_light.clone(),
             });
         }
     }
@@ -1029,6 +1030,7 @@ async fn tasks_card(
         .iter()
         .take(MAX_TASK_ITEMS)
         .map(|t| TaskCardItem {
+            id: Some(t.id),
             title: t.title.clone(),
             status: t.status,
             priority: t.priority,
@@ -1276,6 +1278,14 @@ mod tests {
             shown,
             [("Living room", true, 1, 1, Some(80)), ("Upstairs", false, 0, 1, None)]
         );
+        // Issue #29b: each tile carries its room's grouped-light id for the 1-tap toggle.
+        assert_eq!(
+            rooms.iter().map(|r| r.grouped_light_id.as_deref()).collect::<Vec<_>>(),
+            [
+                Some(core_connectors::hue::test_bridge::LIVING_ROOM_LIGHTS),
+                Some(core_connectors::hue::test_bridge::UPSTAIRS_LIGHTS)
+            ]
+        );
 
         // A live event switches the sofa lamp off: the next card shows the room off.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1405,6 +1415,31 @@ mod tests {
         let ResponseCard::Email { messages } = card else { panic!("email card") };
         let accounts: Vec<Option<&str>> = messages.iter().map(|m| m.account.as_deref()).collect();
         assert_eq!(accounts, [Some("work"), Some("work"), Some("personal")]);
+    }
+
+    /// Issue #29b: each task on the card carries its id, so the card can complete it in one tap.
+    #[tokio::test]
+    async fn tasks_card_items_carry_their_ids() {
+        use core_store::TaskStore;
+        let store = SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([8; 32])).expect("store");
+        let now = Utc::now();
+        let task = core_types::TaskItem {
+            id: uuid::Uuid::new_v4(),
+            title: "Water the plants".to_owned(),
+            notes: None,
+            status: core_types::TaskStatus::Open,
+            priority: 0,
+            due_at: None,
+            domain: DomainTag::Tasks,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_task(&task).await.expect("task");
+        let (card, _) = tasks_card(&store, &[], now).await.expect("card");
+        let ResponseCard::Tasks { items, .. } = card else { panic!("tasks card") };
+        assert_eq!(items.iter().map(|t| t.id).collect::<Vec<_>>(), [Some(task.id)]);
     }
 
     #[test]

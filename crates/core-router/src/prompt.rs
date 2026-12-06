@@ -1229,6 +1229,7 @@ mod tests {
     fn verified_cards_digest_is_bounded() {
         use core_types::TaskCardItem;
         let item = TaskCardItem {
+            id: None,
             title: "x".repeat(160),
             status: core_types::TaskStatus::Open,
             priority: 1,
@@ -1306,6 +1307,7 @@ mod tests {
                         lights_on: 2,
                         lights_total: 3,
                         brightness_pct: Some(30),
+                        grouped_light_id: Some("88888888-8888-4888-8888-888888888888".to_owned()),
                     },
                     SmartHomeRoomItem {
                         name: "Bedroom".to_owned(),
@@ -1313,6 +1315,7 @@ mod tests {
                         lights_on: 0,
                         lights_total: 1,
                         brightness_pct: None,
+                        grouped_light_id: None,
                     },
                 ],
                 total_on: 2,
@@ -1324,6 +1327,8 @@ mod tests {
         assert!(block.contains("- 2 of 4 lights on"), "{block}");
         assert!(block.contains("on, 2 of 3 lights, 30% brightness"), "{block}");
         assert!(block.contains("- room Bedroom: off, 1 lights"), "{block}");
+        // Issue #29b: the tile's grouped-light id is for the 1-tap toggle only, never the model.
+        assert!(!block.contains("88888888"), "{block}");
         assert_eq!(block.matches("</verified_cards>").count(), 1, "{block}");
         assert!(!block.contains("<system>"), "{block}");
     }

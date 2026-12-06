@@ -12,6 +12,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::models::TaskStatus;
 use crate::privacy::{DomainTag, TrustTaint};
@@ -367,6 +368,9 @@ impl ResponseCard {
                     clamp(&mut r.name, MAX_CARD_FIELD_CHARS);
                     r.lights_on = r.lights_on.min(r.lights_total);
                     r.brightness_pct = r.brightness_pct.map(|b| b.min(100));
+                    if let Some(id) = &mut r.grouped_light_id {
+                        clamp(id, MAX_CARD_FIELD_CHARS);
+                    }
                 }
             }
             Self::Media {
@@ -520,6 +524,9 @@ pub struct CalendarCardItem {
 /// An open task.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskCardItem {
+    /// The task's id, so the card can complete it in one tap (Issue #29b). Never put in a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
     pub title: String,
     pub status: TaskStatus,
     pub priority: u8,
@@ -559,6 +566,10 @@ pub struct SmartHomeRoomItem {
     /// 1–100, the mean of the dimmable lights that are on. `None` when all are off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brightness_pct: Option<u8>,
+    /// The bridge's `grouped_light` id of the room, so the tile toggles exactly this room in one
+    /// tap (Issue #29b). Never put in a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_light_id: Option<String>,
 }
 
 /// A track on a media card. Plain text only: no URI, no image.
@@ -736,6 +747,7 @@ mod tests {
             lights_on: 9,
             lights_total: 3,
             brightness_pct: Some(250),
+            grouped_light_id: Some("g".repeat(300)),
         };
         let mut card = ResponseCard::SmartHome {
             rooms: (0..20).map(room).collect(),
@@ -753,6 +765,10 @@ mod tests {
         assert_eq!(rooms.len(), MAX_SMARTHOME_ROOMS);
         assert_eq!(rooms[0].name.chars().count(), MAX_CARD_FIELD_CHARS);
         assert_eq!((rooms[0].lights_on, rooms[0].brightness_pct), (3, Some(100)));
+        assert_eq!(
+            rooms[0].grouped_light_id.as_deref().map(|id| id.chars().count()),
+            Some(MAX_CARD_FIELD_CHARS)
+        );
         let json = serde_json::to_value(&card).expect("json");
         assert_eq!(json["kind"], "smart_home");
         let back: ResponseCard = serde_json::from_value(json).expect("round trip");
@@ -824,6 +840,29 @@ mod tests {
         };
         assert!(empty.is_empty());
         assert!(CARD_DOMAINS.contains(&DomainTag::Media));
+    }
+
+    /// Issue #29b: the ids behind the 1-tap actions are optional on the wire: an older payload
+    /// without them still parses, and a card with them carries them as plain strings.
+    #[test]
+    fn action_ids_are_optional_on_the_wire() {
+        let old_task = serde_json::json!({
+            "title": "t", "status": "open", "priority": 0, "due_at": null,
+            "overdue": false, "source_label": null
+        });
+        let task: TaskCardItem = serde_json::from_value(old_task).expect("older task parses");
+        assert_eq!(task.id, None);
+        assert!(serde_json::to_value(&task).expect("json").get("id").is_none());
+        let id = Uuid::new_v4();
+        let with_id = TaskCardItem { id: Some(id), ..task };
+        assert_eq!(serde_json::to_value(&with_id).expect("json")["id"], id.to_string());
+        let old_room = serde_json::json!({ "name": "Office", "on": false, "lights_on": 0, "lights_total": 1 });
+        let room: SmartHomeRoomItem = serde_json::from_value(old_room).expect("older room parses");
+        assert_eq!(room.grouped_light_id, None);
+        assert!(serde_json::to_value(&room).expect("json").get("grouped_light_id").is_none());
+        // Never printed.
+        let room = SmartHomeRoomItem { grouped_light_id: Some("abc-123".to_owned()), ..room };
+        assert!(!format!("{room:?}").contains("abc-123"));
     }
 
     #[test]

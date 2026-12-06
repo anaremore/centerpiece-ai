@@ -8,6 +8,7 @@
  */
 import {
   Calendar,
+  Check,
   CheckSquare,
   HeartPulse,
   Lightbulb,
@@ -31,6 +32,7 @@ import type {
   HydratedCard,
   ResponseCard,
   TaskCardItem,
+  TaskStatus,
   TransactionItem,
   WorkoutCardItem,
 } from "../api";
@@ -38,6 +40,7 @@ import { domainLabel } from "../labels";
 import {
   amountClass,
   clockTime,
+  displayedTile,
   drawableCards,
   emptyNotice,
   eventWhen,
@@ -46,7 +49,10 @@ import {
   localDay,
   metricLabel,
   metricProgress,
+  nextTaskStatus,
   nowPlaying,
+  optimisticToggle,
+  type RoomTile,
   roomTiles,
   shellBorder,
   shortDate,
@@ -375,14 +381,74 @@ function CalendarFeed({
   );
 }
 
-function taskRow(task: TaskCardItem): FeedRow {
+function errorText(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
+/**
+ * Issue #29b: one task with a 1-tap checkbox. The tick shows at once and is taken back if the
+ * daemon refuses. A task from an older daemon (no id) is shown, not tickable.
+ */
+function TaskCheckRow({ task, onError }: { task: TaskCardItem; onError: (note: string | null) => void }) {
+  const [status, setStatus] = useState<TaskStatus>(task.status);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setStatus(task.status);
+  }, [task.status]);
+  const done = status === "done";
   const due = localDay(task.due_at);
-  return {
-    primary: task.title,
-    meta: due ? `Due ${due}` : undefined,
-    pill: task.overdue ? "Overdue" : undefined,
-    secondary: task.status === "in_progress" ? "In progress" : undefined,
+  const id = task.id;
+  const toggle = async () => {
+    if (!id || busy) return;
+    setBusy(true);
+    onError(null);
+    let failure: unknown = null;
+    const held = await optimisticToggle(status, nextTaskStatus(status), setStatus, async () => {
+      try {
+        await api.updateTask(id, { status: nextTaskStatus(status) });
+        return true;
+      } catch (error) {
+        failure = error;
+        return false;
+      }
+    });
+    if (!held) onError(errorText(failure, "The task could not be updated."));
+    setBusy(false);
   };
+  return (
+    <li className="-mx-1.5 flex min-w-0 items-center gap-2 rounded-md px-1.5 transition-colors hover:bg-raised/60">
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={done}
+        aria-label={done ? `Mark "${task.title}" as not done` : `Mark "${task.title}" as done`}
+        disabled={!id || busy}
+        onClick={() => void toggle()}
+        className="flex min-h-9 min-w-0 flex-1 items-center gap-2 py-1.5 text-left disabled:cursor-default focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text"
+      >
+        <span
+          aria-hidden
+          className={`grid size-4 shrink-0 place-items-center rounded ring-1 ring-inset transition-colors ${
+            done ? "bg-text text-bg ring-text" : "bg-panel ring-line"
+          } ${busy ? "opacity-60" : ""}`}
+        >
+          {done && <Check className="size-3" />}
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className={`truncate font-medium ${done ? "text-muted line-through" : ""}`}>
+            {task.title}
+          </span>
+          {status === "in_progress" && <span className="truncate text-xs text-muted">In progress</span>}
+        </span>
+        {task.overdue && !done && (
+          <span className="shrink-0 rounded bg-raised px-1.5 text-xs text-ask">Overdue</span>
+        )}
+        {due && (
+          <span className="shrink-0 text-xs whitespace-nowrap text-muted tabular-nums">Due {due}</span>
+        )}
+      </button>
+    </li>
+  );
 }
 
 function TasksBody({
@@ -392,6 +458,8 @@ function TasksBody({
   card: Extract<ResponseCard, { kind: "tasks" }>;
   compact: boolean;
 }) {
+  const [note, setNote] = useState<string | null>(null);
+  const items = compact ? card.items.slice(0, 4) : card.items;
   return (
     <div className="flex flex-col gap-2.5">
       <StatStrip
@@ -404,7 +472,18 @@ function TasksBody({
           },
         ]}
       />
-      <ItemFeed rows={(compact ? card.items.slice(0, 4) : card.items).map(taskRow)} />
+      {items.length > 0 && (
+        <ul className="-my-1.5 divide-y divide-line">
+          {items.map((task, index) => (
+            <TaskCheckRow key={task.id ?? `task-${index}`} task={task} onError={setNote} />
+          ))}
+        </ul>
+      )}
+      {note && (
+        <p role="status" className="text-xs text-muted">
+          {note}
+        </p>
+      )}
     </div>
   );
 }
@@ -455,8 +534,8 @@ function HealthBody({ card }: { card: Extract<ResponseCard, { kind: "health" }> 
 
 /**
  * Issue #25b: Mushroom-style room tiles. An `Off` room is a calm neutral tile; a lit one gets a
- * warm bulb and a warm brightness bar. Switching happens by asking in the chat, so the tiles
- * only show state.
+ * warm bulb and a warm brightness bar. Issue #29b: each tile is a 1-tap toggle that calls the
+ * daemon directly (no model); a smart plug in the room is never switched from here.
  */
 function SmartHomeBody({
   card,
@@ -467,35 +546,78 @@ function SmartHomeBody({
 }) {
   const tiles = roomTiles(card);
   const shown = compact ? tiles.slice(0, 8) : tiles;
+  const [note, setNote] = useState<string | null>(null);
   return (
     <div className="flex flex-col gap-2">
       <p className="text-xs text-muted">{lightsSummary(card)}</p>
       {shown.length > 0 && (
         <ul className="grid grid-cols-2 gap-2 @[460px]:grid-cols-3">
           {shown.map((tile, index) => (
-            <li
-              key={index}
-              className={`flex min-w-0 items-center gap-2 rounded-lg px-2.5 py-2 ring-1 ring-inset ${
-                tile.on ? "bg-ask/10 ring-ask/30" : "bg-raised ring-line"
-              }`}
-            >
-              <span
-                className={`grid size-7 shrink-0 place-items-center rounded-full ${
-                  tile.on ? "bg-ask/20 text-ask" : "bg-panel text-muted"
-                }`}
-              >
-                <Lightbulb aria-hidden className="size-3.5" />
-              </span>
-              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span className="truncate text-sm font-medium">{tile.name}</span>
-                <span className="truncate text-xs text-muted tabular-nums">{tile.status}</span>
-                {tile.level !== null && <WarmBar value={tile.level} />}
-              </span>
+            <li key={`${tile.target}-${index}`} className="min-w-0">
+              <RoomToggle tile={tile} onNote={setNote} />
             </li>
           ))}
         </ul>
       )}
+      {note && (
+        <p role="status" className="text-xs text-muted">
+          {note}
+        </p>
+      )}
     </div>
+  );
+}
+
+/** One room tile as a 1-tap toggle: flips at once, flips back if the bridge does not do it. */
+function RoomToggle({ tile, onNote }: { tile: RoomTile; onNote: (note: string | null) => void }) {
+  const [on, setOn] = useState(tile.on);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setOn(tile.on);
+  }, [tile.on]);
+  const shown = displayedTile(tile, on);
+  const toggle = async () => {
+    if (busy) return;
+    setBusy(true);
+    onNote(null);
+    let note = "The Hue bridge did not answer.";
+    const held = await optimisticToggle(on, !on, setOn, async () => {
+      try {
+        const result = await api.toggleHueRoom(tile.target, !on);
+        if (!result.ok) note = "No Hue bridge is connected.";
+        return result.ok;
+      } catch (error) {
+        note = errorText(error, note);
+        return false;
+      }
+    });
+    if (!held) onNote(note);
+    setBusy(false);
+  };
+  return (
+    <button
+      type="button"
+      aria-pressed={shown.on}
+      aria-label={`${tile.name}: ${shown.on ? "on, turn off" : "off, turn on"}`}
+      disabled={busy}
+      onClick={() => void toggle()}
+      className={`flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-2 text-left ring-1 ring-inset transition-colors disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text ${
+        shown.on ? "bg-ask/10 ring-ask/30 hover:bg-ask/15" : "bg-raised ring-line hover:bg-panel"
+      }`}
+    >
+      <span
+        className={`grid size-7 shrink-0 place-items-center rounded-full ${
+          shown.on ? "bg-ask/20 text-ask" : "bg-panel text-muted"
+        }`}
+      >
+        <Lightbulb aria-hidden className="size-3.5" />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="truncate text-sm font-medium">{shown.name}</span>
+        <span className="truncate text-xs text-muted tabular-nums">{shown.status}</span>
+        {shown.level !== null && <WarmBar value={shown.level} />}
+      </span>
+    </button>
   );
 }
 

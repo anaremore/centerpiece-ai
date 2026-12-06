@@ -13,6 +13,10 @@
 //!
 //! Issue #25b: each running bridge also keeps a second client of its own for writes, used by the
 //! in-process `hue` tools ([`crate::hue_tools`]) behind the MCP approval gate.
+//!
+//! Issue #29b: `POST /hue/room` is the one exception to "this machine only": the 1-tap room tile
+//! of the `smart_home` card, for paired devices too (like the Spotify player controls). It only
+//! switches the owner's own lights, never a smart plug, and never pairs, reads or removes keys.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -42,11 +46,18 @@ use zeroize::Zeroizing;
 use crate::{
     auth::Actor,
     connectors::{body, hue_slug_of_vault_key, hue_vault_key, slug_or, zstr},
-    error::{ApiError, ApiPath},
+    error::{ApiError, ApiJson, ApiPath},
     records::audit_event,
     simplefin_claim::valid_slug,
     to_completion, AppState,
 };
+
+/// Most lights one room toggle switches one by one (a room with a smart plug in it).
+const MAX_ROOM_LIGHTS: usize = 64;
+/// Longest room name or id a room toggle accepts.
+const MAX_ROOM_CHARS: usize = 200;
+/// The archetype of a smart plug's `light` resource.
+const PLUG_ARCHETYPE: &str = "plug";
 
 /// How long one pairing attempt may take.
 const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
@@ -548,6 +559,109 @@ pub async fn delete(
     .await
 }
 
+/// `POST /hue/room`: the 1-tap room tile of the `smart_home` card (Issue #29b).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomToggle {
+    /// The room's or zone's `grouped_light` id (from the card), or its exact name.
+    room: String,
+    on: bool,
+    /// 1–100, only used when switching on.
+    brightness: Option<u8>,
+}
+
+/// The one room or zone `wanted` names across the running bridges: its `grouped_light` id first,
+/// else its exact name (case and spacing ignored). No partial matches: a tap is never a guess.
+fn find_room<'a>(
+    bridges: &'a [BridgeView],
+    wanted: &str,
+) -> Result<(&'a BridgeView, &'a core_connectors::hue::HueGroup), ApiError> {
+    let groups = || {
+        bridges.iter().flat_map(|view| {
+            view.snapshot
+                .rooms
+                .values()
+                .chain(view.snapshot.zones.values())
+                .map(move |group| (view, group))
+        })
+    };
+    if let Some(found) = groups().find(|(_, g)| g.grouped_light.as_deref() == Some(wanted)) {
+        return Ok(found);
+    }
+    let key = |name: &str| name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let wanted = key(wanted);
+    let mut named = groups().filter(|(_, g)| key(&g.name) == wanted);
+    match (named.next(), named.next()) {
+        (Some(one), None) => Ok(one),
+        (Some(_), Some(_)) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "room_ambiguous",
+            "More than one Hue room has this name.",
+        )),
+        (None, _) => Err(ApiError::not_found("Hue room")),
+    }
+}
+
+fn is_plug(light: &core_connectors::hue::HueLight) -> bool {
+    light
+        .archetype
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case(PLUG_ARCHETYPE))
+}
+
+/// `POST /hue/room`: switches every light of one room or zone on or off. A smart plug is never
+/// switched from a tile (it may power a heater): a room with one in it is switched light by
+/// light, leaving the plug alone; else the room's `grouped_light` switches all at once.
+///
+/// Without a running bridge it is a `200` no-op with `ok: false`, like the Spotify controls.
+pub async fn toggle_room(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<RoomToggle>,
+) -> Result<impl IntoResponse, ApiError> {
+    let room = request.room.trim();
+    if room.is_empty() || room.chars().count() > MAX_ROOM_CHARS {
+        return Err(ApiError::invalid("room must name a Hue room"));
+    }
+    if request.brightness.is_some_and(|pct| !(1..=100).contains(&pct)) {
+        return Err(ApiError::invalid("brightness must be a whole percentage from 1 to 100"));
+    }
+    let pct = request.brightness.filter(|_| request.on);
+    let bridges = state.hue.bridges();
+    if bridges.is_empty() {
+        return Ok(Json(json!({
+            "ok": false, "connected": false, "on": request.on, "brightness": null
+        })));
+    }
+    let (view, group) = find_room(&bridges, room)?;
+    let members = view.snapshot.lights_in(&group.id);
+    let no_lights = || {
+        ApiError::new(StatusCode::CONFLICT, "room_has_no_lights", "This Hue room has no lights to switch.")
+    };
+    if members.iter().any(|light| is_plug(light)) {
+        let lights: Vec<&str> = members
+            .iter()
+            .filter(|light| !is_plug(light))
+            .take(MAX_ROOM_LIGHTS)
+            .map(|light| light.id.as_str())
+            .collect();
+        if lights.is_empty() {
+            return Err(no_lights());
+        }
+        for id in lights {
+            view.control.set_light(id, request.on, pct).await.map_err(hue_error)?;
+        }
+    } else {
+        let grouped_light = group.grouped_light.as_deref().ok_or_else(no_lights)?;
+        view.control
+            .set_grouped_light(grouped_light, request.on, pct)
+            .await
+            .map_err(hue_error)?;
+    }
+    Ok(Json(json!({
+        "ok": true, "connected": true, "on": request.on, "brightness": pct
+    })))
+}
+
 #[cfg(test)]
 impl HueManager {
     /// For tests: follows the stand-in bridge at `net`'s test address (presenting
@@ -595,5 +709,152 @@ mod tests {
         assert_eq!(again.application_key.as_str(), "app-key-secret");
         assert_eq!(unhex32("zz"), None);
         assert_eq!(unhex32(&"g".repeat(64)), None);
+    }
+
+    mod room_toggle {
+        use axum::{
+            body::{to_bytes, Body},
+            http::{header, Method, Request, StatusCode},
+            Router,
+        };
+        use core_connectors::hue::test_bridge::{
+            test_anchors, TestBridge, TestCert, LIVING_ROOM_LIGHTS, SOFA_LAMP, UPSTAIRS_LIGHTS,
+        };
+        use core_router::{ModelRouter, RouterConfig};
+        use core_store::{SqliteStore, StoreKey};
+        use core_types::PrivacyPolicy;
+        use serde_json::{json, Value};
+        use tower::ServiceExt;
+
+        use crate::{AccessPolicy, AppState, DeviceService, HueNet, PairingConfig};
+
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        const ROOM: &str = "/api/v1/hue/room";
+
+        async fn state(net: HueNet) -> AppState {
+            let store = std::sync::Arc::new(
+                SqliteStore::open_in_memory(StoreKey::from_bytes([4; 32])).expect("store"),
+            );
+            let router = ModelRouter::new(
+                RouterConfig::default(),
+                PrivacyPolicy::default(),
+                std::sync::Arc::clone(&store) as _,
+                std::sync::Arc::clone(&store) as _,
+            )
+            .expect("router");
+            let pairing = PairingConfig { app_url: "https://app.example".to_owned(), relay_url: None };
+            let devices = DeviceService::load(std::sync::Arc::clone(&store), pairing)
+                .await
+                .expect("devices");
+            let access = AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
+            AppState::new(store, std::sync::Arc::new(router), std::sync::Arc::new(devices), access)
+                .with_hue_net(net)
+        }
+
+        async fn post(app: &Router, body: &str) -> (StatusCode, Value) {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(ROOM)
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_owned()))
+                .expect("request");
+            let response = app.clone().oneshot(request).await.expect("response");
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.expect("body");
+            (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        }
+
+        /// Without a bridge the tile is a quiet `200` no-op with `ok: false`, on this machine and
+        /// for paired devices alike.
+        #[tokio::test]
+        async fn without_a_bridge_it_is_a_quiet_no_op() {
+            let state = state(HueNet::default()).await;
+            for app in [crate::app(state.clone()), crate::remote_app(state.clone())] {
+                let (status, body) = post(&app, r#"{"room":"Office","on":true}"#).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body, json!({ "ok": false, "connected": false, "on": true, "brightness": null }));
+            }
+        }
+
+        /// Bad input is refused before anything is sent: unknown fields, empty or overlong names,
+        /// brightness outside 1–100.
+        #[tokio::test]
+        async fn bad_input_is_refused_and_sends_nothing() {
+            let bridge = TestBridge::start(TestCert::SelfSigned).await;
+            let state = state(HueNet::for_tests(test_anchors(), bridge.addr)).await;
+            state.hue.start_test_bridge("hue").await;
+            let app = crate::app(state.clone());
+            let overlong = format!(r#"{{"room":"{}","on":true}}"#, "x".repeat(201));
+            for body in [
+                r#"{"room":"Upstairs","on":true,"plug":"Coffee machine"}"#,
+                r#"{"room":"   ","on":true}"#,
+                r#"{"room":"Upstairs"}"#,
+                r#"{"room":"Upstairs","on":true,"brightness":0}"#,
+                r#"{"room":"Upstairs","on":true,"brightness":101}"#,
+                r#"{"room":"Upstairs","on":true,"brightness":300}"#,
+                overlong.as_str(),
+            ] {
+                let (status, answer) = post(&app, body).await;
+                assert!(
+                    matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY),
+                    "{body}: {status} {answer}"
+                );
+            }
+            // An unknown room, a partial name or an unknown id is a 404: a tap is never a guess.
+            for room in ["Garage", "Up", "00000000-0000-4000-8000-000000000000"] {
+                let (status, answer) = post(&app, &format!(r#"{{"room":"{room}","on":true}}"#)).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{room}: {answer}");
+            }
+            assert!(bridge.writes().is_empty(), "{:?}", bridge.writes());
+            state.hue.shutdown().await;
+        }
+
+        /// Local and remote both switch a room: by its grouped-light id or its exact name. A room
+        /// with a smart plug in it is switched light by light and the plug is never written.
+        /// Fails without the plug check (the grouped light would switch the coffee machine).
+        #[tokio::test]
+        async fn rooms_switch_locally_and_remotely_but_never_a_plug() {
+            let bridge = TestBridge::start(TestCert::SelfSigned).await;
+            let state = state(HueNet::for_tests(test_anchors(), bridge.addr)).await;
+            state.hue.start_test_bridge("hue").await;
+            let local = crate::app(state.clone());
+            let remote = crate::remote_app(state.clone());
+
+            let (status, body) =
+                post(&remote, &format!(r#"{{"room":"{UPSTAIRS_LIGHTS}","on":true,"brightness":40}}"#)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, json!({ "ok": true, "connected": true, "on": true, "brightness": 40 }));
+            let (status, body) = post(&local, r#"{"room":"  upstairs ","on":false,"brightness":40}"#).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, json!({ "ok": true, "connected": true, "on": false, "brightness": null }));
+
+            // The living room holds the sofa lamp and the coffee plug.
+            let (status, body) =
+                post(&local, &format!(r#"{{"room":"{LIVING_ROOM_LIGHTS}","on":false}}"#)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                bridge.writes(),
+                [
+                    (
+                        format!("/clip/v2/resource/grouped_light/{UPSTAIRS_LIGHTS}"),
+                        json!({ "on": { "on": true }, "dimming": { "brightness": 40.0 } })
+                    ),
+                    (
+                        format!("/clip/v2/resource/grouped_light/{UPSTAIRS_LIGHTS}"),
+                        json!({ "on": { "on": false } })
+                    ),
+                    (format!("/clip/v2/resource/light/{SOFA_LAMP}"), json!({ "on": { "on": false } })),
+                ]
+            );
+            assert!(
+                bridge.writes().iter().all(|(path, _)| !path.contains(LIVING_ROOM_LIGHTS)
+                    && !path.contains(core_connectors::hue::test_bridge::COFFEE_PLUG)),
+                "{:?}",
+                bridge.writes()
+            );
+            state.hue.shutdown().await;
+        }
     }
 }

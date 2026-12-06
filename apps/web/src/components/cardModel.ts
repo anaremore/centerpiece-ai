@@ -3,7 +3,7 @@
  * `cards.tsx` so `node --test` can check them without a JSX transform. Every card field is
  * untrusted plain text: nothing here builds HTML or a URL from one.
  */
-import type { DomainSyncState, HydratedCard, ResponseCard } from "../api.ts";
+import type { DomainSyncState, HydratedCard, ResponseCard, TaskStatus } from "../api.ts";
 
 /** The card kinds this build knows how to draw. A newer daemon may send others. */
 export const KNOWN_CARD_KINDS = [
@@ -100,6 +100,8 @@ export function itemCount(card: ResponseCard): number {
 /** One Hue room as a Mushroom-style tile: its state line and, only when on, a brightness level. */
 export interface RoomTile {
   name: string;
+  /** What the 1-tap toggle names (Issue #29b): the room's grouped-light id, else its name. */
+  target: string;
   on: boolean;
   /** `Off`, `2 of 3 on · 30%`, `On`. */
   status: string;
@@ -115,13 +117,87 @@ export function roomTiles(card: Extract<ResponseCard, { kind: "smart_home" }>): 
     const pct = Number(room.brightness_pct);
     const brightness = Number.isFinite(pct) && pct > 0 ? Math.min(100, Math.round(pct)) : null;
     const on = room.on === true && (lit > 0 || total === 0);
-    if (!on) return { name: room.name, on: false, status: "Off", level: null };
+    const target = roomTarget(room);
+    if (!on) return { name: room.name, target, on: false, status: "Off", level: null };
     const parts = [
       total > 1 && lit < total ? `${lit} of ${total} on` : "On",
       brightness !== null ? `${brightness}%` : null,
     ].filter(Boolean);
-    return { name: room.name, on: true, status: parts.join(" · "), level: (brightness ?? 100) / 100 };
+    return {
+      name: room.name,
+      target,
+      on: true,
+      status: parts.join(" · "),
+      level: (brightness ?? 100) / 100,
+    };
   });
+}
+
+/** A Hue resource id as the bridge writes them: short, letters, digits and dashes only. */
+const HUE_ID = /^[A-Za-z0-9-]{1,64}$/;
+
+/** What a room tile's toggle names: its grouped-light id when it is a sane one, else its name. */
+export function roomTarget(room: { name: string; grouped_light_id?: string | null }): string {
+  const id = room.grouped_light_id;
+  return typeof id === "string" && HUE_ID.test(id) ? id : room.name;
+}
+
+/**
+ * A room tile as shown while a toggle may be pending: the card's own state, or, when the user's
+ * tap flipped it, a plain `On` / `Off` (the real level arrives with the next card).
+ */
+export function displayedTile(tile: RoomTile, on: boolean): RoomTile {
+  if (on === tile.on) return tile;
+  return { ...tile, on, status: on ? "On" : "Off", level: null };
+}
+
+/** The status a task card checkbox sets: a done task reopens, anything else is done. */
+export function nextTaskStatus(status: TaskStatus): TaskStatus {
+  return status === "done" ? "open" : "done";
+}
+
+/**
+ * A 1-tap optimistic change (Issue #29b): shows `next` at once, then keeps it only if `commit`
+ * resolves `true`. A `false` answer or an error puts `previous` back. Resolves whether it held.
+ */
+export async function optimisticToggle<T>(
+  previous: T,
+  next: T,
+  apply: (value: T) => void,
+  commit: () => Promise<boolean>,
+): Promise<boolean> {
+  apply(next);
+  try {
+    if (await commit()) return true;
+  } catch {
+    // Rolled back below; the caller says why.
+  }
+  apply(previous);
+  return false;
+}
+
+/** `YYYY-MM-DD` of an RFC 3339 instant in local time, for `<input type="date">`; `""` if none. */
+export function dueDateInput(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+/**
+ * The due instant of a `YYYY-MM-DD` picked in `<input type="date">`: the end of that local day,
+ * so a task due today is not overdue until the day is over. `null` for an empty or invalid value.
+ */
+export function dueAtFromInput(value: string): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(value.trim());
+  if (!match) return null;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const date = new Date(year, month - 1, day, 23, 59, 59);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) {
+    return null;
+  }
+  return date.toISOString();
 }
 
 /** `3 of 8 lights on` for a smart home card's summary. */

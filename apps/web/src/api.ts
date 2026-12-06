@@ -200,6 +200,8 @@ export interface CalendarCardItem {
 }
 
 export interface TaskCardItem {
+  /** The task's id, for the card's 1-tap checkbox (Issue #29b); absent from older daemons. */
+  id?: string | null;
   title: string;
   status: TaskStatus;
   priority: number;
@@ -233,6 +235,8 @@ export interface SmartHomeRoomItem {
   lights_total: number;
   /** 1–100, the mean of the lights that are on; absent when all are off. */
   brightness_pct?: number | null;
+  /** The room's grouped-light id, for the tile's 1-tap toggle (Issue #29b). */
+  grouped_light_id?: string | null;
 }
 
 /** A track on a `media` card (Issue #26b). Plain text only: never a URI or an image. */
@@ -309,6 +313,8 @@ export interface Task {
   title: string;
   notes: string | null;
   status: TaskStatus;
+  /** RFC 3339, or `null` without a due date. */
+  due_at?: string | null;
   domain: Domain;
   trust: Trust;
   created_at: string;
@@ -1195,9 +1201,13 @@ export const api = {
     json<{ thread: Thread; messages: Message[] }>("GET", `/threads/${thread}/messages?limit=500`),
   tasks: async (filter: { status?: TaskStatus; domain?: Domain; limit?: number } = {}) =>
     (await json<{ tasks: Task[] }>("GET", `/tasks${query(filter)}`)).tasks,
-  createTask: (task: { title: string; domain: Domain }) => json<Task>("POST", "/tasks", task),
+  createTask: (task: { title: string; domain: Domain; due_at?: string | null }) =>
+    json<Task>("POST", "/tasks", task),
   setTaskStatus: (id: string, status: TaskStatus) =>
     json<Task>("POST", `/tasks/${id}/status`, { status }),
+  /** Status and/or due date (Issue #29b). `due_at: null` clears the due date. */
+  updateTask: (id: string, patch: { status?: TaskStatus; due_at?: string | null }) =>
+    json<Task>("PATCH", `/tasks/${encodeURIComponent(id)}`, patch),
   memories: async (filter: { q?: string; domain?: Domain; limit?: number } = {}) =>
     (await json<{ memories: Memory[] }>("GET", `/memory${query(filter)}`)).memories,
   createMemory: (memory: { title: string; content: string; domain: Domain }) =>
@@ -1340,6 +1350,13 @@ export const api = {
   /** A 1-tap player command; `{ ok: false }` when no account is connected. */
   spotifyPlayerAction: (action: SpotifyPlayerAction, body?: { device_id?: string; play?: boolean }) =>
     json<{ ok: boolean }>("POST", `/spotify/player/${action}`, body ?? {}),
+  /** The smart home card's 1-tap room tile (Issue #29b); `{ ok: false }` without a bridge. */
+  toggleHueRoom: (room: string, on: boolean, brightness?: number) =>
+    json<{ ok: boolean; on: boolean; brightness: number | null }>("POST", "/hue/room", {
+      room,
+      on,
+      ...(brightness === undefined ? {} : { brightness }),
+    }),
   /** The speaker `spotify__play` uses when none is named (loopback only). */
   spotifySetPreferredDevice: (device_name: string | null) =>
     json<{ preferred_device_name: string | null }>("PUT", "/spotify/preferred-device", {

@@ -26,7 +26,6 @@ import { startRemote, useRemote } from "./relay/remote";
 import { signOut, useSession } from "./session";
 import { SignIn } from "./SignIn";
 import { applyTheme, cycleTheme, readTheme, type ThemeChoice, themeLabel } from "./theme";
-import { Chat } from "./views/Chat";
 
 // Only on the lock screen of `localhost` with WebAuthn; everyone else never downloads it.
 const PasskeySignIn = lazy(() =>
@@ -34,8 +33,11 @@ const PasskeySignIn = lazy(() =>
 );
 // Only the remote web app ever shows it; loopback users never download it.
 const Pair = lazy(() => import("./views/Pair").then((module) => ({ default: module.Pair })));
-// Secondary views load on first use, which keeps the first download small. Chat, the shell and
+// Secondary views load on first use, which keeps the first download small. The shell and
 // sign-in stay in the main bundle.
+// Issue #29b: Chat (and the structured cards it draws) is a chunk of its own too, fetched as soon
+// as the shell renders it, so the core bundle keeps headroom under its gzip budget.
+const Chat = lazy(() => import("./views/Chat").then((module) => ({ default: module.Chat })));
 const Pulse = lazy(() => import("./views/Pulse").then((module) => ({ default: module.Pulse })));
 const Privacy = lazy(() =>
   import("./views/Privacy").then((module) => ({ default: module.Privacy })),
@@ -408,7 +410,9 @@ function Shell({ name }: { name: string }) {
       <main className="min-h-0 min-w-0 flex-1">
         {chatOpened && (
           <div hidden={view !== "chat"} className="h-full">
-            <Chat active={view === "chat"} openApprovals={() => open("pulse")} />
+            <Suspense fallback={<ViewLoading />}>
+              <Chat active={view === "chat"} openApprovals={() => open("pulse")} />
+            </Suspense>
           </div>
         )}
         {view !== "chat" && (

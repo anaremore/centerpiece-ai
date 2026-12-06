@@ -580,6 +580,8 @@ fn user_routes() -> Router<AppState> {
             get(records::list_tasks).post(records::create_task),
         )
         .route("/tasks/:id/status", post(records::set_task_status))
+        // Issue #29b: status and due date edits (the task card's 1-tap checkbox, the due editor).
+        .route("/tasks/:id", patch(records::update_task))
         .route(
             "/memory",
             get(records::search_memory).post(records::create_memory),
@@ -619,6 +621,9 @@ fn user_routes() -> Router<AppState> {
         // paired devices too. They only read or steer the owner's own playback.
         .route("/spotify/player", get(spotify_player::player))
         .route("/spotify/player/:action", post(spotify_player::control))
+        // Issue #29b: the smart home card's 1-tap room tile, for paired devices too. It only
+        // switches the owner's own lights (never a smart plug), like the player controls above.
+        .route("/hue/room", post(hue::toggle_room))
 }
 
 /// The API as paired devices see it, to be served only inside their encrypted sessions.
@@ -1804,5 +1809,60 @@ END:VCALENDAR
         assert_eq!(call(Method::DELETE, path.clone(), "").await, StatusCode::NO_CONTENT);
         assert!(state.store.get_thread(id).await.expect("get").is_none());
         assert_eq!(call(Method::DELETE, path, "").await, StatusCode::NOT_FOUND);
+    }
+
+    /// Issue #29b: `PATCH /tasks/:id` sets the status and the due date, on this machine and for
+    /// paired devices (the task card's 1-tap checkbox). `due_at: null` clears it, a missing field
+    /// keeps it, and an empty or unknown-field body is refused without a change.
+    #[tokio::test]
+    async fn tasks_can_be_completed_and_given_a_due_date() {
+        let state = state().await;
+        let local = app(state.clone());
+        let remote = remote_app(state.clone());
+        let (status, task) = hue_call(
+            &local,
+            Method::POST,
+            "/api/v1/tasks",
+            Some(serde_json::json!({ "title": "File taxes", "due_at": "2026-12-24T00:00:00Z" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{task}");
+        assert_eq!(task["due_at"], "2026-12-24T00:00:00Z");
+        let id = task["id"].as_str().expect("id").to_owned();
+        let path = format!("/api/v1/tasks/{id}");
+
+        let (status, task) =
+            hue_call(&remote, Method::PATCH, &path, Some(serde_json::json!({ "status": "done" }))).await;
+        assert_eq!(status, StatusCode::OK, "{task}");
+        assert_eq!((task["status"].as_str(), task["due_at"].as_str()), (Some("done"), Some("2026-12-24T00:00:00Z")));
+
+        let (status, task) = hue_call(
+            &local,
+            Method::PATCH,
+            &path,
+            Some(serde_json::json!({ "due_at": "2027-01-02T00:00:00Z", "status": "open" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{task}");
+        assert_eq!((task["status"].as_str(), task["due_at"].as_str()), (Some("open"), Some("2027-01-02T00:00:00Z")));
+
+        let (status, task) =
+            hue_call(&local, Method::PATCH, &path, Some(serde_json::json!({ "due_at": null }))).await;
+        assert_eq!(status, StatusCode::OK, "{task}");
+        assert!(task["due_at"].is_null(), "{task}");
+
+        for bad in [serde_json::json!({}), serde_json::json!({ "title": "x" }), serde_json::json!({ "due_at": "soon" })] {
+            let (status, answer) = hue_call(&local, Method::PATCH, &path, Some(bad.clone())).await;
+            assert!(
+                matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY),
+                "{bad}: {status} {answer}"
+            );
+        }
+        let stored = core_store::TaskStore::get_task(&*state.store, id.parse().expect("uuid")).await.expect("get").expect("task");
+        assert_eq!((stored.status, stored.due_at), (core_types::TaskStatus::Open, None));
+        let missing = format!("/api/v1/tasks/{}", uuid::Uuid::new_v4());
+        let (status, _) =
+            hue_call(&local, Method::PATCH, &missing, Some(serde_json::json!({ "status": "done" }))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
