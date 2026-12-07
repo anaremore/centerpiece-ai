@@ -10,13 +10,17 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 - **Issue #61 (`v0.7`, Tier A — In Tier A Re-Check, merges alone):** **Short Standalone `Public` Breakout After Private Turns (`ADR-039`)**:
   - Live testing (`#59`) revealed that a 4–5 word standalone `Public` prompt right after a private turn (`"Compare Postgres vs SQLite"`) triggered Issue #37's bare 5-word follow-up carry (`is_short_follow_up`) and inherited the previous turn's private domain (`Health`/`Finance`), trapping it locally.
   - Strict 4-form structural allowlist (`[compare] <A> vs|versus <B>`, `define <subject>`, `how do|does <subject> work`, `who <encyclopedic verb> <subject>`) with zero first-/second-person pronouns, `back_reference == None` (expanded with `'ll`/`'d`/`'ve` pronoun contractions), and `[Public]`-only classification.
+- **Issue #64 (`v0.7`, Tier B — Dispatched to Claude 1):** **Mobile Master-Detail Chat List, 4-Tab Nav IA & Android Edge-Back (`apps/web` + `apps/mobile`)**:
+  - 2-level mobile (`< md`) master-detail layout keeping desktop (`>= md`) split view 100% untouched: Level 1 (`/chat`) renders full-width Chat List (`{brand.display_name}` header, Search, Filter `All | Local | Archived`, rich rows with lock badge/domain chips/relative time/live `"Replying…"` + `⋯` `BottomSheet` for Rename/Archive/Unarchive/Delete, `[🎙️ Speak]` + `[+ New chat]` FAB cluster) with bottom 4-tab `<nav>` (`Chats` | `Pulse` | `Tasks` | `Settings`, `/` defaults to `chat`).
+  - Level 2 (`/chat/new`, `/chat/:id`) hides bottom `<nav>` on `< md` (`max-md:hidden`), shows `←` Back + title + compact privacy/model subtitle + `⋯` actions sheet, keeps in-flight streams alive on `←` Back, adds `var(--safe-bottom)` composer padding, and uses `replaceState` on first send.
+  - Install `@capacitor/app@8.6.2` in `apps/mobile` and wire `wireBackButton` priority (open dialog → Level 2 → secondary tab → `minimizeApp()`). Core web gzip stays well under `120.00 KiB` (`< +0.35 KiB`).
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
 - **Issue #63a (`v0.7`, Tier A — Queued after #61, merges alone):** **Usage, Limits & Privacy-Savings Telemetry Ledger Wave 1 (`ADR-040`)**: `MIGRATION_V12` zero-PII `usage_events` table (no `thread_id`/`domains_json`, survives `forget_since`), commit CLI `profile_label` on `RoutedStream`, `stream_options.include_usage` (with 400 fallback), official BYOK rate-limit headers (`anthropic-ratelimit-*` / `x-ratelimit-*`), fast SQL `spent_this_month`, `GET /api/v1/usage?window=5h|7d|30d`, loopback-only `POST /api/v1/models/cloud/probe`, and optional `quota_probe_cmd` hook in `config.toml`.
-- **Issue #63b (`v0.7`, Tier B — Queued after #63a):** **Usage & Limits 4-Tab Panel Wave 2 (`Privacy & Savings` | `Limits` | `Tokens` | `Cost`)**: lazy-loaded `<UsagePanel />` in Settings → Models & Voice (linked from `Pulse`'s `CloudPoolStrip`), `+0.00 KiB` core gzip, zero fake `% left` numbers, multi-account segmented bars + vertical pace markers (lit natively by official rate-limit headers or optional `quota_probe_cmd`).
+- **Issue #63b (`v0.7`, Tier B — Queued after #63a):** **Usage & Limits 4-Tab Panel Wave 2 (`Privacy & Savings` | `Limits` | `Tokens` | `Cost`)**: lazy-loaded `<UsagePanel />` in its own **`Usage`** (`loopbackOnly: false`) Settings sub-tab (visible on both desktop and paired mobile phones, linked from `Pulse`'s `CloudPoolStrip`, hiding only loopback `[Check CLI]` on remote), `+0.00 KiB` core gzip, zero fake `% left` numbers, multi-account segmented bars + vertical pace markers (lit natively by official rate-limit headers or optional `quota_probe_cmd`).
 
 ---
 
