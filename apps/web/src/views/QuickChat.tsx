@@ -239,8 +239,8 @@ export function QuickChat() {
   useEffect(() => {
     if (voiceSend === undefined) return;
     setVoiceSend(undefined);
-    // A turn began meanwhile: nothing is lost, the words wait in the composer.
-    if (turn) setDraft((current) => mergeDraft(current, voiceSend));
+    // A turn began meanwhile, or files block cloud/are still encoding: nothing is lost, wait in composer.
+    if (turn || filesBlocked || encoding.current) setDraft((current) => mergeDraft(current, voiceSend));
     else void submit(voiceSend);
     // Runs only for a new transcript; `submit` is this render's.
   }, [voiceSend]);
@@ -302,6 +302,7 @@ export function QuickChat() {
     if (!keepFiles) {
       tray.clear();
       setFileNote(undefined);
+      setMemoNote(undefined);
     }
     return shown.current.signal;
   }

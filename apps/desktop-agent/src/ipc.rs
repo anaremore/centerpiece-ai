@@ -440,17 +440,18 @@ async fn run_chat_stream(
     };
 
     let client = state.daemon.stream_client();
-    let sent = match chat_stream_request(
+    let built = chat_stream_request(
         client,
         &state.daemon.settings().base_url(),
         token.as_str(),
         &request,
-    ) {
+    );
+    // The JSON (with any base64 `attachments`) is already serialized into `built`; drop it before `.await`.
+    drop(request);
+    let sent = match built {
         Ok(built) => client.execute(built).await,
         Err(err) => Err(err),
     };
-    // The JSON (with any base64 `attachments`) is not needed once it is on the wire.
-    drop(request);
     let response = match sent {
         Ok(resp) => resp,
         Err(_) => {
