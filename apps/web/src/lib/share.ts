@@ -15,7 +15,36 @@ export interface ShareNavigator {
   canShare?: (data: ShareTextData) => boolean;
 }
 
+interface CapacitorSharePlugin {
+  share?: (data: ShareTextData) => Promise<unknown>;
+}
+
+function capacitorSharePlugin(): CapacitorSharePlugin | undefined {
+  const cap = (globalThis as { Capacitor?: { Plugins?: { Share?: CapacitorSharePlugin } } }).Capacitor;
+  const plugin = cap?.Plugins?.Share;
+  return typeof plugin?.share === "function" ? plugin : undefined;
+}
+
 function defaultNavigator(): ShareNavigator | undefined {
+  const plugin = capacitorSharePlugin();
+  if (plugin?.share) {
+    const nativeShare = plugin.share.bind(plugin);
+    return {
+      share: async (payload) => {
+        try {
+          await nativeShare(payload);
+        } catch (cause) {
+          const msg = String((cause as { message?: unknown } | null)?.message ?? "");
+          if (/cancel/i.test(msg)) {
+            const abort = new Error("Share canceled");
+            abort.name = "AbortError";
+            throw abort;
+          }
+          throw cause;
+        }
+      },
+    };
+  }
   return typeof navigator === "undefined" ? undefined : (navigator as ShareNavigator);
 }
 
