@@ -8,6 +8,7 @@
 
 import type { DeviceKeyStore } from "../../web/src/relay/keyStore.ts";
 import { type AppLifecycle, BiometricGate, type NativeBiometricPlugin } from "./biometricGate.ts";
+import type { NativeLanTransportPlugin } from "./lanTransport.ts";
 import { CapacitorSecureKeyStore, type NativeSecureStoragePlugin } from "./nativeKeyStore.ts";
 import type { NativeQrScannerPlugin } from "./qrScanner.ts";
 
@@ -16,6 +17,8 @@ export const PLUGIN_NAMES = {
   secureStorage: "DeviceSecureStorage",
   biometric: "DeviceBiometric",
   qrScanner: "PairingQrScanner",
+  /** Issue #86: mDNS + pinned WSS to the daemon on the home network. */
+  lanTransport: "LanTransport",
 } as const;
 
 /** The part of `window.Capacitor` this uses. */
@@ -31,6 +34,8 @@ export interface MobileRuntime {
   /** Without the biometric plugin, a gate that never unlocks. */
   gate: BiometricGate | null;
   qrScanner: NativeQrScannerPlugin | null;
+  /** Without it the phone always uses the relay. */
+  lanTransport: NativeLanTransportPlugin | null;
 }
 
 /** Stands in for a missing biometric plugin: the gate stays locked. */
@@ -57,7 +62,9 @@ export function installMobileRuntime(options: {
   unlockReason: string;
 }): MobileRuntime {
   const { bridge } = options;
-  if (bridge.isNativePlatform() !== true) return { keyStore: null, secureStorage: null, gate: null, qrScanner: null };
+  if (bridge.isNativePlatform() !== true) {
+    return { keyStore: null, secureStorage: null, gate: null, qrScanner: null, lanTransport: null };
+  }
 
   const storage = plugin<NativeSecureStoragePlugin>(bridge, PLUGIN_NAMES.secureStorage, [
     "isAvailable",
@@ -73,5 +80,12 @@ export function installMobileRuntime(options: {
   const gate = new BiometricGate({ biometric, lifecycle: options.lifecycle, reason: options.unlockReason });
 
   const qrScanner = plugin<NativeQrScannerPlugin>(bridge, PLUGIN_NAMES.qrScanner, ["scan"]);
-  return { keyStore, secureStorage: storage, gate, qrScanner };
+  const lanTransport = plugin<NativeLanTransportPlugin>(bridge, PLUGIN_NAMES.lanTransport, [
+    "resolve",
+    "open",
+    "send",
+    "close",
+    "addListener",
+  ]);
+  return { keyStore, secureStorage: storage, gate, qrScanner, lanTransport };
 }

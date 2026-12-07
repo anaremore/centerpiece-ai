@@ -21,6 +21,7 @@
  * Nothing here logs content. Errors are fixed codes.
  */
 
+import type { LanTransport } from "../../web/src/relay/dualPathConnector.ts";
 import type { DeviceKeyStore } from "../../web/src/relay/keyStore.ts";
 import {
   type AndroidNotification,
@@ -53,6 +54,7 @@ import {
 } from "../../../packages/mobile-bridge/src/index.ts";
 import type { AppLifecycle } from "./biometricGate.ts";
 import { deleteOutboxKey, loadOrCreateOutboxKey } from "./outboxKey.ts";
+import { capacitorLanTransport } from "./lanTransport.ts";
 import { pairingQrScanner } from "./qrScanner.ts";
 import { type CapacitorBridge, type MobileRuntime, installMobileRuntime } from "./runtime.ts";
 
@@ -171,6 +173,11 @@ export interface MobileCompanionOptions {
    * only when the native QR scanner plugin is present, so the Pair view can offer "Scan QR code".
    */
   registerQrScanner?: (scan: () => Promise<string | null>) => void;
+  /**
+   * `setLanTransport` from `apps/web/src/relay/runtime.ts` (Issue #86). Called before `startWebApp`,
+   * and only when the native LAN plugin is present; without it the phone always uses the relay.
+   */
+  registerLanTransport?: (transport: LanTransport) => void;
   /** From `brand.generated.json`; never hardcoded. */
   brand: { display_name: string; bundle_id: string };
   privacyEvents: PrivacyEvents;
@@ -290,6 +297,9 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
   });
   const native = runtime.gate !== null;
   if (runtime.qrScanner && options.registerQrScanner) options.registerQrScanner(pairingQrScanner(runtime.qrScanner));
+  if (runtime.lanTransport && options.registerLanTransport) {
+    options.registerLanTransport(capacitorLanTransport(runtime.lanTransport));
+  }
 
   // 2. Outbox. Without a usable key nothing is queued, but the app still opens.
   const files = options.persistentStorage ?? null;

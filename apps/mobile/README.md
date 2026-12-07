@@ -10,9 +10,10 @@ from `brand.toml` via `brand.generated.json` or is read at run time (`Bundle.mai
 | `src/runtime.ts` | `installMobileRuntime`: finds the native plugins, registers the Keychain/Keystore `DeviceKeyStore`. |
 | `src/bootstrap.ts` | `startMobileCompanion`: key store → encrypted outbox + privacy wipes → web app; background sync (health, shares, notifications → outbox → drain) kept apart from the `BiometricGate`. |
 | `src/nativeKeyStore.ts`, `src/biometricGate.ts`, `src/qrScanner.ts` | TypeScript side of the three security plugins. |
+| `src/lanTransport.ts` | Issue #86: `capacitorLanTransport`, the web app's `LanTransport` over the native `LanTransport` plugin (RFC 1918 / ULA literals, one `/v1/lan/<tag>` path and a 43-character pin only; JS-chosen socket ids; 64 KiB frames). |
 | `src/outboxKey.ts` | `loadOrCreateOutboxKey` / `deleteOutboxKey`: the outbox key (`mobile_outbox_key.v1`) in `DeviceSecureStorage`, imported as a non-extractable AES-GCM-256 `CryptoKey`; deleted on unpair. |
-| `native/ios/Plugins/*.swift` | `DeviceSecureStorage` (Keychain), `DeviceBiometric` (LAContext), `PairingQrScanner` (AVFoundation, QR only), `HealthKitBridge` (read-only), `ShareBridge` + `ShareInbox` (App Group handoff), `CompanionBridgeViewController` (registration). |
-| `native/android/java/companion/shims/*.kt` | `DeviceSecureStorage` (Keystore AES-256-GCM), `DeviceBiometric` (BiometricPrompt), `PairingQrScanner` (CameraX + ML Kit, QR only), `HealthConnect` (read-only; steps, sleep, resting HR, workouts, weight, meals/macros), `NotificationIngest` (+ `NotificationIngestService`), `ShareBridge` (`ShareIntentHandler`). |
+| `native/ios/Plugins/*.swift` | `DeviceSecureStorage` (Keychain), `DeviceBiometric` (LAContext), `PairingQrScanner` (AVFoundation, QR only), `HealthKitBridge` (read-only), `ShareBridge` + `ShareInbox` (App Group handoff), `LanTransport` (`NWBrowser` + pinned `NWConnection` WSS, Issue #86), `CompanionBridgeViewController` (registration). |
+| `native/android/java/companion/shims/*.kt` | `DeviceSecureStorage` (Keystore AES-256-GCM), `DeviceBiometric` (BiometricPrompt), `PairingQrScanner` (CameraX + ML Kit, QR only), `HealthConnect` (read-only; steps, sleep, resting HR, workouts, weight, meals/macros), `NotificationIngest` (+ `NotificationIngestService`), `ShareBridge` (`ShareIntentHandler`), `LanTransport` (`NsdManager` + pinned OkHttp WSS, Issue #86). |
 | `native/android/res/xml/` | `backup_rules.xml`, `data_extraction_rules.xml`: key file, outbox and WebView storage never backed up or transferred. |
 
 ## Checks (any OS)
@@ -51,7 +52,10 @@ npm run cap:sync
 4. Capabilities: **HealthKit** (read only) and **App Groups** with `group.<bundle id>`.
 5. `Info.plist`: `NSFaceIDUsageDescription`, `NSCameraUsageDescription`,
    `NSMicrophoneUsageDescription` (tap-to-speak in Chat), `NSHealthShareUsageDescription`
-   (texts from your brand; no write usage key is needed).
+   (texts from your brand; no write usage key is needed), and for LAN-direct (Issue #86)
+   `NSLocalNetworkUsageDescription` plus `NSBonjourServices` = `["_<slug>-lan._tcp"]` (the slug from
+   `brand.generated.json`, cut as `lanServiceType` does). Add **no** ATS exception: the LAN path is
+   `wss://` with a pinned certificate, never cleartext.
 6. Share Extension: add a Share Extension target, give it the same App Group, add
    `ShareExtensionBridge.swift` to it too and call `ShareInbox.write(url:title:text:)` from its
    view controller, then complete the request.
@@ -64,7 +68,9 @@ npm run cap:sync
 2. `android/app/build.gradle` dependencies: `androidx.biometric:biometric`,
    `androidx.camera:camera-camera2`, `camera-lifecycle`, `camera-view`,
    `com.google.mlkit:barcode-scanning`, `androidx.health.connect:connect-client`,
-   `org.jetbrains.kotlinx:kotlinx-coroutines-android`; enable Kotlin. `minSdk` 28 or higher.
+   `org.jetbrains.kotlinx:kotlinx-coroutines-android`, `com.squareup.okhttp3:okhttp` (4.12 or
+   later, for `LanTransportPlugin`); enable Kotlin. `minSdk` 28 or higher. Leave cleartext traffic
+   off (no `usesCleartextTraffic`, no `network_security_config` exception): LAN-direct is `wss://`.
 3. Register the plugins in the generated `MainActivity`, **before** `super.onCreate`:
    ```kotlin
    registerPlugin(companion.shims.DeviceSecureStoragePlugin::class.java)
@@ -73,6 +79,7 @@ npm run cap:sync
    registerPlugin(companion.shims.HealthConnectPlugin::class.java)
    registerPlugin(companion.shims.NotificationIngestPlugin::class.java)
    registerPlugin(companion.shims.ShareIntentHandler::class.java)
+   registerPlugin(companion.shims.LanTransportPlugin::class.java)
    ```
    `MainActivity` must extend `BridgeActivity` (a `FragmentActivity`, which `BiometricPrompt` needs).
 4. `AndroidManifest.xml`:

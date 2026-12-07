@@ -8,7 +8,7 @@
 //! Room ids let their holder occupy the room, so they are never logged. Neither are connection errors
 //! from the WebSocket library, whose text can contain the URL.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use axum::Router;
 use core_e2ee::{RoomId, MAX_FRAME_LEN};
@@ -16,6 +16,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use rustls::{crypto::ring, ClientConfig, RootCertStore};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     sync::watch,
     task::{AbortHandle, JoinHandle, JoinSet},
@@ -44,7 +45,7 @@ pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(80);
 const RECONCILE_EVERY: Duration = Duration::from_secs(1);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// From a device's first message to its last.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -349,7 +350,18 @@ async fn meet(
     purpose: RoomPurpose,
     ws: &mut Ws,
 ) -> Option<Admission> {
-    let devices = &shared.devices;
+    handshake(&shared.devices, room, purpose, ws).await
+}
+
+/// Runs the handshake for `room` with the device on `ws`: its hello, the daemon's answer, its
+/// finish. Shared by the relay and the LAN-direct listener (Issue #86), so both admit devices by
+/// exactly the same `core-e2ee` rules.
+pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    devices: &DeviceService,
+    room: &RoomId,
+    purpose: RoomPurpose,
+    ws: &mut WebSocketStream<S>,
+) -> Option<Admission> {
     let hello = next_frame(ws).await?;
     let handshake = async {
         let (handshake, reply) = devices.answer(room, purpose, &hello).map_err(Some)?;
@@ -373,7 +385,9 @@ async fn meet(
 }
 
 /// The next binary message, or `None` once the connection is over.
-async fn next_frame(ws: &mut Ws) -> Option<Vec<u8>> {
+async fn next_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+) -> Option<Vec<u8>> {
     let mut ping = interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     let mut heard = Instant::now();
     loop {
@@ -399,8 +413,31 @@ async fn run_session(
     shared: &Shared,
     purpose: RoomPurpose,
     admission: Admission,
-    mut ws: Ws,
+    ws: Ws,
     signal: watch::Receiver<Signal>,
+) {
+    let api = shared.api.clone();
+    serve_admitted(
+        &shared.devices,
+        api,
+        purpose,
+        admission,
+        ws,
+        stopped(signal),
+    )
+    .await;
+}
+
+/// Records an admitted device, sends it the accept and serves its requests over the RPC
+/// multiplexer until it leaves, `stop` resolves or it is revoked. Shared by the relay and the
+/// LAN-direct listener (Issue #86).
+pub(crate) async fn serve_admitted<S: AsyncRead + AsyncWrite + Unpin>(
+    devices: &Arc<DeviceService>,
+    api: Router,
+    purpose: RoomPurpose,
+    admission: Admission,
+    mut ws: WebSocketStream<S>,
+    stop: impl Future<Output = ()>,
 ) {
     let Admission {
         session,
@@ -409,16 +446,16 @@ async fn run_session(
     } = admission;
     let device = token.device_id();
     let serve = async {
-        let devices = Arc::clone(&shared.devices);
+        let recorder = Arc::clone(devices);
         // In its own task, so that neither a revocation nor a stop leaves it half done.
         let recorded = tokio::spawn(async move {
             match purpose {
                 RoomPurpose::Reconnect => {
                     // Not worth refusing the device for.
-                    let _ = devices.mark_seen(device).await;
+                    let _ = recorder.mark_seen(device).await;
                     Ok(())
                 }
-                RoomPurpose::Qr | RoomPurpose::Pin => devices.save_paired(device, purpose).await,
+                RoomPurpose::Qr | RoomPurpose::Pin => recorder.save_paired(device, purpose).await,
             }
         });
         if !matches!(recorded.await, Ok(Ok(()))) {
@@ -428,9 +465,8 @@ async fn run_session(
         if !matches!(sent, Ok(Ok(()))) {
             return;
         }
-        let now = || shared.devices.now();
-        let api = shared.api.clone();
-        rpc::serve(ws, session, api, token.clone(), now, stopped(signal)).await;
+        let now = || devices.now();
+        rpc::serve(ws, session, api, token.clone(), now, stop).await;
     };
     tokio::select! {
         biased;

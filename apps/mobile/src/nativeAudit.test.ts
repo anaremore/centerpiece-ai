@@ -59,12 +59,14 @@ const EXPECTED = [
   "ios/Plugins/HealthKitBridgePlugin.swift",
   "ios/Plugins/ShareExtensionBridge.swift",
   "ios/Plugins/CompanionBridgeViewController.swift",
+  "ios/Plugins/LanTransportPlugin.swift",
   "android/java/companion/shims/DeviceSecureStoragePlugin.kt",
   "android/java/companion/shims/DeviceBiometricPlugin.kt",
   "android/java/companion/shims/PairingQrScannerPlugin.kt",
   "android/java/companion/shims/HealthConnectPlugin.kt",
   "android/java/companion/shims/NotificationIngestService.kt",
   "android/java/companion/shims/ShareIntentHandler.kt",
+  "android/java/companion/shims/LanTransportPlugin.kt",
   "android/res/xml/backup_rules.xml",
   "android/res/xml/data_extraction_rules.xml",
 ];
@@ -80,8 +82,16 @@ describe("native shims: inventory", () => {
   it("registers under the names the TypeScript side looks up", () => {
     const iosNames = [...nativeFiles.filter((f) => f.endsWith(".swift")).map(code).join("\n").matchAll(/jsName = "([^"]+)"/g)].map((m) => m[1]);
     const androidNames = [...nativeFiles.filter((f) => f.endsWith(".kt")).map(code).join("\n").matchAll(/@CapacitorPlugin\(\s*name = "([^"]+)"/g)].map((m) => m[1]);
-    const ios = [PLUGIN_NAMES.secureStorage, PLUGIN_NAMES.biometric, PLUGIN_NAMES.qrScanner, BRIDGE_PLUGIN_NAMES.healthKit, BRIDGE_PLUGIN_NAMES.share];
+    const ios = [
+      PLUGIN_NAMES.secureStorage,
+      PLUGIN_NAMES.biometric,
+      PLUGIN_NAMES.qrScanner,
+      BRIDGE_PLUGIN_NAMES.healthKit,
+      BRIDGE_PLUGIN_NAMES.share,
+      PLUGIN_NAMES.lanTransport,
+    ];
     const android = [
+      PLUGIN_NAMES.lanTransport,
       PLUGIN_NAMES.secureStorage,
       PLUGIN_NAMES.biometric,
       PLUGIN_NAMES.qrScanner,
@@ -319,6 +329,78 @@ describe("native shims: notifications and shares", () => {
     const text = swift("HealthKitBridgePlugin.swift");
     assert.match(text, /requestAuthorization\(toShare: \[\]/);
     assert.doesNotMatch(text, /store\.save\(|store\.delete\(/);
+  });
+});
+
+describe("native shims: LAN-direct transport (Issue #86)", () => {
+  const kt = kotlin("LanTransportPlugin.kt");
+  const sw = swift("LanTransportPlugin.swift");
+
+  it("Android admits only RFC 1918 / ULA literals, checked before any socket opens", () => {
+    assert.match(kt, /a0 == 10 \|\| \(a0 == 172 && a1 in 16\.\.31\) \|\| \(a0 == 192 && a1 == 168\)/);
+    assert.match(kt, /is Inet6Address -> \(b\[0\]\.toInt\(\) and 0xfe\) == 0xfc/);
+    // No name resolution: literals only, and IPv4 dressed as IPv6 is refused.
+    assert.match(kt, /if \(isV4 != \(address is Inet4Address\)\) return null/);
+    const open = kt.slice(kt.indexOf("fun open(call: PluginCall)"));
+    const guard = open.indexOf("if (!isLanUnicast(address)) return call.reject(\"invalid\")");
+    assert.ok(guard > 0 && guard < open.indexOf("newWebSocket("), "the guard runs before the WebSocket is created");
+    // Discovered services are filtered by the same guard before they are remembered.
+    assert.match(kt, /if \(!isLanUnicast\(address\) \|\| port !in 1024\.\.65535\) return/);
+  });
+
+  it("iOS admits only RFC 1918 / ULA literals, before connecting and again once connected", () => {
+    assert.match(sw, /b\[0\] == 10 \|\| \(b\[0\] == 172 && \(16\.\.\.31\)\.contains\(b\[1\]\)\) \|\| \(b\[0\] == 192 && b\[1\] == 168\)/);
+    assert.match(sw, /if address\.asIPv4 != nil \{ return false \}/);
+    assert.match(sw, /return \(b\[0\] & 0xfe\) == 0xfc/);
+    const open = sw.slice(sw.indexOf("@objc func open("));
+    const guard = open.indexOf("LanTransportPlugin.isLanUnicast(host)");
+    assert.ok(guard > 0 && guard < open.indexOf("NWConnection(to:"), "the guard runs before the connection exists");
+    assert.ok(open.indexOf("LanTransportPlugin.isLanUnicast(peer)") > open.indexOf("case .ready:"), "re-checked on ready");
+    assert.match(sw, /params\.prohibitedInterfaceTypes = \[\.cellular\]/);
+  });
+
+  it("speaks only wss:// with the daemon certificate pinned by SHA-256, compared in constant time", () => {
+    for (const text of [kt, sw]) {
+      assert.match(text, /"wss:\/\/\$?/);
+      assert.doesNotMatch(text, /"ws:\/\/|"http:\/\//);
+    }
+    assert.match(kt, /MessageDigest\.getInstance\("SHA-256"\)\.digest\(cert\.encoded\)/);
+    assert.match(kt, /MessageDigest\.isEqual\(digest, expected\)/);
+    assert.match(kt, /if \(!certMatches\(leaf, expected\)\) throw CertificateException\(\)/);
+    assert.match(kt, /\.hostnameVerifier \{ _, session -> peerMatches\(session, expected\) \}/);
+    assert.match(kt, /\.proxy\(Proxy\.NO_PROXY\)/);
+    assert.match(kt, /\.followRedirects\(false\)/);
+    // No accept-everything trust manager or hostname verifier anywhere.
+    assert.doesNotMatch(kt, /checkServerTrusted\([^)]*\)\s*\{\s*\}/);
+    assert.doesNotMatch(kt, /hostnameVerifier \{[^}]*->\s*true\s*\}/);
+    assert.match(sw, /sec_protocol_options_set_verify_block/);
+    assert.match(sw, /complete\(LanTransportPlugin\.certMatches\(SecCertificateCopyData\(leaf\) as Data, expected\)\)/);
+    assert.match(sw, /Data\(SHA256\.hash\(data: der\)\)/);
+    assert.match(sw, /diff \|= a \^ b/);
+    assert.doesNotMatch(sw, /complete\(true\)/);
+  });
+
+  it("refuses anything but the one LAN path, a 43-character pin and a well-formed service type", () => {
+    const path = "^/v1/lan/[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$";
+    assert.ok(kt.includes(`Regex("${path}")`), "Android path");
+    assert.ok(sw.includes(`"${path}"`), "iOS path");
+    assert.match(kt, /if \(port !in 1024\.\.65535 \|\| !LAN_PATH\.matches\(path\) \|\| !PIN\.matches\(pin\)\) return call\.reject\("invalid"\)/);
+    assert.match(kt, /val MAX_MESSAGE = 64 \* 1024/);
+    assert.match(sw, /static let maxMessage = 64 \* 1024/);
+  });
+
+  it("keeps the WebView strict: no cleartext or mixed-content relaxation anywhere", () => {
+    const config = read(join(MOBILE, "capacitor.config.ts"));
+    assert.match(config, /cleartext: false/);
+    assert.match(config, /allowMixedContent: false/);
+    assert.doesNotMatch(config, /cleartext: true|allowMixedContent: true/);
+    for (const file of nativeFiles) {
+      assert.doesNotMatch(
+        code(file),
+        /usesCleartextTraffic|cleartextTrafficPermitted="true"|NSAllowsArbitraryLoads|NSAllowsLocalNetworking|NSExceptionAllowsInsecureHTTPLoads|setMixedContentMode|MIXED_CONTENT_ALWAYS_ALLOW|setAllowFileAccess\(true\)/,
+        file,
+      );
+    }
   });
 });
 

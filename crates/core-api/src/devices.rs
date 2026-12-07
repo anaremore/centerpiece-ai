@@ -366,7 +366,7 @@ impl DeviceService {
         Ok(response)
     }
 
-    fn issue_qr(&self) -> Result<(QrResponse, RoomId), ApiError> {
+    pub(crate) fn issue_qr(&self) -> Result<(QrResponse, RoomId), ApiError> {
         let relay_url = self.require_relay()?;
         let mut live = self.live();
         let offer = QrOffer::issue(&live.registry, self.now(), &mut OsRng);
@@ -478,6 +478,15 @@ impl DeviceService {
             }
         }
         rooms
+    }
+
+    /// The reconnect rooms of every active device for the current and the previous hour. The
+    /// LAN-direct listener (Issue #86) admits only these: pairing never happens on the LAN.
+    pub(crate) fn reconnect_rooms(&self) -> Vec<RoomId> {
+        let now = self.now();
+        let live = self.live();
+        let rooms = live.registry.listen_rooms(now);
+        rooms.into_iter().flat_map(|(_, rooms)| rooms).collect()
     }
 
     /// Answers the first message of a device that showed up in `room`.
@@ -725,7 +734,7 @@ fn from_unix(secs: u64) -> DateTime<Utc> {
 #[derive(Serialize)]
 pub struct QrResponse {
     /// Contains the pairing secret, in the fragment.
-    url: String,
+    pub(crate) url: String,
     relay_url: String,
     expires_at: DateTime<Utc>,
 }

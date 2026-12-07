@@ -836,6 +836,13 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     )?;
     // Under a supervisor: Settings → Devices restarts or stops it live (Issue #42).
     core_api::start_relay(&state).await;
+    // Issue #86 (ADR-052): opt-in LAN-direct. A failure leaves the relay path untouched.
+    if config.daemon.lan.enabled {
+        match core_api::start_lan(&state, config.daemon.lan.port).await {
+            Ok(lan) => info!(port = lan.port, "paired devices at home can connect directly"),
+            Err(err) => warn!(error = %err, "LAN-direct is off; devices use the relay"),
+        }
+    }
     let stopping = state.clone();
 
     // The token itself stays out of terminals, scrollback and service logs.
@@ -874,6 +881,7 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     stopping.connectors().shutdown().await;
     stopping.hue().shutdown().await;
     background.shutdown().await;
+    core_api::stop_lan(&stopping).await;
     core_api::stop_relay(&stopping).await;
     drop(relay);
     store.checkpoint_wal().await?;
