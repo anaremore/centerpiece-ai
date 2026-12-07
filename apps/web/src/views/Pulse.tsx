@@ -1,4 +1,4 @@
-import { Check, Clock, MessageSquare, Moon, Play, Plus, Sun, Sunrise, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, Clock, MessageSquare, Moon, Play, Plus, Sun, Sunrise, Trash2, X } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import type { ViewId } from "../App";
 import type { SettingsTab } from "../hooks";
@@ -44,8 +44,10 @@ const severityTone: Record<Insight["severity"], Tone> = {
   urgent: "danger",
 };
 
+// Issue #82: colour marks only what needs a decision (amber) or went wrong (red); a tool that just
+// reads, or a run that just worked, stays neutral.
 const effectTone: Record<EffectClass, Tone> = {
-  read_only: "local",
+  read_only: "neutral",
   low_risk_local: "neutral",
   // Issue #26b (#26a Note 6): small actions on an external service, like pausing Spotify.
   low_risk: "neutral",
@@ -53,7 +55,7 @@ const effectTone: Record<EffectClass, Tone> = {
 };
 
 const runOutcomeTone: Record<JobRunOutcome, Tone> = {
-  succeeded: "local",
+  succeeded: "neutral",
   failed: "danger",
   skipped_stale: "neutral",
   approval_queued: "ask",
@@ -550,7 +552,7 @@ function PendingApprovals() {
         <div className="flex items-start justify-between gap-3 rounded-xl border border-line bg-panel p-3 text-sm">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge tone={lastResult.output.is_error ? "danger" : "local"}>
+              <Badge tone={lastResult.output.is_error ? "danger" : "neutral"}>
                 {lastResult.output.is_error ? "Tool error" : "Executed"}
               </Badge>
               <span className="font-medium">{lastResult.label}</span>
@@ -618,18 +620,27 @@ function ApprovalCard({
   const secondsLeft = useSecondsLeft(approval.expires_at);
   const expired = secondsLeft === 0;
 
+  // Issue #82: the amber hairline says "waiting on you" and goes once the card has expired. The
+  // tool's name is neutral: it may run on this machine, so it must not wear the cloud's blue.
   return (
-    <article className="flex flex-col gap-3 rounded-xl border border-line bg-panel p-4">
+    <article
+      className={`flex flex-col gap-3 rounded-xl border bg-panel p-4 ${expired ? "border-line" : "border-ask/40"}`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <Badge tone="cloud">
+          <Badge className="font-mono">
             {approval.server_name} / {approval.tool_name}
           </Badge>
-          {approval.status === "approved" && <Badge tone="local">Approved</Badge>}
+          {approval.status === "approved" && (
+            <Badge>
+              <Check aria-hidden className="size-3" />
+              Approved
+            </Badge>
+          )}
           {approval.domains?.map((domain) => (
             <DomainBadge key={domain} domain={domain} />
           ))}
-          <TrustBadge trust={approval.trust} />
+          <TrustBadge trust={approval.trust} escalate={!expired} />
         </div>
         <span className="text-xs text-muted tabular-nums">
           {expired ? "Expired" : `Expires in ${formatCountdown(secondsLeft)}`}
@@ -695,7 +706,7 @@ function ApprovalConsentBox({
         {consent.domains.map((domain) => (
           <DomainBadge key={domain} domain={domain} />
         ))}
-        <TrustBadge trust={consent.trust} />
+        <TrustBadge trust={consent.trust} escalate={left !== 0} />
         <span className="text-xs text-muted tabular-nums">
           {left === 0 ? "Consent expired" : `Expires in ${left} s`}
         </span>
@@ -816,7 +827,7 @@ function DailyBriefings({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-medium">{preset.name}</span>
-                      <Badge tone={enabled ? "local" : "neutral"}>
+                      <Badge>
                         {enabled ? "On" : job ? "Paused" : "Off"}
                       </Badge>
                     </div>
@@ -1105,13 +1116,11 @@ function SchedulesSection({ schedules }: { schedules: Schedules }) {
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-medium">{job.name}</span>
-                      <Badge tone={job.status.enabled ? "local" : "neutral"}>
-                        {job.status.enabled ? "Active" : "Paused"}
-                      </Badge>
+                      {/* Issue #82: silence by default. Running and local say nothing; a
+                          paused job and one allowed to use the cloud say so. */}
+                      {!job.status.enabled && <Badge>Paused</Badge>}
                       <Badge>{humanize(job.action.kind)}</Badge>
-                      <Badge tone={job.allow_cloud ? "cloud" : "local"}>
-                        {job.allow_cloud ? "Cloud" : "Local"}
-                      </Badge>
+                      {job.allow_cloud && <Badge tone="cloud">Cloud</Badge>}
                     </div>
                     <p className="mt-1 text-xs text-muted">
                       {formatTrigger(job.trigger)}
@@ -1125,10 +1134,16 @@ function SchedulesSection({ schedules }: { schedules: Schedules }) {
                       {job.status.enabled ? "Pause" : "Enable"}
                     </Button>
                     <Button
-                      look={expanded ? "primary" : "secondary"}
+                      look="ghost"
+                      aria-expanded={expanded}
+                      aria-controls={`runs-${job.id}`}
                       onClick={() => setOpenRunsId(expanded ? undefined : job.id)}
                     >
                       Runs
+                      <ChevronDown
+                        aria-hidden
+                        className={`size-3.5 transition-transform duration-150 ${expanded ? "rotate-180" : ""}`}
+                      />
                     </Button>
                     <Button
                       look="danger"
@@ -1140,7 +1155,11 @@ function SchedulesSection({ schedules }: { schedules: Schedules }) {
                     </Button>
                   </div>
                 </div>
-                {expanded && <ScheduleRunsList jobId={job.id} />}
+                {expanded && (
+                  <div id={`runs-${job.id}`} className="border-t border-line pt-2">
+                    <ScheduleRunsList jobId={job.id} />
+                  </div>
+                )}
               </div>
             );
           })}

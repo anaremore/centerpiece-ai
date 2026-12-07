@@ -21,7 +21,7 @@ import { api, type SetupStatus } from "./api";
 import { passkeysAvailable } from "./apiHardening";
 import { BrandContext, useDaemonBrand } from "./brand";
 import { type Command, CommandPalette } from "./components/CommandPalette";
-import { ARCHIVE_CHAT_EVENT, NEW_CHAT_EVENT } from "./components/commandPaletteModel";
+import { ARCHIVE_CHAT_EVENT, NEW_CHAT_EVENT, OPEN_PALETTE_EVENT } from "./components/commandPaletteModel";
 import { Button, ErrorNote } from "./components/ui";
 import { OPEN_SETTINGS_EVENT, type SettingsTab } from "./hooks";
 import { startRemote, useRemote } from "./relay/remote";
@@ -282,8 +282,14 @@ function Shell({ name }: { name: string }) {
         setPaletteOpen((value) => !value);
       }
     };
+    // Issue #82: the phone's header trigger (no keyboard there) asks for it with an event.
+    const onOpenPalette = () => setPaletteOpen(true);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener(OPEN_PALETTE_EVENT, onOpenPalette);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener(OPEN_PALETTE_EVENT, onOpenPalette);
+    };
   }, []);
   // Deep links (empty cards, voice hints) ask for a Settings tab with `openSettings(tab)`.
   useEffect(() => {
@@ -299,6 +305,7 @@ function Shell({ name }: { name: string }) {
     ...VIEWS.map(({ id, label, icon }) => ({
       id: `view-${id}`,
       label: `Go to ${label}`,
+      group: "Navigation" as const,
       icon,
       run: () => open(id),
     })),
@@ -330,6 +337,7 @@ function Shell({ name }: { name: string }) {
       : [
           {
             id: "settings-connections",
+            group: "Navigation" as const,
             label: "Settings: Connections",
             keywords: ["setup", "connect", "connectors", "accounts", "google", "email", "calendar"],
             icon: Plug,
@@ -337,6 +345,7 @@ function Shell({ name }: { name: string }) {
           },
           {
             id: "settings-models",
+            group: "Navigation" as const,
             label: "Settings: Models & Voice",
             keywords: ["setup", "model", "local", "cloud", "voice", "speech", "ollama"],
             icon: Settings2,
@@ -345,6 +354,7 @@ function Shell({ name }: { name: string }) {
         ]),
     {
       id: "settings-usage",
+      group: "Navigation" as const,
       label: "Settings: Usage",
       keywords: ["limits", "tokens", "cost", "budget", "quota", "savings"],
       icon: Activity,
@@ -352,6 +362,7 @@ function Shell({ name }: { name: string }) {
     },
     {
       id: "settings-privacy",
+      group: "Navigation" as const,
       label: "Settings: Privacy",
       keywords: ["forget", "strict local", "policy", "passkeys"],
       icon: ShieldCheck,
@@ -359,6 +370,7 @@ function Shell({ name }: { name: string }) {
     },
     {
       id: "settings-devices",
+      group: "Navigation" as const,
       label: "Settings: Devices",
       keywords: ["pair", "phone", "revoke", "audit"],
       icon: Smartphone,
@@ -511,7 +523,17 @@ function Shell({ name }: { name: string }) {
           </div>
         )}
         {view !== "chat" && (
-          <div className="h-full overflow-y-auto">
+          <div className="relative h-full overflow-y-auto">
+            {/* Issue #82: the phone's way into the palette, level with the page title. */}
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="Quick actions"
+              aria-haspopup="dialog"
+              className="absolute top-4.5 right-2 flex size-11 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:hidden"
+            >
+              <CommandIcon aria-hidden className="size-5" />
+            </button>
             <div className="mx-auto flex max-w-5xl flex-col gap-8 px-4 py-6 md:px-8 md:py-8">
               <Suspense fallback={<ViewLoading />}>
                 {view === "pulse" && <Pulse open={open} openThread={openChat} />}

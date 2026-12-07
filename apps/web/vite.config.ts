@@ -5,6 +5,7 @@ import react from "@vitejs/plugin-react";
 import { parse } from "smol-toml";
 import { defineConfig, type Plugin } from "vite";
 import { type BundleItem, checkBundleBudget, formatReport } from "./src/bundleBudget.ts";
+import { THEME_COLOR } from "./src/theme.ts";
 
 const brandFile = fileURLToPath(new URL("../../brand.toml", import.meta.url));
 const { brand } = parse(readFileSync(brandFile, "utf8")) as {
@@ -30,8 +31,8 @@ function brandedManifest(): Plugin {
     description: brand.tagline,
     start_url: "/",
     display: "standalone",
-    background_color: "#0b0d0c",
-    theme_color: "#0b0d0c",
+    background_color: THEME_COLOR.dark,
+    theme_color: THEME_COLOR.dark,
     icons: [
       { src: "/icon.svg", sizes: "any", type: "image/svg+xml", purpose: "any" },
     ],

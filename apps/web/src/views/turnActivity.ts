@@ -390,6 +390,39 @@ export function editableText(message: Message): string {
   return splitAttachmentBadges(message.content).text;
 }
 
+/** Issue #82: the newest message the user sent in this thread, if any. */
+export function lastUserMessage(messages: readonly Message[]): Message | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (messages[index]?.role === "user") return messages[index];
+  }
+  return undefined;
+}
+
+/** The parts of a composer key press that `recallsLastMessage` reads. */
+export interface ComposerKey {
+  key: string;
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+  isComposing: boolean;
+}
+
+/**
+ * Issue #82: whether ↑ in the composer loads the last sent message for Edit & resend, as in Slack
+ * and the terminal. Only a bare ↑ in an empty composer, with no files waiting, nothing streaming
+ * and no edit already open: anywhere else ↑ moves the caret as usual, and nothing typed is ever
+ * replaced (Edit & resend keeps the earlier draft for Cancel in any case).
+ */
+export function recallsLastMessage(
+  event: ComposerKey,
+  state: { draft: string; files: number; busy: boolean; editing: boolean },
+): boolean {
+  if (event.key !== "ArrowUp" || event.isComposing) return false;
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+  return state.draft === "" && state.files === 0 && !state.busy && !state.editing;
+}
+
 /**
  * Whether a stored prompt can be sent again as it was. Not when it had files (Issue #45): only
  * their badges are stored, so a retry would send the text without what the model was asked to
