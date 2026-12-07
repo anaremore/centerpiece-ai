@@ -181,9 +181,8 @@ function isDosage(token: string, next?: string): boolean {
   return Boolean(match[2]) || next === "mg" || next === "mcg";
 }
 
-function apostropheStem(token: string): string | undefined {
-  const apo = token.indexOf("'");
-  return apo > 0 ? token.slice(0, apo) : undefined;
+function apostropheParts(token: string): string[] {
+  return token.includes("'") ? token.split("'").filter(Boolean) : [];
 }
 
 export function previewTopic(text: string): TopicPreview {
@@ -206,32 +205,32 @@ export function previewTopic(text: string): TopicPreview {
   if (hasHardPii(text)) found.add("finance");
   tokens.forEach((token, i) => {
     if (excluded[i]) return;
-    const stem = apostropheStem(token);
+    const parts = apostropheParts(token);
     const next = i + 1 < tokens.length && !excluded[i + 1] ? tokens[i + 1] : undefined;
-    const nextStem = next ? apostropheStem(next) : undefined;
+    const nextParts = next ? apostropheParts(next) : [];
     for (const [domain, single, pairs] of LEXICON) {
-      const singleHit = single.has(token) || (stem !== undefined && single.has(stem));
+      const singleHit = single.has(token) || parts.some((p) => single.has(p));
       const pairHit =
         next !== undefined &&
         (pairs.has(`${token}_${next}`) ||
-          (stem !== undefined && pairs.has(`${stem}_${next}`)) ||
-          (nextStem !== undefined && pairs.has(`${token}_${nextStem}`)) ||
-          (stem !== undefined && nextStem !== undefined && pairs.has(`${stem}_${nextStem}`)));
+          parts.some((p) => pairs.has(`${p}_${next}`)) ||
+          nextParts.some((np) => pairs.has(`${token}_${np}`)) ||
+          parts.some((p) => nextParts.some((np) => pairs.has(`${p}_${np}`))));
       if (singleHit || pairHit) {
         found.add(domain);
       }
     }
-    if (isDosage(token, next) || (stem !== undefined && isDosage(stem, next))) found.add("health");
+    if (isDosage(token, next) || parts.some((p) => isDosage(p, next))) found.add("health");
   });
   if (found.size > 0) return { domains: [...found], personal: false };
 
   const personal = tokens.some((token, i) => {
-    const stem = apostropheStem(token);
-    if (RELATIONS.has(token) || (stem !== undefined && RELATIONS.has(stem))) return true;
-    if (token === "my" || token === "our" || stem === "my" || stem === "our") {
+    const parts = apostropheParts(token);
+    if (RELATIONS.has(token) || parts.some((p) => RELATIONS.has(p))) return true;
+    if (token === "my" || token === "our" || parts.some((p) => p === "my" || p === "our")) {
       return !(i + 1 < tokens.length && (TECH_POSSESSIONS.has(tokens[i + 1] ?? "") || excluded[i + 1]));
     }
-    if (!WEAK.has(token) && !(stem !== undefined && WEAK.has(stem))) return false;
+    if (!WEAK.has(token) && !parts.some((p) => WEAK.has(p))) return false;
     const prev = tokens[i - 1] ?? "";
     if (token === "i") return !GENERIC_I.has(prev) && !startsEpistemicFrame(tokens, i);
     if (token === "i'm" || token === "im" || token === "i'd") return !startsEpistemicFrame(tokens, i);

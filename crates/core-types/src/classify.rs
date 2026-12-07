@@ -691,21 +691,22 @@ pub fn classify_prompt_with_capabilities(
         if excluded[i] {
             continue;
         }
-        let stem = apostrophe_stem(tok);
-        let next_stem = next.and_then(apostrophe_stem);
-        let word = |table: &[&str]| table.contains(tok) || stem.is_some_and(|s| table.contains(&s));
+        let word = |table: &[&str]| {
+            table.contains(tok) || apostrophe_parts(tok).any(|part| table.contains(&part))
+        };
         let bigram = |table: &[(&str, &str)]| {
             next.is_some_and(|n| {
                 table.contains(&(*tok, n))
-                    || stem.is_some_and(|s| table.contains(&(s, n)))
-                    || next_stem.is_some_and(|ns| table.contains(&(*tok, ns)))
-                    || matches!((stem, next_stem), (Some(s), Some(ns)) if table.contains(&(s, ns)))
+                    || apostrophe_parts(tok).any(|p| table.contains(&(p, n)))
+                    || apostrophe_parts(n).any(|np| table.contains(&(*tok, np)))
+                    || apostrophe_parts(tok)
+                        .any(|p| apostrophe_parts(n).any(|np| table.contains(&(p, np))))
             })
         };
         if word(HEALTH_WORDS)
             || bigram(HEALTH_BIGRAMS)
             || is_dosage(tok, next)
-            || stem.is_some_and(|s| is_dosage(s, next))
+            || apostrophe_parts(tok).any(|part| is_dosage(part, next))
         {
             mark(DomainTag::Health);
         }
@@ -1007,14 +1008,16 @@ fn starts_epistemic_frame(tokens: &[&str], i: usize) -> bool {
     })
 }
 
-/// The stem before the first inner apostrophe, if any (`"mom'll"` -> `Some("mom")`).
+/// Every non-empty `'`-separated segment of `tok` when it contains an inner apostrophe
+/// (`"kids'insulin"` -> `["kids", "insulin"]`, `"mom'll"` -> `["mom", "ll"]`).
 /// Issue #54 (B1/B2): checked alongside the full token for positive domain, relation, possessive
-/// and weak-anchor matches so curly-apostrophe normalization can never hide a privacy cue inside a
-/// contraction. Never used to widen exclusions or epistemic-frame exemptions.
-fn apostrophe_stem(tok: &str) -> Option<&str> {
-    tok.split_once('\'')
-        .map(|(head, _)| head)
-        .filter(|head| !head.is_empty())
+/// and weak-anchor matches so curly-apostrophe normalization can never hide any privacy cue
+/// before or after an apostrophe. Never used to widen exclusions or epistemic-frame exemptions.
+fn apostrophe_parts(tok: &str) -> impl Iterator<Item = &str> {
+    tok.contains('\'')
+        .then(|| tok.split('\'').filter(|part| !part.is_empty()))
+        .into_iter()
+        .flatten()
 }
 
 /// First-person cues that make text about the writer's own life. Every cue is judged on its own
@@ -1022,11 +1025,14 @@ fn apostrophe_stem(tok: &str) -> Option<&str> {
 /// starts at it): no word elsewhere in the text can veto it.
 fn has_personal_anchor(tokens: &[&str], excluded: &[bool]) -> bool {
     for (i, tok) in tokens.iter().enumerate() {
-        let stem = apostrophe_stem(tok);
-        if RELATION_WORDS.contains(tok) || stem.is_some_and(|s| RELATION_WORDS.contains(&s)) {
+        if RELATION_WORDS.contains(tok)
+            || apostrophe_parts(tok).any(|part| RELATION_WORDS.contains(&part))
+        {
             return true;
         }
-        if POSSESSIVES.contains(tok) || stem.is_some_and(|s| POSSESSIVES.contains(&s)) {
+        if POSSESSIVES.contains(tok)
+            || apostrophe_parts(tok).any(|part| POSSESSIVES.contains(&part))
+        {
             let technical_object = tokens
                 .get(i + 1)
                 .is_some_and(|n| TECH_POSSESSIONS.contains(n) || excluded[i + 1]);
@@ -1035,7 +1041,9 @@ fn has_personal_anchor(tokens: &[&str], excluded: &[bool]) -> bool {
             }
             continue;
         }
-        if !WEAK_ANCHORS.contains(tok) && !stem.is_some_and(|s| WEAK_ANCHORS.contains(&s)) {
+        if !WEAK_ANCHORS.contains(tok)
+            && !apostrophe_parts(tok).any(|part| WEAK_ANCHORS.contains(&part))
+        {
             continue;
         }
         let prev = i.checked_sub(1).map(|p| tokens[p]);
@@ -1767,6 +1775,9 @@ mod tests {
             ("The doctor\u{2019}ll call tomorrow", vec![Health]),
             ("Chemo\u{2019}ll start on Monday", vec![Health]),
             ("Therapist\u{2019}d said to rest", vec![Health]),
+            ("he said\u{2018}chemo\u{2019}means nothing", vec![Health]),
+            ("kids\u{2019}insulin ran out", vec![Health]),
+            ("my mom\u{2019}chemo starts monday", vec![Health]),
         ] {
             let result = classify_prompt(text);
             assert_eq!(result.domains, expected, "{text}");
