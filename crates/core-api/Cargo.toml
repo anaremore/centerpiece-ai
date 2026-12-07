@@ -50,8 +50,18 @@ webauthn-rs = { version = "0.6.2", default-features = false }
 zeroize.workspace = true
 # Extracts the one ONNX Runtime library from its pinned archive (Issue #35a). Pure Rust, no C.
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Only with `test-support`: the store directory of `test_support::TestDaemon`.
+tempfile = { version = "3.13", optional = true }
+
+[features]
+default = []
+# `test_support`: a whole daemon over real HTTP with scripted models and fake MCP servers, for the
+# tests of this and dependent crates (`eval-harness`). Never enabled by `cargo build -p daemon`.
+test-support = ["dep:tempfile"]
 
 [dev-dependencies]
+# The integration tests use `test_support` (Issue #73).
+core-api = { path = ".", features = ["test-support"] }
 # The local TLS stand-in bridge for the Hue route tests (Issue #25a).
 core-connectors = { path = "../core-connectors", features = ["test-support"] }
 # A software authenticator for the passkey tests.

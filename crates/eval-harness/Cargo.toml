@@ -1,0 +1,30 @@
+[package]
+name = "eval-harness"
+description = "Local AI evals: a deterministic replay gate (privacy canaries, routing, tool offers, prompt prefix stability) and an on-demand live baseline against a local Ollama or llama-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "eval-harness"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+# The whole daemon over loopback HTTP with scripted models (Issue #73). `test-support` is enabled
+# here only; `cargo build -p daemon` (the release build) never turns it on.
+core-api = { path = "../core-api", features = ["test-support"] }
+core-mcp = { path = "../core-mcp" }
+core-router = { path = "../core-router" }
+core-store = { path = "../core-store" }
+core-types = { path = "../core-types" }
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
