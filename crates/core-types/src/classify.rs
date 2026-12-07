@@ -797,53 +797,101 @@ const CORRECTION_FOLLOW_UP_PHRASES: &[(&str, &str)] = &[
     ("skip", "it"),
 ];
 
-/// Issue #61 (ADR-038): first words that open a standalone world/knowledge question
-/// ("Compare Postgres vs SQLite", "Define idempotency", "How do vaccines work?"). `why` is not
-/// one: it is a [`PREVIOUS_TURN_CUES`] word ("why?", "why so high?").
-const STANDALONE_QUESTION_OPENERS: &[&str] = &[
-    "compare", "explain", "define", "what", "what's", "how", "who", "when", "where",
+/// Issue #61 (ADR-039): first- and second-person pronouns (and their contractions) that never
+/// appear in a 1-5 word standalone encyclopedic question ("what should I do?", "when should I
+/// worry?", "what do you think?", "how do you know?"). Any presence vetoes standalone breakout.
+const STANDALONE_FORBIDDEN_PRONOUNS: &[&str] = &[
+    "i", "i'm", "i've", "i'd", "i'll", "me", "my", "mine", "myself",
+    "we", "we're", "we've", "we'd", "we'll", "us", "our", "ours", "ourselves",
+    "you", "you're", "you've", "you'd", "you'll", "your", "yours", "yourself", "yourselves",
 ];
 
-/// Issue #61 (ADR-038): words that name no subject of their own. A short question made only of
-/// an opener and these ("how much?", "what time?", "how long?", "what's next?", "what is
-/// normal?", "when exactly?") is elliptical: it still leans on the turn before and stays a
-/// follow-up (fail closed).
-const SUBJECTLESS_WORDS: &[&str] = &[
-    "is", "are", "was", "were", "be", "been", "am", "do", "does", "did", "can", "could", "should",
-    "would", "will", "a", "an", "the", "of", "to", "for", "in", "on", "at", "by", "with", "about",
-    "much", "many", "long", "often", "far", "old", "big", "soon", "late", "early", "time", "times",
-    "day", "days", "date", "now", "today", "tonight", "tomorrow", "yesterday", "next", "last",
-    "then", "here", "normal", "exactly", "so", "really", "high", "low", "good", "bad", "ok",
-    "okay", "loud", "bright", "warm", "cold", "hot", "fast", "slow", "else",
+/// Issue #61 (ADR-039): words that do not name a standalone subject inside a structural breakout
+/// pattern (articles, prepositions, negations, time units, anaphoric/elliptical words).
+const NON_SUBJECT_WORDS: &[&str] = &[
+    "a", "an", "the", "of", "to", "for", "in", "on", "at", "by", "with", "from", "about", "as",
+    "not", "no", "both", "all", "two", "each", "either", "neither", "other", "another", "one",
+    "ones", "thing", "things", "now", "today", "tonight", "tomorrow", "yesterday", "last", "next",
+    "day", "days", "week", "weeks", "month", "months", "year", "years", "hour", "hours", "time",
+    "times", "normal", "range", "total", "balance", "ok", "okay", "high", "low", "good", "bad",
+    "better", "worse", "wrong", "left", "missing", "serious", "dangerous", "risky",
 ];
 
-/// Issue #61 (ADR-038): whether the one to [`MAX_BARE_FOLLOW_UP_WORDS`] word message `text`
-/// (`tokens`, already normalized) is a standalone public question rather than a bare follow-up.
-/// All four must hold:
-/// - it opens with a [`STANDALONE_QUESTION_OPENERS`] word;
-/// - it names a subject of its own (a word not in [`SUBJECTLESS_WORDS`]);
-/// - it has no back-reference, judged as [`back_reference`] does except that the opener itself is
-///   not read as a cue: "explain Raft consensus" qualifies, "explain that", "explain why" and a
-///   bare "explain" do not, and the opener's two-word phrases ("what about", "how come") count;
-/// - it classifies on its own, with every capability on, as exactly `Public` (no sensitive
-///   domain, no capability-gated device domain, no personal anchor).
-fn is_standalone_public_question(text: &str, tokens: &[&str]) -> bool {
-    let Some((opener, rest)) = tokens.split_first() else {
-        return false;
+/// Issue #61 (ADR-039): encyclopedic authorship/creation verbs for `who <verb> <subject>`
+/// ("Who wrote Dune?", "Who painted the Mona Lisa?", "Who invented the transistor?").
+/// Conversational follow-up verbs ("who called?", "who replied?", "who sent it?") are excluded.
+const ENCYCLOPEDIC_WHO_VERBS: &[&str] = &[
+    "invented", "created", "wrote", "painted", "discovered", "founded", "built",
+];
+
+fn is_named_subject(slice: &[&str]) -> bool {
+    !slice.is_empty() && slice.iter().any(|t| !NON_SUBJECT_WORDS.contains(t))
+}
+
+/// Issue #61 (ADR-039): strict structural allowlist for 1-5 word standalone public questions.
+/// Only four unmistakable topic-switch forms match:
+/// 1. `[compare] <A> (vs|versus) <B>` where both sides name a subject ("Compare Postgres vs SQLite", "Postgres vs SQLite").
+/// 2. `define <subject>` ("Define idempotency").
+/// 3. `how (do|does) <subject> work` ("How do vaccines work?", "How does Raft work?").
+/// 4. `who <ENCYCLOPEDIC_WHO_VERBS> <subject>` ("Who wrote Dune?", "Who painted the Mona Lisa?").
+fn matches_standalone_form(tokens: &[&str]) -> bool {
+    let cmp_slice = if tokens.first() == Some(&"compare") {
+        &tokens[1..]
+    } else {
+        tokens
     };
-    STANDALONE_QUESTION_OPENERS.contains(opener)
-        && rest.iter().any(|t| !SUBJECTLESS_WORDS.contains(t))
-        && back_reference_of(tokens, 1) == BackReference::None
+    if let Some(vs_idx) = cmp_slice.iter().position(|t| matches!(*t, "vs" | "versus")) {
+        if vs_idx > 0
+            && vs_idx + 1 < cmp_slice.len()
+            && is_named_subject(&cmp_slice[..vs_idx])
+            && is_named_subject(&cmp_slice[vs_idx + 1..])
+        {
+            return true;
+        }
+    }
+    if tokens.first() == Some(&"define") && is_named_subject(&tokens[1..]) {
+        return true;
+    }
+    if tokens.len() >= 4
+        && tokens[0] == "how"
+        && matches!(tokens[1], "do" | "does")
+        && tokens.last() == Some(&"work")
+        && is_named_subject(&tokens[2..tokens.len() - 1])
+    {
+        return true;
+    }
+    if tokens.len() >= 3
+        && tokens[0] == "who"
+        && ENCYCLOPEDIC_WHO_VERBS.contains(&tokens[1])
+        && is_named_subject(&tokens[2..])
+    {
+        return true;
+    }
+    false
+}
+
+/// Issue #61 (ADR-039): whether the one to [`MAX_BARE_FOLLOW_UP_WORDS`] word message `text`
+/// (`tokens`, already normalized) is a standalone public question rather than a bare follow-up.
+/// Fail-closed: all four must hold:
+/// - matches one of the four strict structural forms ([`matches_standalone_form`]);
+/// - contains no first- or second-person pronoun ([`STANDALONE_FORBIDDEN_PRONOUNS`]);
+/// - has no back-reference (`back_reference_tokens(tokens) == BackReference::None`);
+/// - classifies on its own, with every capability on, as exactly `[DomainTag::Public]`.
+fn is_standalone_public_question(text: &str, tokens: &[&str]) -> bool {
+    matches_standalone_form(tokens)
+        && !tokens.iter().any(|t| STANDALONE_FORBIDDEN_PRONOUNS.contains(t))
+        && back_reference_tokens(tokens) == BackReference::None
         && classify_prompt(text).domains == [DomainTag::Public]
 }
 
 /// Whether `text` is a short follow-up: one to [`MAX_BARE_FOLLOW_UP_WORDS`] words, or up to
 /// [`MAX_FOLLOW_UP_WORDS`] words containing an explicit correction/adjustment cue.
 ///
-/// Issue #61 (ADR-038): a short standalone public question ("Compare Postgres vs SQLite", "What
-/// is a heat pump?") is not one, so it neither inherits an earlier private topic nor lets a later
-/// follow-up step back past it. Anything with a back-reference ("what about now?", "explain
-/// that", "compare them") still is.
+/// Issue #61 (ADR-039): a short standalone public question matching [`is_standalone_public_question`]
+/// ("Compare Postgres vs SQLite", "Define idempotency", "How do vaccines work?") is not one, so it
+/// neither inherits an earlier private topic nor lets a later follow-up step back past it. Anything
+/// with a back-reference ("what about now?", "explain that", "compare them") or outside the four
+/// strict structural forms still is.
 #[must_use]
 pub fn is_short_follow_up(text: &str) -> bool {
     let normalized = text.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'");
@@ -932,8 +980,10 @@ pub enum BackReference {
 
 /// Words that only make sense with the turn before ("that", "it", "why", "summarize").
 const PREVIOUS_TURN_CUES: &[&str] = &[
-    "that", "that's", "those", "this", "these", "it", "its", "it's", "they", "they're", "them",
-    "their", "theirs", "there", "there's", "he", "he's", "she", "she's", "him", "her", "his", "hers", "why", "same", "again", "more", "else",
+    "that", "that's", "that'll", "that'd", "those", "this", "these", "it", "its", "it's", "it'll",
+    "it'd", "they", "they're", "they've", "they'll", "they'd", "them", "their", "theirs", "there",
+    "there's", "there'll", "there'd", "he", "he's", "he'll", "he'd", "she", "she's", "she'll",
+    "she'd", "him", "her", "his", "hers", "why", "same", "again", "more", "else",
     "instead", "also", "too", "ones", "summarize", "summarise", "summary", "tldr", "recap",
     "rephrase", "reword", "rewrite", "explain", "elaborate", "expand", "clarify", "translate",
     "simplify", "shorten", "condense", "continue", "bullet", "bullets", "answer", "result",
@@ -1011,22 +1061,18 @@ pub fn back_reference(text: &str) -> BackReference {
         .map(|t| t.trim_matches('\''))
         .filter(|t| !t.is_empty())
         .collect();
-    back_reference_of(&tokens, 0)
+    back_reference_tokens(&tokens)
 }
 
-/// [`back_reference`] over normalized `tokens`, reading single-word cues only from
-/// `tokens[cue_from..]`; two-word phrases and the continuing opener are always read over every
-/// token. Issue #61: `cue_from = 1` lets a standalone question opener that is itself a cue
-/// ("explain") be judged by the rest of the message.
-fn back_reference_of(tokens: &[&str], cue_from: usize) -> BackReference {
-    let cue_tokens = tokens.get(cue_from..).unwrap_or(&[]);
+/// [`back_reference`] over already-normalized `tokens`.
+fn back_reference_tokens(tokens: &[&str]) -> BackReference {
     let pairs = || tokens.windows(2).map(|w| (w[0], w[1]));
-    if cue_tokens.iter().any(|t| WHOLE_THREAD_CUES.contains(t))
+    if tokens.iter().any(|t| WHOLE_THREAD_CUES.contains(t))
         || pairs().any(|p| WHOLE_THREAD_PHRASES.contains(&p))
     {
         return BackReference::WholeThread;
     }
-    if cue_tokens.iter().any(|t| PREVIOUS_TURN_CUES.contains(t))
+    if tokens.iter().any(|t| PREVIOUS_TURN_CUES.contains(t))
         || pairs().any(|p| PREVIOUS_TURN_PHRASES.contains(&p))
         || tokens.first().is_some_and(|t| CONTINUING_OPENERS.contains(t))
     {
@@ -1808,7 +1854,7 @@ mod tests {
         assert_eq!(MAX_BARE_FOLLOW_UP_WORDS, 5);
     }
 
-    /// Issue #61 (ADR-038): a short standalone public question after a private turn is its own
+    /// Issue #61 (ADR-039): a short standalone public question after a private turn is its own
     /// topic, so it carries nothing and stops a later follow-up from stepping back past it.
     /// Fails without the fix (every breakout below was a bare follow-up and carried `Health`).
     #[test]
@@ -1817,14 +1863,16 @@ mod tests {
         assert_eq!(domains(health), vec![Health]);
         for question in [
             "Compare Postgres vs SQLite",
-            "What is a heat pump?",
+            "Postgres vs SQLite",
+            "Compare Rust versus Go",
             "How do vaccines work?",
+            "How do heat pumps work?",
+            "How does Raft work?",
             "Define idempotency",
+            "Define Raft consensus",
             "Who wrote Dune?",
-            "When did Rome fall?",
-            "Where is Kyoto?",
-            "Explain Raft consensus",
-            "what\u{2019}s a heat pump",
+            "Who painted the Mona Lisa?",
+            "Who invented the transistor?",
         ] {
             assert_eq!(domains(question), vec![Public], "{question}");
             assert!(!is_short_follow_up(question), "{question}");
@@ -1843,9 +1891,10 @@ mod tests {
         );
     }
 
-    /// Issue #61 (ADR-038), fail closed: anything with a back-reference, a bare opener, an
-    /// elliptical question with no subject of its own, or a message that is not plainly `Public`
-    /// on its own still counts as a follow-up and carries the previous topic.
+    /// Issue #61 (ADR-039), fail closed: anything outside the four strict structural allowlist
+    /// forms — including first-/second-person follow-ups, pronoun contractions (`'ll`/`'d`/`'ve`),
+    /// elliptical medical/finance/email/smart-home questions, unlisted medical terms, bare
+    /// openers, and back-references — stays a follow-up and carries the previous topic.
     #[test]
     fn short_follow_ups_still_carry_after_the_standalone_breakout() {
         let health = "I'm trying to understand my blood test";
@@ -1857,8 +1906,15 @@ mod tests {
             "explain why",
             "explain",
             "explain the numbers",
+            "explain Raft consensus",
             "compare those two",
             "compare them",
+            "compare both",
+            "compare the two",
+            "compare all",
+            "compare to last month",
+            "compare with last year",
+            "compare today vs yesterday",
             "why?",
             "why so high?",
             "how does it work?",
@@ -1868,12 +1924,48 @@ mod tests {
             "who else?",
             "where is it?",
             "how much?",
+            "how much last week?",
+            "how much at Target?",
+            "how much do I owe?",
             "how many?",
             "how long?",
+            "how serious?",
+            "how dangerous?",
+            "how to lower?",
             "what time?",
             "what's next?",
             "what is normal?",
+            "what isn't normal?",
+            "what's not normal?",
+            "what is a normal range?",
+            "what's the treatment?",
+            "what's the total?",
+            "what's wrong?",
+            "what's left?",
+            "what is chlamydia?",
+            "what is a colonoscopy?",
+            "when should I worry?",
+            "what should I do?",
+            "what can I do?",
+            "how do I?",
+            "who should I call?",
+            "where should I go?",
+            "what do you think?",
+            "what do you recommend?",
+            "what did you mean?",
+            "how do you know?",
+            "what if it'll get worse?",
+            "what if it\u{2019}ll hurt?",
+            "what if they've changed?",
+            "what if he'd already sent?",
+            "who called?",
+            "who replied?",
+            "what happened?",
+            "what color now?",
             "when exactly?",
+            "define",
+            "define it",
+            "define normal",
             "what",
             "how",
             "pause",
@@ -1884,6 +1976,21 @@ mod tests {
             assert!(is_short_follow_up(follow_up), "{follow_up}");
             assert_eq!(follow_up_domains(follow_up, [health]), Some(vec![Health]), "{follow_up}");
         }
+        // Pronoun contractions ('ll/'d/'ve) are also recognized by `back_reference` directly.
+        for contraction in [
+            "what if it'll get worse?",
+            "what if it\u{2019}ll hurt?",
+            "what if they've changed?",
+            "what if he'd already sent?",
+            "what if she'll be late?",
+        ] {
+            assert_eq!(back_reference(contraction), BackReference::PreviousTurn, "{contraction}");
+        }
+        // Step-back chain stays intact over elliptical medical follow-ups (Claude 2 S1).
+        assert_eq!(
+            follow_up_domains("why so high?", ["what is a normal range?", "my LDL is 190"]),
+            Some(vec![Health])
+        );
         for (follow_up, earlier, carried) in [
             ("play it", "play some jazz on spotify", Media),
             ("skip", "play some jazz on spotify", Media),

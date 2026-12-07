@@ -3242,7 +3242,7 @@ mod offer_tests {
         hub.state.hue.shutdown().await;
     }
 
-    /// Issue #61 (ADR-038), the live report: in the same thread, a short standalone public
+    /// Issue #61 (ADR-039), the live report: in the same thread, a short standalone public
     /// question sent with no `domains` (`auto` classification) right after a `health` turn is
     /// its own topic: `public`, no tool, answered by the cloud without the health turn. A short
     /// follow-up with a back-reference still carries `health` and stays local. Fails without
