@@ -400,9 +400,7 @@ async fn send_local(
     let send = |body: &Value| {
         let pending = client.post(endpoint).json(body).send();
         async move {
-            pending.await.map_err(|err| {
-                RouterError::Http(format!("local request failed: {}", err.without_url()))
-            })
+            pending.await.map_err(local_send_error)
         }
     };
     let mut response = send(body).await?;
@@ -438,6 +436,17 @@ async fn send_local(
     }
 
     Ok((response, effort_rejected))
+}
+
+/// The error of a local request that got no answer at all. Issue #66: a connection that was
+/// refused or could not be opened in time (the server is not running) is
+/// [`RouterError::LocalServerUnreachable`], in plain English; anything else keeps the transport's
+/// failure class, without its URL.
+fn local_send_error(err: reqwest::Error) -> RouterError {
+    if err.is_connect() {
+        return RouterError::LocalServerUnreachable;
+    }
+    RouterError::Http(format!("local request failed: {}", err.without_url()))
 }
 
 /// The error of a local request the server refused with `status`.
@@ -1251,6 +1260,98 @@ mod tests {
                 prompt_n: None,
             })]
         );
+    }
+
+    fn bare_request(model: &str) -> PreparedRequest {
+        PreparedRequest {
+            model: model.to_owned(),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: None,
+            priority: crate::config::LocalPriority::Interactive,
+            effort: None,
+            tool_choice: None,
+        }
+    }
+
+    /// Issue #66: a local server that is not running (nothing listens on its loopback port) is
+    /// `LocalServerUnreachable` with fixed wording: no socket, address, port or `reqwest` text.
+    /// Fails without the fix (it was `Http("local request failed: error sending request ...")`).
+    #[tokio::test]
+    async fn a_dead_local_server_is_unreachable_in_plain_english() {
+        // A port that was free a moment ago: bound, then released, so the connect is refused.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("addr").port()
+        };
+        for backend in [LocalBackendKind::Ollama, LocalBackendKind::LlamaServer] {
+            let config = LocalProviderConfig {
+                backend,
+                base_url: format!("http://127.0.0.1:{port}"),
+                model: "qwen3:8b".to_owned(),
+                ..LocalProviderConfig::default()
+            };
+            let client = reqwest::Client::builder().no_proxy().build().expect("client");
+            let permit = Arc::new(tokio::sync::Semaphore::new(1))
+                .acquire_owned()
+                .await
+                .expect("permit");
+            let Err(err) = dispatch_local(
+                &client,
+                &config,
+                bare_request("qwen3:8b"),
+                permit,
+                EffortSupport::None,
+            )
+            .await
+            else {
+                panic!("a dead server cannot answer");
+            };
+            assert!(matches!(err, RouterError::LocalServerUnreachable), "{backend:?}: {err:?}");
+            let text = err.to_string();
+            assert!(text.contains("Settings → Models & Voice"), "{text}");
+            for leak in ["127.0.0.1", &port.to_string(), "tcp", "error sending request", "os error"] {
+                assert!(!text.to_lowercase().contains(leak), "{leak} in {text}");
+            }
+        }
+    }
+
+    /// A server that answers, even with a refusal, is reachable: its status decides the error.
+    #[tokio::test]
+    async fn a_live_server_that_refuses_is_not_unreachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 64 * 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let config = LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: format!("http://127.0.0.1:{port}"),
+            ..LocalProviderConfig::default()
+        };
+        let client = reqwest::Client::builder().no_proxy().build().expect("client");
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .expect("permit");
+        let Err(err) =
+            dispatch_local(&client, &config, bare_request("m"), permit, EffortSupport::None).await
+        else {
+            panic!("a 500 is a failure");
+        };
+        assert!(matches!(err, RouterError::Http(_)), "{err:?}");
     }
 
     #[test]

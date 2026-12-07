@@ -15,11 +15,15 @@ import {
   FileAudio,
   FileText,
   HardDrive,
+  ImageIcon,
+  Lightbulb,
   ListChecks,
   Lock,
   type LucideIcon,
   Mail,
+  MessageCircle,
   Mic,
+  Music,
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
@@ -93,6 +97,7 @@ import { cameFromChatList, type ChatRoute } from "../settingsRoute";
 import { createStreamStore, statusLabel, type StreamStore } from "../streamStore";
 import { CHAT_FILTERS, type ChatFilter, filterThreads, relativeTime } from "./chatListModel";
 import { composerRoute } from "./turnRouting";
+import { type ConnectableDomain, connectedDomains, pickStarters, type StarterKind } from "./starters";
 import {
   activityFromMessage,
   activityFromTurn,
@@ -228,6 +233,11 @@ export function Chat({
   const [messages, setMessages] = useState<Message[]>([]);
   const [turn, setTurn] = useState<Turn>();
   const [error, setError] = useState<string>();
+  /**
+   * Issue #66: a turn the local model server could not take (it is not running). Kept with the
+   * request so `[Retry]` can send it again once the server is back.
+   */
+  const [unreachable, setUnreachable] = useState<{ request: ChatRequest; canRetry: boolean }>();
   // Settings changes connectors over loopback only; a paired device is told where to go instead.
   const isRemote = useRemote().mode === "remote";
   /** The text of the answer streaming in. Tokens never touch this component's state. */
@@ -328,6 +338,7 @@ export function Chat({
     stream.reset();
     setTurn(undefined);
     setError(undefined);
+    setUnreachable(undefined);
     setApprovals([]);
     setFailover(undefined);
     setEditing(undefined);
@@ -597,6 +608,7 @@ export function Chat({
     const signal = shown.current.signal;
     profile.setUpdate(undefined);
     setError(undefined);
+    setUnreachable(undefined);
     stream.reset();
     setTurn({ request, origin, files });
     if (!thread) {
@@ -700,6 +712,7 @@ export function Chat({
   ) {
     const signal = shown.current.signal;
     let failure: string | undefined;
+    let failureCode: string | undefined;
     // What the turn did, for its activity pill once the reply is stored.
     let started: TurnStart | undefined;
     let switched: Failover | undefined;
@@ -707,6 +720,7 @@ export function Chat({
     let shownCards: HydratedCard[] | undefined;
     const asked: ApprovalPrompt[] = [];
     setError(undefined);
+    setUnreachable(undefined);
     setApprovals([]);
     setFailover(undefined);
     stream.reset();
@@ -771,6 +785,7 @@ export function Chat({
             break;
           case "error":
             failure = event.data.message;
+            failureCode = event.data.code;
             break;
           case "done": {
             // The whole answer on screen now, not a frame later.
@@ -819,6 +834,11 @@ export function Chat({
     void profile.refresh();
     if (failure) {
       setError(failure);
+      // Issue #66: the local model server is not running. A text prompt can be sent again as it
+      // was once the server is back; files are not kept, so a turn with files goes back by hand.
+      if (failureCode === "local_server_unreachable") {
+        setUnreachable({ request: { ...request, attachments: undefined }, canRetry: !files?.length });
+      }
       // Some refusals come before anything is stored. Then the text goes back for another try.
       const last = stored.findLast((message) => message.role === "user");
       const sentText = request.message || (files ? ATTACHMENT_ONLY_PROMPT : "");
@@ -1174,6 +1194,20 @@ export function Chat({
           )}
           {memo && <MemoNote memo={memo} onClose={() => setMemo(undefined)} />}
           <ErrorNote>{error}</ErrorNote>
+          {error && unreachable && (
+            <LocalServerRecovery
+              busy={Boolean(turn)}
+              isRemote={isRemote}
+              onRetry={
+                unreachable.canRetry
+                  ? () => {
+                      const { request } = unreachable;
+                      void begin({ ...request, consent_token: undefined });
+                    }
+                  : undefined
+              }
+            />
+          )}
         </Transcript>
 
         {profile.proposal && (
@@ -2518,6 +2552,33 @@ function ReadAloudButton({ speakKey, text }: { speakKey: string; text: string })
   );
 }
 
+/**
+ * Issue #66: what to do when the local model server is not running: send the prompt again, or (on
+ * this machine) pick another model in Settings → Models & Voice.
+ */
+function LocalServerRecovery({
+  busy,
+  isRemote,
+  onRetry,
+}: {
+  busy: boolean;
+  isRemote: boolean;
+  onRetry?: () => void;
+}) {
+  return (
+    <div role="group" aria-label="Recover from the local model error" className="flex flex-wrap gap-2">
+      {onRetry && (
+        <Button disabled={busy} onClick={onRetry}>
+          <RotateCcw aria-hidden className="size-4" /> Retry
+        </Button>
+      )}
+      {!isRemote && (
+        <Button onClick={() => openSettings("models")}>Open Models &amp; Voice</Button>
+      )}
+    </div>
+  );
+}
+
 /** The calm line under a reply that could not be read aloud (for example, the voice is off). */
 function ReadAloudNotice({ speakKey }: { speakKey: string }) {
   const player = useSyncExternalStore(replyPlayer.subscribe, replyPlayer.getSnapshot);
@@ -2537,32 +2598,65 @@ function ReadAloudNotice({ speakKey }: { speakKey: string }) {
   );
 }
 
-const STARTERS: { label: string; prompt: string; icon: LucideIcon }[] = [
-  { label: "Email", prompt: "Check my recent emails", icon: Mail },
-  { label: "Calendar", prompt: "What's on my calendar today?", icon: Calendar },
-  { label: "Finance", prompt: "How's my spending this week?", icon: Wallet },
-  { label: "Tasks", prompt: "What tasks are open?", icon: CheckSquare },
-];
+const STARTER_ICONS: Record<StarterKind, LucideIcon> = {
+  email: Mail,
+  calendar: Calendar,
+  finance: Wallet,
+  smart_home: Lightbulb,
+  media: Music,
+  tasks: CheckSquare,
+  images: ImageIcon,
+  general: MessageCircle,
+};
 
-/** One-tap first questions for an empty chat. They are sent like any typed message. */
+/**
+ * Issue #66: the domains connected on this hub, from the connection status routes. A route that
+ * fails (or is not offered to a paired device) counts as nothing connected there.
+ */
+async function loadConnectedDomains(): Promise<Set<ConnectableDomain>> {
+  const [connectors, google, hue, spotify] = await Promise.allSettled([
+    api.connectorStatus(),
+    api.googleStatus(),
+    api.hueStatus(),
+    api.spotifyStatus(),
+  ]);
+  const value = <T,>(result: PromiseSettledResult<T>) =>
+    result.status === "fulfilled" ? result.value : undefined;
+  return connectedDomains({
+    connectors: value(connectors),
+    google: value(google),
+    hue: value(hue),
+    spotify: value(spotify),
+  });
+}
+
+/**
+ * One-tap first questions for an empty chat. They are sent like any typed message. Issue #66: only
+ * starters of connected domains, plus ones that work on any hub (shown once the status is read).
+ */
 export function StarterPrompts({ onPick }: { onPick: (prompt: string) => void }) {
+  const connected = useResource(loadConnectedDomains, "", "starters");
+  if (!connected.data) return null;
   return (
     <ul aria-label="Suggestions" className="grid w-full grid-cols-1 gap-2 text-left sm:grid-cols-2">
-      {STARTERS.map(({ label, prompt, icon: Icon }) => (
-        <li key={prompt}>
-          <button
-            type="button"
-            onClick={() => onPick(prompt)}
-            className="hairline-top flex w-full flex-col gap-1 rounded-xl border border-line bg-panel px-3.5 py-3 text-left transition-colors hover:border-line-strong hover:bg-raised"
-          >
-            <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
-              <Icon aria-hidden className="size-3.5" />
-              {label}
-            </span>
-            <span className="text-text">{prompt}</span>
-          </button>
-        </li>
-      ))}
+      {pickStarters(connected.data).map(({ kind, label, prompt }) => {
+        const Icon = STARTER_ICONS[kind];
+        return (
+          <li key={prompt}>
+            <button
+              type="button"
+              onClick={() => onPick(prompt)}
+              className="hairline-top flex w-full flex-col gap-1 rounded-xl border border-line bg-panel px-3.5 py-3 text-left transition-colors hover:border-line-strong hover:bg-raised"
+            >
+              <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
+                <Icon aria-hidden className="size-3.5" />
+                {label}
+              </span>
+              <span className="text-text">{prompt}</span>
+            </button>
+          </li>
+        );
+      })}
     </ul>
   );
 }

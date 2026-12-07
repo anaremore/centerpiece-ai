@@ -8,7 +8,7 @@ use super::test_bridge::{
     self_signed_pin, test_anchors, TestBridge, TestCert, CHAINED_SPKI_SHA256_HEX, DESK_LAMP,
     LIVING_ROOM, SELF_SIGNED_SPKI_SHA256_HEX, SOFA_LAMP, TEST_APPLICATION_KEY, TEST_BRIDGE_ID,
     TEST_CLIENT_KEY, UPSTAIRS_ZONE, COFFEE_PLUG, LIVING_ROOM_LIGHTS, RELAX_SCENE,
-    UPSTAIRS_LIGHTS,
+    UPSTAIRS_LIGHTS, WRONG_BRIDGE_ID,
 };
 use super::*;
 use crate::ingest::hex_encode;
@@ -542,5 +542,175 @@ async fn wait_until(mut done: impl FnMut() -> bool) {
     while !done() {
         assert!(std::time::Instant::now() < deadline, "timed out");
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// ---- Issue #66: a paired bridge that DHCP moved to a new LAN address ---------------------------
+
+fn sealed_ip() -> IpAddr {
+    "192.168.1.50".parse().expect("ip")
+}
+
+fn moved_ip() -> IpAddr {
+    "192.168.1.77".parse().expect("ip")
+}
+
+fn announced(bridge_id: &str, ip: IpAddr) -> DiscoveredBridge {
+    DiscoveredBridge {
+        bridge_id: bridge_id.to_owned(),
+        ip,
+        model_id: Some("BSB002".to_owned()),
+    }
+}
+
+/// Endpoints whose connections all go to `dial`, for any LAN address (others are refused).
+fn dialing(dial: SocketAddr) -> impl Fn(IpAddr) -> Result<HueEndpoint, HueError> {
+    move |ip| HueEndpoint::lan(ip).map(|endpoint| endpoint.with_test_dial(dial))
+}
+
+/// A loopback port that accepts every connection and closes it at once: nothing answers there,
+/// like the old address of a bridge that moved.
+async fn dead_address() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            drop(socket);
+        }
+    });
+    addr
+}
+
+/// Issue #66: the bridge that announces the sealed ID at a new LAN address, and presents the
+/// sealed pin there, is found and read in full; the client it answers is bound to the new address.
+#[tokio::test]
+async fn a_moved_bridge_is_found_again_by_its_sealed_id_and_pin() {
+    let bridge = TestBridge::start(TestCert::SelfSigned).await;
+    let found = relocate_bridge(
+        &[announced(TEST_BRIDGE_ID, moved_ip())],
+        sealed_ip(),
+        &credentials(self_signed_pin()),
+        &test_anchors(),
+        dialing(bridge.addr),
+    )
+    .await;
+    let (ip, client) = found.expect("the moved bridge");
+    assert_eq!(ip, moved_ip());
+    assert_eq!(client.endpoint().ip(), moved_ip());
+    assert!(bridge.handshakes_ok() >= 1);
+    // The `/clip/v2` read went through with the key.
+    let sent = String::from_utf8_lossy(&bridge.received()).into_owned();
+    assert!(sent.contains("GET /clip/v2/resource/"), "{sent}");
+}
+
+/// Issue #66: an address that announces another bridge ID is never connected to at all.
+#[tokio::test]
+async fn a_bridge_announcing_another_id_is_never_contacted() {
+    let other = TestBridge::start(TestCert::SelfSigned).await;
+    let found = relocate_bridge(
+        &[announced(WRONG_BRIDGE_ID, moved_ip())],
+        sealed_ip(),
+        &credentials(self_signed_pin()),
+        &test_anchors(),
+        dialing(other.addr),
+    )
+    .await;
+    assert!(found.is_none());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(other.handshakes_ok() + other.handshakes_failed(), 0);
+    assert!(other.received().is_empty());
+}
+
+/// Issue #66: an impostor that announces the sealed ID but cannot present the sealed bridge's
+/// certificate (wrong CN; or the right CN without the pin and without a chain to the anchors) is
+/// refused in the handshake and never receives a byte, so never the `hue-application-key`.
+#[tokio::test]
+async fn an_impostor_announcing_the_sealed_id_fails_closed_and_never_sees_the_key() {
+    for (cert, anchors) in [
+        (TestCert::WrongCn, test_anchors()),
+        (TestCert::Chained, HueTrustAnchors::signify()),
+    ] {
+        let impostor = TestBridge::start(cert).await;
+        let found = relocate_bridge(
+            &[announced(TEST_BRIDGE_ID, moved_ip())],
+            sealed_ip(),
+            &credentials(self_signed_pin()),
+            &anchors,
+            dialing(impostor.addr),
+        )
+        .await;
+        assert!(found.is_none(), "{cert:?}");
+        assert_nothing_sent(&impostor).await;
+        let seen = String::from_utf8_lossy(&impostor.received()).into_owned();
+        assert!(!seen.contains(TEST_APPLICATION_KEY), "{cert:?}");
+    }
+}
+
+/// Issue #66: the sealed address itself, a public address, loopback and a malformed ID are not
+/// candidates: nothing is dialed.
+#[tokio::test]
+async fn only_new_lan_addresses_are_candidates() {
+    let bridge = TestBridge::start(TestCert::SelfSigned).await;
+    let candidates = [
+        announced(TEST_BRIDGE_ID, sealed_ip()),
+        announced(TEST_BRIDGE_ID, "8.8.8.8".parse().expect("ip")),
+        announced(TEST_BRIDGE_ID, "127.0.0.1".parse().expect("ip")),
+        announced(TEST_BRIDGE_ID, "169.254.169.254".parse().expect("ip")),
+        announced("not-a-bridge-id", moved_ip()),
+    ];
+    let found = relocate_bridge(
+        &candidates,
+        sealed_ip(),
+        &credentials(self_signed_pin()),
+        &test_anchors(),
+        dialing(bridge.addr),
+    )
+    .await;
+    assert!(found.is_none());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(bridge.handshakes_ok() + bridge.handshakes_failed(), 0);
+}
+
+/// Issue #66: the live task asks to relocate after `RELOCATE_AFTER_FAILURES` unreachable attempts
+/// at the sealed address, then follows the bridge at its new one (hydrated, event stream open).
+/// Fails without the fix: `spawn_live` retried the dead address forever.
+#[tokio::test]
+async fn the_live_task_follows_a_bridge_that_moved() {
+    use std::sync::atomic::AtomicUsize;
+    let dead = dead_address().await;
+    let bridge = TestBridge::start(TestCert::SelfSigned).await;
+    let sealed = dialing(dead)(sealed_ip()).expect("endpoint");
+    let client = HueBridgeClient::connected(sealed, &credentials(self_signed_pin()), test_anchors())
+        .expect("client");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&asked);
+    let addr = bridge.addr;
+    let relocate: HueRelocate = Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            relocate_bridge(
+                &[announced(TEST_BRIDGE_ID, moved_ip())],
+                sealed_ip(),
+                &credentials(self_signed_pin()),
+                &test_anchors(),
+                dialing(addr),
+            )
+            .await
+            .map(|(_, client)| client)
+        })
+    });
+    let live = spawn_live_healing(client, None, Some(relocate));
+    wait_until(|| live.state().connected() && bridge.open_streams() == 1).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert!(live.state().snapshot().rooms_count() > 0);
+    live.stop().await;
+}
+
+#[test]
+fn only_silence_counts_toward_relocating() {
+    assert!(is_unreachable(HueError::Unreachable));
+    assert!(is_unreachable(HueError::Timeout));
+    for refused in [HueError::Untrusted, HueError::Unauthorized, HueError::BadAnswer, HueError::NotLan] {
+        assert!(!is_unreachable(refused), "{refused:?}");
     }
 }

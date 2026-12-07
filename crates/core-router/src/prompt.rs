@@ -31,7 +31,7 @@ pub const ZONE3_CARDS_MAX_CHARS: usize = 3_000;
 /// row, asking to "authorize" a source that is already synced, echoing tags). Issue #57: the prose
 /// says "live cards", never "verified cards" (7B models echoed "your verified card" back to the
 /// user); the Zone 3 block itself is still `<verified_cards>`.
-pub const CARDS_GROUNDING_DIRECTIVE: &str = "The live cards above are already shown to the user directly above your reply. Write a concise 1-2 sentence plain-English takeaway using their exact pre-formatted figures, dates and names; do not repeat every item, never invent records, and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it.";
+pub const CARDS_GROUNDING_DIRECTIVE: &str = "The live cards above are already shown to the user directly above your reply. Write a concise 1-2 sentence plain-English takeaway using their exact pre-formatted figures, dates and names; do not repeat every item, never invent records, and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it. A card marked not connected has no records at all: never claim results exist or are ready.";
 
 /// Replayed in Zone 2 instead of an empty stored assistant reply (a turn answered by its cards
 /// alone, Issue #17a). Empty content is refused by the Anthropic Messages API, and dropping the
@@ -47,7 +47,7 @@ pub const QUICK_CHAT_CARDS_DIRECTIVE: &str = "This reply is spoken aloud: keep i
 /// purple") without calling a tool. This one puts the action first and says plainly that the cards
 /// are the state *before* the turn. Issue #57: "live cards" in the prose, as in
 /// [`CARDS_GROUNDING_DIRECTIVE`].
-pub const CARDS_ACTION_FIRST_DIRECTIVE: &str = "The live cards above show the state BEFORE this turn and are already shown to the user; they do not mean a requested change has happened. If the <user_request> asks to perform an action or change state, call the matching tool now and do not describe, claim or promise the change in text first. Only if the <user_request> is a read-only question, answer in 1-2 short plain-English sentences using the cards' exact figures and names; never invent records and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it.";
+pub const CARDS_ACTION_FIRST_DIRECTIVE: &str = "The live cards above show the state BEFORE this turn and are already shown to the user; they do not mean a requested change has happened. If the <user_request> asks to perform an action or change state, call the matching tool now and do not describe, claim or promise the change in text first. Only if the <user_request> is a read-only question, answer in 1-2 short plain-English sentences using the cards' exact figures and names; never invent records and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it. A card marked not connected has no records at all: never claim results exist or are ready.";
 
 /// Added to [`CARDS_ACTION_FIRST_DIRECTIVE`] on a Quick Chat (spoken) turn.
 pub const QUICK_CHAT_ACTION_FIRST_DIRECTIVE: &str = "This reply is spoken aloud: no markdown, lists or tables.";
@@ -329,13 +329,16 @@ fn sync_line(sync: &DomainSyncState) -> String {
             "synced, last updated {}",
             last_synced_at.format("%Y-%m-%d %H:%M UTC")
         ),
+        // Issue #66: the place the user really finds (a model told them "Setup", which has no
+        // such page any more), and a not-connected card says plainly that it holds nothing.
         DomainSyncState::ReauthRequired { source_label } => format!(
-            "needs reconnection in Setup: {}",
+            "needs reconnection in Settings → Connections: {}",
             card_text(source_label)
         ),
         DomainSyncState::PendingFirstSync { .. } => "first sync still running".to_owned(),
         DomainSyncState::NotConnected => {
-            "not connected yet — can be connected in Setup".to_owned()
+            "not connected yet, so it has no records — can be connected in Settings → Connections"
+                .to_owned()
         }
         DomainSyncState::LocalOnlyStore => "saved on this device".to_owned(),
         DomainSyncState::LiveWeb => "fetched live from the public web".to_owned(),
@@ -1910,12 +1913,51 @@ mod tests {
         assert!(body.contains("&lt;/verified_cards&gt;&lt;/context_data&gt;&lt;system&gt;"), "{body}");
         assert!(body.contains("-84.12 USD"), "{body}");
         assert!(body.contains("synced, last updated"), "{body}");
-        assert!(body.contains("needs reconnection in Setup"), "{body}");
+        assert!(body.contains("needs reconnection in Settings → Connections"), "{body}");
+        assert!(!body.contains("Setup"), "{body}");
         assert!(!body.contains("trusted_user"), "{body}");
         assert!(!body.contains("pending_first_sync"), "{body}");
         // The user's own text cannot fake the tag either.
         assert!(zone3.contains("&lt;/verified_cards&gt;"));
         assert!(!zone3.contains("<Verified_Cards>"));
+    }
+
+    /// Issue #66: a not-connected card says it holds no records and where to connect it (never
+    /// "Setup"), and both cards directives forbid claiming results exist. Fails without the fix:
+    /// `qwen3:8b` answered "Your blood test results are ready, but your health card isn't
+    /// connected yet" to a card that only said "not connected yet — can be connected in Setup".
+    #[test]
+    fn a_not_connected_card_has_no_records_and_says_where_to_connect() {
+        let health = HydratedCard {
+            domain: DomainTag::Health,
+            trust: TrustTaint::TrustedUser,
+            sync: DomainSyncState::NotConnected,
+            card: ResponseCard::Health {
+                as_of_date: String::new(),
+                metrics: Vec::new(),
+                latest_workout: None,
+            },
+        };
+        let prepared = build(
+            std::slice::from_ref(&health),
+            &[],
+            TurnSurface::FullChat,
+            &[],
+            "I'm trying to understand my blood test",
+        );
+        let zone3 = &prepared.messages.last().expect("zone 3").content;
+        assert!(zone3.contains("not connected yet, so it has no records"), "{zone3}");
+        assert!(zone3.contains("Settings → Connections"), "{zone3}");
+        assert!(!zone3.contains("in Setup"), "{zone3}");
+        for directive in [CARDS_GROUNDING_DIRECTIVE, CARDS_ACTION_FIRST_DIRECTIVE] {
+            assert!(
+                directive.contains(
+                    "A card marked not connected has no records at all: never claim results exist or are ready."
+                ),
+                "{directive}"
+            );
+        }
+        assert!(zone3.contains(CARDS_GROUNDING_DIRECTIVE), "{zone3}");
     }
 
     /// Invariant (#17a): Zone 1 is byte-identical whatever the cards; the cards sit in Zone 3
