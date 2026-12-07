@@ -11,11 +11,13 @@ const ConnectionsSection = lazy(() =>
 const ModelsVoiceSection = lazy(() =>
   import("./Setup").then((module) => ({ default: module.ModelsVoiceSection })),
 );
+// Issue #63b: usage, limits and savings load only when the tab opens (zero first-paint bytes).
+const UsagePanel = lazy(() => import("./UsagePanel"));
 
 /**
- * Issue #34: one Settings view with tabs. Loopback gets Connections, Models & Voice, Privacy and
- * Devices; a paired device gets Privacy (first, so the 1-tap forget buttons and Strict Local are
- * on screen at once) and Devices, and never a tab whose routes it cannot reach.
+ * Issue #34: one Settings view with tabs. Loopback gets Connections, Models & Voice, Usage, Privacy
+ * and Devices; a paired device gets Privacy (first, so the 1-tap forget buttons and Strict Local
+ * are on screen at once), Usage and Devices, and never a tab whose routes it cannot reach.
  */
 export function Settings({
   tab: requested,
@@ -98,6 +100,7 @@ export function Settings({
         <Suspense fallback={<div aria-busy="true" className="min-h-24" />}>
           {active === "connections" && <ConnectionsSection />}
           {active === "models" && <ModelsVoiceSection />}
+          {active === "usage" && <UsagePanel isRemote={isRemote} />}
           {active === "privacy" && <PrivacySection />}
           {active === "devices" && <DevicesSection />}
         </Suspense>

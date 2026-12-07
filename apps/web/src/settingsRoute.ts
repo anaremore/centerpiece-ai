@@ -14,13 +14,21 @@ export interface SettingsTabInfo {
 export const SETTINGS_TABS: readonly SettingsTabInfo[] = [
   { id: "connections", label: "Connections", loopbackOnly: true },
   { id: "models", label: "Models & Voice", loopbackOnly: true },
+  // Issue #63b: usage, limits and savings, on this machine and on paired phones alike.
+  { id: "usage", label: "Usage", loopbackOnly: false },
   { id: "privacy", label: "Privacy", loopbackOnly: false },
   { id: "devices", label: "Devices", loopbackOnly: false },
 ];
 
-/** The tabs this device can use: all four on loopback, Privacy and Devices on a paired device. */
+/**
+ * The tabs this device can use: all five on loopback; Privacy (first), Usage and Devices on a
+ * paired device.
+ */
 export function settingsTabs(isRemote: boolean): SettingsTabInfo[] {
-  return SETTINGS_TABS.filter((tab) => !isRemote || !tab.loopbackOnly);
+  const tabs = SETTINGS_TABS.filter((tab) => !isRemote || !tab.loopbackOnly);
+  // A paired device opens on Privacy, so its 1-tap forget buttons lead the row.
+  if (isRemote) tabs.sort((a, b) => +(b.id === "privacy") - +(a.id === "privacy"));
+  return tabs;
 }
 
 /**
