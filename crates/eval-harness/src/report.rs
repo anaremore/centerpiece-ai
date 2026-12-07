@@ -79,8 +79,11 @@ pub fn replay_markdown(report: &ReplayReport) -> String {
         .collect();
     if !measured.is_empty() {
         let _ = writeln!(md, "\n## Prefix stability (KV-cache reuse)\n");
-        let _ = writeln!(md, "| Case | Gate | Turn→turn ratios | Tool follow-up ratios |");
-        let _ = writeln!(md, "|---|---|---|---|");
+        let _ = writeln!(
+            md,
+            "| Case | Gate | Turn→turn ratios | Mean | Busts | Tool follow-up ratios |"
+        );
+        let _ = writeln!(md, "|---|---|---|---|---|---|");
         for (case, prefix) in measured {
             let ratios = |list: &[crate::score::PrefixStability]| {
                 list.iter()
@@ -88,15 +91,40 @@ pub fn replay_markdown(report: &ReplayReport) -> String {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let gate = prefix
-                .required_min_ratio
-                .map_or_else(|| "measure only".to_owned(), |r| format!("≥ {r:.3}"));
+            let mut gates = Vec::new();
+            if let Some(r) = prefix.required_min_ratio {
+                gates.push(format!("≥ {r:.3}"));
+            }
+            if let Some(max) = prefix.max_busts {
+                gates.push(format!("busts ≤ {max}"));
+            }
+            if prefix.follow_ups_keep_zone12 {
+                gates.push("follow-ups reuse Zone 1+2".to_owned());
+            }
+            let gate = if gates.is_empty() {
+                "measure only".to_owned()
+            } else {
+                gates.join("; ")
+            };
             let _ = writeln!(
                 md,
-                "| `{}` | {gate} | {} | {} |",
+                "| `{}` | {gate} | {} | {} | {} | {} |",
                 case.id,
                 ratios(&prefix.turns),
-                ratios(&prefix.follow_ups)
+                opt(prefix.mean_turn_ratio, 3),
+                prefix.busts,
+                prefix
+                    .follow_ups
+                    .iter()
+                    .zip(&prefix.follow_ups_zone12_kept)
+                    .map(|(s, kept)| format!(
+                        "{:.3}{}{}",
+                        s.ratio,
+                        if s.zone1_identical { "" } else { "ᶻ¹" },
+                        if *kept { " (Zone 1+2 kept)" } else { "" }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
         }
         let _ = writeln!(md, "\nᶻ¹ = Zone 1 (tool block + system prompt) changed.");

@@ -38,10 +38,11 @@ pub use budget::{
 };
 pub use cloud::{CloudBackendInfo, CloudDispatcher, CloudProbe, HttpCloudDispatcher};
 pub use config::{
-    validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
-    BackendCapabilities, CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalPriority,
-    LocalProviderConfig, ResponseFormat, RouteTarget, RouterConfig, ToolDefinition,
-    MAX_LOCAL_MODEL_TAG_LEN,
+    ollama_num_ctx_for_memory, validate_cloud_endpoint, validate_local_endpoint,
+    validate_local_model_tag, validate_ollama_keep_alive, BackendCapabilities, CloudProviderConfig,
+    CloudProviderKind, LocalBackendKind, LocalPriority, LocalProviderConfig, ResponseFormat,
+    RouteTarget, RouterConfig, ToolDefinition, DEFAULT_OLLAMA_KEEP_ALIVE, DEFAULT_OLLAMA_NUM_CTX,
+    MAX_LOCAL_MODEL_TAG_LEN, OLLAMA_NUM_CTX_RANGE,
 };
 pub use cooldown::{
     cooldown_until, parse_limit_hint, parse_retry_after, CloudProfileHealth, CooldownHint,
@@ -71,14 +72,14 @@ pub use prompt::{
     build_three_zone_prompt, compile_zone1, default_static_system_prompt, history_turns,
     message_is_local_only, message_may_leave, project_cloud_history, render_active_goals,
     render_verified_cards, sanitize_context_data, sanitize_user_message, select_goals_for_turn,
-    current_time_line, render_recent_continuity, render_situational_awareness, ActiveGoal,
-    BuildPromptParams, LocalAmbient, PreparedRequest, ProjectedHistory,
-    PromptMessage, RetrievedContext, ToolChoice, CARDS_ACTION_FIRST_DIRECTIVE,
-    QUICK_CHAT_ACTION_FIRST_DIRECTIVE, TOOL_RETRY_NUDGE,
-    CARDS_GROUNDING_DIRECTIVE, EMPTY_REPLY_PLACEHOLDER, MAX_LOCAL_TOOLS, QUICK_CHAT_CARDS_DIRECTIVE,
-    RECENT_CONTINUITY_MAX_CHARS, SITUATIONAL_AWARENESS_MAX_CHARS, TOOL_USE_GUARDRAIL,
-    TRAILING_GUARDRAIL_INSTRUCTION, ZONE3_CARDS_MAX_CHARS, zone2_window, Zone2Budget, ZONE2_CLOUD,
-    ZONE2_FULL_CHAT_LOCAL, ZONE2_QUICK_CHAT_LOCAL,
+    current_time_line, render_recent_continuity, render_situational_awareness, zone2_window,
+    ActiveGoal, BuildPromptParams, LocalAmbient, PreparedRequest, ProjectedHistory,
+    PromptMessage, RetrievedContext, ToolChoice, Zone2Budget, CARDS_ACTION_FIRST_DIRECTIVE,
+    CARDS_GROUNDING_DIRECTIVE, EMPTY_REPLY_PLACEHOLDER, MAX_LOCAL_TOOLS,
+    QUICK_CHAT_ACTION_FIRST_DIRECTIVE, QUICK_CHAT_CARDS_DIRECTIVE, RECENT_CONTINUITY_MAX_CHARS,
+    SITUATIONAL_AWARENESS_MAX_CHARS, TOOL_RESULTS_ANSWER_DIRECTIVE, TOOL_RETRY_NUDGE,
+    TOOL_USE_GUARDRAIL, TRAILING_GUARDRAIL_INSTRUCTION, ZONE2_CLOUD, ZONE2_DROP_CHUNK_TURNS,
+    ZONE2_FULL_CHAT_LOCAL, ZONE2_QUICK_CHAT_LOCAL, ZONE3_CARDS_MAX_CHARS,
 };
 pub use promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXECUTED_ACTION_NOTE};
 pub use providers::{
@@ -90,7 +91,7 @@ pub use providers::{
 pub use router::{
     Clock, CompletedTurn, LocalModelsReport, ModelRouter, PromptPreview, RouteRequest,
     RoutedStream, RoutingDecision, SelectedBackend, SystemClock, TurnStatus, TurnStatusSink,
-    Zone3Preview,
+    Zone3Preview, MAX_PROMPT_TIME_AGE_SECS,
 };
 pub use subscription_cli::{
     FailoverCloudDispatcher, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,

@@ -543,7 +543,8 @@ async fn the_tool_follow_up_of_a_clean_turn_keeps_the_clean_room() {
             McpInvokeOutcome::Completed { output } => output,
             McpInvokeOutcome::ApprovalRequired { .. } => panic!("status should run at once"),
         };
-        let next = crate::tools::follow_up(&rig.mcp, &first, vec![(call, output)]);
+        let next =
+            crate::tools::follow_up(&rig.mcp, &first, decision.prompt_time, vec![(call, output)]);
         assert!(next.continues_turn && next.target == core_router::RouteTarget::ForceLocal);
         let local_before = count(&local);
         let round_two = router

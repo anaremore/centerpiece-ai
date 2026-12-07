@@ -138,6 +138,39 @@ pub fn wipe_image_urls(body: &mut Value) -> usize {
     wiped
 }
 
+/// Issue #74: the turn's images as Ollama's native `/api/chat` takes them on a message: plain
+/// standard base64, no `data:` prefix.
+#[must_use]
+pub fn ollama_images(images: &[AttachedImage]) -> Value {
+    Value::Array(
+        images
+            .iter()
+            .map(|image| Value::String(image.base64.as_str().to_owned()))
+            .collect(),
+    )
+}
+
+/// Issue #74: [`wipe_image_urls`] for a native Ollama `/api/chat` body: wipes every base64 string
+/// of every message's `images` in place. Returns how many it wiped.
+pub fn wipe_ollama_images(body: &mut Value) -> usize {
+    let mut wiped = 0;
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    for message in messages {
+        let Some(images) = message.get_mut("images").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for image in images {
+            if let Value::String(data) = image {
+                data.zeroize();
+                wiped += 1;
+            }
+        }
+    }
+    wiped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +227,19 @@ mod tests {
         );
         assert_eq!(wipe_image_urls(&mut body), 1);
         assert_eq!(body.pointer("/messages/0/content/1/image_url/url"), Some(&json!("")));
+        assert!(!body.to_string().contains("QUJD"));
+    }
+
+    #[test]
+    fn native_ollama_images_are_plain_base64_that_can_be_wiped() {
+        let attachments = sample();
+        let mut body = json!({ "messages": [
+            { "role": "system", "content": "s" },
+            { "role": "user", "content": "what?", "images": ollama_images(&attachments.images) },
+        ] });
+        assert_eq!(body.pointer("/messages/1/images/0"), Some(&json!("QUJD")));
+        assert_eq!(wipe_ollama_images(&mut body), 1);
+        assert_eq!(body.pointer("/messages/1/images/0"), Some(&json!("")));
         assert!(!body.to_string().contains("QUJD"));
     }
 }

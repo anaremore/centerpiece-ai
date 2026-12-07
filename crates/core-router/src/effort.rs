@@ -210,6 +210,26 @@ pub const fn local_reasoning_effort(
     }
 }
 
+/// Issue #74: Ollama's native `/api/chat` `think` for a model's reasoning control and the turn's
+/// effort, or `None` to leave the model's default. A toggle model (`qwen3`) gets `false` for `off`
+/// and `low` and `true` for `medium` and `high`; a model with levels (`gpt-oss`) gets the level
+/// (`off` becomes `low`: such a model cannot stop thinking). A toggle model refuses a level and a
+/// model without thinking refuses `true` (`400`, measured on Ollama 0.17.1); the dispatcher then
+/// sends the request once more without `think`.
+#[must_use]
+pub fn ollama_think(support: EffortSupport, effort: EffectiveEffort) -> Option<serde_json::Value> {
+    match (support, effort) {
+        (EffortSupport::None, _) => None,
+        (EffortSupport::Toggle, EffectiveEffort::Off | EffectiveEffort::Low) => {
+            Some(serde_json::Value::Bool(false))
+        }
+        (EffortSupport::Toggle, EffectiveEffort::Medium | EffectiveEffort::High) => {
+            Some(serde_json::Value::Bool(true))
+        }
+        (EffortSupport::Levels, level) => Some(serde_json::Value::from(level.as_level())),
+    }
+}
+
 /// Whether a Claude model takes an effort setting. Haiku models are left alone.
 #[must_use]
 pub fn claude_model_takes_effort(model: Option<&str>) -> bool {

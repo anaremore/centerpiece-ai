@@ -13,13 +13,12 @@ use crate::error::{RouterError, RouterResult};
 pub enum LocalBackendKind {
     /// `llama.cpp` `llama-server` (supports `id_slot`, `cache_prompt: true`, GBNF `json_schema`).
     LlamaServer,
-    /// Ollama, spoken to over its OpenAI-compatible `/v1/chat/completions` endpoint.
+    /// Ollama, spoken to over its native `/api/chat` (NDJSON streaming, Issue #74).
     ///
-    /// The router adds `keep_alive` and `options.num_ctx` to every request body, but Ollama's
-    /// OpenAI-compatible endpoint **ignores both** (measured on Ollama 0.17.1, Issue #73): the model
-    /// loads with the server's default context (`OLLAMA_CONTEXT_LENGTH`, 4096 there) and unloads
-    /// after the server's default `keep_alive` (`OLLAMA_KEEP_ALIVE`, 5 minutes). Only the native
-    /// `/api/chat` endpoint honours them (Issue #74).
+    /// Only the native endpoint honours `keep_alive`, `options.num_ctx` and `think` and reports
+    /// `prompt_eval_duration` / `eval_duration`: the OpenAI-compatible `/v1/chat/completions`
+    /// ignores the first two (measured on Ollama 0.17.1, Issue #73), so a model there ran with the
+    /// server's default context (`OLLAMA_CONTEXT_LENGTH`, 4096) and unloaded after 5 minutes.
     Ollama,
 }
 
@@ -30,8 +29,7 @@ pub struct BackendCapabilities {
     pub supports_cache_prompt: bool,
     pub supports_json_schema: bool,
     /// The backend reloads the model when `num_ctx` changes between requests, so it must be sent
-    /// as a constant (Ollama's native `/api/chat`; see [`LocalBackendKind::Ollama`] for what the
-    /// OpenAI-compatible endpoint does with it today).
+    /// as a constant (Ollama's native `/api/chat`).
     pub requires_fixed_num_ctx: bool,
 }
 
@@ -65,18 +63,13 @@ pub struct LocalProviderConfig {
     pub allow_non_loopback: bool,
     /// Maximum concurrent in-flight local requests (default `1` for zero GPU prefill contention).
     pub max_concurrency: usize,
-    /// Ollama `keep_alive` sent with every local request (e.g. `"-1"` or `"30m"`).
-    ///
-    /// Not honoured yet: the OpenAI-compatible endpoint the router uses drops it, so the server's
-    /// own default applies (see [`LocalBackendKind::Ollama`]). Meaningful once requests go to the
-    /// native `/api/chat` (Issue #74).
+    /// Ollama `keep_alive` sent with every native `/api/chat` request (e.g. `"30m"`, `"-1"` to
+    /// keep the model loaded for good). See [`validate_ollama_keep_alive`].
     pub ollama_keep_alive: String,
-    /// Ollama `options.num_ctx` sent with every local request.
-    ///
-    /// Not honoured yet: the OpenAI-compatible endpoint the router uses drops it, so the model runs
-    /// with the server's default context (see [`LocalBackendKind::Ollama`]). On the native
-    /// `/api/chat` it must stay constant across requests: a different `num_ctx` reloads the model
-    /// and discards its KV cache (a measured 4.5 s reload of `qwen3:8b` on Ollama 0.17.1).
+    /// Ollama `options.num_ctx` sent with every native `/api/chat` request. It must stay constant
+    /// across requests: a different `num_ctx` reloads the model and discards its KV cache (a
+    /// measured 4.5 s reload of `qwen3:8b` on Ollama 0.17.1). The daemon sizes it to the GPU
+    /// ([`ollama_num_ctx_for_memory`]) unless `[daemon] local_num_ctx` sets it.
     pub ollama_num_ctx: u32,
 }
 
@@ -88,10 +81,79 @@ impl Default for LocalProviderConfig {
             model: "qwen3.5:9b".to_owned(),
             allow_non_loopback: false,
             max_concurrency: 1,
-            ollama_keep_alive: "-1".to_owned(),
-            ollama_num_ctx: 32_768,
+            ollama_keep_alive: DEFAULT_OLLAMA_KEEP_ALIVE.to_owned(),
+            ollama_num_ctx: DEFAULT_OLLAMA_NUM_CTX,
         }
     }
+}
+
+/// Issue #74: how long Ollama keeps the chat model loaded after a request. Long enough that a
+/// conversation never waits for a reload, short enough that an idle machine gets its VRAM back.
+pub const DEFAULT_OLLAMA_KEEP_ALIVE: &str = "30m";
+
+/// Issue #74: Ollama `num_ctx` when the GPU is unknown: room for a full local prompt (Zone 1
+/// with tools, about 6,000 tokens of Zone 2, Zone 3 and the answer).
+pub const DEFAULT_OLLAMA_NUM_CTX: u32 = 16_384;
+
+/// Smallest and largest `num_ctx` accepted from the configuration.
+pub const OLLAMA_NUM_CTX_RANGE: std::ops::RangeInclusive<u32> = 2_048..=262_144;
+
+/// Issue #74: the Ollama `num_ctx` for the memory a model can use (GiB of VRAM, or the usable
+/// share of unified memory; `None` when unknown). Tiered like the recommended models (ADR-031):
+/// the KV cache of a context this long fits next to the model the tier recommends.
+///
+/// - `>= 24 GiB` (`qwen3:30b-a3b`): 32,768
+/// - `>= 12 GiB` (`qwen3:14b` / `qwen3:8b`): 16,384
+/// - `< 12 GiB` (`qwen3:8b` on 8 GiB, small models): 12,288
+/// - unknown: [`DEFAULT_OLLAMA_NUM_CTX`]
+#[must_use]
+pub fn ollama_num_ctx_for_memory(usable_gib: Option<f64>) -> u32 {
+    match usable_gib {
+        Some(gib) if gib >= 24.0 => 32_768,
+        Some(gib) if gib >= 12.0 => 16_384,
+        Some(_) => 12_288,
+        None => DEFAULT_OLLAMA_NUM_CTX,
+    }
+}
+
+/// Issue #74: an Ollama `keep_alive`: a whole number of seconds (`"-1"` keeps the model loaded,
+/// `"0"` unloads it at once) or a Go duration such as `"30m"`, `"1h30m"` or `"90s"`. At most
+/// 16 characters.
+pub fn validate_ollama_keep_alive(value: &str) -> RouterResult<()> {
+    let invalid = || RouterError::InvalidLocalEndpoint {
+        reason: format!(
+            "keep_alive {value:?} is not a number of seconds or a duration such as \"30m\""
+        ),
+    };
+    if value.is_empty() || value.len() > 16 {
+        return Err(invalid());
+    }
+    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(());
+    }
+    // Go duration: one or more `<number><unit>`.
+    let mut rest = unsigned;
+    if rest.is_empty() {
+        return Err(invalid());
+    }
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let number = &rest[..digits];
+        if number.is_empty() || number.starts_with('.') || number.matches('.').count() > 1 {
+            return Err(invalid());
+        }
+        rest = &rest[digits..];
+        // Two-letter units first, so `ms` is never read as `m` followed by `s`.
+        let unit = ["ns", "us", "ms", "s", "m", "h"]
+            .into_iter()
+            .find(|unit| rest.starts_with(unit))
+            .ok_or_else(invalid)?;
+        rest = &rest[unit.len()..];
+    }
+    Ok(())
 }
 
 /// Supported cloud LLM wire protocols.
@@ -513,5 +575,52 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("sk-ant-super-secret-999"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    /// Issue #74: `num_ctx` follows the usable model memory, and unknown hardware gets the default.
+    #[test]
+    fn ollama_num_ctx_is_tiered_by_usable_memory() {
+        assert_eq!(ollama_num_ctx_for_memory(None), DEFAULT_OLLAMA_NUM_CTX);
+        assert_eq!(ollama_num_ctx_for_memory(Some(4.0)), 12_288);
+        assert_eq!(ollama_num_ctx_for_memory(Some(11.9)), 12_288);
+        assert_eq!(ollama_num_ctx_for_memory(Some(12.0)), 16_384);
+        assert_eq!(ollama_num_ctx_for_memory(Some(23.9)), 16_384);
+        assert_eq!(ollama_num_ctx_for_memory(Some(24.0)), 32_768);
+        assert_eq!(ollama_num_ctx_for_memory(Some(80.0)), 32_768);
+        for tier in [12_288, 16_384, 32_768, DEFAULT_OLLAMA_NUM_CTX] {
+            assert!(OLLAMA_NUM_CTX_RANGE.contains(&tier));
+        }
+    }
+
+    #[test]
+    fn ollama_keep_alive_takes_seconds_or_go_durations_only() {
+        for good in [
+            "-1",
+            "0",
+            "300",
+            "30m",
+            "1h30m",
+            "90s",
+            "1.5h",
+            "500ms",
+            DEFAULT_OLLAMA_KEEP_ALIVE,
+        ] {
+            assert!(validate_ollama_keep_alive(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "-",
+            "forever",
+            "30 m",
+            "30x",
+            "m",
+            ".5m",
+            "1..5m",
+            "1h-",
+            "\"30m\"",
+            "12345678901234567",
+        ] {
+            assert!(validate_ollama_keep_alive(bad).is_err(), "{bad}");
+        }
     }
 }

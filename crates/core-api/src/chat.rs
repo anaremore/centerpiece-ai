@@ -1619,8 +1619,9 @@ async fn use_tools(
         .iter()
         .any(|(call, _)| call.server_id() == crate::hue_tools::HUE_SERVER_ID);
     // Issue #39a: the images `web__search_images` found are shown as a `web_images` card.
-    let web_card = crate::web_images::card_from_results(&state.web_images, &results, decision.thread_id);
-    let mut next = tools::follow_up(&state.mcp, request, results);
+    let web_card =
+        crate::web_images::card_from_results(&state.web_images, &results, decision.thread_id);
+    let mut next = tools::follow_up(&state.mcp, request, decision.prompt_time, results);
     if let Some(card) = web_card {
         let cards = crate::web_images::with_web_card(&next.verified_cards, card);
         let _ = events.send(cards_event(&cards)).await;

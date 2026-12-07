@@ -42,7 +42,8 @@ const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
 /// Would only ever show up if raw CLI output leaked into an event.
 const SECRET_STDERR: &str = "SECRET_STDERR_sk-ant-0000";
 
-/// An OpenAI-compatible server (local Ollama, or a cloud API) that answers `answer`.
+/// An OpenAI-compatible server (a cloud API) that answers `answer`, also on Ollama's native
+/// `/api/chat` (the local Ollama, Issue #74).
 #[derive(Clone)]
 struct Llm {
     hits: Arc<AtomicUsize>,
@@ -57,6 +58,7 @@ impl Llm {
         };
         let app = Router::new()
             .route("/v1/chat/completions", post(Self::complete))
+            .route("/api/chat", post(Self::complete_native))
             .route("/api/tags", get(Self::tags))
             .with_state(mock.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -77,6 +79,16 @@ impl Llm {
         );
         sse.push_str("data: [DONE]\n\n");
         ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+    }
+
+    async fn complete_native(State(mock): State<Self>) -> axum::response::Response {
+        mock.hits.fetch_add(1, Ordering::SeqCst);
+        let ndjson = format!(
+            "{}\n{}\n",
+            json!({"message": {"role": "assistant", "content": mock.answer}, "done": false}),
+            json!({"message": {"role": "assistant", "content": ""}, "done": true}),
+        );
+        ([(header::CONTENT_TYPE, "application/x-ndjson")], ndjson).into_response()
     }
 
     fn hits(&self) -> usize {

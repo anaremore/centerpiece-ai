@@ -385,7 +385,9 @@ fn is_usable(tool: &ToolDescriptor) -> bool {
         && tool.input_schema.to_string().len() <= MAX_SCHEMA_BYTES
 }
 
-/// Lowercase words, with `camelCase` and `snake_case` names split up.
+/// Lowercase words, with `camelCase` and `snake_case` names split up. Issue #74: a hyphenated
+/// compound also counts joined up ("to-do" is `to`, `do` and `todo`; "e-mail" is also `email`),
+/// so a keyword written as one word matches its hyphenated spelling.
 fn words(text: &str) -> BTreeSet<String> {
     let mut spaced = String::with_capacity(text.len());
     let mut after_lowercase = false;
@@ -396,10 +398,16 @@ fn words(text: &str) -> BTreeSet<String> {
         after_lowercase = c.is_lowercase();
         spaced.push(c);
     }
+    let joined = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .filter(|token| token.contains('-'))
+        .map(|token| token.replace('-', ""));
     spaced
         .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_owned)
+        .chain(joined)
         .filter(|word| word.chars().count() > 1)
-        .map(str::to_lowercase)
+        .map(|word| word.to_lowercase())
         .collect()
 }
 
@@ -633,6 +641,56 @@ mod tests {
         let tools = registry.select_tools_for_turn("Create a TASK to buy milk", 4);
         assert_eq!(tools[0].qualified_name(), "personal__create_task");
         assert_eq!(registry.select_tools_for_turn("note this down", 4).len(), 2);
+    }
+
+    /// Issue #74: a hyphenated compound in the request also counts joined up, so a required
+    /// keyword `todo` matches "to-do" (found by the #73 eval: "Add buy oat milk to my to-do list"
+    /// offered no personal tool). Fails without the join in `words`. Its parts still count alone,
+    /// and a word that only shares letters ("toad", "do") does not open the gate.
+    #[test]
+    fn hyphenated_compounds_match_their_joined_keyword() {
+        let mut registry = ToolRegistry::default();
+        registry
+            .register_server(
+                McpServerConfig::new("personal", DomainTag::Tasks)
+                    .with_keywords(["task", "todo"])
+                    .with_required_keywords(["task", "todo"]),
+                McpServerLocality::LocalStdio,
+            )
+            .expect("personal");
+        registry
+            .set_tools(
+                "personal",
+                [descriptor("create_task", "Adds the user's own to-do item")],
+            )
+            .expect("tools");
+        for request in [
+            "Add buy oat milk to my to-do list",
+            "put it on the TO-DO list",
+            "my todo",
+        ] {
+            let tools = registry.select_tools_for_turn(request, 4);
+            assert_eq!(tools.len(), 1, "{request}");
+            assert_eq!(tools[0].qualified_name(), "personal__create_task");
+        }
+        for request in [
+            "what to do today",
+            "a toad in the road",
+            "co-op meeting",
+            "do-re-mi",
+        ] {
+            assert!(
+                registry.select_tools_for_turn(request, 4).is_empty(),
+                "{request}"
+            );
+        }
+        assert!(words("to-do").is_superset(&BTreeSet::from([
+            "to".to_owned(),
+            "do".to_owned(),
+            "todo".to_owned()
+        ])));
+        assert!(words("e-mail me").contains("email"));
+        assert!(!words("well - spaced").contains("wellspaced"));
     }
 
     #[test]

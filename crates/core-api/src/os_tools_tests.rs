@@ -158,6 +158,12 @@ async fn the_four_tools_are_registered_low_risk_local_and_offered_only_for_perso
     assert_eq!(offered("remember that my locker code is 4411")[0], REMEMBER_NOTE);
     assert!(offered("mark the dentist task done").iter().any(|t| t == UPDATE_TASK));
     assert_eq!(offered("move my todo for taxes to friday").len(), 4);
+    // Issue #74 (caught by the #73 eval): "to-do" counts as `todo`.
+    assert_eq!(offered("Add buy oat milk to my to-do list")[0], CREATE_TASK);
+    assert_eq!(
+        offered("Put call the plumber on my To-Do list")[0],
+        CREATE_TASK
+    );
     // General questions are never pulled to the local model by these tools.
     for request in [
         "what is the capital of France",
@@ -167,6 +173,7 @@ async fn the_four_tools_are_registered_low_risk_local_and_offered_only_for_perso
         "I'm done with my essay, can you proofread it?",
         "what notebook should I buy for school",
         "explain how interest rates are scheduled",
+        "what to do in Lisbon this weekend",
     ] {
         assert!(offered(request).is_empty(), "{request}: {:?}", offered(request));
     }
@@ -871,6 +878,7 @@ fn ambient_decision(thread: Uuid, own: &[DomainTag], ambient_only: &[DomainTag],
         ambient_only_domains: ambient_only.iter().copied().collect(),
         locked_local_before_ambient: locked,
         profile_label: None,
+        prompt_time: chrono::Utc::now(),
     }
 }
 

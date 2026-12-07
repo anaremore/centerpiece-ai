@@ -12,16 +12,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::OwnedSemaphorePermit;
 
+use crate::attachments::{
+    content_with_images, ollama_images, wipe_image_urls, wipe_ollama_images, AttachedImage,
+};
 use crate::config::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalProviderConfig, ResponseFormat,
 };
 use crate::cooldown::{retry_after_from_headers, CooldownHint, CooldownKind};
-use crate::effort::{claude_model_takes_effort, local_reasoning_effort, openai_cloud_reasoning_effort};
+use crate::effort::{
+    claude_model_takes_effort, local_reasoning_effort, ollama_think, openai_cloud_reasoning_effort,
+};
 use crate::error::{RouterError, RouterResult};
-use crate::attachments::{content_with_images, wipe_image_urls, AttachedImage};
 use crate::ledger::{parse_rate_limit_headers, RateLimitBook};
-use crate::prompt::PreparedRequest;
+use crate::prompt::{PreparedRequest, ToolChoice};
 
 /// Hard per-line byte cap for incoming SSE streams (`1 MiB`) to prevent OOM from
 /// a misbehaving or malicious server sending an unbounded newline-free chunk.
@@ -41,6 +45,18 @@ pub struct UsageMetrics {
     pub cache_n: Option<u64>,
     /// `llama-server` `timings.prompt_n` (newly evaluated prompt tokens).
     pub prompt_n: Option<u64>,
+    /// Issue #74: Ollama native `prompt_eval_duration`, in milliseconds: the time spent reading the
+    /// prompt. Ollama reports no cached-token count (`prompt_eval_count` counts the whole prompt,
+    /// cached tokens included, measured on 0.17.1), so this is its KV-cache reuse signal: the
+    /// same 90-token prompt took 269 ms cold and 12 ms when its prefix was cached.
+    #[serde(default)]
+    pub prompt_eval_ms: Option<u64>,
+    /// Issue #74: Ollama native `eval_duration`, in milliseconds: the time spent generating.
+    #[serde(default)]
+    pub eval_ms: Option<u64>,
+    /// Issue #74: Ollama native `load_duration`, in milliseconds: the time spent loading the model.
+    #[serde(default)]
+    pub load_ms: Option<u64>,
 }
 
 /// Incremental tool-call delta streamed by a model.
@@ -138,6 +154,22 @@ impl ProviderStream {
     #[must_use]
     pub const fn initial_paid_cost_micro_usd(&self) -> Option<u64> {
         self.initial_paid_cost_micro_usd
+    }
+
+    /// Issue #74: the stream without any tool call: the dispatcher of a [`ToolChoice::None`]
+    /// round drops whatever call the model makes anyway (Ollama's native `/api/chat` has no
+    /// `tool_choice`), so nothing a follow-up round proposes is ever run.
+    #[must_use]
+    pub(crate) fn without_tool_calls(mut self) -> Self {
+        let inner = std::mem::replace(&mut self.inner, Box::pin(stream::empty()));
+        self.inner = Box::pin(inner.filter(|item| {
+            let call = matches!(item, Ok(StreamChunk::ToolCallDelta(_)));
+            if call {
+                tracing::debug!("dropped a tool call from an answer-only (tool_choice none) round");
+            }
+            std::future::ready(!call)
+        }));
+        self
     }
 
     /// The profile whose answer this stream kept, once known. `None` for a single backend.
@@ -289,15 +321,22 @@ pub struct LocalDispatch {
     pub effort_rejected: bool,
 }
 
-/// Dispatches a verified local request to `llama-server` or Ollama via OpenAI-compatible SSE.
+/// Dispatches a verified local request: to `llama-server` over OpenAI-compatible SSE
+/// (`/v1/chat/completions`), or to Ollama over its native NDJSON `/api/chat` (Issue #74), the only
+/// Ollama endpoint that honours `options.num_ctx`, `keep_alive` and `think` and reports
+/// `prompt_eval_duration` / `eval_duration`.
 ///
 /// Enforces loopback URL validation and `:cloud` / `-cloud` model tag rejection BEFORE
 /// any network call is attempted.
 ///
-/// `support` is the model's reasoning control (Issue #12e): `reasoning_effort` is sent only as
-/// [`local_reasoning_effort`] allows, and left out entirely for `none`. If the server answers `400`
-/// before streaming anything to a request that carried it, the request is sent once more without
-/// it and [`LocalDispatch::effort_rejected`] is set.
+/// `support` is the model's reasoning control (Issue #12e): `llama-server` gets `reasoning_effort`
+/// only as [`local_reasoning_effort`] allows (left out entirely for `none`), Ollama gets `think` as
+/// [`ollama_think`] allows. If the server answers `400` before streaming anything to a request
+/// that carried either, the request is sent once more without it and
+/// [`LocalDispatch::effort_rejected`] is set.
+///
+/// A request with [`ToolChoice::None`] (a tool follow-up round, Issue #74) never yields a tool call:
+/// any the model makes anyway is dropped here.
 pub async fn dispatch_local(
     client: &reqwest::Client,
     config: &LocalProviderConfig,
@@ -308,12 +347,13 @@ pub async fn dispatch_local(
     dispatch_local_with_images(client, config, request, permit, support, &[]).await
 }
 
-/// [`dispatch_local`] with a turn's attached images (Issue #45) as base64 `image_url` parts of the
-/// last user message, for a local multimodal model. Only ever called by the router's local path:
-/// a [`CloudCleared`] payload has no place for images at all.
+/// [`dispatch_local`] with a turn's attached images (Issue #45) for a local multimodal model: base64
+/// `image_url` parts of the last user message (`llama-server`), or that message's `images`
+/// (Ollama's native `/api/chat`). Only ever called by the router's local path: a [`CloudCleared`]
+/// payload has no place for images at all.
 ///
 /// If the server refuses a request that carried images, the error says that the model cannot
-/// read images ([`RouterError::LocalVisionUnsupported`]). The data URIs in the request body are
+/// read images ([`RouterError::LocalVisionUnsupported`]). The image data in the request body is
 /// wiped once it was sent.
 pub async fn dispatch_local_with_images(
     client: &reqwest::Client,
@@ -326,35 +366,171 @@ pub async fn dispatch_local_with_images(
     let base_url = validate_local_endpoint(&config.base_url, config.allow_non_loopback)?;
     validate_local_model_tag(&request.model)?;
 
-    let endpoint = openai_chat_completions_url(base_url.as_str());
-    let mut body = build_openai_request_body(&request);
-    if !images.is_empty() {
-        let last_user = request
-            .messages
-            .iter()
-            .rposition(|m| m.role == ChatRole::User);
-        if let (Some(at), Some(messages)) = (
-            last_user,
-            body.get_mut("messages").and_then(Value::as_array_mut),
-        ) {
-            if let Some(slot) = messages.get_mut(at) {
-                slot["content"] = content_with_images(&request.messages[at], images);
+    let answer_only = request.tool_choice == Some(ToolChoice::None);
+    let has_images = !images.is_empty();
+    let mut dispatched = match config.backend {
+        LocalBackendKind::Ollama => {
+            let endpoint = ollama_chat_url(base_url.as_str());
+            let think = request
+                .effort
+                .and_then(|effort| ollama_think(support, effort));
+            let mut body = build_ollama_chat_body(&request, config, think, images);
+            let result =
+                send_ollama(client, config, &endpoint, &request, &mut body, has_images).await;
+            wipe_ollama_images(&mut body);
+            let (response, effort_rejected) = result?;
+            LocalDispatch {
+                stream: parse_ollama_ndjson_stream(response, Some(permit)),
+                effort_rejected,
             }
         }
+        LocalBackendKind::LlamaServer => {
+            let endpoint = openai_chat_completions_url(base_url.as_str());
+            let mut body = build_openai_request_body(&request);
+            if has_images {
+                if let (Some(at), Some(messages)) = (
+                    last_user_message(&request),
+                    body.get_mut("messages").and_then(Value::as_array_mut),
+                ) {
+                    if let Some(slot) = messages.get_mut(at) {
+                        slot["content"] = content_with_images(&request.messages[at], images);
+                    }
+                }
+            }
+            let result = send_local(
+                client, config, &endpoint, &request, &mut body, support, has_images,
+            )
+            .await;
+            wipe_image_urls(&mut body);
+            let (response, effort_rejected) = result?;
+            LocalDispatch {
+                stream: parse_openai_sse_stream(response, Some(permit)),
+                effort_rejected,
+            }
+        }
+    };
+    if answer_only {
+        dispatched.stream = dispatched.stream.without_tool_calls();
     }
-    let has_images = !images.is_empty();
-    let result =
-        send_local(client, config, &endpoint, &request, &mut body, support, has_images).await;
-    wipe_image_urls(&mut body);
-    let (response, effort_rejected) = result?;
-    Ok(LocalDispatch {
-        stream: parse_openai_sse_stream(response, Some(permit)),
-        effort_rejected,
-    })
+    Ok(dispatched)
 }
 
-/// Sends a local request, once more without `reasoning_effort` if the server refuses it. Returns
-/// the successful response and whether the effort was refused.
+/// Index of the last user message (Zone 3), where a turn's images go.
+fn last_user_message(request: &PreparedRequest) -> Option<usize> {
+    request
+        .messages
+        .iter()
+        .rposition(|m| m.role == ChatRole::User)
+}
+
+/// Issue #74: Ollama's native chat endpoint for a configured base URL (with or without `/v1`).
+fn ollama_chat_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{root}/api/chat")
+}
+
+/// Issue #74: the native Ollama `/api/chat` body of a local request: the same messages and tools
+/// as the OpenAI-compatible body, plus what only the native endpoint honours: `keep_alive`,
+/// `options.num_ctx` (constant for every request: a change reloads the model),
+/// `options.temperature` / `options.num_predict`, `format` (a JSON schema) and `think`. Images go
+/// on the last user message as plain base64. `tool_choice` has no native equivalent and is not
+/// sent.
+pub(crate) fn build_ollama_chat_body(
+    request: &PreparedRequest,
+    config: &LocalProviderConfig,
+    think: Option<Value>,
+    images: &[AttachedImage],
+) -> Value {
+    let mut messages: Vec<Value> = request
+        .messages
+        .iter()
+        .map(|m| {
+            json!({
+                "role": m.role.as_str(),
+                "content": m.content,
+            })
+        })
+        .collect();
+    if !images.is_empty() {
+        if let Some(slot) = last_user_message(request).and_then(|at| messages.get_mut(at)) {
+            slot["images"] = ollama_images(images);
+        }
+    }
+
+    let mut options = serde_json::Map::new();
+    options.insert("num_ctx".to_owned(), Value::from(config.ollama_num_ctx));
+    if let Some(temp) = request.temperature {
+        options.insert("temperature".to_owned(), json!(temp));
+    }
+    if let Some(max_tokens) = request.max_tokens {
+        options.insert("num_predict".to_owned(), json!(max_tokens));
+    }
+
+    let mut map = serde_json::Map::new();
+    map.insert("model".to_owned(), Value::String(request.model.clone()));
+    map.insert("messages".to_owned(), Value::Array(messages));
+    map.insert("stream".to_owned(), Value::Bool(true));
+    map.insert(
+        "keep_alive".to_owned(),
+        Value::String(config.ollama_keep_alive.clone()),
+    );
+    map.insert("options".to_owned(), Value::Object(options));
+    if !request.tools.is_empty() {
+        map.insert("tools".to_owned(), openai_tools(request));
+    }
+    if let ResponseFormat::JsonSchema { schema, .. } = &request.response_format {
+        map.insert("format".to_owned(), schema.clone());
+    }
+    if let Some(think) = think {
+        map.insert("think".to_owned(), think);
+    }
+    Value::Object(map)
+}
+
+/// Issue #74: sends a native Ollama request, once more without `think` if the server refuses it
+/// (a model without thinking refuses `think: true`, a toggle model a level). Returns the
+/// successful response and whether `think` was refused.
+async fn send_ollama(
+    client: &reqwest::Client,
+    config: &LocalProviderConfig,
+    endpoint: &str,
+    request: &PreparedRequest,
+    body: &mut Value,
+    has_images: bool,
+) -> RouterResult<(reqwest::Response, bool)> {
+    let send = |body: &Value| {
+        let pending = client.post(endpoint).json(body).send();
+        async move { pending.await.map_err(local_send_error) }
+    };
+    let mut response = send(body).await?;
+    let mut effort_rejected = false;
+    if response.status() == reqwest::StatusCode::BAD_REQUEST && body.get("think").is_some() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("think");
+        }
+        response = send(body).await?;
+        effort_rejected = response.status().is_success();
+        if effort_rejected {
+            tracing::info!(
+                model = %request.model,
+                "local model refused think; sending without it from now on"
+            );
+        }
+    }
+    if !response.status().is_success() {
+        return Err(local_failure(
+            response.status(),
+            config,
+            request,
+            has_images,
+        ));
+    }
+    Ok((response, effort_rejected))
+}
+
+/// Sends an OpenAI-compatible local request (`llama-server`), once more without `reasoning_effort`
+/// if the server refuses it. Returns the successful response and whether the effort was refused.
 async fn send_local(
     client: &reqwest::Client,
     config: &LocalProviderConfig,
@@ -376,16 +552,6 @@ async fn send_local(
             obj.insert(
                 "id_slot".to_owned(),
                 Value::from(request.priority.llama_slot_id()),
-            );
-        }
-        if config.backend == LocalBackendKind::Ollama {
-            obj.insert(
-                "keep_alive".to_owned(),
-                Value::String(config.ollama_keep_alive.clone()),
-            );
-            obj.insert(
-                "options".to_owned(),
-                json!({ "num_ctx": config.ollama_num_ctx }),
             );
         }
         if let Some(level) = wire_effort {
@@ -781,21 +947,7 @@ pub(crate) fn build_openai_request_body(request: &PreparedRequest) -> Value {
     );
 
     if !request.tools.is_empty() {
-        let tools: Vec<Value> = request
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    }
-                })
-            })
-            .collect();
-        map.insert("tools".to_owned(), Value::Array(tools));
+        map.insert("tools".to_owned(), openai_tools(request));
     }
 
     if let ResponseFormat::JsonSchema { name, schema } = &request.response_format {
@@ -820,6 +972,27 @@ pub(crate) fn build_openai_request_body(request: &PreparedRequest) -> Value {
     }
 
     Value::Object(map)
+}
+
+/// The OpenAI-style `tools` array (`{"type": "function", "function": {...}}`), which Ollama's native
+/// `/api/chat` takes as well.
+fn openai_tools(request: &PreparedRequest) -> Value {
+    Value::Array(
+        request
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
@@ -1021,6 +1194,7 @@ fn parse_openai_sse_payload(data: &str) -> Vec<RouterResult<StreamChunk>> {
             prompt_n: timings_obj
                 .and_then(|t| t.get("prompt_n"))
                 .and_then(Value::as_u64),
+            ..UsageMetrics::default()
         };
         tracing::debug!(
             prompt_tokens = ?metrics.prompt_tokens,
@@ -1032,6 +1206,179 @@ fn parse_openai_sse_payload(data: &str) -> Vec<RouterResult<StreamChunk>> {
         out.push(Ok(StreamChunk::Usage(metrics)));
     }
 
+    out
+}
+
+/// Issue #74: splits a sanitized byte stream (BOM stripped, lines capped at
+/// [`MAX_SSE_LINE_BYTES`]) into newline-terminated lines; a last line without a newline counts too.
+/// Ends after the first transport error.
+fn ndjson_lines<S>(bytes: S) -> impl Stream<Item = Result<Vec<u8>, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+{
+    stream::unfold(
+        (Box::pin(bytes), Vec::new(), false),
+        |(mut bytes, mut buf, mut done)| async move {
+            loop {
+                if let Some(at) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=at).collect();
+                    return Some((Ok(line), (bytes, buf, done)));
+                }
+                if done {
+                    if buf.is_empty() {
+                        return None;
+                    }
+                    let line = std::mem::take(&mut buf);
+                    return Some((Ok(line), (bytes, buf, done)));
+                }
+                match bytes.next().await {
+                    Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
+                    Some(Err(err)) => {
+                        buf.clear();
+                        return Some((Err(err), (bytes, buf, true)));
+                    }
+                    None => done = true,
+                }
+            }
+        },
+    )
+}
+
+/// What a native Ollama stream has said so far.
+#[derive(Debug, Default)]
+struct OllamaStreamState {
+    /// Index of the next tool call: Ollama sends each call whole, in one line.
+    next_tool_index: usize,
+    /// The `done: true` line arrived; anything after it is ignored.
+    finished: bool,
+}
+
+/// Issue #74: a native Ollama `/api/chat` NDJSON stream as [`StreamChunk`]s.
+fn parse_ollama_ndjson_stream(
+    response: reqwest::Response,
+    permit: Option<OwnedSemaphorePermit>,
+) -> ProviderStream {
+    let sanitized = SanitizedByteStream::new(response.bytes_stream(), MAX_SSE_LINE_BYTES);
+    ProviderStream::new(Box::pin(ollama_chunks(sanitized)), permit)
+}
+
+fn ollama_chunks<S>(bytes: S) -> impl Stream<Item = RouterResult<StreamChunk>> + Send
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+{
+    ndjson_lines(bytes)
+        .scan(OllamaStreamState::default(), |state, line| {
+            let items = match line {
+                Err(err) => vec![Err(RouterError::ProviderStream(format!(
+                    "Ollama stream transport error: {err}"
+                )))],
+                Ok(line) => parse_ollama_chat_line(&line, state),
+            };
+            std::future::ready(Some(stream::iter(items)))
+        })
+        .flatten()
+}
+
+/// Whole milliseconds of an Ollama duration in nanoseconds.
+fn ollama_ms(value: Option<&Value>) -> Option<u64> {
+    value.and_then(Value::as_u64).map(|ns| ns / 1_000_000)
+}
+
+/// Issue #74: one line of a native Ollama `/api/chat` stream: `message.thinking` (reasoning),
+/// `message.content` (answer), `message.tool_calls` (each call whole, its `arguments` an object),
+/// and on the last line (`done: true`) the counts and durations, then [`StreamChunk::Done`].
+fn parse_ollama_chat_line(
+    line: &[u8],
+    state: &mut OllamaStreamState,
+) -> Vec<RouterResult<StreamChunk>> {
+    let line = line.trim_ascii();
+    if line.is_empty() || state.finished {
+        return Vec::new();
+    }
+    let val: Value = match serde_json::from_slice(line) {
+        Ok(v) => v,
+        Err(err) => {
+            return vec![Err(RouterError::ProviderStream(format!(
+                "invalid Ollama NDJSON chunk: {err}"
+            )))];
+        }
+    };
+    if let Some(err_val) = val.get("error").filter(|e| !e.is_null()) {
+        let msg = err_val
+            .as_str()
+            .or_else(|| err_val.get("message").and_then(Value::as_str))
+            .unwrap_or("upstream Ollama stream error");
+        state.finished = true;
+        return vec![Err(RouterError::ProviderStream(
+            msg.chars().take(300).collect(),
+        ))];
+    }
+
+    let mut out = Vec::new();
+    if let Some(message) = val.get("message") {
+        if let Some(text) = message
+            .get("thinking")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        {
+            out.push(Ok(StreamChunk::ReasoningDelta(text.to_owned())));
+        }
+        if let Some(text) = message
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        {
+            out.push(Ok(StreamChunk::TextDelta(text.to_owned())));
+        }
+        for call in message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let function = call.get("function");
+            let arguments = function
+                .and_then(|f| f.get("arguments"))
+                .map(|args| match args {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                });
+            out.push(Ok(StreamChunk::ToolCallDelta(ToolCallDelta {
+                index: state.next_tool_index,
+                id: call.get("id").and_then(Value::as_str).map(str::to_owned),
+                name: function
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                arguments_delta: arguments,
+            })));
+            state.next_tool_index += 1;
+        }
+    }
+
+    if val.get("done").and_then(Value::as_bool) == Some(true) {
+        state.finished = true;
+        let metrics = UsageMetrics {
+            // The whole prompt, cached tokens included (measured on Ollama 0.17.1).
+            prompt_tokens: val.get("prompt_eval_count").and_then(Value::as_u64),
+            completion_tokens: val.get("eval_count").and_then(Value::as_u64),
+            cache_n: None,
+            prompt_n: None,
+            prompt_eval_ms: ollama_ms(val.get("prompt_eval_duration")),
+            eval_ms: ollama_ms(val.get("eval_duration")),
+            load_ms: ollama_ms(val.get("load_duration")),
+        };
+        tracing::debug!(
+            prompt_tokens = ?metrics.prompt_tokens,
+            completion_tokens = ?metrics.completion_tokens,
+            prompt_eval_ms = ?metrics.prompt_eval_ms,
+            eval_ms = ?metrics.eval_ms,
+            load_ms = ?metrics.load_ms,
+            "Ollama usage/timing telemetry"
+        );
+        out.push(Ok(StreamChunk::Usage(metrics)));
+        out.push(Ok(StreamChunk::Done));
+    }
     out
 }
 
@@ -1146,6 +1493,7 @@ fn parse_anthropic_sse_payload(event_name: &str, data: &str) -> Vec<RouterResult
                     completion_tokens: None,
                     cache_n: cache_read,
                     prompt_n: None,
+                    ..UsageMetrics::default()
                 }))]
             } else {
                 Vec::new()
@@ -1162,6 +1510,7 @@ fn parse_anthropic_sse_payload(event_name: &str, data: &str) -> Vec<RouterResult
                     completion_tokens: output_tokens,
                     cache_n: None,
                     prompt_n: None,
+                    ..UsageMetrics::default()
                 }))]
             } else {
                 Vec::new()
@@ -1238,6 +1587,7 @@ mod tests {
                 completion_tokens: Some(40),
                 cache_n: Some(1024),
                 prompt_n: None,
+                ..UsageMetrics::default()
             })]
         );
     }
@@ -1258,6 +1608,7 @@ mod tests {
                 completion_tokens: None,
                 cache_n: Some(1000),
                 prompt_n: None,
+                ..UsageMetrics::default()
             })]
         );
     }

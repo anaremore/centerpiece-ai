@@ -51,6 +51,20 @@ async fn thinking_server(models: Value) -> (String, Mock) {
         ));
     }
     sse.push_str("data: [DONE]\n\n");
+    // Issue #74: the same answer as Ollama's native `/api/chat` streams it (NDJSON).
+    let mut ndjson = String::new();
+    for message in [
+        json!({"role": "assistant", "content": "", "thinking": "The user greets me. "}),
+        json!({"role": "assistant", "content": "", "thinking": "I should greet back."}),
+        json!({"role": "assistant", "content": "Hello"}),
+        json!({"role": "assistant", "content": " there!"}),
+    ] {
+        ndjson.push_str(&format!("{}\n", json!({"message": message, "done": false})));
+    }
+    ndjson.push_str(&format!(
+        "{}\n",
+        json!({"done": true, "prompt_eval_count": 12, "eval_count": 3})
+    ));
     let app = Router::new()
         .route(
             "/v1/chat/completions",
@@ -59,6 +73,16 @@ async fn thinking_server(models: Value) -> (String, Mock) {
                     mock.hits.fetch_add(1, Ordering::SeqCst);
                     mock.bodies.lock().await.push(body);
                     ([("content-type", "text/event-stream")], sse.clone())
+                },
+            ),
+        )
+        .route(
+            "/api/chat",
+            post(
+                move |State(mock): State<Mock>, Json(body): Json<Value>| async move {
+                    mock.hits.fetch_add(1, Ordering::SeqCst);
+                    mock.bodies.lock().await.push(body);
+                    ([("content-type", "application/x-ndjson")], ndjson.clone())
                 },
             ),
         )
@@ -314,6 +338,7 @@ async fn a_chosen_model_is_refused_when_ollama_cannot_be_asked_about_it() {
 data: [DONE]
 
 ";
+    let ndjson = "{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":false}\n{\"done\":true}\n";
     let app = Router::new()
         .route(
             "/v1/chat/completions",
@@ -321,6 +346,15 @@ data: [DONE]
                 move |State(mock): State<Mock>, Json(body): Json<Value>| async move {
                     mock.bodies.lock().await.push(body);
                     ([("content-type", "text/event-stream")], sse)
+                },
+            ),
+        )
+        .route(
+            "/api/chat",
+            post(
+                move |State(mock): State<Mock>, Json(body): Json<Value>| async move {
+                    mock.bodies.lock().await.push(body);
+                    ([("content-type", "application/x-ndjson")], ndjson)
                 },
             ),
         )
@@ -351,15 +385,16 @@ data: [DONE]
 
 #[tokio::test]
 async fn a_model_ollama_does_not_have_gets_an_actionable_error() {
-    let app = Router::new().route(
-        "/v1/chat/completions",
-        post(|| async {
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "model \"qwen3:8b\" not found, try pulling it first"})),
-            )
-        }),
-    );
+    let not_found = || async {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "model \"qwen3:8b\" not found, try pulling it first"})),
+        )
+    };
+    // Issue #74: Ollama is asked on its native `/api/chat`, `llama-server` on the OpenAI route.
+    let app = Router::new()
+        .route("/api/chat", post(not_found))
+        .route("/v1/chat/completions", post(not_found));
     let url = serve(app).await;
 
     let ollama = harness(local(&url, LocalBackendKind::Ollama));

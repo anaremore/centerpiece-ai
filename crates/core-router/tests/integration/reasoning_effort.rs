@@ -1,8 +1,9 @@
 //! Issue #12e: adaptive reasoning effort over real HTTP against mock local and cloud servers.
 //!
-//! Covers the Ollama `/api/show` probe (1 MiB cap), the per-capability `reasoning_effort` wire
-//! mapping, the pre-stream `400` fallback (and remembering it), untrusted-context immunity at the
-//! router level, and the Anthropic `output_config` / OpenAI-compatible cloud fallbacks.
+//! Covers the Ollama `/api/show` probe (1 MiB cap), the per-capability native `think` wire mapping
+//! (Issue #74: Ollama is spoken to over `/api/chat`), the pre-stream `400` fallback (and
+//! remembering it), untrusted-context immunity at the router level, and the Anthropic
+//! `output_config` / OpenAI-compatible cloud fallbacks.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +39,8 @@ struct Mock {
     chats: Arc<Mutex<Vec<Value>>>,
     /// `/api/show` answers by model tag.
     shows: Arc<HashMap<String, Value>>,
-    /// Answer `400` to any chat body that carries `reasoning_effort`.
+    /// Answer `400` to any chat body that carries `think` (as Ollama does for a model without
+    /// thinking).
     reject_effort: Arc<AtomicBool>,
 }
 
@@ -59,6 +61,15 @@ fn sse_answer() -> String {
     sse
 }
 
+/// The answer "ok" as Ollama's native `/api/chat` streams it (NDJSON).
+fn ndjson_answer() -> String {
+    format!(
+        "{}\n{}\n",
+        json!({"message": {"role": "assistant", "content": "ok"}, "done": false}),
+        json!({"message": {"role": "assistant", "content": ""}, "done": true, "prompt_eval_count": 5, "eval_count": 1}),
+    )
+}
+
 async fn ollama(shows: HashMap<String, Value>, reject_effort: bool) -> (String, Mock) {
     let mock = Mock {
         shows: Arc::new(shows),
@@ -67,15 +78,16 @@ async fn ollama(shows: HashMap<String, Value>, reject_effort: bool) -> (String, 
     };
     let app = Router::new()
         .route(
-            "/v1/chat/completions",
+            "/api/chat",
             post(
                 |State(mock): State<Mock>, Json(body): Json<Value>| async move {
-                    let carries = body.get("reasoning_effort").is_some();
+                    let carries = body.get("think").is_some();
                     mock.chats.lock().await.push(body);
                     if carries && mock.reject_effort.load(Ordering::SeqCst) {
-                        return (StatusCode::BAD_REQUEST, "unknown field").into_response();
+                        return (StatusCode::BAD_REQUEST, "does not support thinking")
+                            .into_response();
                     }
-                    ([("content-type", "text/event-stream")], sse_answer()).into_response()
+                    ([("content-type", "application/x-ndjson")], ndjson_answer()).into_response()
                 },
             ),
         )
@@ -209,22 +221,27 @@ async fn last_body(mock: &Mock) -> Value {
         .expect("a chat request")
 }
 
-/// The wire matrix over real HTTP: `none` never sees the field, `toggle` gets `"none"` to switch
-/// thinking off and nothing to leave it on, `levels` gets a level (`off` clamped to `low`).
+/// The wire matrix over real HTTP (Issue #74: Ollama's native `think`): `none` never sees the
+/// field, `toggle` gets `false` for `off`/`low` and `true` for `medium`/`high`, `levels` gets a
+/// level (`off` clamped to `low`). Never the OpenAI-compatible `reasoning_effort`.
 #[tokio::test]
-async fn ollama_gets_reasoning_effort_only_as_each_model_allows() {
+async fn ollama_gets_think_only_as_each_model_allows() {
     let (url, mock) = ollama(shows(), false).await;
     let harness = harness(&url, "qwen2.5:7b");
     let cases = [
         ("qwen2.5:7b", ReasoningEffort::Off, None),
         ("qwen2.5:7b", ReasoningEffort::High, None),
-        ("qwen3:8b", ReasoningEffort::Off, Some("none")),
-        ("qwen3:8b", ReasoningEffort::Low, Some("none")),
-        ("qwen3:8b", ReasoningEffort::Medium, None),
-        ("qwen3:8b", ReasoningEffort::High, None),
-        ("gpt-oss:20b", ReasoningEffort::Off, Some("low")),
-        ("gpt-oss:20b", ReasoningEffort::Medium, Some("medium")),
-        ("gpt-oss:20b", ReasoningEffort::High, Some("high")),
+        ("qwen3:8b", ReasoningEffort::Off, Some(json!(false))),
+        ("qwen3:8b", ReasoningEffort::Low, Some(json!(false))),
+        ("qwen3:8b", ReasoningEffort::Medium, Some(json!(true))),
+        ("qwen3:8b", ReasoningEffort::High, Some(json!(true))),
+        ("gpt-oss:20b", ReasoningEffort::Off, Some(json!("low"))),
+        (
+            "gpt-oss:20b",
+            ReasoningEffort::Medium,
+            Some(json!("medium")),
+        ),
+        ("gpt-oss:20b", ReasoningEffort::High, Some(json!("high"))),
     ];
     for (model, effort, wire) in cases {
         let mut request = harness.request("hello").await;
@@ -235,11 +252,8 @@ async fn ollama_gets_reasoning_effort_only_as_each_model_allows() {
         assert_eq!(reason, EffortReason::UserChoice);
         let body = last_body(&mock).await;
         assert_eq!(body["model"], model);
-        assert_eq!(
-            body.get("reasoning_effort").and_then(Value::as_str),
-            wire,
-            "{model} {effort:?}"
-        );
+        assert_eq!(body.get("think"), wire.as_ref(), "{model} {effort:?}");
+        assert!(body.get("reasoning_effort").is_none(), "{model} {effort:?}");
     }
 }
 
@@ -300,8 +314,8 @@ async fn show_answers_up_to_one_mib_are_read() {
     assert_eq!(listed["effort_support"], "toggle");
 }
 
-/// A server that refuses `reasoning_effort` before streaming gets the same request once more
-/// without it, the turn still answers, and the model is remembered as `none`.
+/// A server that refuses `think` before streaming gets the same request once more without it, the
+/// turn still answers, and the model is remembered as `none`.
 #[tokio::test]
 async fn a_pre_stream_400_is_retried_without_effort_and_remembered() {
     let (url, mock) = ollama(shows(), true).await;
@@ -313,14 +327,11 @@ async fn a_pre_stream_400_is_retried_without_effort_and_remembered() {
     {
         let chats = mock.chats.lock().await;
         assert_eq!(chats.len(), 2, "one refused attempt, one retry");
-        assert_eq!(chats[0]["reasoning_effort"], "high");
-        assert!(chats[1].get("reasoning_effort").is_none());
+        assert_eq!(chats[0]["think"], "high");
+        assert!(chats[1].get("think").is_none());
         // Nothing else about the request changed.
         let mut first = chats[0].clone();
-        first
-            .as_object_mut()
-            .expect("object")
-            .remove("reasoning_effort");
+        first.as_object_mut().expect("object").remove("think");
         assert_eq!(first, chats[1]);
     }
 
@@ -333,7 +344,7 @@ async fn a_pre_stream_400_is_retried_without_effort_and_remembered() {
         3,
         "remembered: no refused attempt the second time"
     );
-    assert!(chats[2].get("reasoning_effort").is_none());
+    assert!(chats[2].get("think").is_none());
 }
 
 /// A model without reasoning control never sees the field, even on a server that would refuse it.
@@ -373,7 +384,7 @@ async fn untrusted_context_never_escalates_effort() {
         (effort, reason),
         (EffectiveEffort::Low, EffortReason::Default)
     );
-    assert_eq!(last_body(&mock).await["reasoning_effort"], "low");
+    assert_eq!(last_body(&mock).await["think"], "low");
 
     // A webhook-style turn whose own message is untrusted.
     let mut request = harness
@@ -403,7 +414,7 @@ async fn untrusted_context_never_escalates_effort() {
         (effort, reason),
         (EffectiveEffort::High, EffortReason::UserCueDeep)
     );
-    assert_eq!(last_body(&mock).await["reasoning_effort"], "high");
+    assert_eq!(last_body(&mock).await["think"], "high");
 
     // Quick chat answers a lookup without thinking.
     let mut request = harness.request("capital of Peru?").await;
@@ -413,7 +424,7 @@ async fn untrusted_context_never_escalates_effort() {
         (effort, reason),
         (EffectiveEffort::Off, EffortReason::QuickSurface)
     );
-    assert_eq!(last_body(&mock).await["reasoning_effort"], "low");
+    assert_eq!(last_body(&mock).await["think"], "low");
 }
 
 fn cloud_request(effort: Option<EffectiveEffort>, format: ResponseFormat) -> PreparedRequest {

@@ -125,6 +125,9 @@ pub struct RoutingDecision {
     /// (also when the first profile answers with no failover at all) or a turn fails over to it.
     /// `None` for a local turn. Never a path.
     pub profile_label: Option<String>,
+    /// Issue #74: the time stated in this turn's Zone 3 (`[Current time: ...]`), so a tool
+    /// follow-up round can state the same one ([`RouteRequest::prompt_time`]).
+    pub prompt_time: DateTime<Utc>,
 }
 
 /// What a turn is doing before its first chunk arrives (Issue #28). Metadata only: never a prompt.
@@ -236,6 +239,32 @@ pub struct RouteRequest {
     /// having seen local-only data, and its taint joins the stored reply's. A cloud prompt is
     /// always built without it.
     pub local_ambient: Option<TaintedContext<LocalAmbient>>,
+    /// Issue #74: a tool follow-up round. Its `tools` (the first round's, unchanged) are offered
+    /// only so that Zone 1 stays byte-identical and the local KV cache survives between the
+    /// rounds: Zone 3 asks for an answer, the local request says `tool_choice: "none"`, and every
+    /// tool call the model makes anyway is dropped before it reaches the caller.
+    pub answer_only: bool,
+    /// Issue #74: the time to state in Zone 3 instead of the clock's, so a tool follow-up round
+    /// repeats its first round's `[Current time: ...]` line byte for byte. Set by the host from
+    /// [`RoutingDecision::prompt_time`], never from a client. Only the prompt's time line reads it,
+    /// never a consent, audit or budget decision, and only on a `continues_turn` request when it
+    /// is no later than the clock and at most [`MAX_PROMPT_TIME_AGE_SECS`] older.
+    pub prompt_time: Option<DateTime<Utc>>,
+}
+
+/// Issue #74: how old a [`RouteRequest::prompt_time`] may be. A tool round that took longer gets
+/// the clock's time.
+pub const MAX_PROMPT_TIME_AGE_SECS: i64 = 600;
+
+/// The time a prompt states: `req.prompt_time` when it may be used (see there), else `now`.
+fn prompt_time_for(req: &RouteRequest, now: DateTime<Utc>) -> DateTime<Utc> {
+    req.prompt_time
+        .filter(|at| {
+            req.continues_turn
+                && *at <= now
+                && now.signed_duration_since(*at).num_seconds() <= MAX_PROMPT_TIME_AGE_SECS
+        })
+        .unwrap_or(now)
 }
 
 impl fmt::Debug for RouteRequest {
@@ -250,6 +279,7 @@ impl fmt::Debug for RouteRequest {
             .field("on_device_tools_len", &self.on_device_tools.len())
             .field("action_breadcrumbs_len", &self.action_breadcrumbs.len())
             .field("has_local_ambient", &self.local_ambient.is_some())
+            .field("answer_only", &self.answer_only)
             .field("response_format", &self.response_format)
             .field("target", &self.target)
             .field("priority", &self.priority)
@@ -302,6 +332,8 @@ impl RouteRequest {
             on_device_tools: BTreeSet::new(),
             action_breadcrumbs: Vec::new(),
             local_ambient: None,
+            answer_only: false,
+            prompt_time: None,
         }
     }
 
@@ -866,6 +898,16 @@ impl RoutedStream {
                     }
                     if u.prompt_n.is_some() {
                         self.usage.prompt_n = u.prompt_n;
+                    }
+                    // Issue #74: Ollama's native timings.
+                    if u.prompt_eval_ms.is_some() {
+                        self.usage.prompt_eval_ms = u.prompt_eval_ms;
+                    }
+                    if u.eval_ms.is_some() {
+                        self.usage.eval_ms = u.eval_ms;
+                    }
+                    if u.load_ms.is_some() {
+                        self.usage.load_ms = u.load_ms;
                     }
                 }
                 StreamChunk::Done | StreamChunk::BackendSwitched(_) => {}
@@ -1989,6 +2031,7 @@ impl ModelRouter {
                     surface: req.surface,
                     // Issue #55 (`ADR-033`): never on a cloud prompt.
                     local_ambient: None,
+                    answer_only: req.answer_only,
                 });
                 let mut cloud_prepared = cloud_prepared;
                 cloud_prepared.effort = Some(profile.effort.effort);
@@ -2111,6 +2154,7 @@ impl ModelRouter {
                                 .as_failover()
                                 .is_none()
                                 .then(|| cloud_info.provider_kind.to_owned()),
+                            prompt_time: now,
                         };
                         let mut meta =
                             UsageMeta::new(&req, &self.local_config(), est_input_tokens);
@@ -2381,6 +2425,8 @@ impl ModelRouter {
         // Issue #55 (`ADR-033`): decided after the route, from the context this turn runs with.
         let ambient = ambient_admitted(req, &context);
         let retrieved = local_context_items(req);
+        // Issue #74: a tool follow-up round states its first round's time (prompt only).
+        let prompt_time = prompt_time_for(req, now);
         let local_prepared = build_three_zone_prompt(BuildPromptParams {
             model: model.clone(),
             system_prompt: Some(&profile.system_prompt),
@@ -2393,13 +2439,14 @@ impl ModelRouter {
             temperature: req.temperature,
             max_tokens: req.max_tokens,
             priority: req.priority,
-            now,
-            utc_offset: self.clock.utc_offset(now),
+            now: prompt_time,
+            utc_offset: self.clock.utc_offset(prompt_time),
             active_goals: &profile.goals,
             effective_domains: &context.domains,
             verified_cards: &req.verified_cards,
             surface: req.surface,
             local_ambient: ambient.map(|a| (a.as_local_ref(), a.trust())),
+            answer_only: req.answer_only,
         });
         let mut local_prepared = local_prepared;
         local_prepared.effort = Some(profile.effort.effort);
@@ -2549,6 +2596,7 @@ impl ModelRouter {
                 ambient_only_domains,
                 locked_local_before_ambient,
                 profile_label: None,
+                prompt_time,
             },
             dispatched.stream,
             self,
@@ -2753,6 +2801,7 @@ impl LocalFallback {
             surface: req.surface,
             // Issue #55: the cloud payload was cleared without ambient context; so is this.
             local_ambient: None,
+            answer_only: req.answer_only,
             user_message: &req.user_message,
             tools: &req.tools,
             is_local: true,
