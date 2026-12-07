@@ -14,10 +14,11 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Up Next (Ordered Execution Plan — `v0.8` Wave C)
 
-1. **#85 (`SurfaceSpec` Wave 3, Tier B, depends on #82, #84):** Lazy pure-SVG `SurfaceRenderer.tsx` (`< 6 KiB` lazy chunk, `StatGrid`/`TimeSeries`/`Bar`/`Donut`/`Scatter`/`DataTable`), `[Pin to Views]` on inline chat cards, pinned at top of `Pulse` (keeping 4-tab mobile nav).
+1. **#85 (`SurfaceSpec` Wave 3, Tier B, depends on #82, #84):** Lazy pure-SVG `SurfaceRenderer.tsx` (`< 6 KiB` lazy chunk, `StatGrid`/`TimeSeries`/`Bar`/`Donut`/`Scatter`/`DataTable`), `[Pin to Views]` on inline chat cards, pinned at top of `Pulse` (keeping 4-tab mobile nav). *(Scope pending Owner call: inline Chat charts only vs. deferred.)*
 2. **#87 (Tier B → A):** Bundled Desktop Installer (`externalBin` `centerpieced` + Windows Job Objects), `--features sqlcipher` release CI, signed `tauri-plugin-updater` & reproducible Android release APK/AAB.
-5. **Follow-up (#77b, Tier A):** OS-memory-limited subprocess sandbox for PDF extraction (Job Object / `setrlimit`) to bound hostile `lopdf` integer-array AST expansion (`ARCHITECTURE.md` §6.6a).
-3. **Hardware Track — ESP32-S3 Voice Satellite (Waveshare ESP32-S3-Audio-Board ordered; ESPHome Native API):**
+3. **#88 (`v0.8` Release Polish, Tier C):** Refresh `README.md`, capture fresh zero-PII high-DPI desktop & mobile screenshots (showing `#82` warm obsidian/paper UI, Usage, Memory Lifecycle/Conflicts, Health Connect + Finance), and update docs/release notes at the `v0.8` milestone.
+4. **Follow-up (#77b, Tier A):** OS-memory-limited subprocess sandbox for PDF extraction (Job Object / `setrlimit`) to bound hostile `lopdf` integer-array AST expansion (`ARCHITECTURE.md` §6.6a).
+5. **Hardware Track — ESP32-S3 Voice Satellite (Waveshare ESP32-S3-Audio-Board ordered; ESPHome Native API):**
    - **PR 1 (Tier A):** `crates/core-satellites` pure-Rust ESPHome Native API client (`Noise_NNpsk0_25519_ChaChaPoly_SHA256` outbound LAN TCP `:6053`, `lan_guard::is_lan_unicast_ip`, Vault-sealed PSK, mDNS IP heal).
    - **PR 2 (Tier A/B):** Live satellite voice turn (`microWakeWord` v2 + SpeexDSP AEC → 16 kHz PCM → Parakeet STT → `< 30 ms` room-hint reflex / local Qwen → streaming Kokoro TTS 24k→16k + barge-in cancellation).
    - **PR 3 (Tier B):** `Settings → Devices` satellite discovery, room assignment & `[Chime / Test]` UI (Phase 2 ready for ESPHome `lvgl` display + `esp32_camera` local vision).

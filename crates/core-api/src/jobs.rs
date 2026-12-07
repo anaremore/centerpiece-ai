@@ -769,7 +769,9 @@ mod tests {
             let store = store();
             let (push, pushed) = dispatcher(&store, policy).await;
             let job = briefing_job(custom_prompt());
-            let now = Utc::now();
+            let now = DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
+                .expect("fixed noon timestamp")
+                .with_timezone(&Utc);
 
             let first = announce_briefing(&*store, Some(&push), &job, now)
                 .await
