@@ -451,7 +451,7 @@ export function QuickChat() {
     let reflexReply = false;
     const say = (list: Iterable<string>) => {
       for (const sentence of list) {
-        if (!signal.aborted) speakSentence(sentence);
+        if (!signal.aborted && speakTurn.current) speakSentence(sentence);
       }
     };
     stopSpeech();
@@ -651,7 +651,10 @@ export function QuickChat() {
     const next = !speakReplies;
     setSpeakReplies(next);
     saveSpeakChoice(next);
-    if (!next) stopSpeech();
+    if (!next) {
+      speakTurn.current = false;
+      stopSpeech();
+    }
   }
 
   function toggleAutoSend() {

@@ -47,7 +47,11 @@ export function createSpeechQueue(deps: SpeechQueueDeps): SpeechQueue {
   const fail = (error: unknown) => {
     if (failed) return;
     failed = true;
+    generation += 1;
+    fetching?.abort();
+    fetching = undefined;
     waiting.length = 0;
+    for (const url of ready.splice(0)) deps.revokeUrl(url);
     deps.onError?.(error);
   };
 
@@ -75,12 +79,12 @@ export function createSpeechQueue(deps: SpeechQueueDeps): SpeechQueue {
     audio.onerror = () => {
       if (playing?.audio !== audio) return;
       fail(new Error("A spoken sentence could not be played."));
-      next();
+      stopClip();
     };
     audio.play().catch((error: unknown) => {
       if (playing?.audio !== audio) return;
       fail(error);
-      next();
+      stopClip();
     });
   };
 

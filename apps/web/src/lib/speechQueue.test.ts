@@ -200,10 +200,31 @@ describe("speech queue (Issue #56)", () => {
     broken.queue.push("Second sentence here.");
     broken.requests[0]!.resolve(wav());
     await settle();
+    assert.equal(broken.requests.length, 2);
     broken.clips[0]!.fail();
     await settle();
-    assert.deepEqual(broken.revoked, [broken.created[0]]);
+    assert.equal(broken.requests[1]!.signal.aborted, true);
+    broken.requests[1]!.resolve(wav());
+    await settle();
+    assert.deepEqual(broken.revoked, broken.created);
+    assert.equal(broken.clips.length, 1);
     assert.equal(broken.errors.length, 1);
+    assert.ok(broken.queue.isIdle());
+
+    // Buffered ready URL is also drained and revoked when the active clip fails.
+    const buffered = fakes();
+    buffered.queue.push("First sentence here.");
+    buffered.queue.push("Second sentence here.");
+    buffered.requests[0]!.resolve(wav());
+    await settle();
+    buffered.requests[1]!.resolve(wav());
+    await settle();
+    buffered.clips[0]!.fail();
+    await settle();
+    assert.deepEqual(buffered.revoked.slice().sort(), buffered.created.slice().sort());
+    assert.equal(buffered.clips.length, 1);
+    assert.equal(buffered.errors.length, 1);
+    assert.ok(buffered.queue.isIdle());
   });
 
   it("bounds the queue", () => {
@@ -237,7 +258,8 @@ describe("sentence-pipelined speech wiring in QuickChat.tsx (Issue #56)", () => 
     assert.match(quick, /function stopSpeech\(\) \{\s*void desktop\.stopSpeaking\(\);\s*speechQueue\.current\?\.cancel\(\);/u);
     assert.match(quick, /function leave\([^)]*\)[^{]*\{\s*stopSpeech\(\);/u);
     assert.match(quick, /async function run\([\s\S]*?stopSpeech\(\);[\s\S]*?for await/u);
-    assert.match(quick, /if \(!next\) stopSpeech\(\);/u);
+    assert.match(quick, /if \(!next\) \{\s*speakTurn\.current = false;\s*stopSpeech\(\);\s*\}/u);
+    assert.match(quick, /if \(!signal\.aborted && speakTurn\.current\) speakSentence\(sentence\);/u);
     assert.match(quick, /useEffect\(\(\) => \(\) => speechQueue\.current\?\.cancel\(\), \[\]\);/u);
   });
 
