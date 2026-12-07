@@ -7,14 +7,18 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(All 5 issues of **`v0.8` Wave B** — `#77`, `#78`, `#79`, `#80`, `#81` — are shipped, reviewed, and merged to `main`! Zero open worktrees. Ready for **Wave C** or a fresh Desktop + Pixel 8 build.)*
+- **#82 (`#4c`, Tier B — Claude 1 Opus 5.5 High):** Flagship Visual Craft & Ergonomics (warm obsidian/paper tokens `#111110`/`#f6f5f1`, silence-by-default badge diet, `@starting-style` dialogs, `content-visibility: auto`, grouped `Ctrl+K`, `<PopoverSelect>`, Things-3 squircle checkboxes, calm `Pulse` disclosures; core gzip `< 97.5 KiB / 120 KiB`).
+- **#83 (`SurfaceSpec` Wave 1, Tier A — Claude 2 Opus 5.5 High):** Typed `SurfaceSpec` (`surface.v1`) & closed JSON `QuerySpec` (`query.v1`) AST, encrypted `custom_views` + `custom_view_revisions` (`MIGRATION_V16`, row-bound `VaultCipher` AAD, `forget_since` wipe), and `#![forbid(unsafe_code)]` Rust query/join evaluator with exact `(DomainTag, TrustTaint)` lattice join (merges alone with 2 cross-provider reviews).
 
 ---
 
-## Up Next (Ordered Execution Plan — `v0.8` Wave B → C)
+## Up Next (Ordered Execution Plan — `v0.8` Wave C)
 
-1. **Follow-up (#77b, Tier A):** OS-memory-limited subprocess sandbox for PDF extraction (Job Object / `setrlimit`) to bound hostile `lopdf` integer-array AST expansion (`ARCHITECTURE.md` §6.6a).
-2. **Wave C:** Flagship Visual Craft (`#4c-1`/`#4c-2`, warm obsidian/paper), Declarative Custom Views (`SurfaceSpec` `v0.5`, pinned in `Pulse` + 4-tab mobile nav), Native LAN-Direct + `relayd` Fallback, Bundled Desktop Installer + SQLCipher Release + Signed Auto-Updates.
+1. **#84 (`SurfaceSpec` Wave 2, Tier A, depends on #83):** `/api/v1/views*` in `user_routes()`, `views__render_surface` built-in MCP tool, schema-only synthesis (`0` private rows exposed), `ResponseCard::Surface` taint fold + `pinned_local` enforcement.
+2. **#85 (`SurfaceSpec` Wave 3, Tier B, depends on #82, #84):** Lazy pure-SVG `SurfaceRenderer.tsx` (`< 6 KiB` lazy chunk, `StatGrid`/`TimeSeries`/`Bar`/`Donut`/`Scatter`/`DataTable`), `[Pin to Views]` on inline chat cards, pinned at top of `Pulse` (keeping 4-tab mobile nav).
+3. **#86 (Tier A → B):** Native LAN-Direct (`NsdManager`/`NWBrowser` + WSS inside `core-e2ee` with 200ms head-start & `relayd` fallback for `<5 ms` Pixel 8 home Wi-Fi).
+4. **#87 (Tier B → A):** Bundled Desktop Installer (`externalBin` `centerpieced` + Windows Job Objects), `--features sqlcipher` release CI, signed `tauri-plugin-updater` & reproducible Android release APK/AAB.
+5. **Follow-up (#77b, Tier A):** OS-memory-limited subprocess sandbox for PDF extraction (Job Object / `setrlimit`) to bound hostile `lopdf` integer-array AST expansion (`ARCHITECTURE.md` §6.6a).
 3. **Hardware Track — ESP32-S3 Voice Satellite (Waveshare ESP32-S3-Audio-Board ordered; ESPHome Native API):**
    - **PR 1 (Tier A):** `crates/core-satellites` pure-Rust ESPHome Native API client (`Noise_NNpsk0_25519_ChaChaPoly_SHA256` outbound LAN TCP `:6053`, `lan_guard::is_lan_unicast_ip`, Vault-sealed PSK, mDNS IP heal).
    - **PR 2 (Tier A/B):** Live satellite voice turn (`microWakeWord` v2 + SpeexDSP AEC → 16 kHz PCM → Parakeet STT → `< 30 ms` room-hint reflex / local Qwen → streaming Kokoro TTS 24k→16k + barge-in cancellation).
