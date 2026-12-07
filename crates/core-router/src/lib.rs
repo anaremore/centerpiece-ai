@@ -15,6 +15,7 @@ pub mod cooldown;
 pub mod effort;
 pub mod embed;
 pub mod error;
+pub mod ledger;
 pub mod local_models;
 pub mod prompt;
 pub mod promise;
@@ -31,8 +32,11 @@ pub use breadcrumb::{
     ACTION_BREADCRUMB_PREFIX, MAX_ACTION_BREADCRUMBS, MAX_ACTION_BREADCRUMB_CHARS,
     MAX_BREADCRUMB_VALUE_CHARS,
 };
-pub use budget::{spent_this_month, AuditBudgetGate, PaidBudgetGate, SPENDING_OUTCOMES};
-pub use cloud::{CloudBackendInfo, CloudDispatcher, HttpCloudDispatcher};
+pub use budget::{
+    month_resets_at, month_start, spent_this_month, spent_with_ledger, AuditBudgetGate,
+    PaidBudgetGate, SPENDING_OUTCOMES,
+};
+pub use cloud::{CloudBackendInfo, CloudDispatcher, CloudProbe, HttpCloudDispatcher};
 pub use config::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     BackendCapabilities, CloudProviderConfig, CloudProviderKind, LocalBackendKind, LocalPriority,
@@ -53,6 +57,10 @@ pub use embed::{
     MAX_EMBED_INPUT_CHARS, MEMORY_EMBED_TIMEOUT, PREFERRED_EMBEDDING_MODELS, QUERY_EMBED_TIMEOUT,
 };
 pub use error::{CliFailureKind, RouterError, RouterResult};
+pub use ledger::{
+    cloud_lane, parse_rate_limit_headers, usage_surface, RateLimitBook, RateLimitSnapshot,
+    UsageLedger,
+};
 pub use local_models::{
     is_local_model_installed, list_local_models, local_models_client, parse_effort_support,
     parse_model_loaded, pick_installed_local_model, probe_effort_support, probe_local_model_loaded,
@@ -75,7 +83,7 @@ pub use prompt::{
 pub use promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXECUTED_ACTION_NOTE};
 pub use providers::{
     dispatch_cloud, dispatch_cloud_anthropic, dispatch_cloud_openai, dispatch_local,
-    dispatch_local_with_images, BackendSwitch,
+    dispatch_local_with_images, BackendSwitch, CommitCell, CommittedProfile,
     LocalDispatch,
     ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics, MAX_SSE_LINE_BYTES,
 };

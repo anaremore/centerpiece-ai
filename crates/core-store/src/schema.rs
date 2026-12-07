@@ -405,6 +405,47 @@ UPDATE memories SET embedding = NULL WHERE embedding IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_memories_embedding_model ON memories(embedding_model);
 "#;
 
+/// Version 12 (Issue #63a, ADR-040): the zero-PII usage ledger.
+///
+/// One row per model call or reflex turn: lane, provider kind, configured profile label, model,
+/// surface, privacy class, token counts, cost and duration. Deliberately no `thread_id`,
+/// `message_id` or `domains_json`, so the ledger says how much was used and never what about.
+///
+/// Append-only: triggers refuse every `UPDATE` and `DELETE`, so neither `forget_since` nor
+/// anything else can lower what this month has cost (`monthly_cloud_budget_usd`). The version's
+/// `applied_at` is when the ledger started: the budget reads the audit trail only before it.
+const MIGRATION_V12: &str = r#"
+CREATE TABLE IF NOT EXISTS usage_events (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    lane TEXT NOT NULL CHECK (lane IN ('reflex', 'local', 'cloud_cli', 'cloud_api')),
+    provider_kind TEXT NOT NULL,
+    profile_label TEXT NOT NULL,
+    model TEXT NOT NULL,
+    surface TEXT NOT NULL CHECK (surface IN ('full', 'quick', 'background')),
+    privacy_class TEXT NOT NULL
+        CHECK (privacy_class IN ('reflex_local', 'pinned_local', 'clean_local', 'cloud_cleared')),
+    prompt_tokens INTEGER NOT NULL CHECK (prompt_tokens >= 0),
+    cached_tokens INTEGER NOT NULL CHECK (cached_tokens >= 0),
+    completion_tokens INTEGER NOT NULL CHECK (completion_tokens >= 0),
+    tokens_estimated INTEGER NOT NULL CHECK (tokens_estimated IN (0, 1)),
+    cost_micro_usd INTEGER NOT NULL CHECK (cost_micro_usd >= 0),
+    omitted_turns INTEGER NOT NULL CHECK (omitted_turns >= 0),
+    redaction_count INTEGER NOT NULL CHECK (redaction_count >= 0),
+    failover_hops INTEGER NOT NULL CHECK (failover_hops >= 0),
+    duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_events_created ON usage_events(created_at);
+CREATE TRIGGER IF NOT EXISTS usage_events_no_update BEFORE UPDATE ON usage_events
+BEGIN
+    SELECT RAISE(ABORT, 'usage_events is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS usage_events_no_delete BEFORE DELETE ON usage_events
+BEGIN
+    SELECT RAISE(ABORT, 'usage_events is append-only');
+END;
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -525,6 +566,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![11_i64, &now],
+        )?;
+    }
+    let has_v12: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 12)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v12 {
+        tx.execute_batch(MIGRATION_V12)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![12_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -875,5 +928,63 @@ mod tests {
             .query_row("SELECT count(*) FROM schema_migrations WHERE version = 11", [], |r| r.get(0))
             .expect("v11");
         assert_eq!(v11, 1);
+    }
+
+    /// Issue #63a: a version-11 database gains the append-only `usage_events` ledger once, with
+    /// its start time recorded; the ledger refuses `UPDATE` and `DELETE`.
+    #[test]
+    fn version_11_database_gains_an_append_only_usage_ledger() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''), (11, '');",
+        )
+        .expect("v11");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let started: String = conn
+            .query_row("SELECT applied_at FROM schema_migrations WHERE version = 12", [], |r| r.get(0))
+            .expect("v12");
+        assert!(!started.is_empty());
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('usage_events') ORDER BY cid")
+            .expect("columns")
+            .query_map([], |r| r.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("names");
+        assert!(!columns.iter().any(|c| c.contains("thread") || c.contains("message") || c.contains("domain")), "{columns:?}");
+        assert_eq!(columns.len(), 17);
+
+        conn.execute_batch(
+            "INSERT INTO usage_events VALUES ('u1', '2026-12-01T00:00:00Z', 'cloud_api', 'anthropic', 'paid-api', 'm', 'full', 'cloud_cleared', 1, 0, 1, 0, 5000000, 0, 0, 1, 10);",
+        )
+        .expect("insert");
+        assert!(conn.execute("UPDATE usage_events SET cost_micro_usd = 0", []).is_err());
+        assert!(conn.execute("DELETE FROM usage_events", []).is_err());
+        assert!(conn
+            .execute_batch("INSERT INTO usage_events VALUES ('u2', 'x', 'cloud', 'a', 'b', 'm', 'full', 'cloud_cleared', 1, 0, 1, 0, 0, 0, 0, 0, 0);")
+            .is_err(), "unknown lane");
+        let cost: i64 = conn
+            .query_row("SELECT sum(cost_micro_usd) FROM usage_events", [], |r| r.get(0))
+            .expect("sum");
+        assert_eq!(cost, 5_000_000);
     }
 }

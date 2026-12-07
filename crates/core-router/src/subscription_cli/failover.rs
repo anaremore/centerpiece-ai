@@ -24,14 +24,16 @@ use futures_util::stream::{self, StreamExt};
 
 use super::{is_reserved_label, SubscriptionCliCloudDispatcher};
 use crate::budget::PaidBudgetGate;
-use crate::cloud::{CloudBackendInfo, CloudDispatcher};
+use crate::cloud::{CloudBackendInfo, CloudDispatcher, CloudProbe};
 use crate::cooldown::{
     cooldown_until, latest_allowed_until, CloudProfileHealth, CooldownHint, CooldownKind,
     CooldownRecord, CooldownStore, ProfileState,
 };
 use crate::error::{RouterError, RouterResult};
 use crate::prompt::PreparedRequest;
-use crate::providers::{BackendSwitch, ProviderStream, StreamChunk};
+use crate::providers::{
+    BackendSwitch, CommitCell, CommittedProfile, ProviderStream, StreamChunk,
+};
 use crate::router::{estimate_cost_usd, Clock, SystemClock};
 
 /// Most CLI profiles one failover dispatcher takes.
@@ -111,6 +113,15 @@ impl Profile {
 
     fn answered(&self) {
         self.state().strikes = 0;
+    }
+
+    fn committed(&self) -> CommittedProfile {
+        let info = self.dispatcher.info();
+        CommittedProfile {
+            label: self.label.clone(),
+            provider_kind: info.provider_kind,
+            model: info.model,
+        }
     }
 
     fn record(&self, now: DateTime<Utc>) -> Option<CooldownRecord> {
@@ -471,6 +482,26 @@ impl FailoverCloudDispatcher {
         }
     }
 
+    /// Issue #63a: `--version` of every subscription CLI profile, in order, at the same time. No
+    /// prompt, no model call, no tokens; the paid fallback is never probed. A failure is only
+    /// `available: false`, never its message.
+    pub async fn probe_profiles(&self) -> Vec<CloudProbe> {
+        let probes = self.cli.iter().map(|profile| async move {
+            let outcome = profile.dispatcher.probe().await;
+            let (available, version) = match outcome {
+                Some(Ok(version)) => (true, (!version.is_empty()).then_some(version)),
+                Some(Err(_)) | None => (false, None),
+            };
+            CloudProbe {
+                label: profile.label.clone(),
+                provider: profile.dispatcher.info().provider_kind,
+                available,
+                version,
+            }
+        });
+        futures_util::future::join_all(probes).await
+    }
+
     fn chain(&self) -> Chain {
         let paid = self
             .paid
@@ -578,6 +609,7 @@ impl CloudDispatcher for FailoverCloudDispatcher {
         if announced != Some(index) || cost.is_some() {
             pending.push_back(chain.profiles[index].switch(cost));
         }
+        let committed = CommitCell::default();
         let attempt = Attempt {
             chain,
             index,
@@ -586,11 +618,15 @@ impl CloudDispatcher for FailoverCloudDispatcher {
             held: Vec::new(),
             pending,
             done: false,
+            committed: Arc::clone(&committed),
         };
+        let initial_paid_micros = cost.map(|usd| (usd.max(0.0) * 1_000_000.0).ceil() as u64);
         Ok(ProviderStream::new(
             Box::pin(stream::unfold(attempt, Attempt::next)),
             None,
-        ))
+        )
+        .with_commit_cell(committed)
+        .with_initial_paid_cost(initial_paid_micros))
     }
 }
 
@@ -606,6 +642,8 @@ struct Attempt {
     /// Chunks to hand out before reading on.
     pending: VecDeque<StreamChunk>,
     done: bool,
+    /// Issue #63a: the profile whose answer is kept, set once at [`Self::commit`].
+    committed: CommitCell,
 }
 
 impl Attempt {
@@ -664,7 +702,9 @@ impl Attempt {
     /// From here on, this profile's answer is the turn's answer.
     fn commit(&mut self) {
         if self.request.take().is_some() {
-            self.chain.profiles[self.index].answered();
+            let profile = &self.chain.profiles[self.index];
+            profile.answered();
+            let _ = self.committed.set(profile.committed());
         }
         self.pending.extend(self.held.drain(..));
     }
@@ -708,6 +748,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Script {
         Reply(&'static str),
+        ReplyWithUsage(&'static str, u64, u64, u64),
         LimitedBeforeText,
         LimitedAfterText,
         LimitedAtStart,
@@ -825,6 +866,16 @@ mod tests {
                 Script::Reply(text) => vec![
                     Ok(StreamChunk::TextDelta(text.to_owned())),
                     Ok(usage(2)),
+                    Ok(StreamChunk::Done),
+                ],
+                Script::ReplyWithUsage(text, prompt, cached, completion) => vec![
+                    Ok(StreamChunk::TextDelta(text.to_owned())),
+                    Ok(StreamChunk::Usage(UsageMetrics {
+                        prompt_tokens: Some(prompt),
+                        completion_tokens: Some(completion),
+                        cache_n: Some(cached),
+                        ..UsageMetrics::default()
+                    })),
                     Ok(StreamChunk::Done),
                 ],
                 Script::LimitedBeforeText => vec![Ok(usage(1)), Err(limited())],
@@ -1490,7 +1541,7 @@ mod tests {
     }
 
     async fn spent(store: &core_store::SqliteStore) -> f64 {
-        crate::budget::spent_this_month(store, Utc::now())
+        crate::budget::spent_this_month(store, None, Utc::now())
             .await
             .expect("spent")
     }
@@ -1545,5 +1596,119 @@ mod tests {
         assert!(store.list_messages(thread_id, None).await.expect("messages").is_empty());
         assert!((spent(&store).await - 0.6).abs() < BUDGET_TOLERANCE, "no phantom spend");
         assert_eq!(work.calls(), 0);
+    }
+
+    /// Issue #63a: the ledger's rows since yesterday, per profile label.
+    async fn ledger_rows(store: &core_store::SqliteStore) -> Vec<core_store::ProfileTotals> {
+        use core_store::UsageStore as _;
+        store
+            .query_usage_summary(Utc::now() - chrono::Duration::days(1), 3600)
+            .await
+            .expect("summary")
+            .by_profile
+    }
+
+    /// Issue #63a: the profile that answers is named on the decision and in the ledger even when
+    /// it is the first one and nothing failed over (no `BackendSwitched` at all). Fails without
+    /// the commit cell: the label stays `None` and the ledger row says `claude_cli`.
+    #[tokio::test]
+    async fn the_answering_profile_is_committed_even_without_a_failover() {
+        let clock = ManualClock::new();
+        let work = Mock::new(Script::Reply("work answer"), "cli-model");
+        let home = Mock::new(Script::Reply("home answer"), "home-model");
+        let failover = Arc::new(failover_with(&[&work, &home], &clock));
+        let (store, router) = paid_router(&failover, 0.0).await;
+        router.set_usage_store(Arc::clone(&store) as _);
+
+        let (_, turn) = paid_turn(&store, &router).await;
+        let turn = turn.expect("answered");
+        assert_eq!(turn.content, "work answer");
+        assert_eq!(turn.decision.profile_label.as_deref(), Some("p0"));
+        let rows = ledger_rows(&store).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].profile_label, "p0");
+        assert_eq!(rows[0].provider_kind, "claude_cli");
+        assert_eq!(rows[0].lane, core_store::UsageLane::CloudCli);
+        assert_eq!(rows[0].totals.failover_hops, 0);
+        assert_eq!(
+            rows[0].totals.estimated_turns, 1,
+            "this mock emits no completion_tokens, so the router falls back to an estimate"
+        );
+        assert_eq!(rows[0].totals.cost_micro_usd, 0, "flat rate");
+
+        // After a failover the next profile is named, with the hop counted.
+        failover.force_cooldown("p0", clock.now() + chrono::Duration::hours(1));
+        let (_, turn) = paid_turn(&store, &router).await;
+        let turn = turn.expect("answered");
+        assert_eq!(turn.content, "home answer");
+        assert_eq!(turn.decision.profile_label.as_deref(), Some("p1"));
+        let rows = ledger_rows(&store).await;
+        let home_row = rows.iter().find(|r| r.profile_label == "p1").expect("p1 row");
+        assert_eq!(home_row.totals.turns, 1);
+    }
+
+    /// Issue #63a: with the ledger, a paid fallback turn is counted once (its ledger row, at the
+    /// switch's estimated cost) and refused over budget exactly as with the audit trail; nothing
+    /// stays pending once it settled.
+    #[tokio::test]
+    async fn the_ledger_counts_a_paid_turn_once_and_the_budget_holds() {
+        let clock = ManualClock::new();
+        let work = Mock::new(Script::Reply("cli answer"), "cli-model");
+        let failover = Arc::new(failover_with(&[&work], &clock));
+        failover.force_cooldown("p0", clock.now() + chrono::Duration::hours(1));
+        let (store, router) = paid_router(&failover, 1.0).await;
+        router.set_usage_store(Arc::clone(&store) as _);
+        // The gate reads the router's ledger, as `install_cloud_dispatcher` wires it.
+        let gate = crate::budget::AuditBudgetGate::new(
+            Arc::clone(&store) as _,
+            router.shared_policy(),
+            Arc::new(SystemClock),
+        )
+        .with_usage_ledger(router.usage_ledger());
+        failover
+            .set_paid_api_fallback(
+                Mock::paid_priced(Script::Reply("paid answer"), 600.0) as _,
+                Arc::new(gate),
+            )
+            .expect("paid");
+
+        let (_, turn) = paid_turn(&store, &router).await;
+        assert_eq!(turn.expect("within budget").content, "paid answer");
+        let rows = ledger_rows(&store).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].profile_label, PAID_FALLBACK_LABEL);
+        assert_eq!(rows[0].lane, core_store::UsageLane::CloudApi);
+        assert_eq!(rows[0].totals.cost_micro_usd, 600_000);
+        assert_eq!(router.usage_ledger().pending_micro_usd(), 0);
+        let spent = router.spent_this_month().await.expect("spent");
+        assert!((spent - 0.6).abs() < BUDGET_TOLERANCE, "{spent}");
+
+        let (_, turn) = paid_turn(&store, &router).await;
+        assert!(turn.expect_err("over budget").is_cloud_exhausted());
+        assert_eq!(ledger_rows(&store).await[0].totals.turns, 1, "no row for a refused turn");
+    }
+
+    /// Review SF-2 / SF-6: when a subscription CLI emits exact `UsageMetrics` (prompt, cached,
+    /// completion tokens), `usage_events` records those exact numbers with `tokens_estimated = 0`.
+    #[tokio::test]
+    async fn real_cli_usage_metrics_are_recorded_as_exact_in_the_ledger() {
+        let clock = ManualClock::new();
+        let exact = Mock::new(
+            Script::ReplyWithUsage("cli reply", 420, 300, 35),
+            "claude-sonnet",
+        );
+        let failover = Arc::new(failover_with(&[&exact], &clock));
+        let (store, router) = paid_router(&failover, 0.0).await;
+        router.set_usage_store(Arc::clone(&store) as _);
+
+        let (_, turn) = paid_turn(&store, &router).await;
+        assert_eq!(turn.expect("answered").content, "cli reply");
+        let rows = ledger_rows(&store).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].lane, core_store::UsageLane::CloudCli);
+        assert_eq!(rows[0].totals.prompt_tokens, 420);
+        assert_eq!(rows[0].totals.cached_tokens, 300);
+        assert_eq!(rows[0].totals.completion_tokens, 35);
+        assert_eq!(rows[0].totals.estimated_turns, 0);
     }
 }

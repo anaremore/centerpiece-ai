@@ -5,7 +5,10 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Offset, TimeZone, Utc};
-use core_store::{AuditStore, GoalFilter, ProfileStore, ThreadStore};
+use core_store::{
+    AuditStore, GoalFilter, PrivacyClass, ProfileStore, ThreadStore, UsageEvent, UsageLane,
+    UsageStore, UsageSurface,
+};
 use core_types::{
     back_reference, AuditEvent, BackReference, ChatMessage, ChatRole, CloudConsentGrant,
     CloudGateError, DomainPolicy, DomainTag,
@@ -20,13 +23,14 @@ use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
 use crate::attachments::TurnAttachments;
-use crate::budget::AuditBudgetGate;
-use crate::cloud::{CloudBackendInfo, CloudDispatcher, HttpCloudDispatcher};
+use crate::budget::{spent_with_ledger, AuditBudgetGate};
+use crate::cloud::{CloudBackendInfo, CloudDispatcher, CloudProbe, HttpCloudDispatcher};
 use crate::config::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
-    CloudProviderConfig, LocalPriority, LocalProviderConfig, ResponseFormat, RouteTarget,
-    RouterConfig, ToolDefinition,
+    CloudProviderConfig, LocalBackendKind, LocalPriority, LocalProviderConfig, ResponseFormat,
+    RouteTarget, RouterConfig, ToolDefinition,
 };
+use crate::ledger::{cloud_lane, usage_surface, RateLimitSnapshot, UsageLedger};
 use crate::cooldown::{CloudProfileHealth, CooldownStore, ProfileState};
 use crate::effort::{resolve_effort, EffortSignals, ResolvedEffort};
 use crate::error::{RouterError, RouterResult};
@@ -116,6 +120,11 @@ pub struct RoutingDecision {
     /// `false` when only that context locked the turn. Read like
     /// [`Self::ambient_only_domains`], never by a guard.
     pub locked_local_before_ambient: bool,
+    /// Issue #63a: the configured label of the cloud profile answering this turn, once known: the
+    /// provider kind of a single API backend at once, a failover profile's label when it commits
+    /// (also when the first profile answers with no failover at all) or a turn fails over to it.
+    /// `None` for a local turn. Never a path.
+    pub profile_label: Option<String>,
 }
 
 /// What a turn is doing before its first chunk arrives (Issue #28). Metadata only: never a prompt.
@@ -472,6 +481,54 @@ pub struct RoutedStream {
     ended: bool,
     /// Issue #50: stored at the end of the reply (`RouteRequest::action_breadcrumbs`).
     action_breadcrumbs: Vec<String>,
+    /// Issue #63a: where this turn's `usage_events` row goes when it settles.
+    usage_ledger: Arc<UsageLedger>,
+    meta: UsageMeta,
+    /// The row was written (or handed to a task that writes it).
+    usage_settled: bool,
+    /// Paid spend of this turn held in [`UsageLedger::pending_micro_usd`] until it settles.
+    reserved_micro_usd: u64,
+    /// Every paid dispatch of this turn (`BackendSwitch::est_cost_micro_usd`).
+    switch_cost_micro_usd: u64,
+}
+
+/// Issue #63a: what a turn's `usage_events` row needs beyond the stream itself, fixed when the
+/// route is decided. Metadata only.
+#[derive(Debug, Clone)]
+struct UsageMeta {
+    surface: UsageSurface,
+    /// The cloud backend's kind at route time (`info()`), or the local backend's.
+    provider_kind: &'static str,
+    /// The local backend's kind, for a turn that ends on the local model.
+    local_kind: &'static str,
+    /// USD per million input and output tokens of a single cloud API backend (zero otherwise).
+    rates: (f64, f64),
+    est_input_tokens: u64,
+    redaction_count: u32,
+    started: std::time::Instant,
+}
+
+impl UsageMeta {
+    fn new(req: &RouteRequest, local: &LocalProviderConfig, est_input_tokens: usize) -> Self {
+        let local_kind = local_backend_kind(local.backend);
+        Self {
+            surface: usage_surface(req.surface, req.priority),
+            provider_kind: local_kind,
+            local_kind,
+            rates: (0.0, 0.0),
+            est_input_tokens: est_input_tokens as u64,
+            redaction_count: 0,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+/// The `provider_kind` a local turn is recorded under.
+const fn local_backend_kind(kind: LocalBackendKind) -> &'static str {
+    match kind {
+        LocalBackendKind::LlamaServer => "llama_server",
+        LocalBackendKind::Ollama => "ollama",
+    }
 }
 
 /// Longest text the [`ActionGuard`] holds back when it does not look like a promise: beyond it,
@@ -529,6 +586,7 @@ impl LocalRetry {
 const LOCAL_SWITCH_KIND: &str = "local";
 
 impl RoutedStream {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         decision: RoutingDecision,
         stream: ProviderStream,
@@ -536,7 +594,12 @@ impl RoutedStream {
         now: DateTime<Utc>,
         local_fallback: Option<LocalFallback>,
         cards: Vec<HydratedCard>,
+        meta: UsageMeta,
     ) -> Self {
+        let initial_paid = stream.initial_paid_cost_micro_usd().unwrap_or(0);
+        if initial_paid > 0 {
+            router.usage.reserve(initial_paid);
+        }
         Self {
             decision,
             stream,
@@ -555,6 +618,11 @@ impl RoutedStream {
             ready: VecDeque::new(),
             ended: false,
             action_breadcrumbs: Vec::new(),
+            usage_ledger: Arc::clone(&router.usage),
+            meta,
+            usage_settled: false,
+            reserved_micro_usd: initial_paid,
+            switch_cost_micro_usd: initial_paid,
         }
     }
 
@@ -712,9 +780,22 @@ impl RoutedStream {
             created_at: self.now,
         };
         self.audit.append_audit_event(&event).await?;
+        // Issue #63a: a paid dispatch counts against the budget until its ledger row is written.
+        // If `RoutedStream::new` already reserved `initial_paid_cost_micro_usd`, avoid double-counting it.
+        if let Some(micros) = switch.est_cost_micro_usd {
+            let delta = micros.saturating_sub(self.switch_cost_micro_usd);
+            if delta > 0 {
+                self.usage_ledger.reserve(delta);
+                self.reserved_micro_usd = self.reserved_micro_usd.saturating_add(delta);
+                self.switch_cost_micro_usd = self.switch_cost_micro_usd.saturating_add(delta);
+            }
+        }
         self.decision.model.clone_from(&switch.model);
         if local {
             self.decision.backend = SelectedBackend::Local;
+            self.decision.profile_label = None;
+        } else {
+            self.decision.profile_label = Some(switch.profile.clone());
         }
         self.switches.push(switch);
         Ok(())
@@ -728,6 +809,9 @@ impl RoutedStream {
         self.stream = stream;
         self.usage = UsageMetrics::default();
         self.accumulated_tool_calls.clear();
+        let reserved = std::mem::take(&mut self.reserved_micro_usd);
+        self.usage_ledger.release(reserved);
+        self.switch_cost_micro_usd = 0;
         self.record_switch(BackendSwitch {
             provider_kind: LOCAL_SWITCH_KIND,
             model,
@@ -750,7 +834,9 @@ impl RoutedStream {
     /// A backend switch is audited here and never handed to the caller; if it cannot be
     /// audited the turn fails rather than continuing unrecorded.
     pub async fn next_chunk(&mut self) -> Option<RouterResult<StreamChunk>> {
-        let item = self.next_item().await?;
+        let item = self.next_item().await;
+        self.note_committed_profile();
+        let item = item?;
         if matches!(
             item,
             Ok(StreamChunk::TextDelta(_)
@@ -783,6 +869,149 @@ impl RoutedStream {
             }
         }
         Some(item)
+    }
+
+    /// Issue #63a: once a failover stream committed to a profile, the decision names its label,
+    /// whether or not it failed over first.
+    fn note_committed_profile(&mut self) {
+        if self.decision.backend != SelectedBackend::Cloud {
+            return;
+        }
+        if let Some(committed) = self.stream.committed_profile() {
+            if self.decision.profile_label.as_deref() != Some(committed.label.as_str()) {
+                self.decision.profile_label = Some(committed.label.clone());
+            }
+        }
+    }
+
+    /// Issue #63a: the configured label of the cloud profile answering this turn, once known.
+    #[must_use]
+    pub fn profile_label(&self) -> Option<&str> {
+        self.decision.profile_label.as_deref()
+    }
+
+    /// Issue #63a: this turn's `usage_events` row as it stands. Metadata only.
+    fn usage_event(&self) -> UsageEvent {
+        let local = self.decision.backend == SelectedBackend::Local;
+        let (lane, provider_kind, profile_label, model): (UsageLane, &str, String, String) =
+            if local {
+                (
+                    UsageLane::Local,
+                    self.meta.local_kind,
+                    LOCAL_SWITCH_KIND.to_owned(),
+                    self.decision.model.clone(),
+                )
+            } else if let Some(committed) = self.stream.committed_profile() {
+                (
+                    cloud_lane(committed.provider_kind),
+                    committed.provider_kind,
+                    committed.label.clone(),
+                    committed.model.clone(),
+                )
+            } else if let Some(switch) = self.switches.last() {
+                (
+                    cloud_lane(switch.provider_kind),
+                    switch.provider_kind,
+                    switch.profile.clone(),
+                    switch.model.clone(),
+                )
+            } else {
+                (
+                    cloud_lane(self.meta.provider_kind),
+                    self.meta.provider_kind,
+                    self.decision
+                        .profile_label
+                        .clone()
+                        .unwrap_or_else(|| self.meta.provider_kind.to_owned()),
+                    self.decision.model.clone(),
+                )
+            };
+        let (prompt_tokens, prompt_estimated) = match self.usage.prompt_tokens {
+            Some(tokens) => (tokens, false),
+            None => (self.meta.est_input_tokens, true),
+        };
+        let (completion_tokens, completion_estimated) = match self.usage.completion_tokens {
+            Some(tokens) => (tokens, false),
+            None => {
+                let chars = self.accumulated_text.chars().count()
+                    + self
+                        .accumulated_tool_calls
+                        .iter()
+                        .filter_map(|call| call.arguments_delta.as_ref())
+                        .map(|args| args.chars().count())
+                        .sum::<usize>();
+                (est_tokens(chars) as u64, true)
+            }
+        };
+        // A single API backend is billed for what it reported (or what was estimated); a paid
+        // failover profile for what its switch said it would cost.
+        let (input_rate, output_rate) = self.meta.rates;
+        let direct = if local {
+            0.0
+        } else {
+            prompt_tokens as f64 * input_rate.max(0.0) + completion_tokens as f64 * output_rate.max(0.0)
+        };
+        let direct_micros = if direct.is_finite() { direct.ceil() as u64 } else { 0 };
+        let privacy_class = if !local {
+            PrivacyClass::CloudCleared
+        } else if self.decision.pinned_local {
+            PrivacyClass::PinnedLocal
+        } else {
+            PrivacyClass::CleanLocal
+        };
+        UsageEvent {
+            id: Uuid::new_v4(),
+            created_at: self.now,
+            lane,
+            provider_kind: provider_kind.to_owned(),
+            profile_label,
+            model,
+            surface: self.meta.surface,
+            privacy_class,
+            prompt_tokens,
+            cached_tokens: self.usage.cache_n.unwrap_or(0).min(prompt_tokens),
+            completion_tokens,
+            tokens_estimated: prompt_estimated || completion_estimated,
+            cost_micro_usd: self.switch_cost_micro_usd.saturating_add(direct_micros),
+            omitted_turns: u32::try_from(self.decision.omitted_turns).unwrap_or(u32::MAX),
+            redaction_count: self.meta.redaction_count,
+            failover_hops: u32::try_from(self.switches.len()).unwrap_or(u32::MAX),
+            duration_ms: u64::try_from(self.meta.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Issue #63a: writes this turn's single `usage_events` row now. Idempotent; a turn dropped
+    /// without it writes the row from `Drop` instead. A row that cannot be written is logged, never
+    /// a turn error. Only then is the turn's paid spend released from
+    /// [`UsageLedger::pending_micro_usd`], so the budget never misses it in between.
+    pub async fn settle_usage(&mut self) {
+        if self.usage_settled {
+            return;
+        }
+        self.usage_settled = true;
+        let reserved = std::mem::take(&mut self.reserved_micro_usd);
+        // RAII guard ensures `release(reserved)` runs even if this future is cancelled or panics
+        // mid-await (preventing a permanent `pending_micro_usd` leak), while disarming on a
+        // SQLite write error keeps the spend reserved fail-closed until restart.
+        struct ReleaseGuard<'a> {
+            ledger: &'a UsageLedger,
+            reserved: u64,
+        }
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                self.ledger.release(self.reserved);
+            }
+        }
+        let mut guard = ReleaseGuard {
+            ledger: &self.usage_ledger,
+            reserved,
+        };
+        if let Some(store) = self.usage_ledger.store() {
+            if let Err(err) = store.record_usage_event(&self.usage_event()).await {
+                tracing::warn!(error = %err, "cannot record a turn in the usage ledger");
+                guard.reserved = 0;
+            }
+        }
     }
 
     /// Returns the assistant text accumulated so far from `next_chunk()`.
@@ -858,14 +1087,50 @@ impl RoutedStream {
         }
 
         let assistant_message_id = self.persist_turn().await?;
+        self.settle_usage().await;
 
         Ok(CompletedTurn {
-            decision: self.decision,
-            content: self.accumulated_text,
-            tool_calls: self.accumulated_tool_calls,
-            usage: self.usage,
+            decision: self.decision.clone(),
+            content: std::mem::take(&mut self.accumulated_text),
+            tool_calls: std::mem::take(&mut self.accumulated_tool_calls),
+            usage: self.usage.clone(),
             assistant_message_id,
         })
+    }
+}
+
+/// Issue #63a: a turn that ends without [`RoutedStream::settle_usage`] (an error, a client that
+/// hung up, a tool round) still gets its one ledger row, written by a task. Without a runtime the
+/// row is lost (logged) and only the pending paid spend is released.
+impl Drop for RoutedStream {
+    fn drop(&mut self) {
+        if self.usage_settled {
+            return;
+        }
+        self.usage_settled = true;
+        let reserved = std::mem::take(&mut self.reserved_micro_usd);
+        let ledger = Arc::clone(&self.usage_ledger);
+        let Some(store) = ledger.store() else {
+            ledger.release(reserved);
+            return;
+        };
+        let event = self.usage_event();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    match store.record_usage_event(&event).await {
+                        Ok(()) => ledger.release(reserved),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "cannot record a turn in the usage ledger");
+                        }
+                    }
+                });
+            }
+            Err(_) => {
+                tracing::warn!("a turn ended outside the runtime; its usage row is lost");
+                ledger.release(reserved);
+            }
+        }
     }
 }
 
@@ -909,6 +1174,8 @@ pub struct ModelRouter {
     profile: std::sync::RwLock<Option<Arc<dyn ProfileStore>>>,
     /// Reasoning control of each local model, from Ollama's `/api/show` (Issue #12e).
     effort_caps: Arc<EffortCapabilities>,
+    /// Issue #63a: the usage ledger, pending paid spend and official rate limits.
+    usage: Arc<UsageLedger>,
 }
 
 impl ModelRouter {
@@ -959,8 +1226,12 @@ impl ModelRouter {
                 ))
             })?;
 
+        let usage = Arc::new(UsageLedger::default());
         let cloud = config.cloud.clone().map(|cfg| {
-            Arc::new(HttpCloudDispatcher::new(cloud_http.clone(), cfg)) as Arc<dyn CloudDispatcher>
+            Arc::new(
+                HttpCloudDispatcher::new(cloud_http.clone(), cfg)
+                    .with_rate_limits(Arc::clone(usage.rate_limits())),
+            ) as Arc<dyn CloudDispatcher>
         });
 
         let concurrency = config.local.max_concurrency.max(1);
@@ -985,7 +1256,60 @@ impl ModelRouter {
             topology: std::sync::RwLock::new(OsTopology::default()),
             profile: std::sync::RwLock::new(None),
             effort_caps: Arc::new(EffortCapabilities::default()),
+            usage,
         })
+    }
+
+    /// Issue #63a: records every settled turn in `store` (the append-only `usage_events`
+    /// ledger) from now on, and the paid fallback's budget reads it.
+    pub fn set_usage_store(&self, store: Arc<dyn UsageStore>) {
+        self.usage.set_store(store);
+    }
+
+    /// Issue #63a: the usage ledger shared with every turn and the paid fallback's budget gate.
+    #[must_use]
+    pub fn usage_ledger(&self) -> Arc<UsageLedger> {
+        Arc::clone(&self.usage)
+    }
+
+    /// Issue #63a: the last official rate-limit headers of each BYOK cloud API this router has
+    /// called. RAM only, numbers and times only.
+    #[must_use]
+    pub fn official_rate_limits(&self) -> Vec<RateLimitSnapshot> {
+        self.usage.rate_limits().snapshots()
+    }
+
+    /// Issue #63a: what this calendar month (UTC) has cost, as the paid fallback's budget counts
+    /// it (the ledger plus paid answers still streaming; the audit trail before the ledger).
+    pub async fn spent_this_month(&self) -> RouterResult<f64> {
+        Ok(spent_with_ledger(self.audit.as_ref(), Some(&self.usage), self.clock.now()).await?)
+    }
+
+    /// Issue #63a: `--version` of every subscription CLI profile (no prompt, no tokens). Empty
+    /// without a CLI backend.
+    pub async fn probe_cloud_profiles(&self) -> Vec<CloudProbe> {
+        let Some(cloud) = self.cloud() else {
+            return Vec::new();
+        };
+        if let Some(failover) = cloud.as_failover() {
+            return failover.probe_profiles().await;
+        }
+        match cloud.probe().await {
+            None => Vec::new(),
+            Some(outcome) => {
+                let info = cloud.info();
+                let (available, version) = match outcome {
+                    Ok(version) => (true, (!version.is_empty()).then_some(version)),
+                    Err(_) => (false, None),
+                };
+                vec![CloudProbe {
+                    label: info.provider_kind.to_owned(),
+                    provider: info.provider_kind,
+                    available,
+                    version,
+                }]
+            }
+        }
     }
 
     /// Replaces the OS topology shown in Zone 1. Turns already running keep theirs.
@@ -1126,10 +1450,10 @@ impl ModelRouter {
     /// Takes effect for dispatchers installed with [`Self::install_cloud_dispatcher`].
     pub fn with_paid_api_fallback(mut self, config: CloudProviderConfig) -> RouterResult<Self> {
         validate_cloud_endpoint(&config.base_url)?;
-        self.paid_api = Some(Arc::new(HttpCloudDispatcher::new(
-            self.cloud_http.clone(),
-            config,
-        )));
+        self.paid_api = Some(Arc::new(
+            HttpCloudDispatcher::new(self.cloud_http.clone(), config)
+                .with_rate_limits(Arc::clone(self.usage.rate_limits())),
+        ));
         Ok(self)
     }
 
@@ -1153,7 +1477,8 @@ impl ModelRouter {
                     Arc::clone(&self.audit),
                     Arc::clone(&self.policy),
                     Arc::clone(&self.clock),
-                );
+                )
+                .with_usage_ledger(Arc::clone(&self.usage));
                 failover.set_paid_api_fallback(Arc::clone(paid), Arc::new(gate))?;
             }
             if let Some(store) = &self.cooldown_store {
@@ -1777,7 +2102,21 @@ impl ModelRouter {
                             pinned_by_ambient: false,
                             ambient_only_domains: BTreeSet::new(),
                             locked_local_before_ambient: false,
+                            // A single API backend is its own profile; a failover profile is
+                            // named once it commits.
+                            profile_label: cloud
+                                .as_failover()
+                                .is_none()
+                                .then(|| cloud_info.provider_kind.to_owned()),
                         };
+                        let mut meta =
+                            UsageMeta::new(&req, &self.local_config(), est_input_tokens);
+                        meta.provider_kind = cloud_info.provider_kind;
+                        meta.rates = (
+                            cloud_info.input_cost_per_million_usd,
+                            cloud_info.output_cost_per_million_usd,
+                        );
+                        meta.redaction_count = u32::try_from(redactions.len()).unwrap_or(u32::MAX);
                         let local_fallback =
                             (req.target == RouteTarget::Auto).then(|| LocalFallback {
                                 local: self.local_config(),
@@ -1808,9 +2147,13 @@ impl ModelRouter {
                                         now,
                                         None,
                                         req.verified_cards.clone(),
+                                        meta,
                                     )
                                     .with_action_breadcrumbs(&req.action_breadcrumbs);
+                                    // Do not record a phantom cloud row if local fallback fails to start.
+                                    routed.usage_settled = true;
                                     routed.fall_back_local(fallback).await?;
+                                    routed.usage_settled = false;
                                     return Ok(routed);
                                 }
                                 None => return Err(err),
@@ -1824,6 +2167,7 @@ impl ModelRouter {
                             now,
                             local_fallback,
                             req.verified_cards.clone(),
+                            meta,
                         )
                         .with_action_breadcrumbs(&req.action_breadcrumbs))
                     }
@@ -2201,12 +2545,14 @@ impl ModelRouter {
                 pinned_by_ambient,
                 ambient_only_domains,
                 locked_local_before_ambient,
+                profile_label: None,
             },
             dispatched.stream,
             self,
             now,
             None,
             req.verified_cards.clone(),
+            UsageMeta::new(req, &local, est_input_tokens),
         )
         .with_action_guard(action_guard)
         .with_action_breadcrumbs(&req.action_breadcrumbs))

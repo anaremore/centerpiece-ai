@@ -230,7 +230,15 @@ pub async fn chat(
             state.touch();
             let (events, receiver) = mpsc::channel(32);
             let guard = ActiveTurns::start(&state.turns, thread.id);
-            let turn = run_reflex_turn(state, actor, thread, body.message, action, events.clone());
+            let turn = run_reflex_turn(
+                state,
+                actor,
+                thread,
+                body.message,
+                action,
+                body.surface,
+                events.clone(),
+            );
             tokio::spawn(run_cancellable(guard, events, turn));
             let stream = ReceiverStream::new(receiver).map(Ok::<_, Infallible>);
             return Ok(Sse::new(stream).keep_alive(KeepAlive::default()));
@@ -1522,15 +1530,45 @@ async fn run_reflex_turn(
     thread: core_types::ChatThread,
     message: String,
     action: crate::reflex::ReflexAction,
+    surface: TurnSurface,
     events: mpsc::Sender<Event>,
 ) {
+    let started = std::time::Instant::now();
     let last = match reflex_turn(&state, actor, &thread, &message, action, &events).await {
         Ok(Some(last)) => last,
         // The client left before anything ran.
         Ok(None) => return,
         Err(err) => router_error(&err.into()),
     };
+    record_reflex_usage(&state, surface, started).await;
     let _ = events.send(last).await;
+}
+
+/// Issue #63a: a reflex turn's `usage_events` row: no model, no tokens, how long it took.
+async fn record_reflex_usage(state: &AppState, surface: TurnSurface, started: std::time::Instant) {
+    use core_store::UsageStore as _;
+    let event = core_store::UsageEvent {
+        id: Uuid::new_v4(),
+        created_at: Utc::now(),
+        lane: core_store::UsageLane::Reflex,
+        provider_kind: REFLEX_MODEL.to_owned(),
+        profile_label: REFLEX_MODEL.to_owned(),
+        model: REFLEX_MODEL.to_owned(),
+        surface: core_router::usage_surface(surface, core_router::LocalPriority::Interactive),
+        privacy_class: core_store::PrivacyClass::ReflexLocal,
+        prompt_tokens: 0,
+        cached_tokens: 0,
+        completion_tokens: 0,
+        tokens_estimated: false,
+        cost_micro_usd: 0,
+        omitted_turns: 0,
+        redaction_count: 0,
+        failover_hops: 0,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    if let Err(err) = state.store.record_usage_event(&event).await {
+        warn!(error = %err, "cannot record a reflex turn in the usage ledger");
+    }
 }
 
 async fn reflex_turn(
@@ -1881,6 +1919,9 @@ async fn relay(
         }
     }
 
+    // Issue #63a: one `usage_events` row per model call, whatever happens next (tools, an empty
+    // answer, a client that hung up).
+    stream.settle_usage().await;
     let calls = stream.accumulated_tool_calls().to_vec();
     // A call that was cut off, or that nobody is waiting for any more, is not carried out.
     let wants_tools = !calls.is_empty() && !gone && failure.is_none();
@@ -1894,14 +1935,14 @@ async fn relay(
         && !gone;
     if stream.accumulated_text().is_empty() && !cards_alone {
         if wants_tools {
-            return Relayed::WantsTools(stream.decision, calls, false);
+            return Relayed::WantsTools(stream.decision.clone(), calls, false);
         }
         return Relayed::Finished(failure.unwrap_or_else(|| {
             error_event("empty_reply", "The model returned an empty answer.")
         }));
     }
     Relayed::Finished(match stream.persist_turn().await {
-        Ok(_) if wants_tools => return Relayed::WantsTools(stream.decision, calls, true),
+        Ok(_) if wants_tools => return Relayed::WantsTools(stream.decision.clone(), calls, true),
         Ok(message_id) => failure.unwrap_or_else(|| {
             let usage = stream.usage();
             event(

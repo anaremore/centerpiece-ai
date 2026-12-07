@@ -496,6 +496,23 @@ async fn a_hue_reflex_runs_through_the_host_without_a_model() {
     assert_eq!(reflex_rows[0].outcome, "completed");
     assert!(!reflex_rows[0].detail_json.contains("living room"), "{}", reflex_rows[0].detail_json);
 
+    // Issue #63a: one zero-token reflex row in the usage ledger, and nothing else yet.
+    let usage = || async {
+        core_store::UsageStore::query_usage_summary(
+            rig.store.as_ref(),
+            chrono::Utc::now() - chrono::Duration::hours(1),
+            900,
+        )
+        .await
+        .expect("usage")
+    };
+    let summary = usage().await;
+    assert_eq!(summary.totals.turns, 1, "{summary:?}");
+    let reflex = summary.lane(core_store::UsageLane::Reflex);
+    assert_eq!((reflex.turns, reflex.prompt_tokens, reflex.cost_micro_usd), (1, 0, 0));
+    assert_eq!(summary.by_profile[0].profile_label, REFLEX_MODEL);
+    assert!(summary.avg_reflex_ms.is_some());
+
     // The next turn is not a reflex ("them" names nothing), and its model sees what was done.
     let events = rig.chat(thread, "dim them to 30%").await;
     assert_eq!(rig.model_calls(), 1, "{events:?}");
@@ -508,6 +525,10 @@ async fn a_hue_reflex_runs_through_the_host_without_a_model() {
         .filter_map(|m| m["content"].as_str())
         .collect();
     assert!(replies.iter().any(|reply| reply.ends_with(EXPECTED)), "{replies:?}");
+    // ... and the model turn is its own (local) row.
+    let summary = usage().await;
+    assert_eq!(summary.totals.turns, 2, "{summary:?}");
+    assert_eq!(summary.lane(core_store::UsageLane::Local).turns, 1);
     rig.shutdown().await;
 }
 
