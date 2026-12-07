@@ -7,13 +7,12 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #48 (Tier B w/ Tier A rigor on `offered_tools` — In Review on Gemini 4 Neon):** Eliminate Local Model "Promise Without Acting" — Action-Aware Card Directive when tools are offered (`0/30 -> 30/30`), buffered 1-shot `tool_choice: "required"` nudge-retry on unexecuted promises, `offered_tools` HTTP-cloud fix, 4-tool Hue budget (preventing `hue__set_room_light` eviction), post-write `SmartHome` card refresh, singular `"light"` classification, and local wall-clock timezone in Zone 3.
+- **Issue #50 (Tier B — Next up):** Bounded Zone 2 Sliding Window (`6 turns / 2k tokens` QuickChat + 30-min idle auto-rotate; `16 turns / 6k tokens` FullChat) + Structured Action Breadcrumbs (`[Action run: ...]`) for entity coreference (`"make them dimmer"`).
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Issue #50 (Tier B — Owner-Approved, after `#48` & `#49`):** Bounded Zone 2 Sliding Window (`6 turns / 2k tokens` QuickChat + 30-min idle auto-rotate; `16 turns / 6k tokens` FullChat) + Structured Action Breadcrumbs (`[Action run: ...]`) for entity coreference (`"make them dimmer"`).
 - **Issue #47 (Tier C — Owner-Requested, after `#50` lands):** Refresh `README.md` and desktop + Pixel 8 mobile screenshots to showcase the new capabilities (1-Click Local Voice Parakeet STT + Kokoro TTS, Seamless Per-Turn Hybrid Routing, Inline Web Image Search collages, Encrypted Semantic Recall, Live Tap-to-Speak & Read Aloud, Drag/Paste Attachments, Slim T3 Code-style Composer, Collapsible Turn Activity Pill & Message Actions, and Live Relay URL Pairing).
 
 ---
@@ -54,3 +53,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#46** | `v0.6` | B | `46b6efc` | T3 Code-style Compact Collapsible Turn Activity Pill (`turnActivity.ts` + accessible toggle hidden on plain turns) & Message Actions (Copy + non-destructive Edit & resend on user messages; Copy, Read aloud, Retry locally, and fail-closed Retry on cloud on assistant replies; `468/468` web, **`94.49 KiB / 120.00 KiB` gzip**) |
 | **#45** | `v0.6` | A | `a7f4f56` | Drag-and-Drop & Clipboard `Ctrl+V` Paste-to-Attach with Automatic Local Privacy Tainting: magic-byte PNG/JPEG/WebP + pixel-bomb & UTF-8 text validation (4 files / 4 MiB img / 256 KiB text / 8 MiB total, `<= 256 KiB` typed message cap, bidi/invisible filename sanitization, 415 on PDF), `TaintedContext::force_local()` + `pinned_local = true` (0 bytes to Cloud or future `CloudCleared`), OpenAI-compat `image_url` local vision + `vision_unsupported` error, `/chat`-scoped body limit + E2EE RPC concurrency cap, drag overlay/paste/chips/thumbnail revocation, `.wav` ephemeral STT routing & `ADR-028` (merges alone; `499/499` web, **`94.59 KiB / 120.00 KiB` gzip**) |
 | **#49** | `v0.6` | A | `4065153` | Fix Multi-Turn Local Context Amnesia while Preserving `CloudCleared` Privacy Isolation: fail-closed `RouteRequest.on_device_tools`, full local history (pinned, `sees_local_only`) when a turn answers locally with no remote MCP tools (`0/5 -> 5/5` recall, `0` bytes leaked to future Cloud or Remote MCP turns), expanded pair-based `back_reference` & narrow 6–8-word correction follow-up carry & `ADR-025` addendum (merges alone) |
+| **#48** | `v0.6` | B | `b349cdb` | Eliminate Local Model "Promise Without Acting" & Tool-Calling Polish: Action-Aware Card Directive when tools are offered (`0/30 -> 30/30`), buffered 1-shot `tool_choice: "required"` + `temperature: 0.0` nudge-retry (`promise.rs`, local Round 1 only), `offered_tools` HTTP-cloud fix + `pin_local` TOCTOU guard, `hue__set_plug` keyword gate + additive `registry.rs` relevance (4-tool lighting budget), post-write `SmartHome` card refresh, singular `"light"`/`"brightness"` lexicon parity, local wall-clock timezone in Zone 3 & `ADR-029` |
