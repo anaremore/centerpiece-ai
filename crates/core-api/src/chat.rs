@@ -309,9 +309,10 @@ pub async fn chat(
 
     state.touch();
     // The turn runs in its own task: a client that hangs up must not interrupt the bookkeeping
-    // between sending a message and recording what the thread has touched. Only deleting the
-    // thread stops it (Issue #21): registered before the task starts, so a delete right after
-    // this request cannot miss it.
+    // between sending a message and recording what the thread has touched, nor the answer itself
+    // (Issue #67: a phone switching networks). Only deleting the thread (Issue #21) or an explicit
+    // stop (`POST /threads/:id/cancel`) stops it: registered before the task starts, so a delete
+    // or stop right after this request cannot miss it.
     let (events, receiver) = mpsc::channel(32);
     let asked = Asked {
         use_memory: body.use_memory,
@@ -1308,28 +1309,66 @@ async fn run_cancellable_turn(
     run_cancellable(guard, events, turn).await;
 }
 
-/// Runs `turn` until it ends or its thread is deleted, which drops it at its next await and ends
-/// the stream with `thread_deleted`.
+/// Runs `turn` until it ends, is stopped or its thread is deleted. A delete drops it at its next
+/// await and ends the stream with `thread_deleted`. An explicit stop (Issue #67) lets the turn see
+/// it, store what it has and end, for up to [`STOP_GRACE`]; then it is dropped like a delete, and
+/// the stream ends with `cancelled`.
 async fn run_cancellable(
     guard: TurnGuard,
     events: mpsc::Sender<Event>,
     turn: impl std::future::Future<Output = ()>,
 ) {
-    let mut cancelled = guard.cancelled.clone();
-    let deleted = async move {
-        // `Err` only if the registry dropped the sender, which it does not while `guard` lives.
-        let _ = cancelled.wait_for(|stop| *stop).await;
-    };
-    tokio::select! {
+    let mut stop = guard.cancelled.clone();
+    // The answer's relay watches the same switch, to store what it has when stopped.
+    let turn = TURN_STOP.scope(guard.cancelled.clone(), turn);
+    tokio::pin!(turn);
+    let first = tokio::select! {
         biased;
-        () = deleted => {
-            let _ = events
-                .send(error_event("thread_deleted", "This chat was deleted."))
-                .await;
+        stop = stop_requested(&mut stop, TurnStop::Cancelled) => stop,
+        () = &mut turn => return,
+    };
+    if first == TurnStop::Cancelled {
+        tokio::select! {
+            biased;
+            _ = stop_requested(&mut stop, TurnStop::Deleted) => {}
+            ended = tokio::time::timeout(STOP_GRACE, &mut turn) => {
+                if ended.is_err() {
+                    let _ = events.send(error_event("cancelled", "Stopped.")).await;
+                }
+                return;
+            }
         }
-        () = turn => {}
     }
-    drop(guard);
+    let _ = events
+        .send(error_event("thread_deleted", "This chat was deleted."))
+        .await;
+}
+
+tokio::task_local! {
+    /// The stop switch of the cancellable turn this task runs (Issue #67).
+    static TURN_STOP: watch::Receiver<TurnStop>;
+}
+
+/// Waits until the turn of this task, if it is a cancellable one, is explicitly stopped or its
+/// thread deleted.
+async fn turn_stopped() {
+    match TURN_STOP.try_with(Clone::clone) {
+        Ok(mut stop) => {
+            stop_requested(&mut stop, TurnStop::Cancelled).await;
+        }
+        Err(_) => std::future::pending().await,
+    }
+}
+
+/// Waits until the turn is asked to stop at least as hard as `at_least`, and returns how. Never
+/// ends if the registry dropped the switch, which it does not while the turn's guard lives.
+async fn stop_requested(stop: &mut watch::Receiver<TurnStop>, at_least: TurnStop) -> TurnStop {
+    // The `Ref` is not `Send`: it is read and dropped before any further await.
+    let raised = stop.wait_for(|stop| *stop >= at_least).await.map(|stop| *stop);
+    match raised {
+        Ok(stop) => stop,
+        Err(_) => std::future::pending().await,
+    }
 }
 
 async fn run_turn(
@@ -1960,6 +1999,10 @@ async fn relay(
             "effort_reason": decision.effort_reason,
         }),
     );
+    // Issue #67: a client that hangs up (a phone switching from Wi-Fi to 5G, a relay stream that
+    // resets) does not stop the answer. It is read to its end, for up to `DRAIN_GRACE` after the
+    // client left, and stored, so the client finds it when it reconnects. Only an explicit stop
+    // (`POST /threads/:id/cancel`) or deleting the thread cuts it short, at once.
     let mut gone = events.send(start).await.is_err();
     if !gone && announce_cards && !stream.cards().is_empty() {
         gone = events.send(cards_event(stream.cards())).await.is_err();
@@ -1970,40 +2013,54 @@ async fn relay(
         gone = !send_failovers(events, payloads).await;
     }
     let mut failure = None;
-    while !gone {
+    // Whether the answer was cut short: stopped, or still running when the grace ran out.
+    let mut cut = false;
+    let mut drain_until = None;
+    loop {
+        if gone && drain_until.is_none() {
+            drain_until = Some(tokio::time::Instant::now() + DRAIN_GRACE);
+        }
         let chunk = tokio::select! {
-            chunk = stream.next_chunk() => chunk,
-            () = events.closed() => {
-                gone = true;
+            biased;
+            () = turn_stopped() => {
+                cut = true;
                 break;
             }
+            () = drain_deadline(drain_until) => {
+                warn!("a turn whose client left did not end within the grace period");
+                cut = true;
+                break;
+            }
+            () = events.closed(), if !gone => {
+                gone = true;
+                continue;
+            }
+            chunk = stream.next_chunk() => chunk,
         };
         // Switches are recorded by `next_chunk` and come before what it returns.
         let payloads = failovers.of(state, &stream);
-        if !send_failovers(events, payloads).await {
+        if !gone && !send_failovers(events, payloads).await {
             gone = true;
-            break;
         }
-        match chunk {
-            Some(Ok(StreamChunk::TextDelta(text))) => {
-                let delta = event("delta", json!({ "text": text }));
-                gone = events.send(delta).await.is_err();
-            }
+        let shown = match chunk {
+            Some(Ok(StreamChunk::TextDelta(text))) => event("delta", json!({ "text": text })),
             // Shown as progress while a thinking model works. Not part of the stored answer.
             Some(Ok(StreamChunk::ReasoningDelta(text))) => {
-                let thinking = event("reasoning", json!({ "text": text }));
-                gone = events.send(thinking).await.is_err();
+                event("reasoning", json!({ "text": text }))
             }
             Some(Ok(
                 StreamChunk::ToolCallDelta(_)
                 | StreamChunk::Usage(_)
                 | StreamChunk::BackendSwitched(_),
-            )) => {}
+            )) => continue,
             Some(Ok(StreamChunk::Done)) | None => break,
             Some(Err(err)) => {
                 failure = Some(router_error(&err));
                 break;
             }
+        };
+        if !gone && events.send(shown).await.is_err() {
+            gone = true;
         }
     }
 
@@ -2011,22 +2068,27 @@ async fn relay(
     // answer, a client that hung up).
     stream.settle_usage().await;
     let calls = stream.accumulated_tool_calls().to_vec();
-    // A call that was cut off, or that nobody is waiting for any more, is not carried out.
-    let wants_tools = !calls.is_empty() && !gone && failure.is_none();
+    // A call that was cut off is not carried out. One of an answer that ran to its end while its
+    // client was away is (Issue #67): the user asked, and is told when they reconnect.
+    let wants_tools = !calls.is_empty() && !cut && failure.is_none();
     // A small model sometimes says nothing after cards that already answer the question. The
     // cards are the answer then: the turn is stored with them instead of failing (Issue #17a).
-    // Not when the client hung up: a turn cancelled right after `start` stores nothing new.
+    // Not when it was cut short: a turn stopped right after `start` stores nothing new.
     let cards_alone = stream.accumulated_text().is_empty()
         && !stream.cards().is_empty()
         && calls.is_empty()
         && failure.is_none()
-        && !gone;
+        && !cut;
     if stream.accumulated_text().is_empty() && !cards_alone {
         if wants_tools {
             return Relayed::WantsTools(stream.decision.clone(), calls, false);
         }
         return Relayed::Finished(failure.unwrap_or_else(|| {
-            error_event("empty_reply", "The model returned an empty answer.")
+            if cut {
+                error_event("cancelled", "Stopped.")
+            } else {
+                error_event("empty_reply", "The model returned an empty answer.")
+            }
         }));
     }
     Relayed::Finished(match stream.persist_turn().await {
@@ -2046,6 +2108,14 @@ async fn relay(
         }),
         Err(err) => router_error(&err),
     })
+}
+
+/// Ends at `deadline`, or never without one.
+async fn drain_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Forwards the backend switches of a turn as `event: failover` (Issue #12c), for the calm
@@ -2192,9 +2262,25 @@ const MAX_RENAME_CHARS: usize = 160;
 /// How long a delete waits for the thread's running turns to stop before deleting anyway. They
 /// cannot write to a deleted thread: their late writes fail with `not_found`.
 const CANCEL_WAIT: StdDuration = StdDuration::from_secs(2);
+/// Issue #67: how long an answer whose client left without stopping it is still read and then
+/// stored, for the client to find when it reconnects.
+const DRAIN_GRACE: StdDuration = StdDuration::from_secs(60);
+/// Issue #67: how long an explicitly stopped turn has to store what it has before it is dropped.
+const STOP_GRACE: StdDuration = StdDuration::from_secs(2);
+
+/// How hard a running turn has been asked to stop. Only ever rises.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TurnStop {
+    #[default]
+    Running,
+    /// The user stopped it (Issue #67): what it has is stored, then it ends.
+    Cancelled,
+    /// Its thread is being deleted (Issue #21): it ends at its next await, storing nothing more.
+    Deleted,
+}
 
 /// A running turn: its id in the registry and the switch that stops it.
-type RunningTurn = (u64, watch::Sender<bool>);
+type RunningTurn = (u64, watch::Sender<TurnStop>);
 
 /// The chat turns running now, by thread, each with a switch that stops it.
 #[derive(Default)]
@@ -2210,14 +2296,14 @@ pub struct TurnGuard {
     turns: Arc<ActiveTurns>,
     thread_id: Uuid,
     id: u64,
-    cancelled: watch::Receiver<bool>,
+    cancelled: watch::Receiver<TurnStop>,
 }
 
 impl ActiveTurns {
     /// Registers a turn of `thread_id` that is about to start.
     pub fn start(turns: &Arc<Self>, thread_id: Uuid) -> TurnGuard {
         let id = turns.next_id.fetch_add(1, Ordering::Relaxed);
-        let (stop, cancelled) = watch::channel(false);
+        let (stop, cancelled) = watch::channel(TurnStop::Running);
         turns
             .running
             .lock()
@@ -2233,12 +2319,24 @@ impl ActiveTurns {
         }
     }
 
-    /// Asks every running turn of `thread_id` to stop, and returns how many there were.
+    /// Asks every running turn of `thread_id` to stop, keeping what it has answered (the user's
+    /// Stop, Issue #67), and returns how many there were.
     pub fn cancel(&self, thread_id: Uuid) -> usize {
+        self.stop(thread_id, TurnStop::Cancelled)
+    }
+
+    /// Raises the stop of every running turn of `thread_id` to `how`; returns how many there were.
+    fn stop(&self, thread_id: Uuid, how: TurnStop) -> usize {
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         running.get(&thread_id).map_or(0, |turns| {
             for (_, stop) in turns {
-                stop.send_replace(true);
+                stop.send_if_modified(|stop| {
+                    let raised = how > *stop;
+                    if raised {
+                        *stop = how;
+                    }
+                    raised
+                });
             }
             turns.len()
         })
@@ -2252,10 +2350,10 @@ impl ActiveTurns {
             .contains_key(&thread_id)
     }
 
-    /// Stops the running turns of `thread_id` and waits up to `wait` for them to end. Returns how
-    /// many were asked to stop.
+    /// Stops the running turns of `thread_id` for a delete, storing nothing more, and waits up to
+    /// `wait` for them to end. Returns how many were asked to stop.
     pub async fn cancel_and_wait(&self, thread_id: Uuid, wait: StdDuration) -> usize {
-        let cancelled = self.cancel(thread_id);
+        let cancelled = self.stop(thread_id, TurnStop::Deleted);
         if cancelled == 0 {
             return 0;
         }
@@ -2390,6 +2488,16 @@ pub async fn update_thread(
         }
     }
     Ok(Json(thread))
+}
+
+/// `POST /threads/:id/cancel` (Issue #67): the user's Stop, here and on paired devices. Its running
+/// turns store what they have answered and end; a client that only hangs up does not stop them.
+/// `{ "cancelled": false }` if none was running (finished already, or an unknown thread).
+pub async fn cancel_thread(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+) -> impl IntoResponse {
+    Json(json!({ "cancelled": state.turns.cancel(id) > 0 }))
 }
 
 /// `DELETE /threads/:id`: permanent. Stops the thread's running turns, drops its turns waiting
@@ -2749,7 +2857,7 @@ and more"),
             let guard = ActiveTurns::start(&turns, thread_id);
             tokio::spawn(async move {
                 let mut cancelled = guard.cancelled.clone();
-                let _ = cancelled.wait_for(|stop| *stop).await;
+                let _ = cancelled.wait_for(|stop| *stop != TurnStop::Running).await;
                 // Some clean-up after the signal, which the delete must wait for.
                 tokio::time::sleep(StdDuration::from_millis(50)).await;
                 drop(guard);
@@ -3550,3 +3658,7 @@ mod offer_tests {
         hub.state.hue.shutdown().await;
     }
 }
+
+#[cfg(test)]
+#[path = "chat_disconnect_tests.rs"]
+mod disconnect_tests;

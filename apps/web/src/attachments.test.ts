@@ -362,7 +362,8 @@ describe("Chat wiring", () => {
     assert.ok(at >= 0 && end > at, "leave() exists");
     const leave = lf.slice(at, end);
     assert.match(leave, /if \(!keepFiles\) \{\s+tray\.clear\(\);\s+setFileNote\(undefined\);/);
-    assert.match(chat, /async function stop\(id: string\) \{\s+const signal = leave\(\{ keepFiles: true \}\);/);
+    // Issue #67: Stop asks the hub to stop first, as hanging up no longer does.
+    assert.match(chat, /async function stop\(id: string\) \{\s+(?:\/\/[^\n]*\n\s+)*const cancelled = api\.cancelThread\(id\)\.catch\(\(\) => undefined\);\s+const signal = leave\(\{ keepFiles: true \}\);/);
     assert.equal((chat.match(/= leave\(\);|\bleave\(\);/g) ?? []).length, 3);
   });
 
@@ -427,7 +428,7 @@ describe("Quick Chat wiring (Issue #51)", () => {
     assert.match(quick, /aria-label="New quick chat"[\s\S]*?onClick=\{\(\) => startClean\(\)\}/);
     assert.match(body("rotateIfIdle"), /startClean\(\{ keepFiles \}\);/);
     assert.match(quick, /const onFocus = \(\) => \{\s+rotateIfIdle\(\);/);
-    assert.match(quick, /async function stop\(id: string\) \{\s+const signal = leave\(\{ keepFiles: true \}\);/);
+    assert.match(quick, /async function stop\(id: string\) \{\s+(?:\/\/[^\n]*\n\s+)*const cancelled = api\.cancelThread\(id\)\.catch\(\(\) => undefined\);\s+const signal = leave\(\{ keepFiles: true \}\);/);
     assert.match(body("submit"), /for \(const file of sent\) tray\.remove\(file\.id\);/);
   });
 
@@ -459,7 +460,8 @@ describe("Quick Chat wiring (Issue #51)", () => {
     assert.match(quick, /<HistoryMessage\s/);
     assert.match(chat, /<UserText content=\{message\.content\} \/>/);
     assert.match(quick, /<Bubble mine>\s+\{turn\.request\.message\}\s+\{turn\.files && \(\s+<SentFiles/);
-    assert.match(body("run"), /splitAttachmentBadges\(last\.content\)\.text !== sentText\) \{\s+takeBack\(request, files\);/);
+    // Issue #67: only once the stored history confirms the message was not kept.
+    assert.match(body("run"), /if \(reconcile\(stored, sentText, lost, true\) === "take_back"\) takeBack\(request, files\);/);
     assert.match(body("takeBack"), /if \(sent\?\.length\) tray\.add\(sent\);/);
     assert.doesNotMatch(quick, /dangerouslySetInnerHTML/);
     assert.doesNotMatch(quick, /Centerpiece/);

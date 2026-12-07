@@ -1616,6 +1616,10 @@ export const api = {
   deleteThread: async (id: string) => {
     await send("DELETE", `/threads/${id}`);
   },
+  /** Issue #67: Stop. Hanging up no longer stops the hub's answer, so stopping is explicit. */
+  cancelThread: async (id: string) => {
+    await send("POST", `/threads/${id}/cancel`);
+  },
   createThread: (title: string) => json<Thread>("POST", "/threads", { title }),
   messages: (thread: string) =>
     json<{ thread: Thread; messages: Message[] }>("GET", `/threads/${thread}/messages?limit=500`),

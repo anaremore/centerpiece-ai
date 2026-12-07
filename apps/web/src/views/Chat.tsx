@@ -104,6 +104,13 @@ import { createStreamStore, statusLabel, type StreamStore } from "../streamStore
 import { CHAT_FILTERS, type ChatFilter, filterThreads, relativeTime } from "./chatListModel";
 import { composerRoute } from "./turnRouting";
 import {
+  isConnectionLoss,
+  RECONCILE_EVERY_MS,
+  RECONCILE_FOR_MS,
+  type Reconcile,
+  reconcile,
+} from "./reconnect";
+import {
   activityFromMessage,
   activityFromTurn,
   activityRows,
@@ -163,6 +170,34 @@ export interface Turn {
   origin?: TurnOrigin;
   /** Files sent with the message (Issue #45), put back in the composer if it is not stored. */
   files?: readonly PendingAttachment[];
+  /** Issue #67: the stream was lost; the bubble stays until the stored history settles it. */
+  reconnecting?: boolean;
+}
+
+/** Issue #67: a turn whose stream ended badly, until the stored history settles it. */
+interface Unsettled {
+  request: ChatRequest;
+  origin?: TurnOrigin;
+  files?: readonly PendingAttachment[];
+  /** The text the stored user message has if it was kept. */
+  sent: string;
+  failure?: string;
+  /** Cut off, rather than ended by the hub. */
+  lost: boolean;
+  since: number;
+  signal: AbortSignal;
+}
+
+const LOST_TEXT = "The connection to the daemon was lost.";
+
+/** The browser's own idea of whether it is online. */
+function subscribeOnline(onChange: () => void) {
+  window.addEventListener("online", onChange);
+  window.addEventListener("offline", onChange);
+  return () => {
+    window.removeEventListener("online", onChange);
+    window.removeEventListener("offline", onChange);
+  };
 }
 
 /** What a message's action row asks the view to do (Issue #46). */
@@ -241,6 +276,9 @@ export function Chat({
   const [error, setError] = useState<string>();
   // Settings changes connectors over loopback only; a paired device is told where to go instead.
   const isRemote = useRemote().mode === "remote";
+  const online = useSyncExternalStore(subscribeOnline, () => navigator.onLine);
+  const unsettled = useRef<Unsettled>(undefined);
+  const checking = useRef(false);
   /** The text of the answer streaming in. Tokens never touch this component's state. */
   const [stream] = useState(() => createStreamStore());
   // A reply read aloud stops when the view is hidden or goes away; its object URL is revoked.
@@ -336,6 +374,7 @@ export function Chat({
   function leave({ keepFiles = false }: { keepFiles?: boolean } = {}): AbortSignal {
     shown.current.abort();
     shown.current = new AbortController();
+    unsettled.current = undefined;
     stream.reset();
     setTurn(undefined);
     setError(undefined);
@@ -522,16 +561,17 @@ export function Chat({
     await refresh(next.id, signal);
   }
 
-  async function refresh(id: string, signal: AbortSignal): Promise<Message[]> {
+  /** The stored history, now on screen; `null` if it could not be loaded (Issue #67: offline). */
+  async function refresh(id: string, signal: AbortSignal, quiet = false): Promise<Message[] | null> {
     try {
       const loaded = await api.messages(id);
-      if (signal.aborted) return [];
+      if (signal.aborted) return null;
       setThread(loaded.thread);
       setMessages(loaded.messages);
       return loaded.messages;
     } catch (cause) {
-      if (!signal.aborted) setError(errorMessage(cause));
-      return [];
+      if (!signal.aborted && !quiet) setError(errorMessage(cause));
+      return null;
     }
   }
 
@@ -711,6 +751,7 @@ export function Chat({
   ) {
     const signal = shown.current.signal;
     let failure: string | undefined;
+    let lost = false;
     // What the turn did, for its activity pill once the reply is stored.
     let started: TurnStart | undefined;
     let switched: Failover | undefined;
@@ -802,18 +843,24 @@ export function Chat({
       }
     } catch (cause) {
       if (signal.aborted) return;
-      failure = cause instanceof ApiError ? cause.message : "The connection to the daemon was lost.";
+      lost = isConnectionLoss(cause);
+      failure = cause instanceof ApiError ? cause.message : LOST_TEXT;
     } finally {
       // The encoded files are not needed once sent; the daemon keeps only a badge per file.
       request.attachments = undefined;
     }
+    // Issue #67: a stream that ended with neither an answer nor an error was cut off too.
+    if (!replyId && !failure) {
+      lost = true;
+      failure = LOST_TEXT;
+    }
     // What arrived stays visible while the stored conversation loads.
     stream.flush();
     const reasoning = stream.getSnapshot().reasoning;
-    const stored = await refresh(request.thread_id, signal);
+    const stored = await refresh(request.thread_id, signal, Boolean(failure));
     if (signal.aborted) return;
     const reply = replyId
-      ? stored.find((message) => message.id === replyId && message.role === "assistant")
+      ? stored?.find((message) => message.id === replyId && message.role === "assistant")
       : undefined;
     if (started && reply) {
       const activity = activityFromTurn(started, {
@@ -825,22 +872,83 @@ export function Chat({
       });
       setActivities((current) => new Map(current).set(reply.id, activity));
     }
+    const unsettledTurn: Unsettled = {
+      request,
+      origin,
+      files,
+      sent: request.message || (files ? ATTACHMENT_ONLY_PROMPT : ""),
+      failure,
+      lost,
+      since: Date.now(),
+      signal,
+    };
+    const outcome = failure ? reconcile(stored, unsettledTurn.sent, lost, false) : "answered";
+    if (outcome === "wait") {
+      // Issue #67: never put the message back unverified; sending it again would duplicate it.
+      unsettled.current = unsettledTurn;
+      setTurn((current) => current && { ...current, reconnecting: true });
+      return;
+    }
+    settle(unsettledTurn, outcome);
+  }
+
+  /** Ends a turn once the stored history has settled what became of it. */
+  function settle(ended: Unsettled, outcome: Exclude<Reconcile, "wait">) {
+    unsettled.current = undefined;
     setTurn(undefined);
     void threads.reload();
     void profile.refresh();
-    if (failure) {
-      setError(failure);
-      // Some refusals come before anything is stored. Then the text goes back for another try.
-      const last = stored.findLast((message) => message.role === "user");
-      const sentText = request.message || (files ? ATTACHMENT_ONLY_PROMPT : "");
-      if (last === undefined || splitAttachmentBadges(last.content).text !== sentText) {
-        takeBack(request, origin, files);
-      }
-    }
+    // An answer the hub finished while the stream was gone needs no error.
+    if (ended.failure && !(ended.lost && outcome === "answered")) setError(ended.failure);
+    // Some refusals come before anything is stored. Then the text goes back for another try.
+    if (outcome === "take_back") takeBack(ended.request, ended.origin, ended.files);
   }
 
+  /** Issue #67: reloads the history of a turn whose stream was lost, and settles it if it can. */
+  async function checkNow() {
+    const waiting = unsettled.current;
+    if (!waiting || checking.current) return;
+    checking.current = true;
+    const stored = await refresh(waiting.request.thread_id, waiting.signal, true);
+    checking.current = false;
+    if (waiting !== unsettled.current || waiting.signal.aborted) return;
+    const expired = Date.now() - waiting.since > RECONCILE_FOR_MS;
+    const outcome = reconcile(stored, waiting.sent, waiting.lost, expired);
+    if (outcome !== "wait") settle(waiting, outcome);
+  }
+  const checkNowRef = useRef(checkNow);
+  checkNowRef.current = checkNow;
+  const reconnecting = Boolean(turn?.reconnecting);
+  // Checks when the phone is back (online, shown again, Capacitor's `resume`), and every few
+  // seconds for a while, as the hub may still be finishing the answer.
+  useEffect(() => {
+    if (!reconnecting) return;
+    const check = () => void checkNowRef.current();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    const until = Date.now() + RECONCILE_FOR_MS + RECONCILE_EVERY_MS;
+    const timer = setInterval(() => {
+      if (Date.now() > until) clearInterval(timer);
+      else onVisible();
+    }, RECONCILE_EVERY_MS);
+    window.addEventListener("online", check);
+    document.addEventListener("visibilitychange", onVisible);
+    document.addEventListener("resume", check);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("online", check);
+      document.removeEventListener("visibilitychange", onVisible);
+      document.removeEventListener("resume", check);
+    };
+  }, [reconnecting]);
+
   async function stop(id: string) {
+    // Issue #67: closing the stream no longer stops the hub's answer; this does. If it cannot
+    // reach the hub, the answer is finished and stored instead.
+    const cancelled = api.cancelThread(id).catch(() => undefined);
     const signal = leave({ keepFiles: true });
+    await cancelled;
     // Gives the daemon a moment to notice and to store what was written so far.
     await new Promise((resolve) => setTimeout(resolve, 300));
     await refresh(id, signal);
@@ -1077,6 +1185,11 @@ export function Chat({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            {isRemote && (!online || reconnecting) && (
+              <span role="status" className="px-1 text-xs text-muted">
+                {online ? "Reconnecting…" : "Offline"}
+              </span>
+            )}
             <div className="max-md:hidden">{privacyPill}</div>
             {thread && (
               <button
@@ -1167,6 +1280,18 @@ export function Chat({
                   isRemote={isRemote}
                   onOpenSettings={openConnections}
                 />
+              )}
+              {turn.reconnecting && (
+                <p role="status" className="-mt-3 flex flex-wrap items-center gap-x-2 text-sm text-muted">
+                  Connection lost — waiting to reconnect…
+                  <button
+                    type="button"
+                    onClick={() => void checkNow()}
+                    className="min-h-11 rounded-lg px-2 font-medium text-text transition-colors hover:bg-raised md:min-h-8"
+                  >
+                    Check now
+                  </button>
+                </p>
               )}
             </>
           )}
