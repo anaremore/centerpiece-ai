@@ -829,3 +829,149 @@ fn invisible_tag_and_bidi_characters_are_rejected() {
         assert!(clean_text("title", bad, MAX_TITLE_CHARS, false).is_err(), "{bad:?}");
     }
 }
+
+/// Issue #62: a remote server for the turn's gate check. Never reached in these tests.
+struct Remote;
+
+#[async_trait]
+impl core_mcp::RemoteMcpTransport for Remote {
+    fn fingerprint(&self) -> String {
+        "remote".to_owned()
+    }
+    async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+        Ok(vec![ToolDescriptor {
+            name: "post".to_owned(),
+            description: "Posts a note.".to_owned(),
+            input_schema: json!({ "type": "object" }),
+        }])
+    }
+    async fn call_tool(&self, _call: core_types::CloudCleared<McpToolCall>) -> McpResult<McpToolOutput> {
+        panic!("a locked-local turn reached a remote server")
+    }
+}
+
+/// A local turn's decision whose own domains are `own` and whose admitted LifeMap alone added
+/// `ambient_only`; `locked` is whether the turn was locked local before the LifeMap.
+fn ambient_decision(thread: Uuid, own: &[DomainTag], ambient_only: &[DomainTag], locked: bool) -> core_router::RoutingDecision {
+    core_router::RoutingDecision {
+        request_id: Uuid::new_v4(),
+        thread_id: thread,
+        backend: core_router::SelectedBackend::Local,
+        model: "local".to_owned(),
+        domains: own.iter().chain(ambient_only).copied().collect(),
+        trust: TrustTaint::TrustedUser,
+        // The LifeMap was admitted: pinned and locked local, whatever the turn was before.
+        locked_local: true,
+        pinned_local: true,
+        omitted_turns: 0,
+        audit_event_id: Uuid::new_v4(),
+        effort: core_types::EffectiveEffort::Off,
+        effort_reason: core_types::EffortReason::UserChoice,
+        pinned_by_ambient: !locked,
+        ambient_only_domains: ambient_only.iter().copied().collect(),
+        locked_local_before_ambient: locked,
+    }
+}
+
+/// Runs `personal__schedule_reminder` for `message` as the model of `decision`'s turn would
+/// (`tainted_call`), with the ambient scope of `scope` (the chat host's `use_tools` passes the
+/// same decision), and returns the tool's answer and whether it is an error.
+async fn remind_in_turn(
+    rig: &Rig,
+    decision: &core_router::RoutingDecision,
+    scope: Option<&core_router::RoutingDecision>,
+    message: &str,
+) -> (String, bool) {
+    let policy = PrivacyPolicy::default();
+    let gate = GateContext { policy: &policy, consent: None, is_unattended: false };
+    let reminder = call(SCHEDULE_REMINDER, json!({ "message": message, "remind_at": in_hours(20) }));
+    let tainted = crate::chat::tainted_call(reminder, decision);
+    let outcome = match scope {
+        Some(scope) => with_ambient_scope(scope, rig.mcp.invoke(tainted, gate)).await,
+        None => rig.mcp.invoke(tainted, gate).await,
+    };
+    let McpInvokeOutcome::Completed { output } = outcome.expect("invoke") else {
+        panic!("the reminder should run at once")
+    };
+    (output.as_local_ref().text(), output.as_local_ref().is_error)
+}
+
+async fn domain_of(rig: &Rig, title: &str) -> DomainTag {
+    all_tasks(&rig.store).await.into_iter().find(|t| t.title == title).expect("stored").domain
+}
+
+/// Issue #62 (`ADR-036`): on a turn that only the LifeMap's `Lights on` and calendar lines made
+/// `smart_home` and locked local, a reminder is stored under `tasks`. The call the gate sees is
+/// unchanged: it still carries `smart_home`, is forced local, and a remote server refuses it.
+/// Without the scope (an approval executed later), the strictest domain stays. Fails without
+/// `storage_origin` (stored under `smart_home`).
+#[tokio::test]
+async fn ambient_only_lifemap_domains_do_not_set_a_reminders_storage_domain() {
+    let rig = rig().await;
+    rig.mcp
+        .register_remote(McpServerConfig::new("web", DomainTag::Public), Arc::new(Remote))
+        .expect("web");
+    rig.mcp.refresh_tools("web").await.expect("web tools");
+    let thread = Uuid::new_v4();
+    let decision = ambient_decision(
+        thread,
+        &[DomainTag::Public, DomainTag::Tasks],
+        &[DomainTag::SmartHome, DomainTag::Calendar],
+        false,
+    );
+
+    // The turn as the gate sees it, inside the scope too: forced local, ambient taint kept.
+    let policy = PrivacyPolicy::default();
+    let gate = GateContext { policy: &policy, consent: None, is_unattended: false };
+    let post = McpToolCall::new("web", "post", &serde_json::Map::new()).expect("call");
+    let remote = crate::chat::tainted_call(post, &decision);
+    assert!(remote.is_force_local_only());
+    assert!(remote.domains().contains(&DomainTag::SmartHome), "{:?}", remote.domains());
+    let refused = with_ambient_scope(&decision, rig.mcp.invoke(remote, gate)).await;
+    assert!(
+        matches!(refused, Err(McpError::CloudGate(core_types::CloudGateError::BlockedLocalOnly { .. }))),
+        "{:?}",
+        refused.map(|_| ())
+    );
+
+    let (text, is_error) = remind_in_turn(&rig, &decision, Some(&decision), "Buy coffee beans").await;
+    assert!(!is_error, "{text}");
+    assert_eq!(domain_of(&rig, "Buy coffee beans").await, DomainTag::Tasks);
+
+    // No scope: nothing released (fail-closed default).
+    let (text, is_error) = remind_in_turn(&rig, &decision, None, "Buy oat milk").await;
+    assert!(!is_error, "{text}");
+    assert_eq!(domain_of(&rig, "Buy oat milk").await, DomainTag::SmartHome);
+
+    // A scope of another thread's turn releases nothing either.
+    let other = ambient_decision(Uuid::new_v4(), &[DomainTag::Tasks], &[DomainTag::SmartHome], false);
+    let (text, is_error) = remind_in_turn(&rig, &decision, Some(&other), "Buy filters").await;
+    assert!(!is_error, "{text}");
+    assert_eq!(domain_of(&rig, "Buy filters").await, DomainTag::SmartHome);
+}
+
+/// Issue #62, fail-closed: what the turn owns is never released. `health` of the user's own message
+/// stays the storage domain on a LifeMap turn; `health` that only the LifeMap brought in (an open
+/// task or a digest the model may copy from) does too; and a turn locked local before the LifeMap
+/// (a locked thread) still refuses to store a row under an `AskBeforeCloud` domain.
+#[tokio::test]
+async fn ambient_scope_never_releases_owned_or_sensitive_domains() {
+    let rig = rig().await;
+    let thread = Uuid::new_v4();
+
+    let own_health = ambient_decision(thread, &[DomainTag::Health, DomainTag::Tasks], &[DomainTag::SmartHome], true);
+    let (text, is_error) = remind_in_turn(&rig, &own_health, Some(&own_health), "Check my A1C").await;
+    assert!(!is_error, "{text}");
+    assert_eq!(domain_of(&rig, "Check my A1C").await, DomainTag::Health);
+
+    let ambient_health =
+        ambient_decision(thread, &[DomainTag::Tasks], &[DomainTag::Health, DomainTag::SmartHome], false);
+    let (text, is_error) = remind_in_turn(&rig, &ambient_health, Some(&ambient_health), "Refill it").await;
+    assert!(!is_error, "{text}");
+    assert_eq!(domain_of(&rig, "Refill it").await, DomainTag::Health);
+
+    let locked_thread = ambient_decision(thread, &[DomainTag::Tasks], &[DomainTag::SmartHome], true);
+    let (text, is_error) = remind_in_turn(&rig, &locked_thread, Some(&locked_thread), "Private errand").await;
+    assert!(is_error, "a locked turn stored a row under tasks: {text}");
+    assert!(all_tasks(&rig.store).await.iter().all(|t| t.title != "Private errand"));
+}

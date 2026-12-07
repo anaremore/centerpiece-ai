@@ -105,6 +105,17 @@ pub struct RoutingDecision {
     /// (a plain "hey, thanks!" needs no "Stayed local" pill); `pinned_local` and `locked_local`
     /// stay `true` and every guard keeps reading them.
     pub pinned_by_ambient: bool,
+    /// Issue #62: the domains in [`Self::domains`] that only the admitted local ambient context
+    /// (the LifeMap and `<recent_continuity>`, Issue #55) put there, none of the turn's own input,
+    /// records, cards or history. Never a guard: [`Self::domains`] keeps them and every privacy
+    /// check reads that. Only the built-in personal tools read it, to choose the domain a new row
+    /// is stored under (`os_tools`), so "Lights on" does not file "Buy coffee beans" as
+    /// `smart_home`.
+    pub ambient_only_domains: BTreeSet<DomainTag>,
+    /// Issue #62: [`Self::locked_local`] as it was before the ambient context was admitted, so
+    /// `false` when only that context locked the turn. Read like
+    /// [`Self::ambient_only_domains`], never by a guard.
+    pub locked_local_before_ambient: bool,
 }
 
 /// What a turn is doing before its first chunk arrives (Issue #28). Metadata only: never a prompt.
@@ -1764,6 +1775,8 @@ impl ModelRouter {
                             effort: profile.effort.effort,
                             effort_reason: profile.effort.reason,
                             pinned_by_ambient: false,
+                            ambient_only_domains: BTreeSet::new(),
+                            locked_local_before_ambient: false,
                         };
                         let local_fallback =
                             (req.target == RouteTarget::Auto).then(|| LocalFallback {
@@ -2054,7 +2067,15 @@ impl ModelRouter {
             && req.attachments.is_none()
             && reason != "local_only_policy_or_thread_lock"
             && turn.domains.iter().all(|d| *d == DomainTag::Public);
+        // Issue #62: what the turn owned before the ambient context, for personal-tool storage.
+        let locked_local_before_ambient = context.sees_local_only;
+        let mut ambient_only_domains = BTreeSet::new();
         if let Some(ambient) = ambient {
+            ambient_only_domains = ambient
+                .domains()
+                .difference(&context.domains)
+                .copied()
+                .collect();
             context.pinned = true;
             context.sees_local_only = true;
             context.domains.extend(ambient.domains().iter().copied());
@@ -2172,6 +2193,8 @@ impl ModelRouter {
                 effort: profile.effort.effort,
                 effort_reason: profile.effort.reason,
                 pinned_by_ambient,
+                ambient_only_domains,
+                locked_local_before_ambient,
             },
             dispatched.stream,
             self,
