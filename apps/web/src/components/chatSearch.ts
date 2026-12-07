@@ -15,6 +15,11 @@ export function requestFocusMessage(threadId: string, messageId: string) {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(FOCUS_MESSAGE_EVENT));
 }
 
+/** Issue #68: drops any pending message jump when navigating elsewhere. */
+export function clearFocusMessage() {
+  pendingFocus = undefined;
+}
+
 /**
  * The message to focus now that `threadId`'s messages (`loaded` ids) are on screen, if one waits
  * for it. A request for another thread waits; one whose message is not among those loaded (older

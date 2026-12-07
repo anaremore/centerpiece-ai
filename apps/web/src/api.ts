@@ -1631,8 +1631,13 @@ export const api = {
   threads: async (options: { archived?: ThreadArchiveFilter } = {}) => (await threadPage(options)).threads,
   threadPage,
   /** Issue #68: chats whose title or recent messages match `q` (2+ characters), archived too. */
-  searchThreads: async (q: string) =>
-    (await json<{ hits: SearchHit[] }>("GET", `/threads/search${query({ q })}`)).hits,
+  searchThreads: async (q: string, options: { archived?: ThreadArchiveFilter } = {}) =>
+    (
+      await json<{ hits: SearchHit[] }>(
+        "GET",
+        `/threads/search${query({ q, archived: options.archived === undefined ? undefined : String(options.archived) })}`,
+      )
+    ).hits,
   /** Renames, archives or unarchives a thread. */
   updateThread: (id: string, patch: { title?: string; archived?: boolean }) =>
     json<Thread>("PATCH", `/threads/${id}`, patch),

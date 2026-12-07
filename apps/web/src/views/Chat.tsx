@@ -46,6 +46,7 @@ import {
   type RefObject,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -71,6 +72,7 @@ import {
   type SearchHit,
   streamChat,
   type Thread,
+  type ThreadArchiveFilter,
   type TurnStart,
   type VoiceMemoResult,
 } from "../api";
@@ -79,6 +81,7 @@ import { previewTopic } from "../classify";
 import { DomainCards } from "../components/cards";
 import { BottomSheet } from "../components/BottomSheet";
 import {
+  clearFocusMessage,
   createDebouncedSearch,
   FOCUS_MESSAGE_EVENT,
   requestFocusMessage,
@@ -254,10 +257,15 @@ const loadArchivedThreads = () => api.threads({ archived: true });
  * Issue #68: chat search as the user types (debounced, latest query only). An empty or one-letter
  * query has no hits.
  */
-function useChatSearch(query: string) {
+function useChatSearch(query: string, archived?: ThreadArchiveFilter) {
   const [found, setFound] = useState<{ query: string; hits: SearchHit[] }>({ query: "", hits: [] });
-  const [searcher] = useState(() =>
-    createDebouncedSearch(api.searchThreads, (text, hits: SearchHit[]) => setFound({ query: text, hits })),
+  const searcher = useMemo(
+    () =>
+      createDebouncedSearch(
+        (text) => api.searchThreads(text, archived === undefined ? undefined : { archived }),
+        (text, hits: SearchHit[]) => setFound({ query: text, hits }),
+      ),
+    [archived],
   );
   useEffect(() => {
     searcher.update(query);
@@ -273,17 +281,32 @@ const FLASH = ["bg-ask/10", "ring-1", "ring-ask/30", "rounded-lg", "motion-safe:
  * Issue #68: scrolls a message into the middle of the transcript and marks it briefly. After two
  * frames, so the transcript's own snap to the bottom on load has happened first. The jump is
  * instant (no smooth scroll to sit through), and the mark pulses only where motion is welcome.
+ * Returns a cleanup that cancels any pending frame/timer and strips the highlight classes.
  */
-function flashMessage(id: string) {
-  requestAnimationFrame(() =>
-    requestAnimationFrame(() => {
+function flashMessage(id: string): () => void {
+  let frame1 = 0;
+  let frame2 = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let marked: HTMLElement | null = null;
+  frame1 = requestAnimationFrame(() => {
+    frame2 = requestAnimationFrame(() => {
       const element = document.getElementById(`msg-${id}`);
       if (!element) return;
+      marked = element;
       element.scrollIntoView({ block: "center" });
       element.classList.add(...FLASH);
-      setTimeout(() => element.classList.remove(...FLASH), 2400);
-    }),
-  );
+      timer = setTimeout(() => {
+        element.classList.remove(...FLASH);
+        marked = null;
+      }, 2400);
+    });
+  });
+  return () => {
+    cancelAnimationFrame(frame1);
+    cancelAnimationFrame(frame2);
+    if (timer !== undefined) clearTimeout(timer);
+    marked?.classList.remove(...FLASH);
+  };
 }
 
 export function Chat({
@@ -468,6 +491,7 @@ export function Chat({
   }
 
   function startClean() {
+    clearFocusMessage();
     leave();
     shownId.current = undefined;
     setThread(undefined);
@@ -552,6 +576,7 @@ export function Chat({
 
   /** Takes a chat off the active list, from every page loaded. */
   function dropActive(id: string) {
+    firstPage.current = withoutThread(firstPage.current, id);
     threads.mutate((page) => page && { ...page, threads: withoutThread(page.threads, id) });
     setOlder((prev) => prev && { ...prev, threads: withoutThread(prev.threads, id) });
   }
@@ -561,6 +586,7 @@ export function Chat({
    */
   function openHit(hit: SearchHit) {
     if (hit.message_id) requestFocusMessage(hit.thread_id, hit.message_id);
+    else clearFocusMessage();
     if (hit.thread_id !== shownId.current) openByIdRef.current(hit.thread_id);
     onRoute(hit.thread_id);
   }
@@ -599,6 +625,13 @@ export function Chat({
     try {
       const renamed = await api.updateThread(item.id, { title: next });
       if (renamed.id === thread?.id) setThread(renamed);
+      setOlder(
+        (prev) =>
+          prev && {
+            ...prev,
+            threads: prev.threads.map((t) => (t.id === renamed.id ? renamed : t)),
+          },
+      );
     } catch (cause) {
       setRailError(errorMessage(cause));
     }
@@ -668,7 +701,7 @@ export function Chat({
       thread?.id,
       messages.map((message) => message.id),
     );
-    if (id) flashMessage(id);
+    if (id) return flashMessage(id);
   }, [thread?.id, messages, focusTick]);
   useEffect(() => {
     const pending = takePendingOpenThread();
@@ -693,6 +726,7 @@ export function Chat({
   }, [chatRoute]);
 
   async function openThread(next: Thread) {
+    clearFocusMessage();
     const signal = leave();
     shownId.current = next.id;
     setThread(next);
@@ -1634,7 +1668,7 @@ function ChatList({
   const [query, setQuery] = useState("");
   const shown = filterThreads(active, archived, filter, searching ? query : "");
   const groups = recencyGroups(shown);
-  const found = useChatSearch(searching ? query : "");
+  const found = useChatSearch(searching ? query : "", filter === "archived" ? true : false);
   const hits = visibleHits(found.hits, filter, shown);
   const now = Date.now();
   const closeSearch = () => {
