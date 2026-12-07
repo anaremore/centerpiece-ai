@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { api, type NotificationPrefsPatch, type NotificationSettings, type RuleMode } from "../api";
 import { isNativeCapacitor } from "../boot";
 import { useBrand } from "../brand";
@@ -79,11 +79,24 @@ function PrefsForm({
   undo: (ruleId: string) => void;
 }) {
   const { prefs, policy, rules } = data;
+  const [quietStart, setQuietStart] = useState(prefs.quiet_start);
+  const [quietEnd, setQuietEnd] = useState(prefs.quiet_end);
   const [cap, setCap] = useState(String(prefs.daily_cap));
+  useEffect(() => {
+    setQuietStart(prefs.quiet_start);
+    setQuietEnd(prefs.quiet_end);
+    setCap(String(prefs.daily_cap));
+  }, [prefs.quiet_start, prefs.quiet_end, prefs.daily_cap]);
   const off = !prefs.enabled;
 
   const saveTime = (field: "quiet_start" | "quiet_end", value: string) => {
-    if (isClockTime(value) && value !== prefs[field]) update({ [field]: value });
+    if (isClockTime(value)) {
+      if (value !== prefs[field]) update({ [field]: value });
+    } else if (field === "quiet_start") {
+      setQuietStart(prefs.quiet_start);
+    } else {
+      setQuietEnd(prefs.quiet_end);
+    }
   };
   const saveCap = () => {
     const value = Number(cap);
@@ -112,16 +125,18 @@ function PrefsForm({
           <Input
             type="time"
             aria-label="Quiet hours start"
-            defaultValue={prefs.quiet_start}
+            value={quietStart}
             disabled={busy || off || !prefs.quiet_hours_enabled}
+            onChange={(event) => setQuietStart(event.target.value)}
             onBlur={(event) => saveTime("quiet_start", event.target.value)}
           />
           to
           <Input
             type="time"
             aria-label="Quiet hours end"
-            defaultValue={prefs.quiet_end}
+            value={quietEnd}
             disabled={busy || off || !prefs.quiet_hours_enabled}
+            onChange={(event) => setQuietEnd(event.target.value)}
             onBlur={(event) => saveTime("quiet_end", event.target.value)}
           />
         </span>

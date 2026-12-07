@@ -396,8 +396,9 @@ pub fn schedule_notifications<Tz: TimeZone>(
         *per_day.entry(day).or_insert(0) += 1;
         if digest {
             digests.push(at);
+        } else {
+            last_sent = Some(last_sent.map_or(at, |last| last.max(at)));
         }
-        last_sent = Some(last_sent.map_or(at, |last| last.max(at)));
         plan.insert(candidate.id, Some(at));
     }
     plan

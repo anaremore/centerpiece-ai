@@ -26,7 +26,7 @@ import {
 } from "../../../mobile/src/insightNotifier.ts";
 import type { CapacitorBridge } from "../../../mobile/src/runtime.ts";
 import { activeApiTransport, api } from "../api";
-import { readDeviceMute } from "../lib/deviceMute.ts";
+import { readDeviceMute, writeDeviceMute } from "../lib/deviceMute.ts";
 import { privacyEvents } from "../relay/privacyEvents.ts";
 import { remoteState, subscribeRemote } from "../relay/remote.ts";
 import { setDeviceKeyStore, setPairingQrScanner } from "../relay/runtime.ts";
@@ -105,6 +105,7 @@ export async function bootMobileCompanion(options: { render: () => void }) {
   privacyEvents.subscribe((event) => {
     if (event.type === "unpair") {
       insightNotifier.clear();
+      writeDeviceMute(globalThis.localStorage, false);
       void insightSink?.clearDelivered?.();
     }
   });
