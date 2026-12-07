@@ -663,6 +663,9 @@ fn user_routes() -> Router<AppState> {
             "/insights/:id/acknowledge",
             post(records::acknowledge_insight),
         )
+        // Issue #69: actionable insights, here and on paired devices (the user's own Pulse).
+        .route("/insights/:id/snooze", post(records::snooze_insight))
+        .route("/insights/:id/done", post(records::complete_insight))
         .route("/connectors/status", get(records::connector_status))
         .route(
             "/finance/transactions",

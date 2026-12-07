@@ -632,6 +632,8 @@ fn insight(title: &str) -> ProactiveInsight {
         severity: InsightSeverity::Info,
         acknowledged: false,
         created_at: Utc::now(),
+        snoozed_until: None,
+        task_id: None,
     }
 }
 

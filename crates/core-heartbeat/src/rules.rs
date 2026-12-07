@@ -10,6 +10,7 @@ use core_store::{
 };
 use core_types::{DomainTag, InsightSeverity, TaskStatus, TrustTaint};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::error::{HeartbeatError, HeartbeatResult};
 
@@ -102,6 +103,9 @@ pub struct RuleCandidate {
     pub severity: InsightSeverity,
     /// Optional per-candidate cooldown override; defaults to `RuleSpec::cooldown_seconds`.
     pub cooldown_override: Option<Duration>,
+    /// Issue #69: the single task this candidate is about, stored as `ProactiveInsight::task_id`
+    /// so Pulse's "Mark done" completes it. `None` when the candidate covers zero or several tasks.
+    pub task_id: Option<Uuid>,
 }
 
 impl RuleCandidate {
@@ -126,6 +130,7 @@ impl fmt::Debug for RuleCandidate {
             .field("trust", &self.trust)
             .field("severity", &self.severity)
             .field("cooldown_override", &self.cooldown_override)
+            .field("task_id", &self.task_id)
             .finish()
     }
 }
@@ -334,6 +339,7 @@ impl HeartbeatRule for LowSleepRecoveryRule {
             trust: latest.trust,
             severity,
             cooldown_override: None,
+            task_id: None,
         }])
     }
 }
@@ -454,6 +460,7 @@ impl HeartbeatRule for SpendingAnomalyRule {
             trust: latest.trust,
             severity,
             cooldown_override: None,
+            task_id: None,
         }])
     }
 }
@@ -567,6 +574,11 @@ impl HeartbeatRule for OverdueTasksRule {
                 trust: combined_trust,
                 severity,
                 cooldown_override: None,
+                // One overdue task: "Mark done" in Pulse completes it. Several: only the insight.
+                task_id: match overdue.as_slice() {
+                    [only] => Some(only.id),
+                    _ => None,
+                },
             });
         }
 
@@ -657,5 +669,39 @@ mod tests {
         )
         .await;
         assert!(later_enough.is_empty(), "{later_enough:?}");
+    }
+
+    fn overdue(domain: DomainTag, now: DateTime<Utc>) -> core_types::TaskItem {
+        core_types::TaskItem {
+            id: Uuid::new_v4(),
+            title: "Refill prescription".to_owned(),
+            notes: None,
+            status: TaskStatus::Open,
+            priority: 1,
+            due_at: Some(now - Duration::hours(2)),
+            domain,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Issue #69: an overdue-tasks insight about exactly one task names it (`task_id`), so Pulse's
+    /// "Mark done" completes it; an insight about several names none.
+    #[tokio::test]
+    async fn one_overdue_task_is_linked_and_several_are_not() {
+        let store = SqliteStore::open_in_memory(StoreKey::from_bytes([2; 32])).expect("store");
+        let now = Utc::now();
+        let single = overdue(DomainTag::Health, now);
+        store.upsert_task(&single).await.expect("task");
+        for _ in 0..2 {
+            store.upsert_task(&overdue(DomainTag::Finance, now)).await.expect("task");
+        }
+        let ctx = RuleContext { now, time_series: &store, ledger: &store, tasks: &store, memories: &store };
+        let candidates = OverdueTasksRule::default().evaluate(&ctx).await.expect("evaluate");
+        let by_domain = |d: DomainTag| candidates.iter().find(|c| c.domain == d).expect("candidate");
+        assert_eq!(by_domain(DomainTag::Health).task_id, Some(single.id));
+        assert_eq!(by_domain(DomainTag::Finance).task_id, None);
     }
 }

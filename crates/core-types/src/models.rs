@@ -634,6 +634,14 @@ pub struct ProactiveInsight {
     pub severity: InsightSeverity,
     pub acknowledged: bool,
     pub created_at: DateTime<Utc>,
+    /// Issue #69: hidden from Pulse until this time, then back on its own. `None` when never
+    /// snoozed.
+    #[serde(default)]
+    pub snoozed_until: Option<DateTime<Utc>>,
+    /// Issue #69: the one task this insight is about (e.g. a single overdue task), which
+    /// `POST /insights/:id/done` completes along with the insight. `None` for every other insight.
+    #[serde(default)]
+    pub task_id: Option<Uuid>,
 }
 
 impl fmt::Debug for ProactiveInsight {
@@ -649,6 +657,8 @@ impl fmt::Debug for ProactiveInsight {
             .field("severity", &self.severity)
             .field("acknowledged", &self.acknowledged)
             .field("created_at", &self.created_at)
+            .field("snoozed_until", &self.snoozed_until)
+            .field("task_id", &self.task_id)
             .finish()
     }
 }
@@ -1015,6 +1025,8 @@ mod tests {
             severity: InsightSeverity::Info,
             acknowledged: false,
             created_at: now,
+            snoozed_until: None,
+            task_id: None,
         };
         assert!(!format!("{ins:?}").contains(sentinel));
 

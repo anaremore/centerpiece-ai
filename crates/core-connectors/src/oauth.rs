@@ -951,6 +951,8 @@ impl GoogleTokenProvider {
             severity: InsightSeverity::Warning,
             acknowledged: false,
             created_at: now,
+            snoozed_until: None,
+            task_id: None,
         };
         self.insights.insert_insight(&insight).await?;
         Ok(())

@@ -92,6 +92,8 @@ impl CloudExhaustionAlert {
             severity: InsightSeverity::Info,
             acknowledged: false,
             created_at: now,
+            snoozed_until: None,
+            task_id: None,
         };
         self.push.dispatch(&insight).await.map(Some)
     }

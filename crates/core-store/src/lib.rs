@@ -19,7 +19,7 @@ pub use salient::salient_tokens;
 pub use sqlite::SqliteStore;
 pub use traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
-    InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
+    InsightCompletion, InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
     GoalFilter, MemoryFilter, MemorySearchHit, MemoryStore, QueryEmbedding, ProfileStore, ProposalOutcome, UndoOutcome, UndoScope, RawCaptureFilter, RawCaptureStore,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
     TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UsageStore,

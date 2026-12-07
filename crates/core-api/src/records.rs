@@ -84,6 +84,8 @@ pub async fn pulse(State(state): State<AppState>) -> Result<impl IntoResponse, A
         .list_insights(&InsightFilter {
             unacknowledged_only: true,
             limit: Some(DEFAULT_LIMIT),
+            // Issue #69: a snoozed insight is hidden until its snooze ends, then back by itself.
+            active_at: Some(Utc::now()),
             ..InsightFilter::default()
         })
         .await?;
@@ -743,6 +745,90 @@ pub async fn acknowledge_insight(
     .await
 }
 
+/// Issue #69: the longest snooze, 7 days.
+pub const MAX_SNOOZE_MINUTES: u32 = 7 * 24 * 60;
+/// Issue #69: the snooze when the body names none, 1 hour.
+pub const DEFAULT_SNOOZE_MINUTES: u32 = 60;
+
+/// `POST /insights/:id/snooze`. `minutes` is 1 to [`MAX_SNOOZE_MINUTES`], 60 when left out.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnoozeRequest {
+    #[serde(default = "default_snooze_minutes")]
+    minutes: u32,
+}
+
+fn default_snooze_minutes() -> u32 {
+    DEFAULT_SNOOZE_MINUTES
+}
+
+/// Issue #69: hides an insight from Pulse for `minutes`; it comes back by itself afterwards.
+/// Answers `{ id, snoozed_until }`, `400` for minutes outside 1 to 7 days, `404` for an unknown
+/// id. The audit event carries the id and the minutes only.
+pub async fn snooze_insight(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<SnoozeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !(1..=MAX_SNOOZE_MINUTES).contains(&body.minutes) {
+        return Err(ApiError::invalid(format!(
+            "minutes must be 1 to {MAX_SNOOZE_MINUTES}"
+        )));
+    }
+    to_completion(async move {
+        let until = Utc::now() + chrono::Duration::minutes(i64::from(body.minutes));
+        if !state.store.snooze_insight(id, until).await? {
+            return Err(ApiError::not_found("insight"));
+        }
+        let event = audit_event(
+            actor,
+            "insight_snoozed",
+            "snoozed",
+            json!({ "insight_id": id, "minutes": body.minutes }),
+        );
+        state.store.append_audit_event(&event).await?;
+        Ok(Json(json!({ "id": id, "snoozed_until": until })))
+    })
+    .await
+}
+
+/// Issue #69: "Mark done". Acknowledges the insight and, in the same transaction, completes the
+/// one task it is about, if it has one that is still open. Answers
+/// `{ id, acknowledged: true, task_id, task_completed }`; `404` for an unknown id. Repeating it is
+/// harmless. The audit event carries ids only.
+pub async fn complete_insight(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    to_completion(async move {
+        let Some(done) = state.store.complete_insight(id, Utc::now()).await? else {
+            return Err(ApiError::not_found("insight"));
+        };
+        if done.newly_acknowledged || done.task_completed {
+            let event = audit_event(
+                actor,
+                "insight_done",
+                "done",
+                json!({
+                    "insight_id": id,
+                    "task_id": done.task_id,
+                    "task_completed": done.task_completed,
+                }),
+            );
+            state.store.append_audit_event(&event).await?;
+        }
+        Ok(Json(json!({
+            "id": id,
+            "acknowledged": true,
+            "task_id": done.task_id,
+            "task_completed": done.task_completed,
+        })))
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FinanceTransactionQuery {
@@ -804,3 +890,7 @@ pub async fn list_health_metrics(
 #[cfg(test)]
 #[path = "records_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "insights_tests.rs"]
+mod insights_tests;

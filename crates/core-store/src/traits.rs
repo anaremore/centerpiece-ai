@@ -223,6 +223,21 @@ pub struct InsightFilter {
     pub unacknowledged_only: bool,
     pub since: Option<DateTime<Utc>>,
     pub limit: Option<usize>,
+    /// Issue #69: only insights not snoozed at this time (`snoozed_until` unset or `<=` it), so a
+    /// snoozed insight comes back on its own once its snooze ends.
+    pub active_at: Option<DateTime<Utc>>,
+}
+
+/// What `InsightStore::complete_insight` did (Issue #69).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InsightCompletion {
+    /// Whether the insight went from unacknowledged to acknowledged (`false`: it already was).
+    pub newly_acknowledged: bool,
+    /// The task the insight is about, if any.
+    pub task_id: Option<Uuid>,
+    /// Whether that task went from open or in progress to done (`false`: no task, the task is
+    /// gone, or it was already done or cancelled).
+    pub task_completed: bool,
 }
 
 /// Filter parameters for querying `audit_events` (pushed into SQL `WHERE`).
@@ -463,6 +478,17 @@ pub trait InsightStore: Send + Sync {
     /// Returns `Ok(None)` when no insight with `id` exists, `Ok(Some(true))` when it transitioned
     /// from unacknowledged to acknowledged, and `Ok(Some(false))` when it was already acknowledged.
     async fn acknowledge_insight_idempotent(&self, id: Uuid) -> StoreResult<Option<bool>>;
+    /// Issue #69: hides an insight from `InsightFilter::active_at` listings until `until`.
+    /// Returns `false` when no insight with `id` exists.
+    async fn snooze_insight(&self, id: Uuid, until: DateTime<Utc>) -> StoreResult<bool>;
+    /// Issue #69: acknowledges an insight and, in the same transaction, marks its linked task (if
+    /// any, and still open or in progress) done at `now`. `Ok(None)` when no insight with `id`
+    /// exists.
+    async fn complete_insight(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<InsightCompletion>>;
     /// Atomically checks whether `fingerprint` is in cooldown at `now`.
     /// Returns `Ok(true)` if the insight is allowed to fire (and records/updates its cooldown),
     /// or `Ok(false)` if deduplicated within an active cooldown window.

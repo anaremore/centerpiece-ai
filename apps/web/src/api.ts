@@ -73,6 +73,10 @@ export interface Insight {
   severity: "info" | "warning" | "urgent";
   acknowledged: boolean;
   created_at: string;
+  /** Issue #69: hidden from Pulse until then; back by itself afterwards. */
+  snoozed_until?: string | null;
+  /** Issue #69: the one task "Mark done" also completes. */
+  task_id?: string | null;
 }
 
 /** How hard a model thinks for a turn. `auto` lets the daemon decide (Issue #12e). */
@@ -1600,8 +1604,12 @@ export const api = {
   /** Runs `--version` of every subscription CLI profile (zero tokens). Loopback only. */
   probeCloudClis: async () =>
     (await json<{ profiles: CloudProbe[] }>("POST", "/models/cloud/probe")).profiles,
-  acknowledgeInsight: (id: string) =>
-    json<{ id: string; acknowledged: boolean }>("POST", `/insights/${id}/acknowledge`),
+  /** Issue #69: acknowledges the insight and completes its linked task, if any. */
+  completeInsight: (id: string) =>
+    json<{ task_completed: boolean }>("POST", `/insights/${id}/done`),
+  /** Issue #69: hides the insight for 1 to 10080 minutes. */
+  snoozeInsight: (id: string, minutes: number) =>
+    json<{ snoozed_until: string }>("POST", `/insights/${id}/snooze`, { minutes }),
   threads: async ({ archived }: { archived?: ThreadArchiveFilter } = {}) =>
     (
       await json<{ threads: Thread[] }>(

@@ -968,6 +968,8 @@ async fn dogfood_read_and_insight_acknowledge_endpoints_work_and_enforce_bounds(
             fingerprint: format!("fp-{insight_id}"),
             acknowledged: false,
             created_at: now,
+            snoozed_until: None,
+            task_id: None,
         })
         .await
         .expect("insert insight");

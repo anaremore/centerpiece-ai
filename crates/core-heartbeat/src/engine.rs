@@ -204,6 +204,8 @@ impl HeartbeatEngine {
                     severity: candidate.severity,
                     acknowledged: false,
                     created_at: now,
+                    snoozed_until: None,
+                    task_id: candidate.task_id,
                 };
 
                 if let Err(err) = self.insights.insert_insight(&insight).await {
