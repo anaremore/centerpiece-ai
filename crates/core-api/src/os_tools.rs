@@ -557,6 +557,68 @@ impl<'a> CallOrigin<'a> {
     }
 }
 
+/// Ambient-only domains a new or renamed row may leave out of its storage domain (Issue #62,
+/// `ADR-038`): the status lines of the LifeMap (`Lights on`, the next calendar events). Every other
+/// domain the ambient context alone brought in (`health` or `finance` of an open task or a digest,
+/// or `smart_home`/`calendar` from a task title or digest) stays, as the model may have copied its
+/// text into the row.
+const AMBIENT_RELEASABLE: [DomainTag; 2] = [DomainTag::SmartHome, DomainTag::Calendar];
+
+/// Issue #62 (`ADR-038`): what a chat turn's admitted local ambient status lines alone added to it
+/// ([`core_router::RoutingDecision::ambient_only_domains`]), set by the chat host around one
+/// [`McpHost::invoke`] of the turn's model calls ([`with_ambient_scope`]).
+///
+/// Storage only. The call's [`TaintedContext`] keeps every ambient domain and its local lock, so
+/// the gate and every other transport see the turn as it is; only [`storage_domain`] of the
+/// personal tools reads this. Host-set, never from the model; bound to the call's thread; absent
+/// (an approval executed later, a reflex, a test), nothing is released.
+#[derive(Debug, Clone)]
+struct AmbientScope {
+    thread_id: Uuid,
+    ambient_only: Vec<DomainTag>,
+    /// The turn is `locked_local` only because its ambient context was admitted.
+    locked_by_ambient_only: bool,
+}
+
+tokio::task_local! {
+    static AMBIENT_SCOPE: AmbientScope;
+}
+
+/// Runs `invoke` (one [`McpHost::invoke`] of a call of `decision`'s turn) with that turn's
+/// [`AmbientScope`].
+pub(crate) async fn with_ambient_scope<F: std::future::Future>(
+    decision: &core_router::RoutingDecision,
+    invoke: F,
+) -> F::Output {
+    let scope = AmbientScope {
+        thread_id: decision.thread_id,
+        ambient_only: decision.ambient_only_domains.iter().copied().collect(),
+        locked_by_ambient_only: decision.locked_local && !decision.locked_local_before_ambient,
+    };
+    AMBIENT_SCOPE.scope(scope, invoke).await
+}
+
+/// The domains and local lock a personal tool stores `call` with: the call's own, less what only
+/// its turn's ambient context brought in ([`AmbientScope`]).
+fn storage_origin(call: &TaintedContext<McpToolCall>) -> (Vec<DomainTag>, bool) {
+    let scope = AMBIENT_SCOPE
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|scope| call.thread_id() == Some(scope.thread_id));
+    let released = |domain: &DomainTag| {
+        scope.as_ref().is_some_and(|scope| {
+            AMBIENT_RELEASABLE.contains(domain) && scope.ambient_only.contains(domain)
+        })
+    };
+    let domains = call.domains().iter().copied().filter(|d| !released(d)).collect();
+    // Only a lock that the ambient context alone set is released, and only for storage. A call
+    // with no domain at all is locked for that reason (`TaintedContext::new_multi`) and stays so.
+    let lock_released = !call.domains().is_empty()
+        && scope.as_ref().is_some_and(|scope| scope.locked_by_ambient_only);
+    let force_local_only = call.is_force_local_only() && !lock_released;
+    (domains, force_local_only)
+}
+
 /// Strictest-first domain selection so `LocalOnly` data (e.g. `Health`, `Finance`, `Audio`)
 /// can never silently downgrade to `Tasks` or `Notes` (`AskBeforeCloud`).
 fn storage_domain(default: DomainTag, origin: &CallOrigin<'_>) -> Result<DomainTag, String> {
@@ -929,11 +991,11 @@ impl LocalMcpTransport for PersonalLocalTools {
         &self,
         call: &TaintedContext<McpToolCall>,
     ) -> McpResult<McpToolOutput> {
-        let domains: Vec<DomainTag> = call.domains().iter().copied().collect();
+        let (domains, force_local_only) = storage_origin(call);
         let origin = CallOrigin {
             trust: call.trust(),
             domains: &domains,
-            force_local_only: call.is_force_local_only(),
+            force_local_only,
         };
         self.dispatch(call.as_local_ref(), &origin).await
     }

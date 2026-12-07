@@ -883,6 +883,7 @@ fn private_ambient() -> core_types::TaintedContext<core_router::LocalAmbient> {
     let ambient = core_router::LocalAmbient {
         situational: vec!["Lights on: 2 (Office)".to_owned()],
         continuity: vec![format!("[Doctor visit] A1C was {AMBIENT_SECRET}")],
+        ..core_router::LocalAmbient::default()
     };
     core_types::TaintedContext::new_multi(
         ambient,

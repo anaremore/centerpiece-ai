@@ -1366,7 +1366,11 @@ async fn use_tools(
             is_unattended: false,
         };
         let tainted = tainted_call(call.clone(), decision);
-        match state.mcp.invoke(tainted, gate).await {
+        // Issue #62: the gate still sees every ambient domain and the lock; only the storage
+        // domain of a personal tool's new row leaves out the LifeMap's status lines.
+        let invoked =
+            crate::os_tools::with_ambient_scope(decision, state.mcp.invoke(tainted, gate)).await;
+        match invoked {
             Ok(McpInvokeOutcome::Completed { output }) => results.push((call, output)),
             Ok(McpInvokeOutcome::ApprovalRequired {
                 approval_id,

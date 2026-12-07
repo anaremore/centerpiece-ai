@@ -786,3 +786,248 @@ async fn a_bare_follow_up_carries_its_topic_but_hydrates_no_card() {
     );
     state.hue.shutdown().await;
 }
+
+/// What a "remind me ..." turn on a hub with a light on did.
+struct ReminderTurn {
+    sse: String,
+    first_prompt: String,
+    stored: Vec<TaskItem>,
+}
+
+/// Issue #62: a hub with a paired test Hue bridge (one light on, so the LifeMap says `Lights on`),
+/// the built-in `personal` tools and a local model whose first answer is a
+/// `personal__schedule_reminder` call for `reminder`; then the user's own `message`.
+async fn reminder_turn(message: &str, reminder: &str) -> ReminderTurn {
+    reminder_turn_with(message, reminder, |_| async {}).await
+}
+
+async fn reminder_turn_with<F, Fut>(message: &str, reminder: &str, setup: F) -> ReminderTurn
+where
+    F: FnOnce(AppState) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use core_connectors::hue::test_bridge::{test_anchors, TestBridge, TestCert};
+    use core_router::{LocalBackendKind, LocalProviderConfig};
+    use std::sync::Mutex;
+    use tower::ServiceExt;
+
+    let remind_at = (Utc::now() + Duration::hours(20)).to_rfc3339();
+    let arguments = json!({ "message": reminder, "remind_at": remind_at }).to_string();
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&bodies);
+    let model = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let seen = Arc::clone(&seen);
+            let arguments = arguments.clone();
+            async move {
+                let mut seen = seen.lock().expect("lock");
+                seen.push(body);
+                let delta = if seen.len() == 1 {
+                    json!({ "tool_calls": [{ "index": 0, "id": "c1", "function": {
+                        "name": "personal__schedule_reminder",
+                        "arguments": arguments,
+                    } }] })
+                } else {
+                    json!({ "content": "Reminder set." })
+                };
+                let chunk = json!({ "choices": [{ "delta": delta }] });
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, model).await });
+
+    let bridge = TestBridge::start(TestCert::SelfSigned).await;
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([62; 32])).expect("store"));
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: url,
+            ..LocalProviderConfig::default()
+        },
+        ..RouterConfig::default()
+    };
+    let router = ModelRouter::new(config, PrivacyPolicy::default(), Arc::clone(&store) as _, Arc::clone(&store) as _)
+        .expect("router");
+    let pairing = crate::PairingConfig { app_url: "https://app.example".to_owned(), relay_url: None };
+    let devices = crate::DeviceService::load(Arc::clone(&store), pairing).await.expect("devices");
+    let access = crate::AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
+    let state = AppState::new(Arc::clone(&store), Arc::new(router), Arc::new(devices), access)
+        .with_hue_net(crate::hue::HueNet::for_tests(test_anchors(), bridge.addr));
+    state.hue.start_test_bridge("hue").await;
+    crate::hue_tools::register_hue_tools(state.mcp(), Arc::clone(&state.hue)).await.expect("hue");
+    assert!(crate::os_tools::register_personal_tools(state.mcp(), Arc::clone(&store)).await.expect("personal"));
+
+    setup(state.clone()).await;
+    let current = thread(&state, "now").await;
+    let app = crate::app(state.clone());
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/chat")
+        .header(header::HOST, "127.0.0.1:8420")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "thread_id": current, "message": message }).to_string()))
+        .expect("request");
+    let response = app.oneshot(request).await.expect("chat");
+    let sse = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.expect("body").to_vec())
+        .expect("utf-8");
+    let first_prompt = bodies.lock().expect("lock").first().cloned().unwrap_or_default();
+    let stored = store.list_tasks(&core_store::TaskFilter::default()).await.expect("tasks");
+    state.hue.shutdown().await;
+    ReminderTurn { sse, first_prompt, stored }
+}
+
+/// The `start` event of a turn's SSE, as JSON.
+fn start_event(sse: &str) -> serde_json::Value {
+    let data = sse
+        .split("\n\n")
+        .find(|frame| frame.contains("event: start"))
+        .and_then(|frame| frame.lines().find_map(|line| line.strip_prefix("data: ")))
+        .unwrap_or_else(|| panic!("no start event: {sse}"));
+    serde_json::from_str(data).expect("start json")
+}
+
+/// Issue #62 (live testing in #58): "Remind me to buy coffee beans tomorrow" on a hub whose
+/// LifeMap says `Lights on` is stored under `tasks`, not `smart_home`, while the turn itself stays
+/// pinned and locked local with `smart_home` in its taint (the model saw the LifeMap, so nothing
+/// it proposes may leave the device). Fails without the ambient storage scope (stored under
+/// `smart_home`).
+#[tokio::test]
+async fn an_ambient_lights_line_does_not_file_a_plain_reminder_under_smart_home() {
+    let turn = reminder_turn("Remind me to buy coffee beans tomorrow", "Buy coffee beans").await;
+    assert!(turn.first_prompt.contains("<situational_awareness"), "{}", turn.first_prompt);
+    assert!(turn.first_prompt.contains("Lights on: 1"), "{}", turn.first_prompt);
+    assert!(turn.first_prompt.contains("personal__schedule_reminder"), "{}", turn.first_prompt);
+    assert!(!turn.sse.contains("approval_required"), "{}", turn.sse);
+
+    let start = start_event(&turn.sse);
+    assert_eq!(start["backend"], "local", "{start}");
+    assert_eq!(start["locked_local"], true, "{start}");
+    assert_eq!(start["pinned_local"], true, "{start}");
+    assert!(
+        start["domains"].as_array().is_some_and(|d| d.iter().any(|d| d == "smart_home")),
+        "the turn keeps the ambient taint: {start}"
+    );
+
+    assert_eq!(turn.stored.len(), 1, "{}", turn.sse);
+    assert_eq!(turn.stored[0].title, "Buy coffee beans");
+    assert_eq!(turn.stored[0].domain, DomainTag::Tasks, "{:?}", turn.stored[0]);
+}
+
+/// Issue #62, fail-closed: the same hub, but the user's own message is about their health
+/// ("my A1C"), so the reminder is still stored under `health`, never downgraded to `tasks`.
+#[tokio::test]
+async fn a_health_reminder_on_the_same_hub_is_still_stored_under_health() {
+    let turn = reminder_turn("Remind me to check my A1C tomorrow", "Check my A1C").await;
+    assert!(turn.first_prompt.contains("Lights on: 1"), "{}", turn.first_prompt);
+    let start = start_event(&turn.sse);
+    assert_eq!(start["locked_local"], true, "{start}");
+    assert_eq!(start["pinned_local"], true, "{start}");
+    assert_eq!(turn.stored.len(), 1, "{}", turn.sse);
+    assert_eq!(turn.stored[0].domain, DomainTag::Health, "{:?}", turn.stored[0]);
+}
+
+/// Issue #62 (review B1), fail-closed: an open `smart_home` task in the LifeMap's tasks line
+/// ("Change garage code to 4821") contributes `smart_home` as quoted content, not just the
+/// `Lights on` status line. A new reminder on that turn must stay under `smart_home`, never
+/// downgraded to `tasks`. Fails without `status_only_domains` separation in `ambient.rs`.
+#[tokio::test]
+async fn a_smart_home_task_in_lifemap_keeps_new_reminder_under_smart_home() {
+    let seeded_id = Uuid::new_v4();
+    let turn = reminder_turn_with(
+        "Remind me about the garage thing tomorrow",
+        "Change garage code to 4821",
+        move |state| async move {
+            let now = Utc::now();
+            state
+                .store
+                .upsert_task(&TaskItem {
+                    id: seeded_id,
+                    title: "Change garage code to 4821".to_owned(),
+                    notes: None,
+                    status: TaskStatus::Open,
+                    priority: 2,
+                    due_at: Some(now + Duration::hours(12)),
+                    domain: DomainTag::SmartHome,
+                    trust: TrustTaint::TrustedUser,
+                    source_ref: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .expect("seed smart_home task");
+        },
+    )
+    .await;
+    assert!(turn.first_prompt.contains("Lights on: 1"), "{}", turn.first_prompt);
+    assert!(turn.first_prompt.contains("Change garage code to 4821"), "{}", turn.first_prompt);
+    let created: Vec<&TaskItem> =
+        turn.stored.iter().filter(|t| t.id != seeded_id).collect();
+    assert_eq!(created.len(), 1, "{}", turn.sse);
+    assert_eq!(created[0].domain, DomainTag::SmartHome, "{:?}", created[0]);
+}
+
+/// Issue #62 (review B1), fail-closed: an admitted `<recent_continuity>` digest from a
+/// `locked_local` thread (even with `notes` domain) must keep the ambient storage lock active so
+/// a new reminder cannot downgrade that thread's text into an `AskBeforeCloud` `tasks` row. Fails
+/// without `has_pinned_continuity` in `ambient.rs` / `router.rs`.
+#[tokio::test]
+async fn a_locked_thread_digest_keeps_storage_lock_on_ambient_turn() {
+    let turn = reminder_turn_with(
+        "Remind me to buy coffee beans tomorrow",
+        "Buy coffee beans",
+        |state| async move {
+            let now = Utc::now();
+            let locked = ChatThread {
+                id: Uuid::new_v4(),
+                title: "secret".to_owned(),
+                taint_domains: BTreeSet::new(),
+                trust: TrustTaint::TrustedUser,
+                locked_local: true,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            };
+            state.store.create_thread(&locked).await.expect("locked thread");
+            thread_digest(
+                &state,
+                locked.id,
+                "- Noted: SECRET_LOCKED_THREAD_NOTE",
+                DomainTag::Notes,
+                TrustTaint::TrustedUser,
+            )
+            .await;
+        },
+    )
+    .await;
+    assert!(turn.first_prompt.contains("SECRET_LOCKED_THREAD_NOTE"), "{}", turn.first_prompt);
+    assert!(
+        turn.stored.is_empty(),
+        "reminder must be refused when a locked-thread digest is in ambient context: {:?}",
+        turn.stored
+    );
+}
+
+/// Issue #62 (review N2), fail-closed: when the user's own message is about lights ("turn off
+/// the office lights"), `smart_home` is owned by the turn and the reminder stays under
+/// `smart_home`.
+#[tokio::test]
+async fn an_owned_smart_home_reminder_stays_under_smart_home() {
+    let turn = reminder_turn(
+        "Remind me to turn off the office lights at 10",
+        "Turn off the office lights",
+    )
+    .await;
+    assert!(turn.first_prompt.contains("Lights on: 1"), "{}", turn.first_prompt);
+    assert_eq!(turn.stored.len(), 1, "{}", turn.sse);
+    assert_eq!(turn.stored[0].domain, DomainTag::SmartHome, "{:?}", turn.stored[0]);
+}

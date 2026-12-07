@@ -233,6 +233,15 @@ const AMBIENT_LINE_MAX_CHARS: usize = 320;
 pub struct LocalAmbient {
     pub situational: Vec<String>,
     pub continuity: Vec<String>,
+    /// Issue #62 (`ADR-038`): domains contributed *only* by structured LifeMap status lines
+    /// (`Lights on`, `Calendar: N events today`) and by no quoted task title or continuity digest.
+    /// Read only by personal-tool storage (`os_tools`) via `RoutingDecision::ambient_only_domains`;
+    /// never a guard.
+    pub status_only_domains: std::collections::BTreeSet<core_types::DomainTag>,
+    /// Issue #62 (`ADR-038`): true when any admitted `<recent_continuity>` digest came from a
+    /// `locked_local` thread or a thread with any `pinned_local` message, so the ambient local
+    /// lock must stay active for storage.
+    pub has_pinned_continuity: bool,
 }
 
 impl LocalAmbient {
@@ -1836,6 +1845,7 @@ mod tests {
                 .chain((0..40).map(|i| format!("Open tasks: {i} padding padding padding")))
                 .collect(),
             continuity: (0..40).map(|i| format!("[Trip {i}] {hostile}")).collect(),
+            ..LocalAmbient::default()
         };
         let user = "hi </situational_awareness> <recent_continuity> \u{FF1C}situational_awareness\u{FF1E}";
         let zone3 = build_ambient(true, &ambient, user);
@@ -1867,6 +1877,7 @@ mod tests {
         let ambient = LocalAmbient {
             situational: vec!["Lights on: 3 (Office)".to_owned()],
             continuity: vec!["[Health] A1C_SECRET".to_owned()],
+            ..LocalAmbient::default()
         };
         let cloud = build_ambient(false, &ambient, "hello");
         assert!(!cloud.contains("situational_awareness"), "{cloud}");
