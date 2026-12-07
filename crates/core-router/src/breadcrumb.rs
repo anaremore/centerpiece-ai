@@ -117,11 +117,15 @@ fn looks_like_token(value: &str) -> bool {
 }
 
 fn render_string(raw: &str) -> String {
-    let mut text = sanitize(raw);
+    if looks_like_token(raw.trim()) {
+        return MASKED.to_owned();
+    }
+    let mut scrubbed = raw.to_owned();
+    scrubbed.scrub_hard_pii();
+    let text = sanitize(&scrubbed);
     if looks_like_token(&text) {
         return MASKED.to_owned();
     }
-    text.scrub_hard_pii();
     format!("\"{}\"", cut(&text, MAX_BREADCRUMB_VALUE_CHARS))
 }
 
@@ -161,9 +165,9 @@ pub fn action_breadcrumb(name: &str, arguments_json: &str) -> String {
         _ => serde_json::Map::new(),
     };
     let mut args = String::new();
-    for (key, value) in &arguments {
-        let key = identifier(key, MAX_KEY_CHARS);
-        let arg = format!("{key}={}", render_value(&key, value));
+    for (raw_key, value) in &arguments {
+        let display_key = identifier(raw_key, MAX_KEY_CHARS);
+        let arg = format!("{display_key}={}", render_value(raw_key, value));
         let sep = if args.is_empty() { "" } else { ", " };
         // Leaves room for a final `, …`.
         if args.chars().count() + sep.len() + arg.chars().count() + 3 > budget {
@@ -306,6 +310,20 @@ mod tests {
         }
         assert!(crumb.contains("api_key=***"), "{crumb}");
         assert!(crumb.contains("user=\"alice\""), "{crumb}");
+
+        // Secret suffix past MAX_KEY_CHARS (30) is still detected on the raw key before truncation.
+        let long_key = action_breadcrumb(
+            "acme__login",
+            r#"{"organization_account_integration_secret":"short-val"}"#,
+        );
+        assert!(!long_key.contains("short-val"), "{long_key}");
+        assert!(long_key.contains("=***"), "{long_key}");
+
+        // Inline hard PII is scrubbed BEFORE sanitize so no raw `[` / `]` brackets survive.
+        let pii = action_breadcrumb("acme__note", r#"{"body":"ssn 123-45-6789"}"#);
+        assert!(!pii.contains("123-45-6789"), "{pii}");
+        assert_eq!(pii.matches(']').count(), 1, "{pii}");
+        assert_eq!(pii.matches('[').count(), 1, "{pii}");
     }
 
     #[test]
