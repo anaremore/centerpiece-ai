@@ -148,6 +148,15 @@ describe("topic preview: epistemic frames (Issue #54, ADR-032)", () => {
       ["I’’m moving out next week", "notes"],
       ["We'll probably split up after the holidays", "notes"],
       ["We'd been fighting all week", "notes"],
+      ["I'ma head out early", "notes"],
+      ["Mom’ll be home late tonight", "notes"],
+      ["Kids’ll be home soon", "notes"],
+      ["Husband’d rather stay in tonight", "notes"],
+      ["Mom'll be home late tonight", "notes"],
+      ["Rent’ll be late again this month", "finance"],
+      ["The doctor’ll call tomorrow", "health"],
+      ["Chemo’ll start on Monday", "health"],
+      ["Therapist’d said to rest", "health"],
     ] as const) {
       assert.deepEqual(previewTopic(text).domains, [domain], text);
     }

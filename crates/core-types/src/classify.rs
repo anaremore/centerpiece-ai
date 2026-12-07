@@ -691,35 +691,49 @@ pub fn classify_prompt_with_capabilities(
         if excluded[i] {
             continue;
         }
-        let bigram = |table: &[(&str, &str)]| next.is_some_and(|n| table.contains(&(*tok, n)));
-        if HEALTH_WORDS.contains(tok) || bigram(HEALTH_BIGRAMS) || is_dosage(tok, next) {
+        let stem = apostrophe_stem(tok);
+        let next_stem = next.and_then(apostrophe_stem);
+        let word = |table: &[&str]| table.contains(tok) || stem.is_some_and(|s| table.contains(&s));
+        let bigram = |table: &[(&str, &str)]| {
+            next.is_some_and(|n| {
+                table.contains(&(*tok, n))
+                    || stem.is_some_and(|s| table.contains(&(s, n)))
+                    || next_stem.is_some_and(|ns| table.contains(&(*tok, ns)))
+                    || matches!((stem, next_stem), (Some(s), Some(ns)) if table.contains(&(s, ns)))
+            })
+        };
+        if word(HEALTH_WORDS)
+            || bigram(HEALTH_BIGRAMS)
+            || is_dosage(tok, next)
+            || stem.is_some_and(|s| is_dosage(s, next))
+        {
             mark(DomainTag::Health);
         }
-        if FINANCE_WORDS.contains(tok) || bigram(FINANCE_BIGRAMS) {
+        if word(FINANCE_WORDS) || bigram(FINANCE_BIGRAMS) {
             mark(DomainTag::Finance);
         }
-        if EMAIL_WORDS.contains(tok) {
+        if word(EMAIL_WORDS) {
             mark(DomainTag::Email);
         }
-        if CALENDAR_WORDS.contains(tok) {
+        if word(CALENDAR_WORDS) {
             mark(DomainTag::Calendar);
         }
-        if TASKS_WORDS.contains(tok) {
+        if word(TASKS_WORDS) {
             mark(DomainTag::Tasks);
         }
-        if SMART_HOME_WORDS.contains(tok) || bigram(SMART_HOME_BIGRAMS) {
+        if word(SMART_HOME_WORDS) || bigram(SMART_HOME_BIGRAMS) {
             mark(DomainTag::SmartHome);
         }
-        if MEDIA_WORDS.contains(tok) || bigram(MEDIA_BIGRAMS) {
+        if word(MEDIA_WORDS) || bigram(MEDIA_BIGRAMS) {
             mark(DomainTag::Media);
         }
-        if AUDIO_WORDS.contains(tok) || bigram(AUDIO_BIGRAMS) {
+        if word(AUDIO_WORDS) || bigram(AUDIO_BIGRAMS) {
             mark(DomainTag::Audio);
         }
-        if ACTIVITY_WORDS.contains(tok) || bigram(ACTIVITY_BIGRAMS) {
+        if word(ACTIVITY_WORDS) || bigram(ACTIVITY_BIGRAMS) {
             mark(DomainTag::Activity);
         }
-        if VISION_WORDS.contains(tok) || bigram(VISION_BIGRAMS) {
+        if word(VISION_WORDS) || bigram(VISION_BIGRAMS) {
             mark(DomainTag::Vision);
         }
     }
@@ -993,14 +1007,14 @@ fn starts_epistemic_frame(tokens: &[&str], i: usize) -> bool {
     })
 }
 
-/// Whether `tok` is a first-person weak anchor: either in [`WEAK_ANCHORS`] or a contraction whose
-/// base before the first apostrophe is `"i"` or `"we"` (e.g. `we'll`, `we'd`, `i''m`, `i'ma`), so
-/// curly-apostrophe normalization never drops a personal contraction on phone keyboards.
-fn is_weak_anchor(tok: &str) -> bool {
-    WEAK_ANCHORS.contains(&tok)
-        || tok
-            .split_once('\'')
-            .is_some_and(|(head, _)| matches!(head, "i" | "we"))
+/// The stem before the first inner apostrophe, if any (`"mom'll"` -> `Some("mom")`).
+/// Issue #54 (B1/B2): checked alongside the full token for positive domain, relation, possessive
+/// and weak-anchor matches so curly-apostrophe normalization can never hide a privacy cue inside a
+/// contraction. Never used to widen exclusions or epistemic-frame exemptions.
+fn apostrophe_stem(tok: &str) -> Option<&str> {
+    tok.split_once('\'')
+        .map(|(head, _)| head)
+        .filter(|head| !head.is_empty())
 }
 
 /// First-person cues that make text about the writer's own life. Every cue is judged on its own
@@ -1008,10 +1022,11 @@ fn is_weak_anchor(tok: &str) -> bool {
 /// starts at it): no word elsewhere in the text can veto it.
 fn has_personal_anchor(tokens: &[&str], excluded: &[bool]) -> bool {
     for (i, tok) in tokens.iter().enumerate() {
-        if RELATION_WORDS.contains(tok) {
+        let stem = apostrophe_stem(tok);
+        if RELATION_WORDS.contains(tok) || stem.is_some_and(|s| RELATION_WORDS.contains(&s)) {
             return true;
         }
-        if POSSESSIVES.contains(tok) {
+        if POSSESSIVES.contains(tok) || stem.is_some_and(|s| POSSESSIVES.contains(&s)) {
             let technical_object = tokens
                 .get(i + 1)
                 .is_some_and(|n| TECH_POSSESSIONS.contains(n) || excluded[i + 1]);
@@ -1020,7 +1035,7 @@ fn has_personal_anchor(tokens: &[&str], excluded: &[bool]) -> bool {
             }
             continue;
         }
-        if !is_weak_anchor(tok) {
+        if !WEAK_ANCHORS.contains(tok) && !stem.is_some_and(|s| WEAK_ANCHORS.contains(&s)) {
             continue;
         }
         let prev = i.checked_sub(1).map(|p| tokens[p]);
@@ -1731,22 +1746,43 @@ mod tests {
         assert_eq!(MAX_BARE_FOLLOW_UP_WORDS, 5);
     }
 
-    /// Issue #54 Tier A review B1: normalizing curly apostrophes must never drop personal
-    /// contractions like `We’ll`, `We’d`, or doubled apostrophes `I’’m` to `Public`.
+    /// Issue #54 Tier A review B1/B2: normalizing curly apostrophes must never hide a personal
+    /// anchor, relation word, or topic cue inside a contraction (`We’ll`, `Mom’ll`, `Rent’ll`,
+    /// `doctor’ll`, `Chemo’ll`, `Therapist’d`, `I’’m`).
     #[test]
-    fn first_person_contractions_stay_personal_after_apostrophe_normalization() {
-        for text in [
-            "We\u{2019}ll probably split up after the holidays",
-            "We\u{2019}d been fighting all week",
-            "we\u{2019}ll be at the courthouse tomorrow",
-            "I\u{2019}\u{2019}m moving out next week",
-            "We'll probably split up after the holidays",
-            "We'd been fighting all week",
-            "I'ma head out early",
+    fn contractions_never_lose_privacy_signal_after_apostrophe_normalization() {
+        for (text, expected) in [
+            ("We\u{2019}ll probably split up after the holidays", vec![Notes]),
+            ("We\u{2019}d been fighting all week", vec![Notes]),
+            ("we\u{2019}ll be at the courthouse tomorrow", vec![Notes]),
+            ("I\u{2019}\u{2019}m moving out next week", vec![Notes]),
+            ("We'll probably split up after the holidays", vec![Notes]),
+            ("We'd been fighting all week", vec![Notes]),
+            ("I'ma head out early", vec![Notes]),
+            ("Mom\u{2019}ll be home late tonight", vec![Notes]),
+            ("Kids\u{2019}ll be home soon", vec![Notes]),
+            ("Husband\u{2019}d rather stay in tonight", vec![Notes]),
+            ("Mom'll be home late tonight", vec![Notes]),
+            ("Rent\u{2019}ll be late again this month", vec![Finance]),
+            ("The doctor\u{2019}ll call tomorrow", vec![Health]),
+            ("Chemo\u{2019}ll start on Monday", vec![Health]),
+            ("Therapist\u{2019}d said to rest", vec![Health]),
         ] {
             let result = classify_prompt(text);
-            assert_eq!(result.domains, vec![Notes], "{text}");
-            assert!(result.matched_personal_anchor, "{text}");
+            assert_eq!(result.domains, expected, "{text}");
+            // Property: normalizing `’` to `'` is never less private than splitting `’` on space.
+            let split = classify_prompt(&text.replace('\u{2019}', " "));
+            for domain in &split.domains {
+                if *domain != Public {
+                    assert!(
+                        result.domains.contains(domain)
+                            || (*domain == Notes && !result.is_public()),
+                        "apostrophe normalization weakened {text:?}: split={:?}, norm={:?}",
+                        split.domains,
+                        result.domains
+                    );
+                }
+            }
         }
     }
 
