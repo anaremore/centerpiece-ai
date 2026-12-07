@@ -38,7 +38,7 @@ public class PairingQrScannerPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func present(_ call: CAPPluginCall) {
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [self] in
             guard self.active == nil, let host = self.bridge?.viewController else {
                 return call.reject("unavailable")
             }
