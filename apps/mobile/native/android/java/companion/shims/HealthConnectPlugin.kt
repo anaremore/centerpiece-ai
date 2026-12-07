@@ -16,11 +16,17 @@
 // diary app (e.g. MyFitnessPal) shares meals once the user allows it in Health Connect; nothing
 // here talks to that app. `readDelta` returns records at or after `sinceIso`, oldest first, at
 // most `limit`. Nothing is logged; errors are fixed codes.
+//
+// Issue #89, optional: `enableBackgroundSync` asks for `READ_HEALTH_DATA_IN_BACKGROUND` (only where
+// Health Connect offers it) and schedules `HealthConnectBackgroundWorker` every 4 h;
+// `consumeBackgroundRecords` hands over what it staged (same shapes, per-record types only),
+// `clearBackgroundRecords` drops it, `disableBackgroundSync` cancels the work and wipes it all.
 
 package companion.shims
 
 import androidx.activity.result.ActivityResult
 import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ExerciseSessionRecord
@@ -47,6 +53,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @CapacitorPlugin(name = "HealthConnect")
 class HealthConnectPlugin : Plugin() {
@@ -66,6 +73,73 @@ class HealthConnectPlugin : Plugin() {
 
         private val READ_PERMISSIONS: Set<String> =
             TYPES.values.map { HealthPermission.getReadPermission(it) }.toSet()
+
+        /**
+         * Issue #89: the per-record types the background worker stages. Not meals: those are summed
+         * per whole local day and re-read on every foreground sync.
+         */
+        internal val STAGED_TYPES: Map<String, KClass<out Record>> = TYPES.filterKeys { it != "NutritionRecord" }
+
+        /** `android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND`; optional, asked only on opt-in. */
+        private val BACKGROUND_PERMISSIONS: Set<String> = setOf(HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND)
+
+        private fun millis(instant: Instant): Long = instant.toEpochMilli()
+
+        private fun base(recordType: String, id: String): JSObject =
+            JSObject().put("recordType", recordType).put("metadata", JSObject().put("id", id))
+
+        /** One record in the wire shape above; `null` for a type this shim does not read. */
+        internal fun encode(record: Record): JSObject? = when (record) {
+            is StepsRecord -> base("StepsRecord", record.metadata.id)
+                .put("startTime", millis(record.startTime))
+                .put("endTime", millis(record.endTime))
+                .put("count", record.count)
+            is SleepSessionRecord -> {
+                val stages = JSArray()
+                for (stage in record.stages) {
+                    stages.put(
+                        JSObject()
+                            .put("startTime", millis(stage.startTime))
+                            .put("endTime", millis(stage.endTime))
+                            .put("stage", stage.stage),
+                    )
+                }
+                base("SleepSessionRecord", record.metadata.id)
+                    .put("startTime", millis(record.startTime))
+                    .put("endTime", millis(record.endTime))
+                    .put("stages", stages)
+            }
+            is RestingHeartRateRecord -> base("RestingHeartRateRecord", record.metadata.id)
+                .put("time", millis(record.time))
+                .put("beatsPerMinute", record.beatsPerMinute)
+            is ExerciseSessionRecord -> base("ExerciseSessionRecord", record.metadata.id)
+                .put("startTime", millis(record.startTime))
+                .put("endTime", millis(record.endTime))
+                .put("exerciseType", record.exerciseType)
+            is WeightRecord -> base("WeightRecord", record.metadata.id)
+                .put("time", millis(record.time))
+                .put("weightKg", record.weight.inKilograms)
+            is NutritionRecord -> {
+                // Only the four figures the companion uses; food names and micronutrients stay on the phone.
+                val out = JSObject()
+                    .put("recordType", "NutritionRecord")
+                    .put(
+                        "metadata",
+                        JSObject()
+                            .put("id", record.metadata.id)
+                            .put("lastModifiedTime", millis(record.metadata.lastModifiedTime)),
+                    )
+                    .put("startTime", millis(record.startTime))
+                    .put("endTime", millis(record.endTime))
+                    .put("mealType", record.mealType)
+                record.energy?.let { out.put("energyKcal", it.inKilocalories) }
+                record.protein?.let { out.put("proteinG", it.inGrams) }
+                record.totalCarbohydrate?.let { out.put("carbsG", it.inGrams) }
+                record.totalFat?.let { out.put("fatG", it.inGrams) }
+                out
+            }
+            else -> null
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -199,61 +273,114 @@ class HealthConnectPlugin : Plugin() {
         }
     }
 
-    private fun millis(instant: Instant): Long = instant.toEpochMilli()
+    // Issue #89: opt-in periodic background read (`HealthConnectBackgroundWorker`).
 
-    private fun base(recordType: String, id: String): JSObject =
-        JSObject().put("recordType", recordType).put("metadata", JSObject().put("id", id))
+    private class BackgroundState(val supported: Boolean, val permitted: Boolean, val enabled: Boolean) {
+        fun toJS(): JSObject = JSObject().put("supported", supported).put("permitted", permitted).put("enabled", enabled)
+    }
 
-    private fun encode(record: Record): JSObject? = when (record) {
-        is StepsRecord -> base("StepsRecord", record.metadata.id)
-            .put("startTime", millis(record.startTime))
-            .put("endTime", millis(record.endTime))
-            .put("count", record.count)
-        is SleepSessionRecord -> {
-            val stages = JSArray()
-            for (stage in record.stages) {
-                stages.put(
-                    JSObject()
-                        .put("startTime", millis(stage.startTime))
-                        .put("endTime", millis(stage.endTime))
-                        .put("stage", stage.stage),
-                )
+    /** Blocking parts (WorkManager query): call on `scope` only. */
+    private suspend fun backgroundState(): BackgroundState {
+        if (!available()) return BackgroundState(supported = false, permitted = false, enabled = false)
+        val client = HealthConnectClient.getOrCreate(context)
+        val supported = client.features.getFeatureStatus(HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_IN_BACKGROUND) ==
+            HealthConnectFeatures.FEATURE_STATUS_AVAILABLE
+        val permitted = supported &&
+            HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND in client.permissionController.getGrantedPermissions()
+        return BackgroundState(supported, permitted, HealthConnectBackgroundWorker.isScheduled(context))
+    }
+
+    /** `{ supported, permitted, enabled }`: the device can read in the background, the user allowed it, work is scheduled. */
+    @PluginMethod
+    fun backgroundSyncStatus(call: PluginCall) {
+        scope.launch {
+            try {
+                call.resolve(backgroundState().toJS())
+            } catch (_: Exception) {
+                call.reject("unavailable")
             }
-            base("SleepSessionRecord", record.metadata.id)
-                .put("startTime", millis(record.startTime))
-                .put("endTime", millis(record.endTime))
-                .put("stages", stages)
         }
-        is RestingHeartRateRecord -> base("RestingHeartRateRecord", record.metadata.id)
-            .put("time", millis(record.time))
-            .put("beatsPerMinute", record.beatsPerMinute)
-        is ExerciseSessionRecord -> base("ExerciseSessionRecord", record.metadata.id)
-            .put("startTime", millis(record.startTime))
-            .put("endTime", millis(record.endTime))
-            .put("exerciseType", record.exerciseType)
-        is WeightRecord -> base("WeightRecord", record.metadata.id)
-            .put("time", millis(record.time))
-            .put("weightKg", record.weight.inKilograms)
-        is NutritionRecord -> {
-            // Only the four figures the companion uses; food names and micronutrients stay on the phone.
-            val out = JSObject()
-                .put("recordType", "NutritionRecord")
-                .put(
-                    "metadata",
-                    JSObject()
-                        .put("id", record.metadata.id)
-                        .put("lastModifiedTime", millis(record.metadata.lastModifiedTime)),
-                )
-                .put("startTime", millis(record.startTime))
-                .put("endTime", millis(record.endTime))
-                .put("mealType", record.mealType)
-            record.energy?.let { out.put("energyKcal", it.inKilocalories) }
-            record.protein?.let { out.put("proteinG", it.inGrams) }
-            record.totalCarbohydrate?.let { out.put("carbsG", it.inGrams) }
-            record.totalFat?.let { out.put("fatG", it.inGrams) }
-            out
+    }
+
+    /**
+     * Asks for `READ_HEALTH_DATA_IN_BACKGROUND` through Health Connect's own sheet when it is not
+     * granted yet, then schedules the worker only if it is. Declining resolves with `enabled: false`;
+     * foreground sync is unchanged either way.
+     */
+    @PluginMethod
+    fun enableBackgroundSync(call: PluginCall) {
+        if (!available()) return call.reject("unavailable")
+        scope.launch {
+            try {
+                val state = backgroundState()
+                if (!state.supported) return@launch call.reject("unavailable")
+                if (state.permitted) {
+                    HealthConnectBackgroundWorker.schedule(context)
+                    return@launch call.resolve(backgroundState().toJS())
+                }
+                val intent = PermissionController.createRequestPermissionResultContract()
+                    .createIntent(context, BACKGROUND_PERMISSIONS)
+                withContext(Dispatchers.Main) { startActivityForResult(call, intent, "backgroundPermissionResult") }
+            } catch (_: Exception) {
+                call.reject("unavailable")
+            }
         }
-        else -> null
+    }
+
+    @ActivityCallback
+    private fun backgroundPermissionResult(call: PluginCall?, @Suppress("UNUSED_PARAMETER") result: ActivityResult) {
+        if (call == null) return
+        scope.launch {
+            try {
+                if (backgroundState().permitted) HealthConnectBackgroundWorker.schedule(context)
+                call.resolve(backgroundState().toJS())
+            } catch (_: Exception) {
+                call.reject("unavailable")
+            } finally {
+                bridge.releaseCall(call)
+            }
+        }
+    }
+
+    /** Cancels the worker and deletes what it staged, its changes token and the buffer key. */
+    @PluginMethod
+    fun disableBackgroundSync(call: PluginCall) {
+        scope.launch {
+            try {
+                HealthConnectBackgroundWorker.cancel(context)
+                call.resolve()
+            } catch (_: Exception) {
+                call.reject("unavailable")
+            }
+        }
+    }
+
+    /** Returns the records the worker staged and deletes them. */
+    @PluginMethod
+    fun consumeBackgroundRecords(call: PluginCall) {
+        scope.launch {
+            try {
+                val records = HealthConnectBackgroundStore.take(context)
+                val out = JSArray()
+                for (i in 0 until records.length()) out.put(records.get(i))
+                call.resolve(JSObject().put("records", out))
+            } catch (_: Exception) {
+                call.reject("unavailable")
+            }
+        }
+    }
+
+    /** Deletes the staged records without returning them (forget-recent). */
+    @PluginMethod
+    fun clearBackgroundRecords(call: PluginCall) {
+        scope.launch {
+            try {
+                HealthConnectBackgroundStore.clearRecords(context)
+                call.resolve()
+            } catch (_: Exception) {
+                call.reject("unavailable")
+            }
+        }
     }
 
     override fun handleOnDestroy() {

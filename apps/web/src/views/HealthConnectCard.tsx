@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Badge, Button, ErrorNote } from "../components/ui";
 import { useAction } from "../hooks";
 import type { HealthConnectPanel, HealthConnectStatus } from "../mobile/healthConnectPanel.ts";
-import { healthConnectView, lastSyncLabel, syncResultLabel } from "./healthConnectModel.ts";
+import { backgroundSyncView, healthConnectView, lastSyncLabel, syncResultLabel } from "./healthConnectModel.ts";
 
 /**
  * Settings → Devices → Health Connect (Issue #75), Android only. Connecting opens Health
@@ -32,8 +32,14 @@ export default function HealthConnectCard({ panel }: { panel: HealthConnectPanel
       setStatus(await panel.status());
     });
 
+  const setBackground = (enabled: boolean) =>
+    action.run(async () => {
+      setStatus(await panel.setBackgroundSync(enabled));
+    });
+
   const view = status ? healthConnectView(status) : null;
-  const last = status ? lastSyncLabel(status.lastSyncAt, Date.now()) : null;
+  const last = status ? lastSyncLabel(status, Date.now()) : null;
+  const background = status ? backgroundSyncView(status) : null;
   return (
     <div className="flex flex-col gap-3 rounded-xl border border-line bg-panel p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -67,6 +73,22 @@ export default function HealthConnectCard({ panel }: { panel: HealthConnectPanel
         )}
         {last && <span className="text-xs text-muted">{last}</span>}
       </div>
+      {background && (
+        <label className="flex items-start gap-3 border-t border-line pt-3">
+          <input
+            type="checkbox"
+            role="switch"
+            className="mt-0.5 size-4 shrink-0 accent-local"
+            checked={background.on}
+            disabled={action.busy}
+            onChange={(event) => void setBackground(event.target.checked)}
+          />
+          <span className="min-w-0">
+            <span className="block text-sm font-medium">Background sync (every 4h)</span>
+            <span className="block text-xs text-muted">{background.detail}</span>
+          </span>
+        </label>
+      )}
       {result && (
         <p role="status" className="text-sm text-muted">
           {result}

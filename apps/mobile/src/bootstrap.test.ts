@@ -937,3 +937,186 @@ describe("startMobileCompanion: Health Connect (Issue #75)", () => {
     assert.equal((await companion.healthConnect!.status()).lastSyncAt, null);
   });
 });
+
+describe("startMobileCompanion: Health Connect background sync (Issue #89)", () => {
+  const DAY = 24 * 60 * MINUTE;
+  const ALL = [
+    "StepsRecord",
+    "SleepSessionRecord",
+    "RestingHeartRateRecord",
+    "ExerciseSessionRecord",
+    "WeightRecord",
+    "NutritionRecord",
+  ];
+
+  /** Adds the optional background methods to the Health Connect fake. */
+  function withBackground(hc: HealthConnectFake) {
+    const bg = {
+      supported: true,
+      permitted: false,
+      enabled: false,
+      /** The user allows background reads in Health Connect's sheet. */
+      permitOnEnable: true,
+      staged: [] as unknown[],
+      calls: [] as string[],
+    };
+    const state = () => ({ supported: bg.supported, permitted: bg.permitted, enabled: bg.enabled });
+    Object.assign(hc, {
+      backgroundSyncStatus: async () => {
+        bg.calls.push("status");
+        return state();
+      },
+      enableBackgroundSync: async () => {
+        bg.calls.push("enable");
+        if (bg.permitOnEnable) bg.permitted = true;
+        if (bg.permitted) bg.enabled = true;
+        return state();
+      },
+      disableBackgroundSync: async () => {
+        bg.calls.push("disable");
+        bg.enabled = false;
+        bg.staged.length = 0;
+      },
+      consumeBackgroundRecords: async () => {
+        bg.calls.push("consume");
+        return { records: bg.staged.splice(0) };
+      },
+      clearBackgroundRecords: async () => {
+        bg.calls.push("clear");
+        bg.staged.length = 0;
+      },
+    });
+    return bg;
+  }
+
+  function android(clock: Clock) {
+    const f = fakes(clock);
+    f.healthKit = null;
+    f.healthConnect = healthConnectFake();
+    f.healthConnect.granted = [...ALL];
+    return f;
+  }
+
+  const weights = (sent: OutboxDelivery[]) =>
+    sent
+      .flatMap((d) => (d.payload.kind === "companion_ingest" ? d.payload.batch.items : []))
+      .filter((i): i is HealthMetricItem => i.kind === "health_metric" && i.metric_type === "weight")
+      .map((i) => i.external_id);
+
+  const weight = (id: string, time: number, weightKg = 70) => ({ recordType: "WeightRecord", metadata: { id }, time, weightKg });
+
+  it("an older shim has no background status and syncs exactly as before", async () => {
+    const f = android(new Clock());
+    f.healthConnect!.records.push(weight("w1", T0 - 60 * MINUTE));
+    const { companion } = await start(f);
+    const status = await companion.healthConnect!.status();
+    assert.equal(status.background, null);
+    assert.deepEqual(await companion.healthConnect!.setBackgroundSync(true), status, "a no-op that reports the status");
+    const { sent, send } = collecting();
+    assert.deepEqual((await companion.syncInBackground(send)).errors, {});
+    assert.equal(weights(sent).length, 1);
+  });
+
+  it("reports, turns on (asking for background reads) and turns off the 4-hourly check", async () => {
+    const f = android(new Clock());
+    const bg = withBackground(f.healthConnect!);
+    const { companion } = await start(f);
+    const control = companion.healthConnect!;
+    assert.deepEqual((await control.status()).background, { supported: true, permitted: false, enabled: false });
+    assert.deepEqual((await control.setBackgroundSync(true)).background, { supported: true, permitted: true, enabled: true });
+    assert.deepEqual((await control.setBackgroundSync(false)).background, { supported: true, permitted: true, enabled: false });
+    assert.deepEqual(
+      bg.calls.filter((c) => c !== "status"),
+      ["enable", "disable"],
+    );
+    assert.deepEqual(f.biometricCalls, { isAvailable: 0, verify: 0 }, "never through the gate");
+  });
+
+  it("declined background access leaves it off; unsupported or nothing shared never asks", async () => {
+    const f = android(new Clock());
+    const bg = withBackground(f.healthConnect!);
+    bg.permitOnEnable = false;
+    const { companion } = await start(f);
+    const control = companion.healthConnect!;
+    assert.deepEqual((await control.setBackgroundSync(true)).background, { supported: true, permitted: false, enabled: false });
+    assert.deepEqual(bg.calls.filter((c) => c === "enable"), ["enable"]);
+
+    f.healthConnect!.granted = [];
+    await control.setBackgroundSync(true);
+    bg.supported = false;
+    f.healthConnect!.granted = [...ALL];
+    const status = await control.setBackgroundSync(true);
+    assert.deepEqual(status.background, { supported: false, permitted: false, enabled: false });
+    assert.deepEqual(bg.calls.filter((c) => c === "enable"), ["enable"], "asked once only");
+  });
+
+  it("sends staged records the catch-up window no longer reaches, never staged ones inside it", async () => {
+    const clock = new Clock();
+    const f = android(clock);
+    const hc = f.healthConnect!;
+    const bg = withBackground(hc);
+    hc.records.push(weight("w1", T0 - 60 * MINUTE));
+    const { companion } = await start(f);
+    await companion.syncInBackground(collecting().send);
+
+    // 40 days without opening the app: the foreground read now starts at T0 + 10 days.
+    clock.t = T0 + 40 * DAY;
+    const gap = weight("w-gap", T0 + 2 * DAY, 71);
+    const fresh = weight("w-new", T0 + 39 * DAY, 72);
+    hc.records.push(gap, fresh);
+    bg.staged.push(
+      gap,
+      fresh,
+      // Inside the read window but not returned by the read (as when a capped read stops early):
+      // it must neither go out nor move the watermark past what the read has not returned.
+      weight("w-inside", T0 + 39 * DAY + 12 * 60 * MINUTE, 73),
+      { recordType: "NutritionRecord", metadata: { id: "meal" }, startTime: T0 + DAY, endTime: T0 + DAY, energyKcal: 500 },
+      { recordType: "Bogus", metadata: { id: "x" }, time: T0 + DAY },
+      null,
+    );
+    const { sent, send } = collecting();
+    assert.deepEqual((await companion.syncInBackground(send)).errors, {});
+    const ids = weights(sent);
+    assert.ok(ids.some((id) => id.includes("w-gap")), "the gap record goes out");
+    assert.equal(ids.filter((id) => id.includes("w-new")).length, 1, "read fresh, not twice");
+    assert.ok(!ids.some((id) => id.includes("w-inside")), "a staged record inside the read window is left to the read");
+    assert.deepEqual(bg.staged, [], "taken");
+
+    clock.t += 10 * MINUTE;
+    hc.reads.length = 0;
+    await companion.syncInBackground(collecting().send);
+    const weightRead = hc.reads.find((r) => r.recordTypes[0] === "WeightRecord")!;
+    assert.equal(Date.parse(weightRead.sinceIso), T0 + 39 * DAY - 60 * MINUTE, "the watermark is the read's, not a staged record's");
+  });
+
+  it("a failing take does not stop the foreground read", async () => {
+    const f = android(new Clock());
+    const hc = f.healthConnect!;
+    withBackground(hc);
+    (hc as unknown as { consumeBackgroundRecords: () => Promise<never> }).consumeBackgroundRecords = async () => {
+      throw new Error("unavailable");
+    };
+    hc.records.push(weight("w1", T0 - 60 * MINUTE));
+    const { companion } = await start(f);
+    const { sent, send } = collecting();
+    assert.deepEqual((await companion.syncInBackground(send)).errors, {});
+    assert.equal(weights(sent).length, 1);
+  });
+
+  it("forget-recent deletes staged records; unpair turns background reads off and deletes them", async () => {
+    const f = android(new Clock());
+    const bg = withBackground(f.healthConnect!);
+    const { companion, events } = await start(f);
+    await companion.healthConnect!.setBackgroundSync(true);
+    bg.staged.push(weight("w1", T0 - 60 * MINUTE));
+    events.emit({ type: "forget_recent", windowMs: 15 * MINUTE });
+    await companion.wipesSettled();
+    assert.ok(bg.calls.includes("clear"));
+    assert.deepEqual(bg.staged, []);
+    bg.staged.push(weight("w2", T0 - 30 * MINUTE));
+    await companion.unpair();
+    assert.equal(bg.enabled, false);
+    assert.deepEqual(bg.staged, []);
+    assert.ok(bg.calls.includes("disable"));
+  });
+});

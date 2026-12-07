@@ -10,7 +10,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { BRIDGE_PLUGIN_NAMES } from "./bootstrap.ts";
+import { BRIDGE_PLUGIN_NAMES, HEALTH_CONNECT_BACKGROUND_METHODS } from "./bootstrap.ts";
 import { DEFAULT_KEY } from "./nativeKeyStore.ts";
 import { OUTBOX_KEY_NAME } from "./outboxKey.ts";
 import { PLUGIN_NAMES } from "./runtime.ts";
@@ -64,6 +64,7 @@ const EXPECTED = [
   "android/java/companion/shims/DeviceBiometricPlugin.kt",
   "android/java/companion/shims/PairingQrScannerPlugin.kt",
   "android/java/companion/shims/HealthConnectPlugin.kt",
+  "android/java/companion/shims/HealthConnectBackgroundWorker.kt",
   "android/java/companion/shims/NotificationIngestService.kt",
   "android/java/companion/shims/ShareIntentHandler.kt",
   "android/java/companion/shims/LanTransportPlugin.kt",
@@ -484,3 +485,95 @@ describe("native shims: review round 1", () => {
     assert.match(kotlin("DeviceSecureStoragePlugin.kt"), /catch \(_: StrongBoxUnavailableException\) \{[\s\S]*?\} catch \(_: ProviderException\) \{/);
   });
 });
+
+const LOGGING_FOR_WORKER = /\bLog\.|\bprintln\(|\bTimber\.|System\.(out|err)|printStackTrace/;
+
+describe("native shims: Health Connect permissions and background sync (Issues #75, #89)", () => {
+  const plugin = kotlin("HealthConnectPlugin.kt");
+  const worker = kotlin("HealthConnectBackgroundWorker.kt");
+  const readme = read(join(MOBILE, "README.md"));
+  const doWork = worker.slice(worker.indexOf("override suspend fun doWork()"), worker.indexOf("internal object HealthConnectBackgroundStore"));
+
+  it("names Health Connect permissions with the real android.permission.health. prefix, never the reversed one", () => {
+    // #75 live test: `android.health.permission.READ_*` (reversed) is silently ignored by Android,
+    // so Health Connect's sheet never opens. Only the README's warning may mention it, never a manifest line.
+    for (const file of nativeFiles) assert.doesNotMatch(read(file), /android\.health\.permission\./, file);
+    assert.doesNotMatch(readme, /android:name="android\.health\.permission\./);
+    const declared = [...readme.matchAll(/<uses-permission android:name="(android\.permission\.health\.[^"]+)"/g)].map((m) => m[1]!);
+    assert.deepEqual(declared.sort(), [
+      "android.permission.health.READ_EXERCISE",
+      "android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND",
+      "android.permission.health.READ_NUTRITION",
+      "android.permission.health.READ_RESTING_HEART_RATE",
+      "android.permission.health.READ_SLEEP",
+      "android.permission.health.READ_STEPS",
+      "android.permission.health.READ_WEIGHT",
+    ]);
+    // Read permissions come from the library, never typed out (no typo possible, no write).
+    for (const text of [plugin, worker]) {
+      assert.doesNotMatch(text, /"android\.permission\.health\.|WRITE_|getWritePermission/);
+    }
+    assert.match(plugin, /setOf\(HealthPermission\.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND\)/);
+  });
+
+  it("exposes exactly the background methods the TypeScript side looks for", () => {
+    for (const method of HEALTH_CONNECT_BACKGROUND_METHODS) {
+      assert.match(plugin, new RegExp(`@PluginMethod\\s+fun ${method}\\(call: PluginCall\\)`), method);
+    }
+  });
+
+  it("schedules one unique 4-hourly periodic job, KEEP, on a connected network with the battery not low", () => {
+    assert.match(worker, /const val REPEAT_HOURS = 4L/);
+    assert.match(worker, /const val FLEX_HOURS = 1L/);
+    assert.match(worker, /PeriodicWorkRequestBuilder<HealthConnectBackgroundWorker>\(\s*REPEAT_HOURS,\s*TimeUnit\.HOURS,\s*FLEX_HOURS,\s*TimeUnit\.HOURS,?\s*\)/);
+    assert.match(worker, /\.setRequiredNetworkType\(NetworkType\.CONNECTED\)/);
+    assert.match(worker, /\.setRequiresBatteryNotLow\(true\)/);
+    assert.match(worker, /enqueueUniquePeriodicWork\(WORK_NAME, ExistingPeriodicWorkPolicy\.KEEP, request\)/);
+    assert.doesNotMatch(worker, /OneTimeWorkRequest|ExistingPeriodicWorkPolicy\.(REPLACE|UPDATE|CANCEL_AND_REENQUEUE)|setExpedited|Result\.retry\(\)/);
+    // Scheduled only once background reads are granted.
+    assert.equal((plugin.match(/HealthConnectBackgroundWorker\.schedule\(context\)/g) ?? []).length, 2);
+    assert.match(plugin, /if \(state\.permitted\) \{\s*HealthConnectBackgroundWorker\.schedule\(context\)/);
+    assert.match(plugin, /if \(backgroundState\(\)\.permitted\) HealthConnectBackgroundWorker\.schedule\(context\)/);
+  });
+
+  it("the worker is read-only, offline and exits before reading anything unless allowed", () => {
+    assert.doesNotMatch(worker, /insertRecords|updateRecords|deleteRecords|readRecords|aggregate/);
+    assert.doesNotMatch(worker, /okhttp|OkHttp|HttpURLConnection|URL\(|Socket|java\.net|WebSocket/);
+    const changes = doWork.indexOf("client.getChanges(");
+    assert.ok(changes > 0);
+    for (const gate of [
+      "getSdkStatus(context) != HealthConnectClient.SDK_AVAILABLE) return Result.success()",
+      "PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND !in granted) return Result.success()",
+      "if (types.isEmpty()) return Result.success()",
+    ]) {
+      const at = doWork.indexOf(gate);
+      assert.ok(at > 0 && at < changes, gate);
+    }
+    // Nothing changed: nothing staged, nothing written but the token.
+    assert.match(doWork, /if \(staged\.length\(\) > 0 && !HealthConnectBackgroundStore\.append\(context, staged\)\)/);
+    // Meals are never staged.
+    assert.match(plugin, /STAGED_TYPES: Map<String, KClass<out Record>> = TYPES\.filterKeys \{ it != "NutritionRecord" \}/);
+    assert.match(doWork, /HealthConnectPlugin\.STAGED_TYPES\.filter/);
+    assert.doesNotMatch(worker, LOGGING_FOR_WORKER);
+  });
+
+  it("stages only sealed (Keystore AES-256-GCM), bounded, in noBackupFilesDir", () => {
+    assert.match(worker, /File\(context\.noBackupFilesDir, DIR\)/);
+    assert.doesNotMatch(worker, /\bfilesDir\b|cacheDir|getExternal|Environment\.|MediaStore|SharedPreferences|openFileOutput|DocumentFile/);
+    assert.match(worker, /"AndroidKeyStore"/);
+    assert.match(worker, /TRANSFORMATION = "AES\/GCM\/NoPadding"/);
+    assert.match(worker, /\.setKeySize\(256\)/);
+    assert.match(worker, /\.setRandomizedEncryptionRequired\(true\)/);
+    assert.match(worker, /cipher\.init\(Cipher\.ENCRYPT_MODE, key\(\)\)/, "the Keystore picks the IV");
+    assert.doesNotMatch(worker, /SecureRandom|\/ECB\/|\/CBC\//);
+    assert.equal((worker.match(/cipher\.updateAAD\(AAD\)/g) ?? []).length, 2);
+    // The records file is only ever written sealed.
+    assert.equal((worker.match(/RECORDS_FILE\), /g) ?? []).length, 1);
+    assert.match(worker, /writeAtomically\(File\(dir\(context\), RECORDS_FILE\), seal\(json\)\)/);
+    assert.match(worker, /const val MAX_RECORDS = 2000/);
+    assert.match(worker, /if \(current\.length\(\) \+ records\.length\(\) > MAX_RECORDS\) return false/);
+    // Unpair / disable: records, token and the key go.
+    assert.match(worker, /store\.deleteEntry\(KEY_ALIAS\)/);
+  });
+});
+
