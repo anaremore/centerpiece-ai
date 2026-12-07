@@ -964,6 +964,7 @@ async fn ambient_context_is_left_out_of_runs_that_may_still_reach_a_remote_serve
     media.local_ambient = Some(private_ambient());
     let media = router.route_stream(media).await.expect("route").collect_and_persist().await.expect("media");
     assert!(!media.decision.locked_local && !media.decision.pinned_local);
+    assert!(!media.decision.pinned_by_ambient);
     assert!(!local.last().to_string().contains(AMBIENT_SECRET));
 
     // The same offer on a turn that already sees local-only data (health) gets it.
@@ -972,6 +973,8 @@ async fn ambient_context_is_left_out_of_runs_that_may_still_reach_a_remote_serve
     health.local_ambient = Some(private_ambient());
     let health = router.route_stream(health).await.expect("route").collect_and_persist().await.expect("health");
     assert!(health.decision.locked_local);
+    // Issue #58: pinned by its own `health` data, not only by the ambient context.
+    assert!(!health.decision.pinned_by_ambient);
     assert!(local.last().to_string().contains(AMBIENT_SECRET));
 
     // No remote tool, not a follow-up: admitted, pinned.
@@ -980,6 +983,8 @@ async fn ambient_context_is_left_out_of_runs_that_may_still_reach_a_remote_serve
     plain.local_ambient = Some(private_ambient());
     let plain = router.route_stream(plain).await.expect("route").collect_and_persist().await.expect("plain");
     assert!(plain.decision.locked_local && plain.decision.pinned_local);
+    // Issue #58: nothing but the ambient context pinned it (display only; the pin itself stays).
+    assert!(plain.decision.pinned_by_ambient);
     assert!(local.last().to_string().contains(AMBIENT_SECRET));
 
     // Without ambient context the same turn stays unpinned (Issue #38 behavior unchanged).
@@ -987,4 +992,5 @@ async fn ambient_context_is_left_out_of_runs_that_may_still_reach_a_remote_serve
     let plain = request(bare, "What is 3+3?", &[DomainTag::Public], RouteTarget::Auto);
     let plain = router.route_stream(plain).await.expect("route").collect_and_persist().await.expect("bare");
     assert!(!plain.decision.locked_local && !plain.decision.pinned_local);
+    assert!(!plain.decision.pinned_by_ambient);
 }

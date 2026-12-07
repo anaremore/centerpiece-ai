@@ -30,6 +30,11 @@ export interface TurnActivity {
   model: string | null;
   /** The turn ran locally with local-only data in front of the model (Issue #38). */
   pinnedLocal: boolean;
+  /**
+   * Issue #58: nothing but the daemon's local day summary (the LifeMap) pinned the turn. Only
+   * quiets the pill: `pinnedLocal` stays `true`, and the cloud guards below keep reading it.
+   */
+  pinnedByAmbient?: boolean;
   domains: Domain[];
   /** Saved memories and records the daemon put in front of the model. */
   retrievedCount: number;
@@ -75,10 +80,12 @@ function approvalTool(prompt: ApprovalPrompt): ActivityTool {
 /** The activity of a turn run in this view. */
 export function activityFromTurn(start: TurnStart, extras: TurnExtras = {}): TurnActivity {
   const reasoning = extras.reasoning?.trim();
+  const pinnedLocal = Boolean(start.pinned_local ?? start.locked_local);
   return {
     backend: start.backend,
     model: start.model || null,
-    pinnedLocal: Boolean(start.pinned_local ?? start.locked_local),
+    pinnedLocal,
+    pinnedByAmbient: pinnedLocal && start.pinned_by_ambient === true ? true : undefined,
     domains: [...(start.domains ?? [])],
     retrievedCount: Math.max(0, start.retrieved_count ?? 0),
     omittedTurns: Math.max(0, start.omitted_turns ?? 0),
@@ -144,6 +151,16 @@ const topicName = (domain: Domain): string => domainLabel[domain] ?? domain;
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
+/**
+ * Whether the pill says "Stayed local": the turn was pinned by private data of its own (its
+ * message, records, cards, files or earlier private turns). Issue #58: not when only the local day
+ * summary pinned it, which a local turn carries anyway ("hey, thanks!"). Display only; never a
+ * privacy decision (`canRetryOnCloud` reads `pinnedLocal`).
+ */
+export function stayedLocal(activity: TurnActivity): boolean {
+  return activity.pinnedLocal && !activity.pinnedByAmbient;
+}
+
 /** Whether a turn did anything worth a pill. A plain answer gets none, so simple turns stay clean. */
 export function hasActivity(activity: TurnActivity | undefined): activity is TurnActivity {
   return Boolean(
@@ -153,7 +170,7 @@ export function hasActivity(activity: TurnActivity | undefined): activity is Tur
         (activity.actions?.length ?? 0) > 0 ||
         activity.cards.length > 0 ||
         activity.reasoning ||
-        activity.pinnedLocal ||
+        stayedLocal(activity) ||
         activity.omittedTurns > 0 ||
         activity.failover),
   );
@@ -161,7 +178,7 @@ export function hasActivity(activity: TurnActivity | undefined): activity is Tur
 
 /** Where the turn ran, in two words. */
 export function routeWord(activity: TurnActivity): string | undefined {
-  if (activity.pinnedLocal) return "Stayed local";
+  if (stayedLocal(activity)) return "Stayed local";
   if (activity.backend === "cloud") return "Cloud";
   if (activity.backend === "local") return "Local";
   return undefined;
@@ -205,8 +222,10 @@ export function activityRows(activity: TurnActivity): ActivityRow[] {
   if (where) {
     rows.push({ label: "Route", value: activity.model ? `${where} (${activity.model})` : where });
   }
-  if (activity.pinnedLocal) {
+  if (stayedLocal(activity)) {
     rows.push({ label: "Privacy", value: "Private data in this turn, so it stayed on this machine" });
+  } else if (activity.pinnedLocal) {
+    rows.push({ label: "Privacy", value: "Your day summary was in this turn, so it stayed on this machine" });
   } else if (activity.backend === "cloud") {
     rows.push({ label: "Privacy", value: "Cleared for the cloud on this machine" });
   }

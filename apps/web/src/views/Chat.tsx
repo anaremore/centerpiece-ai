@@ -101,6 +101,7 @@ import {
   promptBefore,
   retryTarget,
   splitActionBreadcrumbs,
+  stayedLocal,
   type TurnActivity,
   type TurnOrigin,
 } from "./turnActivity";
@@ -2016,7 +2017,8 @@ function TurnActivityPill({ activity }: { activity: TurnActivity }) {
   const id = useId();
   const summary = activitySummary(activity);
   if (!summary) return null;
-  const Icon = activity.pinnedLocal ? Lock : activity.backend === "cloud" ? Cloud : ListChecks;
+  const locked = stayedLocal(activity);
+  const Icon = locked ? Lock : activity.backend === "cloud" ? Cloud : ListChecks;
   return (
     <div className="mb-2 flex min-w-0 flex-col items-start">
       <button
@@ -2029,7 +2031,7 @@ function TurnActivityPill({ activity }: { activity: TurnActivity }) {
       >
         <Icon
           aria-hidden
-          className={`size-3.5 shrink-0 ${activity.pinnedLocal ? "text-local" : ""}`}
+          className={`size-3.5 shrink-0 ${locked ? "text-local" : ""}`}
         />
         <span className="min-w-0 truncate">{summary}</span>
         <ChevronDown

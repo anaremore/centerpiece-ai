@@ -8,6 +8,7 @@
 //! Every list is bounded (see the `MAX_*` constants) and [`ResponseCard::enforce_bounds`] cuts a
 //! card to those bounds. `Debug` never prints user text or amounts.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use chrono::{DateTime, Utc};
@@ -177,6 +178,13 @@ pub enum ResponseCard {
         total_open: usize,
         overdue_count: usize,
         items: Vec<TaskCardItem>,
+        /// Issue #58: the domains of every open task the card counts (it lists open tasks of
+        /// every domain: a `finance` task or a reminder stored under a stricter domain is still on
+        /// the user's one list). They taint the turn like the card's own domain, see
+        /// [`HydratedCard::taint_domains`], so a `finance` title on a `tasks` card can never ride
+        /// a cloud prompt. Left off the wire when empty (cards stored before Issue #58).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        task_domains: Vec<DomainTag>,
     },
     Health {
         /// `YYYY-MM-DD` of the newest reading shown, or empty when there is none.
@@ -480,10 +488,12 @@ impl fmt::Debug for ResponseCard {
                 total_open,
                 overdue_count,
                 items,
+                task_domains,
             } => s
                 .field("total_open", total_open)
                 .field("overdue_count", overdue_count)
-                .field("items_len", &items.len()),
+                .field("items_len", &items.len())
+                .field("task_domains", task_domains),
             Self::Health {
                 metrics,
                 latest_workout,
@@ -813,6 +823,18 @@ redacted_debug!(
 );
 
 impl HydratedCard {
+    /// Every domain this card taints a turn with: its declared domain, the domain of its kind
+    /// (so a mislabelled `domain` can never escape `LocalOnly`) and, for a `tasks` card, the
+    /// domains of the tasks it counts (Issue #58).
+    #[must_use]
+    pub fn taint_domains(&self) -> BTreeSet<DomainTag> {
+        let mut domains = BTreeSet::from([self.domain, self.card.domain()]);
+        if let ResponseCard::Tasks { task_domains, .. } = &self.card {
+            domains.extend(task_domains.iter().copied());
+        }
+        domains
+    }
+
     /// Cuts the card (and its sync state) to the `card.v1` bounds.
     pub fn enforce_bounds(&mut self) {
         self.sync.enforce_bounds();
@@ -1076,14 +1098,55 @@ mod tests {
                 total_open: 0,
                 overdue_count: 0,
                 items: Vec::new(),
+                task_domains: Vec::new(),
             },
         };
         let json = serde_json::to_value(&card).expect("json");
         assert_eq!(json["card"]["kind"], "tasks");
         assert_eq!(json["sync"]["state"], "local_only_store");
         assert_eq!(json["domain"], "tasks");
+        // Issue #58: an empty `task_domains` is left off the wire, so older cards round-trip.
+        assert!(json["card"].get("task_domains").is_none());
         let back: HydratedCard = serde_json::from_value(json).expect("round trip");
         assert_eq!(back, card);
+    }
+
+    /// Issue #58: a `tasks` card taints with the domains of the tasks it counts, besides its own
+    /// and its kind's. A `tasks` card stored before Issue #58 (no `task_domains`) still parses.
+    #[test]
+    fn a_tasks_card_taints_with_its_tasks_domains() {
+        let card = HydratedCard {
+            domain: DomainTag::Tasks,
+            trust: TrustTaint::TrustedUser,
+            sync: DomainSyncState::LocalOnlyStore,
+            card: ResponseCard::Tasks {
+                total_open: 2,
+                overdue_count: 0,
+                items: Vec::new(),
+                task_domains: vec![DomainTag::Finance, DomainTag::Tasks],
+            },
+        };
+        assert_eq!(
+            card.taint_domains(),
+            BTreeSet::from([DomainTag::Tasks, DomainTag::Finance])
+        );
+        let json = serde_json::to_value(&card).expect("json");
+        assert_eq!(json["card"]["task_domains"], serde_json::json!(["finance", "tasks"]));
+        let back: HydratedCard = serde_json::from_value(json).expect("round trip");
+        assert_eq!(back.taint_domains(), card.taint_domains());
+
+        let older = serde_json::json!({
+            "domain": "tasks",
+            "trust": "trusted_user",
+            "sync": { "state": "local_only_store" },
+            "card": { "kind": "tasks", "total_open": 1, "overdue_count": 0, "items": [] }
+        });
+        let older: HydratedCard = serde_json::from_value(older).expect("older card parses");
+        assert_eq!(older.taint_domains(), BTreeSet::from([DomainTag::Tasks]));
+        // A mislabelled declared domain still taints with the kind's domain.
+        let mislabelled = HydratedCard { domain: DomainTag::Public, ..card };
+        assert!(mislabelled.taint_domains().contains(&DomainTag::Tasks));
+        assert!(mislabelled.taint_domains().contains(&DomainTag::Finance));
     }
 
     fn web_item(id: &str, source_url: &str) -> WebImageItem {

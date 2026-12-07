@@ -1048,48 +1048,80 @@ pub(crate) async fn upcoming_events_today(
 // Tasks
 // ---------------------------------------------------------------------------------------------
 
+/// The order open tasks are shown in, on the `tasks` card and in the LifeMap: overdue first, then
+/// by due date (undated last), higher priority, older first.
+pub(crate) fn open_task_order(
+    a: &core_types::TaskItem,
+    b: &core_types::TaskItem,
+    now: DateTime<Utc>,
+) -> std::cmp::Ordering {
+    let overdue = |t: &core_types::TaskItem| t.due_at.is_some_and(|due| due < now);
+    overdue(b)
+        .cmp(&overdue(a))
+        .then_with(|| match (a.due_at, b.due_at) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        })
+        .then_with(|| b.priority.cmp(&a.priority))
+        .then_with(|| a.created_at.cmp(&b.created_at))
+}
+
+/// Every open (or in-progress) task of every domain, at most [`TASK_SCAN_LIMIT`] of each status,
+/// filtered by status in SQL so finished tasks never use up the scan.
+pub(crate) async fn open_tasks(store: &SqliteStore) -> Result<Vec<core_types::TaskItem>, ApiError> {
+    let mut open = Vec::new();
+    for status in [TaskStatus::Open, TaskStatus::InProgress] {
+        let filter = TaskFilter {
+            status: Some(status),
+            limit: Some(TASK_SCAN_LIMIT),
+            ..TaskFilter::default()
+        };
+        open.extend(
+            store
+                .list_tasks(&filter)
+                .await?
+                .into_iter()
+                .filter(|t| t.status == status),
+        );
+    }
+    Ok(open)
+}
+
+/// The `tasks` card: the user's open tasks of every domain (Issue #58).
+///
+/// The list is one list. A `finance` task, or a reminder `personal__schedule_reminder` stored
+/// under a stricter domain because its turn was tainted so, is still an open task of the user's,
+/// and the LifeMap counts it; a card of `domain == tasks` rows only said "Open: 1" next to a
+/// LifeMap of three. Every open task counted taints the card: its trust, and its domain through
+/// `task_domains` ([`core_types::HydratedCard::taint_domains`]), so a card showing a `finance`
+/// title makes the turn a `finance` turn and it never reaches a cloud model.
 async fn tasks_card(
     store: &SqliteStore,
     tokens: &[String],
     now: DateTime<Utc>,
 ) -> Result<(ResponseCard, TrustTaint), ApiError> {
-    let filter = TaskFilter {
-        domain: Some(DomainTag::Tasks),
-        limit: Some(TASK_SCAN_LIMIT),
-        ..TaskFilter::default()
-    };
-    let open: Vec<_> = store
-        .list_tasks(&filter)
-        .await?
-        .into_iter()
-        .filter(|t| {
-            t.domain == DomainTag::Tasks
-                && matches!(t.status, TaskStatus::Open | TaskStatus::InProgress)
-        })
-        .collect();
+    let open = open_tasks(store).await?;
     let total_open = open.len();
     let overdue = |t: &core_types::TaskItem| t.due_at.is_some_and(|due| due < now);
     let overdue_count = open.iter().filter(|t| overdue(t)).count();
-    // The counts are figures about every open task, so all of them count for the trust.
+    // The counts are figures about every open task, so all of them count for the trust and the
+    // domains.
     let trust = open
         .iter()
         .fold(TrustTaint::TrustedUser, |trust, t| trust.combine(t.trust));
+    let task_domains: Vec<DomainTag> = open
+        .iter()
+        .map(|t| t.domain)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let mut shown: Vec<_> = open
         .into_iter()
         .filter(|t| matches_tokens(tokens, &t.title))
         .collect();
-    shown.sort_by(|a, b| {
-        overdue(b)
-            .cmp(&overdue(a))
-            .then_with(|| match (a.due_at, b.due_at) {
-                (Some(x), Some(y)) => x.cmp(&y),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            })
-            .then_with(|| b.priority.cmp(&a.priority))
-            .then_with(|| a.created_at.cmp(&b.created_at))
-    });
+    shown.sort_by(|a, b| open_task_order(a, b, now));
     let items = shown
         .iter()
         .take(MAX_TASK_ITEMS)
@@ -1108,6 +1140,7 @@ async fn tasks_card(
             total_open,
             overdue_count,
             items,
+            task_domains,
         },
         trust,
     ))
@@ -1523,6 +1556,65 @@ mod tests {
         let (card, _) = tasks_card(&store, &[], now).await.expect("card");
         let ResponseCard::Tasks { items, .. } = card else { panic!("tasks card") };
         assert_eq!(items.iter().map(|t| t.id).collect::<Vec<_>>(), [Some(task.id)]);
+    }
+
+    /// Issue #58: the `tasks` card lists the open tasks of every domain (a `finance` task, a
+    /// reminder stored under `smart_home`), never a finished one, and names every counted task's
+    /// domain in `task_domains`, with the least trust of them all. Fails with the old
+    /// `domain == tasks` filter (one task, no `task_domains`).
+    #[tokio::test]
+    async fn tasks_card_lists_open_tasks_of_every_domain_and_carries_their_domains() {
+        use core_store::TaskStore;
+        let store = SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([58; 32])).expect("store");
+        let now = Utc::now();
+        let task = |title: &str, domain: DomainTag, status: TaskStatus, trust: TrustTaint| core_types::TaskItem {
+            id: uuid::Uuid::new_v4(),
+            title: title.to_owned(),
+            notes: None,
+            status,
+            priority: 0,
+            due_at: None,
+            domain,
+            trust,
+            source_ref: None,
+            created_at: now,
+            updated_at: now,
+        };
+        for t in [
+            task("Pick up dry cleaning", DomainTag::Tasks, TaskStatus::Open, TrustTaint::TrustedUser),
+            task("Submit quarterly tax estimate", DomainTag::Finance, TaskStatus::Open, TrustTaint::TrustedUser),
+            task("Buy coffee beans", DomainTag::SmartHome, TaskStatus::InProgress, TrustTaint::TrustedUser),
+            task("Old health task", DomainTag::Health, TaskStatus::Done, TrustTaint::TrustedUser),
+        ] {
+            store.upsert_task(&t).await.expect("task");
+        }
+        let (card, trust) = tasks_card(&store, &[], now).await.expect("card");
+        let ResponseCard::Tasks { total_open, items, task_domains, .. } = &card else { panic!("tasks card") };
+        assert_eq!(*total_open, 3);
+        let mut titles: Vec<&str> = items.iter().map(|t| t.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["Buy coffee beans", "Pick up dry cleaning", "Submit quarterly tax estimate"]);
+        assert_eq!(
+            task_domains.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([DomainTag::Tasks, DomainTag::Finance, DomainTag::SmartHome]),
+            "a finished task's domain is not counted"
+        );
+        assert_eq!(trust, TrustTaint::TrustedUser);
+        let hydrated = HydratedCard {
+            domain: DomainTag::Tasks,
+            trust,
+            sync: DomainSyncState::LocalOnlyStore,
+            card: card.clone(),
+        };
+        assert!(core_types::PrivacyPolicy::default().contains_local_only(&hydrated.taint_domains()));
+
+        // An imported open task lowers the trust of the whole card, as before.
+        store
+            .upsert_task(&task("Imported", DomainTag::Email, TaskStatus::Open, TrustTaint::UntrustedExternal))
+            .await
+            .expect("task");
+        let (_, trust) = tasks_card(&store, &[], now).await.expect("card");
+        assert_eq!(trust, TrustTaint::UntrustedExternal);
     }
 
     #[test]

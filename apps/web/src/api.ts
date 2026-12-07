@@ -894,6 +894,12 @@ export interface TurnStart {
    * leaves this machine. Says nothing about the next turn, which is routed on its own.
    */
   pinned_local?: boolean;
+  /**
+   * Issue #58: the turn is pinned only because the daemon put its local day summary (the LifeMap)
+   * in front of the local model. Display only: `pinned_local` stays `true` and every cloud guard
+   * keeps reading it.
+   */
+  pinned_by_ambient?: boolean;
   /** Issue #38: earlier turns of the chat its prompt left out because they stay on this machine. */
   omitted_turns?: number;
   /** Everything the turn put in front of the model: the message, the records retrieved for it,

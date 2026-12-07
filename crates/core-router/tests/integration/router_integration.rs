@@ -1896,6 +1896,87 @@ async fn a_mislabelled_card_is_tainted_by_its_kind() {
     assert_eq!(local_mock.hit_count(), 1);
 }
 
+/// Issue #58: a `tasks` card lists open tasks of every domain, and taints the turn with each of
+/// their domains (`task_domains`). A `tasks` card counting a `finance` task makes a `public` turn a
+/// `finance` turn: `ForceCloud` is blocked, `Auto` runs locally, the cloud is never called. Fails
+/// if `route_stream` merges only the card's declared domain and kind (`tasks`, cloud-allowed in
+/// `OpenDefault`, so the turn would reach the cloud).
+#[tokio::test]
+async fn a_tasks_card_is_tainted_by_the_domains_of_its_tasks() {
+    let (_dir, store) = open_test_store().await;
+    let (local_url, local_mock) = spawn_mock_openai_server(&["local answer"]).await;
+    let (cloud_url, cloud_mock) = spawn_mock_openai_server(&["SHOULD NEVER REACH CLOUD"]).await;
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: local_url,
+            model: "qwen3.5:9b".to_owned(),
+            ..Default::default()
+        },
+        cloud: Some(CloudProviderConfig::new(
+            CloudProviderKind::OpenAiCompatible,
+            cloud_url,
+            "gpt-4.1",
+            "sk-test-key",
+        )),
+        request_timeout_secs: 30,
+    };
+    let mut policy = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+    policy.domain_policies.insert(DomainTag::Tasks, DomainPolicy::CloudAllowed);
+    policy.domain_policies.insert(DomainTag::Finance, DomainPolicy::LocalOnly);
+    let router =
+        ModelRouter::new(config, policy, store.clone(), store.clone()).expect("router");
+    let tasks_card = |task_domains: Vec<DomainTag>| core_types::HydratedCard {
+        domain: DomainTag::Tasks,
+        trust: TrustTaint::TrustedUser,
+        sync: core_types::DomainSyncState::LocalOnlyStore,
+        card: core_types::ResponseCard::Tasks {
+            total_open: 2,
+            overdue_count: 0,
+            items: Vec::new(),
+            task_domains,
+        },
+    };
+
+    let forced = create_clean_thread(&store).await;
+    let mut req = RouteRequest::new(forced, "hello", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.target = RouteTarget::ForceCloud;
+    req.verified_cards = vec![tasks_card(vec![DomainTag::Finance, DomainTag::Tasks])];
+    let err = router.route_stream(req).await.err().expect("blocked");
+    assert!(matches!(err, RouterError::PrivacyBlocked { .. }), "{err:?}");
+
+    let auto = create_clean_thread(&store).await;
+    let mut req = RouteRequest::new(auto, "hello", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.verified_cards = vec![tasks_card(vec![DomainTag::Finance, DomainTag::Tasks])];
+    let turn = router
+        .route_stream(req)
+        .await
+        .expect("local")
+        .collect_and_persist()
+        .await
+        .expect("turn");
+    assert_eq!(turn.decision.backend, SelectedBackend::Local);
+    assert!(turn.decision.locked_local);
+    assert!(turn.decision.domains.contains(&DomainTag::Finance));
+    assert_eq!(cloud_mock.hit_count(), 0);
+    assert_eq!(local_mock.hit_count(), 1);
+
+    // The control: a `tasks` card of `tasks` rows only is cloud-allowed under this policy.
+    let plain = create_clean_thread(&store).await;
+    let mut req = RouteRequest::new(plain, "hello", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.target = RouteTarget::ForceCloud;
+    req.verified_cards = vec![tasks_card(vec![DomainTag::Tasks])];
+    let turn = router
+        .route_stream(req)
+        .await
+        .expect("cloud")
+        .collect_and_persist()
+        .await
+        .expect("turn");
+    assert_eq!(turn.decision.backend, SelectedBackend::Cloud);
+    assert_eq!(cloud_mock.hit_count(), 1);
+}
+
 /// The HTTP backend, but declaring itself text-only like a subscription CLI profile.
 struct TextOnlyCloud(core_router::HttpCloudDispatcher);
 

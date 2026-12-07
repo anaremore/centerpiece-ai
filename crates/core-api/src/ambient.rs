@@ -8,6 +8,10 @@
 //!   and handed to the router, which renders it only into a prompt of a turn already decided to
 //!   run locally (`core_router::LocalAmbient`).
 //!
+//!   Issue #58: the tasks line names up to three open tasks, so a small local model asked "what's
+//!   on my plate?" does not invent titles to match a bare count. Only `TrustedUser` tasks are
+//!   named (the user's own words); an imported task is counted, never quoted.
+//!
 //!   Issue #57: the LifeMap never carries an outside party's words (an invite title is written by
 //!   whoever sent the invite), and a turn that offers tools gets no `UntrustedExternal` part at
 //!   all. Ambient context is background the user did not ask for: it must never turn the user's
@@ -23,10 +27,10 @@ use chrono::{DateTime, Local, Utc};
 use core_connectors::HueSnapshot;
 use core_heartbeat::{thread_digest_thread, THREAD_DISTILL_REF_PREFIX};
 use core_router::{history_turns, project_cloud_history, LocalAmbient};
-use core_store::{MemoryFilter, MemoryStore, TaskFilter, TaskStore, ThreadStore};
+use core_store::{MemoryFilter, MemoryStore, ThreadStore};
 use core_types::{
     back_reference, BackReference, ChatMessage, ChatRole, DomainTag, PrivacyPolicy, TaintedContext,
-    TaskStatus, TrustTaint, MAX_CALENDAR_EVENTS,
+    TrustTaint, MAX_CALENDAR_EVENTS,
 };
 use uuid::Uuid;
 
@@ -36,8 +40,9 @@ use crate::{error::ApiError, AppState};
 const MAX_LIFEMAP_EVENTS: usize = 2;
 /// Room names listed with the lights-on count.
 const MAX_LIFEMAP_ROOMS: usize = 3;
-/// Open tasks counted for the LifeMap (bounds the cost of a turn).
-const LIFEMAP_TASK_SCAN: usize = 200;
+/// Open task titles named in the LifeMap, and how long each may be (characters).
+const MAX_LIFEMAP_TASK_TITLES: usize = 3;
+const MAX_LIFEMAP_TASK_TITLE_CHARS: usize = 40;
 /// Digests of other threads in `<recent_continuity>`, and how far back they are taken from.
 const MAX_CONTINUITY_DIGESTS: usize = 3;
 const CONTINUITY_WINDOW_HOURS: i64 = 48;
@@ -75,7 +80,7 @@ pub(crate) async fn local_ambient(
         Ok(line) => parts.extend(line),
         Err(_) => tracing::warn!("lifemap: calendar could not be read"),
     }
-    match tasks_line(state, now).await {
+    match tasks_line(state, now, offers_tools).await {
         Ok(line) => parts.extend(line),
         Err(_) => tracing::warn!("lifemap: tasks could not be read"),
     }
@@ -167,31 +172,71 @@ fn calendar_summary(events: &[core_types::CalendarCardItem]) -> Option<String> {
     Some(format!("Calendar: {count} {noun} today ({next} {})", times.join(", ")))
 }
 
-/// `Tasks: 5 open, 2 overdue`. Every counted task's domain and trust count for the line.
+/// `Tasks: 3 open (0 overdue): Pick up dry cleaning; Submit quarterly tax estimate; Buy coffee
+/// beans`, over the open tasks of every domain (Issue #58). Every counted task's domain and trust
+/// count for the line.
+///
+/// A turn that offers tools (`trusted_only`) counts only `TrustedUser` tasks, so the line stays
+/// `TrustedUser` and is kept (Issue #57 leaves out every untrusted part of such a turn); any other
+/// turn counts every task and takes their least trust, as before.
 async fn tasks_line(
     state: &AppState,
     now: DateTime<Utc>,
+    trusted_only: bool,
 ) -> Result<Option<Tainted<String>>, ApiError> {
-    let filter = TaskFilter {
-        limit: Some(LIFEMAP_TASK_SCAN),
-        ..TaskFilter::default()
-    };
-    let open: Vec<_> = state
-        .store
-        .list_tasks(&filter)
-        .await?
-        .into_iter()
-        .filter(|t| matches!(t.status, TaskStatus::Open | TaskStatus::InProgress))
-        .collect();
-    if open.is_empty() {
-        return Ok(None);
+    let mut open = crate::cards::open_tasks(&state.store).await?;
+    if trusted_only {
+        open.retain(|t| t.trust == TrustTaint::TrustedUser);
     }
+    Ok(tasks_summary(open, now))
+}
+
+/// The LifeMap tasks line of the `open` tasks, or `None` without any. Names at most
+/// [`MAX_LIFEMAP_TASK_TITLES`] of them, in the `tasks` card's order, and only `TrustedUser` ones:
+/// the title of an `UntrustedExternal` task (an imported row, a task a tool wrote from an email)
+/// is someone else's words and is never quoted, only counted in `(+N more)`. Each title is put on
+/// one line, cut to [`MAX_LIFEMAP_TASK_TITLE_CHARS`] and escaped (`sanitize_context_data`), so it
+/// cannot close the `<situational_awareness>` block.
+fn tasks_summary(mut open: Vec<core_types::TaskItem>, now: DateTime<Utc>) -> Option<Tainted<String>> {
+    if open.is_empty() {
+        return None;
+    }
+    open.sort_by(|a, b| crate::cards::open_task_order(a, b, now));
     let overdue = open.iter().filter(|t| t.due_at.is_some_and(|due| due < now)).count();
-    Ok(Some(Tainted {
-        value: format!("Tasks: {} open, {overdue} overdue", open.len()),
+    let named: Vec<String> = open
+        .iter()
+        .filter(|t| t.trust == TrustTaint::TrustedUser)
+        .map(|t| lifemap_title(&t.title))
+        .filter(|t| !t.is_empty())
+        .take(MAX_LIFEMAP_TASK_TITLES)
+        .collect();
+    let mut value = format!("Tasks: {} open ({overdue} overdue)", open.len());
+    if !named.is_empty() {
+        value.push_str(": ");
+        value.push_str(&named.join("; "));
+        let more = open.len() - named.len();
+        if more > 0 {
+            value.push_str(&format!(" (+{more} more)"));
+        }
+    }
+    Some(Tainted {
+        value,
         domains: open.iter().map(|t| t.domain).collect(),
         trust: open.iter().fold(TrustTaint::TrustedUser, |acc, t| acc.combine(t.trust)),
-    }))
+    })
+}
+
+/// A task title as the LifeMap shows it: one line, `;` (the list separator) replaced, at most
+/// [`MAX_LIFEMAP_TASK_TITLE_CHARS`] characters (cut ones end in `…`), angle brackets escaped.
+fn lifemap_title(title: &str) -> String {
+    let flat = title.replace(';', ",").split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped = if flat.chars().count() > MAX_LIFEMAP_TASK_TITLE_CHARS {
+        let cut: String = flat.chars().take(MAX_LIFEMAP_TASK_TITLE_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        flat
+    };
+    core_router::sanitize_context_data(&clipped)
 }
 
 /// `Lights on: 3 (Office, Kitchen)`, from the bridges' in-RAM snapshots. `None` without a bridge.

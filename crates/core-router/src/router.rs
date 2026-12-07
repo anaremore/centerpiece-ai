@@ -100,6 +100,11 @@ pub struct RoutingDecision {
     /// The reasoning effort the turn runs at (Issue #12e), and why. Metadata only.
     pub effort: EffectiveEffort,
     pub effort_reason: EffortReason,
+    /// Issue #58: the turn is pinned only because its local ambient context (the LifeMap, Issue
+    /// #55) was admitted: before that it was neither pinned nor `locked_local`. For display only
+    /// (a plain "hey, thanks!" needs no "Stayed local" pill); `pinned_local` and `locked_local`
+    /// stay `true` and every guard keeps reading them.
+    pub pinned_by_ambient: bool,
 }
 
 /// What a turn is doing before its first chunk arrives (Issue #28). Metadata only: never a prompt.
@@ -1373,10 +1378,10 @@ impl ModelRouter {
         // Issue #17a: a card counts like a retrieved record, also an empty one (a `finance` card
         // that only says "not connected" still makes the turn a finance turn). Both the declared
         // domain and the domain of the card's kind count, so a card whose `domain` was
-        // mislabelled (`public` on a finance body) can never escape `LocalOnly`.
+        // mislabelled (`public` on a finance body) can never escape `LocalOnly`. Issue #58: a
+        // `tasks` card also counts the domains of the tasks it shows (`HydratedCard::taint_domains`).
         for card in &req.verified_cards {
-            turn_domains.insert(card.domain);
-            turn_domains.insert(card.card.domain());
+            turn_domains.extend(card.taint_domains());
             turn_trust = turn_trust.combine(card.trust);
         }
         // Issue #45: attached files count like retrieved records, and lock the turn local below.
@@ -1758,6 +1763,7 @@ impl ModelRouter {
                             audit_event_id,
                             effort: profile.effort.effort,
                             effort_reason: profile.effort.reason,
+                            pinned_by_ambient: false,
                         };
                         let local_fallback =
                             (req.target == RouteTarget::Auto).then(|| LocalFallback {
@@ -2041,6 +2047,8 @@ impl ModelRouter {
         // The model now sees the ambient context: its reply is stored pinned, with the ambient
         // taint, and no tool call it proposes may leave the device. The route is already decided
         // and the goals above were chosen without it, so it changes neither.
+        // Issue #58: whether nothing but the ambient context pins it (display only).
+        let pinned_by_ambient = ambient.is_some() && !context.pinned && !context.sees_local_only;
         if let Some(ambient) = ambient {
             context.pinned = true;
             context.sees_local_only = true;
@@ -2158,6 +2166,7 @@ impl ModelRouter {
                 audit_event_id,
                 effort: profile.effort.effort,
                 effort_reason: profile.effort.reason,
+                pinned_by_ambient,
             },
             dispatched.stream,
             self,

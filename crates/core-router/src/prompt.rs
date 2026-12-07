@@ -415,6 +415,7 @@ fn card_lines(card: &ResponseCard) -> Vec<String> {
             total_open,
             overdue_count,
             items,
+            ..
         } => {
             lines.push(format!("- {total_open} open, {overdue_count} overdue"));
             for t in items {
@@ -2123,6 +2124,7 @@ mod tests {
                 total_open: 99,
                 overdue_count: 0,
                 items: vec![item; 40],
+                task_domains: Vec::new(),
             },
         };
         let block = render_verified_cards(&vec![card; 3]).expect("block");

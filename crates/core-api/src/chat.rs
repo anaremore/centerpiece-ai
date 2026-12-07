@@ -1027,8 +1027,7 @@ pub(crate) fn turn_stays_local(
     let mut domains = request.input_domains.clone();
     domains.extend(request.retrieved_memories.iter().map(|m| m.domain));
     for card in &request.verified_cards {
-        domains.insert(card.domain);
-        domains.insert(card.card.domain());
+        domains.extend(card.taint_domains());
     }
     policy.contains_local_only(&domains)
 }
@@ -1621,8 +1620,7 @@ async fn reflex_turn(
         }
     }
     for card in &cards {
-        reply_domains.insert(card.domain);
-        reply_domains.insert(card.card.domain());
+        reply_domains.extend(card.taint_domains());
         reply_trust = reply_trust.combine(card.trust);
     }
     let reply = ChatMessage {
@@ -1793,6 +1791,8 @@ async fn relay(
             "locked_local": decision.locked_local,
             // Issue #38: this turn is pinned local, and how many stored turns its prompt left out.
             "pinned_local": decision.pinned_local,
+            // Issue #58: pinned only because the local LifeMap was admitted (display only).
+            "pinned_by_ambient": decision.pinned_by_ambient,
             "omitted_turns": decision.omitted_turns,
             "retrieved_count": retrieved_count,
             // Issue #12e: the level the turn runs at and a short reason code. Metadata only.

@@ -1,5 +1,7 @@
 //! Tests of the `personal` tools (Issue #29a). Everything runs against an in-memory store.
 
+use std::collections::BTreeSet;
+
 use core_mcp::{GateContext, McpInvokeOutcome};
 use core_router::{ModelRouter, RouterConfig};
 use core_store::{
@@ -649,6 +651,78 @@ async fn a_task_change_refreshes_the_tasks_card() {
     assert!(titles(&done[0]).is_empty());
     let ResponseCard::Tasks { total_open, .. } = &done[0].card else { unreachable!() };
     assert_eq!(*total_open, 0);
+}
+
+/// Issue #58 (live testing): with a `finance` task and a `tasks` task open, a reminder set by
+/// `personal__schedule_reminder` on a turn the LifeMap tainted `smart_home` (stored under
+/// `smart_home`, a `LocalOnly` domain) shows up in the refreshed `tasks` card at once, next to both
+/// seeded tasks: `Open: 3`, not `Open: 1`. The card carries every listed task's domain, so a
+/// `finance` or `smart_home` title on it never reaches a cloud model. Fails with the old
+/// `domain == tasks` card.
+#[tokio::test]
+async fn a_reminder_refreshes_the_tasks_card_with_every_open_task() {
+    let state = app_state().await;
+    start_personal_tools(&state).await;
+    let now = Utc::now();
+    for (title, domain, minutes) in [
+        ("Submit quarterly tax estimate", DomainTag::Finance, 2),
+        ("Pick up dry cleaning", DomainTag::Tasks, 1),
+    ] {
+        state
+            .store
+            .upsert_task(&TaskItem {
+                id: Uuid::new_v4(),
+                title: title.to_owned(),
+                notes: None,
+                status: TaskStatus::Open,
+                priority: 0,
+                due_at: None,
+                domain,
+                trust: TrustTaint::TrustedUser,
+                source_ref: None,
+                created_at: now - Duration::minutes(minutes),
+                updated_at: now,
+            })
+            .await
+            .expect("task");
+    }
+    let before = crate::chat::refreshed_tasks_cards(&state, &[]).await.expect("card");
+    let ResponseCard::Tasks { total_open, .. } = &before[0].card else { unreachable!() };
+    assert_eq!(*total_open, 2, "both seeded tasks, finance included");
+
+    // The turn the reminder is set from, tainted as the LifeMap taints a local turn.
+    let reminder = TaintedContext::new_multi(
+        call(SCHEDULE_REMINDER, json!({ "message": "Buy coffee beans", "remind_at": in_hours(3) })),
+        [DomainTag::Public, DomainTag::Calendar, DomainTag::Tasks, DomainTag::SmartHome],
+        TrustTaint::TrustedUser,
+    );
+    let policy = PrivacyPolicy::default();
+    let gate = GateContext { policy: &policy, consent: None, is_unattended: false };
+    let McpInvokeOutcome::Completed { output } = state.mcp().invoke(reminder, gate).await.expect("invoke") else {
+        panic!("the reminder should run at once");
+    };
+    assert!(!output.as_local_ref().is_error, "{}", output.as_local_ref().text());
+    assert!(touches_tasks(&call(SCHEDULE_REMINDER, json!({})), output.as_local_ref()));
+    let stored = state.store.list_tasks(&TaskFilter::default()).await.expect("tasks");
+    let coffee = stored.iter().find(|t| t.title == "Buy coffee beans").expect("stored");
+    assert_eq!(coffee.domain, DomainTag::SmartHome, "the turn's strictest domain (unchanged)");
+
+    let after = crate::chat::refreshed_tasks_cards(&state, &before).await.expect("card");
+    assert_eq!(after.len(), 1);
+    let ResponseCard::Tasks { total_open, items, task_domains, .. } = &after[0].card else { unreachable!() };
+    assert_eq!(*total_open, 3);
+    // Dated first, then the undated ones oldest first.
+    assert_eq!(
+        items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+        ["Buy coffee beans", "Submit quarterly tax estimate", "Pick up dry cleaning"]
+    );
+    assert_eq!(
+        task_domains.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([DomainTag::Tasks, DomainTag::Finance, DomainTag::SmartHome])
+    );
+    let taint = after[0].taint_domains();
+    assert!(taint.contains(&DomainTag::Finance) && taint.contains(&DomainTag::SmartHome), "{taint:?}");
+    assert!(policy.contains_local_only(&taint), "a card with these titles must keep its turn local");
 }
 
 /// Regression for #29a R1 B1: `LocalOnly` domains (`Health`, `Finance`) and `force_local_only`

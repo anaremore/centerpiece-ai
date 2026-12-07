@@ -17,6 +17,7 @@ import {
   promptBefore,
   retryTarget,
   splitActionBreadcrumbs,
+  stayedLocal,
   type TurnActivity,
 } from "./turnActivity.ts";
 
@@ -185,6 +186,59 @@ describe("activitySummary", () => {
     const old = start({ locked_local: true });
     delete old.pinned_local;
     assert.equal(activityFromTurn(old).pinnedLocal, true);
+  });
+});
+
+describe("a turn pinned only by the local day summary (Issue #58)", () => {
+  /** "hey, thanks!" run locally: the daemon admitted the LifeMap and pinned the turn for it. */
+  const casual = (overrides: Partial<TurnStart> = {}) =>
+    start({
+      pinned_local: true,
+      locked_local: true,
+      pinned_by_ambient: true,
+      domains: ["public", "calendar", "tasks", "smart_home"],
+      ...overrides,
+    });
+
+  it("shows no pill on a plain casual turn", () => {
+    const activity = activityFromTurn(casual());
+    assert.equal(activity.pinnedLocal, true, "the pin itself is kept");
+    assert.equal(activity.pinnedByAmbient, true);
+    assert.equal(stayedLocal(activity), false);
+    assert.equal(hasActivity(activity), false);
+    assert.equal(activitySummary(activity), undefined);
+  });
+
+  it("says Local, not Stayed local, when the turn did something else", () => {
+    const activity = activityFromTurn(casual(), { reasoning: "hmm" });
+    assert.equal(activitySummary(activity), "Thought it over · Local");
+    const privacy = activityRows(activity).find((row) => row.label === "Privacy");
+    assert.equal(privacy?.value, "Your day summary was in this turn, so it stayed on this machine");
+  });
+
+  it("still says Stayed local when the turn's own data pinned it", () => {
+    // Without the daemon's marker (an older daemon, or a turn pinned by its own data).
+    for (const own of [casual({ pinned_by_ambient: false }), casual({ pinned_by_ambient: undefined })]) {
+      const activity = activityFromTurn(own);
+      assert.equal(stayedLocal(activity), true);
+      assert.equal(activitySummary(activity), "Stayed local");
+    }
+    // A marker without a pin means nothing.
+    const unpinned = activityFromTurn(start({ pinned_by_ambient: true }));
+    assert.equal(unpinned.pinnedByAmbient, undefined);
+    assert.equal(hasActivity(unpinned), false);
+  });
+
+  it("never opens a cloud retry or the Ask Cloud chip for the quiet turn", () => {
+    const activity = activityFromTurn(casual());
+    const prompt = msg("user");
+    const reply = msg("assistant", { model_used: "qwen3:8b" });
+    const base = { cloudModel: "claude-sonnet", prompt, reply, policy: policy(), activity };
+    assert.equal(canRetryOnCloud(base), false);
+    assert.equal(
+      canAskCloud({ ...base, latest: true, threadLocked: false, cloudModels: ["claude-sonnet"] }),
+      false,
+    );
   });
 });
 
