@@ -2417,7 +2417,8 @@ impl MemoryStore for SqliteStore {
             let mut stmt = conn.prepare(
                 "SELECT id, title_enc, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at
                  FROM memories
-                 WHERE embedding_enc IS NULL OR embedding_model IS NULL OR embedding_model <> ?1
+                 WHERE superseded_by IS NULL AND archived_at IS NULL
+                   AND (embedding_enc IS NULL OR embedding_model IS NULL OR embedding_model <> ?1)
                  ORDER BY created_at DESC LIMIT ?2",
             )?;
             let mut rows = stmt.query(params![model, limit_to_i64(limit)])?;
