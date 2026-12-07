@@ -359,3 +359,70 @@ async fn dismissals_never_demote_an_explicit_choice() {
     assert!(saved.fatigue.is_empty(), "{saved:?}");
     assert!(audit(&state, "notification_rule_demoted").await.is_empty());
 }
+
+/// Issue #81: the calm rules are listed in Settings -> Notifications with their names, so the
+/// user can set them like any other; overrides naming them are accepted.
+#[tokio::test]
+async fn calm_rules_are_listed_and_can_be_set() {
+    let state = state().await;
+    let calm = [
+        (core_heartbeat::BUSY_DAY_SHORT_NIGHT_RULE_ID, "Busy Day After a Short Night"),
+        (core_heartbeat::RECURRING_CHARGE_CHANGED_RULE_ID, "Recurring Charge Changed"),
+        (core_heartbeat::MEETING_PREP_RULE_ID, "Meeting Prep"),
+        (core_heartbeat::WEEKLY_STALE_TASKS_RULE_ID, "Weekly Stale Task Review"),
+    ];
+    for from in callers() {
+        let (status, body) = call(&state, from, Method::GET, "/api/v1/notifications/prefs", None).await;
+        assert_eq!(status, StatusCode::OK, "{from:?} {body}");
+        let rules = body["rules"].as_array().unwrap();
+        for (id, name) in calm {
+            let rule = rules.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("{id} not listed: {body}"));
+            assert_eq!(rule["name"], name);
+            assert_eq!(rule["mode"], "auto");
+            assert_eq!(rule["default_mode"], Value::Null);
+        }
+    }
+    let overrides: serde_json::Map<String, Value> = calm.iter().map(|(id, _)| ((*id).to_owned(), json!("digest"))).collect();
+    let (status, body) = put(&state, Caller::Local, json!({ "rule_overrides": overrides })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (id, _) in calm {
+        let rule = body["rules"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(rule["mode"], "digest", "{rule}");
+    }
+}
+
+/// Issue #81: the general spending-anomaly rule is Pulse only by default — listed as such, never
+/// notified, its dismissals not counted as fatigue — and the user's choice still wins.
+#[tokio::test]
+async fn spending_anomaly_is_pulse_only_by_default() {
+    const SPEND: &str = core_heartbeat::SPENDING_ANOMALY_RULE_ID;
+    let state = state().await;
+    let (_, body) = call(&state, Caller::Local, Method::GET, "/api/v1/notifications/prefs", None).await;
+    let rule = body["rules"].as_array().unwrap().iter().find(|r| r["id"] == SPEND).unwrap().clone();
+    assert_eq!(rule["mode"], "pulse_only", "{rule}");
+    assert_eq!(rule["default_mode"], "pulse_only", "{rule}");
+    assert_eq!(rule["override"], Value::Null, "{rule}");
+    assert!(body["prefs"].get("rule_defaults").is_none(), "defaults are not prefs: {body}");
+
+    let created = Utc::now() - Duration::minutes(5);
+    let spend = stored(&state, SPEND, InsightSeverity::Urgent, created).await;
+    let overdue = stored(&state, OVERDUE, InsightSeverity::Urgent, created).await;
+    for from in callers() {
+        let body = pulse(&state, from).await;
+        assert_eq!(pulse_insight(&body, spend).expect("in Pulse")["notify_at"], Value::Null);
+        assert!(pulse_insight(&body, overdue).unwrap()["notify_at"].is_string());
+    }
+    // Dismissing it is not fatigue: it is already quiet.
+    for _ in 0..3 {
+        let id = stored(&state, SPEND, InsightSeverity::Info, created).await;
+        let (status, _) = call(&state, Caller::Local, Method::POST, &format!("/api/v1/insights/{id}/acknowledge"), None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let saved = crate::notifications::load_prefs(&state.store).await.expect("load");
+    assert!(saved.fatigue.is_empty(), "{saved:?}");
+
+    let (status, _) = put(&state, Caller::Local, json!({ "rule_overrides": { SPEND: "now" } })).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = pulse(&state, Caller::Local).await;
+    assert!(pulse_insight(&body, spend).unwrap()["notify_at"].is_string(), "the user's choice wins");
+}

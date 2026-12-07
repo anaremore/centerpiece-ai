@@ -198,9 +198,11 @@ async fn built_in_rules_emit_once_and_deduplicate_within_cooldown() {
         clock.clone(),
     );
 
-    // Tick 1: all 3 rules fire and emit 3 distinct insights.
+    // Tick 1: the 3 v0.2 rules fire and emit 3 distinct insights.
     let tick1 = engine.tick().await.expect("tick 1");
-    assert_eq!(tick1.rules_evaluated, 3);
+    // Issue #81: the 4 calm rules are evaluated too and stay quiet on this data.
+    let builtin_rules = RuleRegistry::with_builtin_defaults().rules().len();
+    assert_eq!(tick1.rules_evaluated, builtin_rules);
     assert_eq!(tick1.emitted_insights.len(), 3);
     assert!(tick1.deduplicated_fingerprints.is_empty());
 
@@ -238,7 +240,7 @@ async fn built_in_rules_emit_once_and_deduplicate_within_cooldown() {
     // Tick 2 (10 minutes later, well within cooldown): 0 new insights, 3 deduplicated!
     clock.advance(Duration::minutes(10));
     let tick2 = engine.tick().await.expect("tick 2");
-    assert_eq!(tick2.rules_evaluated, 3);
+    assert_eq!(tick2.rules_evaluated, builtin_rules);
     assert_eq!(tick2.emitted_insights.len(), 0);
     assert_eq!(tick2.deduplicated_fingerprints.len(), 3);
 

@@ -5,14 +5,26 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, TimeDelta, Utc};
 use core_store::{
-    HealthMetricFilter, LedgerFilter, LedgerStore, MemoryStore, TaskFilter, TaskStore,
-    TimeSeriesStore,
+    HealthMetricFilter, InsightStore, LedgerFilter, LedgerStore, MemoryStore, RawCaptureStore,
+    TaskFilter, TaskStore, TimeSeriesStore,
 };
 use core_types::{DomainTag, InsightSeverity, TaskStatus, TrustTaint};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::calendar::{timed_events_on, DayZone};
+use crate::calm_rules::{
+    BusyDayShortNightRule, MeetingPrepRule, RecurringChargeChangedRule, WeeklyStaleTasksRule,
+};
 use crate::error::{HeartbeatError, HeartbeatResult};
+use crate::notify_policy::RuleOverride;
+
+/// Rule id of [`LowSleepRecoveryRule`].
+pub const LOW_SLEEP_RULE_ID: &str = "builtin.low_sleep_recovery";
+/// Rule id of [`SpendingAnomalyRule`].
+pub const SPENDING_ANOMALY_RULE_ID: &str = "builtin.spending_anomaly";
+/// Rule id of [`OverdueTasksRule`].
+pub const OVERDUE_TASKS_RULE_ID: &str = "builtin.overdue_tasks";
 
 /// Upper bound (10 years in seconds) for rule intervals, cooldowns, and lookbacks.
 ///
@@ -73,12 +85,22 @@ pub struct RuleSpec {
 }
 
 /// Read-only store handles and server-authoritative timestamp passed to rule guards.
+///
+/// Rules only read: `insights` is here so a rule can ask whether another rule's fingerprint is
+/// in cooldown (`InsightStore::is_fingerprint_in_cooldown`) or list recent insights; the engine
+/// alone records fingerprints and inserts insights.
 pub struct RuleContext<'a> {
     pub now: DateTime<Utc>,
     pub time_series: &'a dyn TimeSeriesStore,
     pub ledger: &'a dyn LedgerStore,
     pub tasks: &'a dyn TaskStore,
     pub memories: &'a dyn MemoryStore,
+    /// Issue #81: calendar and email captures (meeting prep, busy day).
+    pub raw_captures: &'a dyn RawCaptureStore,
+    /// Issue #81: cross-rule "already said this morning" checks.
+    pub insights: &'a dyn InsightStore,
+    /// Issue #81: the zone "today" and "this week" are read in.
+    pub zone: DayZone,
 }
 
 /// Candidate insight emitted when a rule's deterministic guard passes.
@@ -147,6 +169,13 @@ pub trait HeartbeatRule: Send + Sync {
     /// Evaluates the deterministic guard against local stores and returns zero or more
     /// candidate insights (zero LLM tokens spent on routine ticks).
     async fn evaluate(&self, ctx: &RuleContext<'_>) -> HeartbeatResult<Vec<RuleCandidate>>;
+
+    /// Issue #81: how this rule notifies when the user has made no choice for it (Settings ->
+    /// Notifications "Default"). `None`: the default policy (`RuleMode::Auto`). A noisy rule can
+    /// default to `PulseOnly`; the user's own choice always wins.
+    fn default_notify(&self) -> Option<RuleOverride> {
+        None
+    }
 }
 
 /// Registry of active proactive rules evaluated by `HeartbeatEngine`.
@@ -170,16 +199,38 @@ impl RuleRegistry {
         Self::default()
     }
 
-    /// Creates a registry pre-populated with the 3 system-seeded v0.2 deterministic rules:
-    /// `LowSleepRecoveryRule`, `SpendingAnomalyRule`, and `OverdueTasksRule`.
+    /// Creates a registry pre-populated with the system-seeded deterministic rules: the v0.2
+    /// `LowSleepRecoveryRule`, `SpendingAnomalyRule` and `OverdueTasksRule`, and the Issue #81
+    /// calm packs: `BusyDayShortNightRule`, `RecurringChargeChangedRule`, `MeetingPrepRule` and
+    /// `WeeklyStaleTasksRule`.
+    ///
+    /// The low-sleep rule defers to the busy-day rule (same sleep target, same event threshold),
+    /// so a short night before a busy day is one insight, not two.
     #[must_use]
     pub fn with_builtin_defaults() -> Self {
+        let busy_day = BusyDayShortNightRule::default();
+        let low_sleep = LowSleepRecoveryRule::default()
+            .with_min_sleep_hours(busy_day.min_sleep_hours)
+            .defer_to_busy_day(busy_day.min_events);
         let mut reg = Self::new();
         // Built-in rule IDs and timing bounds are statically valid and distinct.
-        let _ = reg.register(Arc::new(LowSleepRecoveryRule::default()));
+        let _ = reg.register(Arc::new(low_sleep));
         let _ = reg.register(Arc::new(SpendingAnomalyRule::default()));
         let _ = reg.register(Arc::new(OverdueTasksRule::default()));
+        let _ = reg.register(Arc::new(busy_day));
+        let _ = reg.register(Arc::new(RecurringChargeChangedRule::default()));
+        let _ = reg.register(Arc::new(MeetingPrepRule::default()));
+        let _ = reg.register(Arc::new(WeeklyStaleTasksRule::default()));
         reg
+    }
+
+    /// Issue #81: each registered rule's default notification mode, for those that have one.
+    #[must_use]
+    pub fn notify_defaults(&self) -> BTreeMap<String, RuleOverride> {
+        self.rules
+            .iter()
+            .filter_map(|rule| Some((rule.spec().id.clone(), rule.default_notify()?)))
+            .collect()
     }
 
     /// Registers a rule after validating its ID and timing bounds (`cooldown_seconds`, `every_seconds`).
@@ -228,11 +279,16 @@ pub const SLEEP_METRIC_TYPES: [(&str, f64); 2] = [("sleep_minutes", 60.0), ("sle
 
 /// Built-in rule #1: detects low sleep in the last 24h (fewer than `min_sleep_hours` hours, read
 /// from `sleep_minutes` and `sleep_hours` rows alike).
+///
+/// Issue #81: with `busy_day_min_events` set, the rule stays quiet when the busy-day rule speaks
+/// for that night instead: today has at least that many timed events, or the busy-day insight
+/// for the same night is already out (in cooldown).
 #[derive(Debug, Clone)]
 pub struct LowSleepRecoveryRule {
     spec: RuleSpec,
     pub min_sleep_hours: f64,
     pub lookback_hours: i64,
+    pub busy_day_min_events: Option<usize>,
 }
 
 impl Default for LowSleepRecoveryRule {
@@ -249,7 +305,7 @@ impl LowSleepRecoveryRule {
     pub fn new(min_sleep_hours: f64, lookback_hours: i64, cooldown_seconds: i64) -> Self {
         Self {
             spec: RuleSpec {
-                id: "builtin.low_sleep_recovery".to_owned(),
+                id: LOW_SLEEP_RULE_ID.to_owned(),
                 name: "Low Sleep Recovery".to_owned(),
                 domain: DomainTag::Health,
                 trigger: RuleTrigger::EveryTick,
@@ -259,16 +315,77 @@ impl LowSleepRecoveryRule {
             },
             min_sleep_hours,
             lookback_hours: lookback_hours.clamp(1, MAX_SAFE_LOOKBACK_HOURS),
+            busy_day_min_events: None,
         }
+    }
+
+    /// The sleep target, in hours.
+    #[must_use]
+    pub fn with_min_sleep_hours(mut self, hours: f64) -> Self {
+        self.min_sleep_hours = hours;
+        self
+    }
+
+    /// Issue #81: stay quiet on mornings the busy-day rule covers (at least `min_events` timed
+    /// events today, or its insight for the same night already out).
+    #[must_use]
+    pub fn defer_to_busy_day(mut self, min_events: usize) -> Self {
+        self.busy_day_min_events = Some(min_events.max(1));
+        self
+    }
+
+    /// The fingerprint (before namespacing) of the night of `reading`, shared in shape with the
+    /// busy-day rule so either can find the other's.
+    pub(crate) fn night_key(reading: &SleepReading) -> String {
+        reading.recorded_at.format("%Y-%m-%d").to_string()
     }
 }
 
 /// One sleep reading in hours, whatever unit it was stored in.
-struct SleepReading {
-    hours: f64,
-    recorded_at: DateTime<Utc>,
-    domain: DomainTag,
-    trust: TrustTaint,
+pub(crate) struct SleepReading {
+    pub(crate) hours: f64,
+    pub(crate) recorded_at: DateTime<Utc>,
+    pub(crate) domain: DomainTag,
+    pub(crate) trust: TrustTaint,
+}
+
+/// The most recent sleep reading of the last `lookback_hours`, from `sleep_minutes` and
+/// `sleep_hours` rows alike (one night stored in both units is one reading).
+pub(crate) async fn latest_sleep(
+    ctx: &RuleContext<'_>,
+    lookback_hours: i64,
+) -> HeartbeatResult<Option<SleepReading>> {
+    let lookback = TimeDelta::try_hours(lookback_hours.clamp(1, MAX_SAFE_LOOKBACK_HOURS))
+        .unwrap_or_else(|| TimeDelta::hours(24));
+    let since = ctx.now.checked_sub_signed(lookback).unwrap_or(ctx.now);
+
+    let mut readings = Vec::new();
+    for (metric_type, per_hour) in SLEEP_METRIC_TYPES {
+        let metrics = ctx
+            .time_series
+            .query_health_metrics(&HealthMetricFilter {
+                metric_type: Some(metric_type.to_owned()),
+                domain: Some(DomainTag::Health),
+                since: Some(since),
+                until: Some(ctx.now),
+                limit: Some(16),
+                ..Default::default()
+            })
+            .await?;
+        readings.extend(
+            metrics
+                .iter()
+                .filter(|m| m.value.is_finite() && m.value >= 0.0)
+                .map(|m| SleepReading {
+                    hours: m.value / per_hour,
+                    recorded_at: m.recorded_at,
+                    domain: m.domain,
+                    trust: m.trust,
+                }),
+        );
+    }
+    // The most recent reading of all of them decides.
+    Ok(readings.into_iter().max_by_key(|r| r.recorded_at))
 }
 
 #[async_trait]
@@ -278,39 +395,9 @@ impl HeartbeatRule for LowSleepRecoveryRule {
     }
 
     async fn evaluate(&self, ctx: &RuleContext<'_>) -> HeartbeatResult<Vec<RuleCandidate>> {
-        let lookback = TimeDelta::try_hours(self.lookback_hours.clamp(1, MAX_SAFE_LOOKBACK_HOURS))
-            .unwrap_or_else(|| TimeDelta::hours(24));
-        let since = ctx.now.checked_sub_signed(lookback).unwrap_or(ctx.now);
-
-        let mut readings = Vec::new();
-        for (metric_type, per_hour) in SLEEP_METRIC_TYPES {
-            let metrics = ctx
-                .time_series
-                .query_health_metrics(&HealthMetricFilter {
-                    metric_type: Some(metric_type.to_owned()),
-                    domain: Some(DomainTag::Health),
-                    since: Some(since),
-                    until: Some(ctx.now),
-                    limit: Some(16),
-                    ..Default::default()
-                })
-                .await?;
-            readings.extend(
-                metrics
-                    .iter()
-                    .filter(|m| m.value.is_finite() && m.value >= 0.0)
-                    .map(|m| SleepReading {
-                        hours: m.value / per_hour,
-                        recorded_at: m.recorded_at,
-                        domain: m.domain,
-                        trust: m.trust,
-                    }),
-            );
-        }
-
         // The most recent reading of all of them decides, so a night stored both in minutes and
         // in hours is one night: one candidate at most, fingerprinted by its day.
-        let Some(latest) = readings.into_iter().max_by_key(|r| r.recorded_at) else {
+        let Some(latest) = latest_sleep(ctx, self.lookback_hours).await? else {
             return Ok(Vec::new());
         };
 
@@ -318,7 +405,25 @@ impl HeartbeatRule for LowSleepRecoveryRule {
             return Ok(Vec::new());
         }
 
-        let date = latest.recorded_at.format("%Y-%m-%d");
+        let date = Self::night_key(&latest);
+        if let Some(min_events) = self.busy_day_min_events {
+            // Issue #81: the busy-day rule speaks for this night instead, so the same morning
+            // never gets both. Its insight already out (even if events were cancelled since)...
+            let busy_fp = format!(
+                "{}:{}",
+                crate::calm_rules::BUSY_DAY_SHORT_NIGHT_RULE_ID,
+                BusyDayShortNightRule::fingerprint_for(&date)
+            );
+            if ctx.insights.is_fingerprint_in_cooldown(&busy_fp, ctx.now).await? {
+                return Ok(Vec::new());
+            }
+            // ...or about to be: today is busy enough for it.
+            let today = ctx.zone.date_of(ctx.now);
+            let (events, _) = timed_events_on(ctx.raw_captures, ctx.zone, today).await?;
+            if events >= min_events {
+                return Ok(Vec::new());
+            }
+        }
         let fingerprint = format!("sleep:{date}");
         let severity = if latest.hours < (self.min_sleep_hours - 1.5).max(0.0) {
             InsightSeverity::Warning
@@ -373,7 +478,7 @@ impl SpendingAnomalyRule {
     ) -> Self {
         Self {
             spec: RuleSpec {
-                id: "builtin.spending_anomaly".to_owned(),
+                id: SPENDING_ANOMALY_RULE_ID.to_owned(),
                 name: "Spending Anomaly".to_owned(),
                 domain: DomainTag::Finance,
                 trigger: RuleTrigger::EveryTick,
@@ -392,6 +497,13 @@ impl SpendingAnomalyRule {
 impl HeartbeatRule for SpendingAnomalyRule {
     fn spec(&self) -> &RuleSpec {
         &self.spec
+    }
+
+    /// Issue #81: a single large outflow is often expected (rent, a planned purchase), so this
+    /// general rule shows in Pulse without notifying unless the user chooses otherwise. The
+    /// specific `RecurringChargeChangedRule` keeps the default policy.
+    fn default_notify(&self) -> Option<RuleOverride> {
+        Some(RuleOverride::PulseOnly)
     }
 
     async fn evaluate(&self, ctx: &RuleContext<'_>) -> HeartbeatResult<Vec<RuleCandidate>> {
@@ -490,7 +602,7 @@ impl OverdueTasksRule {
     pub fn new(max_tasks_in_body: usize, cooldown_seconds: i64) -> Self {
         Self {
             spec: RuleSpec {
-                id: "builtin.overdue_tasks".to_owned(),
+                id: OVERDUE_TASKS_RULE_ID.to_owned(),
                 name: "Overdue Tasks".to_owned(),
                 domain: DomainTag::Tasks,
                 trigger: RuleTrigger::EveryTick,
@@ -618,6 +730,9 @@ mod tests {
             ledger: &store,
             tasks: &store,
             memories: &store,
+            raw_captures: &store,
+            insights: &store,
+            zone: DayZone::utc(),
         };
         LowSleepRecoveryRule::default()
             .evaluate(&ctx)
@@ -698,7 +813,16 @@ mod tests {
         for _ in 0..2 {
             store.upsert_task(&overdue(DomainTag::Finance, now)).await.expect("task");
         }
-        let ctx = RuleContext { now, time_series: &store, ledger: &store, tasks: &store, memories: &store };
+        let ctx = RuleContext {
+            now,
+            time_series: &store,
+            ledger: &store,
+            tasks: &store,
+            memories: &store,
+            raw_captures: &store,
+            insights: &store,
+            zone: DayZone::utc(),
+        };
         let candidates = OverdueTasksRule::default().evaluate(&ctx).await.expect("evaluate");
         let by_domain = |d: DomainTag| candidates.iter().find(|c| c.domain == d).expect("candidate");
         assert_eq!(by_domain(DomainTag::Health).task_id, Some(single.id));

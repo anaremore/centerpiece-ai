@@ -163,6 +163,11 @@ pub struct NotificationPrefs {
     pub rule_overrides: BTreeMap<String, RuleOverride>,
     /// The fatigue guard, per rule id. Written by the daemon only, never by `PUT`.
     pub fatigue: BTreeMap<String, FatigueState>,
+    /// Issue #81: each rule's own default when the user has made no choice (from
+    /// `RuleRegistry::notify_defaults`). Never stored and never sent: the daemon fills it in
+    /// after loading, with [`Self::with_rule_defaults`].
+    #[serde(skip)]
+    pub rule_defaults: BTreeMap<String, RuleOverride>,
 }
 
 impl Default for NotificationPrefs {
@@ -177,23 +182,32 @@ impl Default for NotificationPrefs {
             daily_cap: DEFAULT_DAILY_CAP,
             rule_overrides: BTreeMap::new(),
             fatigue: BTreeMap::new(),
+            rule_defaults: BTreeMap::new(),
         }
     }
 }
 
 impl NotificationPrefs {
+    /// Issue #81: these prefs with each rule's own default (see [`Self::rule_defaults`]).
+    #[must_use]
+    pub fn with_rule_defaults(mut self, defaults: BTreeMap<String, RuleOverride>) -> Self {
+        self.rule_defaults = defaults;
+        self
+    }
+
     /// The mode of `rule_id`: the user's override, else `PulseOnly` while the fatigue guard has it
-    /// demoted, else `Auto`.
+    /// demoted, else the rule's own default (Issue #81), else `Auto`.
     #[must_use]
     pub fn rule_mode(&self, rule_id: &str) -> RuleMode {
         if let Some(choice) = self.rule_overrides.get(rule_id) {
             return (*choice).into();
         }
         if self.is_demoted(rule_id) {
-            RuleMode::PulseOnly
-        } else {
-            RuleMode::Auto
+            return RuleMode::PulseOnly;
         }
+        self.rule_defaults
+            .get(rule_id)
+            .map_or(RuleMode::Auto, |default| (*default).into())
     }
 
     /// Whether the fatigue guard has demoted `rule_id`.
