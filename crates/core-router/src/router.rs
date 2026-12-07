@@ -2047,8 +2047,13 @@ impl ModelRouter {
         // The model now sees the ambient context: its reply is stored pinned, with the ambient
         // taint, and no tool call it proposes may leave the device. The route is already decided
         // and the goals above were chosen without it, so it changes neither.
-        // Issue #58: whether nothing but the ambient context pins it (display only).
-        let pinned_by_ambient = ambient.is_some() && !context.pinned && !context.sees_local_only;
+        // Issue #58: whether nothing in this turn's own data pinned it (display only).
+        // Deciding from this turn's own inputs (not prior ambient-pinned history) keeps casual
+        // follow-ups like "hey, thanks!" quiet on Turn 2+ while preserving `context.pinned = true`.
+        let pinned_by_ambient = ambient.is_some()
+            && req.attachments.is_none()
+            && reason != "local_only_policy_or_thread_lock"
+            && turn.domains.iter().all(|d| *d == DomainTag::Public);
         if let Some(ambient) = ambient {
             context.pinned = true;
             context.sees_local_only = true;
