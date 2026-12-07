@@ -950,8 +950,16 @@ async fn offered_tools(
             .domain(server_id)
             .is_some_and(|d| policy.policy_for(d) == DomainPolicy::CloudAllowed)
     };
+    // Issue #52: the built-in `hue` server is registered at startup even when no Hue bridge is
+    // paired; never offer its tools on a bridge-less hub (otherwise text-only CLI clouds route
+    // `Public` turns like "turn down the brightness" locally for tools that cannot act).
+    let hide_builtin_hue =
+        state.hue.builtin_tools.load(Ordering::SeqCst) && !state.hue.has_bridges();
     // Descriptions come from the server and can tell something about the data behind it.
     let tools = tools::offer(&state.mcp, &body.message, |tool| {
+        if hide_builtin_hue && tool.server_id == crate::hue_tools::HUE_SERVER_ID {
+            return false;
+        }
         !may_leave || cloud_allowed(&tool.server_id)
     });
     let pin_local = cloud_takes_tools
@@ -2523,6 +2531,21 @@ mod offer_tests {
             typed_domains(&paired, "the light in this painting").await,
             BTreeSet::from([DomainTag::SmartHome])
         );
+
+        // Issue #52 SF1: on a bridge-less hub with a text-only cloud (or no cloud), the built-in
+        // `hue` tools must not be offered on `Public` turns like "turn down the brightness" or
+        // "make a warm color palette" (otherwise `cloud_backend_cannot_use_tools` pulls them local).
+        for prompt in ["turn down the brightness", "make a warm color palette"] {
+            let (req, _) = build_request(&bare, &auto_body(prompt, false))
+                .await
+                .expect("build");
+            assert_eq!(req.input_domains, public, "{prompt}");
+            assert!(
+                req.tools.is_empty(),
+                "bridge-less hue tools offered for {prompt}: {:?}",
+                req.tools
+            );
+        }
     }
 
     /// Issue #52: a stray retrieved record never hydrates a card. "what skills are you best at?"
