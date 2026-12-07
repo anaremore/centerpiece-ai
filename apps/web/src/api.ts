@@ -260,6 +260,28 @@ export interface Thread {
 /** Which threads `api.threads` lists: active ones (the default), archived ones, or both. */
 export type ThreadArchiveFilter = boolean | "all";
 
+/** Issue #68: one page of `GET /threads`; `next_cursor` asks for the next one. */
+export interface ThreadPage {
+  threads: Thread[];
+  next_cursor: string | null;
+  has_more: boolean;
+}
+
+/**
+ * Issue #68: a chat whose title (`message_id: null`) or one of whose messages matched a search.
+ * `snippet` is plain text: render it as text, never as HTML.
+ */
+export interface SearchHit {
+  thread_id: string;
+  thread_title: string;
+  message_id: string | null;
+  role: "user" | "assistant" | null;
+  snippet: string;
+  created_at: string;
+  archived: boolean;
+  pinned_local: boolean;
+}
+
 export interface Message {
   id: string;
   role: "system" | "user" | "assistant" | "tool";
@@ -1587,6 +1609,10 @@ function query(params: Record<string, string | number | undefined>): string {
   return search.size > 0 ? `?${search}` : "";
 }
 
+/** Issue #68: a page of chats, newest first; `before` is the previous page's `next_cursor`. */
+const threadPage = ({ archived, before }: { archived?: ThreadArchiveFilter; before?: string } = {}) =>
+  json<ThreadPage>("GET", `/threads${query({ archived: archived?.toString(), before })}`);
+
 export const api = {
   brand: () => json<Brand>("GET", "/brand"),
   pulse: () => json<Pulse>("GET", "/pulse"),
@@ -1610,13 +1636,16 @@ export const api = {
   /** Issue #69: hides the insight for 1 to 10080 minutes. */
   snoozeInsight: (id: string, minutes: number) =>
     json<{ snoozed_until: string }>("POST", `/insights/${id}/snooze`, { minutes }),
-  threads: async ({ archived }: { archived?: ThreadArchiveFilter } = {}) =>
+  threads: async (options: { archived?: ThreadArchiveFilter } = {}) => (await threadPage(options)).threads,
+  threadPage,
+  /** Issue #68: chats whose title or recent messages match `q` (2+ characters), archived too. */
+  searchThreads: async (q: string, options: { archived?: ThreadArchiveFilter } = {}) =>
     (
-      await json<{ threads: Thread[] }>(
+      await json<{ hits: SearchHit[] }>(
         "GET",
-        `/threads${query({ archived: archived === undefined ? undefined : String(archived) })}`,
+        `/threads/search${query({ q, archived: options.archived === undefined ? undefined : String(options.archived) })}`,
       )
-    ).threads,
+    ).hits,
   /** Renames, archives or unarchives a thread. */
   updateThread: (id: string, patch: { title?: string; archived?: boolean }) =>
     json<Thread>("PATCH", `/threads/${id}`, patch),

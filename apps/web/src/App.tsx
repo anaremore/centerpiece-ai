@@ -41,6 +41,9 @@ const Pair = lazy(() => import("./views/Pair").then((module) => ({ default: modu
 // Issue #29b: Chat (and the structured cards it draws) is a chunk of its own too, fetched as soon
 // as the shell renders it, so the core bundle keeps headroom under its gzip budget.
 const Chat = lazy(() => import("./views/Chat").then((module) => ({ default: module.Chat })));
+const PaletteChatSearch = lazy(() =>
+  import("./components/PaletteChatSearch").then((module) => ({ default: module.PaletteChatSearch })),
+);
 const Pulse = lazy(() => import("./views/Pulse").then((module) => ({ default: module.Pulse })));
 // Issue #34: Connections, Models & Voice, Privacy and Devices in one tabbed view.
 const Settings = lazy(() =>
@@ -394,6 +397,12 @@ function Shell({ name }: { name: string }) {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         commands={commands}
+        // Issue #68: chats and messages that match, opened at the message (loaded on demand).
+        search={(query, onItems) => (
+          <Suspense fallback={null}>
+            <PaletteChatSearch query={query} onItems={onItems} onOpen={openChat} />
+          </Suspense>
+        )}
       />
       {setup.status && !setup.status.completed && (
         <Suspense fallback={null}>

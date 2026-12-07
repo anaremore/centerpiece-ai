@@ -1,30 +1,38 @@
 import { CornerDownLeft, type LucideIcon, Search } from "lucide-react";
-import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { filterCommands, moveSelection, type PaletteItem } from "./commandPaletteModel";
 
 export interface Command extends PaletteItem {
   icon: LucideIcon;
   /** A shortcut shown on the right, e.g. `⌘B`. */
   hint?: string;
+  /** Issue #68: a second line, e.g. a search hit's snippet. */
+  detail?: ReactNode;
   run: () => void;
 }
 
 /**
  * The `⌘K` launcher, built on the native `<dialog>`: the browser traps focus, makes the rest of
  * the page inert and closes it on Esc, so no dialog library is needed.
+ *
+ * Issue #68: `search` renders what also looks up what is typed (the chat search, loaded on
+ * demand) while the palette is open; the items it hands back are listed after the matching actions.
  */
 export function CommandPalette({
   open,
   onClose,
   commands,
+  search,
 }: {
   open: boolean;
   onClose: () => void;
   commands: Command[];
+  search?: (query: string, onItems: (items: Command[]) => void) => ReactNode;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
+  const [found, setFound] = useState<Command[]>([]);
   const listId = useId();
   /** Set by the arrow keys, so that only keyboard moves scroll the list (not the pointer). */
   const keyboardMove = useRef(false);
@@ -35,13 +43,14 @@ export function CommandPalette({
     if (open && !element.open) {
       setQuery("");
       setSelected(0);
+      setFound([]);
       element.showModal();
     } else if (!open && element.open) {
       element.close();
     }
   }, [open]);
 
-  const shown = filterCommands(commands, query);
+  const shown = [...filterCommands(commands, query), ...found];
   const active = shown[Math.min(selected, shown.length - 1)];
 
   useEffect(() => {
@@ -86,8 +95,8 @@ export function CommandPalette({
           aria-expanded="true"
           aria-controls={listId}
           aria-activedescendant={active ? `${listId}-${active.id}` : undefined}
-          aria-label="Search actions"
-          placeholder="Type a command…"
+          aria-label="Search actions and chats"
+          placeholder="Type a command or search chats…"
           value={query}
           onChange={(event) => {
             setQuery(event.target.value);
@@ -116,7 +125,10 @@ export function CommandPalette({
               className="flex min-h-10 cursor-pointer items-center gap-3 rounded-lg px-3 text-muted aria-selected:bg-raised aria-selected:text-text"
             >
               <Icon aria-hidden className="size-4 shrink-0" />
-              <span className="min-w-0 grow truncate">{command.label}</span>
+              <span className="flex min-w-0 grow flex-col py-1.5">
+                <span className="truncate">{command.label}</span>
+                {command.detail && <span className="truncate text-xs">{command.detail}</span>}
+              </span>
               {command.hint && (
                 <kbd className="shrink-0 font-mono text-[11px] text-muted">{command.hint}</kbd>
               )}
@@ -125,6 +137,7 @@ export function CommandPalette({
           );
         })}
       </ul>
+      {open && search?.(query, setFound)}
     </dialog>
   );
 }

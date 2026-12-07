@@ -27,6 +27,10 @@ use crate::crypto::{StoreKey, VaultCipher};
 use crate::error::{StoreError, StoreResult};
 use crate::salient;
 use crate::schema::apply_migrations;
+use crate::search::{
+    self, MessageSearchHit, SearchQuery, ThreadCursor, ThreadPage, MAX_HITS_PER_THREAD,
+    MAX_SEARCH_SCAN_MESSAGES, MAX_SEARCH_SCAN_THREADS,
+};
 use crate::traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
     InsightCompletion, InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
@@ -800,7 +804,7 @@ impl ThreadStore for SqliteStore {
             let mut stmt = conn.prepare(&format!(
                 "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
                         archived_at
-                 FROM chat_threads {condition} ORDER BY updated_at DESC LIMIT ?1"
+                 FROM chat_threads {condition} ORDER BY updated_at DESC, id DESC LIMIT ?1"
             ))?;
             let mut rows = stmt.query(params![limit_to_i64(limit)])?;
             let mut out = Vec::new();
@@ -810,6 +814,77 @@ impl ThreadStore for SqliteStore {
             Ok(out)
         })
         .await
+    }
+
+    async fn list_threads_page(
+        &self,
+        limit: usize,
+        filter: ThreadArchiveFilter,
+        before: Option<ThreadCursor>,
+    ) -> StoreResult<ThreadPage> {
+        let limit = limit.max(1);
+        self.with_reader(move |conn, cipher| {
+            // Keyset pagination: `updated_at` is RFC 3339 text of one fixed format (`fmt_ts`), so
+            // its text order is time order; `id` breaks ties between equal timestamps.
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
+                        archived_at
+                 FROM chat_threads
+                 WHERE {}
+                   AND (?2 IS NULL OR updated_at < ?2 OR (updated_at = ?2 AND id < ?3))
+                 ORDER BY updated_at DESC, id DESC LIMIT ?1",
+                thread_archive_condition(filter, "archived_at")
+            ))?;
+            let (after_ts, after_id) = match &before {
+                Some(cursor) => (Some(cursor.updated_at.clone()), Some(cursor.id.to_string())),
+                None => (None, None),
+            };
+            // One more than asked, to know whether another page follows.
+            let mut rows = stmt.query(params![
+                limit_to_i64(limit.saturating_add(1)),
+                after_ts,
+                after_id
+            ])?;
+            let mut threads = Vec::new();
+            let mut last_raw: Option<String> = None;
+            let mut has_more = false;
+            while let Some(row) = rows.next()? {
+                if threads.len() == limit {
+                    has_more = true;
+                    break;
+                }
+                last_raw = Some(row.get(6)?);
+                threads.push(read_thread_row(row, cipher)?);
+            }
+            let next_cursor = match (has_more, threads.last(), last_raw) {
+                (true, Some(last), Some(updated_at)) => Some(ThreadCursor {
+                    updated_at,
+                    id: last.id,
+                }),
+                _ => None,
+            };
+            Ok(ThreadPage {
+                threads,
+                next_cursor,
+            })
+        })
+        .await
+    }
+
+    async fn search_messages(
+        &self,
+        query: &str,
+        filter: ThreadArchiveFilter,
+        limit: usize,
+    ) -> StoreResult<Vec<MessageSearchHit>> {
+        let Some(query) = SearchQuery::parse(query) else {
+            return Ok(Vec::new());
+        };
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_reader(move |conn, cipher| search_in(conn, cipher, &query, filter, limit))
+            .await
     }
 
     async fn set_thread_archived(
@@ -1102,6 +1177,159 @@ impl ThreadStore for SqliteStore {
         })
         .await
     }
+}
+
+/// The SQL condition of an archive filter on `column` (a `chat_threads.archived_at`).
+fn thread_archive_condition(filter: ThreadArchiveFilter, column: &str) -> String {
+    match filter {
+        ThreadArchiveFilter::Active => format!("{column} IS NULL"),
+        ThreadArchiveFilter::Archived => format!("{column} IS NOT NULL"),
+        ThreadArchiveFilter::All => "1 = 1".to_owned(),
+    }
+}
+
+/// A thread as a search needs it.
+struct SearchThread {
+    title: String,
+    updated_at: DateTime<Utc>,
+    archived: bool,
+    locked_local: bool,
+}
+
+impl From<ChatThread> for SearchThread {
+    fn from(thread: ChatThread) -> Self {
+        Self {
+            title: thread.title,
+            updated_at: thread.updated_at,
+            archived: thread.archived_at.is_some(),
+            locked_local: thread.locked_local,
+        }
+    }
+}
+
+/// Issue #68: [`ThreadStore::search_messages`] inside one read connection. Everything decrypted
+/// here stays in RAM and is dropped on return; only the bounded snippets leave.
+fn search_in(
+    conn: &Connection,
+    cipher: &VaultCipher,
+    query: &SearchQuery,
+    filter: ThreadArchiveFilter,
+    limit: usize,
+) -> StoreResult<Vec<MessageSearchHit>> {
+    let condition = thread_archive_condition(filter, "archived_at");
+    let joined = thread_archive_condition(filter, "t.archived_at");
+    let mut threads: HashMap<Uuid, SearchThread> = HashMap::new();
+    let mut title_hits = Vec::new();
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
+                    archived_at
+             FROM chat_threads WHERE {condition} ORDER BY updated_at DESC, id DESC LIMIT ?1"
+        ))?;
+        let mut rows = stmt.query(params![limit_to_i64(MAX_SEARCH_SCAN_THREADS)])?;
+        while let Some(row) = rows.next()? {
+            let thread = read_thread_row(row, cipher)?;
+            let id = thread.id;
+            let thread = SearchThread::from(thread);
+            let title = search::searchable_text(&thread.title);
+            if title_hits.len() < limit {
+                if let Some(span) = query.find(&title) {
+                    title_hits.push(MessageSearchHit {
+                        thread_id: id,
+                        thread_title: thread.title.clone(),
+                        message_id: None,
+                        role: None,
+                        snippet: search::snippet(&title, span),
+                        created_at: thread.updated_at,
+                        archived: thread.archived,
+                        pinned_local: thread.locked_local,
+                    });
+                }
+            }
+            threads.insert(id, thread);
+        }
+    }
+
+    let mut message_hits = Vec::new();
+    let mut per_thread: HashMap<Uuid, usize> = HashMap::new();
+    let mut unreadable = 0_usize;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.id, m.thread_id, m.role, m.content_enc, m.domains_json, m.trust, m.created_at,
+                m.pinned_local, m.aad_version
+         FROM chat_messages m JOIN chat_threads t ON t.id = m.thread_id
+         WHERE {joined} AND m.role IN ('user', 'assistant')
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?1"
+    ))?;
+    let mut rows = stmt.query(params![limit_to_i64(MAX_SEARCH_SCAN_MESSAGES)])?;
+    while let Some(row) = rows.next()? {
+        if message_hits.len() >= limit {
+            break;
+        }
+        let thread_id = parse_uuid(&row.get::<_, String>(1)?)?;
+        if per_thread.get(&thread_id).copied().unwrap_or(0) >= MAX_HITS_PER_THREAD {
+            continue;
+        }
+        let id_str: String = row.get(0)?;
+        let thread_id_str: String = row.get(1)?;
+        let trust_str: String = row.get(5)?;
+        let domains_json: String = row.get(4)?;
+        let pinned_local = row.get::<_, i64>(7)? != 0;
+        let content_enc: Vec<u8> = row.get(3)?;
+        let aad = MessageAad {
+            version: row.get(8)?,
+            id: &id_str,
+            thread_id: &thread_id_str,
+            trust: &trust_str,
+            pinned_local,
+            domains_json: &domains_json,
+        };
+        // Fails closed like `list_messages`: a row changed outside the store does not decrypt,
+        // and is left out of the results (counted, never shown).
+        let content = match aad
+            .content()
+            .and_then(|aad| cipher.decrypt_str(&aad, &content_enc))
+        {
+            Ok(content) => Zeroizing::new(content),
+            Err(_) => {
+                unreadable += 1;
+                continue;
+            }
+        };
+        let text = Zeroizing::new(search::searchable_text(&content));
+        let Some(span) = query.find(&text) else {
+            continue;
+        };
+        let thread = match threads.entry(thread_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            // Older than the threads scanned for titles: read just this one.
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                match select_thread(conn, cipher, &thread_id_str)? {
+                    Some(thread) => entry.insert(thread.into()),
+                    None => continue,
+                }
+            }
+        };
+        let role_str: String = row.get(2)?;
+        message_hits.push(MessageSearchHit {
+            thread_id,
+            thread_title: thread.title.clone(),
+            message_id: Some(parse_uuid(&id_str)?),
+            role: Some(
+                ChatRole::from_str(&role_str)
+                    .map_err(|err| StoreError::InvalidData(err.to_string()))?,
+            ),
+            snippet: search::snippet(&text, span),
+            created_at: parse_ts(&row.get::<_, String>(6)?)?,
+            archived: thread.archived,
+            pinned_local,
+        });
+        *per_thread.entry(thread_id).or_insert(0) += 1;
+    }
+    if unreadable > 0 {
+        // Metadata only: never the query or any content.
+        tracing::warn!(unreadable, "chat search skipped messages that failed to decrypt");
+    }
+    Ok(search::merge_hits(title_hits, message_hits, limit))
 }
 
 /// The `aad_version` every new `chat_messages` row is written with (Issue #38).
@@ -2360,6 +2588,10 @@ mod embedding_tests;
 #[cfg(test)]
 #[path = "sqlite_insight_tests.rs"]
 mod insight_tests;
+
+#[cfg(test)]
+#[path = "sqlite_search_tests.rs"]
+mod search_tests;
 
 #[async_trait]
 impl RawCaptureStore for SqliteStore {

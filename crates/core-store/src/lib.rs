@@ -5,6 +5,7 @@ mod profile;
 pub mod recovery;
 pub mod salient;
 pub mod schema;
+pub mod search;
 pub mod sqlite;
 pub mod traits;
 pub mod usage;
@@ -16,6 +17,10 @@ pub use hardening::{
 };
 pub use recovery::{open_recovery_kit, seal_recovery_kit, RecoveryCode, RECOVERY_CODE_LEN};
 pub use salient::salient_tokens;
+pub use search::{
+    MessageSearchHit, ThreadCursor, ThreadPage, MAX_HITS_PER_THREAD, MAX_SEARCH_SCAN_MESSAGES,
+    MAX_SEARCH_SCAN_THREADS, SEARCH_SNIPPET_CHARS,
+};
 pub use sqlite::SqliteStore;
 pub use traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,

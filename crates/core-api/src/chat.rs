@@ -28,7 +28,7 @@ use core_store::{
     HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit, MemoryStore,
     RawCaptureFilter,
     ApprovalStore, AuditStore, RawCaptureStore, SecretVaultStore, TaskFilter, TaskStore,
-    ThreadArchiveFilter, ThreadStore,
+    ThreadArchiveFilter, ThreadCursor, ThreadStore,
     TimeSeriesStore,
 };
 use core_types::{
@@ -51,7 +51,7 @@ use crate::{
     cards::hydrate_turn_cards,
     consent::{Asked, Claim},
     error::{ApiError, ApiJson, ApiPath, ApiQuery},
-    records::{audit_event, clamp},
+    records::audit_event,
     profile::{apply_chat_intent, RevisionView},
     tools, AppState,
 };
@@ -2588,24 +2588,125 @@ impl From<ArchivedQuery> for ThreadArchiveFilter {
     }
 }
 
+/// Threads per page of `GET /threads` when no `limit` is given (Issue #68).
+pub const DEFAULT_THREAD_PAGE: usize = 50;
+/// Most threads per page of `GET /threads`.
+pub const MAX_THREAD_PAGE: usize = 100;
+/// Shortest search query, in characters: shorter ones return no hits (Issue #68).
+pub const MIN_SEARCH_CHARS: usize = 2;
+/// Longest search query, in characters.
+pub const MAX_SEARCH_CHARS: usize = 120;
+/// Hits of `GET /threads/search` when no `limit` is given.
+pub const DEFAULT_SEARCH_HITS: usize = 20;
+/// Most hits of `GET /threads/search`.
+pub const MAX_SEARCH_HITS: usize = 50;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadListQuery {
     limit: Option<usize>,
     #[serde(default)]
     archived: ArchivedQuery,
+    /// Issue #68: the `next_cursor` of the page before.
+    before: Option<String>,
 }
 
 /// The most recently updated threads: active ones unless `?archived=true` or `?archived=all`.
+///
+/// Issue #68: one page at a time, `limit` (default [`DEFAULT_THREAD_PAGE`], at most
+/// [`MAX_THREAD_PAGE`]) from `before` on. `next_cursor` (opaque) is `null` and `has_more` false on
+/// the last page; callers that read only `threads` get the first page, as before.
 pub async fn list_threads(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<ThreadListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let threads = state
+    let before = query
+        .before
+        .as_deref()
+        .map(|raw| ThreadCursor::decode(raw).ok_or_else(|| ApiError::invalid("before is not a cursor from this list")))
+        .transpose()?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_THREAD_PAGE)
+        .clamp(1, MAX_THREAD_PAGE);
+    let page = state
         .store
-        .list_threads_filtered(clamp(query.limit), query.archived.into())
+        .list_threads_page(limit, query.archived.into(), before)
         .await?;
-    Ok(Json(json!({ "threads": threads })))
+    let next_cursor = page.next_cursor.as_ref().map(ThreadCursor::encode);
+    Ok(Json(json!({
+        "threads": page.threads,
+        "has_more": next_cursor.is_some(),
+        "next_cursor": next_cursor,
+    })))
+}
+
+/// `?archived=` of `GET /threads/search`: unlike the list, both by default.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub enum SearchArchivedQuery {
+    #[serde(rename = "false")]
+    Active,
+    #[serde(rename = "true")]
+    Archived,
+    #[default]
+    #[serde(rename = "all")]
+    All,
+}
+
+impl From<SearchArchivedQuery> for ThreadArchiveFilter {
+    fn from(query: SearchArchivedQuery) -> Self {
+        match query {
+            SearchArchivedQuery::Active => Self::Active,
+            SearchArchivedQuery::Archived => Self::Archived,
+            SearchArchivedQuery::All => Self::All,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadSearchQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+    #[serde(default)]
+    archived: SearchArchivedQuery,
+}
+
+/// `GET /threads/search?q=` (Issue #68): chats whose title or recent messages match, with short
+/// snippets, here and on paired devices (the same user's own chats they can already read).
+///
+/// Messages are decrypted in RAM for the search only (see `ThreadStore::search_messages`); nothing
+/// is indexed on disk. The query is never logged or audited: it is often the most private thing
+/// about a search. Fewer than [`MIN_SEARCH_CHARS`] characters give no hits; more than
+/// [`MAX_SEARCH_CHARS`] are refused. `limit` defaults to [`DEFAULT_SEARCH_HITS`], at most
+/// [`MAX_SEARCH_HITS`].
+pub async fn search_threads(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ThreadSearchQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let q = query.q.trim();
+    let chars = q.chars().count();
+    if chars > MAX_SEARCH_CHARS {
+        return Err(ApiError::invalid(format!(
+            "q must have at most {MAX_SEARCH_CHARS} characters"
+        )));
+    }
+    if query.limit == Some(0) {
+        return Err(ApiError::invalid(format!("limit must be 1 to {MAX_SEARCH_HITS}")));
+    }
+    if chars < MIN_SEARCH_CHARS {
+        return Ok(Json(json!({ "hits": [] })));
+    }
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_SEARCH_HITS)
+        .min(MAX_SEARCH_HITS);
+    let hits = state
+        .store
+        .search_messages(q, query.archived.into(), limit)
+        .await?;
+    Ok(Json(json!({ "hits": hits })))
 }
 
 /// `PATCH /threads/:id`: a new title, archived or not, or both. At least one is required.
