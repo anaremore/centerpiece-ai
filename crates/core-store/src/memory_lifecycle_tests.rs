@@ -274,6 +274,22 @@ async fn a_different_value_for_the_same_subject_opens_a_conflict_and_hides_nothi
     assert_eq!(outcome.conflicts.len(), 1, "it differs from the untrusted value");
 }
 
+/// Issue #79 (#78 review S1): a changed sign, currency or decimal separator is a different value,
+/// so the same subject opens a conflict and both stay active — nothing is silently superseded.
+#[tokio::test]
+async fn amounts_that_differ_only_in_sign_currency_or_separator_conflict_instead_of_superseding() {
+    for (old, new) in [("500", "-500"), ("$20", "€20"), ("1,000", "1.000")] {
+        let store = store();
+        let first = memory("Account balance", old, T);
+        store.remember_memory(&first, &subject(&first)).await.expect("first");
+        let second = memory("account balance", new, T);
+        let outcome = store.remember_memory(&second, &subject(&second)).await.expect("second");
+        assert!(outcome.superseded.is_empty(), "{old:?} -> {new:?} must not supersede");
+        assert_eq!(outcome.conflicts.len(), 1, "{old:?} -> {new:?} opens a conflict");
+        assert_eq!(active_ids(&store).await, sorted(vec![first.id, second.id]));
+    }
+}
+
 /// "Keep old" on an untrusted-old / trusted-new pair would let the untrusted memory hide the
 /// trusted one: refused, nothing changes. The allowed resolutions work and settle once.
 #[tokio::test]
