@@ -134,6 +134,9 @@ pub enum TurnStatus {
     /// The local server reported the turn's model as not in memory: it loads it first, which can
     /// take many seconds.
     LoadingModel { model: String },
+    /// Issue #70: one of the model's tool calls is about to run. `label` is a fixed phrase or the
+    /// call's server and tool names, never its arguments, so it carries no user text.
+    RunningTool { label: String },
 }
 
 /// Receives the [`TurnStatus`] of a turn as it happens. Called synchronously from the router, so it

@@ -177,7 +177,8 @@ pub fn turn_domains(
 /// end the stream at any point. A `consent_required` means that nothing was sent or stored yet,
 /// apart from a loopback profile instruction, which a `profile_updated` before it confirms.
 ///
-/// If the model uses a tool, there is an `approval_required` for each call that waits for the user, and
+/// If the model uses a tool, there is a `status` (`{"phase": "running_tool", "label"}`, Issue #70)
+/// right before each call runs, an `approval_required` for each call that waits for the user, and
 /// a second `start` before the local model answers with what the other calls returned.
 pub async fn chat(
     State(state): State<AppState>,
@@ -1283,6 +1284,50 @@ fn status_sink(events: &mpsc::Sender<Event>) -> TurnStatusSink {
     })
 }
 
+/// Longest server or tool name a `running_tool` label repeats; a longer one is cut.
+const MAX_STATUS_NAME_CHARS: usize = 40;
+
+/// Issue #70: the words shown while `server`'s `tool` runs, e.g. `Adjusting lights…`. Built only
+/// from the two names (a built-in server gets a fixed phrase), never from the call's arguments,
+/// so no user text can reach the status line. A name keeps only ASCII letters, digits, `_`, `-`
+/// and `.`, at most [`MAX_STATUS_NAME_CHARS`] of them.
+fn running_tool_label(server: &str, tool: &str) -> String {
+    match (server, tool) {
+        (crate::hue_tools::HUE_SERVER_ID, _) => "Adjusting lights…".to_owned(),
+        (crate::spotify_tools::SPOTIFY_SERVER_ID, _) => "Checking Spotify…".to_owned(),
+        (crate::web_images::WEB_SERVER_ID, crate::web_images::SEARCH_IMAGES) => {
+            "Searching web images…".to_owned()
+        }
+        (crate::os_tools::PERSONAL_SERVER_ID, crate::os_tools::CREATE_TASK) => "Saving task…".to_owned(),
+        (crate::os_tools::PERSONAL_SERVER_ID, crate::os_tools::UPDATE_TASK) => "Updating task…".to_owned(),
+        (crate::os_tools::PERSONAL_SERVER_ID, crate::os_tools::REMEMBER_NOTE) => "Saving note…".to_owned(),
+        (crate::os_tools::PERSONAL_SERVER_ID, crate::os_tools::SCHEDULE_REMINDER) => {
+            "Setting reminder…".to_owned()
+        }
+        _ => {
+            let clean = |name: &str| -> String {
+                name.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    .take(MAX_STATUS_NAME_CHARS)
+                    .collect()
+            };
+            let (server, tool) = (clean(server), clean(tool));
+            match (server.is_empty(), tool.is_empty()) {
+                (false, false) => format!("Running {server} · {tool}…"),
+                (false, true) => format!("Running {server}…"),
+                _ => "Running a tool…".to_owned(),
+            }
+        }
+    }
+}
+
+/// Issue #70: tells the client which tool runs now, right before it runs. Metadata only.
+fn announce_tool(status: &TurnStatusSink, call: &McpToolCall) {
+    status.emit(TurnStatus::RunningTool {
+        label: running_tool_label(call.server_id(), call.tool_name()),
+    });
+}
+
 fn error_event(code: &str, message: impl Into<String>) -> Event {
     event("error", json!({ "code": code, "message": message.into() }))
 }
@@ -1497,6 +1542,7 @@ async fn use_tools(
     let recalled = recalled_items(&request.retrieved_memories);
     let mut results = Vec::new();
     let mut notes = Vec::new();
+    let status = status_sink(events);
     for call in tools::requested_calls(calls, &request.tools) {
         let call = match call {
             Ok(call) => call,
@@ -1511,6 +1557,7 @@ async fn use_tools(
             is_unattended: false,
         };
         let tainted = tainted_call(call.clone(), decision);
+        announce_tool(&status, &call);
         // Issue #62: the gate still sees every ambient domain and the lock; only the storage
         // domain of a personal tool's new row leaves out the LifeMap's status lines.
         let invoked =
@@ -2810,6 +2857,51 @@ mod tests {
         sink.emit(status);
     }
 
+    /// Issue #70: a `running_tool` status is `{"phase", "label"}` and nothing else, the label is
+    /// a fixed phrase for a built-in tool, and it never carries the call's arguments.
+    #[tokio::test]
+    async fn a_running_tool_status_names_the_tool_and_never_its_arguments() {
+        for (server, tool, label) in [
+            ("hue", "set_room_light", "Adjusting lights…"),
+            ("spotify", "control", "Checking Spotify…"),
+            ("web", "search_images", "Searching web images…"),
+            ("personal", "create_task", "Saving task…"),
+            ("personal", "update_task", "Updating task…"),
+            ("personal", "remember_note", "Saving note…"),
+            ("personal", "schedule_reminder", "Setting reminder…"),
+            ("notion", "create_page", "Running notion · create_page…"),
+        ] {
+            assert_eq!(running_tool_label(server, tool), label, "{server}__{tool}");
+        }
+        // Whatever a name holds besides plain identifier characters is dropped, and it is cut.
+        assert_eq!(running_tool_label("my-srv", "do it`\n<b>"), "Running my-srv · doitb…");
+        assert_eq!(running_tool_label("srv", "\u{202e}"), "Running srv…");
+        assert_eq!(running_tool_label("", ""), "Running a tool…");
+        let long = "x".repeat(500);
+        assert_eq!(
+            running_tool_label(&long, &long),
+            format!("Running {0} · {0}…", "x".repeat(MAX_STATUS_NAME_CHARS))
+        );
+
+        const SECRET: &str = "123-45-6789 alice@example.com";
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("room".to_owned(), json!(SECRET));
+        arguments.insert("note".to_owned(), json!({ "text": SECRET }));
+        let (events, mut receiver) = mpsc::channel(4);
+        let sink = status_sink(&events);
+        for server in ["hue", "personal", "notion"] {
+            let call = McpToolCall::new(server, "create_task", &arguments).expect("call");
+            announce_tool(&sink, &call);
+            let label = running_tool_label(server, "create_task");
+            assert!(!label.contains("123-45") && !label.contains('@'), "{label}");
+            assert_eq!(
+                serde_json::to_value(TurnStatus::RunningTool { label: label.clone() }).expect("json"),
+                json!({ "phase": "running_tool", "label": label })
+            );
+            assert!(receiver.recv().await.is_some(), "{server}: the status is sent");
+        }
+    }
+
     #[test]
     fn a_failover_payload_has_only_metadata_keys() {
         let payload = failover_payload(
@@ -3997,3 +4089,7 @@ mod offer_tests {
 #[cfg(test)]
 #[path = "chat_disconnect_tests.rs"]
 mod disconnect_tests;
+
+#[cfg(test)]
+#[path = "chat_tool_status_tests.rs"]
+mod tool_status_tests;

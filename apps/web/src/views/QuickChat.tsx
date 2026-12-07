@@ -59,6 +59,13 @@ import { useRemote } from "../relay/remote";
 import { createStreamStore } from "../streamStore";
 import { composerRoute } from "./turnRouting";
 import { shouldRotateIdleThread } from "./quickChatIdle";
+import {
+  type PttPhase,
+  showSpaceHint,
+  spaceDownAction,
+  spacePttFocus,
+  spaceUpAction,
+} from "./keyboardPtt";
 import { isConnectionLoss, reconcile } from "./reconnect";
 import {
   HISTORY_DOCKED_MIN_PX,
@@ -85,7 +92,7 @@ import {
   useFileDrop,
 } from "./Chat";
 
-type PttState = "idle" | "recording" | "transcribing";
+type PttState = PttPhase;
 
 /** How often the live preview asks for a transcript of the recording so far. */
 const PREVIEW_EVERY_MS = 1300;
@@ -201,6 +208,8 @@ export function QuickChat() {
   /** Bumped by every new recording and every cancel: late results of older ones are dropped. */
   const pttGen = useRef(0);
   const pttStarting = useRef<Promise<void>>(undefined);
+  /** Issue #70: the recording in progress was started by holding Space, which is still down. */
+  const spaceHeld = useRef(false);
   /** The draft came from the microphone: speak the reply even with spoken replies off. */
   const voiceDraft = useRef(false);
   /** Whether the turn being streamed is spoken. */
@@ -241,6 +250,7 @@ export function QuickChat() {
   /** Abandons the recording in progress (Escape, hide): its audio is wiped in the companion. */
   function cancelPtt() {
     pttGen.current += 1;
+    spaceHeld.current = false;
     setPttState("idle");
     setLevel(0);
     setPartial("");
@@ -310,6 +320,62 @@ export function QuickChat() {
       removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
       removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
+
+  // Issue #70: hold Space to talk. The window's listeners call this render's handlers.
+  const spaceKeys = useRef({
+    down: (_event: globalThis.KeyboardEvent) => {},
+    up: (_event: globalThis.KeyboardEvent) => {},
+    blur: () => {},
+  });
+  spaceKeys.current = {
+    down(event) {
+      // Another handler already gave this Space a meaning.
+      if (event.defaultPrevented && !spaceHeld.current) return;
+      const action = spaceDownAction(event, {
+        focus: spacePttFocus(event.target as Element | null, inputRef.current),
+        composerEmpty: draft === "",
+        blocked:
+          pttBlocked ||
+          document.querySelector('dialog[open], [role="dialog"], [role="alertdialog"]') !== null,
+        micAvailable: desktop.isDesktop,
+        ptt: pttRef.current,
+        heldBySpace: spaceHeld.current,
+      });
+      if (action === "ignore") return;
+      // No space is typed into the composer, for the press or its repeats.
+      event.preventDefault();
+      if (action === "start") {
+        spaceHeld.current = true;
+        void startPtt();
+      }
+    },
+    up(event) {
+      const action = spaceUpAction(event, spaceHeld.current);
+      if (action === "ignore") return;
+      event.preventDefault();
+      spaceHeld.current = false;
+      void stopPtt(action === "review");
+    },
+    // The keyup may never come once the window lost focus: the words go to the composer.
+    blur() {
+      if (!spaceHeld.current) return;
+      spaceHeld.current = false;
+      void stopPtt(true);
+    },
+  };
+  useEffect(() => {
+    const down = (event: globalThis.KeyboardEvent) => spaceKeys.current.down(event);
+    const up = (event: globalThis.KeyboardEvent) => spaceKeys.current.up(event);
+    const blur = () => spaceKeys.current.blur();
+    addEventListener("keydown", down);
+    addEventListener("keyup", up);
+    addEventListener("blur", blur);
+    return () => {
+      removeEventListener("keydown", down);
+      removeEventListener("keyup", up);
+      removeEventListener("blur", blur);
     };
   }, []);
 
@@ -607,7 +673,7 @@ export function QuickChat() {
             if (sentences && reflexReply) say(sentences.flush());
             break;
           case "status":
-            // Shown until the first chunk, which clears it (a cold local model loading).
+            // Shown until the next chunk: a cold model loading, or a tool running (Issue #70).
             stream.setStatus(event.data);
             break;
           case "reasoning":
@@ -624,6 +690,7 @@ export function QuickChat() {
             failure = event.data.message;
             break;
           case "done": {
+            stream.setStatus(null);
             stream.flush();
             const model = event.data.model;
             if (model) {
@@ -806,6 +873,14 @@ export function QuickChat() {
   const filesLocal = files.length > 0 && !turn;
   const filesBlocked = files.length > 0 && target === "force_cloud";
   const notice = filesBlocked ? FILES_STAY_LOCAL : (fileNote ?? memoNote);
+  /** Space never starts a recording while something waits for an answer (Issue #70). */
+  const pttBlocked = Boolean(turn?.question) || approvals.length > 0 || historyOpen;
+  const spaceHint = showSpaceHint({
+    composerEmpty: draft === "",
+    blocked: pttBlocked,
+    micAvailable: desktop.isDesktop,
+    ptt,
+  });
   const historyGroups = historyOpen ? recencyGroups(history ?? []) : [];
   const now = Date.now();
 
@@ -970,7 +1045,7 @@ export function QuickChat() {
                 <p className="text-sm font-medium text-text">Quick Chat</p>
                 <p className="mt-1 text-xs">
                   {desktop.isDesktop
-                    ? "Type a question or hold the mic to speak. Press Esc to hide."
+                    ? "Type a question, or hold Space or the mic to speak. Press Esc to hide."
                     : "Type a question. Everything stays local unless you allow otherwise."}
                 </p>
               </div>
@@ -1061,7 +1136,13 @@ export function QuickChat() {
                 ref={inputRef}
                 aria-label="Quick message"
                 placeholder={
-                  ptt === "recording" ? "Listening…" : ptt === "transcribing" ? "Transcribing…" : "Ask anything…"
+                  ptt === "recording"
+                    ? "Listening…"
+                    : ptt === "transcribing"
+                      ? "Transcribing…"
+                      : spaceHint
+                        ? "Ask anything, or hold Space to talk…"
+                        : "Ask anything…"
                 }
                 rows={2}
                 className="field-sizing-content max-h-28 w-full resize-none bg-transparent px-2 py-1 text-sm leading-[1.6] outline-none placeholder:text-muted"
@@ -1101,8 +1182,11 @@ export function QuickChat() {
                         ? "Transcribing"
                         : "Hold to speak"
                   }
+                  aria-keyshortcuts={desktop.isDesktop ? "Space" : undefined}
                   title={
-                    desktop.isDesktop ? "Hold to speak" : "Push-to-Talk needs the desktop companion"
+                    desktop.isDesktop
+                      ? "Hold to speak, or hold Space while the message box is empty"
+                      : "Push-to-Talk needs the desktop companion"
                   }
                   disabled={!desktop.isDesktop || ptt === "transcribing"}
                   onPointerDown={(event) => {
