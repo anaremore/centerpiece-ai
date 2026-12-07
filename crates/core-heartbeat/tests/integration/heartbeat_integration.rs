@@ -410,6 +410,8 @@ async fn non_loopback_ntfy_receives_only_redacted_summary_for_health_and_finance
         severity: InsightSeverity::Info,
         acknowledged: false,
         created_at: now,
+        snoozed_until: None,
+        task_id: None,
     };
     let pub_report = dispatcher
         .dispatch(&public_insight)
@@ -497,6 +499,8 @@ async fn ntfy_307_redirect_is_never_followed() {
         severity: InsightSeverity::Warning,
         acknowledged: false,
         created_at: now,
+        snoozed_until: None,
+        task_id: None,
     };
 
     let err = dispatcher
@@ -919,6 +923,7 @@ impl HeartbeatRule for ExtremeCooldownRule {
             trust: TrustTaint::TrustedUser,
             severity: InsightSeverity::Info,
             cooldown_override: Some(Duration::MAX),
+            task_id: None,
         }])
     }
 }
@@ -1162,6 +1167,8 @@ async fn loopback_ntfy_redacts_by_default_unless_trusted_local_sink_opted_in() {
         severity: InsightSeverity::Warning,
         acknowledged: false,
         created_at: now,
+        snoozed_until: None,
+        task_id: None,
     };
 
     // Default loopback config (trusted_local_sink = false) MUST redact!
@@ -1224,6 +1231,7 @@ impl HeartbeatRule for CollidingFingerprintRule {
             trust: TrustTaint::TrustedUser,
             severity: InsightSeverity::Info,
             cooldown_override: None,
+            task_id: None,
         }])
     }
 }

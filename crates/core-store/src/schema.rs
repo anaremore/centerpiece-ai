@@ -446,6 +446,19 @@ BEGIN
 END;
 "#;
 
+/// Version 13 (Issue #69): actionable Pulse insights.
+///
+/// `proactive_insights.snoozed_until` hides an insight from Pulse until that time (RFC 3339, the
+/// store's fixed-width UTC format, so it compares as text); it comes back on its own afterwards.
+/// `proactive_insights.task_id` names the one task an insight is about (a single overdue task),
+/// which "Mark done" completes with it. Both are `NULL` for every existing row.
+const MIGRATION_V13: &str = r#"
+ALTER TABLE proactive_insights ADD COLUMN snoozed_until TEXT;
+ALTER TABLE proactive_insights ADD COLUMN task_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_proactive_insights_ack_snoozed
+    ON proactive_insights(acknowledged, snoozed_until);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -578,6 +591,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![12_i64, &now],
+        )?;
+    }
+    let has_v13: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 13)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v13 {
+        tx.execute_batch(MIGRATION_V13)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![13_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -986,5 +1011,51 @@ mod tests {
             .query_row("SELECT sum(cost_micro_usd) FROM usage_events", [], |r| r.get(0))
             .expect("sum");
         assert_eq!(cost, 5_000_000);
+    }
+
+    /// Issue #69: a version-12 database gains `proactive_insights.snoozed_until` and `task_id`
+    /// once; existing insights keep everything and are neither snoozed nor linked.
+    #[test]
+    fn version_12_database_gains_insight_snooze_and_task_link() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''), (11, ''), (12, '');
+             INSERT INTO proactive_insights (id, fingerprint, title_enc, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at)
+                VALUES ('i1', 'fp', x'00', x'00', 'safe', 'tasks', 'trusted_user', 'info', 0, '1');",
+        )
+        .expect("v12 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let row: (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT redacted_summary, snoozed_until, task_id FROM proactive_insights WHERE id = 'i1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("old insight");
+        assert_eq!(row, ("safe".to_owned(), None, None));
+        let v13: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migrations WHERE version = 13", [], |r| r.get(0))
+            .expect("v13");
+        assert_eq!(v13, 1);
     }
 }

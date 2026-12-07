@@ -8,14 +8,23 @@
  * - the lock overlay covers the app whenever the `BiometricGate` is locked;
  * - background sync (health, shares, notifications → outbox → relay) runs on foreground, on
  *   reconnect and when the relay session starts, never through the gate;
- * - Android's system Back closes a sheet, leaves a chat for the list, and at the list leaves the app.
+ * - Android's system Back closes a sheet, leaves a chat for the list, and at the list leaves the app;
+ * - Issue #69: new Pulse insights raise a metadata-only local notification while the app is in the
+ *   background (count and urgency, never an insight's text or domain); a tap opens `/pulse`.
  */
 
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { startMobileCompanion } from "../../../mobile/src/bootstrap.ts";
+import {
+  capacitorNotificationSink,
+  InsightNotifier,
+  type WebNotificationApi,
+  webNotificationSink,
+  wireInsightNotifications,
+} from "../../../mobile/src/insightNotifier.ts";
 import type { CapacitorBridge } from "../../../mobile/src/runtime.ts";
-import { activeApiTransport } from "../api";
+import { activeApiTransport, api } from "../api";
 import { privacyEvents } from "../relay/privacyEvents.ts";
 import { remoteState, subscribeRemote } from "../relay/remote.ts";
 import { setDeviceKeyStore, setPairingQrScanner } from "../relay/runtime.ts";
@@ -75,6 +84,22 @@ export async function bootMobileCompanion(options: { render: () => void }) {
       history.replaceState(null, "", "/chat");
       dispatchEvent(new PopStateEvent("popstate"));
     },
+  });
+
+  // Issue #69: a tapped notification shows Pulse; the shell follows the address on `popstate`.
+  const openRoute = (route: string) => {
+    history.pushState(null, "", route);
+    dispatchEvent(new PopStateEvent("popstate"));
+  };
+  const webNotifications = (globalThis as { Notification?: WebNotificationApi }).Notification;
+  wireInsightNotifications({
+    lifecycle,
+    ready: () => relayTransport() !== null,
+    fetchInsights: async () => (await api.pulse()).insights,
+    notifier: new InsightNotifier({
+      sink: capacitorNotificationSink(bridge.Plugins, openRoute) ?? webNotificationSink(webNotifications, openRoute),
+      appName: brand.display_name,
+    }),
   });
 
   const send = transportOutboxSender(relayTransport);

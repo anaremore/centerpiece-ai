@@ -29,7 +29,7 @@ use crate::salient;
 use crate::schema::apply_migrations;
 use crate::traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
-    InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
+    InsightCompletion, InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
     MemoryFilter, MemorySearchHit, MemoryStore, QueryEmbedding, RawCaptureFilter, RawCaptureStore,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
     TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UsageStore,
@@ -2357,6 +2357,10 @@ fn score_sealed_embeddings(
 #[path = "sqlite_embedding_tests.rs"]
 mod embedding_tests;
 
+#[cfg(test)]
+#[path = "sqlite_insight_tests.rs"]
+mod insight_tests;
+
 #[async_trait]
 impl RawCaptureStore for SqliteStore {
     async fn insert_raw_capture(&self, capture: &RawCapture) -> StoreResult<()> {
@@ -3049,8 +3053,8 @@ impl InsightStore for SqliteStore {
             )?;
             conn.execute(
                 "INSERT INTO proactive_insights
-                    (id, fingerprint, title_enc, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    (id, fingerprint, title_enc, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at, snoozed_until, task_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     id_str,
                     insight.fingerprint,
@@ -3062,6 +3066,8 @@ impl InsightStore for SqliteStore {
                     insight.severity.as_str(),
                     i64::from(insight.acknowledged),
                     fmt_ts(insight.created_at),
+                    insight.snoozed_until.map(fmt_ts),
+                    insight.task_id.map(|task| task.to_string()),
                 ],
             )?;
             Ok(())
@@ -3073,7 +3079,7 @@ impl InsightStore for SqliteStore {
         let filter = filter.clone();
         self.with_reader(move |conn, cipher| {
             let mut sql = String::from(
-                "SELECT id, fingerprint, title_enc, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at
+                "SELECT id, fingerprint, title_enc, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at, snoozed_until, task_id
                  FROM proactive_insights",
             );
             let mut clauses: Vec<&str> = Vec::new();
@@ -3089,6 +3095,11 @@ impl InsightStore for SqliteStore {
             if let Some(since) = filter.since {
                 clauses.push("created_at >= ?");
                 p.push(Value::Text(fmt_ts(since)));
+            }
+            if let Some(active_at) = filter.active_at {
+                // `fmt_ts` is fixed-width UTC, so the text comparison is a time comparison.
+                clauses.push("(snoozed_until IS NULL OR snoozed_until <= ?)");
+                p.push(Value::Text(fmt_ts(active_at)));
             }
             if !clauses.is_empty() {
                 sql.push_str(" WHERE ");
@@ -3114,6 +3125,8 @@ impl InsightStore for SqliteStore {
                 let severity_str: String = row.get(7)?;
                 let ack_int: i64 = row.get(8)?;
                 let created_at_str: String = row.get(9)?;
+                let snoozed_until: Option<String> = row.get(10)?;
+                let task_id: Option<String> = row.get(11)?;
 
                 let title = cipher.decrypt_str(
                     &format!("proactive_insights:title:{id_str}:{domain_str}:{trust_str}"),
@@ -3135,6 +3148,8 @@ impl InsightStore for SqliteStore {
                         .map_err(|err| StoreError::InvalidData(err.to_string()))?,
                     acknowledged: ack_int != 0,
                     created_at: parse_ts(&created_at_str)?,
+                    snoozed_until: snoozed_until.as_deref().map(parse_ts).transpose()?,
+                    task_id: task_id.as_deref().map(parse_uuid).transpose()?,
                 });
             }
             Ok(out)
@@ -3171,6 +3186,68 @@ impl InsightStore for SqliteStore {
                 .optional()?
                 .is_some();
             Ok(if exists { Some(false) } else { None })
+        })
+        .await
+    }
+
+    async fn snooze_insight(&self, id: Uuid, until: DateTime<Utc>) -> StoreResult<bool> {
+        self.with_writer(move |conn, _| {
+            let changed = conn.execute(
+                "UPDATE proactive_insights SET snoozed_until = ?1 WHERE id = ?2",
+                params![fmt_ts(until), id.to_string()],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn complete_insight(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<InsightCompletion>> {
+        self.with_writer(move |conn, _| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some((acknowledged, task_id)) = tx
+                .query_row(
+                    "SELECT acknowledged, task_id FROM proactive_insights WHERE id = ?1",
+                    params![id.to_string()],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let task_id = task_id.as_deref().map(parse_uuid).transpose()?;
+            if acknowledged == 0 {
+                tx.execute(
+                    "UPDATE proactive_insights SET acknowledged = 1 WHERE id = ?1",
+                    params![id.to_string()],
+                )?;
+            }
+            // Only the status changes: it is not part of any sealed column's AAD.
+            let task_completed = match task_id {
+                Some(task) => {
+                    tx.execute(
+                        "UPDATE tasks SET status = ?1, updated_at = ?2
+                         WHERE id = ?3 AND status IN (?4, ?5)",
+                        params![
+                            TaskStatus::Done.as_str(),
+                            fmt_ts(now),
+                            task.to_string(),
+                            TaskStatus::Open.as_str(),
+                            TaskStatus::InProgress.as_str(),
+                        ],
+                    )? > 0
+                }
+                None => false,
+            };
+            tx.commit()?;
+            Ok(Some(InsightCompletion {
+                newly_acknowledged: acknowledged == 0,
+                task_id,
+                task_completed,
+            }))
         })
         .await
     }

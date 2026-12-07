@@ -608,6 +608,8 @@ pub(crate) async fn announce_briefing(
         severity: InsightSeverity::Info,
         acknowledged: false,
         created_at: now,
+        snoozed_until: None,
+        task_id: None,
     };
     insights.insert_insight(&insight).await?;
     if let Some(push) = push {

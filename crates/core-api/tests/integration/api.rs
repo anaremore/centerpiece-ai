@@ -600,6 +600,8 @@ async fn pulse_lists_insights() {
             severity: InsightSeverity::Warning,
             acknowledged: false,
             created_at: Utc::now(),
+            snoozed_until: None,
+            task_id: None,
         };
         store.insert_insight(&insight).await.expect("insight");
     })

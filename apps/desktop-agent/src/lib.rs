@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod ducking;
 pub mod ipc;
 pub mod logging;
+pub mod notify;
 pub mod ptt;
 pub mod shortcut;
 pub mod speech;
@@ -16,10 +17,12 @@ use core_types::APP_NAME;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, RunEvent, WindowEvent,
+    AppHandle, Manager, RunEvent, Runtime, WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
 use tauri_plugin_global_shortcut::ShortcutState as KeyState;
+use tauri_plugin_notification::NotificationExt;
+use tokio::time::MissedTickBehavior;
 
 use crate::{
     daemon::{DaemonHandle, DaemonSettings},
@@ -29,6 +32,7 @@ use crate::{
 
 const MENU_QUICK_CHAT: &str = "quick_chat";
 const MENU_OPEN_CONTROL_PLANE: &str = "open_control_plane";
+const MENU_OPEN_PULSE: &str = "open_pulse";
 const MENU_STRICT_LOCAL: &str = "strict_local";
 const MENU_AUTOSTART: &str = "start_at_login";
 const MENU_OPEN_LOGS: &str = "open_logs";
@@ -48,6 +52,53 @@ pub fn toggle_quick_chat(app: &AppHandle) {
         let _ = window.center();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+/// Opens Pulse in the browser (Issue #69): from a toast click or the tray's "Open Pulse".
+fn open_pulse(daemon: &Arc<DaemonHandle>) {
+    let daemon = Arc::clone(daemon);
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = daemon.open_pulse().await {
+            tracing::warn!(error = %err, "failed to open Pulse");
+        }
+    });
+}
+
+/// Issue #69: checks Pulse every [`notify::POLL_INTERVAL`] and shows one metadata-only toast for
+/// the insights not shown yet (see [`notify`]); keeps the tray's "Open Pulse (N)" count current.
+/// Skips a tick while the daemon does not answer.
+async fn watch_pulse<R: Runtime>(app: AppHandle<R>, daemon: Arc<DaemonHandle>, open_pulse_item: MenuItem<R>) {
+    let mut tracker = notify::InsightTracker::default();
+    let mut ticker = tokio::time::interval(notify::POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let response = match daemon.api_request("GET", "/pulse", None).await {
+            Ok(response) if (200..300).contains(&response.status) => response,
+            _ => continue,
+        };
+        let insights = match notify::parse_pulse(&response.body) {
+            Ok(insights) => insights,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not read Pulse for notifications");
+                continue;
+            }
+        };
+        let waiting = insights.iter().filter(|i| !i.acknowledged).count();
+        let _ = open_pulse_item.set_text(notify::open_pulse_label(waiting));
+        let fresh = tracker.fresh(&insights);
+        if let Some(notice) = notify::notice_for(&fresh, APP_NAME) {
+            if let Err(err) = app
+                .notification()
+                .builder()
+                .title(notice.title)
+                .body(notice.body)
+                .show()
+            {
+                tracing::warn!(error = %err, "could not show a Pulse notification");
+            }
+        }
     }
 }
 
@@ -85,6 +136,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(state)
         .manage(shortcut_state)
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
@@ -158,6 +210,13 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let open_pulse_item = MenuItem::with_id(
+                app,
+                MENU_OPEN_PULSE,
+                notify::open_pulse_label(0),
+                true,
+                None::<&str>,
+            )?;
             let strict_local_item =
                 MenuItem::with_id(app, MENU_STRICT_LOCAL, "Strict Local", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
@@ -179,6 +238,7 @@ pub fn run() {
                 &[
                     &quick_chat_item,
                     &open_cp_item,
+                    &open_pulse_item,
                     &strict_local_item,
                     &sep1,
                     &autostart_item,
@@ -213,6 +273,7 @@ pub fn run() {
                             }
                         });
                     }
+                    MENU_OPEN_PULSE => open_pulse(&app.state::<AgentState>().daemon),
                     MENU_STRICT_LOCAL => {
                         let daemon = Arc::clone(&app.state::<AgentState>().daemon);
                         tauri::async_runtime::spawn(async move {
@@ -254,6 +315,20 @@ pub fn run() {
                 tray = tray.icon(icon);
             }
             tray.build(app)?;
+
+            // Issue #69: a click on a Pulse toast opens Pulse. Registered before the first toast,
+            // since toasts shown earlier report nothing.
+            let toast_daemon = Arc::clone(&app.state::<AgentState>().daemon);
+            let _ = app.notification().on_action(move |action| {
+                if action.action_id() == "tap" {
+                    open_pulse(&toast_daemon);
+                }
+            });
+            tauri::async_runtime::spawn(watch_pulse(
+                app.handle().clone(),
+                Arc::clone(&app.state::<AgentState>().daemon),
+                open_pulse_item,
+            ));
 
             Ok(())
         })
@@ -375,6 +450,28 @@ mod tests {
             number("height") >= min_height,
             "default height is below minHeight"
         );
+    }
+
+    /// Issue #69: toasts are shown from Rust only; the Quick Chat WebView is granted no
+    /// notification permission, so a page there can never put text in an OS notification.
+    #[test]
+    fn quick_chat_capability_grants_no_notifications() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("capabilities/default.json parses");
+        let permissions = capability["permissions"]
+            .as_array()
+            .expect("permissions is an array");
+        for permission in permissions {
+            let name = permission
+                .as_str()
+                .or_else(|| permission["identifier"].as_str())
+                .unwrap_or_default();
+            assert!(
+                !name.starts_with("notification:"),
+                "the WebView may not send notifications: {name}"
+            );
+        }
     }
 
     /// Issue #51: Tauri v2 handles OS file drops natively by default and the WebView never sees

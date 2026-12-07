@@ -1,0 +1,174 @@
+//! Issue #69: snoozing Pulse insights and "Mark done" with a linked task.
+//!
+//! Each test fails if a snoozed insight still lists as active, never comes back, or if completing
+//! an insight leaves its linked task open, touches an unrelated task, or fails without a link.
+
+use chrono::{DateTime, Duration, Utc};
+use core_types::{DomainTag, InsightSeverity, ProactiveInsight, TaskItem, TaskStatus, TrustTaint};
+use uuid::Uuid;
+
+use super::SqliteStore;
+use crate::crypto::StoreKey;
+use crate::traits::{InsightCompletion, InsightFilter, InsightStore, TaskStore};
+
+fn store() -> SqliteStore {
+    SqliteStore::open_in_memory(StoreKey::from_bytes([69; 32])).expect("store")
+}
+
+fn insight(task_id: Option<Uuid>, created_at: DateTime<Utc>) -> ProactiveInsight {
+    ProactiveInsight {
+        id: Uuid::new_v4(),
+        fingerprint: format!("fp:{}", Uuid::new_v4()),
+        title: "1 overdue task".to_owned(),
+        body: "Open tasks past their due time:\n- Refill prescription".to_owned(),
+        redacted_summary: "You have overdue tasks — open app to view".to_owned(),
+        domain: DomainTag::Health,
+        trust: TrustTaint::TrustedUser,
+        severity: InsightSeverity::Info,
+        acknowledged: false,
+        created_at,
+        snoozed_until: None,
+        task_id,
+    }
+}
+
+fn task(status: TaskStatus) -> TaskItem {
+    let now = Utc::now();
+    TaskItem {
+        id: Uuid::new_v4(),
+        title: "Refill prescription".to_owned(),
+        notes: Some("pharmacy".to_owned()),
+        status,
+        priority: 1,
+        due_at: Some(now - Duration::hours(2)),
+        domain: DomainTag::Health,
+        trust: TrustTaint::TrustedUser,
+        source_ref: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn active(at: DateTime<Utc>) -> InsightFilter {
+    InsightFilter { unacknowledged_only: true, active_at: Some(at), ..InsightFilter::default() }
+}
+
+async fn ids(store: &SqliteStore, filter: &InsightFilter) -> Vec<Uuid> {
+    store.list_insights(filter).await.expect("list").into_iter().map(|i| i.id).collect()
+}
+
+/// A snoozed insight is hidden from `active_at` listings until its snooze ends, then comes back
+/// on its own (no write needed), still unacknowledged and with its `snoozed_until`.
+#[tokio::test]
+async fn a_snoozed_insight_is_hidden_until_the_snooze_ends() {
+    let store = store();
+    let now = Utc::now();
+    let snoozed = insight(None, now - Duration::minutes(5));
+    let other = insight(None, now - Duration::minutes(4));
+    store.insert_insight(&snoozed).await.expect("insert");
+    store.insert_insight(&other).await.expect("insert");
+
+    let until = now + Duration::hours(1);
+    assert!(store.snooze_insight(snoozed.id, until).await.expect("snooze"));
+
+    assert_eq!(ids(&store, &active(now)).await, vec![other.id]);
+    assert_eq!(ids(&store, &active(until - Duration::nanoseconds(1))).await, vec![other.id]);
+
+    let back = store.list_insights(&active(until)).await.expect("list");
+    assert_eq!(back.iter().map(|i| i.id).collect::<Vec<_>>(), vec![other.id, snoozed.id]);
+    let again = back.iter().find(|i| i.id == snoozed.id).expect("resurfaced");
+    assert_eq!(again.snoozed_until, Some(until));
+    assert!(!again.acknowledged);
+
+    // Without `active_at` (e.g. jobs that read every open insight), snoozing hides nothing.
+    let all = InsightFilter { unacknowledged_only: true, ..InsightFilter::default() };
+    assert_eq!(ids(&store, &all).await.len(), 2);
+}
+
+/// Snoozing an unknown insight changes nothing and says so.
+#[tokio::test]
+async fn snoozing_an_unknown_insight_is_false() {
+    let store = store();
+    assert!(!store.snooze_insight(Uuid::new_v4(), Utc::now()).await.expect("snooze"));
+}
+
+/// "Mark done" acknowledges the insight and completes its linked open task in one step; a second
+/// call changes nothing; an unrelated task is untouched; the task's sealed title still opens.
+#[tokio::test]
+async fn completing_an_insight_completes_its_linked_task() {
+    let store = store();
+    let linked = task(TaskStatus::Open);
+    let unrelated = task(TaskStatus::Open);
+    store.upsert_task(&linked).await.expect("task");
+    store.upsert_task(&unrelated).await.expect("task");
+    let item = insight(Some(linked.id), Utc::now());
+    store.insert_insight(&item).await.expect("insert");
+
+    let now = Utc::now();
+    let done = store.complete_insight(item.id, now).await.expect("complete");
+    assert_eq!(
+        done,
+        Some(InsightCompletion { newly_acknowledged: true, task_id: Some(linked.id), task_completed: true })
+    );
+    let after = store.get_task(linked.id).await.expect("get").expect("task");
+    assert_eq!(after.status, TaskStatus::Done);
+    assert_eq!(after.title, linked.title, "the sealed title still decrypts");
+    assert_eq!(after.notes, linked.notes);
+    assert_eq!(after.updated_at, now);
+    let other = store.get_task(unrelated.id).await.expect("get").expect("task");
+    assert_eq!(other.status, TaskStatus::Open);
+    assert!(ids(&store, &active(now)).await.is_empty());
+
+    let again = store.complete_insight(item.id, now).await.expect("complete");
+    assert_eq!(
+        again,
+        Some(InsightCompletion { newly_acknowledged: false, task_id: Some(linked.id), task_completed: false })
+    );
+}
+
+/// Without a linked task, or with one that is gone, cancelled or already done, "Mark done" only
+/// acknowledges the insight; an unknown insight is `None`.
+#[tokio::test]
+async fn completing_an_insight_without_an_open_task_only_acknowledges_it() {
+    let store = store();
+    let now = Utc::now();
+
+    let plain = insight(None, now);
+    store.insert_insight(&plain).await.expect("insert");
+    assert_eq!(
+        store.complete_insight(plain.id, now).await.expect("complete"),
+        Some(InsightCompletion { newly_acknowledged: true, task_id: None, task_completed: false })
+    );
+
+    let cancelled = task(TaskStatus::Cancelled);
+    store.upsert_task(&cancelled).await.expect("task");
+    let to_cancelled = insight(Some(cancelled.id), now);
+    store.insert_insight(&to_cancelled).await.expect("insert");
+    let done = store.complete_insight(to_cancelled.id, now).await.expect("complete").expect("exists");
+    assert!(done.newly_acknowledged && !done.task_completed);
+    assert_eq!(
+        store.get_task(cancelled.id).await.expect("get").expect("task").status,
+        TaskStatus::Cancelled
+    );
+
+    let missing_task = insight(Some(Uuid::new_v4()), now);
+    store.insert_insight(&missing_task).await.expect("insert");
+    let done = store.complete_insight(missing_task.id, now).await.expect("complete").expect("exists");
+    assert!(done.newly_acknowledged && !done.task_completed);
+
+    assert_eq!(store.complete_insight(Uuid::new_v4(), now).await.expect("complete"), None);
+    assert!(ids(&store, &active(now)).await.is_empty());
+}
+
+/// An in-progress task counts as not done yet.
+#[tokio::test]
+async fn completing_an_insight_completes_an_in_progress_task() {
+    let store = store();
+    let linked = task(TaskStatus::InProgress);
+    store.upsert_task(&linked).await.expect("task");
+    let item = insight(Some(linked.id), Utc::now());
+    store.insert_insight(&item).await.expect("insert");
+    let done = store.complete_insight(item.id, Utc::now()).await.expect("complete").expect("exists");
+    assert!(done.task_completed);
+    assert_eq!(store.get_task(linked.id).await.expect("get").expect("task").status, TaskStatus::Done);
+}

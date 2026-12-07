@@ -31,9 +31,18 @@ impl AsRef<[u8]> for ZeroizedBytes {
 /// `http://localhost:<port>/#launch=<ticket>` with a 32-byte base64url ticket.
 pub struct LaunchUrl(Zeroizing<String>);
 
+/// The web app routes a launch link may open (Issue #69): the app's root and Pulse.
+pub const LAUNCH_ROUTES: [&str; 2] = ["/", "/pulse"];
+
 impl LaunchUrl {
     pub fn new(port: u16, ticket: &str) -> Option<Self> {
-        if port == 0 || !is_ticket_shaped(ticket) {
+        Self::with_route(port, "/", ticket)
+    }
+
+    /// `http://localhost:<port><route>#launch=<ticket>`, for one of [`LAUNCH_ROUTES`] only. The
+    /// web app takes the ticket out of the address and keeps the route (Issue #69).
+    pub fn with_route(port: u16, route: &str, ticket: &str) -> Option<Self> {
+        if port == 0 || !is_ticket_shaped(ticket) || !LAUNCH_ROUTES.contains(&route) {
             return None;
         }
         let host = if port == 80 {
@@ -42,7 +51,7 @@ impl LaunchUrl {
             format!("localhost:{port}")
         };
         Some(Self(Zeroizing::new(format!(
-            "http://{host}/#launch={ticket}"
+            "http://{host}{route}#launch={ticket}"
         ))))
     }
 
@@ -569,6 +578,16 @@ impl DaemonHandle {
 
     /// Requests a single-use `#launch=` ticket and opens the full control plane in the default browser.
     pub async fn open_control_plane(&self) -> Result<(), String> {
+        self.open_web_route("/").await
+    }
+
+    /// Issue #69: opens Pulse (`/pulse`) in the default browser, signed in by a launch ticket.
+    pub async fn open_pulse(&self) -> Result<(), String> {
+        self.open_web_route("/pulse").await
+    }
+
+    /// Requests a single-use `#launch=` ticket and opens `route` (one of [`LAUNCH_ROUTES`]).
+    async fn open_web_route(&self, route: &str) -> Result<(), String> {
         let token = self.settings.read_token()?;
         let url = format!("{}/api/v1/auth/launch-ticket", self.settings.base_url());
         let response = self
@@ -589,7 +608,7 @@ impl DaemonHandle {
             .await
             .map_err(|_| "The daemon returned a malformed launch ticket.".to_owned())?;
         let ticket = payload["ticket"].as_str().unwrap_or_default();
-        let launch_url = LaunchUrl::new(self.settings.bind.port(), ticket)
+        let launch_url = LaunchUrl::with_route(self.settings.bind.port(), route, ticket)
             .ok_or_else(|| "The daemon returned a malformed launch ticket.".to_owned())?;
 
         // Never surface the opener's error string, which may include the URL/ticket.
@@ -741,5 +760,20 @@ mod tests {
         assert!(LaunchUrl::new(0, valid).is_none());
         assert!(LaunchUrl::new(8420, "short").is_none());
         assert!(LaunchUrl::new(8420, "bad!character!inside!a!43!char!ticket!01234").is_none());
+    }
+
+    /// Issue #69: a notification opens Pulse; no other route (and nothing that could become a
+    /// different origin or carry a second fragment) is ever built into a launch link.
+    #[test]
+    fn launch_url_opens_only_known_routes() {
+        let valid = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ-_01234";
+        let url = LaunchUrl::with_route(8420, "/pulse", valid).unwrap();
+        assert_eq!(
+            url.as_str(),
+            format!("http://localhost:8420/pulse#launch={valid}")
+        );
+        for bad in ["", "pulse", "//evil.example", "/pulse#x", "/pulse?x=1", "/settings", "@evil"] {
+            assert!(LaunchUrl::with_route(8420, bad, valid).is_none(), "accepted {bad:?}");
+        }
     }
 }

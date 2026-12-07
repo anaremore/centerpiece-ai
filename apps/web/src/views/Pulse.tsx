@@ -1,4 +1,4 @@
-import { Check, MessageSquare, Moon, Play, Plus, Sun, Trash2, X } from "lucide-react";
+import { Check, Clock, MessageSquare, Moon, Play, Plus, Sun, Sunrise, Trash2, X } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import type { ViewId } from "../App";
 import type { SettingsTab } from "../hooks";
@@ -36,6 +36,7 @@ import {
 } from "../components/ui";
 import { message, optimistic, useAction, useResource, useSecondsLeft } from "../hooks";
 import { formatDate, humanize } from "../labels";
+import { HOUR_SNOOZE_MINUTES, isActiveInsight, minutesUntilTomorrowMorning } from "./insightModel";
 
 const severityTone: Record<Insight["severity"], Tone> = {
   info: "neutral",
@@ -163,6 +164,7 @@ export function Pulse({
   const pulse = useResource(api.pulse, "", "pulse");
   const schedules = useResource(api.listSchedules);
   const [insightError, setInsightError] = useState<string>();
+  const [insightNote, setInsightNote] = useState<string>();
   const tasks = useResource(
     () => api.tasks({ status: "open", limit: COUNT_LIMIT }),
     "",
@@ -174,21 +176,43 @@ export function Pulse({
   const policies = policy.data?.domain_policies;
   const local = DOMAINS.filter((domain) => policies?.[domain] === "local_only").length;
   const cloudModel = pulse.data?.cloud_model;
-  const activeInsights = pulse.data?.insights.filter((insight) => !insight.acknowledged);
+  const now = Date.now();
+  const activeInsights = pulse.data?.insights.filter((insight) => isActiveInsight(insight, now));
 
-  /** Hides the insight at once; it comes back with an error if the daemon refuses. */
-  function dismissInsight(id: string) {
-    const acknowledged = (value: boolean) => (current: typeof pulse.data) =>
+  /**
+   * Issue #69: hides the insight at once (acknowledged or snoozed); it comes back with an error
+   * if the daemon refuses.
+   */
+  function settleInsight(id: string, change: Partial<Insight>, commit: () => Promise<unknown>) {
+    const before = pulse.data?.insights.find((insight) => insight.id === id);
+    if (!before) return;
+    const set = (value: Partial<Insight>) => (current: typeof pulse.data) =>
       current && {
         ...current,
         insights: current.insights.map((insight) =>
-          insight.id === id ? { ...insight, acknowledged: value } : insight,
+          insight.id === id ? { ...insight, ...value } : insight,
         ),
       };
     setInsightError(undefined);
-    optimistic(pulse.mutate, acknowledged(true), acknowledged(false), () =>
-      api.acknowledgeInsight(id),
-    ).catch((cause) => setInsightError(message(cause)));
+    setInsightNote(undefined);
+    optimistic(pulse.mutate, set(change), set(before), commit).catch((cause) =>
+      setInsightError(message(cause)),
+    );
+  }
+
+  /** Acknowledges the insight and completes the task it is about, if any. */
+  function markDone(id: string) {
+    settleInsight(id, { acknowledged: true }, async () => {
+      if ((await api.completeInsight(id)).task_completed) {
+        setInsightNote("Done, and its task is marked done too.");
+        void tasks.reload();
+      }
+    });
+  }
+
+  function snooze(id: string, minutes: number) {
+    const until = new Date(Date.now() + minutes * 60_000).toISOString();
+    settleInsight(id, { snoozed_until: until }, () => api.snoozeInsight(id, minutes));
   }
 
   return (
@@ -237,6 +261,11 @@ export function Pulse({
       <PendingApprovals />
       <ProfileSection />
       <Section title="Insights">
+        {insightNote && (
+          <p role="status" className="text-sm text-muted">
+            {insightNote}
+          </p>
+        )}
         <Timeline
           label="Insights"
           items={activeInsights?.map((insight) => ({
@@ -252,13 +281,23 @@ export function Pulse({
               </>
             ),
             actions: (
-              <Button
-                look="ghost"
-                onClick={() => dismissInsight(insight.id)}
-              >
-                <Check aria-hidden className="size-3.5" />
-                Dismiss
-              </Button>
+              <>
+                <Button look="ghost" onClick={() => markDone(insight.id)}>
+                  <Check aria-hidden className="size-3.5" />
+                  Mark done
+                </Button>
+                <Button look="ghost" onClick={() => snooze(insight.id, HOUR_SNOOZE_MINUTES)}>
+                  <Clock aria-hidden className="size-3.5" />
+                  Snooze 1h
+                </Button>
+                <Button
+                  look="ghost"
+                  onClick={() => snooze(insight.id, minutesUntilTomorrowMorning(new Date()))}
+                >
+                  <Sunrise aria-hidden className="size-3.5" />
+                  Tomorrow
+                </Button>
+              </>
             ),
           }))}
           empty="Nothing needs your attention. Briefings and reminders will show up here."

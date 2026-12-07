@@ -352,6 +352,8 @@ async fn insight_fingerprints_deduplicate_within_cooldown() {
         severity: InsightSeverity::Warning,
         acknowledged: false,
         created_at: t0,
+        snoozed_until: None,
+        task_id: None,
     };
     store.insert_insight(&insight).await.expect("insert insight");
     let unack = store
@@ -1130,6 +1132,8 @@ async fn raw_disk_files_contain_zero_plaintext_sentinels() {
             severity: InsightSeverity::Warning,
             acknowledged: false,
             created_at: now,
+            snoozed_until: None,
+            task_id: None,
         })
         .await
         .expect("insert insight");
