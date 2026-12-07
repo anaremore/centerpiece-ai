@@ -962,7 +962,7 @@ async fn offered_tools(
         }
         !may_leave || cloud_allowed(&tool.server_id)
     });
-    let pin_local = cloud_takes_tools
+    let mut pin_local = cloud_takes_tools
         && body.target == RouteTarget::Auto
         && tools.iter().any(|tool| {
             tool.name
@@ -974,10 +974,13 @@ async fn offered_tools(
     // no tools at all, and a `force_local` or pinned turn (`ForceLocal`) never leaves. Names of
     // the owner's home therefore never ride a tool schema to a cloud model, even when
     // `smart_home` is `CloudAllowed`; such an offer keeps the plain string schemas.
+    // Also pin grounded `Auto` offers local so a concurrent settings update installing a
+    // tool-capable cloud dispatcher between `offered_tools` and `route_stream` cannot send them.
     let local_only_offer =
         !cloud_takes_tools || body.target == RouteTarget::ForceLocal || pin_local;
     if local_only_offer {
-        crate::hue_tools::ground_offered_tools(&state.hue, &mut tools);
+        let grounded = crate::hue_tools::ground_offered_tools(&state.hue, &mut tools);
+        pin_local |= grounded && body.target == RouteTarget::Auto;
     }
     ToolOffer { tools, pin_local }
 }

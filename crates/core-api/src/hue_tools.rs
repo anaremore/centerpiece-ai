@@ -125,12 +125,13 @@ fn schema_enum<'a>(names: impl Iterator<Item = &'a str>) -> Option<Vec<String>> 
 }
 
 /// Sets `enum` on the string property `param` of the offered tool `tool` (`hue__<tool>`), if it is
-/// offered and `values` is `Some`.
-fn set_enum(tools: &mut [ToolDefinition], tool: &str, param: &str, values: Option<&Vec<String>>) {
+/// offered and `values` is `Some`. Returns `true` if at least one property received an `enum`.
+fn set_enum(tools: &mut [ToolDefinition], tool: &str, param: &str, values: Option<&Vec<String>>) -> bool {
     let Some(values) = values else {
-        return;
+        return false;
     };
     let qualified = format!("{HUE_SERVER_ID}__{tool}");
+    let mut grounded = false;
     for offered in tools.iter_mut().filter(|t| t.name == qualified) {
         if let Some(property) = offered
             .parameters
@@ -140,9 +141,11 @@ fn set_enum(tools: &mut [ToolDefinition], tool: &str, param: &str, values: Optio
         {
             if property.get("type").and_then(Value::as_str) == Some("string") {
                 property.insert("enum".to_owned(), json!(values));
+                grounded = true;
             }
         }
     }
+    grounded
 }
 
 /// Issue #53 (`ADR-031`): grounds the offered `hue__*` schemas of one turn in the live names of
@@ -151,7 +154,8 @@ fn set_enum(tools: &mut [ToolDefinition], tool: &str, param: &str, values: Optio
 /// `activate_scene`, `light` of `set_light` (never a smart plug) and `plug` of `set_plug` (only
 /// smart plugs). Works on this turn's copies only; the registered descriptors never change. A
 /// list that is empty or too long ([`schema_enum`]) leaves its property as it was.
-pub(crate) fn ground_schemas(snapshots: &[HueSnapshot], tools: &mut [ToolDefinition]) {
+/// Returns `true` if at least one property received an `enum`.
+pub(crate) fn ground_schemas(snapshots: &[HueSnapshot], tools: &mut [ToolDefinition]) -> bool {
     let groups = schema_enum(
         snapshots
             .iter()
@@ -175,25 +179,28 @@ pub(crate) fn ground_schemas(snapshots: &[HueSnapshot], tools: &mut [ToolDefinit
             .filter(|l| is_plug(l.archetype.as_deref()))
             .map(|l| l.name.as_str()),
     );
-    set_enum(tools, SET_ROOM_LIGHT, "room", groups.as_ref());
-    set_enum(tools, ACTIVATE_SCENE, "room", groups.as_ref());
-    set_enum(tools, ACTIVATE_SCENE, "scene", scenes.as_ref());
-    set_enum(tools, SET_LIGHT, "light", lamps.as_ref());
-    set_enum(tools, SET_PLUG, "plug", plugs.as_ref());
+    let mut grounded = false;
+    grounded |= set_enum(tools, SET_ROOM_LIGHT, "room", groups.as_ref());
+    grounded |= set_enum(tools, ACTIVATE_SCENE, "room", groups.as_ref());
+    grounded |= set_enum(tools, ACTIVATE_SCENE, "scene", scenes.as_ref());
+    grounded |= set_enum(tools, SET_LIGHT, "light", lamps.as_ref());
+    grounded |= set_enum(tools, SET_PLUG, "plug", plugs.as_ref());
+    grounded
 }
 
 /// [`ground_schemas`] for one turn's offer, from the live snapshots of `hue`. Only the built-in
 /// `hue` server (a `hue` server from `config.toml` has its own schemas), and only when a `hue__*`
 /// tool is offered. Reads the bridges' in-RAM snapshots: never a network call.
-pub(crate) fn ground_offered_tools(hue: &HueManager, tools: &mut [ToolDefinition]) {
+/// Returns `true` if at least one schema property received an `enum`.
+pub(crate) fn ground_offered_tools(hue: &HueManager, tools: &mut [ToolDefinition]) -> bool {
     let prefix = format!("{HUE_SERVER_ID}__");
     if !hue.builtin_tools.load(std::sync::atomic::Ordering::SeqCst)
         || !tools.iter().any(|t| t.name.starts_with(&prefix))
     {
-        return;
+        return false;
     }
     let snapshots: Vec<HueSnapshot> = hue.bridges().into_iter().map(|b| b.snapshot).collect();
-    ground_schemas(&snapshots, tools);
+    ground_schemas(&snapshots, tools)
 }
 
 /// The in-process transport behind the `hue` tools.
