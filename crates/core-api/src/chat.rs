@@ -358,8 +358,26 @@ pub(crate) async fn build_request_with(
             .domains
             .as_ref()
             .is_some_and(|d| d.iter().eq([DomainTag::Public].iter()));
+        // Issue #55: a follow-up carries the salient words of the turns before it into Layer B,
+        // read only from turns it may see. All of them only if it certainly stays on this device.
+        let policy = state.router.policy().await;
+        let may_read_local = thread.locked_local
+            || attachments.is_some()
+            || body.target == RouteTarget::ForceLocal
+            || domains.is_empty()
+            || policy.contains_local_only(&domains);
+        let own = crate::cards::retrieval_tokens(&body.message);
+        let carried = crate::ambient::carried_tokens(
+            state,
+            body.thread_id,
+            &body.message,
+            &own,
+            may_read_local,
+            &policy,
+        )
+        .await?;
         request.retrieved_memories =
-            retrieve_turn_context(state, &body.message, &domains, public_only).await?;
+            retrieve_turn_context(state, &body.message, &carried, &domains, public_only).await?;
         // Issue #17a: deterministic cards for the card domains the turn is about. Their domains
         // and trust are merged by the router before it decides anything, and a consent question
         // keeps them with the request, so nothing about them is sent before consent. Issue #52:
@@ -367,6 +385,11 @@ pub(crate) async fn build_request_with(
         // (each keeps its own domain and trust in `retrieved_memories`) but never add a card.
         if !public_only {
             request.verified_cards = hydrate_turn_cards(state, &body.message, &domains).await?;
+            // Issue #55 (`ADR-033`): local-only ambient context. Inert here: never part of the
+            // turn's taint, so it cannot decide the route; the router renders it into a local
+            // prompt only, after the turn was decided to run on this device.
+            request.local_ambient =
+                crate::ambient::local_ambient(state, body.thread_id, Utc::now()).await;
         }
     }
     request.attachments = attachments;
@@ -527,11 +550,22 @@ async fn check_local_model(state: &AppState, model: &str) -> Result<(), ApiError
 pub async fn retrieve_turn_context(
     state: &AppState,
     message: &str,
+    carried: &[String],
     domains: &BTreeSet<DomainTag>,
     public_only: bool,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
     // Issue #37: generic action verbs ("play", "turn", "check", ...) never match records.
-    let tokens = crate::cards::retrieval_tokens(message);
+    let own = crate::cards::retrieval_tokens(message);
+    // Issue #55: the salient words a follow-up carries from the turns before it. They only ever
+    // add matches: the gates that grow with the query (`min_overlap`) still count the message's
+    // own words, so a record its own words found before is never lost to them.
+    let mut tokens = own.clone();
+    for word in carried.iter().take(crate::ambient::MAX_CARRIED_TOKENS) {
+        if !tokens.iter().any(|t| core_store::salient::same_word(t, word)) {
+            tokens.push(word.clone());
+        }
+    }
+    let carried = &tokens[own.len()..];
     let broad_finance = !public_only && domains.contains(&DomainTag::Finance);
     let broad_health = !public_only && domains.contains(&DomainTag::Health);
     if tokens.is_empty() && !broad_finance && !broad_health {
@@ -542,17 +576,20 @@ pub async fn retrieve_turn_context(
 
     let filter = MemoryFilter {
         domain: public_only.then_some(DomainTag::Public),
+        // Issue #55 (`ADR-033`): thread digests reach a model only as `<recent_continuity>`.
+        exclude_source_ref_prefix: Some(core_heartbeat::THREAD_DISTILL_REF_PREFIX.to_owned()),
         limit: Some(MAX_RETRIEVED_MEMORIES),
         ..MemoryFilter::default()
     };
     if !tokens.is_empty() {
-        let memories = recall_memories(state, message, &tokens, &filter).await?;
+        let mut memories = recall_memories(state, message, &own, carried, &filter).await?;
+        memories.retain(|entry| !core_heartbeat::is_thread_digest(entry));
         // Each keeps its own stored domain and trust, however it was found (Issue #41).
         out.extend(memories.into_iter().map(memory_context));
     }
 
     if public_only {
-        return finish_public_only(state, &tokens, out).await;
+        return finish_public_only(state, &tokens, own.len(), out).await;
     }
 
     let mut transactions = if tokens.is_empty() {
@@ -604,7 +641,7 @@ pub async fn retrieve_turn_context(
     if tokens.is_empty() {
         return Ok(out);
     }
-    out.extend(tasks_and_captures(state, &tokens, None).await?);
+    out.extend(tasks_and_captures(state, &tokens, own.len(), None).await?);
     Ok(out)
 }
 
@@ -612,16 +649,33 @@ pub async fn retrieve_turn_context(
 /// the memories closest in meaning to `message` when the loopback Ollama server has a local
 /// embedding model. The prompt is embedded on this machine only, within 2 s; without a model, or
 /// on any failure, the result is the salient matches alone. `filter` applies to both legs in SQL.
+///
+/// Issue #55: words `carried` from the turns before add the matches of the message's own words
+/// and those words together, after the matches of its own words alone.
 async fn recall_memories(
     state: &AppState,
     message: &str,
-    tokens: &[String],
+    own: &[String],
+    carried: &[String],
     filter: &MemoryFilter,
 ) -> Result<Vec<MemoryEntry>, ApiError> {
-    let lexical = state
-        .store
-        .search_memories_salient(&tokens.join(" "), filter)
-        .await?;
+    let mut lexical = if own.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .store
+            .search_memories_salient(&own.join(" "), filter)
+            .await?
+    };
+    if !carried.is_empty() {
+        let all: Vec<&str> = own.iter().chain(carried).map(String::as_str).collect();
+        for hit in state.store.search_memories_salient(&all.join(" "), filter).await? {
+            if !lexical.iter().any(|h| h.entry.id == hit.entry.id) {
+                lexical.push(hit);
+            }
+        }
+        lexical.truncate(filter.limit.unwrap_or(MAX_RETRIEVED_MEMORIES));
+    }
     let Some(query) = state.memory_embeddings().embed_query(message).await else {
         return Ok(lexical.into_iter().map(|hit| hit.entry).collect());
     };
@@ -802,17 +856,21 @@ async fn latest_readings(state: &AppState) -> Result<Vec<HealthMetric>, ApiError
 async fn finish_public_only(
     state: &AppState,
     tokens: &[String],
+    own_count: usize,
     mut out: Vec<RetrievedContext>,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
-    out.extend(tasks_and_captures(state, tokens, Some(DomainTag::Public)).await?);
+    out.extend(tasks_and_captures(state, tokens, own_count, Some(DomainTag::Public)).await?);
     out.retain(|context| context.domain == DomainTag::Public);
     Ok(out)
 }
 
-/// Open tasks and recent unconsolidated captures that match `tokens`, of `domain` if given.
+/// Open tasks and recent unconsolidated captures that match `tokens`, of `domain` if given. The
+/// first `own_count` tokens are the message's own words (Issue #55): a capture needs as many of
+/// the words matched as it would for those alone (`min_overlap`).
 async fn tasks_and_captures(
     state: &AppState,
     tokens: &[String],
+    own_count: usize,
     domain: Option<DomainTag>,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
     let store = &state.store;
@@ -845,7 +903,11 @@ async fn tasks_and_captures(
         limit: Some(CAPTURE_SCAN_LIMIT),
         ..RawCaptureFilter::default()
     };
-    let need = core_store::salient::min_overlap(tokens.len());
+    let need = core_store::salient::min_overlap(if own_count == 0 {
+        tokens.len()
+    } else {
+        own_count.min(tokens.len())
+    });
     let captures = store
         .list_raw_captures(&filter)
         .await?
@@ -2129,7 +2191,8 @@ pub async fn update_thread(
 /// `DELETE /threads/:id`: permanent. Stops the thread's running turns, drops its turns waiting
 /// for consent, deletes the thread with all its messages and their cards, and records a
 /// metadata-only `thread_deleted` audit event (the thread id, never its title or messages).
-/// Memories and tasks already taken from it stay. Runs to its end even if the client hangs up.
+/// Its sleep-time digest (Issue #55) is deleted with it; other memories and tasks already taken
+/// from it stay. Runs to its end even if the client hangs up.
 pub async fn delete_thread(
     State(state): State<AppState>,
     actor: Actor,
@@ -2146,6 +2209,11 @@ pub async fn delete_thread(
         if !state.store.delete_thread(id).await? {
             return Err(ApiError::not_found("thread"));
         }
+        // Issue #55: the thread's sleep-time digest is a copy of it, so it goes too.
+        state
+            .store
+            .delete_memory(core_heartbeat::thread_digest_id(id))
+            .await?;
         let event = audit_event(actor, "thread_deleted", "deleted", json!({ "thread_id": id }));
         state.store.append_audit_event(&event).await?;
         Ok(StatusCode::NO_CONTENT)

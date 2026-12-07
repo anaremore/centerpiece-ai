@@ -98,6 +98,9 @@ pub struct MemoryFilter {
     pub until: Option<DateTime<Utc>>,
     /// Only memories with at least one `source_refs` entry starting with this text.
     pub source_ref_prefix: Option<String>,
+    /// Issue #55 (ADR-033): leave out memories with any `source_refs` entry starting with this
+    /// text. Used to keep sleep-time thread digests (`thread_distill:`) out of generic recall.
+    pub exclude_source_ref_prefix: Option<String>,
     pub limit: Option<usize>,
 }
 

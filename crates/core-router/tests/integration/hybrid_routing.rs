@@ -869,3 +869,122 @@ async fn action_breadcrumbs_reach_zone2_and_never_leak_a_pinned_turn_to_the_clou
     assert_alternating(&body);
     assert!(body.to_string().contains("web__search_images"), "{body}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Issue #55 (`ADR-033`): local-only ambient context (`<situational_awareness>`,
+// `<recent_continuity>`)
+// ---------------------------------------------------------------------------------------------
+
+const AMBIENT_SECRET: &str = "AMBIENT_A1C_77";
+
+/// Ambient context as `core-api` builds it: a `health` digest of another thread and a LifeMap
+/// line, forced local by its wrapper.
+fn private_ambient() -> core_types::TaintedContext<core_router::LocalAmbient> {
+    let ambient = core_router::LocalAmbient {
+        situational: vec!["Lights on: 2 (Office)".to_owned()],
+        continuity: vec![format!("[Doctor visit] A1C was {AMBIENT_SECRET}")],
+    };
+    core_types::TaintedContext::new_multi(
+        ambient,
+        [DomainTag::Health, DomainTag::SmartHome],
+        TrustTaint::UntrustedExternal,
+    )
+    .force_local()
+}
+
+/// Adversarial: a fresh `public` turn carrying a `health` / pinned ambient context still goes to
+/// the cloud (the ambient taint is never part of the routing decision), and the cloud payload has
+/// zero bytes of it, tag or content. Fails if the ambient taint joins `turn_domains` (the turn
+/// would stay local) or if the cloud prompt renders it.
+#[tokio::test]
+async fn ambient_context_never_reaches_the_cloud_nor_pulls_a_public_turn_local() {
+    let rig = rig("local answer").await;
+    let thread = new_thread(&rig.store).await;
+    let mut req = request(thread, "Who painted the Mona Lisa?", &[DomainTag::Public], RouteTarget::Auto);
+    req.local_ambient = Some(private_ambient());
+    let done = turn(&rig, req).await;
+    assert_eq!(done.decision.backend, SelectedBackend::Cloud);
+    assert!(!done.decision.locked_local && !done.decision.pinned_local);
+    assert_eq!(done.decision.domains, BTreeSet::from([DomainTag::Public]));
+    assert_eq!(rig.local.hits(), 0);
+    let sent = rig.cloud.last().to_string();
+    for leak in [AMBIENT_SECRET, "situational_awareness", "recent_continuity", "Lights on", "Doctor visit"] {
+        assert!(!sent.contains(leak), "{leak} reached the cloud: {sent}");
+    }
+    let stored = rig.store.list_messages(thread, None).await.expect("messages");
+    assert!(stored.iter().all(|m| !m.pinned_local));
+}
+
+/// A turn decided to run locally sees the ambient context; its reply (which may repeat it) is
+/// stored pinned, with the ambient taint, so a later `public` cloud turn in the same thread carries
+/// none of it. Fails if the ambient context is injected without pinning the run.
+#[tokio::test]
+async fn ambient_context_on_a_local_turn_pins_it_for_later_cloud_turns() {
+    let rig = rig(&format!("Earlier your A1C was {AMBIENT_SECRET}.")).await;
+    let thread = new_thread(&rig.store).await;
+    let mut req = request(thread, "What is 2+2?", &[DomainTag::Public], RouteTarget::ForceLocal);
+    req.local_ambient = Some(private_ambient());
+    let local = turn(&rig, req).await;
+    assert_eq!(local.decision.backend, SelectedBackend::Local);
+    assert!(local.decision.locked_local && local.decision.pinned_local);
+    assert!(local.decision.domains.contains(&DomainTag::Health));
+    assert_eq!(local.decision.trust, TrustTaint::UntrustedExternal);
+    let prompt = rig.local.last().to_string();
+    assert!(prompt.contains("<situational_awareness trust=\\\"untrusted_external\\\">"), "{prompt}");
+    assert!(prompt.contains("<recent_continuity"), "{prompt}");
+    assert!(prompt.contains(AMBIENT_SECRET), "{prompt}");
+    let stored = rig.store.list_messages(thread, None).await.expect("messages");
+    assert!(stored[0].pinned_local && stored[1].pinned_local, "the run that saw it is pinned");
+    // The user's own message keeps its own taint; the reply carries the ambient taint.
+    assert_eq!(stored[0].domains, BTreeSet::from([DomainTag::Public]));
+    assert!(stored[1].domains.contains(&DomainTag::Health));
+
+    let next = turn(&rig, request(thread, "Who painted the Mona Lisa?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(next.decision.backend, SelectedBackend::Cloud);
+    assert_eq!(next.decision.omitted_turns, 1);
+    let sent = rig.cloud.last().to_string();
+    assert!(!sent.contains(AMBIENT_SECRET) && !sent.contains("2+2"), "{sent}");
+}
+
+/// A local run that offers a tool on a remote server, or is the tool follow-up of a clean round,
+/// does not get the ambient context (it would have to block the remote tool or widen the clean
+/// room) and stays unpinned; a run that already sees local-only data always gets it. Fails without
+/// the `ambient_admitted` conditions.
+#[tokio::test]
+async fn ambient_context_is_left_out_of_runs_that_may_still_reach_a_remote_server() {
+    let dir = TempDir::new().expect("tempdir");
+    let store =
+        Arc::new(SqliteStore::open(dir.path().join("ambient.db"), StoreKey::from_bytes(KEY)).expect("store"));
+    let local = Mock::spawn("local answer").await;
+    let router = local_only_router(&store, &local);
+
+    let thread = new_thread(&store).await;
+    let mut media = request(thread, "what's playing on spotify?", &[DomainTag::Media], RouteTarget::Auto);
+    media.tools = vec![tool("spotify__status")];
+    media.local_ambient = Some(private_ambient());
+    let media = router.route_stream(media).await.expect("route").collect_and_persist().await.expect("media");
+    assert!(!media.decision.locked_local && !media.decision.pinned_local);
+    assert!(!local.last().to_string().contains(AMBIENT_SECRET));
+
+    // The same offer on a turn that already sees local-only data (health) gets it.
+    let mut health = request(thread, "how is my A1C trending?", &[DomainTag::Health], RouteTarget::Auto);
+    health.tools = vec![tool("spotify__status")];
+    health.local_ambient = Some(private_ambient());
+    let health = router.route_stream(health).await.expect("route").collect_and_persist().await.expect("health");
+    assert!(health.decision.locked_local);
+    assert!(local.last().to_string().contains(AMBIENT_SECRET));
+
+    // No remote tool, not a follow-up: admitted, pinned.
+    let clean = new_thread(&store).await;
+    let mut plain = request(clean, "What is 3+3?", &[DomainTag::Public], RouteTarget::Auto);
+    plain.local_ambient = Some(private_ambient());
+    let plain = router.route_stream(plain).await.expect("route").collect_and_persist().await.expect("plain");
+    assert!(plain.decision.locked_local && plain.decision.pinned_local);
+    assert!(local.last().to_string().contains(AMBIENT_SECRET));
+
+    // Without ambient context the same turn stays unpinned (Issue #38 behavior unchanged).
+    let bare = new_thread(&store).await;
+    let plain = request(bare, "What is 3+3?", &[DomainTag::Public], RouteTarget::Auto);
+    let plain = router.route_stream(plain).await.expect("route").collect_and_persist().await.expect("bare");
+    assert!(!plain.decision.locked_local && !plain.decision.pinned_local);
+}

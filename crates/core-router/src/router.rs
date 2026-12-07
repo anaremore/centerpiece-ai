@@ -39,7 +39,8 @@ use crate::promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXE
 use crate::prompt::{
     build_three_zone_prompt, compile_zone1, history_turns, message_is_local_only,
     message_may_leave, project_cloud_history, render_active_goals, select_goals_for_turn,
-    ActiveGoal, BuildPromptParams, PreparedRequest, ProjectedHistory, RetrievedContext,
+    ActiveGoal, BuildPromptParams, LocalAmbient, PreparedRequest, ProjectedHistory,
+    RetrievedContext,
 };
 use crate::providers::{
     dispatch_local, dispatch_local_with_images, BackendSwitch, ProviderStream, StreamChunk,
@@ -199,6 +200,14 @@ pub struct RouteRequest {
     /// request that carries their results; only well-formed ones are kept, at most
     /// [`crate::MAX_ACTION_BREADCRUMBS`].
     pub action_breadcrumbs: Vec<String>,
+    /// Issue #55 (`ADR-033`): the turn's local-only ambient context (`<situational_awareness>`
+    /// and `<recent_continuity>`), forced local by its wrapper. Never part of the turn's taint
+    /// and never read before the route is decided: only `execute_local` reads it, and only for a
+    /// turn whose model already sees local-only data, or one that offers no remote tool and is
+    /// not a tool follow-up (`ambient_admitted`). A turn that gets it is pinned and marked as
+    /// having seen local-only data, and its taint joins the stored reply's. A cloud prompt is
+    /// always built without it.
+    pub local_ambient: Option<TaintedContext<LocalAmbient>>,
 }
 
 impl fmt::Debug for RouteRequest {
@@ -212,6 +221,7 @@ impl fmt::Debug for RouteRequest {
             .field("tools_len", &self.tools.len())
             .field("on_device_tools_len", &self.on_device_tools.len())
             .field("action_breadcrumbs_len", &self.action_breadcrumbs.len())
+            .field("has_local_ambient", &self.local_ambient.is_some())
             .field("response_format", &self.response_format)
             .field("target", &self.target)
             .field("priority", &self.priority)
@@ -263,6 +273,7 @@ impl RouteRequest {
             attachments: None,
             on_device_tools: BTreeSet::new(),
             action_breadcrumbs: Vec::new(),
+            local_ambient: None,
         }
     }
 
@@ -1632,6 +1643,8 @@ impl ModelRouter {
                     effective_domains: &clean.domains,
                     verified_cards: &req.verified_cards,
                     surface: req.surface,
+                    // Issue #55 (`ADR-033`): never on a cloud prompt.
+                    local_ambient: None,
                 });
                 let mut cloud_prepared = cloud_prepared;
                 cloud_prepared.effort = Some(profile.effort.effort);
@@ -1999,6 +2012,8 @@ impl ModelRouter {
             return Err(err);
         }
 
+        // Issue #55 (`ADR-033`): decided after the route, from the context this turn runs with.
+        let ambient = ambient_admitted(req, &context);
         let retrieved = local_context_items(req);
         let local_prepared = build_three_zone_prompt(BuildPromptParams {
             model: model.clone(),
@@ -2018,10 +2033,20 @@ impl ModelRouter {
             effective_domains: &context.domains,
             verified_cards: &req.verified_cards,
             surface: req.surface,
+            local_ambient: ambient.map(|a| (a.as_local_ref(), a.trust())),
         });
         let mut local_prepared = local_prepared;
         local_prepared.effort = Some(profile.effort.effort);
         let goal_count = select_goals_for_turn(&profile.goals, &context.domains).len();
+        // The model now sees the ambient context: its reply is stored pinned, with the ambient
+        // taint, and no tool call it proposes may leave the device. The route is already decided
+        // and the goals above were chosen without it, so it changes neither.
+        if let Some(ambient) = ambient {
+            context.pinned = true;
+            context.sees_local_only = true;
+            context.domains.extend(ambient.domains().iter().copied());
+            context.trust = context.trust.combine(ambient.trust());
+        }
 
         let est_input_tokens = local_prepared.estimated_input_tokens();
         // Probed before anything is stored: a probe that fails just sends no effort.
@@ -2334,6 +2359,8 @@ impl LocalFallback {
             effective_domains: &effective_domains,
             verified_cards: &req.verified_cards,
             surface: req.surface,
+            // Issue #55: the cloud payload was cleared without ambient context; so is this.
+            local_ambient: None,
             user_message: &req.user_message,
             tools: &req.tools,
             is_local: true,
@@ -2354,6 +2381,25 @@ impl LocalFallback {
         }
         Ok((dispatched.stream, model))
     }
+}
+
+/// Issue #55 (`ADR-033`): the turn's local-only ambient context, if this local run may see it.
+///
+/// Only when there is something to show, and only if the model of this run already sees local-only
+/// data (so its reply is pinned and its tool calls stay local anyway), or the turn offers no tool
+/// that may reach a remote server and is not the tool follow-up of an earlier round (whose clean
+/// room it would otherwise widen). The caller then pins the run and marks it `sees_local_only`.
+fn ambient_admitted<'a>(
+    req: &'a RouteRequest,
+    context: &TurnContext,
+) -> Option<&'a TaintedContext<LocalAmbient>> {
+    let ambient = req
+        .local_ambient
+        .as_ref()
+        .filter(|a| !a.as_local_ref().is_empty())?;
+    let admitted =
+        context.sees_local_only || (!req.offers_remote_tool() && !req.continues_turn);
+    admitted.then_some(ambient)
 }
 
 /// Zone 3 context of a local turn: the retrieved records and, after them, the turn's attached

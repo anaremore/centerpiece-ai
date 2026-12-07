@@ -17,6 +17,7 @@ pub mod error;
 pub mod push;
 pub mod rules;
 pub mod scheduler;
+pub mod thread_distill;
 
 pub use cloud_alert::{CloudExhaustionAlert, CLOUD_EXHAUSTED_BODY, CLOUD_EXHAUSTED_TITLE};
 pub use consolidator::{
@@ -36,4 +37,11 @@ pub use scheduler::{
     validate_misfire_policy, validate_timestamp, validate_trigger, JobExecutionContext,
     JobExecutionOutput, JobExecutor, ProposedMutation, SchedulerEngine, SchedulerTickReport,
     DEFAULT_RUN_TIMEOUT_SECS, MAX_CATCHUP_RUNS_HARD_CAP,
+};
+pub use thread_distill::{
+    deterministic_digest, is_thread_digest, strictest_domain, thread_digest_id,
+    thread_digest_is_pinned, thread_digest_thread, thread_taint, ThreadDistillConfig,
+    ThreadDistillReport, ThreadDistiller, ThreadTaint, MAX_THREAD_DIGEST_BULLETS,
+    MAX_THREAD_DIGEST_CHARS, THREAD_DISTILL_PINNED_REF, THREAD_DISTILL_REF_PREFIX,
+    THREAD_DISTILL_UPTO_PREFIX,
 };

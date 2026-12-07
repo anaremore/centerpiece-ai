@@ -9,6 +9,7 @@
 //! encrypted session instead. See [`rpc`].
 #![forbid(unsafe_code)]
 
+mod ambient;
 mod approvals;
 mod assets;
 mod attachments;
@@ -64,7 +65,7 @@ use axum::{
 use chrono::{Duration, Utc};
 use core_connectors::{IngestSink, WebhookIngestEngine, DEFAULT_MAX_PAYLOAD_BYTES};
 use core_heartbeat::{
-    CloudExhaustionAlert, Consolidator, ConsolidatorConfig, HeartbeatEngine, HeartbeatResult,
+    CloudExhaustionAlert, Consolidator, ConsolidatorConfig, ThreadDistillConfig, ThreadDistiller, HeartbeatEngine, HeartbeatResult,
     NtfyConfig, PushDispatcher, RuleRegistry, SchedulerEngine,
 };
 use core_mcp::McpHost;
@@ -165,6 +166,8 @@ pub struct AppState {
     webhooks: Arc<WebhookIngestEngine<SqliteStore>>,
     heartbeat: Arc<HeartbeatEngine>,
     consolidator: Arc<Consolidator>,
+    /// Sleep-time thread distillation (Issue #55), ticked by the daemon like the consolidator.
+    thread_distiller: Arc<ThreadDistiller>,
     scheduler: Arc<SchedulerEngine>,
     /// What the scheduler's jobs do, also run on demand by `POST /schedules/:id/run` (Issue #22).
     jobs: Arc<jobs::JobRunner>,
@@ -237,6 +240,17 @@ impl AppState {
             Consolidator::with_store(Arc::clone(&store), ConsolidatorConfig::default())
                 .with_profile_store(Arc::clone(&store) as _, Arc::clone(&store) as _),
         );
+        // Issue #55 (`ADR-033`): rule-based by default; ranks domains under the live policy.
+        let thread_distiller = Arc::new(
+            ThreadDistiller::new(
+                ThreadDistillConfig::default(),
+                Arc::clone(&store) as _,
+                Arc::clone(&store) as _,
+                Arc::new(core_router::SystemClock),
+            )
+            .with_policy(router.shared_policy())
+            .with_local_router(Arc::clone(&router)),
+        );
         let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
         let connectors = Arc::new(ConnectorSupervisor::new(Arc::clone(&router)));
         let google = Arc::new(GoogleOAuth::new(
@@ -277,6 +291,7 @@ impl AppState {
             webhooks: Arc::new(WebhookIngestEngine::new(sink)),
             heartbeat,
             consolidator,
+            thread_distiller,
             scheduler,
             jobs,
             last_active: Arc::new(AtomicI64::new(Utc::now().timestamp())),
@@ -554,6 +569,11 @@ impl AppState {
 
     pub fn consolidator(&self) -> &Consolidator {
         &self.consolidator
+    }
+
+    /// To be ticked by the daemon (Issue #55): distills idle chat threads in the background.
+    pub fn thread_distiller(&self) -> &ThreadDistiller {
+        &self.thread_distiller
     }
 
     pub fn scheduler(&self) -> &SchedulerEngine {

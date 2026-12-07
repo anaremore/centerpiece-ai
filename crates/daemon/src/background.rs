@@ -25,6 +25,9 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSOLIDATION_PERIOD: Duration = Duration::from_secs(15 * 60);
 /// Most batches consolidated in one go, so that a huge import does not take the machine for long.
 const MAX_CONSOLIDATION_BATCHES: usize = 20;
+/// How often idle chat threads are looked at for sleep-time distillation (Issue #55). A thread is
+/// distilled once it has been idle for `ThreadDistillConfig::thread_distill_idle_secs`.
+const THREAD_DISTILL_PERIOD: Duration = Duration::from_secs(60);
 /// How often memories without a local embedding are embedded (Issue #41), and how many
 /// batches of `core_api::EMBED_BACKFILL_BATCH` one run may embed.
 const EMBED_BACKFILL_PERIOD: Duration = Duration::from_secs(5 * 60);
@@ -93,6 +96,11 @@ impl Background {
         let consolidator = state.clone();
         tasks.spawn(every(stopped.clone(), CONSOLIDATION_PERIOD, move || {
             consolidate(consolidator.clone())
+        }));
+        // Issue #55 (`ADR-033`): off the chat hot path, in its own task.
+        let distiller = state.clone();
+        tasks.spawn(every(stopped.clone(), THREAD_DISTILL_PERIOD, move || {
+            distill_threads(distiller.clone())
         }));
         // Issue #41: memories from connectors and consolidation are embedded on the loopback
         // Ollama server, a bounded batch at a time; nothing happens without a local model.
@@ -247,6 +255,16 @@ async fn consolidate(state: AppState) {
     }
     // New Stage-3 memories are embedded locally in the background (Issue #41).
     state.memory_embeddings().nudge();
+}
+
+async fn distill_threads(state: AppState) {
+    match state.thread_distiller().distill_idle_threads_once().await {
+        Ok(report) if !report.distilled.is_empty() => {
+            debug!(count = report.distilled.len(), "chat threads distilled");
+        }
+        Ok(_) => {}
+        Err(_) => warn!("chat threads could not be distilled"),
+    }
 }
 
 async fn embed_memories(state: AppState) {

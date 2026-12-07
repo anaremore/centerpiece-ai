@@ -489,3 +489,42 @@ async fn stale_embedding_after_edit_is_rejected() {
     );
     assert!(store.list_unembedded_memories(MODEL, 10).await.expect("list").is_empty());
 }
+
+/// Issue #55 (ADR-033): `exclude_source_ref_prefix` keeps sleep-time thread digests out of every
+/// generic memory read (list, salient, full-text and the semantic leg), and only them. Fails
+/// without the `NOT EXISTS` clause in any one of the four queries.
+#[tokio::test]
+async fn excluded_source_ref_prefix_hides_thread_digests_from_every_memory_read() {
+    let store = SqliteStore::open_in_memory(StoreKey::from_bytes([55; 32])).expect("store");
+    let mut digest = memory("Thread digest", "Costco receipt reconciled", DomainTag::Finance);
+    digest.source_refs = vec!["thread_distill:abc".to_owned()];
+    let mut plain = memory("Receipt", "Costco receipt filed", DomainTag::Finance);
+    plain.source_refs = vec!["raw_capture:1".to_owned()];
+    store.upsert_memory(&digest).await.expect("digest");
+    store.upsert_memory(&plain).await.expect("plain");
+    store.set_memory_embedding(digest.id, MODEL, &[1.0, 0.0, 0.0]).await.expect("seal digest");
+    store.set_memory_embedding(plain.id, MODEL, &[1.0, 0.0, 0.0]).await.expect("seal plain");
+
+    let filter = MemoryFilter {
+        exclude_source_ref_prefix: Some("thread_distill:".to_owned()),
+        ..MemoryFilter::default()
+    };
+    let ids = |entries: Vec<MemoryEntry>| entries.into_iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(ids(store.list_memories(&filter).await.expect("list")), [plain.id]);
+    let hits = store.search_memories_salient("costco receipt", &filter).await.expect("salient");
+    assert_eq!(ids(hits.into_iter().map(|h| h.entry).collect()), [plain.id]);
+    let hits = store.search_memories_fts("costco", &filter).await.expect("fts");
+    assert_eq!(ids(hits.into_iter().map(|h| h.entry).collect()), [plain.id]);
+    let query = QueryEmbedding::new(MODEL, vec![1.0, 0.0, 0.0]).with_min_similarity(0.5);
+    let hits = store.search_memories_hybrid("", Some(&query), &filter).await.expect("hybrid");
+    assert_eq!(ids(hits.into_iter().map(|h| h.entry).collect()), [plain.id]);
+
+    // Without the filter both are found, so the assertions above test the clause.
+    let all = store.list_memories(&MemoryFilter::default()).await.expect("all");
+    assert_eq!(all.len(), 2);
+    let hits = store
+        .search_memories_hybrid("", Some(&query), &MemoryFilter::default())
+        .await
+        .expect("hybrid all");
+    assert_eq!(hits.len(), 2);
+}

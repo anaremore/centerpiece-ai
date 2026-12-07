@@ -1007,6 +1007,42 @@ async fn calendar_card(
     ))
 }
 
+/// Issue #55 (`ADR-033`): today's local events that have not ended yet (all-day ones included),
+/// earliest first, at most `max`, and the least trust of those returned. Read from the stored
+/// calendar captures exactly as the `calendar` card reads them; no network call.
+pub(crate) async fn upcoming_events_today(
+    store: &SqliteStore,
+    now: DateTime<Utc>,
+    max: usize,
+) -> Result<(Vec<CalendarCardItem>, TrustTaint), ApiError> {
+    let today = now.with_timezone(&Local).date_naive();
+    let local_midnight = |date: NaiveDate| {
+        date.and_hms_opt(0, 0, 0)
+            .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+            .map_or_else(
+                || date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),
+                |at| at.with_timezone(&Utc),
+            )
+    };
+    let window = EventWindow {
+        from: now,
+        until: local_midnight(today + Duration::days(1)),
+        first: today,
+        last: today,
+    };
+    let filter = RawCaptureFilter {
+        domain: Some(DomainTag::Calendar),
+        unconsolidated_only: false,
+        newest_first: true,
+        limit: Some(CALENDAR_SCAN_LIMIT),
+        ..RawCaptureFilter::default()
+    };
+    let captures = store.list_raw_captures(&filter).await?;
+    // The trust covers every event in the window, a superset of those returned (fail closed).
+    let (events, trust) = select_events(&captures, &[], &window, local_midnight);
+    Ok((events.into_iter().take(max).collect(), trust))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tasks
 // ---------------------------------------------------------------------------------------------

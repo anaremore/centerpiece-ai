@@ -1861,6 +1861,10 @@ impl MemoryStore for SqliteStore {
                 ));
                 p.push(Value::Text(prefix));
             }
+            if let Some(prefix) = filter.exclude_source_ref_prefix {
+                clauses.push(EXCLUDE_SOURCE_REF_CLAUSE);
+                push_source_ref_prefix(&mut p, prefix);
+            }
             if !clauses.is_empty() {
                 sql.push_str(" WHERE ");
                 sql.push_str(&clauses.join(" AND "));
@@ -1919,6 +1923,11 @@ impl MemoryStore for SqliteStore {
                     sql.push_str(" AND m.created_at <= ?");
                     p.push(Value::Text(fmt_ts(until)));
                 }
+                if let Some(prefix) = filter.exclude_source_ref_prefix {
+                    sql.push_str(" AND ");
+                    sql.push_str(EXCLUDE_SOURCE_REF_CLAUSE_M);
+                    push_source_ref_prefix(&mut p, prefix);
+                }
                 sql.push_str(" ORDER BY rank_score ASC");
                 let limit = filter.limit.unwrap_or(20);
                 sql.push_str(" LIMIT ?");
@@ -1975,6 +1984,10 @@ impl MemoryStore for SqliteStore {
                 if let Some(until) = filter.until {
                     clauses.push("created_at <= ?");
                     p.push(Value::Text(fmt_ts(until)));
+                }
+                if let Some(prefix) = filter.exclude_source_ref_prefix {
+                    clauses.push(EXCLUDE_SOURCE_REF_CLAUSE);
+                    push_source_ref_prefix(&mut p, prefix);
                 }
                 if !clauses.is_empty() {
                     sql.push_str(" WHERE ");
@@ -2062,6 +2075,11 @@ impl MemoryStore for SqliteStore {
             if let Some(until) = filter.until {
                 sql.push_str(" AND m.created_at <= ?");
                 p.push(Value::Text(fmt_ts(until)));
+            }
+            if let Some(prefix) = filter.exclude_source_ref_prefix {
+                sql.push_str(" AND ");
+                sql.push_str(EXCLUDE_SOURCE_REF_CLAUSE_M);
+                push_source_ref_prefix(&mut p, prefix);
             }
             #[cfg(feature = "sqlcipher")]
             sql.push_str(" ORDER BY bm25(memories_fts) ASC LIMIT ?");
@@ -2247,6 +2265,22 @@ impl MemoryStore for SqliteStore {
 /// The semantic leg of [`MemoryStore::search_memories_hybrid`]: `(id, cosine)` of the best
 /// `top_k` rows embedded by `query.model()`, best first. A row whose sealed embedding does not
 /// open under its own row-bound AAD, or whose length differs from the query's, is skipped.
+/// Issue #55 (ADR-033): `MemoryFilter::exclude_source_ref_prefix` on an unaliased `memories`
+/// query. `substr` compares the prefix literally (no LIKE wildcards to escape).
+const EXCLUDE_SOURCE_REF_CLAUSE: &str =
+    "NOT EXISTS (SELECT 1 FROM json_each(memories.source_refs_json) WHERE substr(value, 1, ?) = ?)";
+/// The same on a query that names `memories` as `m`.
+const EXCLUDE_SOURCE_REF_CLAUSE_M: &str =
+    "NOT EXISTS (SELECT 1 FROM json_each(m.source_refs_json) WHERE substr(value, 1, ?) = ?)";
+
+/// The two parameters of a source-ref prefix clause: its length in characters, then the prefix.
+fn push_source_ref_prefix(p: &mut Vec<Value>, prefix: String) {
+    p.push(Value::Integer(
+        i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX),
+    ));
+    p.push(Value::Text(prefix));
+}
+
 fn score_sealed_embeddings(
     conn: &Connection,
     cipher: &VaultCipher,
@@ -2274,6 +2308,11 @@ fn score_sealed_embeddings(
     if let Some(until) = filter.until {
         sql.push_str(" AND created_at <= ?");
         p.push(Value::Text(fmt_ts(until)));
+    }
+    if let Some(prefix) = filter.exclude_source_ref_prefix.clone() {
+        sql.push_str(" AND ");
+        sql.push_str(EXCLUDE_SOURCE_REF_CLAUSE);
+        push_source_ref_prefix(&mut p, prefix);
     }
     sql.push_str(" ORDER BY created_at DESC LIMIT ?");
     p.push(Value::Integer(limit_to_i64(MAX_VECTOR_SCAN_ROWS)));

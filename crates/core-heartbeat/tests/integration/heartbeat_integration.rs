@@ -1451,3 +1451,148 @@ async fn cloud_exhaustion_push_is_metadata_only_and_sent_once_per_cooldown_windo
         .expect("audit");
     assert_eq!(audits.len(), 3);
 }
+
+/// A loopback llama-server mock that answers `reply` after `delay` and keeps every request body.
+async fn spawn_slow_local_llm(reply: &'static str, delay: std::time::Duration) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let kept = bodies.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let kept = kept.clone();
+            async move {
+                kept.lock().await.push(body);
+                tokio::time::sleep(delay).await;
+                let chunk = json!({ "choices": [{ "delta": { "content": reply } }] });
+                let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse)
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock llama-server");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve mock local llm");
+    });
+    (format!("http://{addr}"), bodies)
+}
+
+/// Issue #55 (`ADR-033`): with local triage on, an idle thread is distilled by the local model
+/// strictly in the background slot (`id_slot = 1`, `ForceLocal`, no cloud configured at all), the
+/// digest is bounded and keeps the thread's strictest taint, and the scratch thread holding the
+/// copy of the conversation is deleted. A model that does not answer within the timeout falls
+/// back to the rule-based digest at once.
+#[tokio::test]
+async fn thread_distillation_uses_the_local_background_slot_and_falls_back_fast() {
+    use core_heartbeat::{ThreadDistillConfig, ThreadDistiller, THREAD_DISTILL_REF_PREFIX};
+    use core_types::{ChatMessage, ChatRole, ChatThread};
+
+    for (reply, delay, timeout_secs, want_llm) in [
+        ("- Planned the Costco run\n- Checked the A1C result", 0_u64, 30_u64, true),
+        ("- too late", 5, 1, false),
+    ] {
+        let (_dir, store) = open_temp_store();
+        let now = Utc::now();
+        let clock = Arc::new(MutableClock::new(now));
+        let (url, bodies) = spawn_slow_local_llm(reply, std::time::Duration::from_secs(delay)).await;
+        let router = Arc::new(
+            ModelRouter::with_clock(
+                RouterConfig {
+                    local: LocalProviderConfig {
+                        backend: LocalBackendKind::LlamaServer,
+                        base_url: url,
+                        model: "qwen3.5:9b".to_owned(),
+                        ..Default::default()
+                    },
+                    cloud: None,
+                    request_timeout_secs: 30,
+                },
+                PrivacyPolicy::default(),
+                store.clone(),
+                store.clone(),
+                clock.clone(),
+            )
+            .expect("build router"),
+        );
+        let thread_id = Uuid::new_v4();
+        let at = now - Duration::minutes(30);
+        store
+            .create_thread(&ChatThread {
+                id: thread_id,
+                title: "Errands".to_owned(),
+                taint_domains: BTreeSet::new(),
+                trust: TrustTaint::TrustedUser,
+                locked_local: false,
+                created_at: at,
+                updated_at: at,
+                archived_at: None,
+            })
+            .await
+            .expect("thread");
+        for (role, text, domain) in [
+            (ChatRole::User, "My A1C came back at 6.1", DomainTag::Health),
+            (ChatRole::Assistant, "Noted.", DomainTag::Health),
+            (ChatRole::User, "Add milk to the Costco run", DomainTag::Public),
+        ] {
+            store
+                .append_message(&ChatMessage {
+                    id: Uuid::new_v4(),
+                    thread_id,
+                    role,
+                    content: text.to_owned(),
+                    domains: BTreeSet::from([domain]),
+                    trust: TrustTaint::TrustedUser,
+                    model_used: None,
+                    created_at: at,
+                    cards: Vec::new(),
+                    pinned_local: domain == DomainTag::Health,
+                })
+                .await
+                .expect("message");
+        }
+        let distiller = ThreadDistiller::new(
+            ThreadDistillConfig {
+                enable_local_llm_triage: true,
+                llm_timeout_secs: timeout_secs,
+                ..ThreadDistillConfig::default()
+            },
+            store.clone(),
+            store.clone(),
+            clock.clone(),
+        )
+        .with_policy(router.shared_policy())
+        .with_local_router(router);
+        let started = std::time::Instant::now();
+        let report = distiller.distill_idle_threads_once().await.expect("distill");
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "bails out fast");
+        assert_eq!(report.distilled, [thread_id]);
+        assert_eq!(report.llm_used, usize::from(want_llm));
+
+        let digests = store
+            .list_memories(&MemoryFilter {
+                source_ref_prefix: Some(THREAD_DISTILL_REF_PREFIX.to_owned()),
+                ..MemoryFilter::default()
+            })
+            .await
+            .expect("digests");
+        assert_eq!(digests.len(), 1);
+        let digest = &digests[0];
+        assert_eq!(digest.domain, DomainTag::Health);
+        assert!(digest.content.chars().count() <= core_heartbeat::MAX_THREAD_DIGEST_CHARS);
+        if want_llm {
+            assert_eq!(digest.content, "- Planned the Costco run\n- Checked the A1C result");
+        } else {
+            assert!(digest.content.contains("Asked: Add milk to the Costco run"), "{}", digest.content);
+        }
+
+        // Background slot only, and nothing left of the scratch thread.
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["id_slot"], json!(1));
+        let all = store
+            .list_threads_filtered(50, core_store::ThreadArchiveFilter::All)
+            .await
+            .expect("threads");
+        assert_eq!(all.iter().map(|t| t.id).collect::<Vec<_>>(), [thread_id]);
+    }
+}

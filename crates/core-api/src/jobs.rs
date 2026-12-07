@@ -22,8 +22,9 @@ use async_trait::async_trait;
 use axum::{extract::State, response::IntoResponse, Json};
 use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc};
 use core_heartbeat::{
-    safe_duration_from_u64, Consolidator, HeartbeatEngine, HeartbeatResult, JobExecutionContext,
+    is_thread_digest, safe_duration_from_u64, Consolidator, HeartbeatEngine, HeartbeatResult, JobExecutionContext,
     JobExecutionOutput, JobExecutor, ProposedMutation, PushDispatcher, DEFAULT_RUN_TIMEOUT_SECS,
+    THREAD_DISTILL_REF_PREFIX,
 };
 use core_mcp::{EffectClass, GateContext, McpHost, McpInvokeOutcome, McpResult, McpServerLocality};
 use core_router::{
@@ -327,11 +328,17 @@ impl JobRunner {
     async fn recent_memories(&self, since: DateTime<Utc>) -> StoreResult<Vec<RetrievedContext>> {
         let filter = MemoryFilter {
             since: Some(since),
+            // Issue #55 (`ADR-033`): thread digests reach a model only as `<recent_continuity>`.
+            exclude_source_ref_prefix: Some(THREAD_DISTILL_REF_PREFIX.to_owned()),
             limit: Some(MAX_CONTEXT_ITEMS),
             ..MemoryFilter::default()
         };
         let memories = self.store.list_memories(&filter).await?;
-        Ok(memories.into_iter().map(memory_context).collect())
+        Ok(memories
+            .into_iter()
+            .filter(|entry| !is_thread_digest(entry))
+            .map(memory_context)
+            .collect())
     }
 
     /// Memories from the domains the job is about.
@@ -344,11 +351,16 @@ impl JobRunner {
         for domain in domains.iter().collect::<BTreeSet<_>>() {
             let filter = MemoryFilter {
                 domain: Some(*domain),
+                exclude_source_ref_prefix: Some(THREAD_DISTILL_REF_PREFIX.to_owned()),
                 limit: Some(4),
                 ..MemoryFilter::default()
             };
             let hits = self.store.search_memories_fts(prompt, &filter).await?;
-            found.extend(hits.into_iter().map(|hit| memory_context(hit.entry)));
+            found.extend(
+                hits.into_iter()
+                    .filter(|hit| !is_thread_digest(&hit.entry))
+                    .map(|hit| memory_context(hit.entry)),
+            );
         }
         Ok(found)
     }
