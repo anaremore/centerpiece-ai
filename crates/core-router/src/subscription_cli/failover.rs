@@ -620,11 +620,13 @@ impl CloudDispatcher for FailoverCloudDispatcher {
             done: false,
             committed: Arc::clone(&committed),
         };
+        let initial_paid_micros = cost.map(|usd| (usd.max(0.0) * 1_000_000.0).ceil() as u64);
         Ok(ProviderStream::new(
             Box::pin(stream::unfold(attempt, Attempt::next)),
             None,
         )
-        .with_commit_cell(committed))
+        .with_commit_cell(committed)
+        .with_initial_paid_cost(initial_paid_micros))
     }
 }
 
@@ -746,6 +748,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Script {
         Reply(&'static str),
+        ReplyWithUsage(&'static str, u64, u64, u64),
         LimitedBeforeText,
         LimitedAfterText,
         LimitedAtStart,
@@ -863,6 +866,16 @@ mod tests {
                 Script::Reply(text) => vec![
                     Ok(StreamChunk::TextDelta(text.to_owned())),
                     Ok(usage(2)),
+                    Ok(StreamChunk::Done),
+                ],
+                Script::ReplyWithUsage(text, prompt, cached, completion) => vec![
+                    Ok(StreamChunk::TextDelta(text.to_owned())),
+                    Ok(StreamChunk::Usage(UsageMetrics {
+                        prompt_tokens: Some(prompt),
+                        completion_tokens: Some(completion),
+                        cache_n: Some(cached),
+                        ..UsageMetrics::default()
+                    })),
                     Ok(StreamChunk::Done),
                 ],
                 Script::LimitedBeforeText => vec![Ok(usage(1)), Err(limited())],
@@ -1617,7 +1630,10 @@ mod tests {
         assert_eq!(rows[0].provider_kind, "claude_cli");
         assert_eq!(rows[0].lane, core_store::UsageLane::CloudCli);
         assert_eq!(rows[0].totals.failover_hops, 0);
-        assert_eq!(rows[0].totals.estimated_turns, 1, "a CLI reports no completion tokens");
+        assert_eq!(
+            rows[0].totals.estimated_turns, 1,
+            "this mock emits no completion_tokens, so the router falls back to an estimate"
+        );
         assert_eq!(rows[0].totals.cost_micro_usd, 0, "flat rate");
 
         // After a failover the next profile is named, with the hop counted.
@@ -1670,5 +1686,29 @@ mod tests {
         let (_, turn) = paid_turn(&store, &router).await;
         assert!(turn.expect_err("over budget").is_cloud_exhausted());
         assert_eq!(ledger_rows(&store).await[0].totals.turns, 1, "no row for a refused turn");
+    }
+
+    /// Review SF-2 / SF-6: when a subscription CLI emits exact `UsageMetrics` (prompt, cached,
+    /// completion tokens), `usage_events` records those exact numbers with `tokens_estimated = 0`.
+    #[tokio::test]
+    async fn real_cli_usage_metrics_are_recorded_as_exact_in_the_ledger() {
+        let clock = ManualClock::new();
+        let exact = Mock::new(
+            Script::ReplyWithUsage("cli reply", 420, 300, 35),
+            "claude-sonnet",
+        );
+        let failover = Arc::new(failover_with(&[&exact], &clock));
+        let (store, router) = paid_router(&failover, 0.0).await;
+        router.set_usage_store(Arc::clone(&store) as _);
+
+        let (_, turn) = paid_turn(&store, &router).await;
+        assert_eq!(turn.expect("answered").content, "cli reply");
+        let rows = ledger_rows(&store).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].lane, core_store::UsageLane::CloudCli);
+        assert_eq!(rows[0].totals.prompt_tokens, 420);
+        assert_eq!(rows[0].totals.cached_tokens, 300);
+        assert_eq!(rows[0].totals.completion_tokens, 35);
+        assert_eq!(rows[0].totals.estimated_turns, 0);
     }
 }

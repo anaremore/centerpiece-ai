@@ -131,11 +131,11 @@ pub async fn usage(
     };
     let cloud_health = state.router.cloud_health();
     let external_quotas = match &state.quota_probe {
-        Some(probe) => {
+        Some(probe) if !cloud_health.is_empty() => {
             let labels: Vec<String> = cloud_health.iter().map(|p| p.label.clone()).collect();
             probe.quotas(&labels).await
         }
-        None => Vec::new(),
+        _ => Vec::new(),
     };
     let lane = |lane: UsageLane| summary.lane(lane).turns;
     let privacy_savings = PrivacySavings {

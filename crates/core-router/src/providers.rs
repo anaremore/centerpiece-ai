@@ -99,6 +99,7 @@ pub struct ProviderStream {
     inner: Pin<Box<dyn Stream<Item = RouterResult<StreamChunk>> + Send>>,
     _permit: Option<OwnedSemaphorePermit>,
     committed: Option<CommitCell>,
+    initial_paid_cost_micro_usd: Option<u64>,
 }
 
 impl ProviderStream {
@@ -115,6 +116,7 @@ impl ProviderStream {
             inner,
             _permit: permit,
             committed: None,
+            initial_paid_cost_micro_usd: None,
         }
     }
 
@@ -123,6 +125,19 @@ impl ProviderStream {
     pub fn with_commit_cell(mut self, cell: CommitCell) -> Self {
         self.committed = Some(cell);
         self
+    }
+
+    /// Issue #63a: records the estimated paid-API cost at dispatch time so even a stream dropped
+    /// before its first `next_chunk()` reserves and records the paid spend.
+    #[must_use]
+    pub fn with_initial_paid_cost(mut self, cost: Option<u64>) -> Self {
+        self.initial_paid_cost_micro_usd = cost;
+        self
+    }
+
+    #[must_use]
+    pub const fn initial_paid_cost_micro_usd(&self) -> Option<u64> {
+        self.initial_paid_cost_micro_usd
     }
 
     /// The profile whose answer this stream kept, once known. `None` for a single backend.

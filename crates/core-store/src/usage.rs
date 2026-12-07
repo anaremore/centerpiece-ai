@@ -258,7 +258,9 @@ pub fn sanitize_model_label(model: &str) -> String {
     let ok = !model.is_empty()
         && model.chars().count() <= MAX_USAGE_LABEL_CHARS
         && !model.contains("..")
+        && !model.contains(":/")
         && !model.starts_with('/')
+        && !model.starts_with('~')
         && model
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._:/@-[]".contains(c));
@@ -290,6 +292,10 @@ mod tests {
         assert_eq!(sanitize_profile_label(&"x".repeat(129)), UNKNOWN_USAGE_LABEL);
 
         assert_eq!(sanitize_model_label("qwen3:8b"), "qwen3:8b");
+        assert_eq!(sanitize_model_label("models/gemini-2.5-pro"), "models/gemini-2.5-pro");
+        assert_eq!(sanitize_model_label("C:/Users/me/model.gguf"), UNKNOWN_USAGE_LABEL);
+        assert_eq!(sanitize_model_label("https://example.com/m"), UNKNOWN_USAGE_LABEL);
+        assert_eq!(sanitize_model_label("~/model.gguf"), UNKNOWN_USAGE_LABEL);
         assert_eq!(sanitize_model_label("models/gemini-2.5-pro"), "models/gemini-2.5-pro");
         for bad in ["/etc/passwd", "a/../b", "C:\\models\\x.gguf", "a b"] {
             assert_eq!(sanitize_model_label(bad), UNKNOWN_USAGE_LABEL, "{bad:?}");

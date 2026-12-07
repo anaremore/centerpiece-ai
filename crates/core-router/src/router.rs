@@ -596,6 +596,10 @@ impl RoutedStream {
         cards: Vec<HydratedCard>,
         meta: UsageMeta,
     ) -> Self {
+        let initial_paid = stream.initial_paid_cost_micro_usd().unwrap_or(0);
+        if initial_paid > 0 {
+            router.usage.reserve(initial_paid);
+        }
         Self {
             decision,
             stream,
@@ -617,8 +621,8 @@ impl RoutedStream {
             usage_ledger: Arc::clone(&router.usage),
             meta,
             usage_settled: false,
-            reserved_micro_usd: 0,
-            switch_cost_micro_usd: 0,
+            reserved_micro_usd: initial_paid,
+            switch_cost_micro_usd: initial_paid,
         }
     }
 
@@ -777,10 +781,14 @@ impl RoutedStream {
         };
         self.audit.append_audit_event(&event).await?;
         // Issue #63a: a paid dispatch counts against the budget until its ledger row is written.
+        // If `RoutedStream::new` already reserved `initial_paid_cost_micro_usd`, avoid double-counting it.
         if let Some(micros) = switch.est_cost_micro_usd {
-            self.usage_ledger.reserve(micros);
-            self.reserved_micro_usd = self.reserved_micro_usd.saturating_add(micros);
-            self.switch_cost_micro_usd = self.switch_cost_micro_usd.saturating_add(micros);
+            let delta = micros.saturating_sub(self.switch_cost_micro_usd);
+            if delta > 0 {
+                self.usage_ledger.reserve(delta);
+                self.reserved_micro_usd = self.reserved_micro_usd.saturating_add(delta);
+                self.switch_cost_micro_usd = self.switch_cost_micro_usd.saturating_add(delta);
+            }
         }
         self.decision.model.clone_from(&switch.model);
         if local {
@@ -801,6 +809,9 @@ impl RoutedStream {
         self.stream = stream;
         self.usage = UsageMetrics::default();
         self.accumulated_tool_calls.clear();
+        let reserved = std::mem::take(&mut self.reserved_micro_usd);
+        self.usage_ledger.release(reserved);
+        self.switch_cost_micro_usd = 0;
         self.record_switch(BackendSwitch {
             provider_kind: LOCAL_SWITCH_KIND,
             model,
@@ -979,12 +990,28 @@ impl RoutedStream {
         }
         self.usage_settled = true;
         let reserved = std::mem::take(&mut self.reserved_micro_usd);
+        // RAII guard ensures `release(reserved)` runs even if this future is cancelled or panics
+        // mid-await (preventing a permanent `pending_micro_usd` leak), while disarming on a
+        // SQLite write error keeps the spend reserved fail-closed until restart.
+        struct ReleaseGuard<'a> {
+            ledger: &'a UsageLedger,
+            reserved: u64,
+        }
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                self.ledger.release(self.reserved);
+            }
+        }
+        let mut guard = ReleaseGuard {
+            ledger: &self.usage_ledger,
+            reserved,
+        };
         if let Some(store) = self.usage_ledger.store() {
             if let Err(err) = store.record_usage_event(&self.usage_event()).await {
                 tracing::warn!(error = %err, "cannot record a turn in the usage ledger");
+                guard.reserved = 0;
             }
         }
-        self.usage_ledger.release(reserved);
     }
 
     /// Returns the assistant text accumulated so far from `next_chunk()`.
@@ -1091,10 +1118,12 @@ impl Drop for RoutedStream {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
-                    if let Err(err) = store.record_usage_event(&event).await {
-                        tracing::warn!(error = %err, "cannot record a turn in the usage ledger");
+                    match store.record_usage_event(&event).await {
+                        Ok(()) => ledger.release(reserved),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "cannot record a turn in the usage ledger");
+                        }
                     }
-                    ledger.release(reserved);
                 });
             }
             Err(_) => {
@@ -2121,7 +2150,10 @@ impl ModelRouter {
                                         meta,
                                     )
                                     .with_action_breadcrumbs(&req.action_breadcrumbs);
+                                    // Do not record a phantom cloud row if local fallback fails to start.
+                                    routed.usage_settled = true;
                                     routed.fall_back_local(fallback).await?;
+                                    routed.usage_settled = false;
                                     return Ok(routed);
                                 }
                                 None => return Err(err),

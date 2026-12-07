@@ -192,7 +192,7 @@ pub struct DaemonSection {
     pub push: Option<PushSection>,
     /// Issue #63a (`ADR-040`): an owner-supplied program, as `[absolute path, args...]`, whose
     /// JSON on stdout reports each CLI profile's remaining subscription quota for the Usage view.
-    /// Off unless present: nothing is ever spawned without it. Run with a cleared environment, a
+    /// Off unless present: nothing is ever spawned without it. Run with an allowlisted environment, a
     /// 3 s timeout and a 16 KiB output cap, at most once a minute; anything malformed is ignored.
     pub quota_probe_cmd: Option<Vec<String>>,
 }

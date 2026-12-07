@@ -173,8 +173,9 @@ async fn run_bounded(command: &QuotaProbeCommand) -> Option<Vec<u8>> {
     match outcome {
         Ok(Some(out)) => Some(out),
         Ok(None) | Err(_) => {
+            drop(stdout);
             let _ = child.start_kill();
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
             None
         }
     }
@@ -264,6 +265,10 @@ impl QuotaProbe {
             .as_ref()
             .is_some_and(|(at, _)| at.elapsed() < QUOTA_PROBE_CACHE);
         if !fresh {
+            // Stamp the cache timestamp BEFORE awaiting `fetch()` so a caller that aborts the
+            // HTTP request mid-probe cannot bypass the 60s cache to repeatedly spawn the command.
+            let prev = cache.as_ref().map(|(_, q)| q.clone()).unwrap_or_default();
+            *cache = Some((Instant::now(), prev));
             let parsed = match self.source.fetch().await {
                 Some(output) => parse_quotas(&output, Utc::now()),
                 None => Vec::new(),
@@ -459,5 +464,28 @@ mod tests {
         let out = String::from_utf8_lossy(&out);
         assert!(!out.contains("CARGO_MANIFEST_DIR"), "{out}");
         assert!(!out.contains(&dir), "{out}");
+    }
+
+    /// Review Blocker 2: cancelling a `quotas()` future mid-probe must still stamp the 60s cache
+    /// so a paired device cannot rapidly abort `GET /api/v1/usage` to DoS-spawn `quota_probe_cmd`.
+    #[tokio::test]
+    async fn cancelling_a_probe_mid_flight_still_arms_the_cache_window() {
+        struct SlowSource(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl QuotaSource for SlowSource {
+            async fn fetch(&self) -> Option<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Some(br#"[{"profile_label":"work","session_pct_left":50}]"#.to_vec())
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe = QuotaProbe::with_source(Arc::new(SlowSource(Arc::clone(&calls))));
+        let known = vec!["work".to_owned()];
+        let _ = tokio::time::timeout(Duration::from_millis(20), probe.quotas(&known)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let second = probe.quotas(&known).await;
+        assert!(second.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
