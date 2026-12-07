@@ -363,3 +363,54 @@ async fn play_it_after_a_media_turn_stays_media_and_never_pulls_google_play_mail
     let (request, _) = crate::chat::build_request(&state, &body).await.expect("request");
     assert!(!request.input_domains.contains(&DomainTag::Media), "{:?}", request.input_domains);
 }
+
+/// Issue #49: a natural 6-word correction ("actually make them warm white instead") after a Hue
+/// turn keeps the `smart_home` topic, end to end through `build_request`. Fails with the old
+/// 5-word limit (the turn was `public`, so it could go to the cloud and was offered no Hue tool).
+#[tokio::test]
+async fn a_six_word_correction_after_a_hue_turn_stays_smart_home() {
+    use core_store::ThreadStore;
+    use core_types::{ChatMessage, ChatRole, ChatThread, TrustTaint};
+
+    let (state, _web) = setup().await;
+    let now = chrono::Utc::now();
+    let thread_id = uuid::Uuid::new_v4();
+    state
+        .store
+        .create_thread(&ChatThread {
+            id: thread_id,
+            title: "t".to_owned(),
+            taint_domains: BTreeSet::new(),
+            trust: TrustTaint::TrustedUser,
+            locked_local: false,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .expect("thread");
+    state
+        .store
+        .append_message(&ChatMessage {
+            id: uuid::Uuid::new_v4(),
+            thread_id,
+            role: ChatRole::User,
+            content: "office lights purple".to_owned(),
+            domains: BTreeSet::from([DomainTag::SmartHome]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: now,
+            cards: Vec::new(),
+            pinned_local: true,
+        })
+        .await
+        .expect("message");
+
+    for message in ["actually make them warm white instead", "wait, make them a bit warmer please"] {
+        let body: crate::chat::ChatRequest =
+            serde_json::from_value(json!({ "thread_id": thread_id, "message": message })).expect("body");
+        let (request, _) = crate::chat::build_request(&state, &body).await.expect("request");
+        assert!(request.input_domains.contains(&DomainTag::SmartHome), "{message}: {:?}", request.input_domains);
+        assert!(!request.input_domains.contains(&DomainTag::Public), "{message}: {:?}", request.input_domains);
+    }
+}

@@ -329,6 +329,7 @@ pub(crate) async fn build_request(
         }
     }
     request.tools = offered_tools(state, body).await;
+    request.on_device_tools = tools::on_device_tools(&state.mcp, &request.tools);
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
     request.effort = body.effort;
     request.surface = body.surface;

@@ -197,6 +197,7 @@ impl JobRunner {
                         // from, so such a call could never be executed on a remote server.
                         self.mcp.locality(&tool.server_id) == Some(McpServerLocality::LocalStdio)
                     });
+                    request.on_device_tools = tools::on_device_tools(&self.mcp, &request.tools);
                 }
                 return self.run(request).await;
             }

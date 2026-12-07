@@ -693,18 +693,31 @@ pub fn classify_prompt(text: &str) -> ClassificationResult {
     }
 }
 
-/// Longest text, in words, that counts as a short follow-up ("play it", "what about now?",
-/// "turn them off", "skip it").
-pub const MAX_FOLLOW_UP_WORDS: usize = 5;
+/// Longest text, in words, that counts as a short follow-up when it leans on the turn before
+/// ([`back_reference`]: "actually make them warm white instead", "and what about the kitchen
+/// ones?"). Issue #49: raised from 5, which cut off natural 6-8 word corrections.
+pub const MAX_FOLLOW_UP_WORDS: usize = 8;
 
-/// Whether `text` is a short follow-up: one to [`MAX_FOLLOW_UP_WORDS`] words.
+/// Longest text, in words, that counts as a short follow-up without a back-reference cue
+/// ("pause", "skip", "warm white please"). Kept at the Issue #37 length, so a short standalone
+/// question ("what is the capital of australia?") still ends the carry.
+pub const MAX_BARE_FOLLOW_UP_WORDS: usize = 5;
+
+/// Whether `text` is a short follow-up: one to [`MAX_BARE_FOLLOW_UP_WORDS`] words, or up to
+/// [`MAX_FOLLOW_UP_WORDS`] words that lean on an earlier turn ([`back_reference`]).
 #[must_use]
 pub fn is_short_follow_up(text: &str) -> bool {
     let words = text
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .filter(|w| !w.is_empty())
+        .take(MAX_FOLLOW_UP_WORDS + 1)
         .count();
-    (1..=MAX_FOLLOW_UP_WORDS).contains(&words)
+    match words {
+        0 => false,
+        n if n <= MAX_BARE_FOLLOW_UP_WORDS => true,
+        n if n <= MAX_FOLLOW_UP_WORDS => back_reference(text) != BackReference::None,
+        _ => false,
+    }
 }
 
 /// A domain that says what a turn is about (not `Public`, and not the catch-all `Notes`).
@@ -768,6 +781,9 @@ const PREVIOUS_TURN_CUES: &[&str] = &[
     "simplify", "shorten", "condense", "continue", "bullet", "bullets", "answer", "result",
     "results", "number", "numbers", "figure", "figures", "value", "values", "reading",
     "readings", "level", "levels",
+    // Issue #49: relative adjustments that only make sense against the turn before ("warmer",
+    // "a bit dimmer", "louder please").
+    "warmer", "cooler", "brighter", "dimmer", "louder", "quieter",
 ];
 
 /// Words that reach over the whole thread ("our conversation", "earlier", "so far").
@@ -785,10 +801,31 @@ const WHOLE_THREAD_PHRASES: &[(&str, &str)] = &[
     ("i", "said"),
     ("i", "told"),
     ("told", "you"),
+    // Issue #49: questions about the conversation itself ("do you have context of what we just
+    // asked?", "what was my last question?"). Pairs, not single words: "context" alone is also
+    // "context switching", "context window", "React context", which must stay public.
+    ("have", "context"),
+    ("any", "context"),
+    ("we", "asked"),
+    ("i", "asked"),
+    ("you", "asked"),
+    ("just", "asked"),
+    ("just", "said"),
+    ("last", "question"),
+    ("last", "message"),
+    ("last", "answer"),
+    ("our", "last"),
+    ("remember", "what"),
+    ("recall", "what"),
 ];
 
 /// First words that continue the turn before ("And next week?", "But why?").
-const CONTINUING_OPENERS: &[&str] = &["and", "but", "or", "so", "plus", "then", "ok", "okay"];
+///
+/// Issue #49: and corrections of it ("Actually, make them warm white", "Wait, the kitchen").
+/// ("instead" counts anywhere: [`PREVIOUS_TURN_CUES`].)
+const CONTINUING_OPENERS: &[&str] = &[
+    "and", "but", "or", "so", "plus", "then", "ok", "okay", "actually", "wait",
+];
 
 /// Two-word phrases that lean on the turn before.
 const PREVIOUS_TURN_PHRASES: &[(&str, &str)] = &[
@@ -800,6 +837,10 @@ const PREVIOUS_TURN_PHRASES: &[(&str, &str)] = &[
     ("so", "much"),
     ("so", "many"),
     ("tl", "dr"),
+    // Issue #49: "make it warmer", "make them blue", "make that a reminder".
+    ("make", "it"),
+    ("make", "them"),
+    ("make", "that"),
 ];
 
 /// Issue #38: whether `text` refers back to earlier turns of its thread, and how far.
@@ -1269,8 +1310,79 @@ mod tests {
         // Linear even on large input.
         let text = "what is two plus two ".repeat(20_000);
         let started = std::time::Instant::now();
+        assert!(!is_short_follow_up(&text));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let text = "what is two plus two ".repeat(20_000);
+        let started = std::time::Instant::now();
         assert_eq!(back_reference(&text), BackReference::None);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    /// Issue #49: questions about the conversation itself reach over the whole thread; public
+    /// questions that merely contain "context", "asked" or "last" do not. Fails without the new
+    /// `WHOLE_THREAD_PHRASES` (the first group was `None`).
+    #[test]
+    fn meta_questions_about_the_thread_are_back_references() {
+        for text in [
+            "do you have context of what we just asked?",
+            "Do you have any context on what I asked?",
+            "what was my last question?",
+            "repeat your last message",
+            "what was our last topic",
+            "do you remember what I wanted?",
+            "can you recall what the plan was",
+            "what was the previous message about",
+            "what you just said makes no sense",
+        ] {
+            assert_eq!(back_reference(text), BackReference::WholeThread, "{text}");
+        }
+        for text in [
+            "what is context switching in an OS?",
+            "What is context switching in operating systems?",
+            "how big is the gpt-4 context window",
+            "what is a React context provider",
+            "what is the capital of France?",
+            "who asked the first question at the Turing test",
+            "when was the last ice age",
+        ] {
+            assert_eq!(back_reference(text), BackReference::None, "{text}");
+        }
+    }
+
+    /// Issue #49: natural 6-8 word corrections that lean on the turn before keep its topic; a
+    /// 6-8 word message without a back-reference cue, or anything longer, does not. Fails
+    /// without the raised limit (the 6-word correction was not a follow-up).
+    #[test]
+    fn longer_anaphoric_follow_ups_carry_the_previous_topic() {
+        for follow_up in [
+            "actually make them warm white instead",
+            "wait, make them a bit warmer please",
+            "make it brighter in there too please",
+            "dimmer",
+            "Actually, set them to 40 percent instead",
+        ] {
+            assert_ne!(back_reference(follow_up), BackReference::None, "{follow_up}");
+            assert!(is_short_follow_up(follow_up), "{follow_up}");
+            assert_eq!(
+                follow_up_domains(follow_up, ["office lights purple"]),
+                Some(vec![SmartHome]),
+                "{follow_up}"
+            );
+        }
+        assert_eq!(
+            follow_up_domains("actually skip this one and play the next", ["play some jazz on spotify"]),
+            Some(vec![Media])
+        );
+        // Six words, no cue: not a follow-up, so a standalone question still ends the carry.
+        assert!(!is_short_follow_up("what is the capital of australia?"));
+        assert_eq!(
+            follow_up_domains("what is the capital of australia?", ["office lights purple"]),
+            None
+        );
+        // Nine words with a cue: too long.
+        assert!(!is_short_follow_up("actually could you make them a nice warm white instead"));
+        assert_eq!(MAX_FOLLOW_UP_WORDS, 8);
+        assert_eq!(MAX_BARE_FOLLOW_UP_WORDS, 5);
     }
 
     #[test]

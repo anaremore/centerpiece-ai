@@ -17,7 +17,7 @@ use chrono::{Duration, Utc};
 use core_router::{
     CloudProviderConfig, CloudProviderKind, CompletedTurn, LocalBackendKind, LocalProviderConfig,
     ModelRouter, RetrievedContext, RouteRequest, RouteTarget, RouterConfig, RouterError,
-    SelectedBackend,
+    SelectedBackend, ToolDefinition,
 };
 use core_store::{SqliteStore, StoreKey, ThreadStore, VaultCipher};
 use core_types::{
@@ -359,31 +359,171 @@ async fn policy_changes_mid_thread_apply_to_every_stored_turn() {
     assert_eq!(rig.cloud.hits(), 4);
 }
 
-/// The two contexts of a cloud-eligible turn answered locally (no cloud for tools, or no cloud at
-/// all): the clean room, unpinned, with the decision's domains limited to what it carried.
+fn tool(name: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_owned(),
+        description: format!("{name} tool"),
+        parameters: json!({ "type": "object", "properties": {} }),
+    }
+}
+
+/// A router on `store` with no cloud configured: every turn is answered by `local`.
+fn local_only_router(store: &Arc<SqliteStore>, local: &Mock) -> ModelRouter {
+    let mut cfg = config(local, local);
+    cfg.cloud = None;
+    ModelRouter::new(cfg, open_policy(), store.clone(), store.clone()).expect("router")
+}
+
+/// A cloud-eligible turn answered locally that offers a tool on a remote server (Spotify) keeps
+/// the clean room, unpinned, with the decision's domains limited to what it carried, so the tool
+/// may still run. Also when a local tool is offered next to it. Fails without the remote-tool
+/// check of Issue #49 (the turn would see `HUE_SECRET` and be pinned, and Spotify could never run).
 #[tokio::test]
-async fn cloud_eligible_turns_answered_locally_keep_the_clean_room() {
+async fn locally_answered_turns_offering_a_remote_tool_keep_the_clean_room() {
     let dir = TempDir::new().expect("tempdir");
     let store =
         Arc::new(SqliteStore::open(dir.path().join("local.db"), StoreKey::from_bytes(KEY)).expect("store"));
     let local = Mock::spawn("local answer").await;
-    let mut cfg = config(&local, &local);
-    cfg.cloud = None;
-    let router = ModelRouter::new(cfg, open_policy(), store.clone(), store.clone()).expect("router");
+    let router = local_only_router(&store, &local);
+
+    for on_device in [&[][..], &["hue__setLightState"][..]] {
+        let thread = new_thread(&store).await;
+        let hue = request(thread, "turn off the HUE_SECRET lights", &[DomainTag::SmartHome], RouteTarget::Auto);
+        let hue = router.route_stream(hue).await.expect("route").collect_and_persist().await.expect("hue");
+        assert!(hue.decision.locked_local && hue.decision.pinned_local);
+
+        let mut media = request(thread, "what's playing on spotify?", &[DomainTag::Media], RouteTarget::Auto);
+        media.tools = vec![tool("spotify__status"), tool("hue__setLightState")];
+        media.on_device_tools = on_device.iter().map(|n| (*n).to_owned()).collect();
+        assert!(media.offers_remote_tool());
+        let media = router.route_stream(media).await.expect("route").collect_and_persist().await.expect("media");
+        assert_eq!(media.decision.backend, SelectedBackend::Local);
+        assert!(!media.decision.locked_local && !media.decision.pinned_local);
+        assert_eq!(media.decision.domains, BTreeSet::from([DomainTag::Media]));
+        assert_eq!(media.decision.omitted_turns, 1);
+        let sent = local.last().to_string();
+        assert!(!sent.contains("HUE_SECRET"), "{on_device:?}: {sent}");
+        let stored = store.list_messages(thread, None).await.expect("messages");
+        assert!(!stored[2].pinned_local && !stored[3].pinned_local, "{on_device:?}");
+    }
+}
+
+/// Issue #49 (local context amnesia): with no cloud, a turn after a `LocalOnly` Hue turn that
+/// offers no remote tool sees the whole thread, so the local model remembers turn 1, also for a
+/// question with no back-reference cue at all. Because it saw turn 1 it is stored pinned, and a
+/// later cloud turn in the same thread carries 0 bytes of turn 1, turn 2 or their replies. Fails
+/// without the fix (the local model got `history = []`), and fails if turn 2 is not pinned.
+#[tokio::test]
+async fn local_turns_remember_local_only_turns_and_are_pinned_for_later_cloud_turns() {
+    let dir = TempDir::new().expect("tempdir");
+    let store =
+        Arc::new(SqliteStore::open(dir.path().join("amnesia.db"), StoreKey::from_bytes(KEY)).expect("store"));
+    let local = Mock::spawn("You asked for the HUE_SECRET office lights in purple.").await;
+    let cloud = Mock::spawn("cloud answer").await;
+    let offline = local_only_router(&store, &local);
+    let online = ModelRouter::new(config(&local, &cloud), open_policy(), store.clone(), store.clone())
+        .expect("router");
+
+    for (question, local_tools) in [
+        // The reported question (a back-reference since Issue #49 as well).
+        ("do you have context of what we just asked?", &[][..]),
+        // No cue: only the router change gives it the thread.
+        ("How tall is Mount Everest?", &[][..]),
+        // A local tool only (Hue on the LAN): still nothing can leave.
+        ("How tall is Mount Everest?", &["hue__setLightState"][..]),
+    ] {
+        assert_eq!(
+            core_types::back_reference("How tall is Mount Everest?"),
+            core_types::BackReference::None,
+            "the cue-free question must not be kept local by the back-reference guard"
+        );
+        let thread = new_thread(&store).await;
+        let t1 = request(thread, "office lights HUE_SECRET purple", &[DomainTag::SmartHome], RouteTarget::Auto);
+        let t1 = offline.route_stream(t1).await.expect("route").collect_and_persist().await.expect("t1");
+        assert!(t1.decision.pinned_local);
+
+        let mut t2 = request(thread, question, &[DomainTag::Public], RouteTarget::Auto);
+        t2.tools = local_tools.iter().map(|n| tool(n)).collect();
+        t2.on_device_tools = local_tools.iter().map(|n| (*n).to_owned()).collect();
+        let t2 = offline.route_stream(t2).await.expect("route").collect_and_persist().await.expect("t2");
+        assert_eq!(t2.decision.backend, SelectedBackend::Local, "{question}");
+        let seen = local.last().to_string();
+        assert!(seen.contains("office lights HUE_SECRET purple"), "{question}: {seen}");
+        assert!(t2.decision.pinned_local && t2.decision.locked_local, "{question}");
+        assert_eq!(t2.decision.omitted_turns, 0);
+        let stored = store.list_messages(thread, None).await.expect("messages");
+        assert_eq!(stored.len(), 4);
+        assert!(stored.iter().all(|m| m.pinned_local), "{question}");
+
+        let cloud_before = cloud.hits();
+        let t3 = request(thread, "what is the capital of France?", &[DomainTag::Public], RouteTarget::Auto);
+        let t3 = online.route_stream(t3).await.expect("route").collect_and_persist().await.expect("t3");
+        assert_eq!(t3.decision.backend, SelectedBackend::Cloud, "{question}");
+        assert_eq!(t3.decision.omitted_turns, 2);
+        assert_eq!(cloud.hits(), cloud_before + 1);
+        let sent = cloud.last().to_string();
+        assert!(sent.contains("capital of France"), "{sent}");
+        for secret in ["HUE_SECRET", "office lights", question, "You asked for"] {
+            assert!(!sent.contains(secret), "{secret} reached the cloud: {sent}");
+        }
+        assert_eq!(roles(&cloud.last()), ["system", "user"]);
+    }
+}
+
+/// Issue #49: a cloud-eligible turn whose clean room leaves nothing out is answered locally as
+/// before, unpinned: the whole thread and the clean room are the same turns.
+#[tokio::test]
+async fn local_turns_on_a_clean_thread_stay_unpinned() {
+    let dir = TempDir::new().expect("tempdir");
+    let store =
+        Arc::new(SqliteStore::open(dir.path().join("clean.db"), StoreKey::from_bytes(KEY)).expect("store"));
+    let local = Mock::spawn("local answer").await;
+    let router = local_only_router(&store, &local);
     let thread = new_thread(&store).await;
+    for text in ["What is the capital of France?", "do you have context of what we just asked?"] {
+        let req = request(thread, text, &[DomainTag::Public], RouteTarget::Auto);
+        let done = router.route_stream(req).await.expect("route").collect_and_persist().await.expect("turn");
+        assert_eq!(done.decision.backend, SelectedBackend::Local);
+        assert!(!done.decision.pinned_local && !done.decision.locked_local, "{text}");
+    }
+    assert!(local.last().to_string().contains("What is the capital of France?"));
+    let stored = store.list_messages(thread, None).await.expect("messages");
+    assert!(stored.iter().all(|m| !m.pinned_local));
+}
 
-    let hue = request(thread, "turn off the HUE_SECRET lights", &[DomainTag::SmartHome], RouteTarget::Auto);
-    let hue = router.route_stream(hue).await.expect("route").collect_and_persist().await.expect("hue");
-    assert!(hue.decision.locked_local);
+/// Issue #49: the new back-reference phrases are pairs, so a public question that only contains
+/// "context" after a `LocalOnly` turn still goes to the cloud, without the local-only turn, while
+/// the reported meta-question stays local with it. Fails if "context" alone were a cue.
+#[tokio::test]
+async fn context_questions_route_by_meaning_after_a_local_only_turn() {
+    let rig = rig("local answer").await;
+    let thread = new_thread(&rig.store).await;
+    turn(&rig, request(thread, "office lights HUE_SECRET purple", &[DomainTag::SmartHome], RouteTarget::Auto)).await;
 
-    let media = request(thread, "what's playing on spotify?", &[DomainTag::Media], RouteTarget::Auto);
-    let media = router.route_stream(media).await.expect("route").collect_and_persist().await.expect("media");
-    assert_eq!(media.decision.backend, SelectedBackend::Local);
-    assert!(!media.decision.locked_local);
-    assert_eq!(media.decision.domains, BTreeSet::from([DomainTag::Media]));
-    assert_eq!(media.decision.omitted_turns, 1);
-    let sent = local.last().to_string();
+    let os = turn(&rig, request(thread, "what is context switching in an OS?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(os.decision.backend, SelectedBackend::Cloud);
+    assert!(!os.decision.pinned_local);
+    assert_eq!(os.decision.omitted_turns, 1);
+    let sent = rig.cloud.last().to_string();
+    assert!(sent.contains("context switching"), "{sent}");
     assert!(!sent.contains("HUE_SECRET"), "{sent}");
+
+    let meta = turn(&rig, request(thread, "do you have context of what we just asked?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(meta.decision.backend, SelectedBackend::Local);
+    assert!(meta.decision.pinned_local && meta.decision.locked_local);
+    assert!(rig.local.last().to_string().contains("HUE_SECRET"));
+    assert_eq!(rig.cloud.hits(), 1);
+
+    let forced = rig
+        .router
+        .route_stream(request(thread, "do you have context of what we just asked?", &[DomainTag::Public], RouteTarget::ForceCloud))
+        .await;
+    assert!(
+        matches!(forced, Err(RouterError::PrivacyBlocked { ref reason, .. }) if reason == "back_reference_to_local_turn"),
+        "{:?}",
+        forced.err()
+    );
+    assert_eq!(rig.cloud.hits(), 1);
 }
 
 /// Builds a version-9 database: the full schema without `MIGRATION_V10`, a thread that the old

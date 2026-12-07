@@ -35,8 +35,7 @@ pub use cards::{
 };
 pub use classify::{
     back_reference, classify_prompt, follow_up_domains, is_short_follow_up, BackReference,
-    ClassificationResult,
-    MAX_FOLLOW_UP_WORDS,
+    ClassificationResult, MAX_BARE_FOLLOW_UP_WORDS, MAX_FOLLOW_UP_WORDS,
 };
 pub use config::AppConfig;
 pub use logfile::{create_log_dir, log_dir, RotatingLogFile, MAX_LOG_BYTES};

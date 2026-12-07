@@ -388,9 +388,18 @@ async fn hybrid_thread(store: &SqliteStore) -> uuid::Uuid {
     id
 }
 
-async fn routed_turn(router: &core_router::ModelRouter, thread: uuid::Uuid, text: &str) -> core_router::RoutingDecision {
+/// A turn as `chat.rs` builds it: the classifier's domains, and the tools that fit the text with
+/// the names of those that stay on this device (Issue #49).
+fn chat_request(mcp: &McpHost, thread: uuid::Uuid, text: &str) -> core_router::RouteRequest {
     let domains = crate::chat::turn_domains(text, None);
-    let req = core_router::RouteRequest::new(thread, text, domains, TrustTaint::TrustedUser);
+    let mut req = core_router::RouteRequest::new(thread, text, domains, TrustTaint::TrustedUser);
+    req.tools = crate::tools::offer(mcp, text, |_| true);
+    req.on_device_tools = crate::tools::on_device_tools(mcp, &req.tools);
+    req
+}
+
+async fn routed_turn(router: &core_router::ModelRouter, mcp: &McpHost, thread: uuid::Uuid, text: &str) -> core_router::RoutingDecision {
+    let req = chat_request(mcp, thread, text);
     router
         .route_stream(req)
         .await
@@ -419,7 +428,7 @@ async fn a_mixed_audio_and_media_turn_can_reach_no_spotify_tool() {
     let domains = crate::chat::turn_domains(text, None);
     assert!(domains.contains(&DomainTag::Audio) && domains.contains(&DomainTag::Media), "{domains:?}");
 
-    let decision = routed_turn(&router, thread, text).await;
+    let decision = routed_turn(&router, &rig.mcp, thread, text).await;
     assert_eq!(decision.backend, core_router::SelectedBackend::Local);
     assert!(decision.domains.contains(&DomainTag::Audio));
     assert!(decision.locked_local);
@@ -435,6 +444,34 @@ async fn a_mixed_audio_and_media_turn_can_reach_no_spotify_tool() {
     assert_eq!(count(&cloud_hits), 0);
 }
 
+/// Issue #49: only tools of a server on this device count as on-device; Spotify (remote), an
+/// unknown server and a malformed name count as remote, so a turn offering them keeps the clean
+/// room. Fails if a remote or unknown server is listed.
+#[tokio::test]
+async fn only_local_server_tools_are_on_device() {
+    let rig = rig().await;
+    assert!(crate::os_tools::register_personal_tools(&rig.mcp, Arc::clone(&rig.store)).await.expect("register"));
+    let def = |name: &str| core_router::ToolDefinition {
+        name: name.to_owned(),
+        description: String::new(),
+        parameters: json!({}),
+    };
+    let offered = [def("personal__create_task"), def("spotify__play"), def("nosuch__tool"), def("malformed")];
+    let on_device = crate::tools::on_device_tools(&rig.mcp, &offered);
+    assert_eq!(on_device, std::collections::BTreeSet::from(["personal__create_task".to_owned()]));
+
+    let mut req = core_router::RouteRequest::new(uuid::Uuid::new_v4(), "x", [DomainTag::Public], TrustTaint::TrustedUser);
+    req.tools = vec![def("personal__create_task")];
+    req.on_device_tools = on_device.clone();
+    assert!(!req.offers_remote_tool());
+    req.tools.push(def("spotify__play"));
+    assert!(req.offers_remote_tool());
+    // The default (nothing listed) fails closed.
+    req.on_device_tools.clear();
+    req.tools = vec![def("personal__create_task")];
+    assert!(req.offers_remote_tool());
+}
+
 /// Issue #38: a clean `media` turn right after a Hue (`smart_home`, `LocalOnly`) turn in the same
 /// Quick Chat thread may use Spotify, whether the cloud or the local model answers it: the Hue turn
 /// was left out of its prompt, so it is not part of the call's taint. Fails with the old
@@ -446,11 +483,13 @@ async fn a_clean_media_turn_after_a_hue_turn_may_use_spotify() {
         let (router, _, cloud_hits) = hybrid_router(&rig.store, with_cloud).await;
         let thread = hybrid_thread(&rig.store).await;
 
-        let hue = routed_turn(&router, thread, "turn off the kitchen lights").await;
+        let hue = routed_turn(&router, &rig.mcp, thread, "turn off the kitchen lights").await;
         assert!(hue.domains.contains(&DomainTag::SmartHome), "{:?}", hue.domains);
         assert!(hue.locked_local);
 
-        let media = routed_turn(&router, thread, "what's playing on spotify?").await;
+        // As in a chat, the turn offers the (remote) Spotify tools, so even the local model gets
+        // the clean room (Issue #49).
+        let media = routed_turn(&router, &rig.mcp, thread, "what's playing on spotify?").await;
         assert_eq!(media.domains, std::collections::BTreeSet::from([DomainTag::Media]), "{with_cloud}");
         assert!(!media.locked_local);
         assert_eq!(media.omitted_turns, 1);
@@ -485,18 +524,14 @@ async fn the_tool_follow_up_of_a_clean_turn_keeps_the_clean_room() {
         let (router, local, cloud) = hybrid_router(&rig.store, with_cloud).await;
         let thread = hybrid_thread(&rig.store).await;
 
-        let hue = routed_turn(&router, thread, "turn off the kitchen lights").await;
+        let hue = routed_turn(&router, &rig.mcp, thread, "turn off the kitchen lights").await;
         assert!(hue.pinned_local && hue.locked_local, "{with_cloud}");
 
         // Round 1: the model asks for a tool. As in `chat.rs`, a round that only asks for tools
         // stores nothing but the user message.
         let text = "what's playing on spotify?";
-        let first = core_router::RouteRequest::new(
-            thread,
-            text,
-            crate::chat::turn_domains(text, None),
-            TrustTaint::TrustedUser,
-        );
+        let first = chat_request(&rig.mcp, thread, text);
+        assert!(first.offers_remote_tool(), "{:?}", first.tools.iter().map(|t| &t.name).collect::<Vec<_>>());
         let round_one = router.route_stream(first.clone()).await.expect("route");
         let decision = round_one.decision.clone();
         drop(round_one);
@@ -532,7 +567,17 @@ async fn the_tool_follow_up_of_a_clean_turn_keeps_the_clean_room() {
         assert_eq!(reply.role, core_types::ChatRole::Assistant);
         assert!(!reply.pinned_local, "{with_cloud}");
 
-        let third = routed_turn(&router, thread, "Who painted the Mona Lisa?").await;
+        // Turn 3 offers a remote (Spotify) tool: in the cloud, or answered locally, it carries the
+        // clean room, so turn 2 and not one byte of turn 1.
+        let mut third = chat_request(&rig.mcp, thread, "Who painted the Mona Lisa?");
+        third.tools = vec![crate::tools::offer(&rig.mcp, "play some jazz on spotify", |_| true)
+            .into_iter()
+            .find(|t| t.name == "spotify__play")
+            .expect("spotify__play")];
+        third.on_device_tools = crate::tools::on_device_tools(&rig.mcp, &third.tools);
+        assert!(third.offers_remote_tool());
+        let without_tool = third.clone();
+        let third = router.route_stream(third).await.expect("route").collect_and_persist().await.expect("collect").decision;
         assert!(!third.pinned_local, "{with_cloud}");
         assert_eq!(third.omitted_turns, 1, "{with_cloud}");
         let sent = if with_cloud {
@@ -543,5 +588,19 @@ async fn the_tool_follow_up_of_a_clean_turn_keeps_the_clean_room() {
         };
         assert!(sent.contains("what's playing on spotify?"), "{with_cloud}: {sent}");
         assert!(!sent.contains("kitchen"), "{with_cloud}: {sent}");
+
+        // Issue #49: the same question with no tool and no cloud leaves nothing to the cloud, so
+        // the local model sees the whole thread, Hue turn included, and the turn is pinned.
+        if !with_cloud {
+            let mut fourth = without_tool;
+            fourth.tools.clear();
+            fourth.on_device_tools.clear();
+            let fourth = router.route_stream(fourth).await.expect("route").collect_and_persist().await.expect("collect").decision;
+            assert_eq!(fourth.backend, core_router::SelectedBackend::Local);
+            assert!(fourth.pinned_local && fourth.locked_local, "{fourth:?}");
+            assert_eq!(fourth.omitted_turns, 0);
+            let sent = last_body(&local);
+            assert!(sent.contains("what's playing on spotify?") && sent.contains("kitchen"), "{sent}");
+        }
     }
 }

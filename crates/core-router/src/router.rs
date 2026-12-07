@@ -181,6 +181,11 @@ pub struct RouteRequest {
     /// device: run locally, pinned, never in a cloud prompt (a `force_cloud` turn is refused). Read
     /// only by the local path, so the cloud prompt is built without them.
     pub attachments: Option<TaintedContext<Arc<TurnAttachments>>>,
+    /// Issue #49: the names of those `tools` whose MCP server runs on this device (a local
+    /// server, never a remote one such as `spotify` or `web`). Any offered tool not named here
+    /// counts as remote, so the empty default fails closed: a cloud-eligible turn answered
+    /// locally keeps the clean room unless every tool it offers stays on the device.
+    pub on_device_tools: BTreeSet<String>,
 }
 
 impl fmt::Debug for RouteRequest {
@@ -192,6 +197,7 @@ impl fmt::Debug for RouteRequest {
             .field("input_trust", &self.input_trust)
             .field("retrieved_memories_len", &self.retrieved_memories.len())
             .field("tools_len", &self.tools.len())
+            .field("on_device_tools_len", &self.on_device_tools.len())
             .field("response_format", &self.response_format)
             .field("target", &self.target)
             .field("priority", &self.priority)
@@ -241,7 +247,17 @@ impl RouteRequest {
             verified_cards: Vec::new(),
             status: None,
             attachments: None,
+            on_device_tools: BTreeSet::new(),
         }
+    }
+
+    /// Issue #49: whether any offered tool may reach a server off this device (fails closed:
+    /// a tool not listed in [`Self::on_device_tools`] counts as remote).
+    #[must_use]
+    pub fn offers_remote_tool(&self) -> bool {
+        self.tools
+            .iter()
+            .any(|tool| !self.on_device_tools.contains(&tool.name))
     }
 }
 
@@ -1129,6 +1145,9 @@ impl ModelRouter {
     /// device under the live policy (`project_cloud_history`); a turn that must stay local
     /// (`LocalOnly` data, a back-reference to a local-only turn, `ForceLocal`, an explicitly
     /// locked thread) carries the whole thread and, if any of it was local-only, is pinned local.
+    /// Issue #49: so does a cloud-eligible turn that the local model answers, when the clean room
+    /// left turns out and none of its tools may reach a remote server (`RouteRequest::
+    /// on_device_tools`); a cloud turn always carries the clean room only.
     ///
     /// Serializes concurrent calls on the same `thread_id` across the history load,
     /// policy decision, and `append_message` / `update_thread_taint` critical section.
@@ -1272,10 +1291,24 @@ impl ModelRouter {
             goals,
             effort,
         };
-        // A cloud-eligible turn that the local model answers keeps the clean room.
+        // A cloud-eligible turn that the local model answers (no cloud, a text-only cloud for a
+        // tool turn, every cloud profile cooling down, background cloud off).
+        //
+        // Issue #49: nothing of it leaves the device, so it gets the whole thread instead of a
+        // clean room with the user's own earlier local turns cut out ("do you remember what I just
+        // asked?" answered from an empty history). That makes its model one that saw what the
+        // clean room left out, so `full` pins the turn (and marks it `sees_local_only` if any of
+        // that was local-only): no later cloud prompt carries its reply, which may repeat them.
+        // Not when it offers a tool that may reach a remote server: such a call carries what the
+        // model saw, so that turn keeps the clean room, unpinned, and can still use the tool.
+        // Nor when the clean room left nothing out: then the two are the same turns, and the turn
+        // stays unpinned as before.
+        let whole_thread_stays_here = !req.offers_remote_tool() && clean.omitted_turns > 0;
         let local_context = |reason: &'static str| -> (TurnContext, &'static str) {
             if force_local {
                 (full.clone(), local_reason)
+            } else if whole_thread_stays_here {
+                (full.clone(), reason)
             } else {
                 (clean.clone(), reason)
             }
@@ -1443,20 +1476,23 @@ impl ModelRouter {
                         // Validate the backend BEFORE persisting, spawning, or any network call.
                         if let Err(err) = cloud.check_ready(cleared.payload()).await {
                             // Every cloud profile is cooling down: an `Auto` turn is answered
-                            // locally, from the same clean room, so it is not pinned and the next
-                            // turn can use the cloud again once a profile recovers.
+                            // locally. With the clean room, unpinned, so the next turn can use
+                            // the cloud again once a profile recovers; or, if the clean room left
+                            // turns out and no offered tool may leave, with the whole thread,
+                            // pinned (Issue #49, `local_context`).
                             if err.is_cloud_exhausted() && req.target == RouteTarget::Auto {
                                 drop(cleared);
+                                let (context, reason) = local_context("cloud_exhausted");
                                 let mut routed = self
                                     .execute_local(
                                         request_id,
                                         &req,
                                         &profile,
                                         &turn,
-                                        clean,
+                                        context,
                                         now,
                                         "routed_local",
-                                        "cloud_exhausted",
+                                        reason,
                                         thread_guard,
                                     )
                                     .await?;

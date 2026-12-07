@@ -3,7 +3,11 @@
 //! What a model asks for is only a proposal. It has to go through [`McpHost::invoke`], or into the
 //! approval queue.
 
-use core_mcp::{McpError, McpHost, McpResult, McpToolCall, McpToolOutput, RegisteredTool};
+use std::collections::BTreeSet;
+
+use core_mcp::{
+    McpError, McpHost, McpResult, McpServerLocality, McpToolCall, McpToolOutput, RegisteredTool,
+};
 use core_router::{RetrievedContext, RouteRequest, RouteTarget, ToolCallDelta, ToolDefinition};
 use core_types::{DomainTag, TaintedContext};
 use serde_json::{Map, Value};
@@ -32,6 +36,24 @@ pub fn offer(
             parameters: tool.input_schema,
         })
         .filter(|tool| tool.name.len() <= MAX_NAME_LEN && !tool.name.contains('.'))
+        .collect()
+}
+
+/// Issue #49: the names of the offered `tools` whose server runs on this device
+/// (`McpServerLocality::LocalStdio`), for `RouteRequest::on_device_tools`. A remote server, an
+/// unknown one or a malformed name is left out, so it counts as remote (fails closed). Only
+/// decides which history a locally answered turn may see: every call still goes through the
+/// privacy gate of [`McpHost::invoke`], which refuses a remote call from a model that saw
+/// local-only data whatever this says.
+pub fn on_device_tools(mcp: &McpHost, tools: &[ToolDefinition]) -> BTreeSet<String> {
+    tools
+        .iter()
+        .filter(|tool| {
+            tool.name.split_once("__").is_some_and(|(server, _)| {
+                mcp.locality(server) == Some(McpServerLocality::LocalStdio)
+            })
+        })
+        .map(|tool| tool.name.clone())
         .collect()
 }
 
