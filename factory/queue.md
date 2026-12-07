@@ -7,7 +7,12 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(Clean queue — Delight Roadmap `#53`–`#56` + live-testing polish `#57`–`#60` (`v0.7`) are all merged, verified green, and pushed to `main`!)*
+- **Issue #61 (`v0.7`, Tier A — Dispatched to Claude 1, merges alone):** **Short Standalone `Public` Breakout After Private Turns (`ADR-038`)**:
+  - Live testing (`#59`) revealed that a 4–5 word standalone `Public` prompt right after a private turn (`"Compare Postgres vs SQLite"`, `"Explain Raft consensus"`, `"What is a heat pump?"`) triggered Issue #37's bare 5-word follow-up carry (`is_short_follow_up`) and inherited the previous turn's private domain (`Health`/`Finance`), trapping it locally.
+  - Exempt standalone world/question openers (`compare`, `explain`, `define`, `what`, `why`, `how`, `who`, `when`, `where`) from bare follow-up carry when `back_reference(text) == BackReference::None` (no `it`/`that`/`them`/`there`/`this`/`those` etc.), while keeping genuine short follow-ups (`"play it"`, `"what about now?"`, `"turn them off"`, `"pause"`, `"warm white please"`) 100% intact. Exact Rust + TS parity if applicable.
+- **Issue #62 (`v0.7`, Tier B — Dispatched to Claude 2):** **Keep Ambient-Only Domains Out of `storage_domain` for New Tasks & Reminders**:
+  - Live testing (`#58`) revealed that creating a normal reminder (*"Remind me to buy coffee beans"*) on a local turn where LifeMap included `"Lights on"` stored the reminder under `SmartHome` (`LocalOnly`) instead of `Tasks`, causing subsequent task queries to become `LocalOnly`.
+  - Pass the turn's **pre-ambient** domains (not LifeMap's ambient `SmartHome`/`Calendar` domains) into `storage_domain` for built-in personal tool writes (`personal__create_task`, `personal__schedule_reminder`, `personal__remember_note`) while keeping `TaintedContext` / `pinned_local` / `sees_local_only` 100% fail-closed on the turn itself.
 
 ---
 
