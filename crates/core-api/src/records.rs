@@ -480,14 +480,18 @@ pub async fn update_memory(
         }
         entry.embedding = None;
         entry.updated_at = Utc::now();
-        let moved = body.domain.is_some_and(|domain| domain != entry.domain);
+        let old_domain = entry.domain;
+        let moved = body.domain.is_some_and(|domain| domain != old_domain);
         if let Some(domain) = body.domain {
             entry.domain = domain;
         }
         if moved {
             entry.id = Uuid::new_v4();
             state.store.upsert_memory(&entry).await?;
-            state.store.delete_memory(id).await?;
+            if !state.store.delete_memory(id).await? {
+                let _ = state.store.delete_memory(entry.id).await;
+                return Err(ApiError::not_found("memory"));
+            }
         } else {
             state.store.upsert_memory(&entry).await?;
         }
@@ -502,7 +506,7 @@ pub async fn update_memory(
             "updated",
             json!({ "memory_id": id, "new_id": moved.then_some(stored.id) }),
         );
-        event.domains = BTreeSet::from([stored.domain]);
+        event.domains = BTreeSet::from([old_domain, stored.domain]);
         state.store.append_audit_event(&event).await?;
         state.memory_embeddings().nudge();
         Ok(Json(MemoryView::from(stored)))

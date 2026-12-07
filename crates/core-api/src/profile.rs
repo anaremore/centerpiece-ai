@@ -168,7 +168,12 @@ pub async fn apply_chat_intent(
 }
 
 /// `GET /profile`: style, active goals, pending proposals and whether there is something to undo.
-pub async fn get(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+/// Paired devices only see style and goals — pending proposals and undo stay loopback-only so
+/// mobile clients never render non-functional loopback controls.
+pub async fn get(
+    State(state): State<AppState>,
+    actor: Actor,
+) -> Result<impl IntoResponse, ApiError> {
     let now = Utc::now();
     let profile = state.store.get_user_profile().await?;
     let goals = state
@@ -178,8 +183,14 @@ pub async fn get(State(state): State<AppState>) -> Result<impl IntoResponse, Api
             active_only: true,
         })
         .await?;
-    let proposals = state.store.list_profile_proposals(now, true).await?;
-    let can_undo = state.store.latest_profile_revision().await?.is_some();
+    let (proposals, can_undo) = if matches!(actor, Actor::LocalUser) {
+        (
+            state.store.list_profile_proposals(now, true).await?,
+            state.store.latest_profile_revision().await?.is_some(),
+        )
+    } else {
+        (Vec::new(), false)
+    };
     Ok(Json(json!({
         "style": profile.style,
         "goals": goals.into_iter().map(|g| GoalView {

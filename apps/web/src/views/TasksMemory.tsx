@@ -126,7 +126,7 @@ function Tasks() {
       .updateTask(task.id, patch)
       .then((saved) => {
         tasks.mutate((rows) => rows?.map((row) => (row.id === task.id ? saved : row)));
-        setEditing(undefined);
+        setEditing((cur) => (cur?.id === task.id ? undefined : cur));
       })
       .catch((cause) => setRowError(message(cause)))
       .finally(() => unlock(task.id));
@@ -145,7 +145,7 @@ function Tasks() {
       .deleteTask(task.id)
       .then(() => {
         tasks.mutate((rows) => rows?.filter((row) => row.id !== task.id));
-        if (editing?.id === task.id) setEditing(undefined);
+        setEditing((cur) => (cur?.id === task.id ? undefined : cur));
       })
       .catch((cause) => setRowError(message(cause)))
       .finally(() => unlock(task.id));
@@ -404,8 +404,15 @@ function Memories() {
       return;
     }
     void action.run(async () => {
-      await api.updateMemory(memory.id, patch);
-      setEditing(undefined);
+      const saved = await api.updateMemory(memory.id, patch);
+      memories.mutate((rows) => {
+        if (!rows) return rows;
+        if (filter && saved.domain !== filter) {
+          return rows.filter((row) => row.id !== memory.id);
+        }
+        return rows.map((row) => (row.id === memory.id ? saved : row));
+      });
+      setEditing((cur) => (cur?.id === memory.id ? undefined : cur));
       await memories.reload();
     });
   }
@@ -481,6 +488,7 @@ function Memories() {
         <textarea
           aria-label="Content of the new memory"
           placeholder="What should be remembered?"
+          maxLength={16000}
           rows={3}
           className="resize-y rounded-lg border border-line bg-panel px-3 py-2 placeholder:text-muted"
           value={content}

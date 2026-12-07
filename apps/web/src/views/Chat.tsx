@@ -2418,6 +2418,7 @@ function MessageActionButton({
  */
 function TurnActivityPill({ activity }: { activity: TurnActivity }) {
   const [open, setOpen] = useState(false);
+  const [forgotten, setForgotten] = useState<ReadonlySet<string>>(() => new Set());
   const id = useId();
   const summary = activitySummary(activity);
   if (!summary) return null;
@@ -2456,7 +2457,13 @@ function TurnActivityPill({ activity }: { activity: TurnActivity }) {
               </Fragment>
             ))}
           </dl>
-          {activity.recalled && <RecalledList items={activity.recalled} />}
+          {activity.recalled && (
+            <RecalledList
+              items={activity.recalled}
+              forgotten={forgotten}
+              onForgotten={(memId) => setForgotten((ids) => new Set(ids).add(memId))}
+            />
+          )}
           {activity.reasoning && (
             <div className="mt-2 border-t border-line pt-2">
               <p className="flex items-center gap-1.5 text-muted">
@@ -2478,20 +2485,31 @@ function TurnActivityPill({ activity }: { activity: TurnActivity }) {
  * Issue #65: the records a turn recalled, each with its topic, and a 1-click `[Forget]` on a
  * memory, which deletes it for good and marks it forgotten here. Rendered as text.
  */
-function RecalledList({ items }: { items: readonly RecalledItem[] }) {
-  const [forgotten, setForgotten] = useState<ReadonlySet<string>>(() => new Set());
+function RecalledList({
+  items,
+  forgotten,
+  onForgotten,
+}: {
+  items: readonly RecalledItem[];
+  forgotten: ReadonlySet<string>;
+  onForgotten: (id: string) => void;
+}) {
   const [pending, setPending] = useState<string>();
+  const pendingRef = useRef<string | undefined>(undefined);
   const [error, setError] = useState<string>();
 
   async function forget(id: string) {
+    if (pendingRef.current !== undefined || forgotten.has(id)) return;
+    pendingRef.current = id;
     setPending(id);
     setError(undefined);
     try {
       await api.deleteMemory(id);
-      setForgotten((ids) => new Set(ids).add(id));
+      onForgotten(id);
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
+      pendingRef.current = undefined;
       setPending(undefined);
     }
   }
