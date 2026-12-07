@@ -508,6 +508,12 @@ impl ConflictResolution {
 pub enum ConflictKind {
     /// Same normalized subject (title) in the same domain, different content.
     SameSubject,
+    /// Issue #80 (ADR-050): the idle-time local judge read the pair (same domain) as stating the
+    /// same fact in other words.
+    JudgedSame,
+    /// Issue #80 (ADR-050): the idle-time local judge read the pair (same domain) as
+    /// contradicting each other.
+    JudgedContradicts,
 }
 
 impl ConflictKind {
@@ -515,6 +521,8 @@ impl ConflictKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SameSubject => "same_subject",
+            Self::JudgedSame => "judged_same",
+            Self::JudgedContradicts => "judged_contradicts",
         }
     }
 }
@@ -553,6 +561,8 @@ impl FromStr for ConflictKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "same_subject" => Ok(Self::SameSubject),
+            "judged_same" => Ok(Self::JudgedSame),
+            "judged_contradicts" => Ok(Self::JudgedContradicts),
             other => Err(ParseLifecycleError(other.to_owned())),
         }
     }
@@ -683,7 +693,10 @@ mod tests {
         }
         assert_eq!(ConflictResolution::KeepBoth.status(), ConflictStatus::Dismissed);
         assert_eq!(ConflictResolution::KeepNew.status(), ConflictStatus::Resolved);
-        assert_eq!("same_subject".parse::<ConflictKind>(), Ok(ConflictKind::SameSubject));
+        for k in [ConflictKind::SameSubject, ConflictKind::JudgedSame, ConflictKind::JudgedContradicts] {
+            assert_eq!(k.as_str().parse::<ConflictKind>(), Ok(k));
+        }
+        assert!("contradicts".parse::<ConflictKind>().is_err());
         assert!("bogus".parse::<ConflictStatus>().is_err());
     }
 }

@@ -14,6 +14,7 @@ pub mod calendar;
 pub mod calm_rules;
 pub mod cloud_alert;
 pub mod consolidator;
+pub mod contradiction_judge;
 pub mod engine;
 pub mod error;
 pub mod notify_policy;
@@ -32,6 +33,11 @@ pub use cloud_alert::{CloudExhaustionAlert, CLOUD_EXHAUSTED_BODY, CLOUD_EXHAUSTE
 pub use consolidator::{
     deterministic_memory_id, deterministic_task_id, extract_action_phrases,
     is_card_served_capture, ConsolidationReport, Consolidator, ConsolidatorConfig,
+};
+pub use contradiction_judge::{
+    judge_reply_schema, parse_judge_reply, ContradictionJudge, ContradictionJudgeConfig,
+    ContradictionJudgeReport, JudgeLabel, JudgeSkip, CONTRADICTION_JUDGE_FLAGGED_EVENT,
+    JUDGE_CYCLE_SECS, MAX_PAIRS_PER_CYCLE, MAX_SCAN_MEMORIES,
 };
 pub use engine::{HeartbeatEngine, HeartbeatTickReport};
 pub use error::{HeartbeatError, HeartbeatResult};
