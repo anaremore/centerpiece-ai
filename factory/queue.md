@@ -7,7 +7,11 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(Clean queue — all 4 Delight Roadmap issues `#53`–`#56` (`v0.7`) are merged, verified green, and pushed to `main`!)*
+- **Issue #57 (`v0.7`, Tier B w/ Tier A rigor on `ambient.rs` trust — Dispatched to Claude 1):** **Live-Testing Polish — Trusted LifeMap Calendar Summary, Skip Untrusted Digests on Tool Turns, Backticked Approval Tool Names & No Duplicate Card on Bare Follow-Ups**:
+  1. Keep `<situational_awareness>` LifeMap calendar line to structured count + next start time only (zero raw untrusted invite titles -> `TrustTaint::TrustedUser`), and omit `UntrustedExternal` `<recent_continuity>` digests on turns offering tools so `LowRiskLocal` tools (e.g. `hue__set_room_light`) run immediately without approval friction while preserving full prompt-injection protection.
+  2. Backtick tool & server names in `"Waiting for your approval: \`<tool>\` on \`<server>\`."` so markdown never italicizes underscores (`set_room_light`).
+  3. Don't re-hydrate read-only cards solely from carried `follow_up_domains` on bare short follow-ups (like `"umlah?"`); only hydrate cards from the current message's own domains (plus post-write tool refreshes).
+  4. Soften `"verified card"` wording in `CARDS_GROUNDING_DIRECTIVE` / `CARDS_ACTION_FIRST_DIRECTIVE` so 7B models don't echo `"your verified card"`.
 
 ---
 
