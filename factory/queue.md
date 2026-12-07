@@ -7,14 +7,17 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(All 5 issues of **`v0.8` Wave A** — `#72`, `#73`, `#74`, `#75`, `#76` — are shipped, reviewed, and merged to `main`! Ready for fresh Desktop `dist\desktop` + Pixel 8 APK builds or kicking off Wave B.)*
+- **#77 (Tier A — Claude 1 Opus 5.5 High):** Pure-Rust Local PDF Extraction (`pdf_oxide`, replacing `415` on ephemeral chat attachments + drop-folder PDF chunking into encrypted semantic recall; `#![forbid(unsafe_code)]` sandbox, `force_local()`, `UntrustedExternal`, adversarial zip-bomb/malformed-xref/encrypted-PDF tests; merges alone with 2 cross-provider reviews).
+- **#78 (Tier A — Claude 2 Opus 5.5 High):** Memory Lifecycle (`MIGRATION_V14` `superseded_by`/`archived`/`fact_key` + `memory_conflicts`, active-only SQL recall, `SupersessionWitness` compile-fail trust rule, restore on delete/forget, Phase-0 deterministic memory & task dedup, restore/archive API; merges alone with 2 cross-provider reviews).
 
 ---
 
-## Up Next (Ordered Execution Plan — `v0.8` Wave A → B → C)
+## Up Next (Ordered Execution Plan — `v0.8` Wave B → C)
 
-1. **Wave B (after Wave A):** Pure-Rust Local PDF Extraction (`pdf_oxide`, Tier A), Memory Lifecycle `MIGRATION_V14` + `SupersessionWitness` (Tier A), Outdated/Conflicts UI + Sleep-Time Contradiction Judge, Calm Proactive Rules Pack 1 & 2.
-5. **Wave C:** Flagship Visual Craft (`#4c-1`/`#4c-2`, warm obsidian/paper), Declarative Custom Views (`SurfaceSpec` `v0.5`, pinned in `Pulse` + 4-tab mobile nav), Native LAN-Direct + `relayd` Fallback, Bundled Desktop Installer + SQLCipher Release + Signed Auto-Updates.
+1. **#79 (Tier B, depends on #78):** Tasks & Memory `"Outdated / Archived"` filters, Restore, `"Possible conflicts"` review card (quiet badge, no push).
+2. **#80 (Tier A, depends on #78, #79):** Sleep-Time Contradiction Judge (idle-only local LLM, closed-schema labels, 20 items / 5 min budget).
+3. **#81 (Tier B, depends on #72, #78):** Calm Proactive Rules Pack 1 & 2 (busy day after short night, recurring charge changed, meeting prep, weekly stale-task review).
+4. **Wave C:** Flagship Visual Craft (`#4c-1`/`#4c-2`, warm obsidian/paper), Declarative Custom Views (`SurfaceSpec` `v0.5`, pinned in `Pulse` + 4-tab mobile nav), Native LAN-Direct + `relayd` Fallback, Bundled Desktop Installer + SQLCipher Release + Signed Auto-Updates.
 
 ---
 
