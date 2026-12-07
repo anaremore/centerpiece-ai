@@ -126,6 +126,7 @@ import {
   withoutThread,
 } from "./chatListModel";
 import { composerRoute } from "./turnRouting";
+import { createUndoSlot } from "./archiveUndo";
 import { type ConnectableDomain, connectedDomains, pickStarters, type StarterKind } from "./starters";
 import {
   isConnectionLoss,
@@ -349,6 +350,10 @@ export function Chat({
   const [deleting, setDeleting] = useState<Thread>();
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [railError, setRailError] = useState<string>();
+  /** Issue #70: the chat just archived, while `[Undo]` is offered. */
+  const [archivedUndo, setArchivedUndo] = useState<Thread>();
+  const [undoSlot] = useState(() => createUndoSlot<Thread>(setArchivedUndo));
+  useEffect(() => () => undoSlot.clear(), [undoSlot]);
   /** The chat whose `⋯` actions sheet (Rename, Archive, Delete) is open, on phones. */
   const [actionsFor, setActionsFor] = useState<Thread>();
   // Always the latest, for handlers that finish after an await.
@@ -591,7 +596,7 @@ export function Chat({
     onRoute(hit.thread_id);
   }
 
-  /** One click, no question: archiving is undone with Unarchive. */
+  /** One click, no question: archiving is undone with the toast's `[Undo]`, or Unarchive. */
   async function archiveThread(item: Thread) {
     setRailError(undefined);
     dropActive(item.id);
@@ -599,13 +604,32 @@ export function Chat({
     leftChat(item.id);
     try {
       await api.updateThread(item.id, { archived: true });
+      undoSlot.offer(item);
     } catch (cause) {
       setRailError(errorMessage(cause));
     }
     reloadRail();
   }
 
+  /** `[Undo]` on the toast (Issue #70): the chat is back in the list at once. */
+  function undoArchive() {
+    const item = undoSlot.take();
+    if (!item) return;
+    threads.mutate((page) =>
+      page
+        ? { ...page, threads: [item, ...withoutThread(page.threads, item.id)] }
+        : { threads: [item], next_cursor: null, has_more: false },
+    );
+    void unarchiveThread(item);
+  }
+
+  /** A toast about `id` is stale once that chat is unarchived or deleted another way. */
+  function dropUndoFor(id: string) {
+    if (undoSlot.current()?.id === id) undoSlot.clear();
+  }
+
   async function unarchiveThread(item: Thread) {
+    dropUndoFor(item.id);
     setRailError(undefined);
     archived.mutate((list) => list?.filter((other) => other.id !== item.id) ?? []);
     try {
@@ -639,6 +663,7 @@ export function Chat({
   }
 
   async function deleteThread(item: Thread) {
+    dropUndoFor(item.id);
     setDeleteBusy(true);
     setRailError(undefined);
     try {
@@ -985,7 +1010,8 @@ export function Chat({
             stream.appendAnswer(event.data.text);
             break;
           case "status":
-            // Shown until the first chunk, which clears it (a cold local model loading).
+            // Shown until the next chunk, which clears it: a cold local model loading, or a tool
+            // running between the model's rounds (Issue #70).
             stream.setStatus(event.data);
             break;
           case "reasoning":
@@ -1006,7 +1032,8 @@ export function Chat({
             failureCode = event.data.code;
             break;
           case "done": {
-            // The whole answer on screen now, not a frame later.
+            // The whole answer on screen now, not a frame later, and no tool still "running".
+            stream.setStatus(null);
             stream.flush();
             // Failover may have moved the turn to another model after `start`.
             const model = event.data.model;
@@ -1619,6 +1646,20 @@ export function Chat({
           <EffortSelect support={effortSupport} value={effort} onChange={setEffort} />
         </Composer>
       </section>
+      {/* Issue #70: always mounted, so a screen reader hears the toast when it appears. */}
+      <div
+        aria-live="polite"
+        className="pointer-events-none fixed inset-x-0 bottom-20 z-40 flex justify-center px-4 md:bottom-6"
+      >
+        {archivedUndo && (
+          <div className="pointer-events-auto flex max-w-full items-center gap-2 rounded-xl border border-line bg-panel py-1 pr-1 pl-3 text-sm shadow-lg">
+            <span>Chat archived.</span>
+            <Button look="ghost" className="min-h-8 px-2 font-medium" onClick={undoArchive}>
+              Undo
+            </Button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -2304,6 +2345,12 @@ export function StreamingReply({
       ) : (
         waiting &&
         !cards?.length && <span className="text-muted motion-safe:animate-pulse">Thinking…</span>
+      )}
+      {/* Issue #70: a tool runs after the model's first words. */}
+      {!waiting && status && (
+        <span className="block text-xs text-muted motion-safe:animate-pulse" role="status">
+          {statusLabel(status)}
+        </span>
       )}
     </Bubble>
   );

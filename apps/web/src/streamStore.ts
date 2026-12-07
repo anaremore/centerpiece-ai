@@ -6,18 +6,21 @@
  * so the rest of the chat view never re-renders while an answer streams.
  */
 
-/** What a turn is doing before its first chunk (`event: status`, Issue #28). Metadata only. */
-export interface TurnStatus {
-  phase: "loading_model";
-  model?: string;
-}
+/**
+ * What a turn is doing (`event: status`). Metadata only: a cold local model loading before the
+ * first chunk (Issue #28), or one of the model's tool calls running (Issue #70). The daemon builds
+ * `label` from the tool's names alone, never from its arguments.
+ */
+export type TurnStatus =
+  | { phase: "loading_model"; model?: string }
+  | { phase: "running_tool"; label?: string };
 
 /** What subscribers see. The same object until the next commit, as `useSyncExternalStore` needs. */
 export interface StreamSnapshot {
   answer: string;
   /** Only the tail is kept: it is shown as progress, never stored. */
   reasoning: string;
-  /** Until the first answer or reasoning chunk, e.g. a cold local model loading. */
+  /** Until the next answer or reasoning chunk, e.g. a cold local model loading or a tool running. */
   status: TurnStatus | null;
   /** Bumped on every commit. */
   version: number;
@@ -34,7 +37,7 @@ export interface StreamStore {
   reset(): void;
   appendAnswer(chunk: string): void;
   appendReasoning(chunk: string): void;
-  /** Shows what the turn is doing now, at once. The first answer or reasoning chunk clears it. */
+  /** Shows what the turn is doing now, at once. The next answer or reasoning chunk clears it. */
   setStatus(status: TurnStatus | null): void;
   /** Commits whatever is pending now and drops the pending frame. */
   flush(): void;
@@ -56,8 +59,14 @@ const browserFrames: FrameScheduler = {
 
 const EMPTY: StreamSnapshot = Object.freeze({ answer: "", reasoning: "", status: null, version: 0 });
 
-/** The words shown for a status, e.g. `Loading qwen3.5:9b…`. */
+/** Longest status label shown; a longer one is cut. */
+const MAX_STATUS_LABEL_CHARS = 80;
+
+/** The words shown for a status, e.g. `Loading qwen3.5:9b…` or `Adjusting lights…`. */
 export function statusLabel(status: TurnStatus): string {
+  if (status.phase === "running_tool") {
+    return status.label?.trim().slice(0, MAX_STATUS_LABEL_CHARS) || "Running a tool…";
+  }
   return `Loading ${status.model?.trim() || "local model"}…`;
 }
 
@@ -120,8 +129,9 @@ export function createStreamStore(frames: FrameScheduler = browserFrames): Strea
       schedule();
     },
     setStatus(next) {
-      // Too late once the model has started to answer.
-      if (next && (answer || reasoning)) return;
+      // A cold model loads only before the answer starts; a tool (Issue #70) runs between the
+      // model's rounds, after its first words.
+      if (next?.phase === "loading_model" && (answer || reasoning)) return;
       status = next;
       commit();
     },

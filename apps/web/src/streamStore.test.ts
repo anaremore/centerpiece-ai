@@ -174,4 +174,44 @@ describe("streamStore", () => {
       assert.equal(store.getSnapshot().status, null);
     });
   });
+
+  describe("running_tool status (Issue #70)", () => {
+    const running = { phase: "running_tool", label: "Adjusting lights…" } as const;
+
+    it("is labelled with the daemon's words, a fallback, or a cut label", () => {
+      assert.equal(statusLabel(running), "Adjusting lights…");
+      assert.equal(statusLabel({ phase: "running_tool" }), "Running a tool…");
+      assert.equal(statusLabel({ phase: "running_tool", label: "   " }), "Running a tool…");
+      assert.equal(statusLabel({ phase: "running_tool", label: "x".repeat(500) }).length, 80);
+    });
+
+    // Fails without the fix: every status was dropped once the first round had said anything.
+    it("shows after the model's first words, and the next chunk clears it", () => {
+      const { clock, store, notified } = setup();
+      store.appendAnswer("Sure, ");
+      clock.tick();
+      const before = notified();
+      store.setStatus(running);
+      assert.equal(notified(), before + 1);
+      assert.deepEqual(store.getSnapshot().status, running);
+      assert.equal(store.getSnapshot().answer, "Sure, ");
+      store.appendAnswer("done.");
+      clock.tick();
+      assert.equal(store.getSnapshot().status, null);
+      assert.equal(store.getSnapshot().answer, "Sure, done.");
+    });
+
+    it("is cleared by the next reasoning chunk and by setStatus(null)", () => {
+      const { clock, store } = setup();
+      store.appendReasoning("Hmm");
+      store.setStatus(running);
+      assert.deepEqual(store.getSnapshot().status, running);
+      store.appendReasoning(" ok");
+      clock.tick();
+      assert.equal(store.getSnapshot().status, null);
+      store.setStatus(running);
+      store.setStatus(null);
+      assert.equal(store.getSnapshot().status, null);
+    });
+  });
 });
