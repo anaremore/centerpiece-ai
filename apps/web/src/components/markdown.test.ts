@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { healStreamingTail, parseBlocks, safeHref, safeLocalMediaSrc } from "./markdownModel.ts";
+import {
+  healStreamingTail,
+  inlinePlainText,
+  parseBlocks,
+  safeHref,
+  safeLocalMediaSrc,
+} from "./markdownModel.ts";
 
 describe("healStreamingTail", () => {
   it("closes an unclosed ** on the last line", () => {
@@ -114,5 +120,16 @@ describe("markdown XSS invariants", () => {
   it("healing never turns text into a link or media", () => {
     const healed = healStreamingTail("[x](javascript:alert(1)) **y");
     assert.equal(healed, "[x](javascript:alert(1)) **y**");
+  });
+});
+
+describe("inlinePlainText (Issue #71, Copy TSV)", () => {
+  it("drops inline markers and keeps the shown text", () => {
+    assert.equal(inlinePlainText("**bold** and *em* and `code`"), "bold and em and code");
+    assert.equal(inlinePlainText("~~old~~ __strong__ _it_"), "old strong it");
+    assert.equal(inlinePlainText("[**Docs**](https://example.com)"), "Docs");
+    assert.equal(inlinePlainText("![alt text](/api/v1/x.png)"), "alt text");
+    assert.equal(inlinePlainText("`**not bold**`"), "**not bold**");
+    assert.equal(inlinePlainText("plain | text"), "plain | text");
   });
 });

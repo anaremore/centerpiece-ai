@@ -26,6 +26,26 @@ export function safeLocalMediaSrc(raw: string): string | null {
   return null;
 }
 
+const PLAIN_INLINE_RE =
+  /`([^`\n]+)`|!\[([^\]]*)\]\([^)\s]+\)|\[([^\]]+)\]\([^)\s]+\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\*([^*\n]+)\*|_([^_\n]+)_/g;
+
+/**
+ * Inline Markdown as the text the renderer shows (Issue #71, for a table's Copy TSV): code spans,
+ * emphasis and strike-through lose their markers, a link becomes its label and an image its alt.
+ */
+export function inlinePlainText(text: string): string {
+  return text.replace(
+    PLAIN_INLINE_RE,
+    (_token, code?: string, alt?: string, label?: string, ...spans: unknown[]) => {
+      if (code !== undefined) return code;
+      if (alt !== undefined) return alt;
+      if (label !== undefined) return inlinePlainText(label);
+      const inner = spans.slice(0, 5).find((span): span is string => typeof span === "string");
+      return inner === undefined ? "" : inlinePlainText(inner);
+    },
+  );
+}
+
 type BlockBody =
   | { kind: "code"; lang: string; text: string }
   | { kind: "heading"; level: number; text: string }

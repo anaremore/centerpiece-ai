@@ -1,8 +1,11 @@
 import { Check, Copy } from "lucide-react";
 import { memo, type ReactNode, useState } from "react";
+import { tableToTsv } from "../lib/tsv";
+import { CopyTsvButton } from "./CopyTsvButton";
 import {
   type Block,
   healStreamingTail,
+  inlinePlainText,
   parseBlocks,
   safeHref,
   safeLocalMediaSrc,
@@ -188,29 +191,40 @@ const BlockView = memo(
       }
       case "table":
         return (
-          <div className="my-1 overflow-x-auto rounded-lg border border-line">
-            <table className="w-full border-collapse text-left text-sm">
-              <thead className="border-b border-line bg-panel text-xs text-muted">
-                <tr>
-                  {block.headers.map((header, cellIdx) => (
-                    <th key={cellIdx} className="px-3 py-2 font-medium">
-                      {renderInline(header)}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {block.rows.map((row, rowIdx) => (
-                  <tr key={rowIdx}>
-                    {row.map((cell, cellIdx) => (
-                      <td key={cellIdx} className="px-3 py-2">
-                        {renderInline(cell)}
-                      </td>
+          <div className="my-1 flex flex-col items-end gap-1">
+            <div className="w-full overflow-x-auto rounded-lg border border-line">
+              <table className="w-full border-collapse text-left text-sm">
+                <thead className="border-b border-line bg-panel text-xs text-muted">
+                  <tr>
+                    {block.headers.map((header, cellIdx) => (
+                      <th key={cellIdx} className="px-3 py-2 font-medium">
+                        {renderInline(header)}
+                      </th>
                     ))}
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {block.rows.map((row, rowIdx) => (
+                    <tr key={rowIdx}>
+                      {row.map((cell, cellIdx) => (
+                        <td key={cellIdx} className="px-3 py-2">
+                          {renderInline(cell)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <CopyTsvButton
+              label="table"
+              tsv={() =>
+                tableToTsv(
+                  block.headers.map(inlinePlainText),
+                  block.rows.map((row) => row.map(inlinePlainText)),
+                )
+              }
+            />
           </div>
         );
       case "paragraph":
