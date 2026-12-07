@@ -678,6 +678,8 @@ fn user_routes() -> Router<AppState> {
             "/threads/:id",
             patch(chat::update_thread).delete(chat::delete_thread),
         )
+        // Issue #67: the Stop button. Hanging up no longer stops a turn, so stopping is explicit.
+        .route("/threads/:id/cancel", post(chat::cancel_thread))
         .route("/threads/:id/messages", get(records::list_messages))
         // Issue #45: a turn may carry attached files, so its body may be larger than the rest.
         .route(

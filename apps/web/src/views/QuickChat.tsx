@@ -35,7 +35,6 @@ import {
   pastedFiles,
   type PendingAttachment,
   sortFiles,
-  splitAttachmentBadges,
 } from "../attachments";
 import { useBrand } from "../brand";
 import { appendTranscript, micRecorderErrorText, speakErrorText } from "../micRecorder";
@@ -60,6 +59,7 @@ import { useRemote } from "../relay/remote";
 import { createStreamStore } from "../streamStore";
 import { composerRoute } from "./turnRouting";
 import { shouldRotateIdleThread } from "./quickChatIdle";
+import { isConnectionLoss, reconcile } from "./reconnect";
 import {
   HISTORY_DOCKED_MIN_PX,
   openFromHistory,
@@ -461,16 +461,17 @@ export function QuickChat() {
     });
   }
 
-  async function refresh(id: string, signal: AbortSignal): Promise<Message[]> {
+  /** The stored history, now on screen; `null` if it could not be loaded. */
+  async function refresh(id: string, signal: AbortSignal): Promise<Message[] | null> {
     try {
       const loaded = await api.messages(id);
-      if (signal.aborted) return [];
+      if (signal.aborted) return null;
       setThread(loaded.thread);
       setMessages(loaded.messages);
       return loaded.messages;
     } catch (cause) {
       if (!signal.aborted) setError(errorMessage(cause));
-      return [];
+      return null;
     }
   }
 
@@ -545,6 +546,7 @@ export function QuickChat() {
   async function run(request: ChatRequest, files?: readonly PendingAttachment[]) {
     const signal = shown.current.signal;
     let failure: string | undefined;
+    let lost = false;
     // Sentence-pipelined speech (Issue #56): each finished sentence is synthesized while the
     // next streams. A new turn always stops what the last one was still saying.
     const sentences = speakTurn.current ? new SentenceStream() : undefined;
@@ -635,6 +637,7 @@ export function QuickChat() {
       }
     } catch (cause) {
       if (signal.aborted) return;
+      lost = isConnectionLoss(cause);
       failure = cause instanceof ApiError ? cause.message : "The connection to the daemon was lost.";
     } finally {
       // The encoded files are not needed once sent; the daemon keeps only a badge per file.
@@ -650,17 +653,19 @@ export function QuickChat() {
     void profile.refresh();
     if (failure) {
       setError(failure);
-      // Some refusals come before anything is stored. Then the message goes back for another try.
-      const last = stored.findLast((message) => message.role === "user");
+      // Some refusals come before anything is stored. Then the message goes back for another try,
+      // but only once the stored history confirms it (Issue #67): after a lost stream, a failed
+      // reload proves nothing, and the hub finishes and stores the answer.
       const sentText = request.message || (files ? ATTACHMENT_ONLY_PROMPT : "");
-      if (last === undefined || splitAttachmentBadges(last.content).text !== sentText) {
-        takeBack(request, files);
-      }
+      if (reconcile(stored, sentText, lost, true) === "take_back") takeBack(request, files);
     }
   }
 
   async function stop(id: string) {
+    // Issue #67: closing the stream no longer stops the hub's answer; this does.
+    const cancelled = api.cancelThread(id).catch(() => undefined);
     const signal = leave({ keepFiles: true });
+    await cancelled;
     await new Promise((resolve) => setTimeout(resolve, 300));
     await refresh(id, signal);
   }
