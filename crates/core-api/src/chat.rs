@@ -1008,6 +1008,14 @@ const METRIC_SYNONYMS: &[(&str, &str)] = &[
     ("walked", "steps"),
     ("glucose", "glucose"),
     ("sugar", "glucose"),
+    // Issue #75: `calories_eaten`, `protein_eaten`, ... (day totals from the phone).
+    ("ate", "eaten"),
+    ("eat", "eaten"),
+    ("calorie", "calories"),
+    ("kcal", "calories"),
+    ("macros", "eaten"),
+    ("carb", "carbs"),
+    ("snack", "snacks"),
 ];
 
 /// Whether a salient token names `metric_type` (`heart_rate`, `sleep_minutes`, `weight_kg`).

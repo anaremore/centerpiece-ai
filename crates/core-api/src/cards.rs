@@ -70,8 +70,6 @@ const EMAIL_SCAN_LIMIT: usize = 200;
 const CALENDAR_SCAN_LIMIT: usize = 500;
 /// Health captures read to find the latest workout.
 const WORKOUT_SCAN_LIMIT: usize = 100;
-/// Health readings read for the latest value per metric.
-const HEALTH_READINGS_SCAN: usize = 200;
 /// Tasks and balance memories read for one card.
 const TASK_SCAN_LIMIT: usize = 500;
 const BALANCE_SCAN_LIMIT: usize = 200;
@@ -263,7 +261,7 @@ pub async fn build_card(
         DomainTag::Email => email_card(store, &tokens).await?,
         DomainTag::Calendar => calendar_card(store, &tokens, message, now).await?,
         DomainTag::Tasks => tasks_card(store, &tokens, now).await?,
-        DomainTag::Health => health_card(store).await?,
+        DomainTag::Health => health_card(store, message).await?,
         other => {
             return Err(ApiError::internal(format!(
                 "no card kind for domain {}",
@@ -1165,30 +1163,158 @@ pub fn format_reading(value: f64, unit: &str) -> String {
     }
 }
 
-async fn health_card(store: &SqliteStore) -> Result<(ResponseCard, TrustTaint), ApiError> {
-    let filter = HealthMetricFilter {
-        domain: Some(DomainTag::Health),
-        limit: Some(HEALTH_READINGS_SCAN),
-        ..HealthMetricFilter::default()
+/// Issue #75: day totals a food diary app (e.g. MyFitnessPal) shares through Health Connect, summed
+/// on the phone (`packages/mobile-bridge/src/nutritionBridge.ts`): the newest reading of each is
+/// the latest total of its day.
+const NUTRITION_TOTALS: [&str; 4] = [
+    "calories_eaten",
+    "protein_eaten",
+    "carbs_eaten",
+    "fat_eaten",
+];
+/// The calories of each meal, by day, from the same sync.
+const MEAL_METRICS: [&str; 4] = ["breakfast", "lunch", "dinner", "snacks"];
+/// Words that make a health question a nutrition one: the card then leads with the day totals.
+const NUTRITION_WORDS: &[&str] = &[
+    "ate",
+    "calorie",
+    "calories",
+    "carb",
+    "carbs",
+    "carbohydrate",
+    "carbohydrates",
+    "diet",
+    "eat",
+    "eaten",
+    "eating",
+    "fat",
+    "fats",
+    "food",
+    "intake",
+    "kcal",
+    "macro",
+    "macros",
+    "meal",
+    "meals",
+    "nutrition",
+    "protein",
+    "breakfast",
+    "lunch",
+    "dinner",
+    "snack",
+    "snacks",
+];
+/// More readings than [`MAX_HEALTH_METRICS`] are never shown, but this many types are considered.
+const MAX_HEALTH_TYPES_SCANNED: usize = 64;
+
+/// Whether `metric_type` is a detail shown only when asked for: the macros and the meals.
+fn is_nutrition_detail(metric_type: &str) -> bool {
+    NUTRITION_TOTALS[1..].contains(&metric_type) || MEAL_METRICS.contains(&metric_type)
+}
+
+/// Lowercase words of `message`, a plural `s` also tried bare.
+fn health_words(message: &str) -> Vec<String> {
+    message
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The metric types `message` asks about, most specific first: a named meal, then the nutrition
+/// totals for a nutrition question, then any stored type one of its words names (`weight`).
+fn focused_metric_types(message: &str, stored: &[String]) -> Vec<String> {
+    let words = health_words(message);
+    let has = |w: &str| words.iter().any(|x| x == w);
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |t: &str| {
+        if stored.iter().any(|s| s == t) && !out.iter().any(|o| o == t) {
+            out.push(t.to_owned());
+        }
     };
+    for meal in MEAL_METRICS {
+        if has(meal) || (meal == "snacks" && has("snack")) {
+            push(meal);
+        }
+    }
+    if NUTRITION_WORDS.iter().any(|w| has(w)) {
+        for total in NUTRITION_TOTALS {
+            push(total);
+        }
+    }
+    if has("weigh") || has("weighed") || has("weight") {
+        push("weight");
+    }
+    for metric in stored {
+        let named = metric
+            .split('_')
+            .filter(|part| part.len() >= 4)
+            .any(|part| {
+                words
+                    .iter()
+                    .any(|w| w == part || w.strip_suffix('s') == Some(part))
+            });
+        if named {
+            push(metric);
+        }
+    }
+    out
+}
+
+async fn health_card(
+    store: &SqliteStore,
+    message: &str,
+) -> Result<(ResponseCard, TrustTaint), ApiError> {
+    let mut stored = store.list_health_metric_types().await?;
+    stored.truncate(MAX_HEALTH_TYPES_SCANNED);
+    let focused = focused_metric_types(message, &stored);
+    // The newest reading of every stored type: one indexed query each, so a flood of one type
+    // (phone step samples) can never hide the others.
+    let mut latest = Vec::new();
+    for metric_type in &stored {
+        let filter = HealthMetricFilter {
+            metric_type: Some(metric_type.clone()),
+            domain: Some(DomainTag::Health),
+            limit: Some(1),
+            ..HealthMetricFilter::default()
+        };
+        if let Some(reading) = store
+            .query_health_metrics(&filter)
+            .await?
+            .into_iter()
+            .next()
+        {
+            if reading.domain == DomainTag::Health {
+                latest.push(reading);
+            }
+        }
+    }
+    // What was asked about first, in that order; then the rest, newest first, without the
+    // nutrition details nobody asked for (they would crowd out sleep and steps).
+    let rank = |metric_type: &str| focused.iter().position(|f| f == metric_type);
+    latest.retain(|r| rank(&r.metric_type).is_some() || !is_nutrition_detail(&r.metric_type));
+    latest.sort_by(|a, b| match (rank(&a.metric_type), rank(&b.metric_type)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.recorded_at.cmp(&a.recorded_at),
+    });
     let mut trust = TrustTaint::TrustedUser;
-    let mut kinds = HashSet::new();
     let mut metrics = Vec::new();
     let mut newest: Option<DateTime<Utc>> = None;
-    // Newest first: the first reading of each type is its latest.
-    for reading in store.query_health_metrics(&filter).await? {
-        if metrics.len() >= MAX_HEALTH_METRICS || reading.domain != DomainTag::Health {
-            continue;
-        }
-        if !kinds.insert(reading.metric_type.clone()) {
-            continue;
-        }
+    for reading in latest.into_iter().take(MAX_HEALTH_METRICS) {
         trust = trust.combine(reading.trust);
         newest = newest.max(Some(reading.recorded_at));
         metrics.push(HealthMetricItem {
             label: reading.metric_type.replace('_', " "),
             value: format_reading(reading.value, &reading.unit),
-            recorded_date: reading.recorded_at.format("%Y-%m-%d").to_string(),
+            // The user's own day: a day total stamped 20:00 in New York is not "tomorrow".
+            recorded_date: reading
+                .recorded_at
+                .with_timezone(&Local)
+                .format("%Y-%m-%d")
+                .to_string(),
         });
     }
 
@@ -1234,7 +1360,7 @@ async fn health_card(store: &SqliteStore) -> Result<(ResponseCard, TrustTaint), 
     Ok((
         ResponseCard::Health {
             as_of_date: newest
-                .map(|at| at.format("%Y-%m-%d").to_string())
+                .map(|at| at.with_timezone(&Local).format("%Y-%m-%d").to_string())
                 .unwrap_or_default(),
             metrics,
             latest_workout,
@@ -1516,6 +1642,138 @@ mod tests {
 
     /// Issue #20: `email_card` tags messages with their account only when two or more accounts
     /// feed the card.
+    /// Issue #75: one health reading as the companion ingest stores it.
+    async fn reading(
+        store: &SqliteStore,
+        metric_type: &str,
+        value: f64,
+        unit: &str,
+        minutes_ago: i64,
+    ) {
+        let metric = core_types::HealthMetric {
+            id: uuid::Uuid::new_v4(),
+            metric_type: metric_type.to_owned(),
+            value,
+            unit: unit.to_owned(),
+            source: "companion:phone".to_owned(),
+            recorded_at: Utc::now() - Duration::minutes(minutes_ago),
+            domain: DomainTag::Health,
+            trust: TrustTaint::UntrustedExternal,
+        };
+        store.insert_health_metric(&metric).await.expect("metric");
+    }
+
+    fn health_rows(card: &ResponseCard) -> Vec<(String, String)> {
+        let ResponseCard::Health { metrics, .. } = card else {
+            panic!("health card");
+        };
+        metrics
+            .iter()
+            .map(|m| (m.label.clone(), m.value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn nutrition_and_weight_questions_focus_the_health_card() {
+        let stored: Vec<String> = [
+            "breakfast",
+            "calories_eaten",
+            "carbs_eaten",
+            "dinner",
+            "fat_eaten",
+            "protein_eaten",
+            "resting_heart_rate",
+            "sleep_minutes",
+            "steps",
+            "weight",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(
+            focused_metric_types("How many calories did I eat today?", &stored),
+            [
+                "calories_eaten",
+                "protein_eaten",
+                "carbs_eaten",
+                "fat_eaten"
+            ]
+        );
+        assert_eq!(
+            focused_metric_types("what did I have for breakfast?", &stored)[0],
+            "breakfast"
+        );
+        assert_eq!(
+            focused_metric_types("how much do I weigh", &stored),
+            ["weight"]
+        );
+        assert_eq!(
+            focused_metric_types("how has my sleep been", &stored),
+            ["sleep_minutes"]
+        );
+        assert!(focused_metric_types("how am I doing?", &stored).is_empty());
+        // Only stored types are ever named.
+        assert!(focused_metric_types("calories?", &["steps".to_owned()]).is_empty());
+    }
+
+    /// Issue #75: the card answers nutrition and weight questions from the phone's day totals,
+    /// newest total first, and a flood of phone step samples never hides the other readings.
+    /// Fails with the old 200-row newest-first scan (weight and calories fall out) and without
+    /// the focus (macros never shown; a broad card is all macros).
+    #[tokio::test]
+    async fn health_card_answers_calories_macros_and_weight() {
+        let store =
+            SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([75; 32])).expect("store");
+        reading(&store, "weight", 72.4, "kg", 600).await;
+        reading(&store, "sleep_minutes", 431.0, "min", 500).await;
+        reading(&store, "calories_eaten", 500.0, "kcal", 300).await;
+        reading(&store, "calories_eaten", 1250.0, "kcal", 240).await;
+        reading(&store, "protein_eaten", 80.0, "g", 240).await;
+        reading(&store, "carbs_eaten", 140.0, "g", 240).await;
+        reading(&store, "fat_eaten", 40.0, "g", 240).await;
+        reading(&store, "breakfast", 450.0, "kcal", 240).await;
+        for minute in 0..250 {
+            reading(&store, "steps", 12.0, "count", minute).await;
+        }
+
+        let (card, trust) = health_card(&store, "How many calories did I eat today?")
+            .await
+            .expect("card");
+        assert_eq!(trust, TrustTaint::UntrustedExternal);
+        assert_eq!(
+            health_rows(&card),
+            [
+                ("calories eaten".to_owned(), "1250 kcal".to_owned()),
+                ("protein eaten".to_owned(), "80 g".to_owned()),
+                ("carbs eaten".to_owned(), "140 g".to_owned()),
+                ("fat eaten".to_owned(), "40 g".to_owned()),
+            ]
+        );
+
+        let (card, _) = health_card(&store, "what's my weight?")
+            .await
+            .expect("card");
+        assert_eq!(
+            health_rows(&card)[0],
+            ("weight".to_owned(), "72.4 kg".to_owned())
+        );
+
+        let (card, _) = health_card(&store, "how much did I eat at breakfast")
+            .await
+            .expect("card");
+        assert_eq!(
+            health_rows(&card)[0],
+            ("breakfast".to_owned(), "450 kcal".to_owned())
+        );
+
+        // A broad question: newest first, nutrition details left out, weight not hidden by steps.
+        let (card, _) = health_card(&store, "how am I doing?").await.expect("card");
+        let labels: Vec<String> = health_rows(&card).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(
+            labels,
+            ["steps", "calories eaten", "sleep minutes", "weight"]
+        );
+    }
+
     #[tokio::test]
     async fn email_card_tags_accounts_only_for_mixed_inboxes() {
         let store = SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([9; 32])).expect("store");

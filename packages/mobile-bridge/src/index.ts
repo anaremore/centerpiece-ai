@@ -5,3 +5,4 @@ export * from "./shareBridge.ts";
 export * from "./notificationBridge.ts";
 export * from "./voiceMemoBridge.ts";
 export * from "./durableState.ts";
+export * from "./nutritionBridge.ts";

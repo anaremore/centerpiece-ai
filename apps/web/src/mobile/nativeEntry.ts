@@ -6,8 +6,9 @@
  * store registered (`setDeviceKeyStore`) → encrypted outbox, persisted in IndexedDB as ciphertext
  * and wiped on privacy events → `render` (the web app). Then:
  * - the lock overlay covers the app whenever the `BiometricGate` is locked;
- * - background sync (health, shares, notifications → outbox → relay) runs on foreground, on
- *   reconnect and when the relay session starts, never through the gate;
+ * - background sync (health incl. Health Connect weight and meals, shares, notifications → outbox →
+ *   relay) runs on foreground, on reconnect and when the relay session starts, never through the gate;
+ * - Issue #75: Settings → Devices gets a Health Connect card (connect, sync now) on Android;
  * - Android's system Back closes a sheet, leaves a chat for the list, and at the list leaves the app;
  * - Issue #69: new Pulse insights raise a metadata-only local notification while the app is in the
  *   background (count and urgency, never an insight's text or domain); a tap opens `/pulse`.
@@ -28,6 +29,8 @@ import { activeApiTransport, api } from "../api";
 import { privacyEvents } from "../relay/privacyEvents.ts";
 import { remoteState, subscribeRemote } from "../relay/remote.ts";
 import { setDeviceKeyStore, setPairingQrScanner } from "../relay/runtime.ts";
+import { summarizeSync } from "../views/healthConnectModel.ts";
+import { setHealthConnectPanel } from "./healthConnectPanel.ts";
 import { openIdbStorage } from "./idbStorage.ts";
 import { capacitorLifecycle, wireBackButton, wireBackgroundSync } from "./lifecycle.ts";
 import { LockScreen } from "./LockScreen";
@@ -113,6 +116,17 @@ export async function bootMobileCompanion(options: { render: () => void }) {
   });
 
   const send = transportOutboxSender(relayTransport);
+  // Issue #75: Settings → Devices shows Health Connect only when the Android shim is installed.
+  // Connecting is a foreground tap (the app is unlocked to reach Settings); reading stays in the
+  // background lane below, which never asks the gate.
+  if (companion.healthConnect) {
+    const control = companion.healthConnect;
+    setHealthConnectPanel({
+      status: () => control.status(),
+      connect: () => control.connect(),
+      syncNow: async () => summarizeSync(await companion.syncInBackground(send)),
+    });
+  }
   wireBackgroundSync({
     lifecycle,
     online: window,

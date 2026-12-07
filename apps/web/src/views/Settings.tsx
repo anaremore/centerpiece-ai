@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useRef, type KeyboardEvent } from "react";
+import { lazy, Suspense, useEffect, useRef, useSyncExternalStore, type KeyboardEvent } from "react";
 import type { SettingsTab } from "../hooks";
+import { healthConnectPanel, subscribeHealthConnectPanel } from "../mobile/healthConnectPanel.ts";
 import { useRemote } from "../relay/remote";
 import { resolveSettingsTab, settingsTabs, settingsUrl } from "../settingsRoute";
 import { DevicesSection, PrivacySection } from "./Privacy";
@@ -13,6 +14,8 @@ const ModelsVoiceSection = lazy(() =>
 );
 // Issue #63b: usage, limits and savings load only when the tab opens (zero first-paint bytes).
 const UsagePanel = lazy(() => import("./UsagePanel"));
+// Issue #75: Android only; registered by the native entry, so the web never loads the card.
+const HealthConnectCard = lazy(() => import("./HealthConnectCard"));
 
 /**
  * Issue #34: one Settings view with tabs. Loopback gets Connections, Models & Voice, Usage, Privacy
@@ -31,6 +34,7 @@ export function Settings({
   const tabs = settingsTabs(isRemote);
   const active = resolveSettingsTab(requested, isRemote);
   const tabRefs = useRef(new Map<SettingsTab, HTMLButtonElement>());
+  const healthConnect = useSyncExternalStore(subscribeHealthConnectPanel, healthConnectPanel, () => null);
 
   // The address bar always names the tab on screen (also for `/privacy` and unknown tabs).
   useEffect(() => {
@@ -102,6 +106,7 @@ export function Settings({
           {active === "models" && <ModelsVoiceSection />}
           {active === "usage" && <UsagePanel isRemote={isRemote} />}
           {active === "privacy" && <PrivacySection />}
+          {active === "devices" && healthConnect && <HealthConnectCard panel={healthConnect} />}
           {active === "devices" && <DevicesSection />}
         </Suspense>
       </div>

@@ -8,7 +8,9 @@ import {
   InMemoryKeyValueFileStorage,
   type OutboxDelivery,
   type SendOutcome,
+  type HealthMetricItem,
   type SharedContent,
+  utcDays,
 } from "../../../packages/mobile-bridge/src/index.ts";
 import type { AppLifecycle, NativeBiometricPlugin } from "./biometricGate.ts";
 import {
@@ -108,8 +110,51 @@ function fakes(clock: Clock) {
       return { samples: samples.filter((s) => s.type === query.type) };
     },
   };
-  return { log, storage, biometric, biometricCalls, shares, share, posted, notifications, samples, healthKit, clock };
+  return {
+    log,
+    storage,
+    biometric,
+    biometricCalls,
+    shares,
+    share,
+    posted,
+    notifications,
+    samples,
+    healthKit: healthKit as typeof healthKit | null,
+    healthConnect: null as HealthConnectFake | null,
+    clock,
+  };
 }
+
+/** The Android `HealthConnect` shim: records by type, `granted` read permissions. */
+function healthConnectFake() {
+  const fake = {
+    records: [] as Array<Record<string, unknown> & { recordType: string }>,
+    granted: [] as string[],
+    grantOnRequest: [] as string[],
+    reads: [] as Array<{ sinceIso: string; recordTypes: string[]; limit: number }>,
+    requests: 0,
+    isAvailable: async () => ({ available: true }),
+    checkPermissions: async () => ({ granted: [...fake.granted] }),
+    requestPermissions: async () => {
+      fake.requests++;
+      fake.granted = [...new Set([...fake.granted, ...fake.grantOnRequest])];
+      return { granted: [...fake.granted] };
+    },
+    readDelta: async (options: { sinceIso: string; recordTypes: string[]; limit: number }) => {
+      fake.reads.push(options);
+      const since = Date.parse(options.sinceIso);
+      const timeOf = (r: Record<string, unknown>) => Number(r.time ?? r.startTime);
+      const out = fake.records
+        .filter((r) => options.recordTypes.includes(r.recordType) && fake.granted.includes(r.recordType))
+        .filter((r) => timeOf(r) >= since)
+        .sort((a, b) => timeOf(a) - timeOf(b));
+      return { records: out.slice(0, options.limit), hasMore: out.length > options.limit };
+    },
+  };
+  return fake;
+}
+type HealthConnectFake = ReturnType<typeof healthConnectFake>;
 
 type Fakes = ReturnType<typeof fakes>;
 
@@ -125,7 +170,8 @@ async function start(f: Fakes, overrides: Partial<MobileCompanionOptions> = {}, 
         [PLUGIN_NAMES.biometric]: f.biometric,
         [BRIDGE_PLUGIN_NAMES.share]: f.share,
         [BRIDGE_PLUGIN_NAMES.notifications]: f.notifications,
-        [BRIDGE_PLUGIN_NAMES.healthKit]: f.healthKit,
+        ...(f.healthKit ? { [BRIDGE_PLUGIN_NAMES.healthKit]: f.healthKit } : {}),
+        ...(f.healthConnect ? { [BRIDGE_PLUGIN_NAMES.healthConnect]: f.healthConnect } : {}),
       },
     },
     lifecycle,
@@ -241,17 +287,18 @@ describe("startMobileCompanion: background sync is separate from the biometric g
     const first = await companion.syncInBackground(failing);
     assert.equal(first.queued, 1);
     assert.deepEqual(
-      f.healthKit.queried.map((q) => q.type),
+      f.healthKit!.queried.map((q) => q.type),
       ["steps", "sleep", "resting_heart_rate", "workout"],
     );
-    assert.ok(f.healthKit.queried.every((q) => q.since === 0));
-    f.healthKit.queried.length = 0;
+    const hk = f.healthKit!;
+    assert.ok(hk.queried.every((q) => q.since === 0));
+    hk.queried.length = 0;
     clock.t += 10 * MINUTE;
     const second = await companion.syncInBackground(failing);
     assert.equal(second.queued, 0, "a resent sample is a duplicate");
-    const steps = f.healthKit.queried.find((q) => q.type === "steps")!;
+    const steps = hk.queried.find((q) => q.type === "steps")!;
     assert.ok(steps.since > 0, "steps are asked for from their watermark");
-    assert.equal(f.healthKit.queried.find((q) => q.type === "sleep")!.since, 0);
+    assert.equal(hk.queried.find((q) => q.type === "sleep")!.since, 0);
   });
 });
 
@@ -584,9 +631,9 @@ describe("startMobileCompanion: persistent outbox and health state (#16c)", () =
     p.f.samples.push(stepsSample("W1", T0 - 30 * MINUTE));
     await p.companion.syncInBackground(collecting().send);
     await p.restart();
-    p.f.healthKit.queried.length = 0;
+    p.f.healthKit!.queried.length = 0;
     await p.companion.syncInBackground(collecting().send);
-    const steps = p.f.healthKit.queried.find((q) => q.type === "steps")!;
+    const steps = p.f.healthKit!.queried.find((q) => q.type === "steps")!;
     assert.ok(steps.since > 0, "steps resume from their persisted watermark, not from zero");
   });
 
@@ -627,11 +674,11 @@ describe("startMobileCompanion: persistent outbox and health state (#16c)", () =
     assert.equal(p.f.storage.values.size, 0);
 
     // A restart starts from scratch with a new key.
-    p.f.healthKit.queried.length = 0;
+    p.f.healthKit!.queried.length = 0;
     const after = await p.restart();
     assert.equal((await after.outbox!.pending()).length, 0);
     await after.syncInBackground(failing);
-    assert.ok(p.f.healthKit.queried.every((q) => q.since === 0));
+    assert.ok(p.f.healthKit!.queried.every((q) => q.since === 0));
   });
 
   it("ciphertext left behind by a deleted key is cleared at start, never opened", async () => {
@@ -716,5 +763,177 @@ describe("startMobileCompanion: persistent outbox and health state (#16c)", () =
     };
     await assert.rejects(p.companion.unpair(), { code: "wipe_failed" });
     assert.deepEqual(await p.files.list(""), [], "the records are still deleted");
+  });
+});
+
+describe("startMobileCompanion: Health Connect (Issue #75)", () => {
+  const DAY = 24 * 60 * MINUTE;
+  /** T0 is 2026-12-01 12:00 UTC; days are UTC here so the test does not depend on the machine. */
+  const DAY_START = Date.parse("2026-12-01T00:00:00Z");
+  const ALL = [
+    "StepsRecord",
+    "SleepSessionRecord",
+    "RestingHeartRateRecord",
+    "ExerciseSessionRecord",
+    "WeightRecord",
+    "NutritionRecord",
+  ];
+
+  function android(clock: Clock) {
+    const f = fakes(clock);
+    f.healthKit = null;
+    f.healthConnect = healthConnectFake();
+    return f;
+  }
+
+  const items = (sent: OutboxDelivery[]) =>
+    sent
+      .flatMap((d) => (d.payload.kind === "companion_ingest" ? d.payload.batch.items : []))
+      .filter((i): i is HealthMetricItem => i.kind === "health_metric");
+
+  it("reads every granted type, weight and nutrition day totals included, and catches up 30 days at most", async () => {
+    const clock = new Clock();
+    const f = android(clock);
+    const hc = f.healthConnect!;
+    hc.granted = [...ALL];
+    hc.records.push(
+      { recordType: "WeightRecord", metadata: { id: "w1" }, time: T0 - 60 * MINUTE, weightKg: 71.2 },
+      { recordType: "WeightRecord", metadata: { id: "too-old" }, time: T0 - 40 * DAY, weightKg: 75 },
+      { recordType: "StepsRecord", metadata: { id: "s1" }, startTime: T0 - 90 * MINUTE, endTime: T0 - 80 * MINUTE, count: 800 },
+      {
+        recordType: "NutritionRecord",
+        metadata: { id: "b1", lastModifiedTime: T0 - 3 * 60 * MINUTE },
+        startTime: DAY_START + 8 * 60 * MINUTE,
+        endTime: DAY_START + 8 * 60 * MINUTE,
+        mealType: 1,
+        energyKcal: 450,
+        proteinG: 30,
+        carbsG: 40,
+        fatG: 15,
+      },
+    );
+    const { companion } = await start(f, { localDays: utcDays });
+    const { sent, send } = collecting();
+    const result = await companion.syncInBackground(send);
+    assert.deepEqual(result.errors, {});
+    assert.deepEqual(
+      hc.reads.map((r) => r.recordTypes),
+      ALL.map((t) => [t]),
+      "one read per type, nutrition last",
+    );
+    for (const read of hc.reads.slice(0, -1)) {
+      assert.equal(Date.parse(read.sinceIso), T0 - 30 * DAY, `${read.recordTypes} catches up 30 days`);
+    }
+    assert.equal(Date.parse(hc.reads.at(-1)!.sinceIso), DAY_START - 30 * DAY, "nutrition reads whole days");
+    const got = Object.fromEntries(items(sent).map((i) => [i.metric_type, i.value]));
+    assert.equal(got.weight, 71.2);
+    assert.equal(got.steps, 800);
+    assert.equal(got.calories_eaten, 450);
+    assert.equal(got.protein_eaten, 30);
+    assert.equal(got.breakfast, 450);
+    assert.ok(!items(sent).some((i) => i.external_id.includes("too-old")));
+    assert.deepEqual(f.biometricCalls, { isAvailable: 0, verify: 0 }, "background sync never asks the gate");
+
+    // Breakfast edited in place in the diary app: same id, new value. The new total goes out.
+    hc.records[3] = { ...hc.records[3]!, energyKcal: 700, metadata: { id: "b1", lastModifiedTime: T0 + 5 * MINUTE } };
+    clock.t += 10 * MINUTE;
+    hc.reads.length = 0;
+    const again = collecting();
+    await companion.syncInBackground(again.send);
+    const second = items(again.sent);
+    const firstIds = new Set(items(sent).map((i) => i.external_id));
+    assert.deepEqual(
+      second
+        .filter((i) => !firstIds.has(i.external_id))
+        .map((i) => [i.metric_type, i.value])
+        .sort(),
+      [
+        ["breakfast", 700],
+        ["calories_eaten", 700],
+      ],
+      "only the changed day figures are new rows; re-read weight and steps keep their ids (daemon duplicates)",
+    );
+    const weightRead = hc.reads.find((r) => r.recordTypes[0] === "WeightRecord")!;
+    assert.equal(Date.parse(weightRead.sinceIso), T0 - 2 * 60 * MINUTE, "weight is read from its watermark minus the overlap");
+  });
+
+  it("types without permission are skipped, not an error; status reports what is granted", async () => {
+    const f = android(new Clock());
+    const hc = f.healthConnect!;
+    hc.granted = ["NutritionRecord"];
+    hc.grantOnRequest = [...ALL];
+    const { companion } = await start(f, { localDays: utcDays });
+    const result = await companion.syncInBackground(failing);
+    assert.deepEqual(result.errors, {});
+    const control = companion.healthConnect!;
+    const before = await control.status();
+    assert.deepEqual(before.granted, ["NutritionRecord"]);
+    assert.equal(before.connected, false);
+    assert.ok(before.lastSyncAt !== null);
+    const after = await control.connect();
+    assert.equal(hc.requests, 1);
+    assert.deepEqual(after.granted, ALL);
+    assert.equal(after.connected, true);
+    assert.deepEqual(f.biometricCalls, { isAvailable: 0, verify: 0 });
+  });
+
+  it("connect does not open the permission sheet when Health Connect is missing", async () => {
+    const f = android(new Clock());
+    const hc = f.healthConnect!;
+    hc.isAvailable = async () => ({ available: false, needsUpdate: true }) as { available: boolean };
+    const { companion } = await start(f);
+    const status = await companion.healthConnect!.connect();
+    assert.equal(status.available, false);
+    assert.equal(status.needsUpdate, true);
+    assert.equal(hc.requests, 0);
+    const result = await companion.syncInBackground(failing);
+    assert.equal(result.queued, 0);
+    assert.equal(hc.reads.length, 0);
+  });
+
+  it("never re-sends nutrition dated inside a forgotten window", async () => {
+    const clock = new Clock();
+    const f = android(clock);
+    const hc = f.healthConnect!;
+    hc.granted = [...ALL];
+    const lunch = {
+      recordType: "NutritionRecord",
+      metadata: { id: "l1", lastModifiedTime: T0 - 5 * MINUTE },
+      startTime: T0 - 6 * MINUTE,
+      endTime: T0 - 5 * MINUTE,
+      mealType: 2,
+      energyKcal: 600,
+    };
+    hc.records.push(lunch);
+    const { companion, events } = await start(f, { localDays: utcDays });
+    await companion.syncInBackground(collecting().send);
+    events.emit({ type: "forget_recent", windowMs: 15 * MINUTE });
+    await companion.wipesSettled();
+    clock.t += 30 * MINUTE;
+    // Lunch edited after the forget: the record still ends inside the forgotten window.
+    hc.records[0] = { ...lunch, energyKcal: 900, metadata: { id: "l1", lastModifiedTime: T0 + 20 * MINUTE } };
+    const again = collecting();
+    await companion.syncInBackground(again.send);
+    assert.deepEqual(items(again.sent), [], "nothing from the forgotten window goes out again");
+  });
+
+  it("unpair forgets the nutrition figures sent, so a new pairing sends every day again", async () => {
+    const f = android(new Clock());
+    const hc = f.healthConnect!;
+    hc.granted = [...ALL];
+    hc.records.push({
+      recordType: "NutritionRecord",
+      metadata: { id: "d1" },
+      startTime: DAY_START + 9 * 60 * MINUTE,
+      endTime: DAY_START + 9 * 60 * MINUTE,
+      mealType: 3,
+      energyKcal: 500,
+    });
+    const { companion } = await start(f, { localDays: utcDays });
+    const first = collecting();
+    await companion.syncInBackground(first.send);
+    assert.ok(items(first.sent).some((i) => i.metric_type === "calories_eaten"));
+    await companion.unpair();
+    assert.equal((await companion.healthConnect!.status()).lastSyncAt, null);
   });
 });
