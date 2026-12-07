@@ -1649,6 +1649,19 @@ async fn hanging_up_stops_the_model_and_keeps_the_partial_answer() {
         received.push_str(&String::from_utf8_lossy(&chunk));
     }
     drop(response);
+    // Issue #67 (ADR-042): dropping the SSE socket alone lets the turn finish; explicit Stop
+    // cancels it via POST /api/v1/threads/:id/cancel and keeps what was already answered.
+    let cancel = daemon
+        .http
+        .post(format!(
+            "http://{addr}/api/v1/threads/{}/cancel",
+            thread.as_str().expect("thread id string")
+        ))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .expect("cancel response");
+    assert_eq!(cancel.status(), StatusCode::OK);
 
     let thread: Uuid = serde_json::from_value(thread).expect("id");
     let stored = tokio::time::timeout(Duration::from_secs(10), async {
@@ -2844,6 +2857,19 @@ async fn hanging_up_after_the_cards_stores_no_empty_answer() {
         received.push_str(&String::from_utf8_lossy(&chunk));
     }
     drop(response);
+    // Issue #67 (ADR-042): explicit Stop cancels via POST /api/v1/threads/:id/cancel and
+    // still stores no empty assistant reply when canceled right after `event: cards`.
+    let cancel = daemon
+        .http
+        .post(format!(
+            "http://{addr}/api/v1/threads/{}/cancel",
+            thread.as_str().expect("thread id string")
+        ))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .expect("cancel response");
+    assert_eq!(cancel.status(), StatusCode::OK);
 
     let thread: Uuid = serde_json::from_value(thread).expect("id");
     tokio::time::timeout(Duration::from_secs(10), async {

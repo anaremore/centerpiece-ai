@@ -759,11 +759,15 @@ async fn large_parallel_and_streamed_answers() {
     let (daemon, _dir) = Daemon::start(&relay.ws_url()).await;
     let (_, mut remote) = daemon.pair().await;
 
-    // Several chunks in each direction.
-    let content = "y".repeat(3 * MAX_CHUNK_LEN);
-    let memory = json!({ "title": "Long", "content": content });
-    let created = remote.request("POST", "/api/v1/memory", memory).await;
-    assert_eq!(created.status(), 201);
+    // Several chunks in each direction: 10 max-sized memories (~150 KiB) test multi-chunk
+    // responses while respecting Issue #65's 16,000-char per-memory cap; a >2*MAX_CHUNK_LEN
+    // chat request below tests multi-chunk uploads in the other direction.
+    let content = "y".repeat(15_000);
+    for idx in 0..10 {
+        let memory = json!({ "title": format!("Long {idx}"), "content": content });
+        let created = remote.request("POST", "/api/v1/memory", memory).await;
+        assert_eq!(created.status(), 201);
+    }
     let list = remote
         .request("GET", "/api/v1/memory?limit=500", Value::Null)
         .await;
@@ -784,7 +788,8 @@ async fn large_parallel_and_streamed_answers() {
 
     let thread = json!({ "title": "Chat" });
     let thread = remote.request("POST", "/api/v1/threads", thread).await;
-    let turn = json!({ "thread_id": thread.json()["id"], "message": "hi" });
+    let long_prompt = format!("hi {}", "z".repeat(2 * MAX_CHUNK_LEN + 1024));
+    let turn = json!({ "thread_id": thread.json()["id"], "message": long_prompt });
     let chat = remote.request("POST", "/api/v1/chat", turn).await;
     assert_eq!(chat.status(), 200);
     let content_type = chat.head.as_ref().and_then(|h| h.content_type.as_deref());
