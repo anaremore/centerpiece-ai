@@ -7,21 +7,19 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #54 (`v0.7`, Tier A — Tier A Re-Check after B1 Fix, merges alone):** **Delight Bet #4 — Capability-Aware Hybrid Escalation (`ADR-032`)**:
-  - Separate first-person epistemic/world/thinking prompts (*"I'm trying to understand how heat pumps work"*, *"I want to learn about Rust lifetimes"*, *"I'd like to compare Postgres vs SQLite"*, *"I wonder why the sky is blue"*, *"I'm curious about..."*) from personal-fact anchors in `crates/core-types/src/classify.rs` & `apps/web/src/classify.ts` (strict immediate-neighbor check only, zero whole-sentence vetoes, zero regexes, exact Rust/TS parity, curly-apostrophe normalization preserving all `i'`/`we'` contractions).
-  - Add a crisp 1-click **"Ask Cloud"** chip on eligible local-answered turns in `apps/web` (fail-closed via `canAskCloud` + existing `retryOnCloud` / `ConsentCard` path).
+- **Issue #55 (`v0.7`, Tier A — Dispatched to Claude 2, merges alone):** **Delight Bet #2 — Sleep-Time Thread Distillation, 150-Token `<situational_awareness>` ("LifeMap") & 2-Turn Entity Carry (`ADR-033`)**:
+  - Extend `crates/core-heartbeat/src/consolidator.rs` so idle/rotated threads get distilled asynchronously into taint-partitioned `<recent_continuity>` (48h rolling window; strictly tagged with the `(DomainTag, TrustTaint)` union of source turns so zero `LocalOnly` facts ever enter `CloudCleared<T>`).
+  - Pre-compute a compact ~150-token `LocalOnly` `<situational_awareness>` header (local time, next 2 calendar events today, due/overdue task count, active home/music summary) included only on local turns.
+  - Carry salient subject nouns from the previous 1–2 user turns into Layer B retrieval on `back_reference` follow-ups.
+- **Issue #56 (`v0.7`, Tier B w/ Tier A rigor on `McpHost` gate — Dispatched to Claude 1):** **Delight Bet #3 — `< 30 ms` Deterministic Reflex Fast-Path & Sentence-Pipelined Kokoro TTS (`ADR-034`)**:
+  - Add a deterministic slot/entity reflex matcher ahead of `ModelRouter` for unambiguous Hue/Spotify/quick-timer commands, gated strictly through `McpHost` and logged with `[Action run: ...]` breadcrumbs into `chat_messages`.
+  - Stream completed sentences from `RoutedStream` chunk-by-chunk into `core-voice` Kokoro ONNX so spoken QuickChat TTFA drops from ~3s to ~500 ms.
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Issue #55 (`v0.7`, Tier A — merges alone):** **Delight Bet #2 — Sleep-Time Thread Distillation, 150-Token `<situational_awareness>` ("LifeMap") & 2-Turn Entity Carry (`ADR-033`)**:
-  - Extend `crates/core-heartbeat/src/consolidator.rs` so idle/rotated threads get distilled asynchronously into taint-partitioned `<recent_continuity>` (48h rolling window; strictly tagged with the `(DomainTag, TrustTaint)` union of source turns so zero `LocalOnly` facts ever enter `CloudCleared<T>`).
-  - Pre-compute a compact ~150-token `LocalOnly` `<situational_awareness>` header (local time, next 2 calendar events today, due/overdue task count, active home/music summary) included only on local turns.
-  - Carry salient subject nouns from the previous 1–2 user turns into Layer B retrieval on `back_reference` follow-ups.
-- **Issue #56 (`v0.7`, Tier B w/ Tier A rigor on `McpHost` gate):** **Delight Bet #3 — `< 30 ms` Deterministic Reflex Fast-Path & Sentence-Pipelined Kokoro TTS (`ADR-034`)**:
-  - Add a deterministic slot/entity reflex matcher ahead of `ModelRouter` for unambiguous Hue/Spotify/quick-timer commands, gated strictly through `McpHost` and logged with `[Action run: ...]` breadcrumbs into `chat_messages`.
-  - Stream completed sentences from `RoutedStream` chunk-by-chunk into `core-voice` Kokoro ONNX so spoken QuickChat TTFA drops from ~3s to ~500 ms.
+- *(Ready for next roadmap wave after Delight Bets #1–#4 — e.g., `v0.7` SQLCipher default-on production hardening, signed installers, or declarative `SurfaceSpec` custom views.)*
 
 ---
 
@@ -67,3 +65,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#51** | `v0.6` | B | `0d8ba2e` | Desktop Quick Chat Drag-and-Drop, `Ctrl+V` Paste & Paperclip Attachments: `tauri.conf.json` `dragDropEnabled: false`, `chat_stream_request` 11.2 MB attachment pass-through test, shared attachment hooks/chips/dropzone from `Chat.tsx` wired into `QuickChat.tsx`, live Local pill & Cloud send guard (`514/514` web, `71/71` desktop, **`94.58 KiB / 120.00 KiB` gzip**) |
 | **#52** | `v0.6` | A | `a2f40b9` | Structural Capability-Gated Routing & Stray Card Cleanup (`ADR-030`): deleted fragile `PHOTO_NOUNS` English grammar (`PHOTO_PLACE_WORDS`, `is_world_photo_shape`, `has_proper_name`, Rust & TS), removed Layer B retrieved-record card promotion (`card_domains(domains)` — stray FTS5/memory hits still taint `TaintedContext` without hijacking unrelated turns with Email/Finance cards), capability-gated `SmartHome`/`Media` (`ActiveCapabilities`, hiding bridge-less built-in `hue` tools in `offered_tools`), and codified the Deterministic Security Floor contract (merges alone) |
 | **#53** | `v0.7` | B | `d94a31b` | Delight Bet #1 — Character & Cadence Zone 1 Voice, Live Local-Only Hue Enum Tool Schemas (pinned local against live cloud-swap TOCTOU), CPU-Pinned Ollama `/api/embed` (`num_gpu: 0`) & Updated VRAM-Tier Model Recommendations (`qwen3:30b-a3b` / `14b` / `8b`, `ADR-031`) |
+| **#54** | `v0.7` | A | `1552bcd` | Delight Bet #4 — Capability-Aware Hybrid Escalation (`ADR-032`): narrow immediate-neighbor first-person epistemic frames in Rust & TS `classify`, curly-apostrophe normalization with full `apostrophe_parts` positive-cue coverage (zero privacy downgrade on any contraction/quote), and fail-closed 1-click **"Ask Cloud"** chip on eligible local turns (`525/525` web, **`94.60 KiB / 120.00 KiB` gzip**; merges alone) |
