@@ -62,6 +62,8 @@ pub struct Config {
     pub notify_on_cloud_exhausted: bool,
     /// The settings this file (or the environment) pins. They win over the web app's (ADR-014).
     pub managed: ManagedByConfig,
+    /// Validated `daemon.quota_probe_cmd`. `None`: no external quota probe is ever spawned.
+    pub quota_probe: Option<core_api::QuotaProbeCommand>,
 }
 
 /// Validated `[daemon.audio]`.
@@ -188,6 +190,11 @@ pub struct DaemonSection {
     pub audio: Option<AudioSection>,
     /// `ntfy` server for push notifications about new insights. Off unless present.
     pub push: Option<PushSection>,
+    /// Issue #63a (`ADR-040`): an owner-supplied program, as `[absolute path, args...]`, whose
+    /// JSON on stdout reports each CLI profile's remaining subscription quota for the Usage view.
+    /// Off unless present: nothing is ever spawned without it. Run with a cleared environment, a
+    /// 3 s timeout and a 16 KiB output cap, at most once a minute; anything malformed is ignored.
+    pub quota_probe_cmd: Option<Vec<String>>,
 }
 
 impl Default for DaemonSection {
@@ -217,6 +224,7 @@ impl Default for DaemonSection {
             mcp_servers: Vec::new(),
             audio: None,
             push: None,
+            quota_probe_cmd: None,
         }
     }
 }
@@ -435,6 +443,14 @@ impl Config {
             None => None,
         };
         let cloud_cli = cloud_cli(&daemon)?;
+        let quota_probe = match &daemon.quota_probe_cmd {
+            Some(argv) => Some(
+                core_api::QuotaProbeCommand::new(argv)
+                    .map_err(anyhow::Error::msg)
+                    .context("daemon.quota_probe_cmd")?,
+            ),
+            None => None,
+        };
         ensure!(
             !daemon.allow_paid_api_fallback || daemon.cloud.is_some(),
             "allow_paid_api_fallback needs a [daemon.cloud] API to fall back to"
@@ -518,6 +534,7 @@ impl Config {
             push,
             notify_on_cloud_exhausted,
             managed,
+            quota_probe,
         })
     }
 
@@ -1326,6 +1343,39 @@ api_key = \"x\"",
                 .is_err(),
                 "{body}"
             );
+        }
+    }
+
+    #[test]
+    fn the_quota_probe_is_off_unless_configured_and_must_be_an_absolute_program() {
+        let none = |_: &str| None;
+        let config = Config::parse("", &Overrides::default(), none).expect("valid");
+        assert!(config.quota_probe.is_none(), "off by default: nothing is spawned");
+        let program = if cfg!(windows) {
+            r"C:\tools\quota.exe"
+        } else {
+            "/usr/local/bin/quota"
+        };
+        let text = format!("[daemon]
+quota_probe_cmd = ['{program}', '--json']
+");
+        let config = Config::parse(&text, &Overrides::default(), none).expect("valid");
+        assert!(config.quota_probe.is_some());
+        for bad in [
+            "[daemon]
+quota_probe_cmd = []
+",
+            "[daemon]
+quota_probe_cmd = [\"quota\"]
+",
+            "[daemon]
+quota_probe_cmd = [\"../quota\"]
+",
+        ] {
+            let Err(err) = Config::parse(bad, &Overrides::default(), none) else {
+                panic!("accepted: {bad}");
+            };
+            assert!(format!("{err:#}").contains("quota_probe_cmd"), "{err:#}");
         }
     }
 

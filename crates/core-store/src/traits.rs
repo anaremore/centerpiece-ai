@@ -14,6 +14,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::StoreResult;
+use crate::usage::{UsageEvent, UsageSummary};
 
 /// A browser session of the local web app, kept in `local_sessions` (ADR-014).
 ///
@@ -482,6 +483,32 @@ pub trait InsightStore: Send + Sync {
 pub trait AuditStore: Send + Sync {
     async fn append_audit_event(&self, event: &AuditEvent) -> StoreResult<()>;
     async fn query_audit_events(&self, filter: &AuditFilter) -> StoreResult<Vec<AuditEvent>>;
+}
+
+/// Issue #63a (`ADR-040`): the append-only, zero-PII usage ledger (`usage_events`).
+#[async_trait]
+pub trait UsageStore: Send + Sync {
+    /// Appends one row. The provider kind, profile label and model are cleaned first
+    /// ([`crate::usage::sanitize_profile_label`], [`crate::usage::sanitize_model_label`]), so a
+    /// path or free text never reaches the ledger.
+    async fn record_usage_event(&self, event: &UsageEvent) -> StoreResult<()>;
+
+    /// The sum of `cost_micro_usd` over the rows created at or after `since`: one query over the
+    /// `created_at` index, nothing decrypted.
+    async fn sum_cost_micro_usd_since(&self, since: DateTime<Utc>) -> StoreResult<u64>;
+
+    /// When the ledger started recording (when the database gained it). Spending before then is
+    /// only in the audit trail. `None` if that is not known.
+    async fn usage_ledger_started_at(&self) -> StoreResult<Option<DateTime<Utc>>>;
+
+    /// Everything since `since`, aggregated in SQL: totals per lane and per profile, per-lane
+    /// buckets of `bucket_secs` seconds (at most [`crate::usage::MAX_USAGE_BUCKETS`]), the average
+    /// reflex duration and the most recent failovers.
+    async fn query_usage_summary(
+        &self,
+        since: DateTime<Utc>,
+        bucket_secs: i64,
+    ) -> StoreResult<UsageSummary>;
 }
 
 #[async_trait]

@@ -36,6 +36,7 @@ mod models;
 mod os_tools;
 mod passkey;
 mod profile;
+mod quota_probe;
 mod records;
 mod reflex;
 mod relay;
@@ -48,6 +49,7 @@ mod spotify_oauth;
 mod spotify_player;
 mod spotify_tools;
 mod tools;
+mod usage;
 mod voice_install;
 mod web_images;
 
@@ -108,6 +110,10 @@ pub use connectors::{
 pub use google_oauth::{start_google_accounts, GoogleOAuth};
 pub use hue::{start_hue_bridges, HueManager, HueNet};
 pub use spotify_oauth::SpotifyOAuth;
+pub use quota_probe::{
+    ExternalQuota, QuotaProbe, QuotaProbeCommand, MAX_QUOTA_PROBE_BYTES, QUOTA_PROBE_CACHE,
+    QUOTA_PROBE_TIMEOUT,
+};
 pub use spotify_player::{start_spotify_accounts, PREFERRED_DEVICE_KEY};
 pub use spotify_tools::SPOTIFY_SERVER_ID;
 pub use managed_voice::{
@@ -205,6 +211,8 @@ pub struct AppState {
     web_images: Arc<web_images::WebImages>,
     /// Loopback-only local embeddings for semantic memory recall (Issue #41).
     memory_embeddings: Arc<MemoryEmbeddings>,
+    /// Issue #63a: the owner's optional `quota_probe_cmd`. `None` (the default): never spawned.
+    quota_probe: Option<Arc<QuotaProbe>>,
 }
 
 impl AppState {
@@ -236,6 +244,9 @@ impl AppState {
         let spotify = Arc::new(SpotifyOAuth::production(&store));
         // Zone 1 style and Zone 3 goals come from the store on every turn (Issue #12d).
         router.set_profile_store(Arc::clone(&store) as _);
+        // Issue #63a: every settled turn goes into the zero-PII usage ledger, which the paid
+        // fallback's budget reads.
+        router.set_usage_store(Arc::clone(&store) as _);
         let consolidator = Arc::new(
             Consolidator::with_store(Arc::clone(&store), ConsolidatorConfig::default())
                 .with_profile_store(Arc::clone(&store) as _, Arc::clone(&store) as _),
@@ -306,7 +317,16 @@ impl AppState {
             spotify,
             web_images: Arc::new(web_images::WebImages::production()),
             memory_embeddings,
+            quota_probe: None,
         }
+    }
+
+    /// Issue #63a: runs the owner's `quota_probe_cmd` (bounded, cached, fail-closed) for the
+    /// `external_quotas` of `GET /usage`. Never called without one in the configuration.
+    #[must_use]
+    pub fn with_quota_probe(mut self, command: QuotaProbeCommand) -> Self {
+        self.quota_probe = Some(Arc::new(QuotaProbe::new(command)));
+        self
     }
 
     /// Uses the local embedding model `model` (`daemon.local_embedding_model`) when the loopback
@@ -666,6 +686,8 @@ fn user_routes() -> Router<AppState> {
         )
         .route("/models/local", get(models::local))
         .route("/models/cloud", get(models::cloud))
+        // Issue #63a: pre-aggregated, zero-PII usage, limits and privacy savings.
+        .route("/usage", get(usage::usage))
         .route(
             "/tasks",
             get(records::list_tasks).post(records::create_task),
@@ -768,6 +790,8 @@ pub fn app(state: AppState) -> Router {
         .route("/profile/prompt-preview", get(profile::prompt_preview))
         // Ending a cooldown sends the next turn to that account again: this machine only.
         .route("/models/cloud/retry", post(models::retry))
+        // Issue #63a: runs each CLI's `--version` (no prompt, no tokens): this machine only.
+        .route("/models/cloud/probe", post(models::probe))
         .route("/auth/session", get(session::current))
         // First-run setup and live settings: for the browser on this machine only (ADR-014).
         .route("/setup/status", get(setup::status))
@@ -910,6 +934,9 @@ struct IsDeserialize;
 impl<T> NotDeserialize<()> for T {}
 impl<T: serde::de::DeserializeOwned> NotDeserialize<IsDeserialize> for T {}
 const _: () = <CloudConsentGrant as NotDeserialize<_>>::OK;
+
+#[cfg(test)]
+mod usage_tests;
 
 #[cfg(test)]
 mod tests {

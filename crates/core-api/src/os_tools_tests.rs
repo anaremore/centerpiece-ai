@@ -870,6 +870,7 @@ fn ambient_decision(thread: Uuid, own: &[DomainTag], ambient_only: &[DomainTag],
         pinned_by_ambient: !locked,
         ambient_only_domains: ambient_only.iter().copied().collect(),
         locked_local_before_ambient: locked,
+        profile_label: None,
     }
 }
 

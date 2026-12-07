@@ -702,6 +702,11 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
             != Some(false),
         ..SetupOptions::default()
     });
+    // Issue #63a: the owner's `quota_probe_cmd`, only if configured. Without it nothing is spawned.
+    let state = match config.quota_probe.take() {
+        Some(command) => state.with_quota_probe(command),
+        None => state,
+    };
     // Before anything else takes a copy of the state: it replaces the heartbeat.
     let state = match config.push.take() {
         Some(push) => {

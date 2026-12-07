@@ -1,5 +1,6 @@
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -19,6 +20,7 @@ use crate::cooldown::{retry_after_from_headers, CooldownHint, CooldownKind};
 use crate::effort::{claude_model_takes_effort, local_reasoning_effort, openai_cloud_reasoning_effort};
 use crate::error::{RouterError, RouterResult};
 use crate::attachments::{content_with_images, wipe_image_urls, AttachedImage};
+use crate::ledger::{parse_rate_limit_headers, RateLimitBook};
 use crate::prompt::PreparedRequest;
 
 /// Hard per-line byte cap for incoming SSE streams (`1 MiB`) to prevent OOM from
@@ -30,9 +32,12 @@ const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 /// Token and KV-cache telemetry emitted by local (`llama-server` / Ollama) or cloud providers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageMetrics {
+    /// Every input token, cached ones included (Anthropic's `input_tokens` plus its cache reads
+    /// and writes).
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
-    /// `llama-server` `timings.cache_n` (cached prefix tokens reused).
+    /// Cached prefix tokens reused: `llama-server` `timings.cache_n`, OpenAI
+    /// `usage.prompt_tokens_details.cached_tokens` or Anthropic `cache_read_input_tokens`.
     pub cache_n: Option<u64>,
     /// `llama-server` `timings.prompt_n` (newly evaluated prompt tokens).
     pub prompt_n: Option<u64>,
@@ -60,6 +65,20 @@ pub struct BackendSwitch {
     pub est_cost_micro_usd: Option<u64>,
 }
 
+/// Issue #63a: the cloud profile whose answer a failover turn kept, set once when it commits (its
+/// first visible chunk, or its end). Read by `RoutedStream` for the usage ledger even when the
+/// first profile answered and no [`BackendSwitch`] was ever sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedProfile {
+    /// The configured profile label (never a path).
+    pub label: String,
+    pub provider_kind: &'static str,
+    pub model: String,
+}
+
+/// Where a failover dispatcher records its [`CommittedProfile`].
+pub type CommitCell = Arc<OnceLock<CommittedProfile>>;
+
 /// A single event emitted by a streaming LLM provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamChunk {
@@ -79,6 +98,7 @@ pub enum StreamChunk {
 pub struct ProviderStream {
     inner: Pin<Box<dyn Stream<Item = RouterResult<StreamChunk>> + Send>>,
     _permit: Option<OwnedSemaphorePermit>,
+    committed: Option<CommitCell>,
 }
 
 impl ProviderStream {
@@ -94,7 +114,21 @@ impl ProviderStream {
         Self {
             inner,
             _permit: permit,
+            committed: None,
         }
+    }
+
+    /// Issue #63a: a stream whose answering profile is recorded in `cell` once it commits.
+    #[must_use]
+    pub fn with_commit_cell(mut self, cell: CommitCell) -> Self {
+        self.committed = Some(cell);
+        self
+    }
+
+    /// The profile whose answer this stream kept, once known. `None` for a single backend.
+    #[must_use]
+    pub fn committed_profile(&self) -> Option<&CommittedProfile> {
+        self.committed.as_ref().and_then(|cell| cell.get())
     }
 }
 
@@ -371,29 +405,49 @@ async fn send_local(
             );
         }
     }
+    // Issue #63a: a server that does not know `stream_options` refuses it before streaming: once
+    // more without it (the turn then has no reported usage, only estimates). Only when its answer
+    // names the field, so any other `400` fails as before, without a second request.
+    if response.status() == reqwest::StatusCode::BAD_REQUEST && body.get("stream_options").is_some()
+    {
+        let status = response.status();
+        if !refuses_stream_options(response).await {
+            return Err(local_failure(status, config, request, has_images));
+        }
+        strip_stream_options(body);
+        response = send(body).await?;
+    }
 
     if !response.status().is_success() {
-        let status = response.status();
-        // Ollama answers 404 for a model that is not installed. The body is not read: the model
-        // name is the only detail worth giving, and it is ours.
-        if status == reqwest::StatusCode::NOT_FOUND && config.backend == LocalBackendKind::Ollama {
-            return Err(RouterError::LocalModelNotFound {
-                model: request.model.clone(),
-            });
-        }
-        // A text-only model refuses image parts (Ollama: "does not support images"). The body is
-        // not read: it can quote the prompt.
-        if has_images {
-            return Err(RouterError::LocalVisionUnsupported {
-                model: request.model.clone(),
-            });
-        }
-        return Err(RouterError::Http(format!(
-            "local provider returned HTTP {status}"
-        )));
+        return Err(local_failure(response.status(), config, request, has_images));
     }
 
     Ok((response, effort_rejected))
+}
+
+/// The error of a local request the server refused with `status`.
+fn local_failure(
+    status: reqwest::StatusCode,
+    config: &LocalProviderConfig,
+    request: &PreparedRequest,
+    has_images: bool,
+) -> RouterError {
+    // Ollama answers 404 for a model that is not installed. The body is not read: the model
+    // name is the only detail worth giving, and it is ours.
+    if status == reqwest::StatusCode::NOT_FOUND && config.backend == LocalBackendKind::Ollama {
+        return RouterError::LocalModelNotFound {
+            model: request.model.clone(),
+        };
+    }
+    // A text-only model refuses image parts (Ollama: "does not support images"). The body is
+    // not read for this (only searched for `stream_options`, `refuses_stream_options`): it can
+    // quote the prompt.
+    if has_images {
+        return RouterError::LocalVisionUnsupported {
+            model: request.model.clone(),
+        };
+    }
+    RouterError::Http(format!("local provider returned HTTP {status}"))
 }
 
 /// Dispatches a cloud request to the configured cloud provider.
@@ -405,10 +459,76 @@ pub async fn dispatch_cloud(
     config: &CloudProviderConfig,
     cleared: CloudCleared<PreparedRequest>,
 ) -> RouterResult<ProviderStream> {
+    dispatch_cloud_observed(client, config, cleared, None).await
+}
+
+/// [`dispatch_cloud`] that also keeps the response's official rate-limit headers in `limits`
+/// (Issue #63a), whether the request succeeded or was refused.
+pub(crate) async fn dispatch_cloud_observed(
+    client: &reqwest::Client,
+    config: &CloudProviderConfig,
+    cleared: CloudCleared<PreparedRequest>,
+    limits: Option<&RateLimitBook>,
+) -> RouterResult<ProviderStream> {
     match config.kind {
-        CloudProviderKind::OpenAiCompatible => dispatch_cloud_openai(client, config, cleared).await,
-        CloudProviderKind::Anthropic => dispatch_cloud_anthropic(client, config, cleared).await,
+        CloudProviderKind::OpenAiCompatible => {
+            send_cloud_openai(client, config, cleared, limits).await
+        }
+        CloudProviderKind::Anthropic => send_cloud_anthropic(client, config, cleared, limits).await,
     }
+}
+
+/// The provider kind a cloud config is recorded under (rate limits, audit).
+pub(crate) const fn cloud_provider_kind(kind: CloudProviderKind) -> &'static str {
+    match kind {
+        CloudProviderKind::OpenAiCompatible => "open_ai_compatible",
+        CloudProviderKind::Anthropic => "anthropic",
+    }
+}
+
+/// Keeps the response's documented rate-limit headers, if there is a book to keep them in.
+fn observe_limits(
+    limits: Option<&RateLimitBook>,
+    kind: CloudProviderKind,
+    response: &reqwest::Response,
+) {
+    if let Some(book) = limits {
+        if let Some(snapshot) = parse_rate_limit_headers(
+            cloud_provider_kind(kind),
+            response.headers(),
+            chrono::Utc::now(),
+        ) {
+            book.record(snapshot);
+        }
+    }
+}
+
+/// Removes `stream_options` from a request body. Whether there was one.
+fn strip_stream_options(body: &mut Value) -> bool {
+    body.as_object_mut()
+        .is_some_and(|obj| obj.remove("stream_options").is_some())
+}
+
+/// Most bytes of a `400` answer read to see whether it refuses `stream_options`.
+const MAX_REFUSAL_PEEK_BYTES: usize = 4096;
+
+/// Issue #63a: whether a `400` answer names `stream_options` (an endpoint that does not know
+/// `include_usage`). Reads at most [`MAX_REFUSAL_PEEK_BYTES`], only looks for that word, and wipes
+/// what it read: the answer is never logged, kept or shown, since it can quote the prompt.
+async fn refuses_stream_options(mut response: reqwest::Response) -> bool {
+    const NEEDLE: &[u8] = b"stream_options";
+    let mut seen = zeroize::Zeroizing::new(Vec::with_capacity(MAX_REFUSAL_PEEK_BYTES));
+    while seen.len() < MAX_REFUSAL_PEEK_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(MAX_REFUSAL_PEEK_BYTES - seen.len());
+                seen.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    seen.windows(NEEDLE.len())
+        .any(|window| window.eq_ignore_ascii_case(NEEDLE))
 }
 
 /// Dispatches a `CloudCleared<PreparedRequest>` to an OpenAI-compatible cloud endpoint
@@ -433,7 +553,16 @@ pub async fn dispatch_cloud(
 pub async fn dispatch_cloud_openai(
     client: &reqwest::Client,
     config: &CloudProviderConfig,
+    cleared: CloudCleared<PreparedRequest>,
+) -> RouterResult<ProviderStream> {
+    send_cloud_openai(client, config, cleared, None).await
+}
+
+async fn send_cloud_openai(
+    client: &reqwest::Client,
+    config: &CloudProviderConfig,
     mut cleared: CloudCleared<PreparedRequest>,
+    limits: Option<&RateLimitBook>,
 ) -> RouterResult<ProviderStream> {
     let base_url = validate_cloud_endpoint(&config.base_url)?;
     // The router has done this already; other callers of this public sink may not have.
@@ -472,6 +601,21 @@ pub async fn dispatch_cloud_openai(
         }
         response = send(&body).await?;
     }
+    // Issue #63a: likewise for `stream_options.include_usage` on an endpoint whose refusal names
+    // it. Any other `400` fails as before.
+    if response.status() == reqwest::StatusCode::BAD_REQUEST && body.get("stream_options").is_some()
+    {
+        observe_limits(limits, config.kind, &response);
+        let status = response.status();
+        if !refuses_stream_options(response).await {
+            return Err(RouterError::Http(format!(
+                "cloud OpenAI provider returned HTTP {status}"
+            )));
+        }
+        strip_stream_options(&mut body);
+        response = send(&body).await?;
+    }
+    observe_limits(limits, config.kind, &response);
 
     if !response.status().is_success() {
         if let Some(limited) = rate_limited(&response) {
@@ -491,7 +635,16 @@ pub async fn dispatch_cloud_openai(
 pub async fn dispatch_cloud_anthropic(
     client: &reqwest::Client,
     config: &CloudProviderConfig,
+    cleared: CloudCleared<PreparedRequest>,
+) -> RouterResult<ProviderStream> {
+    send_cloud_anthropic(client, config, cleared, None).await
+}
+
+async fn send_cloud_anthropic(
+    client: &reqwest::Client,
+    config: &CloudProviderConfig,
     mut cleared: CloudCleared<PreparedRequest>,
+    limits: Option<&RateLimitBook>,
 ) -> RouterResult<ProviderStream> {
     let base_url = validate_cloud_endpoint(&config.base_url)?;
     // The router has done this already; other callers of this public sink may not have.
@@ -530,6 +683,7 @@ pub async fn dispatch_cloud_anthropic(
         request.effort = None;
         response = send(&build_anthropic_request_body(&request)).await?;
     }
+    observe_limits(limits, config.kind, &response);
 
     if !response.status().is_success() {
         if let Some(limited) = rate_limited(&response) {
@@ -595,6 +749,12 @@ pub(crate) fn build_openai_request_body(request: &PreparedRequest) -> Value {
     map.insert("model".to_owned(), Value::String(request.model.clone()));
     map.insert("messages".to_owned(), Value::Array(messages));
     map.insert("stream".to_owned(), Value::Bool(true));
+    // Issue #63a: the final chunk reports the turn's token usage. Removed and the request sent once
+    // more if a server refuses it (see `strip_stream_options`).
+    map.insert(
+        "stream_options".to_owned(),
+        json!({ "include_usage": true }),
+    );
 
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request
@@ -812,8 +972,9 @@ fn parse_openai_sse_payload(data: &str) -> Vec<RouterResult<StreamChunk>> {
     }
 
     // Parse usage and llama-server KV-cache telemetry (`timings.cache_n` / `timings.prompt_n`).
-    let usage_obj = val.get("usage");
-    let timings_obj = val.get("timings");
+    // With `include_usage`, every chunk but the last carries `"usage": null`.
+    let usage_obj = val.get("usage").filter(|usage| usage.is_object());
+    let timings_obj = val.get("timings").filter(|timings| timings.is_object());
     if usage_obj.is_some() || timings_obj.is_some() || val.get("prompt_eval_count").is_some() {
         let metrics = UsageMetrics {
             prompt_tokens: usage_obj
@@ -826,7 +987,13 @@ fn parse_openai_sse_payload(data: &str) -> Vec<RouterResult<StreamChunk>> {
                 .or_else(|| val.get("eval_count").and_then(Value::as_u64)),
             cache_n: timings_obj
                 .and_then(|t| t.get("cache_n"))
-                .and_then(Value::as_u64),
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    usage_obj
+                        .and_then(|u| u.get("prompt_tokens_details"))
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(Value::as_u64)
+                }),
             prompt_n: timings_obj
                 .and_then(|t| t.get("prompt_n"))
                 .and_then(Value::as_u64),
@@ -939,16 +1106,21 @@ fn parse_anthropic_sse_payload(event_name: &str, data: &str) -> Vec<RouterResult
             Vec::new()
         }
         "message_start" => {
-            let input_tokens = val
-                .get("message")
-                .and_then(|m| m.get("usage"))
-                .and_then(|u| u.get("input_tokens"))
-                .and_then(Value::as_u64);
+            let usage = val.get("message").and_then(|m| m.get("usage"));
+            let field = |name: &str| usage.and_then(|u| u.get(name)).and_then(Value::as_u64);
+            let input_tokens = field("input_tokens");
+            let cache_read = field("cache_read_input_tokens");
+            let cache_write = field("cache_creation_input_tokens");
             if input_tokens.is_some() {
+                // `input_tokens` leaves out the cached prefix: the turn's whole prompt is all three.
                 vec![Ok(StreamChunk::Usage(UsageMetrics {
-                    prompt_tokens: input_tokens,
+                    prompt_tokens: input_tokens.map(|tokens| {
+                        tokens
+                            .saturating_add(cache_read.unwrap_or(0))
+                            .saturating_add(cache_write.unwrap_or(0))
+                    }),
                     completion_tokens: None,
-                    cache_n: None,
+                    cache_n: cache_read,
                     prompt_n: None,
                 }))]
             } else {
@@ -1015,5 +1187,75 @@ mod tests {
         );
         let empty = json!({"choices": [{"delta": {"reasoning": "", "reasoning_content": null}}]});
         assert!(chunks(&empty.to_string()).is_empty());
+    }
+
+    /// Issue #63a: with `include_usage`, every chunk carries `"usage": null` and only the last one
+    /// (with no choices) the counts, cached prefix included.
+    #[test]
+    fn include_usage_chunks_report_usage_once() {
+        let delta = json!({"choices": [{"delta": {"content": "Hi"}}], "usage": null});
+        assert_eq!(
+            chunks(&delta.to_string()),
+            [StreamChunk::TextDelta("Hi".to_owned())],
+            "a null usage is no usage"
+        );
+        let last = json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 40,
+                "prompt_tokens_details": {"cached_tokens": 1024}
+            }
+        });
+        assert_eq!(
+            chunks(&last.to_string()),
+            [StreamChunk::Usage(UsageMetrics {
+                prompt_tokens: Some(1200),
+                completion_tokens: Some(40),
+                cache_n: Some(1024),
+                prompt_n: None,
+            })]
+        );
+    }
+
+    #[test]
+    fn anthropic_prompt_tokens_include_the_cached_prefix() {
+        let start = json!({"type": "message_start", "message": {"usage": {
+            "input_tokens": 20, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 5
+        }}});
+        let parsed: Vec<StreamChunk> = parse_anthropic_sse_payload("message_start", &start.to_string())
+            .into_iter()
+            .map(|item| item.expect("chunk"))
+            .collect();
+        assert_eq!(
+            parsed,
+            [StreamChunk::Usage(UsageMetrics {
+                prompt_tokens: Some(1025),
+                completion_tokens: None,
+                cache_n: Some(1000),
+                prompt_n: None,
+            })]
+        );
+    }
+
+    #[test]
+    fn openai_bodies_ask_for_usage_and_can_drop_it() {
+        let request = PreparedRequest {
+            model: "m".to_owned(),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: None,
+            priority: crate::config::LocalPriority::Interactive,
+            effort: None,
+            tool_choice: None,
+        };
+        let mut body = build_openai_request_body(&request);
+        assert_eq!(body["stream_options"], json!({ "include_usage": true }));
+        assert!(strip_stream_options(&mut body));
+        assert!(body.get("stream_options").is_none());
+        assert!(!strip_stream_options(&mut body), "only once");
     }
 }

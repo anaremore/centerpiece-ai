@@ -271,6 +271,11 @@ impl CloudDispatcher for SubscriptionCliCloudDispatcher {
         command::resolve(self.config.provider, &self.config.executable).map(|_| ())
     }
 
+    /// `--version` only: no prompt, no model call, no tokens.
+    async fn probe(&self) -> Option<RouterResult<String>> {
+        Some(self.probe_available().await)
+    }
+
     async fn dispatch(
         &self,
         mut cleared: CloudCleared<PreparedRequest>,

@@ -7,6 +7,7 @@ pub mod salient;
 pub mod schema;
 pub mod sqlite;
 pub mod traits;
+pub mod usage;
 
 pub use crypto::{StoreKey, VaultCipher};
 pub use error::{StoreError, StoreResult};
@@ -21,5 +22,10 @@ pub use traits::{
     InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
     GoalFilter, MemoryFilter, MemorySearchHit, MemoryStore, QueryEmbedding, ProfileStore, ProposalOutcome, UndoOutcome, UndoScope, RawCaptureFilter, RawCaptureStore,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
-    TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore,
+    TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UsageStore,
+};
+pub use usage::{
+    sanitize_model_label, sanitize_profile_label, LaneTotals, PrivacyClass, ProfileTotals,
+    UsageBucket, UsageEvent, UsageFailover, UsageLane, UsageSummary, UsageSurface, UsageTotals,
+    MAX_RECENT_FAILOVERS, MAX_USAGE_BUCKETS, MAX_USAGE_LABEL_CHARS, UNKNOWN_USAGE_LABEL,
 };

@@ -20,7 +20,7 @@ use std::{
 
 use async_trait::async_trait;
 use axum::{extract::State, response::IntoResponse, Json};
-use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use core_heartbeat::{
     is_thread_digest, safe_duration_from_u64, Consolidator, HeartbeatEngine, HeartbeatResult, JobExecutionContext,
     JobExecutionOutput, JobExecutor, ProposedMutation, PushDispatcher, DEFAULT_RUN_TIMEOUT_SECS,
@@ -32,14 +32,14 @@ use core_router::{
     RoutingDecision, StreamChunk, ToolCallDelta,
 };
 use core_store::{
-    ApprovalStore, AuditFilter, AuditStore, InsightFilter, InsightStore, MemoryFilter, MemoryStore,
+    ApprovalStore, AuditStore, InsightFilter, InsightStore, MemoryFilter, MemoryStore,
     ScheduledJobStore, SqliteStore, StoreResult, TaskFilter, TaskStore, ThreadStore,
 };
 use core_types::{
     ApprovalStatus, ChatThread, DomainTag, InsightSeverity, JobAction, JobRun, JobRunOutcome,
     PendingApproval, ProactiveInsight, ScheduledJob, TaskStatus, TrustTaint,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
@@ -391,7 +391,7 @@ impl JobRunner {
         context: Vec<RetrievedContext>,
     ) -> StoreResult<RouteRequest> {
         let may_use_cloud =
-            job.allow_cloud && ctx.allow_cloud && self.has_cloud_budget(ctx.started_at).await?;
+            job.allow_cloud && ctx.allow_cloud && self.has_cloud_budget().await?;
         let thread = ChatThread {
             id: Uuid::new_v4(),
             title: job.name.clone(),
@@ -458,27 +458,20 @@ impl JobRunner {
             })
     }
 
-    /// Whether this month's cloud turns, by the router's estimates, left some of the budget.
-    async fn has_cloud_budget(&self, now: DateTime<Utc>) -> StoreResult<bool> {
+    /// Whether this month's cloud spending left some of the budget. Issue #63a: the same figure
+    /// as the paid fallback's gate (the usage ledger, plus the audit trail from before it, plus
+    /// paid answers still streaming). Fails closed: an unreadable figure is an error.
+    async fn has_cloud_budget(&self) -> StoreResult<bool> {
         let Some(cloud) = self.router.cloud_info() else {
             return Ok(false);
         };
         if cloud.input_cost_per_million_usd == 0.0 && cloud.output_cost_per_million_usd == 0.0 {
             return Ok(true);
         }
-        let month = now.date_naive().with_day(1).unwrap_or(now.date_naive());
-        let filter = AuditFilter {
-            event_type: Some("router_decision".to_owned()),
-            since: Some(month.and_time(NaiveTime::MIN).and_utc()),
-            ..AuditFilter::default()
-        };
-        let events = self.store.query_audit_events(&filter).await?;
-        let spent: f64 = events
-            .iter()
-            .filter(|event| core_router::SPENDING_OUTCOMES.contains(&event.outcome.as_str()))
-            .filter_map(|event| serde_json::from_str::<Value>(&event.detail_json).ok())
-            .filter_map(|detail| detail["est_cost_usd"].as_f64())
-            .sum();
+        let spent = self.router.spent_this_month().await.map_err(|err| {
+            tracing::warn!(error = %err, "this month's cloud spending cannot be read");
+            core_store::StoreError::InvalidData("cloud spending cannot be read".into())
+        })?;
         Ok(spent < self.router.policy().await.monthly_cloud_budget_usd)
     }
 
@@ -557,6 +550,8 @@ impl JobRunner {
                 break;
             }
         }
+        // Issue #63a: the job's model call goes into the usage ledger (`background` surface).
+        stream.settle_usage().await;
         let answer = stream.accumulated_text().to_owned();
         // Cards with an empty answer are the briefing, as in a chat turn (Issue #17a).
         let stored = !answer.is_empty() || !stream.cards().is_empty();
@@ -564,7 +559,7 @@ impl JobRunner {
             stream.persist_turn().await?;
         }
         let calls = stream.accumulated_tool_calls().to_vec();
-        Ok((answer, calls, stream.decision, stored))
+        Ok((answer, calls, stream.decision.clone(), stored))
     }
 }
 

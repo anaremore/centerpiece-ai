@@ -1,12 +1,26 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use core_types::{CloudCleared, EffortSupport};
+use serde::Serialize;
 
 use crate::config::{validate_cloud_endpoint, CloudProviderConfig, CloudProviderKind};
 use crate::effort::claude_model_takes_effort;
 use crate::error::RouterResult;
+use crate::ledger::RateLimitBook;
 use crate::prompt::PreparedRequest;
-use crate::providers::{dispatch_cloud, ProviderStream};
+use crate::providers::{cloud_provider_kind, dispatch_cloud_observed, ProviderStream};
 use crate::subscription_cli::FailoverCloudDispatcher;
+
+/// Issue #63a: whether one subscription CLI profile answers `--version` (no tokens, no model
+/// call). Metadata only: the configured label, the provider kind and a sanitized version line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloudProbe {
+    pub label: String,
+    pub provider: &'static str,
+    pub available: bool,
+    pub version: Option<String>,
+}
 
 /// What the router needs to know about a cloud backend before anything is sent to it.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +71,12 @@ pub trait CloudDispatcher: Send + Sync {
         None
     }
 
+    /// Issue #63a: a zero-token availability check (a subscription CLI's `--version`), or `None`
+    /// for a backend that has none. Never sends a prompt or calls a model.
+    async fn probe(&self) -> Option<RouterResult<String>> {
+        None
+    }
+
     async fn dispatch(
         &self,
         cleared: CloudCleared<PreparedRequest>,
@@ -67,12 +87,25 @@ pub trait CloudDispatcher: Send + Sync {
 pub struct HttpCloudDispatcher {
     client: reqwest::Client,
     config: CloudProviderConfig,
+    /// Where the official rate-limit headers of its responses are kept (Issue #63a).
+    limits: Option<Arc<RateLimitBook>>,
 }
 
 impl HttpCloudDispatcher {
     #[must_use]
     pub const fn new(client: reqwest::Client, config: CloudProviderConfig) -> Self {
-        Self { client, config }
+        Self {
+            client,
+            config,
+            limits: None,
+        }
+    }
+
+    /// Keeps the documented rate-limit headers of every response in `limits`.
+    #[must_use]
+    pub fn with_rate_limits(mut self, limits: Arc<RateLimitBook>) -> Self {
+        self.limits = Some(limits);
+        self
     }
 }
 
@@ -81,10 +114,7 @@ impl CloudDispatcher for HttpCloudDispatcher {
     fn info(&self) -> CloudBackendInfo {
         CloudBackendInfo {
             // Matches the serde names of `CloudProviderKind` already present in audit logs.
-            provider_kind: match self.config.kind {
-                CloudProviderKind::OpenAiCompatible => "open_ai_compatible",
-                CloudProviderKind::Anthropic => "anthropic",
-            },
+            provider_kind: cloud_provider_kind(self.config.kind),
             model: self.config.model.clone(),
             input_cost_per_million_usd: self.config.input_cost_per_million_usd,
             output_cost_per_million_usd: self.config.output_cost_per_million_usd,
@@ -112,7 +142,7 @@ impl CloudDispatcher for HttpCloudDispatcher {
         &self,
         cleared: CloudCleared<PreparedRequest>,
     ) -> RouterResult<ProviderStream> {
-        dispatch_cloud(&self.client, &self.config, cleared).await
+        dispatch_cloud_observed(&self.client, &self.config, cleared, self.limits.as_deref()).await
     }
 }
 

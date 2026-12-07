@@ -57,7 +57,10 @@ pub trait ForgetStore: Send + Sync {
     /// their messages, messages of older threads sent since, profile proposals and insights
     /// created since, and what was derived since: tasks, tool-call approvals (any state), goals and
     /// profile undo snapshots. The FTS5 index follows through the `memories` triggers, and
-    /// `secure_delete` overwrites the freed pages. Audit events stay: they hold no content.
+    /// `secure_delete` overwrites the freed pages. Audit events stay: they hold no content. So do
+    /// the rows of the zero-PII usage ledger (`usage_events`, Issue #63a): they hold only lanes,
+    /// labels and counts, are append-only, and the paid fallback's monthly budget is read from
+    /// them, so forgetting can never lower what this month cost.
     ///
     /// Limits: an older memory or task updated in place within the window, and style changes to
     /// the profile, keep their new content; there is no earlier version to return to.
