@@ -24,9 +24,15 @@ core-voice = { path = "../core-voice" }
 futures-util = { workspace = true, features = ["sink"] }
 # Same version as axum 0.7 uses; for the request body that is wiped when dropped unread.
 http-body = "1"
+# LAN-direct (Issue #86): the interfaces whose RFC 1918 / ULA addresses the LAN listener binds.
+if-addrs = "=0.15.0"
+# LAN-direct (Issue #86): the zero-PII `_<slug>-lan._tcp` beacon. Pure Rust, no async runtime.
+mdns-sd = { version = "=0.22.0", default-features = false }
 rand = "0.8"
 # Loopback-only setup discovery probes and the one-time SimpleFIN claim (Issue #9e).
 reqwest.workspace = true
+# LAN-direct (Issue #86): the daemon's self-signed LAN certificate, pinned by its SHA-256 (`hub_id`).
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
 # `debug-embed` so that tests serve the same bundled files as a release build.
 rust-embed = { version = "8.7", features = ["debug-embed", "mime-guess"] }
 # Only for the TLS side of relay connections; same provider and roots as `reqwest` uses.
@@ -38,6 +44,8 @@ subtle = { version = "2.6", default-features = false }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+# LAN-direct (Issue #86): TLS around the LAN WebSocket; same provider as the relay client.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # Same version as axum 0.7 uses, to keep a single WebSocket implementation in the tree.
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }

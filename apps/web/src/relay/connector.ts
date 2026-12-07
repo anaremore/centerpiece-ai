@@ -115,17 +115,24 @@ async function openRoom(
 
 /**
  * Runs the four handshake messages over `socket`. On failure the socket is closed and the error is
- * `rejected` if authentication failed, else `unreachable`.
+ * `rejected` if authentication failed, else `unreachable`. Aborting `signal` ends it at once, as a
+ * closed socket would: the socket is closed, and the caller wipes the handshake state.
  */
 export async function runHandshake(
   socket: RelaySocket,
   handshake: Handshake,
   now: () => number,
-  timeoutMs = HANDSHAKE_TIMEOUT_MS,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<E2eeSession> {
+  const timeoutMs = options.timeoutMs ?? HANDSHAKE_TIMEOUT_MS;
+  const signal = options.signal;
   const queue: Uint8Array[] = [];
   let wake: (() => void) | null = null;
   let ended = false;
+  const aborted = () => {
+    ended = true;
+    wake?.();
+  };
   socket.listen({
     message: (frame) => {
       queue.push(frame);
@@ -158,6 +165,8 @@ export async function runHandshake(
     return queue.shift()!;
   };
   try {
+    if (signal?.aborted) throw new RelayError("unreachable");
+    signal?.addEventListener("abort", aborted, { once: true });
     socket.send(handshake.hello);
     socket.send(handshake.respond(await next()));
     const session = handshake.finish(await next(), now());
@@ -175,6 +184,8 @@ export async function runHandshake(
     socket.close();
     if (error instanceof RelayError) throw error;
     throw new RelayError(isRejection(error) ? "rejected" : "unreachable");
+  } finally {
+    signal?.removeEventListener("abort", aborted);
   }
 }
 
@@ -198,7 +209,7 @@ export function reconnector(options: {
       throw new RelayError("unreachable");
     }
     try {
-      return { socket: opened.socket, session: await runHandshake(opened.socket, handshake, now) };
+      return { socket: opened.socket, session: await runHandshake(opened.socket, handshake, now, { signal }) };
     } finally {
       release(handshake);
     }
@@ -237,9 +248,10 @@ async function handshakeToPairing(
   handshake: Handshake,
   relayUrl: string,
   now: () => number,
+  signal: AbortSignal,
 ): Promise<Paired> {
   try {
-    const session = await runHandshake(socket, handshake, now);
+    const session = await runHandshake(socket, handshake, now, { signal });
     const device = handshake.takePaired();
     if (!device) {
       release(session);
@@ -271,7 +283,7 @@ export async function pairWithQr(
       );
     }
     const start = () => pairing.start(now());
-    return await handshakeToPairing(opened.socket, startOrClose(opened.socket, start), relayUrl, now);
+    return await handshakeToPairing(opened.socket, startOrClose(opened.socket, start), relayUrl, now, signal);
   } finally {
     // Never lets a failing `free` (wasm-bindgen's throws on an object a by-value call consumed)
     // discard a finished pairing.
@@ -299,7 +311,7 @@ export async function pairWithPin(
       );
     }
     const start = () => pairing.start(opened.room, now());
-    return await handshakeToPairing(opened.socket, startOrClose(opened.socket, start), relay, now);
+    return await handshakeToPairing(opened.socket, startOrClose(opened.socket, start), relay, now, signal);
   } finally {
     release(pairing);
   }

@@ -30,7 +30,7 @@ import { activeApiTransport, api } from "../api";
 import { readDeviceMute, writeDeviceMute } from "../lib/deviceMute.ts";
 import { privacyEvents } from "../relay/privacyEvents.ts";
 import { remoteState, subscribeRemote } from "../relay/remote.ts";
-import { setDeviceKeyStore, setPairingQrScanner } from "../relay/runtime.ts";
+import { setDeviceKeyStore, setLanTransport, setPairingQrScanner } from "../relay/runtime.ts";
 import { summarizeSync } from "../views/healthConnectModel.ts";
 import { setHealthConnectPanel } from "./healthConnectPanel.ts";
 import { openIdbStorage } from "./idbStorage.ts";
@@ -55,6 +55,8 @@ export async function bootMobileCompanion(options: { render: () => void }) {
     register: setDeviceKeyStore,
     // Only with the native CameraX/AVFoundation scanner plugin: Pair then offers "Scan QR code".
     registerQrScanner: setPairingQrScanner,
+    // Issue #86: only with the native LAN plugin; the phone then goes direct at home.
+    registerLanTransport: setLanTransport,
     brand,
     privacyEvents,
     // Ciphertext only; without IndexedDB the outbox stays in memory for this run.

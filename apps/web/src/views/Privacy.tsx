@@ -29,6 +29,7 @@ import { message, useAction, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel, formatDate, humanize, policyLabel } from "../labels";
 import { hardening } from "../hardeningClient";
 import { useRemote } from "../relay/remote";
+import { TRANSPORT_LABEL, useTransportPath } from "../relay/transportPath";
 
 // WebAuthn's ceremony and the list load only where passkeys can be used.
 const PasskeyList = lazy(() => import("./Passkeys").then((m) => ({ default: m.PasskeyList })));
@@ -538,6 +539,7 @@ function Devices({ onChange }: { onChange: () => void }) {
       }
     >
       <ErrorNote>{revoking.error ?? devices.error}</ErrorNote>
+      {!local && <TransportNote />}
       <BottomSheet
         open={confirming !== undefined}
         onClose={() => setConfirming(undefined)}
@@ -635,6 +637,21 @@ function Devices({ onChange }: { onChange: () => void }) {
         )}
       </div>
     </Section>
+  );
+}
+
+/**
+ * Issue #86: on a paired device, which path this connection took. Quiet on purpose: both are
+ * end-to-end encrypted the same way, so it is information, not a warning.
+ */
+function TransportNote() {
+  const path = useTransportPath();
+  if (!path) return null;
+  return (
+    <p className="flex flex-wrap items-center gap-2 text-sm text-muted" aria-live="polite">
+      This device is connected
+      <Badge tone={path === "lan" ? "local" : "neutral"}>{TRANSPORT_LABEL[path]}</Badge>
+    </p>
   );
 }
 

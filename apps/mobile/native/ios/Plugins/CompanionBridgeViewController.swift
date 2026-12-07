@@ -11,5 +11,6 @@ class CompanionBridgeViewController: CAPBridgeViewController {
         bridge?.registerPluginInstance(PairingQrScannerPlugin())
         bridge?.registerPluginInstance(HealthKitBridgePlugin())
         bridge?.registerPluginInstance(ShareBridgePlugin())
+        bridge?.registerPluginInstance(LanTransportPlugin())
     }
 }

@@ -8,6 +8,7 @@
  * over plaintext `http://` on a loopback name, so only that counts as local.
  */
 
+import type { LanTransport } from "./dualPathConnector.ts";
 import type { DeviceKeyStore } from "./keyStore.ts";
 
 /** The parts of `window` this looks at, so tests can pass fakes. */
@@ -94,4 +95,25 @@ export function registeredPairingQrScanner(): PairingQrScanner | null {
 /** Tests only. */
 export function resetPairingQrScannerForTests(): void {
   qrScanner = null;
+}
+
+let lanTransport: LanTransport | null = null;
+
+/**
+ * Called once by the mobile shell when its native LAN plugin (`NsdManager`/`NWBrowser` + pinned
+ * WSS) is present (Issue #86). Same swap rule as the key store. Browsers never have one: they stay
+ * on the relay.
+ */
+export function setLanTransport(transport: LanTransport): void {
+  if (lanTransport !== null && lanTransport !== transport) throw new Error("a LAN transport is already registered");
+  lanTransport = transport;
+}
+
+export function registeredLanTransport(): LanTransport | null {
+  return lanTransport;
+}
+
+/** Tests only. */
+export function resetLanTransportForTests(): void {
+  lanTransport = null;
 }

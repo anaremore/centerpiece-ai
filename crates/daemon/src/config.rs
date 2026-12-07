@@ -211,6 +211,28 @@ pub struct DaemonSection {
     /// Off unless present: nothing is ever spawned without it. Run with an allowlisted environment, a
     /// 3 s timeout and a 16 KiB output cap, at most once a minute; anything malformed is ignored.
     pub quota_probe_cmd: Option<Vec<String>>,
+    /// Issue #86 (ADR-052): LAN-direct for paired devices at home. Off unless `enabled = true`.
+    pub lan: LanSection,
+}
+
+/// `[daemon.lan]`: a TLS WebSocket listener on this machine's RFC 1918 / ULA addresses only,
+/// speaking the same `core-e2ee` session as the relay, plus a zero-PII mDNS beacon. Never a
+/// plaintext API, never a public address.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LanSection {
+    pub enabled: bool,
+    /// TCP port on each LAN address (1024 or higher). Devices find it by mDNS.
+    pub port: u16,
+}
+
+impl Default for LanSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: core_api::DEFAULT_LAN_PORT,
+        }
+    }
 }
 
 impl Default for DaemonSection {
@@ -245,6 +267,7 @@ impl Default for DaemonSection {
             audio: None,
             push: None,
             quota_probe_cmd: None,
+            lan: LanSection::default(),
         }
     }
 }
@@ -463,6 +486,10 @@ impl Config {
                 OLLAMA_NUM_CTX_RANGE.end()
             );
         }
+        ensure!(
+            daemon.lan.port >= 1024,
+            "daemon.lan.port must be 1024 or higher"
+        );
         if let Some(keep_alive) = &daemon.local_keep_alive {
             validate_ollama_keep_alive(keep_alive.trim()).context("daemon.local_keep_alive")?;
         }
@@ -928,6 +955,29 @@ mod tests {
 
     fn parse(text: &str) -> anyhow::Result<Config> {
         Config::parse(text, &Overrides::default(), |_| None)
+    }
+
+    /// Issue #86: LAN-direct is off unless asked for, and its section is strict.
+    #[test]
+    fn lan_direct_is_opt_in_with_a_checked_port() {
+        let config = parse("").expect("defaults");
+        assert!(!config.daemon.lan.enabled);
+        assert_eq!(config.daemon.lan.port, core_api::DEFAULT_LAN_PORT);
+        let on = parse("[daemon.lan]
+enabled = true
+port = 50000").expect("on");
+        assert!(on.daemon.lan.enabled);
+        assert_eq!(on.daemon.lan.port, 50000);
+        for bad in [
+            "[daemon.lan]
+port = 0",
+            "[daemon.lan]
+port = 80",
+            "[daemon.lan]
+bind = \"0.0.0.0\"",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

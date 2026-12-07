@@ -31,6 +31,7 @@ mod hue;
 mod hue_tools;
 mod ingest;
 mod jobs;
+mod lan;
 mod managed_voice;
 mod memory_embed;
 mod memory_lifecycle;
@@ -102,6 +103,7 @@ pub use discovery::{
 };
 pub use notifications::{load_prefs as load_notification_prefs, NOTIFICATION_PREFS_KEY};
 pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};
+pub use lan::{lan_tag, service_type as lan_service_type, start_lan, stop_lan, LanError, LanInfo, DEFAULT_LAN_PORT};
 pub use relay::{start_relay, stop_relay, RelayClient};
 pub use session::{is_secret_shaped, LAUNCH_TICKET_TTL, MAX_LAUNCH_TICKETS, SESSION_TTL_DAYS};
 pub use setup::{
@@ -172,6 +174,8 @@ pub struct AppState {
     devices: Arc<DeviceService>,
     /// The relay client, replaced live when Settings changes the relay (Issue #42).
     relay: Arc<relay::RelaySupervisor>,
+    /// The LAN-direct listener (Issue #86), when `[daemon.lan]` turns it on.
+    lan: Arc<lan::LanSupervisor>,
     access: Arc<AccessPolicy>,
     consents: Arc<ConsentStore>,
     /// Keeps the stored and the live privacy policy in the same order.
@@ -314,6 +318,7 @@ impl AppState {
             router,
             devices,
             relay: Arc::default(),
+            lan: Arc::default(),
             access: Arc::new(access),
             consents: Arc::default(),
             policy_write: Arc::default(),
@@ -843,6 +848,9 @@ fn user_routes() -> Router<AppState> {
         .route("/schedules/:id/run", post(jobs::run_now))
         .route("/audit", get(records::list_audit))
         .route("/devices", get(devices::list))
+        // Issue #86: the LAN pin (`hub_id`) and port. Through the relay this is read inside the
+        // E2EE session, which is what makes the pin a device learns trustworthy.
+        .route("/devices/lan", get(lan::info))
         .route("/devices/:id/revoke", post(devices::revoke))
         .route("/devices/revoke-all", post(devices::revoke_all))
         // Spotify "Now Playing" (Issue #26b): the live player and the card's 1-tap controls, for

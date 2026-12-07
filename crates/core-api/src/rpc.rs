@@ -50,11 +50,12 @@ use futures_util::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     sync::{mpsc, OwnedSemaphorePermit, Semaphore},
     task::{AbortHandle, JoinSet},
     time::{interval_at, timeout, Instant},
 };
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 use tower::ServiceExt;
 use tracing::debug;
 use zeroize::Zeroizing;
@@ -64,7 +65,7 @@ use crate::{
     auth::RemoteDevice,
     devices::device_uuid,
     error::ApiError,
-    relay::{Ws, PING_EVERY, SILENCE_LIMIT},
+    relay::{PING_EVERY, SILENCE_LIMIT},
     AUDIO_MEMO_PATH, AUDIO_TRANSCRIBE_PATH, MAX_AUDIO_MEMO_BYTES, MAX_BODY_BYTES,
     MAX_CHAT_BODY_BYTES,
 };
@@ -590,8 +591,11 @@ async fn send_response(
 ///
 /// The caller must drop this future as soon as the device is revoked. Reading and writing run
 /// independently: if one waited for the other, two sides sending at full speed could block each other.
-pub(crate) async fn serve(
-    ws: Ws,
+///
+/// Generic over the byte stream under the WebSocket, so the relay (TLS client) and the LAN-direct
+/// listener (TLS server, Issue #86) serve exactly the same multiplexer.
+pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: WebSocketStream<S>,
     session: Session,
     api: Router,
     device: RevocationToken,
@@ -636,8 +640,8 @@ fn lock(session: &Mutex<Session>) -> MutexGuard<'_, Session> {
 }
 
 /// Returns `Ok` once the device has closed its side and its requests are done.
-async fn read_frames(
-    stream: &mut SplitStream<Ws>,
+async fn read_frames<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut SplitStream<WebSocketStream<S>>,
     session: &Mutex<Session>,
     mut requests: Requests,
 ) -> Result<(), Broken> {
@@ -668,8 +672,8 @@ async fn read_frames(
 }
 
 /// Encrypts and sends what is queued, then the encrypted close once no sender is left.
-async fn write_frames(
-    sink: &mut SplitSink<Ws, Message>,
+async fn write_frames<S: AsyncRead + AsyncWrite + Unpin>(
+    sink: &mut SplitSink<WebSocketStream<S>, Message>,
     session: &Mutex<Session>,
     mut queue: mpsc::Receiver<Vec<u8>>,
     now: impl Fn() -> u64,
@@ -695,7 +699,10 @@ async fn write_frames(
     }
 }
 
-async fn send(sink: &mut SplitSink<Ws, Message>, message: Message) -> Result<(), ()> {
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    sink: &mut SplitSink<WebSocketStream<S>, Message>,
+    message: Message,
+) -> Result<(), ()> {
     match timeout(WRITE_LIMIT, sink.send(message)).await {
         Ok(Ok(())) => Ok(()),
         _ => Err(()),
