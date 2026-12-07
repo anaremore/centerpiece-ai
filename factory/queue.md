@@ -7,13 +7,10 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #55 (`v0.7`, Tier A — Dispatched to Claude 2, merges alone):** **Delight Bet #2 — Sleep-Time Thread Distillation, 150-Token `<situational_awareness>` ("LifeMap") & 2-Turn Entity Carry (`ADR-033`)**:
+- **Issue #55 (`v0.7`, Tier A — Implementing on Claude 2, merges alone):** **Delight Bet #2 — Sleep-Time Thread Distillation, 150-Token `<situational_awareness>` ("LifeMap") & 2-Turn Entity Carry (`ADR-033`)**:
   - Extend `crates/core-heartbeat/src/consolidator.rs` so idle/rotated threads get distilled asynchronously into taint-partitioned `<recent_continuity>` (48h rolling window; strictly tagged with the `(DomainTag, TrustTaint)` union of source turns so zero `LocalOnly` facts ever enter `CloudCleared<T>`).
   - Pre-compute a compact ~150-token `LocalOnly` `<situational_awareness>` header (local time, next 2 calendar events today, due/overdue task count, active home/music summary) included only on local turns.
   - Carry salient subject nouns from the previous 1–2 user turns into Layer B retrieval on `back_reference` follow-ups.
-- **Issue #56 (`v0.7`, Tier B w/ Tier A rigor on `McpHost` gate — Dispatched to Claude 1):** **Delight Bet #3 — `< 30 ms` Deterministic Reflex Fast-Path & Sentence-Pipelined Kokoro TTS (`ADR-034`)**:
-  - Add a deterministic slot/entity reflex matcher ahead of `ModelRouter` for unambiguous Hue/Spotify/quick-timer commands, gated strictly through `McpHost` and logged with `[Action run: ...]` breadcrumbs into `chat_messages`.
-  - Stream completed sentences from `RoutedStream` chunk-by-chunk into `core-voice` Kokoro ONNX so spoken QuickChat TTFA drops from ~3s to ~500 ms.
 
 ---
 
@@ -66,3 +63,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#52** | `v0.6` | A | `a2f40b9` | Structural Capability-Gated Routing & Stray Card Cleanup (`ADR-030`): deleted fragile `PHOTO_NOUNS` English grammar (`PHOTO_PLACE_WORDS`, `is_world_photo_shape`, `has_proper_name`, Rust & TS), removed Layer B retrieved-record card promotion (`card_domains(domains)` — stray FTS5/memory hits still taint `TaintedContext` without hijacking unrelated turns with Email/Finance cards), capability-gated `SmartHome`/`Media` (`ActiveCapabilities`, hiding bridge-less built-in `hue` tools in `offered_tools`), and codified the Deterministic Security Floor contract (merges alone) |
 | **#53** | `v0.7` | B | `d94a31b` | Delight Bet #1 — Character & Cadence Zone 1 Voice, Live Local-Only Hue Enum Tool Schemas (pinned local against live cloud-swap TOCTOU), CPU-Pinned Ollama `/api/embed` (`num_gpu: 0`) & Updated VRAM-Tier Model Recommendations (`qwen3:30b-a3b` / `14b` / `8b`, `ADR-031`) |
 | **#54** | `v0.7` | A | `1552bcd` | Delight Bet #4 — Capability-Aware Hybrid Escalation (`ADR-032`): narrow immediate-neighbor first-person epistemic frames in Rust & TS `classify`, curly-apostrophe normalization with full `apostrophe_parts` positive-cue coverage (zero privacy downgrade on any contraction/quote), and fail-closed 1-click **"Ask Cloud"** chip on eligible local turns (`525/525` web, **`94.60 KiB / 120.00 KiB` gzip**; merges alone) |
+| **#56** | `v0.7` | B | `ac45f17` | Delight Bet #3 — `< 30 ms` Deterministic Reflex Fast-Path & Sentence-Pipelined Kokoro TTS (`ADR-034`): unambiguous Hue/Spotify reflex matcher (`reflex.rs`) strictly gated through `McpHost::invoke` with `pinned_local = true`, `[Action run: ...]` breadcrumbs, and refreshed cards; streaming `SentenceStream` + 1-ahead `speechQueue` in lazy Quick Chat (`548/548` web, **`94.59 KiB / 120.00 KiB` gzip**) |
