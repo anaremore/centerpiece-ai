@@ -407,6 +407,145 @@ fn a_nested_flate_object_stream_bomb_is_refused() {
     assert_eq!(extract(&pdf).unwrap_err(), PdfRejection::DecompressionBomb);
 }
 
+/// N-1 (#77 re-check): a one-page PDF with `k` streams `S_i` whose `/Length` is `L_i 0 R`, where
+/// object `L_i` lives in object stream `C_i` next to a `member_bytes` string. `lopdf` decodes and
+/// keeps each `C_i` while resolving the `/Length` of `S_i`, before the load filter sees either.
+/// `container_dict` is the start of each container's dictionary; `first_key` its `/First` key.
+/// The cross-reference table is a stream: only one can mark objects as compressed.
+fn indirect_length_pdf(
+    k: usize,
+    container_dict: &str,
+    first_key: &str,
+    member_bytes: usize,
+) -> Vec<u8> {
+    let text = content_for(&["Object streams follow"]);
+    let mut objects = page_objects(vec![stream("", &text)], Vec::new(), FONT_F1);
+    let first_stream = objects.len() + 1;
+    let first_container = first_stream + k;
+    let first_member = first_container + k;
+    let data = b"hello";
+    for i in 0..k {
+        let length_id = first_member + 2 * i;
+        let mut body = format!("<< /Length {length_id} 0 R >>\nstream\n").into_bytes();
+        body.extend(data);
+        body.extend(b"\nendstream");
+        objects.push(body);
+    }
+    let string = format!("({})", "a".repeat(member_bytes));
+    for i in 0..k {
+        let length_id = first_member + 2 * i;
+        let length = data.len().to_string();
+        let members = format!("{length} {string}");
+        let index = format!("{length_id} 0 {} {} ", length_id + 1, length.len() + 1);
+        let packed = zlib(format!("{index}{members}").as_bytes());
+        objects.push(stream(
+            &format!(
+                "{container_dict} /N 2 {first_key} {} /Filter /FlateDecode",
+                index.len()
+            ),
+            &packed,
+        ));
+    }
+
+    let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    // Type 1 (offset) or type 2 (container, index) entries, `/W [1 4 2]`.
+    let mut entries: Vec<(u8, u32, u16)> = vec![(0, 0, 0xFFFF)];
+    for (n, body) in objects.iter().enumerate() {
+        entries.push((1, u32::try_from(out.len()).unwrap(), 0));
+        out.extend(format!("{} 0 obj\n", n + 1).as_bytes());
+        out.extend(body);
+        out.extend(b"\nendobj\n");
+    }
+    for i in 0..k {
+        let container = u32::try_from(first_container + i).unwrap();
+        entries.push((2, container, 0));
+        entries.push((2, container, 1));
+    }
+    let xref_id = entries.len();
+    let xref_offset = out.len();
+    entries.push((1, u32::try_from(xref_offset).unwrap(), 0));
+    let mut table = Vec::with_capacity(entries.len() * 7);
+    for (kind, field, index) in entries {
+        table.push(kind);
+        table.extend(field.to_be_bytes());
+        table.extend(index.to_be_bytes());
+    }
+    out.extend(format!("{xref_id} 0 obj\n").as_bytes());
+    out.extend(stream(
+        &format!("/Type /XRef /Size {} /W [1 4 2] /Root 1 0 R", xref_id + 1),
+        &table,
+    ));
+    out.extend(format!("\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    out
+}
+
+/// N-1 (#77 re-check, reproduced at 365 KiB → 334 MiB): many object streams reached only through
+/// indirect `/Length`s are all decoded and kept by `lopdf` before the load filter sees one, and
+/// marked as images they are never charged to the budget at all. The document is refused before
+/// loading, whether its containers say `/Type /ObjStm` or not and however `/First` is spelled.
+#[test]
+fn indirect_lengths_through_many_object_streams_are_refused_before_loading() {
+    let k = 50;
+    assert!(k > MAX_PDF_OBJECT_STREAMS);
+    for (container_dict, first_key) in [
+        ("/Type /ObjStm /Subtype /Image", "/First"),
+        ("/Subtype /Image", "/Fir#73t"),
+    ] {
+        let pdf = indirect_length_pdf(k, container_dict, first_key, MIB - 4 * 1024);
+        assert!(pdf.len() < 200 * 1024, "{}", pdf.len());
+        assert_eq!(count_object_stream_containers(&pdf), k, "{container_dict}");
+        // The load itself never notices: the containers cost `k` MiB, none of it charged.
+        let doc = load(&pdf, false, far_deadline()).expect("the budget alone lets it through");
+        assert_eq!(doc.get_pages().len(), 1);
+        drop(doc);
+        assert_eq!(
+            extract(&pdf).unwrap_err(),
+            PdfRejection::DecompressionBomb,
+            "{container_dict}"
+        );
+    }
+
+    // Up to the cap the same shape reads, members and all.
+    let pdf = indirect_length_pdf(MAX_PDF_OBJECT_STREAMS, "/Type /ObjStm", "/First", 1024);
+    let doc = load(&pdf, false, far_deadline()).expect("at the cap");
+    let first_member = 6 + 2 * u32::try_from(MAX_PDF_OBJECT_STREAMS).unwrap();
+    let member = |id: u32| doc.get_object((id, 0)).expect("member").clone();
+    assert_eq!(member(first_member).as_i64().expect("a length"), 5);
+    assert_eq!(
+        member(first_member + 1).as_str().expect("a string").len(),
+        1024
+    );
+    drop(doc);
+    assert_eq!(
+        extract(&pdf).expect("at the cap").pages[0].text.as_str(),
+        "Object streams follow"
+    );
+}
+
+#[test]
+fn object_stream_containers_are_counted_lexically() {
+    let count = |bytes: &[u8]| count_object_stream_containers(bytes);
+    assert_eq!(count(b"<< /Type /ObjStm /N 3 /First 17 >>"), 1);
+    assert_eq!(count(b"<</First 17>>"), 1);
+    assert_eq!(count(b"<< /Fir#73t 17 >>"), 1, "escaped");
+    assert_eq!(
+        count(b"<< /First#zz 17 >>"),
+        1,
+        "lopdf ends the name at `#z`"
+    );
+    // An outline item's `/First` is a reference.
+    assert_eq!(count(b"<< /First 12 0 R /Last 14 0 R >>"), 0);
+    assert_eq!(count(b"<< /First\n12\r\n0\tR >>"), 0);
+    // Spellings that might not be read as a reference are counted.
+    assert_eq!(count(b"<< /First 12 %c\n0 R >>"), 1);
+    assert_eq!(count(b"<< /First 99999999999 0 R >>"), 1);
+    assert_eq!(count(b"<< /First 12 99999 R >>"), 1);
+    assert_eq!(count(b"<< /First 12 0 >>"), 1);
+    assert_eq!(count(b"<< /First -1 >> /First"), 2);
+    // Other names are not.
+    assert_eq!(count(b"<< /Firsts 1 /Firs 2 /ObjStm 3 /FirstPage 4 >>"), 0);
+}
+
 /// One flate stream inflating past the whole budget, as page content.
 #[test]
 fn a_single_page_content_bomb_is_refused() {

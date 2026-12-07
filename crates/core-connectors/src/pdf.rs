@@ -8,7 +8,10 @@
 //! - **Before parsing:** at most [`MAX_PDF_FILE_BYTES`], `%PDF-` magic bytes, and at most
 //!   [`MAX_PDF_XREF_SECTIONS`] cross-reference sections (a lexical count of `/Prev` and `/XRefStm`
 //!   names, `#xx` escapes decoded), because cross-reference streams are decoded by `lopdf` before
-//!   any object reaches the load filter below.
+//!   any object reaches the load filter below; and at most [`MAX_PDF_OBJECT_STREAMS`] object-stream
+//!   containers (a lexical count of `/First` keys with a direct value), because `lopdf` decodes
+//!   and keeps a container whenever a stream's indirect `/Length` lives in it, before the load
+//!   filter sees the stream or the container.
 //! - **While loading:** every object passes [`budget_filter`] *before* `lopdf` can decode it. The
 //!   filter charges what each object keeps in memory against one cumulative budget per document
 //!   ([`MAX_PDF_DECODED_BYTES`]): a filtered stream is decoded in place against it, so `n` small
@@ -69,6 +72,10 @@ pub const MAX_PDF_DECODED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PDF_LOAD_STREAM_BYTES: usize = 1024 * 1024;
 /// Most cross-reference sections (`/Prev` + `/XRefStm`) a document may name.
 pub const MAX_PDF_XREF_SECTIONS: usize = 16;
+/// Most object-stream containers a document may hold. `lopdf` keeps every container it decoded
+/// to resolve an object (each at most [`MAX_PDF_LOAD_STREAM_BYTES`] decoded) until the load ends,
+/// outside the load filter's budget, so together they stay within [`MAX_PDF_DECODED_BYTES`].
+pub const MAX_PDF_OBJECT_STREAMS: usize = MAX_PDF_DECODED_BYTES / MAX_PDF_LOAD_STREAM_BYTES;
 /// One page's content streams together, and each of its fonts' `ToUnicode` maps.
 pub const MAX_PDF_PAGE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 /// Most fonts one page may use.
@@ -265,6 +272,9 @@ fn extract_until(
     precheck(bytes, limits)?;
     if count_xref_section_names(bytes) > MAX_PDF_XREF_SECTIONS {
         return Err(PdfRejection::TooComplex);
+    }
+    if count_object_stream_containers(bytes) > MAX_PDF_OBJECT_STREAMS {
+        return Err(PdfRejection::DecompressionBomb);
     }
     let mut doc = load(bytes, false, deadline)?;
     if doc.get_pages().is_empty() {
@@ -603,54 +613,124 @@ fn is_never_read(dict: &Dictionary) -> bool {
 /// cross-reference section after the first is named by one; streams cannot hide one, since a
 /// trailer or cross-reference stream dictionary is never inside a compressed object stream.
 fn count_xref_section_names(bytes: &[u8]) -> usize {
-    const fn is_delimiter_or_space(b: u8) -> bool {
-        matches!(
-            b,
-            0 | b'\t'
-                | b'\n'
-                | 0x0C
-                | b'\r'
-                | b' '
-                | b'('
-                | b')'
-                | b'<'
-                | b'>'
-                | b'['
-                | b']'
-                | b'{'
-                | b'}'
-                | b'/'
-                | b'%'
-        )
+    raw_names(bytes)
+        .filter(|(name, _)| name.is(b"Prev") || name.is(b"XRefStm"))
+        .count()
+}
+
+/// How many object-stream containers the raw file may hold: its `/First` names that are not
+/// followed by an indirect reference (an outline item's `/First`).
+///
+/// `lopdf` decodes a container, and keeps the objects it parsed from it until the load ends,
+/// whenever it resolves an object through it: a stream whose `/Length` is a reference to an
+/// object in a container makes it do so before the load filter sees the stream or the container
+/// (#77 re-check N-1). It reads the container's `/First` as a direct integer and keeps nothing
+/// from a non-empty container without one. A container is a stream, so its dictionary is in the
+/// raw file, never inside another object stream; `/Type /ObjStm` is not what is counted, because
+/// `lopdf` does not require it of a container it resolves an object through.
+fn count_object_stream_containers(bytes: &[u8]) -> usize {
+    raw_names(bytes)
+        .filter(|(name, end)| name.is(b"First") && !starts_with_reference(&bytes[*end..]))
+        .count()
+}
+
+/// Whether `bytes` starts with an indirect reference (`n g R`) spelled with white space only
+/// and numbers in range, which `lopdf` always reads as a reference. Any other spelling (a
+/// comment in between, a sign, an out-of-range number) is not taken for one, so that a container
+/// is never left uncounted.
+fn starts_with_reference(bytes: &[u8]) -> bool {
+    let Some((number, rest)) = leading_number(skip_pdf_whitespace(bytes)) else {
+        return false;
+    };
+    let Some((generation, rest)) = leading_number(skip_pdf_whitespace(rest)) else {
+        return false;
+    };
+    u32::try_from(number).is_ok()
+        && u16::try_from(generation).is_ok()
+        && skip_pdf_whitespace(rest).first() == Some(&b'R')
+}
+
+/// The unsigned decimal number `bytes` starts with, and what follows it.
+fn leading_number(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
     }
-    let mut count = 0;
+    let value = bytes[..digits].iter().try_fold(0u64, |value, &digit| {
+        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+    })?;
+    Some((value, &bytes[digits..]))
+}
+
+const fn is_pdf_whitespace(b: u8) -> bool {
+    matches!(b, 0 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
+}
+
+fn skip_pdf_whitespace(bytes: &[u8]) -> &[u8] {
+    let blanks = bytes.iter().take_while(|&&b| is_pdf_whitespace(b)).count();
+    &bytes[blanks..]
+}
+
+/// The first nine bytes of a name: enough to tell apart every name looked for here.
+struct ShortName {
+    bytes: [u8; 9],
+    len: usize,
+}
+
+impl ShortName {
+    fn is(&self, name: &[u8]) -> bool {
+        &self.bytes[..self.len] == name
+    }
+}
+
+/// Every name in the raw file as `lopdf` reads one (a `#` and two hexadecimal digits stand for
+/// one byte; any other `#` ends the name), with the offset just after it.
+fn raw_names(bytes: &[u8]) -> impl Iterator<Item = (ShortName, usize)> + '_ {
+    const fn is_delimiter_or_space(b: u8) -> bool {
+        is_pdf_whitespace(b)
+            || matches!(
+                b,
+                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+            )
+    }
+    fn hex(b: u8) -> Option<u8> {
+        char::from(b)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    }
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'/' {
+    std::iter::from_fn(move || {
+        while i < bytes.len() && bytes[i] != b'/' {
             i += 1;
-            continue;
+        }
+        if i >= bytes.len() {
+            return None;
         }
         i += 1;
-        let mut name = Vec::with_capacity(8);
+        let mut name = ShortName {
+            bytes: [0; 9],
+            len: 0,
+        };
         while i < bytes.len() && !is_delimiter_or_space(bytes[i]) {
-            let mut b = bytes[i];
-            i += 1;
-            if b == b'#' && i + 1 < bytes.len() {
-                let hex = |c: u8| (c as char).to_digit(16);
-                if let (Some(hi), Some(lo)) = (hex(bytes[i]), hex(bytes[i + 1])) {
-                    b = (hi * 16 + lo) as u8;
-                    i += 2;
-                }
-            }
-            if name.len() <= 8 {
-                name.push(b);
+            let byte = if bytes[i] == b'#' {
+                let high = bytes.get(i + 1).copied().and_then(hex);
+                let low = bytes.get(i + 2).copied().and_then(hex);
+                let (Some(high), Some(low)) = (high, low) else {
+                    break;
+                };
+                i += 3;
+                high << 4 | low
+            } else {
+                i += 1;
+                bytes[i - 1]
+            };
+            if name.len < name.bytes.len() {
+                name.bytes[name.len] = byte;
+                name.len += 1;
             }
         }
-        if name == b"Prev" || name == b"XRefStm" {
-            count += 1;
-        }
-    }
-    count
+        Some((name, i))
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
