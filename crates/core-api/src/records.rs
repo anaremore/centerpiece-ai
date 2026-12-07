@@ -28,6 +28,10 @@ const MAX_LIMIT: usize = 500;
 const MAX_DOGFOOD_LIMIT: usize = 200;
 const DEFAULT_LIMIT: usize = 100;
 const MAX_TITLE_CHARS: usize = 200;
+/// Issue #65: a task's notes, as edited in Tasks & Memory.
+const MAX_NOTES_CHARS: usize = 4_000;
+/// Issue #65: a memory's content, as typed or edited by the user.
+const MAX_MEMORY_CONTENT_CHARS: usize = 16_000;
 
 /// An event caused by the user of this daemon, here or on a paired device.
 pub fn audit_event(
@@ -227,13 +231,17 @@ pub async fn set_task_status(
 }
 
 /// `PATCH /tasks/:id` (Issue #29b): any of the status and the due date. `due_at: null` clears the
-/// due date; leaving it out keeps it.
+/// due date; leaving it out keeps it. Issue #65: also the title (trimmed, 1 to 200 characters) and
+/// the notes (`null` or blank clears them, at most 4,000 characters).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskPatch {
     status: Option<TaskStatus>,
     #[serde(default, deserialize_with = "present")]
     due_at: Option<Option<DateTime<Utc>>>,
+    title: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    notes: Option<Option<String>>,
 }
 
 /// A field that is present, even as `null`, is `Some`; an absent one stays `None` (by `default`).
@@ -245,28 +253,79 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+/// Trimmed notes, `None` when blank; refused above [`MAX_NOTES_CHARS`].
+fn valid_notes(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(notes) = raw else { return Ok(None) };
+    let notes = notes.trim();
+    if notes.chars().count() > MAX_NOTES_CHARS {
+        return Err(ApiError::invalid(format!(
+            "notes must have at most {MAX_NOTES_CHARS} characters"
+        )));
+    }
+    Ok((!notes.is_empty()).then(|| notes.to_owned()))
+}
+
 pub async fn update_task(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<TaskPatch>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if body.status.is_none() && body.due_at.is_none() {
-        return Err(ApiError::invalid("nothing to change: send status or due_at"));
+    if body.status.is_none() && body.due_at.is_none() && body.title.is_none() && body.notes.is_none() {
+        return Err(ApiError::invalid(
+            "nothing to change: send status, due_at, title or notes",
+        ));
     }
-    let mut task = state
-        .store
-        .get_task(id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("task"))?;
-    if let Some(status) = body.status {
-        task.status = status;
-    }
-    if let Some(due_at) = body.due_at {
-        task.due_at = due_at;
-    }
-    task.updated_at = Utc::now();
-    state.store.upsert_task(&task).await?;
-    Ok(Json(task))
+    // Validated before the lookup, so a bad edit never changes anything.
+    let title = body.title.as_deref().map(valid_title).transpose()?;
+    let notes = body.notes.map(valid_notes).transpose()?;
+    to_completion(async move {
+        let mut task = state
+            .store
+            .get_task(id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("task"))?;
+        if let Some(status) = body.status {
+            task.status = status;
+        }
+        if let Some(due_at) = body.due_at {
+            task.due_at = due_at;
+        }
+        if let Some(title) = title {
+            task.title = title;
+        }
+        if let Some(notes) = notes {
+            task.notes = notes;
+        }
+        // The trust stays as stored: an edit never makes an imported task look typed by the user.
+        task.updated_at = Utc::now();
+        state.store.upsert_task(&task).await?;
+        Ok(Json(task))
+    })
+    .await
+}
+
+/// `DELETE /tasks/:id` (Issue #65): `204`, or `404` if there is no such task. The audit event
+/// carries the id and domain only, never the title.
+pub async fn delete_task(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    to_completion(async move {
+        let task = state
+            .store
+            .get_task(id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("task"))?;
+        if !state.store.delete_task(id).await? {
+            return Err(ApiError::not_found("task"));
+        }
+        let mut event = audit_event(actor, "task_deleted", "deleted", json!({ "task_id": id }));
+        event.domains = BTreeSet::from([task.domain]);
+        state.store.append_audit_event(&event).await?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// A memory without its embedding, which is large and of no use to a client.
@@ -303,9 +362,12 @@ pub struct MemoryQuery {
     q: Option<String>,
     domain: Option<DomainTag>,
     limit: Option<usize>,
+    /// Issue #65: the daemon's own chat digests (`source_refs` `thread_distill:…`, ADR-033) are left
+    /// out unless this is `true`, so the list shows what the user and connectors saved.
+    include_digests: Option<bool>,
 }
 
-/// Best matches first with `q`, newest first without.
+/// Best matches first with `q`, newest first without. Chat digests only with `include_digests=true`.
 pub async fn search_memory(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<MemoryQuery>,
@@ -313,6 +375,8 @@ pub async fn search_memory(
     let filter = MemoryFilter {
         domain: query.domain,
         limit: Some(clamp(query.limit)),
+        exclude_source_ref_prefix: (!query.include_digests.unwrap_or(false))
+            .then(|| core_heartbeat::THREAD_DISTILL_REF_PREFIX.to_owned()),
         ..MemoryFilter::default()
     };
     let memories: Vec<MemoryView> = match query.q.as_deref().map(str::trim) {
@@ -340,14 +404,12 @@ pub async fn create_memory(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<NewMemory>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if body.content.trim().is_empty() {
-        return Err(ApiError::invalid("content must not be empty"));
-    }
+    let content = valid_content(body.content)?;
     let now = Utc::now();
     let entry = MemoryEntry {
         id: Uuid::new_v4(),
         title: valid_title(&body.title)?,
-        content: body.content,
+        content,
         domain: body.domain.unwrap_or(DomainTag::Notes),
         trust: TrustTaint::TrustedUser,
         source_refs: Vec::new(),
@@ -359,6 +421,117 @@ pub async fn create_memory(
     // Issue #41: embedded locally in the background, if at all; the write never waits for it.
     state.memory_embeddings().nudge();
     Ok((StatusCode::CREATED, Json(MemoryView::from(entry))))
+}
+
+/// Memory content as given (only checked, never trimmed), 1 to [`MAX_MEMORY_CONTENT_CHARS`].
+fn valid_content(content: String) -> Result<String, ApiError> {
+    if content.trim().is_empty() {
+        return Err(ApiError::invalid("content must not be empty"));
+    }
+    if content.chars().count() > MAX_MEMORY_CONTENT_CHARS {
+        return Err(ApiError::invalid(format!(
+            "content must have at most {MAX_MEMORY_CONTENT_CHARS} characters"
+        )));
+    }
+    Ok(content)
+}
+
+/// `PATCH /memory/:id` (Issue #65): any of the title, content and domain.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryPatch {
+    title: Option<String>,
+    content: Option<String>,
+    domain: Option<DomainTag>,
+}
+
+/// Edits a memory in place. The stored trust is kept (the store only ever combines it with the
+/// new one), so an edit never makes an imported memory look typed by the user. A changed title or
+/// content drops the sealed embedding (in the store), and the background embedder is nudged so
+/// semantic recall picks up the new text.
+///
+/// A memory's domain is bound into its encryption and immutable in the store, so a new domain
+/// moves it: the memory is written under a new id first, then the old row is removed (a crash in
+/// between leaves a duplicate, never a loss). The answer carries the new id.
+pub async fn update_memory(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<MemoryPatch>,
+) -> Result<impl IntoResponse, ApiError> {
+    if body.title.is_none() && body.content.is_none() && body.domain.is_none() {
+        return Err(ApiError::invalid(
+            "nothing to change: send title, content or domain",
+        ));
+    }
+    let title = body.title.as_deref().map(valid_title).transpose()?;
+    let content = body.content.map(valid_content).transpose()?;
+    to_completion(async move {
+        let mut entry = state
+            .store
+            .get_memory(id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("memory"))?;
+        if let Some(title) = title {
+            entry.title = title;
+        }
+        if let Some(content) = content {
+            entry.content = content;
+        }
+        entry.embedding = None;
+        entry.updated_at = Utc::now();
+        let moved = body.domain.is_some_and(|domain| domain != entry.domain);
+        if let Some(domain) = body.domain {
+            entry.domain = domain;
+        }
+        if moved {
+            entry.id = Uuid::new_v4();
+            state.store.upsert_memory(&entry).await?;
+            state.store.delete_memory(id).await?;
+        } else {
+            state.store.upsert_memory(&entry).await?;
+        }
+        let stored = state
+            .store
+            .get_memory(entry.id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("memory"))?;
+        let mut event = audit_event(
+            actor,
+            "memory_updated",
+            "updated",
+            json!({ "memory_id": id, "new_id": moved.then_some(stored.id) }),
+        );
+        event.domains = BTreeSet::from([stored.domain]);
+        state.store.append_audit_event(&event).await?;
+        state.memory_embeddings().nudge();
+        Ok(Json(MemoryView::from(stored)))
+    })
+    .await
+}
+
+/// `DELETE /memory/:id` (Issue #65): `204`, or `404` if there is no such memory. Its embedding
+/// goes with the row. The audit event carries the id and domain only, never the text.
+pub async fn delete_memory(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    to_completion(async move {
+        let entry = state
+            .store
+            .get_memory(id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("memory"))?;
+        if !state.store.delete_memory(id).await? {
+            return Err(ApiError::not_found("memory"));
+        }
+        let mut event = audit_event(actor, "memory_deleted", "deleted", json!({ "memory_id": id }));
+        event.domains = BTreeSet::from([entry.domain]);
+        state.store.append_audit_event(&event).await?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// The policy the user last saved, if any.
@@ -623,3 +796,7 @@ pub async fn list_health_metrics(
         .await?;
     Ok(Json(json!({ "metrics": metrics })))
 }
+
+#[cfg(test)]
+#[path = "records_tests.rs"]
+mod tests;

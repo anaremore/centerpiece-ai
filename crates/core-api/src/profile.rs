@@ -1,8 +1,10 @@
-//! Living System Prompts (Issue #12d): the user's profile, goals and proposals, for the browser on
-//! this machine only.
+//! Living System Prompts (Issue #12d): the user's profile, goals and proposals.
 //!
-//! None of these routes exists in [`crate::remote_app`]: a paired device can neither read nor
-//! change the profile. Changes typed in a loopback chat ("Remember my goal: …", "Keep answers
+//! Since Issue #65 a paired device can read the profile (`GET /profile`) and remove from it
+//! (archive a goal, remove a style rule), for "What I remember" on the phone. It can still never
+//! add to it: approving a proposal, undo (which can bring removed text back) and the prompt
+//! preview stay out of [`crate::remote_app`], and its chat is never read as an instruction (see
+//! [`apply_chat_intent`]). Changes typed in a loopback chat ("Remember my goal: …", "Keep answers
 //! brief", "Undo that") are applied by [`apply_chat_intent`] and confirmed in the conversation
 //! with a `profile_updated` event. Audit events carry ids, kinds and domains, never the text.
 

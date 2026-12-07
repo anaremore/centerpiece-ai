@@ -7,6 +7,7 @@ import type {
   Message,
   PrivacyPolicy,
   ReasoningEffort,
+  RecalledItem,
   RouteTarget,
   TurnStart,
 } from "../api.ts";
@@ -38,6 +39,8 @@ export interface TurnActivity {
   domains: Domain[];
   /** Saved memories and records the daemon put in front of the model. */
   retrievedCount: number;
+  /** Issue #65: which of them, as the daemon named them (only for turns run in this view). */
+  recalled?: RecalledItem[];
   /** Earlier turns of the chat left out of a cloud prompt because they stay on this machine. */
   omittedTurns: number;
   tools: ActivityTool[];
@@ -77,6 +80,37 @@ function approvalTool(prompt: ApprovalPrompt): ActivityTool {
   return { label: server ? `${tool} on ${server}` : tool, status: "Asked for your approval" };
 }
 
+/** The most recalled items shown, as the daemon bounds them. */
+export const MAX_RECALLED_ITEMS = 8;
+const RECALLED_KINDS: ReadonlySet<string> = new Set(["memory", "task", "ledger", "health", "capture"]);
+
+/**
+ * The recalled items of a `start` event (Issue #65), defensively: well-formed ones only, at most
+ * eight, labels on one line of at most 80 characters. `undefined` for none.
+ */
+export function recalledItems(items: readonly RecalledItem[] | undefined): RecalledItem[] | undefined {
+  if (!Array.isArray(items)) return undefined;
+  const kept: RecalledItem[] = [];
+  for (const item of items) {
+    if (kept.length >= MAX_RECALLED_ITEMS) break;
+    if (!item || typeof item.label !== "string" || !RECALLED_KINDS.has(item.kind)) continue;
+    const label = item.label.split("\n")[0]?.trim().slice(0, 80) ?? "";
+    if (!label) continue;
+    kept.push({
+      id: typeof item.id === "string" && item.id ? item.id : null,
+      kind: item.kind,
+      label,
+      domain: item.domain,
+    });
+  }
+  return kept.length > 0 ? kept : undefined;
+}
+
+/** Whether a recalled item can be forgotten from the pill: a memory with its id. */
+export function canForget(item: RecalledItem): item is RecalledItem & { id: string } {
+  return item.kind === "memory" && typeof item.id === "string" && item.id.length > 0;
+}
+
 /** The activity of a turn run in this view. */
 export function activityFromTurn(start: TurnStart, extras: TurnExtras = {}): TurnActivity {
   const reasoning = extras.reasoning?.trim();
@@ -88,6 +122,7 @@ export function activityFromTurn(start: TurnStart, extras: TurnExtras = {}): Tur
     pinnedByAmbient: pinnedLocal && start.pinned_by_ambient === true ? true : undefined,
     domains: [...(start.domains ?? [])],
     retrievedCount: Math.max(0, start.retrieved_count ?? 0),
+    recalled: recalledItems(start.recalled_items),
     omittedTurns: Math.max(0, start.omitted_turns ?? 0),
     tools: (extras.approvals ?? []).map(approvalTool),
     cards: cardTopics(extras.cards),

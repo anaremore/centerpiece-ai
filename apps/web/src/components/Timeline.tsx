@@ -5,7 +5,8 @@ import { type Tone, toneText } from "./ui";
 export interface TimelineItem {
   id: string;
   title: string;
-  body?: string;
+  /** Text, or (Issue #65) an inline editor in its place. */
+  body?: ReactNode;
   /** ISO 8601 */
   at: string;
   tone?: Tone;
@@ -46,9 +47,9 @@ export function Timeline({
               </time>
             </div>
             {item.body && (
-              <p className="mt-1 max-w-prose whitespace-pre-wrap text-muted wrap-anywhere">
+              <div className="mt-1 max-w-prose whitespace-pre-wrap text-muted wrap-anywhere">
                 {item.body}
-              </p>
+              </div>
             )}
             {(item.badges || item.actions) && (
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2">

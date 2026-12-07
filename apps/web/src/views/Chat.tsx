@@ -62,6 +62,7 @@ import {
   type Message,
   type PrivacyPolicy,
   type ReasoningEffort,
+  type RecalledItem,
   type RouteTarget,
   streamChat,
   type Thread,
@@ -85,7 +86,16 @@ import { InlineApprovals } from "../components/InlineApproval";
 import type { ApprovalPrompt } from "../components/inlineApprovalModel";
 import { Markdown } from "../components/Markdown";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
-import { Badge, Button, ErrorNote, Input, Select, type Tone, toneText } from "../components/ui";
+import {
+  Badge,
+  Button,
+  DomainBadge,
+  ErrorNote,
+  Input,
+  Select,
+  type Tone,
+  toneText,
+} from "../components/ui";
 import { message as errorMessage, openSettings, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel } from "../labels";
 import { useRemote } from "../relay/remote";
@@ -98,6 +108,7 @@ import {
   activityFromTurn,
   activityRows,
   activitySummary,
+  canForget,
   canAskCloud,
   canRetryOnCloud,
   canStartTurn,
@@ -2445,6 +2456,7 @@ function TurnActivityPill({ activity }: { activity: TurnActivity }) {
               </Fragment>
             ))}
           </dl>
+          {activity.recalled && <RecalledList items={activity.recalled} />}
           {activity.reasoning && (
             <div className="mt-2 border-t border-line pt-2">
               <p className="flex items-center gap-1.5 text-muted">
@@ -2458,6 +2470,65 @@ function TurnActivityPill({ activity }: { activity: TurnActivity }) {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * Issue #65: the records a turn recalled, each with its topic, and a 1-click `[Forget]` on a
+ * memory, which deletes it for good and marks it forgotten here. Rendered as text.
+ */
+function RecalledList({ items }: { items: readonly RecalledItem[] }) {
+  const [forgotten, setForgotten] = useState<ReadonlySet<string>>(() => new Set());
+  const [pending, setPending] = useState<string>();
+  const [error, setError] = useState<string>();
+
+  async function forget(id: string) {
+    setPending(id);
+    setError(undefined);
+    try {
+      await api.deleteMemory(id);
+      setForgotten((ids) => new Set(ids).add(id));
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setPending(undefined);
+    }
+  }
+
+  return (
+    <div className="mt-2 border-t border-line pt-2">
+      <p className="text-muted">What it recalled</p>
+      <ul aria-label="What this turn recalled" className="mt-1 flex flex-col gap-1">
+        {items.map((item, index) => {
+          const gone = item.id !== null && forgotten.has(item.id);
+          return (
+            <li key={`${item.id ?? item.label}-${index}`} className="flex min-w-0 items-center gap-1.5">
+              <DomainBadge domain={item.domain} />
+              <span className={`min-w-0 flex-1 truncate ${gone ? "text-muted line-through" : ""}`}>
+                {item.label}
+              </span>
+              {canForget(item) &&
+                (gone ? (
+                  <span className="shrink-0 text-muted">Forgotten</span>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label={`Forget the memory ${item.label}`}
+                    title="Forget this memory for good"
+                    disabled={pending !== undefined}
+                    aria-busy={pending === item.id || undefined}
+                    onClick={() => void forget(item.id)}
+                    className="shrink-0 rounded-md px-1.5 py-0.5 text-muted hover:bg-raised hover:text-text disabled:opacity-50"
+                  >
+                    Forget
+                  </button>
+                ))}
+            </li>
+          );
+        })}
+      </ul>
+      <ErrorNote>{error}</ErrorNote>
     </div>
   );
 }
