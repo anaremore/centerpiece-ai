@@ -15,6 +15,7 @@ members = [
     "crates/core-api",
     "crates/core-voice",
     "crates/daemon",
+    "crates/eval-harness",
 ]
 exclude = [
     "apps/desktop-agent",

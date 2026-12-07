@@ -13,7 +13,13 @@ use crate::error::{RouterError, RouterResult};
 pub enum LocalBackendKind {
     /// `llama.cpp` `llama-server` (supports `id_slot`, `cache_prompt: true`, GBNF `json_schema`).
     LlamaServer,
-    /// Ollama OpenAI-compatible server (sends fixed `keep_alive` and constant `options.num_ctx`).
+    /// Ollama, spoken to over its OpenAI-compatible `/v1/chat/completions` endpoint.
+    ///
+    /// The router adds `keep_alive` and `options.num_ctx` to every request body, but Ollama's
+    /// OpenAI-compatible endpoint **ignores both** (measured on Ollama 0.17.1, Issue #73): the model
+    /// loads with the server's default context (`OLLAMA_CONTEXT_LENGTH`, 4096 there) and unloads
+    /// after the server's default `keep_alive` (`OLLAMA_KEEP_ALIVE`, 5 minutes). Only the native
+    /// `/api/chat` endpoint honours them (Issue #74).
     Ollama,
 }
 
@@ -23,6 +29,9 @@ pub struct BackendCapabilities {
     pub supports_slot_pinning: bool,
     pub supports_cache_prompt: bool,
     pub supports_json_schema: bool,
+    /// The backend reloads the model when `num_ctx` changes between requests, so it must be sent
+    /// as a constant (Ollama's native `/api/chat`; see [`LocalBackendKind::Ollama`] for what the
+    /// OpenAI-compatible endpoint does with it today).
     pub requires_fixed_num_ctx: bool,
 }
 
@@ -56,9 +65,18 @@ pub struct LocalProviderConfig {
     pub allow_non_loopback: bool,
     /// Maximum concurrent in-flight local requests (default `1` for zero GPU prefill contention).
     pub max_concurrency: usize,
-    /// Constant Ollama `keep_alive` value (e.g. `"-1"` or `"30m"`).
+    /// Ollama `keep_alive` sent with every local request (e.g. `"-1"` or `"30m"`).
+    ///
+    /// Not honoured yet: the OpenAI-compatible endpoint the router uses drops it, so the server's
+    /// own default applies (see [`LocalBackendKind::Ollama`]). Meaningful once requests go to the
+    /// native `/api/chat` (Issue #74).
     pub ollama_keep_alive: String,
-    /// Constant Ollama `options.num_ctx` value to prevent model reload & KV cache eviction.
+    /// Ollama `options.num_ctx` sent with every local request.
+    ///
+    /// Not honoured yet: the OpenAI-compatible endpoint the router uses drops it, so the model runs
+    /// with the server's default context (see [`LocalBackendKind::Ollama`]). On the native
+    /// `/api/chat` it must stay constant across requests: a different `num_ctx` reloads the model
+    /// and discards its KV cache (a measured 4.5 s reload of `qwen3:8b` on Ollama 0.17.1).
     pub ollama_num_ctx: u32,
 }
 

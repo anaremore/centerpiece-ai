@@ -49,6 +49,8 @@ mod simplefin_claim;
 mod spotify_oauth;
 mod spotify_player;
 mod spotify_tools;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 mod tools;
 mod usage;
 mod voice_install;
