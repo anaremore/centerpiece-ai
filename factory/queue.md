@@ -7,11 +7,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #57 (`v0.7`, Tier B w/ Tier A rigor on `ambient.rs` trust — Dispatched to Claude 1):** **Live-Testing Polish — Trusted LifeMap Calendar Summary, Skip Untrusted Digests on Tool Turns, Backticked Approval Tool Names & No Duplicate Card on Bare Follow-Ups**:
-  1. Keep `<situational_awareness>` LifeMap calendar line to structured count + next start time only (zero raw untrusted invite titles -> `TrustTaint::TrustedUser`), and omit `UntrustedExternal` `<recent_continuity>` digests on turns offering tools so `LowRiskLocal` tools (e.g. `hue__set_room_light`) run immediately without approval friction while preserving full prompt-injection protection.
-  2. Backtick tool & server names in `"Waiting for your approval: \`<tool>\` on \`<server>\`."` so markdown never italicizes underscores (`set_room_light`).
-  3. Don't re-hydrate read-only cards solely from carried `follow_up_domains` on bare short follow-ups (like `"umlah?"`); only hydrate cards from the current message's own domains (plus post-write tool refreshes).
-  4. Soften `"verified card"` wording in `CARDS_GROUNDING_DIRECTIVE` / `CARDS_ACTION_FIRST_DIRECTIVE` so 7B models don't echo `"your verified card"`.
+- *(Clean queue — Delight Roadmap `#53`–`#56` + live-testing polish `#57` (`v0.7`) are merged, verified green, and pushed to `main`!)*
 
 ---
 
@@ -66,3 +62,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#54** | `v0.7` | A | `1552bcd` | Delight Bet #4 — Capability-Aware Hybrid Escalation (`ADR-032`): narrow immediate-neighbor first-person epistemic frames in Rust & TS `classify`, curly-apostrophe normalization with full `apostrophe_parts` positive-cue coverage (zero privacy downgrade on any contraction/quote), and fail-closed 1-click **"Ask Cloud"** chip on eligible local turns (`525/525` web, **`94.60 KiB / 120.00 KiB` gzip**; merges alone) |
 | **#56** | `v0.7` | B | `ac45f17` | Delight Bet #3 — `< 30 ms` Deterministic Reflex Fast-Path & Sentence-Pipelined Kokoro TTS (`ADR-034`): unambiguous Hue/Spotify reflex matcher (`reflex.rs`) strictly gated through `McpHost::invoke` with `pinned_local = true`, `[Action run: ...]` breadcrumbs, and refreshed cards; streaming `SentenceStream` + 1-ahead `speechQueue` in lazy Quick Chat (`548/548` web, **`94.59 KiB / 120.00 KiB` gzip**) |
 | **#55** | `v0.7` | A | `a02accb` | Delight Bet #2 — Sleep-Time Thread Distillation, 150-Token `<situational_awareness>` ("LifeMap") & 2-Turn Salient Entity Carry (`ADR-033`): idle thread distiller (`thread_distill.rs`, strictest whole-thread taint union, excluded from generic recall & Jobs, deleted on thread delete/forget), post-route local-only ambient admission (`ambient.rs`, pinned on admission, zero cloud/remote-tool leakage, tag-forgery protected), and clean-room 2-turn entity carry in Layer B (merges alone) |
+| **#57** | `v0.7` | B | `881e245` | Live-Testing Polish (`ADR-035`): structured count+times LifeMap calendar summary (`TrustedUser`), skip `UntrustedExternal` ambient items on turns offering tools (so `LowRiskLocal` Hue commands run without surprise approval prompts while Layer B untrusted records still escalate), backticked approval tool/server names, no duplicate pre-turn cards on bare short follow-ups (`TypedDomains { domains, own }`), softened `"live cards"` directive prose & Quick Chat `fileNote` auto-clear |
