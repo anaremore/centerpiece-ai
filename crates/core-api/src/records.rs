@@ -4,7 +4,7 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::{DateTime, Utc};
 use core_store::{
     AuditFilter, AuditStore, HealthMetricFilter, InsightFilter, InsightStore, LedgerFilter,
-    LedgerStore, MemoryFilter, MemoryStore, SecretVaultStore, SqliteStore, StoreResult,
+    LedgerStore, MemoryFilter, MemoryLifecycle, MemoryStore, SecretVaultStore, SqliteStore, StoreResult,
     SyncCursorStore, TaskFilter, TaskStore, ThreadStore, TimeSeriesStore,
 };
 use core_types::{
@@ -338,14 +338,35 @@ pub async fn delete_task(
 /// A memory without its embedding, which is large and of no use to a client.
 #[derive(Serialize)]
 pub struct MemoryView {
-    id: Uuid,
+    pub(crate) id: Uuid,
     title: String,
     content: String,
-    domain: DomainTag,
+    pub(crate) domain: DomainTag,
     trust: TrustTaint,
     source_refs: Vec<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    /// Issue #78: the memory that replaces this one ("Outdated"). Absent while active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superseded_by: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superseded_at: Option<DateTime<Utc>>,
+    /// Issue #78: when it was archived. Absent while not archived.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived_at: Option<DateTime<Utc>>,
+}
+
+impl MemoryView {
+    /// The same view with the memory's lifecycle state (Issue #78).
+    #[must_use]
+    pub fn with_lifecycle(mut self, life: Option<&MemoryLifecycle>) -> Self {
+        if let Some(life) = life {
+            self.superseded_by = life.superseded_by;
+            self.superseded_at = life.superseded_at;
+            self.archived_at = life.archived_at;
+        }
+        self
+    }
 }
 
 impl From<MemoryEntry> for MemoryView {
@@ -359,6 +380,9 @@ impl From<MemoryEntry> for MemoryView {
             source_refs: entry.source_refs,
             created_at: entry.created_at,
             updated_at: entry.updated_at,
+            superseded_by: None,
+            superseded_at: None,
+            archived_at: None,
         }
     }
 }
@@ -372,9 +396,15 @@ pub struct MemoryQuery {
     /// Issue #65: the daemon's own chat digests (`source_refs` `thread_distill:…`, ADR-033) are left
     /// out unless this is `true`, so the list shows what the user and connectors saved.
     include_digests: Option<bool>,
+    /// Issue #78: also list memories another one superseded ("Outdated"). Off by default.
+    include_superseded: Option<bool>,
+    /// Issue #78: also list archived memories. Off by default.
+    include_archived: Option<bool>,
 }
 
 /// Best matches first with `q`, newest first without. Chat digests only with `include_digests=true`.
+/// Issue #78: active memories only, unless `include_superseded` / `include_archived` ask for more;
+/// then each memory carries its lifecycle state.
 pub async fn search_memory(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<MemoryQuery>,
@@ -384,18 +414,30 @@ pub async fn search_memory(
         limit: Some(clamp(query.limit)),
         exclude_source_ref_prefix: (!query.include_digests.unwrap_or(false))
             .then(|| core_heartbeat::THREAD_DISTILL_REF_PREFIX.to_owned()),
+        include_superseded: query.include_superseded.unwrap_or(false),
+        include_archived: query.include_archived.unwrap_or(false),
         ..MemoryFilter::default()
     };
-    let memories: Vec<MemoryView> = match query.q.as_deref().map(str::trim) {
+    let entries: Vec<MemoryEntry> = match query.q.as_deref().map(str::trim) {
         Some(q) if !q.is_empty() => {
             let hits = state.store.search_memories_fts(q, &filter).await?;
-            hits.into_iter().map(|hit| hit.entry.into()).collect()
+            hits.into_iter().map(|hit| hit.entry).collect()
         }
-        _ => {
-            let entries = state.store.list_memories(&filter).await?;
-            entries.into_iter().map(Into::into).collect()
-        }
+        _ => state.store.list_memories(&filter).await?,
     };
+    let lifecycles = if filter.include_superseded || filter.include_archived {
+        let ids: Vec<Uuid> = entries.iter().map(|e| e.id).collect();
+        state.store.memory_lifecycles(&ids).await?
+    } else {
+        std::collections::HashMap::new()
+    };
+    let memories: Vec<MemoryView> = entries
+        .into_iter()
+        .map(|entry| {
+            let life = lifecycles.get(&entry.id).copied();
+            MemoryView::from(entry).with_lifecycle(life.as_ref())
+        })
+        .collect();
     Ok(Json(json!({ "memories": memories })))
 }
 
@@ -407,8 +449,12 @@ pub struct NewMemory {
     domain: Option<DomainTag>,
 }
 
+/// Issue #78: a memory the user saves is deduplicated by its subject (the normalized title, no
+/// LLM): the same title and content again replaces the older copy (restorable), the same title
+/// with other content is flagged as a possible conflict for the user to settle.
 pub async fn create_memory(
     State(state): State<AppState>,
+    actor: Actor,
     ApiJson(body): ApiJson<NewMemory>,
 ) -> Result<impl IntoResponse, ApiError> {
     let content = valid_content(body.content)?;
@@ -424,10 +470,33 @@ pub async fn create_memory(
         created_at: now,
         updated_at: now,
     };
-    state.store.upsert_memory(&entry).await?;
+    let outcome = match core_types::FactKey::subject(&entry.title) {
+        Some(key) => Some(state.store.remember_memory(&entry, &key).await?),
+        None => {
+            state.store.upsert_memory(&entry).await?;
+            None
+        }
+    };
+    if let Some(outcome) = outcome.filter(|o| !o.superseded.is_empty() || !o.conflicts.is_empty()) {
+        // Ids only, never the text.
+        let mut event = audit_event(
+            actor,
+            "memory_deduplicated",
+            "remembered",
+            json!({
+                "memory_id": entry.id,
+                "superseded": outcome.superseded,
+                "conflicts": outcome.conflicts,
+            }),
+        );
+        event.domains = BTreeSet::from([entry.domain]);
+        state.store.append_audit_event(&event).await?;
+    }
     // Issue #41: embedded locally in the background, if at all; the write never waits for it.
     state.memory_embeddings().nudge();
-    Ok((StatusCode::CREATED, Json(MemoryView::from(entry))))
+    let life = state.store.memory_lifecycles(&[entry.id]).await?;
+    let view = MemoryView::from(entry.clone()).with_lifecycle(life.get(&entry.id));
+    Ok((StatusCode::CREATED, Json(view)))
 }
 
 /// Memory content as given (only checked, never trimmed), 1 to [`MAX_MEMORY_CONTENT_CHARS`].
@@ -489,6 +558,22 @@ pub async fn update_memory(
         entry.updated_at = Utc::now();
         let old_domain = entry.domain;
         let moved = body.domain.is_some_and(|domain| domain != old_domain);
+        // Issue #78: a move writes a new row, which would come back active; an outdated or
+        // archived memory is restored first.
+        if moved
+            && !state
+                .store
+                .memory_lifecycles(&[id])
+                .await?
+                .get(&id)
+                .is_none_or(MemoryLifecycle::is_active)
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "memory_inactive",
+                "Restore this memory before moving it to another domain.",
+            ));
+        }
         if let Some(domain) = body.domain {
             entry.domain = domain;
         }

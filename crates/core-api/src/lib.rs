@@ -33,6 +33,7 @@ mod ingest;
 mod jobs;
 mod managed_voice;
 mod memory_embed;
+mod memory_lifecycle;
 mod models;
 mod not_connected;
 mod notifications;
@@ -746,6 +747,15 @@ fn user_routes() -> Router<AppState> {
         .route(
             "/memory/:id",
             patch(records::update_memory).delete(records::delete_memory),
+        )
+        // Issue #78 (ADR-048): archive, restore and settle possible conflicts, here and on paired
+        // devices (the user's own memories). An imported memory never replaces a saved one.
+        .route("/memory/:id/archive", post(memory_lifecycle::archive_memory))
+        .route("/memory/:id/restore", post(memory_lifecycle::restore_memory))
+        .route("/memory/conflicts", get(memory_lifecycle::list_conflicts))
+        .route(
+            "/memory/conflicts/:id/resolve",
+            post(memory_lifecycle::resolve_conflict),
         )
         // Issue #65: "What I remember" on paired devices too. They may read the profile and only
         // remove from it (archive a goal, remove a style rule); approving a proposal, undo (which

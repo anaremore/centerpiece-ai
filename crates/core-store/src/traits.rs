@@ -3,6 +3,9 @@ use std::fmt;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use core_types::lifecycle::{
+    ConflictKind, ConflictResolution, ConflictStatus, FactKey, SupersessionError, SupersessionWitness,
+};
 use core_types::{
     ApprovalStatus, AuditEvent, ChatMessage, ChatThread, DevicePlatform, DeviceRole, DomainTag, HealthMetric, JobRun,
     LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight,
@@ -104,6 +107,76 @@ pub struct MemoryFilter {
     /// text. Used to keep sleep-time thread digests (`thread_distill:`) out of generic recall.
     pub exclude_source_ref_prefix: Option<String>,
     pub limit: Option<usize>,
+    /// Issue #78 (ADR-048): every read is active-only by default, in SQL
+    /// (`superseded_by IS NULL`). `true` also returns memories another one superseded (the UI's
+    /// "Outdated" filter); recall never sets it.
+    pub include_superseded: bool,
+    /// Issue #78: `true` also returns archived memories (`archived_at IS NOT NULL`).
+    pub include_archived: bool,
+}
+
+/// Where a memory stands in its lifecycle (Issue #78, ADR-048).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct MemoryLifecycle {
+    /// The memory that replaces this one, if any.
+    pub superseded_by: Option<Uuid>,
+    pub superseded_at: Option<DateTime<Utc>>,
+    pub archived_at: Option<DateTime<Utc>>,
+}
+
+impl MemoryLifecycle {
+    /// Neither superseded nor archived: what recall reads.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.superseded_by.is_none() && self.archived_at.is_none()
+    }
+}
+
+/// What [`MemoryStore::remember_memory`] did besides writing the memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RememberOutcome {
+    /// Older active duplicates that the new memory now supersedes.
+    pub superseded: Vec<Uuid>,
+    /// A trusted active duplicate that supersedes the new (untrusted) memory instead: an
+    /// untrusted memory never hides a trusted one, so the trusted one wins.
+    pub duplicate_of: Option<Uuid>,
+    /// Conflict candidates opened (same subject, other content).
+    pub conflicts: Vec<Uuid>,
+}
+
+/// A candidate conflict between an older and a newer memory. Ids and closed labels only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryConflict {
+    pub id: Uuid,
+    pub old_memory_id: Uuid,
+    pub new_memory_id: Uuid,
+    pub kind: ConflictKind,
+    pub status: ConflictStatus,
+    pub resolution: Option<ConflictResolution>,
+    pub created_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+/// What [`MemoryStore::resolve_memory_conflict`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictResolveOutcome {
+    /// Settled now.
+    Resolved(MemoryConflict),
+    /// Already settled earlier; nothing changed.
+    NotOpen(MemoryConflict),
+    /// The trust rule refuses the supersession this resolution needs; nothing changed.
+    Refused(SupersessionError),
+    /// The memory to keep is no longer active (archived or superseded meanwhile); nothing changed.
+    Stale,
+}
+
+/// What [`TaskStore::insert_task_deduplicated`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskInsertOutcome {
+    /// Written (new, or the same id written again).
+    Stored,
+    /// An open task with the same normalized title and due time already exists; nothing written.
+    Duplicate(Uuid),
 }
 
 /// Ranked search result from FTS5 BM25 and/or hybrid RRF vector search.
@@ -363,6 +436,12 @@ pub trait TaskStore: Send + Sync {
     async fn get_task(&self, id: Uuid) -> StoreResult<Option<TaskItem>>;
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<TaskItem>>;
     async fn delete_task(&self, id: Uuid) -> StoreResult<bool>;
+    /// Issue #78 Phase-0 dedup (no LLM): writes `task` unless an open or in-progress task in the
+    /// same domain has the same normalized title (`core_types::normalize_dedup_text`) and the same
+    /// due time (both unset counts as the same). A duplicate is only skipped when the existing
+    /// task is at least as trusted: a trusted task is never folded into an untrusted one. The
+    /// same id written again is an update, not a duplicate. Atomic with other writes.
+    async fn insert_task_deduplicated(&self, task: &TaskItem) -> StoreResult<TaskInsertOutcome>;
 }
 
 #[async_trait]
@@ -445,6 +524,52 @@ pub trait MemoryStore: Send + Sync {
         model: &str,
         limit: usize,
     ) -> StoreResult<Vec<MemoryEntry>>;
+
+    /// Issue #78 (ADR-048): writes `entry` like [`Self::upsert_memory`] and, in the same
+    /// transaction, records its `fact_key` (a keyed blind index of `key` and the domain) and
+    /// deduplicates it against the other *active* memories with the same key:
+    ///
+    /// - same fact (an `Exact` key, or a `Subject` key with the same normalized content): the
+    ///   new memory supersedes them — unless it is untrusted and a trusted one exists, in which
+    ///   case that trusted memory supersedes the new one instead;
+    /// - same subject, other content: an `open` conflict candidate is recorded; both stay active.
+    ///
+    /// Every supersession goes through a [`SupersessionWitness`]. A memory that is already
+    /// archived or superseded (the same id written again) is written but not deduplicated.
+    async fn remember_memory(&self, entry: &MemoryEntry, key: &FactKey) -> StoreResult<RememberOutcome>;
+    /// Marks `witness.predecessor()` superseded by `witness.successor()` at `at`. Re-checks, in
+    /// the write transaction, that both exist with the witnessed trusts and that the successor is
+    /// active; `Ok(false)` (nothing changed) otherwise. Untrusted over trusted cannot be
+    /// witnessed, and a SQLite trigger refuses it as a last line.
+    async fn supersede_memory(&self, witness: SupersessionWitness, at: DateTime<Utc>) -> StoreResult<bool>;
+    /// Hides a memory from recall. `Ok(None)` if there is no such memory; an archived memory
+    /// keeps its first `archived_at`.
+    async fn archive_memory(&self, id: Uuid, at: DateTime<Utc>) -> StoreResult<Option<MemoryLifecycle>>;
+    /// Makes a memory active again (clears `archived_at` and `superseded_by`). Its successor, if
+    /// any, stays active too. `Ok(None)` if there is no such memory.
+    async fn restore_memory(&self, id: Uuid) -> StoreResult<Option<MemoryLifecycle>>;
+    /// The lifecycle of each of `ids` that exists.
+    async fn memory_lifecycles(
+        &self,
+        ids: &[Uuid],
+    ) -> StoreResult<std::collections::HashMap<Uuid, MemoryLifecycle>>;
+    /// Newest first; only `status` if given.
+    async fn list_memory_conflicts(
+        &self,
+        status: Option<ConflictStatus>,
+        limit: usize,
+    ) -> StoreResult<Vec<MemoryConflict>>;
+    async fn get_memory_conflict(&self, id: Uuid) -> StoreResult<Option<MemoryConflict>>;
+    /// Settles an open conflict: `KeepOld` supersedes the newer memory by the older one,
+    /// `KeepNew` the older by the newer (each through a [`SupersessionWitness`] built from the
+    /// stored trusts in the same transaction), `KeepBoth` only dismisses the candidate.
+    /// `Ok(None)` if there is no such conflict.
+    async fn resolve_memory_conflict(
+        &self,
+        id: Uuid,
+        resolution: ConflictResolution,
+        at: DateTime<Utc>,
+    ) -> StoreResult<Option<ConflictResolveOutcome>>;
 }
 
 #[async_trait]

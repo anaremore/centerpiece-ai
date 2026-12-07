@@ -6,6 +6,7 @@ pub mod cards;
 pub mod classify;
 pub mod config;
 pub mod effort;
+pub mod lifecycle;
 pub mod logfile;
 pub mod models;
 pub mod privacy;
@@ -39,6 +40,10 @@ pub use classify::{
     ClassificationResult, CAPABILITY_GATED_DOMAINS, MAX_BARE_FOLLOW_UP_WORDS, MAX_FOLLOW_UP_WORDS,
 };
 pub use config::AppConfig;
+pub use lifecycle::{
+    may_supersede, normalize_dedup_text, ClassifiedMemory, ConflictKind, ConflictResolution,
+    ConflictStatus, FactKey, FactKeyKind, MemoryRef, SupersessionError, SupersessionWitness,
+};
 pub use logfile::{create_log_dir, log_dir, RotatingLogFile, MAX_LOG_BYTES};
 pub use effort::{EffectiveEffort, EffortReason, EffortSupport, ReasoningEffort, TurnSurface};
 pub use models::{

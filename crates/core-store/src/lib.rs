@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod error;
 mod hardening;
+mod memory_lifecycle;
 mod profile;
 pub mod recovery;
 pub mod salient;
@@ -25,7 +26,8 @@ pub use sqlite::SqliteStore;
 pub use traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
     InsightCompletion, InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
-    GoalFilter, MemoryFilter, MemorySearchHit, MemoryStore, QueryEmbedding, ProfileStore, ProposalOutcome, UndoOutcome, UndoScope, RawCaptureFilter, RawCaptureStore,
+    ConflictResolveOutcome, GoalFilter, MemoryConflict, MemoryFilter, MemoryLifecycle, MemorySearchHit, MemoryStore,
+    RememberOutcome, TaskInsertOutcome, QueryEmbedding, ProfileStore, ProposalOutcome, UndoOutcome, UndoScope, RawCaptureFilter, RawCaptureStore,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
     TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UsageStore,
 };

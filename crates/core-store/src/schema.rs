@@ -459,6 +459,97 @@ CREATE INDEX IF NOT EXISTS idx_proactive_insights_ack_snoozed
     ON proactive_insights(acknowledged, snoozed_until);
 "#;
 
+/// Version 14 (Issue #78, ADR-048): the memory lifecycle.
+///
+/// - `memories.superseded_by` names the memory that replaces this one (deterministic dedup, or
+///   the user resolving a conflict); `superseded_at` is when. Recall reads only *active* rows
+///   (`superseded_by IS NULL AND archived_at IS NULL`).
+/// - `memories.archived_at` hides a memory from recall until it is restored.
+/// - `memories.fact_key` is a keyed blind index (HMAC-SHA256 under a vault subkey) of a memory's
+///   normalized fact, so equal facts can be found without any plaintext in the column.
+/// - `memory_conflicts` holds candidate pairs (ids, a closed `kind`, a status) and never text.
+///
+/// Triggers keep the lifecycle consistent whoever writes:
+/// - `memories_supersession_guard_*`: a memory may only be superseded by an existing memory that
+///   is not itself superseded (so chains stay acyclic), never by itself, and an untrusted memory
+///   may never supersede a trusted one (the `SupersessionWitness` rule, enforced again here).
+/// - `memories_lifecycle_trust_ad`: when a successor's trust is joined down to untrusted, every
+///   trusted memory it superseded comes back.
+/// - `memories_lifecycle_ad`: deleting a memory (`DELETE /memory/:id`, `forget_since`, thread
+///   digests) brings back what it superseded and drops its conflict rows.
+const MIGRATION_V14: &str = r#"
+ALTER TABLE memories ADD COLUMN superseded_by TEXT;
+ALTER TABLE memories ADD COLUMN superseded_at TEXT;
+ALTER TABLE memories ADD COLUMN archived_at TEXT;
+ALTER TABLE memories ADD COLUMN fact_key TEXT;
+CREATE INDEX IF NOT EXISTS idx_memories_superseded_by ON memories(superseded_by)
+    WHERE superseded_by IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_memories_fact_key ON memories(fact_key)
+    WHERE fact_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_memories_active_created
+    ON memories(created_at) WHERE superseded_by IS NULL AND archived_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS memory_conflicts (
+    id TEXT PRIMARY KEY,
+    old_memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    new_memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('same_subject')),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'dismissed')),
+    resolution TEXT CHECK (resolution IS NULL OR resolution IN ('keep_old', 'keep_new', 'keep_both')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    CHECK (old_memory_id <> new_memory_id),
+    CHECK ((status = 'open') = (resolution IS NULL)),
+    UNIQUE (old_memory_id, new_memory_id)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_conflicts_status_created
+    ON memory_conflicts(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_conflicts_new ON memory_conflicts(new_memory_id);
+
+CREATE TRIGGER IF NOT EXISTS memories_supersession_guard_update
+BEFORE UPDATE OF superseded_by ON memories
+WHEN NEW.superseded_by IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'memory supersession refused')
+    WHERE NEW.superseded_by = NEW.id
+       OR NOT EXISTS (
+            SELECT 1 FROM memories s
+            WHERE s.id = NEW.superseded_by AND s.superseded_by IS NULL
+       )
+       OR (NEW.trust = 'trusted_user'
+           AND (SELECT s.trust FROM memories s WHERE s.id = NEW.superseded_by) <> 'trusted_user');
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_supersession_guard_insert
+BEFORE INSERT ON memories
+WHEN NEW.superseded_by IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'memory supersession refused')
+    WHERE NEW.superseded_by = NEW.id
+       OR NOT EXISTS (
+            SELECT 1 FROM memories s
+            WHERE s.id = NEW.superseded_by AND s.superseded_by IS NULL
+       )
+       OR (NEW.trust = 'trusted_user'
+           AND (SELECT s.trust FROM memories s WHERE s.id = NEW.superseded_by) <> 'trusted_user');
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_lifecycle_trust_ad
+AFTER UPDATE OF trust ON memories
+WHEN NEW.trust <> 'trusted_user'
+BEGIN
+    UPDATE memories SET superseded_by = NULL, superseded_at = NULL
+    WHERE superseded_by = NEW.id AND trust = 'trusted_user';
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_lifecycle_ad AFTER DELETE ON memories BEGIN
+    UPDATE memories SET superseded_by = NULL, superseded_at = NULL
+    WHERE superseded_by = old.id;
+    DELETE FROM memory_conflicts
+    WHERE old_memory_id = old.id OR new_memory_id = old.id;
+END;
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -603,6 +694,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![13_i64, &now],
+        )?;
+    }
+    let has_v14: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 14)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v14 {
+        tx.execute_batch(MIGRATION_V14)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![14_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -1057,5 +1160,93 @@ mod tests {
             .query_row("SELECT count(*) FROM schema_migrations WHERE version = 13", [], |r| r.get(0))
             .expect("v13");
         assert_eq!(v13, 1);
+    }
+    /// Issue #78: a version-13 database gains the memory lifecycle once. Existing memories stay,
+    /// active (no `superseded_by`, `archived_at` or `fact_key`), and the conflicts table is empty.
+    #[test]
+    fn version_13_database_gains_the_memory_lifecycle_and_keeps_memories_active() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''), (11, ''), (12, ''), (13, '');
+             INSERT INTO memories (id, title_enc, fts_title, fts_body, content_enc, domain, trust, source_refs_json, created_at, updated_at)
+                VALUES ('m1', x'00', '', '', x'00', 'notes', 'trusted_user', '[]', '1', '1'),
+                       ('m2', x'00', '', '', x'00', 'notes', 'untrusted_external', '[]', '2', '2');",
+        )
+        .expect("v13 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let active: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM memories
+                 WHERE superseded_by IS NULL AND superseded_at IS NULL AND archived_at IS NULL AND fact_key IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .expect("active");
+        assert_eq!(active, 2);
+        let conflicts: i64 = conn
+            .query_row("SELECT count(*) FROM memory_conflicts", [], |r| r.get(0))
+            .expect("conflicts table");
+        assert_eq!(conflicts, 0);
+        let v14: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migrations WHERE version = 14", [], |r| r.get(0))
+            .expect("v14");
+        assert_eq!(v14, 1);
+        // The guard is live on upgraded data: the untrusted row cannot hide the trusted one.
+        assert!(conn
+            .execute("UPDATE memories SET superseded_by = 'm2' WHERE id = 'm1'", [])
+            .is_err());
+        conn.execute("UPDATE memories SET superseded_by = 'm1' WHERE id = 'm2'", [])
+            .expect("trusted over untrusted");
+        // Status and resolution must agree, and the kind is a closed set.
+        assert!(conn
+            .execute(
+                "INSERT INTO memory_conflicts (id, old_memory_id, new_memory_id, kind, status, created_at)
+                 VALUES ('c1', 'm1', 'm2', 'same_subject', 'resolved', '3')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO memory_conflicts (id, old_memory_id, new_memory_id, kind, status, created_at)
+                 VALUES ('c1', 'm1', 'm2', 'free text', 'open', '3')",
+                [],
+            )
+            .is_err());
+        conn.execute(
+            "INSERT INTO memory_conflicts (id, old_memory_id, new_memory_id, kind, status, created_at)
+             VALUES ('c1', 'm1', 'm2', 'same_subject', 'open', '3')",
+            [],
+        )
+        .expect("valid conflict");
+        conn.execute("DELETE FROM memories WHERE id = 'm1'", []).expect("delete");
+        let (superseded, conflicts): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT (SELECT superseded_by FROM memories WHERE id = 'm2'), (SELECT count(*) FROM memory_conflicts)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("after delete");
+        assert_eq!((superseded, conflicts), (None, 0));
     }
 }

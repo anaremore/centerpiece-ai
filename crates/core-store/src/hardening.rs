@@ -29,6 +29,9 @@ pub struct ForgetCounts {
     pub pending_approvals: u64,
     pub user_goals: u64,
     pub profile_revisions: u64,
+    /// Issue #78: conflict candidates raised since. Older candidates naming a forgotten memory
+    /// go with it (the `memories_lifecycle_ad` trigger) and are not counted here.
+    pub memory_conflicts: u64,
 }
 
 impl ForgetCounts {
@@ -46,6 +49,7 @@ impl ForgetCounts {
             + self.pending_approvals
             + self.user_goals
             + self.profile_revisions
+            + self.memory_conflicts
     }
 }
 
@@ -62,8 +66,14 @@ pub trait ForgetStore: Send + Sync {
     /// labels and counts, are append-only, and the paid fallback's monthly budget is read from
     /// them, so forgetting can never lower what this month cost.
     ///
+    /// Issue #78 (ADR-048): a forgotten memory takes its conflict candidates with it, and every
+    /// older memory it superseded becomes active again (the `memories_lifecycle_ad` trigger), so
+    /// forgetting a recent duplicate or correction brings back what it had replaced.
+    ///
     /// Limits: an older memory or task updated in place within the window, and style changes to
-    /// the profile, keep their new content; there is no earlier version to return to.
+    /// the profile, keep their new content; there is no earlier version to return to. Archiving,
+    /// restoring and conflict decisions the user made within the window between memories that
+    /// both predate it are user choices and stay.
     async fn forget_since(&self, since: DateTime<Utc>) -> StoreResult<ForgetCounts>;
 }
 
@@ -76,7 +86,11 @@ impl ForgetStore for SqliteStore {
             let delete = |sql: &str| -> StoreResult<u64> {
                 Ok(tx.execute(sql, params![&since])? as u64)
             };
+            // Conflict candidates first, so the count includes those the memory deletes would
+            // take with them.
+            let memory_conflicts = delete("DELETE FROM memory_conflicts WHERE created_at >= ?1")?;
             let mut counts = ForgetCounts {
+                memory_conflicts,
                 raw_captures: delete(
                     "DELETE FROM raw_captures WHERE captured_at >= ?1 OR ingested_at >= ?1",
                 )?,
