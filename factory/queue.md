@@ -7,16 +7,16 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #68 (`v0.7`, Tier B — In Review w/ Gemini 4 Neon High):** **Full-Text Chat/Message Search, Thread-Aware `Ctrl+K` & Cursor Pagination** (Carbon Blind Spot #2):
-  - Encrypted-safe message search (`GET /api/v1/threads/search?q=...` over decrypted vault rows in `core-store` — zero plaintext FTS index on disk) and cursor pagination (`limit`/`before` on `GET /api/v1/threads`), exposed on both local and E2EE `user_routes()`.
-  - Thread-aware `Ctrl+K` (`CommandPalette.tsx` + lazy `PaletteChatSearch.tsx`) searching both thread titles and message snippets, plus jump-to-message highlight in `Chat.tsx` and "Load more" pagination in the chat list (`+207 B` core gzip).
+- **Issue #70 (`v0.7`, Tier B — Dispatched to Claude 1):** **Quick Chat Keyboard PTT, Live `running_tool` Status & 1-Tap Action/Archive Undo** (Carbon Blind Spot #6):
+  - Live zero-PII `running_tool` SSE status phase before MCP tool execution (`core-api` + `Chat.tsx` / `QuickChat.tsx`), hold-`Space` keyboard PTT in focused Quick Chat (empty-composer/modifier/repeat/blur guarded), and 6-second accessible Archive Undo toast in `Chat.tsx`.
+- **Issue #71 (`v0.7`, Tier B — Dispatched to Claude 2):** **Card-Aware Copy, Native Mobile Share, Table Copy TSV & Markdown Thread Export** (Carbon Blind Spot #7):
+  - Pure `formatMessageForCopy` (card-aware + breadcrumb-stripped), `navigator.share` native mobile Share button, 1-click `[Copy TSV]` on `<DataTable />` & Markdown tables, and `Export Markdown` thread download.
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- **Issue #70 (`v0.7`, Tier B — Queued):** **Quick Chat Keyboard PTT, Live `running_tool` Status & 1-Tap Action/Archive Undo** (Carbon Blind Spot #6).
-- **Issue #71 (`v0.7`, Tier B — Queued):** **Card-Aware Copy, Native Mobile Share, Table Copy TSV & Markdown Thread Export** (Carbon Blind Spot #7).
+- *(Final 2 of Carbon's Top 7 UX Blind Spots are active now; once `#70` and `#71` merge, rebuild Desktop `dist\desktop` + Pixel 8 APK for full `v0.7` live validation.)*
 
 ---
 
@@ -77,4 +77,5 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#65** | `v0.7` | B | `78f05da` | Memory & Task Edit/Delete, Digest Filter & Recall Provenance (`ADR-041`): `PATCH/DELETE /memory/:id`, `DELETE /tasks/:id`, `title`/`notes` on `PATCH /tasks/:id`, `GET /memory?include_digests=true` (hides `thread_distill:` by default), mobile `/profile` read/archive/remove (with `proposals`/`can_undo` hidden for `RemoteDevice`), session-only `recalled_items` with 1-click `[Forget]` in `TurnActivityPill`, and inline Edit/Delete + provenance badges in `TasksMemory.tsx` (`292/292` `core-api`, `641/641` web, **`95.32 KiB / 120.00 KiB` gzip**) |
 | **#67** | `v0.7` | B | `57ff041` | Pixel 8 Mid-Stream Disconnect Resilience, Explicit Cancel & Auto-Reconcile (`ADR-042`): `POST /api/v1/threads/:id/cancel` decoupling `■` Stop from transient SSE drops (60s detached finish & persist grace window, thread-delete outranks stop), fail-safe `reconcile.ts` never `takeBack()`-ing unverified offline turns, auto-reconcile on `online`/focus/Capacitor `resume`, quiet `Reconnecting…` pill (`296/296` `core-api`, `653/653` web, **`95.33 KiB / 120.00 KiB` gzip**) |
 | **#66** | `v0.7` | B | `b20ece8` | First-Minute & Day-2 Self-Healing UX & Hue DHCP mDNS Auto-Heal: zero-LLM `NotConnected`/`ReauthRequired` short-circuit (`not_connected.rs`, excluding drafting/advice prompts), sanitized `local_server_unreachable` error + recovery CTA (`[Retry]`/`[Ask Cloud]`/`[Open Models & Voice]`), capability-aware 4-tile `STARTERS`, `"Settings → Connections"` prompt guidance, and cryptographically pinned Hue mDNS DHCP auto-heal (`bridge_id` + `pinned_spki_sha256` verified before key send + CAS vault update; `50/50` merged `core-api`, `662/662` web, **`95.33 KiB / 120.00 KiB` gzip**) |
-| **#69** | `v0.7` | B | `f06a59c` | Desktop Tray OS Toasts, Mobile Local Notifications & Actionable Insights (`MIGRATION_V13`): `snoozed_until` + single-overdue `task_id` link, `POST /insights/:id/{snooze,done}` (atomic task completion, local + E2EE), `[Mark done]`/`[Snooze 1h]`/`[Tomorrow]` in `Pulse.tsx`, metadata-only zero-PII desktop tray toasts (`tauri-plugin-notification`, Quick Chat excluded) + mobile `InsightNotifier` (`310+35` Rust, `79` desktop, `664` web, `122` mobile, **`95.35 KiB / 120.00 KiB` gzip**) |
+| **#69** | `v0.7` | B | `bd6094b` | Desktop Tray OS Toasts, Mobile Local Notifications & Actionable Insights (`MIGRATION_V13`): `snoozed_until` + single-overdue `task_id` link, `POST /insights/:id/{snooze,done}` (atomic task completion, local + E2EE), `[Mark done]`/`[Snooze 1h]`/`[Tomorrow]` in `Pulse.tsx`, metadata-only zero-PII desktop tray toasts (`tauri-plugin-notification`, Quick Chat excluded) + mobile `InsightNotifier` (`310+35` Rust, `79` desktop, `664` web, `122` mobile, **`95.35 KiB / 120.00 KiB` gzip**) |
+| **#68** | `v0.7` | B | `38ed7f9` | Full-Text Chat/Message Search, Thread-Aware `Ctrl+K` & Cursor Pagination: decrypted-in-RAM `ThreadStore::search_messages` (zero plaintext FTS on disk, zero query logging, `[Action run: ...]` breadcrumb stripping, UTF-8-safe 140-char snippets), `GET /threads/search` & keyset `(updated_at, id)` cursor pagination on `GET /threads` (local + E2EE), debounced lazy `PaletteChatSearch.tsx` (`0.82 kB`), jump-to-message highlight & `"Load more"` pagination (`42+49` `core-store`, `309` `core-api`, `674` web, **`95.59 KiB / 120.00 KiB` gzip**) |
