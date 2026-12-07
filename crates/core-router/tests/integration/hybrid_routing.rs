@@ -620,3 +620,89 @@ async fn version_9_locked_threads_are_pinned_and_released_on_upgrade() {
     assert_eq!(new_rows, 4);
     assert_eq!(rig.local.hits(), 0);
 }
+
+/// A cloud dispatcher whose profiles are all cooling down before dispatch (`cloud_exhausted`).
+struct ExhaustedCloud;
+
+#[async_trait::async_trait]
+impl core_router::CloudDispatcher for ExhaustedCloud {
+    fn info(&self) -> core_router::CloudBackendInfo {
+        core_router::CloudBackendInfo {
+            provider_kind: "open_ai_compatible",
+            model: "gpt-4.1".to_owned(),
+            input_cost_per_million_usd: 0.0,
+            output_cost_per_million_usd: 0.0,
+            supports_tools: true,
+        }
+    }
+
+    fn preflight(&self) -> core_router::RouterResult<()> {
+        Err(RouterError::CloudExhausted { until: None })
+    }
+
+    async fn dispatch(
+        &self,
+        _cleared: core_types::CloudCleared<core_router::PreparedRequest>,
+    ) -> core_router::RouterResult<core_router::ProviderStream> {
+        unreachable!("exhausted cloud must never be dispatched")
+    }
+}
+
+/// Issue #49: when the cloud provider is cooling down (`cloud_exhausted` before dispatch), a
+/// standalone public turn answered locally with no remote tools sees earlier `LocalOnly` turns
+/// and is stored pinned so a later cloud turn (once cloud recovers) receives 0 bytes of either.
+#[tokio::test]
+async fn cloud_exhausted_before_turn_remembers_local_turn_and_pins_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let rig = rig_at(dir, "local answer", open_policy()).await;
+    let thread = new_thread(&rig.store).await;
+    const HUE_SECRET: &str = "OFFICE_PURPLE_EXHAUSTED_49";
+
+    // Turn 1: LocalOnly SmartHome turn -> pinned.
+    let first = turn(
+        &rig,
+        request(thread, &format!("set {HUE_SECRET}"), &[DomainTag::SmartHome], RouteTarget::Auto),
+    )
+    .await;
+    assert_eq!(first.decision.backend, SelectedBackend::Local);
+    assert!(first.decision.pinned_local);
+
+    // Turn 2: standalone public question while every cloud profile is cooling down
+    // (`cloud_exhausted` in `check_ready`). Must fall back locally with full history (seeing
+    // Turn 1) AND store `pinned_local = true`.
+    let cooling = ModelRouter::new(
+        config(&rig.local, &rig.cloud),
+        open_policy(),
+        rig.store.clone(),
+        rig.store.clone(),
+    )
+    .expect("cooling router")
+    .with_cloud_dispatcher(Arc::new(ExhaustedCloud));
+    let second = cooling
+        .route_stream(request(thread, "How tall is Mount Everest?", &[DomainTag::Public], RouteTarget::Auto))
+        .await
+        .expect("cooling stream")
+        .collect_and_persist()
+        .await
+        .expect("collect");
+    assert_eq!(second.decision.backend, SelectedBackend::Local);
+    assert!(second.decision.pinned_local);
+    assert_eq!(rig.cloud.hits(), 0);
+    assert!(
+        rig.local.last().to_string().contains(HUE_SECRET),
+        "cloud_exhausted local fallback must remember Turn 1: {}",
+        rig.local.last()
+    );
+
+    // Turn 3: cloud recovers (healthy `rig.router` on the same SqliteStore). Must leak 0 bytes of
+    // Turn 1 or Turn 2 to Cloud.
+    let third = turn(
+        &rig,
+        request(thread, "What is the capital of France?", &[DomainTag::Public], RouteTarget::Auto),
+    )
+    .await;
+    assert_eq!(third.decision.backend, SelectedBackend::Cloud);
+    let cloud_body = rig.cloud.last().to_string();
+    assert!(!cloud_body.contains(HUE_SECRET), "leaked Turn 1: {cloud_body}");
+    assert!(!cloud_body.contains("Everest"), "leaked Turn 2: {cloud_body}");
+}

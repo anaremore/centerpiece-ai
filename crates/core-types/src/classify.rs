@@ -703,19 +703,47 @@ pub const MAX_FOLLOW_UP_WORDS: usize = 8;
 /// question ("what is the capital of australia?") still ends the carry.
 pub const MAX_BARE_FOLLOW_UP_WORDS: usize = 5;
 
+/// Narrow correction/adjustment cues that extend a short follow-up from
+/// [`MAX_BARE_FOLLOW_UP_WORDS`] (5) up to [`MAX_FOLLOW_UP_WORDS`] (8) words without pulling
+/// earlier Finance/Health topics into unrelated 6-8 word public questions ("why is the sky blue
+/// at night?", "tell me more about the roman empire", "Actually, what is the capital of Peru?").
+const CORRECTION_FOLLOW_UP_CUES: &[&str] = &[
+    "instead", "warmer", "cooler", "brighter", "dimmer", "louder", "quieter",
+];
+
+/// Two-word imperative correction phrases for the 6-8 word follow-up band.
+const CORRECTION_FOLLOW_UP_PHRASES: &[(&str, &str)] = &[
+    ("make", "it"),
+    ("make", "them"),
+    ("make", "that"),
+    ("turn", "it"),
+    ("turn", "them"),
+    ("set", "it"),
+    ("set", "them"),
+    ("skip", "this"),
+    ("skip", "it"),
+];
+
 /// Whether `text` is a short follow-up: one to [`MAX_BARE_FOLLOW_UP_WORDS`] words, or up to
-/// [`MAX_FOLLOW_UP_WORDS`] words that lean on an earlier turn ([`back_reference`]).
+/// [`MAX_FOLLOW_UP_WORDS`] words containing an explicit correction/adjustment cue.
 #[must_use]
 pub fn is_short_follow_up(text: &str) -> bool {
-    let words = text
+    let normalized = text.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'");
+    let tokens: Vec<&str> = normalized
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .map(|t| t.trim_matches('\''))
         .filter(|w| !w.is_empty())
         .take(MAX_FOLLOW_UP_WORDS + 1)
-        .count();
-    match words {
+        .collect();
+    match tokens.len() {
         0 => false,
         n if n <= MAX_BARE_FOLLOW_UP_WORDS => true,
-        n if n <= MAX_FOLLOW_UP_WORDS => back_reference(text) != BackReference::None,
+        n if n <= MAX_FOLLOW_UP_WORDS => {
+            tokens.iter().any(|t| CORRECTION_FOLLOW_UP_CUES.contains(t))
+                || tokens
+                    .windows(2)
+                    .any(|w| CORRECTION_FOLLOW_UP_PHRASES.contains(&(w[0], w[1])))
+        }
         _ => false,
     }
 }
@@ -837,10 +865,6 @@ const PREVIOUS_TURN_PHRASES: &[(&str, &str)] = &[
     ("so", "much"),
     ("so", "many"),
     ("tl", "dr"),
-    // Issue #49: "make it warmer", "make them blue", "make that a reminder".
-    ("make", "it"),
-    ("make", "them"),
-    ("make", "that"),
 ];
 
 /// Issue #38: whether `text` refers back to earlier turns of its thread, and how far.
@@ -1373,12 +1397,25 @@ mod tests {
             follow_up_domains("actually skip this one and play the next", ["play some jazz on spotify"]),
             Some(vec![Media])
         );
-        // Six words, no cue: not a follow-up, so a standalone question still ends the carry.
-        assert!(!is_short_follow_up("what is the capital of australia?"));
-        assert_eq!(
-            follow_up_domains("what is the capital of australia?", ["office lights purple"]),
-            None
-        );
+        // Curly apostrophe in an 8-word correction still counts as 8 words, not 9.
+        assert!(is_short_follow_up("actually, don\u{2019}t make them warm white instead"));
+        // Six-to-eight-word public questions with broad back-reference words ("why", "more", "it",
+        // "actually", "wait") must NOT carry an earlier Finance/Health topic into the turn.
+        for unrelated in [
+            "what is the capital of australia?",
+            "why is the sky blue at night?",
+            "tell me more about the roman empire",
+            "is it going to rain in Paris?",
+            "Actually, what is the capital of Peru?",
+            "Wait times at Disneyland in July?",
+        ] {
+            assert!(!is_short_follow_up(unrelated), "{unrelated}");
+            assert_eq!(
+                follow_up_domains(unrelated, ["how much did I spend at costco last month"]),
+                None,
+                "{unrelated}"
+            );
+        }
         // Nine words with a cue: too long.
         assert!(!is_short_follow_up("actually could you make them a nice warm white instead"));
         assert_eq!(MAX_FOLLOW_UP_WORDS, 8);
