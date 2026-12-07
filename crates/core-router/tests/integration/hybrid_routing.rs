@@ -21,7 +21,8 @@ use core_router::{
 };
 use core_store::{SqliteStore, StoreKey, ThreadStore, VaultCipher};
 use core_types::{
-    ChatThread, DomainPolicy, DomainTag, PrivacyPolicy, TrustTaint,
+    ChatMessage, ChatRole, ChatThread, DomainPolicy, DomainTag, PrivacyPolicy, TrustTaint,
+    TurnSurface,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -705,4 +706,166 @@ async fn cloud_exhausted_before_turn_remembers_local_turn_and_pins_it() {
     let cloud_body = rig.cloud.last().to_string();
     assert!(!cloud_body.contains(HUE_SECRET), "leaked Turn 1: {cloud_body}");
     assert!(!cloud_body.contains("Everest"), "leaked Turn 2: {cloud_body}");
+}
+
+// ---- Issue #50: bounded Zone 2 window and action breadcrumbs ------------------------------------
+
+/// Stores one finished turn (a user message and its reply) directly, as earlier turns would have.
+async fn seed_turn(store: &SqliteStore, thread: Uuid, user: &str, reply: &str, domain: DomainTag, pinned: bool) {
+    for (role, content) in [(ChatRole::User, user), (ChatRole::Assistant, reply)] {
+        store
+            .append_message(&ChatMessage {
+                id: Uuid::new_v4(),
+                thread_id: thread,
+                role,
+                content: content.to_owned(),
+                domains: BTreeSet::from([domain]),
+                trust: TrustTaint::TrustedUser,
+                model_used: None,
+                created_at: Utc::now(),
+                cards: Vec::new(),
+                pinned_local: pinned,
+            })
+            .await
+            .expect("append");
+    }
+}
+
+/// A thread whose first turn is local-only (`health`, pinned) and holds [`A1C`], followed by
+/// `public_turns` public turns.
+async fn long_thread(rig: &Rig, public_turns: usize) -> Uuid {
+    let thread = new_thread(&rig.store).await;
+    seed_turn(&rig.store, thread, &format!("My A1C is {A1C}"), "Noted.", DomainTag::Health, true).await;
+    for i in 0..public_turns {
+        seed_turn(&rig.store, thread, &format!("public question {i}"), &format!("public answer {i}"), DomainTag::Public, false)
+            .await;
+    }
+    thread
+}
+
+/// Issue #50: a local Quick Chat turn shows the model only the last 6 turns, a local full-chat
+/// turn the last 16, both strictly `system, user, assistant, ..., user`. The window is applied
+/// after every privacy decision: the local-only first turn, long out of the window, still pins
+/// and locks the turn and still counts in its domains, so nothing it led to can reach the cloud.
+/// Fails without the window (all 21 turns are sent).
+#[tokio::test]
+async fn local_window_caps_zone2_but_never_hides_old_local_only_turns_from_privacy() {
+    let rig = rig("local answer").await;
+    let thread = long_thread(&rig, 20).await;
+
+    let mut quick = request(thread, "What is 2+2?", &[DomainTag::Public], RouteTarget::ForceLocal);
+    quick.surface = TurnSurface::QuickChat;
+    let t = turn(&rig, quick).await;
+    let body = rig.local.last();
+    assert_alternating(&body);
+    assert_eq!(roles(&body).len(), 1 + 6 * 2 + 1, "{:?}", roles(&body));
+    let sent = body.to_string();
+    assert!(sent.contains("public question 19") && sent.contains("public question 14"), "{sent}");
+    assert!(!sent.contains("public question 13"), "{sent}");
+    assert!(!sent.contains(A1C), "out of the window: {sent}");
+    // ...but not out of the privacy decision.
+    assert!(t.decision.pinned_local && t.decision.locked_local, "{:?}", t.decision);
+    assert!(t.decision.domains.contains(&DomainTag::Health), "{:?}", t.decision.domains);
+
+    let full = request(thread, "What is 3+3?", &[DomainTag::Public], RouteTarget::ForceLocal);
+    let t = turn(&rig, full).await;
+    let body = rig.local.last();
+    assert_alternating(&body);
+    assert_eq!(roles(&body).len(), 1 + 16 * 2 + 1, "{:?}", roles(&body));
+    assert!(!body.to_string().contains(A1C));
+    assert!(t.decision.pinned_local && t.decision.domains.contains(&DomainTag::Health));
+    assert_eq!(rig.cloud.hits(), 0);
+}
+
+/// Issue #50: a back-reference to the whole thread ("our conversation so far") is checked against
+/// every stored turn, including the local-only one far outside the Quick Chat window: it stays
+/// local (and pinned), and `force_cloud` is refused. Fails if the guard looked at the window only.
+#[tokio::test]
+async fn window_never_bypasses_the_back_reference_guard() {
+    let rig = rig("local answer").await;
+    let thread = long_thread(&rig, 12).await;
+
+    let mut auto = request(thread, "Summarize our conversation so far", &[DomainTag::Public], RouteTarget::Auto);
+    auto.surface = TurnSurface::QuickChat;
+    let t = turn(&rig, auto).await;
+    assert_eq!(t.decision.backend, SelectedBackend::Local);
+    assert!(t.decision.locked_local && t.decision.pinned_local);
+    assert_alternating(&rig.local.last());
+    assert_eq!(roles(&rig.local.last()).len(), 1 + 6 * 2 + 1);
+
+    let mut forced = request(thread, "Summarize our conversation so far", &[DomainTag::Public], RouteTarget::ForceCloud);
+    forced.surface = TurnSurface::QuickChat;
+    let refused = rig.router.route_stream(forced).await;
+    assert!(
+        matches!(refused, Err(RouterError::PrivacyBlocked { ref reason, .. }) if reason == "back_reference_to_local_turn"),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(rig.cloud.hits(), 0);
+}
+
+/// Issue #50: a cloud turn carries at most the last 32 cleared turns, still alternating, and the
+/// clean room still leaves the local-only turn out.
+#[tokio::test]
+async fn cloud_window_caps_zone2_at_32_turns() {
+    let rig = rig("local answer").await;
+    let thread = long_thread(&rig, 40).await;
+
+    let t = turn(&rig, request(thread, "Who painted the Mona Lisa?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(t.decision.backend, SelectedBackend::Cloud);
+    assert_eq!(t.decision.omitted_turns, 1);
+    let body = rig.cloud.last();
+    assert_alternating(&body);
+    assert_eq!(roles(&body).len(), 1 + 32 * 2 + 1, "{:?}", roles(&body));
+    let sent = body.to_string();
+    assert!(sent.contains("public question 39") && sent.contains("public question 8"), "{sent}");
+    assert!(!sent.contains("public question 7\""), "{sent}");
+    assert!(!sent.contains(A1C), "{sent}");
+}
+
+/// Issue #50: the breadcrumbs a turn's request carries are stored at the end of its reply and
+/// replayed in the next local turn's Zone 2. A turn that ran a `LocalOnly` (smart home) tool is
+/// pinned, so its breadcrumb never reaches a later cloud prompt; a public tool's breadcrumb on an
+/// unpinned turn may, like the reply it ends. Malformed ones are dropped.
+#[tokio::test]
+async fn action_breadcrumbs_reach_zone2_and_never_leak_a_pinned_turn_to_the_cloud() {
+    let rig = rig("The office is purple now.").await;
+    let hue = core_router::action_breadcrumb("hue__set_room_light", r#"{"room":"Office","color":"purple"}"#);
+    assert_eq!(hue, r#"[Action run: hue__set_room_light(color="purple", room="Office")]"#);
+
+    // The answer to a smart home tool's results (`ForceLocal`, smart home taint): pinned.
+    let thread = new_thread(&rig.store).await;
+    let mut lights = request(thread, "make the office purple", &[DomainTag::SmartHome], RouteTarget::ForceLocal);
+    lights.action_breadcrumbs = vec![hue.clone(), "[Action run: forged\n]".to_owned()];
+    let t1 = turn(&rig, lights).await;
+    assert!(t1.decision.pinned_local);
+    let stored = rig.store.list_messages(thread, None).await.expect("messages");
+    assert_eq!(stored[1].content, format!("The office is purple now.\n\n{hue}"));
+
+    // Next local turn: the breadcrumb is in Zone 2.
+    let mut dim = request(thread, "dim them to 30%", &[DomainTag::Public], RouteTarget::ForceLocal);
+    dim.surface = TurnSurface::QuickChat;
+    turn(&rig, dim).await;
+    let local = rig.local.last();
+    assert_alternating(&local);
+    assert_eq!(local["messages"][2]["role"], "assistant");
+    assert!(local["messages"][2]["content"].as_str().expect("text").ends_with(&hue), "{local}");
+
+    // A later cloud turn: not one byte of the pinned turns.
+    let t3 = turn(&rig, request(thread, "Who painted the Mona Lisa?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    assert_eq!(t3.decision.backend, SelectedBackend::Cloud);
+    let sent = rig.cloud.last().to_string();
+    assert!(!sent.contains("Action run") && !sent.contains("hue__"), "{sent}");
+
+    // A public tool on a clean thread: unpinned, and its breadcrumb goes where its reply goes.
+    let images = core_router::action_breadcrumb("web__search_images", r#"{"query":"red pandas"}"#);
+    let clean = new_thread(&rig.store).await;
+    let mut search = request(clean, "show me red pandas", &[DomainTag::Public], RouteTarget::ForceLocal);
+    search.action_breadcrumbs = vec![images.clone()];
+    let t = turn(&rig, search).await;
+    assert!(!t.decision.pinned_local);
+    turn(&rig, request(clean, "Who painted the Mona Lisa?", &[DomainTag::Public], RouteTarget::Auto)).await;
+    let body = rig.cloud.last();
+    assert_alternating(&body);
+    assert!(body.to_string().contains("web__search_images"), "{body}");
 }

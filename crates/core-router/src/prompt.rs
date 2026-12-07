@@ -827,21 +827,13 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
         content: system_prompt.clone(),
     });
 
-    // Zone 2: Immutable prior turns (never retroactively edited; skip any stray System entries)
-    for msg in params.history {
-        if msg.role == ChatRole::System {
-            continue;
-        }
-        let content = if msg.role == ChatRole::Assistant && msg.content.trim().is_empty() {
-            EMPTY_REPLY_PLACEHOLDER.to_owned()
-        } else {
-            msg.content.clone()
-        };
-        messages.push(PromptMessage {
-            role: msg.role,
-            content,
-        });
-    }
+    // Zone 2: Immutable prior turns, windowed (Issue #50). The router has already read the whole
+    // stored thread for every privacy decision (taint, pin, back-references); the window only
+    // bounds what the model is shown.
+    messages.extend(zone2_window(
+        params.history,
+        Zone2Budget::for_turn(params.is_local, params.surface),
+    ));
 
     // Zone 3: Volatile suffix inside a User message (NEVER System!)
     let mut zone3 = String::new();
@@ -920,6 +912,145 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
         effort: None,
         tool_choice: None,
     }
+}
+
+/// Issue #50: how much stored history (Zone 2) a turn's model is shown. Whole turns only (a user
+/// message and the reply it got), newest first, until either cap would be passed. 7B/8B local
+/// models slow down and lose track of the request on long threads, so a spoken Quick Chat lookup
+/// gets the least.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Zone2Budget {
+    /// Most user/assistant turn pairs.
+    pub max_turns: usize,
+    /// Most characters of Zone 2 content in all (about 4 characters per token).
+    pub max_chars: usize,
+}
+
+/// A local Quick Chat turn: 6 turns, about 2,000 tokens.
+pub const ZONE2_QUICK_CHAT_LOCAL: Zone2Budget = Zone2Budget {
+    max_turns: 6,
+    max_chars: 8_000,
+};
+
+/// Any other local turn (full chat, scheduled, background): 16 turns, about 6,000 tokens.
+pub const ZONE2_FULL_CHAT_LOCAL: Zone2Budget = Zone2Budget {
+    max_turns: 16,
+    max_chars: 24_000,
+};
+
+/// A cloud turn: 32 turns, about 16,000 tokens.
+pub const ZONE2_CLOUD: Zone2Budget = Zone2Budget {
+    max_turns: 32,
+    max_chars: 64_000,
+};
+
+impl Zone2Budget {
+    /// The budget of a turn by where it runs and where it comes from.
+    #[must_use]
+    pub const fn for_turn(is_local: bool, surface: TurnSurface) -> Self {
+        if !is_local {
+            ZONE2_CLOUD
+        } else if matches!(surface, TurnSurface::QuickChat) {
+            ZONE2_QUICK_CHAT_LOCAL
+        } else {
+            ZONE2_FULL_CHAT_LOCAL
+        }
+    }
+}
+
+/// Marks a Zone 2 message cut to fit its budget.
+const ZONE2_CLIP_MARK: &str = " …";
+
+/// At most `max` characters of `text`: its head, ending in [`ZONE2_CLIP_MARK`] if anything was cut.
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let keep = max.saturating_sub(ZONE2_CLIP_MARK.chars().count());
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str(ZONE2_CLIP_MARK);
+    out
+}
+
+/// Issue #50: Zone 2 of a prompt, from the stored `history`, within `budget`.
+///
+/// First made strictly alternating, as strict Jinja chat templates demand after the system
+/// message: `System` messages are dropped, `Tool` output counts as part of the reply it led to,
+/// consecutive messages of one role (a reply split by tool notes, a user message whose turn failed)
+/// are joined, an empty reply becomes [`EMPTY_REPLY_PLACEHOLDER`], and a leading reply and a
+/// trailing unanswered user message are dropped. So the result is `User, Assistant, ...,
+/// Assistant` (or empty) and the turn's Zone 3 `User` message follows it.
+///
+/// Then only the newest whole pairs that fit both caps are kept, never a part of one, so Zone 2
+/// never starts with a reply. The newest pair is always kept: if it alone is over the character
+/// cap, its two messages are clipped (their heads kept) to fit.
+///
+/// Only what the model is shown. Every privacy decision (taint, pinning, back-references) is made
+/// by the router on the whole stored thread before the prompt is built, so a `LocalOnly` or pinned
+/// message outside the window still keeps the turn local and pinned.
+#[must_use]
+pub fn zone2_window(history: &[ChatMessage], budget: Zone2Budget) -> Vec<PromptMessage> {
+    let mut alternating: Vec<PromptMessage> = Vec::new();
+    for msg in history {
+        let role = match msg.role {
+            ChatRole::System => continue,
+            ChatRole::User => ChatRole::User,
+            ChatRole::Assistant | ChatRole::Tool => ChatRole::Assistant,
+        };
+        match alternating.last_mut() {
+            None if role != ChatRole::User => {}
+            Some(last) if last.role == role => {
+                if last.content.trim().is_empty() {
+                    last.content.clone_from(&msg.content);
+                } else if !msg.content.trim().is_empty() {
+                    last.content.push_str("\n\n");
+                    last.content.push_str(&msg.content);
+                }
+            }
+            _ => alternating.push(PromptMessage {
+                role,
+                content: msg.content.clone(),
+            }),
+        }
+    }
+    if alternating.last().is_some_and(|m| m.role == ChatRole::User) {
+        alternating.pop();
+    }
+    for msg in &mut alternating {
+        if msg.role == ChatRole::Assistant && msg.content.trim().is_empty() {
+            EMPTY_REPLY_PLACEHOLDER.clone_into(&mut msg.content);
+        }
+    }
+
+    let pair_chars = |pair: &[PromptMessage]| -> usize {
+        pair.iter().map(|m| m.content.chars().count()).sum()
+    };
+    let mut kept_pairs = 0;
+    let mut used = 0;
+    let mut clip_newest = false;
+    for pair in alternating.rchunks_exact(2) {
+        if kept_pairs == budget.max_turns {
+            break;
+        }
+        let chars = pair_chars(pair);
+        if used + chars > budget.max_chars {
+            if kept_pairs == 0 {
+                kept_pairs = 1;
+                clip_newest = true;
+            }
+            break;
+        }
+        used += chars;
+        kept_pairs += 1;
+    }
+    let mut window = alternating.split_off(alternating.len() - kept_pairs * 2);
+    if clip_newest {
+        // The user message keeps up to half the budget; the reply gets the rest.
+        let user_chars = window[0].content.chars().count().min(budget.max_chars / 2);
+        window[0].content = clip_chars(&window[0].content, user_chars);
+        window[1].content = clip_chars(&window[1].content, budget.max_chars - user_chars);
+    }
+    window
 }
 
 /// The first line of Zone 3 (Issue #48): the user's local wall-clock time with its weekday and UTC
@@ -1654,6 +1785,18 @@ mod tests {
     /// reply's text and nothing of its cards.
     #[test]
     fn stored_cards_are_not_replayed_into_history() {
+        let asked = ChatMessage {
+            id: uuid::Uuid::new_v4(),
+            thread_id: uuid::Uuid::new_v4(),
+            role: ChatRole::User,
+            content: "How much did I spend?".to_owned(),
+            domains: BTreeSet::from([DomainTag::Finance]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: Utc::now(),
+            cards: Vec::new(),
+            pinned_local: false,
+        };
         let earlier = ChatMessage {
             id: uuid::Uuid::new_v4(),
             thread_id: uuid::Uuid::new_v4(),
@@ -1666,8 +1809,8 @@ mod tests {
             cards: hostile_cards(),
             pinned_local: false,
         };
-        let prepared = build(&[], &[], TurnSurface::FullChat, &[earlier], "and now?");
-        assert_eq!(prepared.messages[1].content, "You spent a little.");
+        let prepared = build(&[], &[], TurnSurface::FullChat, &[asked, earlier], "and now?");
+        assert_eq!(prepared.messages[2].content, "You spent a little.");
         for message in &prepared.messages {
             assert!(!message.content.contains("84.12"), "{}", message.content);
             assert!(!message.content.contains("verified_cards"));
@@ -1894,3 +2037,203 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn msg(role: ChatRole, content: String) -> ChatMessage {
+        ChatMessage {
+            id: Uuid::new_v4(),
+            thread_id: Uuid::nil(),
+            role,
+            content,
+            domains: BTreeSet::from([DomainTag::Public]),
+            trust: TrustTaint::TrustedUser,
+            model_used: None,
+            created_at: Utc::now(),
+            cards: Vec::new(),
+            pinned_local: false,
+        }
+    }
+
+    /// `turns` user/assistant pairs, each `user_chars` + `reply_chars` long, numbered from 0.
+    fn thread(turns: usize, user_chars: usize, reply_chars: usize) -> Vec<ChatMessage> {
+        let text = |tag: String, chars: usize| {
+            let mut out = tag;
+            while out.chars().count() < chars {
+                out.push('.');
+            }
+            out
+        };
+        (0..turns)
+            .flat_map(|i| {
+                [
+                    msg(ChatRole::User, text(format!("q{i:02}"), user_chars)),
+                    msg(ChatRole::Assistant, text(format!("a{i:02}"), reply_chars)),
+                ]
+            })
+            .collect()
+    }
+
+    fn prompt(history: &[ChatMessage], is_local: bool, surface: TurnSurface) -> PreparedRequest {
+        build_three_zone_prompt(BuildPromptParams {
+            model: "qwen2.5:7b".to_owned(),
+            system_prompt: Some("ZONE1"),
+            history,
+            retrieved_memories: &[],
+            user_message: "and now?",
+            tools: &[],
+            is_local,
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: None,
+            priority: LocalPriority::Interactive,
+            now: Utc.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap(),
+            utc_offset: FixedOffset::east_opt(0).unwrap(),
+            active_goals: &[],
+            effective_domains: &BTreeSet::from([DomainTag::Public]),
+            verified_cards: &[],
+            surface,
+        })
+    }
+
+    /// `system, user, assistant, ..., user`, as strict chat templates demand.
+    fn assert_alternating(prepared: &PreparedRequest) {
+        let roles: Vec<ChatRole> = prepared.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles.first(), Some(&ChatRole::System), "{roles:?}");
+        assert_eq!(roles.last(), Some(&ChatRole::User), "{roles:?}");
+        for (i, role) in roles[1..].iter().enumerate() {
+            let want = if i % 2 == 0 { ChatRole::User } else { ChatRole::Assistant };
+            assert_eq!(*role, want, "{roles:?}");
+        }
+    }
+
+    fn zone2(prepared: &PreparedRequest) -> &[PromptMessage] {
+        &prepared.messages[1..prepared.messages.len() - 1]
+    }
+
+    fn zone2_chars(prepared: &PreparedRequest) -> usize {
+        zone2(prepared).iter().map(|m| m.content.chars().count()).sum()
+    }
+
+    #[test]
+    fn window_budgets_by_route_and_surface() {
+        assert_eq!(Zone2Budget::for_turn(true, TurnSurface::QuickChat), ZONE2_QUICK_CHAT_LOCAL);
+        assert_eq!(Zone2Budget::for_turn(true, TurnSurface::FullChat), ZONE2_FULL_CHAT_LOCAL);
+        assert_eq!(Zone2Budget::for_turn(true, TurnSurface::ScheduledBriefing), ZONE2_FULL_CHAT_LOCAL);
+        for surface in [TurnSurface::QuickChat, TurnSurface::FullChat] {
+            assert_eq!(Zone2Budget::for_turn(false, surface), ZONE2_CLOUD);
+        }
+        assert_eq!((ZONE2_QUICK_CHAT_LOCAL.max_turns, ZONE2_QUICK_CHAT_LOCAL.max_chars), (6, 8_000));
+        assert_eq!((ZONE2_FULL_CHAT_LOCAL.max_turns, ZONE2_FULL_CHAT_LOCAL.max_chars), (16, 24_000));
+        assert_eq!((ZONE2_CLOUD.max_turns, ZONE2_CLOUD.max_chars), (32, 64_000));
+    }
+
+    /// Issue #50: by turn count. Quick Chat keeps the newest 6 pairs, full chat 16, cloud 32.
+    /// Fails without the window (all 40 pairs are replayed).
+    #[test]
+    fn window_keeps_the_newest_whole_turns_by_count() {
+        let history = thread(40, 20, 40);
+        for (is_local, surface, turns) in [
+            (true, TurnSurface::QuickChat, 6),
+            (true, TurnSurface::FullChat, 16),
+            (false, TurnSurface::QuickChat, 32),
+        ] {
+            let prepared = prompt(&history, is_local, surface);
+            assert_alternating(&prepared);
+            let kept = zone2(&prepared);
+            assert_eq!(kept.len(), turns * 2, "{surface:?} local={is_local}");
+            let first = 40 - turns;
+            assert!(kept[0].content.starts_with(&format!("q{first:02}")), "{}", kept[0].content);
+            assert!(kept[kept.len() - 1].content.starts_with("a39"));
+        }
+    }
+
+    /// Issue #50: by characters. Pairs of 1,000 + 2,000 characters: Quick Chat (8,000) fits two,
+    /// full chat (24,000) eight, cloud (64,000) twenty-one. Never a part of a pair.
+    #[test]
+    fn window_keeps_the_newest_whole_turns_by_characters() {
+        let history = thread(30, 1_000, 2_000);
+        for (is_local, surface, budget, turns) in [
+            (true, TurnSurface::QuickChat, ZONE2_QUICK_CHAT_LOCAL, 2),
+            (true, TurnSurface::FullChat, ZONE2_FULL_CHAT_LOCAL, 8),
+            (false, TurnSurface::FullChat, ZONE2_CLOUD, 21),
+        ] {
+            let prepared = prompt(&history, is_local, surface);
+            assert_alternating(&prepared);
+            assert_eq!(zone2(&prepared).len(), turns * 2, "{surface:?} local={is_local}");
+            assert!(zone2_chars(&prepared) <= budget.max_chars);
+        }
+    }
+
+    /// Issue #50: the newest pair is always kept, clipped to fit if it alone is over the cap, so a
+    /// follow-up to one huge answer still knows what was asked and answered.
+    #[test]
+    fn window_clips_an_oversized_newest_turn_instead_of_dropping_it() {
+        let mut history = thread(3, 50, 50);
+        history.extend(thread(1, 6_000, 20_000));
+        let prepared = prompt(&history, true, TurnSurface::QuickChat);
+        assert_alternating(&prepared);
+        let kept = zone2(&prepared);
+        assert_eq!(kept.len(), 2);
+        assert!(zone2_chars(&prepared) <= ZONE2_QUICK_CHAT_LOCAL.max_chars);
+        assert!(kept[0].content.starts_with("q00") && kept[0].content.ends_with(ZONE2_CLIP_MARK));
+        assert!(kept[1].content.starts_with("a00") && kept[1].content.ends_with(ZONE2_CLIP_MARK));
+
+        // A short question keeps all of itself; the answer gets the rest.
+        let mut history = thread(1, 40, 20_000);
+        history[0].content = "short question".to_owned();
+        let prepared = prompt(&history, true, TurnSurface::QuickChat);
+        let kept = zone2(&prepared);
+        assert_eq!(kept[0].content, "short question");
+        assert_eq!(
+            kept[1].content.chars().count(),
+            ZONE2_QUICK_CHAT_LOCAL.max_chars - "short question".len()
+        );
+    }
+
+    /// Issue #50: whatever was stored, Zone 2 never starts with a reply and never ends with a user
+    /// message, and roles alternate: a leading reply is dropped, a reply split by a tool note or a
+    /// `Tool` message is joined, a user message whose turn failed is joined with the next one, and
+    /// a trailing unanswered user message is dropped.
+    #[test]
+    fn window_always_alternates() {
+        let history = vec![
+            msg(ChatRole::Assistant, "orphan greeting".to_owned()),
+            msg(ChatRole::System, "stray system".to_owned()),
+            msg(ChatRole::User, "turn the lights off".to_owned()),
+            msg(ChatRole::User, "hello?".to_owned()),
+            msg(ChatRole::Assistant, "Okay.".to_owned()),
+            msg(ChatRole::Tool, "tool note".to_owned()),
+            msg(ChatRole::Assistant, "  ".to_owned()),
+            msg(ChatRole::User, "and the kitchen".to_owned()),
+            msg(ChatRole::Assistant, String::new()),
+            msg(ChatRole::User, "unanswered".to_owned()),
+        ];
+        for (is_local, surface) in [
+            (true, TurnSurface::QuickChat),
+            (true, TurnSurface::FullChat),
+            (false, TurnSurface::FullChat),
+        ] {
+            let prepared = prompt(&history, is_local, surface);
+            assert_alternating(&prepared);
+            let kept: Vec<&str> = zone2(&prepared).iter().map(|m| m.content.as_str()).collect();
+            assert_eq!(
+                kept,
+                [
+                    "turn the lights off\n\nhello?",
+                    "Okay.\n\ntool note",
+                    "and the kitchen",
+                    EMPTY_REPLY_PLACEHOLDER,
+                ]
+            );
+        }
+        // Nothing usable at all: no Zone 2.
+        let only_orphans = [msg(ChatRole::Assistant, "hi".to_owned()), msg(ChatRole::User, "x".to_owned())];
+        let prepared = prompt(&only_orphans, true, TurnSurface::QuickChat);
+        assert_eq!(prepared.messages.len(), 2);
+        assert_alternating(&prepared);
+    }
+}

@@ -148,14 +148,17 @@ fn promises_action(words: &[String]) -> bool {
 }
 
 /// Issue #48: whether a finished local reply that called **no** tool claims or promises an action
-/// it never took (or wrote a tool call out as text), for a `user_message` that is not a read-only
-/// question. Deterministic; the caller checks that no tool call was made.
+/// it never took (or wrote a tool call out as text, or, Issue #50, an `[Action run: ...]`
+/// breadcrumb copied from Zone 2), for a `user_message` that is not a read-only question.
+/// Deterministic; the caller checks that no tool call was made.
 #[must_use]
 pub fn looks_like_unexecuted_promise(text: &str, user_message: &str) -> bool {
     if text.trim().is_empty() || is_read_only_question(user_message) {
         return false;
     }
-    leaks_tool_call(text) || promises_action(&words(text))
+    leaks_tool_call(text)
+        || crate::breadcrumb::mentions_action_breadcrumb(text)
+        || promises_action(&words(text))
 }
 
 #[cfg(test)]
@@ -183,6 +186,10 @@ mod tests {
             "Done! The office is purple now.",
             "{\"name\": \"hue__set_room_light\", \"arguments\": {\"room\": \"Office\"}}",
             "<tool_call>hue__set_room_light</tool_call>",
+            // Issue #50: a breadcrumb copied from Zone 2 instead of a call.
+            "[Action run: hue__set_room_light(room=\"Office\", brightness=30)]",
+            "Sure.
+[action run: hue__set_room_light(room=\"Office\")]",
         ] {
             assert!(looks_like_unexecuted_promise(reply, ask), "{reply}");
         }

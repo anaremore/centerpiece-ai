@@ -7,6 +7,7 @@
 //! immutable redacted `AuditEvent` logging.
 
 pub mod attachments;
+pub mod breadcrumb;
 pub mod budget;
 pub mod cloud;
 pub mod config;
@@ -24,6 +25,11 @@ pub mod subscription_cli;
 pub use attachments::{
     content_with_images, wipe_image_urls, AttachedImage, AttachedText, TurnAttachments,
     ATTACHMENT_DATA_NOTE,
+};
+pub use breadcrumb::{
+    action_breadcrumb, is_action_breadcrumb, mentions_action_breadcrumb, with_action_breadcrumbs,
+    ACTION_BREADCRUMB_PREFIX, MAX_ACTION_BREADCRUMBS, MAX_ACTION_BREADCRUMB_CHARS,
+    MAX_BREADCRUMB_VALUE_CHARS,
 };
 pub use budget::{spent_this_month, AuditBudgetGate, PaidBudgetGate, SPENDING_OUTCOMES};
 pub use cloud::{CloudBackendInfo, CloudDispatcher, HttpCloudDispatcher};
@@ -61,7 +67,8 @@ pub use prompt::{
     PromptMessage, RetrievedContext, ToolChoice, CARDS_ACTION_FIRST_DIRECTIVE,
     QUICK_CHAT_ACTION_FIRST_DIRECTIVE, TOOL_RETRY_NUDGE,
     CARDS_GROUNDING_DIRECTIVE, EMPTY_REPLY_PLACEHOLDER, MAX_LOCAL_TOOLS, QUICK_CHAT_CARDS_DIRECTIVE, TOOL_USE_GUARDRAIL,
-    TRAILING_GUARDRAIL_INSTRUCTION, ZONE3_CARDS_MAX_CHARS,
+    TRAILING_GUARDRAIL_INSTRUCTION, ZONE3_CARDS_MAX_CHARS, zone2_window, Zone2Budget, ZONE2_CLOUD,
+    ZONE2_FULL_CHAT_LOCAL, ZONE2_QUICK_CHAT_LOCAL,
 };
 pub use promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXECUTED_ACTION_NOTE};
 pub use providers::{

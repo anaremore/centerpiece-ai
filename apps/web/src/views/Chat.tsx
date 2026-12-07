@@ -98,6 +98,7 @@ import {
   originNote,
   promptBefore,
   retryTarget,
+  splitActionBreadcrumbs,
   type TurnActivity,
   type TurnOrigin,
 } from "./turnActivity";
@@ -742,6 +743,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
         reasoning,
         failover: switched,
         cards: shownCards,
+        actions: splitActionBreadcrumbs(reply.content).actions,
       });
       setActivities((current) => new Map(current).set(reply.id, activity));
     }
@@ -1348,6 +1350,8 @@ export const HistoryMessage = memo(function HistoryMessage({
   onAction?: (action: MessageAction) => void;
 }) {
   const mine = message.role === "user";
+  // Issue #50: the daemon's `[Action run: …]` lines belong in the activity pill, not the bubble.
+  const replyText = mine ? message.content : splitActionBreadcrumbs(message.content).text;
   const shownActivity =
     mine || !onAction ? undefined : (activity ?? activityFromMessage(message, cloudModels));
   let actions: ReactNode;
@@ -1390,7 +1394,7 @@ export const HistoryMessage = memo(function HistoryMessage({
     <Bubble
       mine={mine}
       note={message.model_used}
-      copyText={mine ? (onAction ? editableText(message) : undefined) : message.content}
+      copyText={mine ? (onAction ? editableText(message) : undefined) : replyText}
       // Read aloud is for the main Chat view; the desktop Quick Chat speaks replies natively.
       speakKey={mine || compact ? undefined : message.id}
       actions={actions}
@@ -1408,7 +1412,7 @@ export const HistoryMessage = memo(function HistoryMessage({
             compact={compact}
             onOpenSettings={onOpenSettings}
           />
-          <Markdown text={message.content} />
+          <Markdown text={replyText} />
         </>
       )}
     </Bubble>

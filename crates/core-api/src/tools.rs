@@ -8,7 +8,10 @@ use std::collections::BTreeSet;
 use core_mcp::{
     McpError, McpHost, McpResult, McpServerLocality, McpToolCall, McpToolOutput, RegisteredTool,
 };
-use core_router::{RetrievedContext, RouteRequest, RouteTarget, ToolCallDelta, ToolDefinition};
+use core_router::{
+    action_breadcrumb, RetrievedContext, RouteRequest, RouteTarget, ToolCallDelta, ToolDefinition,
+    MAX_ACTION_BREADCRUMBS,
+};
 use core_types::{DomainTag, TaintedContext};
 use serde_json::{Map, Value};
 
@@ -117,6 +120,10 @@ pub fn requested_calls(
 ///
 /// It runs on the local model whatever the first one ran on, because nobody has agreed to send the
 /// results anywhere. It offers no tools, so a turn cannot go on forever.
+///
+/// Issue #50: the reply it stores ends with an `[Action run: ...]` breadcrumb for each call that
+/// ran (at most [`MAX_ACTION_BREADCRUMBS`]), built from the call alone, so the next turn's model
+/// knows what was done to which entity.
 pub fn follow_up(
     mcp: &McpHost,
     request: &RouteRequest,
@@ -127,6 +134,16 @@ pub fn follow_up(
     next.target = RouteTarget::ForceLocal;
     next.consent_grant = None;
     next.tools = Vec::new();
+    next.action_breadcrumbs = results
+        .iter()
+        .take(MAX_ACTION_BREADCRUMBS)
+        .map(|(call, _)| {
+            action_breadcrumb(
+                &format!("{}__{}", call.server_id(), call.tool_name()),
+                call.arguments_json(),
+            )
+        })
+        .collect();
     for (call, output) in results {
         next.input_domains.extend(output.domains().iter().copied());
         next.input_trust = next.input_trust.combine(output.trust());

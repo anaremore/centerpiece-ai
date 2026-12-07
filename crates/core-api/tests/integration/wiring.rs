@@ -712,10 +712,11 @@ async fn results_of_reading_tools_go_to_the_local_model_only() {
     assert!(offered(&requests[1]).is_empty());
     assert!(requests[1].to_string().contains("the lamp is green"));
     assert!(daemon.cloud.requests().is_empty());
-    // The question is stored once, and the thread now carries what the tool returned.
+    // The question is stored once, and the thread now carries what the tool returned. Issue #50:
+    // the answer ends with the breadcrumb of the call that ran.
     assert_eq!(
         daemon.messages(&thread).await,
-        ["Read the lamp", "plain answer"]
+        ["Read the lamp", "plain answer\n\n[Action run: home__read_lamp()]"]
     );
     assert_eq!(events[1].1["domains"], json!(["notes", "smart_home"]));
     assert_eq!(events[1].1["trust"], "untrusted_external");

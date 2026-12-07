@@ -44,6 +44,11 @@ export interface TurnActivity {
   reasoning?: string;
   /** The backend switched mid-turn (a cooldown or an outage), to this model. */
   failover?: { from?: string; to: string };
+  /**
+   * Tool calls the daemon ran for this answer (Issue #50), e.g.
+   * `hue__set_room_light(color="purple", room="Office")`, from the reply's `[Action run: …]` lines.
+   */
+  actions?: string[];
 }
 
 /** Extra signals that arrived after `start`, for `activityFromTurn`. */
@@ -52,6 +57,8 @@ export interface TurnExtras {
   reasoning?: string;
   failover?: Failover;
   cards?: readonly HydratedCard[];
+  /** The stored reply's action breadcrumbs (`splitActionBreadcrumbs`). */
+  actions?: readonly string[];
 }
 
 /** Each card's topic once, in the order shown. */
@@ -83,6 +90,7 @@ export function activityFromTurn(start: TurnStart, extras: TurnExtras = {}): Tur
     failover: extras.failover
       ? { from: extras.failover.from_profile, to: extras.failover.to_model }
       : undefined,
+    actions: extras.actions?.length ? [...extras.actions] : undefined,
   };
 }
 
@@ -99,7 +107,37 @@ export function activityFromMessage(message: Message, cloudModels: readonly stri
     omittedTurns: 0,
     tools: [],
     cards: cardTopics(message.cards),
+    actions: actionsOf(message),
   };
+}
+
+/** `[Action run: hue__set_room_light(room="Office")]`, as the daemon ends a reply (Issue #50). */
+const ACTION_BREADCRUMB = /^\[Action run: (.+)\]$/;
+
+/**
+ * Splits a stored reply into its text and the `[Action run: …]` breadcrumbs the daemon appended
+ * (Issue #50): one trailing line per tool call it ran, kept in the model's history so it knows what
+ * "them" means next turn. Only trailing lines count, so the bubble shows the answer alone and the
+ * activity pill lists the actions.
+ */
+export function splitActionBreadcrumbs(content: string): { text: string; actions: string[] } {
+  const lines = content.split("\n");
+  const actions: string[] = [];
+  for (let last = lines.at(-1); last !== undefined; last = lines.at(-1)) {
+    const action = ACTION_BREADCRUMB.exec(last)?.[1]?.trim();
+    if (!action) break;
+    actions.unshift(action);
+    lines.pop();
+  }
+  if (actions.length === 0) return { text: content, actions };
+  return { text: lines.join("\n").trimEnd(), actions };
+}
+
+/** A reply's action breadcrumbs, or `undefined` for none (or for a user message). */
+function actionsOf(message: Message): string[] | undefined {
+  if (message.role !== "assistant") return undefined;
+  const { actions } = splitActionBreadcrumbs(message.content);
+  return actions.length > 0 ? actions : undefined;
 }
 
 const topicName = (domain: Domain): string => domainLabel[domain] ?? domain;
@@ -112,6 +150,7 @@ export function hasActivity(activity: TurnActivity | undefined): activity is Tur
     activity &&
       (activity.retrievedCount > 0 ||
         activity.tools.length > 0 ||
+        (activity.actions?.length ?? 0) > 0 ||
         activity.cards.length > 0 ||
         activity.reasoning ||
         activity.pinnedLocal ||
@@ -142,6 +181,8 @@ export function activitySummary(activity: TurnActivity | undefined): string | un
     const names = activity.cards.slice(0, 2).map(topicName).join(", ");
     parts.push(activity.cards.length > 2 ? `${names} +${activity.cards.length - 2}` : names);
   }
+  const actions = activity.actions?.length ?? 0;
+  if (actions > 0) parts.push(plural(actions, "action", "actions"));
   if (activity.tools.length > 0) parts.push(plural(activity.tools.length, "tool", "tools"));
   if (activity.reasoning) parts.push("Thought it over");
   if (activity.failover) parts.push("Switched model");
@@ -186,6 +227,7 @@ export function activityRows(activity: TurnActivity): ActivityRow[] {
   if (activity.cards.length > 0) {
     rows.push({ label: "Cards", value: activity.cards.map(topicName).join(", ") });
   }
+  for (const action of activity.actions ?? []) rows.push({ label: "Ran", value: action });
   for (const tool of activity.tools) rows.push({ label: "Tool", value: `${tool.label}: ${tool.status}` });
   if (activity.failover) {
     const { from, to } = activity.failover;

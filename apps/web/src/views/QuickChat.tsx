@@ -30,6 +30,7 @@ import { message as errorMessage, useResource } from "../hooks";
 import { useRemote } from "../relay/remote";
 import { createStreamStore } from "../streamStore";
 import { composerRoute } from "./turnRouting";
+import { shouldRotateIdleThread } from "./quickChatIdle";
 import {
   Bubble,
   ConsentCard,
@@ -147,6 +148,11 @@ export function QuickChat() {
   /** Mirrors `turn` for the end of a recording, which resolves after later renders. */
   const busyRef = useRef(false);
   busyRef.current = Boolean(turn);
+  /** Mirrors `thread` for the window's focus handler. */
+  const threadRef = useRef<Thread>(undefined);
+  threadRef.current = thread;
+  /** When a message was last sent or an answer last finished (Issue #50). */
+  const lastActivityAt = useRef<number>(undefined);
 
   function setPttState(next: PttState) {
     pttRef.current = next;
@@ -170,10 +176,12 @@ export function QuickChat() {
   useEffect(() => {
     inputRef.current?.focus();
     const onFocus = () => {
+      rotateIfIdle();
       inputRef.current?.focus();
     };
     const onVisibility = () => {
       if (document.hidden && pttRef.current !== "idle") cancelPtt();
+      if (!document.hidden) rotateIfIdle();
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -218,7 +226,21 @@ export function QuickChat() {
     leave();
     setThread(undefined);
     setMessages([]);
+    lastActivityAt.current = undefined;
     inputRef.current?.focus();
+  }
+
+  /**
+   * Issue #50: after 30 minutes idle, opening Quick Chat or sending starts a fresh thread, as `+ New`
+   * does (the draft stays). Never while a turn streams or waits for consent. Reads refs only, so
+   * the window's focus handler can call it. Whether it did.
+   */
+  function rotateIfIdle(): boolean {
+    if (!threadRef.current || busyRef.current) return false;
+    if (!shouldRotateIdleThread(lastActivityAt.current, Date.now())) return false;
+    threadRef.current = undefined;
+    startClean();
+    return true;
   }
 
   async function refresh(id: string, signal: AbortSignal): Promise<Message[]> {
@@ -242,9 +264,12 @@ export function QuickChat() {
   async function submit(spoken?: string) {
     const text = (spoken ?? draft).trim();
     if (!text || turn) return;
+    // A stale thread is set aside before anything is sent (and before the signal is taken).
+    const active = rotateIfIdle() ? undefined : thread;
+    lastActivityAt.current = Date.now();
     const signal = shown.current.signal;
     const request: ChatRequest = {
-      thread_id: thread?.id ?? "",
+      thread_id: active?.id ?? "",
       message: text,
       target: composerRoute(target).target,
       use_memory: true,
@@ -260,7 +285,7 @@ export function QuickChat() {
     setError(undefined);
     stream.reset();
     setTurn({ request });
-    if (!thread) {
+    if (!active) {
       try {
         const created = await api.createThread(text.replace(/\s+/g, " ").slice(0, 60));
         if (signal.aborted) return;
@@ -370,6 +395,7 @@ export function QuickChat() {
     stream.flush();
     const stored = await refresh(request.thread_id, signal);
     if (signal.aborted) return;
+    lastActivityAt.current = Date.now();
     setTurn(undefined);
     void profile.refresh();
     if (failure) {

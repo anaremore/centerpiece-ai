@@ -15,6 +15,7 @@ import {
   isRetryablePrompt,
   promptBefore,
   retryTarget,
+  splitActionBreadcrumbs,
   type TurnActivity,
 } from "./turnActivity.ts";
 
@@ -67,6 +68,49 @@ const policy = (overrides: Partial<PrivacyPolicy["domain_policies"]> = {}): Priv
   },
   background_allow_cloud: false,
   monthly_cloud_budget_usd: 5,
+});
+
+describe("splitActionBreadcrumbs (Issue #50)", () => {
+  const hue = 'hue__set_room_light(color="purple", room="Office")';
+  const reply = `The office is purple now.\n\n[Action run: ${hue}]\n[Action run: spotify__playback()]`;
+
+  it("strips trailing breadcrumbs from the reply text and returns them in order", () => {
+    assert.deepEqual(splitActionBreadcrumbs(reply), {
+      text: "The office is purple now.",
+      actions: [hue, "spotify__playback()"],
+    });
+  });
+
+  it("leaves plain replies and breadcrumb-like text mid-reply alone", () => {
+    assert.deepEqual(splitActionBreadcrumbs("Sunny."), { text: "Sunny.", actions: [] });
+    const mid = `I can show you [Action run: x()] later.\n[Action run: x()]\nStill talking.`;
+    assert.deepEqual(splitActionBreadcrumbs(mid), { text: mid, actions: [] });
+    assert.deepEqual(splitActionBreadcrumbs("[Action run: ]"), { text: "[Action run: ]", actions: [] });
+  });
+
+  it("keeps only breadcrumbs when the reply had no text", () => {
+    assert.deepEqual(splitActionBreadcrumbs(`[Action run: ${hue}]`), { text: "", actions: [hue] });
+  });
+
+  it("surfaces a stored reply's actions in the activity pill, not the bubble", () => {
+    const stored = activityFromMessage(msg("assistant", { content: reply, model_used: "qwen2.5:7b" }), []);
+    assert.deepEqual(stored.actions, [hue, "spotify__playback()"]);
+    assert.ok(hasActivity(stored));
+    assert.equal(activitySummary(stored), "2 actions · Local");
+    assert.deepEqual(
+      activityRows(stored).filter((row) => row.label === "Ran"),
+      [
+        { label: "Ran", value: hue },
+        { label: "Ran", value: "spotify__playback()" },
+      ],
+    );
+    // A live turn gets them from its stored reply.
+    const live = activityFromTurn(start(), { actions: splitActionBreadcrumbs(reply).actions });
+    assert.equal(activitySummary(live), "2 actions · Local");
+    // A user message is never read for actions, and a plain reply has none.
+    assert.equal(activityFromMessage(msg("user", { content: reply }), []).actions, undefined);
+    assert.equal(activityFromMessage(msg("assistant"), []).actions, undefined);
+  });
 });
 
 describe("activitySummary", () => {

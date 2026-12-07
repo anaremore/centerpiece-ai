@@ -34,6 +34,7 @@ use crate::local_models::{
     list_local_models, local_models_client, probe_local_model_loaded, verify_local_model,
     EffortCapabilities, LocalModelInfo,
 };
+use crate::breadcrumb::with_action_breadcrumbs;
 use crate::promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXECUTED_ACTION_NOTE};
 use crate::prompt::{
     build_three_zone_prompt, compile_zone1, history_turns, message_is_local_only,
@@ -193,6 +194,11 @@ pub struct RouteRequest {
     /// counts as remote, so the empty default fails closed: a cloud-eligible turn answered
     /// locally keeps the clean room unless every tool it offers stays on the device.
     pub on_device_tools: BTreeSet<String>,
+    /// Issue #50: the `[Action run: ...]` breadcrumbs ([`crate::action_breadcrumb`]) of the tool
+    /// calls the host ran for this turn, stored at the end of its reply. Set by the caller on the
+    /// request that carries their results; only well-formed ones are kept, at most
+    /// [`crate::MAX_ACTION_BREADCRUMBS`].
+    pub action_breadcrumbs: Vec<String>,
 }
 
 impl fmt::Debug for RouteRequest {
@@ -205,6 +211,7 @@ impl fmt::Debug for RouteRequest {
             .field("retrieved_memories_len", &self.retrieved_memories.len())
             .field("tools_len", &self.tools.len())
             .field("on_device_tools_len", &self.on_device_tools.len())
+            .field("action_breadcrumbs_len", &self.action_breadcrumbs.len())
             .field("response_format", &self.response_format)
             .field("target", &self.target)
             .field("priority", &self.priority)
@@ -255,6 +262,7 @@ impl RouteRequest {
             status: None,
             attachments: None,
             on_device_tools: BTreeSet::new(),
+            action_breadcrumbs: Vec::new(),
         }
     }
 
@@ -435,6 +443,8 @@ pub struct RoutedStream {
     /// The provider stream ended without `Done` and the guard handed out what it held: nothing
     /// more is pulled from it.
     ended: bool,
+    /// Issue #50: stored at the end of the reply (`RouteRequest::action_breadcrumbs`).
+    action_breadcrumbs: Vec<String>,
 }
 
 /// Longest text the [`ActionGuard`] holds back when it does not look like a promise: beyond it,
@@ -517,7 +527,13 @@ impl RoutedStream {
             action_guard: None,
             ready: VecDeque::new(),
             ended: false,
+            action_breadcrumbs: Vec::new(),
         }
+    }
+
+    fn with_action_breadcrumbs(mut self, breadcrumbs: &[String]) -> Self {
+        self.action_breadcrumbs = breadcrumbs.to_vec();
+        self
     }
 
     fn with_action_guard(mut self, guard: Option<ActionGuard>) -> Self {
@@ -776,9 +792,11 @@ impl RoutedStream {
             return Ok(existing_id);
         }
 
+        // Issue #50: the reply ends with the breadcrumbs of the calls the host ran for this turn,
+        // and never with one the model wrote itself.
         let content = if !self.accumulated_text.is_empty() || self.accumulated_tool_calls.is_empty()
         {
-            self.accumulated_text.clone()
+            with_action_breadcrumbs(&self.accumulated_text, &self.action_breadcrumbs)
         } else {
             serde_json::to_string(&self.accumulated_tool_calls)
                 .map_err(|err| RouterError::Serialization(err.to_string()))?
@@ -1758,7 +1776,8 @@ impl ModelRouter {
                                         now,
                                         None,
                                         req.verified_cards.clone(),
-                                    );
+                                    )
+                                    .with_action_breadcrumbs(&req.action_breadcrumbs);
                                     routed.fall_back_local(fallback).await?;
                                     return Ok(routed);
                                 }
@@ -1773,7 +1792,8 @@ impl ModelRouter {
                             now,
                             local_fallback,
                             req.verified_cards.clone(),
-                        ))
+                        )
+                        .with_action_breadcrumbs(&req.action_breadcrumbs))
                     }
                     Err(CloudGateError::ConsentRequired { domains, trust }) => {
                         let domain_list: Vec<&str> =
@@ -2120,7 +2140,8 @@ impl ModelRouter {
             None,
             req.verified_cards.clone(),
         )
-        .with_action_guard(action_guard))
+        .with_action_guard(action_guard)
+        .with_action_breadcrumbs(&req.action_breadcrumbs))
     }
 
     fn local_gate(&self) -> LocalGate {
