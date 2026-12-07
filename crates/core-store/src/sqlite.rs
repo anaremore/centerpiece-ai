@@ -1437,6 +1437,14 @@ impl TaskStore for SqliteStore {
                 clauses.push("due_at IS NOT NULL AND due_at <= ?");
                 p.push(Value::Text(fmt_ts(due_before)));
             }
+            if let Some(since) = filter.created_since {
+                clauses.push("created_at >= ?");
+                p.push(Value::Text(fmt_ts(since)));
+            }
+            if let Some(until) = filter.created_until {
+                clauses.push("created_at <= ?");
+                p.push(Value::Text(fmt_ts(until)));
+            }
             if !clauses.is_empty() {
                 sql.push_str(" WHERE ");
                 sql.push_str(&clauses.join(" AND "));

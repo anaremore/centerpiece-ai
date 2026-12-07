@@ -1,4 +1,5 @@
 pub mod crypto;
+pub mod custom_views;
 pub mod error;
 mod hardening;
 mod memory_lifecycle;
@@ -8,10 +9,15 @@ pub mod salient;
 pub mod schema;
 pub mod search;
 pub mod sqlite;
+pub mod surface_eval;
 pub mod traits;
 pub mod usage;
 
 pub use crypto::{StoreKey, VaultCipher};
+pub use custom_views::{
+    CustomView, CustomViewRevision, CustomViewStore, MAX_CUSTOM_VIEWS, MAX_CUSTOM_VIEW_REVISIONS,
+};
+pub use surface_eval::{evaluate_surface, SurfaceEvalError, SurfaceSource, MAX_SURFACE_SCAN_ROWS};
 pub use error::{StoreError, StoreResult};
 pub use hardening::{
     ForgetCounts, ForgetStore, PasskeyStore, StoredPasskey, MAX_PASSKEYS,

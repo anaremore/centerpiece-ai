@@ -32,6 +32,11 @@ pub struct ForgetCounts {
     /// Issue #78: conflict candidates raised since. Older candidates naming a forgotten memory
     /// go with it (the `memories_lifecycle_ad` trigger) and are not counted here.
     pub memory_conflicts: u64,
+    /// Issue #83: saved dashboards created since, plus any older one left without a readable
+    /// revision from before the window.
+    pub custom_views: u64,
+    /// Issue #83: dashboard revisions created since (of any view, with those of deleted views).
+    pub custom_view_revisions: u64,
 }
 
 impl ForgetCounts {
@@ -50,6 +55,8 @@ impl ForgetCounts {
             + self.user_goals
             + self.profile_revisions
             + self.memory_conflicts
+            + self.custom_views
+            + self.custom_view_revisions
     }
 }
 
@@ -74,13 +81,16 @@ pub trait ForgetStore: Send + Sync {
     /// the profile, keep their new content; there is no earlier version to return to. Archiving,
     /// restoring and conflict decisions the user made within the window between memories that
     /// both predate it are user choices and stay.
+    ///
+    /// Issue #83 (ADR-051): saved dashboards created since go with their history; revisions made
+    /// since are deleted from older dashboards, which go back to their newest earlier revision.
     async fn forget_since(&self, since: DateTime<Utc>) -> StoreResult<ForgetCounts>;
 }
 
 #[async_trait]
 impl ForgetStore for SqliteStore {
     async fn forget_since(&self, since: DateTime<Utc>) -> StoreResult<ForgetCounts> {
-        self.with_writer(move |conn, _| {
+        self.with_writer(move |conn, cipher| {
             let since = fmt_ts(since);
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let delete = |sql: &str| -> StoreResult<u64> {
@@ -122,6 +132,8 @@ impl ForgetStore for SqliteStore {
             counts.user_goals = delete("DELETE FROM user_goals WHERE created_at >= ?1")?;
             counts.profile_revisions =
                 delete("DELETE FROM profile_revisions WHERE created_at >= ?1")?;
+            (counts.custom_views, counts.custom_view_revisions) =
+                crate::custom_views::forget_custom_views_tx(&tx, cipher, &since)?;
             tx.commit()?;
             Ok(counts)
         })
