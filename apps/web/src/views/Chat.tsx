@@ -91,6 +91,7 @@ import {
   activityFromTurn,
   activityRows,
   activitySummary,
+  canAskCloud,
   canRetryOnCloud,
   canStartTurn,
   editableText,
@@ -998,6 +999,13 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             const prompt =
               message.role === "assistant" ? promptBefore(messages, index) : undefined;
             const activity = activities.get(message.id);
+            const cloudRetry = {
+              cloudModel,
+              prompt,
+              reply: message,
+              activity,
+              policy: policy.data,
+            };
             return (
               <HistoryMessage
                 key={message.id}
@@ -1008,12 +1016,12 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                 cloudModels={cloudModels}
                 busy={busy}
                 canRetry={isRetryablePrompt(prompt)}
-                canRetryCloud={canRetryOnCloud({
-                  cloudModel,
-                  prompt,
-                  reply: message,
-                  activity,
-                  policy: policy.data,
+                canRetryCloud={canRetryOnCloud(cloudRetry)}
+                askCloud={canAskCloud({
+                  ...cloudRetry,
+                  latest: index === messages.length - 1,
+                  threadLocked: thread?.locked_local,
+                  cloudModels,
                 })}
                 onAction={onMessageAction}
               />
@@ -1281,6 +1289,7 @@ export const HistoryMessage = memo(function HistoryMessage({
   busy = false,
   canRetry = false,
   canRetryCloud = false,
+  askCloud = false,
   onAction,
 }: {
   message: Message;
@@ -1297,6 +1306,8 @@ export const HistoryMessage = memo(function HistoryMessage({
   canRetry?: boolean;
   /** "Retry on cloud" is allowed for this turn (see `canRetryOnCloud`). */
   canRetryCloud?: boolean;
+  /** Issue #54: the 1-click "Ask Cloud" chip is allowed for this reply (see `canAskCloud`). */
+  askCloud?: boolean;
   /** Message actions (Issue #46). Must be stable. Without it there are none (Quick Chat). */
   onAction?: (action: MessageAction) => void;
 }) {
@@ -1328,15 +1339,22 @@ export const HistoryMessage = memo(function HistoryMessage({
         >
           <RotateCcw aria-hidden className="size-3.5" />
         </MessageActionButton>
-        {canRetryCloud && (
-          <MessageActionButton
-            label="Retry on cloud"
-            title="Retry on the cloud model"
+        {askCloud ? (
+          <AskCloudChip
             disabled={busy}
             onClick={() => onAction({ kind: "retry", message, origin: "retry_cloud" })}
-          >
-            <Cloud aria-hidden className="size-3.5" />
-          </MessageActionButton>
+          />
+        ) : (
+          canRetryCloud && (
+            <MessageActionButton
+              label="Retry on cloud"
+              title="Retry on the cloud model"
+              disabled={busy}
+              onClick={() => onAction({ kind: "retry", message, origin: "retry_cloud" })}
+            >
+              <Cloud aria-hidden className="size-3.5" />
+            </MessageActionButton>
+          )
         )}
       </>
     );
@@ -1936,6 +1954,30 @@ export function Bubble({
 /** A quiet icon button of a message's action row: shown on hover and focus, always on touch. */
 const messageAction =
   "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-[opacity,color,background-color] group-hover/answer:opacity-100 hover:bg-raised hover:text-text focus-visible:opacity-100 disabled:cursor-not-allowed disabled:text-muted/40 disabled:hover:bg-transparent [@media(hover:none)]:opacity-100";
+
+/**
+ * Issue #54: the 1-click "Ask Cloud" chip under the latest local reply. Always visible (not only on
+ * hover), quiet, and the same fail-closed "Retry on cloud" path underneath: the daemon still
+ * decides, and asks before anything it keeps behind consent leaves this machine.
+ */
+function AskCloudChip({ disabled, onClick }: { disabled: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      title={
+        disabled
+          ? "Ask the cloud model (after the current answer)"
+          : "Ask the cloud model this again. Private topics ask you first."
+      }
+      disabled={disabled}
+      onClick={onClick}
+      className="ml-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line px-2.5 text-xs font-medium text-muted transition-colors hover:border-line-strong hover:bg-raised hover:text-text disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+    >
+      <Cloud aria-hidden className="size-3.5" />
+      Ask Cloud
+    </button>
+  );
+}
 
 function MessageActionButton({
   label,

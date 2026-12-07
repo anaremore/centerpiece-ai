@@ -7,6 +7,7 @@ import {
   activityFromTurn,
   activityRows,
   activitySummary,
+  canAskCloud,
   canRetryLocally,
   canRetryOnCloud,
   canStartTurn,
@@ -297,6 +298,80 @@ describe("canRetryOnCloud", () => {
   });
 });
 
+describe("canAskCloud (Issue #54)", () => {
+  const cloudModels = ["claude-sonnet", "gpt-5"];
+  /** A clean public turn answered locally, as the last message of an unlocked chat. */
+  const eligible = () => ({
+    cloudModel: "claude-sonnet",
+    cloudModels,
+    prompt: msg("user"),
+    reply: msg("assistant", { model_used: "qwen3:8b" }),
+    policy: policy(),
+    latest: true,
+    threadLocked: false,
+  });
+
+  it("shows on the latest local reply when a cloud model is configured and the turn is eligible", () => {
+    assert.equal(canAskCloud(eligible()), true);
+    // Ask-first topics too: the daemon asks for consent before anything leaves (ConsentCard).
+    assert.equal(canAskCloud({ ...eligible(), prompt: msg("user", { domains: ["notes"] }) }), true);
+    // A live turn this view saw run locally.
+    const activity = activityFromTurn(start({ backend: "local", model: "qwen3:8b" }));
+    assert.equal(canAskCloud({ ...eligible(), activity }), true);
+  });
+
+  it("is hidden without a cloud backend", () => {
+    for (const cloudModel of [null, undefined, ""]) {
+      assert.equal(canAskCloud({ ...eligible(), cloudModel }), false);
+    }
+  });
+
+  it("is hidden for a reply already answered on the cloud, or one whose model is unknown", () => {
+    assert.equal(canAskCloud({ ...eligible(), reply: msg("assistant", { model_used: "claude-sonnet" }) }), false);
+    assert.equal(canAskCloud({ ...eligible(), reply: msg("assistant", { model_used: "gpt-5" }) }), false);
+    // The configured cloud model counts as cloud even when the list does not name it.
+    assert.equal(canAskCloud({ ...eligible(), cloudModels: [], reply: msg("assistant", { model_used: "claude-sonnet" }) }), false);
+    assert.equal(canAskCloud({ ...eligible(), reply: msg("assistant", { model_used: null }) }), false);
+    const cloudTurn = activityFromTurn(start({ backend: "cloud", model: "qwen3:8b" }));
+    assert.equal(canAskCloud({ ...eligible(), activity: cloudTurn }), false);
+  });
+
+  it("is hidden for pinned-local turns, local-only topics and locked chats", () => {
+    assert.equal(canAskCloud({ ...eligible(), prompt: msg("user", { pinned_local: true }) }), false);
+    assert.equal(
+      canAskCloud({ ...eligible(), reply: msg("assistant", { model_used: "qwen3:8b", pinned_local: true }) }),
+      false,
+    );
+    const unknown = msg("assistant", { model_used: "qwen3:8b" });
+    delete unknown.pinned_local;
+    assert.equal(canAskCloud({ ...eligible(), reply: unknown }), false);
+    const pinned = activityFromTurn(start({ pinned_local: true }));
+    assert.equal(canAskCloud({ ...eligible(), activity: pinned }), false);
+    for (const domain of ["health", "audio", "activity", "vision"] as const) {
+      assert.equal(canAskCloud({ ...eligible(), prompt: msg("user", { domains: [domain] }) }), false, domain);
+    }
+    // Policy still loading: only public topics.
+    assert.equal(canAskCloud({ ...eligible(), policy: undefined }), true);
+    assert.equal(
+      canAskCloud({ ...eligible(), policy: undefined, prompt: msg("user", { domains: ["notes"] }) }),
+      false,
+    );
+    assert.equal(canAskCloud({ ...eligible(), threadLocked: true }), false);
+    assert.equal(canAskCloud({ ...eligible(), threadLocked: undefined }), false);
+  });
+
+  it("is hidden for a prompt that had files (Issue #45)", () => {
+    const prompt = msg("user", { content: "What is in this?\n[Attached: photo.png (image/png, 1.2 MiB)]" });
+    assert.equal(canAskCloud({ ...eligible(), prompt }), false);
+    assert.equal(canAskCloud({ ...eligible(), prompt: undefined }), false);
+  });
+
+  it("is shown only on the latest reply, never on a user message", () => {
+    assert.equal(canAskCloud({ ...eligible(), latest: false }), false);
+    assert.equal(canAskCloud({ ...eligible(), reply: msg("user", { model_used: "qwen3:8b" }) }), false);
+  });
+});
+
 describe("action guards", () => {
   it("never starts a turn while another one streams or waits", () => {
     assert.equal(canStartTurn(true, "hi"), false);
@@ -369,7 +444,7 @@ describe("Chat wiring", () => {
     assert.match(body("editAndResend"), /^function editAndResend\(message: Message\) \{\n\s+if \(turn\) return;/);
     // The buttons are disabled too, not only guarded.
     const actionButtons = chat.slice(chat.indexOf("export const HistoryMessage"), chat.indexOf("export function StreamingReply"));
-    assert.equal((actionButtons.match(/disabled=\{busy\}/g) ?? []).length, 3);
+    assert.equal((actionButtons.match(/disabled=\{busy\}/g) ?? []).length, 4);
     assert.match(chat, /const busy = Boolean\(turn\);/);
   });
 
@@ -389,7 +464,18 @@ describe("Chat wiring", () => {
 
   it("re-checks cloud eligibility when Retry on cloud fires, and shows it only when allowed", () => {
     assert.match(body("retry"), /origin === "retry_cloud" &&\s+!canRetryOnCloud\(/);
-    assert.match(chat, /\{canRetryCloud && \(\s+<MessageActionButton\s+label="Retry on cloud"/);
+    assert.match(chat, /canRetryCloud && \(\s+<MessageActionButton\s+label="Retry on cloud"/);
+  });
+
+  it("shows Ask Cloud only where canAskCloud allows it, through the Retry on cloud path (Issue #54)", () => {
+    assert.match(chat, /askCloud=\{canAskCloud\(\{\s+\.\.\.cloudRetry,\s+latest: index === messages\.length - 1,\s+threadLocked: thread\?\.locked_local,/);
+    assert.match(
+      chat,
+      /\{askCloud \? \(\s+<AskCloudChip\s+disabled=\{busy\}\s+onClick=\{\(\) => onAction\(\{ kind: "retry", message, origin: "retry_cloud" \}\)\}/,
+    );
+    // Never a second, direct send path: the chip only calls onAction.
+    const chip = chat.slice(chat.indexOf("function AskCloudChip("), chat.indexOf("function MessageActionButton("));
+    assert.doesNotMatch(chip, /api\.|begin\(|force_cloud|dangerouslySetInnerHTML/);
   });
 
   it("never rewrites stored history for Edit & resend", () => {

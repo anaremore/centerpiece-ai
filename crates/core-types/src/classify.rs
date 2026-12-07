@@ -14,6 +14,10 @@
 //! on a hub that can serve their domain ([`ActiveCapabilities`]), and no English-grammar heuristic
 //! (prepositions, capital letters) decides a domain.
 //!
+//! Issue #54 (ADR-032): a first-person pronoun that starts a fixed epistemic phrase ("I'm trying
+//! to understand", "I wonder", "I'd like to learn") is not a personal anchor, like the "I" of
+//! "how do I". The exemption covers that one pronoun only; it never hides another cue.
+//!
 //! Known limits (documented in `docs/ARCHITECTURE.md`): it is lexical, so a personal topic phrased
 //! without any listed cue and without a first-person anchor ("what does a 6.4 mean for
 //! someone") classifies as `Public`; the tech-phrase exclusions can hide one specific bigram but
@@ -533,6 +537,57 @@ const GENERIC_I_AUX: &[&str] = &[
     "do", "can", "could", "should", "would", "shall", "will",
 ];
 
+/// A list of phrases, each a run of whole tokens.
+type Phrases = &'static [&'static [&'static str]];
+
+/// Issue #54 (ADR-032): how the pronoun of an epistemic frame is written: one token (`i'm`) or
+/// two (`i am`). Each group pairs with its own tails in [`EPISTEMIC_FRAMES`].
+const BE_SUBJECTS: &[&[&str]] = &[&["i'm"], &["im"], &["i", "am"]];
+const PLAIN_SUBJECTS: &[&[&str]] = &[&["i"]];
+const WOULD_SUBJECTS: &[&[&str]] = &[&["i'd"], &["i", "would"]];
+
+/// Tails after a `BE_SUBJECTS` pronoun: "I'm trying to understand ...", "I'm curious ...".
+const BE_TAILS: &[&[&str]] = &[
+    &["trying", "to", "understand"],
+    &["trying", "to", "learn"],
+    &["trying", "to", "figure", "out", "how"],
+    &["curious"],
+    &["wondering"],
+    &["learning", "about"],
+];
+/// Tails after a bare "I": "I wonder ...", "I want to learn ...", "I need to understand ...".
+const PLAIN_TAILS: &[&[&str]] = &[
+    &["wonder"],
+    &["want", "to", "learn"],
+    &["want", "to", "understand"],
+    &["want", "to", "compare"],
+    &["need", "to", "understand"],
+    &["need", "to", "learn"],
+];
+/// Tails after a `WOULD_SUBJECTS` pronoun: "I'd like to understand ...", "I'd love to learn ...".
+const WOULD_TAILS: &[&[&str]] = &[
+    &["like", "to", "understand"],
+    &["like", "to", "learn"],
+    &["like", "to", "compare"],
+    &["love", "to", "understand"],
+    &["love", "to", "learn"],
+    &["love", "to", "compare"],
+];
+
+/// Issue #54 (ADR-032): first-person frames that only say the writer wants to know or learn
+/// something ("I'm trying to understand", "I wonder", "I'd like to learn"). Such a frame states no
+/// fact about the writer's life, so its own pronoun is not a personal anchor: the prompt is judged
+/// as if asked without it ("explain how heat pumps work"). Only the pronoun that *starts* the
+/// frame is exempt, and only when the fixed phrase follows it word for word: every other cue in
+/// the text (a domain word, a relation, "my", hard PII, a second "I") still counts on its own.
+/// Deliberately narrow: no "know", "buy", "call", "lose", "sleep", ... (they report or plan a
+/// life event, not a wish to learn).
+const EPISTEMIC_FRAMES: &[(Phrases, Phrases)] = &[
+    (BE_SUBJECTS, BE_TAILS),
+    (PLAIN_SUBJECTS, PLAIN_TAILS),
+    (WOULD_SUBJECTS, WOULD_TAILS),
+];
+
 /// Issue #52: the device domains whose everyday trigger words ("light", "dim", "scene",
 /// "brightness", "volume", "song", "pause the music") are polysemous. Layer A reports them only
 /// when this hub can actually serve them ([`ActiveCapabilities`]).
@@ -606,7 +661,9 @@ pub fn classify_prompt_with_capabilities(
     }
 
     // 2. Tokens: lowercase runs of letters, digits and apostrophes.
-    let lower = text.to_lowercase();
+    // Issue #54: curly apostrophes (the default on phone keyboards) read like straight ones, as in
+    // `back_reference`, so "I’m" is one token on every device.
+    let lower = text.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'");
     let tokens: Vec<&str> = lower
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .map(|t| t.trim_matches('\'').trim_end_matches("'s"))
@@ -921,8 +978,23 @@ fn is_dosage(tok: &str, next: Option<&str>) -> bool {
     rest.is_empty() && matches!(next, Some("mg" | "mcg"))
 }
 
-/// First-person cues that make text about the writer's own life. Every cue is judged on its
-/// own and its immediate neighbour only: no word elsewhere in the text can veto it.
+/// Issue #54 (ADR-032): whether the tokens from `i` on start an [`EPISTEMIC_FRAMES`] phrase, word
+/// for word. Constant-size tables and at most six tokens compared: never a scan of the text.
+fn starts_epistemic_frame(tokens: &[&str], i: usize) -> bool {
+    let rest = &tokens[i..];
+    EPISTEMIC_FRAMES.iter().any(|(subjects, tails)| {
+        subjects.iter().any(|subject| {
+            rest.starts_with(subject)
+                && tails
+                    .iter()
+                    .any(|tail| rest[subject.len()..].starts_with(tail))
+        })
+    })
+}
+
+/// First-person cues that make text about the writer's own life. Every cue is judged on its own
+/// and its immediate neighbours only (the word before it, or the fixed epistemic phrase that
+/// starts at it): no word elsewhere in the text can veto it.
 fn has_personal_anchor(tokens: &[&str], excluded: &[bool]) -> bool {
     for (i, tok) in tokens.iter().enumerate() {
         if RELATION_WORDS.contains(tok) {
@@ -942,7 +1014,11 @@ fn has_personal_anchor(tokens: &[&str], excluded: &[bool]) -> bool {
         }
         let prev = i.checked_sub(1).map(|p| tokens[p]);
         let generic = match *tok {
-            "i" => prev.is_some_and(|p| GENERIC_I_AUX.contains(&p)),
+            "i" => {
+                prev.is_some_and(|p| GENERIC_I_AUX.contains(&p))
+                    || starts_epistemic_frame(tokens, i)
+            }
+            "i'm" | "im" | "i'd" => starts_epistemic_frame(tokens, i),
             "me" => prev.is_some_and(|p| GENERIC_ME_VERBS.contains(&p)),
             _ => false,
         };
@@ -1280,6 +1356,131 @@ mod tests {
             assert_eq!(result.domains, vec![Notes], "{text}");
             assert!(result.matched_personal_anchor, "{text}");
         }
+    }
+
+    /// Issue #54 (ADR-032): a first-person frame that only says the writer wants to know or learn
+    /// something is not a personal anchor. Fails without `EPISTEMIC_FRAMES` (every one was `Notes`).
+    #[test]
+    fn epistemic_frames_alone_are_public() {
+        for text in [
+            "I'm trying to understand how heat pumps work",
+            "I'm trying to learn Rust lifetimes",
+            "I'm trying to figure out how OAuth2 works",
+            "I'm curious about how induction stoves work",
+            "I'm wondering why the sky is blue",
+            "I'm learning about distributed consensus",
+            "I wonder how bees navigate",
+            "I want to learn about sourdough fermentation",
+            "I want to understand how transformers work",
+            "I want to compare Postgres and SQLite",
+            "I'd like to understand how heat pumps work",
+            "I'd love to learn about Roman history",
+            "I need to understand how TLS handshakes work",
+            "help me think through Postgres vs SQLite",
+            // Other spellings of the same pronoun.
+            "I am trying to understand how heat pumps work",
+            "im curious how airplanes fly",
+            "I would like to learn about the Roman empire",
+            "i'd like to compare tcp and udp",
+            // Curly apostrophes (phone keyboards) read like straight ones.
+            "I\u{2019}m trying to understand how heat pumps work",
+            "I\u{2019}d love to learn about Roman history",
+        ] {
+            let result = classify_prompt(text);
+            assert_eq!(result.domains, vec![Public], "{text}");
+            assert!(!result.matched_personal_anchor, "{text}");
+        }
+    }
+
+    /// Issue #54 (ADR-032): the frame exempts only its own pronoun. Every other cue still taints the
+    /// turn, a second "I" or "me" is judged on its own neighbours, and a verb outside the narrow
+    /// list keeps the pronoun personal.
+    #[test]
+    fn epistemic_frames_never_hide_another_cue() {
+        for (text, expected) in [
+            ("I'm trying to understand my blood test", vec![Health]),
+            ("I'm trying to understand why my rent went up", vec![Finance]),
+            ("I'm curious about my wife's schedule", vec![Calendar]),
+            ("I\u{2019}m curious about my wife\u{2019}s schedule", vec![Calendar]),
+            ("I'm curious about what I spent last month", vec![Finance]),
+            ("I want to learn about my 401k options", vec![Finance]),
+            ("I wonder if I have diabetes", vec![Health]),
+            ("I'd like to understand SSN 123-45-6789", vec![Finance]),
+            ("I'm trying to understand my feelings lately", vec![Notes]),
+            ("I'm stressed about work", vec![Notes]),
+            ("I'm moving to Austin next month", vec![Notes]),
+            ("I went to the store", vec![Notes]),
+            ("I want to buy a house", vec![Notes]),
+            ("I need to call the plumber", vec![Notes]),
+            ("I'd like to lose weight", vec![Notes]),
+            ("I'm trying to sleep better", vec![Notes]),
+            ("I wonder if my mom called", vec![Notes]),
+            ("I want to understand why I feel tired", vec![Notes]),
+            ("I'm trying to understand why I feel so anxious", vec![Notes]),
+            ("I'm trying to understand my anxiety", vec![Health]),
+            ("I'm trying to understand why I feel so sad", vec![Notes]),
+            ("I'm curious about what I told you yesterday", vec![Notes]),
+            ("I wonder whether my boss likes me", vec![Notes]),
+            ("I'm curious what the kids think", vec![Notes]),
+            ("I want to learn how to talk to our neighbors", vec![Notes]),
+            ("I'd love to understand why we're always fighting", vec![Notes]),
+            ("I'm curious, can you remind me", vec![Tasks]),
+            ("I want to learn more, tell me about yourself and me", vec![Notes]),
+            // A frame cut short, or with another verb, is no frame.
+            ("I'm trying to", vec![Notes]),
+            ("I'm trying to figure out what to wear", vec![Notes]),
+            ("I want to know how bees navigate", vec![Notes]),
+            ("I need to learning", vec![Notes]),
+            ("I'm wonder", vec![Notes]),
+            ("I'd wonder", vec![Notes]),
+            // The frame must start at the pronoun: a frame word elsewhere exempts nothing.
+            ("I think I want to learn", vec![Notes]),
+            ("curious I am", vec![Notes]),
+        ] {
+            let result = classify_prompt(text);
+            assert_eq!(result.domains, expected, "{text}");
+            assert!(!result.is_public(), "{text}");
+        }
+    }
+
+    /// Issue #54 (ADR-032): adding an epistemic frame in front of a prompt never makes it less
+    /// private than the same prompt alone (monotonicity), and injected text cannot extend a frame.
+    #[test]
+    fn epistemic_frames_are_monotone() {
+        let frames = [
+            "I'm trying to understand ",
+            "I wonder ",
+            "I'd like to learn ",
+            "I want to compare ",
+            "I am curious ",
+        ];
+        for text in [
+            "my A1C is 6.4",
+            "what did I spend at Costco",
+            "why my boss yelled at me",
+            "SSN 123-45-6789",
+            "my vacation pics",
+            "whether I should quit",
+            "how to tell my wife",
+            "describe this screenshot",
+        ] {
+            let alone = domains(text);
+            assert!(!alone.contains(&Public), "{text}");
+            for frame in frames {
+                let framed = format!("{frame}{text}");
+                let found = domains(&framed);
+                assert!(!found.contains(&Public), "{framed}: {found:?}");
+                for domain in &alone {
+                    assert!(found.contains(domain), "{framed}: {found:?}");
+                }
+            }
+        }
+        // A frame repeated at scale stays linear and public; one personal cue anywhere taints it.
+        let many = "I want to learn about history. ".repeat(10_000);
+        let started = std::time::Instant::now();
+        assert_eq!(domains(&many), vec![Public]);
+        assert_eq!(domains(&format!("{many} my")), vec![Notes]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     /// Review B2: a technical word anywhere in the text used to veto every first-person cue, so

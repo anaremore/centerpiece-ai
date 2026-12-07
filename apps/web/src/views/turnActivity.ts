@@ -298,6 +298,35 @@ export function canRetryOnCloud({ cloudModel, prompt, reply, activity, policy }:
   return true;
 }
 
+/** What `canAskCloud` looks at, on top of `canRetryOnCloud`. */
+export interface AskCloudInput extends CloudRetryInput {
+  /** The reply is the last message of the chat. */
+  latest: boolean;
+  /** The chat is locked to this machine (`Thread.locked_local`); unknown counts as locked. */
+  threadLocked: boolean | undefined;
+  /** The cloud models the daemon reports, to tell a cloud answer from a local one. */
+  cloudModels: readonly string[];
+}
+
+/**
+ * Issue #54 (ADR-032): whether to show the 1-click "Ask Cloud" chip under a reply. Only on the
+ * latest reply, only when it was answered by a local model (a cloud or unknown route never shows
+ * it), only in a chat not locked to this machine, and only when "Retry on cloud" itself is allowed
+ * (`canRetryOnCloud`: a cloud model, no pinned or local-only data, no files). Fails closed.
+ *
+ * It sends through the same path as "Retry on cloud": the daemon's privacy router still decides,
+ * and asks for consent before anything it keeps behind consent leaves.
+ */
+export function canAskCloud(input: AskCloudInput): boolean {
+  const { latest, threadLocked, cloudModels, cloudModel, reply } = input;
+  if (!latest || threadLocked !== false || reply.role !== "assistant") return false;
+  const model = reply.model_used;
+  if (!model || model === cloudModel || cloudModels.includes(model)) return false;
+  const activity = input.activity ?? activityFromMessage(reply, cloudModels);
+  if (activity.backend !== "local") return false;
+  return canRetryOnCloud(input);
+}
+
 /**
  * What the user typed in a stored message, without the daemon's `[Attached: …]` badge lines
  * (Issue #45). For Edit & resend and Copy: a badge names a file that is not stored, so it is not
