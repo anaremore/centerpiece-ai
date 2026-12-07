@@ -7,13 +7,18 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(All 7 of Carbon's Top 7 UX Blind Spots `#65`–`#71` are shipped, reviewed, and merged to `main`! Ready for fresh Desktop `dist\desktop` + Pixel 8 APK builds and live validation, or next Owner-prioritized wave.)*
+- **#72 (Tier B — Claude 1 Opus 5.5 High):** Notification Prefs, Quiet Hours (`22:00–07:00` default) & Fatigue Guard (`Settings → Notifications`, vault-backed `NotificationPrefs`, `GET/PUT /api/v1/notifications/prefs`, pure `notify_at` policy, tray & phone filtering, 3-dismissal auto-demote).
+- **#73 (Tier C — Claude 2 Opus 5.5 High):** Local AI `eval-harness` (Replay CI privacy/routing/prefix-stability gate + Live Ollama baseline) & `core-api` `test-support` fakes.
 
 ---
 
-## Up Next (Ordered Execution Plan)
+## Up Next (Ordered Execution Plan — `v0.8` Wave A)
 
-- **Owner Priority Gate:** Live-test `#61`–`#71` on Desktop (`dist\desktop`) and Pixel 8 APK, then queue the next `v0.7` / `v0.8` milestone items.
+1. **#74 (Tier B, depends on #73):** Ollama Native `/api/chat` Dispatch (VRAM-tiered `num_ctx`, `keep_alive`, `think`, native telemetry), Zone 2 Hysteresis Window & Tool-Block Stability across follow-up rounds.
+2. **#75 (Tier B):** Pixel 8 Android Health Connect (`HealthConnectPlugin.kt`, `androidx.health.connect:connect-client`) including MyFitnessPal nutrition/macros & weight delta sync over existing E2EE outbox into `DomainTag::Health`.
+3. **#76 (Tier B):** Local-First Finance (OFX/QFX + Multi-Dialect & MyFitnessPal CSV drop-folder + 1-drop import) & **Strictly Read-Only** Local Directory / Git Repo Connector (`.gitignore`-aware, skips `.git/objects`/`node_modules`/`target`/`.env`, zero write/mutate tools in code).
+4. **Wave B (after Wave A):** Pure-Rust Local PDF Extraction (`pdf_oxide`, Tier A), Memory Lifecycle `MIGRATION_V14` + `SupersessionWitness` (Tier A), Outdated/Conflicts UI + Sleep-Time Contradiction Judge, Calm Proactive Rules Pack 1 & 2.
+5. **Wave C:** Flagship Visual Craft (`#4c-1`/`#4c-2`, warm obsidian/paper), Declarative Custom Views (`SurfaceSpec` `v0.5`, pinned in `Pulse` + 4-tab mobile nav), Native LAN-Direct + `relayd` Fallback, Bundled Desktop Installer + SQLCipher Release + Signed Auto-Updates.
 
 ---
 
