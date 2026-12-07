@@ -68,6 +68,10 @@ import {
 const GooglePhotosImport = lazy(() =>
   import("./GooglePhotosImport").then((m) => ({ default: m.GooglePhotosImport })),
 );
+// Issue #76: one-drop bank statement import, off the core bundle.
+const FinanceImport = lazy(() =>
+  import("./FinanceImport").then((m) => ({ default: m.FinanceImport })),
+);
 
 const STEPS = ["Models & Voice", "Privacy", "Connect", "Pair phone"] as const;
 
@@ -273,6 +277,9 @@ export function ConnectionsSection() {
   return (
     <section className="flex flex-col gap-5">
       <ConnectStep simplefinConnected={Boolean(status.data?.simplefin_connected)} />
+      <Suspense fallback={null}>
+        <FinanceImport />
+      </Suspense>
     </section>
   );
 }

@@ -5,8 +5,8 @@ use std::{future::Future, sync::Arc, time::Duration};
 use core_api::AppState;
 use core_connectors::{
     CaldavConfig, CaldavPoller, ConnectorError, DropFolderConfig, DropFolderWatcher, ImapConfig,
-    ImapPoller, IngestSink, IngestStats, JmapSessionConfig, JmapSessionPoller, SimplefinConfig,
-    SimplefinPoller,
+    ImapPoller, IngestSink, IngestStats, JmapSessionConfig, JmapSessionPoller, LocalRepoConfig,
+    LocalRepoIndexer, SimplefinConfig, SimplefinPoller,
 };
 use core_mcp::McpHost;
 use core_store::SqliteStore;
@@ -77,6 +77,7 @@ impl Background {
         state: &AppState,
         sink: Arc<IngestSink<SqliteStore>>,
         drop_folders: Vec<DropFolderConfig>,
+        local_repos: Vec<ScheduledPull<LocalRepoConfig>>,
         pull_pollers: PullPollers,
         mcp_servers: Vec<McpServer>,
         periods: &Periods,
@@ -114,6 +115,14 @@ impl Background {
             let period = periods.drop_folder_scan;
             tasks.spawn(every(stopped.clone(), period, move || {
                 scan(Arc::clone(&watcher))
+            }));
+        }
+
+        // Issue #76: read-only local folders and git checkouts, each on its own period.
+        for item in local_repos.into_iter().filter(|r| r.config.source.enabled) {
+            let indexer = Arc::new(LocalRepoIndexer::new(item.config, Arc::clone(&sink))?);
+            tasks.spawn(every(stopped.clone(), Duration::from_secs(item.poll_secs), move || {
+                index_repo(Arc::clone(&indexer))
             }));
         }
 
@@ -284,6 +293,22 @@ async fn scan(watcher: Arc<DropFolderWatcher<SqliteStore>>) {
             }
         }
         Err(_) => warn!(%source, "drop folder could not be read"),
+    }
+}
+
+async fn index_repo(indexer: Arc<LocalRepoIndexer<SqliteStore>>) {
+    let source = &indexer.config().source.slug;
+    match indexer.scan_once().await {
+        Ok(stats) => {
+            if stats.items_ingested > 0 {
+                info!(%source, count = stats.items_ingested, "local folder files indexed");
+            }
+            if !stats.errors.is_empty() {
+                // The texts contain file names.
+                warn!(%source, count = stats.errors.len(), "local folder files could not be read");
+            }
+        }
+        Err(_) => warn!(%source, "local folder could not be read"),
     }
 }
 

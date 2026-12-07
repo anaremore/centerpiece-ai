@@ -27,7 +27,8 @@ use zeroize::Zeroizing;
 use crate::{
     background::Periods,
     integrations::{
-        CaldavSection, DropFolderSection, ImapSection, Integrations, JmapSection, McpServerSection,
+        CaldavSection, DropFolderSection, ImapSection, Integrations, JmapSection, LocalRepoSection,
+        McpServerSection,
         SimplefinSection, WebhookSection,
     },
     secrets::read_secret,
@@ -181,6 +182,8 @@ pub struct DaemonSection {
     pub drop_folder_scan_secs: u64,
     pub webhooks: Vec<WebhookSection>,
     pub drop_folders: Vec<DropFolderSection>,
+    /// Issue #76: strictly read-only local folders and git checkouts.
+    pub local_repos: Vec<LocalRepoSection>,
     pub caldav: Vec<CaldavSection>,
     pub simplefin: Vec<SimplefinSection>,
     pub jmap: Vec<JmapSection>,
@@ -217,6 +220,7 @@ impl Default for DaemonSection {
             drop_folder_scan_secs: 300,
             webhooks: Vec::new(),
             drop_folders: Vec::new(),
+            local_repos: Vec::new(),
             caldav: Vec::new(),
             simplefin: Vec::new(),
             jmap: Vec::new(),
@@ -464,6 +468,7 @@ impl Config {
         let integrations = Integrations::new(
             &daemon.webhooks,
             &daemon.drop_folders,
+            &daemon.local_repos,
             &daemon.caldav,
             &daemon.simplefin,
             &daemon.jmap,
@@ -885,7 +890,7 @@ fn cloud_provider(
 
 #[cfg(test)]
 mod tests {
-    use core_types::{PrivacyPolicy, PrivacyPreset, TrustTaint};
+    use core_types::{DomainTag, PrivacyPolicy, PrivacyPreset, TrustTaint};
 
     use super::*;
 
@@ -1200,6 +1205,58 @@ notify_on_cloud_exhausted = \"yes\"
             check_local_model(&offline, false).await,
             LocalModelCheck::Unreachable
         );
+    }
+
+    /// Issue #76: `[[daemon.local_repos]]` is always untrusted (a `trust` key is refused), needs an
+    /// absolute path, bounded caps and period, and a slug no other source uses; drop folders take
+    /// `mfp_weight_unit`.
+    #[test]
+    fn local_repos_are_read_only_untrusted_and_checked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = format!("path = {:?}", dir.path().display().to_string());
+        let repo = format!("[[daemon.local_repos]]
+slug = \"code\"
+{path}
+");
+        let config = parse(&format!("{repo}display_name = \"My code\"
+scan_secs = 600
+")).expect("valid");
+        let found = &config.integrations.local_repos[0];
+        assert_eq!(found.config.source.trust, TrustTaint::UntrustedExternal);
+        assert_eq!(found.config.source.domain, DomainTag::Notes);
+        assert_eq!(found.config.source.display_name, "My code");
+        assert!(found.config.git_summary);
+        assert_eq!(found.poll_secs, 600);
+
+        let folder = format!("[[daemon.drop_folders]]
+slug = \"f\"
+{path}
+mfp_weight_unit = \"kg\"
+");
+        let config = parse(&folder).expect("valid");
+        assert_eq!(config.integrations.drop_folders[0].mfp_weight_unit, Some(core_connectors::WeightUnit::Kg));
+
+        for text in [
+            format!("{repo}trust = \"trusted_user\""),
+            "[[daemon.local_repos]]
+slug = \"code\"
+path = \"relative\"".to_owned(),
+            format!("{repo}scan_secs = 5"),
+            format!("{repo}max_total_bytes = 0"),
+            format!("{repo}{repo}"),
+            format!("{repo}[[daemon.drop_folders]]
+slug = \"code\"
+{path}
+"),
+            format!("{repo}allow_writes = true"),
+            format!("[[daemon.drop_folders]]
+slug = \"f\"
+{path}
+mfp_weight_unit = \"stone\"
+"),
+        ] {
+            assert!(parse(&text).is_err(), "{text}");
+        }
     }
 
     #[test]

@@ -315,6 +315,7 @@ fn check_config(overrides: &Overrides) -> anyhow::Result<()> {
     let integrations = &config.integrations;
     println!("  webhooks    {}", integrations.webhooks.len());
     println!("  folders     {}", integrations.drop_folders.len());
+    println!("  local repos {}", integrations.local_repos.len());
     println!("  caldav      {}", integrations.caldav.len());
     println!("  simplefin   {}", integrations.simplefin.len());
     println!("  jmap        {}", integrations.jmap.len());
@@ -808,6 +809,7 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
         &state,
         sink,
         integrations.drop_folders,
+        integrations.local_repos,
         PullPollers {
             caldav: Vec::new(),
             simplefin: Vec::new(),

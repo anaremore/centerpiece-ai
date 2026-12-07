@@ -13,11 +13,16 @@
 //! - Google Health API pull sync (`google_health`) and the Google Photos Picker (`google_photos`),
 //! - the Philips Hue bridge's local CLIP v2 API (`hue`), reached only on the LAN (`lan_guard`),
 //! - Spotify BYOC OAuth 2.0 (public `S256` PKCE, host-pinned, rotated refresh) (`spotify_oauth`),
-//! - the Spotify Web API (Connect control, library) and recently-played history sync (`spotify`).
+//! - the Spotify Web API (Connect control, library) and recently-played history sync (`spotify`),
+//! - OFX/QFX statements (`ofx`), MyFitnessPal CSV exports (`mfp`) and the one-drop finance import
+//!   (`finance_import`), and
+//! - a strictly read-only local directory / git repository indexer (`local_repo`, `gitignore`).
 
 pub mod caldav;
 pub mod drop_folder;
 pub mod error;
+pub mod finance_import;
+pub mod gitignore;
 pub mod google_health;
 pub mod google_photos;
 pub mod google_workspace;
@@ -28,9 +33,12 @@ pub mod hue;
 pub mod imap;
 pub mod ingest;
 pub mod lan_guard;
+pub mod local_repo;
 pub mod mail;
+pub mod mfp;
 pub mod netguard;
 pub mod oauth;
+pub mod ofx;
 pub mod simplefin;
 pub mod spotify;
 pub mod spotify_oauth;
@@ -42,12 +50,30 @@ pub use caldav::{
     CaldavPoller, CalendarEvent, IcsParseOutput,
 };
 pub use drop_folder::{
-    is_ignored_path, normalize_subfolder_prefix, parse_bank_csv, parse_csv_records,
+    is_ignored_path, normalize_csv_header, normalize_subfolder_prefix, parse_bank_csv, parse_csv_records,
     parse_markdown_note, CsvParseOutput, DropFolderConfig, DropFolderWatcher,
     OsPlaceholderDetector, ParsedMarkdownNote, PlaceholderDetector, SubfolderRule,
     DEFAULT_MAX_FILES_PER_SCAN, DEFAULT_MAX_WALK_DEPTH, MAX_ERRORS_PER_FILE,
 };
 pub use error::ConnectorError;
+pub use finance_import::{
+    parse_finance_import, FinanceImport, FinanceImportFormat, FINANCE_IMPORT_DEFAULT_ACCOUNT,
+    FINANCE_IMPORT_SLUG, MAX_FINANCE_IMPORT_BYTES,
+};
+pub use gitignore::Gitignore;
+pub use local_repo::{
+    is_secret_file_name, is_skipped_dir_name, read_git_summary, GitSummary, LocalRepoConfig,
+    LocalRepoIndexer, DEFAULT_REPO_MAX_DEPTH, DEFAULT_REPO_MAX_FILES, DEFAULT_REPO_MAX_FILE_BYTES,
+    DEFAULT_REPO_MAX_TOTAL_BYTES,
+};
+pub use mfp::{
+    detect_csv_dialect, parse_mfp_measurement_csv, parse_mfp_nutrition_csv, CsvDialect, WeightUnit,
+    MFP_DEDUP_NAMESPACE,
+};
+pub use ofx::{
+    looks_like_ofx, ofx_balance_ref, parse_ofx, parse_ofx_amount_cents, parse_ofx_datetime,
+    MAX_OFX_BYTES, OFX_BALANCE_REF_PREFIX, OFX_DEDUP_NAMESPACE,
+};
 pub use google_health::{GoogleHealthPoller, HealthDataType, HEALTH_INITIAL_LOOKBACK_DAYS};
 pub use google_photos::{
     google_photos_source, valid_picker_session_id, valid_picker_uri, GooglePhotosPickerClient,
