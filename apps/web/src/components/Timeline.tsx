@@ -34,7 +34,8 @@ export function Timeline({
   return (
     <ol aria-label={label} className="flex flex-col">
       {items.map((item) => (
-        <li key={item.id} className="group relative flex gap-4 pb-5 last:pb-0">
+        // Issue #82: `cv-row` skips rendering the rows scrolled far out of view.
+        <li key={item.id} className="cv-row group relative flex gap-4 pb-5 last:pb-0">
           <span className={`flex w-2 shrink-0 flex-col items-center ${toneText[item.tone ?? "neutral"]}`}>
             <span className="mt-1.5 size-2 shrink-0 rounded-full bg-current" />
             <span className="mt-1.5 -mb-5 w-px grow bg-line group-last:hidden" />

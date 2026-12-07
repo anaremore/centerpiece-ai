@@ -5,57 +5,66 @@
 /* Colour carries one meaning here: where data may go. Green stays on this machine, blue leaves it,
    amber asks first. Everything else is neutral. */
 
-/* Surfaces step up in quiet levels (bg → panel → raised), separated by hairlines rather than heavy
-   borders. Dark is the default; an explicit `data-theme` on <html> wins over the system setting
-   (see theme.ts). */
+/* Issue #82: warm obsidian (dark) and archival paper (light) neutrals. Surfaces step up in quiet
+   levels (bg → panel → raised → float for the palette and sheets), separated by hairlines rather
+   than heavy borders. The three privacy hues are unchanged. Dark is the default; an explicit
+   `data-theme` on <html> wins over the system setting (see theme.ts, which also keeps
+   <meta name="theme-color"> in step). */
 :root {
   color-scheme: dark;
-  --bg: #0b0d0c;
-  --panel: #121514;
-  --raised: #191d1c;
-  --line: rgba(255, 255, 255, 0.08);
-  --line-strong: rgba(255, 255, 255, 0.15);
-  --highlight: rgba(255, 255, 255, 0.04);
-  --text: #e8ece9;
-  --muted: #9ca7a2;
+  --bg: #111110;
+  --panel: #181816;
+  --raised: #22221f;
+  --float: #292926;
+  --line: rgba(255, 250, 240, 0.08);
+  --line-strong: rgba(255, 250, 240, 0.15);
+  --highlight: rgba(255, 250, 240, 0.04);
+  --text: #ededeb;
+  --muted: #9a9992;
   --local: #7ed4a6;
   --cloud: #8db7fb;
   --ask: #e8b96c;
   --danger: #f28b80;
+  /* The tick of a checked squircle box: drawn in the page colour on a --text fill. */
+  --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23111110' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.5 8.5 3 3 6-7'/%3E%3C/svg%3E");
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
     color-scheme: light;
-    --bg: #f6f7f6;
+    --bg: #f6f5f1;
     --panel: #ffffff;
-    --raised: #eff2f0;
-    --line: rgba(15, 23, 20, 0.09);
-    --line-strong: rgba(15, 23, 20, 0.18);
+    --raised: #edece6;
+    --float: #ffffff;
+    --line: rgba(22, 22, 21, 0.09);
+    --line-strong: rgba(22, 22, 21, 0.18);
     --highlight: rgba(255, 255, 255, 0.7);
-    --text: #141a17;
-    --muted: #55615b;
+    --text: #161615;
+    --muted: #65645e;
     --local: #14693f;
     --cloud: #1f55b0;
     --ask: #80510a;
     --danger: #b1362b;
+    --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.5 8.5 3 3 6-7'/%3E%3C/svg%3E");
   }
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f6f7f6;
+  --bg: #f6f5f1;
   --panel: #ffffff;
-  --raised: #eff2f0;
-  --line: rgba(15, 23, 20, 0.09);
-  --line-strong: rgba(15, 23, 20, 0.18);
+  --raised: #edece6;
+  --float: #ffffff;
+  --line: rgba(22, 22, 21, 0.09);
+  --line-strong: rgba(22, 22, 21, 0.18);
   --highlight: rgba(255, 255, 255, 0.7);
-  --text: #141a17;
-  --muted: #55615b;
+  --text: #161615;
+  --muted: #65645e;
   --local: #14693f;
   --cloud: #1f55b0;
   --ask: #80510a;
   --danger: #b1362b;
+  --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.5 8.5 3 3 6-7'/%3E%3C/svg%3E");
 }
 
 @theme inline {
@@ -64,6 +73,7 @@
   --color-bg: var(--bg);
   --color-panel: var(--panel);
   --color-raised: var(--raised);
+  --color-float: var(--float);
   --color-line: var(--line);
   --color-line-strong: var(--line-strong);
   --color-text: var(--text);
@@ -131,6 +141,64 @@
 /* A one-pixel light edge along the top of a raised surface. */
 @utility hairline-top {
   box-shadow: inset 0 1px 0 0 var(--highlight);
+}
+
+/* Issue #82: an off-screen row skips layout and paint until scrolled near, so a long timeline
+   renders fast. `auto` remembers each row's real height once seen; the clip margin keeps focus
+   rings at a row's edge visible under the paint containment this implies. Not for <tr>: CSS
+   containment does not apply to table rows, so there it would do nothing. */
+@utility cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 44px;
+  overflow-clip-margin: 4px;
+}
+
+/* A Things-style squircle checkbox: a soft square that fills with the text colour when checked. */
+@utility squircle-check {
+  appearance: none;
+  display: inline-grid;
+  flex-shrink: 0;
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 0.4rem;
+  border: 1.5px solid var(--line-strong);
+  background: var(--panel) center / 0.875rem no-repeat;
+  transition: background-color 140ms, border-color 140ms;
+  &:hover:not(:disabled) {
+    border-color: var(--muted);
+  }
+  &:checked {
+    border-color: var(--text);
+    background-color: var(--text);
+    background-image: var(--tick);
+  }
+  &:disabled {
+    opacity: 0.5;
+  }
+}
+
+/* Issue #82: dialogs (palette, sheets, lightbox) rise in over 140 ms as they open. Entry only: a
+   closing modal leaves at once, so nothing lingers over the page. */
+@media (prefers-reduced-motion: no-preference) {
+  dialog[open] {
+    transition:
+      opacity 140ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      translate 140ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      scale 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  dialog[open]::backdrop {
+    transition: opacity 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  @starting-style {
+    dialog[open] {
+      opacity: 0;
+      translate: 0 6px;
+      scale: 0.98;
+    }
+    dialog[open]::backdrop {
+      opacity: 0;
+    }
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

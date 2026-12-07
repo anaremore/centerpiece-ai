@@ -2,6 +2,7 @@ import type { ComponentProps, ReactNode } from "react";
 import type { Domain, Trust } from "../api";
 import { DOMAINS } from "../api";
 import { domainLabel } from "../labels";
+import { trustBadge, trustLabel } from "./badgeModel";
 
 export type Tone = "neutral" | "local" | "cloud" | "ask" | "danger";
 
@@ -35,11 +36,17 @@ export function DomainBadge({ domain }: { domain: Domain }) {
   return <Badge>{domainLabel[domain]}</Badge>;
 }
 
-export function TrustBadge({ trust }: { trust: Trust }) {
-  return trust === "trusted_user" ? (
-    <Badge>From you</Badge>
-  ) : (
-    <Badge tone="ask">External source</Badge>
+export { trustLabel };
+
+/** Issue #82: no badge for the user's own content; see `trustBadge`. */
+export function TrustBadge({ trust, escalate = false }: { trust: Trust; escalate?: boolean }) {
+  const badge = trustBadge(trust, escalate);
+  if (!badge) return null;
+  return (
+    <Badge tone={badge.tone}>
+      <span aria-hidden>↗</span>
+      {badge.label}
+    </Badge>
   );
 }
 

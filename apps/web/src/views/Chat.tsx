@@ -9,6 +9,7 @@ import {
   Check,
   CheckSquare,
   ChevronDown,
+  Command as CommandIcon,
   Copy,
   Cloud,
   Download,
@@ -92,6 +93,7 @@ import {
 import {
   ARCHIVE_CHAT_EVENT,
   NEW_CHAT_EVENT,
+  OPEN_PALETTE_EVENT,
   OPEN_THREAD_EVENT,
   recencyGroups,
   takePendingOpenThread,
@@ -151,8 +153,10 @@ import {
   editableText,
   hasActivity,
   isRetryablePrompt,
+  lastUserMessage,
   originNote,
   promptBefore,
+  recallsLastMessage,
   retryTarget,
   splitActionBreadcrumbs,
   stayedLocal,
@@ -1655,6 +1659,12 @@ export function Chat({
           inputRef={composerInput}
           editing={Boolean(editing)}
           onCancelEdit={cancelEdit}
+          onRecallLast={() => {
+            const last = lastUserMessage(messages);
+            if (!last) return false;
+            editAndResend(last);
+            return true;
+          }}
           onSubmit={() => void submit()}
           onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}
           waiting={Boolean(turn)}
@@ -1802,6 +1812,18 @@ function ChatList({
             <h1 className="min-w-0 grow truncate text-lg font-semibold">
               {brand.display_name}
             </h1>
+          )}
+          {!searching && (
+            // Issue #82: the phone's way into the `⌘K` palette (actions, places, recent chats).
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new Event(OPEN_PALETTE_EVENT))}
+              aria-label="Quick actions"
+              aria-haspopup="dialog"
+              className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text"
+            >
+              <CommandIcon aria-hidden className="size-5" />
+            </button>
           )}
           <button
             type="button"
@@ -3409,6 +3431,7 @@ function Composer({
   inputRef,
   editing,
   onCancelEdit,
+  onRecallLast,
   onSubmit,
   onStop,
   waiting,
@@ -3426,6 +3449,8 @@ function Composer({
   /** An earlier message is loaded for "Edit & resend". */
   editing: boolean;
   onCancelEdit: () => void;
+  /** Issue #82: ↑ in an empty composer; loads the last sent message, `false` if there is none. */
+  onRecallLast?: () => boolean;
   onSubmit: () => void;
   onStop?: () => void;
   waiting: boolean;
@@ -3448,6 +3473,22 @@ function Composer({
     } else if (event.key === "Escape" && editing) {
       event.preventDefault();
       onCancelEdit();
+    } else if (
+      onRecallLast &&
+      recallsLastMessage(
+        {
+          key: event.key,
+          altKey: event.altKey,
+          ctrlKey: event.ctrlKey,
+          metaKey: event.metaKey,
+          shiftKey: event.shiftKey,
+          isComposing: event.nativeEvent.isComposing,
+        },
+        { draft, files: files.length, busy: waiting, editing },
+      ) &&
+      onRecallLast()
+    ) {
+      event.preventDefault();
     }
   }
   return (

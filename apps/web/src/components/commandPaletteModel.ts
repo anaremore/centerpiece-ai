@@ -29,11 +29,40 @@ export function takePendingOpenThread(): string | undefined {
   return id;
 }
 
+/** Issue #82: asks the shell to open the palette (the phone header's trigger). */
+export const OPEN_PALETTE_EVENT = "cp:open-palette";
+
+/**
+ * Issue #82: the palette's sections, in the order shown. "Recent Chats" lists the latest chats
+ * while nothing is typed; "Chats" holds what the chat search found once something is.
+ */
+export const PALETTE_GROUPS = ["Actions", "Navigation", "Recent Chats", "Chats"] as const;
+export type PaletteGroup = (typeof PALETTE_GROUPS)[number];
+
 export interface PaletteItem {
   id: string;
   label: string;
   /** Extra words that should find this item, e.g. "dark" for the theme switch. */
   keywords?: readonly string[];
+  /** Its section; "Actions" when left out. */
+  group?: PaletteGroup;
+}
+
+export interface PaletteSection<T> {
+  group: PaletteGroup;
+  items: T[];
+}
+
+/**
+ * Items in their sections, in `PALETTE_GROUPS` order, keeping the order given (best match first)
+ * inside each and leaving out empty sections. Flattened, this is also the order the arrow keys
+ * walk.
+ */
+export function groupCommands<T extends PaletteItem>(items: readonly T[]): PaletteSection<T>[] {
+  return PALETTE_GROUPS.map((group) => ({
+    group,
+    items: items.filter((item) => (item.group ?? "Actions") === group),
+  })).filter((section) => section.items.length > 0);
 }
 
 const WORD_START = /[\s&/(\-·]/u;

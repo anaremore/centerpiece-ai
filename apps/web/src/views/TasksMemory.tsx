@@ -20,6 +20,7 @@ import {
   ErrorNote,
   Input,
   TrustBadge,
+  trustLabel,
 } from "../components/ui";
 import { message, optimistic, useAction, useDebounced, useResource } from "../hooks";
 import { domainLabel, formatDate, statusLabel } from "../labels";
@@ -39,12 +40,42 @@ import {
 const domainOptions = DOMAINS.map((domain) => ({ value: domain, label: domainLabel[domain] }));
 const statusOptions = Object.entries(statusLabel).map(([value, label]) => ({ value, label }));
 
+type Pane = "tasks" | "memory";
+const PANES: readonly { id: Pane; label: string }[] = [
+  { id: "tasks", label: "Tasks" },
+  { id: "memory", label: "Memory" },
+];
+
 export function TasksMemory() {
+  // Issue #82: a phone shows one list at a time behind a `Tasks | Memory` switch; from `md` up
+  // both stand on the page, and the switch is gone.
+  const [pane, setPane] = useState<Pane>("tasks");
   return (
     <>
       <h1 className="text-2xl font-semibold tracking-tight">Tasks & Memory</h1>
-      <Tasks />
-      <Memories />
+      <div
+        role="group"
+        aria-label="Show"
+        className="-mt-4 grid grid-cols-2 gap-0.5 self-start rounded-xl bg-raised p-0.5 md:hidden"
+      >
+        {PANES.map((choice) => (
+          <button
+            key={choice.id}
+            type="button"
+            aria-pressed={pane === choice.id}
+            onClick={() => setPane(choice.id)}
+            className="min-h-11 min-w-24 rounded-[10px] px-4 text-sm font-medium text-muted transition-colors hover:text-text aria-pressed:bg-panel aria-pressed:text-text aria-pressed:shadow-xs"
+          >
+            {choice.label}
+          </button>
+        ))}
+      </div>
+      <div className={`contents ${pane === "tasks" ? "" : "max-md:hidden"}`}>
+        <Tasks />
+      </div>
+      <div className={`contents ${pane === "memory" ? "" : "max-md:hidden"}`}>
+        <Memories />
+      </div>
     </>
   );
 }
@@ -179,7 +210,7 @@ function Tasks() {
       cell: (task) => (
         <input
           type="checkbox"
-          className="size-4 align-middle accent-local"
+          className="squircle-check align-middle"
           aria-label={`Done: ${task.title}`}
           checked={task.status === "done"}
           disabled={pendingTaskIds.has(task.id)}
@@ -246,6 +277,8 @@ function Tasks() {
       header: "Source",
       secondary: true,
       cell: (task) => <TrustBadge trust={task.trust} />,
+      // The badge is silent for the user's own tasks; a copy still says where each came from.
+      tsv: (task) => trustLabel[task.trust],
     },
     {
       id: "actions",
@@ -565,7 +598,7 @@ function Memories() {
       <label className="inline-flex min-h-9 items-center gap-2 self-start text-sm text-muted">
         <input
           type="checkbox"
-          className="size-4 accent-local"
+          className="squircle-check"
           checked={hideDigests}
           onChange={(event) => setHideDigests(event.target.checked)}
         />
