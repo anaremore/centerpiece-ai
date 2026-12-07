@@ -7,9 +7,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #59 (`v0.7`, Tier B w/ Tier A rigor on `offered_tools` — Finalizing B1/S1/S2):** **Domain- & Entity-Gated Built-In Tool Offers (`hue`, `spotify`) so `Auto` Routes `Public` Turns to Text-Only Cloud CLIs**:
-  - Live testing on a paired Hue bridge + `claude` subscription CLI revealed `offered_tools` was offering `hue__set_room_light` as fallback filler on `Public` turns (`"I'm trying to understand how heat pumps work"`), causing `#53` grounding / `cloud_backend_cannot_use_tools` to trap 100% of `Public` `Auto` turns on Local.
-  - Gate built-in `hue` tools in `offered_tools` so they are offered ONLY when `domains` contains `SmartHome` OR the message mentions a live Hue room/zone/light/scene name (or short lighting/color command), and built-in `spotify` tools ONLY when `domains` contains `Media` or opens with a playback/transport command.
+- *(Clean queue — Delight Roadmap `#53`–`#56` + live-testing polish `#57`–`#60` (`v0.7`) are all merged, verified green, and pushed to `main`!)*
 
 ---
 
@@ -67,3 +65,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#57** | `v0.7` | B | `881e245` | Live-Testing Polish (`ADR-035`): structured count+times LifeMap calendar summary (`TrustedUser`), skip `UntrustedExternal` ambient items on turns offering tools (so `LowRiskLocal` Hue commands run without surprise approval prompts while Layer B untrusted records still escalate), backticked approval tool/server names, no duplicate pre-turn cards on bare short follow-ups (`TypedDomains { domains, own }`), softened `"live cards"` directive prose & Quick Chat `fileNote` auto-clear |
 | **#58** | `v0.7` | B | `63ead74` | Playwright Live-UX Polish (`ADR-036`): up to 3 trusted open task titles in LifeMap (never naming `UntrustedExternal` tasks), unified cross-domain `TASKS` card with `HydratedCard::taint_domains()` propagating task domains to router/reflex privacy gates, and display-only `pinned_by_ambient` keeping `TurnActivityPill` quiet on plain casual turns across Turn 1+ (`552/552` web, **`94.59 KiB / 120.00 KiB` gzip**) |
 | **#60** | `v0.7` | B | `82bfe44` | Collapsed-by-Default Chat History Sidebar in Desktop Quick Chat (`QuickChat.tsx`, `quickChatHistory.ts`): accessible header toggle (`aria-expanded`), closed by default & on hide, lazy `api.threads()` fetch with stale-response guard, Today/Yesterday/Earlier grouping, slide-over `< 640px` / docked `>= 640px`, `Escape`-to-close-first (`564/564` web, **`94.70 KiB / 120.00 KiB` gzip**) |
+| **#59** | `v0.7` | B | `7efd16d` | Domain- & Entity-Gated Built-In Tool Offers (`ADR-037`): `builtin_server_offered` + `McpHost::select_tools_for_turn_where` filter built-in `hue` and `spotify` tools before the 4-tool budget so `Public` `Auto` turns on hubs with paired Hue/Spotify route straight to text-only Cloud CLIs (`claude`/`codex`) with `tools = []`, while preserving live room/color/playback/transport commands (`40/40` `offer_tests`/`hue_tools`/`spotify_tools`) |
