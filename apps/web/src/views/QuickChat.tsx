@@ -1,4 +1,14 @@
-import { ExternalLink, Mic, Plus, Send, Volume2, VolumeX } from "lucide-react";
+import {
+  ExternalLink,
+  Lock,
+  Mic,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  Send,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import {
   type ClipboardEvent,
   type KeyboardEvent,
@@ -32,6 +42,7 @@ import { appendTranscript, micRecorderErrorText, speakErrorText } from "../micRe
 import { SentenceStream } from "../lib/sentenceStream";
 import { createSpeechQueue, type SpeechQueue } from "../lib/speechQueue";
 import { cardsFromEvent } from "../components/cardModel";
+import { recencyGroups } from "../components/commandPaletteModel";
 import { FailoverBanner } from "../components/failover";
 import { InlineApprovals } from "../components/InlineApproval";
 import {
@@ -49,6 +60,12 @@ import { useRemote } from "../relay/remote";
 import { createStreamStore } from "../streamStore";
 import { composerRoute } from "./turnRouting";
 import { shouldRotateIdleThread } from "./quickChatIdle";
+import {
+  HISTORY_DOCKED_MIN_PX,
+  openFromHistory,
+  quickChatEscape,
+  relativeAge,
+} from "./quickChatHistory";
 import {
   AttachButton,
   AttachmentChips,
@@ -110,6 +127,15 @@ function saveAutoSend(on: boolean) {
     localStorage.setItem(PTT_AUTO_SEND_KEY, on ? "on" : "off");
   } catch {
     // Not remembered; still applies until the window reloads.
+  }
+}
+
+/** Whether the window is wide enough for the history drawer to dock beside the conversation. */
+function historyDocked(): boolean {
+  try {
+    return matchMedia(`(min-width: ${HISTORY_DOCKED_MIN_PX}px)`).matches;
+  } catch {
+    return false;
   }
 }
 
@@ -194,6 +220,18 @@ export function QuickChat() {
   threadRef.current = thread;
   /** When a message was last sent or an answer last finished (Issue #50). */
   const lastActivityAt = useRef<number>(undefined);
+  /**
+   * Issue #60: the chat history drawer. Always starts closed, so Quick Chat opens as a clean
+   * spotlight; chats are fetched only once it is opened.
+   */
+  const [historyOpen, setHistoryOpen] = useState(false);
+  /** Mirrors `historyOpen` for the window's key handler. */
+  const historyOpenRef = useRef(false);
+  historyOpenRef.current = historyOpen;
+  const [history, setHistory] = useState<Thread[]>();
+  const [historyError, setHistoryError] = useState<string>();
+  /** Bumped by every load and every close: late answers of older loads are dropped. */
+  const historyGen = useRef(0);
 
   function setPttState(next: PttState) {
     pttRef.current = next;
@@ -247,11 +285,19 @@ export function QuickChat() {
     };
     const onVisibility = () => {
       if (document.hidden && pttRef.current !== "idle") cancelPtt();
+      // A hidden spotlight comes back clean: the drawer never reopens on its own.
+      if (document.hidden) closeHistory();
       if (!document.hidden) rotateIfIdle();
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
+        // An open history drawer closes first; the next Escape hides the window.
+        if (quickChatEscape(historyOpenRef.current) === "close-history") {
+          closeHistory();
+          inputRef.current?.focus();
+          return;
+        }
         cancelPtt();
         // Hiding also stops speaking and releases the microphone in the companion.
         void desktop.hideQuickChat();
@@ -358,6 +404,61 @@ export function QuickChat() {
     threadRef.current = undefined;
     startClean({ keepFiles });
     return true;
+  }
+
+  /** Closes the history drawer. Reads refs and setters only, so the window's handlers can call it. */
+  function closeHistory() {
+    historyGen.current += 1;
+    historyOpenRef.current = false;
+    setHistoryOpen(false);
+  }
+
+  function toggleHistory() {
+    if (historyOpenRef.current) {
+      closeHistory();
+      return;
+    }
+    historyOpenRef.current = true;
+    setHistoryOpen(true);
+  }
+
+  /** The drawer covers the conversation below {@link HISTORY_DOCKED_MIN_PX}: then it gets out of the way. */
+  function dismissHistoryIfOverlay() {
+    if (!historyDocked()) closeHistory();
+  }
+
+  async function loadHistory() {
+    const gen = ++historyGen.current;
+    setHistoryError(undefined);
+    try {
+      const list = await api.threads();
+      if (gen === historyGen.current) setHistory(list);
+    } catch (cause) {
+      if (gen === historyGen.current) setHistoryError(errorMessage(cause));
+    }
+  }
+
+  // Fetched when the drawer opens, and again while it is open as chats are opened or answered.
+  useEffect(() => {
+    if (historyOpen) void loadHistory();
+  }, [historyOpen, thread?.id, messages.length]);
+
+  /** Opens a chat from the drawer: what was playing or streaming stops, its messages load. */
+  function openHistoryThread(item: Thread) {
+    void openFromHistory(item, {
+      currentId: thread?.id,
+      leave: () => leave(),
+      show: (next) => {
+        setThread(next);
+        setMessages([]);
+      },
+      refresh,
+      touch: () => {
+        lastActivityAt.current = Date.now();
+      },
+      dismiss: dismissHistoryIfOverlay,
+      focus: () => inputRef.current?.focus(),
+    });
   }
 
   async function refresh(id: string, signal: AbortSignal): Promise<Message[]> {
@@ -700,6 +801,8 @@ export function QuickChat() {
   const filesLocal = files.length > 0 && !turn;
   const filesBlocked = files.length > 0 && target === "force_cloud";
   const notice = filesBlocked ? FILES_STAY_LOCAL : (fileNote ?? memoNote);
+  const historyGroups = historyOpen ? recencyGroups(history ?? []) : [];
+  const now = Date.now();
 
   return (
     <div
@@ -712,6 +815,21 @@ export function QuickChat() {
         className="flex min-h-11 min-w-0 shrink-0 flex-nowrap items-center justify-between gap-1.5 border-b border-line bg-panel px-2 py-1.5 select-none @[520px]:gap-2 @[520px]:px-3"
       >
         <div data-tauri-drag-region className="flex min-w-0 items-center gap-1.5 @[520px]:gap-2">
+          <Button
+            look="ghost"
+            className={`min-h-8 shrink-0 px-1.5! ${historyOpen ? "text-text" : "text-muted"}`}
+            aria-label="Chat history"
+            aria-expanded={historyOpen}
+            aria-controls="quick-chat-history"
+            title={historyOpen ? "Hide chat history" : "Show chat history"}
+            onClick={toggleHistory}
+          >
+            {historyOpen ? (
+              <PanelLeftClose aria-hidden className="size-3.5" />
+            ) : (
+              <PanelLeftOpen aria-hidden className="size-3.5" />
+            )}
+          </Button>
           <img src="/icon.svg" alt="" className="size-5 shrink-0" />
           {/* Never truncated: a squeezed header used to show the brand as "C.". */}
           <span className="shrink-0 text-sm font-semibold whitespace-nowrap">{brand.display_name}</span>
@@ -755,207 +873,295 @@ export function QuickChat() {
         </div>
       </header>
 
-      <Transcript active follow={followKey(thread?.id, messages, turn)}>
-        {messages.length === 0 && !turn && !error && (
-          <div className="m-auto max-w-sm text-center text-muted">
-            <p className="text-sm font-medium text-text">Quick Chat</p>
-            <p className="mt-1 text-xs">
-              {desktop.isDesktop
-                ? "Type a question or hold the mic to speak. Press Esc to hide."
-                : "Type a question. Everything stays local unless you allow otherwise."}
-            </p>
-          </div>
-        )}
-        {messages.map((message) => (
-          <HistoryMessage
-            key={message.id}
-            message={message}
-            isRemote={isRemote}
-            compact
-            onOpenSettings={openConnections}
-          />
-        ))}
-        {turn && (
+      <div className="relative flex min-h-0 flex-1">
+        {historyOpen && (
           <>
-            <Bubble mine>
-              {turn.request.message}
-              {turn.files && (
-                <SentFiles
-                  files={turn.files.map((file) => ({ name: file.name, size: formatSize(file.size) }))}
-                />
-              )}
-            </Bubble>
-            {turn.question ? (
-              <ConsentCard
-                question={turn.question}
-                onAnswer={(allow) => answerConsent(turn, allow)}
-                onCancel={() => takeBack(turn.request, turn.files)}
-              />
-            ) : (
-              <StreamingReply
-                store={stream}
-                note={turn.start?.model}
-                cards={turn.cards}
+            {/* Below the docking width the drawer covers the conversation: a click beside it closes it. */}
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-label="Close chat history"
+              className="absolute inset-0 z-20 bg-black/30 @[640px]:hidden"
+              onClick={closeHistory}
+            />
+            <aside
+              id="quick-chat-history"
+              aria-label="Chat history"
+              className="absolute inset-y-0 left-0 z-30 flex w-60 max-w-[85%] flex-col border-r border-line bg-panel shadow-xl @[640px]:static @[640px]:z-auto @[640px]:max-w-none @[640px]:shrink-0 @[640px]:shadow-none"
+            >
+              <div className="shrink-0 p-2">
+                <Button
+                  look="ghost"
+                  className="min-h-8 w-full justify-start px-2! text-xs"
+                  onClick={() => {
+                    startClean();
+                    dismissHistoryIfOverlay();
+                  }}
+                >
+                  <Plus aria-hidden className="size-3.5" />
+                  New chat
+                </Button>
+              </div>
+              <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-2 pb-2">
+                {historyError ? (
+                  <div className="px-1">
+                    <ErrorNote>{historyError}</ErrorNote>
+                    <Button
+                      look="ghost"
+                      className="mt-1 min-h-8 px-2! text-xs"
+                      onClick={() => void loadHistory()}
+                    >
+                      Try again
+                    </Button>
+                  </div>
+                ) : history === undefined ? (
+                  <p role="status" className="px-2 text-xs text-muted">
+                    Loading chats…
+                  </p>
+                ) : history.length === 0 ? (
+                  <p className="px-2 text-xs text-muted">No chats yet.</p>
+                ) : (
+                  historyGroups.map((group) => (
+                    <section key={group.label} aria-label={group.label}>
+                      <h2 className="px-2 pb-1 text-[11px] font-medium tracking-wide text-muted/80 uppercase">
+                        {group.label}
+                      </h2>
+                      <ul aria-label={`Chats, ${group.label}`} className="flex flex-col gap-px">
+                        {group.items.map((item) => (
+                          <li key={item.id}>
+                            <button
+                              type="button"
+                              aria-current={item.id === thread?.id ? "true" : undefined}
+                              title={item.title}
+                              onClick={() => openHistoryThread(item)}
+                              className="flex min-h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-xs text-muted transition-colors hover:bg-raised/60 hover:text-text aria-[current]:bg-raised aria-[current]:text-text"
+                            >
+                              <span className="min-w-0 grow truncate">{item.title}</span>
+                              {item.locked_local && (
+                                <Lock
+                                  role="img"
+                                  aria-label="Locked to this machine"
+                                  className="size-3 shrink-0 text-local"
+                                />
+                              )}
+                              <span className="shrink-0 text-[10px] text-muted/80 tabular-nums">
+                                {relativeAge(item.updated_at, now)}
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  ))
+                )}
+              </div>
+            </aside>
+          </>
+        )}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <Transcript active follow={followKey(thread?.id, messages, turn)}>
+            {messages.length === 0 && !turn && !error && (
+              <div className="m-auto max-w-sm text-center text-muted">
+                <p className="text-sm font-medium text-text">Quick Chat</p>
+                <p className="mt-1 text-xs">
+                  {desktop.isDesktop
+                    ? "Type a question or hold the mic to speak. Press Esc to hide."
+                    : "Type a question. Everything stays local unless you allow otherwise."}
+                </p>
+              </div>
+            )}
+            {messages.map((message) => (
+              <HistoryMessage
+                key={message.id}
+                message={message}
                 isRemote={isRemote}
                 compact
                 onOpenSettings={openConnections}
               />
+            ))}
+            {turn && (
+              <>
+                <Bubble mine>
+                  {turn.request.message}
+                  {turn.files && (
+                    <SentFiles
+                      files={turn.files.map((file) => ({ name: file.name, size: formatSize(file.size) }))}
+                    />
+                  )}
+                </Bubble>
+                {turn.question ? (
+                  <ConsentCard
+                    question={turn.question}
+                    onAnswer={(allow) => answerConsent(turn, allow)}
+                    onCancel={() => takeBack(turn.request, turn.files)}
+                  />
+                ) : (
+                  <StreamingReply
+                    store={stream}
+                    note={turn.start?.model}
+                    cards={turn.cards}
+                    isRemote={isRemote}
+                    compact
+                    onOpenSettings={openConnections}
+                  />
+                )}
+              </>
             )}
-          </>
-        )}
-        {profile.update && (
-          <ProfileUpdatePill
-            update={profile.update}
-            busy={profile.busy}
-            onUndo={() => void profile.undo()}
-          />
-        )}
-        {failover && (
-          <FailoverBanner failover={failover} onDismiss={() => setFailover(undefined)} />
-        )}
-        {approvals.length > 0 && (
-          <InlineApprovals approvals={approvals} onOpenPulse={openControlPlane} />
-        )}
-        <ErrorNote>{error}</ErrorNote>
-      </Transcript>
+            {profile.update && (
+              <ProfileUpdatePill
+                update={profile.update}
+                busy={profile.busy}
+                onUndo={() => void profile.undo()}
+              />
+            )}
+            {failover && (
+              <FailoverBanner failover={failover} onDismiss={() => setFailover(undefined)} />
+            )}
+            {approvals.length > 0 && (
+              <InlineApprovals approvals={approvals} onOpenPulse={openControlPlane} />
+            )}
+            <ErrorNote>{error}</ErrorNote>
+          </Transcript>
 
-      {profile.proposal && (
-        <ProposalStrip
-          proposal={profile.proposal}
-          busy={profile.busy}
-          onDecide={(decision) =>
-            profile.proposal && void profile.decide(profile.proposal.id, decision)
-          }
-        />
-      )}
-
-      <form
-        className="shrink-0 px-3 pt-1 pb-3"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submit();
-        }}
-      >
-        {notice && (
-          <p role="status" className="mb-1 px-2 text-xs text-ask">
-            {notice}
-          </p>
-        )}
-        <div className="rounded-2xl border border-line bg-panel p-1.5 shadow-lg transition-colors focus-within:border-text/30">
-          <AttachmentChips files={files} onRemove={(id) => tray.remove(id)} className="px-1 pb-1" />
-          {ptt !== "idle" && partial && (
-            <p aria-live="polite" className="line-clamp-2 px-2 pt-1 text-sm text-muted">
-              {partial}
-            </p>
+          {profile.proposal && (
+            <ProposalStrip
+              proposal={profile.proposal}
+              busy={profile.busy}
+              onDecide={(decision) =>
+                profile.proposal && void profile.decide(profile.proposal.id, decision)
+              }
+            />
           )}
-          <textarea
-            ref={inputRef}
-            aria-label="Quick message"
-            placeholder={
-              ptt === "recording" ? "Listening…" : ptt === "transcribing" ? "Transcribing…" : "Ask anything…"
-            }
-            rows={2}
-            className="field-sizing-content max-h-28 w-full resize-none bg-transparent px-2 py-1 text-sm leading-[1.6] outline-none placeholder:text-muted"
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={onComposerKeyDown}
-            onPaste={onComposerPaste}
-          />
-          <div className="flex min-w-0 flex-wrap items-center gap-0.5 pt-1">
-            <Select
-              look="ghost"
-              aria-label="Model"
-              value={route.target}
-              disabled={route.pickerDisabled}
-              onChange={(event) => setTarget(event.target.value as RouteTarget)}
-            >
-              <option value="auto">Auto</option>
-              <option value="force_local">Local</option>
-              <option value="force_cloud" disabled={!cloudModel}>
-                Cloud
-              </option>
-            </Select>
-            <LocalModelSelect
-              models={localModels.data}
-              value={localModel}
-              onChange={setLocalModel}
-              hidden={target === "force_cloud"}
-            />
-            <AttachButton onFiles={addFiles} />
-            <Button
-              look={ptt === "recording" ? "danger" : "ghost"}
-              className="min-h-8 px-2 text-xs"
-              aria-label={
-                ptt === "recording"
-                  ? "Release to finish"
-                  : ptt === "transcribing"
-                    ? "Transcribing"
-                    : "Hold to speak"
-              }
-              title={
-                desktop.isDesktop ? "Hold to speak" : "Push-to-Talk needs the desktop companion"
-              }
-              disabled={!desktop.isDesktop || ptt === "transcribing"}
-              onPointerDown={(event) => {
-                event.currentTarget.setPointerCapture(event.pointerId);
-                void startPtt();
-              }}
-              onPointerUp={(event) => void stopPtt(event.shiftKey)}
-              onPointerCancel={() => void stopPtt(true)}
-            >
-              <Mic aria-hidden className="size-3.5" />
-              {ptt === "recording" ? (
-                <LevelBars level={level} />
-              ) : ptt === "transcribing" ? (
-                "Transcribing…"
-              ) : (
-                "Hold"
-              )}
-            </Button>
-            {desktop.isDesktop && (
-              <Button
-                look="ghost"
-                className={`min-h-11 px-2 md:min-h-9 ${autoSend ? "text-text" : "text-muted"}`}
-                aria-pressed={autoSend}
-                aria-label={autoSend ? "Send speech at once: on" : "Send speech at once: off"}
-                title={
-                  autoSend
-                    ? "Speech is sent when you release. Hold Shift on release to edit first. Click to review every time."
-                    : "Speech goes to the composer for review. Click to send it when you release."
-                }
-                onClick={toggleAutoSend}
-              >
-                <Send aria-hidden className="size-3.5" />
-              </Button>
+
+          <form
+            className="shrink-0 px-3 pt-1 pb-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submit();
+            }}
+          >
+            {notice && (
+              <p role="status" className="mb-1 px-2 text-xs text-ask">
+                {notice}
+              </p>
             )}
-            <Button
-              look="ghost"
-              className="min-h-8 px-2 text-muted"
-              aria-pressed={speakReplies}
-              aria-label={speakReplies ? "Spoken replies on" : "Spoken replies off"}
-              title={
-                speakReplies
-                  ? "Replies are read aloud. Click to mute."
-                  : desktop.isDesktop
-                    ? "Read replies aloud (replies to spoken questions are always read)"
-                    : "Read replies aloud"
-              }
-              onClick={toggleSpeak}
-            >
-              {speakReplies ? (
-                <Volume2 aria-hidden className="size-3.5" />
-              ) : (
-                <VolumeX aria-hidden className="size-3.5" />
+            <div className="rounded-2xl border border-line bg-panel p-1.5 shadow-lg transition-colors focus-within:border-text/30">
+              <AttachmentChips files={files} onRemove={(id) => tray.remove(id)} className="px-1 pb-1" />
+              {ptt !== "idle" && partial && (
+                <p aria-live="polite" className="line-clamp-2 px-2 pt-1 text-sm text-muted">
+                  {partial}
+                </p>
               )}
-            </Button>
-            <SendButton
-              small
-              onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}
-              disabled={Boolean(turn) || (!draft.trim() && files.length === 0) || filesBlocked}
-            />
-          </div>
+              <textarea
+                ref={inputRef}
+                aria-label="Quick message"
+                placeholder={
+                  ptt === "recording" ? "Listening…" : ptt === "transcribing" ? "Transcribing…" : "Ask anything…"
+                }
+                rows={2}
+                className="field-sizing-content max-h-28 w-full resize-none bg-transparent px-2 py-1 text-sm leading-[1.6] outline-none placeholder:text-muted"
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={onComposerKeyDown}
+                onPaste={onComposerPaste}
+              />
+              <div className="flex min-w-0 flex-wrap items-center gap-0.5 pt-1">
+                <Select
+                  look="ghost"
+                  aria-label="Model"
+                  value={route.target}
+                  disabled={route.pickerDisabled}
+                  onChange={(event) => setTarget(event.target.value as RouteTarget)}
+                >
+                  <option value="auto">Auto</option>
+                  <option value="force_local">Local</option>
+                  <option value="force_cloud" disabled={!cloudModel}>
+                    Cloud
+                  </option>
+                </Select>
+                <LocalModelSelect
+                  models={localModels.data}
+                  value={localModel}
+                  onChange={setLocalModel}
+                  hidden={target === "force_cloud"}
+                />
+                <AttachButton onFiles={addFiles} />
+                <Button
+                  look={ptt === "recording" ? "danger" : "ghost"}
+                  className="min-h-8 px-2 text-xs"
+                  aria-label={
+                    ptt === "recording"
+                      ? "Release to finish"
+                      : ptt === "transcribing"
+                        ? "Transcribing"
+                        : "Hold to speak"
+                  }
+                  title={
+                    desktop.isDesktop ? "Hold to speak" : "Push-to-Talk needs the desktop companion"
+                  }
+                  disabled={!desktop.isDesktop || ptt === "transcribing"}
+                  onPointerDown={(event) => {
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    void startPtt();
+                  }}
+                  onPointerUp={(event) => void stopPtt(event.shiftKey)}
+                  onPointerCancel={() => void stopPtt(true)}
+                >
+                  <Mic aria-hidden className="size-3.5" />
+                  {ptt === "recording" ? (
+                    <LevelBars level={level} />
+                  ) : ptt === "transcribing" ? (
+                    "Transcribing…"
+                  ) : (
+                    "Hold"
+                  )}
+                </Button>
+                {desktop.isDesktop && (
+                  <Button
+                    look="ghost"
+                    className={`min-h-11 px-2 md:min-h-9 ${autoSend ? "text-text" : "text-muted"}`}
+                    aria-pressed={autoSend}
+                    aria-label={autoSend ? "Send speech at once: on" : "Send speech at once: off"}
+                    title={
+                      autoSend
+                        ? "Speech is sent when you release. Hold Shift on release to edit first. Click to review every time."
+                        : "Speech goes to the composer for review. Click to send it when you release."
+                    }
+                    onClick={toggleAutoSend}
+                  >
+                    <Send aria-hidden className="size-3.5" />
+                  </Button>
+                )}
+                <Button
+                  look="ghost"
+                  className="min-h-8 px-2 text-muted"
+                  aria-pressed={speakReplies}
+                  aria-label={speakReplies ? "Spoken replies on" : "Spoken replies off"}
+                  title={
+                    speakReplies
+                      ? "Replies are read aloud. Click to mute."
+                      : desktop.isDesktop
+                        ? "Read replies aloud (replies to spoken questions are always read)"
+                        : "Read replies aloud"
+                  }
+                  onClick={toggleSpeak}
+                >
+                  {speakReplies ? (
+                    <Volume2 aria-hidden className="size-3.5" />
+                  ) : (
+                    <VolumeX aria-hidden className="size-3.5" />
+                  )}
+                </Button>
+                <SendButton
+                  small
+                  onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}
+                  disabled={Boolean(turn) || (!draft.trim() && files.length === 0) || filesBlocked}
+                />
+              </div>
+            </div>
+          </form>
         </div>
-      </form>
+      </div>
     </div>
   );
 }
