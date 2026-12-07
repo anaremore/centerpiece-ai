@@ -81,18 +81,26 @@ For UI work, run `npm run dev` in `apps/web` next to the daemon.
 
 ---
 
-## Screenshots
+## Screenshots (`v0.6`)
 
-Captured directly against a live `centerpieced` instance *(fresh `v0.6` desktop Quick Chat, rich cards, and Pixel 8 mobile screenshots coming next in `#47`)*:
+Captured directly from the compiled `apps/web` control plane & mobile companion:
 
-### 1. Pulse Dashboard, 1-Tap Approvals, Schedules & Connected MCP Tools
-![Pulse Dashboard](docs/screenshots/02-pulse.png)
+### 1. Local-First Smart Home Control, Multi-Turn Context & Collapsible Turn Activity Pill
+![Smart Home Card and Turn Activity Pill](docs/screenshots/01-chat-smart-home-activity.png)
 
-### 2. Encrypted Tasks & Memory (Domain-Tagged + Hybrid Semantic/FTS5 Search)
-![Tasks and Memory](docs/screenshots/03-tasks-and-memory.png)
+### 2. Seamless Per-Turn Hybrid Routing & Inline Web Image Collages
+![Per-Turn Hybrid Routing and Inline Web Images](docs/screenshots/02-chat-hybrid-web-images.png)
 
-### 3. Domain Privacy Controls & Live Post-Quantum E2EE QR Pairing
-![Privacy, Live E2EE QR Pairing, and Audit Log](docs/screenshots/04-privacy-pairing-audit.png)
+### 3. Pulse Dashboard, Cloud/Local Pool Health & 1-Tap MCP Approvals
+![Pulse Dashboard and Approvals](docs/screenshots/03-pulse-and-approvals.png)
+
+### 4. 1-Click Built-In Local Voice (Parakeet STT + Kokoro TTS) & Model Settings
+![Settings Models and Local Voice](docs/screenshots/04-settings-models-voice.png)
+
+### 5. Mobile Companion (Slim Pill Composer, Tap-to-Speak & Interactive Cards)
+<p align="center">
+  <img src="docs/screenshots/05-mobile-chat-cards.png" alt="Mobile Companion Chat and Smart Home Card" width="340" />
+</p>
 
 ---
 

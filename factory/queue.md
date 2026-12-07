@@ -7,13 +7,13 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #47 (Tier C — Next up):** Refresh `README.md` and desktop + Pixel 8 mobile screenshots to showcase the full `v0.6` feature set.
+- *(Clean queue — all `v0.6` issues `#29a`–`#50` and `#47` README/screenshots are merged and green on `main`!)*
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- *(Ready for next roadmap wave after `#47` lands.)*
+- *(Ready for next roadmap wave — e.g., `v0.7` SQLCipher default-on production hardening, signed installers, or declarative `SurfaceSpec` custom views.)*
 
 ---
 
@@ -55,3 +55,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#49** | `v0.6` | A | `4065153` | Fix Multi-Turn Local Context Amnesia while Preserving `CloudCleared` Privacy Isolation: fail-closed `RouteRequest.on_device_tools`, full local history (pinned, `sees_local_only`) when a turn answers locally with no remote MCP tools (`0/5 -> 5/5` recall, `0` bytes leaked to future Cloud or Remote MCP turns), expanded pair-based `back_reference` & narrow 6–8-word correction follow-up carry & `ADR-025` addendum (merges alone) |
 | **#48** | `v0.6` | B | `b349cdb` | Eliminate Local Model "Promise Without Acting" & Tool-Calling Polish: Action-Aware Card Directive when tools are offered (`0/30 -> 30/30`), buffered 1-shot `tool_choice: "required"` + `temperature: 0.0` nudge-retry (`promise.rs`, local Round 1 only), `offered_tools` HTTP-cloud fix + `pin_local` TOCTOU guard, `hue__set_plug` keyword gate + additive `registry.rs` relevance (4-tool lighting budget), post-write `SmartHome` card refresh, singular `"light"`/`"brightness"` lexicon parity, local wall-clock timezone in Zone 3 & `ADR-029` |
 | **#50** | `v0.6` | B | `2505285` | Bounded Zone 2 Sliding Window, Action Breadcrumbs & QuickChat 30-Min Idle Rotation: post-taint Zone 2 turn/char caps (`6/8k` local QuickChat, `16/24k` local FullChat, `32/64k` Cloud) preserving strict alternation, host-generated `[Action run: ...]` breadcrumbs (`breadcrumb.rs`, secret/PII redaction + anti-spoofing, stripped from bubbles/Copy/TTS & shown in `TurnActivityPill`), and QuickChat 30-min idle thread rotation (`507/507` web, **`94.58 KiB / 120.00 KiB` gzip**) |
+| **#47** | `v0.6` | C | `docs` | Refreshed `README.md` through `v0.6` + 5 fresh zero-PII high-DPI desktop & mobile screenshots captured from compiled `apps/web` (Smart Home + Turn Activity Pill, Per-Turn Hybrid + Web Images collage, Pulse + Approvals, Settings Models & 1-Click Voice, and Mobile Companion) |
