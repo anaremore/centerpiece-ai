@@ -456,6 +456,7 @@ export function QuickChat() {
     };
     stopSpeech();
     setError(undefined);
+    setFileNote(undefined);
     setApprovals([]);
     setFailover(undefined);
     stream.reset();
