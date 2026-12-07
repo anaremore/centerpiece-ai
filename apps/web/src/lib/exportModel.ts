@@ -89,7 +89,9 @@ function cardBody(card: ResponseCard): { title: string; lines: string[] } {
           ...card.transactions.map((tx) =>
             join(" · ", shortDate(flat(tx.date)), tx.merchant, join(" ", tx.amount, tx.currency)),
           ),
-          ...(card.period_net.length > 0 ? [`Net: ${card.period_net.map(flat).join(", ")}`] : []),
+          ...(Array.isArray(card.period_net) && card.period_net.length > 0
+            ? [`Net: ${card.period_net.map(flat).filter(Boolean).join(", ")}`]
+            : []),
         ],
       };
     case "health": {

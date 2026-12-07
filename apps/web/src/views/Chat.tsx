@@ -2610,7 +2610,7 @@ export function Bubble({
           {note && <p className="mr-1.5 min-w-0 truncate font-mono text-xs text-muted">{note}</p>}
           {copyText && <CopyButton text={copyText} label="Copy reply" />}
           {copyText && <ShareButton text={copyText} />}
-          {copyText && speakKey && (
+          {copyText && (speakText ?? copyText).trim() && speakKey && (
             <ReadAloudButton speakKey={speakKey} text={speakText ?? copyText} />
           )}
           {actions}
@@ -2851,21 +2851,33 @@ function CopyButton({ text, label }: { text: string; label: string }) {
  */
 function ShareButton({ text }: { text: string }) {
   const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!failed) return;
+    const timer = setTimeout(() => setFailed(false), 3000);
+    return () => clearTimeout(timer);
+  }, [failed]);
   if (!canNativeShare()) return null;
   const label = failed ? "Could not share" : "Share reply";
   return (
-    <button
-      type="button"
-      aria-label={label}
-      title={label}
-      onClick={() => {
-        setFailed(false);
-        shareText({ text }).catch(() => setFailed(true));
-      }}
-      className={messageAction}
-    >
-      <Share2 aria-hidden className="size-3.5" />
-    </button>
+    <>
+      <button
+        type="button"
+        aria-label={label}
+        title={label}
+        onClick={() => {
+          setFailed(false);
+          shareText({ text }).catch(() => setFailed(true));
+        }}
+        className={failed ? `${messageAction} opacity-100 text-danger` : messageAction}
+      >
+        <Share2 aria-hidden className="size-3.5" />
+      </button>
+      {failed && (
+        <span role="status" className="text-xs text-danger">
+          Could not share
+        </span>
+      )}
+    </>
   );
 }
 

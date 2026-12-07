@@ -6,12 +6,13 @@ import { useEffect, useState } from "react";
  * brief `Copied`. `tsv` runs on click, so a table pays nothing until it is copied.
  */
 export function CopyTsvButton({ tsv, label }: { tsv: () => string; label: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copiedCount, setCopiedCount] = useState(0);
+  const copied = copiedCount > 0;
   useEffect(() => {
     if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1500);
+    const timer = setTimeout(() => setCopiedCount(0), 1500);
     return () => clearTimeout(timer);
-  }, [copied]);
+  }, [copied, copiedCount]);
   return (
     <button
       type="button"
@@ -19,7 +20,7 @@ export function CopyTsvButton({ tsv, label }: { tsv: () => string; label: string
       title={copied ? "Copied" : "Copy as tab-separated values (pastes into spreadsheets)"}
       onClick={() => {
         void navigator.clipboard?.writeText(tsv()).then(
-          () => setCopied(true),
+          () => setCopiedCount((n) => n + 1),
           () => {},
         );
       }}

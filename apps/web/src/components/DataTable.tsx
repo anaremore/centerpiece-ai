@@ -6,15 +6,36 @@ export interface Column<Row> {
   id: string;
   header: string;
   cell: (row: Row) => ReactNode;
+  /** Optional explicit plain-text value for TSV copy (Issue #71). */
+  tsv?: (row: Row) => string;
   /** Takes the remaining width and may wrap. */
   grow?: boolean;
   /** Left out on narrow screens. */
   secondary?: boolean;
 }
 
-/** The text of each cell of a table row, as shown. */
-function rowText(row: HTMLTableRowElement): string[] {
-  return Array.from(row.cells, (cell) => cell.textContent ?? "");
+/** Extracts readable plain text from a rendered table cell, handling form controls & stacked spans. */
+function cellText(cell: HTMLTableCellElement): string {
+  const checked = cell.querySelector<HTMLInputElement>('input[type="radio"]:checked');
+  if (checked) return (checked.closest("label")?.textContent ?? checked.value).trim();
+  const select = cell.querySelector<HTMLSelectElement>("select");
+  if (select) return (select.selectedOptions[0]?.textContent ?? select.value).trim();
+  const input = cell.querySelector<HTMLInputElement>('input:not([type="radio"]):not([type="checkbox"])');
+  if (input) return input.value.trim();
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const text = node.textContent?.trim();
+      if (text) parts.push(text);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as HTMLElement;
+    if (el.tagName === "BUTTON" || el.tagName === "SUMMARY" || el.classList.contains("sr-only")) return;
+    for (const child of el.childNodes) walk(child);
+  };
+  walk(cell);
+  return parts.join(" ");
 }
 
 /** Rows of uniform records, with a 1-click Copy TSV once there are rows (Issue #71). */
@@ -35,11 +56,19 @@ export function DataTable<Row>({
     `px-3 py-3 md:py-2 first:pl-4 last:pr-4 ${column.grow ? "w-full min-w-24" : "whitespace-nowrap"} ${column.secondary ? "max-md:hidden" : ""}`;
   const tableRef = useRef<HTMLTableElement>(null);
   // The body as shown (columns hidden on narrow screens included), read when copied.
-  const tsv = () =>
-    tableToTsv(
+  const tsv = () => {
+    const trs = Array.from(tableRef.current?.tBodies[0]?.rows ?? []);
+    return tableToTsv(
       columns.map((column) => column.header),
-      Array.from(tableRef.current?.tBodies[0]?.rows ?? [], rowText),
+      (rows ?? []).map((row, rowIndex) =>
+        columns.map((column, colIndex) => {
+          if (column.tsv) return column.tsv(row);
+          const cell = trs[rowIndex]?.cells[colIndex];
+          return cell ? cellText(cell) : "";
+        }),
+      ),
     );
+  };
   return (
     <div className="flex flex-col gap-1">
       <div className="overflow-x-auto rounded-xl border border-line bg-panel">
