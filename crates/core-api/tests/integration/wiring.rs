@@ -1362,3 +1362,82 @@ impl LocalMcpTransport for Player {
         panic!("never called");
     }
 }
+
+/// Sends `message` with `domains` on `auto` in a new thread. Returns the events and the thread.
+async fn chat_auto(daemon: &Daemon, message: &str, domains: &[&str]) -> (Vec<(String, Value)>, String) {
+    let (_, thread) = daemon.post("threads", json!({ "title": "Chat" })).await;
+    let id = thread["id"].as_str().expect("id").to_owned();
+    let body = json!({ "thread_id": id, "message": message, "target": "auto", "domains": domains });
+    let (status, stream) = daemon.post("chat", body).await;
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    let events = stream
+        .as_str()
+        .expect("stream")
+        .split("\n\n")
+        .filter_map(|block| {
+            let (event, data) = block.split_once('\n')?;
+            let data = serde_json::from_str(data.strip_prefix("data: ")?).ok()?;
+            Some((event.strip_prefix("event: ")?.to_owned(), data))
+        })
+        .collect();
+    (events, id)
+}
+
+/// Issue #48, end to end: with a tool-capable cloud API configured, a `smart_home` turn on `auto`
+/// is answered by the local model **with** the local `home` tools (it used to get none), runs the
+/// call, and sends nothing to the cloud. A turn that goes to the cloud is offered no `home` tool.
+/// Fails without the fix: the local request offers no tool and the lamp is never painted.
+#[tokio::test]
+async fn a_local_only_turn_keeps_its_local_tools_when_a_cloud_api_is_configured() {
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Public, DomainPolicy::CloudAllowed);
+    let daemon = Daemon::with_policy(policy).await;
+    let web = daemon.add_remote_server().await;
+
+    daemon.local.will_call("home__read_lamp", &json!({}));
+    let (events, _) = chat_auto(&daemon, "Read the lamp", &["smart_home"]).await;
+    assert_eq!(events[0].1["backend"], "local", "{events:?}");
+    let requests = daemon.local.requests();
+    assert!(offered(&requests[0]).contains(&"home__read_lamp"), "{:?}", offered(&requests[0]));
+    assert_eq!(daemon.home.calls(), ["read_lamp {}"]);
+    assert!(daemon.cloud.requests().is_empty());
+
+    // A public turn may leave: the cloud model gets the `web` tools only, never `home`'s.
+    let (events, _) = chat_auto(&daemon, "Read the lamp", &["public"]).await;
+    assert_eq!(events[0].1["backend"], "cloud", "{events:?}");
+    let requests = daemon.cloud.requests();
+    assert_eq!(requests.len(), 1);
+    let tools = offered(&requests[0]);
+    assert!(!tools.is_empty());
+    assert!(tools.iter().all(|name| name.starts_with("web__")), "{tools:?}");
+    assert!(web.calls().is_empty());
+}
+
+/// Issue #48, end to end: the local model promises the change in prose; the daemon never streams,
+/// stores or speaks that promise, retries once with `tool_choice: "required"`, and runs the call.
+#[tokio::test]
+async fn a_promised_action_is_retried_and_then_carried_out() {
+    let daemon = Daemon::start().await;
+    daemon
+        .local
+        .script
+        .lock()
+        .expect("lock")
+        .push_back(json!({ "content": "Sure! I'll paint the lamp red." }));
+    daemon.local.will_call("home__read_lamp", &json!({}));
+    let (events, thread) = daemon.chat("Paint the lamp red", "force_local").await;
+    let deltas: String = events
+        .iter()
+        .filter(|(name, _)| name == "delta")
+        .map(|(_, data)| data["text"].as_str().expect("text"))
+        .collect();
+    assert!(!deltas.contains("I'll paint"), "{events:?}");
+    assert_eq!(daemon.home.calls(), ["read_lamp {}"]);
+    let requests = daemon.local.requests();
+    assert_eq!(requests.len(), 3, "first try, the retry, the answer to the result");
+    assert!(requests[0].get("tool_choice").is_none());
+    assert_eq!(requests[1]["tool_choice"], "required");
+    assert!(requests[2].get("tool_choice").is_none());
+    let stored = daemon.messages(&thread).await;
+    assert!(stored.iter().all(|m| !m.contains("I'll paint")), "{stored:?}");
+}

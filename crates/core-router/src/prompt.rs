@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use core_types::{
     preset_label, ChatMessage, ChatRole, CloudConsentGrant, DomainPolicy, DomainSyncState,
     DomainTag, EffectiveEffort, HardPiiScrub, HydratedCard, OsTopology, PrivacyPolicy,
@@ -38,6 +38,21 @@ pub const EMPTY_REPLY_PLACEHOLDER: &str = "(Answered with the structured cards s
 
 /// Added to [`CARDS_GROUNDING_DIRECTIVE`] on a Quick Chat (spoken) turn.
 pub const QUICK_CHAT_CARDS_DIRECTIVE: &str = "This reply is spoken aloud: keep it to 1-2 short spoken sentences with no markdown, lists or tables.";
+
+/// Issue #48: put after `</user_request>` instead of [`CARDS_GROUNDING_DIRECTIVE`] when the turn
+/// has verified cards **and** offers tools. The takeaway directive told 7B-class local models to
+/// summarize the card first, so they described the card and promised the change ("I'll turn them
+/// purple") without calling a tool. This one puts the action first and says plainly that the cards
+/// are the state *before* the turn.
+pub const CARDS_ACTION_FIRST_DIRECTIVE: &str = "The <verified_cards> above show the state BEFORE this turn and are already displayed to the user; they do not mean a requested change has happened. If the <user_request> asks to perform an action or change state, call the matching tool now and do not describe, claim or promise the change in text first. Only if the <user_request> is a read-only question, answer in 1-2 short plain-English sentences using the cards' exact figures and names; never invent records and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it.";
+
+/// Added to [`CARDS_ACTION_FIRST_DIRECTIVE`] on a Quick Chat (spoken) turn.
+pub const QUICK_CHAT_ACTION_FIRST_DIRECTIVE: &str = "This reply is spoken aloud: no markdown, lists or tables.";
+
+/// Issue #48: added to the Zone 3 message of the single recovery retry of a local turn whose model
+/// promised an action in prose without calling a tool. Put before the trailing guardrails, which
+/// stay last.
+pub const TOOL_RETRY_NUDGE: &str = "Your previous reply described the action without calling a tool, so nothing happened. Respond now with the matching tool call only, with no prose.";
 
 /// Returns the static Zone 1 system prompt sourced from `brand.toml` (`core_types::APP_NAME`).
 ///
@@ -546,6 +561,29 @@ pub struct PreparedRequest {
     /// The turn's resolved reasoning effort (Issue #12e). `None`: say nothing about it, so every
     /// backend keeps its own default. Each dispatcher maps it onto its own wire format.
     pub effort: Option<EffectiveEffort>,
+    /// Issue #48: the OpenAI-compatible `tool_choice`, sent only by the local dispatcher and only
+    /// when set and tools are offered. `None` everywhere except the single recovery retry of a
+    /// local turn that promised an action without calling a tool ([`ToolChoice::Required`]).
+    pub tool_choice: Option<ToolChoice>,
+}
+
+/// The OpenAI-compatible `tool_choice` of a local request (Issue #48).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChoice {
+    /// The model decides (`"auto"`).
+    Auto,
+    /// The model must call at least one of the offered tools (`"required"`).
+    Required,
+}
+
+impl ToolChoice {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Required => "required",
+        }
+    }
 }
 
 impl fmt::Debug for PreparedRequest {
@@ -557,11 +595,34 @@ impl fmt::Debug for PreparedRequest {
             .field("response_format", &self.response_format)
             .field("priority", &self.priority)
             .field("effort", &self.effort)
+            .field("tool_choice", &self.tool_choice)
             .finish()
     }
 }
 
 impl PreparedRequest {
+    /// Issue #48: turns this request into the single recovery retry of a local turn whose model
+    /// promised an action without calling a tool: [`ToolChoice::Required`], temperature `0.0`, and
+    /// [`TOOL_RETRY_NUDGE`] in the Zone 3 message, just before the trailing guardrails (which stay
+    /// last). Nothing else of the prompt changes, so the KV-cache prefix is reused.
+    pub fn make_tool_retry(&mut self) {
+        self.tool_choice = Some(ToolChoice::Required);
+        self.temperature = Some(0.0);
+        let Some(zone3) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == ChatRole::User)
+        else {
+            return;
+        };
+        let at = [TOOL_USE_GUARDRAIL, TRAILING_GUARDRAIL_INSTRUCTION]
+            .iter()
+            .find_map(|tail| zone3.content.rfind(tail))
+            .unwrap_or(zone3.content.len());
+        zone3.content.insert_str(at, &format!("{TOOL_RETRY_NUDGE} "));
+    }
+
     /// Rough deterministic token estimate (`chars / 4`, minimum 1) for cost previews and audit metadata.
     #[must_use]
     pub fn estimated_input_tokens(&self) -> usize {
@@ -578,6 +639,7 @@ impl PreparedRequest {
 impl StripTools for PreparedRequest {
     fn strip_tools(&mut self) {
         self.tools.clear();
+        self.tool_choice = None;
     }
 }
 
@@ -595,6 +657,7 @@ impl HardPiiScrub for PreparedRequest {
             max_tokens: _,
             priority: _,
             effort: _,
+            tool_choice: _,
         } = self;
 
         // `messages[0]` usually repeats the system prompt; count its secrets once.
@@ -715,6 +778,10 @@ pub struct BuildPromptParams<'a> {
     pub max_tokens: Option<u32>,
     pub priority: LocalPriority,
     pub now: DateTime<Utc>,
+    /// The user's UTC offset at `now` (Issue #48), so Zone 3 can state the local wall-clock time:
+    /// "tomorrow at 9am" means 9am where the user is, not in UTC. Injected so tests are
+    /// deterministic; the router takes it from its [`crate::router::Clock`].
+    pub utc_offset: FixedOffset,
     /// Goals offered for Zone 3; only those in `effective_domains` (and never `Public`) appear.
     pub active_goals: &'a [ActiveGoal],
     /// The turn's merged domains, decided before the prompt is built. Goals never widen it.
@@ -778,10 +845,7 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
 
     // Zone 3: Volatile suffix inside a User message (NEVER System!)
     let mut zone3 = String::new();
-    zone3.push_str(&format!(
-        "[Current UTC time: {}]\n",
-        params.now.to_rfc3339()
-    ));
+    zone3.push_str(&current_time_line(params.now, params.utc_offset));
 
     if let Some(goals) = render_active_goals(params.active_goals, params.effective_domains) {
         zone3.push_str(&goals);
@@ -818,10 +882,17 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
     zone3.push_str(&safe_user_msg);
     zone3.push_str("\n</user_request>\n\n");
     if cards.is_some() {
-        zone3.push_str(CARDS_GROUNDING_DIRECTIVE);
+        // Issue #48: with tools on offer, the action comes first; the takeaway directive only for a
+        // turn that can do nothing but answer (a read turn, or the answer to tool results).
+        let (directive, spoken) = if tools.is_empty() {
+            (CARDS_GROUNDING_DIRECTIVE, QUICK_CHAT_CARDS_DIRECTIVE)
+        } else {
+            (CARDS_ACTION_FIRST_DIRECTIVE, QUICK_CHAT_ACTION_FIRST_DIRECTIVE)
+        };
+        zone3.push_str(directive);
         if params.surface == TurnSurface::QuickChat {
             zone3.push(' ');
-            zone3.push_str(QUICK_CHAT_CARDS_DIRECTIVE);
+            zone3.push_str(spoken);
         }
         zone3.push('\n');
     }
@@ -847,7 +918,22 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
         max_tokens: params.max_tokens,
         priority: params.priority,
         effort: None,
+        tool_choice: None,
     }
+}
+
+/// The first line of Zone 3 (Issue #48): the user's local wall-clock time with its weekday and UTC
+/// offset, then UTC, e.g. `[Current time: Sunday 2026-12-06T17:34:34-06:00 (UTC: 2026-12-06T23:34:34Z)]`.
+/// Whole seconds only, so the line does not change within a second.
+#[must_use]
+pub fn current_time_line(now: DateTime<Utc>, utc_offset: FixedOffset) -> String {
+    let local = now.with_timezone(&utc_offset);
+    format!(
+        "[Current time: {} {} (UTC: {})]\n",
+        local.format("%A"),
+        local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
 }
 
 /// Issue #38: whether a stored message may be put into a prompt that leaves the device, under the
@@ -1170,6 +1256,7 @@ mod tests {
             max_tokens: None,
             priority: LocalPriority::Interactive,
             now,
+            utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: &[],
             effective_domains: &BTreeSet::from([DomainTag::Email]),
             verified_cards: &[],
@@ -1222,6 +1309,7 @@ mod tests {
             max_tokens: None,
             priority: LocalPriority::Interactive,
             now: Utc::now(),
+            utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: goals,
             effective_domains: domains,
             verified_cards: &[],
@@ -1387,6 +1475,7 @@ mod tests {
             max_tokens: None,
             priority: LocalPriority::Interactive,
             now: Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap(),
+            utc_offset: FixedOffset::east_opt(0).unwrap(),
             active_goals: &[],
             effective_domains: &BTreeSet::from([DomainTag::Finance, DomainTag::Email]),
             verified_cards: cards,
@@ -1449,6 +1538,98 @@ mod tests {
         let quick = &quick.messages.last().expect("zone 3").content;
         assert!(quick.contains(QUICK_CHAT_CARDS_DIRECTIVE));
         assert!(quick.ends_with(TRAILING_GUARDRAIL_INSTRUCTION));
+    }
+
+    /// Issue #48: with tools on offer, the cards' directive puts the action first and never asks
+    /// for a takeaway (which made `qwen3:8b` / `qwen2.5:7b` summarize the card and promise the change
+    /// without calling a tool). Without tools (a read turn, or the answer to tool results) the
+    /// takeaway directive stays. Fails without the fix: the takeaway directive was unconditional.
+    #[test]
+    fn cards_with_tools_put_the_action_first() {
+        let tool = ToolDefinition {
+            name: "hue__set_room_light".to_owned(),
+            description: "d".to_owned(),
+            parameters: serde_json::json!({}),
+        };
+        for surface in [TurnSurface::QuickChat, TurnSurface::FullChat] {
+            let acting = build(&hostile_cards(), std::slice::from_ref(&tool), surface, &[], "office lights purple");
+            let zone3 = &acting.messages.last().expect("zone 3").content;
+            assert!(zone3.contains(CARDS_ACTION_FIRST_DIRECTIVE), "{zone3}");
+            assert!(!zone3.contains(CARDS_GROUNDING_DIRECTIVE), "{zone3}");
+            assert!(!zone3.contains("takeaway"), "{zone3}");
+            assert!(zone3.contains("BEFORE this turn"), "{zone3}");
+            assert!(zone3.contains("call the matching tool now"), "{zone3}");
+            assert_eq!(
+                zone3.contains(QUICK_CHAT_ACTION_FIRST_DIRECTIVE),
+                surface == TurnSurface::QuickChat
+            );
+            assert!(!zone3.contains(QUICK_CHAT_CARDS_DIRECTIVE));
+            let directive_at = zone3.find(CARDS_ACTION_FIRST_DIRECTIVE).expect("directive");
+            assert!(zone3.find("</user_request>").expect("close") < directive_at);
+            assert!(directive_at < zone3.find(TOOL_USE_GUARDRAIL).expect("tool clause"));
+            assert!(zone3.ends_with(TRAILING_GUARDRAIL_INSTRUCTION));
+
+            let reading = build(&hostile_cards(), &[], surface, &[], "what did I spend?");
+            let zone3 = &reading.messages.last().expect("zone 3").content;
+            assert!(zone3.contains(CARDS_GROUNDING_DIRECTIVE), "{zone3}");
+            assert!(!zone3.contains(CARDS_ACTION_FIRST_DIRECTIVE), "{zone3}");
+        }
+    }
+
+    /// Issue #48: the single recovery retry asks for a tool call at temperature 0 and adds the nudge
+    /// just before the tool clause; the guardrail stays last and nothing else changes.
+    #[test]
+    fn a_tool_retry_requires_a_call_and_keeps_the_guardrails_last() {
+        let tool = ToolDefinition {
+            name: "t".to_owned(),
+            description: "d".to_owned(),
+            parameters: serde_json::json!({}),
+        };
+        let first = build(&[], &[tool], TurnSurface::QuickChat, &[], "dim to 40%");
+        let mut retry = first.clone();
+        retry.make_tool_retry();
+        assert_eq!(first.tool_choice, None);
+        assert_eq!(retry.tool_choice, Some(ToolChoice::Required));
+        assert_eq!(retry.temperature, Some(0.0));
+        assert_eq!(retry.tools.len(), 1);
+        assert_eq!(retry.messages.len(), first.messages.len());
+        let zone3 = &retry.messages.last().expect("zone 3").content;
+        let nudge_at = zone3.find(TOOL_RETRY_NUDGE).expect("nudge");
+        assert!(nudge_at < zone3.find(TOOL_USE_GUARDRAIL).expect("tool clause"));
+        assert!(zone3.ends_with(TRAILING_GUARDRAIL_INSTRUCTION));
+        assert_eq!(
+            zone3.replace(&format!("{TOOL_RETRY_NUDGE} "), ""),
+            first.messages.last().expect("zone 3").content
+        );
+        // Stripping the tools for a backend that cannot use them drops the choice with them.
+        retry.strip_tools();
+        assert_eq!(retry.tool_choice, None);
+    }
+
+    /// Issue #48: Zone 3 starts with the local wall-clock time, weekday and offset, then UTC.
+    #[test]
+    fn zone3_time_line_is_local_with_weekday_and_offset() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 6, 23, 34, 34).unwrap();
+        let central = FixedOffset::west_opt(6 * 3600).unwrap();
+        assert_eq!(
+            current_time_line(now, central),
+            "[Current time: Sunday 2026-12-06T17:34:34-06:00 (UTC: 2026-12-06T23:34:34Z)]
+"
+        );
+        // Past local midnight, the local date and weekday are the next day's.
+        let tokyo = FixedOffset::east_opt(9 * 3600).unwrap();
+        assert_eq!(
+            current_time_line(now, tokyo),
+            "[Current time: Monday 2026-12-07T08:34:34+09:00 (UTC: 2026-12-06T23:34:34Z)]
+"
+        );
+        let prepared = build(&[], &[], TurnSurface::FullChat, &[], "hi");
+        let zone3 = &prepared.messages.last().expect("zone 3").content;
+        assert!(
+            zone3.starts_with("[Current time: Saturday 2026-12-05T12:00:00+00:00 (UTC: 2026-12-05T12:00:00Z)]
+"),
+            "{zone3}"
+        );
     }
 
     /// Issue #17a: "never guess IDs" is only said when the model has tools.

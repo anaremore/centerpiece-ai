@@ -66,7 +66,13 @@ pub fn hue_server_config() -> McpServerConfig {
             "scene", "philips", "color", "colour", "red", "orange", "yellow", "green", "cyan",
             "blue", "purple", "violet", "pink", "warm", "cool", "daylight", "white",
         ])
+        // Issue #48: five tools against a budget of four per local turn. The plug tool is offered
+        // only when the request names a plug, so the four lighting tools always fit.
+        .with_tool_required_keywords(SET_PLUG, PLUG_WORDS)
 }
+
+/// The words that make `hue__set_plug` an offer (exact words, case ignored).
+const PLUG_WORDS: [&str; 6] = ["plug", "plugs", "outlet", "outlets", "socket", "sockets"];
 
 /// Registers the tools on `mcp` and lists them, unless a server with the id `hue` exists already
 /// (one from `config.toml` is left alone).
@@ -625,6 +631,7 @@ mod tests {
     use core_types::{ApprovalStatus, PrivacyPolicy, TaintedContext, TrustTaint};
 
     use crate::hue::HueNet;
+    use serde_json::Value;
 
     struct Rig {
         bridge: TestBridge,
@@ -663,6 +670,169 @@ mod tests {
             }
             McpInvokeOutcome::ApprovalRequired { .. } => panic!("expected the call to run at once"),
         }
+    }
+
+    /// Issue #48: five tools against a budget of four. Lighting requests always get the four
+    /// lighting tools (`set_room_light` was the one evicted alphabetically before, on "dim to 40%"
+    /// or "switch to purple"); `set_plug` only comes when a plug is named. Fails without the fix.
+    #[test]
+    fn the_four_lighting_tools_always_fit_and_the_plug_tool_needs_a_plug() {
+        use core_mcp::{McpServerLocality, ToolRegistry, MAX_TOOLS_PER_LOCAL_TURN};
+        let mut registry = ToolRegistry::default();
+        registry
+            .register_server(hue_server_config(), McpServerLocality::LocalStdio)
+            .expect("server");
+        assert_eq!(registry.set_tools(HUE_SERVER_ID, descriptors()).expect("tools"), 5);
+        let offered = |request: &str| -> Vec<String> {
+            let mut names: Vec<String> = registry
+                .select_tools_for_turn(request, MAX_TOOLS_PER_LOCAL_TURN)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+            names.sort();
+            names
+        };
+        for request in [
+            "dim to 40%",
+            "switch to purple",
+            "office light purple",
+            "make the office purple",
+            "turn off all the lamps",
+            "activate the relax scene",
+            "brightness 40",
+        ] {
+            assert_eq!(
+                offered(request),
+                [ACTIVATE_SCENE, ALL_LIGHTS_OFF, SET_LIGHT, SET_ROOM_LIGHT],
+                "{request}"
+            );
+        }
+        for request in ["turn off the coffee plug", "switch the outlet on", "Plug off"] {
+            assert!(offered(request).iter().any(|name| name == SET_PLUG), "{request}");
+        }
+        // "plugin" is not a plug.
+        assert!(!offered("turn on the plugin").iter().any(|name| name == SET_PLUG));
+    }
+
+    /// Issue #48: after a Hue tool ran in chat, the `smart_home` card is read again: the client
+    /// gets it as a new `cards` event, and the answer to the tool results is grounded in the new
+    /// state, not the one before the change. Fails without the refresh: one `cards` event only, and
+    /// the second prompt still says the living room is on at 80%.
+    #[tokio::test]
+    async fn a_hue_tool_in_chat_refreshes_the_smart_home_card() {
+        use axum::{body::{to_bytes, Body}, http::{header, Method, Request}, response::IntoResponse, routing::post};
+        use core_router::{LocalBackendKind, LocalProviderConfig, ModelRouter, RouterConfig};
+        use std::sync::Mutex;
+        use tower::ServiceExt;
+
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        // The local model: a tool call first, then an answer. Every request is kept.
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&bodies);
+        let model = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: String| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let mut seen = seen.lock().expect("lock");
+                    seen.push(body);
+                    let delta = if seen.len() == 1 {
+                        json!({ "tool_calls": [{ "index": 0, "id": "c1", "function": {
+                            "name": "hue__set_room_light",
+                            "arguments": "{\"room\":\"Living room\",\"on\":false}",
+                        } }] })
+                    } else {
+                        json!({ "content": "The living room is off now." })
+                    };
+                    let chunk = json!({ "choices": [{ "delta": delta }] });
+                    ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, model).await });
+
+        let bridge = Arc::new(TestBridge::start(TestCert::SelfSigned).await);
+        let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([6; 32])).expect("store"));
+        let config = RouterConfig {
+            local: LocalProviderConfig {
+                backend: LocalBackendKind::LlamaServer,
+                base_url: url,
+                ..LocalProviderConfig::default()
+            },
+            ..RouterConfig::default()
+        };
+        let router = ModelRouter::new(config, PrivacyPolicy::default(), Arc::clone(&store) as _, Arc::clone(&store) as _)
+            .expect("router");
+        let pairing = crate::PairingConfig { app_url: "https://app.example".to_owned(), relay_url: None };
+        let devices = crate::DeviceService::load(Arc::clone(&store), pairing).await.expect("devices");
+        let access = crate::AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
+        let state = crate::AppState::new(Arc::clone(&store), Arc::new(router), Arc::new(devices), access)
+            .with_hue_net(HueNet::for_tests(test_anchors(), bridge.addr));
+        state.hue.start_test_bridge("hue").await;
+        register_hue_tools(state.mcp(), Arc::clone(&state.hue)).await.expect("register");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while bridge.open_streams() == 0 {
+            assert!(std::time::Instant::now() < deadline, "the event stream never opened");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // The bridge reports the write on its event stream, as a real one does.
+        let reporter = Arc::clone(&bridge);
+        tokio::spawn(async move {
+            while reporter.writes().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            reporter.push_event(&json!([{ "type": "update", "data": [
+                { "id": SOFA_LAMP, "type": "light", "on": { "on": false } }
+            ] }]));
+        });
+
+        let app = crate::app(state.clone());
+        let send = |uri: &str, body: Value| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request")
+        };
+        let response = app.clone().oneshot(send("/api/v1/threads", json!({ "title": "t" }))).await.expect("thread");
+        let thread: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.expect("body"))
+            .expect("json");
+        let body = json!({ "thread_id": thread["id"], "message": "turn off the living room lights" });
+        let response = app.oneshot(send("/api/v1/chat", body)).await.expect("chat");
+        let sse = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.expect("body").to_vec())
+            .expect("utf-8");
+
+        assert_eq!(bridge.writes().len(), 1, "{sse}");
+        let cards: Vec<Value> = sse
+            .split("\n\n")
+            .filter_map(|block| block.strip_prefix("event: cards\ndata: "))
+            .map(|data| serde_json::from_str(data).expect("cards"))
+            .collect();
+        assert_eq!(cards.len(), 2, "the turn's cards, then the refreshed ones: {sse}");
+        let home = |event: &Value| -> Value {
+            event["cards"]
+                .as_array()
+                .expect("cards")
+                .iter()
+                .find(|card| card["domain"] == "smart_home")
+                .cloned()
+                .expect("smart_home card")
+        };
+        assert_eq!(home(&cards[0])["card"]["total_on"], 1, "{sse}");
+        assert_eq!(home(&cards[1])["card"]["total_on"], 0, "{sse}");
+        let bodies = bodies.lock().expect("lock").clone();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("80% brightness"), "{}", bodies[0]);
+        assert!(bodies[1].contains("verified_cards"), "{}", bodies[1]);
+        assert!(!bodies[1].contains("80% brightness"), "{}", bodies[1]);
+        assert!(sse.contains("The living room is off now."), "{sse}");
+        state.hue.shutdown().await;
     }
 
     #[tokio::test]

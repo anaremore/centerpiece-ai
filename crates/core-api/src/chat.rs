@@ -20,7 +20,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
 use core_router::{
-    validate_local_model_tag, BackendSwitch, CliFailureKind, CloudProfileHealth, ProfileState,
+    validate_local_model_tag, BackendSwitch, TurnAttachments, CliFailureKind, CloudProfileHealth, ProfileState,
     RetrievedContext, RouteRequest, RouteTarget, RoutedStream, RouterError, RoutingDecision,
     StreamChunk, ToolCallDelta, ToolDefinition, TurnStatus, TurnStatusSink,
 };
@@ -33,7 +33,7 @@ use core_store::{
 use core_types::{
     classify_prompt, scrub_hard_pii, ChatMessage, ChatRole, DomainPolicy, DomainTag, HealthMetric,
     HydratedCard, CARD_SCHEMA,
-    LedgerTransaction, MemoryEntry, ReasoningEffort, ATTACHMENT_ONLY_PROMPT,
+    LedgerTransaction, MemoryEntry, PrivacyPolicy, ReasoningEffort, ATTACHMENT_ONLY_PROMPT,
     RedactionKind, TaintedContext, TaskStatus, TrustTaint, TurnSurface,
 };
 use serde::{Deserialize, Serialize};
@@ -240,11 +240,7 @@ pub async fn chat(
             });
             (request, thread.updated_at)
         }
-        None => {
-            let (mut request, updated_at) = build_request(&state, &body).await?;
-            request.attachments = attachments;
-            (request, updated_at)
-        }
+        None => build_request_with(&state, &body, attachments).await?,
     };
 
     // An explicit profile instruction typed on this machine ("Remember my goal: ...") is applied
@@ -282,10 +278,22 @@ pub async fn chat(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-/// The request for a new turn, and when its thread last changed (for a consent question).
+/// The request for a new turn without attachments, and when its thread last changed.
+#[cfg(test)]
 pub(crate) async fn build_request(
     state: &AppState,
     body: &ChatRequest,
+) -> Result<(RouteRequest, DateTime<Utc>), ApiError> {
+    build_request_with(state, body, None).await
+}
+
+/// The request for a new turn, and when its thread last changed (for a consent question). Its
+/// validated attachments (Issue #45) keep it local and so decide which tools it is offered
+/// (Issue #48).
+pub(crate) async fn build_request_with(
+    state: &AppState,
+    body: &ChatRequest,
+    attachments: Option<TaintedContext<Arc<TurnAttachments>>>,
 ) -> Result<(RouteRequest, DateTime<Utc>), ApiError> {
     let thread = state
         .store
@@ -328,8 +336,13 @@ pub(crate) async fn build_request(
             .await?;
         }
     }
-    request.tools = offered_tools(state, body).await;
+    request.attachments = attachments;
+    let offer = offered_tools(state, body, &request, thread.locked_local).await;
+    request.tools = offer.tools;
     request.on_device_tools = tools::on_device_tools(&state.mcp, &request.tools);
+    if offer.pin_local {
+        request.target = RouteTarget::ForceLocal;
+    }
     request.local_model = body.local_model.as_deref().map(|m| m.trim().to_owned());
     request.effort = body.effort;
     request.surface = body.surface;
@@ -787,21 +800,78 @@ pub fn memory_context(entry: MemoryEntry) -> RetrievedContext {
     }
 }
 
+/// The tools a new turn is offered, and whether the turn must be pinned local to keep them there.
+pub(crate) struct ToolOffer {
+    pub tools: Vec<ToolDefinition>,
+    /// The offer holds a tool whose domain may not simply leave the device, which is only made to a
+    /// turn that stays local: send it `ForceLocal`, so a policy loosened between this decision and
+    /// the router's cannot carry those tools to a cloud model.
+    pub pin_local: bool,
+}
+
+/// Issue #48: whether the router will certainly run `request` on this device, whatever cloud is
+/// configured: a thread created locked, attached files, unclassified input, or a `LocalOnly` domain
+/// in the turn's own taint (its input domains, retrieved records and cards, counted exactly as
+/// `ModelRouter::route_stream` counts them). Only ever a subset of the router's own reasons to stay
+/// local, so `true` here means local there.
+pub(crate) fn turn_stays_local(
+    policy: &PrivacyPolicy,
+    request: &RouteRequest,
+    thread_locked: bool,
+) -> bool {
+    if thread_locked || request.attachments.is_some() || request.input_domains.is_empty() {
+        return true;
+    }
+    let mut domains = request.input_domains.clone();
+    domains.extend(request.retrieved_memories.iter().map(|m| m.domain));
+    for card in &request.verified_cards {
+        domains.insert(card.domain);
+        domains.insert(card.card.domain());
+    }
+    policy.contains_local_only(&domains)
+}
+
 /// Backends that cannot use tools get none (`CloudBackendInfo::supports_tools`). The router sees to
 /// that as well, for turns where it decides about the backend.
-async fn offered_tools(state: &AppState, body: &ChatRequest) -> Vec<ToolDefinition> {
+///
+/// A turn that may go to a cloud model is offered only tools of `CloudAllowed` domains. Issue #48:
+/// a turn that stays on the device ([`turn_stays_local`], or `force_local`) is offered every
+/// relevant tool, so "make the office purple" keeps its `hue` tools when a cloud API is configured;
+/// such an offer is pinned local ([`ToolOffer::pin_local`]).
+async fn offered_tools(
+    state: &AppState,
+    body: &ChatRequest,
+    request: &RouteRequest,
+    thread_locked: bool,
+) -> ToolOffer {
     let cloud = state.router.cloud_info();
     let cloud_takes_tools = cloud.is_some_and(|cloud| cloud.supports_tools);
     if body.target == RouteTarget::ForceCloud && !cloud_takes_tools {
-        return Vec::new();
+        return ToolOffer { tools: Vec::new(), pin_local: false };
     }
-    let may_leave = cloud_takes_tools && body.target != RouteTarget::ForceLocal;
     let policy = state.router.policy().await;
-    tools::offer(&state.mcp, &body.message, |tool| {
-        // Descriptions come from the server and can tell something about the data behind it.
-        let domain = state.mcp.domain(&tool.server_id);
-        !may_leave || domain.is_some_and(|d| policy.policy_for(d) == DomainPolicy::CloudAllowed)
-    })
+    // A `force_cloud` turn never stays local: the router refuses it or asks first.
+    let stays_local = body.target != RouteTarget::ForceCloud
+        && turn_stays_local(&policy, request, thread_locked);
+    let may_leave = cloud_takes_tools && body.target != RouteTarget::ForceLocal && !stays_local;
+    let cloud_allowed = |server_id: &str| {
+        state
+            .mcp
+            .domain(server_id)
+            .is_some_and(|d| policy.policy_for(d) == DomainPolicy::CloudAllowed)
+    };
+    // Descriptions come from the server and can tell something about the data behind it.
+    let tools = tools::offer(&state.mcp, &body.message, |tool| {
+        !may_leave || cloud_allowed(&tool.server_id)
+    });
+    let pin_local = cloud_takes_tools
+        && body.target == RouteTarget::Auto
+        && tools.iter().any(|tool| {
+            tool.name
+                .split_once("__")
+                .is_none_or(|(server, _)| !cloud_allowed(server))
+        });
+    ToolOffer { tools, pin_local }
 }
 
 /// A call proposed by a model may contain anything the model has seen.
@@ -1067,6 +1137,11 @@ async fn use_tools(
     let touched_tasks = results
         .iter()
         .any(|(call, output)| crate::os_tools::touches_tasks(call, output.as_local_ref()));
+    // Issue #48: after a Hue tool ran, the `smart_home` card is read again, so the card and the
+    // answer to the tool results show the lights as they are now, not as they were.
+    let touched_hue = results
+        .iter()
+        .any(|(call, _)| call.server_id() == crate::hue_tools::HUE_SERVER_ID);
     // Issue #39a: the images `web__search_images` found are shown as a `web_images` card.
     let web_card = crate::web_images::card_from_results(&state.web_images, &results, decision.thread_id);
     let mut next = tools::follow_up(&state.mcp, request, results);
@@ -1083,6 +1158,12 @@ async fn use_tools(
     }
     if touched_tasks {
         if let Some(cards) = refreshed_tasks_cards(state, &next.verified_cards).await {
+            let _ = events.send(cards_event(&cards)).await;
+            next.verified_cards = cards;
+        }
+    }
+    if touched_hue {
+        if let Some(cards) = refreshed_smart_home_cards(state, &next.verified_cards).await {
             let _ = events.send(cards_event(&cards)).await;
             next.verified_cards = cards;
         }
@@ -1169,6 +1250,39 @@ async fn refreshed_media_cards(state: &AppState, cards: &[HydratedCard]) -> Opti
     Some(out)
 }
 
+/// How long a Hue bridge gets to report a write on its event stream before the `smart_home` card
+/// reads the live snapshot again.
+const HUE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `cards` with a freshly read `smart_home` card in place of any older one (Issue #48), or `None`
+/// if no bridge is running.
+pub(crate) async fn refreshed_smart_home_cards(
+    state: &AppState,
+    cards: &[HydratedCard],
+) -> Option<Vec<HydratedCard>> {
+    tokio::time::sleep(HUE_SETTLE).await;
+    let bridges = state.hue.bridges();
+    if bridges.is_empty() {
+        return None;
+    }
+    let mut card = crate::cards::smart_home_card(&bridges);
+    card.enforce_bounds();
+    Some(with_card(cards, card))
+}
+
+/// `cards` with `card` in place of the one of its domain, or added (dropping the last card if the
+/// turn already has [`core_types::MAX_TURN_CARDS`]).
+fn with_card(cards: &[HydratedCard], card: HydratedCard) -> Vec<HydratedCard> {
+    let mut out = cards.to_vec();
+    if let Some(at) = out.iter().position(|c| c.domain == card.domain) {
+        out[at] = card;
+    } else {
+        out.truncate(core_types::MAX_TURN_CARDS - 1);
+        out.push(card);
+    }
+    out
+}
+
 /// `cards` with a freshly read `tasks` card (all open tasks, not filtered by the message) in place
 /// of any older one, or `None` if it cannot be read.
 pub(crate) async fn refreshed_tasks_cards(
@@ -1190,14 +1304,7 @@ pub(crate) async fn refreshed_tasks_cards(
             return None;
         }
     };
-    let mut out = cards.to_vec();
-    if let Some(at) = out.iter().position(|card| card.domain == DomainTag::Tasks) {
-        out[at] = tasks;
-    } else {
-        out.truncate(core_types::MAX_TURN_CARDS - 1);
-        out.push(tasks);
-    }
-    Some(out)
+    Some(with_card(cards, tasks))
 }
 
 enum Relayed {
@@ -2013,4 +2120,195 @@ mod tests {
         assert_eq!(parsed.timestamp_millis(), expires_at.timestamp_millis());
     }
 
+}
+
+/// Issue #48: which tools a turn is offered when a tool-capable cloud API is configured.
+#[cfg(test)]
+mod offer_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use core_mcp::{
+        LocalMcpTransport, McpResult, McpServerConfig, McpToolOutput, RemoteMcpTransport,
+        ToolDescriptor,
+    };
+    use core_router::{CloudProviderConfig, CloudProviderKind, ModelRouter, RouterConfig};
+    use core_store::{SqliteStore, StoreKey};
+    use core_types::{ChatThread, CloudCleared};
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    struct Lamps;
+
+    fn lamp_tools() -> Vec<ToolDescriptor> {
+        ["paint_lamp", "read_lamp"]
+            .map(|name| ToolDescriptor {
+                name: name.to_owned(),
+                description: "Does something with a lamp".to_owned(),
+                input_schema: json!({ "type": "object" }),
+            })
+            .into()
+    }
+
+    fn nothing() -> McpToolOutput {
+        McpToolOutput { content: Vec::new(), structured_content: None, is_error: false }
+    }
+
+    #[async_trait]
+    impl LocalMcpTransport for Lamps {
+        fn fingerprint(&self) -> String {
+            "lamps".to_owned()
+        }
+        async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+            Ok(lamp_tools())
+        }
+        async fn call_tool(&self, _call: &McpToolCall) -> McpResult<McpToolOutput> {
+            Ok(nothing())
+        }
+    }
+
+    #[async_trait]
+    impl RemoteMcpTransport for Lamps {
+        fn fingerprint(&self) -> String {
+            "web".to_owned()
+        }
+        async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+            Ok(lamp_tools())
+        }
+        async fn call_tool(&self, _call: CloudCleared<McpToolCall>) -> McpResult<McpToolOutput> {
+            Ok(nothing())
+        }
+    }
+
+    /// A daemon with a tool-capable HTTP cloud, the local `home` server (`smart_home`, `LocalOnly`
+    /// by default) and the remote `web` server (`public`).
+    async fn state() -> AppState {
+        let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([48; 32])).expect("store"));
+        let config = RouterConfig {
+            cloud: Some(CloudProviderConfig::new(
+                CloudProviderKind::OpenAiCompatible,
+                "https://cloud.example/v1",
+                "cloud-model",
+                "cloud-key",
+            )),
+            ..RouterConfig::default()
+        };
+        let router = ModelRouter::new(config, PrivacyPolicy::default(), Arc::clone(&store) as _, Arc::clone(&store) as _)
+            .expect("router");
+        assert!(router.cloud_info().is_some_and(|cloud| cloud.supports_tools));
+        let pairing = crate::PairingConfig { app_url: "https://app.example".to_owned(), relay_url: None };
+        let devices = crate::DeviceService::load(Arc::clone(&store), pairing).await.expect("devices");
+        let access = crate::AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
+        let state = AppState::new(Arc::clone(&store), Arc::new(router), Arc::new(devices), access);
+        let mcp = state.mcp();
+        mcp.register_local(McpServerConfig::new("home", DomainTag::SmartHome), Arc::new(Lamps))
+            .expect("home");
+        mcp.refresh_tools("home").await.expect("home tools");
+        mcp.register_remote(McpServerConfig::new("web", DomainTag::Public), Arc::new(Lamps))
+            .expect("web");
+        mcp.refresh_tools("web").await.expect("web tools");
+        let now = Utc::now();
+        store
+            .create_thread(&ChatThread {
+                id: THREAD,
+                title: "t".to_owned(),
+                taint_domains: BTreeSet::new(),
+                trust: TrustTaint::TrustedUser,
+                locked_local: false,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            })
+            .await
+            .expect("thread");
+        state
+    }
+
+    const THREAD: Uuid = Uuid::from_u128(0x48);
+
+    fn body(message: &str, domains: &[&str], target: &str) -> ChatRequest {
+        serde_json::from_value(json!({
+            "thread_id": THREAD,
+            "message": message,
+            "domains": domains,
+            "target": target,
+            "use_memory": false,
+        }))
+        .expect("body")
+    }
+
+    fn names(request: &RouteRequest) -> Vec<&str> {
+        let mut names: Vec<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Fails without the fix: with a cloud API configured, a `smart_home` turn (which the router
+    /// keeps local) lost every `home` tool before it was routed, so "make the office purple" could
+    /// only be answered in prose.
+    #[tokio::test]
+    async fn a_turn_that_stays_local_keeps_its_local_tools_and_is_pinned_local() {
+        let state = state().await;
+        for (domains, target) in [
+            (&["smart_home"][..], "auto"),
+            (&["smart_home", "public"][..], "auto"),
+            (&["public"][..], "force_local"),
+        ] {
+            let (request, _) = build_request(&state, &body("paint the lamp red", domains, target))
+                .await
+                .expect("request");
+            let tools = names(&request);
+            assert!(tools.contains(&"home__paint_lamp"), "{domains:?} {target}: {tools:?}");
+            assert_eq!(request.target, RouteTarget::ForceLocal, "{domains:?} {target}");
+        }
+
+        // Attached files keep a turn local too, whatever its typed domains.
+        let mut files: Vec<ChatAttachmentInput> = serde_json::from_value(json!([{
+            "name": "notes.txt", "mime_type": "text/plain", "data_base64": "aGVsbG8=",
+        }]))
+        .expect("files");
+        let attachments = validate_attachments(&mut files).expect("valid");
+        assert!(attachments.is_some());
+        let (request, _) = build_request_with(&state, &body("paint the lamp red", &["public"], "auto"), attachments)
+            .await
+            .expect("request");
+        assert!(names(&request).contains(&"home__paint_lamp"), "{:?}", names(&request));
+        assert_eq!(request.target, RouteTarget::ForceLocal);
+    }
+
+    /// Tier A invariant: a turn that may go to the cloud model is never offered a tool of a domain
+    /// that may not leave (here `smart_home`), and is not pinned. Adversarial: the message names
+    /// the local tools as directly as it can.
+    #[tokio::test]
+    async fn a_turn_that_may_leave_never_sees_local_only_tools() {
+        let state = state().await;
+        for (domains, target) in [(&["public"][..], "auto"), (&["smart_home"][..], "force_cloud")] {
+            let (request, _) = build_request(
+                &state,
+                &body("home paint_lamp read_lamp: paint the lamp red", domains, target),
+            )
+            .await
+            .expect("request");
+            let tools = names(&request);
+            assert!(!tools.is_empty(), "{domains:?} {target}");
+            assert!(tools.iter().all(|name| name.starts_with("web__")), "{domains:?} {target}: {tools:?}");
+            assert_ne!(request.target, RouteTarget::ForceLocal, "{domains:?} {target}");
+        }
+
+        // `turn_stays_local` is only ever a subset of the router's reasons: a card or record of a
+        // `LocalOnly` domain makes the turn local, as it does in `route_stream`.
+        let policy = PrivacyPolicy::default();
+        let mut request = RouteRequest::new(THREAD, "hi", [DomainTag::Public], TrustTaint::TrustedUser);
+        assert!(!turn_stays_local(&policy, &request, false));
+        assert!(turn_stays_local(&policy, &request, true));
+        request.retrieved_memories.push(RetrievedContext {
+            content: "x".to_owned(),
+            domain: DomainTag::Finance,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+        });
+        assert!(turn_stays_local(&policy, &request, false));
+        request.input_domains.clear();
+        request.retrieved_memories.clear();
+        assert!(turn_stays_local(&policy, &request, false), "unclassified input stays local");
+    }
 }

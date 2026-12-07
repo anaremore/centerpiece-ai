@@ -434,6 +434,7 @@ fn mcp_server(
         tool_effects: section.tool_effects.clone(),
         keywords: section.keywords.clone(),
         required_keywords: Vec::new(),
+        tool_required_keywords: std::collections::BTreeMap::new(),
     };
     let transport = match (&section.program, &section.url) {
         (Some(program), None) => {

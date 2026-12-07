@@ -16,6 +16,7 @@ pub mod embed;
 pub mod error;
 pub mod local_models;
 pub mod prompt;
+pub mod promise;
 pub mod providers;
 pub mod router;
 pub mod subscription_cli;
@@ -56,11 +57,13 @@ pub use prompt::{
     build_three_zone_prompt, compile_zone1, default_static_system_prompt, history_turns,
     message_is_local_only, message_may_leave, project_cloud_history, render_active_goals,
     render_verified_cards, sanitize_context_data, sanitize_user_message, select_goals_for_turn,
-    ActiveGoal, BuildPromptParams, PreparedRequest, ProjectedHistory, PromptMessage,
-    RetrievedContext,
+    current_time_line, ActiveGoal, BuildPromptParams, PreparedRequest, ProjectedHistory,
+    PromptMessage, RetrievedContext, ToolChoice, CARDS_ACTION_FIRST_DIRECTIVE,
+    QUICK_CHAT_ACTION_FIRST_DIRECTIVE, TOOL_RETRY_NUDGE,
     CARDS_GROUNDING_DIRECTIVE, EMPTY_REPLY_PLACEHOLDER, MAX_LOCAL_TOOLS, QUICK_CHAT_CARDS_DIRECTIVE, TOOL_USE_GUARDRAIL,
     TRAILING_GUARDRAIL_INSTRUCTION, ZONE3_CARDS_MAX_CHARS,
 };
+pub use promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXECUTED_ACTION_NOTE};
 pub use providers::{
     dispatch_cloud, dispatch_cloud_anthropic, dispatch_cloud_openai, dispatch_local,
     dispatch_local_with_images, BackendSwitch,

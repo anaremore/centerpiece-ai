@@ -55,3 +55,33 @@ describe("topic preview: world images vs. personal photos (Issue #39a)", () => {
     }
   });
 });
+
+describe("topic preview: smart home lights (Issue #48)", () => {
+  it("counts the singular light and brightness as smart home, like the daemon", () => {
+    for (const text of [
+      "office light purple",
+      "make the desk light warm white",
+      "set the kitchen light brightness to 40%",
+      "brightness to 40% in the office",
+    ]) {
+      assert.ok(previewTopic(text).domains.includes("smart_home"), text);
+    }
+  });
+
+  it("leaves light and brightness outside the home public", () => {
+    for (const text of [
+      "switch the app to light mode",
+      "which is better, a dark or light theme?",
+      "what is the speed of light",
+      "how does light travel through glass",
+      "in light of the new rules, what changes?",
+      "how far is a light year",
+      "recommend a light novel",
+      "why do traffic lights turn yellow",
+      "how do I lower screen brightness in css",
+      "apply a brightness filter to the image",
+    ]) {
+      assert.deepEqual(previewTopic(text).domains, ["public"], text);
+    }
+  });
+});

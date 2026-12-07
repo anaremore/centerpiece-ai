@@ -82,6 +82,11 @@ pub struct ProviderStream {
 }
 
 impl ProviderStream {
+    /// A stream that has ended, holding nothing (no GPU permit).
+    pub(crate) fn ended() -> Self {
+        Self::new(Box::pin(stream::empty()), None)
+    }
+
     pub(crate) fn new(
         inner: Pin<Box<dyn Stream<Item = RouterResult<StreamChunk>> + Send>>,
         permit: Option<OwnedSemaphorePermit>,
@@ -336,6 +341,10 @@ async fn send_local(
         }
         if let Some(level) = wire_effort {
             obj.insert("reasoning_effort".to_owned(), Value::from(level));
+        }
+        // Issue #48: only with tools to choose from; `required` without tools is refused.
+        if let Some(choice) = request.tool_choice.filter(|_| !request.tools.is_empty()) {
+            obj.insert("tool_choice".to_owned(), Value::from(choice.as_str()));
         }
     }
 

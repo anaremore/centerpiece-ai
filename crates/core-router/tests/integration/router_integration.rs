@@ -1552,6 +1552,7 @@ fn unscrubbed_request() -> PreparedRequest {
         max_tokens: None,
         priority: LocalPriority::Interactive,
         effort: None,
+        tool_choice: None,
     }
 }
 

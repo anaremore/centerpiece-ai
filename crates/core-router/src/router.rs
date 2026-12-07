@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Offset, TimeZone, Utc};
 use core_store::{AuditStore, GoalFilter, ProfileStore, ThreadStore};
 use core_types::{
     back_reference, AuditEvent, BackReference, ChatMessage, ChatRole, CloudConsentGrant,
@@ -34,10 +34,11 @@ use crate::local_models::{
     list_local_models, local_models_client, probe_local_model_loaded, verify_local_model,
     EffortCapabilities, LocalModelInfo,
 };
+use crate::promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXECUTED_ACTION_NOTE};
 use crate::prompt::{
     build_three_zone_prompt, compile_zone1, history_turns, message_is_local_only,
     message_may_leave, project_cloud_history, render_active_goals, select_goals_for_turn,
-    ActiveGoal, BuildPromptParams, ProjectedHistory, RetrievedContext,
+    ActiveGoal, BuildPromptParams, PreparedRequest, ProjectedHistory, RetrievedContext,
 };
 use crate::providers::{
     dispatch_local, dispatch_local_with_images, BackendSwitch, ProviderStream, StreamChunk,
@@ -47,6 +48,12 @@ use crate::providers::{
 /// Server-authoritative clock abstraction for consent grant expiry and audit timestamps.
 pub trait Clock: Send + Sync {
     fn now(&self) -> DateTime<Utc>;
+
+    /// The user's UTC offset at `at` (Issue #48), for the local wall-clock time in Zone 3. This
+    /// machine's own zone by default: the daemon runs on the user's computer.
+    fn utc_offset(&self, at: DateTime<Utc>) -> FixedOffset {
+        chrono::Local.offset_from_utc_datetime(&at.naive_utc()).fix()
+    }
 }
 
 /// Default wall-clock implementation backed by `Utc::now()`.
@@ -421,6 +428,64 @@ pub struct RoutedStream {
     local_fallback: Option<LocalFallback>,
     /// The turn's verified cards (Issue #17a), stored with the assistant reply.
     cards: Vec<HydratedCard>,
+    /// Issue #48: see [`ActionGuard`]. Only on a local first round that offers tools.
+    action_guard: Option<ActionGuard>,
+    /// Chunks already decided by the guard, handed out before anything else.
+    ready: VecDeque<RouterResult<StreamChunk>>,
+    /// The provider stream ended without `Done` and the guard handed out what it held: nothing
+    /// more is pulled from it.
+    ended: bool,
+}
+
+/// Longest text the [`ActionGuard`] holds back when it does not look like a promise: beyond it,
+/// the answer is a real answer and streams as usual.
+const MAX_HELD_CHARS: usize = 600;
+
+/// Issue #48: "promise without acting". On a local first round that offers tools, the reply's text
+/// is held back until the model calls a tool (the text before the call is dropped) or finishes. A
+/// finished reply without a call that claims or promises an action
+/// ([`looks_like_unexecuted_promise`]) is never shown, spoken or stored: the turn is sent once
+/// more with `tool_choice: "required"` and temperature `0.0` ([`PreparedRequest::make_tool_retry`]).
+/// If that one does not call a tool either, or cannot be sent, the user reads
+/// [`UNEXECUTED_ACTION_NOTE`] instead. Never more than one retry.
+struct ActionGuard {
+    user_message: String,
+    held: String,
+    /// Holding text back. Off once a tool call arrived, the text was handed out, or it grew past
+    /// [`MAX_HELD_CHARS`] without looking like a promise.
+    holding: bool,
+    /// The single recovery retry, until it is used.
+    retry: Option<LocalRetry>,
+}
+
+/// The recovery retry of a local turn (Issue #48): the same prompt and context, nothing else.
+struct LocalRetry {
+    local: LocalProviderConfig,
+    local_http: reqwest::Client,
+    gpu: LocalGate,
+    prepared: PreparedRequest,
+    support: EffortSupport,
+    attachments: Option<TaintedContext<Arc<TurnAttachments>>>,
+}
+
+impl LocalRetry {
+    async fn start(self) -> RouterResult<ProviderStream> {
+        let permit = self.gpu.acquire(self.prepared.priority).await?;
+        let images = self
+            .attachments
+            .as_ref()
+            .map_or(&[][..], |a| a.as_local_ref().images.as_slice());
+        let dispatched = dispatch_local_with_images(
+            &self.local_http,
+            &self.local,
+            self.prepared,
+            permit,
+            self.support,
+            images,
+        )
+        .await?;
+        Ok(dispatched.stream)
+    }
 }
 
 /// `provider_kind` of the switch a turn records when it falls back to the local model.
@@ -449,6 +514,124 @@ impl RoutedStream {
             shown: false,
             local_fallback,
             cards,
+            action_guard: None,
+            ready: VecDeque::new(),
+            ended: false,
+        }
+    }
+
+    fn with_action_guard(mut self, guard: Option<ActionGuard>) -> Self {
+        self.action_guard = guard;
+        self
+    }
+
+    /// The next item of the provider stream, with backend switches recorded and a cloud turn
+    /// fallen back to the local model when every profile is exhausted before anything was shown.
+    async fn pull(&mut self) -> Option<RouterResult<StreamChunk>> {
+        loop {
+            match self.stream.next().await? {
+                Ok(StreamChunk::BackendSwitched(switch)) => {
+                    if let Err(err) = self.record_switch(switch).await {
+                        return Some(Err(err));
+                    }
+                }
+                Err(err) if err.is_cloud_exhausted() && !self.shown => {
+                    let Some(fallback) = self.local_fallback.take() else {
+                        return Some(Err(err));
+                    };
+                    if let Err(err) = self.fall_back_local(fallback).await {
+                        return Some(Err(err));
+                    }
+                }
+                item => return Some(item),
+            }
+        }
+    }
+
+    /// Issue #48: the stream of a held-back reply is over (`done`: with `Done`). Hands out what was
+    /// held, or, for an unexecuted promise, starts the single retry (and keeps holding) or hands
+    /// out [`UNEXECUTED_ACTION_NOTE`] instead.
+    async fn settle_held(&mut self, done: bool) {
+        let Some(guard) = self.action_guard.as_mut() else {
+            return;
+        };
+        let text = std::mem::take(&mut guard.held);
+        let promise = looks_like_unexecuted_promise(&text, &guard.user_message);
+        if promise {
+            if let Some(retry) = guard.retry.take() {
+                tracing::info!(
+                    model = %self.decision.model,
+                    "local model promised an action without calling a tool; retrying once with tool_choice=required"
+                );
+                // The finished stream goes first: it holds the GPU permit the retry needs.
+                self.stream = ProviderStream::ended();
+                match retry.start().await {
+                    Ok(stream) => {
+                        self.stream = stream;
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "the tool retry of a local turn could not be sent");
+                    }
+                }
+            }
+        }
+        if let Some(guard) = self.action_guard.as_mut() {
+            guard.holding = false;
+        }
+        if promise {
+            self.ready
+                .push_back(Ok(StreamChunk::TextDelta(UNEXECUTED_ACTION_NOTE.to_owned())));
+        } else if !text.is_empty() {
+            self.ready.push_back(Ok(StreamChunk::TextDelta(text)));
+        }
+        if done {
+            self.ready.push_back(Ok(StreamChunk::Done));
+        } else {
+            self.ended = true;
+        }
+    }
+
+    /// The next item for the caller: straight from [`Self::pull`], or through the
+    /// [`ActionGuard`] while it holds text back.
+    async fn next_item(&mut self) -> Option<RouterResult<StreamChunk>> {
+        loop {
+            if let Some(item) = self.ready.pop_front() {
+                return Some(item);
+            }
+            if self.ended {
+                return None;
+            }
+            let raw = self.pull().await;
+            let Some(guard) = self.action_guard.as_mut().filter(|guard| guard.holding) else {
+                return raw;
+            };
+            match raw {
+                Some(Ok(StreamChunk::TextDelta(text))) => {
+                    guard.held.push_str(&text);
+                    if guard.held.chars().count() > MAX_HELD_CHARS
+                        && !looks_like_unexecuted_promise(&guard.held, &guard.user_message)
+                    {
+                        guard.holding = false;
+                        return Some(Ok(StreamChunk::TextDelta(std::mem::take(&mut guard.held))));
+                    }
+                }
+                // The model acts: what it wrote before the call is chatter, never shown.
+                Some(Ok(StreamChunk::ToolCallDelta(call))) => {
+                    guard.held.clear();
+                    guard.holding = false;
+                    return Some(Ok(StreamChunk::ToolCallDelta(call)));
+                }
+                Some(Ok(StreamChunk::Done)) => self.settle_held(true).await,
+                None => self.settle_held(false).await,
+                Some(Err(err)) => {
+                    guard.held.clear();
+                    guard.holding = false;
+                    return Some(Err(err));
+                }
+                // Progress and usage pass.
+                Some(other) => return Some(other),
+            }
         }
     }
 
@@ -524,24 +707,7 @@ impl RoutedStream {
     /// A backend switch is audited here and never handed to the caller; if it cannot be
     /// audited the turn fails rather than continuing unrecorded.
     pub async fn next_chunk(&mut self) -> Option<RouterResult<StreamChunk>> {
-        let item = loop {
-            match self.stream.next().await? {
-                Ok(StreamChunk::BackendSwitched(switch)) => {
-                    if let Err(err) = self.record_switch(switch).await {
-                        return Some(Err(err));
-                    }
-                }
-                Err(err) if err.is_cloud_exhausted() && !self.shown => {
-                    let Some(fallback) = self.local_fallback.take() else {
-                        break Err(err);
-                    };
-                    if let Err(err) = self.fall_back_local(fallback).await {
-                        return Some(Err(err));
-                    }
-                }
-                item => break item,
-            }
-        };
+        let item = self.next_item().await?;
         if matches!(
             item,
             Ok(StreamChunk::TextDelta(_)
@@ -1443,6 +1609,7 @@ impl ModelRouter {
                     max_tokens: req.max_tokens,
                     priority: req.priority,
                     now,
+                    utc_offset: self.clock.utc_offset(now),
                     active_goals: &profile.goals,
                     effective_domains: &clean.domains,
                     verified_cards: &req.verified_cards,
@@ -1573,6 +1740,7 @@ impl ModelRouter {
                                 profile: profile.clone(),
                                 effective_domains: clean.domains.clone(),
                                 now,
+                                utc_offset: self.clock.utc_offset(now),
                             });
                         let stream = match cloud.dispatch(cleared).await {
                             Ok(stream) => stream,
@@ -1825,6 +1993,7 @@ impl ModelRouter {
             max_tokens: req.max_tokens,
             priority: req.priority,
             now,
+            utc_offset: self.clock.utc_offset(now),
             active_goals: &profile.goals,
             effective_domains: &context.domains,
             verified_cards: &req.verified_cards,
@@ -1888,6 +2057,17 @@ impl ModelRouter {
             .attachments
             .as_ref()
             .map_or(&[][..], |a| a.as_local_ref().images.as_slice());
+        // Issue #48: a first round that offers tools, for a message that is not a read-only
+        // question, is held back until the model acts (see `ActionGuard`).
+        let guarded = !req.continues_turn
+            && !local_prepared.tools.is_empty()
+            && matches!(local_prepared.response_format, ResponseFormat::Text)
+            && !is_read_only_question(&req.user_message);
+        let retry_prepared = guarded.then(|| {
+            let mut retry = local_prepared.clone();
+            retry.make_tool_retry();
+            retry
+        });
         let dispatched = dispatch_local_with_images(
             &self.local_http,
             &local,
@@ -1901,6 +2081,23 @@ impl ModelRouter {
             self.effort_caps
                 .remember(&local, &model, EffortSupport::None);
         }
+        let action_guard = retry_prepared.map(|prepared| ActionGuard {
+            user_message: req.user_message.clone(),
+            held: String::new(),
+            holding: true,
+            retry: Some(LocalRetry {
+                local: local.clone(),
+                local_http: self.local_http.clone(),
+                gpu: self.local_gate(),
+                prepared,
+                support: if dispatched.effort_rejected {
+                    EffortSupport::None
+                } else {
+                    effort_support
+                },
+                attachments: req.attachments.clone(),
+            }),
+        });
 
         Ok(RoutedStream::new(
             RoutingDecision {
@@ -1922,7 +2119,8 @@ impl ModelRouter {
             now,
             None,
             req.verified_cards.clone(),
-        ))
+        )
+        .with_action_guard(action_guard))
     }
 
     fn local_gate(&self) -> LocalGate {
@@ -2081,6 +2279,7 @@ struct LocalFallback {
     profile: TurnProfile,
     effective_domains: BTreeSet<DomainTag>,
     now: DateTime<Utc>,
+    utc_offset: FixedOffset,
 }
 
 impl LocalFallback {
@@ -2096,6 +2295,7 @@ impl LocalFallback {
             profile,
             effective_domains,
             now,
+            utc_offset,
         } = self;
         let model = req
             .local_model
@@ -2121,6 +2321,7 @@ impl LocalFallback {
             max_tokens: req.max_tokens,
             priority: req.priority,
             now,
+            utc_offset,
         });
         prepared.effort = Some(profile.effort.effort);
         let support = effort_caps.support(&models_http, &local, &model).await;

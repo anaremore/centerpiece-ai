@@ -92,6 +92,11 @@ pub struct McpServerConfig {
     /// are everyday verbs ("create", "update") from being offered for unrelated questions.
     #[serde(default)]
     pub required_keywords: Vec<String>,
+    /// Like [`Self::required_keywords`], for one tool (Issue #48): the tool is offered only for a
+    /// request that contains one of its words exactly. Keeps a rarely wanted tool (a smart plug)
+    /// from taking one of the [`MAX_TOOLS_PER_LOCAL_TURN`] places of the tools a request needs.
+    #[serde(default)]
+    pub tool_required_keywords: BTreeMap<String, Vec<String>>,
 }
 
 impl McpServerConfig {
@@ -103,6 +108,7 @@ impl McpServerConfig {
             tool_effects: BTreeMap::new(),
             keywords: Vec::new(),
             required_keywords: Vec::new(),
+            tool_required_keywords: BTreeMap::new(),
         }
     }
 
@@ -125,6 +131,20 @@ impl McpServerConfig {
         words: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         self.required_keywords
+            .extend(words.into_iter().map(Into::into));
+        self
+    }
+
+    /// See [`Self::tool_required_keywords`].
+    #[must_use]
+    pub fn with_tool_required_keywords(
+        mut self,
+        tool: impl Into<String>,
+        words: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.tool_required_keywords
+            .entry(tool.into())
+            .or_default()
             .extend(words.into_iter().map(Into::into));
         self
     }
@@ -373,14 +393,26 @@ fn matches_word(words: &BTreeSet<String>, wanted: &str) -> bool {
         .any(|word| word == wanted || is_prefix(word, wanted) || is_prefix(wanted, word))
 }
 
-/// Each word of the request counts once, by the best place it appears in. What the server wrote
-/// about a tool counts least, so stuffing a description with keywords gains little.
-fn relevance(request: &BTreeSet<String>, config: &McpServerConfig, tool: &RegisteredTool) -> u32 {
-    if !config.required_keywords.is_empty()
-        && !config
-            .required_keywords
+/// Whether `request` contains one of `required` exactly (case ignored). An empty list requires
+/// nothing.
+fn has_required(request: &BTreeSet<String>, required: &[String]) -> bool {
+    required.is_empty()
+        || required
             .iter()
             .any(|word| request.contains(&word.to_lowercase()))
+}
+
+/// Each word of the request counts once for the tool itself (its name, or else what the server
+/// wrote about it, which counts least, so stuffing a description with keywords gains little) and
+/// once for its server (the owner's keywords, or else the server id). Issue #48: the two add up, so
+/// among the tools of one server, all matching the server's keywords, the one the request names
+/// ("dim the office *light*" → `set_light`) ranks above its siblings instead of tying with them.
+fn relevance(request: &BTreeSet<String>, config: &McpServerConfig, tool: &RegisteredTool) -> u32 {
+    let tool_required = config
+        .tool_required_keywords
+        .get(&tool.name)
+        .map_or(&[][..], Vec::as_slice);
+    if !has_required(request, &config.required_keywords) || !has_required(request, tool_required)
     {
         return 0;
     }
@@ -391,15 +423,19 @@ fn relevance(request: &BTreeSet<String>, config: &McpServerConfig, tool: &Regist
     request
         .iter()
         .map(|word| {
-            if matches_word(&name, word) {
+            let own = if matches_word(&name, word) {
                 4
-            } else if matches_word(&keywords, word) {
+            } else {
+                u32::from(matches_word(&description, word))
+            };
+            let shared = if matches_word(&keywords, word) {
                 3
             } else if matches_word(&server, word) {
                 2
             } else {
-                u32::from(matches_word(&description, word))
-            }
+                0
+            };
+            own + shared
         })
         .sum()
 }
@@ -469,6 +505,65 @@ mod tests {
         assert!(registry
             .select_tools_for_turn("tell me a joke", 4)
             .is_empty());
+    }
+
+    /// Issue #48: a word the tool itself names adds to the server-wide keyword match instead of
+    /// being masked by it, so among a server's tools that all match its keywords, the one the
+    /// request names wins over its alphabetical siblings. Fails without the fix: all tie at 3 and
+    /// the named tool, last alphabetically, is cut by the budget.
+    #[test]
+    fn tool_matches_add_to_server_keywords() {
+        let mut registry = ToolRegistry::default();
+        registry
+            .register_server(
+                McpServerConfig::new("home", DomainTag::SmartHome).with_keywords(["purple", "dim"]),
+                McpServerLocality::LocalStdio,
+            )
+            .expect("home");
+        registry
+            .set_tools(
+                "home",
+                [
+                    descriptor("a_scene", "Activates a scene"),
+                    descriptor("b_off", "Everything off"),
+                    descriptor("c_plug", "Switches a plug"),
+                    descriptor("d_fan", "Sets the fan"),
+                    descriptor("z_room", "Make a room purple or dim it"),
+                ],
+            )
+            .expect("tools");
+        for request in ["purple", "dim to 40%"] {
+            let tools = registry.select_tools_for_turn(request, MAX_TOOLS_PER_LOCAL_TURN);
+            assert_eq!(tools[0].name, "z_room", "{request}");
+        }
+    }
+
+    /// Issue #48: a tool with its own required keywords is offered only when the request says one
+    /// of them exactly; the other tools of its server are not affected.
+    #[test]
+    fn tool_required_keywords_gate_one_tool() {
+        let mut registry = ToolRegistry::default();
+        registry
+            .register_server(
+                McpServerConfig::new("home", DomainTag::SmartHome)
+                    .with_keywords(["turn"])
+                    .with_tool_required_keywords("plug_on", ["plug"]),
+                McpServerLocality::LocalStdio,
+            )
+            .expect("home");
+        registry
+            .set_tools("home", [descriptor("plug_on", "x"), descriptor("light_on", "x")])
+            .expect("tools");
+        let names = |request: &str| -> Vec<String> {
+            registry
+                .select_tools_for_turn(request, 4)
+                .into_iter()
+                .map(|t| t.name)
+                .collect()
+        };
+        assert_eq!(names("turn it on"), ["light_on"]);
+        assert_eq!(names("turn the plugs on"), ["light_on"]);
+        assert_eq!(names("turn the plug on"), ["plug_on", "light_on"]);
     }
 
     /// A server with required keywords is offered only when the request says one of them, as a

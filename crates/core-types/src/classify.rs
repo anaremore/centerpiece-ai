@@ -133,6 +133,31 @@ const EXCLUDED_BIGRAMS: &[(&str, &str)] = &[
     ("dim", "sum"),
     ("tensor", "dim"),
     ("dim", "argument"),
+    // Issue #48: "light" and "brightness" are smart home words now; not in these.
+    ("light", "mode"),
+    ("light", "theme"),
+    ("light", "themes"),
+    ("light", "of"),
+    ("of", "light"),
+    ("does", "light"),
+    ("light", "speed"),
+    ("light", "year"),
+    ("light", "years"),
+    ("light", "novel"),
+    ("light", "novels"),
+    ("light", "rain"),
+    ("light", "source"),
+    ("light", "sources"),
+    ("visible", "light"),
+    ("traffic", "light"),
+    ("traffic", "lights"),
+    ("screen", "brightness"),
+    ("display", "brightness"),
+    ("monitor", "brightness"),
+    ("image", "brightness"),
+    ("css", "brightness"),
+    ("brightness", "contrast"),
+    ("brightness", "filter"),
 ];
 
 /// Technical words that look like a domain cue but are not one.
@@ -334,6 +359,7 @@ const TASKS_WORDS: &[&str] = &[
 ];
 const SMART_HOME_WORDS: &[&str] = &[
     "brighten",
+    "brightness",
     "bulb",
     "bulbs",
     "dehumidifier",
@@ -344,6 +370,7 @@ const SMART_HOME_WORDS: &[&str] = &[
     "hvac",
     "lamp",
     "lamps",
+    "light",
     "lights",
     "roomba",
     "scene",
@@ -1021,6 +1048,18 @@ mod tests {
             "deploy a LAMP stack on Ubuntu",
             "where is the best dim sum in town",
             "what does the dim argument do in torch.sum",
+            // Issue #48: "light" and "brightness" outside the home.
+            "switch the app to light mode",
+            "which is better, a dark or light theme?",
+            "what is the speed of light",
+            "how does light travel through glass",
+            "in light of the new rules, what changes?",
+            "how far is a light year",
+            "recommend a light novel",
+            "will there be light rain tomorrow",
+            "why do traffic lights turn yellow",
+            "how do I lower screen brightness in css",
+            "apply a brightness filter to the image",
         ] {
             let result = classify_prompt(text);
             assert_eq!(result.domains, vec![Public], "{text}");
@@ -1083,6 +1122,11 @@ mod tests {
             "are any bulbs on upstairs?",
             "turn the hall light on",
             "set Hue to concentrate",
+            // Issue #48: the singular, with no "on"/"off" next to it, and brightness.
+            "office light purple",
+            "make the desk light warm white",
+            "set the kitchen light brightness to 40%",
+            "brightness to 40% in the office",
         ] {
             assert!(domains(text).contains(&SmartHome), "{text}");
         }

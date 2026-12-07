@@ -371,6 +371,7 @@ mod tests {
             max_tokens: None,
             priority: LocalPriority::Interactive,
             effort: None,
+            tool_choice: None,
         }
     }
 

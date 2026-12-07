@@ -927,6 +927,7 @@ mod tests {
             max_tokens: None,
             priority: LocalPriority::Interactive,
             effort: None,
+            tool_choice: None,
         };
         TaintedContext::new_multi(request, [DomainTag::Public], TrustTaint::TrustedUser)
             .try_into_cloud_payload(&PrivacyPolicy::default(), None)
