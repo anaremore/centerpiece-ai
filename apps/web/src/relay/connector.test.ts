@@ -157,8 +157,25 @@ describe("runHandshake", () => {
 
   it("gives up when the daemon does not answer in time", async () => {
     const socket = daemonSocket({ answer: false });
-    await assert.rejects(runHandshake(socket, new FakeHandshake(), NOW, 20), (e: unknown) => e instanceof RelayError && e.code === "unreachable");
+    await assert.rejects(runHandshake(socket, new FakeHandshake(), NOW, { timeoutMs: 20 }), (e: unknown) => e instanceof RelayError && e.code === "unreachable");
     assert.ok(socket.closed);
+  });
+
+  it("stops at once when its signal aborts, without waiting for the deadline", async () => {
+    const socket = daemonSocket({ answer: false });
+    const abort = new AbortController();
+    const started = Date.now();
+    const result = runHandshake(socket, new FakeHandshake(), NOW, { signal: abort.signal });
+    await new Promise((resolve) => setImmediate(resolve));
+    abort.abort();
+    await assert.rejects(result, (e: unknown) => e instanceof RelayError && e.code === "unreachable");
+    assert.ok(socket.closed);
+    assert.ok(Date.now() - started < 1_000, "not the 10 s handshake timeout");
+    // Already aborted: nothing is sent at all.
+    const idle = daemonSocket();
+    await assert.rejects(runHandshake(idle, new FakeHandshake(), NOW, { signal: abort.signal }), RelayError);
+    assert.deepEqual(idle.sent, []);
+    assert.ok(idle.closed);
   });
 
   it("refuses a non-binary message during the handshake", async () => {

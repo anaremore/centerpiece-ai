@@ -4,6 +4,8 @@
 //   resolves each instance and keeps only those whose TXT `id` is a 43-character `hub_id` and whose
 //   address is an RFC 1918 / ULA literal (`isLanUnicast`). Names, public, loopback, link-local and
 //   IPv4-mapped addresses are dropped.
+//   Endpoints are forgotten when the app pauses, when their service is lost and when opening them
+//   fails, so a phone away from home or after a DHCP change never dials a stale address.
 // - Transport: OkHttp WebSocket to `wss://<lan ip>:<port>/v1/lan/<tag>` only. The daemon's
 //   self-signed certificate is accepted only if its SHA-256 equals the pin (`hub_id`, learned inside
 //   an E2EE session), compared in constant time; there is no fallback to any other trust. No proxy,
@@ -41,6 +43,7 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSession
 import javax.net.ssl.TrustManager
@@ -55,9 +58,26 @@ class LanTransportPlugin : Plugin() {
     private var browsing: String? = null
     private var discovery: NsdManager.DiscoveryListener? = null
     private val found = ConcurrentHashMap<String, Endpoint>()
+    /** NSD service name → `hub_id`, so a lost service drops its endpoint. Main thread only. */
+    private val names = HashMap<String, String>()
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
     private var resolving = false
-    private val sockets = ConcurrentHashMap<String, WebSocket>()
+    /** Open sockets by id. Guarded by `lock`, which is held from `newWebSocket` to registration. */
+    private val lock = Any()
+    private val sockets = HashMap<String, WebSocket>()
+
+    /** One dispatcher and connection pool for every socket; each `open` derives its pinned client. */
+    private val baseClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
+            .pingInterval(PING_S, TimeUnit.SECONDS)
+            .build()
+    }
 
     override fun load() {
         nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -95,14 +115,24 @@ class LanTransportPlugin : Plugin() {
             override fun onServiceFound(info: NsdServiceInfo) {
                 main.post { enqueue(info) }
             }
-            override fun onServiceLost(info: NsdServiceInfo) {}
+            override fun onServiceLost(info: NsdServiceInfo) {
+                main.post { forget(info.serviceName) }
+            }
         }
         discovery = listener
         browsing = type
         manager.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)
     }
 
+    private fun forget(serviceName: String?) {
+        val id = names.remove(serviceName ?: return) ?: return
+        if (id !in names.values) found.remove(id)
+    }
+
     private fun stopBrowsing() {
+        resolveQueue.clear()
+        names.clear()
+        found.clear()
         val listener = discovery ?: return
         discovery = null
         browsing = null
@@ -130,7 +160,8 @@ class LanTransportPlugin : Plugin() {
             }
             override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
                 main.post {
-                    remember(serviceInfo)
+                    // Not after browsing stopped (the app paused): it may be another network now.
+                    if (discovery != null) remember(serviceInfo)
                     resolving = false
                     resolveNext()
                 }
@@ -145,9 +176,10 @@ class LanTransportPlugin : Plugin() {
         val address = info.host ?: return
         val port = info.port
         if (!isLanUnicast(address) || port !in 1024..65535) return
-        val host = address.hostAddress ?: return
+        val host = canonical(address) ?: return
         if (found.size >= MAX_HUBS && !found.containsKey(id)) return
         found[id] = Endpoint(host, port)
+        info.serviceName?.let { names[it] = id }
     }
 
     @PluginMethod
@@ -157,34 +189,31 @@ class LanTransportPlugin : Plugin() {
         val port = call.getInt("port") ?: return call.reject("invalid")
         val path = call.getString("path") ?: return call.reject("invalid")
         val pin = call.getString("pin") ?: return call.reject("invalid")
-        if (!SOCKET_ID.matches(id) || sockets.containsKey(id)) return call.reject("invalid")
+        if (!SOCKET_ID.matches(id)) return call.reject("invalid")
         if (port !in 1024..65535 || !LAN_PATH.matches(path) || !PIN.matches(pin)) return call.reject("invalid")
         val address = lanLiteral(host) ?: return call.reject("invalid")
         if (!isLanUnicast(address)) return call.reject("invalid")
+        val literal = canonical(address) ?: return call.reject("invalid")
         val expected = pinBytes(pin) ?: return call.reject("invalid")
 
         val trust = PinnedTrustManager(expected)
         val tls = SSLContext.getInstance("TLS")
         tls.init(null, arrayOf<TrustManager>(trust), null)
-        val client = OkHttpClient.Builder()
-            .proxy(Proxy.NO_PROXY)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .retryOnConnectionFailure(false)
-            .protocols(listOf(Protocol.HTTP_1_1))
+        val client = baseClient.newBuilder()
             .sslSocketFactory(tls.socketFactory, trust)
             // The pin is the identity; the hostname of an IP literal says nothing more.
             .hostnameVerifier { _, session -> peerMatches(session, expected) }
-            .connectTimeout(CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
-            .pingInterval(PING_S, TimeUnit.SECONDS)
             .build()
-        val literal = if (address is Inet6Address) "[$host]" else host
-        val request = Request.Builder().url("wss://$literal:$port$path").build()
-        var answered = false
-        val socket = client.newWebSocket(request, object : WebSocketListener() {
+        val authority = if (address is Inet6Address) "[$literal]" else literal
+        val request = Request.Builder().url("wss://$authority:$port$path").build()
+        val endpoint = Endpoint(literal, port)
+        val answered = AtomicBoolean(false)
+        val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                answered = true
-                call.resolve()
+                if (!answered.compareAndSet(false, true)) return
+                // Closed from JS while connecting: nothing to hand over.
+                val registered = synchronized(lock) { sockets[id] === webSocket }
+                if (registered) call.resolve() else call.reject("unavailable")
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -204,37 +233,48 @@ class LanTransportPlugin : Plugin() {
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(CLOSE_NORMAL, null)
-                ended(id)
+                ended(id, webSocket)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                ended(id)
+                ended(id, webSocket)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (!answered) {
-                    answered = true
+                val registered = synchronized(lock) { sockets[id] === webSocket }
+                if (answered.compareAndSet(false, true)) {
+                    // Failed to open (not closed from JS): the address cached for this hub is stale.
+                    if (registered) found.remove(pin, endpoint)
                     call.reject("unavailable")
                 }
-                ended(id)
+                ended(id, webSocket)
             }
-        })
-        sockets[id] = socket
+        }
+        // Registered under the lock the callbacks take, so a failure can never run before the
+        // socket is in the map (and leave a dead entry behind).
+        synchronized(lock) {
+            if (sockets.containsKey(id)) return call.reject("invalid")
+            sockets[id] = client.newWebSocket(request, listener)
+        }
     }
 
     private fun emitInvalid(id: String) {
         notifyListeners("lanMessage", JSObject().put("id", id).put("invalid", true))
     }
 
-    private fun ended(id: String) {
-        if (sockets.remove(id) != null) notifyListeners("lanClosed", JSObject().put("id", id))
+    private fun ended(id: String, socket: WebSocket) {
+        // Only this socket's own entry: never one a later `open` registered under the same id.
+        val removed = synchronized(lock) {
+            if (sockets[id] === socket) sockets.remove(id) != null else false
+        }
+        if (removed) notifyListeners("lanClosed", JSObject().put("id", id))
     }
 
     @PluginMethod
     fun send(call: PluginCall) {
         val id = call.getString("id") ?: return call.reject("invalid")
         val data = call.getString("data") ?: return call.reject("invalid")
-        val socket = sockets[id] ?: return call.reject("unavailable")
+        val socket = synchronized(lock) { sockets[id] } ?: return call.reject("unavailable")
         val bytes = try {
             Base64.decode(data, Base64.NO_WRAP)
         } catch (_: IllegalArgumentException) {
@@ -248,19 +288,20 @@ class LanTransportPlugin : Plugin() {
     @PluginMethod
     fun close(call: PluginCall) {
         val id = call.getString("id") ?: return call.reject("invalid")
-        sockets.remove(id)?.close(CLOSE_NORMAL, null)
+        synchronized(lock) { sockets.remove(id) }?.close(CLOSE_NORMAL, null)
         call.resolve()
     }
 
     override fun handleOnPause() {
-        // No browsing in the background; the next `resolve` starts it again.
+        // No browsing in the background, and nothing found kept: the phone may be elsewhere when it
+        // resumes. The next `resolve` starts browsing again.
         main.post { stopBrowsing() }
     }
 
     override fun handleOnDestroy() {
         main.post { stopBrowsing() }
-        for (socket in sockets.values) socket.cancel()
-        sockets.clear()
+        val open = synchronized(lock) { sockets.values.toList().also { sockets.clear() } }
+        for (socket in open) socket.cancel()
     }
 
     /** Accepts exactly the certificate whose SHA-256 is the pin; nothing else, ever. */
@@ -291,23 +332,65 @@ class LanTransportPlugin : Plugin() {
         private val LAN_PATH = Regex("^/v1/lan/[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")
         private val SERVICE = Regex("^(_[a-z0-9](?:[a-z0-9-]{0,13}[a-z0-9])?\\._tcp)\\.local\\.$")
         private val SOCKET_ID = Regex("^lan-[0-9]{1,15}$")
-        private val IPV4_LITERAL = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
-        private val IPV6_LITERAL = Regex("^[0-9a-fA-F:]{2,39}$")
+        /** 0–255 per octet, no leading zeros. */
+        private val IPV4_LITERAL = Regex("^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$")
+        private val IPV6_GROUP = Regex("^[0-9a-fA-F]{1,4}$")
 
         /** `_x-lan._tcp.local.` → `_x-lan._tcp`, the form `NsdManager` takes; anything else is refused. */
         fun nsdType(service: String): String? = SERVICE.matchEntire(service)?.groupValues?.get(1)
 
-        /** Parses an IP literal without any name lookup; IPv4 in IPv6 clothing is refused. */
+        /**
+         * Parses an IP literal to its bytes here, so no name lookup can ever happen
+         * (`InetAddress.getByAddress` takes bytes only). IPv4 in IPv6 clothing, embedded dotted
+         * quads and zone ids are refused.
+         */
         fun lanLiteral(host: String): InetAddress? {
-            val isV4 = IPV4_LITERAL.matches(host)
-            if (!isV4 && !IPV6_LITERAL.matches(host)) return null
+            val bytes = parseIpv4(host) ?: parseIpv6(host) ?: return null
             val address = try {
-                InetAddress.getByName(host)
+                InetAddress.getByAddress(bytes)
             } catch (_: Exception) {
                 return null
             }
-            if (isV4 != (address is Inet4Address)) return null
+            // A 16-byte IPv4-mapped address comes back as Inet4Address: refused.
+            if ((bytes.size == 4) != (address is Inet4Address)) return null
             return address
+        }
+
+        fun parseIpv4(text: String): ByteArray? {
+            if (!IPV4_LITERAL.matches(text)) return null
+            return text.split('.').map { it.toInt().toByte() }.toByteArray()
+        }
+
+        /** Hex groups and at most one `::`, exactly 16 bytes; nothing else. */
+        fun parseIpv6(text: String): ByteArray? {
+            if (text.length !in 2..39 || ':' !in text) return null
+            val halves = text.split("::")
+            if (halves.size > 2) return null
+            fun groups(part: String): List<String>? =
+                if (part.isEmpty()) emptyList() else part.split(':').takeIf { list -> list.all { IPV6_GROUP.matches(it) } }
+            val head = groups(halves[0]) ?: return null
+            val tail = if (halves.size == 2) groups(halves[1]) ?: return null else emptyList()
+            val all = if (halves.size == 2) {
+                if (head.size + tail.size > 7) return null
+                head + List(8 - head.size - tail.size) { "0" } + tail
+            } else {
+                head
+            }
+            if (all.size != 8) return null
+            val bytes = ByteArray(16)
+            for ((i, group) in all.withIndex()) {
+                val value = group.toInt(16)
+                bytes[2 * i] = (value shr 8).toByte()
+                bytes[2 * i + 1] = value.toByte()
+            }
+            return bytes
+        }
+
+        /** The address as a literal without any scope id: what is dialled and handed to JS. */
+        fun canonical(address: InetAddress): String? = try {
+            InetAddress.getByAddress(address.address).hostAddress
+        } catch (_: Exception) {
+            null
         }
 
         /** RFC 1918 or ULA `fc00::/7`, as the daemon's `lan_guard::is_lan_unicast_ip`. */

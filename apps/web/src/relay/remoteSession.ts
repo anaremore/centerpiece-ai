@@ -150,6 +150,8 @@ export async function completePairing(paired: Paired) {
   } finally {
     record.fill(0);
   }
+  // A hub learned for an earlier pairing is another daemon's (or a stale) pin: forget it.
+  storeLanHub(null);
   history.replaceState(null, "", "/");
   activate(paired.device, paired.relayUrl, paired.connection);
 }

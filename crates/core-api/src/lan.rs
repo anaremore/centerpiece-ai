@@ -65,7 +65,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     devices::{DeviceService, RoomPurpose},
-    relay::{handshake, serve_admitted},
+    relay::{handshake, serve_admitted, HANDSHAKE_TIMEOUT},
     remote_app, AppState,
 };
 
@@ -77,6 +77,8 @@ pub const LAN_PATH_PREFIX: &str = "/v1/lan/";
 pub const LAN_TAG_LABEL: &[u8] = b"core-e2ee/v1 lan-tag";
 /// Longest DNS-SD service name (RFC 6335 §5.1), without the leading underscore.
 pub const MAX_SERVICE_LABEL: usize = 15;
+/// Lowest LAN port: never a privileged one (as `daemon.lan.port` in the daemon's config).
+const MIN_LAN_PORT: u16 = 1024;
 /// Connections (in TLS, in the handshake or in a session) at once; more are dropped on accept.
 pub const MAX_LAN_CONNECTIONS: usize = 16;
 /// Most LAN addresses listened on.
@@ -143,7 +145,7 @@ impl LanInfo {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LanError {
-    #[error("the LAN port must not be 0")]
+    #[error("the LAN port must be 1024 or higher")]
     Port,
     #[error("cannot keep the LAN certificate: {0}")]
     Store(#[from] StoreError),
@@ -374,7 +376,7 @@ impl LanListener {
         port: u16,
         guard: Guard,
     ) -> Result<Self, LanError> {
-        if port == 0 {
+        if port < MIN_LAN_PORT {
             return Err(LanError::Port);
         }
         let tls = TlsAcceptor::from(server_config(identity)?);
@@ -566,10 +568,15 @@ async fn connection(shared: &Shared, tcp: TcpStream) {
     let Ok(Some((mut ws, room))) = timeout(SETUP_TIMEOUT, setup).await else {
         return;
     };
+    // The whole handshake, the wait for the device's hello included, is bounded: an upgraded
+    // socket that only answers pings would otherwise hold one of the few slots for ever.
     let admitted = tokio::select! {
         biased;
         () = stopped(shared.stop.clone()) => None,
-        admitted = handshake(devices, &room, RoomPurpose::Reconnect, &mut ws) => admitted,
+        admitted = timeout(
+            HANDSHAKE_TIMEOUT,
+            handshake(devices, &room, RoomPurpose::Reconnect, &mut ws),
+        ) => admitted.ok().flatten(),
     };
     let Some(admission) = admitted else {
         let _ = timeout(CLOSE_TIMEOUT, ws.close(None)).await;
@@ -1192,6 +1199,71 @@ mod tests {
             }
         }
         assert!(closed);
+    }
+
+    #[tokio::test]
+    async fn an_upgraded_socket_that_never_says_hello_is_dropped_and_frees_its_slot() {
+        let fixture = fixture(|_| true).await;
+        let room = current_room(&fixture);
+        let path = format!("{LAN_PATH_PREFIX}{}", lan_tag(&room));
+        let mut ws = open(fixture.addr, &fixture.hub_id, &path, None)
+            .await
+            .expect("upgrade");
+        assert_eq!(
+            fixture.listener.slots.available_permits(),
+            MAX_LAN_CONNECTIONS - 1
+        );
+        // Keeps the socket alive (pings out, pongs back to the daemon's pings) without ever
+        // sending the `core-e2ee` hello.
+        let started = std::time::Instant::now();
+        let alive = async {
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                tokio::select! {
+                    message = ws.next() => match message {
+                        Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                        Some(Ok(_)) => {}
+                    },
+                    _ = tick.tick() => {
+                        if ws.send(Message::Ping(Vec::new())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        // Well past the handshake bound, well short of the daemon's first ping and silence limit.
+        let limit = HANDSHAKE_TIMEOUT + Duration::from_secs(8);
+        assert!(
+            timeout(limit, alive).await.is_ok(),
+            "still connected after {limit:?}"
+        );
+        assert!(started.elapsed() >= HANDSHAKE_TIMEOUT - Duration::from_millis(500));
+        let mut freed = false;
+        for _ in 0..200 {
+            if fixture.listener.slots.available_permits() == MAX_LAN_CONNECTIONS {
+                freed = true;
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(freed, "the slot came back");
+    }
+
+    #[tokio::test]
+    async fn a_privileged_port_is_refused() {
+        let fixture = fixture(|_| true).await;
+        let identity = LanIdentity::generate().expect("identity");
+        for port in [0, 80, 443, MIN_LAN_PORT - 1] {
+            let result = LanListener::spawn(
+                Arc::clone(&fixture.devices),
+                Router::new(),
+                &identity,
+                port,
+                test_guard(|_| true),
+            );
+            assert!(matches!(result, Err(LanError::Port)), "{port}");
+        }
     }
 
     #[test]

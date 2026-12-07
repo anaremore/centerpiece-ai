@@ -141,7 +141,8 @@ export function lanConnector(options: {
         throw new RelayError("unreachable");
       }
       try {
-        return { socket, session: await runHandshake(socket, handshake, now) };
+        // The losing path's `signal` aborts the handshake at once: socket closed, keys wiped.
+        return { socket, session: await runHandshake(socket, handshake, now, { signal }) };
       } finally {
         release(handshake);
       }

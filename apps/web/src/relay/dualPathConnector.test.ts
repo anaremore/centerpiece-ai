@@ -268,6 +268,33 @@ describe("dualPathConnector", () => {
     assert.ok(late.session.freed);
   });
 
+  it("closes the losing LAN socket and wipes its handshake at once, not at the handshake timeout", async () => {
+    const clock = manualTimers();
+    const tagA = await lanTag(ROOM_A);
+    // A LAN peer that accepts the socket but never answers the hello.
+    const silent = new FakeSocket();
+    const { lan } = fakeLan({ open: { [`/v1/lan/${tagA}`]: silent } });
+    const device = fakeDevice();
+    const relay = controlled();
+    const started = Date.now();
+    const result = dualPathConnector({
+      relay: relay.connect,
+      lan: lanConnector({ device, lan, hub: () => HUB, now: NOW }),
+      timers: clock.timers,
+    })(new AbortController().signal);
+    for (let i = 0; i < 100 && silent.sent.length === 0; i++) await tick();
+    assert.deepEqual(silent.sent, [new Uint8Array([1])], "the LAN handshake is under way");
+    clock.fire();
+    const viaRelay = connection();
+    relay.attempts[0]!.resolve(viaRelay);
+    assert.equal(await result, viaRelay);
+    await tick();
+    await tick();
+    assert.ok(silent.closed, "the losing LAN socket is closed");
+    assert.ok(device.handshakes[0]!.freed, "its handshake keys are wiped");
+    assert.ok(Date.now() - started < 1_000, "without waiting out the 10 s handshake timeout");
+  });
+
   it("dials the relay at once when the LAN fails before the head start (away from home)", async () => {
     const clock = manualTimers();
     const lan = controlled();

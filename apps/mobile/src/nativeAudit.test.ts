@@ -339,8 +339,10 @@ describe("native shims: LAN-direct transport (Issue #86)", () => {
   it("Android admits only RFC 1918 / ULA literals, checked before any socket opens", () => {
     assert.match(kt, /a0 == 10 \|\| \(a0 == 172 && a1 in 16\.\.31\) \|\| \(a0 == 192 && a1 == 168\)/);
     assert.match(kt, /is Inet6Address -> \(b\[0\]\.toInt\(\) and 0xfe\) == 0xfc/);
-    // No name resolution: literals only, and IPv4 dressed as IPv6 is refused.
-    assert.match(kt, /if \(isV4 != \(address is Inet4Address\)\) return null/);
+    // No name resolution: literals parsed to bytes in code, and IPv4 dressed as IPv6 is refused.
+    assert.match(kt, /if \(\(bytes\.size == 4\) != \(address is Inet4Address\)\) return null/);
+    assert.match(kt, /InetAddress\.getByAddress\(bytes\)/);
+    assert.doesNotMatch(kt, /getByName|getAllByName/);
     const open = kt.slice(kt.indexOf("fun open(call: PluginCall)"));
     const guard = open.indexOf("if (!isLanUnicast(address)) return call.reject(\"invalid\")");
     assert.ok(guard > 0 && guard < open.indexOf("newWebSocket("), "the guard runs before the WebSocket is created");
@@ -401,6 +403,70 @@ describe("native shims: LAN-direct transport (Issue #86)", () => {
         file,
       );
     }
+  });
+});
+
+describe("native shims: LAN-direct review round 1 (Issue #86)", () => {
+  const kt = kotlin("LanTransportPlugin.kt");
+  const sw = swift("LanTransportPlugin.swift");
+
+  it("iOS opens no socket to an untrusted mDNS advertisement: it resolves over mDNS and checks first (B2)", () => {
+    // No raw TCP connection in discovery at all; the only NWConnection is the pinned WSS in open().
+    assert.doesNotMatch(sw, /NWParameters\.tcp/);
+    assert.equal((sw.match(/NWConnection\(to:/g) ?? []).length, 1, "one connection, in open()");
+    assert.ok(sw.indexOf("NWConnection(to:") > sw.indexOf("@objc func open("), "the connection is open()'s");
+    const addressed = sw.slice(sw.indexOf("fileprivate func addressed("));
+    const guardAt = addressed.indexOf("LanTransportPlugin.isLanUnicast(host)");
+    assert.ok(guardAt > 0 && guardAt < addressed.indexOf("found[resolution.hubId] = "), "LAN guard before an address is kept");
+    assert.match(sw, /DNSServiceResolve\(/);
+    assert.match(sw, /DNSServiceGetAddrInfo\(/);
+    const resolved = sw.slice(sw.indexOf("fileprivate func resolved("));
+    assert.ok(resolved.indexOf("(1024...65535).contains(Int(port))") < resolved.indexOf("DNSServiceGetAddrInfo("), "port checked first");
+    assert.ok(resolved.indexOf('hasSuffix(".local.")') < resolved.indexOf("DNSServiceGetAddrInfo("), "mDNS names only");
+    // Only the hub_ids JS asked for, with a bounded wait, and not in the background.
+    assert.match(sw, /for id in wanted \{\s*if let result = present\[id\] \{ startResolve\(result, hubId: id\) \}/);
+    assert.match(sw, /static let resolveTimeoutMs = 2_000/);
+    assert.match(sw, /UIApplication\.didEnterBackgroundNotification/);
+  });
+
+  it("iOS registers a connection before it starts, so close() cancels it mid-connect (B1)", () => {
+    const open = sw.slice(sw.indexOf("@objc func open("));
+    const register = open.indexOf("self.pending[id] = connection");
+    assert.ok(register > 0 && register < open.indexOf("connection.start(queue: self.queue)"), "registered before start");
+    assert.match(open, /guard self\.pending\[id\] === connection else \{\s*connection\.cancel\(\)/);
+    const close = sw.slice(sw.indexOf("@objc func close("));
+    assert.match(close, /self\.pending\.removeValue\(forKey: id\)\?\.cancel\(\)/);
+  });
+
+  it("iOS fails fast on .waiting and never re-arms a receive after EOF or an error (S2)", () => {
+    const open = sw.slice(sw.indexOf("@objc func open("));
+    assert.match(open, /case \.waiting:[\s\S]*?failed\(\)/);
+    const failed = open.slice(open.indexOf("let failed = {"));
+    assert.ok(failed.indexOf("connection.cancel()") < failed.indexOf('call.reject("unavailable")'));
+    const receive = sw.slice(sw.indexOf("private func receive("));
+    assert.match(receive, /if error != nil \|\| \(context\?\.isFinal \?\? false\) \|\| \(data == nil && metadata\?\.opcode == nil\) \{\s*connection\.cancel\(\)\s*return/);
+  });
+
+  it("Android registers sockets under the callbacks' lock, shares one client and parses literals strictly (S1)", () => {
+    assert.match(kt, /synchronized\(lock\) \{\s*if \(sockets\.containsKey\(id\)\) return call\.reject\("invalid"\)\s*sockets\[id\] = client\.newWebSocket\(request, listener\)/);
+    assert.match(kt, /val answered = AtomicBoolean\(false\)/);
+    assert.doesNotMatch(kt, /var answered/);
+    assert.equal((kt.match(/OkHttpClient\.Builder\(\)/g) ?? []).length, 1, "one base client");
+    assert.match(kt, /baseClient\.newBuilder\(\)/);
+    assert.match(kt, /private val IPV4_LITERAL = Regex\("\^\(25\[0-5\]\|2\[0-4\]\[0-9\]\|1\[0-9\]\[0-9\]\|\[1-9\]\?\[0-9\]\)/);
+    assert.match(kt, /url\("wss:\/\/\$authority:\$port\$path"\)/);
+    assert.match(kt, /val literal = canonical\(address\)/);
+  });
+
+  it("forgets endpoints on pause/background, on lost services and when opening them fails (S3)", () => {
+    const stop = kt.slice(kt.indexOf("private fun stopBrowsing()"));
+    assert.ok(stop.indexOf("found.clear()") > 0 && stop.indexOf("found.clear()") < stop.indexOf("nsd?.stopServiceDiscovery"));
+    assert.match(kt, /override fun onServiceLost\(info: NsdServiceInfo\) \{\s*main\.post \{ forget\(info\.serviceName\) \}/);
+    assert.match(kt, /if \(registered\) found\.remove\(pin, endpoint\)/);
+    const swStop = sw.slice(sw.indexOf("private func stopBrowsing()"));
+    assert.ok(swStop.indexOf("found.removeAll()") > 0);
+    assert.match(sw, /for id in found\.keys where present\[id\] == nil \{\s*found\.removeValue\(forKey: id\)/);
+    assert.match(sw, /self\.evict\(pin, hostText, port\)/);
   });
 });
 
