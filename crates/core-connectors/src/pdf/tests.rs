@@ -16,6 +16,16 @@ const MIB: usize = 1024 * 1024;
 /// A PDF whose objects are numbered `1..=n` in order, object 1 the catalog, with a classic
 /// cross-reference table that points at each of them.
 fn build_pdf(objects: &[Vec<u8>], trailer_extra: &str) -> Vec<u8> {
+    build_pdf_with_tail(objects, trailer_extra, |_, _| Vec::new())
+}
+
+/// [`build_pdf`], with more objects written by `tail` after `objects`: it is given the file so far
+/// and the number of its first object, and returns the offset of each object it wrote.
+fn build_pdf_with_tail(
+    objects: &[Vec<u8>],
+    trailer_extra: &str,
+    tail: impl FnOnce(&mut Vec<u8>, usize) -> Vec<usize>,
+) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
     let mut offsets = Vec::with_capacity(objects.len());
     for (n, body) in objects.iter().enumerate() {
@@ -24,15 +34,18 @@ fn build_pdf(objects: &[Vec<u8>], trailer_extra: &str) -> Vec<u8> {
         out.extend(body);
         out.extend(b"\nendobj\n");
     }
+    let first_tail_id = objects.len() + 1;
+    offsets.extend(tail(&mut out, first_tail_id));
+    let objects = offsets.len();
     let xref = out.len();
-    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects + 1).as_bytes());
     for offset in offsets {
         out.extend(format!("{offset:010} 00000 n \n").as_bytes());
     }
     out.extend(
         format!(
             "trailer\n<< /Size {} /Root 1 0 R {trailer_extra} >>\nstartxref\n{xref}\n%%EOF\n",
-            objects.len() + 1
+            objects + 1
         )
         .as_bytes(),
     );
@@ -91,6 +104,11 @@ const FONT_F1: &str = "/Font << /F1 3 0 R >>";
 /// `contents` (raw content stream objects, already built). `extra` objects follow, numbered
 /// from `4 + 2 * pages`. `resources` is the inside of every page's `/Resources`.
 fn pdf_with_contents(contents: Vec<Vec<u8>>, extra: Vec<Vec<u8>>, resources: &str) -> Vec<u8> {
+    build_pdf(&page_objects(contents, extra, resources), "")
+}
+
+/// The objects of [`pdf_with_contents`].
+fn page_objects(contents: Vec<Vec<u8>>, extra: Vec<Vec<u8>>, resources: &str) -> Vec<Vec<u8>> {
     let pages = contents.len();
     let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
     let mut objects = vec![
@@ -115,7 +133,62 @@ fn pdf_with_contents(contents: Vec<Vec<u8>>, extra: Vec<Vec<u8>>, resources: &st
         objects.push(content);
     }
     objects.extend(extra);
-    build_pdf(&objects, "")
+    objects
+}
+
+/// How the overlapping objects of [`overlapping_pdf`] hold their data.
+#[derive(Clone, Copy)]
+enum Overlap {
+    /// Unfiltered streams, every one ending at the same `endstream`.
+    Streams,
+    /// Literal strings, each nested in the one before.
+    Strings,
+}
+
+/// A readable one-page PDF followed by `n` objects that overlap: object `k`'s header sits inside
+/// the data of object `k - 1`, so each one's data is every later header plus `payload`. A file
+/// barely larger than `payload` turns into `n` copies of it in memory, without any filter.
+fn overlapping_pdf(n: usize, payload: &[u8], kind: Overlap) -> Vec<u8> {
+    let objects = page_objects(
+        vec![stream("", &content_for(&["Overlapping objects follow"]))],
+        Vec::new(),
+        FONT_F1,
+    );
+    build_pdf_with_tail(&objects, "", |out, first_id| {
+        let mut offsets = Vec::with_capacity(n);
+        match kind {
+            Overlap::Streams => {
+                // `/Length` is written later into a fixed-width field.
+                let mut length_at = Vec::with_capacity(n);
+                let mut data_at = Vec::with_capacity(n);
+                for k in 0..n {
+                    offsets.push(out.len());
+                    out.extend(format!("{} 0 obj\n<< /Length ", first_id + k).as_bytes());
+                    length_at.push(out.len());
+                    out.extend(b"           >>\nstream\n");
+                    data_at.push(out.len());
+                }
+                out.extend(payload);
+                let end = out.len();
+                out.extend(b"\nendstream\nendobj\n");
+                for (at, start) in length_at.into_iter().zip(data_at) {
+                    let length = format!("{:<10}", end - start);
+                    out[at..at + 10].copy_from_slice(length.as_bytes());
+                }
+            }
+            Overlap::Strings => {
+                for k in 0..n {
+                    offsets.push(out.len());
+                    out.extend(format!("{} 0 obj\n(", first_id + k).as_bytes());
+                }
+                out.extend(payload);
+                for _ in 0..n {
+                    out.extend(b")\nendobj\n");
+                }
+            }
+        }
+        offsets
+    })
 }
 
 /// A plain PDF, one entry of `pages` per page, lines split on `\n`.
@@ -582,7 +655,7 @@ fn the_load_filter_runs_on_the_loading_thread() {
         Vec::new(),
         FONT_F1,
     );
-    let doc = load(&pdf, false).expect("loads");
+    let doc = load(&pdf, false, far_deadline()).expect("loads");
     let stream = doc
         .get_object((5, 0))
         .and_then(Object::as_stream)
@@ -597,11 +670,104 @@ fn the_load_filter_keeps_nothing_without_a_budget() {
     assert!(budget_filter((1, 0), &mut object).is_none());
     // A panic inside a load does not leave a budget behind for the next one.
     let _ = catch_unwind(|| {
-        let _session = BudgetSession::start(10);
+        let _session = BudgetSession::start(10, far_deadline(), 0);
         panic!("parser bug");
     });
     assert!(BUDGET.with_borrow(Option::is_none));
-    assert!(BudgetSession::start(1).finish().remaining == 1);
+    assert!(
+        BudgetSession::start(1, far_deadline(), 0)
+            .finish()
+            .remaining
+            == 1
+    );
+}
+
+/// B-1 (#77 review): 200 unfiltered streams over one shared 256 KiB payload, in a file of
+/// barely more than that, would be 50 MiB of copies. Unfiltered streams count against the
+/// budget like decoded ones.
+#[test]
+fn overlapping_unfiltered_streams_are_charged_to_the_budget() {
+    let payload = vec![b'a'; 256 * 1024];
+    let pdf = overlapping_pdf(200, &payload, Overlap::Streams);
+    assert!(pdf.len() < 300 * 1024, "{}", pdf.len());
+    let started = Instant::now();
+    assert_eq!(extract(&pdf).unwrap_err(), PdfRejection::DecompressionBomb);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // The same shape well under the budget still reads.
+    let pdf = overlapping_pdf(20, &payload, Overlap::Streams);
+    let text = extract(&pdf).expect("under budget");
+    assert_eq!(text.pages[0].text.as_str(), "Overlapping objects follow");
+}
+
+/// B-1: literal strings nested in one another (each object's header inside the string before)
+/// copy the shared payload once per object too.
+#[test]
+fn overlapping_strings_are_charged_to_the_budget() {
+    let payload = vec![b'a'; MIB];
+    let pdf = overlapping_pdf(40, &payload, Overlap::Strings);
+    assert!(pdf.len() < MIB + 64 * 1024, "{}", pdf.len());
+    assert_eq!(extract(&pdf).unwrap_err(), PdfRejection::DecompressionBomb);
+
+    let pdf = overlapping_pdf(8, &payload, Overlap::Strings);
+    assert_eq!(
+        extract(&pdf).expect("under budget").pages[0].text.as_str(),
+        "Overlapping objects follow"
+    );
+}
+
+/// A stream whose `/Length` `lopdf` could not resolve while parsing is copied out of the file
+/// after the filter ran: it is charged the most that copy can be.
+#[test]
+fn streams_read_after_the_filter_are_charged_their_upper_bound() {
+    let mut dict = Dictionary::new();
+    dict.set("Length", Object::Reference((99, 0)));
+    let mut budget = Budget::new(MAX_PDF_DECODED_BYTES, far_deadline(), 8 * MIB);
+    let mut deferred = Stream::with_position(dict, MIB);
+    charge_stream(&mut budget, &mut deferred);
+    assert!(
+        budget.remaining <= MAX_PDF_DECODED_BYTES - 7 * MIB,
+        "{}",
+        MAX_PDF_DECODED_BYTES - budget.remaining
+    );
+    // Five of those in an 8 MiB file are more than the budget.
+    for _ in 0..4 {
+        let mut dict = Dictionary::new();
+        dict.set("Length", Object::Reference((99, 0)));
+        charge_stream(&mut budget, &mut Stream::with_position(dict, MIB));
+    }
+    assert!(budget.exceeded);
+}
+
+/// SF-1 (#77 review): the deadline is checked before every object, not only after the load.
+#[test]
+fn a_deadline_passing_while_loading_stops_the_load() {
+    let pdf = text_pdf(&["slow load"]);
+    assert_eq!(
+        load(&pdf, false, Instant::now()).unwrap_err(),
+        PdfRejection::Timeout
+    );
+    assert!(BUDGET.with_borrow(Option::is_none), "no budget left behind");
+    assert!(load(&pdf, false, far_deadline()).is_ok());
+}
+
+/// Once the budget is spent, the filter does not just drop the rest: it stops `lopdf` with a
+/// silent unwind that [`load`] turns into a refusal.
+#[test]
+fn a_spent_budget_aborts_the_load_at_the_next_object() {
+    let _session = BudgetSession::start(4, far_deadline(), 0);
+    let mut big = Object::string_literal(vec![b'x'; 5]);
+    let payload =
+        catch_unwind(AssertUnwindSafe(|| budget_filter((1, 0), &mut big))).expect_err("aborts");
+    assert!(payload.is::<LoadAborted>());
+    let mut small = Object::Integer(1);
+    let payload = catch_unwind(AssertUnwindSafe(|| budget_filter((2, 0), &mut small)))
+        .expect_err("stays aborted");
+    assert!(payload.is::<LoadAborted>());
 }
 
 #[test]

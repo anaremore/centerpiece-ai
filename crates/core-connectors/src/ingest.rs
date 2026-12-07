@@ -141,6 +141,9 @@ pub struct IngestStats {
     pub items_ingested: usize,
     pub items_skipped_duplicate: usize,
     pub items_skipped_placeholder: usize,
+    /// Issue #77: dropped PDFs not parsed again because they had not changed since last read.
+    #[serde(default)]
+    pub pdfs_unchanged: usize,
     pub errors: Vec<String>,
 }
 
@@ -150,6 +153,7 @@ impl IngestStats {
         self.items_ingested += other.items_ingested;
         self.items_skipped_duplicate += other.items_skipped_duplicate;
         self.items_skipped_placeholder += other.items_skipped_placeholder;
+        self.pdfs_unchanged += other.pdfs_unchanged;
         self.errors.extend(other.errors);
     }
 }

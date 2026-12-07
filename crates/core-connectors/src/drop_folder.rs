@@ -3,10 +3,12 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
-use core_types::{sanitize_attachment_name, DomainTag, LedgerTransaction, MemoryEntry, TrustTaint};
+use core_types::{
+    sanitize_attachment_name, DomainTag, LedgerTransaction, MemoryEntry, PdfRejection, TrustTaint,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -395,6 +397,66 @@ pub fn is_ignored_path(path: &Path) -> bool {
     false
 }
 
+/// Issue #77 review SF-2: PDFs whose size and modification time are unchanged since they were
+/// last read are not parsed again. Without this, every scan of a folder of PDFs would re-read
+/// each one through the extractor's process-wide slots, which a chat attachment then has to wait
+/// for. Kept in memory only: a restart reads every PDF once more (and stores nothing new).
+pub const MAX_PDF_SCAN_CACHE_ENTRIES: usize = 4_096;
+
+/// What a PDF looked like when it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PdfFingerprint {
+    len: u64,
+    modified: SystemTime,
+}
+
+impl PdfFingerprint {
+    /// `None` where the filesystem has no modification time: such a PDF is always read.
+    fn of(meta: &fs::Metadata) -> Option<Self> {
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+        })
+    }
+}
+
+/// Each PDF read, by canonical path: its fingerprint then and why it was refused, if it was.
+#[derive(Default)]
+struct PdfScanCache {
+    seen: Mutex<HashMap<PathBuf, (PdfFingerprint, Option<PdfRejection>)>>,
+}
+
+impl PdfScanCache {
+    /// The outcome of the last read of `path`, if the file has not changed since.
+    fn unchanged(&self, path: &Path, now: PdfFingerprint) -> Option<Option<PdfRejection>> {
+        let seen = self.seen.lock().ok()?;
+        seen.get(path)
+            .filter(|(then, _)| *then == now)
+            .map(|&(_, outcome)| outcome)
+    }
+
+    /// Records a read. A PDF refused only for lack of a slot or of time is read again next scan.
+    fn record(&self, path: &Path, fingerprint: PdfFingerprint, outcome: Option<PdfRejection>) {
+        if matches!(outcome, Some(PdfRejection::Busy | PdfRejection::Timeout)) {
+            self.forget(path);
+            return;
+        }
+        let Ok(mut seen) = self.seen.lock() else {
+            return;
+        };
+        if seen.len() >= MAX_PDF_SCAN_CACHE_ENTRIES && !seen.contains_key(path) {
+            seen.clear();
+        }
+        seen.insert(path.to_path_buf(), (fingerprint, outcome));
+    }
+
+    fn forget(&self, path: &Path) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.remove(path);
+        }
+    }
+}
+
 #[derive(Default)]
 struct DebounceState {
     last_processed: HashMap<PathBuf, Instant>,
@@ -409,6 +471,7 @@ pub struct DropFolderWatcher<S: IngestStore> {
     sink: Arc<IngestSink<S>>,
     placeholder_detector: Arc<dyn PlaceholderDetector>,
     debounce_state: Mutex<DebounceState>,
+    pdf_cache: Arc<PdfScanCache>,
 }
 
 impl<S: IngestStore> DropFolderWatcher<S> {
@@ -419,6 +482,7 @@ impl<S: IngestStore> DropFolderWatcher<S> {
             sink,
             placeholder_detector: Arc::new(OsPlaceholderDetector),
             debounce_state: Mutex::new(DebounceState::default()),
+            pdf_cache: Arc::new(PdfScanCache::default()),
         })
     }
 
@@ -451,6 +515,7 @@ impl<S: IngestStore> DropFolderWatcher<S> {
 
         let config = Arc::clone(&self.config);
         let detector = Arc::clone(&self.placeholder_detector);
+        let pdf_cache = Arc::clone(&self.pdf_cache);
         let (tx, mut rx) = mpsc::channel::<Vec<IngestItem>>(4);
 
         let walk_handle = tokio::task::spawn_blocking(move || -> Result<IngestStats, ConnectorError> {
@@ -460,6 +525,7 @@ impl<S: IngestStore> DropFolderWatcher<S> {
             walk_iterative(
                 &config,
                 detector.as_ref(),
+                &pdf_cache,
                 &canonical_root,
                 now,
                 &mut chunk,
@@ -598,6 +664,7 @@ impl<S: IngestStore> DropFolderWatcher<S> {
     ) -> Result<IngestStats, ConnectorError> {
         let config = Arc::clone(&self.config);
         let detector = Arc::clone(&self.placeholder_detector);
+        let pdf_cache = Arc::clone(&self.pdf_cache);
         let (tx, mut rx) = mpsc::channel::<Vec<IngestItem>>(4);
 
         let handle = tokio::task::spawn_blocking(move || -> Result<IngestStats, ConnectorError> {
@@ -608,6 +675,7 @@ impl<S: IngestStore> DropFolderWatcher<S> {
                 process_file_entry(
                     &config,
                     detector.as_ref(),
+                    &pdf_cache,
                     path,
                     &canonical_root,
                     now_utc,
@@ -654,9 +722,11 @@ pub(crate) fn push_item_chunked(
 /// Iterative directory walker enforcing `max_walk_depth`, `max_files_per_scan`,
 /// pre-canonicalization placeholder detection (on both files and directories),
 /// and symlink-escape protection.
+#[allow(clippy::too_many_arguments)]
 fn walk_iterative(
     config: &DropFolderConfig,
     detector: &dyn PlaceholderDetector,
+    pdf_cache: &PdfScanCache,
     canonical_root: &Path,
     now: DateTime<Utc>,
     chunk: &mut Vec<IngestItem>,
@@ -731,6 +801,7 @@ fn walk_iterative(
                         process_file_entry(
                             config,
                             detector,
+                            pdf_cache,
                             &path,
                             canonical_root,
                             now,
@@ -770,6 +841,7 @@ fn walk_iterative(
                 process_file_entry(
                     config,
                     detector,
+                    pdf_cache,
                     &path,
                     canonical_root,
                     now,
@@ -791,6 +863,7 @@ fn walk_iterative(
 fn process_file_entry(
     config: &DropFolderConfig,
     detector: &dyn PlaceholderDetector,
+    pdf_cache: &PdfScanCache,
     path: &Path,
     canonical_root: &Path,
     now: DateTime<Utc>,
@@ -895,6 +968,24 @@ fn process_file_entry(
         return;
     }
 
+    // Issue #77 review SF-2: a PDF unchanged since it was last read is neither read nor parsed
+    // again; its chunks are stored already, and a refusal is reported again as it was.
+    let pdf_fingerprint = if ext == "pdf" {
+        PdfFingerprint::of(&target_meta)
+    } else {
+        None
+    };
+    if let Some(fingerprint) = pdf_fingerprint {
+        if let Some(outcome) = pdf_cache.unchanged(&canonical_path, fingerprint) {
+            stats.pdfs_unchanged += 1;
+            if let Some(rejection) = outcome {
+                let rel_str = normalize_rel_path(rel_path);
+                stats.errors.push(format!("PDF '{rel_str}': {rejection}"));
+            }
+            return;
+        }
+    }
+
     let bytes = match read_file_bounded(&canonical_path, max_bytes) {
         Ok(b) => b,
         // A `.json` that grew past the cap while being read is skipped like an oversized one.
@@ -986,6 +1077,9 @@ fn process_file_entry(
         // the folder's rule says.
         "pdf" => match extract_pdf_text_blocking(&bytes, &PdfLimits::DROP_FOLDER) {
             Ok(text) => {
+                if let Some(fingerprint) = pdf_fingerprint {
+                    pdf_cache.record(&canonical_path, fingerprint, None);
+                }
                 if text.truncated {
                     stats.errors.push(format!(
                         "PDF '{rel_str}': only its first {} KiB of text was kept",
@@ -996,7 +1090,12 @@ fn process_file_entry(
                     push_item_chunked(item, chunk, tx);
                 }
             }
-            Err(rejection) => stats.errors.push(format!("PDF '{rel_str}': {rejection}")),
+            Err(rejection) => {
+                if let Some(fingerprint) = pdf_fingerprint {
+                    pdf_cache.record(&canonical_path, fingerprint, Some(rejection));
+                }
+                stats.errors.push(format!("PDF '{rel_str}': {rejection}"));
+            }
         },
         // Takeout sidecars and Keep notes; any other JSON is ignored without an error.
         "json" => {

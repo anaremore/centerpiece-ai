@@ -122,7 +122,7 @@ impl DeclaredType {
             "text/markdown" | "text/x-markdown" => Self::Text(TextFormat::Markdown),
             "text/csv" | "text/tab-separated-values" => Self::Text(TextFormat::Csv),
             "application/json" | "application/ld+json" => Self::Text(TextFormat::Json),
-            "application/pdf" => Self::Pdf,
+            "application/pdf" | "application/x-pdf" => Self::Pdf,
             _ => Self::Other,
         }
     }
@@ -412,6 +412,8 @@ mod tests {
             DeclaredType::Text(TextFormat::Csv)
         );
         assert_eq!(DeclaredType::from_mime("application/pdf"), DeclaredType::Pdf);
+        // Older browsers and some mail clients label PDFs this way (#77 review).
+        assert_eq!(DeclaredType::from_mime("application/x-pdf"), DeclaredType::Pdf);
         assert_eq!(DeclaredType::from_mime("image/svg+xml"), DeclaredType::Other);
         assert_eq!(DeclaredType::from_mime("image/gif"), DeclaredType::Other);
         assert_eq!(DeclaredType::from_mime(""), DeclaredType::Other);

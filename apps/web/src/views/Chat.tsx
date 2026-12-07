@@ -3882,7 +3882,7 @@ export function AttachButton({ onFiles }: { onFiles: (files: File[]) => void }) 
       <button
         type="button"
         aria-label="Attach files"
-        title="Attach images or text files. They stay on this machine."
+        title="Attach images, PDFs or text files. They stay on this machine."
         onClick={() => input.current?.click()}
         className="inline-flex size-8 items-center justify-center rounded-full text-muted transition-colors hover:bg-raised hover:text-text"
       >

@@ -986,8 +986,8 @@ mod tests {
     impl OpusPacketDecoder for PcmAsOpusDecoder {
         fn decode_packet(&mut self, packet: &[u8], out: &mut Vec<f32>) -> AudioResult<usize> {
             out.clear();
-            for pair in packet.chunks_exact(2) {
-                out.push(f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32_768.0);
+            for pair in packet.as_chunks::<2>().0 {
+                out.push(f32::from(i16::from_le_bytes(*pair)) / 32_768.0);
             }
             Ok(out.len() / self.channels)
         }

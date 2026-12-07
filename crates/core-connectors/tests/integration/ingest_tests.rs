@@ -1258,8 +1258,25 @@ async fn dropped_pdfs_become_untrusted_chunked_memories() {
     assert!(pending.iter().all(|p| p.id != first.id), "embedded once, not listed again");
     assert_eq!(pending.iter().filter(|p| chunks.iter().any(|c| c.id == p.id)).count(), chunks.len() - 1);
 
-    // Deterministic: a rescan adds nothing.
+    // Deterministic: a rescan adds nothing. Unchanged PDFs are not even parsed again (#77
+    // review SF-2): only the note is offered to the store, and the refusals are reported as
+    // before without another parse.
     let again = watcher.scan_once().await.expect("rescan");
     assert_eq!(again.items_ingested, 0);
-    assert_eq!(again.items_skipped_duplicate, stats.items_ingested);
+    assert_eq!(again.pdfs_unchanged, 3, "lease, scan and fake");
+    assert_eq!(again.items_skipped_duplicate, 1, "only the note was offered again");
+    assert_eq!(again.errors, stats.errors);
+
+    // An edited PDF is read again, and only its new text is stored.
+    let mut longer = pages.clone();
+    longer.push("Addendum: the tenant may keep one cat named Biscuit.".to_owned());
+    fs::write(root.join("Trusted").join("lease.pdf"), sample_pdf(&longer)).unwrap();
+    let edited = watcher.scan_once().await.expect("rescan after edit");
+    assert_eq!(edited.pdfs_unchanged, 2, "scan and fake");
+    assert!(edited.items_ingested >= 1, "{edited:?}");
+    let memories = store
+        .list_memories(&MemoryFilter::default())
+        .await
+        .expect("memories");
+    assert!(memories.iter().any(|m| m.content.contains("named Biscuit")));
 }

@@ -9,14 +9,19 @@
 //!   [`MAX_PDF_XREF_SECTIONS`] cross-reference sections (a lexical count of `/Prev` and `/XRefStm`
 //!   names, `#xx` escapes decoded), because cross-reference streams are decoded by `lopdf` before
 //!   any object reaches the load filter below.
-//! - **While loading:** every stream passes [`budget_filter`] *before* `lopdf` can decode it. The
-//!   filter decodes it in place against one cumulative budget per document
-//!   ([`MAX_PDF_DECODED_BYTES`]), so `n` small bombs cannot add up to `n` times a per-stream limit;
-//!   streams text extraction never reads (images, font programs, form XObjects, metadata) are
-//!   emptied without being decoded; a stream whose filters this crate cannot decode is emptied; after
+//! - **While loading:** every object passes [`budget_filter`] *before* `lopdf` can decode it. The
+//!   filter charges what each object keeps in memory against one cumulative budget per document
+//!   ([`MAX_PDF_DECODED_BYTES`]): a filtered stream is decoded in place against it, so `n` small
+//!   bombs cannot add up to `n` times a per-stream limit; an unfiltered stream, a string and a name
+//!   are charged their length, because cross-reference entries may point into the middle of one
+//!   another's data and so turn one stretch of the file into `n` copies of it. Streams text
+//!   extraction never reads (images, font programs, form XObjects, metadata) are emptied without
+//!   being decoded; a stream whose filters this crate cannot decode is emptied; after
 //!   [`MAX_PDF_STREAM_DECODE_FAILURES`] streams that fail to decode, no further stream is decoded.
-//!   `lopdf`'s own per-stream bound ([`MAX_PDF_LOAD_STREAM_BYTES`]) caps object and
-//!   cross-reference streams on top.
+//!   Once the budget is spent or the deadline has passed, the filter aborts the load on the spot
+//!   (a silent unwind caught in [`load`]), so `lopdf` parses no further object. `lopdf`'s own
+//!   per-stream bound ([`MAX_PDF_LOAD_STREAM_BYTES`]) caps object and cross-reference streams on
+//!   top.
 //! - **While reading pages:** at most `max_pages` pages and [`MAX_PDF_FONTS_PER_PAGE`] fonts per
 //!   page; page content and each font's `ToUnicode` map are bounded by
 //!   [`MAX_PDF_PAGE_CONTENT_BYTES`]; content operators are decoded one at a time; a string operand
@@ -261,11 +266,16 @@ fn extract_until(
     if count_xref_section_names(bytes) > MAX_PDF_XREF_SECTIONS {
         return Err(PdfRejection::TooComplex);
     }
-    let mut doc = load(bytes, false)?;
+    let mut doc = load(bytes, false, deadline)?;
     if doc.get_pages().is_empty() {
         // A damaged cross-reference table: rebuild it by scanning for objects, once (a filtered
-        // load does not do this by itself). Each load has its own decode budget.
-        doc = load(bytes, true)?;
+        // load does not do this by itself). Each load has its own decode budget, so the first
+        // document goes before the second is loaded: never two budgets' worth at once.
+        drop(doc);
+        if Instant::now() >= deadline {
+            return Err(PdfRejection::Timeout);
+        }
+        doc = load(bytes, true, deadline)?;
     }
     if Instant::now() >= deadline {
         return Err(PdfRejection::Timeout);
@@ -311,9 +321,9 @@ fn extract_until(
     Ok(out)
 }
 
-/// One `lopdf` load with the decode budget in force on this thread.
-fn load(bytes: &[u8], reconstruct: bool) -> Result<Document, PdfRejection> {
-    let session = BudgetSession::start(MAX_PDF_DECODED_BYTES);
+/// One `lopdf` load with the decode budget and `deadline` in force on this thread.
+fn load(bytes: &[u8], reconstruct: bool, deadline: Instant) -> Result<Document, PdfRejection> {
+    let session = BudgetSession::start(MAX_PDF_DECODED_BYTES, deadline, bytes.len());
     let options = LoadOptions {
         password: None,
         filter: Some(budget_filter),
@@ -321,11 +331,24 @@ fn load(bytes: &[u8], reconstruct: bool) -> Result<Document, PdfRejection> {
         max_decompressed_size: Some(MAX_PDF_LOAD_STREAM_BYTES),
         force_reconstruct: reconstruct,
     };
-    let loaded = Document::load_mem_with_options(bytes, options);
+    // The filter stops a load by unwinding with `LoadAborted`; everything `lopdf` built so far
+    // is dropped on the way out.
+    let loaded = catch_unwind(AssertUnwindSafe(|| {
+        Document::load_mem_with_options(bytes, options)
+    }));
     let budget = session.finish();
+    if budget.timed_out {
+        return Err(PdfRejection::Timeout);
+    }
     if budget.exceeded {
         return Err(PdfRejection::DecompressionBomb);
     }
+    let loaded = match loaded {
+        Ok(loaded) => loaded,
+        Err(payload) if payload.is::<LoadAborted>() => return Err(PdfRejection::DecompressionBomb),
+        // A real panic in `lopdf`: [`run_guarded`] reports it.
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
     let doc = loaded.map_err(|err| match err {
         lopdf::Error::Decompress(DecompressError::MemoryLimitExceeded { .. }) => {
             PdfRejection::DecompressionBomb
@@ -344,12 +367,45 @@ fn load(bytes: &[u8], reconstruct: bool) -> Result<Document, PdfRejection> {
 // Cumulative decode budget (the load filter)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Budget {
     remaining: usize,
     exceeded: bool,
     failures: usize,
+    /// The extraction's deadline, checked before every object.
+    deadline: Instant,
+    timed_out: bool,
+    /// Size of the file being loaded: the most `lopdf` can copy out of it for one stream.
+    file_len: usize,
 }
+
+impl Budget {
+    fn new(bytes: usize, deadline: Instant, file_len: usize) -> Self {
+        Self {
+            remaining: bytes,
+            exceeded: false,
+            failures: 0,
+            deadline,
+            timed_out: false,
+            file_len,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) {
+        match self.remaining.checked_sub(bytes) {
+            Some(left) => self.remaining = left,
+            None => self.exceeded = true,
+        }
+    }
+
+    const fn stopped(&self) -> bool {
+        self.exceeded || self.timed_out
+    }
+}
+
+/// The unwind payload with which [`budget_filter`] stops a load. Raised with
+/// [`std::panic::resume_unwind`], which does not run the panic hook: nothing is printed.
+struct LoadAborted;
 
 thread_local! {
     /// The budget of the load running on this thread. `lopdf` is built without `rayon`, so its
@@ -362,20 +418,16 @@ thread_local! {
 struct BudgetSession;
 
 impl BudgetSession {
-    fn start(bytes: usize) -> Self {
-        BUDGET.with_borrow_mut(|slot| {
-            *slot = Some(Budget {
-                remaining: bytes,
-                ..Budget::default()
-            });
-        });
+    fn start(bytes: usize, deadline: Instant, file_len: usize) -> Self {
+        BUDGET.with_borrow_mut(|slot| *slot = Some(Budget::new(bytes, deadline, file_len)));
         Self
     }
 
     fn finish(self) -> Budget {
-        BUDGET.with_borrow_mut(Option::take).unwrap_or(Budget {
-            exceeded: true,
-            ..Budget::default()
+        BUDGET.with_borrow_mut(Option::take).unwrap_or_else(|| {
+            let mut budget = Budget::new(0, Instant::now(), 0);
+            budget.exceeded = true;
+            budget
         })
     }
 }
@@ -401,40 +453,92 @@ const DECODABLE_FILTERS: &[&[u8]] = &[
     b"BrotliDecode",
 ];
 
+/// What [`budget_filter`] does with one object.
+enum Verdict {
+    Keep,
+    Drop,
+    Abort,
+}
+
 /// `lopdf`'s load filter. Every object passes here before `lopdf` decodes any stream (object
-/// streams included): streams are decoded in place against the thread's budget. On a thread
-/// without a budget (never the case without `rayon`) nothing is kept: fail closed.
+/// streams included): what it keeps is charged to the thread's budget, streams decoded in place.
+/// On a thread without a budget (never the case without `rayon`) nothing is kept: fail closed.
+/// Once the budget is spent or the deadline has passed, the load is aborted ([`LoadAborted`]):
+/// `lopdf` would otherwise go on parsing every remaining object only to have it dropped here.
 ///
 /// `lopdf` keeps the object it passed in (as changed here) for a top-level object, and the
 /// returned one for a member of an object stream. Members are never streams, so a member is
 /// returned as a copy, and a stream (always top-level) as a placeholder rather than a second
 /// copy of its decoded content.
 fn budget_filter(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)> {
-    let keep = BUDGET.with_borrow_mut(|slot| {
+    let verdict = BUDGET.with_borrow_mut(|slot| {
         let Some(budget) = slot.as_mut() else {
-            return false;
+            return Verdict::Drop;
         };
-        if budget.exceeded {
-            return false;
+        if budget.stopped() {
+            return Verdict::Abort;
         }
-        if let Object::Stream(stream) = object {
-            charge_stream(budget, stream);
+        if Instant::now() >= budget.deadline {
+            budget.timed_out = true;
+            return Verdict::Abort;
         }
-        !budget.exceeded
+        match &mut *object {
+            Object::Stream(stream) => charge_stream(budget, stream),
+            other => budget.charge(object_bytes(other)),
+        }
+        if budget.stopped() {
+            Verdict::Abort
+        } else {
+            Verdict::Keep
+        }
     });
-    keep.then(|| match object {
-        Object::Stream(_) => (id, Object::Null),
-        other => (id, other.clone()),
-    })
+    match verdict {
+        Verdict::Keep => Some(match object {
+            Object::Stream(_) => (id, Object::Null),
+            other => (id, other.clone()),
+        }),
+        Verdict::Drop => None,
+        // Outside the `RefCell` borrow above.
+        Verdict::Abort => std::panic::resume_unwind(Box::new(LoadAborted)),
+    }
+}
+
+/// The bytes an object holds beyond its fixed size: strings, names and stream content, nested
+/// ones included (`lopdf` bounds the nesting depth).
+fn object_bytes(object: &Object) -> usize {
+    match object {
+        Object::String(bytes, _) | Object::Name(bytes) => bytes.len(),
+        Object::Array(items) => items.iter().map(object_bytes).sum(),
+        Object::Dictionary(dict) => dict_bytes(dict),
+        Object::Stream(stream) => dict_bytes(&stream.dict) + stream.content.len(),
+        _ => 0,
+    }
+}
+
+fn dict_bytes(dict: &Dictionary) -> usize {
+    dict.iter()
+        .map(|(key, value)| key.len() + object_bytes(value))
+        .sum()
 }
 
 fn charge_stream(budget: &mut Budget, stream: &mut Stream) {
+    budget.charge(dict_bytes(&stream.dict));
     if is_never_read(&stream.dict) {
+        // `/Length 0`: nothing for `lopdf` to read back later either.
         stream.set_plain_content(Vec::new());
         return;
     }
+    if stream.content.is_empty() && stream.start_position.is_some() {
+        // `lopdf` could not resolve `/Length` while parsing and copies the content out of the
+        // file after this filter ran: charge the most it can copy.
+        let start = stream.start_position.unwrap_or_default();
+        budget.charge(budget.file_len.saturating_sub(start));
+        return;
+    }
     let Some(filters) = stream_filters(&stream.dict) else {
-        // No `/Filter`: the bytes are the file's own, already counted by its size.
+        // No `/Filter`: the bytes are a copy of the file's own, but streams may overlap, so
+        // `n` of them can copy the same stretch `n` times.
+        budget.charge(stream.content.len());
         return;
     };
     if budget.failures >= MAX_PDF_STREAM_DECODE_FAILURES
@@ -446,7 +550,7 @@ fn charge_stream(budget: &mut Budget, stream: &mut Stream) {
         return;
     }
     match stream.decompress_with_limit(budget.remaining) {
-        Ok(()) => budget.remaining = budget.remaining.saturating_sub(stream.content.len()),
+        Ok(()) => budget.charge(stream.content.len()),
         Err(lopdf::Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
             budget.exceeded = true;
         }
