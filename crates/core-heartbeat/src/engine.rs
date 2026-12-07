@@ -117,6 +117,12 @@ impl HeartbeatEngine {
         )
     }
 
+    /// The registered rules (Issue #72: the ids `PUT /notifications/prefs` accepts).
+    #[must_use]
+    pub fn registry(&self) -> &RuleRegistry {
+        &self.registry
+    }
+
     /// Executes one heartbeat tick across all enabled, trigger-eligible rules.
     ///
     /// Per-rule evaluation or persistence errors are isolated in `rule_errors`

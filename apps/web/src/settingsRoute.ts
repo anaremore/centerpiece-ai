@@ -16,13 +16,15 @@ export const SETTINGS_TABS: readonly SettingsTabInfo[] = [
   { id: "models", label: "Models & Voice", loopbackOnly: true },
   // Issue #63b: usage, limits and savings, on this machine and on paired phones alike.
   { id: "usage", label: "Usage", loopbackOnly: false },
+  // Issue #72: quiet hours, the daily cap and per-rule choices, here and on paired phones.
+  { id: "notifications", label: "Notifications", loopbackOnly: false },
   { id: "privacy", label: "Privacy", loopbackOnly: false },
   { id: "devices", label: "Devices", loopbackOnly: false },
 ];
 
 /**
- * The tabs this device can use: all five on loopback; Privacy (first), Usage and Devices on a
- * paired device.
+ * The tabs this device can use: all six on loopback; Privacy (first), Usage, Notifications and
+ * Devices on a paired device.
  */
 export function settingsTabs(isRemote: boolean): SettingsTabInfo[] {
   const tabs = SETTINGS_TABS.filter((tab) => !isRemote || !tab.loopbackOnly);

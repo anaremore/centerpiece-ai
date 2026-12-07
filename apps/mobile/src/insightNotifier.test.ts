@@ -340,3 +340,53 @@ describe("wireInsightNotifications (Issue #69)", () => {
     stop();
   });
 });
+
+describe("InsightNotifier (Issue #72): notify_at and the device mute", () => {
+  const NOW = Date.parse("2026-12-07T12:00:00Z");
+
+  it("notifies only once notify_at has passed, and never for null or garbled times", async () => {
+    const { shown, sink } = recordingSink();
+    let now = NOW;
+    const notifier = new InsightNotifier({ sink, appName: "Brand", now: () => now });
+    const list = [
+      insight("due", { notify_at: "2026-12-07T11:59:00Z" }),
+      insight("later", { notify_at: "2026-12-08T07:00:00Z" }),
+      insight("never", { notify_at: null }),
+      insight("garbled", { notify_at: "tomorrow-ish" }),
+      insight("older-daemon"),
+    ];
+    assert.equal((await notifier.update(list))?.body, "2 items in Pulse need your attention");
+    assert.equal(await notifier.update(list), null);
+    // The next morning, after quiet hours, the held one notifies alone.
+    now = Date.parse("2026-12-08T07:00:00Z");
+    assert.equal((await notifier.update(list))?.body, "1 item in Pulse needs your attention");
+    now += 86_400_000;
+    assert.equal(await notifier.update(list), null);
+    assert.equal(shown.length, 2);
+  });
+
+  it("stays silent while muted and does not notify the backlog after unmuting", async () => {
+    const { shown, sink } = recordingSink();
+    let muted = true;
+    let now = NOW;
+    const notifier = new InsightNotifier({ sink, appName: "Brand", isMuted: () => muted, now: () => now });
+    const backlog = [
+      insight("a", { notify_at: "2026-12-07T11:00:00Z" }),
+      insight("b", { notify_at: "2026-12-07T13:00:00Z" }),
+    ];
+    assert.equal(await notifier.update(backlog), null);
+    muted = false;
+    now = Date.parse("2026-12-07T14:00:00Z");
+    assert.equal(await notifier.update(backlog), null);
+    assert.equal(shown.length, 0);
+    const notice = await notifier.update([...backlog, insight("c", { notify_at: "2026-12-07T13:30:00Z" })]);
+    assert.equal(notice?.body, "1 item in Pulse needs your attention");
+  });
+
+  it("keeps the fixed metadata-only copy whatever notify_at says", async () => {
+    const { shown, sink } = recordingSink();
+    const notifier = new InsightNotifier({ sink, appName: "Brand", now: () => NOW });
+    await notifier.update([insight("a", { notify_at: "2026-12-07T11:00:00Z", severity: "urgent" })]);
+    assert.deepEqual(shown, [{ title: "Brand", body: "1 urgent item in Pulse needs your attention", route: PULSE_ROUTE }]);
+  });
+});

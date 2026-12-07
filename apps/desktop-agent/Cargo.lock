@@ -861,6 +861,7 @@ name = "desktop-agent"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "chrono",
  "core-types",
  "cpal",
  "futures-util",

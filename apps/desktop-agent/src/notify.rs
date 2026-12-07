@@ -10,11 +10,21 @@
 //! redacted summary or domain, which may come from a `LocalOnly` domain (health, finance,
 //! personal). [`PulseInsight`] does not even read those fields. The phone uses the same copy
 //! (`apps/mobile/src/insightNotifier.ts`).
+//!
+//! Issue #72: the daemon decides *when* each insight may notify (`notify_at`: quiet hours, the
+//! daily cap, digests, per-rule choices and the fatigue guard). The tray toasts an insight only
+//! once its `notify_at` has passed, never when it is `null`, and not at all while this computer
+//! is muted from the tray menu ([`load_muted`], [`save_muted`]). The copy above stays fixed.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
-use serde::Deserialize;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer};
+
+/// Key of the per-computer mute inside `desktop-agent.json` (next to the shortcut).
+pub const MUTED_KEY: &str = "notifications_muted";
 
 /// How often the tray checks Pulse while the daemon answers.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -29,6 +39,38 @@ pub struct PulseInsight {
     pub acknowledged: bool,
     #[serde(default)]
     pub snoozed_until: Option<String>,
+    /// Issue #72: `Some(Some(t))` notify from `t`; `Some(None)` (`null`) never; `None` (absent, an
+    /// older daemon) right away.
+    #[serde(default, deserialize_with = "present")]
+    pub notify_at: Option<Option<String>>,
+}
+
+/// Tells an absent `notify_at` (`None`) from a `null` one (`Some(None)`).
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// When an insight may toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Due {
+    Now,
+    Later,
+    Never,
+}
+
+impl PulseInsight {
+    fn due(&self, now: DateTime<Utc>) -> Due {
+        match &self.notify_at {
+            None => Due::Now,
+            Some(None) => Due::Never,
+            // An unreadable time is never toasted: when in doubt, stay quiet.
+            Some(Some(at)) => match DateTime::parse_from_rfc3339(at) {
+                Ok(at) if at.with_timezone(&Utc) <= now => Due::Now,
+                Ok(_) => Due::Later,
+                Err(_) => Due::Never,
+            },
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -87,18 +129,51 @@ impl InsightTracker {
         )
     }
 
-    /// Takes the current Pulse list and returns the insights not shown before.
-    pub fn fresh(&mut self, insights: &[PulseInsight]) -> Vec<PulseInsight> {
+    /// Takes the current Pulse list and returns the insights to toast now: not shown before and
+    /// due at `now` (Issue #72). One whose `notify_at` is still ahead is left for a later poll; one
+    /// that never notifies (`null`), and every insight while `muted`, is only remembered, so
+    /// unmuting does not toast a backlog.
+    pub fn fresh(&mut self, insights: &[PulseInsight], now: DateTime<Utc>, muted: bool) -> Vec<PulseInsight> {
         let current: Vec<&PulseInsight> = insights.iter().filter(|i| !i.acknowledged).collect();
         let keys: HashSet<String> = current.iter().map(|i| Self::key(i)).collect();
         self.seen.retain(|key| keys.contains(key));
-        current
-            .into_iter()
-            .filter(|i| self.seen.insert(Self::key(i)))
-            .cloned()
-            .collect()
+        let mut toast = Vec::new();
+        for insight in current {
+            let key = Self::key(insight);
+            if self.seen.contains(&key) {
+                continue;
+            }
+            match insight.due(now) {
+                Due::Later if !muted => {}
+                Due::Now if !muted => {
+                    self.seen.insert(key);
+                    toast.push(insight.clone());
+                }
+                _ => {
+                    self.seen.insert(key);
+                }
+            }
+        }
+        toast
     }
 }
+
+/// Whether this computer's toasts are muted (`desktop-agent.json`). Missing or unreadable: not.
+pub fn load_muted(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get(MUTED_KEY)?.as_bool())
+        .unwrap_or(false)
+}
+
+/// Saves the mute, keeping the file's other keys (the Quick Chat shortcut).
+pub fn save_muted(path: &Path, muted: bool) -> std::io::Result<()> {
+    crate::shortcut::save_setting(path, MUTED_KEY, serde_json::Value::Bool(muted))
+}
+
+/// The tray's mute item.
+pub const MUTE_LABEL: &str = "Mute Notifications on This Computer";
 
 /// The tray's "Open Pulse" label: with the number of insights waiting, if any.
 pub fn open_pulse_label(waiting: usize) -> String {
@@ -112,6 +187,10 @@ pub fn open_pulse_label(waiting: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn now() -> DateTime<Utc> {
+        "2026-12-07T12:00:00Z".parse().expect("now")
+    }
 
     const SECRETS: [&str; 6] = [
         "Resting heart rate 112",
@@ -200,19 +279,19 @@ mod tests {
     fn tracker_shows_each_insight_once() {
         let mut tracker = InsightTracker::default();
         let one = pulse(serde_json::json!([sensitive("a", "info", None)]));
-        assert_eq!(tracker.fresh(&one).len(), 1);
-        assert!(tracker.fresh(&one).is_empty(), "the same insight toasted twice");
+        assert_eq!(tracker.fresh(&one, now(), false).len(), 1);
+        assert!(tracker.fresh(&one, now(), false).is_empty(), "the same insight toasted twice");
         let two = pulse(serde_json::json!([
             sensitive("a", "info", None),
             sensitive("b", "info", None)
         ]));
-        let fresh = tracker.fresh(&two);
+        let fresh = tracker.fresh(&two, now(), false);
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].id, "b");
 
         let mut acknowledged = sensitive("c", "info", None);
         acknowledged["acknowledged"] = serde_json::Value::Bool(true);
-        assert!(tracker.fresh(&pulse(serde_json::json!([acknowledged]))).is_empty());
+        assert!(tracker.fresh(&pulse(serde_json::json!([acknowledged])), now(), false).is_empty());
     }
 
     /// A snoozed insight leaves Pulse and comes back once its snooze ends: it toasts again.
@@ -220,15 +299,15 @@ mod tests {
     fn tracker_toasts_again_after_a_snooze_ends() {
         let mut tracker = InsightTracker::default();
         let before = pulse(serde_json::json!([sensitive("a", "info", None)]));
-        assert_eq!(tracker.fresh(&before).len(), 1);
-        assert!(tracker.fresh(&[]).is_empty(), "snoozed: hidden from Pulse");
+        assert_eq!(tracker.fresh(&before, now(), false).len(), 1);
+        assert!(tracker.fresh(&[], now(), false).is_empty(), "snoozed: hidden from Pulse");
         let back = pulse(serde_json::json!([sensitive(
             "a",
             "info",
             Some("2026-12-07T10:00:00Z")
         )]));
-        assert_eq!(tracker.fresh(&back).len(), 1);
-        assert!(tracker.fresh(&back).is_empty());
+        assert_eq!(tracker.fresh(&back, now(), false).len(), 1);
+        assert!(tracker.fresh(&back, now(), false).is_empty());
     }
 
     #[test]
@@ -242,5 +321,69 @@ mod tests {
     fn open_pulse_label_counts_waiting_insights() {
         assert_eq!(open_pulse_label(0), "Open Pulse");
         assert_eq!(open_pulse_label(3), "Open Pulse (3)");
+    }
+
+    fn with_notify_at(id: &str, notify_at: serde_json::Value) -> serde_json::Value {
+        let mut insight = sensitive(id, "info", None);
+        insight["notify_at"] = notify_at;
+        insight
+    }
+
+    /// Issue #72: an insight toasts once its `notify_at` has passed, waits while it is ahead
+    /// (quiet hours, a digest, the minimum gap), and never toasts when it is `null` or unreadable.
+    #[test]
+    fn tracker_follows_notify_at() {
+        let mut tracker = InsightTracker::default();
+        let insights = pulse(serde_json::json!([
+            with_notify_at("due", serde_json::json!("2026-12-07T11:59:00Z")),
+            with_notify_at("later", serde_json::json!("2026-12-08T07:00:00+00:00")),
+            with_notify_at("never", serde_json::Value::Null),
+            with_notify_at("garbled", serde_json::json!("tomorrow-ish")),
+            sensitive("older-daemon", "info", None),
+        ]));
+        let ids = |fresh: Vec<PulseInsight>| fresh.into_iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(ids(tracker.fresh(&insights, now(), false)), ["due", "older-daemon"]);
+        assert!(tracker.fresh(&insights, now(), false).is_empty());
+        // The next morning the held one is due, and only it.
+        let morning: DateTime<Utc> = "2026-12-08T07:00:00Z".parse().unwrap();
+        assert_eq!(ids(tracker.fresh(&insights, morning, false)), ["later"]);
+        assert!(tracker.fresh(&insights, morning + chrono::Duration::days(1), false).is_empty());
+    }
+
+    /// Issue #72: muted, nothing toasts and everything current is remembered, so unmuting does
+    /// not toast the backlog; a new insight after unmuting toasts as usual.
+    #[test]
+    fn muted_computer_toasts_nothing_and_unmuting_skips_the_backlog() {
+        let mut tracker = InsightTracker::default();
+        let backlog = pulse(serde_json::json!([
+            with_notify_at("a", serde_json::json!("2026-12-07T11:00:00Z")),
+            with_notify_at("b", serde_json::json!("2026-12-07T13:00:00Z")),
+        ]));
+        assert!(tracker.fresh(&backlog, now(), true).is_empty());
+        let later: DateTime<Utc> = "2026-12-07T14:00:00Z".parse().unwrap();
+        assert!(tracker.fresh(&backlog, later, false).is_empty(), "the muted backlog toasted");
+        let mut next = backlog.clone();
+        next.extend(pulse(serde_json::json!([with_notify_at("c", serde_json::json!("2026-12-07T13:30:00Z"))])));
+        let fresh = tracker.fresh(&next, later, false);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].id, "c");
+    }
+
+    /// Issue #72: the mute is saved next to the shortcut without touching it, and reads back.
+    #[test]
+    fn mute_round_trips_and_keeps_other_settings() {
+        let dir = std::env::temp_dir().join(format!("cp-mute-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop-agent.json");
+        std::fs::write(&path, r#"{"quick_chat_shortcut":"Alt+Space"}"#).unwrap();
+        assert!(!load_muted(&path));
+        save_muted(&path, true).unwrap();
+        assert!(load_muted(&path));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Alt+Space"), "{text}");
+        save_muted(&path, false).unwrap();
+        assert!(!load_muted(&path));
+        assert!(!load_muted(&dir.join("missing.json")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

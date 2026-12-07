@@ -11,7 +11,10 @@ pub mod ptt;
 pub mod shortcut;
 pub mod speech;
 
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use core_types::APP_NAME;
 use tauri::{
@@ -33,6 +36,7 @@ use crate::{
 const MENU_QUICK_CHAT: &str = "quick_chat";
 const MENU_OPEN_CONTROL_PLANE: &str = "open_control_plane";
 const MENU_OPEN_PULSE: &str = "open_pulse";
+const MENU_MUTE: &str = "mute_notifications";
 const MENU_STRICT_LOCAL: &str = "strict_local";
 const MENU_AUTOSTART: &str = "start_at_login";
 const MENU_OPEN_LOGS: &str = "open_logs";
@@ -67,8 +71,14 @@ fn open_pulse(daemon: &Arc<DaemonHandle>) {
 
 /// Issue #69: checks Pulse every [`notify::POLL_INTERVAL`] and shows one metadata-only toast for
 /// the insights not shown yet (see [`notify`]); keeps the tray's "Open Pulse (N)" count current.
-/// Skips a tick while the daemon does not answer.
-async fn watch_pulse<R: Runtime>(app: AppHandle<R>, daemon: Arc<DaemonHandle>, open_pulse_item: MenuItem<R>) {
+/// Skips a tick while the daemon does not answer. Issue #72: toasts only insights whose `notify_at`
+/// has passed, and none while this computer is `muted`.
+async fn watch_pulse<R: Runtime>(
+    app: AppHandle<R>,
+    daemon: Arc<DaemonHandle>,
+    open_pulse_item: MenuItem<R>,
+    muted: Arc<AtomicBool>,
+) {
     let mut tracker = notify::InsightTracker::default();
     let mut ticker = tokio::time::interval(notify::POLL_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -87,7 +97,7 @@ async fn watch_pulse<R: Runtime>(app: AppHandle<R>, daemon: Arc<DaemonHandle>, o
         };
         let waiting = insights.iter().filter(|i| !i.acknowledged).count();
         let _ = open_pulse_item.set_text(notify::open_pulse_label(waiting));
-        let fresh = tracker.fresh(&insights);
+        let fresh = tracker.fresh(&insights, chrono::Utc::now(), muted.load(Ordering::Relaxed));
         if let Some(notice) = notify::notice_for(&fresh, APP_NAME) {
             if let Err(err) = app
                 .notification()
@@ -217,6 +227,16 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            // Issue #72: this computer's own mute, saved next to the shortcut.
+            let muted = Arc::new(AtomicBool::new(notify::load_muted(&settings_path())));
+            let mute_item = CheckMenuItem::with_id(
+                app,
+                MENU_MUTE,
+                notify::MUTE_LABEL,
+                true,
+                muted.load(Ordering::Relaxed),
+                None::<&str>,
+            )?;
             let strict_local_item =
                 MenuItem::with_id(app, MENU_STRICT_LOCAL, "Strict Local", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
@@ -239,6 +259,7 @@ pub fn run() {
                     &quick_chat_item,
                     &open_cp_item,
                     &open_pulse_item,
+                    &mute_item,
                     &strict_local_item,
                     &sep1,
                     &autostart_item,
@@ -249,6 +270,8 @@ pub fn run() {
             )?;
 
             let autostart_toggle = autostart_item.clone();
+            let mute_toggle = mute_item.clone();
+            let mute_state = Arc::clone(&muted);
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip(APP_NAME)
@@ -274,6 +297,14 @@ pub fn run() {
                         });
                     }
                     MENU_OPEN_PULSE => open_pulse(&app.state::<AgentState>().daemon),
+                    MENU_MUTE => {
+                        let next = !mute_state.load(Ordering::Relaxed);
+                        mute_state.store(next, Ordering::Relaxed);
+                        let _ = mute_toggle.set_checked(next);
+                        if let Err(err) = notify::save_muted(&settings_path(), next) {
+                            tracing::warn!(error = %err, "could not save the notification mute");
+                        }
+                    }
                     MENU_STRICT_LOCAL => {
                         let daemon = Arc::clone(&app.state::<AgentState>().daemon);
                         tauri::async_runtime::spawn(async move {
@@ -328,6 +359,7 @@ pub fn run() {
                 app.handle().clone(),
                 Arc::clone(&app.state::<AgentState>().daemon),
                 open_pulse_item,
+                muted,
             ));
 
             Ok(())

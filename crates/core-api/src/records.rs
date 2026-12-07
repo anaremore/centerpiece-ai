@@ -79,18 +79,23 @@ pub async fn brand() -> impl IntoResponse {
 }
 
 pub async fn pulse(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let now = Utc::now();
     let insights = state
         .store
         .list_insights(&InsightFilter {
             unacknowledged_only: true,
             limit: Some(DEFAULT_LIMIT),
             // Issue #69: a snoozed insight is hidden until its snooze ends, then back by itself.
-            active_at: Some(Utc::now()),
+            active_at: Some(now),
             ..InsightFilter::default()
         })
         .await?;
+    // Issue #72: each insight's `notify_at` (when the tray and phones may notify, `null`: never),
+    // without the insights of rules turned off, and the rules the fatigue guard demoted.
+    let (insights, demoted_rules) = crate::notifications::pulse_view(&state, insights, now).await?;
     Ok(Json(json!({
         "insights": insights,
+        "demoted_rules": demoted_rules,
         "active_devices": state.devices.active_devices(),
         "cloud_model": state.cloud_model(),
         "cloud_models": state.cloud_models(),
@@ -739,6 +744,14 @@ pub async fn acknowledge_insight(
                 json!({ "insight_id": id }),
             );
             state.store.append_audit_event(&event).await?;
+            // Issue #72: a dismissal counts toward the rule's fatigue guard.
+            crate::notifications::record_outcome(
+                &state,
+                actor,
+                id,
+                crate::notifications::InsightOutcome::Dismissed,
+            )
+            .await;
         }
         Ok(Json(json!({ "id": id, "acknowledged": true })))
     })
@@ -806,6 +819,14 @@ pub async fn complete_insight(
         let Some(done) = state.store.complete_insight(id, Utc::now()).await? else {
             return Err(ApiError::not_found("insight"));
         };
+        // Issue #72: acting on an insight ends its rule's dismissal streak.
+        crate::notifications::record_outcome(
+            &state,
+            actor,
+            id,
+            crate::notifications::InsightOutcome::Done,
+        )
+        .await;
         if done.newly_acknowledged || done.task_completed {
             let event = audit_event(
                 actor,

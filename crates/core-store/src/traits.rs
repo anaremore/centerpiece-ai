@@ -498,6 +498,9 @@ pub trait InsightStore: Send + Sync {
     /// Returns `Ok(None)` when no insight with `id` exists, `Ok(Some(true))` when it transitioned
     /// from unacknowledged to acknowledged, and `Ok(Some(false))` when it was already acknowledged.
     async fn acknowledge_insight_idempotent(&self, id: Uuid) -> StoreResult<Option<bool>>;
+    /// Issue #72: the fingerprint (`<rule id>:<…>`, plaintext metadata) of an insight, without
+    /// decrypting its text. `Ok(None)` when no insight with `id` exists.
+    async fn insight_fingerprint(&self, id: Uuid) -> StoreResult<Option<String>>;
     /// Issue #69: hides an insight from `InsightFilter::active_at` listings until `until`.
     /// Returns `false` when no insight with `id` exists.
     async fn snooze_insight(&self, id: Uuid, until: DateTime<Utc>) -> StoreResult<bool>;

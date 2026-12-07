@@ -3422,6 +3422,19 @@ impl InsightStore for SqliteStore {
         .await
     }
 
+    async fn insight_fingerprint(&self, id: Uuid) -> StoreResult<Option<String>> {
+        self.with_reader(move |conn, _| {
+            Ok(conn
+                .query_row(
+                    "SELECT fingerprint FROM proactive_insights WHERE id = ?1",
+                    params![id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+        .await
+    }
+
     async fn snooze_insight(&self, id: Uuid, until: DateTime<Utc>) -> StoreResult<bool> {
         self.with_writer(move |conn, _| {
             let changed = conn.execute(
