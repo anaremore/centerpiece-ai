@@ -75,17 +75,18 @@ pub(crate) async fn local_ambient(
     now: DateTime<Utc>,
     offers_tools: bool,
 ) -> Option<TaintedContext<LocalAmbient>> {
-    let mut parts: Vec<Tainted<String>> = Vec::new();
+    let mut status_parts: Vec<Tainted<String>> = Vec::new();
+    let mut task_parts: Vec<Tainted<String>> = Vec::new();
     match next_events_line(state, now).await {
-        Ok(line) => parts.extend(line),
+        Ok(line) => status_parts.extend(line),
         Err(_) => tracing::warn!("lifemap: calendar could not be read"),
     }
     match tasks_line(state, now, offers_tools).await {
-        Ok(line) => parts.extend(line),
+        Ok(line) => task_parts.extend(line),
         Err(_) => tracing::warn!("lifemap: tasks could not be read"),
     }
     let snapshots: Vec<HueSnapshot> = state.hue.bridges().into_iter().map(|b| b.snapshot).collect();
-    parts.extend(lights_line(&snapshots));
+    status_parts.extend(lights_line(&snapshots));
     let mut continuity = match recent_continuity(state, thread_id, now).await {
         Ok(items) => items,
         Err(_) => {
@@ -94,17 +95,50 @@ pub(crate) async fn local_ambient(
         }
     };
     if offers_tools {
-        parts.retain(|part| !part.trust.is_untrusted());
-        continuity.retain(|item| !item.trust.is_untrusted());
+        status_parts.retain(|part| !part.trust.is_untrusted());
+        task_parts.retain(|part| !part.trust.is_untrusted());
+        continuity.retain(|item| !item.tainted.trust.is_untrusted());
     }
-    if parts.is_empty() && continuity.is_empty() {
+    if status_parts.is_empty() && task_parts.is_empty() && continuity.is_empty() {
         return None;
     }
     let mut domains = BTreeSet::new();
+    let mut status_domains = BTreeSet::new();
+    let mut content_domains = BTreeSet::new();
     let mut trust = TrustTaint::TrustedUser;
-    for part in parts.iter().chain(&continuity) {
+    for part in &status_parts {
         domains.extend(part.domains.iter().copied());
+        status_domains.extend(part.domains.iter().copied());
         trust = trust.combine(part.trust);
+    }
+    for part in &task_parts {
+        domains.extend(part.domains.iter().copied());
+        content_domains.extend(part.domains.iter().copied());
+        trust = trust.combine(part.trust);
+    }
+    let mut has_pinned_continuity = false;
+    for item in &continuity {
+        domains.extend(item.tainted.domains.iter().copied());
+        content_domains.extend(item.tainted.domains.iter().copied());
+        trust = trust.combine(item.tainted.trust);
+        has_pinned_continuity |= item.from_pinned_or_locked;
+    }
+    let status_only_domains = status_domains.difference(&content_domains).copied().collect();
+    // Preserve the canonical LifeMap order: Calendar, Tasks, Lights.
+    let mut parts: Vec<Tainted<String>> = Vec::with_capacity(status_parts.len() + task_parts.len());
+    let mut status_iter = status_parts.into_iter();
+    if let Some(first) = status_iter.next() {
+        if first.domains.contains(&DomainTag::Calendar) {
+            parts.push(first);
+            parts.extend(task_parts);
+            parts.extend(status_iter);
+        } else {
+            parts.extend(task_parts);
+            parts.push(first);
+            parts.extend(status_iter);
+        }
+    } else {
+        parts.extend(task_parts);
     }
     // The wall-clock line is only worth its tokens next to something personal.
     let mut situational = Vec::new();
@@ -117,7 +151,9 @@ pub(crate) async fn local_ambient(
     situational.extend(parts.into_iter().map(|p| p.value));
     let ambient = LocalAmbient {
         situational,
-        continuity: continuity.into_iter().map(|c| c.value).collect(),
+        continuity: continuity.into_iter().map(|c| c.tainted.value).collect(),
+        status_only_domains,
+        has_pinned_continuity,
     };
     Some(
         TaintedContext::new_multi(ambient, domains, trust)
@@ -272,6 +308,11 @@ fn lights_line(snapshots: &[HueSnapshot]) -> Option<Tainted<String>> {
     })
 }
 
+struct ContinuityItem {
+    tainted: Tainted<String>,
+    from_pinned_or_locked: bool,
+}
+
 /// Up to [`MAX_CONTINUITY_DIGESTS`] digests of the user's other threads, newest first, distilled in
 /// the last [`CONTINUITY_WINDOW_HOURS`]: never the current thread's (its turns are in Zone 2), and
 /// never one whose thread is gone. Each keeps its own stored domain and trust.
@@ -279,7 +320,7 @@ async fn recent_continuity(
     state: &AppState,
     thread_id: Uuid,
     now: DateTime<Utc>,
-) -> Result<Vec<Tainted<String>>, ApiError> {
+) -> Result<Vec<ContinuityItem>, ApiError> {
     let filter = MemoryFilter {
         source_ref_prefix: Some(THREAD_DISTILL_REF_PREFIX.to_owned()),
         since: Some(now - chrono::Duration::hours(CONTINUITY_WINDOW_HOURS)),
@@ -292,9 +333,23 @@ async fn recent_continuity(
             break;
         }
         let Some(source) = thread_digest_thread(&digest) else { continue };
-        if source == thread_id || state.store.get_thread(source).await?.is_none() {
+        if source == thread_id {
             continue;
         }
+        let Some(source_thread) = state.store.get_thread(source).await? else {
+            continue;
+        };
+        let from_pinned_or_locked = source_thread.locked_local
+            || digest
+                .source_refs
+                .iter()
+                .any(|r| r == core_heartbeat::THREAD_DISTILL_PINNED_REF)
+            || state
+                .store
+                .list_messages(source, None)
+                .await?
+                .iter()
+                .any(|m| m.pinned_local);
         let title = digest
             .title
             .strip_prefix("Thread digest: ")
@@ -306,13 +361,16 @@ async fn recent_continuity(
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join("; ");
-        out.push(Tainted {
-            value: format!(
-                "[{title} · {}] {body}",
-                digest.updated_at.with_timezone(&Local).format("%a %H:%M")
-            ),
-            domains: BTreeSet::from([digest.domain]),
-            trust: digest.trust,
+        out.push(ContinuityItem {
+            tainted: Tainted {
+                value: format!(
+                    "[{title} · {}] {body}",
+                    digest.updated_at.with_timezone(&Local).format("%a %H:%M")
+                ),
+                domains: BTreeSet::from([digest.domain]),
+                trust: digest.trust,
+            },
+            from_pinned_or_locked,
         });
     }
     Ok(out)

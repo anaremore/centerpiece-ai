@@ -2068,14 +2068,20 @@ impl ModelRouter {
             && reason != "local_only_policy_or_thread_lock"
             && turn.domains.iter().all(|d| *d == DomainTag::Public);
         // Issue #62: what the turn owned before the ambient context, for personal-tool storage.
-        let locked_local_before_ambient = context.sees_local_only;
+        // Only domains that came solely from LifeMap status lines (not open tasks or continuity
+        // digests) are releasable, and a pinned/locked continuity digest keeps the storage lock.
+        let mut locked_local_before_ambient = context.sees_local_only;
         let mut ambient_only_domains = BTreeSet::new();
         if let Some(ambient) = ambient {
-            ambient_only_domains = ambient
-                .domains()
+            let payload = ambient.as_local_ref();
+            ambient_only_domains = payload
+                .status_only_domains
                 .difference(&context.domains)
                 .copied()
                 .collect();
+            if payload.has_pinned_continuity {
+                locked_local_before_ambient = true;
+            }
             context.pinned = true;
             context.sees_local_only = true;
             context.domains.extend(ambient.domains().iter().copied());

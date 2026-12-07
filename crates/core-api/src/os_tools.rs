@@ -558,12 +558,13 @@ impl<'a> CallOrigin<'a> {
 }
 
 /// Ambient-only domains a new or renamed row may leave out of its storage domain (Issue #62,
-/// `ADR-036`): the status lines of the LifeMap (`Lights on`, the next calendar events). Every other
-/// domain the ambient context alone brought in (`health` or `finance` of an open task or a digest)
-/// is still stored under, as the model may have copied its text into the row.
+/// `ADR-038`): the status lines of the LifeMap (`Lights on`, the next calendar events). Every other
+/// domain the ambient context alone brought in (`health` or `finance` of an open task or a digest,
+/// or `smart_home`/`calendar` from a task title or digest) stays, as the model may have copied its
+/// text into the row.
 const AMBIENT_RELEASABLE: [DomainTag; 2] = [DomainTag::SmartHome, DomainTag::Calendar];
 
-/// Issue #62 (`ADR-036`): what a chat turn's admitted local ambient context alone added to it
+/// Issue #62 (`ADR-038`): what a chat turn's admitted local ambient status lines alone added to it
 /// ([`core_router::RoutingDecision::ambient_only_domains`]), set by the chat host around one
 /// [`McpHost::invoke`] of the turn's model calls ([`with_ambient_scope`]).
 ///

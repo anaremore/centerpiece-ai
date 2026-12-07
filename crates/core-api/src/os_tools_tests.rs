@@ -900,7 +900,7 @@ async fn domain_of(rig: &Rig, title: &str) -> DomainTag {
     all_tasks(&rig.store).await.into_iter().find(|t| t.title == title).expect("stored").domain
 }
 
-/// Issue #62 (`ADR-036`): on a turn that only the LifeMap's `Lights on` and calendar lines made
+/// Issue #62 (`ADR-038`): on a turn that only the LifeMap's `Lights on` and calendar lines made
 /// `smart_home` and locked local, a reminder is stored under `tasks`. The call the gate sees is
 /// unchanged: it still carries `smart_home`, is forced local, and a remote server refuses it.
 /// Without the scope (an approval executed later), the strictest domain stays. Fails without
