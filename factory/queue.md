@@ -7,13 +7,22 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(None active right now — `#61`, `#62`, `#63a`, `#63b`, and `#64` are all shipped to `origin/main`!)*
+- **Issue #65 (`v0.7`, Tier B — Dispatched to Claude 1):** **Memory & Task Edit/Delete, Digest Filter & Recall Provenance** (Carbon Blind Spot #1):
+  - Add `PATCH /api/v1/memory/:id`, `DELETE /api/v1/memory/:id`, `DELETE /api/v1/tasks/:id`, optional `title`/`notes` on `PATCH /api/v1/tasks/:id`, and `exclude_source_ref_prefix` filter on `GET /api/v1/memory`; expose read/archive/remove of `/profile` on `remote_app` (mobile).
+  - Emit compact session-only `recalled_items: [{ id, kind, label, domain }]` on SSE `event: start` (never logged/audited) so `TurnActivityPill` names recalled items with 1-click `[Forget]`; add inline Edit/Delete + provenance badge + default `"Hide chat digests"` toggle in lazy `TasksMemory.tsx` (`+0.00 KiB` core gzip).
+- **Issue #66 (`v0.7`, Tier B — Dispatched to Claude 2):** **First-Minute & Day-2 Self-Healing: Capability-Aware Starters, Zero-LLM `NotConnected` Short-Circuit, Dead-Ollama Recovery & Hue DHCP mDNS Auto-Heal** (Carbon Blind Spot #4):
+  - Short-circuit read-only questions whose every hydrated card is `NotConnected`/`ReauthRequired` (with 0 retrieved records & 0 tools) with a deterministic 1-line helper (killing the 8B `"blood test results are ready"` hallucination and unconnected-inbox cloud consent popup); update `"Setup"` → `"Settings → Connections"` in `prompt.rs`.
+  - Clean `local_server_unreachable` error + recovery CTA (`[Retry]` / `[Ask Cloud]` / `[Open Models & Voice]`), capability-aware `STARTERS` in `Chat.tsx`, and cryptographically pinned Hue mDNS auto-heal (`bridge_id` + `pinned_spki_sha256` verified before sending `hue-application-key`, updating `StoredHue.ip` on DHCP rotation).
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- *(Ready for next roadmap wave — see Carbon's Top 7 UX Blind Spots: Memory/Task Edit+Delete & Recall Provenance, Full-Text Chat Search, Pixel 8 Mid-Stream Disconnect Resilience, Self-Healing Starters/Ollama/Hue DHCP, Desktop/Mobile Notifications, Quick Chat Keyboard PTT + Tool Status + Undo, Card-Aware Copy & Export.)*
+- **Issue #67 (`v0.7`, Tier B — Queued):** **Pixel 8 Mid-Stream Disconnect Resilience, Explicit Cancel & Auto-Reconcile** (Carbon Blind Spot #3).
+- **Issue #68 (`v0.7`, Tier B — Queued):** **Full-Text Chat/Message Search, Thread-Aware `Ctrl+K` & Cursor Pagination** (Carbon Blind Spot #2).
+- **Issue #69 (`v0.7`, Tier B — Queued):** **Desktop Tray OS Toasts, Mobile Local Notifications & Actionable `[Mark Done]`/`[Snooze]` Insights** (Carbon Blind Spot #5).
+- **Issue #70 (`v0.7`, Tier B — Queued):** **Quick Chat Keyboard PTT, Live `running_tool` Status & 1-Tap Action/Archive Undo** (Carbon Blind Spot #6).
+- **Issue #71 (`v0.7`, Tier B — Queued):** **Card-Aware Copy, Native Mobile Share, Table Copy TSV & Markdown Thread Export** (Carbon Blind Spot #7).
 
 ---
 
