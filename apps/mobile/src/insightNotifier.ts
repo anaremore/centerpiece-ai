@@ -10,6 +10,11 @@
  * Nothing here needs an npm package: the Capacitor `LocalNotifications` plugin is used if the
  * native shell registers it, else the Web Notification API if (and only if) permission was already
  * granted, else nothing. Pure apart from the sinks, so `node --test` covers it with fakes.
+ *
+ * Issue #72: the daemon decides *when* each insight may notify (`notify_at`: quiet hours, the daily
+ * cap, digests, per-rule choices and the fatigue guard). An insight notifies only once its
+ * `notify_at` has passed, never when it is `null`, and not at all while this phone is muted
+ * (Settings → Notifications → "Mute on this device"). The copy above stays fixed.
  */
 
 import type { AppLifecycle, AppLifecycleState } from "./biometricGate.ts";
@@ -23,6 +28,21 @@ export interface InsightMeta {
   severity: string;
   acknowledged?: boolean;
   snoozed_until?: string | null;
+  /**
+   * Issue #72: when this insight may notify. `null`: never (Pulse only); absent (an older
+   * daemon): right away.
+   */
+  notify_at?: string | null;
+}
+
+/** Whether an insight may notify at `now`: `"now"`, not yet (`"later"`) or `"never"`. */
+export function notifyDue(insight: InsightMeta, now: number): "now" | "later" | "never" {
+  if (insight.notify_at === undefined) return "now";
+  if (insight.notify_at === null) return "never";
+  const at = Date.parse(insight.notify_at);
+  // An unreadable time never notifies: when in doubt, stay quiet.
+  if (Number.isNaN(at)) return "never";
+  return at <= now ? "now" : "later";
 }
 
 export interface InsightNotice {
@@ -71,10 +91,20 @@ export class InsightNotifier {
   readonly #seen = new Set<string>();
   readonly #sink: NotificationSink | null;
   readonly #appName: string;
+  readonly #isMuted: () => boolean;
+  readonly #now: () => number;
 
-  constructor(options: { sink: NotificationSink | null; appName: string }) {
+  constructor(options: {
+    sink: NotificationSink | null;
+    appName: string;
+    /** Issue #72: this device's own mute. */
+    isMuted?: () => boolean;
+    now?: () => number;
+  }) {
     this.#sink = options.sink;
     this.#appName = options.appName;
+    this.#isMuted = options.isMuted ?? (() => false);
+    this.#now = options.now ?? Date.now;
   }
 
   /** Forgets all previously seen insight keys (e.g. on unpair or relay disconnect). */
@@ -89,15 +119,26 @@ export class InsightNotifier {
 
   /**
    * Takes the current Pulse list. With `quiet` (the app is open, so the user sees Pulse anyway)
-   * new insights are only remembered. Returns the notice shown, if any.
+   * new insights are only remembered. Issue #72: an insight whose `notify_at` is still ahead waits
+   * for a later update; one that never notifies, and every insight while the device is muted, is
+   * only remembered, so unmuting does not notify a backlog. Returns the notice shown, if any.
    */
   async update(insights: readonly InsightMeta[], quiet = false): Promise<InsightNotice | null> {
     const current = insights.filter((insight) => insight.acknowledged !== true);
     const keys = new Set(current.map(dedupKey));
     for (const key of this.#seen) if (!keys.has(key)) this.#seen.delete(key);
-    const fresh = current.filter((insight) => !this.#seen.has(dedupKey(insight)));
-    for (const insight of fresh) this.#seen.add(dedupKey(insight));
-    if (quiet || !this.#sink) return null;
+    const silent = quiet || this.#isMuted();
+    const now = this.#now();
+    const fresh: InsightMeta[] = [];
+    for (const insight of current) {
+      const key = dedupKey(insight);
+      if (this.#seen.has(key)) continue;
+      const due = notifyDue(insight, now);
+      if (!silent && due === "later") continue;
+      this.#seen.add(key);
+      if (!silent && due === "now") fresh.push(insight);
+    }
+    if (silent || !this.#sink) return null;
     const notice = insightNotice(fresh, this.#appName);
     if (notice) await this.#sink.show(notice);
     return notice;

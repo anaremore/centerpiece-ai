@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { remoteState } from "./relay/remote.ts";
 
 /** The sections of Settings. `connections` and `models` exist on this machine (loopback) only. */
-export type SettingsTab = "connections" | "models" | "usage" | "privacy" | "devices";
+export type SettingsTab = "connections" | "models" | "usage" | "notifications" | "privacy" | "devices";
 
 /** Asks the shell to open Settings, optionally at one tab (`CustomEvent<SettingsTab | undefined>`). */
 export const OPEN_SETTINGS_EVENT = "settings:open";

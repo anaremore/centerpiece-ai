@@ -369,6 +369,16 @@ pub fn load_shortcut(path: &Path) -> Accelerator {
 /// Saves the shortcut, keeping any other keys in the file. Written to a temporary file first and
 /// renamed into place, so a crash never leaves half a file.
 pub fn save_shortcut(path: &Path, accelerator: Accelerator) -> io::Result<()> {
+    save_setting(
+        path,
+        SHORTCUT_KEY,
+        serde_json::Value::String(accelerator.to_string()),
+    )
+}
+
+/// Saves one key of `desktop-agent.json`, keeping the others (Issue #72: the notification mute
+/// sits next to the shortcut). Written to a temporary file first and renamed into place.
+pub fn save_setting(path: &Path, key: &str, value: serde_json::Value) -> io::Result<()> {
     let mut object = fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -377,10 +387,7 @@ pub fn save_shortcut(path: &Path, accelerator: Accelerator) -> io::Result<()> {
             _ => None,
         })
         .unwrap_or_default();
-    object.insert(
-        SHORTCUT_KEY.to_owned(),
-        serde_json::Value::String(accelerator.to_string()),
-    );
+    object.insert(key.to_owned(), value);
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(object))
         .map_err(io::Error::other)?;
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {

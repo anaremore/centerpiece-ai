@@ -11,6 +11,7 @@
  * - Android's system Back closes a sheet, leaves a chat for the list, and at the list leaves the app;
  * - Issue #69: new Pulse insights raise a metadata-only local notification while the app is in the
  *   background (count and urgency, never an insight's text or domain); a tap opens `/pulse`.
+ *   Issue #72: only once an insight's `notify_at` has passed, and never while this phone is muted.
  */
 
 import { createElement } from "react";
@@ -25,6 +26,7 @@ import {
 } from "../../../mobile/src/insightNotifier.ts";
 import type { CapacitorBridge } from "../../../mobile/src/runtime.ts";
 import { activeApiTransport, api } from "../api";
+import { readDeviceMute } from "../lib/deviceMute.ts";
 import { privacyEvents } from "../relay/privacyEvents.ts";
 import { remoteState, subscribeRemote } from "../relay/remote.ts";
 import { setDeviceKeyStore, setPairingQrScanner } from "../relay/runtime.ts";
@@ -97,6 +99,8 @@ export async function bootMobileCompanion(options: { render: () => void }) {
   const insightNotifier = new InsightNotifier({
     sink: insightSink,
     appName: brand.display_name,
+    // Issue #72: Settings → Notifications → "Mute on this device".
+    isMuted: () => readDeviceMute(globalThis.localStorage),
   });
   privacyEvents.subscribe((event) => {
     if (event.type === "unpair") {

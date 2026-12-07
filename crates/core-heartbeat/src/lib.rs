@@ -14,6 +14,7 @@ pub mod cloud_alert;
 pub mod consolidator;
 pub mod engine;
 pub mod error;
+pub mod notify_policy;
 pub mod push;
 pub mod rules;
 pub mod scheduler;
@@ -26,6 +27,11 @@ pub use consolidator::{
 };
 pub use engine::{HeartbeatEngine, HeartbeatTickReport};
 pub use error::{HeartbeatError, HeartbeatResult};
+pub use notify_policy::{
+    defer_past_quiet, rule_id_of_fingerprint, schedule_notifications, ClockTime, FatigueState,
+    NotificationPrefs, NotifyCandidate, RuleMode, RuleOverride, DEFAULT_DAILY_CAP, DIGEST_TIME,
+    FATIGUE_DISMISSALS, MAX_DAILY_CAP, MIN_DAILY_CAP, MIN_GAP_MINUTES,
+};
 pub use push::{validate_ntfy_endpoint, NtfyConfig, PushDispatchReport, PushDispatcher};
 pub use rules::{
     clamp_duration, safe_duration_from_i64, safe_duration_from_u64, HeartbeatRule,

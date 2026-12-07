@@ -77,6 +77,60 @@ export interface Insight {
   snoozed_until?: string | null;
   /** Issue #69: the one task "Mark done" also completes. */
   task_id?: string | null;
+  /** Issue #72: when the tray and phones may notify about it; `null`: never (Pulse only). */
+  notify_at?: string | null;
+}
+
+/** Issue #72: what a user chose for one heartbeat rule. */
+export type RuleOverride = "off" | "pulse_only" | "digest" | "now";
+/** Issue #72: a rule's mode after the user's choice and the fatigue guard. */
+export type RuleMode = "auto" | RuleOverride;
+
+/** Issue #72: `GET/PUT /notifications/prefs`'s `prefs`, as stored in the vault. */
+export interface NotificationPrefs {
+  enabled: boolean;
+  urgent_only: boolean;
+  quiet_hours_enabled: boolean;
+  /** `HH:MM`, local time of the daemon's machine. */
+  quiet_start: string;
+  quiet_end: string;
+  allow_urgent_in_quiet: boolean;
+  daily_cap: number;
+  rule_overrides: Record<string, RuleOverride>;
+}
+
+export interface NotificationRule {
+  id: string;
+  name: string;
+  mode: RuleMode;
+  override: RuleOverride | null;
+  /** Set while the fatigue guard has the rule in Pulse only. */
+  demoted_at: string | null;
+  consecutive_dismissals: number;
+}
+
+export interface NotificationSettings {
+  prefs: NotificationPrefs;
+  rules: NotificationRule[];
+  policy: {
+    daily_cap_min: number;
+    daily_cap_max: number;
+    min_gap_minutes: number;
+    digest_time: string;
+    fatigue_dismissals: number;
+  };
+}
+
+/** Issue #72: a partial `PUT`; `null` in `rule_overrides` clears that rule's choice. */
+export type NotificationPrefsPatch = Partial<Omit<NotificationPrefs, "rule_overrides">> & {
+  rule_overrides?: Record<string, RuleOverride | null>;
+};
+
+/** Issue #72: a rule the fatigue guard moved to Pulse only, with Pulse's undo. */
+export interface DemotedRule {
+  rule_id: string;
+  name: string;
+  demoted_at: string;
 }
 
 /** How hard a model thinks for a turn. `auto` lets the daemon decide (Issue #12e). */
@@ -88,6 +142,8 @@ export type TurnSurface = "full" | "quick";
 
 export interface Pulse {
   insights: Insight[];
+  /** Issue #72: rules the fatigue guard moved to Pulse only. */
+  demoted_rules?: DemotedRule[];
   active_devices: number;
   cloud_model: string | null;
   /** Every model a cloud answer may come from (several with failover profiles). */
@@ -1630,6 +1686,15 @@ export const api = {
   /** Runs `--version` of every subscription CLI profile (zero tokens). Loopback only. */
   probeCloudClis: async () =>
     (await json<{ profiles: CloudProbe[] }>("POST", "/models/cloud/probe")).profiles,
+  /** Issue #72: dismisses an insight (counts toward its rule's fatigue guard). */
+  dismissInsight: (id: string) => json<unknown>("POST", `/insights/${id}/acknowledge`),
+  /** Issue #72: notification preferences, here and on paired devices. */
+  notificationPrefs: () => json<NotificationSettings>("GET", "/notifications/prefs"),
+  updateNotificationPrefs: (patch: NotificationPrefsPatch) =>
+    json<NotificationSettings>("PUT", "/notifications/prefs", patch),
+  /** Issue #72: Pulse's undo after the fatigue guard demoted a rule. */
+  undoNotificationFatigue: (ruleId: string) =>
+    json<{ undone: boolean }>("POST", `/notifications/fatigue/${encodeURIComponent(ruleId)}/undo`),
   /** Issue #69: acknowledges the insight and completes its linked task, if any. */
   completeInsight: (id: string) =>
     json<{ task_completed: boolean }>("POST", `/insights/${id}/done`),

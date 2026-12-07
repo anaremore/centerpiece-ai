@@ -172,3 +172,17 @@ async fn completing_an_insight_completes_an_in_progress_task() {
     assert!(done.task_completed);
     assert_eq!(store.get_task(linked.id).await.expect("get").expect("task").status, TaskStatus::Done);
 }
+
+/// Issue #72: an insight's fingerprint (the fatigue guard's rule id) reads without its text, and
+/// an unknown id is `None`.
+#[tokio::test]
+async fn insight_fingerprint_reads_the_namespaced_rule() {
+    let store = store();
+    let stored = insight(None, Utc::now());
+    store.insert_insight(&stored).await.expect("insert");
+    assert_eq!(
+        store.insight_fingerprint(stored.id).await.expect("read"),
+        Some(stored.fingerprint.clone())
+    );
+    assert_eq!(store.insight_fingerprint(Uuid::new_v4()).await.expect("read"), None);
+}

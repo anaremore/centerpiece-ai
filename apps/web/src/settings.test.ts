@@ -175,20 +175,20 @@ describe("Settings tabs and routes", () => {
     }
   });
 
-  it("offers all five tabs on loopback, starting at Connections", () => {
+  it("offers all six tabs on loopback, starting at Connections", () => {
     assert.deepEqual(
       settingsTabs(false).map((tab) => tab.id),
-      ["connections", "models", "usage", "privacy", "devices"],
+      ["connections", "models", "usage", "notifications", "privacy", "devices"],
     );
     assert.equal(resolveSettingsTab(undefined, false), "connections");
     assert.equal(resolveSettingsTab("models", false), "models");
     assert.equal(resolveSettingsTab("nonsense", false), "connections");
   });
 
-  it("offers a paired device only Privacy (first), Usage and Devices, never a loopback-only tab", () => {
+  it("offers a paired device only Privacy (first), Usage, Notifications and Devices, never a loopback-only tab", () => {
     assert.deepEqual(
       settingsTabs(true).map((tab) => tab.id),
-      ["privacy", "usage", "devices"],
+      ["privacy", "usage", "notifications", "devices"],
     );
     assert.equal(resolveSettingsTab("usage", true), "usage");
     assert.equal(resolveSettingsTab("usage", false), "usage");
@@ -197,6 +197,10 @@ describe("Settings tabs and routes", () => {
     assert.equal(resolveSettingsTab("connections", true), "privacy");
     assert.equal(resolveSettingsTab("models", true), "privacy");
     assert.equal(resolveSettingsTab("devices", true), "devices");
+    // Issue #72: Settings → Notifications on this machine and on paired phones alike.
+    assert.equal(resolveSettingsTab("notifications", true), "notifications");
+    assert.equal(resolveSettingsTab("notifications", false), "notifications");
+    assert.equal(settingsUrl("notifications"), "/settings?tab=notifications");
   });
 });
 

@@ -215,6 +215,24 @@ export function Pulse({
     });
   }
 
+  /** Issue #72: dismisses the insight; three in a row of one rule move that rule to Pulse only. */
+  function dismiss(id: string) {
+    settleInsight(id, { acknowledged: true }, async () => {
+      await api.dismissInsight(id);
+      // The fatigue guard may have just demoted the rule: show its undo.
+      void pulse.reload();
+    });
+  }
+
+  /** Issue #72: undoes the fatigue guard's demotion of a rule. */
+  function undoDemotion(ruleId: string) {
+    setInsightError(undefined);
+    api.undoNotificationFatigue(ruleId).then(
+      () => void pulse.reload(),
+      (cause) => setInsightError(message(cause)),
+    );
+  }
+
   function snooze(id: string, minutes: number) {
     const until = new Date(Date.now() + minutes * 60_000).toISOString();
     settleInsight(id, { snoozed_until: until }, () => api.snoozeInsight(id, minutes));
@@ -271,6 +289,17 @@ export function Pulse({
             {insightNote}
           </p>
         )}
+        {pulse.data?.demoted_rules?.map((rule) => (
+          <p key={rule.rule_id} role="status" className="flex flex-wrap items-center gap-2 text-sm text-muted">
+            {rule.name} no longer notifies after you dismissed it 3 times in a row. It stays in Pulse.
+            <Button look="ghost" onClick={() => undoDemotion(rule.rule_id)}>
+              Undo
+            </Button>
+            <Button look="ghost" onClick={() => open("settings", "notifications")}>
+              Notification settings
+            </Button>
+          </p>
+        ))}
         <Timeline
           label="Insights"
           items={activeInsights?.map((insight) => ({
@@ -301,6 +330,10 @@ export function Pulse({
                 >
                   <Sunrise aria-hidden className="size-3.5" />
                   Tomorrow
+                </Button>
+                <Button look="ghost" onClick={() => dismiss(insight.id)}>
+                  <X aria-hidden className="size-3.5" />
+                  Dismiss
                 </Button>
               </>
             ),

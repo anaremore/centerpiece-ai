@@ -34,6 +34,7 @@ mod managed_voice;
 mod memory_embed;
 mod models;
 mod not_connected;
+mod notifications;
 mod os_tools;
 mod passkey;
 mod profile;
@@ -96,6 +97,7 @@ pub use discovery::{
     VoiceSource, VoiceStatus, CLI_PROBE_TIMEOUT, HARDWARE_PROBE_TIMEOUT, HTTP_PROBE_TIMEOUT,
     VOICE_DETECT_TIMEOUT, WHISPER_CPP,
 };
+pub use notifications::{load_prefs as load_notification_prefs, NOTIFICATION_PREFS_KEY};
 pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};
 pub use relay::{start_relay, stop_relay, RelayClient};
 pub use session::{is_secret_shaped, LAUNCH_TICKET_TTL, MAX_LAUNCH_TICKETS, SESSION_TTL_DAYS};
@@ -171,6 +173,9 @@ pub struct AppState {
     consents: Arc<ConsentStore>,
     /// Keeps the stored and the live privacy policy in the same order.
     policy_write: Arc<Mutex<()>>,
+    /// Issue #72: keeps read-modify-write of the notification preferences (and the fatigue
+    /// guard's counts) in order.
+    notification_prefs_write: Arc<Mutex<()>>,
     mcp: McpHost,
     webhooks: Arc<WebhookIngestEngine<SqliteStore>>,
     heartbeat: Arc<HeartbeatEngine>,
@@ -301,6 +306,7 @@ impl AppState {
             access: Arc::new(access),
             consents: Arc::default(),
             policy_write: Arc::default(),
+            notification_prefs_write: Arc::default(),
             mcp,
             webhooks: Arc::new(WebhookIngestEngine::new(sink)),
             heartbeat,
@@ -668,6 +674,17 @@ fn user_routes() -> Router<AppState> {
         // Issue #69: actionable insights, here and on paired devices (the user's own Pulse).
         .route("/insights/:id/snooze", post(records::snooze_insight))
         .route("/insights/:id/done", post(records::complete_insight))
+        // Issue #72: notification preferences and the fatigue guard's undo, here and on paired
+        // devices. They only decide whether and when the user's own devices notify, never what a
+        // notification says (that copy is fixed, metadata only).
+        .route(
+            "/notifications/prefs",
+            get(notifications::get_prefs).put(notifications::put_prefs),
+        )
+        .route(
+            "/notifications/fatigue/:rule_id/undo",
+            post(notifications::undo_fatigue),
+        )
         .route("/connectors/status", get(records::connector_status))
         .route(
             "/finance/transactions",
