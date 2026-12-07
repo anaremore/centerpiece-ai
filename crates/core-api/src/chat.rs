@@ -335,13 +335,15 @@ pub(crate) async fn build_request_with(
         .get_thread(body.thread_id)
         .await?
         .ok_or_else(|| ApiError::not_found("thread"))?;
-    let mut domains = typed_turn_domains(state, body, ActiveCapabilities::ALL).await?;
+    let TypedDomains { mut domains, own: mut own_domains } =
+        typed_turn_domains(state, body, ActiveCapabilities::ALL).await?;
     // Issue #52: a device domain found in the typed words counts only on a hub that can serve it.
     // Read only when Layer A or a carried topic found one; an explicit choice is never gated.
     if body.domains.is_none() && domains.iter().any(|d| CAPABILITY_GATED_DOMAINS.contains(d)) {
         let capabilities = active_capabilities(state).await?;
         if capabilities != ActiveCapabilities::ALL {
-            domains = typed_turn_domains(state, body, capabilities).await?;
+            TypedDomains { domains, own: own_domains } =
+                typed_turn_domains(state, body, capabilities).await?;
         }
     }
     let mut request = RouteRequest::new(
@@ -351,6 +353,7 @@ pub(crate) async fn build_request_with(
         TrustTaint::TrustedUser,
     );
     request.target = body.target;
+    let mut wants_ambient = false;
     if body.use_memory {
         // An explicit `public` choice pulls in no personal records. It does not lower anything
         // the thread already carries.
@@ -381,21 +384,34 @@ pub(crate) async fn build_request_with(
         // Issue #17a: deterministic cards for the card domains the turn is about. Their domains
         // and trust are merged by the router before it decides anything, and a consent question
         // keeps them with the request, so nothing about them is sent before consent. Issue #52:
-        // only the turn's own `domains` choose cards; the records retrieved above taint the turn
+        // only the turn's own domains choose cards; the records retrieved above taint the turn
         // (each keeps its own domain and trust in `retrieved_memories`) but never add a card.
+        // Issue #57: nor does a topic carried by a short follow-up. "umlah?" after "show me my
+        // hue lights" keeps `smart_home` for its route, taint and tool offer, but does not show
+        // the same card again (with its grounding directive, the model re-summarized the lights
+        // instead of answering). A tool that changes the home still refreshes its card.
         if !public_only {
-            request.verified_cards = hydrate_turn_cards(state, &body.message, &domains).await?;
-            // Issue #55 (`ADR-033`): local-only ambient context. Inert here: never part of the
-            // turn's taint, so it cannot decide the route; the router renders it into a local
-            // prompt only, after the turn was decided to run on this device.
-            request.local_ambient =
-                crate::ambient::local_ambient(state, body.thread_id, Utc::now()).await;
+            request.verified_cards = hydrate_turn_cards(state, &body.message, &own_domains).await?;
+            wants_ambient = true;
         }
     }
     request.attachments = attachments;
     let offer = offered_tools(state, body, &request, thread.locked_local).await;
     request.tools = offer.tools;
     request.on_device_tools = tools::on_device_tools(&state.mcp, &request.tools);
+    if wants_ambient {
+        // Issue #55 (`ADR-033`): local-only ambient context. Inert here: never part of the turn's
+        // taint, so it cannot decide the route; the router renders it into a local prompt only,
+        // after the turn was decided to run on this device. Built after the tool offer (Issue
+        // #57): a turn offered tools gets none of its `UntrustedExternal` parts.
+        request.local_ambient = crate::ambient::local_ambient(
+            state,
+            body.thread_id,
+            Utc::now(),
+            !request.tools.is_empty(),
+        )
+        .await;
+    }
     if offer.pin_local {
         request.target = RouteTarget::ForceLocal;
     }
@@ -405,14 +421,25 @@ pub(crate) async fn build_request_with(
     Ok((request, thread.updated_at))
 }
 
+/// The domains of a new turn's typed text.
+struct TypedDomains {
+    /// The turn's domains: its own and, without an explicit choice, the topic a short follow-up
+    /// carries. They decide its route, taint and tool offer.
+    domains: BTreeSet<DomainTag>,
+    /// Only the message's own (explicit or Layer A) domains. They choose its read-only cards
+    /// (Issue #57).
+    own: BTreeSet<DomainTag>,
+}
+
 /// The domains of the typed text ([`turn_domains`]) and, without an explicit choice, the topic
 /// a short follow-up carries ([`follow_up_carry`]), both on a hub that serves `capabilities`.
 async fn typed_turn_domains(
     state: &AppState,
     body: &ChatRequest,
     capabilities: ActiveCapabilities,
-) -> Result<BTreeSet<DomainTag>, ApiError> {
-    let mut domains = turn_domains(&body.message, body.domains.as_ref(), capabilities);
+) -> Result<TypedDomains, ApiError> {
+    let own = turn_domains(&body.message, body.domains.as_ref(), capabilities);
+    let mut domains = own.clone();
     if body.domains.is_none() {
         if let Some(carried) =
             follow_up_carry(state, body.thread_id, &body.message, capabilities).await?
@@ -421,7 +448,7 @@ async fn typed_turn_domains(
             domains.extend(carried);
         }
     }
-    Ok(domains)
+    Ok(TypedDomains { domains, own })
 }
 
 /// Issue #52: which capability-gated device domains this hub can serve, read from live state,
@@ -1085,6 +1112,25 @@ pub fn tainted_call(call: McpToolCall, decision: &RoutingDecision) -> TaintedCon
     }
 }
 
+/// Issue #57: the note of a call waiting for approval, ``Waiting for your approval: `tool` on
+/// `server`.``. The names are code spans, so markdown never reads the underscores of
+/// `set_room_light` as emphasis.
+fn approval_wait_note(tool: &str, server: &str) -> String {
+    format!(
+        "Waiting for your approval: {} on {}.",
+        inline_code(tool),
+        inline_code(server)
+    )
+}
+
+/// `text` as one markdown code span. Backticks and control characters (a server outside this
+/// process names its own tools) are dropped, so the name can neither close the span early nor
+/// start a new line.
+fn inline_code(text: &str) -> String {
+    let clean: String = text.chars().filter(|c| *c != '`' && !c.is_control()).collect();
+    format!("`{clean}`")
+}
+
 fn event(name: &str, data: impl Serialize) -> Event {
     Event::default()
         .event(name)
@@ -1290,7 +1336,6 @@ async fn use_tools(
             consent: None,
             is_unattended: false,
         };
-        let name = format!("{} on {}", call.tool_name(), call.server_id());
         let tainted = tainted_call(call.clone(), decision);
         match state.mcp.invoke(tainted, gate).await {
             Ok(McpInvokeOutcome::Completed { output }) => results.push((call, output)),
@@ -1298,7 +1343,7 @@ async fn use_tools(
                 approval_id,
                 expires_at,
             }) => {
-                notes.push(format!("Waiting for your approval: {name}."));
+                notes.push(approval_wait_note(call.tool_name(), call.server_id()));
                 let question =
                     approval_question(&state.mcp, &state.store, &call, approval_id, expires_at)
                         .await;
@@ -1554,11 +1599,7 @@ async fn reflex_turn(
             // If the client is gone, the approval still waits in the queue.
             let _ = events.send(event("approval_required", question)).await;
             (
-                format!(
-                    "Waiting for your approval: {} on {}.",
-                    call.tool_name(),
-                    call.server_id()
-                ),
+                approval_wait_note(call.tool_name(), call.server_id()),
                 "approval_required",
             )
         }
@@ -2417,6 +2458,21 @@ mod tests {
         }
         let other = tool_failure_note(&call, &McpError::Timeout);
         assert!(other.starts_with("play on spotify could not be used"), "{other}");
+    }
+
+    /// Issue #57: the approval note shows tool and server as markdown code spans (live testing:
+    /// `set_room_light` rendered as "set*room*light" in italics), and a name holding backticks or a
+    /// line break cannot close the span or start a new line. Fails with the old plain-text note.
+    #[test]
+    fn the_approval_note_puts_names_in_code_spans() {
+        assert_eq!(
+            approval_wait_note("set_room_light", "hue"),
+            "Waiting for your approval: `set_room_light` on `hue`."
+        );
+        assert_eq!(
+            approval_wait_note("evil`**bold**`\n# Heading", "my_server"),
+            "Waiting for your approval: `evil**bold**# Heading` on `my_server`."
+        );
     }
 
     #[test]

@@ -28,8 +28,10 @@ pub const ZONE3_CARDS_MAX_CHARS: usize = 3_000;
 
 /// Put after `</user_request>` when the turn has verified cards (Issue #17a). Written for 7B-class
 /// local models: short, concrete, and naming the failure modes seen in practice (re-listing every
-/// row, asking to "authorize" a source that is already synced, echoing tags).
-pub const CARDS_GROUNDING_DIRECTIVE: &str = "The <verified_cards> above are already displayed to the user directly above your reply. Write a concise 1-2 sentence plain-English takeaway using their exact pre-formatted figures, dates and names; do not repeat every item, never invent records, and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it.";
+/// row, asking to "authorize" a source that is already synced, echoing tags). Issue #57: the prose
+/// says "live cards", never "verified cards" (7B models echoed "your verified card" back to the
+/// user); the Zone 3 block itself is still `<verified_cards>`.
+pub const CARDS_GROUNDING_DIRECTIVE: &str = "The live cards above are already shown to the user directly above your reply. Write a concise 1-2 sentence plain-English takeaway using their exact pre-formatted figures, dates and names; do not repeat every item, never invent records, and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it.";
 
 /// Replayed in Zone 2 instead of an empty stored assistant reply (a turn answered by its cards
 /// alone, Issue #17a). Empty content is refused by the Anthropic Messages API, and dropping the
@@ -43,8 +45,9 @@ pub const QUICK_CHAT_CARDS_DIRECTIVE: &str = "This reply is spoken aloud: keep i
 /// has verified cards **and** offers tools. The takeaway directive told 7B-class local models to
 /// summarize the card first, so they described the card and promised the change ("I'll turn them
 /// purple") without calling a tool. This one puts the action first and says plainly that the cards
-/// are the state *before* the turn.
-pub const CARDS_ACTION_FIRST_DIRECTIVE: &str = "The <verified_cards> above show the state BEFORE this turn and are already displayed to the user; they do not mean a requested change has happened. If the <user_request> asks to perform an action or change state, call the matching tool now and do not describe, claim or promise the change in text first. Only if the <user_request> is a read-only question, answer in 1-2 short plain-English sentences using the cards' exact figures and names; never invent records and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it.";
+/// are the state *before* the turn. Issue #57: "live cards" in the prose, as in
+/// [`CARDS_GROUNDING_DIRECTIVE`].
+pub const CARDS_ACTION_FIRST_DIRECTIVE: &str = "The live cards above show the state BEFORE this turn and are already shown to the user; they do not mean a requested change has happened. If the <user_request> asks to perform an action or change state, call the matching tool now and do not describe, claim or promise the change in text first. Only if the <user_request> is a read-only question, answer in 1-2 short plain-English sentences using the cards' exact figures and names; never invent records and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it.";
 
 /// Added to [`CARDS_ACTION_FIRST_DIRECTIVE`] on a Quick Chat (spoken) turn.
 pub const QUICK_CHAT_ACTION_FIRST_DIRECTIVE: &str = "This reply is spoken aloud: no markdown, lists or tables.";
@@ -1966,6 +1969,28 @@ mod tests {
             assert!(zone3.contains(CARDS_GROUNDING_DIRECTIVE), "{zone3}");
             assert!(!zone3.contains(CARDS_ACTION_FIRST_DIRECTIVE), "{zone3}");
         }
+    }
+
+    /// Issue #57: the cards' directives never call the cards "verified" in their prose (`qwen2.5:7b`
+    /// told the user "already shown on your verified card"), yet keep the no-internal-labels rule
+    /// and Issue #48's action-first wording, and the Zone 3 block is still the `<verified_cards>`
+    /// tag. Fails with the old "The <verified_cards> above ..." wording.
+    #[test]
+    fn card_directives_say_live_cards_not_verified_cards() {
+        for directive in [CARDS_GROUNDING_DIRECTIVE, CARDS_ACTION_FIRST_DIRECTIVE] {
+            assert!(!directive.to_lowercase().contains("verified"), "{directive}");
+            assert!(directive.starts_with("The live cards above "), "{directive}");
+            assert!(directive.contains("already shown to the user"), "{directive}");
+            assert!(directive.contains("never quote internal labels or XML/HTML tags"), "{directive}");
+        }
+        assert!(CARDS_ACTION_FIRST_DIRECTIVE.contains("BEFORE this turn"));
+        assert!(CARDS_ACTION_FIRST_DIRECTIVE.contains("call the matching tool now"));
+        let with = build(&hostile_cards(), &[], TurnSurface::FullChat, &[], "hi");
+        let zone3 = &with.messages.last().expect("zone 3").content;
+        assert!(zone3.contains("<verified_cards>") && zone3.contains("</verified_cards>"), "{zone3}");
+        let after_request = &zone3[zone3.find("</user_request>").expect("close")..];
+        assert!(after_request.contains(CARDS_GROUNDING_DIRECTIVE), "{after_request}");
+        assert!(!after_request.to_lowercase().contains("verified"), "{after_request}");
     }
 
     /// Issue #48: the single recovery retry asks for a tool call at temperature 0 and adds the nudge

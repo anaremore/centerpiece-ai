@@ -1,11 +1,18 @@
 //! Issue #55 (`ADR-033`): the local-only ambient context of a chat turn, and the salient entity
 //! carry of Layer B.
 //!
-//! - [`local_ambient`] builds the `<situational_awareness>` "LifeMap" (today's next events, open
-//!   and overdue task counts, lights on) and the `<recent_continuity>` digests of the user's other
-//!   threads of the last 48 h, from local SQLite and in-RAM state only: zero network calls. It is
-//!   wrapped in a `TaintedContext` forced local and handed to the router, which renders it only
-//!   into a prompt of a turn already decided to run locally (`core_router::LocalAmbient`).
+//! - [`local_ambient`] builds the `<situational_awareness>` "LifeMap" (how many events are left
+//!   today and when the next start, open and overdue task counts, lights on) and the
+//!   `<recent_continuity>` digests of the user's other threads of the last 48 h, from local SQLite
+//!   and in-RAM state only: zero network calls. It is wrapped in a `TaintedContext` forced local
+//!   and handed to the router, which renders it only into a prompt of a turn already decided to
+//!   run locally (`core_router::LocalAmbient`).
+//!
+//!   Issue #57: the LifeMap never carries an outside party's words (an invite title is written by
+//!   whoever sent the invite), and a turn that offers tools gets no `UntrustedExternal` part at
+//!   all. Ambient context is background the user did not ask for: it must never turn the user's
+//!   own "make it cozy in the office" into an untrusted turn whose `LowRiskLocal` tool calls wait
+//!   for approval. Records retrieved *for* the turn (Layer B, cards) keep their trust as before.
 //! - [`carried_tokens`] gives a follow-up that leans on the turn before ("how much did I spend
 //!   there in October?") the salient words of the previous 1–2 user messages it may see, so Layer
 //!   B finds "Costco".
@@ -19,13 +26,13 @@ use core_router::{history_turns, project_cloud_history, LocalAmbient};
 use core_store::{MemoryFilter, MemoryStore, TaskFilter, TaskStore, ThreadStore};
 use core_types::{
     back_reference, BackReference, ChatMessage, ChatRole, DomainTag, PrivacyPolicy, TaintedContext,
-    TaskStatus, TrustTaint,
+    TaskStatus, TrustTaint, MAX_CALENDAR_EVENTS,
 };
 use uuid::Uuid;
 
 use crate::{error::ApiError, AppState};
 
-/// Next events of today shown in the LifeMap.
+/// Start times of today's next events shown in the LifeMap.
 const MAX_LIFEMAP_EVENTS: usize = 2;
 /// Room names listed with the lights-on count.
 const MAX_LIFEMAP_ROOMS: usize = 3;
@@ -51,10 +58,17 @@ struct Tainted<T> {
 
 /// The turn's local-only ambient context, or `None` when there is nothing personal to show. Never
 /// fails a turn: an unreadable source is left out.
+///
+/// Issue #57: when the turn `offers_tools`, every `UntrustedExternal` part (another thread's
+/// digest of an email, a task count over imported tasks) is left out, so the context it gets is
+/// `TrustedUser` and cannot make the gate ask before a `LowRiskLocal` call the user asked for.
+/// Leaving context out never widens what a turn may do; a turn without tools keeps every part and
+/// its trust as before.
 pub(crate) async fn local_ambient(
     state: &AppState,
     thread_id: Uuid,
     now: DateTime<Utc>,
+    offers_tools: bool,
 ) -> Option<TaintedContext<LocalAmbient>> {
     let mut parts: Vec<Tainted<String>> = Vec::new();
     match next_events_line(state, now).await {
@@ -67,13 +81,17 @@ pub(crate) async fn local_ambient(
     }
     let snapshots: Vec<HueSnapshot> = state.hue.bridges().into_iter().map(|b| b.snapshot).collect();
     parts.extend(lights_line(&snapshots));
-    let continuity = match recent_continuity(state, thread_id, now).await {
+    let mut continuity = match recent_continuity(state, thread_id, now).await {
         Ok(items) => items,
         Err(_) => {
             tracing::warn!("lifemap: thread digests could not be read");
             Vec::new()
         }
     };
+    if offers_tools {
+        parts.retain(|part| !part.trust.is_untrusted());
+        continuity.retain(|item| !item.trust.is_untrusted());
+    }
     if parts.is_empty() && continuity.is_empty() {
         return None;
     }
@@ -103,32 +121,50 @@ pub(crate) async fn local_ambient(
     )
 }
 
-/// `Next today: 14:00 Dentist; all day Conference`, from the stored calendar captures.
+/// `Calendar: 2 events today (next at 10:00 AM, 2:00 PM)`, from the stored calendar captures:
+/// how many events are not over yet today (at most `MAX_CALENDAR_EVENTS`, the calendar card's
+/// bound) and when the next [`MAX_LIFEMAP_EVENTS`] start.
+///
+/// Issue #57: only a count and start times this code formats itself, never an event's title,
+/// location or any other text of the capture (an invite's words are its sender's). The line
+/// therefore carries `TrustedUser` whatever the captures' trust, and stays `calendar` (forced local
+/// with the rest of the ambient context). The calendar card still shows the full events when the
+/// user asks about the calendar.
 async fn next_events_line(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> Result<Option<Tainted<String>>, ApiError> {
-    let (events, trust) =
-        crate::cards::upcoming_events_today(&state.store, now, MAX_LIFEMAP_EVENTS).await?;
+    let (events, _captures_trust) =
+        crate::cards::upcoming_events_today(&state.store, now, MAX_CALENDAR_EVENTS).await?;
+    Ok(calendar_summary(&events).map(|value| Tainted {
+        value,
+        domains: BTreeSet::from([DomainTag::Calendar]),
+        trust: TrustTaint::TrustedUser,
+    }))
+}
+
+/// The structured LifeMap calendar line of today's remaining `events` (soonest first), or `None`
+/// without any. Reads nothing but `all_day` and `start_utc`.
+fn calendar_summary(events: &[core_types::CalendarCardItem]) -> Option<String> {
     if events.is_empty() {
-        return Ok(None);
+        return None;
     }
-    let shown: Vec<String> = events
+    let times: Vec<String> = events
         .iter()
+        .take(MAX_LIFEMAP_EVENTS)
         .map(|event| match (event.all_day, event.start_utc) {
-            (false, Some(start)) => format!(
-                "{} {}",
-                start.with_timezone(&Local).format("%H:%M"),
-                event.title
-            ),
-            _ => format!("all day {}", event.title),
+            (false, Some(start)) => start.with_timezone(&Local).format("%-I:%M %p").to_string(),
+            _ => "all day".to_owned(),
         })
         .collect();
-    Ok(Some(Tainted {
-        value: format!("Next today: {}", shown.join("; ")),
-        domains: BTreeSet::from([DomainTag::Calendar]),
-        trust,
-    }))
+    let count = events.len();
+    let noun = if count == 1 { "event" } else { "events" };
+    let next = if events.iter().take(MAX_LIFEMAP_EVENTS).all(|e| !e.all_day && e.start_utc.is_some()) {
+        "next at"
+    } else {
+        "next:"
+    };
+    Some(format!("Calendar: {count} {noun} today ({next} {})", times.join(", ")))
 }
 
 /// `Tasks: 5 open, 2 overdue`. Every counted task's domain and trust count for the line.

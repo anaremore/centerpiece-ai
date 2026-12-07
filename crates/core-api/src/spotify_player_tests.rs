@@ -355,8 +355,11 @@ async fn play_it_after_a_media_turn_stays_media_and_never_pulls_google_play_mail
         "{:?}",
         request.retrieved_memories.iter().map(|c| &c.content).collect::<Vec<_>>()
     );
+    // Issue #57: no card at all. Not the email card, and not the `media` card either: a topic a
+    // short follow-up only carries hydrates no read-only card (a Spotify tool that runs still
+    // refreshes the `media` card after it).
     let cards: Vec<DomainTag> = request.verified_cards.iter().map(|c| c.domain).collect();
-    assert_eq!(cards, [DomainTag::Media]);
+    assert_eq!(cards, []);
 
     // A message with its own topic is left alone.
     let body: crate::chat::ChatRequest =

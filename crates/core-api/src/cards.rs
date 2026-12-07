@@ -2,8 +2,8 @@
 //!
 //! When a turn with `use_memory` (and no explicit `public` choice) is about `finance`, `email`,
 //! `calendar`, `tasks`, `health`, `smart_home` or `media` (its own domains: the user's explicit
-//! choice, Layer A, or a follow-up's carried topic), up to [`MAX_TURN_CARDS`] cards are built here
-//! straight from the store. Issue #52: a retrieved record (Layer B) never chooses a card; it only
+//! choice or Layer A; Issue #57: never only a short follow-up's carried topic), up to
+//! [`MAX_TURN_CARDS`] cards are built here straight from the store. Issue #52: a retrieved record (Layer B) never chooses a card; it only
 //! taints the turn, through `RouteRequest::retrieved_memories`. No model is involved: the
 //! figures shown are the stored ones. Each card carries its own `(domain, trust)`; the router merges
 //! them into the turn's taint before any privacy decision (`RouteRequest::verified_cards`).
@@ -154,7 +154,8 @@ pub fn filter_tokens(message: &str) -> Vec<String> {
 }
 
 /// The card domains of a turn, in [`CARD_DOMAINS`] order, at most [`MAX_TURN_CARDS`]: only the
-/// turn's own `domains` (the user's explicit choice, Layer A, or a follow-up's carried topic).
+/// turn's own `domains` (the user's explicit choice or Layer A; Issue #57: the chat caller never
+/// passes a topic a short follow-up only carries).
 ///
 /// Issue #52: retrieved records (Layer B) never promote a card. Their matches are single salient
 /// words over free text (a memory, a capture, a merchant name: "best" matches "BEST BUY"), so "what

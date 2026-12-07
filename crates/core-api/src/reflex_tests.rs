@@ -603,6 +603,6 @@ async fn a_spotify_reflex_that_needs_approval_waits_for_it() {
     assert_eq!(rig.model_calls(), 0);
     let stored = rig.store.list_messages(thread, None).await.expect("messages");
     let note = &stored.last().expect("note").content;
-    assert_eq!(note, "Waiting for your approval: control on spotify.");
+    assert_eq!(note, "Waiting for your approval: `control` on `spotify`.");
     assert!(!note.contains("[Action run:"));
 }
