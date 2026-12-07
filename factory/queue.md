@@ -7,16 +7,13 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #70 (`v0.7`, Tier B — Dispatched to Claude 1):** **Quick Chat Keyboard PTT, Live `running_tool` Status & 1-Tap Action/Archive Undo** (Carbon Blind Spot #6):
-  - Live zero-PII `running_tool` SSE status phase before MCP tool execution (`core-api` + `Chat.tsx` / `QuickChat.tsx`), hold-`Space` keyboard PTT in focused Quick Chat (empty-composer/modifier/repeat/blur guarded), and 6-second accessible Archive Undo toast in `Chat.tsx`.
-- **Issue #71 (`v0.7`, Tier B — Dispatched to Claude 2):** **Card-Aware Copy, Native Mobile Share, Table Copy TSV & Markdown Thread Export** (Carbon Blind Spot #7):
-  - Pure `formatMessageForCopy` (card-aware + breadcrumb-stripped), `navigator.share` native mobile Share button, 1-click `[Copy TSV]` on `<DataTable />` & Markdown tables, and `Export Markdown` thread download.
+- *(All 7 of Carbon's Top 7 UX Blind Spots `#65`–`#71` are shipped, reviewed, and merged to `main`! Ready for fresh Desktop `dist\desktop` + Pixel 8 APK builds and live validation, or next Owner-prioritized wave.)*
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- *(Final 2 of Carbon's Top 7 UX Blind Spots are active now; once `#70` and `#71` merge, rebuild Desktop `dist\desktop` + Pixel 8 APK for full `v0.7` live validation.)*
+- **Owner Priority Gate:** Live-test `#61`–`#71` on Desktop (`dist\desktop`) and Pixel 8 APK, then queue the next `v0.7` / `v0.8` milestone items.
 
 ---
 
@@ -79,3 +76,5 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#66** | `v0.7` | B | `b20ece8` | First-Minute & Day-2 Self-Healing UX & Hue DHCP mDNS Auto-Heal: zero-LLM `NotConnected`/`ReauthRequired` short-circuit (`not_connected.rs`, excluding drafting/advice prompts), sanitized `local_server_unreachable` error + recovery CTA (`[Retry]`/`[Ask Cloud]`/`[Open Models & Voice]`), capability-aware 4-tile `STARTERS`, `"Settings → Connections"` prompt guidance, and cryptographically pinned Hue mDNS DHCP auto-heal (`bridge_id` + `pinned_spki_sha256` verified before key send + CAS vault update; `50/50` merged `core-api`, `662/662` web, **`95.33 KiB / 120.00 KiB` gzip**) |
 | **#69** | `v0.7` | B | `bd6094b` | Desktop Tray OS Toasts, Mobile Local Notifications & Actionable Insights (`MIGRATION_V13`): `snoozed_until` + single-overdue `task_id` link, `POST /insights/:id/{snooze,done}` (atomic task completion, local + E2EE), `[Mark done]`/`[Snooze 1h]`/`[Tomorrow]` in `Pulse.tsx`, metadata-only zero-PII desktop tray toasts (`tauri-plugin-notification`, Quick Chat excluded) + mobile `InsightNotifier` (`310+35` Rust, `79` desktop, `664` web, `122` mobile, **`95.35 KiB / 120.00 KiB` gzip**) |
 | **#68** | `v0.7` | B | `38ed7f9` | Full-Text Chat/Message Search, Thread-Aware `Ctrl+K` & Cursor Pagination: decrypted-in-RAM `ThreadStore::search_messages` (zero plaintext FTS on disk, zero query logging, `[Action run: ...]` breadcrumb stripping, UTF-8-safe 140-char snippets), `GET /threads/search` & keyset `(updated_at, id)` cursor pagination on `GET /threads` (local + E2EE), debounced lazy `PaletteChatSearch.tsx` (`0.82 kB`), jump-to-message highlight & `"Load more"` pagination (`42+49` `core-store`, `309` `core-api`, `674` web, **`95.59 KiB / 120.00 KiB` gzip**) |
+| **#70** | `v0.7` | B | `0e9f081` | Quick Chat Keyboard PTT, Live `running_tool` SSE Status & 1-Tap Archive Undo: zero-PII `running_tool` SSE status emitted before `McpHost::invoke` (fixed phrases for built-ins, sanitized 40-char names for external MCPs), `streamStore.ts` post-delta status display, hold-`Space` keyboard PTT (`keyboardPtt.ts` w/ empty-composer/modifier/repeat/IME/blur/dialog guards), and 6-second accessible `aria-live="polite"` Archive Undo toast (`archiveUndo.ts`; `312` `core-api`, `126` `core-router`, `685` web) |
+| **#71** | `v0.7` | B | `36c5f5c` | Card-Aware Copy, Native Mobile Share, Table Copy TSV & Markdown Thread Export: `formatMessageForCopy` covering all 8 hydrated card kinds (skipping placeholders, stripping `[Action run: ...]` breadcrumbs, preserving prose-only `speakText`), `navigator.share` Share button with `AbortError` handling & visible live-region error, 1-click `[Copy TSV]` on `<DataTable />` & Markdown tables, and `Export Markdown` `.md` download using `useBrand().display_name` (merged `apps/web` **`738/738`** tests, **`95.62 KiB / 120.00 KiB` gzip**) |
