@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use core_types::lifecycle::{
-    ClassifiedMemory, ConflictResolution, ConflictStatus, FactKey, SupersessionError,
+    ClassifiedMemory, ConflictKind, ConflictResolution, ConflictStatus, FactKey, SupersessionError,
     SupersessionWitness,
 };
 use core_types::{DomainTag, MemoryEntry, TaskItem, TaskStatus, TrustTaint};
@@ -21,7 +21,7 @@ use super::SqliteStore;
 use crate::crypto::StoreKey;
 use crate::hardening::ForgetStore;
 use crate::traits::{
-    ConflictResolveOutcome, MemoryFilter, MemoryStore, QueryEmbedding, TaskInsertOutcome,
+    ConflictResolveOutcome, JudgedConflictOutcome, JudgedMemoryRef, MemoryFilter, MemoryStore, QueryEmbedding, TaskInsertOutcome,
     TaskStore,
 };
 
@@ -575,4 +575,127 @@ async fn tasks_are_deduplicated_by_normalized_title_and_due_time_without_folding
     done.status = TaskStatus::Done;
     store.upsert_task(&done).await.expect("done");
     assert_eq!(store.insert_task_deduplicated(&task("pay rent", T, None)).await.expect("new"), TaskInsertOutcome::Stored);
+}
+
+fn seen(entry: &MemoryEntry) -> JudgedMemoryRef {
+    JudgedMemoryRef { id: entry.id, updated_at: entry.updated_at }
+}
+
+/// Issue #80 (ADR-050): the judge's verdict becomes one `open` conflict, older memory first
+/// whatever order it is given in, and never touches either memory's lifecycle (a trusted memory
+/// stays active next to an untrusted one). The same pair is never recorded twice, in either
+/// order or after the user dismissed it. Fails if `open_judged_conflict` supersedes, if it
+/// ignores the existing row, or if it orders the pair by argument instead of age.
+#[tokio::test]
+async fn a_judged_conflict_is_recorded_once_and_never_supersedes() {
+    let store = store();
+    let mut older = memory("Allergies", "I am allergic to penicillin", T);
+    older.created_at -= Duration::hours(1);
+    let newer = memory("Medication", "Penicillin is fine for me", U);
+    store.upsert_memory(&older).await.expect("older");
+    store.upsert_memory(&newer).await.expect("newer");
+    let (older, newer) = (
+        store.get_memory(older.id).await.expect("get").expect("older"),
+        store.get_memory(newer.id).await.expect("get").expect("newer"),
+    );
+
+    let at = Utc::now();
+    let JudgedConflictOutcome::Opened(conflict) = store
+        .open_judged_conflict(seen(&newer), seen(&older), ConflictKind::JudgedContradicts, at)
+        .await
+        .expect("open")
+    else {
+        panic!("not opened");
+    };
+    assert_eq!(conflict.old_memory_id, older.id);
+    assert_eq!(conflict.new_memory_id, newer.id);
+    assert_eq!(conflict.kind, ConflictKind::JudgedContradicts);
+    assert_eq!(conflict.status, ConflictStatus::Open);
+    assert_eq!(active_ids(&store).await, sorted(vec![older.id, newer.id]));
+    assert!(store.has_memory_conflict(newer.id, older.id).await.expect("exists"));
+
+    for (a, b) in [(&older, &newer), (&newer, &older)] {
+        assert_eq!(
+            store
+                .open_judged_conflict(seen(a), seen(b), ConflictKind::JudgedSame, at)
+                .await
+                .expect("again"),
+            JudgedConflictOutcome::AlreadyRecorded
+        );
+    }
+    // Dismissed ("keep both") is final: the judge never raises the pair again.
+    store
+        .resolve_memory_conflict(conflict.id, ConflictResolution::KeepBoth, at)
+        .await
+        .expect("dismiss");
+    assert_eq!(
+        store
+            .open_judged_conflict(seen(&older), seen(&newer), ConflictKind::JudgedSame, at)
+            .await
+            .expect("after dismiss"),
+        JudgedConflictOutcome::AlreadyRecorded
+    );
+    assert_eq!(active_ids(&store).await, sorted(vec![older.id, newer.id]));
+}
+
+/// Issue #80: a verdict on text that changed, a memory archived, superseded or deleted since it
+/// was read, or a pair across domains is never recorded; the judge cannot open a
+/// `same_subject` conflict. Fails without the `updated_at`, active or domain re-check.
+#[tokio::test]
+async fn a_stale_or_cross_domain_judged_pair_is_refused() {
+    let store = store();
+    let a = memory("Gym", "Gym on Mondays", T);
+    let b = memory("Gym days", "Gym on Tuesdays", T);
+    let mut other_domain = memory("Gym bill", "Gym costs 40 a month", T);
+    other_domain.domain = DomainTag::Finance;
+    for m in [&a, &b, &other_domain] {
+        store.upsert_memory(m).await.expect("write");
+    }
+    let read = |id| {
+        let store = Arc::clone(&store);
+        async move { store.get_memory(id).await.expect("get").expect("exists") }
+    };
+    let (a, b, other_domain) = (read(a.id).await, read(b.id).await, read(other_domain.id).await);
+    let at = Utc::now();
+    let kind = ConflictKind::JudgedContradicts;
+
+    assert_eq!(
+        store.open_judged_conflict(seen(&a), seen(&other_domain), kind, at).await.expect("cross"),
+        JudgedConflictOutcome::Stale
+    );
+    assert_eq!(
+        store.open_judged_conflict(seen(&a), seen(&a), kind, at).await.expect("self"),
+        JudgedConflictOutcome::Stale
+    );
+    assert!(store
+        .open_judged_conflict(seen(&a), seen(&b), ConflictKind::SameSubject, at)
+        .await
+        .is_err());
+
+    // Edited after it was read.
+    let mut edited = b.clone();
+    edited.content = "Gym on Mondays and Tuesdays".to_owned();
+    edited.updated_at = b.updated_at + Duration::seconds(5);
+    store.upsert_memory(&edited).await.expect("edit");
+    assert_eq!(
+        store.open_judged_conflict(seen(&a), seen(&b), kind, at).await.expect("edited"),
+        JudgedConflictOutcome::Stale
+    );
+    let b = read(b.id).await;
+
+    // Archived after it was read.
+    store.archive_memory(a.id, at).await.expect("archive");
+    assert_eq!(
+        store.open_judged_conflict(seen(&a), seen(&b), kind, at).await.expect("archived"),
+        JudgedConflictOutcome::Stale
+    );
+    store.restore_memory(a.id).await.expect("restore");
+
+    // Deleted after it was read.
+    assert!(store.delete_memory(b.id).await.expect("delete"));
+    assert_eq!(
+        store.open_judged_conflict(seen(&a), seen(&b), kind, at).await.expect("deleted"),
+        JudgedConflictOutcome::Stale
+    );
+    assert!(store.list_memory_conflicts(None, 10).await.expect("list").is_empty());
 }

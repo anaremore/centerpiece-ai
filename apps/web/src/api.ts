@@ -636,7 +636,8 @@ export interface MemoryConflict {
   id: string;
   old_memory_id: string;
   new_memory_id: string;
-  kind: "same_subject";
+  /** `same_subject`: same title, other content (#78); `judged_*`: the idle-time local judge (#80). */
+  kind: "same_subject" | "judged_same" | "judged_contradicts";
   status: ConflictStatus;
   resolution: "keep_old" | "keep_new" | "keep_both" | null;
   created_at: string;

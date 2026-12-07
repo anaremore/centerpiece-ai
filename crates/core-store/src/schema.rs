@@ -550,6 +550,47 @@ CREATE TRIGGER IF NOT EXISTS memories_lifecycle_ad AFTER DELETE ON memories BEGI
 END;
 "#;
 
+/// Version 15 (Issue #80, ADR-050): the idle-time contradiction judge's conflict kinds.
+///
+/// SQLite cannot change a `CHECK` in place, so `memory_conflicts` is rebuilt with the same
+/// columns, constraints and indexes and a `kind` set widened by `judged_same` and
+/// `judged_contradicts`. Every existing row is copied unchanged. The delete trigger on `memories`
+/// that names this table is dropped first and created again unchanged afterwards, so the rename
+/// never sees a trigger pointing at a missing table.
+const MIGRATION_V15: &str = r#"
+DROP TRIGGER IF EXISTS memories_lifecycle_ad;
+
+CREATE TABLE memory_conflicts_v15 (
+    id TEXT PRIMARY KEY,
+    old_memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    new_memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('same_subject', 'judged_same', 'judged_contradicts')),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'dismissed')),
+    resolution TEXT CHECK (resolution IS NULL OR resolution IN ('keep_old', 'keep_new', 'keep_both')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    CHECK (old_memory_id <> new_memory_id),
+    CHECK ((status = 'open') = (resolution IS NULL)),
+    UNIQUE (old_memory_id, new_memory_id)
+);
+INSERT INTO memory_conflicts_v15
+    (id, old_memory_id, new_memory_id, kind, status, resolution, created_at, resolved_at)
+SELECT id, old_memory_id, new_memory_id, kind, status, resolution, created_at, resolved_at
+FROM memory_conflicts;
+DROP TABLE memory_conflicts;
+ALTER TABLE memory_conflicts_v15 RENAME TO memory_conflicts;
+CREATE INDEX IF NOT EXISTS idx_memory_conflicts_status_created
+    ON memory_conflicts(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_conflicts_new ON memory_conflicts(new_memory_id);
+
+CREATE TRIGGER IF NOT EXISTS memories_lifecycle_ad AFTER DELETE ON memories BEGIN
+    UPDATE memories SET superseded_by = NULL, superseded_at = NULL
+    WHERE superseded_by = old.id;
+    DELETE FROM memory_conflicts
+    WHERE old_memory_id = old.id OR new_memory_id = old.id;
+END;
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -706,6 +747,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![14_i64, &now],
+        )?;
+    }
+    let has_v15: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 15)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v15 {
+        tx.execute_batch(MIGRATION_V15)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![15_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -1248,5 +1301,121 @@ mod tests {
             )
             .expect("after delete");
         assert_eq!((superseded, conflicts), (None, 0));
+    }
+
+    /// Issue #80 (ADR-050): a version-14 database keeps every conflict row (ids, kind, status,
+    /// resolution, times) through the V15 rebuild; the widened `kind` accepts the judge's labels
+    /// and still refuses free text; the unique pair, the status/resolution check and the delete
+    /// trigger still hold. Fails without V15 (the judge's kinds are refused) or if the rebuild
+    /// loses the trigger (the conflict row survives its memory's deletion).
+    #[test]
+    fn version_14_database_keeps_its_conflicts_and_gains_the_judge_kinds() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+            MIGRATION_V14,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''), (11, ''), (12, ''), (13, ''), (14, '');
+             INSERT INTO memories (id, title_enc, fts_title, fts_body, content_enc, domain, trust, source_refs_json, created_at, updated_at)
+                VALUES ('m1', x'00', '', '', x'00', 'notes', 'trusted_user', '[]', '1', '1'),
+                       ('m2', x'00', '', '', x'00', 'notes', 'trusted_user', '[]', '2', '2'),
+                       ('m3', x'00', '', '', x'00', 'notes', 'trusted_user', '[]', '3', '3');
+             INSERT INTO memory_conflicts (id, old_memory_id, new_memory_id, kind, status, resolution, created_at, resolved_at)
+                VALUES ('c1', 'm1', 'm2', 'same_subject', 'open', NULL, '4', NULL),
+                       ('c2', 'm2', 'm3', 'same_subject', 'dismissed', 'keep_both', '5', '6');",
+        )
+        .expect("v14 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let rows: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id || old_memory_id || new_memory_id || kind || status
+                        || coalesce(resolution, '-') || created_at || coalesce(resolved_at, '-')
+                     FROM memory_conflicts ORDER BY id",
+                )
+                .expect("prepare");
+            stmt.query_map([], |r| r.get(0))
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("collect")
+        };
+        assert_eq!(
+            rows,
+            ["c1m1m2same_subjectopen-4-", "c2m2m3same_subjectdismissedkeep_both56"]
+        );
+        let v15: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migrations WHERE version = 15", [], |r| r.get(0))
+            .expect("v15");
+        assert_eq!(v15, 1);
+        for kind in ["judged_same", "judged_contradicts"] {
+            conn.execute(
+                "INSERT INTO memory_conflicts (id, old_memory_id, new_memory_id, kind, status, created_at)
+                 VALUES (?1, 'm1', 'm3', ?2, 'open', '7')",
+                rusqlite::params![format!("j-{kind}"), kind],
+            )
+            .expect("judge kind accepted");
+            conn.execute("DELETE FROM memory_conflicts WHERE id = ?1", [format!("j-{kind}")])
+                .expect("cleanup");
+        }
+        for (kind, status) in [("free text", "open"), ("judged_same", "resolved")] {
+            assert!(conn
+                .execute(
+                    "INSERT INTO memory_conflicts (id, old_memory_id, new_memory_id, kind, status, created_at)
+                     VALUES ('bad', 'm1', 'm3', ?1, ?2, '7')",
+                    rusqlite::params![kind, status],
+                )
+                .is_err(), "{kind} {status}");
+        }
+        // The pair stays unique and a memory's deletion still drops its conflict rows.
+        assert!(conn
+            .execute(
+                "INSERT INTO memory_conflicts (id, old_memory_id, new_memory_id, kind, status, created_at)
+                 VALUES ('dup', 'm1', 'm2', 'judged_same', 'open', '7')",
+                [],
+            )
+            .is_err());
+        // The re-created delete trigger brings back what the deleted memory superseded (the
+        // foreign key's cascade alone would drop the conflict rows, but never this).
+        conn.execute("UPDATE memories SET superseded_by = 'm2' WHERE id = 'm1'", [])
+            .expect("supersede");
+        conn.execute("DELETE FROM memories WHERE id = 'm2'", []).expect("delete");
+        let (left, superseded): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM memory_conflicts),
+                        (SELECT superseded_by FROM memories WHERE id = 'm1')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("left");
+        assert_eq!((left, superseded), (0, None));
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index'
+                 AND name IN ('idx_memory_conflicts_status_created', 'idx_memory_conflicts_new')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("indexes");
+        assert_eq!(indexes, 2);
     }
 }

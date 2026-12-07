@@ -173,6 +173,11 @@ pub struct DaemonSection {
     /// first installed of the preferred embedding families is used, and with none, recall stays
     /// lexical. Never a cloud tag.
     pub local_embedding_model: Option<String>,
+    /// Issue #80 (ADR-050): while nobody is chatting, ask the **local** model (never the cloud)
+    /// whether pairs of memories in the same domain say the same thing or contradict each other,
+    /// at most 20 pairs per 5 minutes, and list what it finds under "Possible conflicts" for the
+    /// user to settle. Never changes a memory by itself. Off by default.
+    pub enable_contradiction_judge: bool,
     pub cloud: Option<CloudSection>,
     /// Signed-in CLI to use as the cloud model. Needs no API key.
     pub cloud_cli_provider: Option<CloudCliChoice>,
@@ -220,6 +225,7 @@ impl Default for DaemonSection {
             local_num_ctx: None,
             local_keep_alive: None,
             local_embedding_model: None,
+            enable_contradiction_judge: false,
             cloud: None,
             cloud_cli_provider: None,
             cloud_cli_model: None,
@@ -1020,6 +1026,17 @@ notify_on_cloud_exhausted = \"yes\"
 ",
         )
         .is_err());
+    }
+
+    /// Issue #80 (ADR-050): the contradiction judge is opt-in; only a boolean turns it on.
+    #[test]
+    fn the_contradiction_judge_is_off_unless_turned_on() {
+        assert!(!parse("[daemon]").expect("default").daemon.enable_contradiction_judge);
+        let on = parse("[daemon]
+enable_contradiction_judge = true").expect("on");
+        assert!(on.daemon.enable_contradiction_judge);
+        assert!(parse("[daemon]
+enable_contradiction_judge = \"yes\"").is_err());
     }
 
     #[test]

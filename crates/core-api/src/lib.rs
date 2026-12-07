@@ -73,7 +73,8 @@ use axum::{
 use chrono::{Duration, Utc};
 use core_connectors::{IngestSink, WebhookIngestEngine, DEFAULT_MAX_PAYLOAD_BYTES};
 use core_heartbeat::{
-    CloudExhaustionAlert, Consolidator, ConsolidatorConfig, ThreadDistillConfig, ThreadDistiller, HeartbeatEngine, HeartbeatResult,
+    CloudExhaustionAlert, Consolidator, ConsolidatorConfig, ContradictionJudge,
+    ContradictionJudgeConfig, ThreadDistillConfig, ThreadDistiller, HeartbeatEngine, HeartbeatResult,
     NtfyConfig, PushDispatcher, RuleRegistry, SchedulerEngine,
 };
 use core_mcp::McpHost;
@@ -184,6 +185,9 @@ pub struct AppState {
     consolidator: Arc<Consolidator>,
     /// Sleep-time thread distillation (Issue #55), ticked by the daemon like the consolidator.
     thread_distiller: Arc<ThreadDistiller>,
+    /// Idle-time local contradiction judge (Issue #80, ADR-050), ticked by the daemon. Off unless
+    /// [`Self::with_contradiction_judge`] turns it on.
+    contradiction_judge: Arc<ContradictionJudge>,
     scheduler: Arc<SchedulerEngine>,
     /// What the scheduler's jobs do, also run on demand by `POST /schedules/:id/run` (Issue #22).
     jobs: Arc<jobs::JobRunner>,
@@ -272,6 +276,11 @@ impl AppState {
             .with_policy(router.shared_policy())
             .with_local_router(Arc::clone(&router)),
         );
+        let contradiction_judge = Arc::new(contradiction_judge(
+            &store,
+            &router,
+            ContradictionJudgeConfig::default(),
+        ));
         let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
         let connectors = Arc::new(ConnectorSupervisor::new(Arc::clone(&router)));
         let google = Arc::new(GoogleOAuth::new(
@@ -314,6 +323,7 @@ impl AppState {
             heartbeat,
             consolidator,
             thread_distiller,
+            contradiction_judge,
             scheduler,
             jobs,
             last_active: Arc::new(AtomicI64::new(Utc::now().timestamp())),
@@ -330,6 +340,22 @@ impl AppState {
             memory_embeddings,
             quota_probe: None,
         }
+    }
+
+    /// Issue #80 (ADR-050): turns the idle-time contradiction judge on (`enabled`) or leaves it
+    /// off. It only ever asks the router's **local** model (`ForceLocal`, background slot) and
+    /// only opens conflicts for the user to settle. Call it before anything takes a copy.
+    #[must_use]
+    pub fn with_contradiction_judge(mut self, enabled: bool) -> Self {
+        self.contradiction_judge = Arc::new(contradiction_judge(
+            &self.store,
+            &self.router,
+            ContradictionJudgeConfig {
+                enabled,
+                ..ContradictionJudgeConfig::default()
+            },
+        ));
+        self
     }
 
     /// Issue #63a: runs the owner's `quota_probe_cmd` (bounded, cached, fail-closed) for the
@@ -607,6 +633,12 @@ impl AppState {
         &self.thread_distiller
     }
 
+    /// To be ticked by the daemon (Issue #80): judges memory pairs with the local model while
+    /// idle, at most 20 pairs per 5 minutes.
+    pub fn contradiction_judge(&self) -> &ContradictionJudge {
+        &self.contradiction_judge
+    }
+
     pub fn scheduler(&self) -> &SchedulerEngine {
         &self.scheduler
     }
@@ -621,6 +653,22 @@ impl AppState {
         self.last_active
             .store(Utc::now().timestamp(), Ordering::Relaxed);
     }
+}
+
+/// The contradiction judge over `store`, asking `router`'s local model only.
+fn contradiction_judge(
+    store: &Arc<SqliteStore>,
+    router: &Arc<ModelRouter>,
+    config: ContradictionJudgeConfig,
+) -> ContradictionJudge {
+    ContradictionJudge::new(
+        config,
+        Arc::clone(store) as _,
+        Arc::clone(store) as _,
+        Arc::clone(store) as _,
+        Arc::new(core_router::SystemClock),
+    )
+    .with_local_router(Arc::clone(router))
 }
 
 /// What the heartbeat, the scheduler and its job runner are built from.
@@ -996,6 +1044,9 @@ struct IsDeserialize;
 impl<T> NotDeserialize<()> for T {}
 impl<T: serde::de::DeserializeOwned> NotDeserialize<IsDeserialize> for T {}
 const _: () = <CloudConsentGrant as NotDeserialize<_>>::OK;
+
+#[cfg(test)]
+mod contradiction_judge_tests;
 
 #[cfg(test)]
 mod usage_tests;

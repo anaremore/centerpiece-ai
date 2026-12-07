@@ -691,6 +691,8 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
         access,
     )
     .with_embedding_model(config.daemon.local_embedding_model.clone())
+    // Issue #80 (ADR-050): local-only, idle-only, opt-in.
+    .with_contradiction_judge(config.daemon.enable_contradiction_judge)
     .with_webhooks(webhooks)
     .with_setup(SetupOptions {
         // `--local-relay` pins the relay like `relay_url` in the file (Issue #42).

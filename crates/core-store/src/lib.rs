@@ -26,7 +26,7 @@ pub use sqlite::SqliteStore;
 pub use traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
     InsightCompletion, InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
-    ConflictResolveOutcome, GoalFilter, MemoryConflict, MemoryFilter, MemoryLifecycle, MemorySearchHit, MemoryStore,
+    ConflictResolveOutcome, GoalFilter, JudgedConflictOutcome, JudgedMemoryRef, MemoryConflict, MemoryFilter, MemoryLifecycle, MemorySearchHit, MemoryStore,
     RememberOutcome, TaskInsertOutcome, QueryEmbedding, ProfileStore, ProposalOutcome, UndoOutcome, UndoScope, RawCaptureFilter, RawCaptureStore,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
     TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UsageStore,

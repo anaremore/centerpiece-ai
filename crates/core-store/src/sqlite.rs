@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, SecondsFormat, Utc};
 use core_types::lifecycle::{
-    ConflictResolution, ConflictStatus, FactKey, SupersessionWitness,
+    ConflictKind, ConflictResolution, ConflictStatus, FactKey, SupersessionWitness,
 };
 use core_types::{
     ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DevicePlatform, DeviceRole,
@@ -38,8 +38,8 @@ use crate::search::{
 use crate::traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
     InsightCompletion, InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
-    ConflictResolveOutcome, MemoryConflict, MemoryFilter, MemoryLifecycle, MemorySearchHit,
-    MemoryStore, QueryEmbedding, RawCaptureFilter, RawCaptureStore, RememberOutcome,
+    ConflictResolveOutcome, JudgedConflictOutcome, JudgedMemoryRef, MemoryConflict, MemoryFilter,
+    MemoryLifecycle, MemorySearchHit, MemoryStore, QueryEmbedding, RawCaptureFilter, RawCaptureStore, RememberOutcome,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
     TaskInsertOutcome, TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UsageStore,
 };
@@ -2529,6 +2529,27 @@ impl MemoryStore for SqliteStore {
         self.with_writer(move |conn, _| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let outcome = crate::memory_lifecycle::resolve_conflict_tx(&tx, id, resolution, at)?;
+            tx.commit()?;
+            Ok(outcome)
+        })
+        .await
+    }
+
+    async fn has_memory_conflict(&self, a: Uuid, b: Uuid) -> StoreResult<bool> {
+        self.with_reader(move |conn, _| crate::memory_lifecycle::conflict_exists(conn, a, b))
+            .await
+    }
+
+    async fn open_judged_conflict(
+        &self,
+        a: JudgedMemoryRef,
+        b: JudgedMemoryRef,
+        kind: ConflictKind,
+        at: DateTime<Utc>,
+    ) -> StoreResult<JudgedConflictOutcome> {
+        self.with_writer(move |conn, _| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome = crate::memory_lifecycle::open_judged_conflict_tx(&tx, a, b, kind, at)?;
             tx.commit()?;
             Ok(outcome)
         })

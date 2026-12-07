@@ -32,6 +32,8 @@ const THREAD_DISTILL_PERIOD: Duration = Duration::from_secs(60);
 /// batches of `core_api::EMBED_BACKFILL_BATCH` one run may embed.
 const EMBED_BACKFILL_PERIOD: Duration = Duration::from_secs(5 * 60);
 const EMBED_BACKFILL_MAX_BATCHES: usize = 8;
+/// How often the idle-time contradiction judge may run (Issue #80): its own 5-minute budget.
+const CONTRADICTION_JUDGE_PERIOD: Duration = Duration::from_secs(5 * 60);
 const TOOL_REFRESH_PERIOD: Duration = Duration::from_secs(60 * 60);
 const TOOL_RETRY_PERIOD: Duration = Duration::from_secs(60);
 
@@ -109,6 +111,14 @@ impl Background {
         tasks.spawn(every(stopped.clone(), EMBED_BACKFILL_PERIOD, move || {
             embed_memories(embeddings.clone())
         }));
+
+        // Issue #80 (`ADR-050`): local model only, while idle, at most 20 pairs per run.
+        if state.contradiction_judge().config().enabled {
+            let judge = state.clone();
+            tasks.spawn(every(stopped.clone(), CONTRADICTION_JUDGE_PERIOD, move || {
+                judge_contradictions(judge.clone())
+            }));
+        }
 
         for folder in drop_folders.into_iter().filter(|f| f.source.enabled) {
             let watcher = Arc::new(DropFolderWatcher::new(folder, Arc::clone(&sink))?);
@@ -273,6 +283,18 @@ async fn distill_threads(state: AppState) {
         }
         Ok(_) => {}
         Err(_) => warn!("chat threads could not be distilled"),
+    }
+}
+
+async fn judge_contradictions(state: AppState) {
+    let idle = state.clone();
+    let is_idle = move || idle.is_idle();
+    match state.contradiction_judge().judge_once(&is_idle).await {
+        Ok(report) if !report.flagged.is_empty() => {
+            info!(count = report.flagged.len(), "possible memory conflicts found");
+        }
+        Ok(_) => {}
+        Err(_) => warn!("the contradiction judge could not run"),
     }
 }
 

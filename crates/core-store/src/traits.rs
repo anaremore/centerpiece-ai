@@ -170,6 +170,26 @@ pub enum ConflictResolveOutcome {
     Stale,
 }
 
+/// One side of a pair the contradiction judge read (Issue #80): the memory and the `updated_at`
+/// it had when its text was read, so a judgment of text that was edited since is never recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JudgedMemoryRef {
+    pub id: Uuid,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// What [`MemoryStore::open_judged_conflict`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JudgedConflictOutcome {
+    /// A new `open` conflict, older memory first.
+    Opened(MemoryConflict),
+    /// The pair already has a conflict row (either order, any status); nothing changed.
+    AlreadyRecorded,
+    /// A memory is gone, no longer active, edited since it was read, or the two are in different
+    /// domains; nothing changed.
+    Stale,
+}
+
 /// What [`TaskStore::insert_task_deduplicated`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskInsertOutcome {
@@ -570,6 +590,21 @@ pub trait MemoryStore: Send + Sync {
         resolution: ConflictResolution,
         at: DateTime<Utc>,
     ) -> StoreResult<Option<ConflictResolveOutcome>>;
+    /// Issue #80 (ADR-050): whether `a` and `b` already have a conflict row, in either order and
+    /// whatever its status (a dismissed pair is never raised again).
+    async fn has_memory_conflict(&self, a: Uuid, b: Uuid) -> StoreResult<bool>;
+    /// Issue #80 (ADR-050): records the idle-time judge's verdict on a pair as an `open` conflict
+    /// for the user to settle. In one write transaction: both memories must exist, be active,
+    /// share a domain and still have the `updated_at` they were read with, and the pair must have
+    /// no conflict row yet. The older memory (`created_at`, then id) becomes `old_memory_id`.
+    /// Never supersedes, archives or changes a memory. `kind` must be a judged kind.
+    async fn open_judged_conflict(
+        &self,
+        a: JudgedMemoryRef,
+        b: JudgedMemoryRef,
+        kind: ConflictKind,
+        at: DateTime<Utc>,
+    ) -> StoreResult<JudgedConflictOutcome>;
 }
 
 #[async_trait]

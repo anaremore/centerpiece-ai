@@ -15,7 +15,8 @@ use crate::crypto::VaultCipher;
 use crate::error::{StoreError, StoreResult};
 use crate::sqlite::{fmt_ts, parse_ts, parse_trust, parse_uuid, upsert_memory_tx, upsert_task_tx};
 use crate::traits::{
-    ConflictResolveOutcome, MemoryConflict, MemoryLifecycle, RememberOutcome, TaskInsertOutcome,
+    ConflictResolveOutcome, JudgedConflictOutcome, JudgedMemoryRef, MemoryConflict,
+    MemoryLifecycle, RememberOutcome, TaskInsertOutcome,
 };
 
 /// Most active memories one `remember_memory` compares against (same `fact_key`).
@@ -221,6 +222,80 @@ pub(crate) fn remember_memory_tx(
         outcome.conflicts.push(conflict_id);
     }
     Ok(outcome)
+}
+
+/// Whether `a` and `b` have a conflict row, in either order, whatever its status.
+pub(crate) fn conflict_exists(conn: &Connection, a: Uuid, b: Uuid) -> StoreResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_conflicts
+            WHERE (old_memory_id = ?1 AND new_memory_id = ?2)
+               OR (old_memory_id = ?2 AND new_memory_id = ?1))",
+        params![a.to_string(), b.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
+/// The body of `MemoryStore::open_judged_conflict` (see there).
+pub(crate) fn open_judged_conflict_tx(
+    tx: &Transaction<'_>,
+    a: JudgedMemoryRef,
+    b: JudgedMemoryRef,
+    kind: ConflictKind,
+    at: DateTime<Utc>,
+) -> StoreResult<JudgedConflictOutcome> {
+    if !matches!(kind, ConflictKind::JudgedSame | ConflictKind::JudgedContradicts) {
+        return Err(StoreError::InvalidData(
+            "only a judged conflict kind can be opened by the judge".to_owned(),
+        ));
+    }
+    if a.id == b.id {
+        return Ok(JudgedConflictOutcome::Stale);
+    }
+    // (domain, active, created_at, updated_at) as stored now.
+    let read = |id: Uuid| -> StoreResult<Option<(String, bool, String, String)>> {
+        Ok(tx
+            .query_row(
+                "SELECT domain, superseded_by IS NULL AND archived_at IS NULL, created_at, updated_at
+                 FROM memories WHERE id = ?1",
+                params![id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
+    };
+    let (Some(row_a), Some(row_b)) = (read(a.id)?, read(b.id)?) else {
+        return Ok(JudgedConflictOutcome::Stale);
+    };
+    let unchanged = |row: &(String, bool, String, String), seen: &JudgedMemoryRef| {
+        row.1 && parse_ts(&row.3).is_ok_and(|stored| stored == seen.updated_at)
+    };
+    if row_a.0 != row_b.0 || !unchanged(&row_a, &a) || !unchanged(&row_b, &b) {
+        return Ok(JudgedConflictOutcome::Stale);
+    }
+    if conflict_exists(tx, a.id, b.id)? {
+        return Ok(JudgedConflictOutcome::AlreadyRecorded);
+    }
+    let created = |row: &(String, bool, String, String)| parse_ts(&row.2);
+    let (old, new) = if (created(&row_a)?, a.id) <= (created(&row_b)?, b.id) {
+        (a.id, b.id)
+    } else {
+        (b.id, a.id)
+    };
+    let conflict_id = Uuid::new_v4();
+    tx.execute(
+        "INSERT INTO memory_conflicts (id, old_memory_id, new_memory_id, kind, status, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'open', ?5)",
+        params![
+            conflict_id.to_string(),
+            old.to_string(),
+            new.to_string(),
+            kind.as_str(),
+            fmt_ts(at)
+        ],
+    )?;
+    match get_conflict(tx, conflict_id)? {
+        Some(conflict) => Ok(JudgedConflictOutcome::Opened(conflict)),
+        None => Err(StoreError::InvalidData("memory_conflicts: row just written is missing".to_owned())),
+    }
 }
 
 const CONFLICT_COLUMNS: &str =
