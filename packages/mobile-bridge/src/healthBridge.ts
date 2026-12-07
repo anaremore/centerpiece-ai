@@ -60,7 +60,9 @@ export type HealthConnectRecord =
       startTime: Instant;
       endTime: Instant;
       exerciseType?: number;
-    };
+    }
+  /** `WeightRecord`: `weight.inKilograms`. */
+  | { recordType: "WeightRecord"; metadata: { id: string }; time: Instant; weightKg: number };
 
 /** Ranges outside which a reading is treated as a sensor or shim error and dropped. */
 export const HEALTH_LIMITS = {
@@ -73,6 +75,8 @@ export const HEALTH_LIMITS = {
   workoutMinutes: { min: 0, max: 24 * 60 },
   workoutEnergyKcal: { min: 0, max: 20_000 },
   workoutDistanceM: { min: 0, max: 1_000_000 },
+  /** Body weight, kilograms. */
+  weightKg: { min: 20, max: 500 },
 } as const;
 
 /** Health Connect `STAGE_TYPE_*` values that count as asleep: SLEEPING, LIGHT, DEEP, REM. */
@@ -332,6 +336,14 @@ export async function normalizeHealthConnect(records: readonly HealthConnectReco
         await n.emit(id, at, workoutMetrics(minutes));
         break;
       }
+      case "WeightRecord": {
+        const at = n.time(record.time);
+        if (at === null) break;
+        await n.emit(id, at, [
+          { idType: "weight", metricType: "weight", value: record.weightKg, unit: "kg", range: HEALTH_LIMITS.weightKg },
+        ]);
+        break;
+      }
       default:
         n.drop("unknown_type");
     }
@@ -365,7 +377,7 @@ export interface HealthSyncPlan {
 function recordTime(source: "healthkit" | "health_connect", record: HealthKitSample | HealthConnectRecord): number {
   if (source === "healthkit") return toEpochMs((record as HealthKitSample).endDate);
   const r = record as HealthConnectRecord;
-  return toEpochMs(r.recordType === "RestingHeartRateRecord" ? r.time : r.endTime);
+  return toEpochMs(r.recordType === "RestingHeartRateRecord" || r.recordType === "WeightRecord" ? r.time : r.endTime);
 }
 
 /** Per-source delta watermarks. Persist with `toJSON` / `fromJSON` (timestamps and anchors only). */
@@ -467,6 +479,13 @@ export class HealthDeltaTracker {
     for (const mark of Object.values(next)) mark.latestMs = Math.min(mark.latestMs, now);
     const { batches, oversized } = splitIntoBatches(items);
     return { batches, oversized, dropped, next };
+  }
+
+  /** Removes the sources starting with `prefix` whose watermark is before `beforeMs` (old day entries). */
+  prune(prefix: string, beforeMs: number): void {
+    for (const [source, mark] of [...this.#marks]) {
+      if (source.startsWith(prefix) && mark.latestMs < beforeMs) this.#marks.delete(source);
+    }
   }
 
   /** Moves the watermarks once a plan's batches are delivered or queued. Never moves backwards. */

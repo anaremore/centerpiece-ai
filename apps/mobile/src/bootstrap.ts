@@ -43,6 +43,13 @@ import {
   PersistentOutboxStorage,
   mapShare,
   splitIntoBatches,
+  type HealthConnectNutritionRecord,
+  type LocalDays,
+  NUTRITION_CATCH_UP_DAYS,
+  NUTRITION_DAY_SOURCE_PREFIX,
+  NUTRITION_RECORD_TYPE,
+  nutritionReadStart,
+  planNutritionDays,
 } from "../../../packages/mobile-bridge/src/index.ts";
 import type { AppLifecycle } from "./biometricGate.ts";
 import { deleteOutboxKey, loadOrCreateOutboxKey } from "./outboxKey.ts";
@@ -52,7 +59,7 @@ import { type CapacitorBridge, type MobileRuntime, installMobileRuntime } from "
 /** Names the ingest shims register under. Generic: no brand in plugin names. */
 export const BRIDGE_PLUGIN_NAMES = {
   healthKit: "HealthKitBridge",
-  healthConnect: "HealthConnectBridge",
+  healthConnect: "HealthConnect",
   share: "ShareBridge",
   notifications: "NotificationIngest",
 } as const;
@@ -63,7 +70,22 @@ export const HEALTH_CONNECT_TYPES: readonly HealthConnectRecord["recordType"][] 
   "SleepSessionRecord",
   "RestingHeartRateRecord",
   "ExerciseSessionRecord",
+  "WeightRecord",
 ];
+
+/** Every Health Connect type the Android shim reads (and asks read permission for). */
+export type HealthConnectRecordType = HealthConnectRecord["recordType"] | typeof NUTRITION_RECORD_TYPE;
+export const HEALTH_CONNECT_READ_TYPES: readonly HealthConnectRecordType[] = [...HEALTH_CONNECT_TYPES, NUTRITION_RECORD_TYPE];
+
+/** The first Health Connect sync reads this far back; later ones continue from the watermarks. */
+export const HEALTH_CONNECT_CATCH_UP_MS = NUTRITION_CATCH_UP_DAYS * 24 * 60 * 60 * 1000;
+/**
+ * Most records one `readDelta` returns per type. The watermark moves to the last one read, so a
+ * long catch-up continues on the next sync instead of overflowing the outbox (100 entries).
+ */
+export const HEALTH_CONNECT_READ_LIMIT = 250;
+/** Diary apps write a few records per meal; a day is summed whole, so this is generous. */
+export const HEALTH_CONNECT_NUTRITION_READ_LIMIT = 2000;
 
 /** iOS `HealthKitBridgePlugin.swift`. Read-only. */
 export interface NativeHealthKitPlugin {
@@ -72,14 +94,42 @@ export interface NativeHealthKitPlugin {
   querySamples(options: { type: HealthKitSample["type"]; since: number }): Promise<{ samples: HealthKitSample[] }>;
 }
 
-/** Android `HealthConnectBridgePlugin.kt`. Read-only. */
+/** Android `HealthConnectPlugin.kt`. Read-only: it never writes to Health Connect. */
 export interface NativeHealthConnectPlugin {
-  isAvailable(): Promise<{ available: boolean }>;
-  /** Records of one type whose end is at or after `since` (epoch ms), shaped as `HealthConnectRecord`. */
-  readRecords(options: {
-    recordType: HealthConnectRecord["recordType"];
-    since: number;
-  }): Promise<{ records: HealthConnectRecord[] }>;
+  /** `needsUpdate`: Health Connect is installed but must be updated first (Android 13 and older). */
+  isAvailable(): Promise<{ available: boolean; needsUpdate?: boolean }>;
+  /** The record types whose read permission is granted. */
+  checkPermissions(): Promise<{ granted: string[] }>;
+  /** Shows Health Connect's own permission sheet for every type this app reads. */
+  requestPermissions(): Promise<{ granted: string[] }>;
+  /**
+   * Records of the granted `recordTypes` whose time is at or after `sinceIso`, oldest first, at most
+   * `limit` (`hasMore` when more were there). Types not granted are skipped, not an error.
+   */
+  readDelta(options: {
+    sinceIso: string;
+    recordTypes: HealthConnectRecordType[];
+    limit: number;
+  }): Promise<{ records: unknown[]; hasMore: boolean }>;
+}
+
+/** What Settings shows for Health Connect (Android only). */
+export interface HealthConnectStatus {
+  available: boolean;
+  needsUpdate: boolean;
+  /** Read permissions granted, as record types. */
+  granted: HealthConnectRecordType[];
+  /** All types granted: nothing more to ask for. */
+  connected: boolean;
+  /** The last sync that read Health Connect, epoch ms (this run only). */
+  lastSyncAt: number | null;
+}
+
+/** Health Connect controls for the Settings screen. Foreground only; sync stays in the background lane. */
+export interface HealthConnectControl {
+  status(): Promise<HealthConnectStatus>;
+  /** Opens the permission sheet, then reports the new status. */
+  connect(): Promise<HealthConnectStatus>;
 }
 
 /** iOS `ShareExtensionBridge.swift` (App Group handoff) / Android `ShareIntentHandler.kt`. */
@@ -145,6 +195,8 @@ export interface MobileCompanionOptions {
   /** For voice memos: uploads now if online, else they are sealed into the outbox. */
   voice?: { upload: AudioUploader; isOnline: () => boolean };
   now?: () => number;
+  /** Local calendar days for nutrition totals. Default: the phone's time zone. */
+  localDays?: LocalDays;
 }
 
 export type SyncStepError = "unavailable" | "outbox_unavailable";
@@ -163,6 +215,8 @@ export interface MobileCompanion {
   /** `null` if the outbox key could not be obtained; ingest then queues nothing. */
   readonly outbox: EncryptedOfflineOutbox | null;
   readonly voiceMemos: VoiceMemoBridge | null;
+  /** Present on Android when the Health Connect shim is installed. */
+  readonly healthConnect: HealthConnectControl | null;
   /** Ingests what the native side has waiting, then drains the outbox. Never touches the gate. */
   syncInBackground(send: OutboxSender): Promise<BackgroundSyncResult>;
   setNotificationAllowlist(packages: readonly string[]): Promise<void>;
@@ -286,8 +340,14 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
     ? plugin<NativeHealthKitPlugin>(bridge, BRIDGE_PLUGIN_NAMES.healthKit, ["isAvailable", "querySamples"])
     : null;
   const healthConnect = native
-    ? plugin<NativeHealthConnectPlugin>(bridge, BRIDGE_PLUGIN_NAMES.healthConnect, ["isAvailable", "readRecords"])
+    ? plugin<NativeHealthConnectPlugin>(bridge, BRIDGE_PLUGIN_NAMES.healthConnect, [
+        "isAvailable",
+        "checkPermissions",
+        "requestPermissions",
+        "readDelta",
+      ])
     : null;
+  let healthConnectSyncedAt: number | null = null;
   const share = native ? plugin<NativeSharePlugin>(bridge, BRIDGE_PLUGIN_NAMES.share, ["consumePending", "clearPending"]) : null;
   const notifications = native
     ? plugin<NativeNotificationPlugin>(bridge, BRIDGE_PLUGIN_NAMES.notifications, ["setAllowedPackages", "drain", "clear"])
@@ -340,23 +400,89 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       return queued;
     }
     if (healthConnect && (await healthConnect.isAvailable())?.available === true) {
-      const records: HealthConnectRecord[] = [];
-      for (const recordType of HEALTH_CONNECT_TYPES) {
-        const since = tracker.since(`health_connect:${recordType}`);
-        const got = (await healthConnect.readRecords({ recordType, since }))?.records;
-        if (!Array.isArray(got)) throw new Error("unavailable");
-        for (const record of got) if (record?.recordType === recordType) records.push(record);
-      }
-      const plan = await tracker.planHealthConnect(records, now());
-      const queued = await enqueue(notForgotten(plan.batches.flatMap((b) => b.items)), startEpoch);
-      if (startEpoch === epoch) {
-        tracker.commit(plan);
-        await persistHealthState();
-      }
-      return queued;
+      return syncHealthConnect(healthConnect, startEpoch);
     }
     return 0;
   }
+
+  /** One `readDelta` of one type; anything not of that type is ignored (it moves no watermark). */
+  async function readType(
+    hc: NativeHealthConnectPlugin,
+    recordType: HealthConnectRecordType,
+    sinceMs: number,
+    limit: number,
+  ): Promise<{ records: unknown[]; hasMore: boolean }> {
+    const got = await hc.readDelta({ sinceIso: new Date(sinceMs).toISOString(), recordTypes: [recordType], limit });
+    if (!got || !Array.isArray(got.records)) throw new Error("unavailable");
+    const records = got.records.filter(
+      (r) => typeof r === "object" && r !== null && (r as { recordType?: unknown }).recordType === recordType,
+    );
+    return { records, hasMore: got.hasMore === true };
+  }
+
+  async function syncHealthConnect(hc: NativeHealthConnectPlugin, startEpoch: number): Promise<number> {
+    const at = now();
+    // Per-record types: from each watermark (minus the overlap), never more than the catch-up window back.
+    const records: HealthConnectRecord[] = [];
+    for (const recordType of HEALTH_CONNECT_TYPES) {
+      const since = Math.max(tracker.since(`health_connect:${recordType}`), at - HEALTH_CONNECT_CATCH_UP_MS);
+      const got = await readType(hc, recordType, since, HEALTH_CONNECT_READ_LIMIT);
+      records.push(...(got.records as HealthConnectRecord[]));
+    }
+    const plan = await tracker.planHealthConnect(records, at);
+    // Nutrition: whole local days, re-summed, sent only when a day's figure changed.
+    const readStartMs = nutritionReadStart(tracker, at, options.localDays);
+    const meals = await readType(hc, NUTRITION_RECORD_TYPE, readStartMs, HEALTH_CONNECT_NUTRITION_READ_LIMIT);
+    const nutrition = await planNutritionDays(meals.records as HealthConnectNutritionRecord[], {
+      tracker,
+      now: at,
+      readStartMs,
+      truncated: meals.hasMore,
+      forgetUntilMs,
+      days: options.localDays,
+    });
+    const items = [...plan.batches.flatMap((b) => b.items), ...nutrition.items];
+    const queued = await enqueue(notForgotten(items), startEpoch);
+    if (startEpoch === epoch) {
+      tracker.commit(plan);
+      tracker.commit(nutrition);
+      // Day figures older than the re-read window are never compared again.
+      tracker.prune(NUTRITION_DAY_SOURCE_PREFIX, at - HEALTH_CONNECT_CATCH_UP_MS - 2 * 24 * 60 * 60 * 1000);
+      await persistHealthState();
+      healthConnectSyncedAt = at;
+    }
+    return queued;
+  }
+
+  function grantedTypes(granted: unknown): HealthConnectRecordType[] {
+    const list = Array.isArray(granted) ? granted : [];
+    return HEALTH_CONNECT_READ_TYPES.filter((type) => list.includes(type));
+  }
+
+  async function healthConnectStatus(hc: NativeHealthConnectPlugin, granted?: unknown): Promise<HealthConnectStatus> {
+    const availability = await hc.isAvailable();
+    const available = availability?.available === true;
+    const types = available ? grantedTypes(granted ?? (await hc.checkPermissions())?.granted) : [];
+    return {
+      available,
+      needsUpdate: availability?.needsUpdate === true,
+      granted: types,
+      connected: available && types.length === HEALTH_CONNECT_READ_TYPES.length,
+      lastSyncAt: healthConnectSyncedAt,
+    };
+  }
+
+  const healthConnectControl: HealthConnectControl | null = healthConnect
+    ? {
+        status: () => healthConnectStatus(healthConnect),
+        async connect() {
+          const before = await healthConnectStatus(healthConnect);
+          if (!before.available) return before;
+          const result = await healthConnect.requestPermissions();
+          return healthConnectStatus(healthConnect, result?.granted);
+        },
+      }
+    : null;
 
   async function ingestShares(startEpoch: number): Promise<number> {
     if (!share) return 0;
@@ -457,6 +583,7 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
     runtime.gate?.lock();
     allowlist = new Set();
     tracker = new HealthDeltaTracker();
+    healthConnectSyncedAt = null;
     const ok = await settle([
       async () => {
         if (outbox) await outbox.wipeAll();
@@ -522,6 +649,7 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
     runtime,
     outbox,
     voiceMemos,
+    healthConnect: healthConnectControl,
     syncInBackground(send) {
       if (disposed) return Promise.resolve({ queued: 0, drain: null, errors: { drain: "unavailable" } });
       syncing ??= runSync(send).finally(() => {

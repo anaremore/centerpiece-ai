@@ -28,7 +28,8 @@ use core_router::{
     CloudProviderConfig, CloudProviderKind, LocalProviderConfig, ModelRouter, RouterConfig,
 };
 use core_store::{
-    AuditFilter, AuditStore, DeviceStore, InsightStore, LedgerStore, MemoryStore, RawCaptureFilter,
+    AuditFilter, AuditStore, DeviceStore, HealthMetricFilter, InsightStore, LedgerStore, MemoryStore,
+    RawCaptureFilter,
     RawCaptureStore, SecretVaultStore, SqliteStore, StoreKey, TaskStore, ThreadStore,
     TimeSeriesStore,
 };
@@ -1387,6 +1388,83 @@ async fn broad_health_questions_pull_the_latest_readings() {
     }
     assert!(!local.contains("vo2max"), "{local}");
     assert!(!local.contains("ZETAMART"), "a health turn pulls no ledger rows");
+}
+
+/// Issue #75: weight and the food diary's day totals arrive from the phone as `health_metric`
+/// items: a resend is a duplicate, a corrected total is a new row, everything is `health` and
+/// untrusted. Asking about calories under the most open preset then answers locally from the
+/// newest total and the macros, and never reaches the cloud model.
+#[tokio::test]
+async fn phone_nutrition_and_weight_answer_locally_and_never_reach_the_cloud() {
+    let daemon = Daemon::start().await;
+    set_policy(&daemon, PrivacyPreset::OpenDefault).await;
+    let at = |minutes: i64| (Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+    let item = |id: &str, metric_type: &str, value: f64, unit: &str, minutes: i64| {
+        json!({ "kind": "health_metric", "external_id": id, "metric_type": metric_type,
+                "value": value, "unit": unit, "recorded_at": at(minutes) })
+    };
+    let batch = json!({ "items": [
+        item("hc:weight:w-1", "weight", 72.4, "kg", 90),
+        item("hc:nutrition_day:2026-12-07:calories_eaten:1", "calories_eaten", 450.0, "kcal", 60),
+        item("hc:nutrition_day:2026-12-07:protein_eaten:1", "protein_eaten", 31.0, "g", 60),
+        item("hc:nutrition_day:2026-12-07:carbs_eaten:1", "carbs_eaten", 52.0, "g", 60),
+        item("hc:nutrition_day:2026-12-07:fat_eaten:1", "fat_eaten", 14.0, "g", 60),
+        item("hc:nutrition_day:2026-12-07:breakfast:1", "breakfast", 450.0, "kcal", 60),
+    ]});
+    let first = daemon.post("/api/v1/companion/ingest", batch.clone()).await;
+    assert_eq!(
+        first,
+        json!({ "received": 6, "stored": 6, "duplicates": 0 })
+    );
+    let again = daemon.post("/api/v1/companion/ingest", batch).await;
+    assert_eq!(
+        again,
+        json!({ "received": 6, "stored": 0, "duplicates": 6 })
+    );
+    // Lunch logged: the phone sends the new day total under a new id, stamped later.
+    let lunch = json!({ "items": [
+        item("hc:nutrition_day:2026-12-07:calories_eaten:2", "calories_eaten", 1180.0, "kcal", 5),
+    ]});
+    let second = daemon.post("/api/v1/companion/ingest", lunch).await;
+    assert_eq!(
+        second,
+        json!({ "received": 1, "stored": 1, "duplicates": 0 })
+    );
+    let stored = daemon
+        .store
+        .query_health_metrics(&HealthMetricFilter::default())
+        .await
+        .expect("metrics");
+    assert_eq!(stored.len(), 7);
+    for metric in &stored {
+        assert_eq!(metric.domain, DomainTag::Health);
+        assert_eq!(metric.trust, TrustTaint::UntrustedExternal);
+    }
+
+    for message in ["How many calories did I eat today?", "what's my weight?"] {
+        let thread = daemon.new_thread().await;
+        let request = json!({ "thread_id": thread, "message": message, "target": "auto" });
+        let events = daemon.chat(&request).await;
+        assert_eq!(events[0].0, "start", "{events:?}");
+        assert_eq!(events[0].1["domains"], json!(["health"]), "{message}");
+        assert_eq!(events[0].1["backend"], "local", "{message}");
+        let local = daemon.local.last_body.lock().expect("lock").clone();
+        if message.contains("calories") {
+            assert!(local.contains("calories eaten: 1180 kcal"), "{local}");
+            assert!(local.contains("protein eaten: 31 g"), "{local}");
+            assert!(
+                !local.contains("calories eaten: 450 kcal"),
+                "the older total is not the answer"
+            );
+        } else {
+            assert!(local.contains("weight: 72.4 kg"), "{local}");
+        }
+    }
+    assert_eq!(
+        daemon.cloud.hits(),
+        0,
+        "no health figure ever reaches the cloud"
+    );
 }
 
 async fn set_policy(daemon: &Daemon, preset: PrivacyPreset) {

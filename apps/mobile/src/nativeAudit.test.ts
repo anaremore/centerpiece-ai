@@ -62,7 +62,7 @@ const EXPECTED = [
   "android/java/companion/shims/DeviceSecureStoragePlugin.kt",
   "android/java/companion/shims/DeviceBiometricPlugin.kt",
   "android/java/companion/shims/PairingQrScannerPlugin.kt",
-  "android/java/companion/shims/HealthConnectBridgePlugin.kt",
+  "android/java/companion/shims/HealthConnectPlugin.kt",
   "android/java/companion/shims/NotificationIngestService.kt",
   "android/java/companion/shims/ShareIntentHandler.kt",
   "android/res/xml/backup_rules.xml",
@@ -300,6 +300,19 @@ describe("native shims: notifications and shares", () => {
     const text = swift("ShareExtensionBridge.swift");
     assert.match(text, /completeUntilFirstUserAuthentication/);
     assert.match(text, /isExcludedFromBackup = true/);
+  });
+
+  it("Health Connect is read-only, asks read permissions only, and sends no food names (Issue #75)", () => {
+    const text = kotlin("HealthConnectPlugin.kt");
+    assert.doesNotMatch(text, /insertRecords|updateRecords|deleteRecords|aggregate|getWritePermission/);
+    assert.match(text, /HealthPermission\.getReadPermission\(it\)/);
+    assert.match(text, /createRequestPermissionResultContract\(\)\.createIntent\(context, READ_PERMISSIONS\)/);
+    // Types not granted are skipped before any read.
+    assert.ok(text.indexOf("!in granted) continue") < text.indexOf("client.readRecords("));
+    for (const type of ["StepsRecord", "SleepSessionRecord", "RestingHeartRateRecord", "ExerciseSessionRecord", "WeightRecord", "NutritionRecord"]) {
+      assert.match(text, new RegExp(`"${type}" to ${type}::class`), type);
+    }
+    assert.doesNotMatch(text, /record\.name|"name"/, "food names stay on the phone");
   });
 
   it("HealthKit is read-only", () => {

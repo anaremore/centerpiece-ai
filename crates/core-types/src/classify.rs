@@ -264,6 +264,23 @@ const HEALTH_BIGRAMS: &[(&str, &str)] = &[
     ("resting", "heart"),
     ("my", "weight"),
     ("my", "sleep"),
+    // Issue #75: food diary figures (calories, macros, meals) synced from the phone. Always about
+    // the user ("my", "I ate"), never a general nutrition fact such as "calories in a banana".
+    ("my", "calories"),
+    ("my", "calorie"),
+    ("my", "macros"),
+    ("my", "protein"),
+    ("my", "carbs"),
+    ("my", "nutrition"),
+    ("my", "diet"),
+    ("my", "meals"),
+    ("my", "intake"),
+    ("calorie", "intake"),
+    ("protein", "intake"),
+    ("i", "ate"),
+    ("i", "eaten"),
+    ("i", "eat"),
+    ("i", "weigh"),
 ];
 
 const FINANCE_WORDS: &[&str] = &[
@@ -1230,6 +1247,38 @@ mod tests {
         assert_eq!(follow_up_domains("play it", std::iter::empty()), None);
         // Never a carry of `Public` or `Notes` alone.
         assert_eq!(follow_up_domains("play it", ["hello"]), None);
+    }
+
+    /// Issue #75: questions about the food diary and weight synced from the phone are `health`
+    /// (local only); general nutrition facts and Rust macros stay public. Fails without the
+    /// Issue #75 bigrams.
+    #[test]
+    fn food_diary_questions_are_health() {
+        for text in [
+            "How many calories did I eat today?",
+            "what did I eat for breakfast",
+            "Did I hit my protein goal?",
+            "how are my macros looking this week",
+            "What was my calorie intake yesterday?",
+            "how much do I weigh now",
+        ] {
+            assert!(
+                domains(text).contains(&Health),
+                "{text}: {:?}",
+                domains(text)
+            );
+        }
+        for text in [
+            "How many calories are in a banana?",
+            "How do Rust macros work?",
+            "What is a good source of protein?",
+        ] {
+            assert!(
+                !domains(text).contains(&Health),
+                "{text}: {:?}",
+                domains(text)
+            );
+        }
     }
 
     #[test]

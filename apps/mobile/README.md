@@ -12,7 +12,7 @@ from `brand.toml` via `brand.generated.json` or is read at run time (`Bundle.mai
 | `src/nativeKeyStore.ts`, `src/biometricGate.ts`, `src/qrScanner.ts` | TypeScript side of the three security plugins. |
 | `src/outboxKey.ts` | `loadOrCreateOutboxKey` / `deleteOutboxKey`: the outbox key (`mobile_outbox_key.v1`) in `DeviceSecureStorage`, imported as a non-extractable AES-GCM-256 `CryptoKey`; deleted on unpair. |
 | `native/ios/Plugins/*.swift` | `DeviceSecureStorage` (Keychain), `DeviceBiometric` (LAContext), `PairingQrScanner` (AVFoundation, QR only), `HealthKitBridge` (read-only), `ShareBridge` + `ShareInbox` (App Group handoff), `CompanionBridgeViewController` (registration). |
-| `native/android/java/companion/shims/*.kt` | `DeviceSecureStorage` (Keystore AES-256-GCM), `DeviceBiometric` (BiometricPrompt), `PairingQrScanner` (CameraX + ML Kit, QR only), `HealthConnectBridge` (read-only), `NotificationIngest` (+ `NotificationIngestService`), `ShareBridge` (`ShareIntentHandler`). |
+| `native/android/java/companion/shims/*.kt` | `DeviceSecureStorage` (Keystore AES-256-GCM), `DeviceBiometric` (BiometricPrompt), `PairingQrScanner` (CameraX + ML Kit, QR only), `HealthConnect` (read-only; steps, sleep, resting HR, workouts, weight, meals/macros), `NotificationIngest` (+ `NotificationIngestService`), `ShareBridge` (`ShareIntentHandler`). |
 | `native/android/res/xml/` | `backup_rules.xml`, `data_extraction_rules.xml`: key file, outbox and WebView storage never backed up or transferred. |
 
 ## Checks (any OS)
@@ -70,7 +70,7 @@ npm run cap:sync
    registerPlugin(companion.shims.DeviceSecureStoragePlugin::class.java)
    registerPlugin(companion.shims.DeviceBiometricPlugin::class.java)
    registerPlugin(companion.shims.PairingQrScannerPlugin::class.java)
-   registerPlugin(companion.shims.HealthConnectBridgePlugin::class.java)
+   registerPlugin(companion.shims.HealthConnectPlugin::class.java)
    registerPlugin(companion.shims.NotificationIngestPlugin::class.java)
    registerPlugin(companion.shims.ShareIntentHandler::class.java)
    ```
@@ -93,14 +93,41 @@ npm run cap:sync
    <uses-permission android:name="android.permission.RECORD_AUDIO" />
    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
-   <uses-permission android:name="android.health.permission.READ_STEPS" />
-   <uses-permission android:name="android.health.permission.READ_SLEEP" />
-   <uses-permission android:name="android.health.permission.READ_RESTING_HEART_RATE" />
-   <uses-permission android:name="android.health.permission.READ_EXERCISE" />
+   <!-- Health Connect reads (note the `android.permission.health.` prefix). -->
+   <uses-permission android:name="android.permission.health.READ_STEPS" />
+   <uses-permission android:name="android.permission.health.READ_SLEEP" />
+   <uses-permission android:name="android.permission.health.READ_RESTING_HEART_RATE" />
+   <uses-permission android:name="android.permission.health.READ_EXERCISE" />
+   <uses-permission android:name="android.permission.health.READ_WEIGHT" />
+   <uses-permission android:name="android.permission.health.READ_NUTRITION" />
+   <queries><package android:name="com.google.android.apps.healthdata" /></queries>
    ```
-   and, on the main activity, an `ACTION_SEND` / `text/plain` intent filter for shares.
-5. Notification access and Health Connect read permissions are granted by the user in system
-   settings; the shims only read what is already granted, and the notification allowlist starts empty.
+   On the main activity, an `ACTION_SEND` / `text/plain` intent filter for shares and the Health
+   Connect rationale filter (Android 13 and older); inside `<application>`, the Android 14+ alias.
+   Without them Health Connect's permission sheet does not open:
+   ```xml
+   <intent-filter>
+     <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
+   </intent-filter>
+   ...
+   <activity-alias android:name="ViewPermissionUsageActivity" android:exported="true"
+       android:targetActivity=".MainActivity"
+       android:permission="android.permission.START_VIEW_PERMISSION_USAGE">
+     <intent-filter>
+       <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
+       <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
+     </intent-filter>
+   </activity-alias>
+   ```
+5. Notification access is granted by the user in system settings, and the notification allowlist
+   starts empty. Health Connect read permissions are asked from Settings → Devices → Health Connect
+   ("Connect Health Connect" opens Health Connect's own sheet); the shim only reads what is granted.
+   For meals and macros, also let the food diary app (e.g. MyFitnessPal) write to Health Connect in
+   its own settings; it then syncs on every app open, resume and reconnect (30 days on the first).
+6. Updating an existing generated project: delete `HealthConnectBridgePlugin.kt` from
+   `android/app/src/main/java/companion/shims/`, copy `HealthConnectPlugin.kt`, change the
+   `registerPlugin` line, and fix the permission names above (`android.health.permission.*` is wrong).
+7. Build with JDK 21 (Android Studio's bundled JBR works): `./gradlew assembleDebug`.
 
 ## Entry point
 

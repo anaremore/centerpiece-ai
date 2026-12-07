@@ -24,7 +24,9 @@ const LEXICON: [Domain, Set<string>, Set<string>][] = [
     words(
       "a1c allergy allergies antibiotic antibiotics anxiety bpm cardiologist cholesterol clinic depression dermatologist diabetes diabetic diagnosed diagnosis doctor doctors dosage dose doses fever glucose hdl headache hospital ibuprofen insomnia insulin lab labs ldl metformin medication medications medicine meds migraine mmhg nurse pain pharmacy physician prescribed prescription prescriptions slept surgery symptom symptoms therapist therapy vaccine mcg abortion adderall biopsy cancer chemo chemotherapy contraception hiv miscarriage mri ozempic pregnancy pregnant ssri ssris std stds sti tumor ultrasound xanax",
     ),
-    words("mg_dl blood_pressure blood_sugar blood_test heart_rate resting_heart my_weight my_sleep"),
+    words(
+      "mg_dl blood_pressure blood_sugar blood_test heart_rate resting_heart my_weight my_sleep my_calories my_calorie my_macros my_protein my_carbs my_nutrition my_diet my_meals my_intake calorie_intake protein_intake i_ate i_eaten i_eat i_weigh",
+    ),
   ],
   [
     "finance",
