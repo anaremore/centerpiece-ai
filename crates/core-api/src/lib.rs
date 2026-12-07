@@ -23,6 +23,7 @@ mod consent;
 mod devices;
 mod discovery;
 mod error;
+mod finance_import;
 mod forget;
 mod google_oauth;
 mod google_photos;
@@ -686,6 +687,14 @@ fn user_routes() -> Router<AppState> {
             post(notifications::undo_fatigue),
         )
         .route("/connectors/status", get(records::connector_status))
+        // Issue #76: one-drop bank statement import (OFX, QFX, bank CSV). Paired devices too: it
+        // only adds the owner's own Finance records, untrusted and deduplicated, and the E2EE
+        // session's general body limit applies there.
+        .route(
+            "/finance/import",
+            post(finance_import::import)
+                .layer(DefaultBodyLimit::max(finance_import::MAX_FINANCE_IMPORT_BODY_BYTES)),
+        )
         .route(
             "/finance/transactions",
             get(records::list_finance_transactions),

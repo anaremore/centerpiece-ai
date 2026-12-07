@@ -12,8 +12,9 @@ use std::{
 use anyhow::{bail, ensure, Context};
 use core_connectors::{
     CaldavConfig, DropFolderConfig, ImapAuth, ImapConfig, IngestSourceConfig, JmapSessionConfig,
-    SimplefinConfig, SubfolderRule, WebhookPreset, WebhookSourceConfig, WebhookTokenHash,
-    DEFAULT_IMAPS_PORT,
+    LocalRepoConfig, SimplefinConfig, SubfolderRule, WebhookPreset, WebhookSourceConfig,
+    WebhookTokenHash, WeightUnit, DEFAULT_IMAPS_PORT, DEFAULT_REPO_MAX_FILE_BYTES,
+    DEFAULT_REPO_MAX_TOTAL_BYTES,
 };
 use core_mcp::{
     CloudBackedStdio, EffectClass, HttpServerConfig, HttpTransport, McpHost, McpResult,
@@ -25,6 +26,24 @@ use serde::Deserialize;
 use crate::secrets::read_secret;
 
 const MAX_PULL_POLL_SECS: u64 = 86_400;
+/// Default rescan period of a `[[daemon.local_repos]]` folder (15 min).
+const DEFAULT_LOCAL_REPO_SCAN_SECS: u64 = 900;
+/// Largest per-file cap a `[[daemon.local_repos]]` entry may set (8 MiB).
+const MAX_LOCAL_REPO_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest total cap a `[[daemon.local_repos]]` entry may set (256 MiB).
+const MAX_LOCAL_REPO_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+const fn local_repo_scan_secs() -> u64 {
+    DEFAULT_LOCAL_REPO_SCAN_SECS
+}
+
+const fn local_repo_file_bytes() -> u64 {
+    DEFAULT_REPO_MAX_FILE_BYTES
+}
+
+const fn local_repo_total_bytes() -> u64 {
+    DEFAULT_REPO_MAX_TOTAL_BYTES
+}
 
 const fn yes() -> bool {
     true
@@ -90,6 +109,34 @@ pub struct DropFolderSection {
     default_account: Option<String>,
     #[serde(default)]
     subfolders: Vec<SubfolderRule>,
+    /// Issue #76: `"kg"` or `"lb"`, the unit of MyFitnessPal weight columns whose header names
+    /// none. Without it such weights are reported, never guessed.
+    mfp_weight_unit: Option<WeightUnit>,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+/// `[[daemon.local_repos]]` (Issue #76): indexes a local folder or git checkout, strictly
+/// read-only, as untrusted memories. There is no `trust` key: such a folder is always
+/// `untrusted_external`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRepoSection {
+    slug: String,
+    /// Absolute path.
+    path: PathBuf,
+    display_name: Option<String>,
+    #[serde(default = "notes")]
+    domain: DomainTag,
+    #[serde(default = "local_repo_file_bytes")]
+    max_file_bytes: u64,
+    #[serde(default = "local_repo_total_bytes")]
+    max_total_bytes: u64,
+    /// Read the branch, HEAD commit and recent reflog of a `.git` directory at the root.
+    #[serde(default = "yes")]
+    git_summary: bool,
+    #[serde(default = "local_repo_scan_secs")]
+    scan_secs: u64,
     #[serde(default = "yes")]
     enabled: bool,
 }
@@ -192,6 +239,8 @@ pub struct ScheduledPull<T> {
 pub struct Integrations {
     pub webhooks: Vec<WebhookSourceConfig>,
     pub drop_folders: Vec<DropFolderConfig>,
+    /// Issue #76: read-only local folders and git checkouts, with their rescan period.
+    pub local_repos: Vec<ScheduledPull<LocalRepoConfig>>,
     pub caldav: Vec<ScheduledPull<CaldavConfig>>,
     pub simplefin: Vec<ScheduledPull<SimplefinConfig>>,
     pub jmap: Vec<ScheduledPull<JmapSessionConfig>>,
@@ -217,6 +266,7 @@ impl Integrations {
     pub fn new(
         webhooks: &[WebhookSection],
         drop_folders: &[DropFolderSection],
+        local_repos: &[LocalRepoSection],
         caldav_sections: &[CaldavSection],
         simplefin_sections: &[SimplefinSection],
         jmap_sections: &[JmapSection],
@@ -229,6 +279,7 @@ impl Integrations {
             .iter()
             .map(|s| &s.slug)
             .chain(drop_folders.iter().map(|s| &s.slug))
+            .chain(local_repos.iter().map(|s| &s.slug))
             .chain(caldav_sections.iter().map(|s| &s.slug))
             .chain(simplefin_sections.iter().map(|s| &s.slug))
             .chain(jmap_sections.iter().map(|s| &s.slug))
@@ -259,6 +310,12 @@ impl Integrations {
                 .map(|section| {
                     drop_folder(section)
                         .with_context(|| format!("in drop folder {:?}", section.slug))
+                })
+                .collect::<Result<_, _>>()?,
+            local_repos: local_repos
+                .iter()
+                .map(|section| {
+                    local_repo(section).with_context(|| format!("in local repo {:?}", section.slug))
                 })
                 .collect::<Result<_, _>>()?,
             caldav: caldav_sections
@@ -421,7 +478,41 @@ fn drop_folder(section: &DropFolderSection) -> anyhow::Result<DropFolderConfig> 
     if let Some(account) = &section.default_account {
         config = config.with_default_account(account);
     }
+    if let Some(unit) = section.mfp_weight_unit {
+        config = config.with_mfp_weight_unit(unit);
+    }
     Ok(config)
+}
+
+fn local_repo(section: &LocalRepoSection) -> anyhow::Result<ScheduledPull<LocalRepoConfig>> {
+    ensure!(section.path.is_absolute(), "path must be absolute");
+    ensure!(
+        (60..=MAX_PULL_POLL_SECS).contains(&section.scan_secs),
+        "scan_secs must be 60 to {MAX_PULL_POLL_SECS}"
+    );
+    ensure!(
+        (1..=MAX_LOCAL_REPO_FILE_BYTES).contains(&section.max_file_bytes),
+        "max_file_bytes must be 1 to {MAX_LOCAL_REPO_FILE_BYTES}"
+    );
+    ensure!(
+        (1..=MAX_LOCAL_REPO_TOTAL_BYTES).contains(&section.max_total_bytes),
+        "max_total_bytes must be 1 to {MAX_LOCAL_REPO_TOTAL_BYTES}"
+    );
+    let display_name = section
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&section.slug);
+    let config = LocalRepoConfig::new(&section.slug, display_name, &section.path, section.domain)?
+        .with_max_file_bytes(section.max_file_bytes)
+        .with_max_total_bytes(section.max_total_bytes)
+        .with_git_summary(section.git_summary)
+        .with_enabled(section.enabled);
+    Ok(ScheduledPull {
+        config,
+        poll_secs: section.scan_secs,
+    })
 }
 
 fn mcp_server(
@@ -527,6 +618,12 @@ impl Integrations {
                 .iter()
                 .filter(|folder| folder.source.enabled)
                 .map(|folder| folder.source.domain),
+        );
+        connectors.extend(
+            self.local_repos
+                .iter()
+                .filter(|repo| repo.config.source.enabled)
+                .map(|repo| repo.config.source.domain),
         );
         topology.mcp_tool_domains = self
             .mcp_servers

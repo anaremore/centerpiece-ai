@@ -15,6 +15,10 @@ use crate::ingest::{
     compute_dedup_key, deterministic_uuid, IngestBatch, IngestItem, IngestRecord, IngestSink,
     IngestSourceConfig, IngestStats, IngestStore, DEFAULT_MAX_PAYLOAD_BYTES,
 };
+use crate::mfp::{
+    detect_csv_dialect, parse_mfp_measurement_csv, parse_mfp_nutrition_csv, CsvDialect, WeightUnit,
+};
+use crate::ofx::parse_ofx;
 use crate::takeout::{parse_takeout_json, MAX_TAKEOUT_JSON_BYTES};
 use crate::webhook::parse_flexible_timestamp;
 
@@ -198,6 +202,10 @@ pub struct DropFolderConfig {
     pub debounce_ms: u64,
     /// Read-only guarantee (always `true` by default; watcher never mutates user files).
     pub read_only: bool,
+    /// Issue #76: the unit of a MyFitnessPal `Measurement-Summary` weight column whose header
+    /// names none. `None`: such weights are reported as an error, never guessed.
+    #[serde(default)]
+    pub mfp_weight_unit: Option<WeightUnit>,
 }
 
 impl DropFolderConfig {
@@ -216,6 +224,7 @@ impl DropFolderConfig {
             max_files_per_scan: DEFAULT_MAX_FILES_PER_SCAN,
             debounce_ms: DEFAULT_DEBOUNCE_WINDOW.as_millis() as u64,
             read_only: true,
+            mfp_weight_unit: None,
         })
     }
 
@@ -234,6 +243,13 @@ impl DropFolderConfig {
     #[must_use]
     pub fn with_default_account(mut self, account: impl Into<String>) -> Self {
         self.default_account = Some(account.into());
+        self
+    }
+
+    /// Issue #76: the unit of unitless MyFitnessPal weight columns in this folder.
+    #[must_use]
+    pub const fn with_mfp_weight_unit(mut self, unit: WeightUnit) -> Self {
+        self.mfp_weight_unit = Some(unit);
         self
     }
 
@@ -622,7 +638,7 @@ impl<S: IngestStore> DropFolderWatcher<S> {
     }
 }
 
-fn push_item_chunked(
+pub(crate) fn push_item_chunked(
     item: IngestItem,
     chunk: &mut Vec<IngestItem>,
     tx: &mpsc::Sender<Vec<IngestItem>>,
@@ -840,7 +856,8 @@ fn process_file_entry(
         return;
     }
 
-    // 3. Only parse supported extensions (.md, .txt, .csv, and Google Takeout .json).
+    // 3. Only parse supported extensions (.md, .txt, .csv, Google Takeout .json, and the OFX bank
+    //    statements .ofx / .qfx of Issue #76).
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -848,7 +865,7 @@ fn process_file_entry(
     let Some(ext) = ext else {
         return;
     };
-    if !matches!(ext.as_str(), "md" | "txt" | "csv" | "json") {
+    if !matches!(ext.as_str(), "md" | "txt" | "csv" | "json" | "ofx" | "qfx") {
         return;
     }
     // Any `.json` may sit in a folder (settings, exports): one too large to be a Takeout sidecar
@@ -930,11 +947,7 @@ fn process_file_entry(
             }
         },
         "csv" => match String::from_utf8(bytes) {
-            Ok(text) => match parse_bank_csv(
-                &config.source.slug,
-                config.effective_default_account(),
-                &text,
-            ) {
+            Ok(text) => match parse_drop_csv(config, &text) {
                 Ok(parsed) => {
                     stats.errors.extend(parsed.errors);
                     for item in parsed.items {
@@ -951,6 +964,20 @@ fn process_file_entry(
                     .push(format!("non-UTF-8 CSV file '{rel_str}': {err}"));
             }
         },
+        // Issue #76: OFX 1.x SGML / 2.x XML and Quicken QFX statements, always Finance + untrusted.
+        "ofx" | "qfx" => match parse_ofx(&bytes, now) {
+            Ok(parsed) => {
+                stats.errors.extend(
+                    parsed.errors.into_iter().map(|e| format!("in '{rel_str}': {e}")),
+                );
+                for item in parsed.items {
+                    push_item_chunked(item, chunk, tx);
+                }
+            }
+            Err(err) => stats
+                .errors
+                .push(format!("OFX parse error in '{rel_str}': {err}")),
+        },
         // Takeout sidecars and Keep notes; any other JSON is ignored without an error.
         "json" => {
             if let Some(item) =
@@ -965,7 +992,7 @@ fn process_file_entry(
 
 /// Reads at most `max_bytes + 1` bytes from `path` using `File::take`, preventing
 /// unbounded memory allocation if a file grows concurrently after `metadata()`.
-fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ConnectorError> {
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ConnectorError> {
     let file = fs::File::open(path)?;
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
@@ -1179,6 +1206,21 @@ fn extract_first_heading(body: &str) -> Option<String> {
 // Deterministic RFC 4180 Bank CSV Parser (`date,description,amount`)
 // ---------------------------------------------------------------------------
 
+/// Parses a drop-folder CSV by its dialect (Issue #76): MyFitnessPal `Nutrition-Summary` and
+/// `Measurement-Summary` exports become `DomainTag::Health` metrics, anything else is read as a
+/// bank statement (`DomainTag::Finance`). Every record is `TrustTaint::UntrustedExternal`, whatever
+/// the folder's own scope: a file's content decides its domain, never its location.
+fn parse_drop_csv(config: &DropFolderConfig, text: &str) -> Result<CsvParseOutput, ConnectorError> {
+    let slug = &config.source.slug;
+    match detect_csv_dialect(text) {
+        CsvDialect::MfpNutrition => parse_mfp_nutrition_csv(slug, text),
+        CsvDialect::MfpMeasurement => parse_mfp_measurement_csv(slug, text, config.mfp_weight_unit),
+        CsvDialect::Bank | CsvDialect::Unknown => {
+            parse_bank_csv(slug, config.effective_default_account(), text)
+        }
+    }
+}
+
 /// Output of `parse_bank_csv`, separating valid parsed items from per-row errors.
 #[derive(Debug, Default)]
 pub struct CsvParseOutput {
@@ -1207,28 +1249,40 @@ pub fn parse_bank_csv(
         return Ok(CsvParseOutput::default());
     };
     let headers: Vec<String> = header_row
-        .into_iter()
-        .map(|h| h.trim().to_ascii_lowercase())
+        .iter()
+        .map(|h| normalize_csv_header(h))
         .collect();
 
     let date_idx = headers
         .iter()
-        .position(|h| matches!(h.as_str(), "date" | "posted_date" | "transaction_date"))
+        .position(|h| BANK_DATE_HEADERS.contains(&h.as_str()))
         .ok_or_else(|| {
             ConnectorError::ParseError("CSV missing required 'date' column".to_owned())
         })?;
     let desc_idx = headers
         .iter()
-        .position(|h| matches!(h.as_str(), "description" | "merchant" | "payee"))
+        .position(|h| BANK_DESCRIPTION_HEADERS.contains(&h.as_str()))
         .ok_or_else(|| {
             ConnectorError::ParseError("CSV missing required 'description' column".to_owned())
         })?;
-    let amount_idx = headers
-        .iter()
-        .position(|h| h == "amount")
-        .ok_or_else(|| {
-            ConnectorError::ParseError("CSV missing required 'amount' column".to_owned())
-        })?;
+    // Issue #76: one signed `amount` column, or the split dialect of many banks and card issuers
+    // (`Debit`/`Credit`, `Withdrawals`/`Deposits`, `Money Out`/`Money In`).
+    let amount_columns = match headers.iter().position(|h| BANK_AMOUNT_HEADERS.contains(&h.as_str())) {
+        Some(idx) => AmountColumns::Signed(idx),
+        None => {
+            let debit = headers.iter().position(|h| BANK_DEBIT_HEADERS.contains(&h.as_str()));
+            let credit = headers.iter().position(|h| BANK_CREDIT_HEADERS.contains(&h.as_str()));
+            match (debit, credit) {
+                (Some(debit), Some(credit)) => AmountColumns::Split { debit, credit },
+                _ => {
+                    return Err(ConnectorError::ParseError(
+                        "CSV missing required 'amount' column (or 'debit' and 'credit' columns)"
+                            .to_owned(),
+                    ))
+                }
+            }
+        }
+    };
 
     let account_idx = headers.iter().position(|h| h == "account");
     let currency_idx = headers.iter().position(|h| h == "currency");
@@ -1259,15 +1313,15 @@ pub fn parse_bank_csv(
             continue;
         }
 
-        let date_raw = cols.get(date_idx).map(String::as_str).unwrap_or("").trim();
-        let desc_raw = cols.get(desc_idx).map(String::as_str).unwrap_or("").trim();
-        let amount_raw = cols
-            .get(amount_idx)
-            .map(String::as_str)
-            .unwrap_or("")
-            .trim();
+        let col = |idx: usize| cols.get(idx).map(String::as_str).unwrap_or("").trim();
+        let date_raw = col(date_idx);
+        let desc_raw = col(desc_idx);
+        let amount_blank = match amount_columns {
+            AmountColumns::Signed(idx) => col(idx).is_empty(),
+            AmountColumns::Split { debit, credit } => col(debit).is_empty() && col(credit).is_empty(),
+        };
 
-        if date_raw.is_empty() && desc_raw.is_empty() && amount_raw.is_empty() {
+        if date_raw.is_empty() && desc_raw.is_empty() && amount_blank {
             continue;
         }
 
@@ -1282,7 +1336,11 @@ pub fn parse_bank_csv(
                 continue;
             }
         };
-        let amount_cents = match parse_amount_cents(amount_raw) {
+        let amount = match amount_columns {
+            AmountColumns::Signed(idx) => parse_amount_cents(col(idx)),
+            AmountColumns::Split { debit, credit } => split_amount_cents(col(debit), col(credit)),
+        };
+        let amount_cents = match amount {
             Ok(cents) => cents,
             Err(_) => {
                 push_csv_row_error(
@@ -1368,7 +1426,91 @@ pub fn parse_bank_csv(
     Ok(output)
 }
 
-fn push_csv_row_error(errors: &mut Vec<String>, suppressed: &mut usize, msg: String) {
+/// Where a bank CSV keeps its amounts.
+#[derive(Clone, Copy)]
+enum AmountColumns {
+    /// One signed column: negative is money out.
+    Signed(usize),
+    /// Money out and money in in separate columns, each usually unsigned.
+    Split { debit: usize, credit: usize },
+}
+
+/// Header names (after [`normalize_csv_header`]) of a bank CSV's columns.
+pub(crate) const BANK_DATE_HEADERS: &[&str] = &[
+    "date",
+    "posted_date",
+    "transaction_date",
+    "post_date",
+    "posting_date",
+    "trans_date",
+    "booking_date",
+];
+pub(crate) const BANK_DESCRIPTION_HEADERS: &[&str] = &[
+    "description",
+    "merchant",
+    "payee",
+    "name",
+    "details",
+    "transaction_description",
+];
+pub(crate) const BANK_AMOUNT_HEADERS: &[&str] = &["amount", "transaction_amount"];
+pub(crate) const BANK_DEBIT_HEADERS: &[&str] = &[
+    "debit",
+    "debits",
+    "debit_amount",
+    "withdrawal",
+    "withdrawals",
+    "money_out",
+    "paid_out",
+];
+pub(crate) const BANK_CREDIT_HEADERS: &[&str] = &[
+    "credit",
+    "credits",
+    "credit_amount",
+    "deposit",
+    "deposits",
+    "money_in",
+    "paid_in",
+];
+
+/// Lowercases a CSV header, drops a parenthesized unit (`Fat (g)` -> `fat`) and punctuation, and
+/// joins words with `_` (`Transaction Date` -> `transaction_date`, `Body Fat %` -> `body_fat`).
+#[must_use]
+pub fn normalize_csv_header(raw: &str) -> String {
+    let raw = raw.trim().trim_start_matches('\u{feff}');
+    let without_unit = match (raw.find('('), raw.rfind(')')) {
+        (Some(open), Some(close)) if open < close => format!("{}{}", &raw[..open], &raw[close + 1..]),
+        _ => raw.to_owned(),
+    };
+    without_unit
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// The signed cents of a split-dialect row: money out (`debit`) is negative whatever its sign in
+/// the file, money in (`credit`) positive. A row with both is their difference; with neither, an
+/// error.
+fn split_amount_cents(debit: &str, credit: &str) -> Result<i64, ConnectorError> {
+    if debit.is_empty() && credit.is_empty() {
+        return Err(ConnectorError::ParseError("empty debit and credit".to_owned()));
+    }
+    let magnitude = |raw: &str| -> Result<i64, ConnectorError> {
+        if raw.is_empty() {
+            return Ok(0);
+        }
+        parse_amount_cents(raw)?
+            .checked_abs()
+            .ok_or_else(|| ConnectorError::ParseError("amount overflow".to_owned()))
+    };
+    magnitude(credit)?
+        .checked_sub(magnitude(debit)?)
+        .ok_or_else(|| ConnectorError::ParseError("amount overflow".to_owned()))
+}
+
+pub(crate) fn push_csv_row_error(errors: &mut Vec<String>, suppressed: &mut usize, msg: String) {
     if errors.len() < MAX_ERRORS_PER_FILE {
         errors.push(msg);
     } else {
