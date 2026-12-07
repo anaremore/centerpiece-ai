@@ -199,7 +199,9 @@ pub async fn chat(
         ));
     }
     // Issue #45: validated (and the request's copy wiped) before anything else is looked at.
-    let attachments = validate_attachments(&mut body.attachments).map_err(rejection_error)?;
+    let attachments = validate_attachments(&mut body.attachments)
+        .await
+        .map_err(rejection_error)?;
     if attachments.is_some() {
         if body.consent_token.is_some() {
             return Err(ApiError::invalid(
@@ -3450,7 +3452,7 @@ mod offer_tests {
             "name": "notes.txt", "mime_type": "text/plain", "data_base64": "aGVsbG8=",
         }]))
         .expect("files");
-        let attachments = validate_attachments(&mut files).expect("valid");
+        let attachments = validate_attachments(&mut files).await.expect("valid");
         assert!(attachments.is_some());
         let (request, _) = build_request_with(&state, &body("paint the lamp red", &["public"], "auto"), attachments)
             .await

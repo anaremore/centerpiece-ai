@@ -16,7 +16,9 @@
 //! - the Spotify Web API (Connect control, library) and recently-played history sync (`spotify`),
 //! - OFX/QFX statements (`ofx`), MyFitnessPal CSV exports (`mfp`) and the one-drop finance import
 //!   (`finance_import`), and
-//! - a strictly read-only local directory / git repository indexer (`local_repo`, `gitignore`).
+//! - a strictly read-only local directory / git repository indexer (`local_repo`, `gitignore`),
+//!   and
+//! - sandboxed pure-Rust PDF text extraction for chat attachments and drop-folder PDFs (`pdf`).
 
 pub mod caldav;
 pub mod drop_folder;
@@ -39,6 +41,7 @@ pub mod mfp;
 pub mod netguard;
 pub mod oauth;
 pub mod ofx;
+pub mod pdf;
 pub mod simplefin;
 pub mod spotify;
 pub mod spotify_oauth;

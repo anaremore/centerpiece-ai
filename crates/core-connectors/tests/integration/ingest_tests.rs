@@ -1107,3 +1107,159 @@ async fn takeout_json_sidecars_ingest_untrusted_and_other_json_is_ignored() {
     assert_eq!(again.items_ingested, 0);
     assert!(again.errors.is_empty());
 }
+
+/// Issue #77: a minimal one-font PDF, one entry of `pages` per page, paragraphs split on blank
+/// lines (each line its own text line).
+fn sample_pdf(pages: &[String]) -> Vec<u8> {
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
+    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    objects.push(
+        format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len()).into_bytes(),
+    );
+    objects.push(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+    );
+    for (i, page) in pages.iter().enumerate() {
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R \
+                 /Resources << /Font << /F1 3 0 R >> >> >>",
+                5 + 2 * i
+            )
+            .into_bytes(),
+        );
+        let mut content = String::from("BT /F1 10 Tf 72 720 Td\n");
+        for paragraph in page.split("\n\n") {
+            // A blank line between paragraphs: two moves down.
+            content.push_str("T* ");
+            for line in paragraph.lines() {
+                let escaped = line.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+                content.push_str(&format!("0 -12 Td ({escaped}) Tj\n"));
+            }
+            content.push_str("ET BT /F1 10 Tf 72 700 Td\n");
+        }
+        content.push_str("ET\n");
+        objects.push(
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()).into_bytes(),
+        );
+    }
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (n, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n", n + 1).as_bytes());
+        out.extend(body);
+        out.extend(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        out.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// Issue #77: a dropped PDF becomes overlapping, page-labelled, untrusted memory chunks that the
+/// embedding backfill picks up; a rescan adds nothing; scans, password-protected and bomb PDFs
+/// are reported in plain English without stopping the scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_pdfs_become_untrusted_chunked_memories() {
+    let store = open_test_store();
+    let sink = Arc::new(IngestSink::new(Arc::clone(&store)));
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("inbox");
+    fs::create_dir_all(root.join("Trusted")).unwrap();
+
+    let paragraph = |n: usize| {
+        format!(
+            "Clause {n} sets out how the tenant pays rent for unit {n}.\nIt continues on a second line about deposits."
+        )
+    };
+    let pages: Vec<String> = (0..3)
+        .map(|p| (0..8).map(|i| paragraph(p * 8 + i)).collect::<Vec<_>>().join("\n\n"))
+        .collect();
+    // A subfolder the user marked trusted: a PDF there is still untrusted.
+    fs::write(root.join("Trusted").join("lease.pdf"), sample_pdf(&pages)).unwrap();
+    fs::write(root.join("scan.pdf"), b"%PDF-1.7\n%%EOF\n".as_slice()).unwrap();
+    fs::write(root.join("fake.pdf"), b"this is not a pdf").unwrap();
+    fs::write(root.join("note.md"), "# Plain note\nstill read").unwrap();
+
+    let config = DropFolderConfig::new(
+        IngestSourceConfig {
+            slug: "inbox".to_owned(),
+            display_name: "Inbox".to_owned(),
+            domain: DomainTag::Notes,
+            trust: TrustTaint::TrustedUser,
+            enabled: true,
+        },
+        &root,
+    )
+    .unwrap()
+    .with_subfolder_rule("Trusted", DomainTag::Notes, TrustTaint::TrustedUser)
+    .unwrap();
+    let watcher = DropFolderWatcher::new(config, Arc::clone(&sink)).unwrap();
+
+    let stats = watcher.scan_once().await.expect("scan");
+    let errors = stats.errors.join("\n");
+    assert_eq!(stats.errors.len(), 2, "{errors}");
+    assert!(errors.contains("PDF 'fake.pdf': the file is not a PDF"), "{errors}");
+    assert!(errors.contains("PDF 'scan.pdf': the PDF is damaged"), "{errors}");
+
+    let memories = store
+        .list_memories(&MemoryFilter::default())
+        .await
+        .expect("memories");
+    let mut chunks: Vec<_> = memories
+        .iter()
+        .filter(|m| m.source_refs.iter().any(|r| r.contains("Trusted/lease.pdf#page=")))
+        .collect();
+    assert!(chunks.len() >= 3, "{}", chunks.len());
+    assert_eq!(stats.items_ingested, chunks.len() + 1, "chunks + the note");
+    chunks.sort_by(|a, b| a.title.cmp(&b.title));
+    for memory in &chunks {
+        assert_eq!(memory.trust, TrustTaint::UntrustedExternal, "{}", memory.title);
+        assert_eq!(memory.domain, DomainTag::Notes);
+        assert!(memory.content.chars().count() <= 1_200, "{}", memory.title);
+        assert!(memory.title.starts_with("lease (p"), "{}", memory.title);
+        assert!(memory.embedding.is_none());
+    }
+    // Every clause is somewhere, whole.
+    for n in 0..24 {
+        let wanted = format!("Clause {n} sets out how the tenant pays rent for unit {n}.");
+        assert!(chunks.iter().any(|m| m.content.contains(&wanted)), "{wanted}");
+    }
+    assert!(chunks.iter().any(|m| m.title.contains("pp. ")), "a chunk spans pages");
+
+    // The local embedding backfill sees every chunk, and can seal a vector onto one.
+    let pending = store
+        .list_unembedded_memories("test-embed", 1_000)
+        .await
+        .expect("unembedded");
+    for memory in &chunks {
+        assert!(pending.iter().any(|p| p.id == memory.id), "{}", memory.title);
+    }
+    let first = chunks[0];
+    assert!(store
+        .set_memory_embedding_if_unchanged(first.id, "test-embed", &[0.25, 0.5, 0.75], first.updated_at)
+        .await
+        .expect("embed"));
+    let pending = store
+        .list_unembedded_memories("test-embed", 1_000)
+        .await
+        .expect("unembedded");
+    assert!(pending.iter().all(|p| p.id != first.id), "embedded once, not listed again");
+    assert_eq!(pending.iter().filter(|p| chunks.iter().any(|c| c.id == p.id)).count(), chunks.len() - 1);
+
+    // Deterministic: a rescan adds nothing.
+    let again = watcher.scan_once().await.expect("rescan");
+    assert_eq!(again.items_ingested, 0);
+    assert_eq!(again.items_skipped_duplicate, stats.items_ingested);
+}

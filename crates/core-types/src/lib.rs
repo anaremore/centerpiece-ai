@@ -13,10 +13,11 @@ pub mod profile;
 pub mod scrub;
 
 pub use attachments::{
-    base64_len, format_attachment_size, is_pdf, sanitize_attachment_name, validate_attachment_text,
-    with_attachment_badges, AttachmentKind, AttachmentRejection, AttachmentSummary, DeclaredType,
-    TextFormat, ATTACHMENT_ONLY_PROMPT, MAX_ATTACHMENTS_PER_TURN, MAX_ATTACHMENT_NAME_CHARS,
-    MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES,
+    base64_len, format_attachment_size, is_invisible_format, is_pdf, sanitize_attachment_name,
+    validate_attachment_text, with_attachment_badges, AttachmentKind, AttachmentRejection,
+    AttachmentSummary, DeclaredType, PdfRejection, TextFormat, ATTACHMENT_ONLY_PROMPT,
+    MAX_ATTACHMENTS_PER_TURN, MAX_ATTACHMENT_NAME_CHARS, MAX_IMAGE_ATTACHMENT_BYTES,
+    MAX_PDF_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES,
 };
 pub use brand::{
     config_dir, config_dir_with_env, config_file_path, data_dir, data_dir_with_env, database_path,

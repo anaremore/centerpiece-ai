@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use core_types::{DomainTag, LedgerTransaction, MemoryEntry, TrustTaint};
+use core_types::{sanitize_attachment_name, DomainTag, LedgerTransaction, MemoryEntry, TrustTaint};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -19,6 +19,7 @@ use crate::mfp::{
     detect_csv_dialect, parse_mfp_measurement_csv, parse_mfp_nutrition_csv, CsvDialect, WeightUnit,
 };
 use crate::ofx::parse_ofx;
+use crate::pdf::{chunk_pdf_pages, extract_pdf_text_blocking, PdfLimits, PdfText, MAX_PDF_FILE_BYTES};
 use crate::takeout::{parse_takeout_json, MAX_TAKEOUT_JSON_BYTES};
 use crate::webhook::parse_flexible_timestamp;
 
@@ -856,8 +857,8 @@ fn process_file_entry(
         return;
     }
 
-    // 3. Only parse supported extensions (.md, .txt, .csv, Google Takeout .json, and the OFX bank
-    //    statements .ofx / .qfx of Issue #76).
+    // 3. Only parse supported extensions (.md, .txt, .csv, Google Takeout .json, the OFX bank
+    //    statements .ofx / .qfx of Issue #76, and the PDFs of Issue #77).
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -865,7 +866,7 @@ fn process_file_entry(
     let Some(ext) = ext else {
         return;
     };
-    if !matches!(ext.as_str(), "md" | "txt" | "csv" | "json" | "ofx" | "qfx") {
+    if !matches!(ext.as_str(), "md" | "txt" | "csv" | "json" | "ofx" | "qfx" | "pdf") {
         return;
     }
     // Any `.json` may sit in a folder (settings, exports): one too large to be a Takeout sidecar
@@ -875,6 +876,8 @@ fn process_file_entry(
             return;
         }
         config.max_file_bytes.min(MAX_TAKEOUT_JSON_BYTES)
+    } else if ext == "pdf" {
+        config.max_file_bytes.min(MAX_PDF_FILE_BYTES as u64)
     } else {
         config.max_file_bytes
     };
@@ -978,6 +981,23 @@ fn process_file_entry(
                 .errors
                 .push(format!("OFX parse error in '{rel_str}': {err}")),
         },
+        // Issue #77: the text of a PDF, read by the sandboxed extractor and chunked into memories
+        // for semantic recall. A PDF is never the user's own words: always untrusted, whatever
+        // the folder's rule says.
+        "pdf" => match extract_pdf_text_blocking(&bytes, &PdfLimits::DROP_FOLDER) {
+            Ok(text) => {
+                if text.truncated {
+                    stats.errors.push(format!(
+                        "PDF '{rel_str}': only its first {} KiB of text was kept",
+                        PdfLimits::DROP_FOLDER.max_text_bytes / 1024
+                    ));
+                }
+                for item in pdf_memory_items(config, &rel_str, path, domain, &text, now) {
+                    push_item_chunked(item, chunk, tx);
+                }
+            }
+            Err(rejection) => stats.errors.push(format!("PDF '{rel_str}': {rejection}")),
+        },
         // Takeout sidecars and Keep notes; any other JSON is ignored without an error.
         "json" => {
             if let Some(item) =
@@ -988,6 +1008,65 @@ fn process_file_entry(
         }
         _ => {}
     }
+}
+
+/// Issue #77: one memory per chunk of a PDF's text ([`chunk_pdf_pages`]: page/paragraph-aware,
+/// 1,200 characters, 150 overlapping), `TrustTaint::UntrustedExternal` and without an embedding,
+/// so the local embedding backfill seals one for each like for any other memory. Keys are the
+/// file's path, the chunk's position and its text: a rescan stores nothing new; an edited PDF
+/// adds the chunks whose text changed (as an edited note does).
+fn pdf_memory_items(
+    config: &DropFolderConfig,
+    rel_str: &str,
+    path: &Path,
+    domain: DomainTag,
+    text: &PdfText,
+    now: DateTime<Utc>,
+) -> Vec<IngestItem> {
+    let stem = sanitize_attachment_name(
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default(),
+    );
+    let chunks = chunk_pdf_pages(&text.pages);
+    let total = chunks.len();
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(n, chunk)| {
+            let pages = if chunk.first_page == chunk.last_page {
+                format!("p. {}", chunk.first_page)
+            } else {
+                format!("pp. {}-{}", chunk.first_page, chunk.last_page)
+            };
+            let title = if total == 1 {
+                format!("{stem} ({pages})")
+            } else {
+                format!("{stem} ({pages}, part {} of {total})", n + 1)
+            };
+            let canonical = format!("{rel_str}\0{n}\0{}", chunk.text);
+            let dedup_key = compute_dedup_key(
+                &config.source.slug,
+                "drop_folder:pdf_chunk",
+                canonical.as_bytes(),
+            );
+            let entry = MemoryEntry {
+                id: deterministic_uuid(&dedup_key),
+                title,
+                content: chunk.text,
+                domain,
+                trust: TrustTaint::UntrustedExternal,
+                source_refs: vec![format!(
+                    "drop_folder:{}:{rel_str}#page={}",
+                    config.source.slug, chunk.first_page
+                )],
+                embedding: None,
+                created_at: now,
+                updated_at: now,
+            };
+            IngestItem::new(dedup_key, IngestRecord::Memory(entry))
+        })
+        .collect()
 }
 
 /// Reads at most `max_bytes + 1` bytes from `path` using `File::take`, preventing
