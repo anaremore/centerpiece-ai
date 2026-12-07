@@ -380,7 +380,8 @@ describe("tap-to-speak and read aloud wiring in Chat.tsx (Issue #44)", () => {
     assert.match(chat, /speak: \(text, signal\) => api\.speakReply\(text, signal\)/u);
     assert.match(chat, /revokeUrl: \(url\) => URL\.revokeObjectURL\(url\)/u);
     assert.match(chat, /speakKey=\{mine \|\| compact \? undefined : message\.id\}/u);
-    assert.match(chat, /<ReadAloudButton speakKey=\{speakKey\} text=\{copyText\} \/>/u);
+    // Issue #71: the answer alone, never the card summary that Copy appends.
+    assert.match(chat, /<ReadAloudButton speakKey=\{speakKey\} text=\{speakText \?\? copyText\} \/>/u);
   });
 
   it("never renders raw HTML or a hardcoded product name", () => {

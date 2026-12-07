@@ -11,6 +11,7 @@ import {
   ChevronDown,
   Copy,
   Cloud,
+  Download,
   Ellipsis,
   FileAudio,
   FileText,
@@ -31,6 +32,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Share2,
   Square,
   Trash2,
   Volume2,
@@ -113,6 +115,8 @@ import {
 } from "../components/ui";
 import { message as errorMessage, openSettings, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel } from "../labels";
+import { formatMessageForCopy, formatThreadAsMarkdown, markdownFileName } from "../lib/exportModel";
+import { canNativeShare, downloadText, shareText } from "../lib/share";
 import { useRemote } from "../relay/remote";
 import { cameFromChatList, type ChatRoute } from "../settingsRoute";
 import { createStreamStore, statusLabel, type StreamStore } from "../streamStore";
@@ -382,6 +386,7 @@ export function Chat({
   const [unreachable, setUnreachable] = useState<{ request: ChatRequest; canRetry: boolean }>();
   // Settings changes connectors over loopback only; a paired device is told where to go instead.
   const isRemote = useRemote().mode === "remote";
+  const brand = useBrand();
   const online = useSyncExternalStore(subscribeOnline, () => navigator.onLine);
   const unsettled = useRef<Unsettled>(undefined);
   const checking = useRef(false);
@@ -688,6 +693,43 @@ export function Chat({
       setDeleteBusy(false);
     }
     reloadRail();
+  }
+
+  /** The chat on screen with its stored history loaded, or `undefined`. */
+  function loadedChat(item: Thread): { thread: Thread; messages: Message[] } | undefined {
+    return item.id === thread?.id && messages.length > 0 ? { thread, messages } : undefined;
+  }
+
+  /**
+   * Issue #71: saves a chat as Markdown, entirely in the browser. The chat on screen is exported
+   * as loaded; any other is fetched first.
+   */
+  async function exportThread(item: Thread) {
+    const current = item.id === thread?.id;
+    const report = current ? setError : setRailError;
+    report(undefined);
+    try {
+      const chat = loadedChat(item) ?? (await api.messages(item.id));
+      downloadText(
+        markdownFileName(chat.thread.title),
+        formatThreadAsMarkdown(chat.thread, chat.messages, brand.display_name),
+      );
+    } catch (cause) {
+      report(errorMessage(cause));
+    }
+  }
+
+  /**
+   * Issue #71: hands the chat on screen to the system share sheet, as Markdown. Only for a loaded
+   * chat: the sheet must open inside the tap, with nothing awaited first.
+   */
+  function shareThread(item: Thread) {
+    const chat = loadedChat(item);
+    if (!chat) return;
+    shareText({
+      title: chat.thread.title,
+      text: formatThreadAsMarkdown(chat.thread, chat.messages, brand.display_name),
+    }).catch((cause: unknown) => setError(errorMessage(cause)));
   }
 
   // "Archive current chat" from the command palette.
@@ -1355,6 +1397,18 @@ export function Chat({
           setActionsFor(undefined);
           void (item.archived_at ? unarchiveThread(item) : archiveThread(item));
         }}
+        onExport={(item) => {
+          setActionsFor(undefined);
+          void exportThread(item);
+        }}
+        onShare={
+          actionsFor && loadedChat(actionsFor) && canNativeShare()
+            ? (item) => {
+                setActionsFor(undefined);
+                shareThread(item);
+              }
+            : undefined
+        }
         onDelete={(item) => {
           setActionsFor(undefined);
           setDeleting(item);
@@ -1435,6 +1489,17 @@ export function Chat({
               </span>
             )}
             <div className="max-md:hidden">{privacyPill}</div>
+            {thread && messages.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void exportThread(thread)}
+                aria-label={`Export ${thread.title} as Markdown`}
+                title="Export Markdown (.md)"
+                className="hidden size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:flex"
+              >
+                <Download aria-hidden className="size-4" />
+              </button>
+            )}
             {thread && (
               <button
                 type="button"
@@ -1955,12 +2020,18 @@ function ThreadActionsSheet({
   onClose,
   onRename,
   onArchive,
+  onExport,
+  onShare,
   onDelete,
 }: {
   item?: Thread;
   onClose: () => void;
   onRename: (item: Thread, title: string) => void;
   onArchive: (item: Thread) => void;
+  /** Issue #71: saves the chat as a `.md` file. */
+  onExport: (item: Thread) => void;
+  /** Issue #71: the system share sheet; only for the loaded chat, where the browser has one. */
+  onShare?: (item: Thread) => void;
   onDelete: (item: Thread) => void;
 }) {
   const [renaming, setRenaming] = useState(false);
@@ -2022,6 +2093,16 @@ function ThreadActionsSheet({
               )}
               {item.archived_at ? "Unarchive" : "Archive"}
             </Button>
+            <Button onClick={() => onExport(item)}>
+              <Download aria-hidden className="size-4" />
+              Export Markdown
+            </Button>
+            {onShare && (
+              <Button onClick={() => onShare(item)}>
+                <Share2 aria-hidden className="size-4" />
+                Share
+              </Button>
+            )}
             <Button onClick={() => setRenaming(true)}>
               <Pencil aria-hidden className="size-4" />
               Rename
@@ -2247,7 +2328,15 @@ export const HistoryMessage = memo(function HistoryMessage({
       anchor={`msg-${message.id}`}
       mine={mine}
       note={message.model_used}
-      copyText={mine ? (onAction ? editableText(message) : undefined) : replyText}
+      // Issue #71: Copy and Share carry the reply's cards too; Read aloud reads the answer alone.
+      copyText={
+        mine
+          ? onAction
+            ? editableText(message)
+            : undefined
+          : formatMessageForCopy(message.content, message.cards)
+      }
+      speakText={mine ? undefined : replyText}
       // Read aloud is for the main Chat view; the desktop Quick Chat speaks replies natively.
       speakKey={mine || compact ? undefined : message.id}
       actions={actions}
@@ -2791,6 +2880,7 @@ export function Bubble({
   mine = false,
   note,
   copyText,
+  speakText,
   speakKey,
   actions,
   header,
@@ -2798,8 +2888,10 @@ export function Bubble({
 }: {
   mine?: boolean;
   note?: string | null;
-  /** The message's text, for the copy button. No button without it. */
+  /** The message's text, for the copy button (and an answer's Share). No button without it. */
   copyText?: string;
+  /** What Read aloud reads, when not `copyText` (which may end with a summary of the cards). */
+  speakText?: string;
   /** A stable key for the Read aloud button (the message id). No button without it. */
   speakKey?: string;
   /** More buttons for the action row (Edit & resend, Retry). */
@@ -2838,7 +2930,10 @@ export function Bubble({
         <div className="mt-1.5 flex min-h-7 min-w-0 items-center gap-0.5">
           {note && <p className="mr-1.5 min-w-0 truncate font-mono text-xs text-muted">{note}</p>}
           {copyText && <CopyButton text={copyText} label="Copy reply" />}
-          {copyText && speakKey && <ReadAloudButton speakKey={speakKey} text={copyText} />}
+          {copyText && <ShareButton text={copyText} />}
+          {copyText && (speakText ?? copyText).trim() && speakKey && (
+            <ReadAloudButton speakKey={speakKey} text={speakText ?? copyText} />
+          )}
           {actions}
         </div>
       )}
@@ -3068,6 +3163,42 @@ function CopyButton({ text, label }: { text: string; label: string }) {
         <Copy aria-hidden className="size-3.5" />
       )}
     </button>
+  );
+}
+
+/**
+ * Issue #71: hands a reply to the system share sheet (Web Share API). Rendered only where the
+ * browser has one, so there is never a dead button. Closing the sheet is not an error.
+ */
+function ShareButton({ text }: { text: string }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!failed) return;
+    const timer = setTimeout(() => setFailed(false), 3000);
+    return () => clearTimeout(timer);
+  }, [failed]);
+  if (!canNativeShare()) return null;
+  const label = failed ? "Could not share" : "Share reply";
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={label}
+        title={label}
+        onClick={() => {
+          setFailed(false);
+          shareText({ text }).catch(() => setFailed(true));
+        }}
+        className={failed ? `${messageAction} opacity-100 text-danger` : messageAction}
+      >
+        <Share2 aria-hidden className="size-3.5" />
+      </button>
+      {failed && (
+        <span role="status" className="text-xs text-danger">
+          Could not share
+        </span>
+      )}
+    </>
   );
 }
 
