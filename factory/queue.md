@@ -7,10 +7,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **Issue #55 (`v0.7`, Tier A — Implementing on Claude 2, merges alone):** **Delight Bet #2 — Sleep-Time Thread Distillation, 150-Token `<situational_awareness>` ("LifeMap") & 2-Turn Entity Carry (`ADR-033`)**:
-  - Extend `crates/core-heartbeat/src/consolidator.rs` so idle/rotated threads get distilled asynchronously into taint-partitioned `<recent_continuity>` (48h rolling window; strictly tagged with the `(DomainTag, TrustTaint)` union of source turns so zero `LocalOnly` facts ever enter `CloudCleared<T>`).
-  - Pre-compute a compact ~150-token `LocalOnly` `<situational_awareness>` header (local time, next 2 calendar events today, due/overdue task count, active home/music summary) included only on local turns.
-  - Carry salient subject nouns from the previous 1–2 user turns into Layer B retrieval on `back_reference` follow-ups.
+- *(Clean queue — all 4 Delight Roadmap issues `#53`–`#56` (`v0.7`) are merged, verified green, and pushed to `main`!)*
 
 ---
 
@@ -64,3 +61,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#53** | `v0.7` | B | `d94a31b` | Delight Bet #1 — Character & Cadence Zone 1 Voice, Live Local-Only Hue Enum Tool Schemas (pinned local against live cloud-swap TOCTOU), CPU-Pinned Ollama `/api/embed` (`num_gpu: 0`) & Updated VRAM-Tier Model Recommendations (`qwen3:30b-a3b` / `14b` / `8b`, `ADR-031`) |
 | **#54** | `v0.7` | A | `1552bcd` | Delight Bet #4 — Capability-Aware Hybrid Escalation (`ADR-032`): narrow immediate-neighbor first-person epistemic frames in Rust & TS `classify`, curly-apostrophe normalization with full `apostrophe_parts` positive-cue coverage (zero privacy downgrade on any contraction/quote), and fail-closed 1-click **"Ask Cloud"** chip on eligible local turns (`525/525` web, **`94.60 KiB / 120.00 KiB` gzip**; merges alone) |
 | **#56** | `v0.7` | B | `ac45f17` | Delight Bet #3 — `< 30 ms` Deterministic Reflex Fast-Path & Sentence-Pipelined Kokoro TTS (`ADR-034`): unambiguous Hue/Spotify reflex matcher (`reflex.rs`) strictly gated through `McpHost::invoke` with `pinned_local = true`, `[Action run: ...]` breadcrumbs, and refreshed cards; streaming `SentenceStream` + 1-ahead `speechQueue` in lazy Quick Chat (`548/548` web, **`94.59 KiB / 120.00 KiB` gzip**) |
+| **#55** | `v0.7` | A | `a02accb` | Delight Bet #2 — Sleep-Time Thread Distillation, 150-Token `<situational_awareness>` ("LifeMap") & 2-Turn Salient Entity Carry (`ADR-033`): idle thread distiller (`thread_distill.rs`, strictest whole-thread taint union, excluded from generic recall & Jobs, deleted on thread delete/forget), post-route local-only ambient admission (`ambient.rs`, pinned on admission, zero cloud/remote-tool leakage, tag-forgery protected), and clean-room 2-turn entity carry in Layer B (merges alone) |
