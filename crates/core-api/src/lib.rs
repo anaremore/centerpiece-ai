@@ -36,6 +36,7 @@ mod os_tools;
 mod passkey;
 mod profile;
 mod records;
+mod reflex;
 mod relay;
 pub mod rpc;
 mod schedules;

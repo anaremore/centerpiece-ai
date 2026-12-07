@@ -213,6 +213,29 @@ pub async fn chat(
     if let Some(model) = &body.local_model {
         check_local_model(&state, model).await?;
     }
+    // Issue #56 (`ADR-034`): an unambiguous, single-intent Hue or Spotify command is matched in
+    // memory and run through the MCP host before any model or retrieval is involved. Not for a
+    // consent answer, attached files, an explicit domain choice or a turn sent to the cloud.
+    if body.consent_token.is_none()
+        && attachments.is_none()
+        && body.domains.is_none()
+        && body.target != RouteTarget::ForceCloud
+    {
+        if let Some(action) = crate::reflex::match_for_state(&state, &body.message) {
+            let thread = state
+                .store
+                .get_thread(body.thread_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("thread"))?;
+            state.touch();
+            let (events, receiver) = mpsc::channel(32);
+            let guard = ActiveTurns::start(&state.turns, thread.id);
+            let turn = run_reflex_turn(state, actor, thread, body.message, action, events.clone());
+            tokio::spawn(run_cancellable(guard, events, turn));
+            let stream = ReceiverStream::new(receiver).map(Ok::<_, Infallible>);
+            return Ok(Sse::new(stream).keep_alive(KeepAlive::default()));
+        }
+    }
     let (request, thread_updated_at) = match &body.consent_token {
         Some(token) => {
             if body.target == RouteTarget::ForceLocal {
@@ -1042,11 +1065,6 @@ async fn run_cancellable_turn(
     profile_update: Option<RevisionView>,
     events: mpsc::Sender<Event>,
 ) {
-    let mut cancelled = guard.cancelled.clone();
-    let deleted = async move {
-        // `Err` only if the registry dropped the sender, which it does not while `guard` lives.
-        let _ = cancelled.wait_for(|stop| *stop).await;
-    };
     let thread_id = request.thread_id;
     // Issue #39a: every web image cached during the turn belongs to its thread from the start,
     // so a delete that races a search cannot leave one behind.
@@ -1061,6 +1079,21 @@ async fn run_cancellable_turn(
             events.clone(),
         ),
     );
+    run_cancellable(guard, events, turn).await;
+}
+
+/// Runs `turn` until it ends or its thread is deleted, which drops it at its next await and ends
+/// the stream with `thread_deleted`.
+async fn run_cancellable(
+    guard: TurnGuard,
+    events: mpsc::Sender<Event>,
+    turn: impl std::future::Future<Output = ()>,
+) {
+    let mut cancelled = guard.cancelled.clone();
+    let deleted = async move {
+        // `Err` only if the registry dropped the sender, which it does not while `guard` lives.
+        let _ = cancelled.wait_for(|stop| *stop).await;
+    };
     tokio::select! {
         biased;
         () = deleted => {
@@ -1328,6 +1361,205 @@ async fn approval_question(
         "human_diff": human_diff,
     })
 }
+
+/// The model name a reflex turn (Issue #56) is labelled with in its events and stored reply. No
+/// model ran; this says so.
+pub(crate) const REFLEX_MODEL: &str = "reflex";
+
+/// Issue #56 (`ADR-034`): runs a reflex ([`crate::reflex`]) as one complete turn, with no model.
+///
+/// The call goes through [`core_mcp::McpHost::invoke`] exactly like a model's tool call: the
+/// privacy gate (taint: the typed message's domains and the tool's, trusted, bound to the thread,
+/// and local-only on a locked thread, as [`tainted_call`] does), the approval queue (an
+/// `approval_required` event, as in [`use_tools`]) and the host's audit log. On success the user
+/// sees `start`, the one-sentence confirmation as `delta`, the refreshed `smart_home` or `media`
+/// card as `cards`, and `done`. The user message and the reply, which ends with the host's own
+/// `[Action run: ...]` breadcrumb (Issue #50), are stored pinned local, so the next model turn
+/// sees what was done and no cloud prompt ever carries it.
+async fn run_reflex_turn(
+    state: AppState,
+    actor: Actor,
+    thread: core_types::ChatThread,
+    message: String,
+    action: crate::reflex::ReflexAction,
+    events: mpsc::Sender<Event>,
+) {
+    let last = match reflex_turn(&state, actor, &thread, &message, action, &events).await {
+        Ok(Some(last)) => last,
+        // The client left before anything ran.
+        Ok(None) => return,
+        Err(err) => router_error(&err.into()),
+    };
+    let _ = events.send(last).await;
+}
+
+async fn reflex_turn(
+    state: &AppState,
+    actor: Actor,
+    thread: &core_types::ChatThread,
+    message: &str,
+    action: crate::reflex::ReflexAction,
+    events: &mpsc::Sender<Event>,
+) -> Result<Option<Event>, core_store::StoreError> {
+    let request_id = Uuid::new_v4();
+    let mut domains = turn_domains(message, None, ActiveCapabilities::ALL);
+    if let Some(domain) = state.mcp.domain(action.server) {
+        domains.insert(domain);
+    }
+    let trust = TrustTaint::TrustedUser;
+    let start = event(
+        "start",
+        json!({
+            "request_id": request_id,
+            "thread_id": thread.id,
+            "backend": "local",
+            "model": REFLEX_MODEL,
+            "domains": domains,
+            "trust": trust,
+            "locked_local": thread.locked_local,
+            "pinned_local": true,
+            "omitted_turns": 0,
+            "retrieved_count": 0,
+            "reflex": true,
+        }),
+    );
+    if events.send(start).await.is_err() {
+        return Ok(None);
+    }
+    let Ok(call) = McpToolCall::new(action.server, action.tool, &action.arguments) else {
+        return Ok(Some(error_event("reflex_failed", "That command could not be run.")));
+    };
+    let user = ChatMessage {
+        id: Uuid::new_v4(),
+        thread_id: thread.id,
+        role: ChatRole::User,
+        content: message.to_owned(),
+        domains: domains.clone(),
+        trust,
+        model_used: None,
+        created_at: Utc::now(),
+        cards: Vec::new(),
+        // Home and media state never reach a cloud prompt through this turn.
+        pinned_local: true,
+    };
+    state.store.append_message(&user).await?;
+
+    let mut tainted = TaintedContext::new_multi(call.clone(), domains.iter().copied(), trust)
+        .with_thread_id(thread.id);
+    if thread.locked_local {
+        tainted = tainted.force_local();
+    }
+    let policy = state.router.policy().await;
+    let gate = GateContext {
+        policy: &policy,
+        consent: None,
+        is_unattended: false,
+    };
+    let mut reply_domains = domains.clone();
+    let mut reply_trust = trust;
+    let mut breadcrumbs = Vec::new();
+    let mut cards = Vec::new();
+    let (reply, outcome) = match state.mcp.invoke(tainted, gate).await {
+        Ok(McpInvokeOutcome::Completed { output }) => {
+            reply_domains.extend(output.domains().iter().copied());
+            reply_trust = reply_trust.combine(output.trust());
+            let result = output.as_local_ref();
+            if result.is_error {
+                // The tool's own words ("Desk lamp cannot show that color."); nothing was done,
+                // so no breadcrumb says it was.
+                let text = result.text();
+                let text = text.trim();
+                let reply = if text.is_empty() {
+                    format!("{} on {} could not be used.", call.tool_name(), call.server_id())
+                } else {
+                    truncate_chars(text, MAX_REFLEX_NOTE_CHARS).into_owned()
+                };
+                (reply, "tool_error")
+            } else {
+                breadcrumbs.push(core_router::action_breadcrumb(
+                    &format!("{}__{}", call.server_id(), call.tool_name()),
+                    call.arguments_json(),
+                ));
+                (action.confirmation, "completed")
+            }
+        }
+        Ok(McpInvokeOutcome::ApprovalRequired {
+            approval_id,
+            expires_at,
+        }) => {
+            let question =
+                approval_question(&state.mcp, &state.store, &call, approval_id, expires_at).await;
+            // If the client is gone, the approval still waits in the queue.
+            let _ = events.send(event("approval_required", question)).await;
+            (
+                format!(
+                    "Waiting for your approval: {} on {}.",
+                    call.tool_name(),
+                    call.server_id()
+                ),
+                "approval_required",
+            )
+        }
+        Err(err) => (tool_failure_note(&call, &err), "blocked"),
+    };
+    // The answer first, so it can be read or spoken while the card settles.
+    let _ = events.send(event("delta", json!({ "text": reply }))).await;
+    if outcome == "completed" {
+        let refreshed = if call.server_id() == crate::hue_tools::HUE_SERVER_ID {
+            refreshed_smart_home_cards(state, &[]).await
+        } else if call.server_id() == crate::spotify_tools::SPOTIFY_SERVER_ID {
+            refreshed_media_cards(state, &[]).await
+        } else {
+            None
+        };
+        if let Some(refreshed) = refreshed {
+            let _ = events.send(cards_event(&refreshed)).await;
+            cards = refreshed;
+        }
+    }
+    for card in &cards {
+        reply_domains.insert(card.domain);
+        reply_domains.insert(card.card.domain());
+        reply_trust = reply_trust.combine(card.trust);
+    }
+    let reply = ChatMessage {
+        id: Uuid::new_v4(),
+        thread_id: thread.id,
+        role: ChatRole::Assistant,
+        content: core_router::with_action_breadcrumbs(&reply, &breadcrumbs),
+        domains: reply_domains.clone(),
+        trust: reply_trust,
+        model_used: Some(REFLEX_MODEL.to_owned()),
+        created_at: Utc::now(),
+        cards,
+        pinned_local: true,
+    };
+    state.store.append_message(&reply).await?;
+    // Metadata only: which tool, never its arguments or the message.
+    let mut audit = audit_event(
+        actor,
+        "chat_reflex",
+        outcome,
+        json!({
+            "request_id": request_id,
+            "thread_id": thread.id,
+            "server_id": call.server_id(),
+            "tool_name": call.tool_name(),
+        }),
+    );
+    audit.domains = reply_domains;
+    audit.trust = reply_trust;
+    if let Err(err) = state.store.append_audit_event(&audit).await {
+        warn!(error = %err, "could not record a reflex turn");
+    }
+    Ok(Some(event(
+        "done",
+        json!({ "message_id": reply.id, "model": REFLEX_MODEL }),
+    )))
+}
+
+/// Longest tool error a reflex turn shows (characters).
+const MAX_REFLEX_NOTE_CHARS: usize = 300;
 
 /// How long Spotify gets to apply a command before the `media` card reads the player again.
 const SPOTIFY_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);

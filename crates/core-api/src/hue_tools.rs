@@ -41,9 +41,9 @@ use crate::hue::{light_request, write_room, BridgeView, HueManager, LightRequest
 /// The server id: tools are offered as `hue__<tool>`.
 pub const HUE_SERVER_ID: &str = "hue";
 
-const SET_ROOM_LIGHT: &str = "set_room_light";
-const ACTIVATE_SCENE: &str = "activate_scene";
-const SET_LIGHT: &str = "set_light";
+pub(crate) const SET_ROOM_LIGHT: &str = "set_room_light";
+pub(crate) const ACTIVATE_SCENE: &str = "activate_scene";
+pub(crate) const SET_LIGHT: &str = "set_light";
 const SET_PLUG: &str = "set_plug";
 const ALL_LIGHTS_OFF: &str = "all_lights_off";
 /// The archetype of a smart plug's `light` resource.
@@ -920,7 +920,8 @@ mod tests {
         let response = app.clone().oneshot(send("/api/v1/threads", json!({ "title": "t" }))).await.expect("thread");
         let thread: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.expect("body"))
             .expect("json");
-        let body = json!({ "thread_id": thread["id"], "message": "turn off the living room lights" });
+        // Not a reflex (Issue #56): the model is asked, and its tool call is what is tested.
+        let body = json!({ "thread_id": thread["id"], "message": "could you turn off the living room lights" });
         let response = app.oneshot(send("/api/v1/chat", body)).await.expect("chat");
         let sse = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.expect("body").to_vec())
             .expect("utf-8");
@@ -1033,7 +1034,8 @@ mod tests {
             .expect("json");
         let thread_id: uuid::Uuid = thread["id"].as_str().expect("id").parse().expect("uuid");
         let chat = |message: &str| json!({ "thread_id": thread["id"], "message": message });
-        let response = app.clone().oneshot(send("/api/v1/chat", chat("make the living room purple"))).await.expect("chat");
+        // Not a reflex (Issue #56): the model is asked, and its tool call is what is tested.
+        let response = app.clone().oneshot(send("/api/v1/chat", chat("could you make the living room purple"))).await.expect("chat");
         let sse = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.expect("body").to_vec())
             .expect("utf-8");
         assert_eq!(bridge.writes().len(), 1, "{sse}");

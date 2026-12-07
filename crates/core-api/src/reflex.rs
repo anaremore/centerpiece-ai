@@ -1,0 +1,532 @@
+//! Issue #56 (`ADR-034`): the deterministic reflex fast path (Lane 0).
+//!
+//! An unambiguous, single-intent physical or media command ("turn off the office lights", "dim
+//! the living room to 30%", "make the office purple", "activate Relax in Living room", "pause",
+//! "next song", "volume 30") is matched here, in memory, before the turn reaches `ModelRouter`:
+//! no model is asked and nothing goes over the network while matching. The matched call is then
+//! run by the chat handler through [`core_mcp::McpHost::invoke`], the same privacy gate, approval
+//! queue and audit log a model's tool call goes through ([`crate::chat`]).
+//!
+//! Matching is strict by design. Anything it is not certain about returns `None`, and the turn
+//! goes to the model as before:
+//! - Single intent only: no conjunctions ("and", "then", "also", ...), no question marks, commas,
+//!   colons or semicolons, no negation, nothing longer than [`MAX_REFLEX_CHARS`].
+//! - A closed grammar per command: fuzzy or mood phrasing ("make it cozy in here") never parses.
+//! - Hue names are matched only *exactly* (case, spacing and a leading "the" ignored) against the
+//!   live in-RAM snapshots of every paired bridge, across rooms, zones and lights together: an
+//!   unknown name, or one that names more than one thing, is not a reflex.
+//! - A smart plug is never a reflex target (it may power anything); "turn off the coffee machine"
+//!   goes to the model, which can only use `hue__set_plug`, which always asks first.
+//! - Hue reflexes need the built-in `hue` tools and at least one paired bridge; Spotify reflexes
+//!   need the built-in `spotify` tools registered on the host.
+
+use core_connectors::{hue::parse_hue_color, HueSnapshot};
+use serde_json::{json, Map, Value};
+
+use crate::hue_tools::{ACTIVATE_SCENE, HUE_SERVER_ID, SET_LIGHT, SET_ROOM_LIGHT};
+use crate::spotify_tools::{CONTROL, SPOTIFY_SERVER_ID};
+use crate::AppState;
+
+/// Longest message (in characters) that can be a reflex. Commands are short; anything longer is
+/// for the model.
+pub(crate) const MAX_REFLEX_CHARS: usize = 80;
+
+/// Words that make a message more than one intent, conditional, or negated.
+const NOT_SINGLE_INTENT: &[&str] = &[
+    "and", "then", "also", "after", "afterwards", "before", "but", "or", "if", "when", "whenever",
+    "until", "while", "unless", "plus", "except", "because", "not", "don't", "dont", "never",
+    "no", "maybe", "later", "tomorrow", "tonight", "minutes", "minute", "hours", "hour",
+    "seconds", "every",
+];
+
+/// Words that end a Hue target phrase without being part of a name ("the office lights").
+const LIGHT_WORDS: &[&str] = &["lights", "light", "lamps"];
+
+/// One call the reflex path runs, and what it says when the call succeeded.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReflexAction {
+    /// `hue` or `spotify`.
+    pub server: &'static str,
+    /// The tool on that server, e.g. `set_room_light`.
+    pub tool: &'static str,
+    pub arguments: Map<String, Value>,
+    /// One short sentence in the assistant's voice: "Office lights are off.", "Paused."
+    pub confirmation: String,
+}
+
+/// What the matcher may act on.
+pub(crate) struct ReflexSources<'a> {
+    /// The live snapshots of every paired bridge; `None` (or empty) when the built-in Hue tools
+    /// are not registered or no bridge is paired.
+    pub hue: Option<&'a [HueSnapshot]>,
+    /// The built-in `spotify` tools are registered on the host.
+    pub spotify: bool,
+}
+
+/// The reflex for `message` on this hub, if it is one. Reads only in-RAM state.
+pub(crate) fn match_for_state(state: &AppState, message: &str) -> Option<ReflexAction> {
+    use std::sync::atomic::Ordering;
+    // Cheap first: most messages are not commands, and the snapshots are only copied for one.
+    let utterance = utterance(message)?;
+    let spotify = state.spotify.tools_registered.load(Ordering::SeqCst)
+        && state.mcp.locality(SPOTIFY_SERVER_ID).is_some();
+    let hue_on = state.hue.builtin_tools.load(Ordering::SeqCst) && state.hue.has_bridges();
+    let snapshots: Vec<HueSnapshot> = if hue_on {
+        state.hue.bridges().into_iter().map(|bridge| bridge.snapshot).collect()
+    } else {
+        Vec::new()
+    };
+    let sources = ReflexSources {
+        hue: hue_on.then_some(snapshots.as_slice()),
+        spotify,
+    };
+    match_utterance(&utterance, &sources)
+}
+
+/// The reflex for `message`, if it is one (see the module docs for what qualifies).
+#[cfg(test)]
+pub(crate) fn match_reflex(message: &str, sources: &ReflexSources<'_>) -> Option<ReflexAction> {
+    match_utterance(&utterance(message)?, sources)
+}
+
+fn match_utterance(utterance: &str, sources: &ReflexSources<'_>) -> Option<ReflexAction> {
+    if sources.spotify {
+        if let Some(action) = spotify_action(utterance) {
+            return Some(action);
+        }
+    }
+    match sources.hue {
+        Some(snapshots) if !snapshots.is_empty() => hue_action(utterance, snapshots),
+        _ => None,
+    }
+}
+
+/// `message` lowercased and single-spaced, without a closing `.`/`!` or a leading or trailing
+/// "please", or `None` if it cannot be a single, unconditional command.
+fn utterance(message: &str) -> Option<String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_REFLEX_CHARS {
+        return None;
+    }
+    let lower = trimmed.to_lowercase().replace('\u{2019}', "'");
+    let body = lower.trim_end_matches(['.', '!']).trim_end();
+    // Letters, digits, spaces, apostrophes, hyphens and `%` only: no `?`, no clause separators,
+    // no markup, and no `.` inside (a decimal, an abbreviation, a second sentence).
+    if body.is_empty()
+        || !body
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == ' ' || matches!(c, '\'' | '-' | '%'))
+    {
+        return None;
+    }
+    let mut words: Vec<&str> = body.split_whitespace().collect();
+    if words.first() == Some(&"please") {
+        words.remove(0);
+    }
+    if words.last() == Some(&"please") {
+        words.pop();
+    }
+    if words.is_empty() || words.iter().any(|w| NOT_SINGLE_INTENT.contains(w)) {
+        return None;
+    }
+    Some(words.join(" "))
+}
+
+// --- Spotify -------------------------------------------------------------------------------
+
+fn spotify_action(utterance: &str) -> Option<ReflexAction> {
+    let (action, confirmation) = match utterance {
+        "pause" | "pause music" | "pause the music" | "pause spotify" | "pause playback" => {
+            ("pause", "Paused.".to_owned())
+        }
+        "resume" | "resume music" | "resume the music" | "resume spotify" | "resume playback"
+        | "unpause" | "unpause music" | "unpause the music" => ("resume", "Playing.".to_owned()),
+        "next" | "next song" | "next track" | "skip" | "skip song" | "skip track"
+        | "skip this song" | "skip this track" | "skip the song" | "skip the track" => {
+            ("next", "Skipped.".to_owned())
+        }
+        "previous" | "previous song" | "previous track" => {
+            ("previous", "Back one track.".to_owned())
+        }
+        _ => {
+            let percent = volume_percent(utterance)?;
+            let mut arguments = Map::new();
+            arguments.insert("action".to_owned(), json!("volume"));
+            arguments.insert("volume_percent".to_owned(), json!(percent));
+            return Some(ReflexAction {
+                server: SPOTIFY_SERVER_ID,
+                tool: CONTROL,
+                arguments,
+                confirmation: format!("Volume is at {percent}%."),
+            });
+        }
+    };
+    let mut arguments = Map::new();
+    arguments.insert("action".to_owned(), json!(action));
+    Some(ReflexAction {
+        server: SPOTIFY_SERVER_ID,
+        tool: CONTROL,
+        arguments,
+        confirmation,
+    })
+}
+
+/// `volume 30`, `volume 30%`, `volume to 30 percent`, `set volume to 30%`, `set the volume to 30`.
+fn volume_percent(utterance: &str) -> Option<u8> {
+    let (rest, percent) = trailing_percent(utterance, 0)?;
+    matches!(
+        rest,
+        "volume" | "volume to" | "set volume to" | "set the volume to" | "spotify volume"
+            | "spotify volume to"
+    )
+    .then_some(percent)
+}
+
+/// Splits a trailing `N`, `N%` or `N percent` off `text`: what comes before it, and `N` if it is
+/// a whole number from `min` to 100.
+fn trailing_percent(text: &str, min: u8) -> Option<(&str, u8)> {
+    let text = text.strip_suffix(" percent").unwrap_or(text);
+    let (rest, number) = text.rsplit_once(' ')?;
+    let number = number.strip_suffix('%').unwrap_or(number);
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) || number.len() > 3 {
+        return None;
+    }
+    let value: u8 = number.parse().ok()?;
+    (min..=100).contains(&value).then_some((rest.trim_end(), value))
+}
+
+// --- Hue -----------------------------------------------------------------------------------
+
+/// What a Hue command does to its target.
+#[derive(Debug, Clone, PartialEq)]
+enum LightOp {
+    Switch(bool),
+    Brightness(u8),
+    Color(String),
+}
+
+/// One way of reading a Hue command; a message can have more than one ("turn office warm
+/// white" splits as "office warm" + "white" too), and only one may resolve.
+#[derive(Debug, Clone, PartialEq)]
+enum HueParse {
+    Light { target: String, op: LightOp },
+    Scene { scene: String, room: Option<String> },
+}
+
+fn hue_action(utterance: &str, snapshots: &[HueSnapshot]) -> Option<ReflexAction> {
+    let mut found: Vec<ReflexAction> = Vec::new();
+    for parse in hue_parses(utterance) {
+        if let Some(action) = resolve(&parse, snapshots) {
+            if !found.contains(&action) {
+                found.push(action);
+            }
+        }
+    }
+    // Two readings that both name something real: not certain, so not a reflex.
+    match found.len() {
+        1 => found.pop(),
+        _ => None,
+    }
+}
+
+fn hue_parses(u: &str) -> Vec<HueParse> {
+    let mut out = Vec::new();
+    let light = |target: &str, op: LightOp| HueParse::Light {
+        target: target.trim().to_owned(),
+        op,
+    };
+
+    // On / off: "turn off X", "switch on X", "turn X off", "X lights off".
+    for (prefix, on) in [
+        ("turn off ", false),
+        ("switch off ", false),
+        ("shut off ", false),
+        ("turn on ", true),
+        ("switch on ", true),
+    ] {
+        if let Some(target) = u.strip_prefix(prefix) {
+            out.push(light(target, LightOp::Switch(on)));
+        }
+    }
+    for (suffix, on) in [(" off", false), (" on", true)] {
+        if let Some(head) = u.strip_suffix(suffix) {
+            for prefix in ["turn ", "switch "] {
+                if let Some(target) = head.strip_prefix(prefix) {
+                    out.push(light(target, LightOp::Switch(on)));
+                }
+            }
+            if ends_with_light_word(head) {
+                out.push(light(head, LightOp::Switch(on)));
+            }
+        }
+    }
+
+    // Brightness: "dim X to 30%", "set X brightness to 40%", "set X to 40%", "X lights 50%".
+    if let Some((rest, pct)) = trailing_percent(u, 1) {
+        let (head, had_to) = match rest.strip_suffix(" to") {
+            Some(head) => (head, true),
+            None => (rest, false),
+        };
+        if let Some(target) = head.strip_prefix("dim ").or_else(|| head.strip_prefix("brighten ")) {
+            out.push(light(target, LightOp::Brightness(pct)));
+        } else if let Some(after) = head.strip_prefix("set ") {
+            if had_to {
+                let target = after
+                    .strip_prefix("the brightness of ")
+                    .or_else(|| after.strip_prefix("brightness of "))
+                    .or_else(|| after.strip_suffix(" brightness"))
+                    .unwrap_or(after);
+                out.push(light(target, LightOp::Brightness(pct)));
+            }
+        } else if let Some(target) = head.strip_suffix(" brightness") {
+            out.push(light(target, LightOp::Brightness(pct)));
+        } else if ends_with_light_word(head) {
+            out.push(light(head, LightOp::Brightness(pct)));
+        }
+    }
+
+    // Color: "make X purple", "turn X blue", "set X to warm white", "X lights warm white".
+    for (rest, color) in color_splits(u) {
+        if let Some(target) = rest.strip_prefix("make ").or_else(|| rest.strip_prefix("turn ")) {
+            out.push(light(target, LightOp::Color(color.clone())));
+        } else if let Some(target) = rest
+            .strip_prefix("set ")
+            .and_then(|after| after.strip_suffix(" to"))
+        {
+            out.push(light(target, LightOp::Color(color.clone())));
+        } else if ends_with_light_word(rest) {
+            out.push(light(rest, LightOp::Color(color.clone())));
+        }
+    }
+
+    // Scenes: "activate Relax", "activate the Relax scene in Living room".
+    if let Some(rest) = u.strip_prefix("activate ") {
+        out.push(HueParse::Scene {
+            scene: scene_name(rest),
+            room: None,
+        });
+        let mut at = 0;
+        while let Some(found) = rest[at..].find(" in ") {
+            let split = at + found;
+            out.push(HueParse::Scene {
+                scene: scene_name(&rest[..split]),
+                room: Some(rest[split + 4..].trim().to_owned()),
+            });
+            at = split + 4;
+        }
+    }
+    out.retain(|parse| match parse {
+        HueParse::Light { target, .. } => !target.is_empty(),
+        HueParse::Scene { scene, room } => {
+            !scene.is_empty() && room.as_ref().is_none_or(|room| !room.is_empty())
+        }
+    });
+    out
+}
+
+/// "the Relax scene" -> "relax".
+fn scene_name(phrase: &str) -> String {
+    let phrase = phrase.trim();
+    phrase.strip_suffix(" scene").unwrap_or(phrase).trim().to_owned()
+}
+
+fn ends_with_light_word(phrase: &str) -> bool {
+    phrase
+        .rsplit_once(' ')
+        .is_some_and(|(head, last)| !head.trim().is_empty() && LIGHT_WORDS.contains(&last))
+}
+
+/// Every split of `u` into `(rest, color)` whose last one or two words are a named Hue color
+/// (`purple`, `warm white`). Never a `#rrggbb` code: those are for the model.
+fn color_splits(u: &str) -> Vec<(&str, String)> {
+    let words: Vec<&str> = u.split(' ').collect();
+    let mut out = Vec::new();
+    for take in [2usize, 1] {
+        if words.len() <= take {
+            continue;
+        }
+        let color = words[words.len() - take..].join(" ");
+        if color.chars().all(|c| c.is_alphabetic() || c == ' ') && parse_hue_color(&color).is_some() {
+            let rest_len = words[..words.len() - take].join(" ").len();
+            out.push((&u[..rest_len], color));
+        }
+    }
+    out
+}
+
+/// Lowercase, single-spaced, straight apostrophes, without a leading "the" or "my".
+fn normalize_name(name: &str) -> String {
+    let joined = name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .replace('\u{2019}', "'");
+    for article in ["the ", "my "] {
+        if let Some(rest) = joined.strip_prefix(article) {
+            return rest.to_owned();
+        }
+    }
+    joined
+}
+
+/// A thing a target phrase can name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Entity {
+    /// A room or zone.
+    Group { bridge: usize, id: String, name: String },
+    Light { bridge: usize, id: String, name: String, is_plug: bool },
+}
+
+/// The one room, zone or light `phrase` names exactly, on any paired bridge, or `None` if it
+/// names nothing or more than one thing.
+fn resolve_entity(phrase: &str, snapshots: &[HueSnapshot]) -> Option<Entity> {
+    let full = normalize_name(phrase);
+    let mut variants = vec![full.clone()];
+    if let Some((head, last)) = full.rsplit_once(' ') {
+        if LIGHT_WORDS.contains(&last) && !head.trim().is_empty() {
+            variants.push(normalize_name(head));
+        }
+    }
+    let mut found: Vec<Entity> = Vec::new();
+    let mut add = |entity: Entity| {
+        if !found.contains(&entity) {
+            found.push(entity);
+        }
+    };
+    for (bridge, snapshot) in snapshots.iter().enumerate() {
+        for group in snapshot.rooms.values().chain(snapshot.zones.values()) {
+            if variants.contains(&normalize_name(&group.name)) {
+                add(Entity::Group {
+                    bridge,
+                    id: group.id.clone(),
+                    name: group.name.clone(),
+                });
+            }
+        }
+        for light in snapshot.lights.values() {
+            if variants.contains(&normalize_name(&light.name)) {
+                add(Entity::Light {
+                    bridge,
+                    id: light.id.clone(),
+                    name: light.name.clone(),
+                    is_plug: light.is_plug(),
+                });
+            }
+        }
+    }
+    match found.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+fn resolve(parse: &HueParse, snapshots: &[HueSnapshot]) -> Option<ReflexAction> {
+    match parse {
+        HueParse::Light { target, op } => resolve_light(target, op, snapshots),
+        HueParse::Scene { scene, room } => resolve_scene(scene, room.as_deref(), snapshots),
+    }
+}
+
+fn resolve_light(target: &str, op: &LightOp, snapshots: &[HueSnapshot]) -> Option<ReflexAction> {
+    let (tool, key, name, is_group) = match resolve_entity(target, snapshots)? {
+        Entity::Group { name, .. } => (SET_ROOM_LIGHT, "room", name, true),
+        // Never a smart plug: switching one always asks first (`hue__set_plug`, `Mutating`).
+        Entity::Light { is_plug: true, .. } => return None,
+        Entity::Light { name, .. } => (SET_LIGHT, "light", name, false),
+    };
+    let mut arguments = Map::new();
+    arguments.insert(key.to_owned(), json!(name));
+    let state = match op {
+        LightOp::Switch(on) => {
+            arguments.insert("on".to_owned(), json!(on));
+            if *on { "on" } else { "off" }.to_owned()
+        }
+        LightOp::Brightness(pct) => {
+            arguments.insert("brightness".to_owned(), json!(pct));
+            format!("at {pct}%")
+        }
+        LightOp::Color(color) => {
+            arguments.insert("color".to_owned(), json!(color));
+            color.clone()
+        }
+    };
+    Some(ReflexAction {
+        server: HUE_SERVER_ID,
+        tool,
+        arguments,
+        confirmation: light_confirmation(&name, is_group, &state),
+    })
+}
+
+/// "Office lights are off.", "Upstairs lights are at 30%.", "Desk lamp is purple."
+fn light_confirmation(name: &str, is_group: bool, state: &str) -> String {
+    let name = name.trim();
+    let plural = name
+        .rsplit(' ')
+        .next()
+        .is_some_and(|last| last.eq_ignore_ascii_case("lights"));
+    if is_group && !plural {
+        format!("{} lights are {state}.", capitalized(name))
+    } else if plural {
+        format!("{} are {state}.", capitalized(name))
+    } else {
+        format!("{} is {state}.", capitalized(name))
+    }
+}
+
+fn capitalized(name: &str) -> String {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+fn resolve_scene(scene: &str, room: Option<&str>, snapshots: &[HueSnapshot]) -> Option<ReflexAction> {
+    let room = match room {
+        Some(phrase) => match resolve_entity(phrase, snapshots)? {
+            Entity::Group { bridge, id, name } => Some((bridge, id, name)),
+            Entity::Light { .. } => return None,
+        },
+        None => None,
+    };
+    let wanted = normalize_name(scene);
+    let mut found: Vec<&str> = Vec::new();
+    for (bridge, snapshot) in snapshots.iter().enumerate() {
+        for candidate in snapshot.scenes.values() {
+            if normalize_name(&candidate.name) != wanted {
+                continue;
+            }
+            let in_room = room.as_ref().is_none_or(|(b, id, _)| {
+                *b == bridge && candidate.group.as_deref() == Some(id.as_str())
+            });
+            if in_room {
+                found.push(candidate.name.as_str());
+            }
+        }
+    }
+    // The same scene name in several rooms (very common: "Relax"): the model asks which.
+    let [name] = found.as_slice() else {
+        return None;
+    };
+    let mut arguments = Map::new();
+    arguments.insert("scene".to_owned(), json!(name));
+    let confirmation = match &room {
+        Some((_, _, room_name)) => {
+            arguments.insert("room".to_owned(), json!(room_name));
+            format!("{} is on in {room_name}.", capitalized(name))
+        }
+        None => format!("{} is on.", capitalized(name)),
+    };
+    Some(ReflexAction {
+        server: HUE_SERVER_ID,
+        tool: ACTIVATE_SCENE,
+        arguments,
+        confirmation,
+    })
+}
+
+#[cfg(test)]
+#[path = "reflex_tests.rs"]
+mod tests;

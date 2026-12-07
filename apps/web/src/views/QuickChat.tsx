@@ -28,8 +28,9 @@ import {
   splitAttachmentBadges,
 } from "../attachments";
 import { useBrand } from "../brand";
-import { appendTranscript, micRecorderErrorText } from "../micRecorder";
-import { SentenceChunker } from "../speech";
+import { appendTranscript, micRecorderErrorText, speakErrorText } from "../micRecorder";
+import { SentenceStream } from "../lib/sentenceStream";
+import { createSpeechQueue, type SpeechQueue } from "../lib/speechQueue";
 import { cardsFromEvent } from "../components/cardModel";
 import { FailoverBanner } from "../components/failover";
 import { InlineApprovals } from "../components/InlineApproval";
@@ -178,6 +179,11 @@ export function QuickChat() {
   const voiceDraft = useRef(false);
   /** Whether the turn being streamed is spoken. */
   const speakTurn = useRef(false);
+  /**
+   * Issue #56: spoken replies outside the desktop companion. Each finished sentence is
+   * synthesized by the daemon (Kokoro) and played in order while the next one streams.
+   */
+  const speechQueue = useRef<SpeechQueue>(undefined);
   /** The composer held text when the current recording started: then it is never auto-sent. */
   const hadDraftAtPtt = useRef(false);
   /** Mirrors `turn` for the end of a recording, which resolves after later renders. */
@@ -206,6 +212,31 @@ export function QuickChat() {
     shown.current = new AbortController();
     return () => shown.current.abort();
   }, []);
+
+  // Unmounting stops speech: the request in flight is aborted and every clip's URL revoked.
+  useEffect(() => () => speechQueue.current?.cancel(), []);
+
+  /** Stops speaking at once and drops everything queued, in the companion and in this page. */
+  function stopSpeech() {
+    void desktop.stopSpeaking();
+    speechQueue.current?.cancel();
+  }
+
+  /** Speaks one sentence: through the companion's player, or the daemon's TTS and `<audio>`. */
+  function speakSentence(sentence: string) {
+    if (desktop.isDesktop) {
+      void desktop.speak(sentence);
+      return;
+    }
+    speechQueue.current ??= createSpeechQueue({
+      speak: (text, signal) => api.speakReply(text, signal),
+      createUrl: (blob) => URL.createObjectURL(blob),
+      revokeUrl: (url) => URL.revokeObjectURL(url),
+      createAudio: (url) => new Audio(url),
+      onError: (cause) => setError(speakErrorText(cause)),
+    });
+    speechQueue.current.push(sentence);
+  }
 
   // Autofocus the composer whenever the pre-warmed spotlight window is shown.
   useEffect(() => {
@@ -291,7 +322,7 @@ export function QuickChat() {
    * (their thumbnails revoked) unless `keepFiles`: Stop, and a send that rotates an idle thread.
    */
   function leave({ keepFiles = false }: { keepFiles?: boolean } = {}): AbortSignal {
-    void desktop.stopSpeaking();
+    stopSpeech();
     shown.current.abort();
     shown.current = new AbortController();
     stream.reset();
@@ -387,7 +418,7 @@ export function QuickChat() {
       attachments,
     };
     setDraft("");
-    speakTurn.current = desktop.isDesktop && (speakReplies || voiceDraft.current);
+    speakTurn.current = speakReplies || voiceDraft.current;
     voiceDraft.current = false;
     profile.setUpdate(undefined);
     setError(undefined);
@@ -413,14 +444,17 @@ export function QuickChat() {
   async function run(request: ChatRequest, files?: readonly PendingAttachment[]) {
     const signal = shown.current.signal;
     let failure: string | undefined;
-    // Sentence-pipelined speech: each finished sentence is synthesized while the next streams.
-    const chunker = speakTurn.current ? new SentenceChunker() : undefined;
-    const say = (sentences: Iterable<string>) => {
-      for (const sentence of sentences) {
-        if (!signal.aborted) void desktop.speak(sentence);
+    // Sentence-pipelined speech (Issue #56): each finished sentence is synthesized while the
+    // next streams. A new turn always stops what the last one was still saying.
+    const sentences = speakTurn.current ? new SentenceStream() : undefined;
+    /** Issue #56: a reflex reply (no model) is one complete delta, spoken at once. */
+    let reflexReply = false;
+    const say = (list: Iterable<string>) => {
+      for (const sentence of list) {
+        if (!signal.aborted) speakSentence(sentence);
       }
     };
-    if (chunker) void desktop.stopSpeaking();
+    stopSpeech();
     setError(undefined);
     setApprovals([]);
     setFailover(undefined);
@@ -434,6 +468,7 @@ export function QuickChat() {
             profile.setUpdate(event.data);
             break;
           case "start":
+            reflexReply = event.data.reflex === true;
             setTurn((current) => current && { ...current, start: event.data });
             break;
           case "cards": {
@@ -463,7 +498,9 @@ export function QuickChat() {
           case "delta":
             stream.appendAnswer(event.data.text);
             // Speech follows the raw tokens, not the frame-batched screen.
-            if (chunker) say(chunker.push(event.data.text));
+            if (sentences) say(sentences.push(event.data.text));
+            // Not after the refreshed card settles: the confirmation is the whole reply.
+            if (sentences && reflexReply) say(sentences.flush());
             break;
           case "status":
             // Shown until the first chunk, which clears it (a cold local model loading).
@@ -501,8 +538,7 @@ export function QuickChat() {
       // The encoded files are not needed once sent; the daemon keeps only a badge per file.
       request.attachments = undefined;
     }
-    const rest = chunker?.finish();
-    if (rest) say([rest]);
+    if (sentences) say(sentences.flush());
     // What arrived stays visible while the stored conversation loads.
     stream.flush();
     const stored = await refresh(request.thread_id, signal);
@@ -615,7 +651,7 @@ export function QuickChat() {
     const next = !speakReplies;
     setSpeakReplies(next);
     saveSpeakChoice(next);
-    if (!next) void desktop.stopSpeaking();
+    if (!next) stopSpeech();
   }
 
   function toggleAutoSend() {
@@ -888,26 +924,26 @@ export function QuickChat() {
                 <Send aria-hidden className="size-3.5" />
               </Button>
             )}
-            {desktop.isDesktop && (
-              <Button
-                look="ghost"
-                className="min-h-8 px-2 text-muted"
-                aria-pressed={speakReplies}
-                aria-label={speakReplies ? "Spoken replies on" : "Spoken replies off"}
-                title={
-                  speakReplies
-                    ? "Replies are read aloud. Click to mute."
-                    : "Read replies aloud (replies to spoken questions are always read)"
-                }
-                onClick={toggleSpeak}
-              >
-                {speakReplies ? (
-                  <Volume2 aria-hidden className="size-3.5" />
-                ) : (
-                  <VolumeX aria-hidden className="size-3.5" />
-                )}
-              </Button>
-            )}
+            <Button
+              look="ghost"
+              className="min-h-8 px-2 text-muted"
+              aria-pressed={speakReplies}
+              aria-label={speakReplies ? "Spoken replies on" : "Spoken replies off"}
+              title={
+                speakReplies
+                  ? "Replies are read aloud. Click to mute."
+                  : desktop.isDesktop
+                    ? "Read replies aloud (replies to spoken questions are always read)"
+                    : "Read replies aloud"
+              }
+              onClick={toggleSpeak}
+            >
+              {speakReplies ? (
+                <Volume2 aria-hidden className="size-3.5" />
+              ) : (
+                <VolumeX aria-hidden className="size-3.5" />
+              )}
+            </Button>
             <SendButton
               small
               onStop={turn && thread && !turn.question ? () => void stop(thread.id) : undefined}

@@ -1,0 +1,608 @@
+//! Tests of the reflex fast path (Issue #56, `ADR-034`): the pure matcher, and whole turns through
+//! `POST /api/v1/chat` against the Hue stand-in bridge and a fake Spotify. Nothing here reaches a
+//! real bridge, Spotify or a model.
+
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Method, Request},
+    response::IntoResponse,
+    routing::post,
+};
+use core_connectors::hue::test_bridge::{test_anchors, TestBridge, TestCert, SOFA_LAMP};
+use core_connectors::spotify::fake::{connect_account, FakeSpotifyWeb, NoTokenEndpoint};
+use core_connectors::hue::{HueGroup, HueLight, HueScene};
+use core_connectors::HueSnapshot;
+use core_router::{LocalBackendKind, LocalProviderConfig, ModelRouter, RouterConfig};
+use core_store::{AuditFilter, AuditStore, SqliteStore, StoreKey, ThreadStore};
+use core_types::{ChatRole, DomainPolicy, DomainTag, PrivacyPolicy};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use super::*;
+use crate::chat::REFLEX_MODEL;
+use crate::hue::HueNet;
+use crate::hue_tools::register_hue_tools;
+
+// --- The matcher ---------------------------------------------------------------------------
+
+fn group(id: &str, name: &str) -> HueGroup {
+    HueGroup {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        archetype: None,
+        children: Vec::new(),
+        grouped_light: None,
+    }
+}
+
+fn lamp(id: &str, name: &str, plug: bool) -> HueLight {
+    HueLight {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        archetype: plug.then(|| "plug".to_owned()),
+        on: false,
+        brightness: None,
+        owner: None,
+        supports_color: true,
+        supports_color_temp: true,
+    }
+}
+
+fn scene(id: &str, name: &str, group: &str) -> HueScene {
+    HueScene {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        group: Some(group.to_owned()),
+    }
+}
+
+/// Two bridges. "Den" is a zone and a light; "Kitchen" is a room on both bridges; "Office
+/// light" is a lamp in a home with an "Office" room; "Relax" exists in two rooms.
+fn home() -> Vec<HueSnapshot> {
+    let mut first = HueSnapshot::default();
+    for (id, name) in [("r1", "Office"), ("r2", "Living room"), ("r3", "Kitchen")] {
+        first.rooms.insert(id.to_owned(), group(id, name));
+    }
+    for (id, name) in [("z1", "Upstairs"), ("z2", "Den")] {
+        first.zones.insert(id.to_owned(), group(id, name));
+    }
+    for (id, name, plug) in [
+        ("l1", "Desk lamp", false),
+        ("l2", "Sofa lamp", false),
+        ("l3", "Den", false),
+        ("l4", "Office light", false),
+        ("p1", "Coffee machine", true),
+    ] {
+        first.lights.insert(id.to_owned(), lamp(id, name, plug));
+    }
+    for (id, name, room) in [("s1", "Relax", "r2"), ("s2", "Relax", "r3"), ("s3", "Concentrate", "r1")] {
+        first.scenes.insert(id.to_owned(), scene(id, name, room));
+    }
+    let mut second = HueSnapshot::default();
+    for (id, name) in [("r8", "Garage"), ("r9", "Kitchen")] {
+        second.rooms.insert(id.to_owned(), group(id, name));
+    }
+    vec![first, second]
+}
+
+fn sources(snapshots: &[HueSnapshot]) -> ReflexSources<'_> {
+    ReflexSources {
+        hue: Some(snapshots),
+        spotify: true,
+    }
+}
+
+fn args(value: Value) -> Map<String, Value> {
+    value.as_object().expect("object").clone()
+}
+
+#[test]
+fn unambiguous_hue_commands_match_live_names() {
+    let home = home();
+    let cases: &[(&str, &str, Value, &str)] = &[
+        ("turn off the office lights", SET_ROOM_LIGHT, json!({"room": "Office", "on": false}), "Office lights are off."),
+        ("Turn on Office", SET_ROOM_LIGHT, json!({"room": "Office", "on": true}), "Office lights are on."),
+        ("office lights off", SET_ROOM_LIGHT, json!({"room": "Office", "on": false}), "Office lights are off."),
+        ("living room lights on", SET_ROOM_LIGHT, json!({"room": "Living room", "on": true}), "Living room lights are on."),
+        ("turn the office lights off", SET_ROOM_LIGHT, json!({"room": "Office", "on": false}), "Office lights are off."),
+        ("switch off the living room", SET_ROOM_LIGHT, json!({"room": "Living room", "on": false}), "Living room lights are off."),
+        ("Please turn off the office lights.", SET_ROOM_LIGHT, json!({"room": "Office", "on": false}), "Office lights are off."),
+        ("dim office to 30%", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 30}), "Office lights are at 30%."),
+        ("set living room brightness to 40%", SET_ROOM_LIGHT, json!({"room": "Living room", "brightness": 40}), "Living room lights are at 40%."),
+        ("set the office to 40 percent", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 40}), "Office lights are at 40%."),
+        ("office lights 50%", SET_ROOM_LIGHT, json!({"room": "Office", "brightness": 50}), "Office lights are at 50%."),
+        ("make the office purple", SET_ROOM_LIGHT, json!({"room": "Office", "color": "purple"}), "Office lights are purple."),
+        ("office lights warm white", SET_ROOM_LIGHT, json!({"room": "Office", "color": "warm white"}), "Office lights are warm white."),
+        ("set upstairs to blue", SET_ROOM_LIGHT, json!({"room": "Upstairs", "color": "blue"}), "Upstairs lights are blue."),
+        ("turn off the desk lamp", SET_LIGHT, json!({"light": "Desk lamp", "on": false}), "Desk lamp is off."),
+        ("dim the desk lamp to 20%", SET_LIGHT, json!({"light": "Desk lamp", "brightness": 20}), "Desk lamp is at 20%."),
+        ("make the sofa lamp red", SET_LIGHT, json!({"light": "Sofa lamp", "color": "red"}), "Sofa lamp is red."),
+        ("activate concentrate", ACTIVATE_SCENE, json!({"scene": "Concentrate"}), "Concentrate is on."),
+        ("activate relax in living room", ACTIVATE_SCENE, json!({"scene": "Relax", "room": "Living room"}), "Relax is on in Living room."),
+        ("activate the relax scene in the living room", ACTIVATE_SCENE, json!({"scene": "Relax", "room": "Living room"}), "Relax is on in Living room."),
+    ];
+    for (message, tool, arguments, confirmation) in cases {
+        let action = match_reflex(message, &sources(&home)).unwrap_or_else(|| panic!("{message}"));
+        assert_eq!(action.server, HUE_SERVER_ID, "{message}");
+        assert_eq!(action.tool, *tool, "{message}");
+        assert_eq!(action.arguments, args(arguments.clone()), "{message}");
+        assert_eq!(action.confirmation, *confirmation, "{message}");
+    }
+}
+
+#[test]
+fn exact_spotify_transport_commands_match() {
+    let cases: &[(&str, Value, &str)] = &[
+        ("pause", json!({"action": "pause"}), "Paused."),
+        ("Pause music", json!({"action": "pause"}), "Paused."),
+        ("resume", json!({"action": "resume"}), "Playing."),
+        ("resume music", json!({"action": "resume"}), "Playing."),
+        ("unpause", json!({"action": "resume"}), "Playing."),
+        ("next", json!({"action": "next"}), "Skipped."),
+        ("Next song!", json!({"action": "next"}), "Skipped."),
+        ("skip", json!({"action": "next"}), "Skipped."),
+        ("skip track", json!({"action": "next"}), "Skipped."),
+        ("previous", json!({"action": "previous"}), "Back one track."),
+        ("previous song", json!({"action": "previous"}), "Back one track."),
+        ("volume 30", json!({"action": "volume", "volume_percent": 30}), "Volume is at 30%."),
+        ("set volume to 45%", json!({"action": "volume", "volume_percent": 45}), "Volume is at 45%."),
+        ("set the volume to 60 percent", json!({"action": "volume", "volume_percent": 60}), "Volume is at 60%."),
+        ("volume 0", json!({"action": "volume", "volume_percent": 0}), "Volume is at 0%."),
+    ];
+    let none = ReflexSources { hue: None, spotify: true };
+    for (message, arguments, confirmation) in cases {
+        let action = match_reflex(message, &none).unwrap_or_else(|| panic!("{message}"));
+        assert_eq!((action.server, action.tool), (SPOTIFY_SERVER_ID, CONTROL), "{message}");
+        assert_eq!(action.arguments, args(arguments.clone()), "{message}");
+        assert_eq!(action.confirmation, *confirmation, "{message}");
+    }
+}
+
+/// Everything the reflex is not certain about goes to the model: plugs, ambiguous or unknown
+/// names, compound, conditional, negated or timed commands, questions and mood phrasing.
+#[test]
+fn anything_uncertain_falls_through_to_the_model() {
+    let home = home();
+    for message in [
+        // A smart plug is never switched by a reflex (it always asks through `set_plug`).
+        "turn off the coffee machine",
+        "turn on coffee machine",
+        "make the coffee machine red",
+        // A zone and a light share the name.
+        "turn off the den",
+        // A room on each of two bridges.
+        "turn off the kitchen lights",
+        // The "Office" room and the "Office light" lamp.
+        "turn off the office light",
+        // Unknown.
+        "turn off the attic lights",
+        "turn off all the lights",
+        "lights off",
+        // Relax is in two rooms.
+        "activate relax",
+        "activate relax in the attic",
+        // Compound.
+        "turn off office lights and play jazz",
+        "turn off the office lights, then dim the living room",
+        "turn off the office lights then pause",
+        "pause and skip",
+        "also pause",
+        // Questions.
+        "are the office lights on?",
+        "pause?",
+        "is the office purple",
+        // Mood and fuzzy phrasing.
+        "make it cozy",
+        "make it cozy in here",
+        "make the office cozy",
+        "set the mood",
+        // Negated, timed, out of range, or not a named color.
+        "don't turn off the office lights",
+        "turn off the office lights in 10 minutes",
+        "dim office to 0%",
+        "dim office to 150%",
+        "dim office to 30.5%",
+        "volume 101",
+        "make the office #ff00ff",
+        // Not a transport command.
+        "play some jazz",
+        "pause the office lights",
+        "what's next",
+        "",
+        "   ",
+    ] {
+        assert_eq!(match_reflex(message, &sources(&home)), None, "{message:?}");
+    }
+    let long = format!("turn off the office lights {}", "x".repeat(MAX_REFLEX_CHARS));
+    assert_eq!(match_reflex(&long, &sources(&home)), None);
+}
+
+/// No paired bridge, no built-in Hue tools, or no Spotify tools: no reflex for that device.
+#[test]
+fn no_reflex_without_a_bridge_or_spotify() {
+    let home = home();
+    let nothing = ReflexSources { hue: None, spotify: false };
+    let no_bridge = ReflexSources { hue: Some(&[]), spotify: false };
+    let hue_only = ReflexSources { hue: Some(&home), spotify: false };
+    for message in ["turn off the office lights", "make the office purple", "activate concentrate"] {
+        assert_eq!(match_reflex(message, &nothing), None, "{message}");
+        assert_eq!(match_reflex(message, &no_bridge), None, "{message}");
+        assert!(match_reflex(message, &hue_only).is_some(), "{message}");
+    }
+    for message in ["pause", "next song", "volume 30"] {
+        assert_eq!(match_reflex(message, &hue_only), None, "{message}");
+        assert_eq!(match_reflex(message, &no_bridge), None, "{message}");
+    }
+}
+
+/// The matcher is in-memory work only: on a large home (24 rooms, 200 lights, 100 scenes) every
+/// message, command or not, is decided far inside the 30 ms budget, even unoptimized.
+#[test]
+fn matching_a_large_home_stays_inside_the_budget() {
+    let mut snapshot = HueSnapshot::default();
+    for n in 0..24 {
+        let id = format!("room{n}");
+        snapshot.rooms.insert(id.clone(), group(&id, &format!("Room {n}")));
+    }
+    for n in 0..200 {
+        let id = format!("light{n}");
+        snapshot.lights.insert(id.clone(), lamp(&id, &format!("Lamp {n}"), n % 10 == 0));
+    }
+    for n in 0..100 {
+        let id = format!("scene{n}");
+        snapshot.scenes.insert(id.clone(), scene(&id, &format!("Scene {n}"), &format!("room{}", n % 24)));
+    }
+    let home = [snapshot];
+    let messages = [
+        "turn off room 7 lights",
+        "dim lamp 123 to 40%",
+        "make room 3 warm white",
+        "activate scene 42",
+        "what's on my calendar tomorrow",
+        "turn off the attic",
+    ];
+    assert!(match_reflex("turn off room 7 lights", &sources(&home)).is_some());
+    assert!(match_reflex("activate scene 42", &sources(&home)).is_some());
+    for message in messages {
+        let started = std::time::Instant::now();
+        let _ = match_reflex(message, &sources(&home));
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_millis(30), "{message}: {elapsed:?}");
+    }
+}
+
+// --- Whole turns through `POST /api/v1/chat` ------------------------------------------------
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const SPOTIFY_PLAYER: &str = r#"{
+  "is_playing": true, "progress_ms": 1000,
+  "device": {"id": "dev1", "name": "Office", "type": "Computer", "is_active": true, "volume_percent": 20},
+  "item": {"uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "name": "Song", "duration_ms": 200000,
+           "artists": [{"name": "Band"}], "album": {"name": "Album", "images": []}}
+}"#;
+const SPOTIFY_DEVICES: &str = r#"{"devices": [
+  {"id": "dev1", "name": "Office", "type": "Computer", "is_active": true, "volume_percent": 20}
+]}"#;
+
+enum Hue {
+    /// No built-in Hue tools.
+    Off,
+    /// The built-in tools, but no bridge paired.
+    NoBridge,
+    /// The stand-in bridge, paired.
+    Paired,
+}
+
+struct Rig {
+    app: axum::Router,
+    state: AppState,
+    store: Arc<SqliteStore>,
+    /// Every request the local model received.
+    model: Arc<Mutex<Vec<String>>>,
+    bridge: Option<Arc<TestBridge>>,
+    spotify: Option<Arc<FakeSpotifyWeb>>,
+}
+
+/// A local model that answers every request with plain text and keeps the request.
+async fn model_server() -> (String, Arc<Mutex<Vec<String>>>) {
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&bodies);
+    let model = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().expect("lock").push(body);
+                let chunk = json!({ "choices": [{ "delta": { "content": "From the model." } }] });
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, model).await });
+    (url, bodies)
+}
+
+async fn rig(hue: Hue, spotify: bool, media: DomainPolicy) -> Rig {
+    let (url, model) = model_server().await;
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([56; 32])).expect("store"));
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: url,
+            ..LocalProviderConfig::default()
+        },
+        ..RouterConfig::default()
+    };
+    let mut policy = PrivacyPolicy::default();
+    policy.set_policy(DomainTag::Media, media);
+    let router = ModelRouter::new(config, policy, Arc::clone(&store) as _, Arc::clone(&store) as _).expect("router");
+    let pairing = crate::PairingConfig { app_url: "https://app.example".to_owned(), relay_url: None };
+    let devices = crate::DeviceService::load(Arc::clone(&store), pairing).await.expect("devices");
+    let access = crate::AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
+    let mut state = AppState::new(Arc::clone(&store), Arc::new(router), Arc::new(devices), access);
+    let bridge = match hue {
+        Hue::Paired => Some(Arc::new(TestBridge::start(TestCert::SelfSigned).await)),
+        Hue::Off | Hue::NoBridge => None,
+    };
+    if let Some(bridge) = &bridge {
+        state = state.with_hue_net(HueNet::for_tests(test_anchors(), bridge.addr));
+        state.hue.start_test_bridge("hue").await;
+    }
+    if !matches!(hue, Hue::Off) {
+        register_hue_tools(state.mcp(), Arc::clone(&state.hue)).await.expect("register hue");
+    }
+    let web = spotify.then(|| {
+        let web = FakeSpotifyWeb::new();
+        web.on("GET", "/v1/me/player", 200, SPOTIFY_PLAYER);
+        web.on("GET", "/v1/me/player/devices", 200, SPOTIFY_DEVICES);
+        for (method, path) in [
+            ("PUT", "/v1/me/player/play"),
+            ("PUT", "/v1/me/player/pause"),
+            ("PUT", "/v1/me/player/volume"),
+            ("POST", "/v1/me/player/next"),
+            ("POST", "/v1/me/player/previous"),
+        ] {
+            web.on(method, path, 204, "");
+        }
+        web
+    });
+    if let Some(web) = &web {
+        state = state.with_spotify_transports(Arc::new(NoTokenEndpoint), Arc::clone(web) as _);
+        connect_account(state.spotify().provider(), "spotify").await;
+        crate::spotify_tools::sync_spotify_tools(&state).await;
+        assert!(state.mcp().locality(SPOTIFY_SERVER_ID).is_some());
+    }
+    Rig {
+        app: crate::app(state.clone()),
+        state,
+        store,
+        model,
+        bridge,
+        spotify: web,
+    }
+}
+
+fn request(uri: &str, body: &Value) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:8420")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request")
+}
+
+impl Rig {
+    async fn thread(&self) -> Uuid {
+        let response = self
+            .app
+            .clone()
+            .oneshot(request("/api/v1/threads", &json!({ "title": "t" })))
+            .await
+            .expect("thread");
+        let thread: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.expect("body")).expect("json");
+        thread["id"].as_str().expect("id").parse().expect("uuid")
+    }
+
+    /// The turn's events as `(name, data)`, in order.
+    async fn chat(&self, thread: Uuid, message: &str) -> Vec<(String, Value)> {
+        let body = json!({ "thread_id": thread, "message": message });
+        let response = self.app.clone().oneshot(request("/api/v1/chat", &body)).await.expect("chat");
+        let sse = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.expect("body").to_vec())
+            .expect("utf-8");
+        sse.split("\n\n")
+            .filter_map(|block| {
+                let mut name = None;
+                let mut data = None;
+                for line in block.lines() {
+                    if let Some(n) = line.strip_prefix("event: ") {
+                        name = Some(n.to_owned());
+                    } else if let Some(d) = line.strip_prefix("data: ") {
+                        data = Some(serde_json::from_str(d).expect("event json"));
+                    }
+                }
+                Some((name?, data?))
+            })
+            .collect()
+    }
+
+    fn model_calls(&self) -> usize {
+        self.model.lock().expect("lock").len()
+    }
+
+    async fn shutdown(&self) {
+        self.state.hue.shutdown().await;
+    }
+}
+
+fn names(events: &[(String, Value)]) -> Vec<&str> {
+    events.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+fn data<'a>(events: &'a [(String, Value)], name: &str) -> &'a Value {
+    &events.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}: {events:?}")).1
+}
+
+/// The whole reflex turn: run through the MCP host (one bridge write, the plug in the room left
+/// alone), no model request, `start` / `delta` / `cards` / `done`, both messages stored pinned with
+/// the host's breadcrumb, the host's tool audit row plus a metadata-only reflex row, and the next
+/// (model) turn sees the breadcrumb in its history. Fails without the reflex: the model answers.
+#[tokio::test]
+async fn a_hue_reflex_runs_through_the_host_without_a_model() {
+    const EXPECTED: &str = r#"[Action run: hue__set_room_light(on=false, room="Living room")]"#;
+    let rig = rig(Hue::Paired, false, DomainPolicy::AskBeforeCloud).await;
+    let thread = rig.thread().await;
+    let events = rig.chat(thread, "turn off the living room lights").await;
+
+    assert_eq!(names(&events), ["start", "delta", "cards", "done"], "{events:?}");
+    assert_eq!(rig.model_calls(), 0, "no model is asked");
+    let start = data(&events, "start");
+    assert_eq!(start["model"], REFLEX_MODEL);
+    assert_eq!(start["pinned_local"], true);
+    assert!(start["domains"].as_array().expect("domains").contains(&json!("smart_home")), "{start}");
+    assert_eq!(data(&events, "delta")["text"], "Living room lights are off.");
+    let cards = data(&events, "cards")["cards"].as_array().expect("cards").clone();
+    assert!(cards.iter().any(|card| card["domain"] == "smart_home"), "{cards:?}");
+    let writes = rig.bridge.as_ref().expect("bridge").writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(writes[0].0.contains(SOFA_LAMP), "the sofa lamp only, never the plug: {writes:?}");
+
+    let stored = rig.store.list_messages(thread, None).await.expect("messages");
+    assert_eq!(stored.len(), 2);
+    assert_eq!((stored[0].role, stored[0].content.as_str()), (ChatRole::User, "turn off the living room lights"));
+    assert_eq!(stored[1].role, ChatRole::Assistant);
+    assert_eq!(stored[1].content, format!("Living room lights are off.\n\n{EXPECTED}"));
+    assert_eq!(stored[1].model_used.as_deref(), Some(REFLEX_MODEL));
+    assert!(stored.iter().all(|m| m.pinned_local), "nothing of this turn reaches a cloud prompt");
+    assert!(!stored[1].cards.is_empty());
+    assert_eq!(data(&events, "done")["message_id"], json!(stored[1].id));
+
+    let audit = |event_type: &str| AuditFilter { event_type: Some(event_type.to_owned()), ..AuditFilter::default() };
+    let tool_rows = rig.store.query_audit_events(&audit("mcp_tool_call")).await.expect("audit");
+    let mut outcomes: Vec<&str> = tool_rows.iter().map(|row| row.outcome.as_str()).collect();
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, ["dispatched", "succeeded"], "the call went through the host's audit log");
+    assert!(tool_rows.iter().all(|row| row.detail_json.contains("set_room_light")), "{tool_rows:?}");
+    let reflex_rows = rig.store.query_audit_events(&audit("chat_reflex")).await.expect("audit");
+    assert_eq!(reflex_rows.len(), 1);
+    assert_eq!(reflex_rows[0].outcome, "completed");
+    assert!(!reflex_rows[0].detail_json.contains("living room"), "{}", reflex_rows[0].detail_json);
+
+    // The next turn is not a reflex ("them" names nothing), and its model sees what was done.
+    let events = rig.chat(thread, "dim them to 30%").await;
+    assert_eq!(rig.model_calls(), 1, "{events:?}");
+    let body: Value = serde_json::from_str(&rig.model.lock().expect("lock")[0]).expect("json");
+    let replies: Vec<&str> = body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert!(replies.iter().any(|reply| reply.ends_with(EXPECTED)), "{replies:?}");
+    rig.shutdown().await;
+}
+
+/// Plugs, compound commands, questions and mood phrasing reach the model as before, and the
+/// reflex writes nothing to the bridge.
+#[tokio::test]
+async fn uncertain_messages_go_to_the_model() {
+    let rig = rig(Hue::Paired, false, DomainPolicy::AskBeforeCloud).await;
+    let messages = [
+        "turn off the coffee machine",
+        "turn off living room lights and play jazz",
+        "are the living room lights on?",
+        "make it cozy in here",
+        "activate relax in the attic",
+    ];
+    for (n, message) in messages.iter().enumerate() {
+        let thread = rig.thread().await;
+        let events = rig.chat(thread, message).await;
+        assert_eq!(rig.model_calls(), n + 1, "{message}: {events:?}");
+        assert_ne!(data(&events, "start")["model"], REFLEX_MODEL, "{message}");
+    }
+    assert!(rig.bridge.as_ref().expect("bridge").writes().is_empty());
+    rig.shutdown().await;
+}
+
+/// Hue tools without a paired bridge, or no Hue tools and no Spotify: no reflex.
+#[tokio::test]
+async fn no_reflex_without_a_paired_bridge_or_spotify() {
+    let rig = rig(Hue::NoBridge, false, DomainPolicy::CloudAllowed).await;
+    let thread = rig.thread().await;
+    let events = rig.chat(thread, "turn off the living room lights").await;
+    assert_eq!(rig.model_calls(), 1, "{events:?}");
+
+    let rig = rig_without_devices().await;
+    let thread = rig.thread().await;
+    let events = rig.chat(thread, "pause").await;
+    assert_eq!(rig.model_calls(), 1, "{events:?}");
+    assert!(rig.spotify.is_none());
+}
+
+async fn rig_without_devices() -> Rig {
+    rig(Hue::Off, false, DomainPolicy::CloudAllowed).await
+}
+
+/// Spotify commands run through the host (the privacy gate clears `media` for Spotify) with no
+/// model, refresh the `media` card, and leave the host's breadcrumb.
+#[tokio::test]
+async fn spotify_reflexes_run_through_the_host() {
+    let rig = rig(Hue::Off, true, DomainPolicy::CloudAllowed).await;
+    let web = rig.spotify.clone().expect("spotify");
+    let cases = [
+        ("pause", "PUT", "/v1/me/player/pause", "Paused.", r#"[Action run: spotify__control(action="pause")]"#),
+        ("next song", "POST", "/v1/me/player/next", "Skipped.", r#"[Action run: spotify__control(action="next")]"#),
+        (
+            "volume 30",
+            "PUT",
+            "/v1/me/player/volume?volume_percent=30",
+            "Volume is at 30%.",
+            r#"[Action run: spotify__control(action="volume", volume_percent=30)]"#,
+        ),
+    ];
+    for (message, method, path, confirmation, breadcrumb) in cases {
+        let thread = rig.thread().await;
+        let before = web.writes().len();
+        let events = rig.chat(thread, message).await;
+        assert_eq!(names(&events), ["start", "delta", "cards", "done"], "{message}: {events:?}");
+        assert_eq!(data(&events, "delta")["text"], confirmation);
+        let cards = data(&events, "cards")["cards"].as_array().expect("cards").clone();
+        assert!(cards.iter().any(|card| card["domain"] == "media"), "{cards:?}");
+        let writes = web.writes();
+        assert_eq!(writes.len(), before + 1, "{message}");
+        let last = writes.last().expect("write");
+        assert_eq!((last.method.as_str(), last.path.as_str()), (method, path), "{message}");
+        let stored = rig.store.list_messages(thread, None).await.expect("messages");
+        assert_eq!(stored.last().expect("reply").content, format!("{confirmation}\n\n{breadcrumb}"));
+        assert!(stored.iter().all(|m| m.pinned_local));
+    }
+    assert_eq!(rig.model_calls(), 0);
+}
+
+/// Under the default `media` policy (ask before cloud), the reflex never bypasses the gate: the
+/// call waits in the approval queue, the client gets the same `approval_required` event a model's
+/// call produces, nothing reaches Spotify, and no breadcrumb claims it ran.
+#[tokio::test]
+async fn a_spotify_reflex_that_needs_approval_waits_for_it() {
+    let rig = rig(Hue::Off, true, DomainPolicy::AskBeforeCloud).await;
+    let thread = rig.thread().await;
+    let events = rig.chat(thread, "pause").await;
+    assert_eq!(names(&events), ["start", "approval_required", "delta", "done"], "{events:?}");
+    let question = data(&events, "approval_required");
+    assert_eq!((question["server_id"].as_str(), question["tool_name"].as_str()), (Some("spotify"), Some("control")));
+    assert!(rig.spotify.as_ref().expect("spotify").writes().is_empty());
+    assert_eq!(rig.model_calls(), 0);
+    let stored = rig.store.list_messages(thread, None).await.expect("messages");
+    let note = &stored.last().expect("note").content;
+    assert_eq!(note, "Waiting for your approval: control on spotify.");
+    assert!(!note.contains("[Action run:"));
+}

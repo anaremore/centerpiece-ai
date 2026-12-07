@@ -904,6 +904,8 @@ export interface TurnStart {
   /** The thinking level the turn runs at, and a short reason code. */
   effort?: Exclude<ReasoningEffort, "auto">;
   effort_reason?: string;
+  /** Issue #56: a deterministic reflex ran the command through the MCP host; no model answered. */
+  reflex?: boolean;
 }
 
 export interface ConsentQuestion {

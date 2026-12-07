@@ -39,7 +39,7 @@ pub const SPOTIFY_SERVER_ID: &str = "spotify";
 
 const STATUS: &str = "status";
 const PLAY: &str = "play";
-const CONTROL: &str = "control";
+pub(crate) const CONTROL: &str = "control";
 const LIBRARY: &str = "library";
 /// Results a `play` search asks for (at most `MAX_SEARCH_LIMIT`, 10).
 const PLAY_SEARCH_LIMIT: u8 = 5;
