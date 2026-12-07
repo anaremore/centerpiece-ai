@@ -7,13 +7,26 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(Clean queue — all `v0.6` issues `#29a`–`#52` merged and green on `main`; awaiting Carbon's local-harness & delight roadmap!)*
+- **Issue #53 (`v0.7`, Tier B — Dispatched to Claude 1):** **Delight Bet #1 — Character & Cadence Zone 1 Voice, Live Enum-Grounded Tool Schemas, CPU-Pinned Ollama Embeddings & VRAM-Tier Model Recommendations (`ADR-031`)**:
+  - Overhaul `default_static_system_prompt` / `compile_zone1` in `crates/core-router/src/prompt.rs` from dry helpdesk prose into a byte-stable, warm-dry, human Character & Cadence spec (banning corporate filler, matching user length, plain honesty when unsure, zero dynamic fields, `<= ZONE1_MAX_CHARS`, zero hardcoded `"Centerpiece"`).
+  - Inject live JSON `enum` arrays into offered Hue (`room`, `scene`, `light`) and Spotify (`device`) tool schemas at turn time (sorted, deduped, capped `<= 24`, falling back to plain `string` when empty/over cap) so 7B/8B models cannot hallucinate entity names.
+  - Pin Ollama `/api/embed` requests in `crates/core-router/src/embed.rs` to CPU (`"options": { "num_gpu": 0 }`) so embeddings never evict or thrash the resident GPU chat model's KV cache.
+  - Update `crates/core-api/src/discovery.rs` VRAM tiers (`>= 24 GiB` -> `qwen3:30b-a3b`, `>= 14 GiB` -> `qwen3:14b`, `>= 8 GiB` -> `qwen3:8b`, `< 8 GiB` -> `qwen2.5:3b`).
+- **Issue #54 (`v0.7`, Tier A — Dispatched to Claude 2, merges alone):** **Delight Bet #4 — Capability-Aware Hybrid Escalation (`ADR-032`)**:
+  - Separate first-person epistemic/world/thinking prompts (*"I'm trying to understand how heat pumps work"*, *"I want to learn about Rust lifetimes"*, *"I'd like to compare Postgres vs SQLite"*, *"I wonder why the sky is blue"*, *"I'm curious about..."*) from personal-fact anchors in `crates/core-types/src/classify.rs` & `apps/web/src/lib/classify.ts` (strict immediate-neighbor check only, zero whole-sentence vetoes, zero regexes, exact Rust/TS parity; any domain cue, relation word, non-tech `"my"`, hard PII, attachment, or retrieved personal record still taints monotonically).
+  - Add a crisp 1-click **"Ask Cloud"** chip on eligible local-answered turns in `apps/web` (only when a cloud backend is configured, the turn is not `LocalOnly`/attachment-pinned, and using the existing fail-closed `retryOnCloud` / consent path).
 
 ---
 
 ## Up Next (Ordered Execution Plan)
 
-- *(Ready for next roadmap wave — e.g., `v0.7` SQLCipher default-on production hardening, signed installers, or declarative `SurfaceSpec` custom views.)*
+- **Issue #55 (`v0.7`, Tier A — merges alone):** **Delight Bet #2 — Sleep-Time Thread Distillation, 150-Token `<situational_awareness>` ("LifeMap") & 2-Turn Entity Carry (`ADR-033`)**:
+  - Extend `crates/core-heartbeat/src/consolidator.rs` so idle/rotated threads get distilled asynchronously into taint-partitioned `<recent_continuity>` (48h rolling window; strictly tagged with the `(DomainTag, TrustTaint)` union of source turns so zero `LocalOnly` facts ever enter `CloudCleared<T>`).
+  - Pre-compute a compact ~150-token `LocalOnly` `<situational_awareness>` header (local time, next 2 calendar events today, due/overdue task count, active home/music summary) included only on local turns.
+  - Carry salient subject nouns from the previous 1–2 user turns into Layer B retrieval on `back_reference` follow-ups.
+- **Issue #56 (`v0.7`, Tier B w/ Tier A rigor on `McpHost` gate):** **Delight Bet #3 — `< 30 ms` Deterministic Reflex Fast-Path & Sentence-Pipelined Kokoro TTS (`ADR-034`)**:
+  - Add a deterministic slot/entity reflex matcher ahead of `ModelRouter` for unambiguous Hue/Spotify/quick-timer commands, gated strictly through `McpHost` and logged with `[Action run: ...]` breadcrumbs into `chat_messages`.
+  - Stream completed sentences from `RoutedStream` chunk-by-chunk into `core-voice` Kokoro ONNX so spoken QuickChat TTFA drops from ~3s to ~500 ms.
 
 ---
 
