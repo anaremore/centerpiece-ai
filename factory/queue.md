@@ -7,7 +7,10 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- *(Clean queue — Delight Roadmap `#53`–`#56` + live-testing polish `#57` (`v0.7`) are merged, verified green, and pushed to `main`!)*
+- **Issue #58 (`v0.7`, Tier B — Dispatched to Claude 1):** **Playwright Live-UX Polish — Trusted Task Titles in LifeMap, Accurate `TASKS` Card & Clean Activity Pill on Plain Turns**:
+  1. Include up to 3 trusted open task titles in `<situational_awareness>` LifeMap (`Tasks (3 open): ...`, zero `UntrustedExternal` task titles) so 8B models never hallucinate fake task titles to match an open-task count.
+  2. Fix `TASKS` card hydration & post-`personal__schedule_reminder` / `personal__create_task` refresh so all open tasks across domains (not just `domain == Tasks`) and newly created reminders appear immediately in the `TASKS` card.
+  3. Keep `TurnActivityPill` clean on plain casual turns (e.g., `"hey, thanks!"`) when a turn was only pinned because of ambient LifeMap admission rather than actual private domains, memories, cards, tools, or attachments.
 
 ---
 
