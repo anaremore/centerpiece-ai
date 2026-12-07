@@ -104,6 +104,15 @@ pub enum RouterError {
     )]
     LocalVisionUnsupported { model: String },
 
+    /// Issue #66: nothing answered on the local model server's port (connection refused, or the
+    /// connection could not be opened in time): Ollama or `llama-server` is not running. Fixed
+    /// plain-English wording only, never the transport error (it names sockets and addresses).
+    #[error(
+        "Local model server isn't reachable. Make sure Ollama (or your local server) is running, \
+         or pick another model in Settings → Models & Voice."
+    )]
+    LocalServerUnreachable,
+
     /// Target chat thread was not found in `ThreadStore`.
     #[error("chat thread not found: {0}")]
     ThreadNotFound(Uuid),

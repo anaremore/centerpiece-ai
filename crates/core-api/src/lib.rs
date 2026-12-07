@@ -33,6 +33,7 @@ mod jobs;
 mod managed_voice;
 mod memory_embed;
 mod models;
+mod not_connected;
 mod os_tools;
 mod passkey;
 mod profile;

@@ -62,7 +62,8 @@ pub use google_workspace::{
 pub use hue::{
     device_type as hue_device_type, discover_bridges, spawn_live, DiscoveredBridge, HueBridgeClient,
     HueColor, HueCredentials, HueEndpoint, HueError, HueLightCommand, HueLiveHandle, HueLiveState,
-    HuePairOutcome, HueSnapshot, DISCOVERY_WINDOW,
+    HuePairOutcome, HueRelocate, HueSnapshot, relocate_bridge, spawn_live_healing,
+    DISCOVERY_WINDOW, RELOCATE_AFTER_FAILURES,
 };
 pub use http::{DEFAULT_HTTP_TIMEOUT, MAX_ITEMS_PER_POLL, MAX_POLL_ERRORS};
 pub use imap::{

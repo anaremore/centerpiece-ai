@@ -19,11 +19,20 @@
 //! switches the owner's own lights, never a smart plug, and never pairs, reads or removes keys.
 //! Issue #32: it also dims and colors, and `POST /hue/light` does the same for one light of the
 //! tile's drawer, under the same rules (a smart plug is refused with `403`).
+//!
+//! Issue #66: a bridge that DHCP moved is followed to its new LAN address. After
+//! [`core_connectors::RELOCATE_AFTER_FAILURES`] unreachable attempts at the sealed address, the
+//! live task runs the 800 ms mDNS scan and [`core_connectors::relocate_bridge`] tries only a bridge
+//! that announced the sealed bridge ID, through the same pinned verifier (sealed CN and SPKI pin or
+//! Signify chain) before any key is written. Only after TLS and a full `/clip/v2` read succeed
+//! there is the new address sealed in the vault (`StoredHue.ip`); a mismatch changes nothing.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 #[cfg(test)]
 use std::net::SocketAddr;
+#[cfg(test)]
+use core_connectors::DiscoveredBridge;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -36,11 +45,11 @@ use axum::{
 use core_connectors::{
     discover_bridges,
     hue::{kelvin_to_mirek, parse_hue_color, HueGroup, HueLight},
-    hue_device_type, lan_guard::normalize_bridge_id, parse_lan_ip, spawn_live, HueBridgeClient,
-    HueCredentials, HueEndpoint, HueError, HueLightCommand, HueLiveHandle, HuePairOutcome,
-    HueSnapshot, HueTrustAnchors, DISCOVERY_WINDOW,
+    hue_device_type, lan_guard::normalize_bridge_id, parse_lan_ip, relocate_bridge,
+    spawn_live_healing, HueBridgeClient, HueCredentials, HueEndpoint, HueError, HueLightCommand,
+    HueLiveHandle, HuePairOutcome, HueRelocate, HueSnapshot, HueTrustAnchors, DISCOVERY_WINDOW,
 };
-use core_store::{AuditStore, SecretVaultStore, StoreResult};
+use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::timeout;
@@ -75,6 +84,12 @@ pub struct HueNet {
     anchors: HueTrustAnchors,
     #[cfg(test)]
     test_dial: Option<SocketAddr>,
+    /// For tests: where single addresses connect instead of `test_dial` (Issue #66).
+    #[cfg(test)]
+    test_dials: BTreeMap<IpAddr, SocketAddr>,
+    /// For tests: what an mDNS scan finds (Issue #66). `None`: a real scan.
+    #[cfg(test)]
+    test_scan: Option<Vec<DiscoveredBridge>>,
     discovery_window: Duration,
 }
 
@@ -84,6 +99,10 @@ impl Default for HueNet {
             anchors: HueTrustAnchors::signify(),
             #[cfg(test)]
             test_dial: None,
+            #[cfg(test)]
+            test_dials: BTreeMap::new(),
+            #[cfg(test)]
+            test_scan: None,
             discovery_window: DISCOVERY_WINDOW,
         }
     }
@@ -99,17 +118,54 @@ impl HueNet {
         Self {
             anchors,
             test_dial: Some(dial),
+            test_dials: BTreeMap::new(),
+            test_scan: None,
             discovery_window: Duration::from_millis(50),
         }
+    }
+
+    /// For tests: connects `ip` to `dial` (Issue #66: an old and a new bridge address).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_test_dial_for(mut self, ip: IpAddr, dial: SocketAddr) -> Self {
+        self.test_dials.insert(ip, dial);
+        self
+    }
+
+    /// For tests: an mDNS scan finds `bridges` (Issue #66).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_test_scan(mut self, bridges: Vec<DiscoveredBridge>) -> Self {
+        self.test_scan = Some(bridges);
+        self
     }
 
     fn endpoint(&self, ip: IpAddr) -> Result<HueEndpoint, HueError> {
         let endpoint = HueEndpoint::lan(ip)?;
         #[cfg(test)]
+        if let Some(dial) = self.test_dials.get(&ip) {
+            return Ok(endpoint.with_test_dial(*dial));
+        }
+        #[cfg(test)]
         if let Some(dial) = self.test_dial {
             return Ok(endpoint.with_test_dial(dial));
         }
         Ok(endpoint)
+    }
+
+    /// The 800 ms mDNS scan of the LAN. A scan that cannot run finds nothing.
+    async fn scan(&self) -> Vec<core_connectors::DiscoveredBridge> {
+        #[cfg(test)]
+        if let Some(bridges) = &self.test_scan {
+            return bridges.clone();
+        }
+        match discover_bridges(self.discovery_window).await {
+            Ok(bridges) => bridges,
+            Err(err) => {
+                warn!(kind = ?err.kind(), "the Hue bridge scan could not run");
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -212,6 +268,79 @@ impl HueManager {
         self.running().insert(slug, bridge)
     }
 
+    /// Issue #66: the live task of `slug` found nothing at the sealed address several times in a
+    /// row. Scans the LAN and, if the bridge of the sealed ID answers at a new LAN address through
+    /// the sealed pin ([`relocate_bridge`]), seals that address in the vault, moves the write
+    /// client there and answers the client for the live task. `None` changes nothing.
+    async fn relocate(&self, store: &SqliteStore, slug: &str) -> Option<HueBridgeClient> {
+        let key = hue_vault_key(slug);
+        let sealed = read_stored(store, &key).await?;
+        let credentials = sealed.credentials()?;
+        let discovered = self.net.scan().await;
+        let (ip, client) = relocate_bridge(
+            &discovered,
+            sealed.ip,
+            &credentials,
+            &self.net.anchors,
+            |ip| self.net.endpoint(ip),
+        )
+        .await?;
+        let control = HueBridgeClient::connected(
+            self.net.endpoint(ip).ok()?,
+            &credentials,
+            self.net.anchors.clone(),
+        )
+        .ok()?;
+        let _ordered = self.write.lock().await;
+        // Re-read under the lock: the bridge may have been removed or paired again meanwhile.
+        let mut current = read_stored(store, &key).await?;
+        if current.bridge_id != sealed.bridge_id
+            || current.spki_sha256 != sealed.spki_sha256
+            || current.ip != sealed.ip
+        {
+            return None;
+        }
+        current.ip = ip;
+        let resealed = Zeroizing::new(serde_json::to_vec(&current).ok()?);
+        if let Err(err) = store.put_secret(&key, &resealed).await {
+            warn!(%slug, error = %err, "the new Hue bridge address could not be saved");
+            return None;
+        }
+        if let Some(running) = self.running().get_mut(slug) {
+            running.ip = ip;
+            running.control = Arc::new(control);
+        }
+        info!(
+            %slug,
+            bridge_id = %credentials.bridge_id,
+            "the paired Hue bridge answered at a new LAN address; following it there"
+        );
+        Some(client)
+    }
+
+    /// The live task of a stored bridge, which follows it to a new LAN address (Issue #66).
+    fn spawn_live(
+        self: &Arc<Self>,
+        store: &Arc<SqliteStore>,
+        slug: &str,
+        client: HueBridgeClient,
+        initial: Option<HueSnapshot>,
+    ) -> HueLiveHandle {
+        let manager = Arc::downgrade(self);
+        let store = Arc::clone(store);
+        let slug = slug.to_owned();
+        let relocate: HueRelocate = Arc::new(move || {
+            let manager = manager.clone();
+            let store = Arc::clone(&store);
+            let slug = slug.clone();
+            Box::pin(async move {
+                let manager = manager.upgrade()?;
+                manager.relocate(&store, &slug).await
+            })
+        });
+        spawn_live_healing(client, initial, Some(relocate))
+    }
+
     /// Stops every live task.
     pub async fn shutdown(&self) {
         let all: Vec<RunningBridge> = std::mem::take(&mut *self.running()).into_values().collect();
@@ -242,6 +371,12 @@ impl std::fmt::Debug for StoredHue {
             .field("ip", &self.ip)
             .finish_non_exhaustive()
     }
+}
+
+/// The bridge sealed under `key`, if it is there and readable.
+async fn read_stored(store: &SqliteStore, key: &str) -> Option<StoredHue> {
+    let value = store.get_secret(key).await.ok()??;
+    serde_json::from_slice(&value).ok()
 }
 
 /// The parts of [`StoredHue`] the status shows.
@@ -326,7 +461,7 @@ pub async fn start_hue_bridges(state: &AppState) -> StoreResult<()> {
         match stored_clients(&state.hue.net, &value) {
             Ok((client, control, bridge_id, ip)) => {
                 info!(%slug, "following the paired Hue bridge");
-                let live = spawn_live(client, None);
+                let live = state.hue.spawn_live(&state.store, slug, client, None);
                 let control = Arc::new(control);
                 if let Some(old) = state.hue.insert(slug.to_owned(), RunningBridge { bridge_id, ip, live, control }) {
                     old.live.stop().await;
@@ -379,13 +514,7 @@ fn hue_error(err: HueError) -> ApiError {
 
 /// `GET /connectors/hue/discover`: an 800 ms mDNS scan of the LAN.
 pub async fn discover(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let bridges = match discover_bridges(state.hue.net.discovery_window).await {
-        Ok(bridges) => bridges,
-        Err(err) => {
-            warn!(kind = ?err.kind(), "the Hue bridge scan could not run");
-            Vec::new()
-        }
-    };
+    let bridges = state.hue.net.scan().await;
     Json(json!({ "bridges": bridges }))
 }
 
@@ -479,7 +608,7 @@ pub async fn pair(
         let (rooms_count, lights_count) = initial
             .as_ref()
             .map_or((0, 0), |s| (s.rooms_count(), s.lights_count()));
-        let live = spawn_live(client, initial);
+        let live = state.hue.spawn_live(&state.store, &slug, client, initial);
         let bridge_id = credentials.bridge_id.clone();
         if let Some(old) = state.hue.insert(
             slug.clone(),
@@ -865,7 +994,7 @@ impl HueManager {
         let endpoint = self.net.endpoint(ip).expect("endpoint");
         let client = || HueBridgeClient::connected(endpoint, &credentials, self.net.anchors.clone()).expect("client");
         let initial = client().fetch_snapshot().await.expect("snapshot");
-        let live = spawn_live(client(), Some(initial));
+        let live = core_connectors::spawn_live(client(), Some(initial));
         let control = Arc::new(client());
         self.insert(
             slug.to_owned(),
@@ -1202,6 +1331,137 @@ mod tests {
                 "{:?}",
                 bridge.writes()
             );
+            state.hue.shutdown().await;
+        }
+    }
+
+    /// Issue #66: a paired bridge that DHCP moved is followed to its new LAN address, and only
+    /// through the sealed ID and pin.
+    mod dhcp_heal {
+        use std::net::{IpAddr, SocketAddr};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use core_connectors::hue::test_bridge::{
+            self_signed_pin, test_anchors, TestBridge, TestCert, TEST_APPLICATION_KEY, TEST_BRIDGE_ID,
+        };
+        use core_connectors::DiscoveredBridge;
+        use core_router::{ModelRouter, RouterConfig};
+        use core_store::{SecretVaultStore, SqliteStore, StoreKey};
+        use core_types::PrivacyPolicy;
+        use zeroize::Zeroizing;
+
+        use crate::connectors::hue_vault_key;
+        use crate::{AccessPolicy, AppState, DeviceService, HueNet, PairingConfig};
+
+        use super::super::{read_stored, start_hue_bridges, HueCredentials, StoredHue};
+
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+        fn old_ip() -> IpAddr {
+            "192.168.1.50".parse().expect("ip")
+        }
+
+        fn new_ip() -> IpAddr {
+            "192.168.1.77".parse().expect("ip")
+        }
+
+        /// A loopback port that accepts and at once closes every connection: the old address.
+        async fn dead_address() -> SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    drop(socket);
+                }
+            });
+            addr
+        }
+
+        /// A hub whose vault holds the test bridge sealed at [`old_ip`] (where nothing answers),
+        /// whose scan finds `TEST_BRIDGE_ID` at [`new_ip`], which connects to `there`.
+        async fn moved_hub(there: SocketAddr) -> AppState {
+            let dead = dead_address().await;
+            let net = HueNet::for_tests(test_anchors(), dead)
+                .with_test_dial_for(old_ip(), dead)
+                .with_test_dial_for(new_ip(), there)
+                .with_test_scan(vec![DiscoveredBridge {
+                    bridge_id: TEST_BRIDGE_ID.to_owned(),
+                    ip: new_ip(),
+                    model_id: Some("BSB002".to_owned()),
+                }]);
+            let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([66; 32])).expect("store"));
+            let router = ModelRouter::new(
+                RouterConfig::default(),
+                PrivacyPolicy::default(),
+                Arc::clone(&store) as _,
+                Arc::clone(&store) as _,
+            )
+            .expect("router");
+            let pairing = PairingConfig { app_url: "https://app.example".to_owned(), relay_url: None };
+            let devices = DeviceService::load(Arc::clone(&store), pairing).await.expect("devices");
+            let access = AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
+            let credentials = HueCredentials {
+                bridge_id: TEST_BRIDGE_ID.to_owned(),
+                application_key: Zeroizing::new(TEST_APPLICATION_KEY.to_owned()),
+                client_key: None,
+                pinned_spki_sha256: self_signed_pin(),
+            };
+            let sealed = serde_json::to_vec(&StoredHue::of(&credentials, old_ip())).expect("json");
+            store.put_secret(&hue_vault_key("hue"), &sealed).await.expect("seal");
+            AppState::new(store, Arc::new(router), Arc::new(devices), access).with_hue_net(net)
+        }
+
+        async fn sealed_ip(state: &AppState) -> IpAddr {
+            read_stored(&state.store, &hue_vault_key("hue")).await.expect("stored").ip
+        }
+
+        async fn wait_until(mut done: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// After three unreachable attempts at the sealed address, the bridge that announces the
+        /// sealed ID at a new LAN address and presents the sealed pin is followed there: its live
+        /// state streams, writes go there, and the new address is sealed in the vault (keys and pin
+        /// unchanged). Fails without the fix: the live task retried the old address forever.
+        #[tokio::test]
+        async fn a_bridge_that_dhcp_moved_is_followed_and_its_new_address_sealed() {
+            let bridge = TestBridge::start(TestCert::SelfSigned).await;
+            let state = moved_hub(bridge.addr).await;
+            start_hue_bridges(&state).await.expect("start");
+            wait_until(|| bridge.open_streams() == 1).await;
+            // The vault is written before the live task gets the new client.
+            assert_eq!(sealed_ip(&state).await, new_ip());
+            let stored = read_stored(&state.store, &hue_vault_key("hue")).await.expect("stored");
+            let credentials = stored.credentials().expect("valid");
+            assert_eq!(credentials.bridge_id, TEST_BRIDGE_ID);
+            assert_eq!(credentials.pinned_spki_sha256, self_signed_pin());
+            assert_eq!(credentials.application_key.as_str(), TEST_APPLICATION_KEY);
+            let views = state.hue.bridges();
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].control.endpoint().ip(), new_ip());
+            assert_eq!(state.hue.running().get("hue").map(|b| b.ip), Some(new_ip()));
+            state.hue.shutdown().await;
+        }
+
+        /// An impostor that announces the sealed ID at the new address but presents another
+        /// certificate is refused in the handshake: it never receives a byte (so never the
+        /// `hue-application-key`), and the vault keeps the old address.
+        #[tokio::test]
+        async fn an_impostor_at_the_new_address_changes_nothing_and_never_sees_the_key() {
+            let impostor = TestBridge::start(TestCert::WrongCn).await;
+            let state = moved_hub(impostor.addr).await;
+            start_hue_bridges(&state).await.expect("start");
+            wait_until(|| impostor.handshakes_failed() >= 1).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(impostor.received().is_empty(), "{} bytes sent", impostor.received().len());
+            assert_eq!(impostor.handshakes_ok(), 0);
+            assert_eq!(sealed_ip(&state).await, old_ip());
+            assert_eq!(state.hue.running().get("hue").map(|b| b.ip), Some(old_ip()));
             state.hue.shutdown().await;
         }
     }

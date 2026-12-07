@@ -307,6 +307,20 @@ pub async fn chat(
         None
     };
 
+    // Issue #66: a read-only question whose every card is not connected (or needs signing in
+    // again), with nothing else to answer from, gets one plain sentence: no model, no consent.
+    if body.consent_token.is_none() {
+        if let Some(guide) = not_connected_guide(&state, &request).await? {
+            state.touch();
+            let (events, receiver) = mpsc::channel(32);
+            let guard = ActiveTurns::start(&state.turns, request.thread_id);
+            let turn = run_guide_turn(state, actor, request, guide, profile_update, events.clone());
+            tokio::spawn(run_cancellable(guard, events, turn));
+            let stream = ReceiverStream::new(receiver).map(Ok::<_, Infallible>);
+            return Ok(Sse::new(stream).keep_alive(KeepAlive::default()));
+        }
+    }
+
     state.touch();
     // The turn runs in its own task: a client that hangs up must not interrupt the bookkeeping
     // between sending a message and recording what the thread has touched, nor the answer itself
@@ -1854,6 +1868,162 @@ async fn reflex_turn(
     )))
 }
 
+/// Stored messages of the thread [`not_connected_guide`] looks at.
+const GUIDE_HISTORY_SCAN: usize = 64;
+
+/// Issue #66: the guide sentence for a turn that has nothing to answer from but cards that are
+/// not connected ([`crate::not_connected::guide_reply`]), and whether the turn is local-only: its
+/// thread is locked, or one of its domains (typed or of a card) is `LocalOnly`, as the router
+/// would decide it.
+async fn not_connected_guide(
+    state: &AppState,
+    request: &RouteRequest,
+) -> Result<Option<Guide>, ApiError> {
+    if request.verified_cards.is_empty() {
+        return Ok(None);
+    }
+    let thread = state
+        .store
+        .get_thread(request.thread_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("thread"))?;
+    let history = state
+        .store
+        .list_messages(request.thread_id, Some(GUIDE_HISTORY_SCAN))
+        .await?;
+    let Some(reply) = crate::not_connected::guide_reply(request, &history, REFLEX_MODEL) else {
+        return Ok(None);
+    };
+    let mut domains = request.input_domains.clone();
+    for card in &request.verified_cards {
+        domains.extend(card.taint_domains());
+    }
+    let policy = state.router.policy().await;
+    Ok(Some(Guide {
+        reply,
+        local_only: thread.locked_local || policy.contains_local_only(&domains),
+    }))
+}
+
+/// The deterministic answer of a not-connected turn.
+struct Guide {
+    reply: String,
+    /// The turn sees local-only data: shown locked and stored pinned, like a routed turn.
+    local_only: bool,
+}
+
+/// Issue #66: answers a not-connected turn like a reflex: `start`, its cards, the guide sentence
+/// as one `delta`, `done`. No model runs and nothing is offered to the cloud. The user message
+/// and the reply (with its cards) are stored with the turn's own domains, like a routed turn.
+async fn run_guide_turn(
+    state: AppState,
+    actor: Actor,
+    request: RouteRequest,
+    guide: Guide,
+    profile_update: Option<RevisionView>,
+    events: mpsc::Sender<Event>,
+) {
+    let started = std::time::Instant::now();
+    if let Some(update) = profile_update {
+        let _ = events.send(event("profile_updated", update)).await;
+    }
+    let last = match guide_turn(&state, actor, &request, guide, &events).await {
+        Ok(Some(last)) => last,
+        // The client left before anything was stored.
+        Ok(None) => return,
+        Err(err) => router_error(&err.into()),
+    };
+    record_reflex_usage(&state, request.surface, started).await;
+    let _ = events.send(last).await;
+}
+
+async fn guide_turn(
+    state: &AppState,
+    actor: Actor,
+    request: &RouteRequest,
+    guide: Guide,
+    events: &mpsc::Sender<Event>,
+) -> Result<Option<Event>, core_store::StoreError> {
+    let request_id = Uuid::new_v4();
+    let mut domains = request.input_domains.clone();
+    let mut trust = request.input_trust;
+    for card in &request.verified_cards {
+        domains.extend(card.taint_domains());
+        trust = trust.combine(card.trust);
+    }
+    let start = event(
+        "start",
+        json!({
+            "request_id": request_id,
+            "thread_id": request.thread_id,
+            "backend": "local",
+            "model": REFLEX_MODEL,
+            "domains": domains,
+            "trust": trust,
+            "locked_local": guide.local_only,
+            "pinned_local": guide.local_only,
+            "omitted_turns": 0,
+            "retrieved_count": 0,
+            "reflex": true,
+        }),
+    );
+    if events.send(start).await.is_err() {
+        return Ok(None);
+    }
+    let _ = events.send(cards_event(&request.verified_cards)).await;
+    let user = ChatMessage {
+        id: Uuid::new_v4(),
+        thread_id: request.thread_id,
+        role: ChatRole::User,
+        content: request.user_message.clone(),
+        domains: request.input_domains.clone(),
+        trust: request.input_trust,
+        model_used: None,
+        created_at: Utc::now(),
+        cards: Vec::new(),
+        pinned_local: guide.local_only,
+    };
+    state.store.append_message(&user).await?;
+    let _ = events
+        .send(event("delta", json!({ "text": guide.reply })))
+        .await;
+    let reply = ChatMessage {
+        id: Uuid::new_v4(),
+        thread_id: request.thread_id,
+        role: ChatRole::Assistant,
+        content: guide.reply,
+        domains: domains.clone(),
+        trust,
+        model_used: Some(REFLEX_MODEL.to_owned()),
+        created_at: Utc::now(),
+        cards: request.verified_cards.clone(),
+        pinned_local: guide.local_only,
+    };
+    state.store.append_message(&reply).await?;
+    // Metadata only: which card domains, never the message.
+    let card_domains: BTreeSet<DomainTag> =
+        request.verified_cards.iter().map(|card| card.domain).collect();
+    let mut audit = audit_event(
+        actor,
+        "chat_not_connected",
+        "answered",
+        json!({
+            "request_id": request_id,
+            "thread_id": request.thread_id,
+            "card_domains": card_domains,
+        }),
+    );
+    audit.domains = domains;
+    audit.trust = trust;
+    if let Err(err) = state.store.append_audit_event(&audit).await {
+        warn!(error = %err, "could not record a not-connected turn");
+    }
+    Ok(Some(event(
+        "done",
+        json!({ "message_id": reply.id, "model": REFLEX_MODEL }),
+    )))
+}
+
 /// Longest tool error a reflex turn shows (characters).
 const MAX_REFLEX_NOTE_CHARS: usize = 300;
 
@@ -2233,6 +2403,7 @@ fn router_error(err: &RouterError) -> Event {
         | RouterError::InvalidCliConfig(_) => "model_misconfigured",
         RouterError::LocalModelNotFound { .. } => "model_not_found",
         RouterError::LocalVisionUnsupported { .. } => "vision_unsupported",
+        RouterError::LocalServerUnreachable => "local_server_unreachable",
         RouterError::CloudRateLimited { .. } | RouterError::CloudExhausted { .. } => "rate_limited",
         RouterError::SubscriptionCliFailed { kind, .. } => match kind {
             CliFailureKind::RateLimited => "rate_limited",
@@ -3655,6 +3826,170 @@ mod offer_tests {
             assert!(spotify(&request), "{message}: {:?}", names(&request));
             assert!(names(&request).iter().all(|t| t.starts_with("spotify__")), "{message}: {:?}", names(&request));
         }
+        hub.state.hue.shutdown().await;
+    }
+
+    // ---- Issue #66: the not-connected guide ---------------------------------------------------
+
+    /// A new, empty thread of the hub.
+    async fn fresh_thread(state: &AppState) -> Uuid {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        state
+            .store
+            .create_thread(&ChatThread {
+                id,
+                title: "t".to_owned(),
+                taint_domains: BTreeSet::new(),
+                trust: TrustTaint::TrustedUser,
+                locked_local: false,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            })
+            .await
+            .expect("thread");
+        id
+    }
+
+    /// `POST /api/v1/chat` with `payload`, through the whole app, and the SSE text it streamed.
+    async fn chat_sse(state: &AppState, payload: serde_json::Value) -> String {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{header, Method, Request};
+        use tower::ServiceExt;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/chat")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .expect("request");
+        let response = crate::app(state.clone()).oneshot(request).await.expect("chat");
+        String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.expect("body").to_vec())
+            .expect("utf-8")
+    }
+
+    /// The names of the SSE events, in order.
+    fn event_names(sse: &str) -> Vec<&str> {
+        sse.lines().filter_map(|line| line.strip_prefix("event: ")).collect()
+    }
+
+    /// Issue #66, the live report: "I'm trying to understand my blood test" with no health source,
+    /// and the `Email` and `Finance` starters on a hub with neither connected, are answered with
+    /// the not-connected card and one plain sentence: `start`, `cards`, `delta`, `done`, no model
+    /// call (local or cloud) and no `consent_required`. Both messages are stored, the reply with
+    /// its card. Fails without the short-circuit: the health turn woke the local model (which
+    /// hallucinated "results are ready") and the email turn asked for cloud consent.
+    #[tokio::test]
+    async fn an_unconnected_question_is_answered_without_a_model_or_consent() {
+        let hub = cli_hub(false).await;
+        // `health` and `finance` are `LocalOnly` by default: shown locked and stored pinned, as a
+        // routed turn would be; `email` (`AskBeforeCloud`) is not.
+        for (message, domain, wording, local_only) in [
+            ("I'm trying to understand my blood test", "health", "Nothing is connected for Health yet", true),
+            ("Check my recent emails", "email", "Nothing is connected for Email yet", false),
+            ("How's my spending this week?", "finance", "Nothing is connected for Finance yet", true),
+        ] {
+            let thread = fresh_thread(&hub.state).await;
+            let sse = chat_sse(&hub.state, json!({ "thread_id": thread, "message": message })).await;
+            assert_eq!(event_names(&sse), ["start", "cards", "delta", "done"], "{message}: {sse}");
+            assert!(sse.contains(wording), "{message}: {sse}");
+            assert!(sse.contains("Settings → Connections"), "{message}: {sse}");
+            assert!(sse.contains("\"not_connected\""), "{message}: {sse}");
+            assert!(sse.contains(&format!("\"domain\":\"{domain}\"")), "{message}: {sse}");
+            assert!(!sse.contains("consent_required"), "{message}: {sse}");
+            assert_eq!(hub.local.load(Ordering::SeqCst), 0, "{message}");
+            assert_eq!(hub.cloud.load(Ordering::SeqCst), 0, "{message}");
+
+            let stored = hub.state.store.list_messages(thread, None).await.expect("messages");
+            assert_eq!(stored.len(), 2, "{message}");
+            assert_eq!(stored[0].content, message);
+            assert_eq!(stored[1].model_used.as_deref(), Some(REFLEX_MODEL));
+            assert!(stored[1].content.starts_with(wording), "{}", stored[1].content);
+            assert_eq!(stored[1].cards.len(), 1);
+            assert!(stored.iter().all(|m| m.pinned_local == local_only), "{message}");
+            assert!(sse.contains(&format!("\"locked_local\":{local_only}")), "{message}: {sse}");
+        }
+        // Asked again in the same thread: the guide's own reply is nothing to answer from.
+        let thread = fresh_thread(&hub.state).await;
+        for _ in 0..2 {
+            let sse = chat_sse(
+                &hub.state,
+                json!({ "thread_id": thread, "message": "I'm trying to understand my blood test" }),
+            )
+            .await;
+            assert!(sse.contains("Nothing is connected for Health yet"), "{sse}");
+        }
+        assert_eq!(hub.local.load(Ordering::SeqCst), 0);
+        hub.state.hue.shutdown().await;
+    }
+
+    /// Issue #66: the guide only answers when there is nothing to answer from. With an attached
+    /// file, a retrieved record, typed figures, or a general-knowledge question, the same health
+    /// turn runs on the local model exactly as before (and never asks for cloud consent).
+    #[tokio::test]
+    async fn an_unconnected_turn_with_something_to_answer_from_still_runs_locally() {
+        let hub = cli_hub(false).await;
+        let mut expected_local = 0;
+        let mut ask = |payload: serde_json::Value| {
+            expected_local += 1;
+            let state = hub.state.clone();
+            let local = Arc::clone(&hub.local);
+            let want = expected_local;
+            async move {
+                let sse = chat_sse(&state, payload).await;
+                assert!(sse.contains("local answer"), "{sse}");
+                assert!(!sse.contains("Nothing is connected"), "{sse}");
+                assert!(!sse.contains("consent_required"), "{sse}");
+                assert_eq!(local.load(Ordering::SeqCst), want, "{sse}");
+            }
+        };
+        // An attached file (Issue #45): the details are in it.
+        let thread = fresh_thread(&hub.state).await;
+        ask(json!({
+            "thread_id": thread,
+            "message": "I'm trying to understand my blood test",
+            "attachments": [{
+                "name": "labs.txt",
+                "mime_type": "text/plain",
+                "data_base64": "Qmxvb2QgdGVzdDogTERMIDE2MCBtZy9kTCwgSERMIDQwIG1nL2RM",
+            }],
+        }))
+        .await;
+        // Typed figures.
+        let thread = fresh_thread(&hub.state).await;
+        ask(json!({ "thread_id": thread, "message": "My blood test says LDL 160, what does it mean?" }))
+            .await;
+        // A general-knowledge question.
+        let thread = fresh_thread(&hub.state).await;
+        ask(json!({ "thread_id": thread, "message": "How do I lower my cholesterol?" })).await;
+        // A retrieved record (Layer B).
+        let now = Utc::now();
+        hub.state
+            .store
+            .upsert_memory(&MemoryEntry {
+                id: Uuid::new_v4(),
+                title: "Blood test results".to_owned(),
+                content: "Blood test from the clinic: LDL 160 mg/dL, HDL 40 mg/dL.".to_owned(),
+                domain: DomainTag::Health,
+                trust: TrustTaint::TrustedUser,
+                source_refs: Vec::new(),
+                embedding: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("memory");
+        let thread = fresh_thread(&hub.state).await;
+        let probe = serde_json::from_value::<ChatRequest>(
+            json!({ "thread_id": thread, "message": "I'm trying to understand my blood test" }),
+        )
+        .expect("body");
+        let (request, _) = build_request(&hub.state, &probe).await.expect("request");
+        assert!(!request.retrieved_memories.is_empty(), "the record must be retrieved");
+        assert!(request.verified_cards.iter().all(|card| card.card.is_empty()));
+        ask(json!({ "thread_id": thread, "message": "I'm trying to understand my blood test" })).await;
         hub.state.hue.shutdown().await;
     }
 }

@@ -30,7 +30,9 @@ pub mod test_bridge;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -76,6 +78,13 @@ const MAX_KEY_LEN: usize = 128;
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Issue #66: unreachable or timed-out attempts in a row on the sealed address before the live
+/// task looks for the paired bridge at a new LAN address (a DHCP lease that moved it).
+pub const RELOCATE_AFTER_FAILURES: u32 = 3;
+/// Issue #66: most rediscovered addresses tried per relocation.
+const MAX_RELOCATE_CANDIDATES: usize = 4;
+/// Issue #66: how long the first full read at a rediscovered address may take.
+const RELOCATE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why a bridge call failed. Never contains an address, key or bridge answer text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -1240,19 +1249,95 @@ impl HueLiveHandle {
     }
 }
 
+/// Issue #66: asked by the live task after [`RELOCATE_AFTER_FAILURES`] unreachable attempts in a
+/// row; answers a client for the same paired bridge at its new address (see [`relocate_bridge`]),
+/// or `None` to keep trying the old one.
+pub type HueRelocate =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<HueBridgeClient>> + Send>> + Send + Sync>;
+
 /// Starts keeping a snapshot of the bridge current: hydrates it (unless `initial` is given),
 /// follows the event stream, and on any failure waits (1 s, doubling to 60 s), re-reads the full
 /// state and reopens the stream, until stopped.
 #[must_use]
 pub fn spawn_live(client: HueBridgeClient, initial: Option<HueSnapshot>) -> HueLiveHandle {
+    spawn_live_healing(client, initial, None)
+}
+
+/// [`spawn_live`], and (Issue #66) after [`RELOCATE_AFTER_FAILURES`] unreachable or timed-out
+/// attempts in a row, asks `relocate` for a client at the bridge's new address and follows the
+/// bridge there.
+#[must_use]
+pub fn spawn_live_healing(
+    client: HueBridgeClient,
+    initial: Option<HueSnapshot>,
+    relocate: Option<HueRelocate>,
+) -> HueLiveHandle {
     let state = Arc::new(HueLiveState::default());
     let hydrated = initial.is_some();
     if let Some(initial) = initial {
         state.replace(initial);
     }
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(live_loop(client, Arc::clone(&state), stopped, hydrated));
+    let task = tokio::spawn(live_loop(
+        client,
+        Arc::clone(&state),
+        stopped,
+        hydrated,
+        relocate,
+    ));
     HueLiveHandle { state, stop, task }
+}
+
+/// Issue #66: finds the paired bridge of `credentials` again at a new LAN address after a DHCP
+/// lease moved it, from a scan's `discovered` bridges.
+///
+/// Only a bridge that announced the sealed `bridge_id`, at a valid LAN unicast address other than
+/// `sealed_ip`, is tried, through [`HueBridgeClient::connected`]: the very same verifier as at the
+/// sealed address (certificate CN equal to the sealed bridge ID, and the sealed SPKI pin or a
+/// chain to `anchors`), so the `hue-application-key` header is written only after that bridge's
+/// certificate was accepted. A candidate counts only once a full `GET /clip/v2` read succeeded.
+/// An impostor that merely announces the ID is refused in the handshake and never sees the key.
+///
+/// `endpoint_of` makes the endpoint of an address ([`HueEndpoint::lan`] in production; it refuses
+/// any address that is not a LAN unicast one).
+pub async fn relocate_bridge(
+    discovered: &[DiscoveredBridge],
+    sealed_ip: IpAddr,
+    credentials: &HueCredentials,
+    anchors: &HueTrustAnchors,
+    endpoint_of: impl Fn(IpAddr) -> Result<HueEndpoint, HueError>,
+) -> Option<(IpAddr, HueBridgeClient)> {
+    let sealed_id = crate::lan_guard::normalize_bridge_id(&credentials.bridge_id)?;
+    let mut tried: Vec<IpAddr> = Vec::new();
+    for bridge in discovered {
+        if tried.len() >= MAX_RELOCATE_CANDIDATES {
+            break;
+        }
+        let ip = bridge.ip;
+        if ip == sealed_ip
+            || tried.contains(&ip)
+            || !is_lan_unicast_ip(ip)
+            || crate::lan_guard::normalize_bridge_id(&bridge.bridge_id).as_deref()
+                != Some(sealed_id.as_str())
+        {
+            continue;
+        }
+        tried.push(ip);
+        let Ok(endpoint) = endpoint_of(ip) else {
+            continue;
+        };
+        let Ok(client) = HueBridgeClient::connected(endpoint, credentials, anchors.clone()) else {
+            continue;
+        };
+        match tokio::time::timeout(RELOCATE_PROBE_TIMEOUT, client.fetch_snapshot()).await {
+            Ok(Ok(_)) => return Some((ip, client)),
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "a rediscovered Hue bridge address was refused");
+            }
+            Err(_) => tracing::debug!("a rediscovered Hue bridge address did not answer in time"),
+        }
+    }
+    None
 }
 
 /// Resolves once `stopped` is true or its sender is gone.
@@ -1260,14 +1345,36 @@ async fn until_stopped(stopped: &mut watch::Receiver<bool>) {
     let _ = stopped.wait_for(|stop| *stop).await;
 }
 
+/// Issue #66: whether a failure says nothing answers at the address (rather than a refusal).
+const fn is_unreachable(err: HueError) -> bool {
+    matches!(err, HueError::Unreachable | HueError::Timeout)
+}
+
 async fn live_loop(
-    client: HueBridgeClient,
+    mut client: HueBridgeClient,
     state: Arc<HueLiveState>,
     mut stopped: watch::Receiver<bool>,
     mut hydrated: bool,
+    relocate: Option<HueRelocate>,
 ) {
     let mut backoff = BACKOFF_START;
+    // Issue #66: unreachable attempts in a row at the current address.
+    let mut unreachable: u32 = 0;
     loop {
+        if unreachable >= RELOCATE_AFTER_FAILURES {
+            unreachable = 0;
+            if let Some(relocate) = &relocate {
+                let moved = tokio::select! {
+                    () = until_stopped(&mut stopped) => break,
+                    moved = relocate() => moved,
+                };
+                if let Some(moved) = moved {
+                    client = moved;
+                    hydrated = false;
+                    backoff = BACKOFF_START;
+                }
+            }
+        }
         if *stopped.borrow() {
             break;
         }
@@ -1277,9 +1384,13 @@ async fn live_loop(
                 fetched = client.fetch_snapshot() => fetched,
             };
             match fetched {
-                Ok(snapshot) => state.replace(snapshot),
+                Ok(snapshot) => {
+                    unreachable = 0;
+                    state.replace(snapshot);
+                }
                 Err(err) => {
                     tracing::debug!(error = %err, "Hue bridge state could not be read");
+                    unreachable = if is_unreachable(err) { unreachable + 1 } else { 0 };
                     if wait_or_stop(&mut stopped, &mut backoff).await {
                         break;
                     }
@@ -1295,6 +1406,7 @@ async fn live_loop(
         };
         match opened {
             Ok(response) => {
+                unreachable = 0;
                 state.connected.store(true, Ordering::SeqCst);
                 backoff = BACKOFF_START;
                 let stop = follow_stream(response, &state, &mut stopped).await;
@@ -1305,6 +1417,7 @@ async fn live_loop(
             }
             Err(err) => {
                 tracing::debug!(error = %err, "Hue event stream could not be opened");
+                unreachable = if is_unreachable(err) { unreachable + 1 } else { 0 };
             }
         }
         if wait_or_stop(&mut stopped, &mut backoff).await {
