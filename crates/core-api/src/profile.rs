@@ -1,8 +1,10 @@
-//! Living System Prompts (Issue #12d): the user's profile, goals and proposals, for the browser on
-//! this machine only.
+//! Living System Prompts (Issue #12d): the user's profile, goals and proposals.
 //!
-//! None of these routes exists in [`crate::remote_app`]: a paired device can neither read nor
-//! change the profile. Changes typed in a loopback chat ("Remember my goal: …", "Keep answers
+//! Since Issue #65 a paired device can read the profile (`GET /profile`) and remove from it
+//! (archive a goal, remove a style rule), for "What I remember" on the phone. It can still never
+//! add to it: approving a proposal, undo (which can bring removed text back) and the prompt
+//! preview stay out of [`crate::remote_app`], and its chat is never read as an instruction (see
+//! [`apply_chat_intent`]). Changes typed in a loopback chat ("Remember my goal: …", "Keep answers
 //! brief", "Undo that") are applied by [`apply_chat_intent`] and confirmed in the conversation
 //! with a `profile_updated` event. Audit events carry ids, kinds and domains, never the text.
 
@@ -166,7 +168,12 @@ pub async fn apply_chat_intent(
 }
 
 /// `GET /profile`: style, active goals, pending proposals and whether there is something to undo.
-pub async fn get(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+/// Paired devices only see style and goals — pending proposals and undo stay loopback-only so
+/// mobile clients never render non-functional loopback controls.
+pub async fn get(
+    State(state): State<AppState>,
+    actor: Actor,
+) -> Result<impl IntoResponse, ApiError> {
     let now = Utc::now();
     let profile = state.store.get_user_profile().await?;
     let goals = state
@@ -176,8 +183,14 @@ pub async fn get(State(state): State<AppState>) -> Result<impl IntoResponse, Api
             active_only: true,
         })
         .await?;
-    let proposals = state.store.list_profile_proposals(now, true).await?;
-    let can_undo = state.store.latest_profile_revision().await?.is_some();
+    let (proposals, can_undo) = if matches!(actor, Actor::LocalUser) {
+        (
+            state.store.list_profile_proposals(now, true).await?,
+            state.store.latest_profile_revision().await?.is_some(),
+        )
+    } else {
+        (Vec::new(), false)
+    };
     Ok(Json(json!({
         "style": profile.style,
         "goals": goals.into_iter().map(|g| GoalView {

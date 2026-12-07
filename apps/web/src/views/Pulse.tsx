@@ -307,15 +307,18 @@ function CloudPoolSection({
 
 /**
  * A calm mirror of what the assistant remembers about you (Living System Prompts). Everything here
- * can also be done in the conversation; there is nothing to fill in. Hidden where the profile
- * cannot be read (paired devices).
+ * can also be done in the conversation; there is nothing to fill in. Issue #65: paired devices see
+ * it too and may archive or remove; approving a suggestion and undo stay on the daemon's machine.
  */
 function ProfileSection() {
   const profile = useResource(api.profile);
   const action = useAction();
+  const isRemote = useRemote().mode === "remote";
   const data = profile.data;
   if (!data) return null;
-  const empty = data.proposals.length === 0 && data.goals.length === 0 && data.style.length === 0;
+  // Suggestions can only be answered on the daemon's machine.
+  const proposals = isRemote ? [] : data.proposals;
+  const empty = proposals.length === 0 && data.goals.length === 0 && data.style.length === 0;
 
   function act(change: () => Promise<unknown>) {
     void action.run(async () => {
@@ -336,7 +339,8 @@ function ProfileSection() {
           : "Goals shape answers only in chats about the same topic."
       }
       actions={
-        data.can_undo && (
+        data.can_undo &&
+        !isRemote && (
           <Button look="ghost" disabled={action.busy} onClick={() => act(() => api.undoProfile())}>
             Undo last change
           </Button>
@@ -344,7 +348,7 @@ function ProfileSection() {
       }
     >
       <ErrorNote>{action.error}</ErrorNote>
-      {data.proposals.map((proposal) => (
+      {proposals.map((proposal) => (
         <div key={proposal.id} className="flex flex-wrap items-center gap-2">
           <Badge tone="ask">Suggested</Badge>
           {proposal.kind === "goal" ? <DomainBadge domain={proposal.domain} /> : <Badge>Style</Badge>}

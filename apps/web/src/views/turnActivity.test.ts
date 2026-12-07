@@ -8,6 +8,7 @@ import {
   activityRows,
   activitySummary,
   canAskCloud,
+  canForget,
   canRetryLocally,
   canRetryOnCloud,
   canStartTurn,
@@ -15,6 +16,7 @@ import {
   hasActivity,
   isRetryablePrompt,
   promptBefore,
+  recalledItems,
   retryTarget,
   splitActionBreadcrumbs,
   stayedLocal,
@@ -555,5 +557,66 @@ describe("Chat wiring", () => {
       assert.doesNotMatch(source, /turnActivity/);
       assert.doesNotMatch(source, /from "\.\/views\/Chat"/);
     }
+  });
+});
+
+describe("recalled items on the activity pill (Issue #65)", () => {
+  it("keeps the daemon's recalled items, with ids for 1-click Forget on memories only", () => {
+    const activity = activityFromTurn(
+      start({
+        retrieved_count: 2,
+        recalled_items: [
+          { id: "m-1", kind: "memory", label: "Dentist on Tuesday", domain: "health" },
+          { id: "t-1", kind: "task", label: "Book cleaning", domain: "tasks" },
+        ],
+      }),
+    );
+    assert.deepEqual(
+      activity.recalled?.map((item) => [item.kind, item.label, canForget(item)]),
+      [
+        ["memory", "Dentist on Tuesday", true],
+        ["task", "Book cleaning", false],
+      ],
+    );
+    assert.equal(hasActivity(activity), true);
+  });
+
+  it("is absent for older daemons and empty lists", () => {
+    assert.equal(activityFromTurn(start()).recalled, undefined);
+    assert.equal(activityFromTurn(start({ recalled_items: [] })).recalled, undefined);
+  });
+
+  it("drops malformed items, bounds the list to 8 and labels to one line of 80 characters", () => {
+    const items = [
+      { id: null, kind: "ledger", label: "Recent transactions", domain: "finance" },
+      { id: "x", kind: "secret", label: "unknown kind", domain: "notes" },
+      { id: "y", kind: "memory", label: "   ", domain: "notes" },
+      { id: "z", kind: "memory", label: `${"a".repeat(120)}\nsecond line`, domain: "notes" },
+      ...Array.from({ length: 20 }, (_, n) => ({
+        id: `m${n}`,
+        kind: "memory",
+        label: `memory ${n}`,
+        domain: "notes",
+      })),
+    ] as unknown as Parameters<typeof recalledItems>[0];
+    const kept = recalledItems(items) ?? [];
+    assert.equal(kept.length, 8);
+    assert.deepEqual(kept[0], { id: null, kind: "ledger", label: "Recent transactions", domain: "finance" });
+    assert.equal(canForget(kept[0]!), false, "no id, nothing to forget");
+    assert.equal(kept[1]?.label, "a".repeat(80));
+    assert.ok(kept.every((item) => item.kind !== ("secret" as string)));
+  });
+
+  it("renders the recalled list as text with an accessible Forget button", () => {
+    const read = (path: string) =>
+      readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    const chat = read("./Chat.tsx");
+    const at = chat.indexOf("function RecalledList(");
+    assert.ok(at >= 0);
+    const body = chat.slice(at, chat.indexOf("\nfunction ", at + 1));
+    assert.match(body, /api\.deleteMemory\(id\)/);
+    assert.match(body, /aria-label=\{`Forget the memory \$\{item\.label\}`\}/);
+    assert.match(body, /canForget\(item\)/);
+    assert.doesNotMatch(body, /dangerouslySetInnerHTML/);
   });
 });

@@ -694,11 +694,28 @@ fn user_routes() -> Router<AppState> {
         )
         .route("/tasks/:id/status", post(records::set_task_status))
         // Issue #29b: status and due date edits (the task card's 1-tap checkbox, the due editor).
-        .route("/tasks/:id", patch(records::update_task))
+        // Issue #65: title and notes edits, and deletion. Paired devices too: the user's own
+        // tasks, which they can already create and complete there.
+        .route(
+            "/tasks/:id",
+            patch(records::update_task).delete(records::delete_task),
+        )
         .route(
             "/memory",
             get(records::search_memory).post(records::create_memory),
         )
+        // Issue #65: edit and forget a memory, here and on paired devices, which can already read
+        // and create them. An edit keeps the stored trust.
+        .route(
+            "/memory/:id",
+            patch(records::update_memory).delete(records::delete_memory),
+        )
+        // Issue #65: "What I remember" on paired devices too. They may read the profile and only
+        // remove from it (archive a goal, remove a style rule); approving a proposal, undo (which
+        // can bring text back) and the prompt preview stay on this machine.
+        .route("/profile", get(profile::get))
+        .route("/profile/goals/:id/archive", post(profile::archive_goal))
+        .route("/profile/style/remove", post(profile::remove_style))
         .route("/privacy/policy", get(records::get_policy))
         .route("/privacy/strict-local", post(records::tighten_policy))
         // Panic "Forget the last 15 min / 1 h" (Issue #10b): it only removes, so devices may use it.
@@ -781,12 +798,10 @@ pub fn app(state: AppState) -> Router {
         .route("/auth/passkey/:id", delete(passkey::delete))
         .route("/schedules", post(schedules::save))
         .route("/schedules/:id", delete(schedules::delete))
-        // Living System Prompts (Issue #12d): the profile is read and changed on this machine only.
-        .route("/profile", get(profile::get))
+        // Living System Prompts (Issue #12d): approving a proposal, undo and the prompt preview
+        // are for this machine only. Reading and removing are in `user_routes` (Issue #65).
         .route("/profile/proposals/:id/decide", post(profile::decide))
-        .route("/profile/goals/:id/archive", post(profile::archive_goal))
         .route("/profile/undo", post(profile::undo))
-        .route("/profile/style/remove", post(profile::remove_style))
         .route("/profile/prompt-preview", get(profile::prompt_preview))
         // Ending a cooldown sends the next turn to that account again: this machine only.
         .route("/models/cloud/retry", post(models::retry))
@@ -1476,17 +1491,15 @@ END:VCALENDAR
         assert_ne!(slot, Some("running"));
     }
 
-    /// Issue #12d: a paired device can neither read nor change the profile, goals or proposals,
-    /// nor see the prompt preview. Locally the same routes exist (and stop at the token check).
+    /// Issue #12d, narrowed by Issue #65: a paired device can never add to the profile (approve a
+    /// proposal, undo) nor see the prompt preview. Locally the same routes exist (and stop at the
+    /// token check).
     #[tokio::test]
-    async fn the_remote_api_has_no_profile_routes() {
+    async fn the_remote_api_cannot_add_to_the_profile() {
         let id = uuid::Uuid::new_v4();
         let routes = [
-            (Method::GET, "/api/v1/profile".to_owned()),
             (Method::GET, "/api/v1/profile/prompt-preview".to_owned()),
             (Method::POST, "/api/v1/profile/undo".to_owned()),
-            (Method::POST, "/api/v1/profile/style/remove".to_owned()),
-            (Method::POST, format!("/api/v1/profile/goals/{id}/archive")),
             (Method::POST, format!("/api/v1/profile/proposals/{id}/decide")),
         ];
         let remote = remote_app(state().await);
@@ -1511,6 +1524,74 @@ END:VCALENDAR
             let response = local.clone().oneshot(request).await.expect("response");
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
         }
+    }
+
+    /// Issue #65: "What I remember" on a paired device. It reads the profile and archives a goal,
+    /// and the change is audited as the device's.
+    #[tokio::test]
+    async fn the_remote_api_reads_the_profile_and_archives_a_goal() {
+        use core_store::{AuditFilter, AuditStore, GoalFilter, ProfileStore};
+        let state = state().await;
+        let source = core_types::TrustedProposalSource::from_loopback_chat(
+            core_types::TrustTaint::TrustedUser,
+        )
+        .expect("source");
+        let (goal, _) = state
+            .store
+            .create_user_goal(
+                &source,
+                core_types::DomainTag::Finance,
+                "keep dining out under $400/mo",
+                Utc::now(),
+            )
+            .await
+            .expect("goal")
+            .expect("created");
+        let remote = remote_app(state.clone());
+        let device = uuid::Uuid::new_v4();
+        let call = |method: Method, path: String| {
+            let remote = remote.clone();
+            async move {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::empty())
+                    .expect("request");
+                request.extensions_mut().insert(auth::RemoteDevice(device));
+                let response = remote.oneshot(request).await.expect("response");
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .expect("body");
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default())
+            }
+        };
+        let (status, profile) = call(Method::GET, "/api/v1/profile".to_owned()).await;
+        assert_eq!(status, StatusCode::OK, "{profile}");
+        assert_eq!(profile["goals"][0]["text"], "keep dining out under $400/mo");
+        assert_eq!(profile["goals"][0]["id"], goal.id.to_string());
+
+        let (status, _) =
+            call(Method::POST, format!("/api/v1/profile/goals/{}/archive", goal.id)).await;
+        assert_eq!(status, StatusCode::OK);
+        let active = state
+            .store
+            .list_user_goals(&GoalFilter { domain: None, active_only: true })
+            .await
+            .expect("goals");
+        assert!(active.is_empty(), "the goal is still active");
+        let events = state
+            .store
+            .query_audit_events(&AuditFilter {
+                event_type: Some("profile_updated".to_owned()),
+                ..AuditFilter::default()
+            })
+            .await
+            .expect("audit");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor, format!("device:{device}"));
+        assert!(!events[0].detail_json.contains("dining"), "{}", events[0].detail_json);
     }
 
     /// Issue #12d: a paired device's chat message is never read as a profile instruction, while
@@ -2012,7 +2093,8 @@ END:VCALENDAR
         assert_eq!(status, StatusCode::OK, "{task}");
         assert!(task["due_at"].is_null(), "{task}");
 
-        for bad in [serde_json::json!({}), serde_json::json!({ "title": "x" }), serde_json::json!({ "due_at": "soon" })] {
+        // Issue #65: `title` and `notes` are fields now; `priority` is still unknown here.
+        for bad in [serde_json::json!({}), serde_json::json!({ "priority": 1 }), serde_json::json!({ "due_at": "soon" })] {
             let (status, answer) = hue_call(&local, Method::PATCH, &path, Some(bad.clone())).await;
             assert!(
                 matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY),

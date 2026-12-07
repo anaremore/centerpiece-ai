@@ -87,6 +87,16 @@ const MAX_CAPTURE_CHARS: usize = 600;
 /// Longest piece of a memory's text put in front of the model. Drop-folder notes can be whole
 /// documents; this keeps the prompt and a pending consent question bounded.
 const MAX_MEMORY_CHARS: usize = 1_500;
+/// Issue #65: the stored records a turn recalled, named on its `event: start`, at most this many,
+/// each label at most this many characters.
+const MAX_RECALLED_ITEMS: usize = 8;
+const MAX_RECALLED_LABEL_CHARS: usize = 80;
+/// How each kind of retrieved record starts as model context; [`recalled_item`] reads it back.
+const TASK_CONTEXT_PREFIX: &str = "Open task: ";
+const TRANSACTION_CONTEXT_PREFIX: &str = "Transaction: ";
+const LEDGER_SUMMARY_PREFIX: &str = "Recent transactions summary: ";
+const READING_CONTEXT_PREFIX: &str = "Health reading: ";
+const CAPTURE_CONTEXT_PREFIX: &str = "Recent capture (";
 
 /// There is deliberately no field for a consent grant, a trust level or a cloud model: those are
 /// decided here. Unknown fields are refused.
@@ -761,7 +771,7 @@ fn transaction_context(tx: &LedgerTransaction) -> RetrievedContext {
     let category = tx.category.as_deref().unwrap_or("uncategorized");
     RetrievedContext {
         content: format!(
-            "Transaction: {} {:.2} {} on {} ({category})",
+            "{TRANSACTION_CONTEXT_PREFIX}{} {:.2} {} on {} ({category})",
             tx.merchant,
             tx.amount_cents as f64 / 100.0,
             tx.currency,
@@ -776,7 +786,7 @@ fn transaction_context(tx: &LedgerTransaction) -> RetrievedContext {
 fn reading_context(reading: &HealthMetric) -> RetrievedContext {
     RetrievedContext {
         content: format!(
-            "Health reading: {} {} {} at {}",
+            "{READING_CONTEXT_PREFIX}{} {} {} at {}",
             reading.metric_type,
             reading.value,
             reading.unit,
@@ -807,7 +817,7 @@ fn ledger_summary(transactions: &[LedgerTransaction]) -> Option<RetrievedContext
         .collect();
     Some(RetrievedContext {
         content: format!(
-            "Recent transactions summary: the {} most recent, {} to {}, net {}",
+            "{LEDGER_SUMMARY_PREFIX}the {} most recent, {} to {}, net {}",
             transactions.len(),
             oldest.format("%Y-%m-%d"),
             newest.format("%Y-%m-%d"),
@@ -924,7 +934,7 @@ async fn tasks_and_captures(
         tasks
             .take(MAX_RETRIEVED_TASKS)
             .map(|task| RetrievedContext {
-                content: format!("Open task: {}", task.title),
+                content: format!("{TASK_CONTEXT_PREFIX}{}", task.title),
                 domain: task.domain,
                 trust: task.trust,
                 source_ref: Some(task.id.to_string()),
@@ -956,7 +966,7 @@ async fn tasks_and_captures(
             .take(MAX_RETRIEVED_CAPTURES)
             .map(|cap| RetrievedContext {
                 content: format!(
-                    "Recent capture ({}): {}",
+                    "{CAPTURE_CONTEXT_PREFIX}{}): {}",
                     cap.source,
                     cap.content
                         .chars()
@@ -1008,6 +1018,77 @@ pub fn memory_context(entry: MemoryEntry) -> RetrievedContext {
         trust: entry.trust,
         source_ref: Some(entry.id.to_string()),
     }
+}
+
+/// Issue #65: one stored record a turn recalled, as named on its `event: start` so the activity
+/// pill can show it (and offer `[Forget]` on a memory). Sent on the session's own stream only:
+/// never logged, audited or stored. Its `Debug` leaves the label out.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RecalledItem {
+    /// The record's id (a memory's or task's), `None` for a summary line.
+    id: Option<String>,
+    /// `memory`, `task`, `ledger`, `health` or `capture`.
+    kind: &'static str,
+    /// At most [`MAX_RECALLED_LABEL_CHARS`] characters of one line: a memory's or task's title,
+    /// else the start of the record.
+    label: String,
+    domain: DomainTag,
+}
+
+impl std::fmt::Debug for RecalledItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecalledItem")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("label", &"[REDACTED]")
+            .field("domain", &self.domain)
+            .finish()
+    }
+}
+
+/// The first line of `text`, at most [`MAX_RECALLED_LABEL_CHARS`] characters (`…` included).
+fn recalled_label(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= MAX_RECALLED_LABEL_CHARS {
+        return line.to_owned();
+    }
+    let mut label: String = line.chars().take(MAX_RECALLED_LABEL_CHARS - 1).collect();
+    label.push('…');
+    label
+}
+
+/// What a retrieved record is, read back from the context this module made of it.
+fn recalled_item(context: &RetrievedContext) -> RecalledItem {
+    let text = context.content.as_str();
+    let (kind, label) = if let Some(rest) = text.strip_prefix(TASK_CONTEXT_PREFIX) {
+        ("task", rest)
+    } else if let Some(rest) = text.strip_prefix(TRANSACTION_CONTEXT_PREFIX) {
+        ("ledger", rest)
+    } else if text.starts_with(LEDGER_SUMMARY_PREFIX) {
+        ("ledger", "Recent transactions")
+    } else if let Some(rest) = text.strip_prefix(READING_CONTEXT_PREFIX) {
+        ("health", rest)
+    } else if let Some(rest) = text.strip_prefix(CAPTURE_CONTEXT_PREFIX) {
+        ("capture", rest.split_once("): ").map_or(rest, |(_, content)| content))
+    } else {
+        // `memory_context`: the title, then the text.
+        ("memory", text)
+    };
+    RecalledItem {
+        id: context.source_ref.clone(),
+        kind,
+        label: recalled_label(label),
+        domain: context.domain,
+    }
+}
+
+/// The first [`MAX_RECALLED_ITEMS`] records a turn retrieved, for its `event: start`.
+pub(crate) fn recalled_items(retrieved: &[RetrievedContext]) -> Vec<RecalledItem> {
+    retrieved
+        .iter()
+        .take(MAX_RECALLED_ITEMS)
+        .map(recalled_item)
+        .collect()
 }
 
 /// The tools a new turn is offered, and whether the turn must be pinned local to keep them there.
@@ -1266,6 +1347,7 @@ async fn run_turn(
     // Issue #39a: a text-only cloud backend cannot call `web__search_images`, so an explicit
     // request to see images of a public topic gets its card before the model answers. Here, in
     // the cancellable turn, so deleting the thread stops the search too.
+    let recalled = recalled_items(&request.retrieved_memories);
     let request = crate::web_images::with_prehydrated_card(&state, request).await;
     let retrieved = request.retrieved_memories.len();
     let failovers = Failovers::starting_on(&state);
@@ -1273,7 +1355,7 @@ async fn run_turn(
     let mut routed = request.clone();
     routed.status = Some(status_sink(&events));
     let last = match state.router.route_stream(routed.clone()).await {
-        Ok(stream) => match relay(&state, stream, &events, retrieved, failovers, true).await {
+        Ok(stream) => match relay(&state, stream, &events, retrieved, &recalled, failovers, true).await {
             Relayed::Finished(last) => last,
             Relayed::WantsTools(decision, calls, persisted) => {
                 let mut request = routed;
@@ -1358,6 +1440,8 @@ async fn use_tools(
     events: &mpsc::Sender<Event>,
 ) -> Event {
     let policy = state.router.policy().await;
+    // What the turn recalled before any tool ran; tool results are not recalled records.
+    let recalled = recalled_items(&request.retrieved_memories);
     let mut results = Vec::new();
     let mut notes = Vec::new();
     for call in tools::requested_calls(calls, &request.tools) {
@@ -1467,7 +1551,7 @@ async fn use_tools(
     let failovers = Failovers::starting_on(state);
     match state.router.route_stream(next).await {
         // Cards were announced with the first `start` of the turn.
-        Ok(stream) => match relay(state, stream, events, retrieved, failovers, false).await {
+        Ok(stream) => match relay(state, stream, events, retrieved, &recalled, failovers, false).await {
             Relayed::Finished(last) => last,
             // It was offered none.
             Relayed::WantsTools(..) => last,
@@ -1841,12 +1925,14 @@ fn cards_event(cards: &[HydratedCard]) -> Event {
 /// `retrieved_count` is how many stored records (Layer B) went into the turn, for the client to
 /// show next to its domains. With `announce_cards`, the turn's verified cards (if any) follow
 /// `start` as one `event: cards` (Issue #17a). A turn only gets here after the router cleared it,
-/// so a turn waiting for consent never announces its cards.
+/// so a turn waiting for consent never announces its cards. `recalled` names the stored records the
+/// turn recalled (Issue #65), on this stream only.
 async fn relay(
     state: &AppState,
     mut stream: RoutedStream,
     events: &mpsc::Sender<Event>,
     retrieved_count: usize,
+    recalled: &[RecalledItem],
     mut failovers: Failovers,
     announce_cards: bool,
 ) -> Relayed {
@@ -1867,6 +1953,8 @@ async fn relay(
             "pinned_by_ambient": decision.pinned_by_ambient,
             "omitted_turns": decision.omitted_turns,
             "retrieved_count": retrieved_count,
+            // Issue #65: which records, by id, kind, a short label and domain. Session wire only.
+            "recalled_items": recalled,
             // Issue #12e: the level the turn runs at and a short reason code. Metadata only.
             "effort": decision.effort,
             "effort_reason": decision.effort_reason,
@@ -2492,6 +2580,72 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    /// Issue #65: each kind of retrieved record is named for what it is, by the context this module
+    /// made of it: its id, kind, domain and one line of at most 80 characters. A memory is named
+    /// by its title only; at most 8 items are named.
+    #[test]
+    fn recalled_items_name_each_kind_of_record() {
+        let tx = LedgerTransaction {
+            id: Uuid::from_u128(7),
+            account: "checking".to_owned(),
+            amount_cents: -450,
+            currency: "USD".to_owned(),
+            merchant: "Corner Cafe".to_owned(),
+            category: Some("coffee".to_owned()),
+            memo: None,
+            transacted_at: Utc::now(),
+            domain: DomainTag::Finance,
+            trust: TrustTaint::UntrustedExternal,
+        };
+        let task = RetrievedContext {
+            content: format!("{TASK_CONTEXT_PREFIX}Book dentist cleaning"),
+            domain: DomainTag::Tasks,
+            trust: TrustTaint::TrustedUser,
+            source_ref: Some(Uuid::from_u128(2).to_string()),
+        };
+        let capture = RetrievedContext {
+            content: format!("{CAPTURE_CONTEXT_PREFIX}phone): picked up the dry cleaning
+and more"),
+            domain: DomainTag::Notes,
+            trust: TrustTaint::UntrustedExternal,
+            source_ref: Some(Uuid::from_u128(3).to_string()),
+        };
+        let mut long = memory("Body text that is never named".to_owned());
+        long.title = "x".repeat(200);
+        let retrieved = vec![
+            memory_context(memory("Dentist on Tuesday".to_owned())),
+            task,
+            transaction_context(&tx),
+            ledger_summary(std::slice::from_ref(&tx)).expect("summary"),
+            capture,
+            memory_context(long),
+        ];
+        let items: Vec<serde_json::Value> = recalled_items(&retrieved)
+            .iter()
+            .map(|item| serde_json::to_value(item).expect("json"))
+            .collect();
+        let kinds: Vec<&str> = items.iter().map(|i| i["kind"].as_str().expect("kind")).collect();
+        assert_eq!(kinds, ["memory", "task", "ledger", "ledger", "capture", "memory"]);
+        assert_eq!(items[0]["id"], Uuid::from_u128(1).to_string());
+        assert_eq!(items[0]["label"], "Notes");
+        assert_eq!(items[0]["domain"], "notes");
+        assert_eq!(items[1]["label"], "Book dentist cleaning");
+        assert!(items[2]["label"].as_str().expect("label").starts_with("Corner Cafe -4.50 USD"), "{}", items[2]);
+        assert_eq!(items[2]["id"], Uuid::from_u128(7).to_string());
+        assert_eq!(items[3]["label"], "Recent transactions");
+        assert!(items[3]["id"].is_null());
+        assert_eq!(items[4]["label"], "picked up the dry cleaning");
+        let label = items[5]["label"].as_str().expect("label");
+        assert_eq!(label.chars().count(), MAX_RECALLED_LABEL_CHARS);
+        assert!(label.ends_with('…') && !label.contains("Body"), "{label}");
+        let debug = format!("{:?}", recalled_items(&retrieved));
+        assert!(debug.contains("[REDACTED]") && !debug.contains("Book dentist"), "{debug}");
+
+        let many: Vec<RetrievedContext> =
+            (0..20).map(|n| memory_context(memory(format!("m{n}")))).collect();
+        assert_eq!(recalled_items(&many).len(), MAX_RECALLED_ITEMS);
     }
 
     /// Review SF5: a whole document saved as a memory must not go into the prompt in full.

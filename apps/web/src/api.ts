@@ -533,6 +533,8 @@ export interface Memory {
   content: string;
   domain: Domain;
   trust: Trust;
+  /** Where the memory came from (Issue #65 provenance), e.g. `thread_distill:<thread id>`. */
+  source_refs?: string[];
   created_at: string;
 }
 
@@ -1027,11 +1029,23 @@ export interface TurnStart {
   domains: Domain[];
   /** Saved memories and records the daemon added to this turn. */
   retrieved_count: number;
+  /** Issue #65: which of them, at most 8 (absent from older daemons). */
+  recalled_items?: RecalledItem[];
   /** The thinking level the turn runs at, and a short reason code. */
   effort?: Exclude<ReasoningEffort, "auto">;
   effort_reason?: string;
   /** Issue #56: a deterministic reflex ran the command through the MCP host; no model answered. */
   reflex?: boolean;
+}
+
+/** A stored record a turn recalled (Issue #65), named on its `start` event. */
+export interface RecalledItem {
+  /** The memory's or task's id; `null` for a summary line. */
+  id: string | null;
+  kind: "memory" | "task" | "ledger" | "health" | "capture";
+  /** One line, at most 80 characters. */
+  label: string;
+  domain: Domain;
 }
 
 export interface ConsentQuestion {
@@ -1611,13 +1625,35 @@ export const api = {
     json<Task>("POST", "/tasks", task),
   setTaskStatus: (id: string, status: TaskStatus) =>
     json<Task>("POST", `/tasks/${id}/status`, { status }),
-  /** Status and/or due date (Issue #29b). `due_at: null` clears the due date. */
-  updateTask: (id: string, patch: { status?: TaskStatus; due_at?: string | null }) =>
-    json<Task>("PATCH", `/tasks/${encodeURIComponent(id)}`, patch),
-  memories: async (filter: { q?: string; domain?: Domain; limit?: number } = {}) =>
-    (await json<{ memories: Memory[] }>("GET", `/memory${query(filter)}`)).memories,
+  /**
+   * Status, due date (Issue #29b), title and notes (Issue #65). `due_at: null` clears the due
+   * date, `notes: null` (or blank) the notes.
+   */
+  updateTask: (
+    id: string,
+    patch: { status?: TaskStatus; due_at?: string | null; title?: string; notes?: string | null },
+  ) => json<Task>("PATCH", `/tasks/${encodeURIComponent(id)}`, patch),
+  /** Issue #65: deletes a task for good. */
+  deleteTask: async (id: string) => {
+    await send("DELETE", `/tasks/${encodeURIComponent(id)}`);
+  },
+  /** Chat digests (`thread_distill:`) only with `include_digests: true` (Issue #65). */
+  memories: async (
+    filter: { q?: string; domain?: Domain; limit?: number; include_digests?: boolean } = {},
+  ) => {
+    const { include_digests, ...rest } = filter;
+    const params = { ...rest, include_digests: include_digests ? "true" : undefined };
+    return (await json<{ memories: Memory[] }>("GET", `/memory${query(params)}`)).memories;
+  },
   createMemory: (memory: { title: string; content: string; domain: Domain }) =>
     json<Memory>("POST", "/memory", memory),
+  /** Issue #65: a new domain moves the memory to a new id, which the answer carries. */
+  updateMemory: (id: string, patch: { title?: string; content?: string; domain?: Domain }) =>
+    json<Memory>("PATCH", `/memory/${encodeURIComponent(id)}`, patch),
+  /** Issue #65: forgets a memory for good. */
+  deleteMemory: async (id: string) => {
+    await send("DELETE", `/memory/${encodeURIComponent(id)}`);
+  },
   policy: () => json<PrivacyPolicy>("GET", "/privacy/policy"),
   savePolicy: (policy: PrivacyPolicy) => json<PrivacyPolicy>("PUT", "/privacy/policy", policy),
   tightenStrictLocal: () => json<PrivacyPolicy>("POST", "/privacy/strict-local"),
