@@ -175,21 +175,24 @@ describe("Settings tabs and routes", () => {
     }
   });
 
-  it("offers all four tabs on loopback, starting at Connections", () => {
+  it("offers all five tabs on loopback, starting at Connections", () => {
     assert.deepEqual(
       settingsTabs(false).map((tab) => tab.id),
-      ["connections", "models", "privacy", "devices"],
+      ["connections", "models", "usage", "privacy", "devices"],
     );
     assert.equal(resolveSettingsTab(undefined, false), "connections");
     assert.equal(resolveSettingsTab("models", false), "models");
     assert.equal(resolveSettingsTab("nonsense", false), "connections");
   });
 
-  it("offers a paired device only Privacy (first) and Devices, never a loopback-only tab", () => {
+  it("offers a paired device only Privacy (first), Usage and Devices, never a loopback-only tab", () => {
     assert.deepEqual(
       settingsTabs(true).map((tab) => tab.id),
-      ["privacy", "devices"],
+      ["privacy", "usage", "devices"],
     );
+    assert.equal(resolveSettingsTab("usage", true), "usage");
+    assert.equal(resolveSettingsTab("usage", false), "usage");
+    assert.equal(settingsUrl("usage"), "/settings?tab=usage");
     assert.equal(resolveSettingsTab(undefined, true), "privacy");
     assert.equal(resolveSettingsTab("connections", true), "privacy");
     assert.equal(resolveSettingsTab("models", true), "privacy");

@@ -220,6 +220,7 @@ export function Pulse({
       {pulse.data && pulse.data.cloud_health.length > 0 && (
         <CloudPoolSection
           health={pulse.data.cloud_health}
+          openUsage={() => open("settings", "usage")}
           onChange={(health) => {
             if (!health) {
               void pulse.reload();
@@ -277,15 +278,23 @@ export function Pulse({
 function CloudPoolSection({
   health,
   onChange,
+  openUsage,
 }: {
   health: CloudProfileHealth[];
   onChange: (health?: CloudProfileHealth[]) => void;
+  /** Issue #63b: opens Settings › Usage (`/settings?tab=usage`). */
+  openUsage: () => void;
 }) {
   const local = useResource(api.localModels);
   return (
     <Section
       title="Cloud & Local Pool Status"
       description="Cooldowns are kept in the encrypted vault. If every cloud profile cools down, answers fall back to the local model."
+      actions={
+        <Button look="ghost" onClick={openUsage}>
+          Usage &amp; limits
+        </Button>
+      }
     >
       <CloudPoolStrip
         health={health}

@@ -108,6 +108,126 @@ export interface CloudProfileHealth {
   kind: CooldownKind | null;
 }
 
+/** Issue #63a (ADR-040): which kind of backend answered a turn. */
+export type UsageLane = "reflex" | "local" | "cloud_cli" | "cloud_api";
+/** The windows `GET /usage` covers. */
+export type UsageWindow = "5h" | "7d" | "30d";
+
+/** Sums over a set of zero-PII ledger rows (`core_store::UsageTotals`). */
+export interface UsageTotals {
+  turns: number;
+  prompt_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  /** Rows whose token counts are estimates (a subscription CLI, say). */
+  estimated_turns: number;
+  /** Millionths of a USD. `0` for flat-rate and local lanes. */
+  cost_micro_usd: number;
+  omitted_turns: number;
+  redaction_count: number;
+  failover_hops: number;
+  duration_ms: number;
+}
+
+export interface LaneTotals extends UsageTotals {
+  lane: UsageLane;
+}
+
+export interface ProfileTotals extends UsageTotals {
+  lane: UsageLane;
+  provider_kind: string;
+  profile_label: string;
+}
+
+/** One lane's share of one time bucket; `start` is `since + n * bucket_secs`. */
+export interface UsageBucket {
+  start: string;
+  lane: UsageLane;
+  turns: number;
+  prompt_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  cost_micro_usd: number;
+}
+
+/** A recent turn that moved between backends. No thread, message or reason text. */
+export interface UsageFailover {
+  created_at: string;
+  lane: UsageLane;
+  provider_kind: string;
+  profile_label: string;
+  model: string;
+  failover_hops: number;
+}
+
+export interface PrivacySavings {
+  local_turns: number;
+  reflex_turns: number;
+  cloud_cli_turns: number;
+  cloud_api_turns: number;
+  omitted_turns: number;
+  redaction_count: number;
+  cached_tokens: number;
+  prompt_tokens: number;
+  avg_reflex_ms: number | null;
+}
+
+/** The paid fallback's monthly budget (`monthly_cloud_budget_usd`). */
+export interface MonthlyBudget {
+  /** `null` if this month's spending cannot be read right now. */
+  spent_usd: number | null;
+  limit_usd: number;
+  resets_at: string;
+}
+
+/** One provider's last official rate-limit headers (BYOK APIs). Numbers and times only. */
+export interface RateLimitSnapshot {
+  /** `anthropic` or `open_ai_compatible`. */
+  provider: string;
+  observed_at: string;
+  requests_limit: number | null;
+  requests_remaining: number | null;
+  requests_reset_at: string | null;
+  tokens_limit: number | null;
+  tokens_remaining: number | null;
+  tokens_reset_at: string | null;
+}
+
+/** One profile's plan usage as the owner's optional `quota_probe_cmd` reported it. */
+export interface ExternalQuota {
+  profile_label: string;
+  session_pct_left: number | null;
+  session_resets_at: string | null;
+  weekly_pct_left: number | null;
+  weekly_resets_at: string | null;
+}
+
+/** `GET /usage?window=…` (Issue #63a, `crates/core-api/src/usage.rs`). */
+export interface UsageReport {
+  window: UsageWindow;
+  since: string;
+  until: string;
+  bucket_secs: number;
+  totals: UsageTotals;
+  by_lane: LaneTotals[];
+  by_profile: ProfileTotals[];
+  buckets: UsageBucket[];
+  privacy_savings: PrivacySavings;
+  monthly_budget: MonthlyBudget;
+  official_rate_limits: RateLimitSnapshot[];
+  cloud_health: CloudProfileHealth[];
+  recent_failovers: UsageFailover[];
+  external_quotas: ExternalQuota[];
+}
+
+/** One subscription CLI's `--version` check (`POST /models/cloud/probe`). */
+export interface CloudProbe {
+  label: string;
+  provider: string;
+  available: boolean;
+  version: string | null;
+}
+
 /** A backend switch during a turn (`event: failover`). Metadata only. */
 export interface Failover {
   /** The profile the turn was on, when known. */
@@ -1460,6 +1580,12 @@ export const api = {
       "/models/cloud/retry",
       profile ? { profile } : {},
     ),
+  /** Issue #63a: the zero-PII usage report for one window. Loopback and paired devices. */
+  usage: (window: UsageWindow) =>
+    json<UsageReport>("GET", `/usage${query({ window })}`),
+  /** Runs `--version` of every subscription CLI profile (zero tokens). Loopback only. */
+  probeCloudClis: async () =>
+    (await json<{ profiles: CloudProbe[] }>("POST", "/models/cloud/probe")).profiles,
   acknowledgeInsight: (id: string) =>
     json<{ id: string; acknowledged: boolean }>("POST", `/insights/${id}/acknowledge`),
   threads: async ({ archived }: { archived?: ThreadArchiveFilter } = {}) =>

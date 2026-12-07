@@ -341,6 +341,13 @@ function Shell({ name }: { name: string }) {
           },
         ]),
     {
+      id: "settings-usage",
+      label: "Settings: Usage",
+      keywords: ["limits", "tokens", "cost", "budget", "quota", "savings"],
+      icon: Activity,
+      run: () => open("settings", "usage"),
+    },
+    {
       id: "settings-privacy",
       label: "Settings: Privacy",
       keywords: ["forget", "strict local", "policy", "passkeys"],
