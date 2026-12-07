@@ -801,19 +801,31 @@ const CORRECTION_FOLLOW_UP_PHRASES: &[(&str, &str)] = &[
 /// appear in a 1-5 word standalone encyclopedic question ("what should I do?", "when should I
 /// worry?", "what do you think?", "how do you know?"). Any presence vetoes standalone breakout.
 const STANDALONE_FORBIDDEN_PRONOUNS: &[&str] = &[
-    "i", "i'm", "i've", "i'd", "i'll", "me", "my", "mine", "myself",
+    "i", "im", "i'm", "i've", "i'd", "i'll", "me", "my", "mine", "myself",
     "we", "we're", "we've", "we'd", "we'll", "us", "our", "ours", "ourselves",
     "you", "you're", "you've", "you'd", "you'll", "your", "yours", "yourself", "yourselves",
 ];
 
 /// Issue #61 (ADR-039): words that do not name a standalone subject inside a structural breakout
-/// pattern (articles, prepositions, negations, time units, anaphoric/elliptical words).
+/// pattern (articles, prepositions, interrogatives, copulas, negations, calendar/time units,
+/// ordinals, and anaphoric/elliptical words).
 const NON_SUBJECT_WORDS: &[&str] = &[
     "a", "an", "the", "of", "to", "for", "in", "on", "at", "by", "with", "from", "about", "as",
+    "what", "what's", "which", "who", "when", "where", "how", "is", "isn't", "are", "aren't",
+    "was", "wasn't", "were", "weren't", "be", "been", "very", "really", "so", "some", "any",
+    "none", "much", "many", "less", "few", "just", "only", "still", "already", "vs", "versus",
     "not", "no", "both", "all", "two", "each", "either", "neither", "other", "another", "one",
-    "ones", "thing", "things", "now", "today", "tonight", "tomorrow", "yesterday", "last", "next",
+    "ones", "thing", "things", "first", "second", "third", "old", "new",
+    "now", "today", "tonight", "tomorrow", "yesterday", "last", "next",
     "day", "days", "week", "weeks", "month", "months", "year", "years", "hour", "hours", "time",
-    "times", "normal", "range", "total", "balance", "ok", "okay", "high", "low", "good", "bad",
+    "times", "morning", "afternoon", "evening", "night", "am", "pm", "q1", "q2", "q3", "q4",
+    "january", "jan", "february", "feb", "march", "mar", "april", "apr", "may", "june", "jun",
+    "july", "jul", "august", "aug", "september", "sep", "sept", "october", "oct", "november",
+    "nov", "december", "dec",
+    "monday", "mon", "tuesday", "tue", "tues", "wednesday", "wed", "thursday", "thu", "thur",
+    "thurs", "friday", "fri", "saturday", "sat", "sunday", "sun", "weekday", "weekdays",
+    "weekend", "weekends",
+    "normal", "range", "total", "balance", "ok", "okay", "high", "low", "good", "bad",
     "better", "worse", "wrong", "left", "missing", "serious", "dangerous", "risky",
 ];
 
@@ -825,15 +837,19 @@ const ENCYCLOPEDIC_WHO_VERBS: &[&str] = &[
 ];
 
 fn is_named_subject(slice: &[&str]) -> bool {
-    !slice.is_empty() && slice.iter().any(|t| !NON_SUBJECT_WORDS.contains(t))
+    !slice.is_empty()
+        && slice
+            .iter()
+            .any(|t| t.chars().any(char::is_alphabetic) && !NON_SUBJECT_WORDS.contains(t))
 }
 
 /// Issue #61 (ADR-039): strict structural allowlist for 1-5 word standalone public questions.
 /// Only four unmistakable topic-switch forms match:
-/// 1. `[compare] <A> (vs|versus) <B>` where both sides name a subject ("Compare Postgres vs SQLite", "Postgres vs SQLite").
+/// 1. `[compare] <A> (vs|versus) <B>` where both sides name an alphabetic subject ("Compare Postgres vs SQLite", "Postgres vs SQLite").
 /// 2. `define <subject>` ("Define idempotency").
 /// 3. `how (do|does) <subject> work` ("How do vaccines work?", "How does Raft work?").
-/// 4. `who <ENCYCLOPEDIC_WHO_VERBS> <subject>` ("Who wrote Dune?", "Who painted the Mona Lisa?").
+/// 4. `who <ENCYCLOPEDIC_WHO_VERBS> <subject>` ("Who wrote Dune?", "Who painted the Mona Lisa?"),
+///    rejecting single-noun definite objects ("who wrote the letter?", "who created the account?").
 fn matches_standalone_form(tokens: &[&str]) -> bool {
     let cmp_slice = if tokens.first() == Some(&"compare") {
         &tokens[1..]
@@ -863,6 +879,7 @@ fn matches_standalone_form(tokens: &[&str]) -> bool {
     if tokens.len() >= 3
         && tokens[0] == "who"
         && ENCYCLOPEDIC_WHO_VERBS.contains(&tokens[1])
+        && !(tokens[2] == "the" && tokens.len() == 4)
         && is_named_subject(&tokens[2..])
     {
         return true;
@@ -1872,7 +1889,7 @@ mod tests {
             "Define Raft consensus",
             "Who wrote Dune?",
             "Who painted the Mona Lisa?",
-            "Who invented the transistor?",
+            "Who invented the steam engine?",
         ] {
             assert_eq!(domains(question), vec![Public], "{question}");
             assert!(!is_short_follow_up(question), "{question}");
@@ -1966,6 +1983,27 @@ mod tests {
             "define",
             "define it",
             "define normal",
+            "define 6.4",
+            "define what's normal",
+            "define what is normal",
+            "define very high",
+            "5.7 vs 6.4",
+            "120/80 vs 140/90",
+            "Compare 190 vs 130",
+            "$400 vs $600",
+            "2024 vs 2025",
+            "what's high vs what's normal?",
+            "Compare September vs October",
+            "October vs November",
+            "Compare Q1 vs Q2",
+            "Monday vs Tuesday?",
+            "weekdays vs weekends?",
+            "morning vs evening?",
+            "first vs second?",
+            "old vs new?",
+            "who wrote the letter?",
+            "who created the account?",
+            "who discovered the leak?",
             "what",
             "how",
             "pause",
@@ -2021,7 +2059,7 @@ mod tests {
         // A device word on a hub without the device is `Public` there, but the breakout reads
         // the text with every capability on, so it stays a follow-up (never less private).
         assert!(is_short_follow_up("what is the brightness?"));
-        // The opener-skip is local to the breakout: `back_reference` itself is unchanged.
+        // `back_reference` itself still recognises `explain` directly.
         assert_eq!(back_reference("explain"), BackReference::PreviousTurn);
         assert_eq!(back_reference("Explain Raft consensus"), BackReference::PreviousTurn);
         assert_eq!(back_reference("explain that"), BackReference::PreviousTurn);
