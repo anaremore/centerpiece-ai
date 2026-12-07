@@ -688,8 +688,14 @@ impl SurfaceSpec {
         if json.len() > MAX_SURFACE_JSON_BYTES {
             return Err(SurfaceError::TooLarge { bytes: json.len() });
         }
-        let spec: Self =
-            serde_json::from_slice(json).map_err(|err| SurfaceError::Json(err.to_string()))?;
+        let spec: Self = serde_json::from_slice(json).map_err(|err| {
+            SurfaceError::Json(format!(
+                "{:?} at line {} column {}",
+                err.classify(),
+                err.line(),
+                err.column()
+            ))
+        })?;
         spec.validate()?;
         Ok(spec)
     }
