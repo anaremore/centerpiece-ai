@@ -332,8 +332,16 @@ impl ThreadDistiller {
             // fresh row is what "forget the last hour" removes along with the messages it covers.
             self.memories.delete_memory(id).await?;
             self.memories.upsert_memory(&entry).await?;
-            // A thread deleted meanwhile takes its digest with it.
-            if self.threads.get_thread(thread.id).await?.is_none() {
+            // A thread deleted — or whose newest covered message was forgotten — meanwhile takes
+            // its digest with it (Issue #55 Tier A SF1: closes the concurrent "Forget recent" race).
+            let still_present = self.threads.get_thread(thread.id).await?.is_some()
+                && self
+                    .threads
+                    .list_messages(thread.id, None)
+                    .await?
+                    .iter()
+                    .any(|msg| msg.id == last.id);
+            if !still_present {
                 self.memories.delete_memory(id).await?;
                 continue;
             }
