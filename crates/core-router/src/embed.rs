@@ -32,6 +32,9 @@ pub const MEMORY_EMBED_TIMEOUT: Duration = Duration::from_secs(5);
 pub const EMBED_MODEL_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Largest `/api/embed` answer read. 8192 floats as JSON stay well below it.
 pub const MAX_EMBED_BODY_BYTES: usize = 1024 * 1024;
+/// GPU layers Ollama may give the embedding model: none (Issue #53), so it stays on the CPU and
+/// leaves the VRAM to the chat model.
+pub(crate) const EMBED_NUM_GPU: u32 = 0;
 /// Longest text sent to be embedded, in characters; the rest is cut (Ollama also truncates).
 pub const MAX_EMBED_INPUT_CHARS: usize = 8_000;
 /// Largest embedding accepted from the server.
@@ -196,9 +199,16 @@ impl LocalEmbedder {
         let model = tokio::time::timeout(deadline, self.model(local)).await.ok()??;
         let remaining = deadline.checked_sub(started.elapsed())?;
         let input: Zeroizing<String> = Zeroizing::new(text.chars().take(MAX_EMBED_INPUT_CHARS).collect());
+        // Issue #53 (`ADR-031`): `num_gpu: 0` runs the embedding model on the CPU, so loading it
+        // never evicts the resident GPU chat model or thrashes its KV cache on an 8-12 GB card.
         let body = Zeroizing::new(
-            serde_json::to_vec(&json!({ "model": model, "input": input.as_str(), "truncate": true }))
-                .ok()?,
+            serde_json::to_vec(&json!({
+                "model": model,
+                "input": input.as_str(),
+                "truncate": true,
+                "options": { "num_gpu": EMBED_NUM_GPU },
+            }))
+            .ok()?,
         );
         let request = self
             .client

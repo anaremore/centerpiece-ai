@@ -138,6 +138,9 @@ async fn embeds_with_an_installed_local_model_and_caches_the_choice() {
     let sent: Value = serde_json::from_str(&server.mock.last_body.lock().expect("lock")).expect("json");
     assert_eq!(sent["model"], "nomic-embed-text:latest");
     assert_eq!(sent["input"], "my knee hurts");
+    // Issue #53 (`ADR-031`): pinned to the CPU, so the GPU chat model is never evicted.
+    assert_eq!(sent["options"]["num_gpu"], 0, "{sent}");
+    assert_eq!(sent["options"].as_object().expect("options").len(), 1, "{sent}");
 
     let second = embedder.embed(&local, "again", QUERY_EMBED_TIMEOUT).await.expect("vector");
     assert_eq!(second.model(), first.model());

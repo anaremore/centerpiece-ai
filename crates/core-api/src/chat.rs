@@ -956,7 +956,7 @@ async fn offered_tools(
     let hide_builtin_hue =
         state.hue.builtin_tools.load(Ordering::SeqCst) && !state.hue.has_bridges();
     // Descriptions come from the server and can tell something about the data behind it.
-    let tools = tools::offer(&state.mcp, &body.message, |tool| {
+    let mut tools = tools::offer(&state.mcp, &body.message, |tool| {
         if hide_builtin_hue && tool.server_id == crate::hue_tools::HUE_SERVER_ID {
             return false;
         }
@@ -969,6 +969,16 @@ async fn offered_tools(
                 .split_once("__")
                 .is_none_or(|(server, _)| !cloud_allowed(server))
         });
+    // Issue #53 (`ADR-031`): ground the `hue__*` schemas in the live room, scene, light and plug
+    // names, but only on an offer no cloud model can receive: a text-only (or absent) cloud gets
+    // no tools at all, and a `force_local` or pinned turn (`ForceLocal`) never leaves. Names of
+    // the owner's home therefore never ride a tool schema to a cloud model, even when
+    // `smart_home` is `CloudAllowed`; such an offer keeps the plain string schemas.
+    let local_only_offer =
+        !cloud_takes_tools || body.target == RouteTarget::ForceLocal || pin_local;
+    if local_only_offer {
+        crate::hue_tools::ground_offered_tools(&state.hue, &mut tools);
+    }
     ToolOffer { tools, pin_local }
 }
 
@@ -2546,6 +2556,64 @@ mod offer_tests {
                 req.tools
             );
         }
+    }
+
+    /// Issue #53 (`ADR-031`): with a paired bridge, a turn that stays local is offered `hue__*`
+    /// schemas grounded in the live names (sorted; `set_light` never lists the smart plug). A turn
+    /// whose tools may reach the cloud model (here `smart_home` made `CloudAllowed`) keeps the
+    /// plain string schemas, so the home's names never ride a tool schema off the device. Fails
+    /// without the grounding in `offered_tools`.
+    #[tokio::test]
+    async fn a_local_turn_gets_hue_schemas_grounded_in_the_live_names() {
+        use core_connectors::hue::test_bridge::{test_anchors, TestBridge, TestCert};
+        let bridge = TestBridge::start(TestCert::SelfSigned).await;
+        let state = state_with(false)
+            .await
+            .with_hue_net(crate::hue::HueNet::for_tests(test_anchors(), bridge.addr));
+        crate::hue_tools::register_hue_tools(state.mcp(), Arc::clone(&state.hue))
+            .await
+            .expect("hue tools");
+        state.hue.start_test_bridge("hue").await;
+
+        let property = |request: &RouteRequest, tool: &str, param: &str| -> serde_json::Value {
+            request
+                .tools
+                .iter()
+                .find(|t| t.name == tool)
+                .unwrap_or_else(|| panic!("{tool} not offered: {:?}", names(request)))
+                .parameters["properties"][param]
+                .clone()
+        };
+        let (request, _) = build_request(&state, &body("turn the desk lamp and the room on", &["smart_home"], "auto"))
+            .await
+            .expect("request");
+        assert_eq!(request.target, RouteTarget::ForceLocal);
+        assert_eq!(
+            property(&request, "hue__set_room_light", "room")["enum"],
+            json!(["Living room", "Upstairs"])
+        );
+        assert_eq!(property(&request, "hue__set_room_light", "room")["type"], "string");
+        assert_eq!(property(&request, "hue__activate_scene", "scene")["enum"], json!(["Relax"]));
+        assert_eq!(
+            property(&request, "hue__set_light", "light")["enum"],
+            json!(["Desk lamp", "Sofa lamp"]),
+            "the Coffee machine plug is never a light"
+        );
+
+        // `smart_home` allowed to the cloud: the same turn may leave, so no names are grounded.
+        let mut policy = PrivacyPolicy::default();
+        policy.domain_policies.insert(DomainTag::SmartHome, DomainPolicy::CloudAllowed);
+        state.router.update_policy(policy).await;
+        let (request, _) = build_request(&state, &body("turn the desk lamp and the room on", &["smart_home"], "auto"))
+            .await
+            .expect("request");
+        assert_ne!(request.target, RouteTarget::ForceLocal);
+        for (tool, param) in [("hue__set_room_light", "room"), ("hue__set_light", "light")] {
+            let plain = property(&request, tool, param);
+            assert!(plain.get("enum").is_none(), "{tool}: {plain}");
+            assert_eq!(plain["type"], "string");
+        }
+        state.hue.shutdown().await;
     }
 
     /// Issue #52: a stray retrieved record never hydrates a card. "what skills are you best at?"

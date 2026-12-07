@@ -947,8 +947,19 @@ pub fn parse_nvidia_smi(out: &str) -> Option<Hardware> {
         })
 }
 
-/// Ollama tags that fit the memory a model can use. Unified memory is shared with everything else,
-/// so only three quarters of it count.
+/// Usable model memory (GiB) from which the `qwen3:30b-a3b` mixture of experts (about 19 GB at
+/// Q4, 3B active parameters, so it runs at small-model speed) is recommended first (Issue #53).
+const TIER_30B_A3B_GIB: f64 = 24.0;
+/// Usable model memory (GiB) from which `qwen3:14b` (about 9 GB at Q4) leads, with room left for a
+/// long context's KV cache.
+const TIER_14B_GIB: f64 = 14.0;
+/// Usable model memory (GiB) from which `qwen3:8b` (about 5 GB at Q4) leads.
+const TIER_8B_GIB: f64 = 8.0;
+
+/// Ollama tags that fit the memory a model can use, best first (Issue #53, `ADR-031`: the 2026
+/// local tiers). Unified memory is shared with everything else, so only three quarters of it
+/// count: a 16 GiB Mac (12 usable) gets the 8B tier, 24 GiB (18) the 14B tier and 32 GiB (24) the
+/// 30B-A3B tier. Less than 8 GiB, or unknown hardware, keeps the small `qwen2.5` defaults.
 #[must_use]
 pub fn recommended_models(hardware: &Hardware) -> Vec<String> {
     let usable = hardware.memory_gib.map(|gib| {
@@ -959,8 +970,9 @@ pub fn recommended_models(hardware: &Hardware) -> Vec<String> {
         }
     });
     let tags: &[&str] = match usable {
-        Some(gib) if gib >= 20.0 => &["qwen2.5:14b"],
-        Some(gib) if gib >= 8.0 => &["qwen2.5:7b", "qwen3:8b"],
+        Some(gib) if gib >= TIER_30B_A3B_GIB => &["qwen3:30b-a3b", "qwen3:14b", "qwen3:8b"],
+        Some(gib) if gib >= TIER_14B_GIB => &["qwen3:14b", "qwen3:8b"],
+        Some(gib) if gib >= TIER_8B_GIB => &["qwen3:8b", "qwen2.5:7b"],
         Some(_) => &["qwen2.5:3b"],
         // Unknown hardware: something small that runs anywhere, then the common middle size.
         None => &["qwen2.5:3b", "qwen2.5:7b"],
@@ -1016,21 +1028,42 @@ mod tests {
             memory_gib: Some(gib),
             unified_memory: unified,
         };
-        assert_eq!(recommended_models(&gpu(24.0, false)), ["qwen2.5:14b"]);
-        assert_eq!(recommended_models(&gpu(20.0, false)), ["qwen2.5:14b"]);
-        assert_eq!(recommended_models(&gpu(12.0, false)), ["qwen2.5:7b", "qwen3:8b"]);
-        assert_eq!(recommended_models(&gpu(8.0, false)), ["qwen2.5:7b", "qwen3:8b"]);
+        // Issue #53: the 2026 dedicated-GPU tiers, at and around each boundary.
+        let top = ["qwen3:30b-a3b", "qwen3:14b", "qwen3:8b"];
+        let mid = ["qwen3:14b", "qwen3:8b"];
+        let base = ["qwen3:8b", "qwen2.5:7b"];
+        assert_eq!(recommended_models(&gpu(48.0, false)), top);
+        assert_eq!(recommended_models(&gpu(24.0, false)), top, "RTX 3090/4090");
+        assert_eq!(recommended_models(&gpu(23.9, false)), mid);
+        assert_eq!(recommended_models(&gpu(20.0, false)), mid);
+        assert_eq!(recommended_models(&gpu(16.0, false)), mid, "RTX 4080/5080");
+        assert_eq!(recommended_models(&gpu(14.0, false)), mid);
+        assert_eq!(recommended_models(&gpu(13.9, false)), base);
+        assert_eq!(recommended_models(&gpu(12.0, false)), base, "RTX 3060 12 GB");
+        assert_eq!(recommended_models(&gpu(10.0, false)), base);
+        assert_eq!(recommended_models(&gpu(8.0, false)), base);
+        assert_eq!(recommended_models(&gpu(7.9, false)), ["qwen2.5:3b"]);
         assert_eq!(recommended_models(&gpu(6.0, false)), ["qwen2.5:3b"]);
-        // 24 GiB of unified memory leaves 18 for a model.
-        assert_eq!(recommended_models(&gpu(24.0, true)), ["qwen2.5:7b", "qwen3:8b"]);
-        assert_eq!(recommended_models(&gpu(32.0, true)), ["qwen2.5:14b"]);
+        // Unified memory counts three quarters: 64 and 32 GiB (24 usable) get the top tier, 24 GiB
+        // (18) the 14B tier, 16 and 12 GiB (12, 9) the 8B tier, 8 GiB (6) the small default.
+        assert_eq!(recommended_models(&gpu(64.0, true)), top);
+        assert_eq!(recommended_models(&gpu(32.0, true)), top);
+        assert_eq!(recommended_models(&gpu(24.0, true)), mid);
+        assert_eq!(recommended_models(&gpu(18.0, true)), base, "13.5 usable");
+        assert_eq!(recommended_models(&gpu(16.0, true)), base);
+        assert_eq!(recommended_models(&gpu(12.0, true)), base);
+        assert_eq!(recommended_models(&gpu(8.0, true)), ["qwen2.5:3b"]);
+        // Unknown hardware keeps the safe small defaults.
         assert_eq!(
             recommended_models(&Hardware::default()),
             ["qwen2.5:3b", "qwen2.5:7b"]
         );
         for tags in [
             recommended_models(&gpu(40.0, false)),
+            recommended_models(&gpu(16.0, false)),
+            recommended_models(&gpu(10.0, false)),
             recommended_models(&gpu(1.0, false)),
+            recommended_models(&Hardware::default()),
         ] {
             for tag in tags {
                 core_router::validate_local_model_tag(&tag).expect("never a cloud tag");
