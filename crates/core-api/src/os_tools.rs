@@ -869,6 +869,7 @@ impl PersonalLocalTools {
     async fn remember_note(&self, call: &McpToolCall, origin: &CallOrigin<'_>) -> ToolResult {
         let args: RememberNoteArgs = parse(call)?;
         let content = clean_text("note", &args.content, MAX_TEXT_CHARS, true)?;
+        let explicit_title = args.title.as_deref().is_some_and(|t| !t.trim().is_empty());
         let title = match args.title.as_deref().filter(|t| !t.trim().is_empty()) {
             Some(title) => clean_text("title", title, MAX_TITLE_CHARS, false)?,
             None => {
@@ -895,10 +896,26 @@ impl PersonalLocalTools {
             created_at: now,
             updated_at: now,
         };
-        self.store
-            .upsert_memory(&entry)
-            .await
-            .map_err(|err| store_error(&err))?;
+        // Issue #78 Phase-0 dedup (no LLM): a named note is keyed on its subject (the same name
+        // with other content is flagged as a possible conflict), an unnamed one on its text.
+        let key = if explicit_title {
+            core_types::FactKey::subject(&entry.title)
+        } else {
+            core_types::FactKey::exact(&entry.title, &entry.content)
+        };
+        match key {
+            Some(key) => {
+                self.store
+                    .remember_memory(&entry, &key)
+                    .await
+                    .map_err(|err| store_error(&err))?;
+            }
+            None => self
+                .store
+                .upsert_memory(&entry)
+                .await
+                .map_err(|err| store_error(&err))?,
+        }
         self.record_creation();
         if let Some(embeddings) = &self.embeddings {
             embeddings.nudge();

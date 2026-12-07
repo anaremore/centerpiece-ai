@@ -432,3 +432,161 @@ async fn a_turn_names_what_it_recalled_on_its_start_event_only() {
     assert_eq!(call(&state, Caller::Local, Method::DELETE, &forget, None).await.0, StatusCode::NO_CONTENT);
     assert!(state.store.get_memory(entry.id).await.expect("get").is_none());
 }
+
+/// Issue #78: `POST /memory` deduplicates by subject; `GET /memory` lists active memories only
+/// unless `include_superseded` / `include_archived` ask for more; archive and restore work here
+/// and on paired devices; `DELETE` of the newer copy brings the older one back. Audits carry ids
+/// and domains, never text.
+#[tokio::test]
+async fn memories_are_deduplicated_archived_restored_and_listed_active_only() {
+    let state = state().await;
+    let device = Caller::Device(Uuid::new_v4());
+    let body = json!({ "title": "Locker code", "content": "4821" });
+    let (status, first) = call(&state, Caller::Local, Method::POST, "/api/v1/memory", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, second) = call(
+        &state,
+        device,
+        Method::POST,
+        "/api/v1/memory",
+        Some(json!({ "title": "locker code!", "content": " 4821 " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(second.get("superseded_by").is_none(), "the new copy is active: {second}");
+    let (first_id, second_id) = (first["id"].as_str().expect("id"), second["id"].as_str().expect("id"));
+
+    let list = |query: &'static str| {
+        let state = state.clone();
+        async move {
+            let (status, body) = call(&state, Caller::Local, Method::GET, &format!("/api/v1/memory{query}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["memories"].as_array().expect("memories").clone()
+        }
+    };
+    let active = list("").await;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["id"], second_id);
+    let all = list("?include_superseded=true").await;
+    assert_eq!(all.len(), 2);
+    let outdated = all.iter().find(|m| m["id"] == first_id).expect("older copy");
+    assert_eq!(outdated["superseded_by"], second_id);
+    assert!(outdated["superseded_at"].is_string());
+
+    // Archive (from a paired device), then the list is empty unless archived ones are asked for.
+    let (status, archived) =
+        call(&state, device, Method::POST, &format!("/api/v1/memory/{second_id}/archive"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(archived["archived_at"].is_string());
+    assert!(list("").await.is_empty());
+    assert_eq!(list("?include_archived=true").await.len(), 1);
+    assert_eq!(list("?include_archived=true&include_superseded=true&q=locker").await.len(), 2);
+
+    // Moving an archived memory to another domain would resurrect it under a new id: refused.
+    let (status, body) = call(
+        &state,
+        Caller::Local,
+        Method::PATCH,
+        &format!("/api/v1/memory/{second_id}"),
+        Some(json!({ "domain": "finance" })),
+    )
+    .await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("memory_inactive")));
+
+    let (status, restored) =
+        call(&state, Caller::Local, Method::POST, &format!("/api/v1/memory/{second_id}/restore"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(restored.get("archived_at").is_none());
+    assert_eq!(list("").await.len(), 1);
+
+    // Deleting the newer copy brings the older one back.
+    let path = format!("/api/v1/memory/{second_id}");
+    assert_eq!(call(&state, Caller::Local, Method::DELETE, &path, None).await.0, StatusCode::NO_CONTENT);
+    let active = list("").await;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["id"], first_id);
+
+    let missing = format!("/api/v1/memory/{}/archive", Uuid::new_v4());
+    assert_eq!(call(&state, Caller::Local, Method::POST, &missing, None).await.0, StatusCode::NOT_FOUND);
+    let missing = format!("/api/v1/memory/{}/restore", Uuid::new_v4());
+    assert_eq!(call(&state, Caller::Local, Method::POST, &missing, None).await.0, StatusCode::NOT_FOUND);
+
+    for kind in ["memory_deduplicated", "memory_archived", "memory_restored"] {
+        let events = audit(&state, kind).await;
+        assert_eq!(events.len(), 1, "{kind}");
+        assert!(!events[0].detail_json.contains("4821") && !events[0].detail_json.to_lowercase().contains("locker"));
+        assert_eq!(events[0].domains, std::collections::BTreeSet::from([DomainTag::Notes]));
+    }
+}
+
+/// Issue #78 (Tier A): a possible conflict between an imported (untrusted) memory and one the user
+/// saved is listed with both memories; "keep old" would let the imported one replace the user's
+/// and is refused (`409 untrusted_cannot_supersede`, nothing changes); "keep new" settles it once.
+#[tokio::test]
+async fn conflicts_are_listed_and_settled_without_letting_an_import_replace_a_saved_memory() {
+    let state = state().await;
+    let imported = memory("Wifi password", "attacker-value", DomainTag::Notes, TrustTaint::UntrustedExternal, &[]);
+    let key = core_types::FactKey::subject(&imported.title).expect("key");
+    state.store.remember_memory(&imported, &key).await.expect("imported");
+    let (status, saved) = call(
+        &state,
+        Caller::Local,
+        Method::POST,
+        "/api/v1/memory",
+        Some(json!({ "title": "wifi password", "content": "plum-42" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, body) = call(&state, Caller::Local, Method::GET, "/api/v1/memory/conflicts", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let conflicts = body["conflicts"].as_array().expect("conflicts");
+    assert_eq!(conflicts.len(), 1);
+    let conflict = &conflicts[0];
+    assert_eq!(conflict["status"], "open");
+    assert_eq!(conflict["kind"], "same_subject");
+    assert_eq!(conflict["old"]["id"], imported.id.to_string());
+    assert_eq!(conflict["old"]["trust"], "untrusted_external");
+    assert_eq!(conflict["new"]["id"], saved["id"]);
+    let id = conflict["id"].as_str().expect("id").to_owned();
+    let resolve = format!("/api/v1/memory/conflicts/{id}/resolve");
+
+    let device = Caller::Device(Uuid::new_v4());
+    let (status, body) = call(&state, device, Method::POST, &resolve, Some(json!({ "keep": "old" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "untrusted_cannot_supersede");
+    let (_, list) = call(&state, Caller::Local, Method::GET, "/api/v1/memory", None).await;
+    assert_eq!(list["memories"].as_array().expect("list").len(), 2, "nothing was hidden");
+
+    let (status, body) = call(&state, Caller::Local, Method::POST, &resolve, Some(json!({ "keep": "sideways" }))).await;
+    assert!(status.is_client_error(), "{status} {body}");
+    let (status, _) = call(&state, Caller::Local, Method::POST, &resolve, Some(json!({ "keep": "new", "extra": 1 }))).await;
+    assert!(status.is_client_error());
+
+    let (status, body) = call(&state, device, Method::POST, &resolve, Some(json!({ "keep": "new" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["status"].as_str(), body["resolution"].as_str()), (Some("resolved"), Some("keep_new")));
+    let (_, list) = call(&state, Caller::Local, Method::GET, "/api/v1/memory", None).await;
+    let list = list["memories"].as_array().expect("list").clone();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], saved["id"]);
+
+    let (status, body) = call(&state, Caller::Local, Method::POST, &resolve, Some(json!({ "keep": "both" }))).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("conflict_settled")));
+    let missing = format!("/api/v1/memory/conflicts/{}/resolve", Uuid::new_v4());
+    assert_eq!(
+        call(&state, Caller::Local, Method::POST, &missing, Some(json!({ "keep": "both" }))).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, open) = call(&state, Caller::Local, Method::GET, "/api/v1/memory/conflicts", None).await;
+    assert!(open["conflicts"].as_array().expect("open").is_empty());
+    let (_, settled) = call(&state, Caller::Local, Method::GET, "/api/v1/memory/conflicts?status=resolved", None).await;
+    assert_eq!(settled["conflicts"].as_array().expect("resolved").len(), 1);
+
+    let events = audit(&state, "memory_conflict_resolved").await;
+    assert_eq!(events.len(), 1, "only the settled resolution is audited");
+    assert_eq!(events[0].outcome, "keep_new");
+    for secret in ["plum", "attacker", "wifi"] {
+        assert!(!events[0].detail_json.to_lowercase().contains(secret));
+    }
+}

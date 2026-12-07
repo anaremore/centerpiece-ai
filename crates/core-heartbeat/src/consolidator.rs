@@ -6,9 +6,10 @@ use core_router::{
     Clock, LocalPriority, ModelRouter, RetrievedContext, RouteRequest, RouteTarget, SystemClock,
 };
 use core_store::{
-    AuditStore, MemoryStore, ProfileStore, RawCaptureFilter, RawCaptureStore, TaskStore,
-    ThreadStore,
+    AuditStore, MemoryStore, ProfileStore, RawCaptureFilter, RawCaptureStore, TaskInsertOutcome,
+    TaskStore, ThreadStore,
 };
+use core_types::lifecycle::FactKey;
 use core_types::{
     extract_profile_candidates, AuditEvent, ChatThread, DomainTag, MemoryEntry, RawCapture,
     TaskItem, TaskStatus, TrustTaint, TrustedProposalSource, SLUG,
@@ -143,6 +144,12 @@ pub struct ConsolidationReport {
     pub llm_triage_used: usize,
     /// Profile proposals (Issue #12d) created from `TrustedUser` batches only.
     pub proposals_created: Vec<Uuid>,
+    /// Issue #78 Phase-0 dedup: memories written this pass that replaced an older identical one
+    /// (or, for an untrusted copy of a trusted fact, were replaced by it).
+    pub memories_deduplicated: usize,
+    /// Issue #78 Phase-0 dedup: extracted tasks not created because an open task with the same
+    /// normalized title and due time already exists (such as "remind me to call Alex" said twice).
+    pub tasks_deduplicated: usize,
 }
 
 /// Optional local-only LLM triage handle (always called with `ForceLocal` + `Background`).
@@ -284,6 +291,8 @@ impl Consolidator {
                 skipped_untrusted_tasks: 0,
                 llm_triage_used: 0,
                 proposals_created: Vec::new(),
+                memories_deduplicated: 0,
+                tasks_deduplicated: 0,
             });
         }
 
@@ -311,6 +320,8 @@ impl Consolidator {
         let mut skipped_untrusted_tasks = 0_usize;
         let mut llm_triage_used = 0_usize;
         let mut proposals_created = Vec::new();
+        let mut memories_deduplicated = 0_usize;
+        let mut tasks_deduplicated = 0_usize;
 
         for ((domain, _), group) in grouped {
             // Monotonic trust join (all captures share one trust after partitioning; the join
@@ -360,7 +371,19 @@ impl Consolidator {
                 created_at: now,
                 updated_at: now,
             };
-            self.memories.upsert_memory(&memory).await?;
+            // Issue #78 Phase-0 dedup (no LLM): the same captured text again (a repeated voice
+            // memo, a re-shared note) is the same fact, keyed on the normalized capture texts
+            // (the summary carries times and counts, so it never repeats). The store keeps only a
+            // keyed blind index of the key, and never lets an untrusted copy hide a trusted one.
+            match FactKey::exact_set(group.iter().map(|c| c.content.as_str())) {
+                Some(key) => {
+                    let outcome = self.memories.remember_memory(&memory, &key).await?;
+                    if !outcome.superseded.is_empty() || outcome.duplicate_of.is_some() {
+                        memories_deduplicated += 1;
+                    }
+                }
+                None => self.memories.upsert_memory(&memory).await?,
+            }
             memories_created.push(memory_id);
 
             // Deterministic reminder/action extraction per capture with strict taint enforcement.
@@ -412,8 +435,11 @@ impl Consolidator {
                         created_at: now,
                         updated_at: now,
                     };
-                    self.tasks.upsert_task(&task).await?;
-                    tasks_created.push(task_id);
+                    // Issue #78: one open task per normalized title and due time, across captures.
+                    match self.tasks.insert_task_deduplicated(&task).await? {
+                        TaskInsertOutcome::Stored => tasks_created.push(task_id),
+                        TaskInsertOutcome::Duplicate(_) => tasks_deduplicated += 1,
+                    }
                 }
             }
 
@@ -442,6 +468,8 @@ impl Consolidator {
             skipped_untrusted_tasks,
             llm_triage_used,
             proposals_created,
+            memories_deduplicated,
+            tasks_deduplicated,
         })
     }
 
@@ -743,6 +771,82 @@ mod tests {
             .find(|m| m.domain == DomainTag::Notes && m.trust == trusted)
             .expect("trusted notes");
         assert!(!trusted_notes.content.contains("wire money"), "untrusted text never joins a trusted batch");
+    }
+
+    /// Issue #78: "remind me to call Alex" said in two separate captures (two passes) makes one
+    /// task and one active memory, without any LLM. Fails without the Phase-0 dedup.
+    #[tokio::test]
+    async fn the_same_reminder_across_captures_makes_one_task_and_one_active_memory() {
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([7; 32])).expect("store"));
+        let consolidator =
+            Consolidator::with_store(Arc::clone(&store), ConsolidatorConfig::default());
+        let trusted = TrustTaint::TrustedUser;
+
+        let first = capture("voice_vad", DomainTag::Audio, trusted, "Remind me to call Alex.");
+        store.insert_raw_capture(&first).await.expect("insert");
+        let r1 = consolidator.consolidate_once().await.expect("pass 1");
+        assert_eq!((r1.tasks_created.len(), r1.tasks_deduplicated), (1, 0));
+
+        let second = capture("voice_vad", DomainTag::Audio, trusted, "remind me to call alex");
+        store.insert_raw_capture(&second).await.expect("insert");
+        let r2 = consolidator.consolidate_once().await.expect("pass 2");
+        assert_eq!((r2.tasks_created.len(), r2.tasks_deduplicated), (0, 1), "{r2:?}");
+        assert_eq!(r2.memories_deduplicated, 1);
+
+        let tasks = store.list_tasks(&core_store::TaskFilter::default()).await.expect("tasks");
+        assert_eq!(tasks.len(), 1, "{tasks:?}");
+        let active = store.list_memories(&MemoryFilter::default()).await.expect("memories");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, r2.memories_created[0], "the newest copy is the active one");
+        let all = store
+            .list_memories(&MemoryFilter {
+                include_superseded: true,
+                ..MemoryFilter::default()
+            })
+            .await
+            .expect("all");
+        assert_eq!(all.len(), 2, "the older copy is kept, superseded, restorable");
+
+        // Twice in one pass (two captures in one batch) is one task too.
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([8; 32])).expect("store"));
+        for text in ["TODO: renew passport", "todo: Renew passport!"] {
+            store
+                .insert_raw_capture(&capture("quick_capture", DomainTag::Notes, trusted, text))
+                .await
+                .expect("insert");
+        }
+        let report = Consolidator::with_store(Arc::clone(&store), ConsolidatorConfig::default())
+            .consolidate_once()
+            .await
+            .expect("pass");
+        assert_eq!((report.tasks_created.len(), report.tasks_deduplicated), (1, 1));
+    }
+
+    /// Issue #78 (Tier A): an untrusted capture repeating a trusted one never hides the trusted
+    /// memory; the trusted memory supersedes the untrusted copy instead.
+    #[tokio::test]
+    async fn an_untrusted_repeat_of_a_trusted_capture_never_hides_the_trusted_memory() {
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([9; 32])).expect("store"));
+        let consolidator =
+            Consolidator::with_store(Arc::clone(&store), ConsolidatorConfig::default());
+        let text = "The garage code is 4411";
+        store
+            .insert_raw_capture(&capture("quick_capture", DomainTag::Notes, TrustTaint::TrustedUser, text))
+            .await
+            .expect("insert");
+        let trusted = consolidator.consolidate_once().await.expect("pass").memories_created[0];
+        store
+            .insert_raw_capture(&capture("drop_folder:inbox", DomainTag::Notes, TrustTaint::UntrustedExternal, text))
+            .await
+            .expect("insert");
+        let report = consolidator.consolidate_once().await.expect("pass");
+        assert_eq!(report.memories_deduplicated, 1);
+        let active = store.list_memories(&MemoryFilter::default()).await.expect("active");
+        assert_eq!(active.iter().map(|m| m.id).collect::<Vec<_>>(), [trusted]);
+        assert_eq!(active[0].trust, TrustTaint::TrustedUser);
     }
 
     #[test]

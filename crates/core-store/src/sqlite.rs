@@ -5,6 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, SecondsFormat, Utc};
+use core_types::lifecycle::{
+    ConflictResolution, ConflictStatus, FactKey, SupersessionWitness,
+};
 use core_types::{
     ApprovalStatus, AuditEvent, ChatMessage, ChatRole, ChatThread, DevicePlatform, DeviceRole,
     DomainTag, HealthMetric,
@@ -18,7 +21,8 @@ use sha2::Digest as _;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::types::Value;
 use rusqlite::{
-    params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior,
+    params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row, Transaction,
+    TransactionBehavior,
 };
 use uuid::Uuid;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -34,9 +38,10 @@ use crate::search::{
 use crate::traits::{
     ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
     InsightCompletion, InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
-    MemoryFilter, MemorySearchHit, MemoryStore, QueryEmbedding, RawCaptureFilter, RawCaptureStore,
+    ConflictResolveOutcome, MemoryConflict, MemoryFilter, MemoryLifecycle, MemorySearchHit,
+    MemoryStore, QueryEmbedding, RawCaptureFilter, RawCaptureStore, RememberOutcome,
     ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
-    TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UsageStore,
+    TaskInsertOutcome, TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UsageStore,
 };
 use crate::usage::{
     sanitize_model_label, sanitize_profile_label, LaneTotals, ProfileTotals, UsageBucket,
@@ -322,7 +327,7 @@ pub(crate) fn parse_domain(s: &str) -> StoreResult<DomainTag> {
     DomainTag::from_str(s).map_err(|err| StoreError::InvalidData(err.to_string()))
 }
 
-fn parse_trust(s: &str) -> StoreResult<TrustTaint> {
+pub(crate) fn parse_trust(s: &str) -> StoreResult<TrustTaint> {
     TrustTaint::from_str(s).map_err(|err| StoreError::InvalidData(err.to_string()))
 }
 
@@ -1383,78 +1388,8 @@ impl TaskStore for SqliteStore {
     async fn upsert_task(&self, task: &TaskItem) -> StoreResult<()> {
         let task = task.clone();
         self.with_writer(move |conn, cipher| {
-            let id_str = task.id.to_string();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-            let existing: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT domain, trust FROM tasks WHERE id = ?1",
-                    params![&id_str],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-
-            let effective_trust = if let Some((existing_domain_s, existing_trust_s)) = existing {
-                let existing_domain = parse_domain(&existing_domain_s)?;
-                if existing_domain != task.domain {
-                    return Err(StoreError::InvalidData(format!(
-                        "refusing to change immutable task domain from {existing_domain} to {}",
-                        task.domain
-                    )));
-                }
-                let existing_trust = parse_trust(&existing_trust_s)?;
-                existing_trust.combine(task.trust)
-            } else {
-                task.trust
-            };
-
-            let title_enc = cipher.encrypt_str(
-                &format!(
-                    "tasks:title:{id_str}:{}:{}",
-                    task.domain.as_str(),
-                    effective_trust.as_str()
-                ),
-                &task.title,
-            )?;
-            let notes_enc = match &task.notes {
-                Some(notes) => {
-                    let aad = format!(
-                        "tasks:notes:{id_str}:{}:{}",
-                        task.domain.as_str(),
-                        effective_trust.as_str()
-                    );
-                    Some(cipher.encrypt_str(&aad, notes)?)
-                }
-                None => None,
-            };
-
-            tx.execute(
-                "INSERT INTO tasks
-                    (id, title_enc, notes_enc, status, priority, due_at, domain, trust, source_ref, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(id) DO UPDATE SET
-                    title_enc = excluded.title_enc,
-                    notes_enc = excluded.notes_enc,
-                    status = excluded.status,
-                    priority = excluded.priority,
-                    due_at = excluded.due_at,
-                    trust = excluded.trust,
-                    source_ref = excluded.source_ref,
-                    updated_at = excluded.updated_at",
-                params![
-                    id_str,
-                    title_enc,
-                    notes_enc,
-                    task.status.as_str(),
-                    i64::from(task.priority),
-                    task.due_at.map(fmt_ts),
-                    task.domain.as_str(),
-                    effective_trust.as_str(),
-                    task.source_ref,
-                    fmt_ts(task.created_at),
-                    fmt_ts(task.updated_at),
-                ],
-            )?;
+            upsert_task_tx(&tx, cipher, &task)?;
             tx.commit()?;
             Ok(())
         })
@@ -1531,6 +1466,96 @@ impl TaskStore for SqliteStore {
         })
         .await
     }
+
+    async fn insert_task_deduplicated(&self, task: &TaskItem) -> StoreResult<TaskInsertOutcome> {
+        let task = task.clone();
+        self.with_writer(move |conn, cipher| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome = crate::memory_lifecycle::insert_task_deduplicated_tx(&tx, cipher, &task)?;
+            tx.commit()?;
+            Ok(outcome)
+        })
+        .await
+    }
+}
+
+/// The body of [`TaskStore::upsert_task`], inside the caller's write transaction.
+pub(crate) fn upsert_task_tx(
+    tx: &Transaction<'_>,
+    cipher: &VaultCipher,
+    task: &TaskItem,
+) -> StoreResult<()> {
+    let id_str = task.id.to_string();
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT domain, trust FROM tasks WHERE id = ?1",
+            params![&id_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let effective_trust = if let Some((existing_domain_s, existing_trust_s)) = existing {
+        let existing_domain = parse_domain(&existing_domain_s)?;
+        if existing_domain != task.domain {
+            return Err(StoreError::InvalidData(format!(
+                "refusing to change immutable task domain from {existing_domain} to {}",
+                task.domain
+            )));
+        }
+        let existing_trust = parse_trust(&existing_trust_s)?;
+        existing_trust.combine(task.trust)
+    } else {
+        task.trust
+    };
+
+    let title_enc = cipher.encrypt_str(
+        &format!(
+            "tasks:title:{id_str}:{}:{}",
+            task.domain.as_str(),
+            effective_trust.as_str()
+        ),
+        &task.title,
+    )?;
+    let notes_enc = match &task.notes {
+        Some(notes) => {
+            let aad = format!(
+                "tasks:notes:{id_str}:{}:{}",
+                task.domain.as_str(),
+                effective_trust.as_str()
+            );
+            Some(cipher.encrypt_str(&aad, notes)?)
+        }
+        None => None,
+    };
+
+    tx.execute(
+        "INSERT INTO tasks
+            (id, title_enc, notes_enc, status, priority, due_at, domain, trust, source_ref, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(id) DO UPDATE SET
+            title_enc = excluded.title_enc,
+            notes_enc = excluded.notes_enc,
+            status = excluded.status,
+            priority = excluded.priority,
+            due_at = excluded.due_at,
+            trust = excluded.trust,
+            source_ref = excluded.source_ref,
+            updated_at = excluded.updated_at",
+        params![
+            id_str,
+            title_enc,
+            notes_enc,
+            task.status.as_str(),
+            i64::from(task.priority),
+            task.due_at.map(fmt_ts),
+            task.domain.as_str(),
+            effective_trust.as_str(),
+            task.source_ref,
+            fmt_ts(task.created_at),
+            fmt_ts(task.updated_at),
+        ],
+    )?;
+    Ok(())
 }
 
 fn read_task_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<TaskItem> {
@@ -1928,106 +1953,8 @@ impl MemoryStore for SqliteStore {
     async fn upsert_memory(&self, entry: &MemoryEntry) -> StoreResult<()> {
         let entry = entry.clone();
         self.with_writer(move |conn, cipher| {
-            let id_str = entry.id.to_string();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-            let existing: Option<(String, String, Vec<u8>, Vec<u8>)> = tx
-                .query_row(
-                    "SELECT domain, trust, title_enc, content_enc FROM memories WHERE id = ?1",
-                    params![&id_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-
-            // Issue #41: a sealed embedding survives an update only if it still describes the
-            // row and still decrypts: same trust (bound into its AAD), same title and content.
-            let mut keep_embedding = false;
-            let effective_trust = if let Some((existing_domain_s, existing_trust_s, old_title, old_content)) = existing {
-                let existing_domain = parse_domain(&existing_domain_s)?;
-                if existing_domain != entry.domain {
-                    return Err(StoreError::InvalidData(format!(
-                        "refusing to change immutable memory domain from {existing_domain} to {}",
-                        entry.domain
-                    )));
-                }
-                let existing_trust = parse_trust(&existing_trust_s)?;
-                let effective = existing_trust.combine(entry.trust);
-                if effective == existing_trust {
-                    let same_title = cipher
-                        .decrypt_str(
-                            &format!("memories:title:{id_str}:{existing_domain_s}:{existing_trust_s}"),
-                            &old_title,
-                        )
-                        .is_ok_and(|title| title == entry.title);
-                    let same_content = same_title
-                        && cipher
-                            .decrypt_str(
-                                &format!("memories:content:{id_str}:{existing_domain_s}:{existing_trust_s}"),
-                                &old_content,
-                            )
-                            .is_ok_and(|content| content == entry.content);
-                    keep_embedding = same_content;
-                }
-                effective
-            } else {
-                entry.trust
-            };
-
-            let title_enc = cipher.encrypt_str(
-                &format!(
-                    "memories:title:{id_str}:{}:{}",
-                    entry.domain.as_str(),
-                    effective_trust.as_str()
-                ),
-                &entry.title,
-            )?;
-            let content_enc = cipher.encrypt_str(
-                &format!(
-                    "memories:content:{id_str}:{}:{}",
-                    entry.domain.as_str(),
-                    effective_trust.as_str()
-                ),
-                &entry.content,
-            )?;
-            let source_refs_json = serde_json::to_string(&entry.source_refs)?;
-
-            // Never write plaintext into `fts_title`/`fts_body` unless page-level SQLCipher is active.
-            #[cfg(feature = "sqlcipher")]
-            let (fts_title, fts_body) = (entry.title.as_str(), entry.content.as_str());
-            #[cfg(not(feature = "sqlcipher"))]
-            let (fts_title, fts_body) = ("", "");
-
-            tx.execute(
-                "INSERT INTO memories
-                    (id, title_enc, fts_title, fts_body, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at, ingested_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11)
-                 ON CONFLICT(id) DO UPDATE SET
-                    title_enc = excluded.title_enc,
-                    fts_title = excluded.fts_title,
-                    fts_body = excluded.fts_body,
-                    content_enc = excluded.content_enc,
-                    trust = excluded.trust,
-                    source_refs_json = excluded.source_refs_json,
-                    embedding = NULL,
-                    embedding_enc = CASE WHEN ?12 THEN memories.embedding_enc ELSE NULL END,
-                    embedding_model = CASE WHEN ?12 THEN memories.embedding_model ELSE NULL END,
-                    updated_at = excluded.updated_at",
-                params![
-                    id_str,
-                    title_enc,
-                    fts_title,
-                    fts_body,
-                    content_enc,
-                    entry.domain.as_str(),
-                    effective_trust.as_str(),
-                    source_refs_json,
-                    fmt_ts(entry.created_at),
-                    fmt_ts(entry.updated_at),
-                    // Kept from the first insert: an update in place is not a new memory.
-                    fmt_ts(Utc::now()),
-                    keep_embedding,
-                ],
-            )?;
+            upsert_memory_tx(&tx, cipher, &entry)?;
             tx.commit()?;
             Ok(())
         })
@@ -2065,29 +1992,30 @@ impl MemoryStore for SqliteStore {
                 "SELECT id, title_enc, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at
                  FROM memories",
             );
-            let mut clauses: Vec<&str> = Vec::new();
+            let mut clauses: Vec<String> = lifecycle_clauses(&filter, "");
             let mut p: Vec<Value> = Vec::new();
 
             if let Some(domain) = filter.domain {
-                clauses.push("domain = ?");
+                clauses.push("domain = ?".to_owned());
                 p.push(Value::Text(domain.as_str().to_owned()));
             }
             if let Some(trust) = filter.trust {
-                clauses.push("trust = ?");
+                clauses.push("trust = ?".to_owned());
                 p.push(Value::Text(trust.as_str().to_owned()));
             }
             if let Some(since) = filter.since {
-                clauses.push("created_at >= ?");
+                clauses.push("created_at >= ?".to_owned());
                 p.push(Value::Text(fmt_ts(since)));
             }
             if let Some(until) = filter.until {
-                clauses.push("created_at <= ?");
+                clauses.push("created_at <= ?".to_owned());
                 p.push(Value::Text(fmt_ts(until)));
             }
             if let Some(prefix) = filter.source_ref_prefix {
                 // `substr` compares the prefix literally (no LIKE wildcards to escape).
                 clauses.push(
-                    "EXISTS (SELECT 1 FROM json_each(memories.source_refs_json) WHERE substr(value, 1, ?) = ?)",
+                    "EXISTS (SELECT 1 FROM json_each(memories.source_refs_json) WHERE substr(value, 1, ?) = ?)"
+                        .to_owned(),
                 );
                 p.push(Value::Integer(
                     i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX),
@@ -2095,7 +2023,7 @@ impl MemoryStore for SqliteStore {
                 p.push(Value::Text(prefix));
             }
             if let Some(prefix) = filter.exclude_source_ref_prefix {
-                clauses.push(EXCLUDE_SOURCE_REF_CLAUSE);
+                clauses.push(EXCLUDE_SOURCE_REF_CLAUSE.to_owned());
                 push_source_ref_prefix(&mut p, prefix);
             }
             if !clauses.is_empty() {
@@ -2140,6 +2068,10 @@ impl MemoryStore for SqliteStore {
                 );
                 let mut p: Vec<Value> = vec![Value::Text(fts_query)];
 
+                for clause in lifecycle_clauses(&filter, "m.") {
+                    sql.push_str(" AND ");
+                    sql.push_str(&clause);
+                }
                 if let Some(domain) = filter.domain {
                     sql.push_str(" AND m.domain = ?");
                     p.push(Value::Text(domain.as_str().to_owned()));
@@ -2199,27 +2131,27 @@ impl MemoryStore for SqliteStore {
                     "SELECT id, title_enc, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at
                      FROM memories",
                 );
-                let mut clauses: Vec<&str> = Vec::new();
+                let mut clauses: Vec<String> = lifecycle_clauses(&filter, "");
                 let mut p: Vec<Value> = Vec::new();
 
                 if let Some(domain) = filter.domain {
-                    clauses.push("domain = ?");
+                    clauses.push("domain = ?".to_owned());
                     p.push(Value::Text(domain.as_str().to_owned()));
                 }
                 if let Some(trust) = filter.trust {
-                    clauses.push("trust = ?");
+                    clauses.push("trust = ?".to_owned());
                     p.push(Value::Text(trust.as_str().to_owned()));
                 }
                 if let Some(since) = filter.since {
-                    clauses.push("created_at >= ?");
+                    clauses.push("created_at >= ?".to_owned());
                     p.push(Value::Text(fmt_ts(since)));
                 }
                 if let Some(until) = filter.until {
-                    clauses.push("created_at <= ?");
+                    clauses.push("created_at <= ?".to_owned());
                     p.push(Value::Text(fmt_ts(until)));
                 }
                 if let Some(prefix) = filter.exclude_source_ref_prefix {
-                    clauses.push(EXCLUDE_SOURCE_REF_CLAUSE);
+                    clauses.push(EXCLUDE_SOURCE_REF_CLAUSE.to_owned());
                     push_source_ref_prefix(&mut p, prefix);
                 }
                 if !clauses.is_empty() {
@@ -2293,6 +2225,10 @@ impl MemoryStore for SqliteStore {
                 ),
                 Vec::<Value>::new(),
             );
+            for clause in lifecycle_clauses(&filter, "m.") {
+                sql.push_str(" AND ");
+                sql.push_str(&clause);
+            }
             if let Some(domain) = filter.domain {
                 sql.push_str(" AND m.domain = ?");
                 p.push(Value::Text(domain.as_str().to_owned()));
@@ -2493,6 +2429,234 @@ impl MemoryStore for SqliteStore {
         })
         .await
     }
+
+    async fn remember_memory(&self, entry: &MemoryEntry, key: &FactKey) -> StoreResult<RememberOutcome> {
+        let entry = entry.clone();
+        let key = key.clone();
+        self.with_writer(move |conn, cipher| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome =
+                crate::memory_lifecycle::remember_memory_tx(&tx, cipher, &entry, &key, Utc::now())?;
+            tx.commit()?;
+            Ok(outcome)
+        })
+        .await
+    }
+
+    async fn supersede_memory(&self, witness: SupersessionWitness, at: DateTime<Utc>) -> StoreResult<bool> {
+        self.with_writer(move |conn, _| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let done = crate::memory_lifecycle::apply_supersession_tx(&tx, witness, at)?;
+            tx.commit()?;
+            Ok(done)
+        })
+        .await
+    }
+
+    async fn archive_memory(&self, id: Uuid, at: DateTime<Utc>) -> StoreResult<Option<MemoryLifecycle>> {
+        self.with_writer(move |conn, _| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE memories SET archived_at = COALESCE(archived_at, ?2) WHERE id = ?1",
+                params![id.to_string(), fmt_ts(at)],
+            )?;
+            let life = if changed == 0 {
+                None
+            } else {
+                crate::memory_lifecycle::read_lifecycle(&tx, id)?
+            };
+            tx.commit()?;
+            Ok(life)
+        })
+        .await
+    }
+
+    async fn restore_memory(&self, id: Uuid) -> StoreResult<Option<MemoryLifecycle>> {
+        self.with_writer(move |conn, _| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE memories SET archived_at = NULL, superseded_by = NULL, superseded_at = NULL
+                 WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+            let life = if changed == 0 {
+                None
+            } else {
+                crate::memory_lifecycle::read_lifecycle(&tx, id)?
+            };
+            tx.commit()?;
+            Ok(life)
+        })
+        .await
+    }
+
+    async fn memory_lifecycles(&self, ids: &[Uuid]) -> StoreResult<HashMap<Uuid, MemoryLifecycle>> {
+        let ids = ids.to_vec();
+        self.with_reader(move |conn, _| {
+            let mut out = HashMap::with_capacity(ids.len());
+            for id in ids {
+                if let Some(life) = crate::memory_lifecycle::read_lifecycle(conn, id)? {
+                    out.insert(id, life);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn list_memory_conflicts(
+        &self,
+        status: Option<ConflictStatus>,
+        limit: usize,
+    ) -> StoreResult<Vec<MemoryConflict>> {
+        self.with_reader(move |conn, _| {
+            crate::memory_lifecycle::list_conflicts(conn, status, limit)
+        })
+        .await
+    }
+
+    async fn get_memory_conflict(&self, id: Uuid) -> StoreResult<Option<MemoryConflict>> {
+        self.with_reader(move |conn, _| crate::memory_lifecycle::get_conflict(conn, id)).await
+    }
+
+    async fn resolve_memory_conflict(
+        &self,
+        id: Uuid,
+        resolution: ConflictResolution,
+        at: DateTime<Utc>,
+    ) -> StoreResult<Option<ConflictResolveOutcome>> {
+        self.with_writer(move |conn, _| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome = crate::memory_lifecycle::resolve_conflict_tx(&tx, id, resolution, at)?;
+            tx.commit()?;
+            Ok(outcome)
+        })
+        .await
+    }
+}
+
+/// The body of [`MemoryStore::upsert_memory`], inside the caller's write transaction. Returns the
+/// trust the row was stored with (the join of the stored and the given trust).
+pub(crate) fn upsert_memory_tx(
+    tx: &Transaction<'_>,
+    cipher: &VaultCipher,
+    entry: &MemoryEntry,
+) -> StoreResult<TrustTaint> {
+    let id_str = entry.id.to_string();
+    let existing: Option<(String, String, Vec<u8>, Vec<u8>)> = tx
+        .query_row(
+            "SELECT domain, trust, title_enc, content_enc FROM memories WHERE id = ?1",
+            params![&id_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+
+    // Issue #41: a sealed embedding survives an update only if it still describes the row and
+    // still decrypts: same trust (bound into its AAD), same title and content. Issue #78: the
+    // `fact_key` survives only the same title and content (it no longer names the new text).
+    let mut keep_embedding = false;
+    let mut keep_fact_key = false;
+    let effective_trust = if let Some((existing_domain_s, existing_trust_s, old_title, old_content)) = existing {
+        let existing_domain = parse_domain(&existing_domain_s)?;
+        if existing_domain != entry.domain {
+            return Err(StoreError::InvalidData(format!(
+                "refusing to change immutable memory domain from {existing_domain} to {}",
+                entry.domain
+            )));
+        }
+        let existing_trust = parse_trust(&existing_trust_s)?;
+        let effective = existing_trust.combine(entry.trust);
+        let same_title = cipher
+            .decrypt_str(
+                &format!("memories:title:{id_str}:{existing_domain_s}:{existing_trust_s}"),
+                &old_title,
+            )
+            .is_ok_and(|title| title == entry.title);
+        let same_text = same_title
+            && cipher
+                .decrypt_str(
+                    &format!("memories:content:{id_str}:{existing_domain_s}:{existing_trust_s}"),
+                    &old_content,
+                )
+                .is_ok_and(|content| content == entry.content);
+        keep_fact_key = same_text;
+        keep_embedding = same_text && effective == existing_trust;
+        effective
+    } else {
+        entry.trust
+    };
+
+    let title_enc = cipher.encrypt_str(
+        &format!(
+            "memories:title:{id_str}:{}:{}",
+            entry.domain.as_str(),
+            effective_trust.as_str()
+        ),
+        &entry.title,
+    )?;
+    let content_enc = cipher.encrypt_str(
+        &format!(
+            "memories:content:{id_str}:{}:{}",
+            entry.domain.as_str(),
+            effective_trust.as_str()
+        ),
+        &entry.content,
+    )?;
+    let source_refs_json = serde_json::to_string(&entry.source_refs)?;
+
+    // Never write plaintext into `fts_title`/`fts_body` unless page-level SQLCipher is active.
+    #[cfg(feature = "sqlcipher")]
+    let (fts_title, fts_body) = (entry.title.as_str(), entry.content.as_str());
+    #[cfg(not(feature = "sqlcipher"))]
+    let (fts_title, fts_body) = ("", "");
+
+    tx.execute(
+        "INSERT INTO memories
+            (id, title_enc, fts_title, fts_body, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at, ingested_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11)
+         ON CONFLICT(id) DO UPDATE SET
+            title_enc = excluded.title_enc,
+            fts_title = excluded.fts_title,
+            fts_body = excluded.fts_body,
+            content_enc = excluded.content_enc,
+            trust = excluded.trust,
+            source_refs_json = excluded.source_refs_json,
+            embedding = NULL,
+            embedding_enc = CASE WHEN ?12 THEN memories.embedding_enc ELSE NULL END,
+            embedding_model = CASE WHEN ?12 THEN memories.embedding_model ELSE NULL END,
+            fact_key = CASE WHEN ?13 THEN memories.fact_key ELSE NULL END,
+            updated_at = excluded.updated_at",
+        params![
+            id_str,
+            title_enc,
+            fts_title,
+            fts_body,
+            content_enc,
+            entry.domain.as_str(),
+            effective_trust.as_str(),
+            source_refs_json,
+            fmt_ts(entry.created_at),
+            fmt_ts(entry.updated_at),
+            // Kept from the first insert: an update in place is not a new memory.
+            fmt_ts(Utc::now()),
+            keep_embedding,
+            keep_fact_key,
+        ],
+    )?;
+    Ok(effective_trust)
+}
+
+/// Issue #78 (ADR-048): the lifecycle conditions every memory read adds, unless the filter opts
+/// in. `prefix` is the table alias with its dot (`"m."`) or empty.
+fn lifecycle_clauses(filter: &MemoryFilter, prefix: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(2);
+    if !filter.include_superseded {
+        out.push(format!("{prefix}superseded_by IS NULL"));
+    }
+    if !filter.include_archived {
+        out.push(format!("{prefix}archived_at IS NULL"));
+    }
+    out
 }
 
 /// The semantic leg of [`MemoryStore::search_memories_hybrid`]: `(id, cosine)` of the best
@@ -2526,6 +2690,10 @@ fn score_sealed_embeddings(
          WHERE embedding_enc IS NOT NULL AND embedding_model = ?",
     );
     let mut p: Vec<Value> = vec![Value::Text(query.model().to_owned())];
+    for clause in lifecycle_clauses(filter, "") {
+        sql.push_str(" AND ");
+        sql.push_str(&clause);
+    }
     if let Some(domain) = filter.domain {
         sql.push_str(" AND domain = ?");
         p.push(Value::Text(domain.as_str().to_owned()));
@@ -2592,6 +2760,10 @@ mod insight_tests;
 #[cfg(test)]
 #[path = "sqlite_search_tests.rs"]
 mod search_tests;
+
+#[cfg(test)]
+#[path = "memory_lifecycle_tests.rs"]
+mod memory_lifecycle_tests;
 
 #[async_trait]
 impl RawCaptureStore for SqliteStore {
