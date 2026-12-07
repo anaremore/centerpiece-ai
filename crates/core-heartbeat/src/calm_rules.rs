@@ -296,6 +296,7 @@ impl HeartbeatRule for RecurringChargeChangedRule {
                 domain: Some(DomainTag::Finance),
                 since: Some(since),
                 until: Some(ctx.now),
+                limit: Some(2_000),
                 ..Default::default()
             })
             .await?;
@@ -790,8 +791,8 @@ impl HeartbeatRule for WeeklyStaleTasksRule {
             trust,
             severity: InsightSeverity::Info,
             cooldown_override: None,
-            task_id: match stale.as_slice() {
-                [only] => Some(only.id),
+            task_id: match (own.as_slice(), imported.is_empty()) {
+                ([only], true) => Some(only.id),
                 _ => None,
             },
         }])
