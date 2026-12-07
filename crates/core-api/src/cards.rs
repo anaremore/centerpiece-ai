@@ -1,8 +1,10 @@
 //! Deterministic structured domain cards for a chat turn (`card.v1`, Issue #17a).
 //!
-//! When a turn with `use_memory` (and no explicit `public` choice) touches `finance`, `email`,
-//! `calendar`, `tasks` or `health` (Layer A classification or a Layer B record), up to
-//! [`MAX_TURN_CARDS`] cards are built here straight from the store. No model is involved: the
+//! When a turn with `use_memory` (and no explicit `public` choice) is about `finance`, `email`,
+//! `calendar`, `tasks`, `health`, `smart_home` or `media` (its own domains: the user's explicit
+//! choice, Layer A, or a follow-up's carried topic), up to [`MAX_TURN_CARDS`] cards are built here
+//! straight from the store. Issue #52: a retrieved record (Layer B) never chooses a card; it only
+//! taints the turn, through `RouteRequest::retrieved_memories`. No model is involved: the
 //! figures shown are the stored ones. Each card carries its own `(domain, trust)`; the router merges
 //! them into the turn's taint before any privacy decision (`RouteRequest::verified_cards`).
 //!
@@ -29,7 +31,6 @@ use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use core_connectors::oauth::{google_of_vault_key, GoogleTokenStatus, GoogleVaultPart};
 use core_connectors::spotify_oauth::SpotifyTokenStatus;
 use core_connectors::{parse_simplefin_balance_memory, GoogleService};
-use core_router::RetrievedContext;
 use core_store::salient::{min_overlap, overlap, tokenize};
 use core_store::{
     salient_tokens, HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore,
@@ -152,24 +153,23 @@ pub fn filter_tokens(message: &str) -> Vec<String> {
         .collect()
 }
 
-/// The card domains a turn touches, in [`CARD_DOMAINS`] order: if Layer A named one or more card
-/// domains (e.g., `"check my balances"` → `Finance`), show only those so incidental Layer B word
-/// matches (an email containing the word `"check"`) never drag unrelated cards into the turn. Only
-/// when Layer A named no card domain at all (e.g., `"what did Delta say?"`) do Layer B hits
-/// promote cards. At most [`MAX_TURN_CARDS`].
+/// The card domains of a turn, in [`CARD_DOMAINS`] order, at most [`MAX_TURN_CARDS`]: only the
+/// turn's own `domains` (the user's explicit choice, Layer A, or a follow-up's carried topic).
+///
+/// Issue #52: retrieved records (Layer B) never promote a card. Their matches are single salient
+/// words over free text (a memory, a capture, a merchant name: "best" matches "BEST BUY"), so "what
+/// skills are you best at?" hydrated a whole `email` card from one incidental email memory and
+/// the model summarized shopping promotions. A retrieved record still taints the turn: it travels
+/// in `RouteRequest::retrieved_memories` with its own domain and trust, which the router merges
+/// before any cloud decision. It just does not decide what the turn is *about*. ("Costco totals?"
+/// therefore stays `finance` and local through the ledger row it retrieves, and is answered from
+/// that row, but shows no `finance` card; "how much did I spend at Costco?" names `finance`.)
 #[must_use]
-pub fn card_domains(
-    domains: &BTreeSet<DomainTag>,
-    retrieved: &[RetrievedContext],
-) -> Vec<DomainTag> {
+pub fn card_domains(domains: &BTreeSet<DomainTag>) -> Vec<DomainTag> {
     let mut out: Vec<DomainTag> = CARD_DOMAINS
         .into_iter()
         .filter(|d| domains.contains(d))
         .collect();
-    if out.is_empty() {
-        let layer_b: BTreeSet<DomainTag> = retrieved.iter().map(|c| c.domain).collect();
-        out.extend(CARD_DOMAINS.into_iter().filter(|d| layer_b.contains(d)));
-    }
     out.truncate(MAX_TURN_CARDS);
     out
 }
@@ -195,7 +195,6 @@ pub async fn hydrate_turn_cards(
     state: &AppState,
     message: &str,
     domains: &BTreeSet<DomainTag>,
-    retrieved: &[RetrievedContext],
 ) -> Result<Vec<HydratedCard>, ApiError> {
     let sources = CardSources {
         store: &state.store,
@@ -204,7 +203,7 @@ pub async fn hydrate_turn_cards(
         hue: Some(state.hue.as_ref()),
         spotify: Some(state.spotify.as_ref()),
     };
-    hydrate_cards(sources, message, domains, retrieved).await
+    hydrate_cards(sources, message, domains).await
 }
 
 /// [`hydrate_turn_cards`] from its parts. Never called for an explicit `public` choice.
@@ -212,9 +211,8 @@ pub async fn hydrate_cards(
     sources: CardSources<'_>,
     message: &str,
     domains: &BTreeSet<DomainTag>,
-    retrieved: &[RetrievedContext],
 ) -> Result<Vec<HydratedCard>, ApiError> {
-    let wanted = card_domains(domains, retrieved);
+    let wanted = card_domains(domains);
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
@@ -1248,37 +1246,25 @@ mod tests {
         );
     }
 
+    /// Issue #52: cards come only from the turn's own domains, bounded, in `CARD_DOMAINS`
+    /// order. There is no way to pass retrieved records in any more: before, a `public` or
+    /// `notes` turn promoted a card for every domain its Layer B hits carried.
     #[test]
-    fn card_domains_are_bounded_and_layer_a_first() {
-        let retrieved = |domain| RetrievedContext {
-            content: String::new(),
-            domain,
-            trust: TrustTaint::TrustedUser,
-            source_ref: None,
-        };
-        // Explicit Layer A card domain ("check my balances") must NOT pull in incidental Layer B
-        // hits (e.g., an email that happened to contain the word "check").
-        let finance_only = BTreeSet::from([DomainTag::Finance]);
-        let b = [
-            retrieved(DomainTag::Finance),
-            retrieved(DomainTag::Email),
-            retrieved(DomainTag::Calendar),
-            retrieved(DomainTag::Tasks),
-        ];
-        assert_eq!(card_domains(&finance_only, &b), [DomainTag::Finance]);
-
-        // When Layer A names no card domain ("what did Delta say?"), Layer B promotes up to
-        // MAX_TURN_CARDS in CARD_DOMAINS order.
-        let notes_only = BTreeSet::from([DomainTag::Notes]);
+    fn card_domains_come_only_from_the_turn_and_are_bounded() {
         assert_eq!(
-            card_domains(&notes_only, &b),
-            [DomainTag::Finance, DomainTag::Calendar, DomainTag::Email]
+            card_domains(&BTreeSet::from([DomainTag::Finance])),
+            [DomainTag::Finance]
         );
-        assert!(card_domains(&BTreeSet::from([DomainTag::Public]), &[]).is_empty());
+        assert!(card_domains(&BTreeSet::from([DomainTag::Public])).is_empty());
+        assert!(card_domains(&BTreeSet::from([DomainTag::Notes])).is_empty());
         assert_eq!(
-            card_domains(&BTreeSet::from([DomainTag::SmartHome]), &[]),
+            card_domains(&BTreeSet::from([DomainTag::SmartHome])),
             [DomainTag::SmartHome]
         );
+        let all: BTreeSet<DomainTag> = DomainTag::ALL.into_iter().collect();
+        let wanted = card_domains(&all);
+        assert_eq!(wanted.len(), MAX_TURN_CARDS);
+        assert_eq!(wanted, CARD_DOMAINS[..MAX_TURN_CARDS]);
     }
 
     /// Issue #25b: without a paired bridge the card says `not_connected` and shows nothing.

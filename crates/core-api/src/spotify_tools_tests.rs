@@ -391,7 +391,7 @@ async fn hybrid_thread(store: &SqliteStore) -> uuid::Uuid {
 /// A turn as `chat.rs` builds it: the classifier's domains, and the tools that fit the text with
 /// the names of those that stay on this device (Issue #49).
 fn chat_request(mcp: &McpHost, thread: uuid::Uuid, text: &str) -> core_router::RouteRequest {
-    let domains = crate::chat::turn_domains(text, None);
+    let domains = crate::chat::turn_domains(text, None, core_types::ActiveCapabilities::ALL);
     let mut req = core_router::RouteRequest::new(thread, text, domains, TrustTaint::TrustedUser);
     req.tools = crate::tools::offer(mcp, text, |_| true);
     req.on_device_tools = crate::tools::on_device_tools(mcp, &req.tools);
@@ -425,7 +425,7 @@ async fn a_mixed_audio_and_media_turn_can_reach_no_spotify_tool() {
     let (router, _, cloud_hits) = hybrid_router(&rig.store, true).await;
     let thread = hybrid_thread(&rig.store).await;
     let text = "summarize my voice memo and play jazz on spotify";
-    let domains = crate::chat::turn_domains(text, None);
+    let domains = crate::chat::turn_domains(text, None, core_types::ActiveCapabilities::ALL);
     assert!(domains.contains(&DomainTag::Audio) && domains.contains(&DomainTag::Media), "{domains:?}");
 
     let decision = routed_turn(&router, &rig.mcp, thread, text).await;

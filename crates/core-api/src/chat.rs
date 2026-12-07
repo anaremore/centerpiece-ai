@@ -27,11 +27,13 @@ use core_router::{
 use core_store::{
     HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit, MemoryStore,
     RawCaptureFilter,
-    ApprovalStore, AuditStore, RawCaptureStore, TaskFilter, TaskStore, ThreadArchiveFilter, ThreadStore,
+    ApprovalStore, AuditStore, RawCaptureStore, SecretVaultStore, TaskFilter, TaskStore,
+    ThreadArchiveFilter, ThreadStore,
     TimeSeriesStore,
 };
 use core_types::{
-    classify_prompt, scrub_hard_pii, ChatMessage, ChatRole, DomainPolicy, DomainTag, HealthMetric,
+    classify_prompt_with_capabilities, scrub_hard_pii, ActiveCapabilities, ChatMessage, ChatRole,
+    DomainPolicy, DomainTag, HealthMetric, CAPABILITY_GATED_DOMAINS,
     HydratedCard, CARD_SCHEMA,
     LedgerTransaction, MemoryEntry, PrivacyPolicy, ReasoningEffort, ATTACHMENT_ONLY_PROMPT,
     RedactionKind, TaintedContext, TaskStatus, TrustTaint, TurnSurface,
@@ -131,9 +133,19 @@ const fn yes() -> bool {
 /// retrieved record, so nothing here can make a turn less private than its context.
 ///
 /// Never empty: an empty choice (refused by [`chat`] before this) is classified like no choice.
-pub fn turn_domains(message: &str, chosen: Option<&BTreeSet<DomainTag>>) -> BTreeSet<DomainTag> {
+///
+/// Issue #52: Layer A runs on a hub that serves only the device domains in `capabilities`
+/// ([`ActiveCapabilities::ALL`]: ungated). The user's explicit choice is kept exactly as given.
+pub fn turn_domains(
+    message: &str,
+    chosen: Option<&BTreeSet<DomainTag>>,
+    capabilities: ActiveCapabilities,
+) -> BTreeSet<DomainTag> {
     match chosen.filter(|chosen| !chosen.is_empty()) {
-        None => classify_prompt(message).domains.into_iter().collect(),
+        None => classify_prompt_with_capabilities(message, capabilities)
+            .domains
+            .into_iter()
+            .collect(),
         Some(chosen) => {
             let mut domains = chosen.clone();
             let pii = scrub_hard_pii(message).redactions;
@@ -300,11 +312,13 @@ pub(crate) async fn build_request_with(
         .get_thread(body.thread_id)
         .await?
         .ok_or_else(|| ApiError::not_found("thread"))?;
-    let mut domains = turn_domains(&body.message, body.domains.as_ref());
-    if body.domains.is_none() {
-        if let Some(carried) = follow_up_carry(state, body.thread_id, &body.message).await? {
-            domains.remove(&DomainTag::Public);
-            domains.extend(carried);
+    let mut domains = typed_turn_domains(state, body, ActiveCapabilities::ALL).await?;
+    // Issue #52: a device domain found in the typed words counts only on a hub that can serve it.
+    // Read only when Layer A or a carried topic found one; an explicit choice is never gated.
+    if body.domains.is_none() && domains.iter().any(|d| CAPABILITY_GATED_DOMAINS.contains(d)) {
+        let capabilities = active_capabilities(state).await?;
+        if capabilities != ActiveCapabilities::ALL {
+            domains = typed_turn_domains(state, body, capabilities).await?;
         }
     }
     let mut request = RouteRequest::new(
@@ -323,17 +337,13 @@ pub(crate) async fn build_request_with(
             .is_some_and(|d| d.iter().eq([DomainTag::Public].iter()));
         request.retrieved_memories =
             retrieve_turn_context(state, &body.message, &domains, public_only).await?;
-        // Issue #17a: deterministic cards for the card domains the turn touches. Their domains
+        // Issue #17a: deterministic cards for the card domains the turn is about. Their domains
         // and trust are merged by the router before it decides anything, and a consent question
-        // keeps them with the request, so nothing about them is sent before consent.
+        // keeps them with the request, so nothing about them is sent before consent. Issue #52:
+        // only the turn's own `domains` choose cards; the records retrieved above taint the turn
+        // (each keeps its own domain and trust in `retrieved_memories`) but never add a card.
         if !public_only {
-            request.verified_cards = hydrate_turn_cards(
-                state,
-                &body.message,
-                &domains,
-                &request.retrieved_memories,
-            )
-            .await?;
+            request.verified_cards = hydrate_turn_cards(state, &body.message, &domains).await?;
         }
     }
     request.attachments = attachments;
@@ -349,16 +359,95 @@ pub(crate) async fn build_request_with(
     Ok((request, thread.updated_at))
 }
 
+/// The domains of the typed text ([`turn_domains`]) and, without an explicit choice, the topic
+/// a short follow-up carries ([`follow_up_carry`]), both on a hub that serves `capabilities`.
+async fn typed_turn_domains(
+    state: &AppState,
+    body: &ChatRequest,
+    capabilities: ActiveCapabilities,
+) -> Result<BTreeSet<DomainTag>, ApiError> {
+    let mut domains = turn_domains(&body.message, body.domains.as_ref(), capabilities);
+    if body.domains.is_none() {
+        if let Some(carried) =
+            follow_up_carry(state, body.thread_id, &body.message, capabilities).await?
+        {
+            domains.remove(&DomainTag::Public);
+            domains.extend(carried);
+        }
+    }
+    Ok(domains)
+}
+
+/// Issue #52: which capability-gated device domains this hub can serve, read from live state,
+/// never from the typed text ([`ActiveCapabilities`]).
+pub(crate) async fn active_capabilities(state: &AppState) -> Result<ActiveCapabilities, ApiError> {
+    Ok(ActiveCapabilities {
+        smart_home: serves_domain(state, DomainTag::SmartHome).await?,
+        media: serves_domain(state, DomainTag::Media).await?,
+    })
+}
+
+/// Whether the hub can serve `domain`: a paired Hue bridge, running or not (`smart_home`), or a
+/// connected Spotify account (`media`), a running connector or `config.toml` source of the
+/// domain, an MCP server of the domain with tools, or any memory or capture stored under it. The
+/// built-in `hue` server is registered at start even without a bridge, so it does not count by
+/// itself.
+async fn serves_domain(state: &AppState, domain: DomainTag) -> Result<bool, ApiError> {
+    let device = match domain {
+        DomainTag::SmartHome => {
+            state.hue.has_bridges()
+                || state
+                    .store
+                    .list_secret_keys()
+                    .await?
+                    .iter()
+                    .any(|key| crate::connectors::hue_slug_of_vault_key(key).is_some())
+        }
+        DomainTag::Media => crate::spotify_player::primary_slug(&state.store)
+            .await?
+            .is_some(),
+        _ => false,
+    };
+    let connectors = state.connectors();
+    if device || !connectors.sources_for(domain).is_empty() || connectors.is_base_domain(domain) {
+        return Ok(true);
+    }
+    let builtin_hue = state.hue.builtin_tools.load(Ordering::SeqCst);
+    let mcp_server = state.mcp.tools().iter().any(|tool| {
+        !(builtin_hue && tool.server_id == crate::hue_tools::HUE_SERVER_ID)
+            && state.mcp.domain(&tool.server_id) == Some(domain)
+    });
+    if mcp_server {
+        return Ok(true);
+    }
+    let memories = MemoryFilter {
+        domain: Some(domain),
+        limit: Some(1),
+        ..MemoryFilter::default()
+    };
+    if !state.store.list_memories(&memories).await?.is_empty() {
+        return Ok(true);
+    }
+    let captures = RawCaptureFilter {
+        domain: Some(domain),
+        limit: Some(1),
+        ..RawCaptureFilter::default()
+    };
+    Ok(!state.store.list_raw_captures(&captures).await?.is_empty())
+}
+
 /// Earlier user messages read to find the topic a short follow-up continues.
 const FOLLOW_UP_LOOKBACK_MESSAGES: usize = 8;
 
 /// Issue #37: the topical domains a short follow-up ("play it", "what about now?", "turn them
 /// off") carries forward from the earlier user messages of its thread
-/// ([`core_types::follow_up_domains`]). Only ever adds domains to a turn.
+/// ([`core_types::follow_up_domains`]). Only ever adds domains to a turn. Issue #52: never a
+/// device domain the hub cannot serve.
 async fn follow_up_carry(
     state: &AppState,
     thread_id: Uuid,
     message: &str,
+    capabilities: ActiveCapabilities,
 ) -> Result<Option<Vec<DomainTag>>, ApiError> {
     if !core_types::is_short_follow_up(message) {
         return Ok(None);
@@ -367,13 +456,14 @@ async fn follow_up_carry(
         .store
         .list_messages(thread_id, Some(FOLLOW_UP_LOOKBACK_MESSAGES))
         .await?;
-    Ok(core_types::follow_up_domains(
+    Ok(core_types::follow_up_domains_with_capabilities(
         message,
         earlier
             .iter()
             .rev()
             .filter(|m| m.role == ChatRole::User)
             .map(|m| m.content.as_str()),
+        capabilities,
     ))
 }
 
@@ -1297,7 +1387,7 @@ pub(crate) async fn refreshed_tasks_cards(
         spotify: None,
     };
     let domains = BTreeSet::from([DomainTag::Tasks]);
-    let tasks = match crate::cards::hydrate_cards(sources, "", &domains, &[]).await {
+    let tasks = match crate::cards::hydrate_cards(sources, "", &domains).await {
         Ok(mut hydrated) => hydrated.pop().filter(|card| card.domain == DomainTag::Tasks)?,
         Err(err) => {
             tracing::warn!(?err, "the tasks card could not be read after a personal tool");
@@ -2011,10 +2101,10 @@ mod tests {
     #[test]
     fn turn_domains_are_never_empty() {
         let empty = BTreeSet::new();
-        assert!(!turn_domains("hello", Some(&empty)).is_empty());
+        assert!(!turn_domains("hello", Some(&empty), ActiveCapabilities::ALL).is_empty());
         let notes = BTreeSet::from([DomainTag::Notes]);
         assert_eq!(
-            turn_domains("SSN 123-45-6789", Some(&notes)),
+            turn_domains("SSN 123-45-6789", Some(&notes), ActiveCapabilities::ALL),
             BTreeSet::from([DomainTag::Finance, DomainTag::Notes])
         );
     }
@@ -2182,6 +2272,11 @@ mod offer_tests {
     /// A daemon with a tool-capable HTTP cloud, the local `home` server (`smart_home`, `LocalOnly`
     /// by default) and the remote `web` server (`public`).
     async fn state() -> AppState {
+        state_with(true).await
+    }
+
+    /// [`state`], with the `home` server only when `home` is set.
+    async fn state_with(home: bool) -> AppState {
         let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([48; 32])).expect("store"));
         let config = RouterConfig {
             cloud: Some(CloudProviderConfig::new(
@@ -2200,9 +2295,11 @@ mod offer_tests {
         let access = crate::AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
         let state = AppState::new(Arc::clone(&store), Arc::new(router), Arc::new(devices), access);
         let mcp = state.mcp();
-        mcp.register_local(McpServerConfig::new("home", DomainTag::SmartHome), Arc::new(Lamps))
-            .expect("home");
-        mcp.refresh_tools("home").await.expect("home tools");
+        if home {
+            mcp.register_local(McpServerConfig::new("home", DomainTag::SmartHome), Arc::new(Lamps))
+                .expect("home");
+            mcp.refresh_tools("home").await.expect("home tools");
+        }
         mcp.register_remote(McpServerConfig::new("web", DomainTag::Public), Arc::new(Lamps))
             .expect("web");
         mcp.refresh_tools("web").await.expect("web tools");
@@ -2310,5 +2407,178 @@ mod offer_tests {
         request.input_domains.clear();
         request.retrieved_memories.clear();
         assert!(turn_stays_local(&policy, &request, false), "unclassified input stays local");
+    }
+
+    /// A body whose domains are decided here (Layer A), with records on or off.
+    fn auto_body(message: &str, use_memory: bool) -> ChatRequest {
+        serde_json::from_value(json!({
+            "thread_id": THREAD,
+            "message": message,
+            "use_memory": use_memory,
+        }))
+        .expect("body")
+    }
+
+    async fn typed_domains(state: &AppState, message: &str) -> BTreeSet<DomainTag> {
+        build_request(state, &auto_body(message, false))
+            .await
+            .expect("request")
+            .0
+            .input_domains
+    }
+
+    /// Issue #52: on a hub with no smart home or media device, connector, MCP server or record,
+    /// the polysemous device words are not a domain; each kind of capability turns its domain back
+    /// on, exactly as before; an explicit choice is never gated. Fails without the gate (every
+    /// "light" / "brightness" / "volume" prompt below was `smart_home` or `media`).
+    #[tokio::test]
+    async fn device_domains_need_a_device_connector_server_or_record() {
+        let public = BTreeSet::from([DomainTag::Public]);
+        let bare = state_with(false).await;
+        // The built-in `hue` server is registered at start even without a bridge: not a smart home.
+        crate::hue_tools::register_hue_tools(bare.mcp(), Arc::clone(&bare.hue))
+            .await
+            .expect("hue tools");
+        assert!(bare.mcp().domain("hue").is_some());
+        assert_eq!(
+            active_capabilities(&bare).await.expect("caps"),
+            ActiveCapabilities { smart_home: false, media: false }
+        );
+        for message in [
+            "the light in this painting",
+            "turn down the brightness",
+            "pause for a second",
+            "set the volume to 30",
+            "skip this song",
+        ] {
+            assert_eq!(typed_domains(&bare, message).await, public, "{message}");
+        }
+        // A personal anchor still counts; an explicit choice is kept as given.
+        assert_eq!(
+            typed_domains(&bare, "turn off my bedroom lights").await,
+            BTreeSet::from([DomainTag::Notes])
+        );
+        let chosen = body("the light in this painting", &["smart_home"], "auto");
+        let (request, _) = build_request(&bare, &chosen).await.expect("request");
+        assert_eq!(request.input_domains, BTreeSet::from([DomainTag::SmartHome]));
+
+        // A smart home MCP server (here `home`) serves `smart_home`, not `media`.
+        let served = state().await;
+        assert_eq!(
+            active_capabilities(&served).await.expect("caps"),
+            ActiveCapabilities { smart_home: true, media: false }
+        );
+        assert_eq!(
+            typed_domains(&served, "turn down the brightness").await,
+            BTreeSet::from([DomainTag::SmartHome])
+        );
+        assert_eq!(typed_domains(&served, "set the volume to 30").await, public);
+
+        // A stored record of the domain is enough (smart home memory, Spotify play capture).
+        let records = state_with(false).await;
+        let lamp = MemoryEntry {
+            id: Uuid::new_v4(),
+            title: "Hallway lamp".to_owned(),
+            content: "Hallway lamp scene".to_owned(),
+            domain: DomainTag::SmartHome,
+            trust: TrustTaint::TrustedUser,
+            source_refs: Vec::new(),
+            embedding: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        records.store.upsert_memory(&lamp).await.expect("memory");
+        let now = Utc::now();
+        let play = core_types::RawCapture {
+            id: Uuid::new_v4(),
+            source: "spotify".to_owned(),
+            content: "played a song".to_owned(),
+            domain: DomainTag::Media,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: None,
+            captured_at: now,
+            expires_at: now + chrono::Duration::days(30),
+            consolidated: false,
+        };
+        records.store.insert_raw_capture(&play).await.expect("capture");
+        assert_eq!(
+            typed_domains(&records, "the light in this painting").await,
+            BTreeSet::from([DomainTag::SmartHome])
+        );
+        assert_eq!(
+            typed_domains(&records, "set the volume to 30").await,
+            BTreeSet::from([DomainTag::Media])
+        );
+
+        // A bridge paired in the vault counts even while its live task is not running (offline
+        // at start).
+        let paired = state_with(false).await;
+        paired
+            .store
+            .put_secret(&crate::connectors::hue_vault_key("hue"), b"{}")
+            .await
+            .expect("vault");
+        assert!(!paired.hue.has_bridges());
+        assert_eq!(
+            typed_domains(&paired, "the light in this painting").await,
+            BTreeSet::from([DomainTag::SmartHome])
+        );
+    }
+
+    /// Issue #52: a stray retrieved record never hydrates a card. "what skills are you best at?"
+    /// matched one `email` memory by the word "best" and showed a whole EMAIL card (the model then
+    /// summarized shopping promotions). The record still travels with the turn, with its own
+    /// `email` domain and untrusted trust, so the router still asks before any cloud model sees it.
+    /// Fails without the fix (`verified_cards` held an `email` card).
+    #[tokio::test]
+    async fn a_retrieved_record_taints_the_turn_but_never_adds_a_card() {
+        let state = state_with(false).await;
+        let promo = MemoryEntry {
+            id: Uuid::new_v4(),
+            title: "Shoe Carnival".to_owned(),
+            content: "Our best deals of the season, this weekend only".to_owned(),
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            source_refs: Vec::new(),
+            embedding: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        state.store.upsert_memory(&promo).await.expect("memory");
+
+        let (request, _) = build_request(&state, &auto_body("what skills are you best at?", true))
+            .await
+            .expect("request");
+        assert_eq!(request.input_domains, BTreeSet::from([DomainTag::Public]));
+        assert!(request.verified_cards.is_empty(), "{:?}", request.verified_cards);
+        let carried: Vec<_> = request
+            .retrieved_memories
+            .iter()
+            .filter(|m| m.source_ref.as_deref() == Some(promo.id.to_string().as_str()))
+            .collect();
+        assert_eq!(carried.len(), 1, "the record is still retrieved");
+        assert_eq!(carried[0].domain, DomainTag::Email);
+        assert_eq!(carried[0].trust, TrustTaint::UntrustedExternal);
+        // Its domain reaches the cloud gate: `email` is not `CloudAllowed` by default, so the
+        // turn's carried taint cannot clear for a cloud sink without consent.
+        let policy = PrivacyPolicy::default();
+        assert_ne!(policy.policy_for(DomainTag::Email), DomainPolicy::CloudAllowed);
+        let taint = TaintedContext::new_multi(
+            (),
+            request
+                .input_domains
+                .iter()
+                .copied()
+                .chain(request.retrieved_memories.iter().map(|m| m.domain)),
+            TrustTaint::TrustedUser,
+        );
+        assert!(taint.domains().contains(&DomainTag::Email));
+
+        // A turn that names the domain still gets its card.
+        let (request, _) = build_request(&state, &auto_body("any best deals in my email?", true))
+            .await
+            .expect("request");
+        let cards: Vec<DomainTag> = request.verified_cards.iter().map(|c| c.domain).collect();
+        assert_eq!(cards, [DomainTag::Email]);
     }
 }

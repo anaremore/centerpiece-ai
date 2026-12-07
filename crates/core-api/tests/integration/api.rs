@@ -2629,6 +2629,50 @@ async fn latest_email_card_survives_consolidation_and_waits_for_consent() {
     assert!(stored["messages"][0].get("cards").is_none(), "the user message has no cards");
 }
 
+/// Issue #52 regression: "what skills are you best at?" matched one stored `email` memory by the
+/// word "best" and showed a whole EMAIL card of shopping promotions. A retrieved record no longer
+/// adds a card, but it still taints the turn: the `email` record makes the turn ask before the
+/// cloud (nothing sent, no `cards` event), and after consent the reply has no card and the cloud
+/// prompt no `<verified_cards>`. Fails without the fix (an `email` card followed `start`).
+#[tokio::test]
+async fn a_stray_retrieved_email_taints_the_turn_but_shows_no_card() {
+    let daemon = Daemon::start_with(None, |store| async move {
+        let promo = MemoryEntry {
+            id: Uuid::new_v4(),
+            title: "Shoe Carnival".to_owned(),
+            content: "Our best deals of the season, this weekend only".to_owned(),
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            source_refs: Vec::new(),
+            embedding: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.upsert_memory(&promo).await.expect("memory");
+    })
+    .await;
+    let thread = daemon.new_thread().await;
+    let request = json!({ "thread_id": thread, "message": "what skills are you best at?" });
+
+    let events = daemon.chat(&request).await;
+    assert_eq!(names(&events), ["consent_required"], "{events:?}");
+    assert!(events[0].1["domains"].as_array().expect("domains").contains(&json!("email")));
+    assert_eq!(events[0].1["retrieved_count"], 1);
+    assert_eq!((daemon.cloud.hits(), daemon.local.hits()), (0, 0));
+
+    let mut allowed = request.clone();
+    allowed["consent_token"] = events[0].1["consent_token"].clone();
+    let events = daemon.chat(&allowed).await;
+    assert_eq!(names(&events)[0], "start", "{events:?}");
+    assert!(cards_of(&events).is_empty(), "{events:?}");
+    let sent = daemon.cloud.last_body.lock().expect("lock").clone();
+    assert!(!sent.contains("<verified_cards>"), "{sent}");
+    let stored = daemon
+        .get(&format!("/api/v1/threads/{}/messages", thread.as_str().expect("id")))
+        .await;
+    assert!(stored["messages"][1].get("cards").is_none(), "{stored}");
+}
+
 /// Issue #17a: a `finance` card locks the turn local even when nothing is connected (it then says
 /// `not_connected`), and `force_cloud` is refused before any card is shown.
 #[tokio::test]

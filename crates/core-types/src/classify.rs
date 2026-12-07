@@ -9,6 +9,11 @@
 //! cloud sink. Nothing in the text can ask for a less private result: there is no lexicon entry
 //! that maps to `Public`, and `Public` is only the answer when nothing personal was found.
 //!
+//! Issue #52 (the "deterministic security floor vs. capability-gated routing" contract, ADR-030):
+//! only monosemous cues live here. Polysemous device words ("light", "volume", "scene") count only
+//! on a hub that can serve their domain ([`ActiveCapabilities`]), and no English-grammar heuristic
+//! (prepositions, capital letters) decides a domain.
+//!
 //! Known limits (documented in `docs/ARCHITECTURE.md`): it is lexical, so a personal topic phrased
 //! without any listed cue and without a first-person anchor ("what does a 6.4 mean for
 //! someone") classifies as `Public`; the tech-phrase exclusions can hide one specific bigram but
@@ -463,91 +468,12 @@ const VISION_BIGRAMS: &[(&str, &str)] = &[
     ("apple", "photos"),
     ("amazon", "photos"),
 ];
-/// Nouns for images in general. Issue #39a: they are `Vision` (local only) by default. One is
-/// `Public`, so a web image search can answer it, only when it is shaped like a request for images
-/// of the world, directly followed by `of <topic>` ("show me photos of nudibranchs") or ending the
-/// prompt ("show me pics"), AND the prompt has no personal cue at all ([`has_photo_personal_cue`]).
-/// Anything else ("show me photos from last weekend", "pictures of Sarah at the party") is the
-/// user's own photos. Erring towards `Vision` only costs a cloud answer; erring the other way
-/// would send a private request to a cloud model.
-const PHOTO_NOUNS: &[&str] = &["photo", "photos", "picture", "pictures", "pic", "pics"];
-/// First-person words that make a photo request personal ("me" is left out: "show me photos of
-/// ..." is a generic request; "I" right after [`GENERIC_I_AUX`] means "one").
-const PHOTO_FIRST_PERSON: &[&str] = &[
-    "my", "our", "i", "i've", "i'd", "im", "i'm", "we", "we've", "we're", "mine", "ours", "myself",
-];
-/// Prepositions that tie photos to a time, place or event ("photos from the beach", "pictures of
-/// mom at the party").
-const PHOTO_PLACE_WORDS: &[&str] = &["from", "at", "in", "on", "during"];
-/// Times and occasions people take their own photos at.
-const PHOTO_EVENT_WORDS: &[&str] = &[
-    "yesterday", "today", "tonight", "weekend", "weekends", "last", "night", "christmas", "wedding",
-    "birthday", "party", "vacation", "trip", "beach", "holiday", "holidays", "honeymoon",
-    "graduation", "anniversary", "reunion",
-];
-
-/// Definite words that point at a particular set of images when no `of <topic>` follows ("show me
-/// the photos", "those pictures").
-const PHOTO_DEFINITES: &[&str] = &["the", "those", "these", "that", "this"];
-
-/// Issue #39a: whether a photo noun at `i` is shaped like a request for images of the world:
-/// `of <topic>` follows, or it ends the prompt without a definite word before it ("show me pics",
-/// not "show me the pics").
-fn is_world_photo_shape(tokens: &[&str], i: usize) -> bool {
-    if tokens.get(i + 1) == Some(&"of") {
-        return i + 2 < tokens.len();
-    }
-    i + 1 == tokens.len() && !(i > 0 && PHOTO_DEFINITES.contains(&tokens[i - 1]))
-}
-
-/// Issue #39a: whether anything in the prompt ties a photo request to the user's own life: a
-/// first-person or family word, a place/time preposition, a time or event word, or a capitalized
-/// name that does not start a sentence ("Sarah").
-fn has_photo_personal_cue(text: &str, tokens: &[&str], excluded: &[bool]) -> bool {
-    let word_cue = tokens.iter().enumerate().any(|(j, tok)| {
-        if excluded[j] {
-            return false;
-        }
-        if RELATION_WORDS.contains(tok)
-            || PHOTO_PLACE_WORDS.contains(tok)
-            || PHOTO_EVENT_WORDS.contains(tok)
-        {
-            return true;
-        }
-        PHOTO_FIRST_PERSON.contains(tok)
-            && !(*tok == "i" && j > 0 && GENERIC_I_AUX.contains(&tokens[j - 1]))
-    });
-    word_cue || has_proper_name(text)
-}
-
-/// Whether `text` has a capitalized word that does not start a sentence ("pictures of Sarah").
-/// First-person words ("I", "I'm") are left to [`has_photo_personal_cue`]'s own rule.
-fn has_proper_name(text: &str) -> bool {
-    let mut sentence_start = true;
-    let mut word_start: Option<usize> = None;
-    for (at, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
-        if c.is_alphanumeric() || c == '\'' {
-            word_start.get_or_insert(at);
-            continue;
-        }
-        if let Some(from) = word_start.take() {
-            let word = text[from..at].trim_matches('\'');
-            if !word.is_empty() {
-                let capitalized = word.chars().next().is_some_and(char::is_uppercase);
-                let first_person = PHOTO_FIRST_PERSON
-                    .contains(&word.to_lowercase().trim_end_matches("'s"));
-                if capitalized && !sentence_start && !first_person {
-                    return true;
-                }
-                sentence_start = false;
-            }
-        }
-        if matches!(c, '.' | '?' | '!' | '\n') {
-            sentence_start = true;
-        }
-    }
-    false
-}
+// Issue #52: generic image nouns ("photo", "pics", "picture") are deliberately absent. They
+// name the world's images as often as the user's own, and no English-grammar rule told the two
+// apart reliably ("show me a picture of the Eiffel Tower" was kept local for its capital letters).
+// The user's own photos stay protected structurally instead: a first-person or family anchor ("my
+// vacation pics", "pictures of mom") is `Notes`, an attached image forces the turn local (Issue
+// #45), and retrieved `Vision` records (Google Photos, Takeout) carry their own domain (Layer B).
 
 /// People in the writer's life. Always a personal anchor.
 const RELATION_WORDS: &[&str] = &[
@@ -607,9 +533,61 @@ const GENERIC_I_AUX: &[&str] = &[
     "do", "can", "could", "should", "would", "shall", "will",
 ];
 
+/// Issue #52: the device domains whose everyday trigger words ("light", "dim", "scene",
+/// "brightness", "volume", "song", "pause the music") are polysemous. Layer A reports them only
+/// when this hub can actually serve them ([`ActiveCapabilities`]).
+pub const CAPABILITY_GATED_DOMAINS: [DomainTag; 2] = [DomainTag::SmartHome, DomainTag::Media];
+
+/// Issue #52: which [`CAPABILITY_GATED_DOMAINS`] this hub can serve: a paired bridge, a running
+/// connector, a registered MCP server of the domain, or stored records of it. Decided by the
+/// caller (`core-api`) from live state, never from the typed text.
+///
+/// A gated domain the hub cannot serve is simply not a Layer A result: "what is the speed of
+/// light", "turn down the brightness" or "the light in this painting" from a user without any
+/// smart home device are not about their home. Nothing else is gated: hard PII, the monosemous
+/// sensitive lexicons, attachments and retrieved records (Layer B) always apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveCapabilities {
+    /// Lights, plugs, thermostats: a Hue bridge, a smart home connector or MCP server, or records.
+    pub smart_home: bool,
+    /// Music and podcasts: Spotify, a media connector or MCP server, or stored plays.
+    pub media: bool,
+}
+
+impl ActiveCapabilities {
+    /// Every gated domain is served: the classification is the ungated one.
+    pub const ALL: Self = Self {
+        smart_home: true,
+        media: true,
+    };
+
+    /// Whether Layer A may report `domain`. Always `true` outside [`CAPABILITY_GATED_DOMAINS`].
+    #[must_use]
+    pub const fn allows(self, domain: DomainTag) -> bool {
+        match domain {
+            DomainTag::SmartHome => self.smart_home,
+            DomainTag::Media => self.media,
+            _ => true,
+        }
+    }
+}
+
 /// Classifies typed text by data domain. See the module docs for what it can and cannot see.
+///
+/// Ungated: every domain counts as served ([`ActiveCapabilities::ALL`]).
 #[must_use]
 pub fn classify_prompt(text: &str) -> ClassificationResult {
+    classify_prompt_with_capabilities(text, ActiveCapabilities::ALL)
+}
+
+/// [`classify_prompt`] on a hub that serves only the gated domains in `capabilities` (Issue #52).
+/// A gated domain the hub cannot serve is dropped before the `Notes`/`Public` fallback, so "turn
+/// off my bedroom lights" without a smart home device is still `Notes` ("my"), never `Public`.
+#[must_use]
+pub fn classify_prompt_with_capabilities(
+    text: &str,
+    capabilities: ActiveCapabilities,
+) -> ClassificationResult {
     let mut found = [false; DomainTag::ALL.len()];
     let mut mark = |domain: DomainTag| {
         if let Some(i) = DomainTag::ALL.iter().position(|d| *d == domain) {
@@ -650,7 +628,6 @@ pub fn classify_prompt(text: &str) -> ClassificationResult {
     }
 
     // 4. Domain lexicons.
-    let photo_cue = has_photo_personal_cue(text, &tokens, &excluded);
     for (i, tok) in tokens.iter().enumerate() {
         let next = tokens.get(i + 1).copied().filter(|_| !excluded[i + 1]);
         if excluded[i] {
@@ -684,11 +661,7 @@ pub fn classify_prompt(text: &str) -> ClassificationResult {
         if ACTIVITY_WORDS.contains(tok) || bigram(ACTIVITY_BIGRAMS) {
             mark(DomainTag::Activity);
         }
-        if VISION_WORDS.contains(tok)
-            || bigram(VISION_BIGRAMS)
-            || (PHOTO_NOUNS.contains(tok)
-                && (!is_world_photo_shape(&tokens, i) || photo_cue))
-        {
+        if VISION_WORDS.contains(tok) || bigram(VISION_BIGRAMS) {
             mark(DomainTag::Vision);
         }
     }
@@ -696,7 +669,7 @@ pub fn classify_prompt(text: &str) -> ClassificationResult {
     let mut domains: Vec<DomainTag> = DomainTag::ALL
         .iter()
         .zip(found)
-        .filter_map(|(domain, hit)| hit.then_some(*domain))
+        .filter_map(|(domain, hit)| (hit && capabilities.allows(*domain)).then_some(*domain))
         .collect();
     domains.sort_unstable();
     if !domains.is_empty() {
@@ -795,12 +768,24 @@ pub fn follow_up_domains<'a>(
     text: &str,
     earlier_user_messages: impl IntoIterator<Item = &'a str>,
 ) -> Option<Vec<DomainTag>> {
-    if !is_short_follow_up(text) || classify_prompt(text).domains.into_iter().any(is_topical) {
+    follow_up_domains_with_capabilities(text, earlier_user_messages, ActiveCapabilities::ALL)
+}
+
+/// [`follow_up_domains`] on a hub that serves only the gated domains in `capabilities` (Issue
+/// #52): both the new message and the earlier ones are classified with
+/// [`classify_prompt_with_capabilities`], so a domain the hub cannot serve is never carried.
+#[must_use]
+pub fn follow_up_domains_with_capabilities<'a>(
+    text: &str,
+    earlier_user_messages: impl IntoIterator<Item = &'a str>,
+    capabilities: ActiveCapabilities,
+) -> Option<Vec<DomainTag>> {
+    let classify = |text: &str| classify_prompt_with_capabilities(text, capabilities).domains;
+    if !is_short_follow_up(text) || classify(text).into_iter().any(is_topical) {
         return None;
     }
     for earlier in earlier_user_messages {
-        let topical: Vec<DomainTag> = classify_prompt(earlier)
-            .domains
+        let topical: Vec<DomainTag> = classify(earlier)
             .into_iter()
             .filter(|d| is_topical(*d))
             .collect();
@@ -1132,59 +1117,127 @@ mod tests {
         }
         assert!(domains("summarize yesterday's voice memo").contains(&Audio));
         assert!(domains("how was my screen time this week").contains(&Activity));
-        assert!(domains("find the photos from the beach").contains(&Vision));
+        assert!(domains("what's in my camera roll").contains(&Vision));
     }
 
-    /// Issue #39a: images of the world are `Public` (a web image search may answer them); the
-    /// user's own photos, screenshots and photo library stay `Vision` (`LocalOnly` by default).
+    /// Issue #52: images of the world are `Public` (a web image search may answer them). No rule
+    /// about prepositions, events or capital letters keeps them local any more. Fails with the
+    /// deleted Issue #39a `PHOTO_NOUNS` rules: every one of these was `Vision` (`LocalOnly`).
     #[test]
-    fn world_images_are_public_and_personal_photos_are_vision() {
+    fn world_images_are_public_without_grammar_rules() {
         for text in [
-            "show me photos of nudibranchs",
-            "show me pictures of red pandas",
-            "pictures of japanese joinery",
-            "what does a pangolin look like? show me pics",
-            "Show me pics",
+            "Find your fav pic on the internet",
+            "show me a picture of the Eiffel Tower",
+            "photos of red pandas in the snow",
+            "pictures of Japanese joinery",
+            "show me pics of nudibranchs",
+            "show me the photos of the aurora at night",
             "can I see some photos of the aurora borealis",
             "Photos of tardigrades, please",
+            "what does a pangolin look like? show me pics",
         ] {
-            assert_eq!(domains(text), vec![Public], "{text}");
+            let result = classify_prompt(text);
+            assert_eq!(result.domains, vec![Public], "{text}");
+            assert!(!result.matched_personal_anchor, "{text}");
         }
-        // Issue #39a review B1: photo nouns default to `Vision`; a time, place, event or name cue
-        // anywhere keeps them local.
+    }
+
+    /// Issue #52: the user's own photos are never `Public`, without any photo grammar. The
+    /// monosemous image words and photo-collection phrases are `Vision` (`LocalOnly` under every
+    /// preset), and a first-person or family anchor is `Notes`, which is never `CloudAllowed`
+    /// under `balanced_ask` or `strict_local`, so it never goes to a cloud model (or a silent web
+    /// image search, which needs a turn that is `public` alone) without the user's consent.
+    #[test]
+    fn personal_photos_are_never_public() {
+        use crate::privacy::{DomainPolicy, PrivacyPreset};
         for text in [
-            "show me photos from last weekend",
-            "show me pics from the wedding",
-            "show me photos from the beach",
-            "pictures from Sarah's birthday party",
-            "show me pictures of Sarah at the party",
-            "photos from yesterday",
-            "show me the photos of the party last night",
-            "any pictures from Christmas?",
-            "show me the photos",
-            "send those pics to the group chat",
-            "show me pictures of",
-            // Conservative by design: a proper name may be a person, so these stay local too.
-            "show me a picture of the Eiffel Tower",
-            "pictures of Japanese joinery",
-        ] {
-            assert!(domains(text).contains(&Vision), "{text}");
-        }
-        for text in [
-            "show me my photos from Hawaii",
-            "find my vacation pictures",
-            "photos I took last weekend",
-            "pictures of mom at the party",
-            "find the photos from the beach",
             "what's in my camera roll",
+            "describe this screenshot",
             "search my photo library for receipts",
             "open google photos",
-            "describe this screenshot",
-            "pictures of our dog",
             "take a selfie",
         ] {
-            assert!(domains(text).contains(&Vision), "{text}");
+            let found = domains(text);
+            assert!(found.contains(&Vision), "{text}: {found:?}");
+            for preset in PrivacyPreset::ALL {
+                assert_eq!(preset.policy_for(Vision), DomainPolicy::LocalOnly, "{text}");
+            }
         }
+        for text in [
+            "my vacation pics",
+            "pictures of mom at the party",
+            "find my vacation pictures",
+            "my photos from Hawaii",
+            "show me my photos from Hawaii",
+            "photos I took last weekend",
+            "our dog pictures",
+            "pictures of our dog",
+        ] {
+            let result = classify_prompt(text);
+            assert_eq!(result.domains, vec![Notes], "{text}");
+            assert!(result.matched_personal_anchor, "{text}");
+            for preset in [PrivacyPreset::BalancedAsk, PrivacyPreset::StrictLocal] {
+                assert_ne!(preset.policy_for(Notes), DomainPolicy::CloudAllowed, "{text}");
+            }
+        }
+    }
+
+    /// Issue #52: on a hub with no smart home or media capability, the polysemous device words
+    /// are not a domain; personal anchors still apply, and every other lexicon is untouched.
+    /// Fails without the capability gate (the first group was `SmartHome` or `Media`).
+    #[test]
+    fn device_domains_count_only_on_a_hub_that_serves_them() {
+        let none = ActiveCapabilities {
+            smart_home: false,
+            media: false,
+        };
+        let gated = |text: &str| classify_prompt_with_capabilities(text, none).domains;
+        for text in [
+            "the light in this painting",
+            "turn down the brightness",
+            "pause for a second",
+            "dim the office lights to 30%",
+            "activate relax scene",
+            "set the volume to 30",
+            "skip this song",
+        ] {
+            assert_eq!(gated(text), vec![Public], "{text}");
+        }
+        // Ungated (a Hue bridge or Spotify is there): identical to before.
+        assert_eq!(domains("the light in this painting"), vec![SmartHome]);
+        assert_eq!(domains("set the volume to 30"), vec![Media]);
+        assert_eq!(
+            classify_prompt_with_capabilities("dim the office lights", ActiveCapabilities::ALL),
+            classify_prompt("dim the office lights")
+        );
+        // Only the domain the hub lacks is dropped.
+        let lights_only = ActiveCapabilities {
+            smart_home: true,
+            media: false,
+        };
+        assert_eq!(
+            classify_prompt_with_capabilities("dim the lights and pause the music", lights_only)
+                .domains,
+            vec![SmartHome]
+        );
+        // A personal anchor still makes it `Notes`; the deterministic floor is never gated.
+        assert_eq!(gated("turn off my bedroom lights"), vec![Notes]);
+        assert_eq!(gated("dim the lights, my A1C is 6.4"), vec![Health]);
+        assert_eq!(gated("play a song, SSN 123-45-6789"), vec![Finance]);
+        assert_eq!(gated("describe this screenshot of my lights"), vec![Vision]);
+        // A gated domain is never carried into a follow-up either.
+        assert_eq!(
+            follow_up_domains_with_capabilities("turn them off", ["dim the living room lights"], none),
+            None
+        );
+        assert_eq!(
+            follow_up_domains_with_capabilities(
+                "turn them off",
+                ["dim the living room lights"],
+                ActiveCapabilities::ALL
+            ),
+            Some(vec![SmartHome])
+        );
     }
 
     /// Issue #26b: playback requests are `Media`; coding talk with the same words is not.

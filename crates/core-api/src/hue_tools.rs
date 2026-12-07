@@ -81,7 +81,12 @@ pub async fn register_hue_tools(mcp: &McpHost, hue: Arc<HueManager>) -> McpResul
         tracing::warn!("an MCP server named hue is configured; the built-in Hue tools are not added");
         return Ok(());
     }
-    mcp.register_local(hue_server_config(), Arc::new(HueLocalTools { hue }))?;
+    let tools = Arc::new(HueLocalTools {
+        hue: Arc::clone(&hue),
+    });
+    mcp.register_local(hue_server_config(), tools)?;
+    hue.builtin_tools
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     mcp.refresh_tools(HUE_SERVER_ID).await?;
     Ok(())
 }

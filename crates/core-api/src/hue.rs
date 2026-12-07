@@ -135,6 +135,9 @@ pub struct HueManager {
     running: StdMutex<BTreeMap<String, RunningBridge>>,
     /// Orders pairing, deleting and starting.
     write: tokio::sync::Mutex<()>,
+    /// The built-in `hue` tools are on the MCP host (Issue #52: they are registered whether or not
+    /// a bridge is paired, so their server alone says nothing about a smart home).
+    pub(crate) builtin_tools: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for HueManager {
@@ -152,6 +155,7 @@ impl HueManager {
             net,
             running: StdMutex::default(),
             write: tokio::sync::Mutex::default(),
+            builtin_tools: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -185,6 +189,12 @@ impl HueManager {
     #[must_use]
     pub fn slugs(&self) -> Vec<String> {
         self.running().keys().cloned().collect()
+    }
+
+    /// Whether any paired bridge runs (Issue #52: the hub can serve `smart_home`).
+    #[must_use]
+    pub fn has_bridges(&self) -> bool {
+        !self.running().is_empty()
     }
 
     async fn stop(&self, slug: &str) -> bool {

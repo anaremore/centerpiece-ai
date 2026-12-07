@@ -398,7 +398,7 @@ impl JobRunner {
         );
         request.retrieved_memories = context;
         // Hydrate cards before creating the thread so a hydration error leaves no empty thread.
-        request.verified_cards = self.briefing_cards(prompt, domains, &request).await?;
+        request.verified_cards = self.briefing_cards(prompt, domains).await?;
         self.store.create_thread(&thread).await?;
         request.priority = LocalPriority::Background;
         request.surface = core_types::TurnSurface::ScheduledBriefing;
@@ -418,12 +418,12 @@ impl JobRunner {
     /// built from a broad query (only "today" or "tomorrow" for the calendar window): the words of
     /// a briefing prompt ("concise", "covering", ...) would otherwise be taken for a filter and
     /// leave the cards empty. Their domains and trust are merged by the router before it decides
-    /// where the turn may go.
+    /// where the turn may go. Issue #52: only the job's own domains get cards; its retrieved
+    /// context taints the turn but never adds one.
     async fn briefing_cards(
         &self,
         prompt: &str,
         domains: &[DomainTag],
-        request: &RouteRequest,
     ) -> StoreResult<Vec<core_types::HydratedCard>> {
         let public_only = !domains.is_empty() && domains.iter().all(|d| *d == DomainTag::Public);
         if public_only {
@@ -437,18 +437,13 @@ impl JobRunner {
             spotify: Some(&self.spotify),
         };
         let domains: BTreeSet<DomainTag> = domains.iter().copied().collect();
-        hydrate_cards(
-            sources,
-            briefing_card_query(prompt),
-            &domains,
-            &request.retrieved_memories,
-        )
-        .await
-        // `ApiError::internal` has logged what went wrong. The briefing fails rather than run
-        // without the cards it was set up for.
-        .map_err(|_| {
-            core_store::StoreError::InvalidData("briefing cards could not be built".into())
-        })
+        hydrate_cards(sources, briefing_card_query(prompt), &domains)
+            .await
+            // `ApiError::internal` has logged what went wrong. The briefing fails rather than run
+            // without the cards it was set up for.
+            .map_err(|_| {
+                core_store::StoreError::InvalidData("briefing cards could not be built".into())
+            })
     }
 
     /// Whether this month's cloud turns, by the router's estimates, left some of the budget.

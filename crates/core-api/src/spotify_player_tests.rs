@@ -239,7 +239,7 @@ async fn media_card_is_live_and_falls_back_to_recent_plays() {
 
     let (state, web) = setup().await;
     // Not connected: a `not_connected` card with nothing in it.
-    let none = crate::cards::hydrate_turn_cards(&state, "what's playing?", &[DomainTag::Media].into(), &[])
+    let none = crate::cards::hydrate_turn_cards(&state, "what's playing?", &[DomainTag::Media].into())
         .await
         .expect("cards");
     assert_eq!(none.len(), 1);
@@ -247,7 +247,7 @@ async fn media_card_is_live_and_falls_back_to_recent_plays() {
     assert!(none[0].card.is_empty());
 
     connect_account(state.spotify().provider(), "spotify").await;
-    let cards = crate::cards::hydrate_turn_cards(&state, "what's playing?", &[DomainTag::Media].into(), &[])
+    let cards = crate::cards::hydrate_turn_cards(&state, "what's playing?", &[DomainTag::Media].into())
         .await
         .expect("cards");
     let card = &cards[0];
@@ -275,7 +275,7 @@ async fn media_card_is_live_and_falls_back_to_recent_plays() {
         .poll()
         .await
         .expect("poll");
-    let cards = crate::cards::hydrate_turn_cards(&state, "what did I listen to", &[DomainTag::Media].into(), &[])
+    let cards = crate::cards::hydrate_turn_cards(&state, "what did I listen to", &[DomainTag::Media].into())
         .await
         .expect("cards");
     let ResponseCard::Media { now_playing, recent, .. } = &cards[0].card else {
@@ -289,13 +289,15 @@ async fn media_card_is_live_and_falls_back_to_recent_plays() {
 /// Issue #37: "play it" after a `media` turn stays `media`. The generic verb "play" matches no
 /// stored record, so a "Google Play" email is neither retrieved nor shown as an `email` card.
 /// Fails without the fix: "play it" alone classifies as `public`, Layer B matches "play" in the
-/// email, and the email card is promoted into the turn.
+/// email, and the email card is promoted into the turn. (Issue #52: on a hub with Spotify; `media`
+/// is a capability-gated domain.)
 #[tokio::test]
 async fn play_it_after_a_media_turn_stays_media_and_never_pulls_google_play_mail() {
     use core_store::{RawCaptureStore, ThreadStore};
     use core_types::{ChatMessage, ChatRole, ChatThread, RawCapture, TrustTaint};
 
     let (state, _web) = setup().await;
+    connect_account(state.spotify().provider(), "spotify").await;
     let now = chrono::Utc::now();
     let thread_id = uuid::Uuid::new_v4();
     state
@@ -364,15 +366,51 @@ async fn play_it_after_a_media_turn_stays_media_and_never_pulls_google_play_mail
     assert!(!request.input_domains.contains(&DomainTag::Media), "{:?}", request.input_domains);
 }
 
+/// A smart home MCP server (as a `config.toml` Home Assistant server would be) with one tool.
+struct SmartHomeServer;
+
+#[async_trait::async_trait]
+impl core_mcp::LocalMcpTransport for SmartHomeServer {
+    fn fingerprint(&self) -> String {
+        "smart-home".to_owned()
+    }
+    async fn list_tools(&self) -> core_mcp::McpResult<Vec<core_mcp::ToolDescriptor>> {
+        Ok(vec![core_mcp::ToolDescriptor {
+            name: "set_light".to_owned(),
+            description: "Sets a light".to_owned(),
+            input_schema: json!({ "type": "object" }),
+        }])
+    }
+    async fn call_tool(
+        &self,
+        _call: &core_mcp::McpToolCall,
+    ) -> core_mcp::McpResult<core_mcp::McpToolOutput> {
+        Ok(core_mcp::McpToolOutput {
+            content: Vec::new(),
+            structured_content: None,
+            is_error: false,
+        })
+    }
+}
+
 /// Issue #49: a natural 6-word correction ("actually make them warm white instead") after a Hue
 /// turn keeps the `smart_home` topic, end to end through `build_request`. Fails with the old
 /// 5-word limit (the turn was `public`, so it could go to the cloud and was offered no Hue tool).
+/// (Issue #52: on a hub with a smart home server; `smart_home` is a capability-gated domain.)
 #[tokio::test]
 async fn a_six_word_correction_after_a_hue_turn_stays_smart_home() {
     use core_store::ThreadStore;
     use core_types::{ChatMessage, ChatRole, ChatThread, TrustTaint};
 
     let (state, _web) = setup().await;
+    state
+        .mcp()
+        .register_local(
+            core_mcp::McpServerConfig::new("home", DomainTag::SmartHome),
+            Arc::new(SmartHomeServer),
+        )
+        .expect("home");
+    state.mcp().refresh_tools("home").await.expect("home tools");
     let now = chrono::Utc::now();
     let thread_id = uuid::Uuid::new_v4();
     state

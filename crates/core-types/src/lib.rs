@@ -34,8 +34,9 @@ pub use cards::{
     MAX_WEB_IMAGE_ID_CHARS, MAX_WEB_IMAGE_ITEMS, MAX_WEB_IMAGE_LINKS, MAX_WEB_URL_CHARS,
 };
 pub use classify::{
-    back_reference, classify_prompt, follow_up_domains, is_short_follow_up, BackReference,
-    ClassificationResult, MAX_BARE_FOLLOW_UP_WORDS, MAX_FOLLOW_UP_WORDS,
+    back_reference, classify_prompt, classify_prompt_with_capabilities, follow_up_domains,
+    follow_up_domains_with_capabilities, is_short_follow_up, ActiveCapabilities, BackReference,
+    ClassificationResult, CAPABILITY_GATED_DOMAINS, MAX_BARE_FOLLOW_UP_WORDS, MAX_FOLLOW_UP_WORDS,
 };
 pub use config::AppConfig;
 pub use logfile::{create_log_dir, log_dir, RotatingLogFile, MAX_LOG_BYTES};
