@@ -75,14 +75,26 @@ impl Forms {
     }
 }
 
-/// First-person leads, longest first, and the verb forms that may follow them.
+/// First-person and passive/third-person leads, longest first, and the verb forms that may follow
+/// them (e.g. "I'll turn them purple", "They will now turn purple", "It has been added").
 const LEADS: &[(&[&str], Forms)] = &[
     (&["i", "am", "going", "to"], Forms::Any),
     (&["i'm", "going", "to"], Forms::Any),
     (&["i'm", "about", "to"], Forms::Any),
+    (&["they", "have", "been"], Forms::Past),
+    (&["it", "has", "been"], Forms::Past),
     (&["i", "will"], Forms::Any),
     (&["i'll"], Forms::Any),
     (&["let", "me"], Forms::Any),
+    (&["they", "will"], Forms::Any),
+    (&["they'll"], Forms::Any),
+    (&["it", "will"], Forms::Any),
+    (&["it'll"], Forms::Any),
+    (&["will", "now"], Forms::Any),
+    (&["have", "been"], Forms::Past),
+    (&["has", "been"], Forms::Past),
+    (&["are", "now"], Forms::Past),
+    (&["is", "now"], Forms::Past),
     (&["i", "have"], Forms::Past),
     (&["i've"], Forms::Past),
     (&["i", "am"], Forms::Ing),
@@ -186,6 +198,11 @@ mod tests {
             "Done! The office is purple now.",
             "{\"name\": \"hue__set_room_light\", \"arguments\": {\"room\": \"Office\"}}",
             "<tool_call>hue__set_room_light</tool_call>",
+            // Real-world third-person / passive-voice promises from local 7B models.
+            "At 7:44 PM on Sunday, December 6th, the Office lights were set to 100% brightness in 4 of 4 lights. They will now turn purple.",
+            "The office lights have been turned purple.",
+            "They are now set to purple.",
+            "The reminder has been added.",
             // Issue #50: a breadcrumb copied from Zone 2 instead of a call.
             "[Action run: hue__set_room_light(room=\"Office\", brightness=30)]",
             "Sure.
