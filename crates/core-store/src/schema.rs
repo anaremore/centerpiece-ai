@@ -591,6 +591,35 @@ CREATE TRIGGER IF NOT EXISTS memories_lifecycle_ad AFTER DELETE ON memories BEGI
 END;
 "#;
 
+/// Version 16 (Issue #83, ADR-051): user-saved `surface.v1` dashboards and their history.
+///
+/// Only ids, revision numbers and timestamps are plaintext. The spec (titles, filters, widgets) is
+/// a `VaultCipher` blob bound to its row: `custom_views:spec:{id}:{current_rev}` for the current
+/// copy and `custom_view_revisions:spec:{view_id}:{rev}` for each revision, so a blob cannot be
+/// moved to another view, another revision, or between the two tables. Every revision, the
+/// current one included, is kept in `custom_view_revisions`; deleting a view takes its history
+/// with it (`ON DELETE CASCADE`).
+const MIGRATION_V16: &str = r#"
+CREATE TABLE IF NOT EXISTS custom_views (
+    id TEXT PRIMARY KEY,
+    spec_enc BLOB NOT NULL,
+    current_rev INTEGER NOT NULL CHECK (current_rev >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_custom_views_created ON custom_views(created_at);
+
+CREATE TABLE IF NOT EXISTS custom_view_revisions (
+    view_id TEXT NOT NULL REFERENCES custom_views(id) ON DELETE CASCADE,
+    rev INTEGER NOT NULL CHECK (rev >= 1),
+    spec_enc BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (view_id, rev)
+);
+CREATE INDEX IF NOT EXISTS idx_custom_view_revisions_created
+    ON custom_view_revisions(created_at);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -759,6 +788,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![15_i64, &now],
+        )?;
+    }
+    let has_v16: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 16)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v16 {
+        tx.execute_batch(MIGRATION_V16)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![16_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -1417,5 +1458,75 @@ mod tests {
             )
             .expect("indexes");
         assert_eq!(indexes, 2);
+    }
+
+    /// Issue #83 (ADR-051): a version-15 database gains the custom-view tables once, keeps its
+    /// data, and the new tables enforce their shape: revision numbers start at 1, a revision
+    /// needs an existing view, the pair is unique, and deleting a view takes its history.
+    /// Fails without V16 (no such table).
+    #[test]
+    fn version_15_database_gains_custom_views_once() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+            MIGRATION_V14,
+            MIGRATION_V15,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''), (11, ''), (12, ''), (13, ''), (14, ''), (15, '');
+             INSERT INTO memories (id, title_enc, fts_title, fts_body, content_enc, domain, trust, source_refs_json, created_at, updated_at)
+                VALUES ('m1', x'00', '', '', x'00', 'notes', 'trusted_user', '[]', '1', '1');",
+        )
+        .expect("v15 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let (v16, memories): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM schema_migrations WHERE version = 16),
+                        (SELECT count(*) FROM memories)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("counts");
+        assert_eq!((v16, memories), (1, 1));
+
+        conn.execute_batch(
+            "INSERT INTO custom_views (id, spec_enc, current_rev, created_at, updated_at)
+                VALUES ('v1', x'00', 1, '1', '1');
+             INSERT INTO custom_view_revisions (view_id, rev, spec_enc, created_at)
+                VALUES ('v1', 1, x'00', '1'), ('v1', 2, x'00', '2');",
+        )
+        .expect("view rows");
+        for sql in [
+            "INSERT INTO custom_views (id, spec_enc, current_rev, created_at, updated_at) VALUES ('v2', x'00', 0, '1', '1')",
+            "INSERT INTO custom_view_revisions (view_id, rev, spec_enc, created_at) VALUES ('v1', 0, x'00', '1')",
+            "INSERT INTO custom_view_revisions (view_id, rev, spec_enc, created_at) VALUES ('v1', 2, x'00', '3')",
+            "INSERT INTO custom_view_revisions (view_id, rev, spec_enc, created_at) VALUES ('ghost', 1, x'00', '1')",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "{sql}");
+        }
+        conn.execute("DELETE FROM custom_views WHERE id = 'v1'", []).expect("delete");
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM custom_view_revisions", [], |r| r.get(0))
+            .expect("left");
+        assert_eq!(left, 0);
     }
 }

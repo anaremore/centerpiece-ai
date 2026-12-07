@@ -12,6 +12,7 @@ pub mod models;
 pub mod privacy;
 pub mod profile;
 pub mod scrub;
+pub mod surface;
 
 pub use attachments::{
     base64_len, format_attachment_size, is_invisible_format, is_pdf, sanitize_attachment_name,
@@ -70,3 +71,12 @@ pub use profile::{
     ZONE3_GOALS_MAX_CHARS,
 };
 pub use scrub::{scrub_hard_pii, HardPiiScrub, RedactionKind, ScrubResult};
+pub use surface::{
+    AggregateOp, DateRange, EvaluatedStat, EvaluatedSurface, EvaluatedWidget, GroupBy, ParamKind,
+    ParamSpec, ParamValues, QueryFilter, QueryResult, QuerySource, QuerySpec, QueryVersion,
+    RangeSpec, ResolvedRange, ResultRow, ScatterPoint, StatItem, SurfaceError, SurfaceSpec,
+    SurfaceVersion, Widget, WidgetData, WidgetType, DEFAULT_QUERY_ROWS, MAX_DONUT_SLICES,
+    MAX_FILTER_VALUE_CHARS, MAX_QUERY_ROWS, MAX_RANGE_DAYS, MAX_STATS_PER_GRID,
+    MAX_SURFACE_ID_CHARS, MAX_SURFACE_JSON_BYTES, MAX_SURFACE_PARAMS, MAX_SURFACE_QUERIES,
+    MAX_SURFACE_TITLE_CHARS, MAX_SURFACE_WIDGETS, QUERY_SCHEMA, SURFACE_SCHEMA, UNCATEGORIZED_KEY,
+};

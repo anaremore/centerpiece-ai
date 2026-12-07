@@ -84,6 +84,10 @@ pub struct TaskFilter {
     pub domain: Option<DomainTag>,
     pub trust: Option<TrustTaint>,
     pub due_before: Option<DateTime<Utc>>,
+    /// Issue #83: only tasks created at or after this time.
+    pub created_since: Option<DateTime<Utc>>,
+    /// Issue #83: only tasks created at or before this time.
+    pub created_until: Option<DateTime<Utc>>,
     pub limit: Option<usize>,
 }
 

@@ -3,9 +3,11 @@
 //! from its imports. Tests that change the process environment keep their own binaries.
 
 mod chat_cards;
+mod custom_views;
 mod hardening;
 mod pinned_messages;
 mod profile_store;
 mod sqlite_store_integration;
+mod surface_eval;
 mod thread_lifecycle;
 mod usage_ledger;
