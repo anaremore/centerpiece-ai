@@ -618,6 +618,31 @@ export interface Memory {
   /** Where the memory came from (Issue #65 provenance), e.g. `thread_distill:<thread id>`. */
   source_refs?: string[];
   created_at: string;
+  /**
+   * Issue #78/#79 lifecycle, present only in lists that ask for it: the memory that replaced this
+   * one ("Outdated") and when, and when it was archived. Absent while active.
+   */
+  superseded_by?: string;
+  superseded_at?: string;
+  archived_at?: string;
+}
+
+/** Issue #79: how a conflict between an older and a newer memory is settled. */
+export type ConflictKeep = "old" | "new" | "both";
+export type ConflictStatus = "open" | "resolved" | "dismissed";
+
+/** Issue #78/#79: a possible conflict (same subject, other content) with both memories. */
+export interface MemoryConflict {
+  id: string;
+  old_memory_id: string;
+  new_memory_id: string;
+  kind: "same_subject";
+  status: ConflictStatus;
+  resolution: "keep_old" | "keep_new" | "keep_both" | null;
+  created_at: string;
+  resolved_at: string | null;
+  old: Memory;
+  new: Memory;
 }
 
 export interface PrivacyPolicy {
@@ -1744,11 +1769,24 @@ export const api = {
     await send("DELETE", `/tasks/${encodeURIComponent(id)}`);
   },
   /** Chat digests (`thread_distill:`) only with `include_digests: true` (Issue #65). */
+  /** Issue #79: outdated (superseded) and archived memories only with their flags set. */
   memories: async (
-    filter: { q?: string; domain?: Domain; limit?: number; include_digests?: boolean } = {},
+    filter: {
+      q?: string;
+      domain?: Domain;
+      limit?: number;
+      include_digests?: boolean;
+      include_superseded?: boolean;
+      include_archived?: boolean;
+    } = {},
   ) => {
-    const { include_digests, ...rest } = filter;
-    const params = { ...rest, include_digests: include_digests ? "true" : undefined };
+    const { include_digests, include_superseded, include_archived, ...rest } = filter;
+    const params = {
+      ...rest,
+      include_digests: include_digests ? "true" : undefined,
+      include_superseded: include_superseded ? "true" : undefined,
+      include_archived: include_archived ? "true" : undefined,
+    };
     return (await json<{ memories: Memory[] }>("GET", `/memory${query(params)}`)).memories;
   },
   createMemory: (memory: { title: string; content: string; domain: Domain }) =>
@@ -1760,6 +1798,24 @@ export const api = {
   deleteMemory: async (id: string) => {
     await send("DELETE", `/memory/${encodeURIComponent(id)}`);
   },
+  /** Issue #79: hides a memory from recall and the default list; restorable. */
+  archiveMemory: (id: string) => json<Memory>("POST", `/memory/${encodeURIComponent(id)}/archive`),
+  /** Issue #79: makes an archived or outdated memory active again. */
+  restoreMemory: (id: string) => json<Memory>("POST", `/memory/${encodeURIComponent(id)}/restore`),
+  /** Issue #79: open possible conflicts, newest first. */
+  memoryConflicts: async (status?: ConflictStatus) =>
+    (await json<{ conflicts: MemoryConflict[] }>("GET", `/memory/conflicts${query({ status })}`))
+      .conflicts,
+  /**
+   * Issue #79: settles a conflict. `409` with `untrusted_cannot_supersede`, `memory_inactive` or
+   * `conflict_settled` when the daemon refuses.
+   */
+  resolveMemoryConflict: (id: string, keep: ConflictKeep) =>
+    json<Omit<MemoryConflict, "old" | "new">>(
+      "POST",
+      `/memory/conflicts/${encodeURIComponent(id)}/resolve`,
+      { keep },
+    ),
   policy: () => json<PrivacyPolicy>("GET", "/privacy/policy"),
   savePolicy: (policy: PrivacyPolicy) => json<PrivacyPolicy>("PUT", "/privacy/policy", policy),
   tightenStrictLocal: () => json<PrivacyPolicy>("POST", "/privacy/strict-local"),

@@ -1,5 +1,15 @@
 import { type FormEvent, useState } from "react";
-import { api, type Domain, DOMAINS, type Memory, type Task, type TaskStatus } from "../api";
+import {
+  api,
+  ApiError,
+  type ConflictKeep,
+  type Domain,
+  DOMAINS,
+  type Memory,
+  type MemoryConflict,
+  type Task,
+  type TaskStatus,
+} from "../api";
 import { type Column, DataTable, FilterBar, Section, Timeline } from "../components";
 import { dueAtFromInput, dueDateInput } from "../components/cardModel";
 import {
@@ -12,8 +22,19 @@ import {
   TrustBadge,
 } from "../components/ui";
 import { message, optimistic, useAction, useDebounced, useResource } from "../hooks";
-import { domainLabel, statusLabel } from "../labels";
-import { memoryPatch, memoryProvenance, taskPatch } from "./memoryModel";
+import { domainLabel, formatDate, statusLabel } from "../labels";
+import {
+  conflictRefusal,
+  keepRefusal,
+  lifecycleNote,
+  lifecycleQuery,
+  MEMORY_STATES,
+  memoriesIn,
+  memoryPatch,
+  memoryProvenance,
+  type MemoryState,
+  taskPatch,
+} from "./memoryModel";
 
 const domainOptions = DOMAINS.map((domain) => ({ value: domain, label: domainLabel[domain] }));
 const statusOptions = Object.entries(statusLabel).map(([value, label]) => ({ value, label }));
@@ -369,12 +390,23 @@ function Memories() {
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
   const [domain, setDomain] = useState<Domain>("notes");
+  // Issue #79: Active | Outdated | Archived.
+  const [lifecycle, setLifecycle] = useState<MemoryState>("active");
   const q = useDebounced(search.trim());
   const memories = useResource(
-    () => api.memories({ q, domain: filter || undefined, include_digests: !hideDigests }),
-    `${filter} ${q} ${hideDigests}`,
+    () =>
+      api.memories({
+        q,
+        domain: filter || undefined,
+        include_digests: !hideDigests,
+        ...lifecycleQuery(lifecycle),
+      }),
+    `${filter} ${q} ${hideDigests} ${lifecycle}`,
     "memories",
   );
+  const shown = memoriesIn(memories.data, lifecycle);
+  // Issue #79: open possible conflicts; a quiet card only, never a notification.
+  const conflicts = useResource(() => api.memoryConflicts(), "", "memory-conflicts");
   const action = useAction();
   const [editing, setEditing] = useState<{
     id: string;
@@ -428,6 +460,17 @@ function Memories() {
       await api.deleteMemory(memory.id);
       if (editing?.id === memory.id) setEditing(undefined);
       memories.mutate((rows) => rows?.filter((row) => row.id !== memory.id));
+    });
+  }
+
+  /** Issue #79: archives (active) or restores (outdated or archived) in one click. */
+  function moveOut(memory: Memory, change: (id: string) => Promise<Memory>) {
+    void action.run(async () => {
+      await change(memory.id);
+      if (editing?.id === memory.id) setEditing(undefined);
+      memories.mutate((rows) => rows?.filter((row) => row.id !== memory.id));
+      // A conflict card shows whether each side is still active.
+      await Promise.all([memories.reload(), conflicts.reload()]);
     });
   }
 
@@ -526,10 +569,36 @@ function Memories() {
         />
         Hide chat digests
       </label>
+      <PossibleConflicts
+        conflicts={conflicts.data}
+        error={conflicts.error}
+        onSettled={(id) => conflicts.mutate((rows) => rows?.filter((row) => row.id !== id))}
+        reload={() => Promise.all([conflicts.reload(), memories.reload()]).then(() => undefined)}
+      />
+      <div role="group" aria-label="Memory state" className="flex flex-wrap gap-1.5">
+        {MEMORY_STATES.map((state) => (
+          <button
+            key={state.value}
+            type="button"
+            aria-pressed={lifecycle === state.value}
+            onClick={() => {
+              setLifecycle(state.value);
+              setEditing(undefined);
+            }}
+            className={`min-h-9 rounded-full border px-3 text-sm ${
+              lifecycle === state.value
+                ? "border-text bg-text text-bg"
+                : "border-line text-muted hover:bg-raised hover:text-text"
+            }`}
+          >
+            {state.label}
+          </button>
+        ))}
+      </div>
       <ErrorNote>{action.error ?? memories.error}</ErrorNote>
       <Timeline
         label="Memories"
-        items={memories.data?.map((memory) => ({
+        items={shown?.map((memory) => ({
           id: memory.id,
           title: memory.title,
           body: editing?.id === memory.id ? editor(memory) : memory.content,
@@ -539,28 +608,54 @@ function Memories() {
               <DomainBadge domain={memory.domain} />
               <Badge>{memoryProvenance(memory.source_refs)}</Badge>
               <TrustBadge trust={memory.trust} />
+              <LifecycleBadge memory={memory} />
             </>
           ),
           actions:
             editing?.id === memory.id ? undefined : (
               <>
-                <button
-                  type="button"
-                  aria-label={`Edit the memory ${memory.title}`}
-                  title="Edit"
-                  disabled={action.busy}
-                  onClick={() =>
-                    setEditing({
-                      id: memory.id,
-                      title: memory.title,
-                      content: memory.content,
-                      domain: memory.domain,
-                    })
-                  }
-                  className={`${rowAction} hover:text-text`}
-                >
-                  Edit
-                </button>
+                {lifecycle === "active" ? (
+                  <button
+                    type="button"
+                    aria-label={`Archive the memory ${memory.title}`}
+                    title="Archive: hide it from recall; restore it any time"
+                    disabled={action.busy}
+                    onClick={() => moveOut(memory, api.archiveMemory)}
+                    className={`${rowAction} hover:text-text`}
+                  >
+                    Archive
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label={`Restore the memory ${memory.title}`}
+                    title="Restore: make it active again"
+                    disabled={action.busy}
+                    onClick={() => moveOut(memory, api.restoreMemory)}
+                    className={`${rowAction} hover:text-text`}
+                  >
+                    Restore
+                  </button>
+                )}
+                {lifecycle === "active" && (
+                  <button
+                    type="button"
+                    aria-label={`Edit the memory ${memory.title}`}
+                    title="Edit"
+                    disabled={action.busy}
+                    onClick={() =>
+                      setEditing({
+                        id: memory.id,
+                        title: memory.title,
+                        content: memory.content,
+                        domain: memory.domain,
+                      })
+                    }
+                    className={`${rowAction} hover:text-text`}
+                  >
+                    Edit
+                  </button>
+                )}
                 <button
                   type="button"
                   aria-label={
@@ -582,11 +677,143 @@ function Memories() {
         empty={
           q || filter
             ? "No memory matches."
-            : hideDigests
+            : lifecycle === "outdated"
+              ? "No outdated memories. A memory replaced by a newer copy shows here."
+              : lifecycle === "archived"
+                ? "No archived memories."
+                : hideDigests
               ? "No memories yet. Save the first one above, or show chat digests."
               : "No memories yet. Save the first one above."
         }
       />
     </Section>
+  );
+}
+
+/** Issue #79: when an outdated or archived memory left the active list. */
+function LifecycleBadge({ memory }: { memory: Memory }) {
+  const note = lifecycleNote(memory);
+  if (!note) return null;
+  return (
+    <Badge>
+      {note.label}
+      {note.at && <time dateTime={note.at}>{` · ${formatDate(note.at)}`}</time>}
+    </Badge>
+  );
+}
+
+const keepLabel: Record<ConflictKeep, string> = {
+  old: "Keep older",
+  new: "Keep newer",
+  both: "Keep both",
+};
+
+/**
+ * Issue #79: a calm review card of open possible conflicts (same subject, other content), each
+ * pair side by side. Shown only while there is one; a quiet count, never a notification.
+ */
+function PossibleConflicts({
+  conflicts,
+  error,
+  onSettled,
+  reload,
+}: {
+  conflicts: MemoryConflict[] | undefined;
+  error: string | undefined;
+  onSettled: (id: string) => void;
+  reload: () => Promise<void>;
+}) {
+  const [pending, setPending] = useState<string>();
+  const [notes, setNotes] = useState<Record<string, string>>({});
+
+  if (!conflicts?.length) return error ? <ErrorNote>{error}</ErrorNote> : null;
+
+  function settle(conflict: MemoryConflict, keep: ConflictKeep) {
+    if (pending) return;
+    setPending(conflict.id);
+    setNotes((cur) => {
+      const rest = { ...cur };
+      delete rest[conflict.id];
+      return rest;
+    });
+    api
+      .resolveMemoryConflict(conflict.id, keep)
+      .then(() => {
+        onSettled(conflict.id);
+        return reload();
+      })
+      .catch((cause) => {
+        const code = cause instanceof ApiError ? cause.code : "http";
+        const refusal = conflictRefusal(code, message(cause));
+        if (refusal.drop) onSettled(conflict.id);
+        if (refusal.note) setNotes((cur) => ({ ...cur, [conflict.id]: refusal.note ?? "" }));
+        if (refusal.reload) return reload();
+      })
+      .finally(() => setPending(undefined));
+  }
+
+  return (
+    <section
+      aria-label="Possible conflicts"
+      className="flex flex-col gap-3 rounded-xl border border-line bg-panel p-3"
+    >
+      <div className="flex items-center gap-2">
+        <h3 className="text-sm font-medium">Possible conflicts</h3>
+        <Badge>
+          <span aria-label={`${conflicts.length} to review`}>{conflicts.length}</span>
+        </Badge>
+      </div>
+      <p className="text-xs text-muted">
+        Two memories with the same subject say different things. Both stay in use until you choose.
+      </p>
+      <ul className="flex flex-col gap-3">
+        {conflicts.map((conflict) => (
+          <li key={conflict.id} className="flex flex-col gap-2">
+            <div className="grid gap-2 sm:grid-cols-2">
+              <ConflictSide label="Older" memory={conflict.old} />
+              <ConflictSide label="Newer" memory={conflict.new} />
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              {(["old", "new", "both"] as const).map((keep) => {
+                const refused = keepRefusal(conflict, keep);
+                return (
+                  <Button
+                    key={keep}
+                    look={keep === "both" ? "ghost" : "secondary"}
+                    title={refused}
+                    aria-label={`${keepLabel[keep]}: ${conflict.new.title}`}
+                    disabled={!!refused || pending === conflict.id}
+                    aria-busy={pending === conflict.id || undefined}
+                    onClick={() => settle(conflict, keep)}
+                  >
+                    {keepLabel[keep]}
+                  </Button>
+                );
+              })}
+            </div>
+            <ErrorNote>{notes[conflict.id]}</ErrorNote>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function ConflictSide({ label, memory }: { label: string; memory: Memory }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-1 rounded-lg border border-line p-2.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-2 text-xs text-muted">
+        <span className="font-medium">{label}</span>
+        <time dateTime={memory.created_at} className="tabular-nums">
+          {formatDate(memory.created_at)}
+        </time>
+      </div>
+      <span className="font-medium wrap-anywhere">{memory.title}</span>
+      <span className="whitespace-pre-wrap text-muted wrap-anywhere">{memory.content}</span>
+      <div className="flex flex-wrap gap-1.5">
+        <TrustBadge trust={memory.trust} />
+        <LifecycleBadge memory={memory} />
+      </div>
+    </div>
   );
 }

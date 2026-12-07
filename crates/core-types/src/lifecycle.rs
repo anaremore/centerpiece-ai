@@ -286,25 +286,71 @@ pub const fn may_supersede(successor: TrustTaint, predecessor: TrustTaint) -> bo
 /// Normalizes text for deterministic dedup (no LLM): lowercase, every run of characters that are
 /// not letters or digits becomes one space, trimmed, and a leading "the " dropped. So
 /// `"Call Alex!"`, `"call  alex"` and `"The call-Alex"` → `"call alex"`.
+///
+/// Numbers keep what changes their value (Issue #79, #78 review S1), so two different amounts
+/// never normalize equal and silently supersede each other — they open a conflict instead:
+///
+/// - a sign (`-`, `+`, `−`) that starts a numeric token: `"-500"` ≠ `"500"`, while the hyphen in
+///   `"call-Alex"` or `"covid-19"` still separates words;
+/// - a decimal or grouping separator (`.`, `,`) between two digits: `"1,000"` ≠ `"1.000"`, while a
+///   trailing `"500."` is still `"500"`;
+/// - every currency symbol, glued to an adjacent number: `"$20"` ≠ `"€20"`, and `"20 €"` is
+///   `"20€"`.
 #[must_use]
 pub fn normalize_dedup_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            if pending_space && !out.is_empty() {
-                out.push(' ');
-            }
-            pending_space = false;
-            out.extend(ch.to_lowercase());
+    for (i, &ch) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|j| chars[j]);
+        let next = chars.get(i + 1).copied();
+        let kept = if ch.is_alphanumeric() || is_currency_symbol(ch) {
+            Some(ch)
+        } else if is_sign(ch)
+            && !prev.is_some_and(char::is_alphanumeric)
+            && next.is_some_and(|n| n.is_ascii_digit() || is_currency_symbol(n))
+        {
+            Some(if ch == '+' { '+' } else { '-' })
+        } else if matches!(ch, '.' | ',')
+            && prev.is_some_and(|p| p.is_ascii_digit())
+            && next.is_some_and(|n| n.is_ascii_digit())
+        {
+            Some(ch)
         } else {
+            None
+        };
+        let Some(kept) = kept else {
             pending_space = true;
+            continue;
+        };
+        if pending_space && !out.is_empty() && !glued(out.chars().next_back(), kept) {
+            out.push(' ');
         }
+        pending_space = false;
+        out.extend(kept.to_lowercase());
     }
     match out.strip_prefix("the ") {
         Some(rest) => rest.to_owned(),
         None => out,
     }
+}
+
+/// `-`, `+` or the Unicode minus sign `−`.
+const fn is_sign(ch: char) -> bool {
+    matches!(ch, '-' | '+' | '\u{2212}')
+}
+
+/// A currency symbol: `$ ¢ £ ¤ ¥` or one of the Unicode Currency Symbols block (`€ ₹ ₩ ₽ ₿` …).
+const fn is_currency_symbol(ch: char) -> bool {
+    matches!(ch, '$' | '\u{a2}'..='\u{a5}' | '\u{20a0}'..='\u{20cf}')
+}
+
+/// Whether the space between `last` and `next` is dropped: a currency symbol and a number stay
+/// one token (`"$ 20"` is `"$20"`, `"20 €"` is `"20€"`).
+fn glued(last: Option<char>, next: char) -> bool {
+    let Some(last) = last else { return false };
+    (is_currency_symbol(last) && next.is_ascii_digit())
+        || (last.is_ascii_digit() && is_currency_symbol(next))
 }
 
 /// What a memory's `fact_key` identifies.
@@ -565,6 +611,45 @@ mod tests {
         assert_eq!(normalize_dedup_text("?!"), "");
         assert_ne!(normalize_dedup_text("call Alex"), normalize_dedup_text("call Alexa"));
         assert_eq!(normalize_dedup_text("theatre"), "theatre");
+    }
+
+    /// Issue #79 (#78 review S1): values that differ only in sign, currency or decimal separator
+    /// must not normalize equal, or a changed amount would silently supersede the old one.
+    #[test]
+    fn dedup_normalization_keeps_signs_currencies_and_decimal_separators_in_numbers() {
+        for (a, b) in [
+            ("-500", "500"),
+            ("+500", "500"),
+            ("-500", "+500"),
+            ("Balance: -500", "balance: 500"),
+            ("$20", "€20"),
+            ("$20", "20"),
+            ("£20", "¥20"),
+            ("20 €", "20 $"),
+            ("1,000", "1.000"),
+            ("1,000", "1000"),
+            ("3.5 kg", "35 kg"),
+            ("−5 °C", "5 °C"),
+        ] {
+            assert_ne!(normalize_dedup_text(a), normalize_dedup_text(b), "{a:?} vs {b:?}");
+        }
+        assert_eq!(normalize_dedup_text("Balance: -$1,000.50."), "balance -$1,000.50");
+        assert_eq!(normalize_dedup_text("−5"), normalize_dedup_text("-5"), "Unicode minus is a minus");
+        assert_eq!(normalize_dedup_text("$ 20"), "$20");
+        assert_eq!(normalize_dedup_text("20 €"), "20€");
+        assert_eq!(normalize_dedup_text("Rent is 500."), "rent is 500");
+        assert_eq!(normalize_dedup_text("items: 1, 2, 3"), "items 1 2 3");
+    }
+
+    #[test]
+    fn dedup_normalization_still_collapses_prose() {
+        assert_eq!(normalize_dedup_text("Wifi: plum"), normalize_dedup_text("wifi: plum."));
+        assert_eq!(normalize_dedup_text("Wifi: plum"), "wifi plum");
+        assert_eq!(normalize_dedup_text("plum-42"), normalize_dedup_text("Plum 42"));
+        assert_eq!(normalize_dedup_text("covid-19"), "covid 19");
+        assert_eq!(normalize_dedup_text("50% off"), normalize_dedup_text("50 off"));
+        assert_eq!(normalize_dedup_text("- milk\n- eggs"), "milk eggs", "list dashes are not signs");
+        assert_eq!(normalize_dedup_text("Mr. Smith, Jr."), "mr smith jr");
     }
 
     #[test]
