@@ -3,23 +3,29 @@
 //! Nothing the client says about a file is trusted: the declared type only picks which check runs,
 //! an image is accepted by its magic bytes and header size alone (the web image proxy's
 //! [`validate_raster_image`], so no decoder ever sees a pixel bomb), a text file must be UTF-8
-//! without NUL bytes. Every buffer is [`Zeroizing`]: the base64 the request carried, the decoded
-//! bytes and what is handed to the router are wiped when the turn drops them.
+//! without NUL bytes, and a file whose bytes start with `%PDF-` is a PDF whatever it was declared
+//! as (Issue #77): its text is extracted in RAM by the sandboxed, `forbid(unsafe_code)`
+//! [`core_connectors::pdf`] extractor (caps, decode budget, 2 at a time, 5 s) and only that text
+//! goes on, as a text attachment of type `application/pdf`. Every buffer is [`Zeroizing`]: the
+//! base64 the request carried, the decoded bytes (also those handed to the extractor's blocking
+//! task) and what is handed to the router are wiped when the turn drops them.
 //!
 //! The result is a `TaintedContext` that is `force_local`, [`TrustTaint::UntrustedExternal`] and
-//! tagged with each file's domain (`vision` for images, `notes` for files): the router merges it
-//! into the turn and keeps the turn on this device (`docs/DECISIONS.md` ADR-028).
+//! tagged with each file's domain (`vision` for images, `notes` for text files and PDFs): the
+//! router merges it into the turn and keeps the turn on this device (`docs/DECISIONS.md` ADR-028,
+//! ADR-047).
 
 use std::{collections::BTreeSet, sync::Arc};
 
 use axum::http::StatusCode;
 use base64ct::{Base64, Encoding};
+use core_connectors::pdf::{extract_pdf_text, PdfLimits};
 use core_router::{AttachedImage, AttachedText, TurnAttachments};
 use core_types::{
     base64_len, is_pdf, sanitize_attachment_name, validate_attachment_text, AttachmentKind,
-    AttachmentRejection, AttachmentSummary, DeclaredType, DomainTag, TaintedContext, TrustTaint,
-    MAX_ATTACHMENTS_PER_TURN, MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES,
-    MAX_TOTAL_ATTACHMENT_BYTES,
+    AttachmentRejection, AttachmentSummary, DeclaredType, DomainTag, PdfRejection, TaintedContext,
+    TrustTaint, MAX_ATTACHMENTS_PER_TURN, MAX_IMAGE_ATTACHMENT_BYTES, MAX_PDF_ATTACHMENT_BYTES,
+    MAX_TEXT_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES,
 };
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
@@ -58,12 +64,18 @@ impl std::fmt::Debug for ChatAttachmentInput {
     }
 }
 
+/// The MIME type of an attached PDF, in its badge and in front of the local model.
+pub const PDF_MIME: &str = "application/pdf";
+
 /// The API error for a refused attachment: `413` for size, `415` for a kind that is never
-/// accepted, `422` for anything else (bad base64, too many files, an empty file).
+/// accepted, `503` when every PDF slot stayed busy, `422` for anything else (bad base64, too many
+/// files, an empty file, a PDF that is damaged, encrypted, a scan, a bomb or too slow).
 #[must_use]
 pub fn rejection_error(rejection: AttachmentRejection) -> ApiError {
     let message = rejection.to_string();
-    if rejection.is_too_large() {
+    if rejection.is_busy() {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "attachment_busy", message)
+    } else if rejection.is_too_large() {
         ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large", message)
     } else if rejection.is_unsupported() {
         ApiError::new(
@@ -79,18 +91,19 @@ pub fn rejection_error(rejection: AttachmentRejection) -> ApiError {
 /// Validates every attachment of a turn, or refuses the turn. `None` for a turn without any.
 ///
 /// The inputs' base64 is wiped as it is read (also when a later file is refused), so the caller
-/// keeps no copy. Bounds are checked on the encoded length before anything is decoded.
-pub fn validate_attachments(
+/// keeps no copy. Bounds are checked on the encoded length before anything is decoded. PDFs are
+/// read one after the other, each within the extractor's own time limit.
+pub async fn validate_attachments(
     inputs: &mut [ChatAttachmentInput],
 ) -> Result<Option<TaintedContext<Arc<TurnAttachments>>>, AttachmentRejection> {
-    let result = validate_inner(inputs);
+    let result = validate_inner(inputs).await;
     for input in inputs.iter_mut() {
         input.data_base64.zeroize();
     }
     result
 }
 
-fn validate_inner(
+async fn validate_inner(
     inputs: &mut [ChatAttachmentInput],
 ) -> Result<Option<TaintedContext<Arc<TurnAttachments>>>, AttachmentRejection> {
     if inputs.is_empty() {
@@ -116,12 +129,13 @@ fn validate_inner(
         let cap = match declared {
             DeclaredType::Image => MAX_IMAGE_ATTACHMENT_BYTES,
             DeclaredType::Text(_) => MAX_TEXT_ATTACHMENT_BYTES,
-            DeclaredType::Pdf => return Err(AttachmentRejection::PdfUnsupported),
+            DeclaredType::Pdf => MAX_PDF_ATTACHMENT_BYTES,
             DeclaredType::Other => return Err(AttachmentRejection::UnsupportedType),
         };
         if input.data_base64.len() > base64_len(cap) {
             return Err(match declared {
                 DeclaredType::Image => AttachmentRejection::ImageTooLarge,
+                DeclaredType::Pdf => AttachmentRejection::Pdf(PdfRejection::TooLarge),
                 _ => AttachmentRejection::TextTooLarge,
             });
         }
@@ -130,14 +144,33 @@ fn validate_inner(
         if bytes.is_empty() {
             return Err(AttachmentRejection::Empty);
         }
-        if is_pdf(&bytes) {
-            return Err(AttachmentRejection::PdfUnsupported);
-        }
-        total += bytes.len();
+        let size_bytes = bytes.len();
+        total += size_bytes;
         if total > MAX_TOTAL_ATTACHMENT_BYTES {
             return Err(AttachmentRejection::TotalTooLarge);
         }
+        // Issue #77: the bytes decide. A PDF is read as a PDF, whatever it was declared as (and
+        // within the smaller cap of what it was declared as); a file declared as a PDF must be one.
+        if is_pdf(&bytes) {
+            let text = extract_pdf_text(bytes, PdfLimits::CHAT)
+                .await
+                .map_err(AttachmentRejection::Pdf)?;
+            files.texts.push(AttachedText {
+                name: name.clone(),
+                mime: PDF_MIME,
+                text: text.joined(),
+            });
+            domains.insert(AttachmentKind::Pdf.domain());
+            files.summaries.push(AttachmentSummary {
+                name,
+                mime: PDF_MIME,
+                size_bytes,
+                kind: AttachmentKind::Pdf,
+            });
+            continue;
+        }
         let (kind, mime) = match declared {
+            DeclaredType::Pdf => return Err(AttachmentRejection::Pdf(PdfRejection::NotPdf)),
             DeclaredType::Image => {
                 if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
                     return Err(AttachmentRejection::ImageTooLarge);
@@ -167,13 +200,13 @@ fn validate_inner(
                 });
                 (AttachmentKind::Text, format.mime())
             }
-            DeclaredType::Pdf | DeclaredType::Other => unreachable!("refused above"),
+            DeclaredType::Other => unreachable!("refused above"),
         };
         domains.insert(kind.domain());
         files.summaries.push(AttachmentSummary {
             name,
             mime,
-            size_bytes: bytes.len(),
+            size_bytes,
             kind,
         });
     }
@@ -208,6 +241,49 @@ mod tests {
         bytes
     }
 
+    /// A PDF of the given objects (numbered from 1, object 1 the catalog) with a classic
+    /// cross-reference table.
+    fn build_pdf(objects: &[String], trailer_extra: &str) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (n, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{body}\nendobj\n", n + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            out.extend(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R {trailer_extra} >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    /// One page showing `content` (a raw content stream) with Helvetica as `/F1`.
+    fn pdf_page(content: &str) -> Vec<String> {
+        vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R \
+             /Resources << /Font << /F1 3 0 R >> >> >>"
+                .to_owned(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ]
+    }
+
+    fn pdf(lines: &[&str]) -> Vec<u8> {
+        let shown: Vec<String> = lines.iter().map(|l| format!("({l}) Tj T*")).collect();
+        build_pdf(&pdf_page(&format!("BT /F1 12 Tf 14 TL 72 720 Td {} ET", shown.join(" "))), "")
+    }
+
     fn input(name: &str, mime: &str, bytes: &[u8]) -> ChatAttachmentInput {
         ChatAttachmentInput {
             name: name.to_owned(),
@@ -216,12 +292,12 @@ mod tests {
         }
     }
 
-    fn rejected(inputs: &mut [ChatAttachmentInput]) -> AttachmentRejection {
-        validate_attachments(inputs).expect_err("must be refused")
+    async fn rejected(inputs: &mut [ChatAttachmentInput]) -> AttachmentRejection {
+        validate_attachments(inputs).await.expect_err("must be refused")
     }
 
-    #[test]
-    fn spoofed_image_type_is_refused_by_magic_bytes() {
+    #[tokio::test]
+    async fn spoofed_image_type_is_refused_by_magic_bytes() {
         for body in [
             &b"<html><script>alert(1)</script></html>"[..],
             b"GIF89a\x01\x00\x01\x00",
@@ -229,17 +305,17 @@ mod tests {
             b"hello, just text",
         ] {
             let mut inputs = [input("cat.png", "image/png", body)];
-            assert_eq!(rejected(&mut inputs), AttachmentRejection::NotAnImage);
+            assert_eq!(rejected(&mut inputs).await, AttachmentRejection::NotAnImage);
         }
         let err = rejection_error(AttachmentRejection::NotAnImage);
         assert_eq!(err.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
-    #[test]
-    fn a_real_png_is_typed_from_its_bytes_not_its_label() {
+    #[tokio::test]
+    async fn a_real_png_is_typed_from_its_bytes_not_its_label() {
         // Declared as JPEG, named .gif: the bytes say PNG.
         let mut inputs = [input("shot.gif", "image/jpeg", &png(2, 3))];
-        let files = validate_attachments(&mut inputs).expect("valid").expect("some");
+        let files = validate_attachments(&mut inputs).await.expect("valid").expect("some");
         assert!(files.is_force_local_only());
         assert_eq!(files.trust(), TrustTaint::UntrustedExternal);
         assert_eq!(files.domains(), &BTreeSet::from([DomainTag::Vision]));
@@ -251,15 +327,15 @@ mod tests {
         assert!(inputs[0].data_base64.is_empty());
     }
 
-    #[test]
-    fn pixel_bombs_and_oversized_files_are_refused() {
+    #[tokio::test]
+    async fn pixel_bombs_and_oversized_files_are_refused() {
         let mut bomb = [input("bomb.png", "image/png", &png(50_000, 50_000))];
-        assert_eq!(rejected(&mut bomb), AttachmentRejection::BadImage);
+        assert_eq!(rejected(&mut bomb).await, AttachmentRejection::BadImage);
 
         let mut big = png(10, 10);
         big.resize(MAX_IMAGE_ATTACHMENT_BYTES + 1, 0);
         let mut inputs = [input("big.png", "image/png", &big)];
-        assert_eq!(rejected(&mut inputs), AttachmentRejection::ImageTooLarge);
+        assert_eq!(rejected(&mut inputs).await, AttachmentRejection::ImageTooLarge);
         assert_eq!(
             rejection_error(AttachmentRejection::ImageTooLarge).status(),
             StatusCode::PAYLOAD_TOO_LARGE
@@ -267,32 +343,32 @@ mod tests {
 
         let text = vec![b'a'; MAX_TEXT_ATTACHMENT_BYTES + 1];
         let mut inputs = [input("big.txt", "text/plain", &text)];
-        assert_eq!(rejected(&mut inputs), AttachmentRejection::TextTooLarge);
+        assert_eq!(rejected(&mut inputs).await, AttachmentRejection::TextTooLarge);
 
         // Exactly at the limits is fine.
         let mut ok = png(10, 10);
         ok.resize(MAX_IMAGE_ATTACHMENT_BYTES, 0);
         let mut inputs = [input("ok.png", "image/png", &ok)];
-        assert!(validate_attachments(&mut inputs).is_ok());
+        assert!(validate_attachments(&mut inputs).await.is_ok());
     }
 
-    #[test]
-    fn at_most_four_files_and_eight_mib_together() {
+    #[tokio::test]
+    async fn at_most_four_files_and_eight_mib_together() {
         let mut five: Vec<_> = (0..5).map(|n| input(&format!("{n}.txt"), "text/plain", b"x")).collect();
-        assert_eq!(rejected(&mut five), AttachmentRejection::TooMany);
+        assert_eq!(rejected(&mut five).await, AttachmentRejection::TooMany);
         assert!(five.iter().all(|i| i.data_base64.is_empty()), "wiped even when refused");
 
         let mut image = png(10, 10);
         image.resize(MAX_IMAGE_ATTACHMENT_BYTES, 0);
         let mut three: Vec<_> = (0..3).map(|n| input(&format!("{n}.png"), "image/png", &image)).collect();
-        assert_eq!(rejected(&mut three), AttachmentRejection::TotalTooLarge);
+        assert_eq!(rejected(&mut three).await, AttachmentRejection::TotalTooLarge);
 
         // Two images of exactly 4 MiB are exactly 8 MiB: allowed, although each is padded on its
         // own and the two encode to more than `base64_len(8 MiB)`.
         let mut two: Vec<_> = (0..2).map(|n| input(&format!("{n}.png"), "image/png", &image)).collect();
         let encoded: usize = two.iter().map(|i| i.data_base64.len()).sum();
         assert!(encoded > base64_len(MAX_TOTAL_ATTACHMENT_BYTES), "{encoded}");
-        let files = validate_attachments(&mut two).expect("valid").expect("some");
+        let files = validate_attachments(&mut two).await.expect("valid").expect("some");
         assert_eq!(files.as_local_ref().images.len(), 2);
         assert_eq!(
             files.as_local_ref().summaries.iter().map(|s| s.size_bytes).sum::<usize>(),
@@ -305,49 +381,147 @@ mod tests {
             input("b.png", "image/png", &image),
             input("c.txt", "text/plain", b"a"),
         ];
-        assert_eq!(rejected(&mut over), AttachmentRejection::TotalTooLarge);
+        assert_eq!(rejected(&mut over).await, AttachmentRejection::TotalTooLarge);
 
         let mut four: Vec<_> = (0..4).map(|n| input(&format!("{n}.md"), "text/markdown", b"# hi")).collect();
-        let files = validate_attachments(&mut four).expect("valid").expect("some");
+        let files = validate_attachments(&mut four).await.expect("valid").expect("some");
         assert_eq!(files.as_local_ref().texts.len(), 4);
         assert_eq!(files.domains(), &BTreeSet::from([DomainTag::Notes]));
     }
 
-    #[test]
-    fn text_files_must_be_text_and_pdfs_are_refused() {
+    #[tokio::test]
+    async fn text_files_must_be_text_and_broken_pdfs_are_refused() {
         let mut nul = [input("a.txt", "text/plain", b"abc\0def")];
-        assert_eq!(rejected(&mut nul), AttachmentRejection::NotText);
+        assert_eq!(rejected(&mut nul).await, AttachmentRejection::NotText);
         let mut binary = [input("a.csv", "text/csv", &png(1, 1))];
-        assert_eq!(rejected(&mut binary), AttachmentRejection::NotText);
+        assert_eq!(rejected(&mut binary).await, AttachmentRejection::NotText);
         let mut pdf = [input("a.pdf", "application/pdf", b"%PDF-1.7\n")];
-        assert_eq!(rejected(&mut pdf), AttachmentRejection::PdfUnsupported);
+        assert_eq!(rejected(&mut pdf).await, AttachmentRejection::Pdf(PdfRejection::Malformed));
         // A PDF dressed up as text is still a PDF.
         let mut disguised = [input("a.txt", "text/plain", b"%PDF-1.4\nstuff")];
-        assert_eq!(rejected(&mut disguised), AttachmentRejection::PdfUnsupported);
+        assert_eq!(rejected(&mut disguised).await, AttachmentRejection::Pdf(PdfRejection::Malformed));
         let mut zip = [input("a.zip", "application/zip", b"PK\x03\x04")];
-        assert_eq!(rejected(&mut zip), AttachmentRejection::UnsupportedType);
+        assert_eq!(rejected(&mut zip).await, AttachmentRejection::UnsupportedType);
         let mut bad = [ChatAttachmentInput {
             name: "a.txt".to_owned(),
             mime_type: "text/plain".to_owned(),
             data_base64: Zeroizing::new("not base64!!".to_owned()),
         }];
-        assert_eq!(rejected(&mut bad), AttachmentRejection::BadEncoding);
+        assert_eq!(rejected(&mut bad).await, AttachmentRejection::BadEncoding);
         let mut empty = [input("a.txt", "text/plain", b"")];
-        assert_eq!(rejected(&mut empty), AttachmentRejection::Empty);
+        assert_eq!(rejected(&mut empty).await, AttachmentRejection::Empty);
     }
 
-    #[test]
-    fn mixed_turn_is_vision_and_notes_untrusted_and_local() {
+    #[tokio::test]
+    async fn mixed_turn_is_vision_and_notes_untrusted_and_local() {
         let mut inputs = [
             input("a.png", "image/png", &png(4, 4)),
             input("b.csv", "text/csv", b"date,amount\n2026-01-01,4.20\n"),
         ];
-        let files = validate_attachments(&mut inputs).expect("valid").expect("some");
+        let files = validate_attachments(&mut inputs).await.expect("valid").expect("some");
         assert_eq!(
             files.domains(),
             &BTreeSet::from([DomainTag::Notes, DomainTag::Vision])
         );
         assert!(files.is_force_local_only());
-        assert!(validate_attachments(&mut []).expect("ok").is_none());
+        assert!(validate_attachments(&mut []).await.expect("ok").is_none());
+    }
+
+    /// Issue #77: a PDF is read on this machine and only its text goes on, as untrusted `notes`
+    /// that keep the turn local; its badge is all that is stored; the request's copy is wiped.
+    #[tokio::test]
+    async fn a_pdf_is_read_locally_and_only_its_text_goes_on() {
+        let bytes = pdf(&["Lease agreement", "Rent is due on the 1st"]);
+        let mut inputs = [input("lease.pdf", "application/pdf", &bytes)];
+        let files = validate_attachments(&mut inputs).await.expect("valid").expect("some");
+        assert!(files.is_force_local_only());
+        assert_eq!(files.trust(), TrustTaint::UntrustedExternal);
+        assert_eq!(files.domains(), &BTreeSet::from([DomainTag::Notes]));
+        assert!(inputs[0].data_base64.is_empty());
+        let files = files.as_local_ref();
+        assert!(files.images.is_empty());
+        assert_eq!(files.texts[0].mime, PDF_MIME);
+        assert_eq!(
+            files.texts[0].text.as_str(),
+            "--- Page 1 ---\nLease agreement\nRent is due on the 1st"
+        );
+        assert_eq!(files.summaries[0].kind, AttachmentKind::Pdf);
+        assert_eq!(files.summaries[0].size_bytes, bytes.len());
+        let badge = files.summaries[0].badge();
+        assert!(badge.starts_with("[Attached: lease.pdf (application/pdf, "), "{badge}");
+        assert!(!badge.contains("Lease agreement"));
+
+        // The bytes decide: declared as text or as an image, a PDF is still read as a PDF.
+        for declared in ["text/plain", "image/png"] {
+            let mut inputs = [input("x", declared, &bytes)];
+            let files = validate_attachments(&mut inputs).await.expect("valid").expect("some");
+            assert_eq!(files.as_local_ref().texts[0].mime, PDF_MIME, "{declared}");
+            assert_eq!(files.as_local_ref().summaries[0].kind, AttachmentKind::Pdf);
+        }
+
+        // With an image and a text file in the same turn.
+        let mut inputs = [
+            input("a.png", "image/png", &png(4, 4)),
+            input("lease.pdf", "application/pdf", &bytes),
+            input("b.md", "text/markdown", b"# hi"),
+        ];
+        let files = validate_attachments(&mut inputs).await.expect("valid").expect("some");
+        assert_eq!(
+            files.domains(),
+            &BTreeSet::from([DomainTag::Notes, DomainTag::Vision])
+        );
+        let kinds: Vec<_> = files.as_local_ref().summaries.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, [AttachmentKind::Image, AttachmentKind::Pdf, AttachmentKind::Text]);
+    }
+
+    /// Issue #77: every PDF that cannot be read is refused with its own plain-English reason and
+    /// the right status, and the request's copy is still wiped.
+    #[tokio::test]
+    async fn unreadable_pdfs_are_refused_with_their_reason() {
+        let encrypted = {
+            let mut objects = pdf_page("BT /F1 12 Tf (secret) Tj ET");
+            objects.push(format!(
+                "<< /Filter /Standard /V 2 /R 3 /Length 128 /P -4 /O <{}> /U <{}> >>",
+                "ab".repeat(32),
+                "cd".repeat(32)
+            ));
+            build_pdf(&objects, "/Encrypt 6 0 R /ID [<00112233> <00112233>]")
+        };
+        let scan = build_pdf(&pdf_page("q 612 0 0 792 0 0 cm Q"), "");
+        let cases: [(&[u8], &str, PdfRejection, StatusCode); 4] = [
+            (b"just text", "application/pdf", PdfRejection::NotPdf, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (&encrypted, "application/pdf", PdfRejection::Encrypted, StatusCode::UNPROCESSABLE_ENTITY),
+            (&scan, "application/pdf", PdfRejection::NoText, StatusCode::UNPROCESSABLE_ENTITY),
+            (b"%PDF-1.7\n%%EOF", "text/plain", PdfRejection::Malformed, StatusCode::UNPROCESSABLE_ENTITY),
+        ];
+        for (bytes, mime, reason, status) in cases {
+            let mut inputs = [input("x.pdf", mime, bytes)];
+            let refused = rejected(&mut inputs).await;
+            assert_eq!(refused, AttachmentRejection::Pdf(reason));
+            assert!(inputs[0].data_base64.is_empty());
+            let err = rejection_error(refused);
+            assert_eq!(err.status(), status, "{reason:?}");
+        }
+        assert!(AttachmentRejection::Pdf(PdfRejection::Encrypted)
+            .to_string()
+            .contains("password-protected"));
+
+        // Over 8 MiB is refused on its encoded length, before anything is decoded or parsed
+        // (a single file that large is over the per-turn total first).
+        let mut big = pdf(&["big"]);
+        big.resize(MAX_PDF_ATTACHMENT_BYTES + 1, b' ');
+        let mut inputs = [input("big.pdf", "application/pdf", &big)];
+        assert_eq!(rejected(&mut inputs).await, AttachmentRejection::TotalTooLarge);
+        for too_large in [
+            AttachmentRejection::Pdf(PdfRejection::TooLarge),
+            AttachmentRejection::Pdf(PdfRejection::TooManyPages),
+        ] {
+            assert_eq!(rejection_error(too_large).status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        // Busy extractor slots: try again later.
+        assert_eq!(
+            rejection_error(AttachmentRejection::Pdf(PdfRejection::Busy)).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

@@ -7,13 +7,13 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ## Active Now
 
-- **#77 (Tier A — Claude 1 Opus 5.5 High):** Pure-Rust Local PDF Extraction (`lopdf 0.48`, Chat + Drop-Folder, `ADR-047`) — in Tier A dual-provider review (Claude 2 `REQUEST_CHANGES` B-1/SF-1/SF-2; awaiting Carbon API Review #1 before 1-shot fix round).
+- **#80 (Tier A — Claude 2 Opus 5.5 High):** Sleep-Time Contradiction Judge (`MIGRATION_V15`, `ADR-050`) — in dual-provider Tier A review (Carbon API + Claude 1).
 
 ---
 
 ## Up Next (Ordered Execution Plan — `v0.8` Wave B → C)
 
-1. **#80 (Tier A, depends on #78, #79):** Sleep-Time Contradiction Judge (idle-only local LLM, closed-schema labels, 20 items / 5 min budget).
+1. **Follow-up (#77b, Tier A):** OS-memory-limited subprocess sandbox for PDF extraction (Job Object / `setrlimit`) to bound hostile `lopdf` integer-array AST expansion (`ARCHITECTURE.md` §6.6a).
 2. **Wave C:** Flagship Visual Craft (`#4c-1`/`#4c-2`, warm obsidian/paper), Declarative Custom Views (`SurfaceSpec` `v0.5`, pinned in `Pulse` + 4-tab mobile nav), Native LAN-Direct + `relayd` Fallback, Bundled Desktop Installer + SQLCipher Release + Signed Auto-Updates.
 3. **Hardware Track — ESP32-S3 Voice Satellite (Waveshare ESP32-S3-Audio-Board ordered; ESPHome Native API):**
    - **PR 1 (Tier A):** `crates/core-satellites` pure-Rust ESPHome Native API client (`Noise_NNpsk0_25519_ChaChaPoly_SHA256` outbound LAN TCP `:6053`, `lan_guard::is_lan_unicast_ip`, Vault-sealed PSK, mDNS IP heal).
@@ -91,3 +91,4 @@ Completed `v0.1`–`v0.5` rows (`#1` → `#28`, 11 crates) are archived in [arch
 | **#78** | `v0.8` | A | `ace784d` | Memory Lifecycle (`MIGRATION_V14`), `SupersessionWitness` & Phase-0 Dedup (`ADR-048`, merged alone): `superseded_by`/`superseded_at`/`archived_at`/HMAC `fact_key` + `memory_conflicts` + SQLite trust/cycle/delete-restore triggers, active-only SQL recall on all `MemoryFilter` paths, unforgeable `SupersessionWitness` (6 `compile_fail` doc-tests + write-tx TOCTOU re-check), cross-capture task dedup, `POST /memory/:id/{archive,restore}` & `/memory/conflicts*`. 2 cross-provider reviews (`APPROVE_WITH_NOTES`: Carbon API + Claude 1 Opus High; SF-1 `list_unembedded_memories` active-only filter folded; S1 lossy normalization deferred to #79) |
 | **#79** | `v0.8` | B | `c381fb8` | Tasks & Memory `"Outdated / Archived"` Filters, Restore, quiet `"Possible conflicts"` UI & `#78` S1 numeric/currency `normalize_dedup_text` refinement: `Active \| Outdated \| Archived` pills, 1-click `[Archive]`/`[Restore]` with date badges, side-by-side `[Keep older]`/`[Keep newer]`/`[Keep both]` conflict resolution (`409` handling), `-500`/`500` & `$20`/`€20` conflict preservation. Carbon API `APPROVE_WITH_NOTES` (SF-1 `add`/`remove` conflict reload folded; `764/764` web, **`95.88 KiB / 120.00 KiB` gzip**) |
 | **#81** | `v0.8` | B | `3aaf562` | Calm Proactive Rules Pack 1 & 2 (`ADR-049`): `BusyDayShortNightRule` (replaces standalone low-sleep note on busy mornings, never quotes calendar titles), `RecurringChargeChangedRule` (3+ monthly outflows, >=10% & >=1.00 delta, `SpendingAnomalyRule` demoted to `PulseOnly` default), `MeetingPrepRule` (counts related emails/notes, never quotes untrusted text), `WeeklyStaleTasksRule` (once/ISO week + 3d cooldown, only user titles quoted). Carbon API `APPROVE_WITH_NOTES` (SF-1 `limit: Some(2_000)` + Note 2 `task_id` guard folded; `50+39` `core-heartbeat`, `332` `core-api`) |
+| **#77** | `v0.8` | A | `00fa111` | Pure-Rust Local PDF Extraction for Chat + Drop-Folder (`ADR-047`, merged alone): `#![forbid(unsafe_code)]` `lopdf 0.48` sandbox (cumulative 32 MiB budget, pre-load `/First` object-stream container cap `<= 32`, `Semaphore(2)`, `5 s` per-object deadline abort, encrypted/scanned refusal, bidi/tag scrubbing), replaces `415` on chat PDFs (`force_local()`, `pinned_local = true`, `UntrustedExternal`, 0 bytes in SQLite/Cloud), drop-folder 1,200-char chunked memories + persist-order `PdfScanCache`. 2 cross-provider Tier A reviews + 2 fix rounds (`APPROVE_WITH_NOTES`: Carbon API + Claude 2 Opus High; `198+45` `core-connectors`, `clippy --workspace` clean) |

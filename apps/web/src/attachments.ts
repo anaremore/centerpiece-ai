@@ -2,10 +2,10 @@
  * Issue #45: files attached to a chat turn by drag-and-drop, `Ctrl+V` / `Cmd+V` paste or the
  * paperclip button. Pure logic, so it is tested without a DOM.
  *
- * The daemon decides everything that matters (it sniffs magic bytes, caps sizes and keeps every
- * turn with a file on this machine); the checks here only give a fast, plain-English answer before
- * any bytes are read. `.wav` voice memos are not attachments: they are transcribed in RAM and the
- * words go into the draft.
+ * The daemon decides everything that matters (it sniffs magic bytes, caps sizes, reads a PDF's
+ * text on this machine (Issue #77) and keeps every turn with a file on this machine); the checks
+ * here only give a fast, plain-English answer before any bytes are read. `.wav` voice memos are
+ * not attachments: they are transcribed in RAM and the words go into the draft.
  */
 import type { Domain } from "./api.ts";
 
@@ -15,6 +15,8 @@ export const MAX_ATTACHMENTS = 4;
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 /** `core_types::MAX_TEXT_ATTACHMENT_BYTES`. */
 export const MAX_TEXT_BYTES = 256 * 1024;
+/** `core_types::MAX_PDF_ATTACHMENT_BYTES` (Issue #77). */
+export const MAX_PDF_BYTES = 8 * 1024 * 1024;
 /** `core_types::MAX_TOTAL_ATTACHMENT_BYTES`. */
 export const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 /** `MAX_VOICE_MEMO_BYTES` of the transcription route. */
@@ -24,9 +26,9 @@ export const MAX_WAV_BYTES = 2 * 1024 * 1024;
 export const ATTACHMENT_ONLY_PROMPT = "Please look at the attached file(s).";
 
 /** What the overlay says while files are dragged over the chat. */
-export const DROP_HINT = "Drop images, text files, or .wav memos — stays local";
+export const DROP_HINT = "Drop images, PDFs, text files, or .wav memos — stays local";
 
-export type AttachmentKind = "image" | "text";
+export type AttachmentKind = "image" | "text" | "pdf";
 
 /** What a picked, dropped or pasted file is, from its type and name. */
 export type FileRoute =
@@ -111,6 +113,7 @@ const TEXT_EXTENSIONS: Record<string, string> = {
   sql: "text/plain",
   ini: "text/plain",
 };
+const PDF_TYPES = new Set(["application/pdf", "application/x-pdf"]);
 const WAV_TYPES = new Set(["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"]);
 
 function extension(name: string): string {
@@ -134,8 +137,15 @@ export function routeFile(file: FileLike): FileRoute {
       ? { route: "reject", reason: `${file.name}: voice memos can be at most 2 MiB.` }
       : { route: "wav" };
   }
-  if (type === "application/pdf" || ext === "pdf") {
-    return { route: "reject", reason: `${file.name}: PDFs can't be attached yet. Paste the text instead.` };
+  // Issue #77: the daemon reads a PDF's text locally; a scan or a password-protected PDF is
+  // refused by it with a plain-English reason.
+  if (
+    PDF_TYPES.has(type) ||
+    (ext === "pdf" && (!type || type === "application/octet-stream"))
+  ) {
+    return file.size > MAX_PDF_BYTES
+      ? { route: "reject", reason: `${file.name}: PDFs can be at most 8 MiB.` }
+      : { route: "attach", kind: "pdf", mime: "application/pdf" };
   }
   const image = IMAGE_TYPES[type] ?? (type ? undefined : IMAGE_EXTENSIONS[ext]);
   if (image) {
@@ -156,7 +166,7 @@ export function routeFile(file: FileLike): FileRoute {
   }
   return {
     route: "reject",
-    reason: `${file.name || "This file"}: only images (PNG, JPEG, WebP), text files (text, Markdown, CSV, JSON) and .wav memos can be added.`,
+    reason: `${file.name || "This file"}: only images (PNG, JPEG, WebP), PDFs, text files (text, Markdown, CSV, JSON) and .wav memos can be added.`,
   };
 }
 
@@ -244,9 +254,16 @@ export function createDragCounter() {
 export function attachmentDomains(list: readonly { kind: AttachmentKind }[]): Domain[] {
   const out: Domain[] = [];
   if (list.some((a) => a.kind === "image")) out.push("vision");
-  if (list.some((a) => a.kind === "text")) out.push("notes");
+  if (list.some((a) => a.kind === "text" || a.kind === "pdf")) out.push("notes");
   return out;
 }
+
+/** The name of a pasted file that has none. */
+const PASTED_NAMES: Record<AttachmentKind, string> = {
+  image: "pasted-image.png",
+  text: "pasted.txt",
+  pdf: "pasted.pdf",
+};
 
 export interface TrayDeps {
   createUrl: (blob: Blob) => string;
@@ -300,7 +317,7 @@ export function createAttachmentTray(deps: TrayDeps) {
         added.push({
           id: newId(),
           file,
-          name: file.name || (kind === "image" ? "pasted-image.png" : "pasted.txt"),
+          name: file.name || PASTED_NAMES[kind],
           kind,
           mime,
           size: file.size,

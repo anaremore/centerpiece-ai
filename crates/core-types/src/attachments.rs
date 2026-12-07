@@ -8,8 +8,10 @@
 //!   header guard before anything else reads it.
 //! - A text file (plain, Markdown, CSV, JSON, code) is valid UTF-8 without NUL bytes and at most
 //!   [`MAX_TEXT_ATTACHMENT_BYTES`].
-//! - PDFs are refused: no PDF parser is a dependency of this workspace (see `docs/DECISIONS.md`
-//!   ADR-028).
+//! - A PDF (Issue #77) is a PDF **by its magic bytes** (`%PDF-`), at most
+//!   [`MAX_PDF_ATTACHMENT_BYTES`]; only its text is kept, extracted in RAM on this machine by the
+//!   sandboxed `core_connectors::pdf` extractor (see `docs/DECISIONS.md` ADR-047). Why one is
+//!   refused is a [`PdfRejection`].
 //!
 //! What the user attaches is personal and was not typed by them: every attachment makes its turn
 //! `LocalOnly` (images [`DomainTag::Vision`], files [`DomainTag::Notes`] plus a hard local lock in
@@ -26,6 +28,9 @@ pub const MAX_ATTACHMENTS_PER_TURN: usize = 4;
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
 /// Largest text file, in bytes of UTF-8.
 pub const MAX_TEXT_ATTACHMENT_BYTES: usize = 256 * 1024;
+/// Largest PDF (Issue #77), decoded. Only its extracted text, at most
+/// [`MAX_TEXT_ATTACHMENT_BYTES`], reaches the local model.
+pub const MAX_PDF_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 /// All files of one turn together, decoded. Bounds the request body (`MAX_CHAT_BODY_BYTES`).
 pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 /// Longest file name kept (in characters) after [`sanitize_attachment_name`].
@@ -46,17 +51,19 @@ pub enum AttachmentKind {
     Image,
     /// UTF-8 text without NUL bytes.
     Text,
+    /// A PDF by its magic bytes (Issue #77); only its extracted text is used.
+    Pdf,
 }
 
 impl AttachmentKind {
-    /// The domain an attachment of this kind adds to its turn. Both are personal: an image is the
-    /// user's own photo or screenshot (`vision`, `LocalOnly` in every preset); a file is the
-    /// user's own document (`notes`), which the router additionally pins to the device.
+    /// The domain an attachment of this kind adds to its turn. All are personal: an image is the
+    /// user's own photo or screenshot (`vision`, `LocalOnly` in every preset); a text file or PDF
+    /// is the user's own document (`notes`), which the router additionally pins to the device.
     #[must_use]
     pub const fn domain(self) -> DomainTag {
         match self {
             Self::Image => DomainTag::Vision,
-            Self::Text => DomainTag::Notes,
+            Self::Text | Self::Pdf => DomainTag::Notes,
         }
     }
 }
@@ -115,7 +122,7 @@ impl DeclaredType {
             "text/markdown" | "text/x-markdown" => Self::Text(TextFormat::Markdown),
             "text/csv" | "text/tab-separated-values" => Self::Text(TextFormat::Csv),
             "application/json" | "application/ld+json" => Self::Text(TextFormat::Json),
-            "application/pdf" => Self::Pdf,
+            "application/pdf" | "application/x-pdf" => Self::Pdf,
             _ => Self::Other,
         }
     }
@@ -142,20 +149,56 @@ pub enum AttachmentRejection {
     BadImage,
     #[error("the file is not UTF-8 text")]
     NotText,
-    #[error("PDFs cannot be attached yet; paste the text instead")]
-    PdfUnsupported,
-    #[error("only images (PNG, JPEG, WebP) and text files (text, Markdown, CSV, JSON) can be attached")]
+    /// A PDF that could not be read (Issue #77). The message is the [`PdfRejection`]'s.
+    #[error("{0}")]
+    Pdf(PdfRejection),
+    #[error("only images (PNG, JPEG, WebP), PDFs and text files (text, Markdown, CSV, JSON) can be attached")]
     UnsupportedType,
+}
+
+/// Why a PDF was not read (Issue #77), for chat attachments and the drop folder alike. The message
+/// is plain English for the user and never quotes the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PdfRejection {
+    #[error("a PDF can be at most 8 MiB")]
+    TooLarge,
+    #[error("the file is not a PDF (its contents do not start with %PDF-)")]
+    NotPdf,
+    #[error("the PDF has more than 200 pages; split it or paste the part you need")]
+    TooManyPages,
+    #[error("the PDF is password-protected; remove the password or paste the text instead")]
+    Encrypted,
+    #[error("the PDF is damaged and could not be read")]
+    Malformed,
+    #[error("the PDF expands to too much data to be read safely")]
+    DecompressionBomb,
+    #[error("the PDF is too complex to be read safely")]
+    TooComplex,
+    #[error("the PDF has no selectable text (it looks like a scan or a picture); text recognition is not supported yet, so paste the text instead")]
+    NoText,
+    #[error("reading the PDF took too long")]
+    Timeout,
+    #[error("other PDFs are being read right now; try again in a moment")]
+    Busy,
+}
+
+impl PdfRejection {
+    /// Whether this is about size (`413`).
+    #[must_use]
+    pub const fn is_too_large(self) -> bool {
+        matches!(self, Self::TooLarge | Self::TooManyPages)
+    }
 }
 
 impl AttachmentRejection {
     /// Whether this is about size (`413`) rather than kind (`415`) or form (`422`).
     #[must_use]
     pub const fn is_too_large(self) -> bool {
-        matches!(
-            self,
-            Self::ImageTooLarge | Self::TextTooLarge | Self::TotalTooLarge
-        )
+        match self {
+            Self::ImageTooLarge | Self::TextTooLarge | Self::TotalTooLarge => true,
+            Self::Pdf(pdf) => pdf.is_too_large(),
+            _ => false,
+        }
     }
 
     /// Whether the file is of a kind that is never accepted (`415`).
@@ -163,25 +206,35 @@ impl AttachmentRejection {
     pub const fn is_unsupported(self) -> bool {
         matches!(
             self,
-            Self::NotAnImage | Self::NotText | Self::PdfUnsupported | Self::UnsupportedType
+            Self::NotAnImage
+                | Self::NotText
+                | Self::Pdf(PdfRejection::NotPdf)
+                | Self::UnsupportedType
         )
+    }
+
+    /// Whether the daemon is busy and the same request may succeed later (`503`).
+    #[must_use]
+    pub const fn is_busy(self) -> bool {
+        matches!(self, Self::Pdf(PdfRejection::Busy))
     }
 }
 
-/// `%PDF-`: refused whatever type it was declared as.
+/// `%PDF-`: a PDF whatever type it was declared as (Issue #77: read as a PDF, never as text).
 #[must_use]
 pub fn is_pdf(bytes: &[u8]) -> bool {
     bytes.starts_with(b"%PDF-")
 }
 
 /// Accepts a text attachment: at most [`MAX_TEXT_ATTACHMENT_BYTES`], valid UTF-8, no NUL byte,
-/// not a PDF. A leading UTF-8 byte order mark is dropped.
+/// not a PDF (a PDF is not text, even when its bytes happen to be ASCII). A leading UTF-8 byte
+/// order mark is dropped.
 pub fn validate_attachment_text(bytes: &[u8]) -> Result<&str, AttachmentRejection> {
     if bytes.len() > MAX_TEXT_ATTACHMENT_BYTES {
         return Err(AttachmentRejection::TextTooLarge);
     }
     if is_pdf(bytes) {
-        return Err(AttachmentRejection::PdfUnsupported);
+        return Err(AttachmentRejection::NotText);
     }
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     if bytes.is_empty() {
@@ -223,8 +276,10 @@ pub fn sanitize_attachment_name(raw: &str) -> String {
 
 /// The invisible format and separator characters that can reorder or split what a name shows:
 /// zero-width and directional marks, line/paragraph separators, bidi embeddings and overrides,
-/// word joiner and bidi isolates, and the BOM.
-const fn is_invisible_format(c: char) -> bool {
+/// word joiner and bidi isolates, and the BOM. Also used to scrub text extracted from a PDF
+/// (Issue #77).
+#[must_use]
+pub const fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
         '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
@@ -300,6 +355,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pdf_rejections_map_to_size_kind_or_form() {
+        let pdf = AttachmentRejection::Pdf;
+        assert!(pdf(PdfRejection::TooLarge).is_too_large());
+        assert!(pdf(PdfRejection::TooManyPages).is_too_large());
+        assert!(pdf(PdfRejection::NotPdf).is_unsupported());
+        assert!(pdf(PdfRejection::Busy).is_busy());
+        for form in [
+            PdfRejection::Encrypted,
+            PdfRejection::Malformed,
+            PdfRejection::DecompressionBomb,
+            PdfRejection::TooComplex,
+            PdfRejection::NoText,
+            PdfRejection::Timeout,
+        ] {
+            let r = pdf(form);
+            assert!(!r.is_too_large() && !r.is_unsupported() && !r.is_busy(), "{form:?}");
+            // The user sees the PDF's own reason, not a generic one.
+            assert_eq!(r.to_string(), form.to_string());
+        }
+        assert!(pdf(PdfRejection::NoText).to_string().contains("no selectable text"));
+    }
+
+    #[test]
     fn text_must_be_utf8_without_nul_and_bounded() {
         assert_eq!(validate_attachment_text(b"a,b\n1,2\n"), Ok("a,b\n1,2\n"));
         assert_eq!(validate_attachment_text(b"\xEF\xBB\xBFhi"), Ok("hi"));
@@ -319,9 +397,10 @@ mod tests {
         );
         let max = vec![b'a'; MAX_TEXT_ATTACHMENT_BYTES];
         assert!(validate_attachment_text(&max).is_ok());
+        // A PDF is never read as text (Issue #77: it goes to the PDF extractor instead).
         assert_eq!(
             validate_attachment_text(b"%PDF-1.7\n%..."),
-            Err(AttachmentRejection::PdfUnsupported)
+            Err(AttachmentRejection::NotText)
         );
     }
 
@@ -333,6 +412,8 @@ mod tests {
             DeclaredType::Text(TextFormat::Csv)
         );
         assert_eq!(DeclaredType::from_mime("application/pdf"), DeclaredType::Pdf);
+        // Older browsers and some mail clients label PDFs this way (#77 review).
+        assert_eq!(DeclaredType::from_mime("application/x-pdf"), DeclaredType::Pdf);
         assert_eq!(DeclaredType::from_mime("image/svg+xml"), DeclaredType::Other);
         assert_eq!(DeclaredType::from_mime("image/gif"), DeclaredType::Other);
         assert_eq!(DeclaredType::from_mime(""), DeclaredType::Other);
@@ -398,6 +479,7 @@ mod tests {
     fn every_attachment_kind_is_personal() {
         assert_eq!(AttachmentKind::Image.domain(), DomainTag::Vision);
         assert_eq!(AttachmentKind::Text.domain(), DomainTag::Notes);
+        assert_eq!(AttachmentKind::Pdf.domain(), DomainTag::Notes);
         assert_eq!(base64_len(3), 4);
         assert_eq!(base64_len(4), 8);
     }

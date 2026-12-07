@@ -1197,7 +1197,9 @@ pub fn zone2_window(history: &[ChatMessage], budget: Zone2Budget) -> Vec<PromptM
     }
 
     let pair_chars: Vec<usize> = alternating
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| pair.iter().map(|m| m.content.chars().count()).sum())
         .collect();
     let first = match zone2_window_start(&pair_chars, budget) {

@@ -3449,6 +3449,92 @@ async fn attached_images_stay_local_and_only_a_badge_is_stored() {
     assert!(stored.iter().all(|m| !m.content.contains("PIXELS_OF")));
 }
 
+/// Issue #77: a one-page PDF showing each line with Helvetica.
+fn sample_pdf(lines: &[&str]) -> Vec<u8> {
+    let shown: Vec<String> = lines.iter().map(|l| format!("({l}) Tj T*")).collect();
+    let content = format!("BT /F1 12 Tf 14 TL 72 720 Td {} ET", shown.join(" "));
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R \
+         /Resources << /Font << /F1 3 0 R >> >> >>"
+            .to_owned(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (n, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{body}\nendobj\n", n + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        out.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1)
+            .as_bytes(),
+    );
+    out
+}
+
+/// Issue #77 (ADR-028, ADR-047): a PDF attached to a turn marked `public`, under the most open
+/// preset, is read on this machine; the local model gets its text as untrusted context; the cloud
+/// gets nothing; the turn is pinned; SQLite holds only the badge, never a byte of the text.
+#[tokio::test]
+async fn attached_pdfs_are_read_locally_and_only_a_badge_is_stored() {
+    let daemon = Daemon::start().await;
+    set_policy(&daemon, PrivacyPreset::OpenDefault).await;
+    let thread = daemon.new_thread().await;
+    let pdf = sample_pdf(&["PDF_SECRET_LEASE_TERMS", "Monthly rent 2400"]);
+    let events = daemon
+        .chat(&json!({
+            "thread_id": thread,
+            "message": "Summarize this lease",
+            "domains": ["public"],
+            "target": "auto",
+            "attachments": [attachment("lease.pdf", "application/pdf", &pdf)],
+        }))
+        .await;
+    assert_eq!(events[0].0, "start", "{events:?}");
+    assert_eq!(events[0].1["backend"], "local");
+    assert_eq!(events[0].1["pinned_local"], true);
+    assert!(
+        events[0].1["domains"].as_array().expect("domains").contains(&json!("notes")),
+        "{events:?}"
+    );
+    assert_eq!(daemon.cloud.hits(), 0);
+    let sent = daemon.local.last_body.lock().expect("lock").clone();
+    assert!(sent.contains("PDF_SECRET_LEASE_TERMS"), "{sent}");
+    assert!(sent.contains("application/pdf"), "{sent}");
+    assert!(sent.contains("untrusted"), "{sent}");
+    assert!(!sent.contains("%PDF-"), "the raw file never reaches the model");
+
+    let thread_id = Uuid::parse_str(thread.as_str().expect("id")).expect("uuid");
+    let stored = daemon.store.list_messages(thread_id, None).await.expect("messages");
+    assert_eq!(
+        stored[0].content,
+        format!("Summarize this lease\n\n[Attached: lease.pdf (application/pdf, {} B)]", pdf.len())
+    );
+    assert!(stored.iter().all(|m| m.pinned_local));
+    assert!(stored.iter().all(|m| !m.content.contains("PDF_SECRET")));
+
+    // `force_cloud` with a PDF is refused like any other file.
+    let events = daemon
+        .chat(&json!({
+            "thread_id": thread,
+            "message": "Send it to the cloud",
+            "target": "force_cloud",
+            "attachments": [attachment("lease.pdf", "application/pdf", &pdf)],
+        }))
+        .await;
+    assert_eq!(names(&events), ["error"], "{events:?}");
+    assert_eq!(events[0].1["code"], "privacy_blocked");
+    assert_eq!(daemon.cloud.hits(), 0);
+}
+
 /// `force_cloud` with a file is refused with `privacy_blocked`, under the most open preset.
 #[tokio::test]
 async fn force_cloud_with_an_attachment_is_privacy_blocked() {
@@ -3470,8 +3556,8 @@ async fn force_cloud_with_an_attachment_is_privacy_blocked() {
     assert_eq!(daemon.local.hits(), 0);
 }
 
-/// Spoofed types, too many files, oversized files, PDFs and consent tokens are refused before any
-/// model is asked or anything is stored.
+/// Spoofed types, too many files, oversized files, unreadable PDFs and consent tokens are refused
+/// before any model is asked or anything is stored.
 #[tokio::test]
 async fn bad_attachments_are_refused_before_the_turn() {
     let daemon = Daemon::start().await;
@@ -3485,8 +3571,14 @@ async fn bad_attachments_are_refused_before_the_turn() {
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_attachment",
         ),
+        // Issue #77: a PDF is read now, so a damaged one is `422`, and a "PDF" that is not one `415`.
         (
             vec![attachment("x.pdf", "application/pdf", b"%PDF-1.7\n")],
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_attachment",
+        ),
+        (
+            vec![attachment("x.pdf", "application/pdf", b"not a pdf at all")],
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_attachment",
         ),

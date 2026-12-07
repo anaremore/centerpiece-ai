@@ -381,8 +381,8 @@ fn open_embedding(cipher: &VaultCipher, aad: &str, blob: &[u8]) -> Option<Zeroiz
         return None;
     }
     let mut out = Zeroizing::new(Vec::with_capacity(plain.len() / 4));
-    for chunk in plain.chunks_exact(4) {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for chunk in plain.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk));
     }
     is_valid_embedding(&out).then_some(out)
 }

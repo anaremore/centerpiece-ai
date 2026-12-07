@@ -3,10 +3,12 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
-use core_types::{DomainTag, LedgerTransaction, MemoryEntry, TrustTaint};
+use core_types::{
+    sanitize_attachment_name, DomainTag, LedgerTransaction, MemoryEntry, PdfRejection, TrustTaint,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -19,6 +21,7 @@ use crate::mfp::{
     detect_csv_dialect, parse_mfp_measurement_csv, parse_mfp_nutrition_csv, CsvDialect, WeightUnit,
 };
 use crate::ofx::parse_ofx;
+use crate::pdf::{chunk_pdf_pages, extract_pdf_text_blocking, PdfLimits, PdfText, MAX_PDF_FILE_BYTES};
 use crate::takeout::{parse_takeout_json, MAX_TAKEOUT_JSON_BYTES};
 use crate::webhook::parse_flexible_timestamp;
 
@@ -394,6 +397,120 @@ pub fn is_ignored_path(path: &Path) -> bool {
     false
 }
 
+/// Issue #77 review SF-2: PDFs whose size and modification time are unchanged since they were
+/// last read are not parsed again. Without this, every scan of a folder of PDFs would re-read
+/// each one through the extractor's process-wide slots, which a chat attachment then has to wait
+/// for. Kept in memory only: a restart reads every PDF once more (and stores nothing new).
+pub const MAX_PDF_SCAN_CACHE_ENTRIES: usize = 4_096;
+
+/// What a PDF looked like when it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PdfFingerprint {
+    len: u64,
+    modified: SystemTime,
+}
+
+impl PdfFingerprint {
+    /// `None` where the filesystem has no modification time: such a PDF is always read.
+    fn of(meta: &fs::Metadata) -> Option<Self> {
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+        })
+    }
+}
+
+/// Each PDF read, by canonical path: its fingerprint then and why it was refused, if it was.
+#[derive(Default)]
+struct PdfScanCache {
+    seen: Mutex<HashMap<PathBuf, (PdfFingerprint, Option<PdfRejection>)>>,
+}
+
+impl PdfScanCache {
+    /// The outcome of the last read of `path`, if the file has not changed since.
+    fn unchanged(&self, path: &Path, now: PdfFingerprint) -> Option<Option<PdfRejection>> {
+        let seen = self.seen.lock().ok()?;
+        seen.get(path)
+            .filter(|(then, _)| *then == now)
+            .map(|&(_, outcome)| outcome)
+    }
+
+    /// Records a read. A PDF refused only for lack of a slot or of time is read again next scan.
+    fn record(&self, path: &Path, fingerprint: PdfFingerprint, outcome: Option<PdfRejection>) {
+        if matches!(outcome, Some(PdfRejection::Busy | PdfRejection::Timeout)) {
+            self.forget(path);
+            return;
+        }
+        let Ok(mut seen) = self.seen.lock() else {
+            return;
+        };
+        if seen.len() >= MAX_PDF_SCAN_CACHE_ENTRIES && !seen.contains_key(path) {
+            seen.clear();
+        }
+        seen.insert(path.to_path_buf(), (fingerprint, outcome));
+    }
+
+    fn forget(&self, path: &Path) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.remove(path);
+        }
+    }
+}
+
+/// What the walker on its blocking thread sends to the task that stores items, in order.
+enum ScanMessage {
+    /// Items to store.
+    Items(Vec<IngestItem>),
+    /// Every item of this PDF has been sent (#77 re-check S-1): it is recorded as read only if
+    /// they were all stored without error, so a store error never makes a rescan skip it.
+    PdfRead {
+        path: PathBuf,
+        fingerprint: PdfFingerprint,
+    },
+}
+
+impl From<Vec<IngestItem>> for ScanMessage {
+    fn from(items: Vec<IngestItem>) -> Self {
+        Self::Items(items)
+    }
+}
+
+/// Stores what the walker sends with `persist`, and records each PDF read once all its items
+/// are stored. A PDF's items are all sent after the message before them, the previous PDF's
+/// [`ScanMessage::PdfRead`] (or the start of the scan), so a store error in any batch since then
+/// keeps the PDF unrecorded. A walker whose messages are not all received (the scan was dropped)
+/// records nothing for the PDFs whose messages were lost.
+async fn persist_scan<F, Fut>(
+    rx: &mut mpsc::Receiver<ScanMessage>,
+    pdf_cache: &PdfScanCache,
+    mut persist: F,
+) -> IngestStats
+where
+    F: FnMut(Vec<IngestItem>) -> Fut,
+    Fut: std::future::Future<Output = IngestStats>,
+{
+    let mut aggregate = IngestStats::default();
+    let mut stored_since_last_pdf = true;
+    while let Some(message) = rx.recv().await {
+        match message {
+            ScanMessage::Items(items) => {
+                let stats = persist(items).await;
+                stored_since_last_pdf &= stats.errors.is_empty();
+                aggregate.merge(stats);
+            }
+            ScanMessage::PdfRead { path, fingerprint } => {
+                if stored_since_last_pdf {
+                    pdf_cache.record(&path, fingerprint, None);
+                } else {
+                    pdf_cache.forget(&path);
+                }
+                stored_since_last_pdf = true;
+            }
+        }
+    }
+    aggregate
+}
+
 #[derive(Default)]
 struct DebounceState {
     last_processed: HashMap<PathBuf, Instant>,
@@ -408,6 +525,7 @@ pub struct DropFolderWatcher<S: IngestStore> {
     sink: Arc<IngestSink<S>>,
     placeholder_detector: Arc<dyn PlaceholderDetector>,
     debounce_state: Mutex<DebounceState>,
+    pdf_cache: Arc<PdfScanCache>,
 }
 
 impl<S: IngestStore> DropFolderWatcher<S> {
@@ -418,6 +536,7 @@ impl<S: IngestStore> DropFolderWatcher<S> {
             sink,
             placeholder_detector: Arc::new(OsPlaceholderDetector),
             debounce_state: Mutex::new(DebounceState::default()),
+            pdf_cache: Arc::new(PdfScanCache::default()),
         })
     }
 
@@ -450,7 +569,8 @@ impl<S: IngestStore> DropFolderWatcher<S> {
 
         let config = Arc::clone(&self.config);
         let detector = Arc::clone(&self.placeholder_detector);
-        let (tx, mut rx) = mpsc::channel::<Vec<IngestItem>>(4);
+        let pdf_cache = Arc::clone(&self.pdf_cache);
+        let (tx, mut rx) = mpsc::channel::<ScanMessage>(4);
 
         let walk_handle = tokio::task::spawn_blocking(move || -> Result<IngestStats, ConnectorError> {
             let canonical_root = fs::canonicalize(&config.root)?;
@@ -459,6 +579,7 @@ impl<S: IngestStore> DropFolderWatcher<S> {
             walk_iterative(
                 &config,
                 detector.as_ref(),
+                &pdf_cache,
                 &canonical_root,
                 now,
                 &mut chunk,
@@ -466,19 +587,16 @@ impl<S: IngestStore> DropFolderWatcher<S> {
                 &mut stats,
             );
             if !chunk.is_empty() {
-                let _ = tx.blocking_send(chunk);
+                let _ = tx.blocking_send(ScanMessage::Items(chunk));
             }
             Ok(stats)
         });
 
-        let mut aggregate = IngestStats::default();
-        while let Some(chunk) = rx.recv().await {
-            let batch_stats = self
-                .sink
+        let mut aggregate = persist_scan(&mut rx, &self.pdf_cache, |chunk| {
+            self.sink
                 .persist_batch(IngestBatch::new(self.config.source.slug.clone(), chunk))
-                .await;
-            aggregate.merge(batch_stats);
-        }
+        })
+        .await;
 
         let walk_stats = walk_handle
             .await
@@ -597,7 +715,8 @@ impl<S: IngestStore> DropFolderWatcher<S> {
     ) -> Result<IngestStats, ConnectorError> {
         let config = Arc::clone(&self.config);
         let detector = Arc::clone(&self.placeholder_detector);
-        let (tx, mut rx) = mpsc::channel::<Vec<IngestItem>>(4);
+        let pdf_cache = Arc::clone(&self.pdf_cache);
+        let (tx, mut rx) = mpsc::channel::<ScanMessage>(4);
 
         let handle = tokio::task::spawn_blocking(move || -> Result<IngestStats, ConnectorError> {
             let canonical_root = fs::canonicalize(&config.root)?;
@@ -607,6 +726,7 @@ impl<S: IngestStore> DropFolderWatcher<S> {
                 process_file_entry(
                     &config,
                     detector.as_ref(),
+                    &pdf_cache,
                     path,
                     &canonical_root,
                     now_utc,
@@ -616,19 +736,16 @@ impl<S: IngestStore> DropFolderWatcher<S> {
                 );
             }
             if !chunk.is_empty() {
-                let _ = tx.blocking_send(chunk);
+                let _ = tx.blocking_send(ScanMessage::Items(chunk));
             }
             Ok(stats)
         });
 
-        let mut aggregate = IngestStats::default();
-        while let Some(chunk) = rx.recv().await {
-            let batch_stats = self
-                .sink
+        let mut aggregate = persist_scan(&mut rx, &self.pdf_cache, |chunk| {
+            self.sink
                 .persist_batch(IngestBatch::new(self.config.source.slug.clone(), chunk))
-                .await;
-            aggregate.merge(batch_stats);
-        }
+        })
+        .await;
 
         let work_stats = handle
             .await
@@ -638,28 +755,30 @@ impl<S: IngestStore> DropFolderWatcher<S> {
     }
 }
 
-pub(crate) fn push_item_chunked(
+pub(crate) fn push_item_chunked<M: From<Vec<IngestItem>>>(
     item: IngestItem,
     chunk: &mut Vec<IngestItem>,
-    tx: &mpsc::Sender<Vec<IngestItem>>,
+    tx: &mpsc::Sender<M>,
 ) {
     chunk.push(item);
     if chunk.len() >= PERSIST_CHUNK_SIZE {
         let full = std::mem::replace(chunk, Vec::with_capacity(PERSIST_CHUNK_SIZE));
-        let _ = tx.blocking_send(full);
+        let _ = tx.blocking_send(full.into());
     }
 }
 
 /// Iterative directory walker enforcing `max_walk_depth`, `max_files_per_scan`,
 /// pre-canonicalization placeholder detection (on both files and directories),
 /// and symlink-escape protection.
+#[allow(clippy::too_many_arguments)]
 fn walk_iterative(
     config: &DropFolderConfig,
     detector: &dyn PlaceholderDetector,
+    pdf_cache: &PdfScanCache,
     canonical_root: &Path,
     now: DateTime<Utc>,
     chunk: &mut Vec<IngestItem>,
-    tx: &mpsc::Sender<Vec<IngestItem>>,
+    tx: &mpsc::Sender<ScanMessage>,
     stats: &mut IngestStats,
 ) {
     let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.to_path_buf(), 0)];
@@ -730,6 +849,7 @@ fn walk_iterative(
                         process_file_entry(
                             config,
                             detector,
+                            pdf_cache,
                             &path,
                             canonical_root,
                             now,
@@ -769,6 +889,7 @@ fn walk_iterative(
                 process_file_entry(
                     config,
                     detector,
+                    pdf_cache,
                     &path,
                     canonical_root,
                     now,
@@ -790,11 +911,12 @@ fn walk_iterative(
 fn process_file_entry(
     config: &DropFolderConfig,
     detector: &dyn PlaceholderDetector,
+    pdf_cache: &PdfScanCache,
     path: &Path,
     canonical_root: &Path,
     now: DateTime<Utc>,
     chunk: &mut Vec<IngestItem>,
-    tx: &mpsc::Sender<Vec<IngestItem>>,
+    tx: &mpsc::Sender<ScanMessage>,
     stats: &mut IngestStats,
 ) {
     // 1. Check `symlink_metadata` and placeholder BEFORE calling `fs::canonicalize` or opening.
@@ -856,8 +978,8 @@ fn process_file_entry(
         return;
     }
 
-    // 3. Only parse supported extensions (.md, .txt, .csv, Google Takeout .json, and the OFX bank
-    //    statements .ofx / .qfx of Issue #76).
+    // 3. Only parse supported extensions (.md, .txt, .csv, Google Takeout .json, the OFX bank
+    //    statements .ofx / .qfx of Issue #76, and the PDFs of Issue #77).
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -865,7 +987,7 @@ fn process_file_entry(
     let Some(ext) = ext else {
         return;
     };
-    if !matches!(ext.as_str(), "md" | "txt" | "csv" | "json" | "ofx" | "qfx") {
+    if !matches!(ext.as_str(), "md" | "txt" | "csv" | "json" | "ofx" | "qfx" | "pdf") {
         return;
     }
     // Any `.json` may sit in a folder (settings, exports): one too large to be a Takeout sidecar
@@ -875,6 +997,8 @@ fn process_file_entry(
             return;
         }
         config.max_file_bytes.min(MAX_TAKEOUT_JSON_BYTES)
+    } else if ext == "pdf" {
+        config.max_file_bytes.min(MAX_PDF_FILE_BYTES as u64)
     } else {
         config.max_file_bytes
     };
@@ -890,6 +1014,24 @@ fn process_file_entry(
             .to_string(),
         );
         return;
+    }
+
+    // Issue #77 review SF-2: a PDF unchanged since it was last read is neither read nor parsed
+    // again; its chunks are stored already, and a refusal is reported again as it was.
+    let pdf_fingerprint = if ext == "pdf" {
+        PdfFingerprint::of(&target_meta)
+    } else {
+        None
+    };
+    if let Some(fingerprint) = pdf_fingerprint {
+        if let Some(outcome) = pdf_cache.unchanged(&canonical_path, fingerprint) {
+            stats.pdfs_unchanged += 1;
+            if let Some(rejection) = outcome {
+                let rel_str = normalize_rel_path(rel_path);
+                stats.errors.push(format!("PDF '{rel_str}': {rejection}"));
+            }
+            return;
+        }
     }
 
     let bytes = match read_file_bounded(&canonical_path, max_bytes) {
@@ -978,6 +1120,41 @@ fn process_file_entry(
                 .errors
                 .push(format!("OFX parse error in '{rel_str}': {err}")),
         },
+        // Issue #77: the text of a PDF, read by the sandboxed extractor and chunked into memories
+        // for semantic recall. A PDF is never the user's own words: always untrusted, whatever
+        // the folder's rule says.
+        "pdf" => match extract_pdf_text_blocking(&bytes, &PdfLimits::DROP_FOLDER) {
+            Ok(text) => {
+                if text.truncated {
+                    stats.errors.push(format!(
+                        "PDF '{rel_str}': only its first {} KiB of text was kept",
+                        PdfLimits::DROP_FOLDER.max_text_bytes / 1024
+                    ));
+                }
+                for item in pdf_memory_items(config, &rel_str, path, domain, &text, now) {
+                    push_item_chunked(item, chunk, tx);
+                }
+                // #77 re-check S-1: recorded as read only once its items are stored
+                // ([`persist_scan`]), so the last of them go out first.
+                if let Some(fingerprint) = pdf_fingerprint {
+                    if !chunk.is_empty() {
+                        let items =
+                            std::mem::replace(chunk, Vec::with_capacity(PERSIST_CHUNK_SIZE));
+                        let _ = tx.blocking_send(ScanMessage::Items(items));
+                    }
+                    let _ = tx.blocking_send(ScanMessage::PdfRead {
+                        path: canonical_path.clone(),
+                        fingerprint,
+                    });
+                }
+            }
+            Err(rejection) => {
+                if let Some(fingerprint) = pdf_fingerprint {
+                    pdf_cache.record(&canonical_path, fingerprint, Some(rejection));
+                }
+                stats.errors.push(format!("PDF '{rel_str}': {rejection}"));
+            }
+        },
         // Takeout sidecars and Keep notes; any other JSON is ignored without an error.
         "json" => {
             if let Some(item) =
@@ -988,6 +1165,65 @@ fn process_file_entry(
         }
         _ => {}
     }
+}
+
+/// Issue #77: one memory per chunk of a PDF's text ([`chunk_pdf_pages`]: page/paragraph-aware,
+/// 1,200 characters, 150 overlapping), `TrustTaint::UntrustedExternal` and without an embedding,
+/// so the local embedding backfill seals one for each like for any other memory. Keys are the
+/// file's path, the chunk's position and its text: a rescan stores nothing new; an edited PDF
+/// adds the chunks whose text changed (as an edited note does).
+fn pdf_memory_items(
+    config: &DropFolderConfig,
+    rel_str: &str,
+    path: &Path,
+    domain: DomainTag,
+    text: &PdfText,
+    now: DateTime<Utc>,
+) -> Vec<IngestItem> {
+    let stem = sanitize_attachment_name(
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default(),
+    );
+    let chunks = chunk_pdf_pages(&text.pages);
+    let total = chunks.len();
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(n, chunk)| {
+            let pages = if chunk.first_page == chunk.last_page {
+                format!("p. {}", chunk.first_page)
+            } else {
+                format!("pp. {}-{}", chunk.first_page, chunk.last_page)
+            };
+            let title = if total == 1 {
+                format!("{stem} ({pages})")
+            } else {
+                format!("{stem} ({pages}, part {} of {total})", n + 1)
+            };
+            let canonical = format!("{rel_str}\0{n}\0{}", chunk.text);
+            let dedup_key = compute_dedup_key(
+                &config.source.slug,
+                "drop_folder:pdf_chunk",
+                canonical.as_bytes(),
+            );
+            let entry = MemoryEntry {
+                id: deterministic_uuid(&dedup_key),
+                title,
+                content: chunk.text,
+                domain,
+                trust: TrustTaint::UntrustedExternal,
+                source_refs: vec![format!(
+                    "drop_folder:{}:{rel_str}#page={}",
+                    config.source.slug, chunk.first_page
+                )],
+                embedding: None,
+                created_at: now,
+                updated_at: now,
+            };
+            IngestItem::new(dedup_key, IngestRecord::Memory(entry))
+        })
+        .collect()
 }
 
 /// Reads at most `max_bytes + 1` bytes from `path` using `File::take`, preventing
@@ -1784,5 +2020,196 @@ mod tests {
         assert!(parse_amount_cents(".").is_err());
         assert!(parse_amount_cents("1.999").is_err());
         assert!(parse_amount_cents("not-a-number").is_err());
+    }
+
+    #[test]
+    fn the_pdf_scan_cache_keeps_no_read_refused_for_lack_of_a_slot_or_time() {
+        let cache = PdfScanCache::default();
+        let path = Path::new("inbox/lease.pdf");
+        let then = PdfFingerprint {
+            len: 10,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let later = PdfFingerprint {
+            len: 10,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+        };
+        for transient in [PdfRejection::Busy, PdfRejection::Timeout] {
+            cache.record(path, then, Some(transient));
+            assert_eq!(cache.unchanged(path, then), None, "{transient:?}");
+        }
+        cache.record(path, then, Some(PdfRejection::Encrypted));
+        assert_eq!(
+            cache.unchanged(path, then),
+            Some(Some(PdfRejection::Encrypted))
+        );
+        assert_eq!(cache.unchanged(path, later), None, "changed since");
+        cache.record(path, then, None);
+        assert_eq!(cache.unchanged(path, then), Some(None));
+        // A later transient refusal of the same file forgets the earlier read.
+        cache.record(path, then, Some(PdfRejection::Timeout));
+        assert_eq!(cache.unchanged(path, then), None);
+    }
+
+    /// A one-page PDF showing `line` in Helvetica.
+    fn one_page_pdf(line: &str) -> Vec<u8> {
+        let content = format!("BT /F1 12 Tf 72 720 Td ({line}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_owned(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_owned(),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (n, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{body}\nendobj\n", n + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            out.extend(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    /// What the walker sends for `paths` in one pass, and its own stats.
+    async fn walk(
+        config: &Arc<DropFolderConfig>,
+        cache: &Arc<PdfScanCache>,
+        paths: &[PathBuf],
+    ) -> (mpsc::Receiver<ScanMessage>, IngestStats) {
+        let (tx, rx) = mpsc::channel::<ScanMessage>(64);
+        let (config, cache, paths) = (Arc::clone(config), Arc::clone(cache), paths.to_vec());
+        let stats = tokio::task::spawn_blocking(move || {
+            let canonical_root = fs::canonicalize(&config.root).expect("root");
+            let mut stats = IngestStats::default();
+            let mut chunk = Vec::new();
+            for path in &paths {
+                process_file_entry(
+                    &config,
+                    &OsPlaceholderDetector,
+                    &cache,
+                    path,
+                    &canonical_root,
+                    Utc::now(),
+                    &mut chunk,
+                    &tx,
+                    &mut stats,
+                );
+            }
+            if !chunk.is_empty() {
+                let _ = tx.blocking_send(ScanMessage::Items(chunk));
+            }
+            stats
+        })
+        .await
+        .expect("walker");
+        (rx, stats)
+    }
+
+    fn store_result(error: Option<&str>) -> IngestStats {
+        IngestStats {
+            errors: error.map(str::to_owned).into_iter().collect(),
+            ..IngestStats::default()
+        }
+    }
+
+    /// #77 re-check S-1: a dropped PDF whose chunks hit a store error (SQLite busy, disk full)
+    /// is read again on the next scan instead of being skipped as unchanged forever. An error
+    /// storing another file's items after it does not keep it from being recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_pdf_is_recorded_as_read_only_once_its_items_are_stored() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("inbox");
+        fs::create_dir_all(&root).expect("inbox");
+        let pdf = root.join("lease.pdf");
+        let note = root.join("note.md");
+        fs::write(&pdf, one_page_pdf("The tenant pays rent on the first.")).expect("pdf");
+        fs::write(&note, "# A note\nwritten after the PDF").expect("note");
+        fs::write(root.join("fake.pdf"), b"not a pdf").expect("fake");
+        let config = Arc::new(
+            DropFolderConfig::new(
+                IngestSourceConfig {
+                    slug: "inbox".to_owned(),
+                    display_name: "Inbox".to_owned(),
+                    domain: DomainTag::Notes,
+                    trust: TrustTaint::TrustedUser,
+                    enabled: true,
+                },
+                &root,
+            )
+            .expect("config"),
+        );
+        let cache = Arc::new(PdfScanCache::default());
+        let canonical = fs::canonicalize(&pdf).expect("canonical");
+        let fingerprint = PdfFingerprint::of(&fs::metadata(&canonical).expect("meta"))
+            .expect("a modification time");
+        let paths = [pdf.clone(), note.clone(), root.join("fake.pdf")];
+
+        // 1. Every batch fails to store: nothing of the PDF is recorded.
+        let (mut rx, walked) = walk(&config, &cache, &paths).await;
+        assert_eq!(walked.errors.len(), 1, "{:?}", walked.errors);
+        assert_eq!(
+            cache.unchanged(&canonical, fingerprint),
+            None,
+            "the walker does not record a read PDF by itself"
+        );
+        let fake = fs::canonicalize(root.join("fake.pdf")).expect("fake");
+        let fake_fingerprint =
+            PdfFingerprint::of(&fs::metadata(&fake).expect("meta")).expect("mtime");
+        assert_eq!(
+            cache.unchanged(&fake, fake_fingerprint),
+            Some(Some(PdfRejection::NotPdf)),
+            "a refusal stores nothing, so it is recorded at once"
+        );
+        let mut batches = 0;
+        let stored = persist_scan(&mut rx, &cache, |items| {
+            batches += 1;
+            assert!(!items.is_empty());
+            std::future::ready(store_result(Some("database is locked")))
+        })
+        .await;
+        assert_eq!(batches, 2, "the PDF's chunks, then the note");
+        assert_eq!(stored.errors.len(), 2);
+        assert_eq!(cache.unchanged(&canonical, fingerprint), None);
+
+        // 2. Read again: its chunks are stored, the note's batch fails. Recorded.
+        let (mut rx, walked) = walk(&config, &cache, &paths).await;
+        assert_eq!(walked.pdfs_unchanged, 1, "only the fake was skipped");
+        let mut batch = 0;
+        persist_scan(&mut rx, &cache, |_| {
+            batch += 1;
+            std::future::ready(store_result((batch == 2).then_some("disk I/O error")))
+        })
+        .await;
+        assert_eq!(cache.unchanged(&canonical, fingerprint), Some(None));
+
+        // 3. Unchanged now: not read again.
+        let (mut rx, walked) = walk(&config, &cache, &paths).await;
+        assert_eq!(walked.pdfs_unchanged, 2);
+        let stored = persist_scan(&mut rx, &cache, |items| {
+            std::future::ready(IngestStats {
+                items_seen: items.len(),
+                ..IngestStats::default()
+            })
+        })
+        .await;
+        assert_eq!(stored.items_seen, 1, "only the note");
     }
 }

@@ -19,6 +19,7 @@ import {
   formatSize,
   MAX_ATTACHMENTS,
   MAX_IMAGE_BYTES,
+  MAX_PDF_BYTES,
   MAX_TEXT_BYTES,
   MAX_TOTAL_BYTES,
   MAX_WAV_BYTES,
@@ -93,12 +94,24 @@ describe("routeFile", () => {
     assert.equal((routeFile(fake("x", "text/x-weird", 10)) as { mime: string }).mime, "text/plain");
   });
 
-  it("refuses PDFs, archives and binaries in plain English", () => {
-    const pdf = routeFile(fake("report.pdf", "application/pdf", 10));
-    assert.equal(pdf.route, "reject");
-    assert.match((pdf as { reason: string }).reason, /PDFs can't be attached yet/);
-    assert.equal(routeFile(fake("report.PDF", "", 10)).route, "reject");
-    assert.equal(routeFile(fake("a.zip", "application/zip", 10)).route, "reject");
+  it("attaches PDFs for the daemon to read locally (Issue #77)", () => {
+    const pdf = { route: "attach", kind: "pdf", mime: "application/pdf" };
+    assert.deepEqual(routeFile(fake("report.pdf", "application/pdf", 10)), pdf);
+    assert.deepEqual(routeFile(fake("report.PDF", "", 10)), pdf);
+    assert.deepEqual(routeFile(fake("report.pdf", "application/octet-stream", 10)), pdf);
+    // A type the browser gives wins over the extension.
+    assert.equal((routeFile(fake("notes.pdf", "text/plain", 10)) as { kind: string }).kind, "text");
+    assert.equal(routeFile(fake("a.pdf", "application/pdf", MAX_PDF_BYTES)).route, "attach");
+    assert.match(
+      (routeFile(fake("a.pdf", "application/pdf", MAX_PDF_BYTES + 1)) as { reason: string }).reason,
+      /PDFs can be at most 8 MiB/,
+    );
+  });
+
+  it("refuses archives and binaries in plain English", () => {
+    const zip = routeFile(fake("a.zip", "application/zip", 10));
+    assert.equal(zip.route, "reject");
+    assert.match((zip as { reason: string }).reason, /images \(PNG, JPEG, WebP\), PDFs, text files/);
     assert.equal(routeFile(fake("a.exe", "", 10)).route, "reject");
   });
 
@@ -129,11 +142,13 @@ describe("routeFile", () => {
       fake("m.wav", "audio/wav", 1),
       fake("b.pdf", "application/pdf", 1),
       fake("c.md", "", 1),
+      fake("d.zip", "application/zip", 1),
     ]);
     assert.deepEqual(
       sorted.attach.map((a) => [a.file.name, a.kind]),
       [
         ["a.png", "image"],
+        ["b.pdf", "pdf"],
         ["c.md", "text"],
       ],
     );
@@ -182,7 +197,7 @@ describe("clipboard and drag", () => {
   });
 
   it("says the files stay local", () => {
-    assert.equal(DROP_HINT, "Drop images, text files, or .wav memos — stays local");
+    assert.equal(DROP_HINT, "Drop images, PDFs, text files, or .wav memos — stays local");
   });
 });
 
@@ -263,6 +278,9 @@ describe("privacy preview", () => {
     assert.deepEqual(attachmentDomains([]), []);
     assert.deepEqual(attachmentDomains([{ kind: "image" }]), ["vision"]);
     assert.deepEqual(attachmentDomains([{ kind: "text" }, { kind: "image" }]), ["vision", "notes"]);
+    // Issue #77: a PDF is the user's own document, like a text file.
+    assert.deepEqual(attachmentDomains([{ kind: "pdf" }]), ["notes"]);
+    assert.deepEqual(attachmentDomains([{ kind: "pdf" }, { kind: "text" }]), ["notes"]);
   });
 
   it("locks the pill and the topic chip to Local while files are attached", () => {
@@ -402,7 +420,7 @@ describe("Quick Chat wiring (Issue #51)", () => {
     // The overlay (`DROP_HINT`) and its blur / dragend / drop reset live in the shared hook.
     assert.match(chat, /export function DropOverlay\(\)[\s\S]*?\{DROP_HINT\}/);
     assert.match(chat, /export function useFileDrop\([\s\S]*?const events = \["blur", "dragend", "drop"\] as const;/);
-    assert.equal(DROP_HINT, "Drop images, text files, or .wav memos — stays local");
+    assert.equal(DROP_HINT, "Drop images, PDFs, text files, or .wav memos — stays local");
   });
 
   it("attaches pasted files without breaking a text paste", () => {

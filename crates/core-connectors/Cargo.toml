@@ -11,6 +11,10 @@ async-trait.workspace = true
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
 chrono.workspace = true
 chrono-tz.workspace = true
+# Issue #77 (ADR-047): pure-Rust PDF text extraction for chat attachments and the drop folder.
+# `#![forbid(unsafe_code)]` itself, with bounded (bomb-safe) stream decoding. No default
+# features: no `rayon` (the `pdf` module's decode budget is per thread) and no date crates.
+lopdf = { version = "0.48", default-features = false }
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
 rand = "0.8"
@@ -40,5 +44,8 @@ test-support = []
 
 [dev-dependencies]
 axum.workspace = true
+# Issue #77: builds the decompression-bomb fixtures of the `pdf` tests (already in the tree
+# through `lopdf`).
+flate2 = "1.1"
 tempfile = "3.13"
 tracing-subscriber.workspace = true
