@@ -476,6 +476,7 @@ export function Chat({
   openByIdRef.current = (id: string) => {
     const signal = leave();
     shownId.current = id;
+    setThread(threads.data?.find((t) => t.id === id) ?? archived.data?.find((t) => t.id === id));
     setMessages([]);
     void refresh(id, signal);
     reloadRail();
@@ -606,6 +607,7 @@ export function Chat({
         request.thread_id = created.id;
         shownId.current = created.id;
         setThread(created);
+        threads.mutate((list) => [created, ...(list ?? []).filter((item) => item.id !== created.id)]);
         // `/chat/new` becomes `/chat/<id>` in place, so Back returns to the list in one step.
         if (routeRef.current === "new") onRouteRef.current(created.id, true);
       } catch (cause) {
@@ -1308,7 +1310,7 @@ function ChatList({
               className="grow"
             />
           ) : (
-            <h1 className="min-w-0 grow shrink-0 text-lg font-semibold whitespace-nowrap">
+            <h1 className="min-w-0 grow truncate text-lg font-semibold">
               {brand.display_name}
             </h1>
           )}

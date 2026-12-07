@@ -178,6 +178,16 @@ describe("wireBackgroundSync", () => {
 describe("backAction", () => {
   const thread = "/chat/0b7e9a52-3c1d-4f7a-9e2b-6d8c1a4f5e30";
 
+  it("minimizes immediately while LockScreen is active, never mutating inert UI behind it", () => {
+    for (const pathname of ["/", "/chat/new", thread, "/pulse"]) {
+      assert.equal(
+        backAction({ locked: true, dialogOpen: true, pathname, canGoBack: true }),
+        "minimize",
+        pathname,
+      );
+    }
+  });
+
   it("closes an open dialog first, wherever the app is", () => {
     for (const pathname of ["/", "/chat", "/chat/new", thread, "/pulse", "/settings"]) {
       for (const canGoBack of [false, true]) {

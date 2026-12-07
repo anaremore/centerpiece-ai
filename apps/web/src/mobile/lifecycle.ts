@@ -131,7 +131,13 @@ export type BackAction =
   /** The chat list itself, the app's root: leave the app as Android's Home does. */
   | "minimize";
 
-export function backAction(state: { dialogOpen: boolean; pathname: string; canGoBack: boolean }): BackAction {
+export function backAction(state: {
+  locked?: boolean;
+  dialogOpen: boolean;
+  pathname: string;
+  canGoBack: boolean;
+}): BackAction {
+  if (state.locked) return "minimize";
   if (state.dialogOpen) return "close-dialog";
   const route = routeOf(state.pathname, "");
   if (route.id === "chat") {
@@ -143,6 +149,8 @@ export function backAction(state: { dialogOpen: boolean; pathname: string; canGo
 
 /** What the Back handler needs of the page; `nativeEntry` passes the real `document` and `history`. */
 export interface BackButtonHost {
+  /** True while `LockScreen` covers `#root`; Back minimizes instead of mutating inert UI behind it. */
+  locked?(): boolean;
   /** The topmost open modal `<dialog>`, if any. */
   openDialog(): { close(): void } | null;
   pathname(): string;
@@ -164,8 +172,10 @@ export function wireBackButton(plugins: unknown, host: BackButtonHost): () => vo
   let handle: { remove(): unknown } | undefined;
   const onBack = (data: unknown) => {
     if (removed) return;
-    const dialog = host.openDialog();
+    const locked = host.locked?.() === true;
+    const dialog = locked ? null : host.openDialog();
     const action = backAction({
+      locked,
       dialogOpen: dialog !== null,
       pathname: host.pathname(),
       canGoBack: (data as { canGoBack?: unknown } | null)?.canGoBack === true,

@@ -63,6 +63,7 @@ export async function bootMobileCompanion(options: { render: () => void }) {
   }
 
   wireBackButton(bridge.Plugins, {
+    locked: () => Boolean(gate && !gate.isUnlocked()),
     openDialog: () => {
       const open = document.querySelectorAll<HTMLDialogElement>("dialog[open]");
       return open.length > 0 ? open[open.length - 1]! : null;
