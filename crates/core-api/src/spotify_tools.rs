@@ -61,6 +61,34 @@ pub fn spotify_server_config() -> McpServerConfig {
         ])
 }
 
+/// Issue #59 (`ADR-036`): the playback commands that make a turn a Spotify turn without a `media`
+/// word ("play some jazz" is `public` to the classifier, where an ambiguous verb only counts next
+/// to a media word).
+const PLAYBACK_VERBS: [&str; 3] = ["play", "shuffle", "queue"];
+/// Words that open a request politely before its command.
+const POLITE_OPENERS: [&str; 8] = ["please", "can", "could", "would", "will", "you", "hey", "just"];
+/// Words after the verb that make it no playback command ("play around with rust").
+const NOT_PLAYBACK: [&str; 9] =
+    ["around", "with", "along", "by", "devil's", "dumb", "fair", "games", "chess"];
+
+/// Issue #59: whether `message` opens with a playback command ("play some jazz", "can you shuffle
+/// my liked songs?"), so the built-in `spotify` tools may be offered to a turn that has no `media`
+/// domain.
+pub(crate) fn asks_for_playback(message: &str) -> bool {
+    let words: Vec<String> = message
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let Some(start) = words.iter().position(|w| !POLITE_OPENERS.contains(&w.as_str())) else {
+        return false;
+    };
+    PLAYBACK_VERBS.contains(&words[start].as_str())
+        && words
+            .get(start + 1)
+            .is_none_or(|next| !NOT_PLAYBACK.contains(&next.as_str()))
+}
+
 /// Adds the tools when a Spotify account is connected and removes them when none is, unless a
 /// server with the id `spotify` comes from `config.toml` (left alone).
 pub async fn sync_spotify_tools(state: &AppState) {

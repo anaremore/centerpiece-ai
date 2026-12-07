@@ -396,7 +396,7 @@ pub(crate) async fn build_request_with(
         }
     }
     request.attachments = attachments;
-    let offer = offered_tools(state, body, &request, thread.locked_local).await;
+    let offer = offered_tools(state, body, &request, &domains, thread.locked_local).await;
     request.tools = offer.tools;
     request.on_device_tools = tools::on_device_tools(&state.mcp, &request.tools);
     if wants_ambient {
@@ -1039,10 +1039,15 @@ pub(crate) fn turn_stays_local(
 /// a turn that stays on the device ([`turn_stays_local`], or `force_local`) is offered every
 /// relevant tool, so "make the office purple" keeps its `hue` tools when a cloud API is configured;
 /// such an offer is pinned local ([`ToolOffer::pin_local`]).
+///
+/// Issue #59 (`ADR-036`): the built-in `hue` and `spotify` tools are offered only to a turn about
+/// them ([`builtin_server_offered`]), so a `public` question never carries them (which would keep
+/// it off a cloud that cannot use tools).
 async fn offered_tools(
     state: &AppState,
     body: &ChatRequest,
     request: &RouteRequest,
+    domains: &BTreeSet<DomainTag>,
     thread_locked: bool,
 ) -> ToolOffer {
     let cloud = state.router.cloud_info();
@@ -1061,17 +1066,10 @@ async fn offered_tools(
             .domain(server_id)
             .is_some_and(|d| policy.policy_for(d) == DomainPolicy::CloudAllowed)
     };
-    // Issue #52: the built-in `hue` server is registered at startup even when no Hue bridge is
-    // paired; never offer its tools on a bridge-less hub (otherwise text-only CLI clouds route
-    // `Public` turns like "turn down the brightness" locally for tools that cannot act).
-    let hide_builtin_hue =
-        state.hue.builtin_tools.load(Ordering::SeqCst) && !state.hue.has_bridges();
+    let builtin = builtin_server_offered(state, &body.message, domains);
     // Descriptions come from the server and can tell something about the data behind it.
     let mut tools = tools::offer(&state.mcp, &body.message, |tool| {
-        if hide_builtin_hue && tool.server_id == crate::hue_tools::HUE_SERVER_ID {
-            return false;
-        }
-        !may_leave || cloud_allowed(&tool.server_id)
+        builtin(&tool.server_id) && (!may_leave || cloud_allowed(&tool.server_id))
     });
     let mut pin_local = cloud_takes_tools
         && body.target == RouteTarget::Auto
@@ -1094,6 +1092,37 @@ async fn offered_tools(
         pin_local |= grounded && body.target == RouteTarget::Auto;
     }
     ToolOffer { tools, pin_local }
+}
+
+/// Issue #59 (`ADR-036`): which built-in servers one turn may be offered tools of, as a test of a
+/// server id. Every other server is decided by its keywords alone ([`tools::offer`]).
+///
+/// - The built-in `hue` server: only with a paired bridge (Issue #52), and only for a `smart_home`
+///   turn (its own words, or a short follow-up carrying the topic) or one that names a live room,
+///   zone, light or scene ("make it cozy in the office"; [`crate::hue_tools::mentions_live_name`]).
+/// - The built-in `spotify` server: only for a `media` turn, or one that opens with a playback
+///   command ("play some jazz"; [`crate::spotify_tools::asks_for_playback`]).
+///
+/// Decided once per turn, from in-RAM state only; the live names never leave this function.
+fn builtin_server_offered(
+    state: &AppState,
+    message: &str,
+    domains: &BTreeSet<DomainTag>,
+) -> impl Fn(&str) -> bool {
+    let builtin_hue = state.hue.builtin_tools.load(Ordering::SeqCst);
+    let hue = !builtin_hue
+        || (state.hue.has_bridges()
+            && (domains.contains(&DomainTag::SmartHome)
+                || crate::hue_tools::mentions_live_hue_name(&state.hue, message)));
+    let builtin_spotify = state.spotify.tools_registered.load(Ordering::SeqCst);
+    let spotify = !builtin_spotify
+        || domains.contains(&DomainTag::Media)
+        || crate::spotify_tools::asks_for_playback(message);
+    move |server_id: &str| match server_id {
+        crate::hue_tools::HUE_SERVER_ID => hue,
+        crate::spotify_tools::SPOTIFY_SERVER_ID => spotify,
+        _ => true,
+    }
 }
 
 /// A call proposed by a model may contain anything the model has seen.
@@ -3030,5 +3059,253 @@ mod offer_tests {
             .expect("request");
         let cards: Vec<DomainTag> = request.verified_cards.iter().map(|c| c.domain).collect();
         assert_eq!(cards, [DomainTag::Email]);
+    }
+
+    // ---- Issue #59 (`ADR-036`): domain- and entity-gated built-in tool offers -----------------
+
+    /// The HTTP cloud of the tests, presented as one that cannot use tools (a subscription CLI
+    /// such as `claude-cli-default`).
+    struct TextOnly(core_router::HttpCloudDispatcher);
+
+    #[async_trait]
+    impl core_router::CloudDispatcher for TextOnly {
+        fn info(&self) -> core_router::CloudBackendInfo {
+            core_router::CloudBackendInfo { supports_tools: false, ..self.0.info() }
+        }
+
+        fn preflight(&self) -> core_router::RouterResult<()> {
+            self.0.preflight()
+        }
+
+        async fn dispatch(
+            &self,
+            request: CloudCleared<core_router::PreparedRequest>,
+        ) -> core_router::RouterResult<core_router::ProviderStream> {
+            self.0.dispatch(request).await
+        }
+    }
+
+    type Hits = Arc<std::sync::atomic::AtomicUsize>;
+
+    /// An OpenAI-compatible loopback model that answers `reply`, and how many requests it got.
+    async fn mock_model(reply: &'static str) -> (String, Hits) {
+        use axum::{extract::State, http::header, response::IntoResponse, routing::post, Router};
+        let hits: Hits = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |State(hits): State<Hits>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let chunk = json!({ "choices": [{ "delta": { "content": reply } }] });
+                    ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                        .into_response()
+                }),
+            )
+            .with_state(Arc::clone(&hits));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, hits)
+    }
+
+    /// The hub of the live report: a paired Hue bridge whose living room is renamed "Office", the
+    /// built-in `hue`, `personal` and `web` servers (and `spotify` when `spotify` is set), and a
+    /// cloud that cannot use tools. Also what its local and cloud models received.
+    struct CliHub {
+        state: AppState,
+        local: Hits,
+        cloud: Hits,
+    }
+
+    async fn cli_hub(spotify: bool) -> CliHub {
+        use core_connectors::hue::test_bridge::{test_anchors, TestBridge, TestCert};
+        let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([59; 32])).expect("store"));
+        let (local, local_hits) = mock_model("local answer").await;
+        let (cloud, cloud_hits) = mock_model("cloud answer").await;
+        let cloud_config =
+            CloudProviderConfig::new(CloudProviderKind::OpenAiCompatible, &cloud, "cloud-model", "cloud-key");
+        let config = RouterConfig {
+            local: core_router::LocalProviderConfig { base_url: local, ..core_router::LocalProviderConfig::default() },
+            cloud: Some(cloud_config.clone()),
+            ..RouterConfig::default()
+        };
+        let client = reqwest::Client::builder().no_proxy().build().expect("client");
+        let router = ModelRouter::new(config, PrivacyPolicy::default(), Arc::clone(&store) as _, Arc::clone(&store) as _)
+            .expect("router")
+            .with_cloud_dispatcher(Arc::new(TextOnly(core_router::HttpCloudDispatcher::new(client, cloud_config))));
+        assert!(router.cloud_info().is_some_and(|cloud| !cloud.supports_tools));
+        let pairing = crate::PairingConfig { app_url: "https://app.example".to_owned(), relay_url: None };
+        let devices = crate::DeviceService::load(Arc::clone(&store), pairing).await.expect("devices");
+        let access = crate::AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
+        let bridge = TestBridge::start(TestCert::SelfSigned).await;
+        let state = AppState::new(Arc::clone(&store), Arc::new(router), Arc::new(devices), access)
+            .with_hue_net(crate::hue::HueNet::for_tests(test_anchors(), bridge.addr));
+        crate::hue_tools::register_hue_tools(state.mcp(), Arc::clone(&state.hue))
+            .await
+            .expect("hue tools");
+        assert!(crate::os_tools::register_personal_tools(state.mcp(), Arc::clone(&store))
+            .await
+            .expect("personal tools"));
+        crate::web_images::start_web_tools(&state).await;
+        assert!(state.mcp().domain("web").is_some());
+        if spotify {
+            assert!(crate::spotify_tools::register_spotify_tools(state.mcp(), state.spotify.api.clone(), Arc::clone(&store))
+                .await
+                .expect("spotify tools"));
+            state.spotify.tools_registered.store(true, Ordering::SeqCst);
+        }
+        state.hue.start_test_bridge("hue").await;
+        assert!(state.hue.has_bridges());
+
+        state.hue.rename_test_living_room(&bridge, "Office").await;
+
+        let now = Utc::now();
+        store
+            .create_thread(&ChatThread {
+                id: THREAD,
+                title: "t".to_owned(),
+                taint_domains: BTreeSet::new(),
+                trust: TrustTaint::TrustedUser,
+                locked_local: false,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            })
+            .await
+            .expect("thread");
+        CliHub { state, local: local_hits, cloud: cloud_hits }
+    }
+
+    /// Routes `request` as a chat would, and stores the turn.
+    async fn route(state: &AppState, request: RouteRequest) -> core_router::RoutingDecision {
+        state
+            .router
+            .route_stream(request)
+            .await
+            .expect("route")
+            .collect_and_persist()
+            .await
+            .expect("collect")
+            .decision
+    }
+
+    const HEAT_PUMPS: &str = "I'm trying to understand how heat pumps work in 2 sentences";
+
+    /// Issue #59, the live report: with a paired Hue bridge and a text-only cloud, a `public`
+    /// question is offered no tool at all (no `hue__*` filler, no `personal__*`, no
+    /// `web__search_images`), stays `auto` and is answered by the cloud. Fails without the gate:
+    /// the four `hue__*` tools filled the budget, were grounded, and pinned the turn local
+    /// (`caller_forced_local`).
+    #[tokio::test]
+    async fn a_public_question_on_a_hue_hub_goes_to_a_text_only_cloud_with_no_tools() {
+        let hub = cli_hub(false).await;
+        for request_body in [auto_body(HEAT_PUMPS, false), body(HEAT_PUMPS, &["public"], "auto")] {
+            let (request, _) = build_request(&hub.state, &request_body).await.expect("request");
+            assert_eq!(request.input_domains, BTreeSet::from([DomainTag::Public]));
+            assert!(request.tools.is_empty(), "{:?}", names(&request));
+            assert_eq!(request.target, RouteTarget::Auto);
+        }
+        let (request, _) = build_request(&hub.state, &body(HEAT_PUMPS, &["public"], "auto")).await.expect("request");
+        let decision = route(&hub.state, request).await;
+        assert_eq!(decision.backend, core_router::SelectedBackend::Cloud, "{decision:?}");
+        assert_eq!(hub.cloud.load(Ordering::SeqCst), 1);
+        assert_eq!(hub.local.load(Ordering::SeqCst), 0);
+        hub.state.hue.shutdown().await;
+    }
+
+    /// Issue #59: in the same thread, a `public` turn after a `health` one (answered on this
+    /// device) also gets no tool and goes to the text-only cloud, leaving the health turn out of
+    /// its prompt (clean room).
+    #[tokio::test]
+    async fn a_public_turn_after_a_health_turn_hops_to_the_cloud_without_it() {
+        let hub = cli_hub(false).await;
+        let (health, _) = build_request(&hub.state, &auto_body("I'm trying to understand my blood test", false))
+            .await
+            .expect("request");
+        assert_eq!(health.input_domains, BTreeSet::from([DomainTag::Health]));
+        assert!(health.tools.is_empty(), "{:?}", names(&health));
+        let decision = route(&hub.state, health).await;
+        assert_eq!(decision.backend, core_router::SelectedBackend::Local);
+        assert_eq!(hub.local.load(Ordering::SeqCst), 1);
+
+        let (public, _) = build_request(&hub.state, &body("Compare Postgres vs SQLite", &["public"], "auto"))
+            .await
+            .expect("request");
+        assert!(public.tools.is_empty(), "{:?}", names(&public));
+        assert_eq!(public.target, RouteTarget::Auto);
+        let decision = route(&hub.state, public).await;
+        assert_eq!(decision.backend, core_router::SelectedBackend::Cloud, "{decision:?}");
+        assert!(decision.omitted_turns >= 1, "{decision:?}");
+        assert!(!decision.domains.contains(&DomainTag::Health), "{decision:?}");
+        assert_eq!(hub.cloud.load(Ordering::SeqCst), 1);
+        hub.state.hue.shutdown().await;
+    }
+
+    /// Issue #59, no regression: a turn about the home still gets the grounded `hue__*` tools and
+    /// is pinned local: one that names a live room without a smart home word ("make it cozy in
+    /// the office"), `smart_home` commands ("turn off the lights", "dim to 30%"), and a short
+    /// follow-up that carries `smart_home` ("actually make them warm white instead").
+    #[tokio::test]
+    async fn a_turn_about_the_home_keeps_its_grounded_hue_tools() {
+        let hub = cli_hub(false).await;
+        let grounded = |request: &RouteRequest, message: &str| {
+            let tools = names(request);
+            assert!(tools.iter().any(|t| t.starts_with("hue__")), "{message}: {tools:?}");
+            assert!(
+                tools.iter().all(|t| t.starts_with("hue__")),
+                "{message}: only Hue tools fit the turn: {tools:?}"
+            );
+            let room = request
+                .tools
+                .iter()
+                .find(|t| t.name == "hue__set_room_light")
+                .unwrap_or_else(|| panic!("{message}: {tools:?}"));
+            assert_eq!(room.parameters["properties"]["room"]["enum"], json!(["Office", "Upstairs"]), "{message}");
+            assert_eq!(request.target, RouteTarget::ForceLocal, "{message}");
+        };
+
+        let cozy = "make it cozy in the office";
+        let (request, _) = build_request(&hub.state, &auto_body(cozy, false)).await.expect("request");
+        assert!(!request.input_domains.contains(&DomainTag::SmartHome), "{:?}", request.input_domains);
+        grounded(&request, cozy);
+        // The live name counts under an explicit `public` choice as well.
+        let (request, _) = build_request(&hub.state, &body(cozy, &["public"], "auto")).await.expect("request");
+        grounded(&request, cozy);
+
+        for command in ["turn off the lights", "dim to 30%"] {
+            let (request, _) = build_request(&hub.state, &auto_body(command, false)).await.expect("request");
+            assert!(request.input_domains.contains(&DomainTag::SmartHome), "{command}: {:?}", request.input_domains);
+            grounded(&request, command);
+        }
+
+        let (first, _) = build_request(&hub.state, &auto_body("office lights off", false)).await.expect("request");
+        grounded(&first, "office lights off");
+        route(&hub.state, first).await;
+        let follow_up = "actually make them warm white instead";
+        let (request, _) = build_request(&hub.state, &auto_body(follow_up, false)).await.expect("request");
+        assert!(request.input_domains.contains(&DomainTag::SmartHome), "{:?}", request.input_domains);
+        grounded(&request, follow_up);
+        hub.state.hue.shutdown().await;
+    }
+
+    /// Issue #59: with the built-in `spotify` tools registered, a `public` question is offered none
+    /// of them, while a playback command ("play some jazz", `public` to the classifier) or a `media`
+    /// turn is. Fails without the gate: the heat pump question was offered `hue__activate_scene`,
+    /// `hue__all_lights_off`, `spotify__control` and `spotify__library`.
+    #[tokio::test]
+    async fn spotify_tools_are_offered_only_to_a_media_or_playback_turn() {
+        let hub = cli_hub(true).await;
+        let spotify = |request: &RouteRequest| names(request).iter().any(|t| t.starts_with("spotify__"));
+        let (request, _) = build_request(&hub.state, &auto_body(HEAT_PUMPS, false)).await.expect("request");
+        assert!(request.tools.is_empty(), "{:?}", names(&request));
+        assert_eq!(request.target, RouteTarget::Auto);
+
+        for (message, media) in [("play some jazz", false), ("skip this song", true), ("set the volume to 30", true)] {
+            let (request, _) = build_request(&hub.state, &auto_body(message, false)).await.expect("request");
+            assert_eq!(request.input_domains.contains(&DomainTag::Media), media, "{message}: {:?}", request.input_domains);
+            assert!(spotify(&request), "{message}: {:?}", names(&request));
+            assert!(names(&request).iter().all(|t| t.starts_with("spotify__")), "{message}: {:?}", names(&request));
+        }
+        hub.state.hue.shutdown().await;
     }
 }

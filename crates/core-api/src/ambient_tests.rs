@@ -623,7 +623,7 @@ async fn cozy_turn(seed: Seed) -> CozyTurn {
                 let delta = if seen.len() == 1 {
                     json!({ "tool_calls": [{ "index": 0, "id": "c1", "function": {
                         "name": "hue__set_room_light",
-                        "arguments": "{\"room\":\"Living room\",\"color_temp_k\":2700,\"brightness\":40}",
+                        "arguments": "{\"room\":\"Office\",\"color_temp_k\":2700,\"brightness\":40}",
                     } }] })
                 } else {
                     json!({ "content": "It is cozy now." })
@@ -656,6 +656,9 @@ async fn cozy_turn(seed: Seed) -> CozyTurn {
     let state = AppState::new(Arc::clone(&store), Arc::new(router), Arc::new(devices), access)
         .with_hue_net(crate::hue::HueNet::for_tests(test_anchors(), bridge.addr));
     state.hue.start_test_bridge("hue").await;
+    // Issue #59: as on the live hub, "the office" is a room of the bridge; that is what offers the
+    // `hue` tools to a message with no lighting word.
+    state.hue.rename_test_living_room(&bridge, "Office").await;
     crate::hue_tools::register_hue_tools(state.mcp(), Arc::clone(&state.hue)).await.expect("register");
 
     if seed.calendar {

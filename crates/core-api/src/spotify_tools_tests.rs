@@ -604,3 +604,33 @@ async fn the_tool_follow_up_of_a_clean_turn_keeps_the_clean_room() {
         }
     }
 }
+
+/// Issue #59 (`ADR-036`): a message that opens with a playback command asks for Spotify even
+/// without a `media` word; a public question, or "play" as anything but a command, does not.
+#[test]
+fn only_a_leading_playback_command_asks_for_playback() {
+    for asks in [
+        "play some jazz",
+        "Play Miles Davis",
+        "please play lofi beats",
+        "can you play something relaxing?",
+        "hey, shuffle my liked songs",
+        "queue the new Radiohead album",
+        "play",
+    ] {
+        assert!(asks_for_playback(asks), "{asks}");
+    }
+    for not in [
+        "I'm trying to understand how heat pumps work in 2 sentences",
+        "Compare Postgres vs SQLite",
+        "play around with rust lifetimes",
+        "can you play devil's advocate?",
+        "how do kids play chess?",
+        "what does display mean",
+        "a queue in rust",
+        "",
+        "please",
+    ] {
+        assert!(!asks_for_playback(not), "{not}");
+    }
+}

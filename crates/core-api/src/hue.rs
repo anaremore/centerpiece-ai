@@ -872,6 +872,32 @@ impl HueManager {
             RunningBridge { bridge_id: TEST_BRIDGE_ID.to_owned(), ip, live, control },
         );
     }
+
+    /// For tests: renames the stand-in's living room to `name` through its live event stream and
+    /// waits until the snapshot shows it (Issue #59: the live setup's room "Office").
+    pub(crate) async fn rename_test_living_room(
+        &self,
+        bridge: &core_connectors::hue::test_bridge::TestBridge,
+        name: &str,
+    ) {
+        use core_connectors::hue::test_bridge::LIVING_ROOM;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while bridge.open_streams() == 0 {
+            assert!(std::time::Instant::now() < deadline, "the event stream never opened");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        bridge.push_event(&serde_json::json!([{ "type": "update", "data": [
+            { "id": LIVING_ROOM, "type": "room", "metadata": { "name": name } }
+        ] }]));
+        while !self
+            .bridges()
+            .iter()
+            .any(|b| b.snapshot.rooms.values().any(|room| room.name == name))
+        {
+            assert!(std::time::Instant::now() < deadline, "the rename never arrived");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
 }
 
 #[cfg(test)]

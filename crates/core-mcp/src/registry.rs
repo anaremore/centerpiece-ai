@@ -318,6 +318,29 @@ impl ToolRegistry {
     /// out tools that have no word in common with the request.
     #[must_use]
     pub fn select_tools_for_turn(&self, request: &str, wanted: usize) -> Vec<RegisteredTool> {
+        self.select_tools_for_turn_where(request, wanted, |_| true)
+    }
+
+    /// [`Self::select_tools_for_turn`] among the tools `keep` accepts only. A tool left out never
+    /// takes a place in the budget (Issue #59: a tool gated out of one turn does not crowd out a
+    /// relevant one).
+    #[must_use]
+    pub fn select_tools_for_turn_where(
+        &self,
+        request: &str,
+        wanted: usize,
+        keep: impl Fn(&RegisteredTool) -> bool,
+    ) -> Vec<RegisteredTool> {
+        self.ranked_tools_for_turn(request)
+            .into_iter()
+            .filter(|tool| keep(tool))
+            .take(wanted.min(MAX_TOOLS_PER_LOCAL_TURN))
+            .collect()
+    }
+
+    /// Every tool with a word in common with `request`, best first, with no budget applied.
+    #[must_use]
+    pub fn ranked_tools_for_turn(&self, request: &str) -> Vec<RegisteredTool> {
         let words = words(request);
         let mut ranked: Vec<(u32, &RegisteredTool)> = self
             .servers
@@ -331,11 +354,7 @@ impl ToolRegistry {
             .filter(|(score, _)| *score > 0)
             .collect();
         ranked.sort_by_key(|(score, tool)| (Reverse(*score), tool.qualified_name()));
-        ranked
-            .into_iter()
-            .take(wanted.min(MAX_TOOLS_PER_LOCAL_TURN))
-            .map(|(_, tool)| tool.clone())
-            .collect()
+        ranked.into_iter().map(|(_, tool)| tool.clone()).collect()
     }
 }
 
@@ -473,6 +492,16 @@ mod tests {
         }
         assert_eq!(registry.select_tools_for_turn("light", 2).len(), 2);
         assert!(registry.select_tools_for_turn("light", 0).is_empty());
+
+        // Issue #59: a tool `keep` refuses never takes a place in the budget.
+        let kept = registry.select_tools_for_turn_where("turn on the lights", 4, |tool| {
+            tool.server_id != "budget" && tool.server_id != "ha"
+        });
+        let names: Vec<String> = kept.iter().map(RegisteredTool::qualified_name).collect();
+        assert_eq!(names, ["hue__light_0", "hue__light_1", "hue__light_2", "hue__light_3"]);
+        let kept = registry.select_tools_for_turn_where("turn on the lights", 4, |tool| tool.server_id == "ha");
+        assert_eq!(kept.len(), 4);
+        assert!(kept.iter().all(|tool| tool.server_id == "ha"));
     }
 
     #[test]

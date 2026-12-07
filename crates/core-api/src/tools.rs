@@ -24,15 +24,15 @@ const MAX_RESULT_CHARS: usize = 16 * 1024;
 /// Longest tool name that all model APIs accept.
 const MAX_NAME_LEN: usize = 64;
 
-/// The tools that fit `message` best and are `allowed`.
+/// The tools that fit `message` best and are `allowed`. A tool that is not allowed never takes a
+/// place in the budget (Issue #59).
 pub fn offer(
     mcp: &McpHost,
     message: &str,
     allowed: impl Fn(&RegisteredTool) -> bool,
 ) -> Vec<ToolDefinition> {
-    mcp.select_tools_for_turn(message, MAX_OFFERED)
+    mcp.select_tools_for_turn_where(message, MAX_OFFERED, allowed)
         .into_iter()
-        .filter(|tool| allowed(tool))
         .map(|tool| ToolDefinition {
             name: tool.qualified_name(),
             description: tool.description,

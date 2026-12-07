@@ -214,6 +214,26 @@ impl McpHost {
             .with_servers(|servers| servers.registry.select_tools_for_turn(request, wanted))
     }
 
+    /// [`Self::select_tools_for_turn`] among the tools `keep` accepts only, so a tool left out
+    /// never takes a place in the budget (Issue #59).
+    #[must_use]
+    pub fn select_tools_for_turn_where(
+        &self,
+        request: &str,
+        wanted: usize,
+        keep: impl Fn(&RegisteredTool) -> bool,
+    ) -> Vec<RegisteredTool> {
+        // `keep` runs after the lock is released: it may itself read this host (`domain`).
+        let ranked = self
+            .inner
+            .with_servers(|servers| servers.registry.ranked_tools_for_turn(request));
+        ranked
+            .into_iter()
+            .filter(|tool| keep(tool))
+            .take(wanted.min(crate::MAX_TOOLS_PER_LOCAL_TURN))
+            .collect()
+    }
+
     /// All tools of all servers.
     #[must_use]
     pub fn tools(&self) -> Vec<RegisteredTool> {

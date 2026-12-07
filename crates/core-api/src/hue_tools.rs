@@ -203,6 +203,52 @@ pub(crate) fn ground_offered_tools(hue: &HueManager, tools: &mut [ToolDefinition
     ground_schemas(&snapshots, tools)
 }
 
+/// Issue #59 (`ADR-036`): whether `message` names a live room, zone, light (or plug) or scene of
+/// `snapshots`: the name's words appear in the message as consecutive whole words, case and a
+/// leading "the" ignored ("make it cozy in the office" names the room "Office"). A scene counts by
+/// its name alone only when that name has more than one word: Hue's stock per-room scenes ("Read",
+/// "Bright", "Relax") are everyday words, and "I read that heat pumps..." is no smart home turn.
+/// Reads only the given in-RAM snapshots.
+pub(crate) fn mentions_live_name(snapshots: &[HueSnapshot], message: &str) -> bool {
+    let said = name_words(message);
+    if said.is_empty() {
+        return false;
+    }
+    let named = |name: &str, min_words: usize| {
+        let mut words = name_words(name);
+        if words.first().is_some_and(|w| w == "the") {
+            words.remove(0);
+        }
+        words.len() >= min_words
+            && words.iter().map(|w| w.chars().count()).sum::<usize>() >= 2
+            && said.windows(words.len()).any(|window| window == words.as_slice())
+    };
+    snapshots.iter().any(|snapshot| {
+        snapshot
+            .rooms
+            .values()
+            .chain(snapshot.zones.values())
+            .any(|group| named(&group.name, 1))
+            || snapshot.lights.values().any(|light| named(&light.name, 1))
+            || snapshot.scenes.values().any(|scene| named(&scene.name, 2))
+    })
+}
+
+/// The lowercase alphanumeric words of `text`, in order.
+fn name_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// [`mentions_live_name`] against every paired bridge of `hue` (in-RAM snapshots, never a network
+/// call).
+pub(crate) fn mentions_live_hue_name(hue: &HueManager, message: &str) -> bool {
+    let snapshots: Vec<HueSnapshot> = hue.bridges().into_iter().map(|b| b.snapshot).collect();
+    mentions_live_name(&snapshots, message)
+}
+
 /// The in-process transport behind the `hue` tools.
 pub struct HueLocalTools {
     hue: Arc<HueManager>,
@@ -1457,6 +1503,41 @@ mod tests {
             tools.iter().map(|t| &t.parameters).collect::<Vec<_>>(),
             offered().iter().map(|t| &t.parameters).collect::<Vec<_>>()
         );
+    }
+
+    /// Issue #59 (`ADR-036`): a message names a live room, zone, light or (multi-word) scene as
+    /// whole words, case ignored; a substring, a word inside another word or a stock one-word scene
+    /// ("Relax") does not. Fails without `mentions_live_name` (it did not exist: every built-in
+    /// `hue` offer was decided by keywords alone).
+    #[test]
+    fn a_message_names_live_rooms_zones_lights_and_scenes_as_whole_words() {
+        let mut bridges = two_bridges();
+        bridges[1].scenes.insert("s4".into(), scene("s4", "Savanna sunset"));
+        for named in [
+            "make it cozy in the office",
+            "OFFICE please",
+            "is the living-room too bright?",
+            "warmer upstairs",
+            "the desk lamp at 30%",
+            "switch the Coffee machine off",
+            "set savanna sunset",
+            "turn on the bedroom",
+        ] {
+            assert!(mentions_live_name(&bridges, named), "{named}");
+        }
+        for unrelated in [
+            "I'm trying to understand how heat pumps work in 2 sentences",
+            "Compare Postgres vs SQLite",
+            "officer, what happened?",
+            "how do I relax before an exam?",
+            "concentrate on the essay",
+            "living things need water",
+            "a desk is not a lamp",
+            "",
+        ] {
+            assert!(!mentions_live_name(&bridges, unrelated), "{unrelated}");
+        }
+        assert!(!mentions_live_name(&[], "make it cozy in the office"));
     }
 
     #[test]
