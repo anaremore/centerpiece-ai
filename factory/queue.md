@@ -11,6 +11,10 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
   1. Include up to 3 trusted open task titles in `<situational_awareness>` LifeMap (`Tasks (3 open): ...`, zero `UntrustedExternal` task titles) so 8B models never hallucinate fake task titles to match an open-task count.
   2. Fix `TASKS` card hydration & post-`personal__schedule_reminder` / `personal__create_task` refresh so all open tasks across domains (not just `domain == Tasks`) and newly created reminders appear immediately in the `TASKS` card.
   3. Keep `TurnActivityPill` clean on plain casual turns (e.g., `"hey, thanks!"`) when a turn was only pinned because of ambient LifeMap admission rather than actual private domains, memories, cards, tools, or attachments.
+- **Issue #59 (`v0.7`, Tier B w/ Tier A rigor on `offered_tools` — Dispatched to Claude 2):** **Domain- & Entity-Gated Built-In Tool Offers (`hue`, `spotify`) so `Auto` Routes `Public` Turns to Text-Only Cloud CLIs**:
+  - Live testing on a paired Hue bridge + `claude` subscription CLI revealed `offered_tools` was offering `hue__set_room_light` as fallback filler on `Public` turns (`"I'm trying to understand how heat pumps work"`), causing `#53` grounding / `cloud_backend_cannot_use_tools` to trap 100% of `Public` `Auto` turns on Local.
+  - Gate built-in `hue` tools in `offered_tools` so they are offered ONLY when `domains` contains `SmartHome` OR the message mentions a live Hue room/zone/light/scene name (e.g. `"make it cozy in the office"`), and built-in `spotify` tools ONLY when `domains` contains `Media`.
+  - Keep `Public` non-tool turns at `tools = []` so `Auto` streams straight from Cloud CLIs (`claude`/`codex`/`gemini`), including seamless `Local → Cloud` clean-room hops inside the same thread.
 
 ---
 
