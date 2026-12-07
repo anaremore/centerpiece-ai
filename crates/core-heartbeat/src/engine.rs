@@ -3,11 +3,14 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use core_router::{Clock, SystemClock};
-use core_store::{InsightStore, LedgerStore, MemoryStore, TaskStore, TimeSeriesStore};
+use core_store::{
+    InsightStore, LedgerStore, MemoryStore, RawCaptureStore, TaskStore, TimeSeriesStore,
+};
 use core_types::ProactiveInsight;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::calendar::DayZone;
 use crate::error::HeartbeatResult;
 use crate::push::{PushDispatchReport, PushDispatcher};
 use crate::rules::{
@@ -42,9 +45,11 @@ pub struct HeartbeatEngine {
     ledger: Arc<dyn LedgerStore>,
     tasks: Arc<dyn TaskStore>,
     memories: Arc<dyn MemoryStore>,
+    raw_captures: Arc<dyn RawCaptureStore>,
     insights: Arc<dyn InsightStore>,
     push: Option<Arc<PushDispatcher>>,
     clock: Arc<dyn Clock>,
+    zone: DayZone,
     last_run: Mutex<HashMap<String, DateTime<Utc>>>,
 }
 
@@ -58,6 +63,7 @@ impl HeartbeatEngine {
         ledger: Arc<dyn LedgerStore>,
         tasks: Arc<dyn TaskStore>,
         memories: Arc<dyn MemoryStore>,
+        raw_captures: Arc<dyn RawCaptureStore>,
         insights: Arc<dyn InsightStore>,
         push: Option<Arc<PushDispatcher>>,
         clock: Arc<dyn Clock>,
@@ -68,9 +74,11 @@ impl HeartbeatEngine {
             ledger,
             tasks,
             memories,
+            raw_captures,
             insights,
             push,
             clock,
+            zone: DayZone::System,
             last_run: Mutex::new(HashMap::new()),
         }
     }
@@ -83,7 +91,13 @@ impl HeartbeatEngine {
         push: Option<Arc<PushDispatcher>>,
     ) -> Self
     where
-        S: TimeSeriesStore + LedgerStore + TaskStore + MemoryStore + InsightStore + 'static,
+        S: TimeSeriesStore
+            + LedgerStore
+            + TaskStore
+            + MemoryStore
+            + RawCaptureStore
+            + InsightStore
+            + 'static,
     {
         Self::with_store_and_clock(store, registry, push, Arc::new(SystemClock))
     }
@@ -97,12 +111,19 @@ impl HeartbeatEngine {
         clock: Arc<dyn Clock>,
     ) -> Self
     where
-        S: TimeSeriesStore + LedgerStore + TaskStore + MemoryStore + InsightStore + 'static,
+        S: TimeSeriesStore
+            + LedgerStore
+            + TaskStore
+            + MemoryStore
+            + RawCaptureStore
+            + InsightStore
+            + 'static,
     {
         let time_series: Arc<dyn TimeSeriesStore> = store.clone();
         let ledger: Arc<dyn LedgerStore> = store.clone();
         let tasks: Arc<dyn TaskStore> = store.clone();
         let memories: Arc<dyn MemoryStore> = store.clone();
+        let raw_captures: Arc<dyn RawCaptureStore> = store.clone();
         let insights: Arc<dyn InsightStore> = store;
 
         Self::new(
@@ -111,10 +132,18 @@ impl HeartbeatEngine {
             ledger,
             tasks,
             memories,
+            raw_captures,
             insights,
             push,
             clock,
         )
+    }
+
+    /// Issue #81: the zone rules read "today" and "this week" in (default: the system zone).
+    #[must_use]
+    pub fn with_day_zone(mut self, zone: DayZone) -> Self {
+        self.zone = zone;
+        self
     }
 
     /// The registered rules (Issue #72: the ids `PUT /notifications/prefs` accepts).
@@ -135,6 +164,9 @@ impl HeartbeatEngine {
             ledger: self.ledger.as_ref(),
             tasks: self.tasks.as_ref(),
             memories: self.memories.as_ref(),
+            raw_captures: self.raw_captures.as_ref(),
+            insights: self.insights.as_ref(),
+            zone: self.zone,
         };
 
         let mut rules_evaluated = 0_usize;

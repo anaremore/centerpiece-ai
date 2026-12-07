@@ -10,6 +10,8 @@
 //! - Compile-time `TaintedContext` -> `CloudCleared` outbound push gate with automatic
 //!   redaction to `insight.redacted_summary` and immutable `AuditEvent` logging.
 
+pub mod calendar;
+pub mod calm_rules;
 pub mod cloud_alert;
 pub mod consolidator;
 pub mod engine;
@@ -20,6 +22,12 @@ pub mod rules;
 pub mod scheduler;
 pub mod thread_distill;
 
+pub use calendar::{CalendarEvent, DayZone, CALENDAR_SCAN_LIMIT};
+pub use calm_rules::{
+    BusyDayShortNightRule, MeetingPrepRule, RecurringChargeChangedRule, WeeklyStaleTasksRule,
+    BUSY_DAY_SHORT_NIGHT_RULE_ID, MEETING_PREP_RULE_ID, RECURRING_CHARGE_CHANGED_RULE_ID,
+    WEEKLY_STALE_TASKS_RULE_ID,
+};
 pub use cloud_alert::{CloudExhaustionAlert, CLOUD_EXHAUSTED_BODY, CLOUD_EXHAUSTED_TITLE};
 pub use consolidator::{
     deterministic_memory_id, deterministic_task_id, extract_action_phrases,
@@ -36,7 +44,8 @@ pub use push::{validate_ntfy_endpoint, NtfyConfig, PushDispatchReport, PushDispa
 pub use rules::{
     clamp_duration, safe_duration_from_i64, safe_duration_from_u64, HeartbeatRule,
     LowSleepRecoveryRule, OverdueTasksRule, RuleCandidate, RuleContext, RuleRegistry, RuleSpec,
-    RuleTrigger, SpendingAnomalyRule, MAX_SAFE_SECONDS,
+    RuleTrigger, SpendingAnomalyRule, LOW_SLEEP_RULE_ID, MAX_SAFE_SECONDS, OVERDUE_TASKS_RULE_ID,
+    SPENDING_ANOMALY_RULE_ID,
 };
 pub use scheduler::{
     advance_next_run_after, compute_initial_next_run, next_wall_clock_after,

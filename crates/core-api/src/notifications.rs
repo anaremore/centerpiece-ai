@@ -58,6 +58,14 @@ pub async fn load_prefs(store: &SqliteStore) -> StoreResult<NotificationPrefs> {
     }
 }
 
+/// The saved preferences with each registered rule's own default (Issue #81: e.g. the general
+/// spending-anomaly rule is Pulse only unless the user chooses otherwise).
+async fn load_prefs_for(state: &AppState) -> StoreResult<NotificationPrefs> {
+    Ok(load_prefs(&state.store)
+        .await?
+        .with_rule_defaults(state.heartbeat().registry().notify_defaults()))
+}
+
 async fn save_prefs(store: &SqliteStore, prefs: &NotificationPrefs) -> StoreResult<()> {
     store
         .put_secret(NOTIFICATION_PREFS_KEY, &serde_json::to_vec(prefs)?)
@@ -94,6 +102,8 @@ fn prefs_body(state: &AppState, prefs: &NotificationPrefs) -> Value {
                 "name": name,
                 "mode": prefs.rule_mode(&id),
                 "override": prefs.rule_overrides.get(&id),
+                // Issue #81: what "Default" means for this rule (`null`: the default policy).
+                "default_mode": prefs.rule_defaults.get(&id),
                 "demoted_at": fatigue.demoted_at,
                 "consecutive_dismissals": fatigue.consecutive_dismissals,
             })
@@ -114,7 +124,7 @@ fn prefs_body(state: &AppState, prefs: &NotificationPrefs) -> Value {
 
 /// `GET /notifications/prefs`.
 pub async fn get_prefs(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let prefs = load_prefs(&state.store).await?;
+    let prefs = load_prefs_for(&state).await?;
     Ok(Json(prefs_body(&state, &prefs)))
 }
 
@@ -224,7 +234,7 @@ pub async fn put_prefs(
     to_completion(async move {
         let rules = registered_rules(&state);
         let _ordered = state.notification_prefs_write.lock().await;
-        let mut prefs = load_prefs(&state.store).await?;
+        let mut prefs = load_prefs_for(&state).await?;
         let fields = patch.apply(&mut prefs, &rules)?;
         if fields.is_empty() {
             return Err(ApiError::invalid("nothing to change"));
@@ -254,7 +264,7 @@ pub async fn undo_fatigue(
             return Err(ApiError::not_found("rule"));
         }
         let _ordered = state.notification_prefs_write.lock().await;
-        let mut prefs = load_prefs(&state.store).await?;
+        let mut prefs = load_prefs_for(&state).await?;
         let undone = prefs.undo_demotion(&rule_id);
         if undone {
             save_prefs(&state.store, &prefs).await?;
@@ -308,7 +318,7 @@ async fn try_record_outcome(
         return Ok(());
     }
     let _ordered = state.notification_prefs_write.lock().await;
-    let mut prefs = load_prefs(&state.store).await?;
+    let mut prefs = load_prefs_for(state).await?;
     let before = prefs.clone();
     let demoted = match outcome {
         InsightOutcome::Dismissed => prefs.record_dismissal(rule_id, Utc::now()),
@@ -340,7 +350,7 @@ pub(crate) async fn pulse_view(
     insights: Vec<ProactiveInsight>,
     now: DateTime<Utc>,
 ) -> StoreResult<(Vec<Value>, Vec<Value>)> {
-    let prefs = load_prefs(&state.store).await?;
+    let prefs = load_prefs_for(state).await?;
     let history = state
         .store
         .list_insights(&InsightFilter {

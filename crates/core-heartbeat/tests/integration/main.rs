@@ -2,5 +2,6 @@
 //! once per file (Issue #36). Each module is one former `tests/*.rs` file, unchanged apart
 //! from its imports. Tests that change the process environment keep their own binaries.
 
+mod calm_rules_integration;
 mod heartbeat_integration;
 mod scheduler_integration;
