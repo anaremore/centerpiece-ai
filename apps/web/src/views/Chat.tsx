@@ -2565,6 +2565,7 @@ function LocalServerRecovery({
   isRemote: boolean;
   onRetry?: () => void;
 }) {
+  if (!onRetry && isRemote) return null;
   return (
     <div role="group" aria-label="Recover from the local model error" className="flex flex-wrap gap-2">
       {onRetry && (
@@ -2605,6 +2606,7 @@ const STARTER_ICONS: Record<StarterKind, LucideIcon> = {
   smart_home: Lightbulb,
   media: Music,
   tasks: CheckSquare,
+  notes: FileText,
   images: ImageIcon,
   general: MessageCircle,
 };
@@ -2635,11 +2637,17 @@ async function loadConnectedDomains(): Promise<Set<ConnectableDomain>> {
  * starters of connected domains, plus ones that work on any hub (shown once the status is read).
  */
 export function StarterPrompts({ onPick }: { onPick: (prompt: string) => void }) {
-  const connected = useResource(loadConnectedDomains, "", "starters");
-  if (!connected.data) return null;
+  const isRemote = useRemote().mode === "remote";
+  const connected = useResource(
+    () => (isRemote ? Promise.resolve(new Set<ConnectableDomain>()) : loadConnectedDomains()),
+    isRemote ? "remote" : "local",
+    "starters",
+  );
+  const domains = isRemote ? new Set<ConnectableDomain>() : connected.data;
+  if (!domains) return null;
   return (
     <ul aria-label="Suggestions" className="grid w-full grid-cols-1 gap-2 text-left sm:grid-cols-2">
-      {pickStarters(connected.data).map(({ kind, label, prompt }) => {
+      {pickStarters(domains).map(({ kind, label, prompt }) => {
         const Icon = STARTER_ICONS[kind];
         return (
           <li key={prompt}>

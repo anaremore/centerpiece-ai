@@ -43,12 +43,15 @@ const BACK_REFERENCES: &[&str] = &[
     "same", "said", "mentioned", "pasted", "attached", "shared",
 ];
 
-/// Openings of a general-knowledge question ("how do I lower my cholesterol?"): the model can
-/// answer those without any record.
+/// Openings of a general-knowledge, drafting, planning or advice prompt ("how do I lower my
+/// cholesterol?", "draft an email to my boss", "help me plan my budget", "what should I eat"):
+/// the model can answer those without any connected account.
 const GENERAL_OPENERS: &[&str] = &[
     "how do i", "how can i", "how should i", "how would i", "how to", "what is a", "what is an",
-    "what's a", "what's an", "what does", "what do", "why", "explain how", "explain why",
-    "tips", "should i", "is it", "is there", "can you explain how", "can you explain why",
+    "what's a", "what's an", "what does", "what do", "what should i", "what can i", "can i",
+    "could i", "why", "explain how", "explain why", "tips", "should i", "is it", "is there",
+    "can you explain how", "can you explain why", "draft", "write", "compose", "reply", "help me",
+    "plan", "suggest", "recommend", "can you draft", "can you write", "can you help me",
 ];
 
 /// The one-sentence answer for a turn that has nothing to answer from but cards that are not

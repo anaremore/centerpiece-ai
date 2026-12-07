@@ -26,6 +26,7 @@ const prompts = (domains: Parameters<typeof pickStarters>[0]) =>
 describe("pickStarters", () => {
   it("offers no Email, Calendar or Finance starter on a hub with nothing connected", () => {
     const shown = pickStarters(new Set());
+    assert.equal(shown.length, MAX_STARTERS);
     assert.deepEqual(shown, [...UNIVERSAL_STARTERS]);
     for (const starter of CONNECTED_STARTERS) {
       assert.ok(!prompts(new Set()).includes(starter.prompt), starter.prompt);

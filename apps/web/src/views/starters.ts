@@ -15,7 +15,7 @@ import type {
 export type ConnectableDomain = "email" | "calendar" | "finance" | "smart_home" | "media";
 
 /** Which kind of starter: a connectable domain, or one that works on any hub. */
-export type StarterKind = ConnectableDomain | "tasks" | "images" | "general";
+export type StarterKind = ConnectableDomain | "tasks" | "notes" | "images" | "general";
 
 export interface Starter {
   kind: StarterKind;
@@ -39,6 +39,7 @@ export const CONNECTED_STARTERS: readonly Starter[] = [
 export const UNIVERSAL_STARTERS: readonly Starter[] = [
   { kind: "tasks", label: "Tasks", prompt: "What tasks are open?" },
   { kind: "images", label: "Web Images", prompt: "Show me pictures of red pandas" },
+  { kind: "notes", label: "Notes", prompt: "Remember that my spare key is in the kitchen drawer" },
   { kind: "general", label: "Ask anything", prompt: "Explain how heat pumps work in two sentences" },
 ];
 
