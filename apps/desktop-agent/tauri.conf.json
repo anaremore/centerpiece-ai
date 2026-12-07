@@ -22,7 +22,8 @@
         "skipTaskbar": true,
         "alwaysOnTop": true,
         "resizable": true,
-        "center": true
+        "center": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

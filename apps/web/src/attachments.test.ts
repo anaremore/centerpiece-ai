@@ -336,9 +336,13 @@ describe("Chat wiring", () => {
   });
 
   it("handles drops with a nested-drag counter and pastes without breaking text paste", () => {
-    assert.match(chat, /onDragEnter=\{/);
+    // The drop zone is the shared `useFileDrop` hook (Chat and, since Issue #51, Quick Chat).
+    assert.match(chat, /onDragEnter\(event: DragEvent\) \{\s+if \(!dragHasFiles\(event\.dataTransfer\?\.types\)\) return;\s+event\.preventDefault\(\);/);
+    assert.match(chat, /onDragOver\(event: DragEvent\) \{\s+if \(!dragHasFiles\(event\.dataTransfer\?\.types\)\) return;\s+event\.preventDefault\(\);/);
     assert.match(chat, /setDropping\(dragDepth\.current\.leave\(\)\)/);
-    assert.match(chat, /addFiles\(filesOf\(event\.dataTransfer\)\)/);
+    assert.match(chat, /latest\.current\(filesOf\(event\.dataTransfer\)\)/);
+    assert.match(chat, /const drop = useFileDrop\(addFiles\);/);
+    assert.match(chat, /\{\.\.\.drop\.handlers\}\s+>\s+\{drop\.dropping && <DropOverlay \/>\}/);
     assert.match(chat, /\{DROP_HINT\}/);
     assert.match(chat, /const pasted = pastedFiles\(event\.clipboardData\);\s+if \(pasted\.length === 0\) return;\s+event\.preventDefault\(\);/);
   });
@@ -373,5 +377,91 @@ describe("Chat wiring", () => {
     assert.match(chat, /attachments = await encodeAttachments\(sent\)/);
     assert.match(chat, /<UserText content=\{message\.content\} \/>/);
     assert.doesNotMatch(chat, /dangerouslySetInnerHTML/);
+  });
+});
+
+describe("Quick Chat wiring (Issue #51)", () => {
+  // Checkouts with autocrlf have CRLF line endings.
+  const quick = source("./views/QuickChat.tsx").replace(/\r\n/g, "\n");
+  const chat = source("./views/Chat.tsx").replace(/\r\n/g, "\n");
+  /** The body of `function name(` up to its closing brace at two-space indent. */
+  const body = (name: string) => {
+    const at = quick.indexOf(`function ${name}(`);
+    const end = quick.indexOf("\n  }\n", at);
+    assert.ok(at >= 0 && end > at, `${name}() exists`);
+    return quick.slice(at, end);
+  };
+
+  it("makes the whole window a drop zone with the shared overlay", () => {
+    assert.match(quick, /const drop = useFileDrop\(addFiles\);/);
+    assert.match(
+      quick,
+      /<div\s+className="@container relative flex h-dvh[^"]*"\s+\{\.\.\.drop\.handlers\}\s+>\s+\{drop\.dropping && <DropOverlay \/>\}/,
+    );
+    // The overlay (`DROP_HINT`) and its blur / dragend / drop reset live in the shared hook.
+    assert.match(chat, /export function DropOverlay\(\)[\s\S]*?\{DROP_HINT\}/);
+    assert.match(chat, /export function useFileDrop\([\s\S]*?const events = \["blur", "dragend", "drop"\] as const;/);
+    assert.equal(DROP_HINT, "Drop images, text files, or .wav memos — stays local");
+  });
+
+  it("attaches pasted files without breaking a text paste", () => {
+    const paste = body("onComposerPaste");
+    assert.match(paste, /const pasted = pastedFiles\(event\.clipboardData\);\s+if \(pasted\.length === 0\) return;\s+event\.preventDefault\(\);\s+addFiles\(pasted\);/);
+    assert.match(quick, /aria-label="Quick message"[\s\S]*?onPaste=\{onComposerPaste\}/);
+  });
+
+  it("has a paperclip and removable chips with thumbnails", () => {
+    assert.match(quick, /<AttachButton onFiles=\{addFiles\} \/>/);
+    assert.match(quick, /<AttachmentChips files=\{files\} onRemove=\{\(id\) => tray\.remove\(id\)\}/);
+    assert.match(chat, /export function AttachButton\([\s\S]*?type="file"/);
+    assert.match(chat, /export function AttachmentChips\([\s\S]*?<img src=\{file\.previewUrl\} alt=""/);
+  });
+
+  it("revokes thumbnails on remove, send, + New, idle rotation and unmount", () => {
+    // The tray (and its unmount `clear`) is the shared hook.
+    assert.match(quick, /const \{ tray, files \} = useAttachmentTray\(\);/);
+    assert.match(chat, /export function useAttachmentTray\(\)[\s\S]*?useEffect\(\(\) => \(\) => void tray\.clear\(\), \[tray\]\);/);
+    assert.match(body("leave"), /if \(!keepFiles\) \{\s+tray\.clear\(\);\s+setFileNote\(undefined\);/);
+    assert.match(body("startClean"), /leave\(\{ keepFiles \}\);/);
+    // + New and the idle rotation on focus or show drop the files; a rotating send and Stop keep them.
+    assert.match(quick, /aria-label="New quick chat"[\s\S]*?onClick=\{\(\) => startClean\(\)\}/);
+    assert.match(body("rotateIfIdle"), /startClean\(\{ keepFiles \}\);/);
+    assert.match(quick, /const onFocus = \(\) => \{\s+rotateIfIdle\(\);/);
+    assert.match(quick, /async function stop\(id: string\) \{\s+const signal = leave\(\{ keepFiles: true \}\);/);
+    assert.match(body("submit"), /for \(const file of sent\) tray\.remove\(file\.id\);/);
+  });
+
+  it("transcribes .wav memos into the draft and wipes their bytes", () => {
+    assert.match(body("addFiles"), /for \(const file of wav\) void transcribeWav\(file\);/);
+    const wav = body("transcribeWav");
+    assert.match(wav, /wav = new Uint8Array\(await file\.arrayBuffer\(\)\);\s+const result = await api\.transcribeEphemeral\(wav\);/);
+    assert.match(wav, /setDraft\(\(current\) => appendTranscript\(current, result\.text\)\)/);
+    assert.match(wav, /\} finally \{\s+wav\?\.fill\(0\);\s+\}/);
+  });
+
+  it("sends files, even without text, and only to this machine", () => {
+    const submit = body("submit");
+    assert.match(submit, /if \(\(!text && sent\.length === 0\) \|\| turn \|\| filesBlocked \|\| encoding\.current\) return;/);
+    assert.match(submit, /attachments = await encodeAttachments\(sent\);/);
+    assert.match(submit, /surface: "quick",\s+attachments,/);
+    assert.match(body("run"), /\} finally \{\s+\/\/[^\n]*\n\s+request\.attachments = undefined;/);
+    assert.match(quick, /const filesBlocked = files\.length > 0 && target === "force_cloud";/);
+    assert.match(quick, /const notice = filesBlocked \? FILES_STAY_LOCAL : \(fileNote \?\? memoNote\);/);
+    assert.match(quick, /FILES_STAY_LOCAL =\s+"Attached files stay on this machine, so this message can't go to the cloud model\./);
+    assert.match(quick, /disabled=\{Boolean\(turn\) \|\| \(!draft\.trim\(\) && files\.length === 0\) \|\| filesBlocked\}/);
+    // The header's privacy pill says Local while files wait in the composer.
+    assert.match(quick, /const filesLocal = files\.length > 0 && !turn;/);
+    assert.match(quick, /target=\{filesLocal \? "force_local" : target\}/);
+  });
+
+  it("shows stored badges as chips and puts an unstored message back with its files", () => {
+    // History bubbles: the shared HistoryMessage renders `[Attached: …]` lines as chips.
+    assert.match(quick, /<HistoryMessage\s/);
+    assert.match(chat, /<UserText content=\{message\.content\} \/>/);
+    assert.match(quick, /<Bubble mine>\s+\{turn\.request\.message\}\s+\{turn\.files && \(\s+<SentFiles/);
+    assert.match(body("run"), /splitAttachmentBadges\(last\.content\)\.text !== sentText\) \{\s+takeBack\(request, files\);/);
+    assert.match(body("takeBack"), /if \(sent\?\.length\) tray\.add\(sent\);/);
+    assert.doesNotMatch(quick, /dangerouslySetInnerHTML/);
+    assert.doesNotMatch(quick, /Centerpiece/);
   });
 });

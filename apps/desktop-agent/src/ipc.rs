@@ -374,6 +374,25 @@ pub async fn media_image(
     }
 }
 
+/// `POST /api/v1/chat` for one turn, the WebView's `ChatRequest` forwarded as it came.
+///
+/// Issue #51: the request is never parsed, filtered or size-capped here. Its `attachments`
+/// (Issue #45) reach the loopback daemon unchanged, and the daemon alone enforces the per-file,
+/// per-turn and body limits and keeps such a turn on this machine; a second, tighter cap here
+/// would refuse files the daemon accepts from the browser.
+pub fn chat_stream_request(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    request: &serde_json::Value,
+) -> reqwest::Result<reqwest::Request> {
+    client
+        .post(format!("{base_url}/api/v1/chat"))
+        .bearer_auth(token)
+        .json(request)
+        .build()
+}
+
 #[tauri::command]
 pub async fn api_chat_stream(
     state: State<'_, AgentState>,
@@ -420,16 +439,19 @@ async fn run_chat_stream(
         request_id,
     };
 
-    let url = format!("{}/api/v1/chat", state.daemon.settings().base_url());
-    let response = match state
-        .daemon
-        .stream_client()
-        .post(url)
-        .bearer_auth(token.as_str())
-        .json(&request)
-        .send()
-        .await
-    {
+    let client = state.daemon.stream_client();
+    let sent = match chat_stream_request(
+        client,
+        &state.daemon.settings().base_url(),
+        token.as_str(),
+        &request,
+    ) {
+        Ok(built) => client.execute(built).await,
+        Err(err) => Err(err),
+    };
+    // The JSON (with any base64 `attachments`) is not needed once it is on the wire.
+    drop(request);
+    let response = match sent {
         Ok(resp) => resp,
         Err(_) => {
             let _ = on_event.send(TauriStreamPacket::Error {
@@ -728,5 +750,58 @@ mod tests {
         assert_eq!(events[0]["type"], "delta");
         assert_eq!(events[0]["data"]["text"], "héllo 👋 日本語");
         assert!(buf.is_empty());
+    }
+
+    /// Issue #51: a Quick Chat turn with the most files the daemon accepts (4 files, 8 MiB in
+    /// all, about 11.2 MB of base64) reaches `POST /api/v1/chat` byte for byte: the desktop
+    /// neither drops `attachments` nor caps the body below the daemon's own limit.
+    #[test]
+    fn chat_stream_request_forwards_attachments_unchanged() {
+        const MIB: usize = 1024 * 1024;
+        // base64 of `n` bytes, without allocating them twice.
+        let base64_of = |n: usize, fill: char| fill.to_string().repeat(n.div_ceil(3) * 4);
+        let attachments: Vec<serde_json::Value> = [
+            ("photo.png", "image/png", 4 * MIB, 'A'),
+            ("scan.jpg", "image/jpeg", 4 * MIB - 512 * 1024, 'B'),
+            ("notes.md", "text/markdown", 256 * 1024, 'C'),
+            ("data.csv", "text/csv", 256 * 1024, 'D'),
+        ]
+        .into_iter()
+        .map(|(name, mime, size, fill)| {
+            serde_json::json!({ "name": name, "mime_type": mime, "data_base64": base64_of(size, fill) })
+        })
+        .collect();
+        let request = serde_json::json!({
+            "thread_id": "t-1",
+            "message": "",
+            "target": "auto",
+            "use_memory": true,
+            "surface": "quick",
+            "attachments": attachments,
+        });
+
+        let built = chat_stream_request(
+            &reqwest::Client::new(),
+            "http://127.0.0.1:7878",
+            "tok",
+            &request,
+        )
+        .expect("the request builds");
+        assert_eq!(built.method(), reqwest::Method::POST);
+        assert_eq!(built.url().as_str(), "http://127.0.0.1:7878/api/v1/chat");
+        assert_eq!(built.headers()["authorization"], "Bearer tok");
+        assert_eq!(built.headers()["content-type"], "application/json");
+        let body = built
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .expect("a buffered JSON body");
+        assert!(
+            body.len() > 11 * 1_000_000,
+            "the body holds every file: {} bytes",
+            body.len()
+        );
+        let sent: serde_json::Value = serde_json::from_slice(body).expect("the body is JSON");
+        assert_eq!(sent, request, "the turn reaches the daemon unchanged");
+        assert_eq!(sent["attachments"].as_array().map(Vec::len), Some(4));
     }
 }

@@ -376,4 +376,24 @@ mod tests {
             "default height is below minHeight"
         );
     }
+
+    /// Issue #51: Tauri v2 handles OS file drops natively by default and the WebView never sees
+    /// them, so Quick Chat's HTML5 drop zone (images, text files, `.wav` memos) would be dead.
+    /// `dragDropEnabled: false` hands the drop to WebView2's `dragover` / `drop` events.
+    #[test]
+    fn quick_chat_window_passes_file_drops_to_the_webview() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("tauri.conf.json parses");
+        let quick = config["app"]["windows"]
+            .as_array()
+            .expect("app.windows is an array")
+            .iter()
+            .find(|window| window["label"] == crate::ipc::QUICK_CHAT_WINDOW)
+            .expect("a quick-chat window is configured");
+        assert_eq!(
+            quick.get("dragDropEnabled"),
+            Some(&serde_json::Value::Bool(false)),
+            "the quick-chat window must set \"dragDropEnabled\": false"
+        );
+    }
 }

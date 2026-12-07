@@ -36,6 +36,7 @@ describe("shouldRotateIdleThread", () => {
     assert.match(source, /shouldRotateIdleThread\(lastActivityAt\.current, Date\.now\(\)\)/);
     assert.match(source, /const onFocus = \(\) => \{\s+rotateIfIdle\(\);/);
     assert.match(source, /if \(!document\.hidden\) rotateIfIdle\(\);/);
-    assert.match(source, /const active = rotateIfIdle\(\) \? undefined : thread;/);
+    // Issue #51: a send that rotates keeps the files it is sending.
+    assert.match(source, /const active = rotateIfIdle\(\{ keepFiles: true \}\) \? undefined : thread;/);
   });
 });
