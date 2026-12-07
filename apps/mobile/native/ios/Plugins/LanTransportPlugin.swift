@@ -92,6 +92,20 @@ public class LanTransportPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        let b = browser
+        let r = Array(resolutions.values)
+        let p = Array(pending.values)
+        let s = Array(sockets.values)
+        queue.async {
+            b?.cancel()
+            for resolution in r { resolution.stop() }
+            for conn in p { conn.cancel() }
+            for conn in s { conn.cancel() }
+        }
+    }
+
     /// No browsing in the background, and nothing found kept: the phone may be elsewhere when it
     /// comes back. The next `resolve` starts browsing again.
     @objc func backgrounded() {
