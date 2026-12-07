@@ -416,7 +416,7 @@ describe("interactive task and smart home cards (Issue #29b)", () => {
     const app = source("../App.tsx");
     assert.match(app, /const Chat = lazy\(\(\) => import\("\.\/views\/Chat"\)/u);
     assert.doesNotMatch(app, /import \{ Chat \} from "\.\/views\/Chat"/u);
-    assert.match(app, /<Suspense fallback=\{<ViewLoading \/>\}>\s*<Chat /u);
+    assert.match(app, /<Suspense fallback=\{<ViewLoading \/>\}>\s*<Chat\s/u);
     const api = source("../api.ts");
     assert.match(api, /json<Task>\("PATCH", `\/tasks\/\$\{encodeURIComponent\(id\)\}`, patch\)/u);
     assert.match(api, /"POST", "\/hue\/room"/u);

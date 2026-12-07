@@ -1,13 +1,16 @@
 /**
- * The phone's app lifecycle and when background sync runs. Loaded only in the iOS/Android shell
- * (with `nativeEntry`). No runtime imports, so `node --test` loads it with fakes.
+ * The phone's app lifecycle, its system Back, and when background sync runs. Loaded only in the
+ * iOS/Android shell (with `nativeEntry`). Its one runtime import is the pure route parser, so
+ * `node --test` loads it with fakes.
  */
 
 import type { AppLifecycle, AppLifecycleState } from "../../../mobile/src/biometricGate.ts";
+import { isChatDetail, routeOf } from "../settingsRoute.ts";
 
 /** The `@capacitor/app` plugin as `window.Capacitor.Plugins.App` exposes it. */
 interface CapacitorAppPlugin {
   addListener(event: string, listener: (data: unknown) => void): Promise<{ remove(): unknown }> | { remove(): unknown };
+  minimizeApp?: () => unknown;
 }
 
 /** The parts of `document` the fallback uses. */
@@ -114,5 +117,88 @@ export function wireBackgroundSync(options: {
     stopLifecycle();
     stopReady();
     options.online.removeEventListener("online", run);
+  };
+}
+
+/** What the system Back does (Issue #64), first match wins. */
+export type BackAction =
+  /** A modal `<dialog>` is open (a bottom sheet, the command palette, an image): close it. */
+  | "close-dialog"
+  /** A phone's chat or new chat (Level 2) with history behind it: go back (the list, or Pulse). */
+  | "history-back"
+  /** Level 2 opened cold, or another tab: show the chat list. */
+  | "chat-list"
+  /** The chat list itself, the app's root: leave the app as Android's Home does. */
+  | "minimize";
+
+export function backAction(state: {
+  locked?: boolean;
+  dialogOpen: boolean;
+  pathname: string;
+  canGoBack: boolean;
+}): BackAction {
+  if (state.locked) return "minimize";
+  if (state.dialogOpen) return "close-dialog";
+  const route = routeOf(state.pathname, "");
+  if (route.id === "chat") {
+    if (!isChatDetail(route.chat)) return "minimize";
+    return state.canGoBack ? "history-back" : "chat-list";
+  }
+  return "chat-list";
+}
+
+/** What the Back handler needs of the page; `nativeEntry` passes the real `document` and `history`. */
+export interface BackButtonHost {
+  /** True while `LockScreen` covers `#root`; Back minimizes instead of mutating inert UI behind it. */
+  locked?(): boolean;
+  /** The topmost open modal `<dialog>`, if any. */
+  openDialog(): { close(): void } | null;
+  pathname(): string;
+  back(): void;
+  /** Shows `/chat` (the list) in place. */
+  toChatList(): void;
+}
+
+/**
+ * Android's system Back (and edge-back gesture), through the `App` plugin's `backButton` event.
+ * Listening replaces the WebView's own Back, which would otherwise walk history out of the app or
+ * close it with a sheet still open. Without the plugin (iOS has no Back, the web has its own) it
+ * does nothing.
+ */
+export function wireBackButton(plugins: unknown, host: BackButtonHost): () => void {
+  const app = appPlugin(plugins);
+  if (!app) return () => undefined;
+  let removed = false;
+  let handle: { remove(): unknown } | undefined;
+  const onBack = (data: unknown) => {
+    if (removed) return;
+    const locked = host.locked?.() === true;
+    const dialog = locked ? null : host.openDialog();
+    const action = backAction({
+      locked,
+      dialogOpen: dialog !== null,
+      pathname: host.pathname(),
+      canGoBack: (data as { canGoBack?: unknown } | null)?.canGoBack === true,
+    });
+    if (action === "close-dialog") dialog?.close();
+    else if (action === "history-back") host.back();
+    else if (action === "chat-list") host.toChatList();
+    else void Promise.resolve(app.minimizeApp?.()).catch(() => undefined);
+  };
+  try {
+    void Promise.resolve(app.addListener("backButton", onBack)).then(
+      (h) => (removed ? void h?.remove?.() : void (handle = h)),
+      () => undefined,
+    );
+  } catch {
+    return () => undefined;
+  }
+  return () => {
+    removed = true;
+    try {
+      void handle?.remove();
+    } catch {
+      // Already gone.
+    }
   };
 }

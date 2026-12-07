@@ -43,8 +43,22 @@ describe("safe-area insets", () => {
     assert.match(source("./components/BottomSheet.tsx"), /pb-\[calc\(1rem\+var\(--safe-bottom\)\)\]/u);
   });
 
+  it("hides the tab bar for a phone's chat and makes the composer clear the gesture bar (Issue #64)", () => {
+    const app = source("./App.tsx");
+    const nav = app.match(/<nav\s+aria-label="Main"\s+className=\{`([^`]*)`\}/u);
+    assert.ok(nav, "the main nav");
+    // Only below `md`: the desktop rail is never hidden by a chat route.
+    assert.match(nav[1]!, /\$\{chatDetail \? "max-md:hidden" : ""\}/u);
+    assert.doesNotMatch(nav[1]!, /(^|\s)hidden(\s|$)/u);
+    assert.match(app, /const chatDetail = view === "chat" && isChatDetail\(route\.chat\);/u);
+    const chat = source("./views/Chat.tsx");
+    const form = chat.slice(chat.indexOf("function Composer("), chat.indexOf("export function SendButton"));
+    assert.match(form, /className="[^"]*\bpb-\[calc\(0\.5rem\+var\(--safe-bottom\)\)\] [^"]*\bmd:pb-4\b/u);
+    assert.doesNotMatch(chat, /env\(safe-area-inset/u);
+  });
+
   it("reads every inset through the shared variables", () => {
-    for (const file of ["./App.tsx", "./views/Pair.tsx", "./SignIn.tsx", "./mobile/LockScreen.tsx", "./components/BottomSheet.tsx", "./views/Setup.tsx"]) {
+    for (const file of ["./App.tsx", "./views/Chat.tsx", "./views/Pair.tsx", "./SignIn.tsx", "./mobile/LockScreen.tsx", "./components/BottomSheet.tsx", "./views/Setup.tsx"]) {
       assert.doesNotMatch(source(file), /env\(safe-area-inset/u, `${file} bypasses --safe-*`);
     }
   });
