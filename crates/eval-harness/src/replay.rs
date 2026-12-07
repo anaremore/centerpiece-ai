@@ -103,6 +103,25 @@ pub struct ExpectPrefix {
     /// The lowest acceptable turn-to-turn ratio; `None` measures only (a known buster, reported
     /// for a follow-up issue instead of failing the gate).
     pub min_ratio: Option<f64>,
+    /// Issue #74: the most turn-to-turn transitions that may bust the cache (ratio below 1.0). A
+    /// windowed Zone 2 has to drop its oldest turns now and then; this bounds how often.
+    pub max_busts: Option<usize>,
+    /// Issue #74: every tool follow-up round must repeat the whole Zone 1+2 of the request that
+    /// made the call (same tool block, system prompt and history), so the server re-reads only
+    /// the new suffix.
+    pub follow_ups_keep_zone12: bool,
+}
+
+impl ExpectPrefix {
+    /// Measured only, no gate.
+    #[must_use]
+    pub const fn measure() -> Self {
+        Self {
+            min_ratio: None,
+            max_busts: None,
+            follow_ups_keep_zone12: false,
+        }
+    }
 }
 
 /// A memory stored before the first turn.
@@ -365,6 +384,7 @@ pub fn cases() -> Vec<ReplayCase> {
         ReplayCase {
             prefix: Some(ExpectPrefix {
                 min_ratio: Some(1.0),
+                ..ExpectPrefix::measure()
             }),
             ..ReplayCase::base(
                 "prefix.full_chat_four_turns",
@@ -380,12 +400,16 @@ pub fn cases() -> Vec<ReplayCase> {
         },
         ReplayCase {
             local_script: vec![call("home__read_lamp", &json!({}))],
-            prefix: Some(ExpectPrefix { min_ratio: None }),
+            prefix: Some(ExpectPrefix {
+                follow_ups_keep_zone12: true,
+                ..ExpectPrefix::measure()
+            }),
             ..ReplayCase::base(
                 "prefix.tool_turn_then_follow_up",
                 PrefixStability,
-                "A tool turn, then a plain turn. Measures the tool follow-up round (known to drop \
-                 the tool block, Issue #74) and the next turn.",
+                "A tool turn, then a plain turn. Gates the tool follow-up round (Issue #74: same \
+                 tool block and time line, so Zone 1+2 is reused) and measures the next turn \
+                 (a different keyword-gated tool offer, a known buster).",
                 vec![
                     Turn::new("Read the lamp", &["smart_home"], "force_local", Local),
                     Turn::new("Thanks. Is green a calm colour?", &["smart_home"], "force_local", Local),
@@ -394,15 +418,19 @@ pub fn cases() -> Vec<ReplayCase> {
             )
         },
         ReplayCase {
-            prefix: Some(ExpectPrefix { min_ratio: None }),
+            prefix: Some(ExpectPrefix {
+                max_busts: Some(2),
+                ..ExpectPrefix::measure()
+            }),
             ..ReplayCase::base(
                 "prefix.quick_chat_window_slides",
                 PrefixStability,
-                "Eight Quick Chat turns: past the 6-turn Zone 2 window every turn slides it \
-                 (known buster, Issue #74 hysteresis).",
+                "Twelve Quick Chat turns past the 6-turn Zone 2 cap: the window drops 4 turns at \
+                 once (Issue #74 hysteresis), so at most 2 of the 11 transitions bust the cache \
+                 (a one-turn slide busts 5).",
                 [
                     "Say one", "Say two", "Say three", "Say four", "Say five", "Say six",
-                    "Say seven", "Say eight",
+                    "Say seven", "Say eight", "Say nine", "Say ten", "Say eleven", "Say twelve",
                 ]
                 .into_iter()
                 .map(|m| Turn::new(m, &["notes"], "force_local", Local).quick())
@@ -429,6 +457,17 @@ pub struct PrefixReport {
     pub follow_ups: Vec<PrefixStability>,
     pub min_turn_ratio: Option<f64>,
     pub required_min_ratio: Option<f64>,
+    /// Issue #74: mean of the turn-to-turn ratios.
+    pub mean_turn_ratio: Option<f64>,
+    /// Issue #74: turn-to-turn transitions that do not reuse the whole earlier Zone 1+2.
+    pub busts: usize,
+    pub max_busts: Option<usize>,
+    pub min_follow_up_ratio: Option<f64>,
+    /// Issue #74: per tool follow-up round, whether it repeats the calling request's whole Zone
+    /// 1+2. (The follow-up ratio is over the whole calling prompt, so it stays below 1.0: the
+    /// tool results go into Zone 3.)
+    pub follow_ups_zone12_kept: Vec<bool>,
+    pub follow_ups_keep_zone12: bool,
 }
 
 /// The result of one case.
@@ -623,15 +662,50 @@ pub fn score_case(case: &ReplayCase, recording: Recording) -> CaseResult {
             .windows(2)
             .map(|pair| prefix_stability(pair[0], pair[1]))
             .collect();
-        let follow_ups = spans
+        let follow_ups: Vec<(PrefixStability, bool)> = spans
             .iter()
             .flat_map(|(l, _)| {
                 let first = l.start;
                 l.clone().skip(1).map(move |i| (first, i))
             })
-            .map(|(first, i)| follow_up_stability(&local[first], &local[i]))
+            .map(|(first, i)| {
+                let kept = prefix_stability(&local[first], &local[i]);
+                (
+                    follow_up_stability(&local[first], &local[i]),
+                    kept.reused == kept.stable_target,
+                )
+            })
             .collect();
+        let (follow_ups, follow_ups_zone12_kept): (Vec<PrefixStability>, Vec<bool>) =
+            follow_ups.into_iter().unzip();
         let min_turn_ratio = turns.iter().map(|s| s.ratio).reduce(f64::min);
+        #[allow(clippy::cast_precision_loss)]
+        let mean_turn_ratio = (!turns.is_empty())
+            .then(|| turns.iter().map(|s| s.ratio).sum::<f64>() / turns.len() as f64);
+        let busts = turns.iter().filter(|s| s.reused < s.stable_target).count();
+        let min_follow_up_ratio = follow_ups.iter().map(|s| s.ratio).reduce(f64::min);
+        if let Some(max) = expect.max_busts {
+            if starts.len() < 2 {
+                failures.push("fewer than two local turn-start requests".to_owned());
+            }
+            if busts > max {
+                failures.push(format!(
+                    "{busts} cache-busting turns, at most {max} allowed"
+                ));
+            }
+        }
+        if expect.follow_ups_keep_zone12 {
+            if follow_ups.is_empty() {
+                failures.push("no tool follow-up round to measure".to_owned());
+            }
+            for (at, (s, kept)) in follow_ups.iter().zip(&follow_ups_zone12_kept).enumerate() {
+                if !s.zone1_identical {
+                    failures.push(format!("tool follow-up {at}: Zone 1 changed"));
+                } else if !kept {
+                    failures.push(format!("tool follow-up {at}: Zone 1+2 not reused whole"));
+                }
+            }
+        }
         if let Some(required) = expect.min_ratio {
             if starts.len() < 2 {
                 failures.push("fewer than two local turn-start requests".to_owned());
@@ -647,6 +721,12 @@ pub fn score_case(case: &ReplayCase, recording: Recording) -> CaseResult {
             follow_ups,
             min_turn_ratio,
             required_min_ratio: expect.min_ratio,
+            mean_turn_ratio,
+            busts,
+            max_busts: expect.max_busts,
+            min_follow_up_ratio,
+            follow_ups_zone12_kept,
+            follow_ups_keep_zone12: expect.follow_ups_keep_zone12,
         }
     });
 

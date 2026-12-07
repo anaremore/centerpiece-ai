@@ -37,7 +37,7 @@ const TOKEN: &str = "test-token-0123456789-0123456789-0123456789";
 const EMBED_MODEL: &str = "nomic-embed-text:latest";
 const SECRET: &str = "Meniscus surgery booked with Dr. Okafor";
 
-/// A loopback Ollama: chat over `/v1/chat/completions`, `/api/tags` and `/api/embed`.
+/// A loopback Ollama: chat over its native `/api/chat` (Issue #74), `/api/tags` and `/api/embed`.
 /// Embeddings are a toy semantic space: anything about the knee/leg points one way.
 #[derive(Clone)]
 struct Ollama {
@@ -76,7 +76,7 @@ impl Ollama {
             embedded: Arc::default(),
         };
         let app = Router::new()
-            .route("/v1/chat/completions", post(Self::chat))
+            .route("/api/chat", post(Self::chat))
             .route("/api/tags", get(Self::tags))
             .route("/api/embed", post(Self::embed))
             .with_state(mock.clone());
@@ -109,7 +109,12 @@ impl Ollama {
     async fn chat(State(mock): State<Self>, body: String) -> impl IntoResponse {
         mock.chat_hits.fetch_add(1, Ordering::SeqCst);
         *mock.last_chat.lock().expect("lock") = body;
-        sse("local answer")
+        let ndjson = format!(
+            "{}\n{}\n",
+            json!({"message": {"role": "assistant", "content": "local answer"}, "done": false}),
+            json!({"done": true}),
+        );
+        ([(header::CONTENT_TYPE, "application/x-ndjson")], ndjson)
     }
 }
 

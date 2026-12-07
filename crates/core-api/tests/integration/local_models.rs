@@ -48,7 +48,7 @@ impl Ollama {
     async fn spawn() -> (String, Self) {
         let mock = Self::default();
         let app = Router::new()
-            .route("/v1/chat/completions", post(Self::complete))
+            .route("/api/chat", post(Self::complete))
             .route("/api/tags", get(Self::tags))
             .route("/api/ps", get(Self::ps))
             .with_state(mock.clone());
@@ -103,20 +103,21 @@ impl Ollama {
             )
                 .into_response();
         }
-        let mut sse = String::new();
-        for delta in [
-            json!({"reasoning": "SECRET_THOUGHT considering. "}),
-            json!({"reasoning": "Done thinking."}),
-            json!({"content": "Hello"}),
-            json!({"content": " there!"}),
+        // Issue #74: Ollama's native `/api/chat` stream (NDJSON).
+        let mut ndjson = String::new();
+        for message in [
+            json!({"role": "assistant", "content": "", "thinking": "SECRET_THOUGHT considering. "}),
+            json!({"role": "assistant", "content": "", "thinking": "Done thinking."}),
+            json!({"role": "assistant", "content": "Hello"}),
+            json!({"role": "assistant", "content": " there!"}),
         ] {
-            sse.push_str(&format!(
-                "data: {}\n\n",
-                json!({"choices": [{"delta": delta}]})
-            ));
+            ndjson.push_str(&format!("{}\n", json!({"message": message, "done": false})));
         }
-        sse.push_str("data: [DONE]\n\n");
-        ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+        ndjson.push_str(&format!(
+            "{}\n",
+            json!({"done": true, "prompt_eval_count": 9, "eval_count": 2})
+        ));
+        ([(header::CONTENT_TYPE, "application/x-ndjson")], ndjson).into_response()
     }
 
     fn hits(&self) -> usize {

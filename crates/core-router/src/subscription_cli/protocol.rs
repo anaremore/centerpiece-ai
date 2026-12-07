@@ -158,6 +158,7 @@ impl OutputParser {
                     completion_tokens: usage["output_tokens"].as_u64(),
                     cache_n: cached,
                     prompt_n: uncached,
+                    ..UsageMetrics::default()
                 }));
                 return Ok(events);
             }
@@ -197,6 +198,7 @@ impl OutputParser {
                     completion_tokens: usage["output_tokens"].as_u64(),
                     cache_n: usage["cached_input_tokens"].as_u64(),
                     prompt_n: None,
+                    ..UsageMetrics::default()
                 })]);
             }
             "turn.failed" => return Err(turn_failed(str_at(event, "/error/message"))),
@@ -225,6 +227,7 @@ impl OutputParser {
                     completion_tokens: stats["output_tokens"].as_u64(),
                     cache_n: stats["cached"].as_u64(),
                     prompt_n: None,
+                    ..UsageMetrics::default()
                 })]);
             }
             _ => {}
@@ -470,6 +473,7 @@ mod tests {
                     completion_tokens: Some(5),
                     cache_n: Some(30),
                     prompt_n: Some(13),
+                    ..UsageMetrics::default()
                 }),
             ]
         );

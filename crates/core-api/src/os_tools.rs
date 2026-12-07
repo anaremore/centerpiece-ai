@@ -10,9 +10,9 @@
 //! | `personal__schedule_reminder` | `LowRiskLocal` | the same |
 //!
 //! Four tools, so all of them fit the four-tool budget of a local turn. They are offered only for
-//! a request that says "task", "todo", "remind", "remember", "note" or a form of them
-//! ([`McpServerConfig::required_keywords`]), so a general question is never pulled to the local
-//! model just because it says "create" or "update".
+//! a request that says "task", "todo" (also spelled "to-do", Issue #74), "remind", "remember",
+//! "note" or a form of them ([`McpServerConfig::required_keywords`]), so a general question is
+//! never pulled to the local model just because it says "create" or "update".
 //!
 //! What the gate guarantees: a call proposed while anything untrusted had a part in the turn (an
 //! email, a calendar invite, a web page), or with nobody waiting (a scheduled job), is queued for

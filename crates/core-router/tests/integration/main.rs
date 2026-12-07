@@ -9,6 +9,7 @@ mod attachments;
 mod hybrid_routing;
 mod living_prompts;
 mod local_models;
+mod ollama_native;
 mod reasoning_effort;
 mod router_integration;
 mod subscription_cli;

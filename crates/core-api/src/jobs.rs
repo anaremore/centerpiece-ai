@@ -518,7 +518,7 @@ impl JobRunner {
             }
         }
         if !results.is_empty() {
-            let next = tools::follow_up(&self.mcp, &request, results);
+            let next = tools::follow_up(&self.mcp, &request, decision.prompt_time, results);
             let (more, _, _, _) = self.turn(next).await?;
             answer.push('\n');
             answer.push_str(&more);

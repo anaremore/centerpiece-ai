@@ -342,13 +342,18 @@ async fn results_of_reading_tools_go_to_the_local_model_only() {
     daemon.local.will_call("home__read_lamp", &json!({}));
     let (events, thread) = daemon.chat("Read the lamp", "force_local").await;
     let names: Vec<_> = events.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["start", "start", "delta", "done"]);
+    assert_eq!(names, ["start", "status", "start", "delta", "done"]);
     assert_eq!(daemon.home.calls(), ["read_lamp {}"]);
 
     let requests = daemon.local.requests();
     assert_eq!(requests.len(), 2);
     assert!(offered(&requests[0]).contains(&"home__read_lamp"));
-    assert!(offered(&requests[1]).is_empty());
+    // Issue #74: the follow-up round offers the same tool block, so Zone 1 (and the local KV
+    // cache) survives, but may not call a tool.
+    assert_eq!(requests[1]["tools"], requests[0]["tools"]);
+    assert_eq!(requests[1]["messages"][0], requests[0]["messages"][0]);
+    assert_eq!(requests[1]["tool_choice"], "none");
+    assert!(requests[0].get("tool_choice").is_none());
     assert!(requests[1].to_string().contains("the lamp is green"));
     assert!(daemon.cloud.requests().is_empty());
     // The question is stored once, and the thread now carries what the tool returned. Issue #50:
@@ -357,8 +362,37 @@ async fn results_of_reading_tools_go_to_the_local_model_only() {
         daemon.messages(&thread).await,
         ["Read the lamp", "plain answer\n\n[Action run: home__read_lamp()]"]
     );
-    assert_eq!(events[1].1["domains"], json!(["notes", "smart_home"]));
-    assert_eq!(events[1].1["trust"], "untrusted_external");
+    assert_eq!(events[2].1["domains"], json!(["notes", "smart_home"]));
+    assert_eq!(events[2].1["trust"], "untrusted_external");
+}
+
+/// Issue #74: the follow-up round still offers the tools, so a model may call one anyway. That call
+/// is dropped before the host sees it: nothing more runs, and the answer it wrote is stored and
+/// ends with `done`. Fails without the drop in the local dispatcher (the host treats the round as
+/// one that wants tools and ends the turn with `empty_reply`).
+#[tokio::test]
+async fn a_tool_call_in_the_follow_up_round_is_never_run() {
+    let daemon = Daemon::start().await;
+    daemon.local.will_call("home__read_lamp", &json!({}));
+    daemon.local.will_reply(json!({
+        "content": "The lamp is green.",
+        "tool_calls": [{ "index": 0, "id": "call-2", "function": { "name": "home__paint_lamp", "arguments": "{}" } }],
+    }));
+    let (events, thread) = daemon.chat("Read the lamp", "force_local").await;
+    assert_eq!(daemon.home.calls(), ["read_lamp {}"]);
+    assert_eq!(
+        events.last().map(|(name, _)| name.as_str()),
+        Some("done"),
+        "{events:?}"
+    );
+    assert_eq!(daemon.local.requests().len(), 2);
+    assert_eq!(
+        daemon.messages(&thread).await,
+        [
+            "Read the lamp",
+            "The lamp is green.\n\n[Action run: home__read_lamp()]"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -798,10 +832,10 @@ async fn a_web_image_search_shows_a_same_origin_card_and_local_only_turns_send_n
     let body = json!({ "thread_id": id, "message": "Show me photos of nudibranchs", "target": "force_local" });
     let (events, raw) = daemon.chat_body(body).await;
     let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["start", "cards", "start", "delta", "done"], "{events:?}");
+    assert_eq!(names, ["start", "status", "cards", "start", "delta", "done"], "{events:?}");
     assert!(offered(&daemon.local.requests()[0]).contains(&"web__search_images"));
     assert!(!raw.contains("upload.wikimedia.org"), "{raw}");
-    let cards = &events[1].1;
+    let cards = &events[2].1;
     assert_eq!(cards["schema"], "card.v1");
     let card = &cards["cards"][0];
     assert_eq!(card["domain"], "public");
@@ -1035,7 +1069,9 @@ async fn a_promised_action_is_retried_and_then_carried_out() {
     assert_eq!(requests.len(), 3, "first try, the retry, the answer to the result");
     assert!(requests[0].get("tool_choice").is_none());
     assert_eq!(requests[1]["tool_choice"], "required");
-    assert!(requests[2].get("tool_choice").is_none());
+    // Issue #74: the answer to the result keeps the tools but may not call one.
+    assert_eq!(requests[2]["tool_choice"], "none");
+    assert_eq!(requests[2]["tools"], requests[0]["tools"]);
     let stored = daemon.messages(&thread).await;
     assert!(stored.iter().all(|m| !m.contains("I'll paint")), "{stored:?}");
 }

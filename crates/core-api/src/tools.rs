@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use chrono::{DateTime, Utc};
 use core_mcp::{
     McpError, McpHost, McpResult, McpServerLocality, McpToolCall, McpToolOutput, RegisteredTool,
 };
@@ -119,7 +120,13 @@ pub fn requested_calls(
 /// The request that lets a model answer with what the tools returned.
 ///
 /// It runs on the local model whatever the first one ran on, because nobody has agreed to send the
-/// results anywhere. It offers no tools, so a turn cannot go on forever.
+/// results anywhere. It is answer-only ([`RouteRequest::answer_only`]), so a turn cannot go on
+/// forever: no tool call it makes is ever returned, let alone run.
+///
+/// Issue #74: it still offers the first round's tools, unchanged, and states the first round's time
+/// (`prompt_time`, from that round's [`core_router::RoutingDecision::prompt_time`]): a round without
+/// the tool block changed Zone 1, and the local server re-read the whole prompt between the two
+/// rounds of every action turn.
 ///
 /// Issue #50: the reply it stores ends with an `[Action run: ...]` breadcrumb for each call that
 /// ran (at most [`MAX_ACTION_BREADCRUMBS`]), built from the call alone, so the next turn's model
@@ -127,13 +134,15 @@ pub fn requested_calls(
 pub fn follow_up(
     mcp: &McpHost,
     request: &RouteRequest,
+    prompt_time: DateTime<Utc>,
     results: Vec<(McpToolCall, TaintedContext<McpToolOutput>)>,
 ) -> RouteRequest {
     let mut next = request.clone();
     next.continues_turn = true;
     next.target = RouteTarget::ForceLocal;
     next.consent_grant = None;
-    next.tools = Vec::new();
+    next.answer_only = true;
+    next.prompt_time = Some(prompt_time);
     next.action_breadcrumbs = results
         .iter()
         .take(MAX_ACTION_BREADCRUMBS)

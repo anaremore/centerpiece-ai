@@ -15,9 +15,10 @@ use core_heartbeat::{validate_ntfy_endpoint, NtfyConfig};
 use core_router::{
     is_local_model_installed, list_local_models, local_models_client, pick_installed_local_model,
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
-    CloudProviderConfig, CloudProviderKind, FailoverCloudDispatcher, LocalBackendKind,
-    LocalProviderConfig, RouterConfig, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
-    SubscriptionCliProvider,
+    validate_ollama_keep_alive, CloudProviderConfig, CloudProviderKind, FailoverCloudDispatcher,
+    LocalBackendKind, LocalProviderConfig, RouterConfig, SubscriptionCliCloudDispatcher,
+    SubscriptionCliConfig, SubscriptionCliProvider, DEFAULT_OLLAMA_KEEP_ALIVE,
+    DEFAULT_OLLAMA_NUM_CTX, OLLAMA_NUM_CTX_RANGE,
 };
 use core_types::{env_var_name, AppConfig, DEFAULT_DOMAIN, SLUG};
 use serde::Deserialize;
@@ -159,6 +160,13 @@ pub struct DaemonSection {
     /// (`serve --rotate-token` replaces it).
     pub bootstrap_token_file: Option<PathBuf>,
     pub local_llm_backend: LocalBackendKind,
+    /// Issue #74: Ollama `options.num_ctx` for every chat request (2048 to 262144). Without it the
+    /// daemon sizes it to the GPU at start (`core_router::ollama_num_ctx_for_memory`: 32768 from
+    /// 24 GiB, 16384 from 12 GiB, else 12288; 16384 when the GPU is unknown).
+    pub local_num_ctx: Option<u32>,
+    /// Issue #74: Ollama `keep_alive` for every chat request: seconds (`"-1"` keeps the model
+    /// loaded) or a duration such as `"30m"` (the default) or `"1h"`.
+    pub local_keep_alive: Option<String>,
     /// Local Ollama embedding model for semantic memory recall (Issue #41), such as
     /// `nomic-embed-text`. Used only if that loopback server has it installed; without it, the
     /// first installed of the preferred embedding families is used, and with none, recall stays
@@ -206,6 +214,8 @@ impl Default for DaemonSection {
             bootstrap_token_file: None,
             // Matches the default URL in `AppConfig`.
             local_llm_backend: LocalBackendKind::Ollama,
+            local_num_ctx: None,
+            local_keep_alive: None,
             local_embedding_model: None,
             cloud: None,
             cloud_cli_provider: None,
@@ -435,6 +445,17 @@ impl Config {
 
         validate_local_endpoint(&app.local_llm_base_url, false)?;
         validate_local_model_tag(&app.local_llm_model)?;
+        if let Some(num_ctx) = daemon.local_num_ctx {
+            ensure!(
+                OLLAMA_NUM_CTX_RANGE.contains(&num_ctx),
+                "daemon.local_num_ctx must be {} to {}",
+                OLLAMA_NUM_CTX_RANGE.start(),
+                OLLAMA_NUM_CTX_RANGE.end()
+            );
+        }
+        if let Some(keep_alive) = &daemon.local_keep_alive {
+            validate_ollama_keep_alive(keep_alive.trim()).context("daemon.local_keep_alive")?;
+        }
         if let Some(model) = &daemon.local_embedding_model {
             validate_local_model_tag(model).context("daemon.local_embedding_model")?;
         }
@@ -499,6 +520,11 @@ impl Config {
                 backend: daemon.local_llm_backend,
                 base_url: app.local_llm_base_url.clone(),
                 model: app.local_llm_model.clone(),
+                ollama_keep_alive: daemon.local_keep_alive.as_deref().map_or_else(
+                    || DEFAULT_OLLAMA_KEEP_ALIVE.to_owned(),
+                    |k| k.trim().to_owned(),
+                ),
+                ollama_num_ctx: daemon.local_num_ctx.unwrap_or(DEFAULT_OLLAMA_NUM_CTX),
                 ..LocalProviderConfig::default()
             },
             cloud,
@@ -1343,6 +1369,30 @@ api_key = \"x\"",
                 .is_err(),
                 "{body}"
             );
+        }
+    }
+
+    /// Issue #74: Ollama's `num_ctx` and `keep_alive` come from `[daemon]` (validated), else the
+    /// defaults (`num_ctx` is then sized to the GPU at start, in `main`).
+    #[test]
+    fn ollama_context_and_keep_alive_are_configurable_and_validated() {
+        let config = parse("").expect("valid");
+        assert_eq!(config.router.local.ollama_keep_alive, "30m");
+        assert_eq!(config.router.local.ollama_num_ctx, 16_384);
+        assert!(config.daemon.local_num_ctx.is_none());
+
+        let config =
+            parse("[daemon]\nlocal_num_ctx = 8192\nlocal_keep_alive = \" -1 \"\n").expect("valid");
+        assert_eq!(config.router.local.ollama_num_ctx, 8192);
+        assert_eq!(config.router.local.ollama_keep_alive, "-1");
+
+        for bad in [
+            "[daemon]\nlocal_num_ctx = 512\n",
+            "[daemon]\nlocal_num_ctx = 1000000\n",
+            "[daemon]\nlocal_keep_alive = \"forever\"\n",
+            "[daemon]\nlocal_keep_alive = \"\"\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 

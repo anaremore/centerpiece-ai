@@ -59,6 +59,7 @@ impl MockOllama {
         let app = Router::new()
             .route("/api/tags", get(move || async move { Json(tags.clone()) }))
             .route("/v1/chat/completions", post(Self::chat))
+            .route("/api/chat", post(Self::chat_native))
             .route("/api/pull", post(Self::pull))
             .with_state(mock.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -71,6 +72,17 @@ impl MockOllama {
         (
             [(header::CONTENT_TYPE, "text/event-stream")],
             format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+        )
+    }
+
+    /// Issue #74: Ollama's native `/api/chat` (NDJSON).
+    async fn chat_native(State(mock): State<Self>) -> impl IntoResponse {
+        mock.chats.fetch_add(1, Ordering::SeqCst);
+        let line = json!({ "message": { "role": "assistant", "content": "hi" }, "done": false });
+        let done = json!({ "done": true });
+        (
+            [(header::CONTENT_TYPE, "application/x-ndjson")],
+            format!("{line}\n{done}\n"),
         )
     }
 

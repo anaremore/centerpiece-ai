@@ -888,8 +888,10 @@ async fn run_probe(program: &str, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-/// Best effort: `nvidia-smi`, or on macOS the unified memory of Apple Silicon.
-async fn probe_hardware() -> Hardware {
+/// Best effort: `nvidia-smi`, or on macOS the unified memory of Apple Silicon. Bounded by
+/// [`HARDWARE_PROBE_TIMEOUT`] per program; unknown hardware is [`Hardware::default`]. Also used by
+/// the daemon at start to size Ollama's `num_ctx` (Issue #74).
+pub async fn probe_hardware() -> Hardware {
     if let Some(out) = run_probe(
         "nvidia-smi",
         &[
@@ -956,19 +958,26 @@ const TIER_14B_GIB: f64 = 14.0;
 /// Usable model memory (GiB) from which `qwen3:8b` (about 5 GB at Q4) leads.
 const TIER_8B_GIB: f64 = 8.0;
 
+/// The memory a local model can use, in GiB: the VRAM, or three quarters of unified memory (it is
+/// shared with everything else). `None` when unknown.
+#[must_use]
+pub fn usable_model_memory_gib(hardware: &Hardware) -> Option<f64> {
+    hardware.memory_gib.map(|gib| {
+        if hardware.unified_memory {
+            gib * 0.75
+        } else {
+            gib
+        }
+    })
+}
+
 /// Ollama tags that fit the memory a model can use, best first (Issue #53, `ADR-031`: the 2026
 /// local tiers). Unified memory is shared with everything else, so only three quarters of it
 /// count: a 16 GiB Mac (12 usable) gets the 8B tier, 24 GiB (18) the 14B tier and 32 GiB (24) the
 /// 30B-A3B tier. Less than 8 GiB, or unknown hardware, keeps the small `qwen2.5` defaults.
 #[must_use]
 pub fn recommended_models(hardware: &Hardware) -> Vec<String> {
-    let usable = hardware.memory_gib.map(|gib| {
-        if hardware.unified_memory {
-            gib * 0.75
-        } else {
-            gib
-        }
-    });
+    let usable = usable_model_memory_gib(hardware);
     let tags: &[&str] = match usable {
         Some(gib) if gib >= TIER_30B_A3B_GIB => &["qwen3:30b-a3b", "qwen3:14b", "qwen3:8b"],
         Some(gib) if gib >= TIER_14B_GIB => &["qwen3:14b", "qwen3:8b"],

@@ -743,8 +743,11 @@ async fn long_thread(rig: &Rig, public_turns: usize) -> Uuid {
     thread
 }
 
-/// Issue #50: a local Quick Chat turn shows the model only the last 6 turns, a local full-chat
-/// turn the last 16, both strictly `system, user, assistant, ..., user`. The window is applied
+/// Issue #50: a local Quick Chat turn shows the model at most the last 6 turns, a local full-chat
+/// turn at most the last 16, both strictly `system, user, assistant, ..., user`. Issue #74: the
+/// window starts on a multiple of 4 pairs (`ZONE2_DROP_CHUNK_TURNS`), so of 21 stored pairs Quick
+/// Chat keeps the newest 5 (from pair 16) and, once that turn is stored too, full chat of 22 the
+/// newest 14 (from pair 8). The window is applied
 /// after every privacy decision: the local-only first turn, long out of the window, still pins
 /// and locks the turn and still counts in its domains, so nothing it led to can reach the cloud.
 /// Fails without the window (all 21 turns are sent).
@@ -758,10 +761,13 @@ async fn local_window_caps_zone2_but_never_hides_old_local_only_turns_from_priva
     let t = turn(&rig, quick).await;
     let body = rig.local.last();
     assert_alternating(&body);
-    assert_eq!(roles(&body).len(), 1 + 6 * 2 + 1, "{:?}", roles(&body));
+    assert_eq!(roles(&body).len(), 1 + 5 * 2 + 1, "{:?}", roles(&body));
     let sent = body.to_string();
-    assert!(sent.contains("public question 19") && sent.contains("public question 14"), "{sent}");
-    assert!(!sent.contains("public question 13"), "{sent}");
+    assert!(
+        sent.contains("public question 19") && sent.contains("public question 15"),
+        "{sent}"
+    );
+    assert!(!sent.contains("public question 14"), "{sent}");
     assert!(!sent.contains(A1C), "out of the window: {sent}");
     // ...but not out of the privacy decision.
     assert!(t.decision.pinned_local && t.decision.locked_local, "{:?}", t.decision);
@@ -771,7 +777,7 @@ async fn local_window_caps_zone2_but_never_hides_old_local_only_turns_from_priva
     let t = turn(&rig, full).await;
     let body = rig.local.last();
     assert_alternating(&body);
-    assert_eq!(roles(&body).len(), 1 + 16 * 2 + 1, "{:?}", roles(&body));
+    assert_eq!(roles(&body).len(), 1 + 14 * 2 + 1, "{:?}", roles(&body));
     assert!(!body.to_string().contains(A1C));
     assert!(t.decision.pinned_local && t.decision.domains.contains(&DomainTag::Health));
     assert_eq!(rig.cloud.hits(), 0);
@@ -791,7 +797,8 @@ async fn window_never_bypasses_the_back_reference_guard() {
     assert_eq!(t.decision.backend, SelectedBackend::Local);
     assert!(t.decision.locked_local && t.decision.pinned_local);
     assert_alternating(&rig.local.last());
-    assert_eq!(roles(&rig.local.last()).len(), 1 + 6 * 2 + 1);
+    // Issue #74: 13 stored pairs, a window from pair 8.
+    assert_eq!(roles(&rig.local.last()).len(), 1 + 5 * 2 + 1);
 
     let mut forced = request(thread, "Summarize our conversation so far", &[DomainTag::Public], RouteTarget::ForceCloud);
     forced.surface = TurnSurface::QuickChat;

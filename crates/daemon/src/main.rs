@@ -598,6 +598,19 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
         ),
         LocalModelCheck::Installed | LocalModelCheck::Unreachable => {}
     }
+    // Issue #74: Ollama's native `/api/chat` honours `num_ctx`. Without `local_num_ctx` in the
+    // file, it is sized once to the GPU (best effort, bounded); it stays constant afterwards, as a
+    // change would reload the model.
+    if config.daemon.local_num_ctx.is_none() {
+        let hardware = core_api::probe_hardware().await;
+        let usable = core_api::usable_model_memory_gib(&hardware);
+        config.router.local.ollama_num_ctx = core_router::ollama_num_ctx_for_memory(usable);
+        info!(
+            usable_gib = ?usable,
+            num_ctx = config.router.local.ollama_num_ctx,
+            "sized the Ollama context to the GPU"
+        );
+    }
 
     let policy = core_api::initial_policy(&store, &config.app, config.managed.privacy)
         .await
