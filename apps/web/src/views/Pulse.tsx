@@ -193,9 +193,14 @@ export function Pulse({
           insight.id === id ? { ...insight, ...value } : insight,
         ),
       };
+    const restore = (current: typeof pulse.data) =>
+      current && {
+        ...current,
+        insights: current.insights.map((insight) => (insight.id === id ? before : insight)),
+      };
     setInsightError(undefined);
     setInsightNote(undefined);
-    optimistic(pulse.mutate, set(change), set(before), commit).catch((cause) =>
+    optimistic(pulse.mutate, set(change), restore, commit).catch((cause) =>
       setInsightError(message(cause)),
     );
   }

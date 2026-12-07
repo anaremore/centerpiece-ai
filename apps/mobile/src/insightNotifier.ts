@@ -34,6 +34,10 @@ export interface InsightNotice {
 /** Shows one notice; `onOpen` of the sink's factory runs when the user taps it. */
 export interface NotificationSink {
   show(notice: InsightNotice): Promise<void>;
+  /** Requests runtime permission while the app is foregrounded, at most once per session. */
+  primePermission?(): Promise<void>;
+  /** Clears delivered OS notifications (e.g. on unpair). */
+  clearDelivered?(): Promise<void>;
 }
 
 /**
@@ -73,6 +77,16 @@ export class InsightNotifier {
     this.#appName = options.appName;
   }
 
+  /** Forgets all previously seen insight keys (e.g. on unpair or relay disconnect). */
+  clear(): void {
+    this.#seen.clear();
+  }
+
+  /** Primes OS notification permission while the app is foregrounded, if supported. */
+  async primePermission(): Promise<void> {
+    await this.#sink?.primePermission?.();
+  }
+
   /**
    * Takes the current Pulse list. With `quiet` (the app is open, so the user sees Pulse anyway)
    * new insights are only remembered. Returns the notice shown, if any.
@@ -95,6 +109,7 @@ interface LocalNotificationsPlugin {
   schedule(options: { notifications: Array<{ id: number; title: string; body: string; extra?: unknown }> }): Promise<unknown>;
   checkPermissions(): Promise<{ display?: string }>;
   requestPermissions(): Promise<{ display?: string }>;
+  removeAllDeliveredNotifications?(): Promise<unknown>;
   addListener?(event: string, listener: (data: unknown) => void): unknown;
 }
 
@@ -103,7 +118,8 @@ export const LOCAL_NOTIFICATIONS_PLUGIN = "LocalNotifications";
 
 /**
  * A sink over the native `LocalNotifications` plugin, `null` if the shell does not register it.
- * Asks for permission once, on the first notice, and shows nothing if it is refused.
+ * Primes permission at most once while foregrounded, and checks live permission on `show()`
+ * without permanently caching `false` (so enabling notifications in OS Settings works immediately).
  */
 export function capacitorNotificationSink(plugins: unknown, onOpen: (route: string) => void): NotificationSink | null {
   if (typeof plugins !== "object" || plugins === null) return null;
@@ -113,21 +129,42 @@ export function capacitorNotificationSink(plugins: unknown, onOpen: (route: stri
   if (!["schedule", "checkPermissions", "requestPermissions"].every((m) => typeof methods[m] === "function")) return null;
   const plugin = candidate as LocalNotificationsPlugin;
   try {
-    plugin.addListener?.("localNotificationActionPerformed", () => onOpen(PULSE_ROUTE));
+    void Promise.resolve(
+      plugin.addListener?.("localNotificationActionPerformed", () => onOpen(PULSE_ROUTE)),
+    ).catch(() => undefined);
   } catch {
     // Taps then only open the app.
   }
-  let allowed: Promise<boolean> | undefined;
+  let primed = false;
   let next = 1;
   return {
-    async show(notice) {
-      allowed ??= (async () => {
+    async primePermission() {
+      if (primed) return;
+      primed = true;
+      try {
         const status = await plugin.checkPermissions();
-        if (status.display === "granted") return true;
-        if (status.display === "denied") return false;
-        return (await plugin.requestPermissions()).display === "granted";
-      })().catch(() => false);
-      if (!(await allowed)) return;
+        if (status.display !== "granted" && status.display !== "denied") {
+          await plugin.requestPermissions();
+        }
+      } catch {
+        // Ignore transient OS permission errors; user can grant in Settings later.
+      }
+    },
+    async clearDelivered() {
+      try {
+        await plugin.removeAllDeliveredNotifications?.();
+      } catch {
+        // Best-effort cleanup.
+      }
+    },
+    async show(notice) {
+      let granted = false;
+      try {
+        granted = (await plugin.checkPermissions()).display === "granted";
+      } catch {
+        granted = false;
+      }
+      if (!granted) return;
       // One summary notice replaces nothing: ids only need to be distinct 32-bit integers.
       const id = next;
       next = (next % 0x7fff_ffff) + 1;
@@ -169,6 +206,8 @@ export const POLL_INTERVAL_MS = 60_000;
 export function wireInsightNotifications(options: {
   lifecycle: AppLifecycle;
   ready: () => boolean;
+  /** Called whenever `ready()` may have changed (e.g. relay session connect/disconnect). */
+  onReadyChange?: (listener: () => void) => () => void;
   fetchInsights: () => Promise<readonly InsightMeta[]>;
   notifier: InsightNotifier;
   intervalMs?: number;
@@ -180,11 +219,16 @@ export function wireInsightNotifications(options: {
   };
   let state: AppLifecycleState = "active";
   let running = false;
+  let stopped = false;
+  let wasReady = options.ready();
   const tick = async () => {
-    if (running || !options.ready()) return;
+    if (stopped || running || !options.ready()) return;
     running = true;
     try {
-      await options.notifier.update(await options.fetchInsights(), state === "active");
+      if (state === "active") void options.notifier.primePermission();
+      const loaded = await options.fetchInsights();
+      if (stopped || !options.ready()) return;
+      await options.notifier.update(loaded, state === "active");
     } catch {
       // Offline or the relay dropped; the next tick tries again.
     } finally {
@@ -195,10 +239,22 @@ export function wireInsightNotifications(options: {
     state = next;
     if (next === "active") void tick();
   });
+  const stopReady = options.onReadyChange?.(() => {
+    const nextReady = options.ready();
+    if (nextReady && !wasReady) {
+      wasReady = true;
+      void tick();
+    } else if (!nextReady && wasReady) {
+      wasReady = false;
+      options.notifier.clear();
+    }
+  });
   const handle = timers.setInterval(() => void tick(), options.intervalMs ?? POLL_INTERVAL_MS);
   void tick();
   return () => {
+    stopped = true;
     stopLifecycle();
+    stopReady?.();
     timers.clearInterval(handle);
   };
 }

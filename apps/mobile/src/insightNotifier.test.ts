@@ -106,7 +106,8 @@ describe("InsightNotifier (Issue #69): each insight notifies once", () => {
 });
 
 describe("capacitorNotificationSink (Issue #69)", () => {
-  function plugin(display: string) {
+  function plugin(initialDisplay: string) {
+    let display = initialDisplay;
     const scheduled: unknown[] = [];
     const listeners: Record<string, (data: unknown) => void> = {};
     let requested = 0;
@@ -114,12 +115,16 @@ describe("capacitorNotificationSink (Issue #69)", () => {
       scheduled,
       listeners,
       requested: () => requested,
+      setDisplay: (next: string) => {
+        display = next;
+      },
       api: {
         schedule: async (options: unknown) => void scheduled.push(options),
         checkPermissions: async () => ({ display }),
         requestPermissions: async () => {
           requested += 1;
-          return { display: "granted" };
+          display = "granted";
+          return { display };
         },
         addListener: (event: string, listener: (data: unknown) => void) => {
           listeners[event] = listener;
@@ -151,19 +156,32 @@ describe("capacitorNotificationSink (Issue #69)", () => {
     assert.deepEqual(opened, [PULSE_ROUTE]);
   });
 
-  it("asks once when permission is undecided and shows nothing when it is denied", async () => {
+  it("primes permission once in foreground and checks live permission on show", async () => {
     const prompt = plugin("prompt");
     const sink = capacitorNotificationSink({ [LOCAL_NOTIFICATIONS_PLUGIN]: prompt.api }, () => {})!;
+    // Background show never prompts when permission is still undecided.
+    await sink.show(insightNotice([insight("a")], "Brand")!);
+    assert.equal(prompt.requested(), 0);
+    assert.equal(prompt.scheduled.length, 0);
+
+    // Foreground prime asks once and unlocks subsequent shows.
+    await sink.primePermission?.();
+    await sink.primePermission?.();
+    assert.equal(prompt.requested(), 1);
     await sink.show(insightNotice([insight("a")], "Brand")!);
     await sink.show(insightNotice([insight("b")], "Brand")!);
-    assert.equal(prompt.requested(), 1);
     assert.equal(prompt.scheduled.length, 2);
 
+    // Denied stays quiet until the user enables notifications in OS Settings.
     const denied = plugin("denied");
     const quiet = capacitorNotificationSink({ [LOCAL_NOTIFICATIONS_PLUGIN]: denied.api }, () => {})!;
+    await quiet.primePermission?.();
     await quiet.show(insightNotice([insight("a")], "Brand")!);
     assert.equal(denied.scheduled.length, 0);
     assert.equal(denied.requested(), 0);
+    denied.setDisplay("granted");
+    await quiet.show(insightNotice([insight("a")], "Brand")!);
+    assert.equal(denied.scheduled.length, 1);
   });
 });
 
@@ -261,5 +279,64 @@ describe("wireInsightNotifications (Issue #69)", () => {
     await h.settle();
     assert.equal(h.fetches(), 0);
     h.stop();
+  });
+
+  it("seeds seen insights when relay becomes ready and ignores in-flight results after unpair", async () => {
+    let isReady = false;
+    let readyListener: (() => void) | undefined;
+    let lifecycleListener: ((state: AppLifecycleState) => void) | undefined;
+    let tickFn: (() => void) | undefined;
+    let resolveFetch: ((rows: InsightMeta[]) => void) | undefined;
+    const { shown, sink } = recordingSink();
+    const notifier = new InsightNotifier({ sink, appName: "Brand" });
+
+    const stop = wireInsightNotifications({
+      lifecycle: {
+        subscribe(l) {
+          lifecycleListener = l;
+          return () => (lifecycleListener = undefined);
+        },
+      },
+      ready: () => isReady,
+      onReadyChange(l) {
+        readyListener = l;
+        return () => (readyListener = undefined);
+      },
+      fetchInsights: () =>
+        new Promise<InsightMeta[]>((resolve) => {
+          resolveFetch = resolve;
+        }),
+      notifier,
+      timers: {
+        setInterval: (fn) => {
+          tickFn = fn;
+          return 1;
+        },
+        clearInterval: () => {},
+      },
+    });
+
+    // Relay comes online while foregrounded -> seeds "a" quietly.
+    isReady = true;
+    readyListener?.();
+    resolveFetch?.([insight("a")]);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(shown.length, 0);
+
+    // Backgrounding and ticking with the same insight stays quiet because it was seeded.
+    lifecycleListener?.("background");
+    tickFn?.();
+    resolveFetch?.([insight("a")]);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(shown.length, 0);
+
+    // Unpair / relay drop mid-flight discards the resolved fetch so no stale notice fires.
+    tickFn?.();
+    isReady = false;
+    readyListener?.();
+    resolveFetch?.([insight("a"), insight("b")]);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(shown.length, 0);
+    stop();
   });
 });

@@ -92,14 +92,24 @@ export async function bootMobileCompanion(options: { render: () => void }) {
     dispatchEvent(new PopStateEvent("popstate"));
   };
   const webNotifications = (globalThis as { Notification?: WebNotificationApi }).Notification;
+  const insightSink =
+    capacitorNotificationSink(bridge.Plugins, openRoute) ?? webNotificationSink(webNotifications, openRoute);
+  const insightNotifier = new InsightNotifier({
+    sink: insightSink,
+    appName: brand.display_name,
+  });
+  privacyEvents.subscribe((event) => {
+    if (event.type === "unpair") {
+      insightNotifier.clear();
+      void insightSink?.clearDelivered?.();
+    }
+  });
   wireInsightNotifications({
     lifecycle,
+    onReadyChange: subscribeRemote,
     ready: () => relayTransport() !== null,
     fetchInsights: async () => (await api.pulse()).insights,
-    notifier: new InsightNotifier({
-      sink: capacitorNotificationSink(bridge.Plugins, openRoute) ?? webNotificationSink(webNotifications, openRoute),
-      appName: brand.display_name,
-    }),
+    notifier: insightNotifier,
   });
 
   const send = transportOutboxSender(relayTransport);
