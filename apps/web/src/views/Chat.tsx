@@ -1254,16 +1254,20 @@ export function Chat({
           })}
           {turn && (
             <>
-              <Bubble mine>
-                {turn.request.message}
-                {turn.files && (
-                  <SentFiles
-                    files={turn.files.map((file) => ({ name: file.name, size: formatSize(file.size) }))}
-                  />
-                )}
-              </Bubble>
-              {turn.origin && (
-                <p className="-mt-5 self-end text-xs text-muted">{originNote[turn.origin]}</p>
+              {!(turn.reconnecting && messages[messages.length - 1]?.role === "user") && (
+                <>
+                  <Bubble mine>
+                    {turn.request.message}
+                    {turn.files && (
+                      <SentFiles
+                        files={turn.files.map((file) => ({ name: file.name, size: formatSize(file.size) }))}
+                      />
+                    )}
+                  </Bubble>
+                  {turn.origin && (
+                    <p className="-mt-5 self-end text-xs text-muted">{originNote[turn.origin]}</p>
+                  )}
+                </>
               )}
               {turn.question ? (
                 <ConsentCard
