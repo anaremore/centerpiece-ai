@@ -9,44 +9,52 @@
 Today you have to choose between cloud AI assistants that want your entire private life on someone else's servers, or fragile self-hosted stacks that take a weekend of Docker, VPNs, and YAML to maintain.
 
 **Centerpiece** *(working title — one-command rebrandable via [`brand.toml`](brand.toml))* is a fast, single-binary Rust personal AI OS designed to run 24/7 on your own hardware:
-- **Instant E2EE Remote Connect:** Boot your box, scan a QR code from your browser or phone, and connect from anywhere in 10 seconds via a zero-knowledge relay — using Hybrid Post-Quantum (`X25519 + ML-KEM-768`) + `ChaCha20-Poly1305` + `SPAKE2` pairing. No server setup, port forwarding, or VPN required (LAN/Tailscale fast-path supported too).
-- **Encrypted On-Device Storage:** SQLCipher AES-256 encrypted SQLite + OS keyring/TPM2 key management + encrypted local secrets vault.
-- **Code-Enforced, Flexible Privacy Boundaries:** Immutable `DomainTag` decoupled from user-configurable `DomainPolicy` (`LocalOnly | AskBeforeCloud | CloudAllowed`) and orthogonal `TrustTaint` (`TrustedUser | UntrustedExternal`), enforced at compile time (`TaintedContext<T>` -> `CloudCleared<T>`) across **all** outbound sinks (cloud LLMs, push relays, cloud MCPs). Background loops stay `LocalOnly` by default for both privacy and cost.
-- **Local-First, Cloud When You Ask:** Direct Ollama / `llama-server` streaming with loopback & `:cloud` guardrails, CPU ONNX speech (Silero VAD + Parakeet TDT/Nemotron keeping GPU VRAM free for the LLM), and inline **`[Keep Local]` / `[Allow Cloud Once]`** consent cards.
-- **Two-Tier Extensibility:** Native Rust background sync & webhooks + Gated MCP Host (`<= 4` tools/turn for local models + **1-Tap Approval Queue** for every write action).
-- **Opt-In Day-to-Day Context:** Permissioned PC & Phone companions (all sensors OFF by default, Pause/Forget panic controls) capturing activity, notes, voice, email, calendar, finances, health, and smart home without noise sludge.
+
+- **Instant PQ E2EE Remote Connect:** Boot your PC, scan a QR code right inside the Android/web companion app, and connect from anywhere via a zero-knowledge relay (`relayd`) — using Hybrid Post-Quantum (`X25519 + ML-KEM-768`) + `ChaCha20-Poly1305` + `SPAKE2` pairing. Configure your relay URL live in **Settings → Devices** — no manual `config.toml`, port forwarding, or VPN required.
+- **Seamless Per-Turn Hybrid Local/Cloud Routing:** Ask a private Smart Home, Health, or Finance question and a public web question in the *same* chat thread. Every private turn stays on your local model (`pinned_local`, AEAD-bound in SQLite); public turns route to your Cloud CLI (`claude`, `codex`, `gemini`) or API with **0 bytes** of private history (`TaintedContext<T>` → `CloudCleared<T>`).
+- **1-Click Built-In Local Voice (STT + TTS):** Enable on-device **Parakeet TDT 0.6B v3** (speech-to-text) and **Kokoro-82M** (text-to-speech) with one click in **Settings → Models & Voice** — running on CPU ONNX so your GPU VRAM stays free for your LLM. Includes live **Tap-to-Speak** and **Read Aloud** over both loopback and PQ E2EE mobile sessions.
+- **Local-Model Reliability Harness:** Built specifically so 7B–35B local models (Qwen, Llama, Gemma, Mistral) feel crisp and dependable: action-aware card grounding, buffered 1-shot `tool_choice: "required"` promise-without-acting recovery, bounded Zone 2 sliding windows, host-generated `[Action run: ...]` breadcrumbs for multi-turn follow-ups (*"make them warmer"*), and Quick Chat 30-minute idle rotation.
+- **Interactive Rich Cards & Inline Web Images:** Control **Philips Hue** rooms/lights (toggles, dimmers, color/kelvin pickers, per-light drawer), **Spotify** (Now Playing + podcasts), **Tasks & Reminders** (1-tap checkboxes + due dates), and **Inline Web Image Search** (3-tile bento collages + lightbox via Wikimedia, Openverse, or optional Brave BYOK) directly inside chat.
+- **Drag-and-Drop & `Ctrl+V` Paste-to-Attach:** Drop or paste screenshots, photos, text/Markdown/CSV/JSON files, or `.wav` memos straight into the composer. Magic-byte validated in Rust, RAM-only (`Zeroizing`), and automatically forced `LocalOnly` / `Vision` so personal files never touch the cloud.
+- **Encrypted Storage & Semantic Recall:** SQLite encrypted at rest (`VaultCipher` + optional `sqlcipher` page encryption), OS keyring key management, FTS5 + encrypted loopback Ollama vector embeddings (hybrid RRF recall), and 1-tap **Pause / Forget** panic controls.
+- **Desktop & Mobile Companions:** Tauri v2 desktop spotlight (`Ctrl+Shift+Space` Quick Chat, hands-free Push-to-Talk, inline 1-tap tool approvals) + Capacitor 8 native Android companion (biometric lock, in-app QR scanner, slim pill composer, tap-to-speak, collapsible turn activity pill, Edit & resend, Retry Locally / Retry on Cloud).
 
 ---
 
-## Release Roadmap
+## Release Status
 
 | Release | Status | Theme & Capabilities |
 |---|---|---|
-| **v0.1** | **Complete** (`201` workspace tests green, `0` clippy warnings) | **Private Brain + Instant E2EE Remote Connect** — `core-e2ee` (Hybrid PQ + SPAKE2 + QR) + `relayd` + `EvilRelay` adversarial test gate, encrypted SQLite FTS5 store, decoupled Privacy Engine, direct local/cloud Router with inline consent, live daemon-to-relay E2EE WSS RPC client (`<100ms` revocation), and embedded Web PWA. *100% locally testable without a phone or hosted server.* |
-| **v0.2** | **Complete** (`302` workspace tests green, `0` clippy warnings) | **Subscription Cloud CLIs, Always-On Ears & Proactive Pulse** — Locked-down local authenticated subscription CLIs (`claude`, `codex`, `gemini`) behind `CloudCleared<T>`, CPU ONNX Silero VAD + Parakeet TDT/Nemotron speech (`core-audio`), 3-stage ephemeral-to-consolidated memory, deduplicated Heartbeat + redacted push + local-first recurring scheduler (`MIGRATION_V2`). |
-| **v0.3** | **Complete** (`475` workspace tests green across 11 crates, `0` clippy warnings — live & dogfoodable end-to-end) | **Hub-of-Hubs Context, Gated MCP & Live Daemon Wiring** — Scoped Webhooks (`POST /api/v1/ingest/:source_slug`), Dropbox/iCloud/Obsidian-safe Local Drop-Folder Watcher, `.ics`/SimpleFIN/JMAP/IMAP pollers (`MIGRATION_V4`), Gated MCP Host (`<= 4` tools/turn + 1-Tap `/api/v1/approvals`), 2-Lane Voice Memo Ingest (`POST /api/v1/audio/memo` over loopback & E2EE relay), Privacy Presets (`OpenDefault` / `StrictLocal`) + Hard-PII Scrubber, and Subscription CLI / Scheduler / Heartbeat wired live in `centerpieced`. |
-| **v0.4** | *Planned* | **Mobile Companion (iOS & Android via Capacitor)** — Native Keychain/Keystore E2EE outbox, Share Sheet, HealthKit / Health Connect, Geofencing, Action-Button Voice Notes, Android Notification Ingest. |
-| **v0.5** | *Planned* | **Malleable / Generative Personal UI** — Create custom dashboards and views simply by telling Centerpiece (typed declarative view specs + strictly sandboxed widgets synced across web & mobile). |
+| **v0.1** | **Complete** | **Private Brain + PQ E2EE Remote Connect** — `core-e2ee` (`X25519 + ML-KEM-768` + `SPAKE2` + QR), `relayd` + `EvilRelay` adversarial gate, encrypted SQLite FTS5 store, decoupled Privacy Engine (`TaintedContext<T>` → `CloudCleared<T>`), direct local/cloud Router with inline consent, and embedded Web PWA. |
+| **v0.2** | **Complete** | **Subscription Cloud CLIs, Always-On Ears & Proactive Pulse** — Locked-down local authenticated subscription CLIs (`claude`, `codex`, `gemini`), CPU ONNX speech (`core-audio`), 3-stage memory consolidation, deduplicated Heartbeat, redacted push, and local-first recurring scheduler. |
+| **v0.3** | **Complete** | **Hub-of-Hubs Context & Gated MCP** — Scoped webhooks, read-only local drop-folder watcher, `.ics` / SimpleFIN / JMAP / IMAP pollers, Gated MCP Host (`<= 4` tools/turn + 1-Tap `/api/v1/approvals`), 2-lane voice memos, privacy presets, and Hard-PII scrubber. |
+| **v0.4** | **Complete** | **Desktop & Native Mobile Companions** — Tauri v2 desktop app (`Ctrl+Shift+Space` Quick Chat, hands-free PTT, tray) + Capacitor 8 Android companion (Keystore E2EE, Biometric LockScreen, in-app QR scanner, Share Sheet, Health Connect, Notification Ingest, live Relay URL config). |
+| **v0.5–v0.6** | **Complete** (`510/510` web tests, `94.58 KiB / 120 KiB` gzip core bundle, `0` clippy warnings) | **Daily-Driver Polish & Local-Model Harness** — 1-Click Local Voice (`core-voice` Parakeet + Kokoro), Live Tap-to-Speak & E2EE Read Aloud, Seamless Per-Turn Hybrid Routing (`MIGRATION_V10`), Encrypted Loopback Semantic Recall (`MIGRATION_V11`), Interactive Hue/Spotify/Tasks Cards, Inline Web Image Search collages, Drag/Paste Attachments (`ADR-028`), Slim Composer + Collapsible Turn Activity Pill + Message Actions, and Local-Model Tool-Calling & Multi-Turn Context Harness (`ADR-029`). |
+| **v0.7** | *Next* | **Production Hardening & Malleable Views** — Default-on SQLCipher release builds, signed desktop/mobile installers, and declarative read-only custom dashboard views (`SurfaceSpec`). |
 
 ---
 
 ## Run It From Source
-Needs Rust, Node.js 22+ and, for answers, a local model server (Ollama on `127.0.0.1:11434` by default).
+
+Needs Rust, Node.js 22+, and a local model server (Ollama on `127.0.0.1:11434` by default).
 
 ```sh
-(cd apps/web && npm ci && npm run build)      # first: the daemon embeds the result
+# 1. Build the embedded web app (and PQ E2EE WASM for mobile/remote pairing)
+(cd apps/web && npm ci && npm run build)
+
+# 2. Run the daemon + control plane
 cargo run --release -p daemon -- serve --local-relay
 ```
 
-The daemon opens the web app at `http://localhost:8420`, already signed in through a one-time
-`#launch=` link (`--no-open` to skip). Later, `<daemon> open` does the same, `open --print-url` prints
-the link for a browser behind an SSH port forward, and `pair --pin` / `pair --qr` start pairing a
-phone without a browser. The access token for scripts stays in `bootstrap.token` in the data
-directory across restarts (`serve --rotate-token` replaces it and signs out every browser). Add
-`--features sqlcipher` for page-level database encryption; production builds must have it.
-`serve --help` and `check-config` cover the rest.
+On Windows, you can build & launch the Tauri desktop app + daemon together:
 
-Everything else is optional and set up in `config.toml`. Secrets stay in files of their own:
+```powershell
+pwsh -File scripts/build-desktop.ps1 -Launch
+```
+
+The daemon opens the web app at `http://localhost:8420`, already signed in through a one-time `#launch=` link (`--no-open` to skip). Later, `<daemon> open` does the same, `open --print-url` prints the link for a browser behind an SSH port forward, and `pair --pin` / `pair --qr` start pairing a phone without a browser. Add `--features sqlcipher` for page-level database encryption; production builds must have it. `serve --help` and `check-config` cover the rest.
+
+Most connectors, local voice (Parakeet + Kokoro), privacy presets, and your remote Relay URL can be configured directly in **Settings** without editing `config.toml`. Optional advanced settings (webhooks, read-only drop folders, custom MCP servers) live in `config.toml` with secrets in separate files:
 
 ```toml
 [daemon]
@@ -73,14 +81,14 @@ For UI work, run `npm run dev` in `apps/web` next to the daemon.
 
 ---
 
-## Screenshots (`v0.3` Live Dogfood Walkthrough)
+## Screenshots
 
-Captured directly against a live `centerpieced serve --local-relay` instance:
+Captured directly against a live `centerpieced` instance *(fresh `v0.6` desktop Quick Chat, rich cards, and Pixel 8 mobile screenshots coming next in `#47`)*:
 
 ### 1. Pulse Dashboard, 1-Tap Approvals, Schedules & Connected MCP Tools
 ![Pulse Dashboard](docs/screenshots/02-pulse.png)
 
-### 2. Encrypted Tasks & Memory (Domain-Tagged + FTS5 Search)
+### 2. Encrypted Tasks & Memory (Domain-Tagged + Hybrid Semantic/FTS5 Search)
 ![Tasks and Memory](docs/screenshots/03-tasks-and-memory.png)
 
 ### 3. Domain Privacy Controls & Live Post-Quantum E2EE QR Pairing
