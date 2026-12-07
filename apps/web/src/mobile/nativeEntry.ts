@@ -7,7 +7,8 @@
  * and wiped on privacy events → `render` (the web app). Then:
  * - the lock overlay covers the app whenever the `BiometricGate` is locked;
  * - background sync (health, shares, notifications → outbox → relay) runs on foreground, on
- *   reconnect and when the relay session starts, never through the gate.
+ *   reconnect and when the relay session starts, never through the gate;
+ * - Android's system Back closes a sheet, leaves a chat for the list, and at the list leaves the app.
  */
 
 import { createElement } from "react";
@@ -19,7 +20,7 @@ import { privacyEvents } from "../relay/privacyEvents.ts";
 import { remoteState, subscribeRemote } from "../relay/remote.ts";
 import { setDeviceKeyStore, setPairingQrScanner } from "../relay/runtime.ts";
 import { openIdbStorage } from "./idbStorage.ts";
-import { capacitorLifecycle, wireBackgroundSync } from "./lifecycle.ts";
+import { capacitorLifecycle, wireBackButton, wireBackgroundSync } from "./lifecycle.ts";
 import { LockScreen } from "./LockScreen";
 import { transportAudioUploader, transportOutboxSender, type TransportSource } from "./outboxSender.ts";
 
@@ -60,6 +61,20 @@ export async function bootMobileCompanion(options: { render: () => void }) {
     document.addEventListener("pointerdown", active, { capture: true, passive: true });
     document.addEventListener("keydown", active, { capture: true });
   }
+
+  wireBackButton(bridge.Plugins, {
+    openDialog: () => {
+      const open = document.querySelectorAll<HTMLDialogElement>("dialog[open]");
+      return open.length > 0 ? open[open.length - 1]! : null;
+    },
+    pathname: () => location.pathname,
+    back: () => history.back(),
+    // The shell follows the address on `popstate`, as for the browser's own Back.
+    toChatList: () => {
+      history.replaceState(null, "", "/chat");
+      dispatchEvent(new PopStateEvent("popstate"));
+    },
+  });
 
   const send = transportOutboxSender(relayTransport);
   wireBackgroundSync({

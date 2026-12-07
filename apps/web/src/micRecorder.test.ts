@@ -353,7 +353,9 @@ describe("tap-to-speak and read aloud wiring in Chat.tsx (Issue #44)", () => {
   const chat = source("./views/Chat.tsx");
 
   it("puts the live mic in the trailing slot and keeps the WAV upload in the options", () => {
-    assert.match(chat, /trailing=\{\s*<LiveMicButton/u);
+    // Issue #64: rendered once per layout; the phone's instance also takes `Speak` from the list.
+    assert.match(chat, /trailing=\{\(mobile\) => \(\s*<LiveMicButton/u);
+    assert.match(chat, /startRef=\{mobile \? micStart : undefined\}/u);
     assert.doesNotMatch(chat, /trailing=\{\s*<MemoButton/u);
     // The `.wav` picker is a child of the composer (the `+` tray on phones, the bar on desktop).
     assert.match(chat, />\s*<MemoButton busy=\{memo\?\.kind === "uploading"\}/u);

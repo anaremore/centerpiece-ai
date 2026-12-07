@@ -2,7 +2,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import type { Discovery, SetupStatus } from "./api.ts";
-import { resolveSettingsTab, routeOf, settingsTabs, settingsUrl } from "./settingsRoute.ts";
+import {
+  cameFromChatList,
+  chatBackState,
+  chatUrl,
+  isChatDetail,
+  resolveSettingsTab,
+  routeOf,
+  settingsTabs,
+  settingsUrl,
+} from "./settingsRoute.ts";
 import { enabledProfiles, preselect, profileRows } from "./views/setupModel.ts";
 
 /** Issue #34: Settings replaces Privacy & Devices and the re-opened wizard. */
@@ -125,6 +134,47 @@ describe("Settings tabs and routes", () => {
     assert.equal(settingsUrl("models"), "/settings?tab=models");
   });
 
+  // Issue #64: Chat is the root, and its list / new chat / thread are addresses of their own.
+  it("opens Chat at /, and names the list, a new chat and a thread under /chat", () => {
+    const id = "0b7e9a52-3c1d-4f7a-9e2b-6d8c1a4f5e30";
+    assert.deepEqual(routeOf("/", ""), { id: "chat" });
+    assert.deepEqual(routeOf("", ""), { id: "chat" });
+    assert.deepEqual(routeOf("/chat", ""), { id: "chat" });
+    assert.deepEqual(routeOf("/chat/", ""), { id: "chat" });
+    assert.deepEqual(routeOf("/chat/new", ""), { id: "chat", chat: "new" });
+    assert.deepEqual(routeOf(`/chat/${id}`, ""), { id: "chat", chat: id });
+    assert.deepEqual(routeOf(`/chat/${id}/`, "?tab=x"), { id: "chat", chat: id });
+    assert.deepEqual(routeOf("/settings", "?tab=privacy"), { id: "settings", tab: "privacy" });
+    assert.deepEqual(routeOf("/memory", ""), { id: "memory" });
+  });
+
+  it("never treats a nested or odd path as a thread id or another view", () => {
+    for (const path of ["/chat/a/b", "/chat/%2e%2e", "/chat/..", "/chat/a b", `/chat/${"x".repeat(129)}`]) {
+      assert.deepEqual(routeOf(path, ""), { id: "chat" }, path);
+    }
+    // Not a known view: the shell falls back to Chat.
+    assert.notEqual(routeOf("/settings/extra", "?tab=privacy").id, "settings");
+    assert.notEqual(routeOf("/pulse/x", "").id, "pulse");
+  });
+
+  it("builds chat URLs that parse back to the same route", () => {
+    for (const chat of [undefined, "new", "0b7e9a52-3c1d-4f7a-9e2b-6d8c1a4f5e30"]) {
+      const url = chatUrl(chat);
+      assert.deepEqual(routeOf(url, ""), chat === undefined ? { id: "chat" } : { id: "chat", chat });
+      assert.equal(isChatDetail(chat), chat !== undefined);
+    }
+    assert.equal(chatUrl(undefined), "/chat");
+    assert.equal(chatUrl("new"), "/chat/new");
+  });
+
+  it("marks only entries pushed from the chat list for the header's Back to pop", () => {
+    assert.equal(cameFromChatList(chatBackState(true)), true);
+    assert.equal(cameFromChatList(chatBackState(false)), false);
+    for (const state of [null, undefined, "chatBack", { chatBack: "true" }, { chatBack: 1 }, {}]) {
+      assert.equal(cameFromChatList(state), false, JSON.stringify(state));
+    }
+  });
+
   it("offers all four tabs on loopback, starting at Connections", () => {
     assert.deepEqual(
       settingsTabs(false).map((tab) => tab.id),
@@ -149,6 +199,19 @@ describe("Settings tabs and routes", () => {
 
 describe("Settings source invariants", () => {
   const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+
+  it("puts Chats first in the tab bar and opens Chat by default (Issue #64)", () => {
+    const app = source("./App.tsx");
+    const views = app.slice(app.indexOf("const VIEWS = ["), app.indexOf("] as const;"));
+    assert.deepEqual(
+      [...views.matchAll(/id: "(\w+)"/gu)].map((match) => match[1]),
+      ["chat", "pulse", "memory", "settings"],
+    );
+    assert.match(views, /\{ id: "chat", label: "Chats", short: "Chats"/u);
+    assert.match(app, /VIEWS\.find\(\(item\) => item\.id === id\)\?\.id \?\? "chat"/u);
+    // Pulse opens a thread by its address, so Chat opens it whether or not it has mounted.
+    assert.match(app, /<Pulse open=\{open\} openThread=\{openChat\} \/>/u);
+  });
 
   it("loads Settings lazily and drops the wizard re-open hack", () => {
     const app = source("./App.tsx");

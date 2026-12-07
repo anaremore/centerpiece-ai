@@ -21,7 +21,6 @@ import {
   type TriggerSpec,
 } from "../api";
 import { type Column, DataTable, MetricCard, Section, Timeline } from "../components";
-import { requestOpenThread } from "../components/commandPaletteModel";
 import { useRemote } from "../relay/remote";
 import { CloudPoolStrip } from "../components/failover";
 import {
@@ -153,13 +152,14 @@ function clockLabel(hour: number, minute: number): string {
   });
 }
 
-/** Opens `threadId` in Chat (safe even if Chat has not mounted yet). */
-function openInChat(open: (view: ViewId) => void, threadId: string) {
-  requestOpenThread(threadId);
-  open("chat");
-}
-
-export function Pulse({ open }: { open: (view: ViewId, tab?: SettingsTab) => void }) {
+export function Pulse({
+  open,
+  openThread,
+}: {
+  open: (view: ViewId, tab?: SettingsTab) => void;
+  /** Issue #64: opens `/chat/<id>`, which Chat opens whether or not it has mounted yet. */
+  openThread: (threadId: string) => void;
+}) {
   const pulse = useResource(api.pulse, "", "pulse");
   const schedules = useResource(api.listSchedules);
   const [insightError, setInsightError] = useState<string>();
@@ -231,7 +231,7 @@ export function Pulse({ open }: { open: (view: ViewId, tab?: SettingsTab) => voi
       )}
       <DailyBriefings
         schedules={schedules}
-        openThread={(threadId) => openInChat(open, threadId)}
+        openThread={openThread}
       />
       <PendingApprovals />
       <ProfileSection />

@@ -2,6 +2,7 @@ import {
   Archive,
   ArchiveRestore,
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   Brain,
   Calendar,
@@ -10,6 +11,7 @@ import {
   ChevronDown,
   Copy,
   Cloud,
+  Ellipsis,
   FileAudio,
   FileText,
   HardDrive,
@@ -24,6 +26,7 @@ import {
   Pencil,
   Plus,
   RotateCcw,
+  Search,
   Square,
   Trash2,
   Volume2,
@@ -43,6 +46,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { flushSync } from "react-dom";
 import {
   api,
   ApiError,
@@ -64,6 +68,7 @@ import {
   type TurnStart,
   type VoiceMemoResult,
 } from "../api";
+import { useBrand } from "../brand";
 import { previewTopic } from "../classify";
 import { DomainCards } from "../components/cards";
 import { BottomSheet } from "../components/BottomSheet";
@@ -80,11 +85,13 @@ import { InlineApprovals } from "../components/InlineApproval";
 import type { ApprovalPrompt } from "../components/inlineApprovalModel";
 import { Markdown } from "../components/Markdown";
 import { ProfileUpdatePill, ProposalStrip, useProfileInline } from "../components/profile";
-import { Badge, Button, ErrorNote, Select, type Tone, toneText } from "../components/ui";
+import { Badge, Button, ErrorNote, Input, Select, type Tone, toneText } from "../components/ui";
 import { message as errorMessage, openSettings, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel } from "../labels";
 import { useRemote } from "../relay/remote";
+import { cameFromChatList, type ChatRoute } from "../settingsRoute";
 import { createStreamStore, statusLabel, type StreamStore } from "../streamStore";
+import { CHAT_FILTERS, type ChatFilter, filterThreads, relativeTime } from "./chatListModel";
 import { composerRoute } from "./turnRouting";
 import {
   activityFromMessage,
@@ -174,7 +181,22 @@ type MemoState =
 const loadActiveThreads = () => api.threads();
 const loadArchivedThreads = () => api.threads({ archived: true });
 
-export function Chat({ active, openApprovals }: { active: boolean; openApprovals: () => void }) {
+export function Chat({
+  active,
+  route: chatRoute,
+  onRoute,
+  openApprovals,
+}: {
+  active: boolean;
+  /**
+   * Issue #64: `undefined` for the chat list, `"new"` or a thread id for a conversation. Below `md`
+   * they are two screens (Level 1 and Level 2); from `md` up one split view shows both, by CSS
+   * alone, so resizing never remounts anything or loses a draft.
+   */
+  route: ChatRoute;
+  onRoute: (chat: ChatRoute, replace?: boolean) => void;
+  openApprovals: () => void;
+}) {
   const threads = useResource(loadActiveThreads);
   /** Archived chats, for the `Archived (N)` drawer at the bottom of the rail. */
   const archived = useResource(loadArchivedThreads);
@@ -185,6 +207,17 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const [deleting, setDeleting] = useState<Thread>();
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [railError, setRailError] = useState<string>();
+  /** The chat whose `⋯` actions sheet (Rename, Archive, Delete) is open, on phones. */
+  const [actionsFor, setActionsFor] = useState<Thread>();
+  // Always the latest, for handlers that finish after an await.
+  const routeRef = useRef(chatRoute);
+  routeRef.current = chatRoute;
+  const onRouteRef = useRef(onRoute);
+  onRouteRef.current = onRoute;
+  /** The thread on screen or loading (`undefined`: a new chat), so the address never reloads it. */
+  const shownId = useRef<string | undefined>(undefined);
+  /** Starts tap-to-speak in the phone's composer, inside the tap that asked for it. */
+  const micStart = useRef<(() => void) | null>(null);
   // For the name of the cloud model, which tells cloud answers from local ones.
   const pulse = useResource(api.pulse);
   // Installed local models, so a turn can use another one than the daemon's default.
@@ -307,8 +340,43 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
 
   function startClean() {
     leave();
+    shownId.current = undefined;
     setThread(undefined);
     setMessages([]);
+  }
+
+  /**
+   * Issue #64: `+ New chat` and `Speak`. The address and the screen change synchronously
+   * (`flushSync`), so the composer can take focus, or the mic start, inside the user's own tap:
+   * the phone's keyboard opens on the first tap and `getUserMedia` sees a user gesture.
+   */
+  function newChat(speak = false) {
+    flushSync(() => {
+      if (thread || turn) startClean();
+      onRoute("new");
+    });
+    if (speak) micStart.current?.();
+    else composerInput.current?.focus();
+  }
+
+  /** Opens a chat from a list. The one on screen (maybe still replying) is shown again, not reloaded. */
+  function openFromList(item: Thread) {
+    if (item.id !== shownId.current) void openThread(item);
+    onRoute(item.id);
+  }
+
+  /**
+   * The phone's `←`: back to the list without `leave()`, so an answer keeps streaming (its row says
+   * `Replying…`) and tapping the chat again shows it where it is.
+   */
+  function backToList() {
+    if (cameFromChatList(history.state)) history.back();
+    else onRoute(undefined, true);
+  }
+
+  /** After the chat on screen was archived or deleted: a phone goes back to the list. */
+  function leftChat(id: string) {
+    if (routeRef.current === id) onRouteRef.current(undefined, true);
   }
 
   // "New clean chat" from the command palette. A ref, so the listener always calls the latest.
@@ -330,6 +398,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     setRailError(undefined);
     threads.mutate((list) => list?.filter((other) => other.id !== item.id) ?? []);
     if (item.id === thread?.id) startClean();
+    leftChat(item.id);
     try {
       await api.updateThread(item.id, { archived: true });
     } catch (cause) {
@@ -380,6 +449,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
         }
         startClean();
       }
+      leftChat(item.id);
     } catch (cause) {
       setRailError(errorMessage(cause));
     } finally {
@@ -405,6 +475,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const openByIdRef = useRef((_id: string) => {});
   openByIdRef.current = (id: string) => {
     const signal = leave();
+    shownId.current = id;
     setMessages([]);
     void refresh(id, signal);
     reloadRail();
@@ -420,8 +491,20 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
     return () => window.removeEventListener(OPEN_THREAD_EVENT, onOpen);
   }, []);
 
+  // Issue #64: the address names the chat (`/chat/<id>`, `/chat/new`): a deep link, Back/Forward
+  // or Pulse's "Open in Chat" opens it. The list (`/chat`) leaves the chat on screen alone.
+  useEffect(() => {
+    if (chatRoute === undefined) return;
+    if (chatRoute === "new") {
+      if (shownId.current !== undefined) startCleanRef.current();
+    } else if (chatRoute !== shownId.current) {
+      openByIdRef.current(chatRoute);
+    }
+  }, [chatRoute]);
+
   async function openThread(next: Thread) {
     const signal = leave();
+    shownId.current = next.id;
     setThread(next);
     setMessages([]);
     await refresh(next.id, signal);
@@ -521,7 +604,10 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
         const created = await api.createThread(title.replace(/\s+/g, " ").slice(0, 60));
         if (signal.aborted) return;
         request.thread_id = created.id;
+        shownId.current = created.id;
         setThread(created);
+        // `/chat/new` becomes `/chat/<id>` in place, so Back returns to the list in one step.
+        if (routeRef.current === "new") onRouteRef.current(created.id, true);
       } catch (cause) {
         if (signal.aborted) return;
         setError(errorMessage(cause));
@@ -796,38 +882,30 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   const attachedDomains = attachmentDomains(files);
   const filesBlocked = files.length > 0 && target === "force_cloud";
 
+  const replyingId = turn && !turn.question ? thread?.id : undefined;
+  const privacyPill = (
+    <PrivacyPill
+      locked={composer.pillLocked || (!turn && files.length > 0)}
+      start={turn?.start}
+      lastModel={lastModel}
+      cloudModel={cloudModel}
+      cloudModels={cloudModels}
+      target={target}
+    />
+  );
+  // Below `md` the list and the conversation are two screens; from `md` up, one split view.
+  const onList = chatRoute === undefined;
+
   return (
     <div className="flex h-full flex-col md:flex-row">
       <aside
-        className={`flex shrink-0 items-center gap-2 border-b border-line p-3 md:w-60 md:flex-col md:items-stretch md:border-r md:border-b-0 ${threadsHidden ? "md:hidden" : ""}`}
+        className={`hidden shrink-0 flex-col items-stretch gap-2 border-r border-line p-3 md:w-60 ${threadsHidden ? "" : "md:flex"}`}
       >
-        <Button onClick={startClean}>
+        <Button onClick={() => newChat()}>
           <Plus aria-hidden className="size-4" />
           New clean chat
         </Button>
-        <Select
-          aria-label="Chats"
-          className="grow md:hidden"
-          value={thread?.id ?? ""}
-          onChange={(event) => {
-            const next = threads.data?.find((item) => item.id === event.target.value);
-            if (next) void openThread(next);
-          }}
-        >
-          <option value="" disabled>
-            New chat
-          </option>
-          {groups.map((group) => (
-            <optgroup key={group.label} label={group.label}>
-              {group.items.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.locked_local ? `${item.title} (locked local)` : item.title}
-                </option>
-              ))}
-            </optgroup>
-          ))}
-        </Select>
-        <div className="-mx-1 hidden min-h-0 flex-col gap-3 overflow-y-auto px-1 md:flex">
+        <div className="-mx-1 flex min-h-0 flex-col gap-3 overflow-y-auto px-1">
           {groups.map((group) => (
             <section key={group.label} aria-label={group.label}>
               <h2 className="px-2.5 pb-1 text-[11px] font-medium tracking-wide text-muted/80 uppercase">
@@ -840,7 +918,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                     item={item}
                     current={item.id === thread?.id}
                     renaming={renaming === item.id}
-                    onOpen={() => void openThread(item)}
+                    onOpen={() => openFromList(item)}
                     onStartRename={() => setRenaming(item.id)}
                     onRename={(title) => void renameThread(item, title)}
                     onCancelRename={() => setRenaming(undefined)}
@@ -873,7 +951,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                       item={item}
                       current={item.id === thread?.id}
                       renaming={renaming === item.id}
-                      onOpen={() => void openThread(item)}
+                      onOpen={() => openFromList(item)}
                       onStartRename={() => setRenaming(item.id)}
                       onRename={(title) => void renameThread(item, title)}
                       onCancelRename={() => setRenaming(undefined)}
@@ -888,6 +966,35 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
         </div>
         <ErrorNote>{threads.error ?? railError}</ErrorNote>
       </aside>
+      <ChatList
+        className={onList ? "flex md:hidden" : "hidden"}
+        active={threads.data ?? []}
+        archived={archived.data ?? []}
+        currentId={thread?.id}
+        replyingId={replyingId}
+        error={threads.error ?? railError}
+        onOpen={openFromList}
+        onMore={setActionsFor}
+        onNew={() => newChat()}
+        onSpeak={() => newChat(true)}
+      />
+      <ThreadActionsSheet
+        key={actionsFor?.id ?? ""}
+        item={actionsFor}
+        onClose={() => setActionsFor(undefined)}
+        onRename={(item, title) => {
+          setActionsFor(undefined);
+          void renameThread(item, title);
+        }}
+        onArchive={(item) => {
+          setActionsFor(undefined);
+          void (item.archived_at ? unarchiveThread(item) : archiveThread(item));
+        }}
+        onDelete={(item) => {
+          setActionsFor(undefined);
+          setDeleting(item);
+        }}
+      />
       <BottomSheet
         open={deleting !== undefined}
         onClose={() => !deleteBusy && setDeleting(undefined)}
@@ -911,12 +1018,21 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
 
       <section
         aria-label="Conversation"
-        className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+        className={`relative flex min-h-0 min-w-0 flex-1 flex-col ${onList ? "max-md:hidden" : ""}`}
         {...drop.handlers}
       >
         {drop.dropping && <DropOverlay />}
         <header className="flex min-h-12 min-w-0 items-center justify-between gap-3 border-b border-line px-3 py-1.5 sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={backToList}
+              aria-label="Back to chats"
+              title="Back to chats"
+              className="-ml-1.5 flex size-11 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:hidden"
+            >
+              <ArrowLeft aria-hidden className="size-5" />
+            </button>
             <button
               type="button"
               onClick={toggleThreads}
@@ -933,7 +1049,7 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
             {threadsHidden && (
               <button
                 type="button"
-                onClick={startClean}
+                onClick={() => newChat()}
                 aria-label="New clean chat"
                 title="New clean chat"
                 className="hidden size-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:flex"
@@ -941,45 +1057,27 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
                 <Plus aria-hidden className="size-4" />
               </button>
             )}
-            <h1 className="min-w-0 truncate font-medium">{thread?.title ?? "New chat"}</h1>
+            <div className="flex min-w-0 flex-col">
+              <h1 className="min-w-0 truncate font-medium">{thread?.title ?? "New chat"}</h1>
+              {/* Phones: where the chat goes, under its title, clear of Back and the actions. */}
+              <div className="flex min-w-0 text-xs md:hidden">{privacyPill}</div>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <div className="max-md:hidden">{privacyPill}</div>
             {thread && (
-              // The rail's hover actions are for wide screens; phones get these for the open chat.
-              <div className="flex shrink-0 items-center md:hidden">
-                <button
-                  type="button"
-                  onClick={() =>
-                    void (thread.archived_at ? unarchiveThread(thread) : archiveThread(thread))
-                  }
-                  aria-label={thread.archived_at ? "Unarchive chat" : "Archive chat"}
-                  title={thread.archived_at ? "Unarchive chat" : "Archive chat"}
-                  className="flex size-11 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text"
-                >
-                  {thread.archived_at ? (
-                    <ArchiveRestore aria-hidden className="size-4" />
-                  ) : (
-                    <Archive aria-hidden className="size-4" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDeleting(thread)}
-                  aria-label="Delete chat permanently"
-                  title="Delete chat permanently"
-                  className="flex size-11 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-danger"
-                >
-                  <Trash2 aria-hidden className="size-4" />
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setActionsFor(thread)}
+                aria-label={`Actions for ${thread.title}`}
+                aria-haspopup="dialog"
+                title="Chat actions"
+                className="flex size-11 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text md:hidden"
+              >
+                <Ellipsis aria-hidden className="size-5" />
+              </button>
             )}
           </div>
-          <PrivacyPill
-            locked={composer.pillLocked || (!turn && files.length > 0)}
-            start={turn?.start}
-            lastModel={lastModel}
-            cloudModel={cloudModel}
-            cloudModels={cloudModels}
-            target={target}
-          />
         </header>
 
         <Transcript active={active} follow={followKey(thread?.id, messages, turn)}>
@@ -1104,13 +1202,15 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
               ? "Attached files stay on this machine, so this message can't go to the cloud model. Choose Auto or Local model."
               : fileNote
           }
-          trailing={
+          trailing={(mobile) => (
             <LiveMicButton
-              active={active}
+              // A phone's mic is in the conversation screen: back on the list it is released.
+              active={mobile ? active && !onList : active}
+              startRef={mobile ? micStart : undefined}
               onTranscript={(text) => setDraft((current) => appendTranscript(current, text))}
               onError={(message) => setMemo({ kind: "failed", name: "recording", message })}
             />
-          }
+          )}
         >
           <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />
           <TopicPill
@@ -1150,7 +1250,298 @@ export function Chat({ active, openApprovals }: { active: boolean; openApprovals
   );
 }
 
-/** Stable across renders, so memoized messages are not re-rendered for a new callback. */
+/**
+ * Issue #64: a phone's chat list (Level 1), the first screen of the app. The product name, a
+ * search, `All | Local | Archived`, chats by Today / Yesterday / Earlier, and `+ New chat` with a
+ * `Speak` button in thumb reach. Each row's `⋯` opens Rename, Archive and Delete.
+ */
+function ChatList({
+  className,
+  active,
+  archived,
+  currentId,
+  replyingId,
+  error,
+  onOpen,
+  onMore,
+  onNew,
+  onSpeak,
+}: {
+  className: string;
+  active: readonly Thread[];
+  archived: readonly Thread[];
+  currentId?: string;
+  /** The chat whose answer is streaming in this view, if any. */
+  replyingId?: string;
+  error?: string;
+  onOpen: (item: Thread) => void;
+  onMore: (item: Thread) => void;
+  onNew: () => void;
+  onSpeak: () => void;
+}) {
+  const brand = useBrand();
+  const [filter, setFilter] = useState<ChatFilter>("all");
+  const [searching, setSearching] = useState(false);
+  const [query, setQuery] = useState("");
+  const shown = filterThreads(active, archived, filter, searching ? query : "");
+  const groups = recencyGroups(shown);
+  const now = Date.now();
+  const closeSearch = () => {
+    setSearching(false);
+    setQuery("");
+  };
+  return (
+    <div aria-label="Chats" role="region" className={`relative min-h-0 flex-1 flex-col ${className}`}>
+      <div className="flex shrink-0 flex-col gap-2 border-b border-line px-4 pt-2 pb-2.5">
+        <div className="flex min-h-11 items-center gap-2">
+          {searching ? (
+            <Input
+              type="search"
+              aria-label="Search chats"
+              placeholder="Search chats"
+              autoFocus
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") closeSearch();
+              }}
+              className="grow"
+            />
+          ) : (
+            <h1 className="min-w-0 grow shrink-0 text-lg font-semibold whitespace-nowrap">
+              {brand.display_name}
+            </h1>
+          )}
+          <button
+            type="button"
+            onClick={() => (searching ? closeSearch() : setSearching(true))}
+            aria-label={searching ? "Close search" : "Search chats"}
+            className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text"
+          >
+            {searching ? <X aria-hidden className="size-5" /> : <Search aria-hidden className="size-5" />}
+          </button>
+        </div>
+        <div role="group" aria-label="Show" className="flex gap-1.5">
+          {CHAT_FILTERS.map((choice) => (
+            <button
+              key={choice.id}
+              type="button"
+              aria-pressed={filter === choice.id}
+              onClick={() => setFilter(choice.id)}
+              className="inline-flex min-h-8 items-center rounded-full border border-line px-3 text-xs font-medium text-muted transition-colors hover:text-text aria-pressed:border-transparent aria-pressed:bg-text aria-pressed:text-bg"
+            >
+              {choice.label}
+              {choice.id === "archived" && archived.length > 0 && ` (${archived.length})`}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-2 pb-36">
+        {groups.length === 0 && (
+          <p className="px-3 py-10 text-center text-muted">
+            {query.trim() && searching
+              ? "No chats match."
+              : filter === "archived"
+                ? "No archived chats."
+                : filter === "local"
+                  ? "No chats are locked to this machine."
+                  : "No chats yet. Start one below."}
+          </p>
+        )}
+        {groups.map((group) => (
+          <section key={group.label} aria-label={group.label} className="pb-2">
+            <h2 className="px-3 pt-1 pb-1 text-[11px] font-medium tracking-wide text-muted/80 uppercase">
+              {group.label}
+            </h2>
+            <ul aria-label={`Chats, ${group.label}`} className="flex flex-col">
+              {group.items.map((item) => (
+                <ChatListRow
+                  key={item.id}
+                  item={item}
+                  current={item.id === currentId}
+                  replying={item.id === replyingId}
+                  time={relativeTime(item.updated_at, now)}
+                  onOpen={() => onOpen(item)}
+                  onMore={() => onMore(item)}
+                />
+              ))}
+            </ul>
+          </section>
+        ))}
+        <ErrorNote>{error}</ErrorNote>
+      </div>
+      {/* In `main`, above the tab bar: the actions a thumb reaches first. */}
+      <div className="absolute right-4 bottom-4 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={onSpeak}
+          aria-label="Speak a new message"
+          title="Speak"
+          className="flex size-12 items-center justify-center rounded-full border border-line-strong bg-panel text-text shadow-lg transition-colors hover:bg-raised"
+        >
+          <Mic aria-hidden className="size-5" />
+        </button>
+        <button
+          type="button"
+          onClick={onNew}
+          className="inline-flex min-h-14 items-center gap-2 rounded-full bg-text px-5 font-medium text-bg shadow-lg transition-opacity hover:opacity-90"
+        >
+          <Plus aria-hidden className="size-5" />
+          New chat
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** One chat on a phone's list: title, time, lock, topics, `Replying…`, and its `⋯` actions. */
+function ChatListRow({
+  item,
+  current,
+  replying,
+  time,
+  onOpen,
+  onMore,
+}: {
+  item: Thread;
+  current: boolean;
+  replying: boolean;
+  time: string;
+  onOpen: () => void;
+  onMore: () => void;
+}) {
+  const topics = item.taint_domains.filter((domain) => domain !== "public");
+  return (
+    <li className="flex items-stretch rounded-xl aria-[current]:bg-raised" aria-current={current ? "true" : undefined}>
+      <button
+        type="button"
+        onClick={onOpen}
+        className="flex min-h-14 min-w-0 grow flex-col justify-center gap-0.5 rounded-xl py-2 pl-3 text-left transition-colors active:bg-raised"
+      >
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="min-w-0 grow truncate font-medium">{item.title}</span>
+          <span className="shrink-0 text-xs text-muted tabular-nums">{time}</span>
+        </span>
+        <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
+          {replying && (
+            <span role="status" className="shrink-0 font-medium text-text motion-safe:animate-pulse">
+              Replying…
+            </span>
+          )}
+          {item.locked_local && (
+            <Badge tone="local" className="shrink-0">
+              <Lock aria-hidden className="size-3" />
+              Local
+            </Badge>
+          )}
+          {topics.slice(0, 2).map((domain) => (
+            <span key={domain} className="shrink-0 rounded-md bg-panel px-1.5 py-px ring-1 ring-line ring-inset">
+              {domainLabel[domain]}
+            </span>
+          ))}
+          {topics.length > 2 && <span className="shrink-0">+{topics.length - 2}</span>}
+        </span>
+      </button>
+      <button
+        type="button"
+        onClick={onMore}
+        aria-label={`Actions for ${item.title}`}
+        aria-haspopup="dialog"
+        className="flex w-11 shrink-0 items-center justify-center rounded-xl text-muted transition-colors hover:text-text active:bg-raised"
+      >
+        <Ellipsis aria-hidden className="size-5" />
+      </button>
+    </li>
+  );
+}
+
+/**
+ * A chat's actions on a phone, in a bottom sheet: Rename (in place), Archive or Unarchive, and
+ * Delete (which asks again in its own sheet). Keyed by the chat, so Rename starts fresh each time.
+ */
+function ThreadActionsSheet({
+  item,
+  onClose,
+  onRename,
+  onArchive,
+  onDelete,
+}: {
+  item?: Thread;
+  onClose: () => void;
+  onRename: (item: Thread, title: string) => void;
+  onArchive: (item: Thread) => void;
+  onDelete: (item: Thread) => void;
+}) {
+  const [renaming, setRenaming] = useState(false);
+  const formId = useId();
+  if (renaming && item) {
+    return (
+      <BottomSheet
+        open
+        onClose={onClose}
+        title="Rename chat"
+        actions={
+          <>
+            <Button onClick={() => setRenaming(false)}>Cancel</Button>
+            <Button look="primary" type="submit" form={formId}>
+              Save
+            </Button>
+          </>
+        }
+      >
+        <form
+          id={formId}
+          onSubmit={(event) => {
+            event.preventDefault();
+            const title = new FormData(event.currentTarget).get("title");
+            onRename(item, typeof title === "string" ? title : "");
+          }}
+        >
+          <Input
+            name="title"
+            aria-label="Chat title"
+            defaultValue={item.title}
+            maxLength={160}
+            autoFocus
+            onFocus={(event) => event.currentTarget.select()}
+            className="w-full"
+          />
+        </form>
+      </BottomSheet>
+    );
+  }
+  return (
+    <BottomSheet
+      open={item !== undefined}
+      onClose={onClose}
+      title={item?.title ?? ""}
+      actions={
+        item && (
+          <>
+            <Button onClick={onClose}>Cancel</Button>
+            <Button look="danger" onClick={() => onDelete(item)}>
+              <Trash2 aria-hidden className="size-4" />
+              Delete…
+            </Button>
+            <Button onClick={() => onArchive(item)}>
+              {item.archived_at ? (
+                <ArchiveRestore aria-hidden className="size-4" />
+              ) : (
+                <Archive aria-hidden className="size-4" />
+              )}
+              {item.archived_at ? "Unarchive" : "Archive"}
+            </Button>
+            <Button onClick={() => setRenaming(true)}>
+              <Pencil aria-hidden className="size-4" />
+              Rename
+            </Button>
+          </>
+        )
+      }
+    />
+  );
+}
+
 /** Quiet icon buttons of a rail row: hidden until the row is hovered or focused. */
 const rowAction =
   "flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-panel hover:text-text focus-visible:text-text";
@@ -2263,7 +2654,8 @@ function Composer({
   onFiles: (files: File[]) => void;
   canSend: boolean;
   notice?: string;
-  trailing?: ReactNode;
+  /** The live mic, once for the phone's row (`mobile`) and once for the wide bar. */
+  trailing?: (mobile: boolean) => ReactNode;
   children: ReactNode;
 }) {
   const [optionsOpen, setOptionsOpen] = useState(false);
@@ -2279,7 +2671,9 @@ function Composer({
   }
   return (
     <form
-      className="mx-auto w-full max-w-3xl px-2.5 pt-1 pb-2 md:px-4 md:pb-4"
+      // Issue #64: on a phone the conversation hides the tab bar, so the composer is the bottom
+      // edge and clears the gesture bar itself.
+      className="mx-auto w-full max-w-3xl px-2.5 pt-1 pb-[calc(0.5rem+var(--safe-bottom))] md:px-4 md:pb-4"
       onSubmit={(event) => {
         event.preventDefault();
         onSubmit();
@@ -2347,14 +2741,14 @@ function Composer({
           />
           <div className="flex shrink-0 items-center gap-0.5 md:hidden">
             <AttachButton onFiles={onFiles} />
-            {trailing}
+            {trailing?.(true)}
             <SendButton onStop={onStop} disabled={waiting || !canSend} />
           </div>
         </div>
         <div className="hidden flex-wrap items-center gap-0.5 px-2 pb-2 md:flex">
           {children}
           <AttachButton onFiles={onFiles} />
-          {trailing}
+          {trailing?.(false)}
           <SendButton onStop={onStop} disabled={waiting || !canSend} />
         </div>
       </div>
@@ -2409,10 +2803,13 @@ type MicPhase =
  */
 function LiveMicButton({
   active,
+  startRef,
   onTranscript,
   onError,
 }: {
   active: boolean;
+  /** Issue #64: lets `Speak` on the chat list start recording within its own tap. */
+  startRef?: RefObject<(() => void) | null>;
   onTranscript: (text: string) => void;
   onError: (message: string) => void;
 }) {
@@ -2516,6 +2913,7 @@ function LiveMicButton({
     resetLive();
     setPhase({ kind: "idle" });
   }
+  if (startRef) startRef.current = () => void start();
 
   if (phase.kind === "recording") {
     return (

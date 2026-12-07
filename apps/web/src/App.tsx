@@ -26,7 +26,7 @@ import { Button, ErrorNote } from "./components/ui";
 import { OPEN_SETTINGS_EVENT, type SettingsTab } from "./hooks";
 import { startRemote, useRemote } from "./relay/remote";
 import { signOut, useSession } from "./session";
-import { routeOf, settingsUrl } from "./settingsRoute";
+import { chatBackState, type ChatRoute, chatUrl, isChatDetail, routeOf, settingsUrl } from "./settingsRoute";
 import { SignIn } from "./SignIn";
 import { applyTheme, cycleTheme, readTheme, type ThemeChoice, themeLabel } from "./theme";
 
@@ -72,9 +72,10 @@ function ViewLoading() {
   return <div aria-busy="true" className="min-h-24" />;
 }
 
+// Issue #64: Chats first, the tab a phone opens on.
 const VIEWS = [
+  { id: "chat", label: "Chats", short: "Chats", icon: MessageSquare },
   { id: "pulse", label: "Pulse", short: "Pulse", icon: Activity },
-  { id: "chat", label: "Chat", short: "Chat", icon: MessageSquare },
   { id: "memory", label: "Tasks & Memory", short: "Memory", icon: ListTodo },
   { id: "settings", label: "Settings", short: "Settings", icon: Settings2 },
 ] as const;
@@ -85,13 +86,19 @@ interface Route {
   view: ViewId;
   /** The Settings tab asked for; Settings itself falls back when it is out of reach. */
   tab?: string;
+  /** Issue #64: `"new"` or a thread id for Chat; absent for the chat list. */
+  chat?: ChatRoute;
 }
 
-/** The view (and Settings tab) of the address bar. `/privacy` still opens Settings → Privacy. */
+/**
+ * The view (and Settings tab or chat) of the address bar. `/` is Chat, and `/privacy` still opens
+ * Settings → Privacy.
+ */
 function currentRoute(): Route {
-  const { id, tab } = routeOf(location.pathname, location.search);
-  const view = VIEWS.find((item) => item.id === id)?.id ?? "pulse";
-  return view === "settings" ? { view, tab } : { view };
+  const { id, tab, chat } = routeOf(location.pathname, location.search);
+  const view = VIEWS.find((item) => item.id === id)?.id ?? "chat";
+  if (view === "settings") return { view, tab };
+  return view === "chat" && chat !== undefined ? { view, chat } : { view };
 }
 
 function useView() {
@@ -101,18 +108,36 @@ function useView() {
     addEventListener("popstate", onPop);
     return () => removeEventListener("popstate", onPop);
   }, []);
-  const open = useCallback((next: ViewId, tab?: SettingsTab) => {
-    const url = next === "settings" && tab ? settingsUrl(tab) : `/${next}`;
+  /**
+   * Issue #64: shows the chat list, the new-chat composer or a thread. `replace` rewrites the
+   * address in place (the first send from `/chat/new` becomes `/chat/<id>`, so Back is one step).
+   */
+  const openChat = useCallback((chat: ChatRoute, replace = false) => {
     const here = currentRoute();
-    if (here.view !== next || (tab !== undefined && here.tab !== tab)) history.pushState(null, "", url);
-    setRoute(next === "settings" ? { view: next, tab } : { view: next });
+    if (here.view !== "chat" || here.chat !== chat) {
+      if (replace) history.replaceState(history.state, "", chatUrl(chat));
+      // Opened from the list: the header's Back pops this entry instead of stacking a new one.
+      else history.pushState(chatBackState(here.view === "chat" && here.chat === undefined), "", chatUrl(chat));
+    }
+    setRoute(chat === undefined ? { view: "chat" } : { view: "chat", chat });
   }, []);
+  const open = useCallback(
+    (next: ViewId, tab?: SettingsTab) => {
+      // The Chats tab is the list (`/chat`), also from a thread's `/chat/<id>`.
+      if (next === "chat") return openChat(undefined);
+      const url = next === "settings" && tab ? settingsUrl(tab) : `/${next}`;
+      const here = currentRoute();
+      if (here.view !== next || (tab !== undefined && here.tab !== tab)) history.pushState(null, "", url);
+      setRoute(next === "settings" ? { view: next, tab } : { view: next });
+    },
+    [openChat],
+  );
   /** Switches the Settings tab in place: the tab is part of the address, not of the history. */
   const selectTab = (tab: SettingsTab) => {
     history.replaceState(history.state, "", settingsUrl(tab));
     setRoute({ view: "settings", tab });
   };
-  return [route, open, selectTab] as const;
+  return [route, open, selectTab, openChat] as const;
 }
 
 function isQuickChatMode(): boolean {
@@ -219,8 +244,10 @@ function readBool(key: string): boolean {
 }
 
 function Shell({ name }: { name: string }) {
-  const [route, open, selectTab] = useView();
+  const [route, open, selectTab, openChat] = useView();
   const view = route.view;
+  // Issue #64: a phone's thread or new chat is full screen, its composer the bottom edge.
+  const chatDetail = view === "chat" && isChatDetail(route.chat);
   const isRemote = useRemote().mode === "remote";
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeChoice>(readTheme);
@@ -278,7 +305,7 @@ function Shell({ name }: { name: string }) {
       keywords: ["start", "fresh", "conversation"],
       icon: Plus,
       run: () => {
-        open("chat");
+        openChat("new");
         window.dispatchEvent(new Event(NEW_CHAT_EVENT));
       },
     },
@@ -374,7 +401,7 @@ function Shell({ name }: { name: string }) {
       )}
       <nav
         aria-label="Main"
-        className={`order-last flex shrink-0 border-t border-line bg-panel safe-pb transition-[width] duration-150 md:order-first md:flex-col md:gap-0.5 md:border-t-0 md:border-r md:p-2 ${navCollapsed ? "md:w-14" : "md:w-56 md:p-3"}`}
+        className={`order-last flex shrink-0 border-t border-line bg-panel safe-pb transition-[width] duration-150 md:order-first md:flex-col md:gap-0.5 md:border-t-0 md:border-r md:p-2 ${navCollapsed ? "md:w-14" : "md:w-56 md:p-3"} ${chatDetail ? "max-md:hidden" : ""}`}
       >
         <div
           className={`hidden items-center pt-1 pb-2 md:flex ${navCollapsed ? "justify-center" : "justify-between gap-2 px-2"}`}
@@ -454,11 +481,16 @@ function Shell({ name }: { name: string }) {
           {!navCollapsed && <span className="truncate">Lock this browser</span>}
         </button>
       </nav>
-      <main className="min-h-0 min-w-0 flex-1">
+      <main className="relative min-h-0 min-w-0 flex-1">
         {chatOpened && (
           <div hidden={view !== "chat"} className="h-full">
             <Suspense fallback={<ViewLoading />}>
-              <Chat active={view === "chat"} openApprovals={() => open("pulse")} />
+              <Chat
+                active={view === "chat"}
+                route={view === "chat" ? route.chat : undefined}
+                onRoute={openChat}
+                openApprovals={() => open("pulse")}
+              />
             </Suspense>
           </div>
         )}
@@ -466,7 +498,7 @@ function Shell({ name }: { name: string }) {
           <div className="h-full overflow-y-auto">
             <div className="mx-auto flex max-w-5xl flex-col gap-8 px-4 py-6 md:px-8 md:py-8">
               <Suspense fallback={<ViewLoading />}>
-                {view === "pulse" && <Pulse open={open} />}
+                {view === "pulse" && <Pulse open={open} openThread={openChat} />}
                 {view === "memory" && <TasksMemory />}
                 {view === "settings" && <Settings tab={route.tab} onTab={selectTab} />}
               </Suspense>
