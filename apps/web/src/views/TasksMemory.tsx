@@ -422,7 +422,7 @@ function Memories() {
       await api.createMemory({ title, content, domain });
       setTitle("");
       setContent("");
-      await memories.reload();
+      await Promise.all([memories.reload(), conflicts.reload()]);
     });
   }
 
@@ -460,6 +460,8 @@ function Memories() {
       await api.deleteMemory(memory.id);
       if (editing?.id === memory.id) setEditing(undefined);
       memories.mutate((rows) => rows?.filter((row) => row.id !== memory.id));
+      conflicts.mutate((rows) => rows?.filter((c) => c.old_memory_id !== memory.id && c.new_memory_id !== memory.id));
+      await conflicts.reload();
     });
   }
 
