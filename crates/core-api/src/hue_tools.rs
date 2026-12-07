@@ -214,6 +214,10 @@ pub(crate) fn mentions_live_name(snapshots: &[HueSnapshot], message: &str) -> bo
     if said.is_empty() {
         return false;
     }
+    // Issue #59 S1: single-word stock room names ("Office", "Upstairs", "Kitchen") appear in
+    // everyday public questions ("how do I set up a home office?", "is it warmer upstairs?").
+    // Questions still match multi-word names ("Living room", "Desk lamp") or `DomainTag::SmartHome`.
+    let min_group_words = if message.contains('?') { 2 } else { 1 };
     let named = |name: &str, min_words: usize| {
         let mut words = name_words(name);
         if words.first().is_some_and(|w| w == "the") {
@@ -228,10 +232,33 @@ pub(crate) fn mentions_live_name(snapshots: &[HueSnapshot], message: &str) -> bo
             .rooms
             .values()
             .chain(snapshot.zones.values())
-            .any(|group| named(&group.name, 1))
-            || snapshot.lights.values().any(|light| named(&light.name, 1))
+            .any(|group| named(&group.name, min_group_words))
+            || snapshot.lights.values().any(|light| named(&light.name, min_group_words))
             || snapshot.scenes.values().any(|scene| named(&scene.name, 2))
     })
+}
+
+/// Issue #59 B1: short non-question lighting/color commands ("switch to purple", "warm white",
+/// "purple please", "too bright in here", "make it cozy") that carry no `smart_home` keyword and
+/// name no room, yet still expect Hue tools when a bridge is paired.
+const LIGHTING_CUES: [&str; 22] = [
+    "red", "orange", "amber", "yellow", "green", "cyan", "teal", "blue", "indigo", "purple",
+    "violet", "magenta", "pink", "candlelight", "daylight", "bright", "brighter", "dimmer",
+    "darker", "warmer", "cooler", "cozy",
+];
+
+pub(crate) fn asks_for_lighting(message: &str) -> bool {
+    if message.contains('?') {
+        return false;
+    }
+    let words = name_words(message);
+    if words.is_empty() || words.len() > 8 {
+        return false;
+    }
+    words.iter().any(|w| LIGHTING_CUES.contains(&w.as_str()))
+        || words
+            .windows(2)
+            .any(|pair| matches!((pair[0].as_str(), pair[1].as_str()), ("warm" | "cool" | "soft", "white")))
 }
 
 /// The lowercase alphanumeric words of `text`, in order.

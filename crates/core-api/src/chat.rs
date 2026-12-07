@@ -1113,7 +1113,8 @@ fn builtin_server_offered(
     let hue = !builtin_hue
         || (state.hue.has_bridges()
             && (domains.contains(&DomainTag::SmartHome)
-                || crate::hue_tools::mentions_live_hue_name(&state.hue, message)));
+                || crate::hue_tools::mentions_live_hue_name(&state.hue, message)
+                || crate::hue_tools::asks_for_lighting(message)));
     let builtin_spotify = state.spotify.tools_registered.load(Ordering::SeqCst);
     let spotify = !builtin_spotify
         || domains.contains(&DomainTag::Media)

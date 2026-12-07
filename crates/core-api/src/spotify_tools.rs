@@ -65,28 +65,42 @@ pub fn spotify_server_config() -> McpServerConfig {
 /// word ("play some jazz" is `public` to the classifier, where an ambiguous verb only counts next
 /// to a media word).
 const PLAYBACK_VERBS: [&str; 3] = ["play", "shuffle", "queue"];
+/// Short bare transport commands ("pause", "skip", "resume", "louder") that carry no `media` noun.
+const SHORT_TRANSPORT_VERBS: [&str; 8] = [
+    "pause", "resume", "unpause", "skip", "next", "previous", "louder", "quieter",
+];
 /// Words that open a request politely before its command.
 const POLITE_OPENERS: [&str; 8] = ["please", "can", "could", "would", "will", "you", "hey", "just"];
-/// Words after the verb that make it no playback command ("play around with rust").
-const NOT_PLAYBACK: [&str; 9] =
-    ["around", "with", "along", "by", "devil's", "dumb", "fair", "games", "chess"];
+/// Words after the verb that make it no playback command ("play around with rust", "shuffle a deck").
+const NOT_PLAYBACK: [&str; 14] = [
+    "around", "with", "along", "by", "devil's", "dumb", "fair", "games", "chess", "is", "was",
+    "are", "deck", "cards",
+];
 
-/// Issue #59: whether `message` opens with a playback command ("play some jazz", "can you shuffle
-/// my liked songs?"), so the built-in `spotify` tools may be offered to a turn that has no `media`
-/// domain.
+/// Issue #59: whether `message` opens with a playback command ("play some jazz", "pause", "skip"),
+/// so the built-in `spotify` tools may be offered to a turn that has no `media` domain. Rejects
+/// questions (`?`) and long prose so general-knowledge turns reach text-only cloud CLIs.
 pub(crate) fn asks_for_playback(message: &str) -> bool {
-    let words: Vec<String> = message
+    let normalized = message.replace(['\u{2018}', '\u{2019}'], "'");
+    let words: Vec<String> = normalized
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect();
+    if words.is_empty() || words.len() > 10 {
+        return false;
+    }
     let Some(start) = words.iter().position(|w| !POLITE_OPENERS.contains(&w.as_str())) else {
         return false;
     };
+    if words.len() <= 4 && !message.contains('?') && SHORT_TRANSPORT_VERBS.contains(&words[start].as_str()) {
+        return true;
+    }
     PLAYBACK_VERBS.contains(&words[start].as_str())
-        && words
-            .get(start + 1)
-            .is_none_or(|next| !NOT_PLAYBACK.contains(&next.as_str()))
+        && words.get(start + 1).is_none_or(|next| {
+            !NOT_PLAYBACK.contains(&next.as_str())
+                && !words.iter().any(|w| matches!(w.as_str(), "deck" | "cards" | "algorithm"))
+        })
 }
 
 /// Adds the tools when a Spotify account is connected and removes them when none is, unless a
