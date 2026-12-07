@@ -797,8 +797,53 @@ const CORRECTION_FOLLOW_UP_PHRASES: &[(&str, &str)] = &[
     ("skip", "it"),
 ];
 
+/// Issue #61 (ADR-038): first words that open a standalone world/knowledge question
+/// ("Compare Postgres vs SQLite", "Define idempotency", "How do vaccines work?"). `why` is not
+/// one: it is a [`PREVIOUS_TURN_CUES`] word ("why?", "why so high?").
+const STANDALONE_QUESTION_OPENERS: &[&str] = &[
+    "compare", "explain", "define", "what", "what's", "how", "who", "when", "where",
+];
+
+/// Issue #61 (ADR-038): words that name no subject of their own. A short question made only of
+/// an opener and these ("how much?", "what time?", "how long?", "what's next?", "what is
+/// normal?", "when exactly?") is elliptical: it still leans on the turn before and stays a
+/// follow-up (fail closed).
+const SUBJECTLESS_WORDS: &[&str] = &[
+    "is", "are", "was", "were", "be", "been", "am", "do", "does", "did", "can", "could", "should",
+    "would", "will", "a", "an", "the", "of", "to", "for", "in", "on", "at", "by", "with", "about",
+    "much", "many", "long", "often", "far", "old", "big", "soon", "late", "early", "time", "times",
+    "day", "days", "date", "now", "today", "tonight", "tomorrow", "yesterday", "next", "last",
+    "then", "here", "normal", "exactly", "so", "really", "high", "low", "good", "bad", "ok",
+    "okay", "loud", "bright", "warm", "cold", "hot", "fast", "slow", "else",
+];
+
+/// Issue #61 (ADR-038): whether the one to [`MAX_BARE_FOLLOW_UP_WORDS`] word message `text`
+/// (`tokens`, already normalized) is a standalone public question rather than a bare follow-up.
+/// All four must hold:
+/// - it opens with a [`STANDALONE_QUESTION_OPENERS`] word;
+/// - it names a subject of its own (a word not in [`SUBJECTLESS_WORDS`]);
+/// - it has no back-reference, judged as [`back_reference`] does except that the opener itself is
+///   not read as a cue: "explain Raft consensus" qualifies, "explain that", "explain why" and a
+///   bare "explain" do not, and the opener's two-word phrases ("what about", "how come") count;
+/// - it classifies on its own, with every capability on, as exactly `Public` (no sensitive
+///   domain, no capability-gated device domain, no personal anchor).
+fn is_standalone_public_question(text: &str, tokens: &[&str]) -> bool {
+    let Some((opener, rest)) = tokens.split_first() else {
+        return false;
+    };
+    STANDALONE_QUESTION_OPENERS.contains(opener)
+        && rest.iter().any(|t| !SUBJECTLESS_WORDS.contains(t))
+        && back_reference_of(tokens, 1) == BackReference::None
+        && classify_prompt(text).domains == [DomainTag::Public]
+}
+
 /// Whether `text` is a short follow-up: one to [`MAX_BARE_FOLLOW_UP_WORDS`] words, or up to
 /// [`MAX_FOLLOW_UP_WORDS`] words containing an explicit correction/adjustment cue.
+///
+/// Issue #61 (ADR-038): a short standalone public question ("Compare Postgres vs SQLite", "What
+/// is a heat pump?") is not one, so it neither inherits an earlier private topic nor lets a later
+/// follow-up step back past it. Anything with a back-reference ("what about now?", "explain
+/// that", "compare them") still is.
 #[must_use]
 pub fn is_short_follow_up(text: &str) -> bool {
     let normalized = text.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'");
@@ -810,7 +855,7 @@ pub fn is_short_follow_up(text: &str) -> bool {
         .collect();
     match tokens.len() {
         0 => false,
-        n if n <= MAX_BARE_FOLLOW_UP_WORDS => true,
+        n if n <= MAX_BARE_FOLLOW_UP_WORDS => !is_standalone_public_question(text, &tokens),
         n if n <= MAX_FOLLOW_UP_WORDS => {
             tokens.iter().any(|t| CORRECTION_FOLLOW_UP_CUES.contains(t))
                 || tokens
@@ -966,13 +1011,22 @@ pub fn back_reference(text: &str) -> BackReference {
         .map(|t| t.trim_matches('\''))
         .filter(|t| !t.is_empty())
         .collect();
+    back_reference_of(&tokens, 0)
+}
+
+/// [`back_reference`] over normalized `tokens`, reading single-word cues only from
+/// `tokens[cue_from..]`; two-word phrases and the continuing opener are always read over every
+/// token. Issue #61: `cue_from = 1` lets a standalone question opener that is itself a cue
+/// ("explain") be judged by the rest of the message.
+fn back_reference_of(tokens: &[&str], cue_from: usize) -> BackReference {
+    let cue_tokens = tokens.get(cue_from..).unwrap_or(&[]);
     let pairs = || tokens.windows(2).map(|w| (w[0], w[1]));
-    if tokens.iter().any(|t| WHOLE_THREAD_CUES.contains(t))
+    if cue_tokens.iter().any(|t| WHOLE_THREAD_CUES.contains(t))
         || pairs().any(|p| WHOLE_THREAD_PHRASES.contains(&p))
     {
         return BackReference::WholeThread;
     }
-    if tokens.iter().any(|t| PREVIOUS_TURN_CUES.contains(t))
+    if cue_tokens.iter().any(|t| PREVIOUS_TURN_CUES.contains(t))
         || pairs().any(|p| PREVIOUS_TURN_PHRASES.contains(&p))
         || tokens.first().is_some_and(|t| CONTINUING_OPENERS.contains(t))
     {
@@ -1752,6 +1806,119 @@ mod tests {
         assert!(!is_short_follow_up("actually could you make them a nice warm white instead"));
         assert_eq!(MAX_FOLLOW_UP_WORDS, 8);
         assert_eq!(MAX_BARE_FOLLOW_UP_WORDS, 5);
+    }
+
+    /// Issue #61 (ADR-038): a short standalone public question after a private turn is its own
+    /// topic, so it carries nothing and stops a later follow-up from stepping back past it.
+    /// Fails without the fix (every breakout below was a bare follow-up and carried `Health`).
+    #[test]
+    fn short_standalone_public_questions_break_out_of_the_carry() {
+        let health = "I'm trying to understand my blood test";
+        assert_eq!(domains(health), vec![Health]);
+        for question in [
+            "Compare Postgres vs SQLite",
+            "What is a heat pump?",
+            "How do vaccines work?",
+            "Define idempotency",
+            "Who wrote Dune?",
+            "When did Rome fall?",
+            "Where is Kyoto?",
+            "Explain Raft consensus",
+            "what\u{2019}s a heat pump",
+        ] {
+            assert_eq!(domains(question), vec![Public], "{question}");
+            assert!(!is_short_follow_up(question), "{question}");
+            assert_eq!(follow_up_domains(question, [health]), None, "{question}");
+            assert_eq!(
+                follow_up_domains(question, ["how much did I spend at costco last month"]),
+                None,
+                "{question}"
+            );
+        }
+        // A standalone question ends the step-back: a later bare follow-up does not reach past
+        // it to the health turn.
+        assert_eq!(
+            follow_up_domains("and SQLite?", ["Compare Postgres vs SQLite", health]),
+            None
+        );
+    }
+
+    /// Issue #61 (ADR-038), fail closed: anything with a back-reference, a bare opener, an
+    /// elliptical question with no subject of its own, or a message that is not plainly `Public`
+    /// on its own still counts as a follow-up and carries the previous topic.
+    #[test]
+    fn short_follow_ups_still_carry_after_the_standalone_breakout() {
+        let health = "I'm trying to understand my blood test";
+        for follow_up in [
+            "what about now?",
+            "what about October?",
+            "explain that",
+            "explain it",
+            "explain why",
+            "explain",
+            "explain the numbers",
+            "compare those two",
+            "compare them",
+            "why?",
+            "why so high?",
+            "how does it work?",
+            "how come?",
+            "and next week?",
+            "what is that?",
+            "who else?",
+            "where is it?",
+            "how much?",
+            "how many?",
+            "how long?",
+            "what time?",
+            "what's next?",
+            "what is normal?",
+            "when exactly?",
+            "what",
+            "how",
+            "pause",
+            "skip",
+            "warm white please",
+            "louder",
+        ] {
+            assert!(is_short_follow_up(follow_up), "{follow_up}");
+            assert_eq!(follow_up_domains(follow_up, [health]), Some(vec![Health]), "{follow_up}");
+        }
+        for (follow_up, earlier, carried) in [
+            ("play it", "play some jazz on spotify", Media),
+            ("skip", "play some jazz on spotify", Media),
+            ("pause", "play some jazz on spotify", Media),
+            ("what's next?", "play some jazz on spotify", Media),
+            ("turn them off", "are the living room lights on?", SmartHome),
+            ("warm white please", "office lights purple", SmartHome),
+            ("what about now?", "how much did I spend at costco last month", Finance),
+            ("what about October?", "how much did I spend at costco last month", Finance),
+        ] {
+            assert!(is_short_follow_up(follow_up), "{follow_up}");
+            assert_eq!(
+                follow_up_domains(follow_up, [earlier]),
+                Some(vec![carried]),
+                "{follow_up} after {earlier}"
+            );
+        }
+        // An opener with a personal anchor or a sensitive word of its own is not a standalone
+        // public question: it is still a short follow-up (and classifies on its own anyway).
+        for own_topic in [
+            "what's my blood pressure?",
+            "how much did I spend?",
+            "who is my doctor?",
+        ] {
+            assert_ne!(domains(own_topic), vec![Public], "{own_topic}");
+            assert!(is_short_follow_up(own_topic), "{own_topic}");
+        }
+        // A device word on a hub without the device is `Public` there, but the breakout reads
+        // the text with every capability on, so it stays a follow-up (never less private).
+        assert!(is_short_follow_up("what is the brightness?"));
+        // The opener-skip is local to the breakout: `back_reference` itself is unchanged.
+        assert_eq!(back_reference("explain"), BackReference::PreviousTurn);
+        assert_eq!(back_reference("Explain Raft consensus"), BackReference::PreviousTurn);
+        assert_eq!(back_reference("explain that"), BackReference::PreviousTurn);
+        assert_eq!(back_reference("Compare Postgres vs SQLite"), BackReference::None);
     }
 
     /// Issue #54 Tier A review B1/B2: normalizing curly apostrophes must never hide a personal

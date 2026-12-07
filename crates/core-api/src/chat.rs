@@ -3242,6 +3242,47 @@ mod offer_tests {
         hub.state.hue.shutdown().await;
     }
 
+    /// Issue #61 (ADR-038), the live report: in the same thread, a short standalone public
+    /// question sent with no `domains` (`auto` classification) right after a `health` turn is
+    /// its own topic: `public`, no tool, answered by the cloud without the health turn. A short
+    /// follow-up with a back-reference still carries `health` and stays local. Fails without
+    /// the fix: "Compare Postgres vs SQLite" (4 words) was a bare follow-up, carried `health`,
+    /// and was answered locally.
+    #[tokio::test]
+    async fn a_short_standalone_public_question_after_a_health_turn_hops_to_the_cloud() {
+        let hub = cli_hub(false).await;
+        let (health, _) = build_request(&hub.state, &auto_body("I'm trying to understand my blood test", false))
+            .await
+            .expect("request");
+        assert_eq!(health.input_domains, BTreeSet::from([DomainTag::Health]));
+        let decision = route(&hub.state, health).await;
+        assert_eq!(decision.backend, core_router::SelectedBackend::Local);
+        assert_eq!(hub.local.load(Ordering::SeqCst), 1);
+        // Fail closed: a short follow-up that leans on the health turn still carries it.
+        for follow_up in ["what about now?", "why so high?", "explain that", "how much?"] {
+            assert_eq!(
+                typed_domains(&hub.state, follow_up).await,
+                BTreeSet::from([DomainTag::Health]),
+                "{follow_up}"
+            );
+        }
+
+        let (public, _) = build_request(&hub.state, &auto_body("Compare Postgres vs SQLite", false))
+            .await
+            .expect("request");
+        assert_eq!(public.input_domains, BTreeSet::from([DomainTag::Public]));
+        assert!(public.tools.is_empty(), "{:?}", names(&public));
+        assert_eq!(public.target, RouteTarget::Auto);
+        let decision = route(&hub.state, public).await;
+        assert_eq!(decision.backend, core_router::SelectedBackend::Cloud, "{decision:?}");
+        assert!(decision.omitted_turns >= 1, "{decision:?}");
+        assert!(!decision.domains.contains(&DomainTag::Health), "{decision:?}");
+        assert_eq!(hub.cloud.load(Ordering::SeqCst), 1);
+        assert_eq!(hub.local.load(Ordering::SeqCst), 1);
+
+        hub.state.hue.shutdown().await;
+    }
+
     /// Issue #59, no regression: a turn about the home still gets the grounded `hue__*` tools and
     /// is pinned local: one that names a live room without a smart home word ("make it cozy in
     /// the office"), `smart_home` commands ("turn off the lights", "dim to 30%"), and a short
