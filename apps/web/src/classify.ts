@@ -90,7 +90,7 @@ const LEXICON: [Domain, Set<string>, Set<string>][] = [
 const RELATIONS = words(
   "baby boss boyfriend brother coworker coworkers dad daughter family father fiance fiancee girlfriend grandma grandpa husband kid kids mom mother partner roommate sister son wife",
 );
-const WEAK = words("i i'm i've i'd i'll im me mine myself we we're we've ours");
+const WEAK = words("i i'm i've i'd i'll im me mine myself we we're we've we'll we'd ours");
 /** Only nouns that never mean anything but software; see `TECH_POSSESSIONS` in Rust. */
 const TECH_POSSESSIONS = words(
   "api cli code codebase compiler cpu crate css database dockerfile frontend backend function gpu html javascript json kubernetes makefile module python regex repo repository rust script server sql struct typescript",
@@ -216,7 +216,10 @@ export function previewTopic(text: string): TopicPreview {
     if (token === "my" || token === "our") {
       return !(i + 1 < tokens.length && (TECH_POSSESSIONS.has(tokens[i + 1] ?? "") || excluded[i + 1]));
     }
-    if (!WEAK.has(token)) return false;
+    const apo = token.indexOf("'");
+    const weakContraction =
+      apo > 0 && (token.slice(0, apo) === "i" || token.slice(0, apo) === "we");
+    if (!WEAK.has(token) && !weakContraction) return false;
     const prev = tokens[i - 1] ?? "";
     if (token === "i") return !GENERIC_I.has(prev) && !startsEpistemicFrame(tokens, i);
     if (token === "i'm" || token === "im" || token === "i'd") return !startsEpistemicFrame(tokens, i);

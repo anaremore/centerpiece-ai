@@ -511,7 +511,8 @@ const RELATION_WORDS: &[&str] = &[
 /// First-person words. Personal unless the word only stands for "one" in a how-to question
 /// ("how do I ...", "tell me ..."). Nothing elsewhere in the text can switch them off.
 const WEAK_ANCHORS: &[&str] = &[
-    "i", "i'm", "i've", "i'd", "i'll", "im", "me", "mine", "myself", "we", "we're", "we've", "ours",
+    "i", "i'm", "i've", "i'd", "i'll", "im", "me", "mine", "myself", "we", "we're", "we've",
+    "we'll", "we'd", "ours",
 ];
 
 /// Possessives that anchor unless the very next word is an unambiguous technical noun
@@ -979,7 +980,7 @@ fn is_dosage(tok: &str, next: Option<&str>) -> bool {
 }
 
 /// Issue #54 (ADR-032): whether the tokens from `i` on start an [`EPISTEMIC_FRAMES`] phrase, word
-/// for word. Constant-size tables and at most six tokens compared: never a scan of the text.
+/// for word. Constant-size tables and at most seven tokens compared: never a scan of the text.
 fn starts_epistemic_frame(tokens: &[&str], i: usize) -> bool {
     let rest = &tokens[i..];
     EPISTEMIC_FRAMES.iter().any(|(subjects, tails)| {
@@ -990,6 +991,16 @@ fn starts_epistemic_frame(tokens: &[&str], i: usize) -> bool {
                     .any(|tail| rest[subject.len()..].starts_with(tail))
         })
     })
+}
+
+/// Whether `tok` is a first-person weak anchor: either in [`WEAK_ANCHORS`] or a contraction whose
+/// base before the first apostrophe is `"i"` or `"we"` (e.g. `we'll`, `we'd`, `i''m`, `i'ma`), so
+/// curly-apostrophe normalization never drops a personal contraction on phone keyboards.
+fn is_weak_anchor(tok: &str) -> bool {
+    WEAK_ANCHORS.contains(&tok)
+        || tok
+            .split_once('\'')
+            .is_some_and(|(head, _)| matches!(head, "i" | "we"))
 }
 
 /// First-person cues that make text about the writer's own life. Every cue is judged on its own
@@ -1009,7 +1020,7 @@ fn has_personal_anchor(tokens: &[&str], excluded: &[bool]) -> bool {
             }
             continue;
         }
-        if !WEAK_ANCHORS.contains(tok) {
+        if !is_weak_anchor(tok) {
             continue;
         }
         let prev = i.checked_sub(1).map(|p| tokens[p]);
@@ -1718,6 +1729,25 @@ mod tests {
         assert!(!is_short_follow_up("actually could you make them a nice warm white instead"));
         assert_eq!(MAX_FOLLOW_UP_WORDS, 8);
         assert_eq!(MAX_BARE_FOLLOW_UP_WORDS, 5);
+    }
+
+    /// Issue #54 Tier A review B1: normalizing curly apostrophes must never drop personal
+    /// contractions like `We’ll`, `We’d`, or doubled apostrophes `I’’m` to `Public`.
+    #[test]
+    fn first_person_contractions_stay_personal_after_apostrophe_normalization() {
+        for text in [
+            "We\u{2019}ll probably split up after the holidays",
+            "We\u{2019}d been fighting all week",
+            "we\u{2019}ll be at the courthouse tomorrow",
+            "I\u{2019}\u{2019}m moving out next week",
+            "We'll probably split up after the holidays",
+            "We'd been fighting all week",
+            "I'ma head out early",
+        ] {
+            let result = classify_prompt(text);
+            assert_eq!(result.domains, vec![Notes], "{text}");
+            assert!(result.matched_personal_anchor, "{text}");
+        }
     }
 
     #[test]
