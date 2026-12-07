@@ -15,6 +15,10 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 1. **#80 (Tier A, depends on #78, #79):** Sleep-Time Contradiction Judge (idle-only local LLM, closed-schema labels, 20 items / 5 min budget).
 2. **Wave C:** Flagship Visual Craft (`#4c-1`/`#4c-2`, warm obsidian/paper), Declarative Custom Views (`SurfaceSpec` `v0.5`, pinned in `Pulse` + 4-tab mobile nav), Native LAN-Direct + `relayd` Fallback, Bundled Desktop Installer + SQLCipher Release + Signed Auto-Updates.
+3. **Hardware Track — ESP32-S3 Voice Satellite (Waveshare ESP32-S3-Audio-Board ordered; ESPHome Native API):**
+   - **PR 1 (Tier A):** `crates/core-satellites` pure-Rust ESPHome Native API client (`Noise_NNpsk0_25519_ChaChaPoly_SHA256` outbound LAN TCP `:6053`, `lan_guard::is_lan_unicast_ip`, Vault-sealed PSK, mDNS IP heal).
+   - **PR 2 (Tier A/B):** Live satellite voice turn (`microWakeWord` v2 + SpeexDSP AEC → 16 kHz PCM → Parakeet STT → `< 30 ms` room-hint reflex / local Qwen → streaming Kokoro TTS 24k→16k + barge-in cancellation).
+   - **PR 3 (Tier B):** `Settings → Devices` satellite discovery, room assignment & `[Chime / Test]` UI (Phase 2 ready for ESPHome `lvgl` display + `esp32_camera` local vision).
 
 ---
 
