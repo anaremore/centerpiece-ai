@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import {
+  createDebouncedSearch,
+  FOCUS_MESSAGE_EVENT,
+  highlightParts,
+  requestFocusMessage,
+  takeFocusMessage,
+} from "./chatSearch.ts";
 import { filterCommands, fuzzyScore, moveSelection, recencyGroups } from "./commandPaletteModel.ts";
 
 const COMMANDS = [
@@ -108,14 +115,151 @@ describe("thread recency groups", () => {
 
 describe("palette source invariants", () => {
   const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  it("keeps the chat search out of the first paint (Issue #68)", () => {
+    const app = source("../App.tsx");
+    assert.match(app, /lazy\(\(\) =>\s*import\("\.\/components\/PaletteChatSearch"\)/u);
+    assert.doesNotMatch(app, /from "\.\/components\/(PaletteChatSearch|chatSearch)"/u);
+    for (const file of ["./CommandPalette.tsx", "./commandPaletteModel.ts"]) {
+      assert.doesNotMatch(source(file), /chatSearch|PaletteChatSearch/u, file);
+    }
+  });
+
   it("uses the native dialog and no raw HTML or brand name", () => {
     const tsx = source("./CommandPalette.tsx");
     assert.match(tsx, /<dialog/u);
     assert.match(tsx, /showModal\(\)/u);
-    for (const file of ["./CommandPalette.tsx", "./commandPaletteModel.ts", "../theme.ts"]) {
+    for (const file of [
+      "./CommandPalette.tsx",
+      "./commandPaletteModel.ts",
+      "./chatSearch.ts",
+      "./PaletteChatSearch.tsx",
+      "../theme.ts",
+      "../views/Chat.tsx",
+      "../views/chatListModel.ts",
+    ]) {
       const text = source(file);
       assert.doesNotMatch(text, /dangerouslySetInnerHTML/u, file);
       assert.doesNotMatch(text, /centerpiece/iu, file);
+    }
+  });
+});
+
+/** Issue #68: the palette's chat search. */
+describe("debounced chat search", () => {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it("searches once, for the last query, after typing pauses", async () => {
+    const asked: string[] = [];
+    const shown: [string, string[]][] = [];
+    const search = createDebouncedSearch(
+      async (q: string) => {
+        asked.push(q);
+        return [`hit for ${q}`];
+      },
+      (q, results) => shown.push([q, results]),
+      20,
+    );
+    for (const typed of ["l", "li", "lis", "lisb", " lisbon "]) search.update(typed);
+    // "l" is too short: cleared at once, nothing asked.
+    assert.deepEqual(shown, [["l", []]]);
+    await wait(60);
+    assert.deepEqual(asked, ["lisbon"]);
+    assert.deepEqual(shown.at(-1), ["lisbon", ["hit for lisbon"]]);
+  });
+
+  it("drops a slow response to an older query, and failures", async () => {
+    const shown: [string, string[]][] = [];
+    const pending = new Map<string, (hits: string[]) => void>();
+    const search = createDebouncedSearch(
+      (q: string) =>
+        q === "boom"
+          ? Promise.reject(new Error("offline"))
+          : new Promise<string[]>((resolve) => pending.set(q, resolve)),
+      (q, results) => shown.push([q, results]),
+      0,
+    );
+    search.update("old");
+    await wait(5);
+    search.update("new");
+    await wait(5);
+    // The newer answer arrives first, then the stale one: only the newer is shown.
+    pending.get("new")?.(["fresh"]);
+    pending.get("old")?.(["stale"]);
+    await wait(5);
+    assert.deepEqual(shown, [["new", ["fresh"]]]);
+    search.update("boom");
+    await wait(5);
+    assert.deepEqual(shown.at(-1), ["boom", []]);
+    // A cancelled search shows nothing.
+    search.update("later");
+    search.cancel();
+    await wait(5);
+    pending.get("later")?.(["late"]);
+    await wait(5);
+    assert.deepEqual(shown.at(-1), ["boom", []]);
+  });
+
+  it("counts characters, not UTF-16 units, toward the minimum", async () => {
+    const asked: string[] = [];
+    const search = createDebouncedSearch(
+      async (q: string) => {
+        asked.push(q);
+        return [];
+      },
+      () => {},
+      0,
+    );
+    search.update("😀");
+    search.update("é");
+    await wait(5);
+    assert.deepEqual(asked, []);
+    search.update("日本");
+    await wait(5);
+    assert.deepEqual(asked, ["日本"]);
+  });
+});
+
+describe("snippet highlighting", () => {
+  const marked = (text: string, query: string) =>
+    highlightParts(text, query)
+      .map((part) => (part.hit ? `[${part.text}]` : part.text))
+      .join("");
+
+  it("marks every word of the query, case-insensitively, as text", () => {
+    assert.equal(marked("Renew the Passport in March", "passport march"), "Renew the [Passport] in [March]");
+    assert.equal(marked("…ask about the tram tour…", "TRAM"), "…ask about the [tram] tour…");
+    assert.equal(marked("no match here", "zzz"), "no match here");
+    assert.equal(marked("anything", "  "), "anything");
+  });
+
+  it("treats the query as literal text, never a pattern or markup", () => {
+    assert.equal(marked("cost (approx.) $5.00?", "(approx.) $5.00?"), "cost [(approx.)] [$5.00?]");
+    assert.equal(marked("a.b axb", "a.b"), "[a.b] axb");
+    assert.equal(marked("<b>bold</b>", "<b>"), "[<b>]bold</b>");
+    // Longer words win where they overlap.
+    assert.equal(marked("passports", "pass passports"), "[passports]");
+  });
+});
+
+describe("jump to a message", () => {
+  it("waits for the hit's chat, then focuses its message once", () => {
+    const events: string[] = [];
+    globalThis.window = { dispatchEvent: (event: Event) => events.push(event.type) } as never;
+    try {
+      requestFocusMessage("t1", "m2");
+      assert.deepEqual(events, [FOCUS_MESSAGE_EVENT]);
+      // Another chat on screen, or this one still loading: it waits.
+      assert.equal(takeFocusMessage("t0", ["m9"]), undefined);
+      assert.equal(takeFocusMessage("t1", []), undefined);
+      assert.equal(takeFocusMessage(undefined, ["m2"]), undefined);
+      assert.equal(takeFocusMessage("t1", ["m1", "m2"]), "m2");
+      assert.equal(takeFocusMessage("t1", ["m1", "m2"]), undefined, "only once");
+      // A message older than the history loaded is dropped rather than kept for later.
+      requestFocusMessage("t1", "old");
+      assert.equal(takeFocusMessage("t1", ["m1", "m2"]), undefined);
+      assert.equal(takeFocusMessage("t1", ["old"]), undefined);
+    } finally {
+      delete (globalThis as { window?: unknown }).window;
     }
   });
 });

@@ -923,6 +923,9 @@ mod tests {
             "/api/v1/tasks",
             "/api/v1/tasks?limit=5&status=open",
             "/api/v1/memory?q=a%20b",
+            // Issue #68: chat search and the thread list's cursor reach paired devices.
+            "/api/v1/threads/search?q=a+b&limit=20&archived=all",
+            "/api/v1/threads?limit=50&before=2026-12-07T10%3A00%3A00.000000000Z~0b9c8f0e-0000-4000-8000-000000000000",
             "/api/v1/devices/0b9c8f0e-0000-4000-8000-000000000000/revoke",
         ] {
             assert_eq!(refusal("GET", path), None, "{path}");

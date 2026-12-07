@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import { CHAT_FILTERS, filterThreads, relativeTime } from "./chatListModel.ts";
+import {
+  CHAT_FILTERS,
+  filterThreads,
+  mergeThreadPages,
+  relativeTime,
+  visibleHits,
+  withoutThread,
+} from "./chatListModel.ts";
 
 /** Issue #64: the phone's chat list (Level 1). */
 const thread = (title: string, locked_local = false) => ({ title, locked_local });
@@ -109,5 +116,83 @@ describe("chat list source invariants", () => {
 
   it("rewrites /chat/new to /chat/<id> in place once the chat exists", () => {
     assert.match(chat, /if \(routeRef\.current === "new"\) onRouteRef\.current\(created\.id, true\);/u);
+  });
+});
+
+/** Issue #68: "Load more" pages and the daemon's search hits in the chat lists. */
+describe("chat list pages", () => {
+  const row = (id: string, updated_at: string, title = id) => ({ id, updated_at, title });
+
+  it("joins pages newest first, each chat once, the freshest copy winning", () => {
+    const first = [row("b", "2026-12-07T10:00:00Z", "B renamed"), row("a", "2026-12-07T09:00:00Z")];
+    const older = [
+      row("b", "2026-12-01T10:00:00Z", "B old"),
+      row("c", "2026-12-06T09:00:00Z"),
+      row("d", "2026-12-05T09:00:00.5Z"),
+    ];
+    const merged = mergeThreadPages(first, older);
+    assert.deepEqual(
+      merged.map((item) => item.id),
+      ["b", "a", "c", "d"],
+    );
+    assert.equal(merged[0]!.title, "B renamed");
+  });
+
+  it("orders by time, not by text, and breaks ties by id like the daemon", () => {
+    // As text, ".5Z" sorts before "Z"; as time it is later.
+    const merged = mergeThreadPages([
+      row("x", "2026-12-07T10:00:00Z"),
+      row("y", "2026-12-07T10:00:00.5Z"),
+      row("b", "2026-12-07T09:00:00Z"),
+      row("c", "2026-12-07T09:00:00Z"),
+    ]);
+    assert.deepEqual(
+      merged.map((item) => item.id),
+      ["y", "x", "c", "b"],
+    );
+  });
+
+  it("keeps a chat pushed off the first page by newer ones", () => {
+    // Page 1 had a..c; three new chats arrive; the reload's page 1 no longer holds c.
+    const before = [row("c", "2026-12-07T08:00:00Z"), row("b", "2026-12-07T07:00:00Z")];
+    const olderLoaded = [row("z", "2026-12-01T00:00:00Z")];
+    const carried = mergeThreadPages(before, olderLoaded);
+    const reloaded = [row("n", "2026-12-07T12:00:00Z"), row("b", "2026-12-07T11:00:00Z")];
+    assert.deepEqual(
+      mergeThreadPages(reloaded, carried).map((item) => item.id),
+      ["n", "b", "c", "z"],
+    );
+  });
+
+  it("drops a chat from every page", () => {
+    assert.deepEqual(withoutThread([row("a", ""), row("b", "")], "a").map((item) => item.id), ["b"]);
+  });
+});
+
+describe("search hits in the chat list", () => {
+  const hit = (thread_id: string, message_id: string | null, archived = false, pinned_local = false) => ({
+    thread_id,
+    message_id,
+    archived,
+    pinned_local,
+  });
+  const hits = [
+    hit("t1", null),
+    hit("t1", "m1"),
+    hit("t2", null),
+    hit("t3", "m3", true),
+    hit("t4", "m4", false, true),
+  ];
+  const key = (list: { thread_id: string; message_id: string | null }[]) =>
+    list.map((item) => item.message_id ?? item.thread_id);
+
+  it("leaves out title hits of chats already listed", () => {
+    assert.deepEqual(key(visibleHits(hits, "all", [{ id: "t1" }])), ["m1", "t2", "m4"]);
+  });
+
+  it("follows the filter: active, archived, or local only", () => {
+    assert.deepEqual(key(visibleHits(hits, "archived", [])), ["m3"]);
+    assert.deepEqual(key(visibleHits(hits, "local", [])), ["m4"]);
+    assert.deepEqual(key(visibleHits(hits, undefined, [])), ["t1", "m1", "t2", "m3", "m4"]);
   });
 });

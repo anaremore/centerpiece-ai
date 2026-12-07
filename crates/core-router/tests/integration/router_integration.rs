@@ -17,7 +17,8 @@ use core_router::{
     MAX_SSE_LINE_BYTES, TRAILING_GUARDRAIL_INSTRUCTION,
 };
 use core_store::{
-    AuditFilter, AuditStore, SqliteStore, StoreKey, StoreResult, ThreadArchiveFilter, ThreadStore,
+    AuditFilter, AuditStore, MessageSearchHit, SqliteStore, StoreKey, StoreResult,
+    ThreadArchiveFilter, ThreadCursor, ThreadPage, ThreadStore,
 };
 use core_types::{
     ChatMessage, ChatRole, ChatThread, CloudConsentGrant, DomainPolicy, DomainTag, PrivacyPolicy,
@@ -831,6 +832,24 @@ impl ThreadStore for DelayedFirstGetThreadStore {
         filter: ThreadArchiveFilter,
     ) -> StoreResult<Vec<ChatThread>> {
         self.inner.list_threads_filtered(limit, filter).await
+    }
+
+    async fn list_threads_page(
+        &self,
+        limit: usize,
+        filter: ThreadArchiveFilter,
+        before: Option<ThreadCursor>,
+    ) -> StoreResult<ThreadPage> {
+        self.inner.list_threads_page(limit, filter, before).await
+    }
+
+    async fn search_messages(
+        &self,
+        query: &str,
+        filter: ThreadArchiveFilter,
+        limit: usize,
+    ) -> StoreResult<Vec<MessageSearchHit>> {
+        self.inner.search_messages(query, filter, limit).await
     }
 
     async fn set_thread_archived(

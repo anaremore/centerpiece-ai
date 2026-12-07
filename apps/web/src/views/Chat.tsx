@@ -68,6 +68,7 @@ import {
   type ReasoningEffort,
   type RecalledItem,
   type RouteTarget,
+  type SearchHit,
   streamChat,
   type Thread,
   type TurnStart,
@@ -78,12 +79,19 @@ import { previewTopic } from "../classify";
 import { DomainCards } from "../components/cards";
 import { BottomSheet } from "../components/BottomSheet";
 import {
+  createDebouncedSearch,
+  FOCUS_MESSAGE_EVENT,
+  requestFocusMessage,
+  takeFocusMessage,
+} from "../components/chatSearch";
+import {
   ARCHIVE_CHAT_EVENT,
   NEW_CHAT_EVENT,
   OPEN_THREAD_EVENT,
   recencyGroups,
   takePendingOpenThread,
 } from "../components/commandPaletteModel";
+import { Highlight } from "../components/PaletteChatSearch";
 import { cardsFromEvent } from "../components/cardModel";
 import { FailoverBanner } from "../components/failover";
 import { InlineApprovals } from "../components/InlineApproval";
@@ -105,7 +113,15 @@ import { domainLabel } from "../labels";
 import { useRemote } from "../relay/remote";
 import { cameFromChatList, type ChatRoute } from "../settingsRoute";
 import { createStreamStore, statusLabel, type StreamStore } from "../streamStore";
-import { CHAT_FILTERS, type ChatFilter, filterThreads, relativeTime } from "./chatListModel";
+import {
+  CHAT_FILTERS,
+  type ChatFilter,
+  filterThreads,
+  mergeThreadPages,
+  relativeTime,
+  visibleHits,
+  withoutThread,
+} from "./chatListModel";
 import { composerRoute } from "./turnRouting";
 import { type ConnectableDomain, connectedDomains, pickStarters, type StarterKind } from "./starters";
 import {
@@ -230,8 +246,45 @@ type MemoState =
   | { kind: "done"; name: string; result: VoiceMemoResult }
   | { kind: "failed"; name: string; message: string };
 
-const loadActiveThreads = () => api.threads();
+/** Issue #68: the first page of active chats; older pages load on demand (`Load more`). */
+const loadActiveThreads = () => api.threadPage();
 const loadArchivedThreads = () => api.threads({ archived: true });
+
+/**
+ * Issue #68: chat search as the user types (debounced, latest query only). An empty or one-letter
+ * query has no hits.
+ */
+function useChatSearch(query: string) {
+  const [found, setFound] = useState<{ query: string; hits: SearchHit[] }>({ query: "", hits: [] });
+  const [searcher] = useState(() =>
+    createDebouncedSearch(api.searchThreads, (text, hits: SearchHit[]) => setFound({ query: text, hits })),
+  );
+  useEffect(() => {
+    searcher.update(query);
+  }, [query, searcher]);
+  useEffect(() => searcher.cancel, [searcher]);
+  return found;
+}
+
+/** Issue #68: how a message a search hit opened is marked for a moment (existing utilities). */
+const FLASH = ["bg-ask/10", "ring-1", "ring-ask/30", "rounded-lg", "motion-safe:animate-pulse"];
+
+/**
+ * Issue #68: scrolls a message into the middle of the transcript and marks it briefly. After two
+ * frames, so the transcript's own snap to the bottom on load has happened first. The jump is
+ * instant (no smooth scroll to sit through), and the mark pulses only where motion is welcome.
+ */
+function flashMessage(id: string) {
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => {
+      const element = document.getElementById(`msg-${id}`);
+      if (!element) return;
+      element.scrollIntoView({ block: "center" });
+      element.classList.add(...FLASH);
+      setTimeout(() => element.classList.remove(...FLASH), 2400);
+    }),
+  );
+}
 
 export function Chat({
   active,
@@ -250,9 +303,23 @@ export function Chat({
   openApprovals: () => void;
 }) {
   const threads = useResource(loadActiveThreads);
+  /**
+   * Issue #68: active chats past the first page (`Load more`), and where the next page starts.
+   * `undefined` until a second page is asked for.
+   */
+  const [older, setOlder] = useState<{ threads: Thread[]; cursor: string | null }>();
+  const [loadingMore, setLoadingMore] = useState(false);
+  const activeThreads = mergeThreadPages(threads.data?.threads ?? [], older?.threads ?? []);
+  // The latest first page, for reloads started by handlers that finish after an await.
+  const firstPage = useRef<readonly Thread[]>([]);
+  firstPage.current = threads.data?.threads ?? [];
+  const moreCursor = older ? older.cursor : (threads.data?.next_cursor ?? null);
   /** Archived chats, for the `Archived (N)` drawer at the bottom of the rail. */
   const archived = useResource(loadArchivedThreads);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  /** Issue #68: the desktop rail's search box. */
+  const [railQuery, setRailQuery] = useState("");
+  const railSearch = useChatSearch(railQuery);
   /** The chat whose title is being edited in place. */
   const [renaming, setRenaming] = useState<string>();
   /** The chat waiting for the permanent-delete confirmation. */
@@ -450,15 +517,58 @@ export function Chat({
     return () => window.removeEventListener(NEW_CHAT_EVENT, onNew);
   }, []);
 
-  function reloadRail() {
+  /**
+   * Issue #68: reloads the first page. Chats it no longer holds (pushed down by newer ones) stay
+   * with the older pages already loaded, so nothing the user scrolled to disappears.
+   */
+  function reloadThreads() {
+    const first = firstPage.current;
+    setOlder((prev) => prev && { ...prev, threads: mergeThreadPages(first, prev.threads) });
     void threads.reload();
+  }
+
+  function reloadRail() {
+    reloadThreads();
     void archived.reload();
+  }
+
+  /** Issue #68: the next page of older chats. */
+  async function loadMore() {
+    if (!moreCursor || loadingMore) return;
+    setLoadingMore(true);
+    setRailError(undefined);
+    try {
+      const page = await api.threadPage({ before: moreCursor });
+      setOlder((prev) => ({
+        threads: mergeThreadPages(prev?.threads ?? [], page.threads),
+        cursor: page.next_cursor,
+      }));
+    } catch (cause) {
+      setRailError(errorMessage(cause));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  /** Takes a chat off the active list, from every page loaded. */
+  function dropActive(id: string) {
+    threads.mutate((page) => page && { ...page, threads: withoutThread(page.threads, id) });
+    setOlder((prev) => prev && { ...prev, threads: withoutThread(prev.threads, id) });
+  }
+
+  /**
+   * Issue #68: opens a search hit's chat, scrolled to its message (a title hit just opens it).
+   */
+  function openHit(hit: SearchHit) {
+    if (hit.message_id) requestFocusMessage(hit.thread_id, hit.message_id);
+    if (hit.thread_id !== shownId.current) openByIdRef.current(hit.thread_id);
+    onRoute(hit.thread_id);
   }
 
   /** One click, no question: archiving is undone with Unarchive. */
   async function archiveThread(item: Thread) {
     setRailError(undefined);
-    threads.mutate((list) => list?.filter((other) => other.id !== item.id) ?? []);
+    dropActive(item.id);
     if (item.id === thread?.id) startClean();
     leftChat(item.id);
     try {
@@ -500,6 +610,7 @@ export function Chat({
     setRailError(undefined);
     try {
       await api.deleteThread(item.id);
+      dropActive(item.id);
       if (item.id === thread?.id) {
         const ids = new Set(messages.map((m) => m.id));
         if (ids.size > 0) {
@@ -538,11 +649,27 @@ export function Chat({
   openByIdRef.current = (id: string) => {
     const signal = leave();
     shownId.current = id;
-    setThread(threads.data?.find((t) => t.id === id) ?? archived.data?.find((t) => t.id === id));
+    setThread(activeThreads.find((t) => t.id === id) ?? archived.data?.find((t) => t.id === id));
     setMessages([]);
     void refresh(id, signal);
     reloadRail();
   };
+
+  // Issue #68: a search hit asked for a message; once its chat's messages are on screen, scroll
+  // to it and highlight it. The event covers a hit in the chat already shown.
+  const [focusTick, setFocusTick] = useState(0);
+  useEffect(() => {
+    const onFocus = () => setFocusTick((tick) => tick + 1);
+    window.addEventListener(FOCUS_MESSAGE_EVENT, onFocus);
+    return () => window.removeEventListener(FOCUS_MESSAGE_EVENT, onFocus);
+  }, []);
+  useEffect(() => {
+    const id = takeFocusMessage(
+      thread?.id,
+      messages.map((message) => message.id),
+    );
+    if (id) flashMessage(id);
+  }, [thread?.id, messages, focusTick]);
   useEffect(() => {
     const pending = takePendingOpenThread();
     if (pending) openByIdRef.current(pending);
@@ -671,7 +798,11 @@ export function Chat({
         request.thread_id = created.id;
         shownId.current = created.id;
         setThread(created);
-        threads.mutate((list) => [created, ...(list ?? []).filter((item) => item.id !== created.id)]);
+        threads.mutate((page) => ({
+          threads: [created, ...withoutThread(page?.threads ?? [], created.id)],
+          next_cursor: page?.next_cursor ?? null,
+          has_more: page?.has_more ?? false,
+        }));
         // `/chat/new` becomes `/chat/<id>` in place, so Back returns to the list in one step.
         if (routeRef.current === "new") onRouteRef.current(created.id, true);
       } catch (cause) {
@@ -830,7 +961,7 @@ export function Chat({
           case "consent_required":
             stream.reset();
             setTurn({ request, origin, files, question: event.data });
-            void threads.reload();
+            reloadThreads();
             return;
           case "approval_required":
             asked.push(event.data);
@@ -913,7 +1044,7 @@ export function Chat({
   function settle(ended: Unsettled, outcome: Exclude<Reconcile, "wait">) {
     unsettled.current = undefined;
     setTurn(undefined);
-    void threads.reload();
+    reloadThreads();
     void profile.refresh();
     // An answer the hub finished while the stream was gone needs no error.
     if (ended.failure && !(ended.lost && outcome === "answered")) {
@@ -979,7 +1110,7 @@ export function Chat({
     // Gives the daemon a moment to notice and to store what was written so far.
     await new Promise((resolve) => setTimeout(resolve, 300));
     await refresh(id, signal);
-    void threads.reload();
+    reloadThreads();
   }
 
   async function sendMemo(file: File) {
@@ -1025,7 +1156,10 @@ export function Chat({
     ? activityFromTurn(turn.start, { approvals, failover, cards: turn.cards })
     : undefined;
   const lastModel = messages.findLast((message) => message.role === "assistant")?.model_used;
-  const groups = recencyGroups(threads.data ?? []);
+  const railShown = filterThreads(activeThreads, [], "all", railQuery);
+  const groups = recencyGroups(railShown);
+  // Issue #68: archived chats too, as the rail's drawer holds them.
+  const railHits = visibleHits(railSearch.hits, undefined, railShown);
   // Attached files keep the message on this machine: the preview says so before it is sent.
   const attachedDomains = attachmentDomains(files);
   const filesBlocked = files.length > 0 && target === "force_cloud";
@@ -1053,7 +1187,21 @@ export function Chat({
           <Plus aria-hidden className="size-4" />
           New clean chat
         </Button>
+        <Input
+          type="search"
+          aria-label="Search chats"
+          placeholder="Search chats"
+          value={railQuery}
+          onChange={(event) => setRailQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setRailQuery("");
+          }}
+          className="min-h-9 text-sm"
+        />
         <div className="-mx-1 flex min-h-0 flex-col gap-3 overflow-y-auto px-1">
+          {railQuery.trim() && groups.length === 0 && railHits.length === 0 && (
+            <p className="px-2.5 py-6 text-center text-sm text-muted">No chats match.</p>
+          )}
           {groups.map((group) => (
             <section key={group.label} aria-label={group.label}>
               <h2 className="px-2.5 pb-1 text-[11px] font-medium tracking-wide text-muted/80 uppercase">
@@ -1077,6 +1225,10 @@ export function Chat({
               </ul>
             </section>
           ))}
+          <SearchHits hits={railHits} query={railSearch.query} onOpen={openHit} />
+          {moreCursor && !railQuery.trim() && (
+            <LoadMoreButton busy={loadingMore} onClick={() => void loadMore()} />
+          )}
           {(archived.data?.length ?? 0) > 0 && (
             <section aria-label="Archived" className="mt-auto border-t border-line pt-2">
               <button
@@ -1116,7 +1268,11 @@ export function Chat({
       </aside>
       <ChatList
         className={onList ? "flex md:hidden" : "hidden"}
-        active={threads.data ?? []}
+        active={activeThreads}
+        canLoadMore={Boolean(moreCursor)}
+        loadingMore={loadingMore}
+        onLoadMore={() => void loadMore()}
+        onOpenHit={openHit}
         archived={archived.data ?? []}
         currentId={thread?.id}
         replyingId={replyingId}
@@ -1449,10 +1605,20 @@ function ChatList({
   onMore,
   onNew,
   onSpeak,
+  canLoadMore,
+  loadingMore,
+  onLoadMore,
+  onOpenHit,
 }: {
   className: string;
   active: readonly Thread[];
   archived: readonly Thread[];
+  /** Issue #68: older active chats can be loaded. */
+  canLoadMore: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
+  /** Issue #68: opens a search hit, at its message. */
+  onOpenHit: (hit: SearchHit) => void;
   currentId?: string;
   /** The chat whose answer is streaming in this view, if any. */
   replyingId?: string;
@@ -1468,6 +1634,8 @@ function ChatList({
   const [query, setQuery] = useState("");
   const shown = filterThreads(active, archived, filter, searching ? query : "");
   const groups = recencyGroups(shown);
+  const found = useChatSearch(searching ? query : "");
+  const hits = visibleHits(found.hits, filter, shown);
   const now = Date.now();
   const closeSearch = () => {
     setSearching(false);
@@ -1520,7 +1688,7 @@ function ChatList({
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-2 pb-36">
-        {groups.length === 0 && (
+        {groups.length === 0 && hits.length === 0 && (
           <p className="px-3 py-10 text-center text-muted">
             {query.trim() && searching
               ? "No chats match."
@@ -1551,6 +1719,10 @@ function ChatList({
             </ul>
           </section>
         ))}
+        <SearchHits hits={hits} query={found.query} onOpen={onOpenHit} />
+        {canLoadMore && filter !== "archived" && !(searching && query.trim()) && (
+          <LoadMoreButton busy={loadingMore} onClick={onLoadMore} />
+        )}
         <ErrorNote>{error}</ErrorNote>
       </div>
       {/* In `main`, above the tab bar: the actions a thumb reaches first. */}
@@ -1574,6 +1746,67 @@ function ChatList({
         </button>
       </div>
     </div>
+  );
+}
+
+/**
+ * Issue #68: what the daemon's search found beyond the chat titles loaded here: older chats whose
+ * title matches, and messages, each with a snippet (plain text, the query's words marked).
+ */
+function SearchHits({
+  hits,
+  query,
+  onOpen,
+}: {
+  hits: readonly SearchHit[];
+  query: string;
+  onOpen: (hit: SearchHit) => void;
+}) {
+  if (hits.length === 0) return null;
+  return (
+    <section aria-label="Found in chats" className="pb-2">
+      <h2 className="px-2.5 pt-1 pb-1 text-[11px] font-medium tracking-wide text-muted/80 uppercase">
+        Found in chats
+      </h2>
+      <ul aria-label="Search results" className="flex flex-col gap-px">
+        {hits.map((hit) => (
+          <li key={hit.message_id ?? hit.thread_id}>
+            <button
+              type="button"
+              onClick={() => onOpen(hit)}
+              className="flex min-h-11 w-full min-w-0 flex-col justify-center gap-0.5 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-raised active:bg-raised"
+            >
+              <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium">
+                <span className="min-w-0 truncate">
+                  <Highlight text={hit.thread_title} query={query} />
+                </span>
+                {hit.archived && <Archive aria-label="Archived" className="size-3.5 shrink-0 text-muted" />}
+              </span>
+              {hit.message_id && (
+                <span className="line-clamp-2 text-xs text-muted">
+                  {hit.role === "user" ? "You: " : ""}
+                  <Highlight text={hit.snippet} query={query} />
+                </span>
+              )}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** Issue #68: the next page of older chats. */
+function LoadMoreButton({ busy, onClick }: { busy: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={onClick}
+      className="mx-auto inline-flex min-h-9 items-center rounded-full border border-line px-4 text-xs font-medium text-muted transition-colors hover:text-text disabled:opacity-60"
+    >
+      {busy ? "Loading…" : "Load more"}
+    </button>
   );
 }
 
@@ -1936,6 +2169,7 @@ export const HistoryMessage = memo(function HistoryMessage({
   }
   return (
     <Bubble
+      anchor={`msg-${message.id}`}
       mine={mine}
       note={message.model_used}
       copyText={mine ? (onAction ? editableText(message) : undefined) : replyText}
@@ -2472,6 +2706,7 @@ export function Transcript({
  * reading canvas, with its model and a copy button underneath that show on hover (always on touch).
  */
 export function Bubble({
+  anchor,
   mine = false,
   note,
   copyText,
@@ -2490,17 +2725,22 @@ export function Bubble({
   actions?: ReactNode;
   /** Above an answer: its turn activity pill. */
   header?: ReactNode;
+  /** Issue #68: the element id a search hit scrolls to (`msg-<message id>`). */
+  anchor?: string;
   children: ReactNode;
 }) {
   if (mine) {
     const bubble = (
-      <article className="max-w-[85%] self-end rounded-2xl border border-line bg-raised px-3.5 py-2 text-[0.9375rem] leading-[1.6] whitespace-pre-wrap wrap-anywhere">
+      <article
+        id={copyText || actions ? undefined : anchor}
+        className="max-w-[85%] self-end rounded-2xl border border-line bg-raised px-3.5 py-2 text-[0.9375rem] leading-[1.6] whitespace-pre-wrap wrap-anywhere"
+      >
         {children}
       </article>
     );
     if (!copyText && !actions) return bubble;
     return (
-      <div className="group/answer flex flex-col items-end">
+      <div id={anchor} className="group/answer flex flex-col items-end">
         {bubble}
         <div className="mt-1 flex min-h-7 items-center gap-0.5">
           {copyText && <CopyButton text={copyText} label="Copy message" />}
@@ -2510,7 +2750,7 @@ export function Bubble({
     );
   }
   return (
-    <article className="group/answer">
+    <article id={anchor} className="group/answer">
       {header}
       <div className="text-[0.9375rem] leading-[1.6] wrap-anywhere">{children}</div>
       {(note || copyText || actions) && (

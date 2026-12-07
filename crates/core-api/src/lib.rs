@@ -673,6 +673,9 @@ fn user_routes() -> Router<AppState> {
             "/threads",
             get(chat::list_threads).post(records::create_thread),
         )
+        // Issue #68: search of the user's own chats, decrypted in RAM only. Paired devices too:
+        // they can already read every thread and message.
+        .route("/threads/search", get(chat::search_threads))
         // Rename, archive and permanently delete (Issue #21). Paired devices may use them too:
         // they only tidy up or remove the user's own chats, and widen nothing.
         .route(
@@ -955,6 +958,9 @@ const _: () = <CloudConsentGrant as NotDeserialize<_>>::OK;
 
 #[cfg(test)]
 mod usage_tests;
+
+#[cfg(test)]
+mod thread_search_tests;
 
 #[cfg(test)]
 mod tests {

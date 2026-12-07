@@ -14,6 +14,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::StoreResult;
+use crate::search::{MessageSearchHit, ThreadCursor, ThreadPage};
 use crate::usage::{UsageEvent, UsageSummary};
 
 /// A browser session of the local web app, kept in `local_sessions` (ADR-014).
@@ -289,6 +290,25 @@ pub trait ThreadStore: Send + Sync {
         limit: usize,
         filter: ThreadArchiveFilter,
     ) -> StoreResult<Vec<ChatThread>>;
+    /// Issue #68: one page of the threads that match `filter`, newest first (`updated_at DESC`,
+    /// then `id DESC`), starting after `before` when given. `next_cursor` is `Some` while more
+    /// remain. Threads with equal timestamps are neither skipped nor repeated across pages.
+    async fn list_threads_page(
+        &self,
+        limit: usize,
+        filter: ThreadArchiveFilter,
+        before: Option<ThreadCursor>,
+    ) -> StoreResult<ThreadPage>;
+    /// Issue #68: case-insensitive search of thread titles and of the most recent
+    /// [`crate::search::MAX_SEARCH_SCAN_MESSAGES`] user and assistant messages, decrypted in RAM
+    /// only (there is no plaintext index on disk). At most `limit` hits: matching titles first,
+    /// then messages newest first, with bounded snippets and no `[Action run: …]` breadcrumbs.
+    async fn search_messages(
+        &self,
+        query: &str,
+        filter: ThreadArchiveFilter,
+        limit: usize,
+    ) -> StoreResult<Vec<MessageSearchHit>>;
     /// Archives (`Some`) or unarchives (`None`) a thread, without touching its `updated_at`.
     /// `None` if there is no such thread.
     async fn set_thread_archived(
