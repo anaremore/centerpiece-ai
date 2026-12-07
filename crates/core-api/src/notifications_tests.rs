@@ -204,6 +204,9 @@ async fn put_refuses_invalid_patches_and_changes_nothing() {
             json!({ "enabled": false, "rule_overrides": { "builtin.nope": "now" } }),
             json!({ "rule_overrides": { OVERDUE: "loud" } }),
             json!({ "show_content": true }),
+            // Unknown fields next to a valid one: refused whole, not silently dropped.
+            json!({ "enabled": false, "show_content": true }),
+            json!({ "enabled": false, "fatigue": {} }),
             json!({ "notification_body": "{title}" }),
             json!({ "include_titles": true }),
             json!({ "fatigue": { OVERDUE: { "consecutive_dismissals": 0 } } }),
