@@ -132,6 +132,7 @@ export async function bootMobileCompanion(options: { render: () => void }) {
       status: () => control.status(),
       connect: () => control.connect(),
       syncNow: async () => summarizeSync(await companion.syncInBackground(send)),
+      setBackgroundSync: (enabled) => control.setBackgroundSync(enabled),
     });
   }
   wireBackgroundSync({

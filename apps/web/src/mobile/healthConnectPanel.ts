@@ -6,9 +6,9 @@
  * only Settings and `nativeEntry` (both lazy chunks) load it.
  */
 
-import type { HealthConnectStatus } from "../../../mobile/src/bootstrap.ts";
+import type { HealthConnectBackgroundStatus, HealthConnectStatus } from "../../../mobile/src/bootstrap.ts";
 
-export type { HealthConnectStatus };
+export type { HealthConnectBackgroundStatus, HealthConnectStatus };
 
 /** What the sync button reports: items sealed into the outbox and items delivered this run. */
 export interface HealthSyncSummary {
@@ -24,6 +24,8 @@ export interface HealthConnectPanel {
   connect(): Promise<HealthConnectStatus>;
   /** One background sync now (health, shares, notifications → outbox → relay). */
   syncNow(): Promise<HealthSyncSummary>;
+  /** Issue #89: the 4-hourly background check on or off; resolves with the new status. */
+  setBackgroundSync(enabled: boolean): Promise<HealthConnectStatus>;
 }
 
 let current: HealthConnectPanel | null = null;

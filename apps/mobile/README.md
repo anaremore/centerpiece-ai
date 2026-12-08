@@ -67,9 +67,10 @@ npm run cap:sync
    and `native/android/res/xml/*.xml` into `android/app/src/main/res/xml/`.
 2. `android/app/build.gradle` dependencies: `androidx.biometric:biometric`,
    `androidx.camera:camera-camera2`, `camera-lifecycle`, `camera-view`,
-   `com.google.mlkit:barcode-scanning`, `androidx.health.connect:connect-client`,
-   `org.jetbrains.kotlinx:kotlinx-coroutines-android`, `com.squareup.okhttp3:okhttp` (4.12 or
-   later, for `LanTransportPlugin`); enable Kotlin. `minSdk` 28 or higher. Leave cleartext traffic
+   `com.google.mlkit:barcode-scanning`, `androidx.health.connect:connect-client` (1.1.0 or later:
+   background reads and the Changes API), `org.jetbrains.kotlinx:kotlinx-coroutines-android`,
+   `com.squareup.okhttp3:okhttp` (4.12 or later, for `LanTransportPlugin`) and
+   `androidx.work:work-runtime-ktx:2.12.0` (for `HealthConnectBackgroundWorker`, Issue #89); enable Kotlin. `minSdk` 28 or higher. Leave cleartext traffic
    off (no `usesCleartextTraffic`, no `network_security_config` exception): LAN-direct is `wss://`.
 3. Register the plugins in the generated `MainActivity`, **before** `super.onCreate`:
    ```kotlin
@@ -107,6 +108,8 @@ npm run cap:sync
    <uses-permission android:name="android.permission.health.READ_EXERCISE" />
    <uses-permission android:name="android.permission.health.READ_WEIGHT" />
    <uses-permission android:name="android.permission.health.READ_NUTRITION" />
+   <!-- Issue #89, optional: asked only when "Background sync (every 4h)" is switched on. -->
+   <uses-permission android:name="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND" />
    <queries><package android:name="com.google.android.apps.healthdata" /></queries>
    ```
    On the main activity, an `ACTION_SEND` / `text/plain` intent filter for shares and the Health
@@ -131,6 +134,11 @@ npm run cap:sync
    ("Connect Health Connect" opens Health Connect's own sheet); the shim only reads what is granted.
    For meals and macros, also let the food diary app (e.g. MyFitnessPal) write to Health Connect in
    its own settings; it then syncs on every app open, resume and reconnect (30 days on the first).
+   "Background sync (every 4h)" (Issue #89, shown only where Health Connect offers background reads)
+   asks for `READ_HEALTH_DATA_IN_BACKGROUND` and schedules `HealthConnectBackgroundWorker` with
+   WorkManager's default initializer (nothing to add to the manifest). The worker never uses the
+   network: it seals new records under a Keystore key in `noBackupFilesDir` (never backed up) for
+   the app's next sync. Declining changes nothing; foreground sync works the same.
 6. Updating an existing generated project: delete `HealthConnectBridgePlugin.kt` from
    `android/app/src/main/java/companion/shims/`, copy `HealthConnectPlugin.kt`, change the
    `registerPlugin` line, and fix the permission names above (`android.health.permission.*` is wrong).

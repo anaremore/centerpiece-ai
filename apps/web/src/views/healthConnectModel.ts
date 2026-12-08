@@ -62,14 +62,45 @@ export function healthConnectView(status: HealthConnectStatus): HealthConnectVie
   };
 }
 
-/** "Synced just now" style line for the last sync of this run. */
-export function lastSyncLabel(lastSyncAt: number | null, now: number): string | null {
+/**
+ * "Synced just now" style line for the last sync of this run. Only while something is shared: a
+ * sync that ran with nothing granted read nothing, so "just now" would claim a sync that never
+ * happened (#75 live test, Pixel 8: shown on a disconnected card).
+ */
+export function lastSyncLabel(
+  status: Pick<HealthConnectStatus, "available" | "granted" | "lastSyncAt">,
+  now: number,
+): string | null {
+  const { lastSyncAt } = status;
+  if (!status.available || status.granted.length === 0) return null;
   if (lastSyncAt === null) return null;
   const minutes = Math.max(0, Math.floor((now - lastSyncAt) / 60_000));
   if (minutes < 1) return "Last synced just now";
   if (minutes < 60) return `Last synced ${minutes} min ago`;
   const hours = Math.floor(minutes / 60);
   return `Last synced ${hours} h ago`;
+}
+
+/** Issue #89: the background-sync switch; `null` hides it (no shim support, not offered, nothing shared). */
+export interface BackgroundSyncView {
+  on: boolean;
+  detail: string;
+}
+
+export function backgroundSyncView(status: HealthConnectStatus): BackgroundSyncView | null {
+  const bg = status.background;
+  if (!status.available || status.granted.length === 0 || !bg?.supported) return null;
+  if (bg.enabled && !bg.permitted) {
+    return { on: false, detail: "Background reading was turned off in Health Connect. Switch on to allow it again." };
+  }
+  if (bg.enabled) {
+    return {
+      on: true,
+      detail:
+        "Checks Health Connect about every 4 hours while online and not low on battery. New data waits encrypted on this phone until the app next syncs.",
+    };
+  }
+  return { on: false, detail: "Off: Health Connect is read when you open the app. Switching on asks Health Connect for background access." };
 }
 
 export function syncResultLabel(summary: HealthSyncSummary): string {

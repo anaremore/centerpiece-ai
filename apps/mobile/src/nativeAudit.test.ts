@@ -10,7 +10,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { BRIDGE_PLUGIN_NAMES } from "./bootstrap.ts";
+import { BRIDGE_PLUGIN_NAMES, HEALTH_CONNECT_BACKGROUND_METHODS } from "./bootstrap.ts";
 import { DEFAULT_KEY } from "./nativeKeyStore.ts";
 import { OUTBOX_KEY_NAME } from "./outboxKey.ts";
 import { PLUGIN_NAMES } from "./runtime.ts";
@@ -64,6 +64,7 @@ const EXPECTED = [
   "android/java/companion/shims/DeviceBiometricPlugin.kt",
   "android/java/companion/shims/PairingQrScannerPlugin.kt",
   "android/java/companion/shims/HealthConnectPlugin.kt",
+  "android/java/companion/shims/HealthConnectBackgroundWorker.kt",
   "android/java/companion/shims/NotificationIngestService.kt",
   "android/java/companion/shims/ShareIntentHandler.kt",
   "android/java/companion/shims/LanTransportPlugin.kt",
@@ -482,5 +483,191 @@ describe("native shims: review round 1", () => {
 
   it("Android falls back to the TEE key when a StrongBox HAL throws ProviderException (N2)", () => {
     assert.match(kotlin("DeviceSecureStoragePlugin.kt"), /catch \(_: StrongBoxUnavailableException\) \{[\s\S]*?\} catch \(_: ProviderException\) \{/);
+  });
+});
+
+const LOGGING_FOR_WORKER = /\bLog\.|\bprintln\(|\bTimber\.|System\.(out|err)|printStackTrace/;
+
+describe("native shims: Health Connect permissions and background sync (Issues #75, #89)", () => {
+  const plugin = kotlin("HealthConnectPlugin.kt");
+  const worker = kotlin("HealthConnectBackgroundWorker.kt");
+  const readme = read(join(MOBILE, "README.md"));
+  const doWork = worker.slice(worker.indexOf("override suspend fun doWork()"), worker.indexOf("internal object HealthConnectBackgroundStore"));
+
+  it("names Health Connect permissions with the real android.permission.health. prefix, never the reversed one", () => {
+    // #75 live test: `android.health.permission.READ_*` (reversed) is silently ignored by Android,
+    // so Health Connect's sheet never opens. Only the README's warning may mention it, never a manifest line.
+    for (const file of nativeFiles) assert.doesNotMatch(read(file), /android\.health\.permission\./, file);
+    assert.doesNotMatch(readme, /android:name="android\.health\.permission\./);
+    const declared = [...readme.matchAll(/<uses-permission android:name="(android\.permission\.health\.[^"]+)"/g)].map((m) => m[1]!);
+    assert.deepEqual(declared.sort(), [
+      "android.permission.health.READ_EXERCISE",
+      "android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND",
+      "android.permission.health.READ_NUTRITION",
+      "android.permission.health.READ_RESTING_HEART_RATE",
+      "android.permission.health.READ_SLEEP",
+      "android.permission.health.READ_STEPS",
+      "android.permission.health.READ_WEIGHT",
+    ]);
+    // Read permissions come from the library, never typed out (no typo possible, no write).
+    for (const text of [plugin, worker]) {
+      assert.doesNotMatch(text, /"android\.permission\.health\.|WRITE_|getWritePermission/);
+    }
+    assert.match(plugin, /setOf\(HealthPermission\.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND\)/);
+  });
+
+  it("exposes exactly the background methods the TypeScript side looks for", () => {
+    for (const method of HEALTH_CONNECT_BACKGROUND_METHODS) {
+      assert.match(plugin, new RegExp(`@PluginMethod\\s+fun ${method}\\(call: PluginCall\\)`), method);
+    }
+  });
+
+  it("schedules one unique 4-hourly periodic job, KEEP, on a connected network with the battery not low", () => {
+    assert.match(worker, /const val REPEAT_HOURS = 4L/);
+    assert.match(worker, /const val FLEX_HOURS = 1L/);
+    assert.match(worker, /PeriodicWorkRequestBuilder<HealthConnectBackgroundWorker>\(\s*REPEAT_HOURS,\s*TimeUnit\.HOURS,\s*FLEX_HOURS,\s*TimeUnit\.HOURS,?\s*\)/);
+    assert.match(worker, /\.setRequiredNetworkType\(NetworkType\.CONNECTED\)/);
+    assert.match(worker, /\.setRequiresBatteryNotLow\(true\)/);
+    assert.match(worker, /enqueueUniquePeriodicWork\(WORK_NAME, ExistingPeriodicWorkPolicy\.KEEP, request\)/);
+    assert.doesNotMatch(worker, /OneTimeWorkRequest|ExistingPeriodicWorkPolicy\.(REPLACE|UPDATE|CANCEL_AND_REENQUEUE)|setExpedited|Result\.retry\(\)/);
+    // Scheduled only once background reads are granted.
+    assert.equal((plugin.match(/HealthConnectBackgroundWorker\.schedule\(context\)/g) ?? []).length, 2);
+    assert.match(plugin, /if \(state\.permitted\) \{\s*HealthConnectBackgroundWorker\.schedule\(context\)/);
+    assert.match(plugin, /if \(backgroundState\(\)\.permitted\) HealthConnectBackgroundWorker\.schedule\(context\)/);
+  });
+
+  it("the worker is read-only, offline and exits before reading anything unless allowed", () => {
+    assert.doesNotMatch(worker, /insertRecords|updateRecords|deleteRecords|readRecords|aggregate/);
+    assert.doesNotMatch(worker, /okhttp|OkHttp|HttpURLConnection|URL\(|Socket|java\.net|WebSocket/);
+    const changes = doWork.indexOf("client.getChanges(");
+    assert.ok(changes > 0);
+    for (const gate of [
+      "getSdkStatus(context) != HealthConnectClient.SDK_AVAILABLE) return Result.success()",
+      "PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND !in granted) return Result.success()",
+      "if (types.isEmpty()) return Result.success()",
+    ]) {
+      const at = doWork.indexOf(gate);
+      assert.ok(at > 0 && at < changes, gate);
+    }
+    // Nothing changed and the same position: nothing written at all (N1).
+    assert.match(doWork, /if \(pageRecords\.length\(\) > 0 \|\| next != token\) \{/);
+    // Only the granted per-record types are encoded, whatever a page holds (N4).
+    assert.match(doWork, /if \(types\.values\.none \{ it\.isInstance\(record\) \}\) continue\s+HealthConnectPlugin\.encode\(record\)/);
+    // Meals are never staged.
+    assert.match(plugin, /STAGED_TYPES: Map<String, KClass<out Record>> = TYPES\.filterKeys \{ it != "NutritionRecord" \}/);
+    assert.match(doWork, /HealthConnectPlugin\.STAGED_TYPES\.filter/);
+    assert.doesNotMatch(worker, LOGGING_FOR_WORKER);
+  });
+
+  it("stages only sealed (Keystore AES-256-GCM), bounded, in noBackupFilesDir", () => {
+    assert.match(worker, /File\(context\.noBackupFilesDir, DIR\)/);
+    assert.doesNotMatch(worker, /\bfilesDir\b|cacheDir|getExternal|Environment\.|MediaStore|SharedPreferences|openFileOutput|DocumentFile/);
+    assert.match(worker, /"AndroidKeyStore"/);
+    assert.match(worker, /TRANSFORMATION = "AES\/GCM\/NoPadding"/);
+    assert.match(worker, /\.setKeySize\(256\)/);
+    assert.match(worker, /\.setRandomizedEncryptionRequired\(true\)/);
+    assert.match(worker, /cipher\.init\(Cipher\.ENCRYPT_MODE, getOrCreateKey\(\)\)/, "the Keystore picks the IV");
+    assert.doesNotMatch(worker, /SecureRandom|\/ECB\/|\/CBC\//);
+    assert.equal((worker.match(/cipher\.updateAAD\(AAD\)/g) ?? []).length, 2);
+    // The records file is only ever written sealed.
+    assert.equal((worker.match(/RECORDS_FILE\), /g) ?? []).length, 1);
+    assert.match(worker, /writeAtomically\(File\(dir\(context\), RECORDS_FILE\), seal\(json\)\)/);
+    assert.match(worker, /const val MAX_RECORDS = 2000/);
+    assert.match(worker, /if \(current\.length\(\) \+ records\.length\(\) > MAX_RECORDS\) return Commit\.FULL/);
+    assert.match(worker, /if \(json\.size > MAX_JSON_BYTES\) return Commit\.FULL/);
+    // Unpair / disable: records, token and the key go.
+    assert.match(worker, /store\.deleteEntry\(KEY_ALIAS\)/);
+  });
+});
+
+describe("native shims: Health Connect background sync review round 1 (Issue #89)", () => {
+  const worker = kotlin("HealthConnectBackgroundWorker.kt");
+  const doWork = worker.slice(worker.indexOf("override suspend fun doWork()"), worker.indexOf("internal object HealthConnectBackgroundStore"));
+  const store = worker.slice(worker.indexOf("internal object HealthConnectBackgroundStore"));
+  /** Body of a `fun name(` in the store, up to the next top-level member. */
+  const fn = (name: string) => {
+    const at = store.indexOf(`fun ${name}(`);
+    assert.ok(at > 0, name);
+    const next = store.slice(at + 1).search(/\n    (private |internal |)fun |\n    enum class /);
+    return next < 0 ? store.slice(at) : store.slice(at, at + 1 + next);
+  };
+
+  it("B1: clearRecords and wipe bump the generation under the lock", () => {
+    assert.match(store, /private var generation = 0L/);
+    assert.match(fn("currentGeneration"), /synchronized\(lock\) \{ generation \}/);
+    for (const name of ["clearRecords", "wipe"]) {
+      assert.match(fn(name), /synchronized\(lock\) \{\s+generation\+\+/, name);
+    }
+    assert.equal((store.match(/generation\+\+/g) ?? []).length, 2, "only those two bump it");
+  });
+
+  it("B1: one commit method, generation and isStopped checked first inside the lock, before any key or file", () => {
+    const commit = fn("appendAndSaveToken");
+    const locked = commit.indexOf("synchronized(lock) {");
+    const guard = commit.indexOf("if (generation != expectedGen || stopped()) return Commit.ABORTED");
+    assert.ok(locked > 0 && guard > locked, "the guard is inside the lock");
+    for (const later of ["loadRecords(", "seal(", "writeAtomically("]) {
+      const at = commit.indexOf(later);
+      assert.ok(at > guard, `${later} only after the guard`);
+    }
+    // Records and token are written in that one critical section.
+    assert.match(commit, /writeAtomically\(File\(dir\(context\), RECORDS_FILE\), seal\(json\)\)[\s\S]*writeAtomically\(File\(dir\(context\), TOKEN_FILE\), tokenJson\)/);
+    // No other write path: the old separate saveToken / append are gone.
+    assert.doesNotMatch(store, /fun saveToken\(|fun append\(/);
+    assert.equal((worker.match(/TOKEN_FILE\), tokenJson\)/g) ?? []).length, 1);
+    assert.equal((worker.match(/writeAtomically\(/g) ?? []).length, 3, "the definition and the two writes in the commit");
+  });
+
+  it("B1: the worker captures the generation before any Health Connect read and commits only through it", () => {
+    const gen = doWork.indexOf("val expectedGen = HealthConnectBackgroundStore.currentGeneration()");
+    assert.ok(gen > 0);
+    for (const read of ["HealthConnectBackgroundStore.token(", "client.getChangesToken(", "client.getChanges("]) {
+      const at = doWork.indexOf(read);
+      assert.ok(at > gen, `${read} after the generation is taken`);
+    }
+    assert.match(doWork, /val stopped = \{ isStopped \}/);
+    const commits = doWork.match(/HealthConnectBackgroundStore\.appendAndSaveToken\(\s*context, expectedGen, scopeKey, [^,]+, [^,]+, stopped,?\s*\)/g) ?? [];
+    assert.equal(commits.length, 4, "first token, expired token, page, oversize page");
+    assert.doesNotMatch(doWork, /\.saveToken\(|\.append\(context/);
+  });
+
+  it("B1: cancellation is rethrown before the catch-all", () => {
+    assert.match(worker, /import kotlinx\.coroutines\.CancellationException/);
+    assert.match(doWork, /\} catch \(e: CancellationException\) \{\s+throw e\s+\} catch \(_: Exception\) \{\s+Result\.success\(\)/);
+  });
+
+  it("SF1: each page is committed with its own token; a full buffer stops the run there", () => {
+    assert.match(doWork, /while \(pages < MAX_PAGES\) \{/);
+    assert.match(doWork, /appendAndSaveToken\(\s*context, expectedGen, scopeKey, pageRecords, next, stopped,?\s*\)/);
+    assert.match(doWork, /if \(outcome != HealthConnectBackgroundStore\.Commit\.COMMITTED\) break/);
+    // The token only moves after a committed page.
+    const brk = doWork.indexOf("if (outcome != HealthConnectBackgroundStore.Commit.COMMITTED) break");
+    assert.ok(doWork.indexOf("token = next") > brk);
+    // No accumulation across pages any more.
+    assert.doesNotMatch(doWork, /val staged = JSONArray\(\)/);
+  });
+
+  it("SF2: reading never creates a key; only sealing may", () => {
+    assert.match(fn("existingKey"), /return store\.getKey\(KEY_ALIAS, null\) as\? SecretKey/);
+    assert.doesNotMatch(fn("existingKey"), /KeyGenerator|generateKey/);
+    assert.match(fn("unseal"), /val key = existingKey\(\) \?: throw AEADBadTagException\(\)/);
+    assert.doesNotMatch(fn("unseal"), /getOrCreateKey/);
+    assert.equal((store.match(/getOrCreateKey\(\)/g) ?? []).length, 2, "its definition and seal()");
+    assert.match(fn("seal"), /cipher\.init\(Cipher\.ENCRYPT_MODE, getOrCreateKey\(\)\)/);
+    assert.doesNotMatch(store, /\bkey\(\)/);
+    assert.doesNotMatch(worker, /setIsStrongBoxBacked/, "TEE on purpose; documented in the header and ARCHITECTURE.md");
+  });
+
+  it("SF3: schedule and cancel wait for WorkManager", () => {
+    assert.match(worker, /enqueueUniquePeriodicWork\(WORK_NAME, ExistingPeriodicWorkPolicy\.KEEP, request\)\s*\.result\.get\(\)/);
+    assert.match(worker, /cancelUniqueWork\(WORK_NAME\)\.result\.get\(\)\s+HealthConnectBackgroundStore\.wipe\(context\)/);
+  });
+
+  it("N4: UTF-8 everywhere, IV and length checks, temp file removed on a failed write", () => {
+    assert.match(store, /AAD = "health_background\.records\.v1"\.toByteArray\(Charsets\.UTF_8\)/);
+    assert.doesNotMatch(worker, /\.toByteArray\(\)|readText\(\)|String\(unseal\(file\.readBytes\(\)\)\)/);
+    assert.match(fn("seal"), /if \(iv == null \|\| iv\.size != IV_BYTES\) throw IllegalStateException\(\)/);
+    assert.match(fn("unseal"), /if \(sealed\.size <= IV_BYTES \+ TAG_BITS \/ 8\) throw AEADBadTagException\(\)/);
+    assert.match(fn("writeAtomically"), /try \{\s+tmp\.writeBytes\(bytes\)\s+\} catch \(e: Exception\) \{\s+tmp\.delete\(\)\s+throw e\s+\}/);
   });
 });

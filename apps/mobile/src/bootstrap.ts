@@ -89,6 +89,13 @@ export const HEALTH_CONNECT_READ_LIMIT = 250;
 /** Diary apps write a few records per meal; a day is summed whole, so this is generous. */
 export const HEALTH_CONNECT_NUTRITION_READ_LIMIT = 2000;
 
+/** A staged record's time, as the delta tracker reads it: `time` for point records, else `endTime`. */
+function stagedTime(record: HealthConnectRecord): number {
+  const r = record as { time?: unknown; endTime?: unknown };
+  const at = record.recordType === "RestingHeartRateRecord" || record.recordType === "WeightRecord" ? r.time : r.endTime;
+  return typeof at === "number" ? at : Number.NaN;
+}
+
 /** iOS `HealthKitBridgePlugin.swift`. Read-only. */
 export interface NativeHealthKitPlugin {
   isAvailable(): Promise<{ available: boolean }>;
@@ -113,6 +120,38 @@ export interface NativeHealthConnectPlugin {
     recordTypes: HealthConnectRecordType[];
     limit: number;
   }): Promise<{ records: unknown[]; hasMore: boolean }>;
+  // Issue #89, optional (older shims lack them; then there is no background toggle):
+  /** `supported`: Health Connect offers background reads here; `permitted`: the user allowed them; `enabled`: work scheduled. */
+  backgroundSyncStatus?(): Promise<Partial<HealthConnectBackgroundStatus>>;
+  /** Asks for `READ_HEALTH_DATA_IN_BACKGROUND` if needed, then schedules the 4-hourly worker only if granted. */
+  enableBackgroundSync?(): Promise<Partial<HealthConnectBackgroundStatus>>;
+  /** Cancels the worker and deletes what it staged. */
+  disableBackgroundSync?(): Promise<void>;
+  /** Returns and deletes the records the worker staged (per-record types, same shapes as `readDelta`). */
+  consumeBackgroundRecords?(): Promise<{ records: unknown[] }>;
+  /** Deletes the staged records without returning them. */
+  clearBackgroundRecords?(): Promise<void>;
+}
+
+/** The Issue #89 methods; a shim has background sync only when it has every one of them. */
+export const HEALTH_CONNECT_BACKGROUND_METHODS = [
+  "backgroundSyncStatus",
+  "enableBackgroundSync",
+  "disableBackgroundSync",
+  "consumeBackgroundRecords",
+  "clearBackgroundRecords",
+] as const;
+
+/** Most staged records one sync takes in (the native buffer holds at most 2000). */
+export const HEALTH_CONNECT_STAGED_LIMIT = 2000;
+
+export interface HealthConnectBackgroundStatus {
+  /** Health Connect on this phone offers reading in the background. */
+  supported: boolean;
+  /** `READ_HEALTH_DATA_IN_BACKGROUND` is granted. */
+  permitted: boolean;
+  /** The periodic check is scheduled. */
+  enabled: boolean;
 }
 
 /** What Settings shows for Health Connect (Android only). */
@@ -125,6 +164,8 @@ export interface HealthConnectStatus {
   connected: boolean;
   /** The last sync that read Health Connect, epoch ms (this run only). */
   lastSyncAt: number | null;
+  /** Issue #89: `null` when the shim has no background sync (older build). */
+  background: HealthConnectBackgroundStatus | null;
 }
 
 /** Health Connect controls for the Settings screen. Foreground only; sync stays in the background lane. */
@@ -132,6 +173,11 @@ export interface HealthConnectControl {
   status(): Promise<HealthConnectStatus>;
   /** Opens the permission sheet, then reports the new status. */
   connect(): Promise<HealthConnectStatus>;
+  /**
+   * Issue #89: turns the 4-hourly background check on (asking Health Connect for background reads
+   * if needed) or off (cancelled, staged records deleted). Without shim support: just the status.
+   */
+  setBackgroundSync(enabled: boolean): Promise<HealthConnectStatus>;
 }
 
 /** iOS `ShareExtensionBridge.swift` (App Group handoff) / Android `ShareIntentHandler.kt`. */
@@ -357,6 +403,10 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
         "readDelta",
       ])
     : null;
+  const healthConnectBackground =
+    healthConnect && HEALTH_CONNECT_BACKGROUND_METHODS.every((m) => typeof healthConnect[m] === "function")
+      ? (healthConnect as Required<NativeHealthConnectPlugin>)
+      : null;
   let healthConnectSyncedAt: number | null = null;
   const share = native ? plugin<NativeSharePlugin>(bridge, BRIDGE_PLUGIN_NAMES.share, ["consumePending", "clearPending"]) : null;
   const notifications = native
@@ -430,19 +480,57 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
     return { records, hasMore: got.hasMore === true };
   }
 
+  /**
+   * Issue #89: what the background worker staged, by type. Taken (and so deleted natively) once per
+   * sync, after every foreground read succeeded; anything not of a per-record type is ignored. A
+   * failing take only loses the gap fill: the foreground reads are used exactly as without
+   * background sync.
+   */
+  async function takeStaged(): Promise<Map<string, HealthConnectRecord[]>> {
+    const byType = new Map<string, HealthConnectRecord[]>();
+    if (!healthConnectBackground) return byType;
+    let got: { records: unknown[] } | undefined;
+    try {
+      got = await healthConnectBackground.consumeBackgroundRecords();
+    } catch {
+      return byType;
+    }
+    if (!got || !Array.isArray(got.records)) return byType;
+    for (const record of got.records.slice(0, HEALTH_CONNECT_STAGED_LIMIT)) {
+      if (typeof record !== "object" || record === null) continue;
+      const type = (record as { recordType?: unknown }).recordType;
+      if (typeof type !== "string" || !(HEALTH_CONNECT_TYPES as readonly string[]).includes(type)) continue;
+      const list = byType.get(type) ?? [];
+      list.push(record as HealthConnectRecord);
+      byType.set(type, list);
+    }
+    return byType;
+  }
+
   async function syncHealthConnect(hc: NativeHealthConnectPlugin, startEpoch: number): Promise<number> {
+    // Nothing shared (not connected yet, or every type revoked): no reads, no "last synced", and
+    // anything the worker staged stays for when sharing is back.
+    if (grantedTypes((await hc.checkPermissions())?.granted).length === 0) return 0;
     const at = now();
     // Per-record types: from each watermark (minus the overlap), never more than the catch-up window back.
-    const records: HealthConnectRecord[] = [];
+    const reads: Array<{ recordType: HealthConnectRecordType; since: number; read: HealthConnectRecord[] }> = [];
     for (const recordType of HEALTH_CONNECT_TYPES) {
       const since = Math.max(tracker.since(`health_connect:${recordType}`), at - HEALTH_CONNECT_CATCH_UP_MS);
       const got = await readType(hc, recordType, since, HEALTH_CONNECT_READ_LIMIT);
-      records.push(...(got.records as HealthConnectRecord[]));
+      reads.push({ recordType, since, read: got.records as HealthConnectRecord[] });
     }
-    const plan = await tracker.planHealthConnect(records, at);
-    // Nutrition: whole local days, re-summed, sent only when a day's figure changed.
+    // Nutrition: whole local days, re-summed, sent only when a day's figure changed. Read before
+    // `takeStaged()` so a transient nutrition IPC error never loses staged gap records.
     const readStartMs = nutritionReadStart(tracker, at, options.localDays);
     const meals = await readType(hc, NUTRITION_RECORD_TYPE, readStartMs, HEALTH_CONNECT_NUTRITION_READ_LIMIT);
+    // Taken (deleted natively) only once all 6 foreground reads above succeeded: a read error must
+    // not cost the staged gap records.
+    const staged = await takeStaged();
+    const records: HealthConnectRecord[] = [];
+    for (const { recordType, since, read } of reads) {
+      records.push(...read, ...stagedGap(staged.get(recordType) ?? [], since, read));
+    }
+    const plan = await tracker.planHealthConnect(records, at);
     const nutrition = await planNutritionDays(meals.records as HealthConnectNutritionRecord[], {
       tracker,
       now: at,
@@ -464,6 +552,25 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
     return queued;
   }
 
+  /**
+   * Staged records the read above could not reach: dated before its start (`since`), i.e. older than
+   * the catch-up window after a long absence. Anything at or after `since` is read fresh instead, so
+   * a staged copy can never move a watermark past records a capped read has not returned yet. The
+   * tracker still drops what is before the watermark (already sent), and ids already read are skipped.
+   */
+  function stagedGap(staged: HealthConnectRecord[], since: number, read: HealthConnectRecord[]): HealthConnectRecord[] {
+    const seen = new Set(read.map((r) => r.metadata?.id));
+    const out: HealthConnectRecord[] = [];
+    for (const record of staged) {
+      const at = stagedTime(record);
+      const id = record.metadata?.id;
+      if (!(Number.isFinite(at) && at < since) || typeof id !== "string" || seen.has(id)) continue;
+      seen.add(id);
+      out.push(record);
+    }
+    return out;
+  }
+
   function grantedTypes(granted: unknown): HealthConnectRecordType[] {
     const list = Array.isArray(granted) ? granted : [];
     return HEALTH_CONNECT_READ_TYPES.filter((type) => list.includes(type));
@@ -479,7 +586,25 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       granted: types,
       connected: available && types.length === HEALTH_CONNECT_READ_TYPES.length,
       lastSyncAt: healthConnectSyncedAt,
+      background: available ? await backgroundStatus() : null,
     };
+  }
+
+  /** `null` without shim support; a failing status call reads as "not supported" (no toggle). */
+  async function backgroundStatus(
+    answer?: Partial<HealthConnectBackgroundStatus> | null,
+  ): Promise<HealthConnectBackgroundStatus | null> {
+    if (!healthConnectBackground) return null;
+    let got = answer;
+    if (got === undefined) {
+      try {
+        got = await healthConnectBackground.backgroundSyncStatus();
+      } catch {
+        got = null;
+      }
+    }
+    const supported = got?.supported === true;
+    return { supported, permitted: supported && got?.permitted === true, enabled: supported && got?.enabled === true };
   }
 
   const healthConnectControl: HealthConnectControl | null = healthConnect
@@ -490,6 +615,15 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
           if (!before.available) return before;
           const result = await healthConnect.requestPermissions();
           return healthConnectStatus(healthConnect, result?.granted);
+        },
+        async setBackgroundSync(enabled) {
+          const before = await healthConnectStatus(healthConnect);
+          if (!healthConnectBackground || !before.available || !before.background?.supported) return before;
+          // Only for a phone that already shares something; turning off always works.
+          if (enabled && before.granted.length === 0) return before;
+          if (enabled) await healthConnectBackground.enableBackgroundSync();
+          else await healthConnectBackground.disableBackgroundSync();
+          return healthConnectStatus(healthConnect);
         },
       }
     : null;
@@ -578,6 +712,9 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       async () => {
         if (notifications) await notifications.clear();
       },
+      async () => {
+        if (healthConnectBackground) await healthConnectBackground.clearBackgroundRecords();
+      },
     ]);
     if (!ok) throw new CompanionError("wipe_failed");
   }
@@ -607,6 +744,11 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       },
       async () => {
         if (notifications) await notifications.clear();
+      },
+      // Issue #89: no more background reads for a phone that is no longer paired; staged records,
+      // changes token and buffer key deleted.
+      async () => {
+        if (healthConnectBackground) await healthConnectBackground.disableBackgroundSync();
       },
       async () => {
         if (runtime.keyStore) await runtime.keyStore.clear();
