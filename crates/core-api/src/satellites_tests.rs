@@ -1,0 +1,863 @@
+//! Issue #92 (`ADR-056`): live satellite voice turns, end to end against the in-process mock
+//! ESPHome device (`core_satellites::test_support`) over real loopback TCP and the real Noise
+//! session; and the loopback-only, key-free management API.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::{
+    body::Body,
+    http::{header, Method, Request, StatusCode},
+    Router,
+};
+use core_router::{ModelRouter, RouterConfig};
+use core_satellites::{
+    audio::{pcm16_wav, wav_to_pcm16_mono, MAX_CHUNK_BYTES},
+    proto::{
+        VoiceAssistantAudio, VoiceAssistantEvent, VoiceAssistantEventResponse,
+        VoiceAssistantRequest, VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO,
+    },
+    registry::{vault_key, DiscoveredSatellite},
+    test_support::{MockConn, MockSession},
+    Message, SatelliteConfig, SatellitePsk,
+};
+use core_store::{SecretVaultStore, SqliteStore, StoreKey, ThreadStore};
+use core_types::{DomainPolicy, DomainTag, PrivacyPolicy};
+use serde_json::{json, Value};
+use tokio::net::{TcpListener, TcpStream};
+use tower::ServiceExt;
+use zeroize::Zeroizing;
+
+use crate::satellites::{
+    room_hinted, SatelliteBrain, SatelliteContext, SatelliteManager, SatelliteNet, StateBrain,
+    TurnError, VoiceTimings, MAX_CAPTURE_BYTES,
+};
+use crate::{auth, AccessPolicy, AppState, DeviceService, PairingConfig};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const PSK_BYTES: [u8; 32] = [
+    0x5a, 0x11, 0x2b, 0x9c, 0x07, 0xe4, 0x3d, 0x88, 0x61, 0xf0, 0x1a, 0xc3, 0x4e, 0x92, 0x27, 0xb5,
+    0x0d, 0x73, 0xae, 0x19, 0x64, 0xcf, 0x38, 0x81, 0xd6, 0x2f, 0x95, 0x4a, 0xe7, 0x0c, 0xb1, 0x56,
+];
+const MAC: &str = "AA:BB:CC:DD:EE:FF";
+const LONG: Duration = Duration::from_secs(10);
+
+fn psk_base64() -> String {
+    SatellitePsk::from_bytes(Zeroizing::new(PSK_BYTES))
+        .expect("psk")
+        .to_base64()
+        .to_string()
+}
+
+/// Every textual form of the PSK a leak could take.
+fn assert_no_psk(text: &str) {
+    let base64 = psk_base64();
+    let hex: String = PSK_BYTES.iter().map(|b| format!("{b:02x}")).collect();
+    for form in [base64.as_str(), &base64[..12], hex.as_str(), &hex[..16]] {
+        assert!(!text.contains(form), "PSK material leaked into: {text}");
+    }
+}
+
+fn lan(last: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(192, 168, 1, last))
+}
+
+fn timings() -> VoiceTimings {
+    VoiceTimings {
+        capture_idle: Duration::from_millis(400),
+        capture_max: Duration::from_secs(8),
+        tick: Duration::from_millis(20),
+        keepalive: Duration::from_secs(60),
+        dead_after: Duration::from_secs(120),
+        tts_prebuffer: Duration::from_millis(100),
+        backoff_min: Duration::from_millis(30),
+        backoff_max: Duration::from_millis(120),
+    }
+}
+
+async fn base_state() -> AppState {
+    let store = Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([3; 32])).expect("store"));
+    let router = ModelRouter::new(
+        RouterConfig::default(),
+        PrivacyPolicy::default(),
+        Arc::clone(&store) as _,
+        Arc::clone(&store) as _,
+    )
+    .expect("router");
+    let pairing = PairingConfig {
+        app_url: "https://app.example".to_owned(),
+        relay_url: None,
+    };
+    let devices = DeviceService::load(Arc::clone(&store), pairing)
+        .await
+        .expect("devices");
+    let access =
+        AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
+    AppState::new(store, Arc::new(router), Arc::new(devices), access)
+}
+
+/// A hub whose satellites at `dials` connect to loopback mocks, with `brain` and short timings.
+async fn state_with(
+    dials: Vec<(IpAddr, SocketAddr)>,
+    scan: Vec<DiscoveredSatellite>,
+    brain: Arc<ScriptedBrain>,
+) -> AppState {
+    let manager = SatelliteManager::new(SatelliteNet::for_tests(dials, scan), timings());
+    manager.set_brain(brain);
+    base_state().await.with_satellites(manager)
+}
+
+/// A request to the local app with the bootstrap token; the answer's status and JSON.
+async fn call(
+    app: &Router,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    device: bool,
+) -> (StatusCode, Value, String) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "127.0.0.1:8420")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+    let body = match body {
+        Some(body) => {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    let mut request = request.body(body).expect("request");
+    if device {
+        request
+            .extensions_mut()
+            .insert(auth::RemoteDevice(uuid::Uuid::new_v4()));
+    }
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), text)
+}
+
+fn pairing(ip: &str, room: Option<&str>) -> Value {
+    json!({
+        "id": "kitchen",
+        "name": "Kitchen Satellite",
+        "room": room,
+        "host_ip": ip,
+        "mac": MAC,
+        "psk": psk_base64(),
+    })
+}
+
+async fn wait_for(mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + LONG;
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A scripted brain
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct BrainLog {
+    transcribed_wav_bytes: Vec<usize>,
+    reflex_utterances: Vec<String>,
+    chats: Vec<(String, Option<String>)>,
+    spoken: Vec<String>,
+    outcomes: Vec<&'static str>,
+}
+
+/// STT answers `transcript`; the reflex answers only `reflexes`; chat answers `chat_reply`; TTS
+/// answers a 24 kHz WAV of `tts_ms` per sentence.
+struct ScriptedBrain {
+    transcript: String,
+    reflexes: Vec<(&'static str, &'static str)>,
+    chat_reply: String,
+    tts_ms: usize,
+    log: StdMutex<BrainLog>,
+}
+
+impl ScriptedBrain {
+    fn new(transcript: &str, chat_reply: &str, tts_ms: usize) -> Arc<Self> {
+        Arc::new(Self {
+            transcript: transcript.to_owned(),
+            reflexes: vec![("turn off the kitchen lights", "Kitchen lights are off.")],
+            chat_reply: chat_reply.to_owned(),
+            tts_ms,
+            log: StdMutex::default(),
+        })
+    }
+
+    fn log<T>(&self, read: impl FnOnce(&BrainLog) -> T) -> T {
+        read(&self.log.lock().expect("log"))
+    }
+}
+
+#[async_trait]
+impl SatelliteBrain for ScriptedBrain {
+    async fn transcribe(&self, wav: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, TurnError> {
+        let pcm = wav_to_pcm16_mono(&wav).expect("the STT gets a valid WAV");
+        assert_eq!(pcm.sample_rate, 16_000, "the STT gets 16 kHz audio");
+        self.log.lock().expect("log").transcribed_wav_bytes.push(wav.len());
+        Ok(Zeroizing::new(self.transcript.clone()))
+    }
+
+    async fn reflex(&self, utterance: &str, _satellite: &SatelliteContext) -> Option<String> {
+        self.log
+            .lock()
+            .expect("log")
+            .reflex_utterances
+            .push(utterance.to_owned());
+        self.reflexes
+            .iter()
+            .find(|(said, _)| *said == utterance)
+            .map(|(_, reply)| (*reply).to_owned())
+    }
+
+    async fn chat_local(
+        &self,
+        transcript: &str,
+        satellite: &SatelliteContext,
+    ) -> Result<String, TurnError> {
+        self.log
+            .lock()
+            .expect("log")
+            .chats
+            .push((transcript.to_owned(), satellite.room.clone()));
+        Ok(self.chat_reply.clone())
+    }
+
+    async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
+        self.log.lock().expect("log").spoken.push(sentence.to_owned());
+        let samples = 24 * self.tts_ms;
+        let tone: Vec<i16> = (0..samples)
+            .map(|i| ((i as f64 * 0.1).sin() * 8000.0) as i16)
+            .collect();
+        Ok(pcm16_wav(&tone, 24_000))
+    }
+
+    async fn record(&self, _satellite: &SatelliteContext, outcome: &'static str) {
+        self.log.lock().expect("log").outcomes.push(outcome);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The mock device's side
+// ---------------------------------------------------------------------------------------------
+
+/// Accepts the supervisor's dial, completes the Noise handshake and plays the device side of the
+/// setup (hello, device info with `mac`, legacy connect, voice subscription).
+async fn accept_device(listener: &TcpListener, mac: &str) -> MockSession<TcpStream> {
+    let (stream, _) = tokio::time::timeout(LONG, listener.accept())
+        .await
+        .expect("the supervisor dials")
+        .expect("accept");
+    let mut session = MockConn::new(stream)
+        .handshake(&PSK_BYTES)
+        .await
+        .ok()
+        .expect("handshake");
+    let flags = tokio::time::timeout(LONG, session.serve_setup(mac))
+        .await
+        .expect("setup in time")
+        .expect("the supervisor subscribes");
+    assert_eq!(flags, VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO, "audio over the API connection");
+    session
+}
+
+async fn listener() -> (TcpListener, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    (listener, addr)
+}
+
+fn wake() -> Message {
+    Message::VoiceAssistantRequest(VoiceAssistantRequest {
+        start: true,
+        conversation_id: String::new(),
+        flags: 0,
+        audio_settings: None,
+        wake_word_phrase: "okay nabu".into(),
+        wake_word_id: String::new(),
+    })
+}
+
+fn mic(bytes: usize, end: bool) -> Message {
+    Message::VoiceAssistantAudio(VoiceAssistantAudio {
+        data: vec![0x11; bytes],
+        end,
+        data2: Vec::new(),
+    })
+}
+
+/// The next message that is not a keepalive.
+async fn next(device: &mut MockSession<TcpStream>) -> Message {
+    loop {
+        let message = tokio::time::timeout(LONG, device.recv_message())
+            .await
+            .expect("the hub answers in time");
+        match message {
+            Message::PingRequest => device.send_message(&Message::PingResponse).await,
+            other => return other,
+        }
+    }
+}
+
+fn event_of(message: &Message) -> Option<&VoiceAssistantEventResponse> {
+    match message {
+        Message::VoiceAssistantEventResponse(event) => Some(event),
+        _ => None,
+    }
+}
+
+fn data<'a>(event: &'a VoiceAssistantEventResponse, name: &str) -> Option<&'a str> {
+    event
+        .data
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.value.as_str())
+}
+
+/// Starts a run and expects `VoiceAssistantResponse` (port 0), `RunStart`, `SttStart`.
+async fn start_run(device: &mut MockSession<TcpStream>) {
+    device.send_message(&wake()).await;
+    let Message::VoiceAssistantResponse(response) = next(device).await else {
+        panic!("expected VoiceAssistantResponse");
+    };
+    assert_eq!(response.port, 0, "audio over this API connection");
+    assert!(!response.error);
+    for expected in [VoiceAssistantEvent::RunStart, VoiceAssistantEvent::SttStart] {
+        let message = next(device).await;
+        assert_eq!(event_of(&message).map(|e| e.event_type), Some(expected), "{message:?}");
+    }
+}
+
+/// Every message until `RunEnd` (included).
+async fn until_run_end(device: &mut MockSession<TcpStream>) -> Vec<Message> {
+    let mut out = Vec::new();
+    loop {
+        let message = next(device).await;
+        let end = event_of(&message).is_some_and(|e| e.event_type == VoiceAssistantEvent::RunEnd);
+        out.push(message);
+        if end {
+            return out;
+        }
+    }
+}
+
+fn events(messages: &[Message]) -> Vec<VoiceAssistantEvent> {
+    messages.iter().filter_map(event_of).map(|e| e.event_type).collect()
+}
+
+fn audio_bytes(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| match m {
+            Message::VoiceAssistantAudio(a) => a.data.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Pairs the kitchen satellite (room `Kitchen`) through the API, served by a mock on loopback.
+async fn paired_kitchen(brain: Arc<ScriptedBrain>) -> (AppState, Router, MockSession<TcpStream>) {
+    let (listener, addr) = listener().await;
+    let state = state_with(vec![(lan(50), addr)], Vec::new(), brain).await;
+    let app = crate::app(state.clone());
+    let (status, body, text) =
+        call(&app, Method::POST, "/api/v1/satellites", Some(pairing("192.168.1.50", Some("Kitchen"))), false).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_no_psk(&text);
+    let device = accept_device(&listener, MAC).await;
+    wait_for(|| state.satellites().is_connected("kitchen")).await;
+    (state, app, device)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Voice turns
+// ---------------------------------------------------------------------------------------------
+
+/// The whole turn: wake word -> 16 kHz PCM into RAM -> STT -> the bare "turn off the lights"
+/// resolved to the satellite's room by the reflex -> 24 kHz TTS resampled to 16 kHz chunks ->
+/// `SttEnd`, `TtsStart`, audio, `TtsEnd`, `RunEnd`. No chat turn, no error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_full_voice_turn_uses_the_room_and_streams_16k_audio() {
+    let brain = ScriptedBrain::new("Turn off the lights.", "unused", 500);
+    let (state, app, mut device) = paired_kitchen(Arc::clone(&brain)).await;
+    let (_, listed, _) = call(&app, Method::GET, "/api/v1/satellites", None, false).await;
+    assert_eq!(listed["satellites"][0]["connected"], true);
+
+    start_run(&mut device).await;
+    for _ in 0..9 {
+        device.send_message(&mic(3200, false)).await; // 100 ms each
+    }
+    device.send_message(&mic(3200, true)).await;
+    let turn = until_run_end(&mut device).await;
+
+    assert_eq!(
+        events(&turn),
+        vec![
+            VoiceAssistantEvent::SttEnd,
+            VoiceAssistantEvent::IntentStart,
+            VoiceAssistantEvent::IntentEnd,
+            VoiceAssistantEvent::TtsStart,
+            VoiceAssistantEvent::TtsStreamStart,
+            VoiceAssistantEvent::TtsStreamEnd,
+            VoiceAssistantEvent::TtsEnd,
+            VoiceAssistantEvent::RunEnd,
+        ]
+    );
+    let stt_end = turn.iter().filter_map(event_of).find(|e| e.event_type == VoiceAssistantEvent::SttEnd);
+    assert_eq!(stt_end.and_then(|e| data(e, "text")), Some("Turn off the lights."));
+    let tts_start = turn.iter().filter_map(event_of).find(|e| e.event_type == VoiceAssistantEvent::TtsStart);
+    assert_eq!(tts_start.and_then(|e| data(e, "text")), Some("Kitchen lights are off."));
+
+    // Audio sits between TtsStreamStart and TtsStreamEnd, in bounded chunks, ending with `end`.
+    let start = turn.iter().position(|m| event_of(m).is_some_and(|e| e.event_type == VoiceAssistantEvent::TtsStreamStart)).expect("stream start");
+    let stop = turn.iter().position(|m| event_of(m).is_some_and(|e| e.event_type == VoiceAssistantEvent::TtsStreamEnd)).expect("stream end");
+    let chunks: Vec<&VoiceAssistantAudio> = turn[start + 1..stop]
+        .iter()
+        .map(|m| match m {
+            Message::VoiceAssistantAudio(a) => a,
+            other => panic!("only audio inside the stream: {other:?}"),
+        })
+        .collect();
+    assert!(chunks.iter().all(|c| c.data.len() <= MAX_CHUNK_BYTES && c.data.len() % 2 == 0));
+    assert!(chunks.last().is_some_and(|c| c.end && c.data.is_empty()), "the stream ends with end=true");
+    // 500 ms of 24 kHz speech is 500 ms of 16 kHz audio: 16 000 bytes, not 24 000.
+    assert_eq!(audio_bytes(&turn), 16_000);
+
+    brain.log(|log| {
+        // 10 x 100 ms of microphone audio, wrapped as one 16 kHz WAV.
+        assert_eq!(log.transcribed_wav_bytes, vec![44 + 32_000]);
+        assert_eq!(log.reflex_utterances, vec!["turn off the kitchen lights"]);
+        assert!(log.chats.is_empty(), "a reflex needs no chat turn");
+        assert_eq!(log.spoken, vec!["Kitchen lights are off."]);
+        assert_eq!(log.outcomes, vec!["reflex_room"]);
+    });
+    state.satellites().shutdown().await;
+}
+
+/// A wake word while the reply is still streaming aborts that turn at once (no `TtsEnd`, far
+/// less than its audio), sends its `RunEnd`, and the new turn runs cleanly to its own end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_barge_in_cancels_the_streaming_reply() {
+    // Three seconds of reply audio: it streams paced to real time.
+    let brain = ScriptedBrain::new("Tell me a story", "Once upon a time. The end.", 3000);
+    let (state, _app, mut device) = paired_kitchen(Arc::clone(&brain)).await;
+
+    start_run(&mut device).await;
+    device.send_message(&mic(3200, true)).await;
+    // Wait until the reply is audibly streaming.
+    let mut first = Vec::new();
+    while audio_bytes(&first) < 8 * 2048 {
+        first.push(next(&mut device).await);
+    }
+    assert!(events(&first).contains(&VoiceAssistantEvent::TtsStreamStart));
+
+    // Barge in.
+    device.send_message(&wake()).await;
+    let mut rest = Vec::new();
+    loop {
+        let message = next(&mut device).await;
+        if matches!(message, Message::VoiceAssistantResponse(_)) {
+            break;
+        }
+        rest.push(message);
+    }
+    assert_eq!(events(&rest), vec![VoiceAssistantEvent::RunEnd], "only RunEnd closes turn 1: {rest:?}");
+    let turn1_audio = audio_bytes(&first) + audio_bytes(&rest);
+    assert!(turn1_audio < 3 * 32_000, "turn 1 was cut short, not played out: {turn1_audio} bytes");
+    for expected in [VoiceAssistantEvent::RunStart, VoiceAssistantEvent::SttStart] {
+        assert_eq!(event_of(&next(&mut device).await).map(|e| e.event_type), Some(expected));
+    }
+
+    // Turn 2 runs to its end.
+    device.send_message(&mic(3200, true)).await;
+    let second = until_run_end(&mut device).await;
+    assert!(events(&second).contains(&VoiceAssistantEvent::TtsEnd));
+    // The short reply is synthesized as one 3 s chunk, played out in full this time.
+    assert_eq!(audio_bytes(&second), 3 * 32_000, "turn 2 plays its reply in full");
+    brain.log(|log| {
+        assert_eq!(log.spoken, vec!["Once upon a time. The end."; 2]);
+        assert_eq!(log.chats.len(), 2, "both turns reached the local chat");
+        assert_eq!(log.chats[0], ("Tell me a story".to_owned(), Some("Kitchen".to_owned())));
+        assert_eq!(log.outcomes, vec!["chat_local"], "turn 1 was aborted, not finished");
+    });
+    state.satellites().shutdown().await;
+}
+
+/// More than 30 s of microphone audio fails closed with an `Error` event and `RunEnd`: nothing
+/// is transcribed, the buffer never grows past the cap, and the next turn still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_audio_over_30_seconds_fails_closed() {
+    let brain = ScriptedBrain::new("Turn off the lights", "unused", 100);
+    let (state, _app, mut device) = paired_kitchen(Arc::clone(&brain)).await;
+
+    start_run(&mut device).await;
+    // 30 chunks of 1 s fill the 30 s buffer exactly; the 31st cannot fit.
+    for _ in 0..31 {
+        device.send_message(&mic(32_000, false)).await;
+    }
+    assert_eq!(MAX_CAPTURE_BYTES, 30 * 32_000);
+    let failed = until_run_end(&mut device).await;
+    assert_eq!(events(&failed), vec![VoiceAssistantEvent::Error, VoiceAssistantEvent::RunEnd]);
+    let error = event_of(&failed[0]).expect("error event");
+    assert_eq!(data(error, "code"), Some("audio-too-long"));
+    // Audio after the failure is ignored until the next wake word.
+    device.send_message(&mic(32_000, true)).await;
+    brain.log(|log| assert!(log.transcribed_wav_bytes.is_empty(), "nothing over the cap is transcribed"));
+
+    start_run(&mut device).await;
+    device.send_message(&mic(3200, true)).await;
+    let ok = until_run_end(&mut device).await;
+    assert!(!events(&ok).contains(&VoiceAssistantEvent::Error), "{ok:?}");
+    brain.log(|log| assert_eq!(log.transcribed_wav_bytes, vec![44 + 3200]));
+    state.satellites().shutdown().await;
+}
+
+/// A wake word followed by silence on the wire ends with a `no-audio` error, not a hang.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_capture_without_audio_times_out() {
+    let brain = ScriptedBrain::new("unused", "unused", 100);
+    let (state, _app, mut device) = paired_kitchen(Arc::clone(&brain)).await;
+    start_run(&mut device).await;
+    let failed = until_run_end(&mut device).await;
+    assert_eq!(events(&failed), vec![VoiceAssistantEvent::Error, VoiceAssistantEvent::RunEnd]);
+    assert_eq!(data(event_of(&failed[0]).expect("error"), "code"), Some("no-audio"));
+    state.satellites().shutdown().await;
+}
+
+/// `POST /satellites/:id/test-chime` plays the synthesized chime as one short run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_test_chime_plays_over_the_session() {
+    let brain = ScriptedBrain::new("unused", "unused", 100);
+    let (state, app, mut device) = paired_kitchen(brain).await;
+    let (status, body, _) = call(&app, Method::POST, "/api/v1/satellites/kitchen/test-chime", None, false).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let chime = until_run_end(&mut device).await;
+    assert_eq!(
+        events(&chime),
+        vec![
+            VoiceAssistantEvent::RunStart,
+            VoiceAssistantEvent::TtsStart,
+            VoiceAssistantEvent::TtsStreamStart,
+            VoiceAssistantEvent::TtsStreamEnd,
+            VoiceAssistantEvent::TtsEnd,
+            VoiceAssistantEvent::RunEnd,
+        ]
+    );
+    assert_eq!(audio_bytes(&chime), 2 * 2400 * 2, "300 ms of 16 kHz chime");
+    let (status, _, _) = call(&app, Method::POST, "/api/v1/satellites/nobody/test-chime", None, false).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    state.satellites().shutdown().await;
+}
+
+/// The supervisor checks the MAC inside the session on every dial: a device holding the shared
+/// PSK but reporting another MAC (DHCP gave it this satellite's address) never gets a voice
+/// subscription and the satellite never shows as connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_supervisor_refuses_a_device_with_another_mac() {
+    let (listener, addr) = listener().await;
+    let state = state_with(vec![(lan(50), addr)], Vec::new(), ScriptedBrain::new("", "", 1)).await;
+    let app = crate::app(state.clone());
+    let (status, _, _) = call(&app, Method::POST, "/api/v1/satellites", Some(pairing("192.168.1.50", None)), false).await;
+    assert_eq!(status, StatusCode::CREATED);
+    for _ in 0..2 {
+        let (stream, _) = tokio::time::timeout(LONG, listener.accept()).await.expect("dial").expect("accept");
+        let mut impostor = MockConn::new(stream).handshake(&PSK_BYTES).await.ok().expect("handshake");
+        let subscribed = tokio::time::timeout(LONG, impostor.serve_setup("AA:BB:CC:DD:EE:00"))
+            .await
+            .expect("bounded");
+        assert_eq!(subscribed, None, "the hub hangs up before subscribing");
+        assert!(!state.satellites().is_connected("kitchen"));
+    }
+    state.satellites().shutdown().await;
+}
+
+/// After repeated failed dials at the sealed address, an mDNS answer with the satellite's MAC is
+/// tried; only after the handshake and the in-session MAC check pass there is the new address
+/// sealed in the vault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_supervisor_heals_a_dhcp_move() {
+    let (listener, addr) = listener().await;
+    let moved = DiscoveredSatellite::from_mdns("kitchen-satellite", 6053, vec![lan(77)], Some(MAC), None)
+        .expect("discovered");
+    // Nothing answers at .50 (no route); .77 is the mock.
+    let state = state_with(vec![(lan(77), addr)], vec![moved], ScriptedBrain::new("", "", 1)).await;
+    let app = crate::app(state.clone());
+    let (status, _, _) = call(&app, Method::POST, "/api/v1/satellites", Some(pairing("192.168.1.50", Some("Kitchen"))), false).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let _device = accept_device(&listener, MAC).await;
+    wait_for(|| state.satellites().is_connected("kitchen")).await;
+    let (_, listed, _) = call(&app, Method::GET, "/api/v1/satellites", None, false).await;
+    assert_eq!(listed["satellites"][0]["host_ip"], "192.168.1.77");
+    assert_eq!(listed["satellites"][0]["room"], "Kitchen", "the heal keeps the labels");
+    state.satellites().shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The management API
+// ---------------------------------------------------------------------------------------------
+
+/// Pairing validates every field, never echoes the key, and the list never contains it.
+#[tokio::test]
+async fn satellite_api_validates_and_never_returns_the_psk() {
+    let state = state_with(Vec::new(), Vec::new(), ScriptedBrain::new("", "", 1)).await;
+    let app = crate::app(state.clone());
+    let zero_key = "A".repeat(43) + "=";
+    let cases: Vec<(Value, &str)> = vec![
+        (pairing("127.0.0.1", None), "not_lan"),
+        (pairing("8.8.8.8", None), "not_lan"),
+        (pairing("169.254.1.2", None), "not_lan"),
+        (pairing("100.64.0.1", None), "not_lan"),
+        (pairing("::1", None), "not_lan"),
+        (pairing("not an ip", None), "invalid_request"),
+        ({ let mut b = pairing("192.168.1.50", None); b["port"] = json!(80); b }, "invalid_port"),
+        ({ let mut b = pairing("192.168.1.50", None); b["psk"] = json!(zero_key); b }, "invalid_psk"),
+        ({ let mut b = pairing("192.168.1.50", None); b["psk"] = json!("not-base64"); b }, "invalid_psk"),
+        ({ let mut b = pairing("192.168.1.50", None); b["psk"] = json!(psk_base64().replace('=', "A")); b }, "invalid_psk"),
+        (pairing("192.168.1.50", Some("<script>Kitchen")), "invalid_request"),
+        (pairing("192.168.1.50", Some(&"r".repeat(65))), "invalid_request"),
+        ({ let mut b = pairing("192.168.1.50", None); b["mac"] = json!("nope"); b }, "invalid_request"),
+        ({ let mut b = pairing("192.168.1.50", None); b["id"] = json!("Bad Id"); b }, "invalid_request"),
+        ({ let mut b = pairing("192.168.1.50", None); b["extra"] = json!(1); b }, "invalid_request"),
+    ];
+    for (request, code) in cases {
+        let (status, body, text) = call(&app, Method::POST, "/api/v1/satellites", Some(request.clone()), false).await;
+        // Field checks answer 400; a body that does not deserialize keeps axum's 400/422 split
+        // (the same as the connector routes), always with `invalid_request`.
+        let expected = if code == "invalid_request" {
+            [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY]
+        } else {
+            [StatusCode::BAD_REQUEST; 2]
+        };
+        assert!(expected.contains(&status), "{request} -> {status} {body}");
+        assert_eq!(body["error"]["code"], code, "{request} -> {body}");
+        assert_no_psk(&text);
+    }
+    assert!(state.satellites().running_ids().is_empty(), "nothing invalid starts");
+
+    let (status, created, text) = call(&app, Method::POST, "/api/v1/satellites", Some(pairing("10.0.0.20", Some("Kitchen"))), false).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_no_psk(&text);
+    assert_eq!(created["mac"], "aabbccddeeff");
+    assert_eq!(created["port"], 6053);
+    assert_eq!(state.satellites().running_ids(), vec!["kitchen".to_owned()]);
+    // The key is sealed in the vault, and only there.
+    let sealed = state.store.get_secret(&vault_key("kitchen")).await.expect("vault").expect("sealed");
+    assert!(String::from_utf8_lossy(&sealed).contains(&psk_base64()));
+
+    let (status, listed, text) = call(&app, Method::GET, "/api/v1/satellites", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_no_psk(&text);
+    let entry = &listed["satellites"][0];
+    let mut keys: Vec<&str> = entry.as_object().expect("object").keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["connected", "host_ip", "id", "mac", "name", "port", "room"]);
+
+    // The same id or the same MAC again is a conflict.
+    let (status, body, _) = call(&app, Method::POST, "/api/v1/satellites", Some(pairing("10.0.0.21", None)), false).await;
+    assert_eq!((status, body["error"]["code"].clone()), (StatusCode::CONFLICT, json!("id_taken")));
+    let mut other = pairing("10.0.0.22", None);
+    other["id"] = json!("den");
+    let (status, body, _) = call(&app, Method::POST, "/api/v1/satellites", Some(other), false).await;
+    assert_eq!((status, body["error"]["code"].clone()), (StatusCode::CONFLICT, json!("already_paired")));
+    state.satellites().shutdown().await;
+}
+
+/// Renaming and moving rooms reseal the vault and apply to the running supervisor; removing stops
+/// it and wipes the vault entry.
+#[tokio::test]
+async fn satellite_api_updates_and_removes() {
+    let state = state_with(Vec::new(), Vec::new(), ScriptedBrain::new("", "", 1)).await;
+    let app = crate::app(state.clone());
+    let (status, _, _) = call(&app, Method::POST, "/api/v1/satellites", Some(pairing("10.0.0.20", Some("Kitchen"))), false).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, body, text) = call(&app, Method::PATCH, "/api/v1/satellites/kitchen", Some(json!({ "room": "Den", "name": "Den Satellite" })), false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["room"].clone(), body["name"].clone()), (json!("Den"), json!("Den Satellite")));
+    assert_no_psk(&text);
+    let sealed = state.store.get_secret(&vault_key("kitchen")).await.expect("vault").expect("sealed");
+    let reopened = SatelliteConfig::from_vault_bytes(&sealed).expect("still valid");
+    assert_eq!(reopened.room(), Some("Den"));
+    assert_eq!(reopened.psk().to_base64().as_str(), psk_base64(), "the key is kept");
+
+    let (status, body, _) = call(&app, Method::PATCH, "/api/v1/satellites/kitchen", Some(json!({ "room": null })), false).await;
+    assert_eq!((status, body["room"].clone()), (StatusCode::OK, Value::Null));
+    for bad in [json!({}), json!({ "room": "<b>" }), json!({ "room": "" }), json!({ "psk": psk_base64() })] {
+        let (status, _, _) = call(&app, Method::PATCH, "/api/v1/satellites/kitchen", Some(bad.clone()), false).await;
+        assert!(matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY), "{bad} -> {status}");
+    }
+    let (status, _, _) = call(&app, Method::PATCH, "/api/v1/satellites/nobody", Some(json!({ "room": "Den" })), false).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = call(&app, Method::DELETE, "/api/v1/satellites/kitchen", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(state.store.get_secret(&vault_key("kitchen")).await.expect("vault").is_none());
+    assert!(state.satellites().running_ids().is_empty());
+    let (status, _, _) = call(&app, Method::DELETE, "/api/v1/satellites/kitchen", None, false).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Paired devices never reach the satellite routes: the remote API has none (`404`), and the
+/// handlers refuse a paired device's request with `403` even if one reached them.
+#[tokio::test]
+async fn satellite_api_is_for_this_machine_only() {
+    let state = state_with(Vec::new(), Vec::new(), ScriptedBrain::new("", "", 1)).await;
+    let routes = [
+        (Method::GET, "/api/v1/satellites"),
+        (Method::POST, "/api/v1/satellites"),
+        (Method::PATCH, "/api/v1/satellites/kitchen"),
+        (Method::DELETE, "/api/v1/satellites/kitchen"),
+        (Method::POST, "/api/v1/satellites/kitchen/test-chime"),
+    ];
+    let remote = crate::remote_app(state.clone());
+    let local = crate::app(state.clone());
+    for (method, path) in &routes {
+        let body = Some(pairing("10.0.0.20", Some("Kitchen")));
+        let (status, _, _) = call(&remote, method.clone(), path, body.clone(), true).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "remote {method} {path}");
+        let (status, body, _) = call(&local, method.clone(), path, body, true).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "device {method} {path}");
+        assert_eq!(body["error"]["code"], "this_machine_only");
+    }
+    assert!(state.satellites().running_ids().is_empty());
+    assert!(state.store.get_secret(&vault_key("kitchen")).await.expect("vault").is_none());
+}
+
+/// A vault value whose inner id differs from its key's suffix is refused on read: a sealed value
+/// moved between keys never takes over another satellite (or its room).
+#[tokio::test]
+async fn satellite_vault_entry_must_match_its_key() {
+    let state = state_with(Vec::new(), Vec::new(), ScriptedBrain::new("", "", 1)).await;
+    let psk = SatellitePsk::from_bytes(Zeroizing::new(PSK_BYTES)).expect("psk");
+    let kitchen = SatelliteConfig::new("kitchen", "Kitchen", Some("Kitchen"), lan(50), 6053, MAC, psk)
+        .expect("config");
+    let sealed = kitchen.to_vault_bytes().expect("seal");
+    state.store.put_secret(&vault_key("den"), &sealed).await.expect("put");
+    state.store.put_secret(&vault_key("broken"), b"{not json").await.expect("put");
+    assert_eq!(crate::start_satellites(&state).await.expect("start"), 0);
+    assert!(state.satellites().running_ids().is_empty());
+    let app = crate::app(state.clone());
+    let (_, listed, _) = call(&app, Method::GET, "/api/v1/satellites", None, false).await;
+    assert_eq!(listed["satellites"], json!([]));
+}
+
+/// With nothing paired, starting the satellites spawns nothing.
+#[tokio::test]
+async fn satellite_start_with_none_paired_is_free() {
+    let state = base_state().await;
+    assert_eq!(crate::start_satellites(&state).await.expect("start"), 0);
+    assert!(state.satellites().running_ids().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The room hint and the local-only chat turn
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn satellite_room_hint_fills_bare_commands_only() {
+    let cases = [
+        ("turn off the lights", Some("turn off the kitchen lights")),
+        ("Turn off the lights.", Some("turn off the kitchen lights")),
+        ("turn the lights on", Some("turn the kitchen lights on")),
+        ("lights off", Some("kitchen lights off")),
+        ("turn on lights", Some("turn on kitchen lights")),
+        ("dim the lights to 30%", Some("dim the kitchen lights to 30%")),
+        ("make the light purple", Some("make the kitchen light purple")),
+        ("activate relax", Some("activate relax in kitchen")),
+        ("turn off the office lights", None),
+        ("turn off the kitchen lights", None),
+        ("activate relax in den", None),
+        ("what time is it", None),
+        ("turn off the lights and the lamps", None),
+        ("", None),
+    ];
+    for (said, expected) in cases {
+        assert_eq!(room_hinted(said, "Kitchen").as_deref(), expected, "{said}");
+    }
+    assert_eq!(
+        room_hinted("turn off the lights", "Living Room").as_deref(),
+        Some("turn off the living room lights")
+    );
+    assert_eq!(room_hinted("turn off the lights", "<b>"), None, "an invalid room adds nothing");
+    assert_eq!(room_hinted("turn off the lights", "   "), None);
+}
+
+fn open_policy() -> PrivacyPolicy {
+    let mut policy = PrivacyPolicy::default();
+    for domain in DomainTag::ALL {
+        policy.set_policy(domain, DomainPolicy::CloudAllowed);
+    }
+    policy
+}
+
+/// The production chat fallback stays on this machine even when the privacy policy would send
+/// the very same words to the cloud: the local model answers, the cloud gets nothing, and the
+/// turn is stored only in a `locked_local` thread with pinned messages. The control turn shows
+/// that this policy really does send an ordinary chat turn to the cloud.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_chat_turn_is_local_only_even_when_the_policy_allows_cloud() {
+    let daemon = crate::test_support::TestDaemon::with_policy(open_policy()).await;
+    let question = "what is the capital of france";
+
+    // Control: an ordinary chat turn with this policy goes to the cloud.
+    daemon.cloud.will_say("Paris (cloud).");
+    let thread = daemon.new_thread("control").await;
+    let _ = daemon
+        .chat_body(json!({ "thread_id": thread, "message": question, "target": "force_cloud" }))
+        .await;
+    assert!(!daemon.cloud.requests().is_empty(), "the control turn reached the cloud");
+    daemon.cloud.clear_requests();
+    daemon.local.clear_requests();
+
+    daemon.local.will_say("Paris.");
+    let brain = StateBrain::new(daemon.state.clone());
+    let satellite = SatelliteContext {
+        id: "kitchen".to_owned(),
+        name: "Kitchen Satellite".to_owned(),
+        room: Some("Kitchen".to_owned()),
+    };
+    let answer = brain.chat_local(question, &satellite).await.expect("local answer");
+    assert_eq!(answer, "Paris.");
+    assert!(daemon.cloud.requests().is_empty(), "nothing of a satellite turn reaches the cloud");
+    assert_eq!(daemon.local.requests().len(), 1);
+
+    let threads = daemon.store.list_threads(50).await.expect("threads");
+    let voice = threads.iter().find(|t| t.title == "Kitchen Satellite (voice)").expect("voice thread");
+    assert!(voice.locked_local, "the satellite's thread is locked local");
+    let messages = daemon.store.list_messages(voice.id, None).await.expect("messages");
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().all(|m| m.pinned_local), "every stored message is pinned local");
+
+    // A second turn reuses the same thread.
+    daemon.local.will_say("About two million.");
+    brain.chat_local("how many people live there", &satellite).await.expect("answer");
+    assert!(daemon.cloud.requests().is_empty());
+    let messages = daemon.store.list_messages(voice.id, None).await.expect("messages");
+    assert_eq!(messages.len(), 4);
+}
+
+/// Without a local STT or TTS engine the production brain fails with the matching code instead
+/// of reaching for anything else.
+#[tokio::test]
+async fn satellite_brain_without_engines_fails_closed() {
+    let state = base_state().await;
+    let brain = StateBrain::new(state);
+    let wav = Zeroizing::new(core_satellites::audio::pcm16_16k_wav(&[0; 320]).to_vec());
+    assert_eq!(brain.transcribe(wav).await.err(), Some(TurnError::SttUnavailable));
+    assert_eq!(brain.synthesize("Hello.").await.err(), Some(TurnError::TtsUnavailable));
+    let satellite = SatelliteContext { id: "k".into(), name: "K".into(), room: None };
+    assert_eq!(brain.reflex("turn off the lights", &satellite).await, None, "no Hue, no reflex");
+}

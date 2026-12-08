@@ -15,18 +15,27 @@
 //! - [`registry`]: typed satellite configuration, its vault payload, mDNS address filtering and
 //!   IP heal by an authenticated MAC.
 //! - [`psk`]: the pre-shared key, held in [`zeroize::Zeroizing`] and never printed.
+//! - [`session`] (Issue #92): a full-duplex session task, so pipeline events and TTS audio can be
+//!   sent while microphone audio, barge-in requests and keepalives keep arriving.
+//! - [`audio`] (Issue #92): bounded WAV reading, a windowed-sinc resampler to 16 kHz and chunking
+//!   for `VoiceAssistantAudio`, all in RAM.
 //!
 //! The client name sent in `HelloRequest` always comes from the caller (normally
 //! `core_types::APP_NAME`); this crate names no product.
 
 #![forbid(unsafe_code)]
 
+pub mod audio;
 pub mod client;
 pub mod error;
 pub mod noise;
 pub mod proto;
 pub mod psk;
 pub mod registry;
+pub mod session;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 
 pub use client::{
     check_lan_target, SatelliteClient, API_VERSION_MAJOR, API_VERSION_MINOR, DEFAULT_PORT,
@@ -38,7 +47,11 @@ pub use noise::{
 };
 pub use proto::{Message, ProtoError};
 pub use psk::SatellitePsk;
-pub use registry::{DiscoveredSatellite, SatelliteConfig, ESPHOME_SERVICE_TYPE};
+pub use registry::{
+    connect_verified, connect_verified_with, valid_room, verify_identity, DiscoveredSatellite,
+    SatelliteConfig, ESPHOME_SERVICE_TYPE, MAX_ROOM_LEN, VAULT_KEY_PREFIX,
+};
+pub use session::{spawn_session, SessionReceiver, SessionSender};
 
 #[cfg(test)]
 mod tests;

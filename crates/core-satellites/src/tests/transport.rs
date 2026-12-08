@@ -663,6 +663,55 @@ async fn stalled_auto_pong_times_out_and_closes() {
     device.abort();
 }
 
+/// Issue #92 (#90 note N-1): the write deadline is cumulative. Receive polls shorter than the
+/// write timeout, each interrupting a stuck automatic `PingResponse`, must not restart the clock:
+/// once the outbox has been pending for the write timeout, the next poll fails with
+/// `Stage::Write` and closes the session. Without the anchored deadline every 50 ms poll would
+/// start a fresh 300 ms budget and the stalled session would never close.
+#[tokio::test]
+async fn short_receive_polls_cannot_reset_the_write_deadline() {
+    // 32 bytes per direction: the device never reads, so the second pong can never be written.
+    let (client_end, device_end) = tokio::io::duplex(32);
+    let device = tokio::spawn(async move {
+        let mut s = MockConn::new(device_end)
+            .handshake(&PSK_BYTES)
+            .await
+            .ok()
+            .expect("handshake");
+        for _ in 0..3 {
+            s.send_message(&Message::PingRequest).await;
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+    let mut noise = NoiseStream::handshake_within(client_end, &psk(), LONG)
+        .await
+        .expect("handshake");
+    noise.set_write_timeout_for_test(Duration::from_millis(300));
+    let mut client = SatelliteClient::from_noise(noise, CLIENT_INFO);
+    let started = Instant::now();
+    let mut outcome = None;
+    // 40 polls of 50 ms = 2 s, far beyond the 300 ms write timeout.
+    for _ in 0..40 {
+        match client.recv_message_timeout(Duration::from_millis(50)).await {
+            Err(SatelliteError::Timeout(Stage::Receive)) => {}
+            other => {
+                outcome = Some(other);
+                break;
+            }
+        }
+    }
+    let outcome = outcome.expect("the stalled write must close the session within the polls");
+    assert!(matches!(outcome, Err(SatelliteError::Timeout(Stage::Write))), "{outcome:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "closed at the anchored deadline, not after the polls ran out: {:?}",
+        started.elapsed()
+    );
+    assert!(client.is_closed());
+    assert!(matches!(client.recv_message().await, Err(SatelliteError::Closed)));
+    device.abort();
+}
+
 /// A receive timeout that interrupts an automatic `PingResponse` mid-write leaves the session
 /// usable: the rest of the pong goes out first on the next call, intact and in nonce order.
 #[tokio::test]

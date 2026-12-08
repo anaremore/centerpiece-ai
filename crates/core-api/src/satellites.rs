@@ -1,0 +1,1683 @@
+//! Issue #92 (`ADR-056`): live voice turns on paired ESPHome voice satellites.
+//!
+//! A satellite (an ESP32-S3 with a microphone and a speaker running ESPHome) is paired on this
+//! machine with its LAN address, MAC and 32-byte Noise key. Its configuration is one JSON value in
+//! the encrypted `SecretVaultStore` under `satellite:esphome:<id>` ([`core_satellites::registry`]);
+//! the key is never returned by the API, logged or audited.
+//!
+//! For each paired satellite a **supervisor** task dials it on the LAN only
+//! ([`core_satellites::SatelliteClient::connect_lan`]), verifies the MAC inside the encrypted
+//! session on **every** dial ([`core_satellites::connect_verified`]), subscribes to its voice
+//! assistant and runs the **voice loop** over a full-duplex session
+//! ([`core_satellites::spawn_session`]). A lost connection is redialed with exponential backoff;
+//! after repeated failures an mDNS browse may heal a DHCP move, adopting a new address only after
+//! the handshake and the MAC check pass there ([`core_satellites::registry::heal_address_with`]).
+//! Nothing runs when no satellite is paired.
+//!
+//! One voice turn, started by the device's `VoiceAssistantRequest` (wake word heard):
+//!
+//! 1. `VoiceAssistantResponse` (audio over this API connection), `RunStart`, `SttStart`.
+//! 2. The device streams 16 kHz 16-bit mono PCM (`VoiceAssistantAudio`) into a RAM buffer
+//!    preallocated at [`MAX_CAPTURE_BYTES`] (30 s), so it is never reallocated (no stray copies)
+//!    and wiped when dropped. More than 30 s fails closed with an `Error` event. The turn starts
+//!    at `end = true`, or after [`VoiceTimings::capture_idle`] without audio.
+//! 3. The PCM, wrapped as a WAV, is transcribed by the local STT in RAM (`SttEnd`). No audio and
+//!    no transcript is written to disk or SQLite by this path.
+//! 4. `IntentStart`: the transcript, first rewritten with the satellite's trusted room
+//!    ([`room_hinted`]: "turn off the lights" -> "turn off the kitchen lights"), goes to the
+//!    deterministic reflex fast path ([`crate::reflex`]); otherwise to a **local-only** chat turn:
+//!    `TaintedContext::force_local()`, `RouteTarget::ForceLocal` on a `locked_local` thread, and
+//!    the answer is refused unless the router's decision is `Local` and `pinned_local`. Room audio
+//!    and spoken commands never leave the LAN. `IntentEnd`.
+//! 5. The reply is spoken by the local TTS sentence by sentence (24 kHz WAV, resampled to 16 kHz
+//!    with an anti-aliasing filter) and streamed back as `VoiceAssistantAudio` chunks between
+//!    `TtsStart`/`TtsStreamStart` and `TtsStreamEnd`/`TtsEnd`, paced to real time after a short
+//!    prebuffer. `RunEnd`.
+//!
+//! **Barge-in**: a new `VoiceAssistantRequest` while a turn is still running (most often while
+//! its reply is streaming) aborts that turn at once (its synthesis tasks too), sends `RunEnd`
+//! for it, and starts the new run cleanly.
+//!
+//! The management routes (`/satellites`, `/satellites/:id`, `/satellites/:id/test-chime`) are for
+//! the browser on this machine only: they are not part of the API paired devices reach (which
+//! answers `404`), and the handlers refuse a paired device with `403` as well.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+#[cfg(test)]
+use std::net::SocketAddr;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock,
+};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::{
+    extract::{rejection::JsonRejection, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use chrono::Utc;
+use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
+use core_router::{RouteRequest, RouteTarget, SelectedBackend, StreamChunk};
+use core_satellites::{
+    audio::{
+        pcm16_16k_wav, pcm_chunks, test_chime_pcm, tts_wav_to_satellite_pcm,
+        SATELLITE_BYTES_PER_SECOND, TTS_CHUNK_BYTES,
+    },
+    proto::{
+        SubscribeVoiceAssistantRequest, VoiceAssistantAudio, VoiceAssistantEvent,
+        VoiceAssistantEventData, VoiceAssistantEventResponse, VoiceAssistantResponse,
+        MAX_STRING_LEN, VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO,
+    },
+    registry::{id_of_vault_key, vault_key, DiscoveredSatellite, HEAL_TIMEOUT},
+    Message, SatelliteClient, SatelliteConfig, SatelliteError, SatellitePsk, SatelliteResult,
+    SessionReceiver, SessionSender, DEFAULT_PORT,
+};
+use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult, ThreadStore};
+use core_types::{
+    ActiveCapabilities, ChatThread, DomainTag, TaintedContext, TrustTaint, TurnSurface, APP_NAME,
+};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::{JoinError, JoinHandle};
+use tokio::time::Instant;
+use tracing::{info, warn};
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::{
+    auth::Actor,
+    error::{ApiError, ApiPath},
+    records::audit_event,
+    to_completion, AppState,
+};
+
+/// Most satellites that can be paired.
+pub const MAX_SATELLITES: usize = 16;
+/// Longest microphone capture of one turn: 30 s of 16 kHz 16-bit mono PCM (960 000 bytes). The
+/// buffer is preallocated at this size, so it never reallocates and is wiped on drop.
+pub const MAX_CAPTURE_BYTES: usize = 30 * SATELLITE_BYTES_PER_SECOND;
+/// Longest reply a satellite speaks, in characters (longer replies are cut).
+pub const MAX_SPOKEN_CHARS: usize = 1200;
+/// Bound on a local chat answer for a satellite.
+const MAX_CHAT_TOKENS: u32 = 400;
+/// Longest text put into one pipeline event (the codec's string limit, with room to spare).
+const MAX_EVENT_TEXT_BYTES: usize = MAX_STRING_LEN - 24;
+/// Bound on waiting for the voice loop to start a test chime.
+const CHIME_START_TIMEOUT: Duration = Duration::from_secs(5);
+/// A session that lasted this long resets the backoff.
+const STABLE_SESSION: Duration = Duration::from_secs(30);
+/// Every this many failed dials in a row, an mDNS browse may heal a DHCP move.
+const HEAL_EVERY: u32 = 3;
+/// How long the heal's mDNS browse listens.
+#[cfg_attr(test, allow(dead_code))]
+const HEAL_BROWSE_WINDOW: Duration = Duration::from_secs(3);
+
+/// The timings of the voice loop and the supervisor (shorter in tests).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VoiceTimings {
+    /// A capture with no audio for this long ends: with audio it becomes a turn, without it fails.
+    pub capture_idle: Duration,
+    /// A capture this old ends whatever arrives (the byte cap usually ends it first).
+    pub capture_max: Duration,
+    /// How often the capture timers are checked.
+    pub tick: Duration,
+    /// How often we ping the satellite.
+    pub keepalive: Duration,
+    /// Nothing at all from the satellite for this long ends the session (it is redialed).
+    pub dead_after: Duration,
+    /// How far TTS audio may run ahead of real time.
+    pub tts_prebuffer: Duration,
+    /// First and largest pause between redials.
+    pub backoff_min: Duration,
+    pub backoff_max: Duration,
+}
+
+impl Default for VoiceTimings {
+    fn default() -> Self {
+        Self {
+            capture_idle: Duration::from_secs(3),
+            capture_max: Duration::from_secs(35),
+            tick: Duration::from_millis(100),
+            keepalive: Duration::from_secs(20),
+            dead_after: Duration::from_secs(65),
+            tts_prebuffer: Duration::from_millis(500),
+            backoff_min: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(60),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a turn needs from the hub
+// ---------------------------------------------------------------------------------------------
+
+/// The satellite a turn runs on, as the voice loop sees it now (a rename or a new room applies to
+/// the next turn).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SatelliteContext {
+    pub id: String,
+    pub name: String,
+    /// Trusted: set by the owner on this machine, validated by
+    /// [`core_satellites::valid_room`].
+    pub room: Option<String>,
+}
+
+impl SatelliteContext {
+    fn of(config: &SatelliteConfig) -> Self {
+        Self {
+            id: config.id().to_owned(),
+            name: config.name().to_owned(),
+            room: config.room().map(str::to_owned),
+        }
+    }
+}
+
+/// Why a turn failed. The code goes to the device in the `Error` event; nothing here carries
+/// audio, a transcript or a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnError {
+    AudioTooLong,
+    NoAudio,
+    SttUnavailable,
+    SttFailed,
+    NothingHeard,
+    ChatFailed,
+    /// The local-only guard refused the answer (defense in depth; never expected).
+    NotLocal,
+    NothingToSay,
+    TtsUnavailable,
+    TtsFailed,
+    Session,
+}
+
+impl TurnError {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::AudioTooLong => "audio-too-long",
+            Self::NoAudio => "no-audio",
+            Self::SttUnavailable => "stt-unavailable",
+            Self::SttFailed => "stt-failed",
+            Self::NothingHeard => "stt-no-text-recognized",
+            Self::ChatFailed => "intent-failed",
+            Self::NotLocal => "local-only",
+            Self::NothingToSay => "nothing-to-say",
+            Self::TtsUnavailable => "tts-unavailable",
+            Self::TtsFailed => "tts-failed",
+            Self::Session => "session-closed",
+        }
+    }
+
+    const fn message(self) -> &'static str {
+        match self {
+            Self::AudioTooLong => "The request was longer than 30 seconds.",
+            Self::NoAudio => "No audio arrived.",
+            Self::SttUnavailable => "Speech recognition is not set up on the hub.",
+            Self::SttFailed => "Speech recognition failed.",
+            Self::NothingHeard => "Nothing was understood.",
+            Self::ChatFailed => "The hub could not answer.",
+            Self::NotLocal => "This satellite only answers on the hub.",
+            Self::NothingToSay => "There was nothing to say.",
+            Self::TtsUnavailable => "Speech output is not set up on the hub.",
+            Self::TtsFailed => "Speech output failed.",
+            Self::Session => "The connection closed.",
+        }
+    }
+}
+
+/// What a satellite turn asks of the hub: local STT, the reflex fast path, a local-only chat turn
+/// and local TTS. Production is [`StateBrain`]; tests script it.
+#[async_trait]
+pub(crate) trait SatelliteBrain: Send + Sync {
+    /// Transcribes a 16 kHz mono WAV in RAM.
+    async fn transcribe(&self, wav: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, TurnError>;
+    /// Runs `utterance` as a reflex if it is one; `Some(what to say)` then.
+    async fn reflex(&self, utterance: &str, satellite: &SatelliteContext) -> Option<String>;
+    /// A local-only chat answer to `transcript`.
+    async fn chat_local(
+        &self,
+        transcript: &str,
+        satellite: &SatelliteContext,
+    ) -> Result<String, TurnError>;
+    /// One sentence as a WAV (any rate the satellite helpers accept; Kokoro answers 24 kHz).
+    async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError>;
+    /// Records how a turn ended (metadata only).
+    async fn record(&self, _satellite: &SatelliteContext, _outcome: &'static str) {}
+}
+
+/// Words that end a light target ("the lights").
+const LIGHT_WORDS: &[&str] = &["lights", "light", "lamps"];
+/// Words that, right before a light word, leave it bare ("turn off the lights", "lights off").
+const BARE_BEFORE_LIGHTS: &[&str] = &[
+    "the", "off", "on", "turn", "switch", "shut", "dim", "brighten", "make", "set",
+];
+
+/// The satellite's room put into a bare command, or `None` when there is nothing to add:
+/// "turn off the lights" -> "turn off the kitchen lights", "lights off" -> "kitchen lights off",
+/// "dim the lights to 30%" -> "dim the kitchen lights to 30%", "activate relax" -> "activate
+/// relax in kitchen". A command that already names a target ("turn off the office lights"),
+/// names the room, or has more than one light word is left alone. The result still has to pass
+/// the reflex's own strict, exact-name grammar; an unknown room simply does not match.
+pub(crate) fn room_hinted(transcript: &str, room: &str) -> Option<String> {
+    if !core_satellites::valid_room(room) {
+        return None;
+    }
+    let room = room.trim().to_lowercase();
+    let room_words: Vec<&str> = room.split_whitespace().collect();
+    let lower = transcript.trim().to_lowercase().replace('\u{2019}', "'");
+    let body = lower.trim_end_matches(['.', '!']).trim_end();
+    let words: Vec<&str> = body.split_whitespace().collect();
+    if words.is_empty() || room_words.is_empty() {
+        return None;
+    }
+    if words.windows(room_words.len()).any(|w| w == room_words.as_slice()) {
+        return None;
+    }
+    let lights: Vec<usize> = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| LIGHT_WORDS.contains(w))
+        .map(|(i, _)| i)
+        .collect();
+    let mut out: Vec<&str> = Vec::with_capacity(words.len() + room_words.len() + 1);
+    match lights.as_slice() {
+        [at] => {
+            let at = *at;
+            if at > 0 && !BARE_BEFORE_LIGHTS.contains(&words[at - 1]) {
+                return None;
+            }
+            out.extend_from_slice(&words[..at]);
+            out.extend_from_slice(&room_words);
+            out.extend_from_slice(&words[at..]);
+        }
+        [] if words[0] == "activate" && words.len() > 1 && !words.contains(&"in") => {
+            out.extend_from_slice(&words);
+            out.push("in");
+            out.extend_from_slice(&room_words);
+        }
+        _ => return None,
+    }
+    Some(out.join(" "))
+}
+
+/// Lane 0 with the room hint first, then the transcript as said, then a local-only chat turn.
+/// Returns the reply and which lane answered.
+async fn respond(
+    brain: &dyn SatelliteBrain,
+    transcript: &str,
+    satellite: &SatelliteContext,
+) -> Result<(String, &'static str), TurnError> {
+    if let Some(room) = satellite.room.as_deref() {
+        if let Some(hinted) = room_hinted(transcript, room) {
+            if let Some(reply) = brain.reflex(&hinted, satellite).await {
+                return Ok((reply, "reflex_room"));
+            }
+        }
+    }
+    if let Some(reply) = brain.reflex(transcript, satellite).await {
+        return Ok((reply, "reflex"));
+    }
+    let reply = brain.chat_local(transcript, satellite).await?;
+    Ok((reply, "chat_local"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pipeline events
+// ---------------------------------------------------------------------------------------------
+
+/// `text` cut to at most `max` bytes on a character boundary.
+fn cut_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn pipeline_event(event_type: VoiceAssistantEvent, data: &[(&str, &str)]) -> Message {
+    Message::VoiceAssistantEventResponse(VoiceAssistantEventResponse {
+        event_type,
+        data: data
+            .iter()
+            .map(|(name, value)| VoiceAssistantEventData {
+                name: (*name).to_owned(),
+                value: cut_bytes(value, MAX_EVENT_TEXT_BYTES).to_owned(),
+            })
+            .collect(),
+    })
+}
+
+async fn send_event(
+    sender: &SessionSender,
+    event_type: VoiceAssistantEvent,
+    data: &[(&str, &str)],
+) -> Result<(), TurnError> {
+    sender
+        .send(pipeline_event(event_type, data))
+        .await
+        .map_err(|_| TurnError::Session)
+}
+
+async fn send_error(sender: &SessionSender, err: TurnError) {
+    let _ = send_event(
+        sender,
+        VoiceAssistantEvent::Error,
+        &[("code", err.code()), ("message", err.message())],
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The voice loop
+// ---------------------------------------------------------------------------------------------
+
+/// A task aborted when this handle is dropped (a barge-in or a stopped supervisor drops it).
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T: Send + 'static> AbortOnDrop<T> {
+    fn spawn(future: impl std::future::Future<Output = T> + Send + 'static) -> Self {
+        Self(tokio::spawn(future))
+    }
+
+    /// Waits for the task to finish on its own.
+    async fn join(mut self) -> Result<T, JoinError> {
+        (&mut self.0).await
+    }
+
+    /// Aborts the task and waits until it is gone. `Ok` if it had already finished on its own.
+    async fn abort_and_join(mut self) -> Result<T, JoinError> {
+        self.0.abort();
+        (&mut self.0).await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        // A no-op once the task finished.
+        self.0.abort();
+    }
+}
+
+/// One microphone capture, in a preallocated RAM buffer.
+struct Capture {
+    audio: Zeroizing<Vec<u8>>,
+    started: Instant,
+    last_audio: Instant,
+}
+
+impl Capture {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            // Never grows past this, so never reallocates: no unwiped copy is left behind.
+            audio: Zeroizing::new(Vec::with_capacity(MAX_CAPTURE_BYTES)),
+            started: now,
+            last_audio: now,
+        }
+    }
+
+    /// Appends `data`, or `false` (appending nothing) if it would pass [`MAX_CAPTURE_BYTES`].
+    fn push(&mut self, data: &[u8]) -> bool {
+        if data.len() > MAX_CAPTURE_BYTES - self.audio.len() {
+            return false;
+        }
+        self.audio.extend_from_slice(data);
+        self.last_audio = Instant::now();
+        true
+    }
+
+    fn timed_out(&self, timings: &VoiceTimings) -> bool {
+        self.last_audio.elapsed() >= timings.capture_idle
+            || self.started.elapsed() >= timings.capture_max
+    }
+}
+
+enum Phase {
+    Idle,
+    Capturing(Capture),
+    /// A turn (or a test chime) is running; `run` names it for its completion notice.
+    Responding {
+        run: u64,
+        task: AbortOnDrop<()>,
+    },
+}
+
+/// What the voice loop can be asked from outside.
+pub(crate) enum Control {
+    /// Plays the test chime if no run is active (`Err("busy")` otherwise).
+    Chime(oneshot::Sender<Result<(), &'static str>>),
+}
+
+/// Why the voice loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopEnd {
+    /// The session task ended (the device went away or broke the protocol).
+    SessionEnded,
+    /// Nothing arrived for [`VoiceTimings::dead_after`].
+    KeepaliveLost,
+}
+
+/// Everything a running turn shares with the loop.
+#[derive(Clone)]
+struct TurnParts {
+    sender: SessionSender,
+    brain: Arc<dyn SatelliteBrain>,
+    done: mpsc::Sender<u64>,
+    timings: VoiceTimings,
+}
+
+/// Ends whatever run is active: a capture is dropped (its audio wiped), a running turn is aborted
+/// at once. `RunEnd` is sent unless the turn had already finished on its own (and sent it).
+async fn end_active_run(sender: &SessionSender, phase: &mut Phase) {
+    match std::mem::replace(phase, Phase::Idle) {
+        Phase::Idle => {}
+        Phase::Capturing(capture) => {
+            drop(capture);
+            let _ = send_event(sender, VoiceAssistantEvent::RunEnd, &[]).await;
+        }
+        Phase::Responding { task, .. } => {
+            if task.abort_and_join().await.is_err() {
+                let _ = send_event(sender, VoiceAssistantEvent::RunEnd, &[]).await;
+            }
+        }
+    }
+}
+
+/// Starts a run: audio over this connection, `RunStart`, `SttStart`.
+async fn begin_run(sender: &SessionSender) -> Result<(), TurnError> {
+    sender
+        .send(Message::VoiceAssistantResponse(VoiceAssistantResponse {
+            port: 0,
+            error: false,
+        }))
+        .await
+        .map_err(|_| TurnError::Session)?;
+    send_event(sender, VoiceAssistantEvent::RunStart, &[]).await?;
+    send_event(sender, VoiceAssistantEvent::SttStart, &[]).await
+}
+
+/// Fails the current run: `Error`, then `RunEnd`.
+async fn fail_run(sender: &SessionSender, err: TurnError) {
+    send_error(sender, err).await;
+    let _ = send_event(sender, VoiceAssistantEvent::RunEnd, &[]).await;
+}
+
+fn spawn_turn(
+    parts: &TurnParts,
+    satellite: SatelliteContext,
+    audio: Zeroizing<Vec<u8>>,
+    run: u64,
+) -> Phase {
+    let parts = parts.clone();
+    let task = AbortOnDrop::spawn(async move {
+        run_turn(&parts, &satellite, audio).await;
+        let _ = parts.done.send(run).await;
+    });
+    Phase::Responding { run, task }
+}
+
+/// Runs the voice loop over one session until it ends (see the module docs).
+pub(crate) async fn run_voice_loop(
+    sender: SessionSender,
+    mut receiver: SessionReceiver,
+    brain: Arc<dyn SatelliteBrain>,
+    satellite: watch::Receiver<SatelliteContext>,
+    control: &mut mpsc::Receiver<Control>,
+    timings: VoiceTimings,
+) -> LoopEnd {
+    let (done_tx, mut done_rx) = mpsc::channel::<u64>(4);
+    let parts = TurnParts {
+        sender: sender.clone(),
+        brain,
+        done: done_tx,
+        timings,
+    };
+    let mut phase = Phase::Idle;
+    let mut runs: u64 = 0;
+    let mut last_seen = Instant::now();
+    let mut tick = tokio::time::interval(timings.tick);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut keepalive =
+        tokio::time::interval_at(Instant::now() + timings.keepalive, timings.keepalive);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            message = receiver.recv() => {
+                let Some(message) = message else {
+                    return LoopEnd::SessionEnded;
+                };
+                last_seen = Instant::now();
+                match message {
+                    Message::VoiceAssistantRequest(request) if request.start => {
+                        // Barge-in: whatever runs now ends first, then the new run starts.
+                        end_active_run(&sender, &mut phase).await;
+                        runs += 1;
+                        if begin_run(&sender).await.is_err() {
+                            return LoopEnd::SessionEnded;
+                        }
+                        phase = Phase::Capturing(Capture::new());
+                    }
+                    Message::VoiceAssistantRequest(_) => {
+                        // The device stopped the run itself.
+                        end_active_run(&sender, &mut phase).await;
+                    }
+                    Message::VoiceAssistantAudio(mut chunk) => {
+                        let mut finished = None;
+                        if let Phase::Capturing(capture) = &mut phase {
+                            if !capture.push(&chunk.data) {
+                                finished = Some(Err(TurnError::AudioTooLong));
+                            } else if chunk.end {
+                                finished = Some(Ok(()));
+                            }
+                        }
+                        chunk.data.zeroize();
+                        chunk.data2.zeroize();
+                        match finished {
+                            None => {}
+                            Some(Err(err)) => {
+                                phase = Phase::Idle;
+                                fail_run(&sender, err).await;
+                            }
+                            Some(Ok(())) => {
+                                if let Phase::Capturing(capture) =
+                                    std::mem::replace(&mut phase, Phase::Idle)
+                                {
+                                    let context = satellite.borrow().clone();
+                                    phase = spawn_turn(&parts, context, capture.audio, runs);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(finished) = done_rx.recv() => {
+                if matches!(phase, Phase::Responding { run, .. } if run == finished) {
+                    phase = Phase::Idle;
+                }
+            }
+            Some(command) = control.recv() => {
+                let Control::Chime(reply) = command;
+                if matches!(phase, Phase::Idle) {
+                    runs += 1;
+                    let run = runs;
+                    let chime_parts = parts.clone();
+                    let task = AbortOnDrop::spawn(async move {
+                        play_chime(&chime_parts).await;
+                        let _ = chime_parts.done.send(run).await;
+                    });
+                    phase = Phase::Responding { run, task };
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err("busy"));
+                }
+            }
+            _ = tick.tick() => {
+                let expired = matches!(&phase, Phase::Capturing(capture) if capture.timed_out(&timings));
+                if expired {
+                    if let Phase::Capturing(capture) = std::mem::replace(&mut phase, Phase::Idle) {
+                        if capture.audio.is_empty() {
+                            fail_run(&sender, TurnError::NoAudio).await;
+                        } else {
+                            let context = satellite.borrow().clone();
+                            phase = spawn_turn(&parts, context, capture.audio, runs);
+                        }
+                    }
+                }
+            }
+            _ = keepalive.tick() => {
+                if last_seen.elapsed() >= timings.dead_after {
+                    return LoopEnd::KeepaliveLost;
+                }
+                if sender.send(Message::PingRequest).await.is_err() {
+                    return LoopEnd::SessionEnded;
+                }
+            }
+        }
+    }
+}
+
+/// One turn from captured audio to `RunEnd` (see the module docs).
+async fn run_turn(parts: &TurnParts, satellite: &SatelliteContext, audio: Zeroizing<Vec<u8>>) {
+    match turn_steps(parts, satellite, audio).await {
+        Ok(lane) => parts.brain.record(satellite, lane).await,
+        Err(err) => {
+            send_error(&parts.sender, err).await;
+            parts.brain.record(satellite, err.code()).await;
+        }
+    }
+    let _ = send_event(&parts.sender, VoiceAssistantEvent::RunEnd, &[]).await;
+}
+
+async fn turn_steps(
+    parts: &TurnParts,
+    satellite: &SatelliteContext,
+    audio: Zeroizing<Vec<u8>>,
+) -> Result<&'static str, TurnError> {
+    let wav = pcm16_16k_wav(&audio);
+    drop(audio);
+    let transcript = parts.brain.transcribe(wav).await?;
+    let text = transcript.trim();
+    if text.is_empty() {
+        return Err(TurnError::NothingHeard);
+    }
+    send_event(&parts.sender, VoiceAssistantEvent::SttEnd, &[("text", text)]).await?;
+    send_event(&parts.sender, VoiceAssistantEvent::IntentStart, &[]).await?;
+    let (reply, lane) = respond(parts.brain.as_ref(), text, satellite).await?;
+    let reply = Zeroizing::new(reply);
+    send_event(&parts.sender, VoiceAssistantEvent::IntentEnd, &[]).await?;
+    speak(parts, &reply).await?;
+    Ok(lane)
+}
+
+/// Keeps TTS audio at most `prebuffer` ahead of real time, so the satellite's playback buffer
+/// never overflows and a barge-in finds little audio still queued.
+struct Pacer {
+    started: Option<Instant>,
+    sent: Duration,
+    prebuffer: Duration,
+}
+
+impl Pacer {
+    fn new(prebuffer: Duration) -> Self {
+        Self {
+            started: None,
+            sent: Duration::ZERO,
+            prebuffer,
+        }
+    }
+
+    async fn before(&mut self, bytes: usize) {
+        let started = *self.started.get_or_insert_with(Instant::now);
+        let ahead = self.sent.saturating_sub(started.elapsed());
+        if ahead > self.prebuffer {
+            tokio::time::sleep(ahead - self.prebuffer).await;
+        }
+        self.sent += Duration::from_secs_f64(bytes as f64 / SATELLITE_BYTES_PER_SECOND as f64);
+    }
+}
+
+/// Streams 16 kHz PCM to the satellite in [`TTS_CHUNK_BYTES`] chunks, paced.
+async fn stream_pcm(sender: &SessionSender, pacer: &mut Pacer, pcm: &[u8]) -> Result<(), TurnError> {
+    for chunk in pcm_chunks(pcm, TTS_CHUNK_BYTES) {
+        pacer.before(chunk.len()).await;
+        sender
+            .send(Message::VoiceAssistantAudio(VoiceAssistantAudio {
+                data: chunk.to_vec(),
+                end: false,
+                data2: Vec::new(),
+            }))
+            .await
+            .map_err(|_| TurnError::Session)?;
+    }
+    Ok(())
+}
+
+async fn end_audio_stream(sender: &SessionSender) -> Result<(), TurnError> {
+    sender
+        .send(Message::VoiceAssistantAudio(VoiceAssistantAudio {
+            data: Vec::new(),
+            end: true,
+            data2: Vec::new(),
+        }))
+        .await
+        .map_err(|_| TurnError::Session)?;
+    send_event(sender, VoiceAssistantEvent::TtsStreamEnd, &[]).await?;
+    send_event(sender, VoiceAssistantEvent::TtsEnd, &[]).await
+}
+
+/// Speaks `reply`: `TtsStart`, `TtsStreamStart`, the audio sentence by sentence (the next
+/// sentence is synthesized while the current one streams), `TtsStreamEnd`, `TtsEnd`.
+async fn speak(parts: &TurnParts, reply: &str) -> Result<(), TurnError> {
+    let spoken = Zeroizing::new(core_audio::strip_markdown_for_speech(reply));
+    let bounded: Zeroizing<String> = Zeroizing::new(spoken.chars().take(MAX_SPOKEN_CHARS).collect());
+    let sentences: Vec<Zeroizing<String>> = crate::audio::speech_chunks(&bounded)
+        .into_iter()
+        .map(Zeroizing::new)
+        .collect();
+    if sentences.is_empty() {
+        return Err(TurnError::NothingToSay);
+    }
+    send_event(&parts.sender, VoiceAssistantEvent::TtsStart, &[("text", bounded.as_str())])
+        .await?;
+    send_event(&parts.sender, VoiceAssistantEvent::TtsStreamStart, &[]).await?;
+    let synthesize = |sentence: Zeroizing<String>| {
+        let brain = Arc::clone(&parts.brain);
+        AbortOnDrop::spawn(async move { brain.synthesize(&sentence).await })
+    };
+    let mut pacer = Pacer::new(parts.timings.tts_prebuffer);
+    let mut sentences = sentences.into_iter();
+    let mut next = sentences.next().map(synthesize);
+    while let Some(pending) = next.take() {
+        let wav = pending.join().await.map_err(|_| TurnError::TtsFailed)??;
+        next = sentences.next().map(synthesize);
+        let pcm = tts_wav_to_satellite_pcm(&wav).map_err(|_| TurnError::TtsFailed)?;
+        drop(wav);
+        stream_pcm(&parts.sender, &mut pacer, &pcm).await?;
+    }
+    end_audio_stream(&parts.sender).await
+}
+
+/// The test chime as one short run of its own.
+async fn play_chime(parts: &TurnParts) {
+    let sender = &parts.sender;
+    let steps = async {
+        send_event(sender, VoiceAssistantEvent::RunStart, &[]).await?;
+        send_event(sender, VoiceAssistantEvent::TtsStart, &[("text", "Test chime")]).await?;
+        send_event(sender, VoiceAssistantEvent::TtsStreamStart, &[]).await?;
+        let mut pacer = Pacer::new(parts.timings.tts_prebuffer);
+        stream_pcm(sender, &mut pacer, &test_chime_pcm()).await?;
+        end_audio_stream(sender).await
+    };
+    if let Err(err) = steps.await {
+        send_error(sender, err).await;
+    }
+    let _ = send_event(sender, VoiceAssistantEvent::RunEnd, &[]).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The production brain
+// ---------------------------------------------------------------------------------------------
+
+/// The hub's own STT, reflexes, local model and TTS.
+pub(crate) struct StateBrain {
+    state: AppState,
+    /// One `locked_local` thread per satellite for its local chat turns, made on first use.
+    threads: tokio::sync::Mutex<HashMap<String, Uuid>>,
+}
+
+impl StateBrain {
+    pub(crate) fn new(state: AppState) -> Self {
+        Self {
+            state,
+            threads: tokio::sync::Mutex::default(),
+        }
+    }
+
+    async fn thread_for(&self, satellite: &SatelliteContext) -> Result<Uuid, TurnError> {
+        let mut threads = self.threads.lock().await;
+        if let Some(id) = threads.get(&satellite.id) {
+            if matches!(self.state.store.get_thread(*id).await, Ok(Some(_))) {
+                return Ok(*id);
+            }
+        }
+        let now = Utc::now();
+        let title: String = format!("{} (voice)", satellite.name).chars().take(120).collect();
+        let thread = ChatThread {
+            id: Uuid::new_v4(),
+            title,
+            taint_domains: std::collections::BTreeSet::new(),
+            trust: TrustTaint::TrustedUser,
+            // Room audio and commands never reach a cloud prompt through this thread.
+            locked_local: true,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        };
+        self.state
+            .store
+            .create_thread(&thread)
+            .await
+            .map_err(|_| TurnError::ChatFailed)?;
+        threads.insert(satellite.id.clone(), thread.id);
+        Ok(thread.id)
+    }
+}
+
+#[async_trait]
+impl SatelliteBrain for StateBrain {
+    async fn transcribe(&self, wav: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, TurnError> {
+        let service = self
+            .state
+            .audio_service()
+            .ok_or(TurnError::SttUnavailable)?;
+        service
+            .transcribe_wav_in_ram(wav)
+            .await
+            .map_err(|_| TurnError::SttFailed)
+    }
+
+    async fn reflex(&self, utterance: &str, _satellite: &SatelliteContext) -> Option<String> {
+        let action = crate::reflex::match_for_state(&self.state, utterance)?;
+        let Ok(call) = McpToolCall::new(action.server, action.tool, &action.arguments) else {
+            return Some("That command could not be run.".to_owned());
+        };
+        let mut domains =
+            crate::chat::turn_domains(utterance, None, ActiveCapabilities::ALL);
+        if let Some(domain) = self.state.mcp.domain(action.server) {
+            domains.insert(domain);
+        }
+        // A satellite's command is local-only whatever the policy says (ADR-056).
+        let tainted =
+            TaintedContext::new_multi(call.clone(), domains, TrustTaint::TrustedUser).force_local();
+        let policy = self.state.router.policy().await;
+        let gate = GateContext {
+            policy: &policy,
+            consent: None,
+            is_unattended: false,
+        };
+        Some(match self.state.mcp.invoke(tainted, gate).await {
+            Ok(McpInvokeOutcome::Completed { output }) => {
+                if output.as_local_ref().is_error {
+                    "That could not be done.".to_owned()
+                } else {
+                    action.confirmation
+                }
+            }
+            Ok(McpInvokeOutcome::ApprovalRequired { .. }) => {
+                "That needs your approval in the app first.".to_owned()
+            }
+            Err(err) => crate::chat::tool_failure_note(&call, &err),
+        })
+    }
+
+    async fn chat_local(
+        &self,
+        transcript: &str,
+        satellite: &SatelliteContext,
+    ) -> Result<String, TurnError> {
+        let thread_id = self.thread_for(satellite).await?;
+        let mut domains = crate::chat::turn_domains(transcript, None, ActiveCapabilities::ALL);
+        domains.insert(DomainTag::Audio);
+        // Room audio and spoken commands never leave the LAN: locked before anything routes it.
+        let context = TaintedContext::new_multi(
+            transcript.to_owned(),
+            domains,
+            TrustTaint::TrustedUser,
+        )
+        .with_thread_id(thread_id)
+        .force_local();
+        if !context.is_force_local_only() {
+            return Err(TurnError::NotLocal);
+        }
+        let mut request = RouteRequest::new(
+            thread_id,
+            context.as_local_ref().clone(),
+            context.domains().iter().copied(),
+            context.trust(),
+        );
+        request.target = RouteTarget::ForceLocal;
+        request.surface = TurnSurface::QuickChat;
+        request.max_tokens = Some(MAX_CHAT_TOKENS);
+        let mut stream = self
+            .state
+            .router
+            .route_stream(request)
+            .await
+            .map_err(|_| TurnError::ChatFailed)?;
+        // Fail closed if the router ever decided otherwise: nothing is read, stored or spoken.
+        if stream.decision.backend != SelectedBackend::Local || !stream.decision.pinned_local {
+            return Err(TurnError::NotLocal);
+        }
+        while let Some(chunk) = stream.next_chunk().await {
+            match chunk {
+                Ok(StreamChunk::Done) => break,
+                Ok(_) => {}
+                Err(_) => return Err(TurnError::ChatFailed),
+            }
+        }
+        stream.settle_usage().await;
+        let answer = stream.accumulated_text().trim().to_owned();
+        if answer.is_empty() {
+            return Err(TurnError::ChatFailed);
+        }
+        if let Err(err) = stream.persist_turn().await {
+            warn!(error = %err, "could not store a satellite turn");
+        }
+        Ok(answer)
+    }
+
+    async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
+        let service = self.state.tts_service().ok_or(TurnError::TtsUnavailable)?;
+        service
+            .synthesize_sentence(sentence)
+            .await
+            .map_err(|_| TurnError::TtsFailed)
+    }
+
+    async fn record(&self, satellite: &SatelliteContext, outcome: &'static str) {
+        let mut event = audit_event(
+            Actor::LocalUser,
+            "satellite_turn",
+            outcome,
+            json!({ "satellite_id": satellite.id }),
+        );
+        event.domains.insert(DomainTag::Audio);
+        if let Err(err) = self.state.store.append_audit_event(&event).await {
+            warn!(error = %err, "could not record a satellite turn");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dialing and the supervisor
+// ---------------------------------------------------------------------------------------------
+
+/// How satellites are reached. Production dials the LAN only and browses mDNS for heals.
+#[derive(Debug, Clone, Default)]
+pub struct SatelliteNet {
+    /// For tests: where a LAN address actually connects (an in-process mock on loopback).
+    #[cfg(test)]
+    test_dials: BTreeMap<IpAddr, SocketAddr>,
+    /// For tests: what an mDNS browse finds.
+    #[cfg(test)]
+    test_scan: Vec<DiscoveredSatellite>,
+}
+
+impl SatelliteNet {
+    /// For tests only: routes LAN addresses to loopback mocks. Not compiled into production.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        dials: impl IntoIterator<Item = (IpAddr, SocketAddr)>,
+        scan: Vec<DiscoveredSatellite>,
+    ) -> Self {
+        Self {
+            test_dials: dials.into_iter().collect(),
+            test_scan: scan,
+        }
+    }
+
+    async fn dial_addr(
+        &self,
+        addr: std::net::SocketAddr,
+        psk: &SatellitePsk,
+    ) -> SatelliteResult<SatelliteClient> {
+        #[cfg(test)]
+        {
+            let Some(target) = self.test_dials.get(&addr.ip()) else {
+                return Err(SatelliteError::ConnectionClosed { truncated: false });
+            };
+            SatelliteClient::connect_loopback_for_test(
+                *target,
+                psk,
+                APP_NAME,
+                core_satellites::HANDSHAKE_TIMEOUT,
+            )
+            .await
+        }
+        #[cfg(not(test))]
+        {
+            SatelliteClient::connect_lan(addr, psk, APP_NAME).await
+        }
+    }
+
+    /// Dials `config` and verifies its MAC inside the session (every dial).
+    async fn dial(&self, config: &SatelliteConfig) -> SatelliteResult<SatelliteClient> {
+        let psk = config.psk();
+        core_satellites::connect_verified_with(config, |addr| self.dial_addr(addr, psk)).await
+    }
+
+    async fn scan(&self) -> Vec<DiscoveredSatellite> {
+        #[cfg(test)]
+        {
+            self.test_scan.clone()
+        }
+        #[cfg(not(test))]
+        {
+            core_satellites::registry::mdns::browse(HEAL_BROWSE_WINDOW).await
+        }
+    }
+
+    /// A verified session at a healed address, if a device announcing `config`'s MAC proves it.
+    async fn heal(&self, config: &SatelliteConfig) -> Option<(SatelliteConfig, SatelliteClient)> {
+        let discovered = self.scan().await;
+        if discovered.is_empty() {
+            return None;
+        }
+        let psk = config.psk();
+        core_satellites::registry::heal_address_with(config, &discovered, HEAL_TIMEOUT, |addr| {
+            self.dial_addr(addr, psk)
+        })
+        .await
+    }
+}
+
+struct RunningSatellite {
+    context: watch::Sender<SatelliteContext>,
+    control: mpsc::Sender<Control>,
+    connected: Arc<AtomicBool>,
+    task: JoinHandle<()>,
+}
+
+/// The supervisors of every paired satellite.
+pub struct SatelliteManager {
+    net: SatelliteNet,
+    running: StdMutex<BTreeMap<String, RunningSatellite>>,
+    /// Keeps vault read-modify-writes (pair, rename, remove, heal) in order.
+    write: tokio::sync::Mutex<()>,
+    timings: VoiceTimings,
+    /// For tests: a scripted brain instead of [`StateBrain`].
+    brain: StdRwLock<Option<Arc<dyn SatelliteBrain>>>,
+}
+
+impl std::fmt::Debug for SatelliteManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SatelliteManager")
+            .field("running", &self.running_ids())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for SatelliteManager {
+    fn default() -> Self {
+        Self::new(SatelliteNet::default(), VoiceTimings::default())
+    }
+}
+
+impl SatelliteManager {
+    pub(crate) fn new(net: SatelliteNet, timings: VoiceTimings) -> Self {
+        Self {
+            net,
+            running: StdMutex::default(),
+            write: tokio::sync::Mutex::default(),
+            timings,
+            brain: StdRwLock::default(),
+        }
+    }
+
+    /// For tests: turns run on `brain` instead of the hub's own engines.
+    #[cfg(test)]
+    pub(crate) fn set_brain(&self, brain: Arc<dyn SatelliteBrain>) {
+        *self.brain.write().unwrap_or_else(PoisonError::into_inner) = Some(brain);
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, RunningSatellite>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The ids of the satellites with a supervisor.
+    #[must_use]
+    pub fn running_ids(&self) -> Vec<String> {
+        self.running().keys().cloned().collect()
+    }
+
+    /// Whether satellite `id` has a verified, subscribed session now.
+    #[must_use]
+    pub fn is_connected(&self, id: &str) -> bool {
+        self.running()
+            .get(id)
+            .is_some_and(|running| running.connected.load(Ordering::SeqCst))
+    }
+
+    fn brain_for(&self, state: &AppState) -> Arc<dyn SatelliteBrain> {
+        self.brain
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| Arc::new(StateBrain::new(state.clone())))
+    }
+
+    /// Starts (or restarts) the supervisor of `config`.
+    fn start(self: &Arc<Self>, state: &AppState, config: SatelliteConfig) {
+        let (context_tx, context_rx) = watch::channel(SatelliteContext::of(&config));
+        let (control_tx, control_rx) = mpsc::channel(4);
+        let connected = Arc::new(AtomicBool::new(false));
+        let id = config.id().to_owned();
+        let supervisor = Supervisor {
+            manager: Arc::clone(self),
+            store: Arc::clone(&state.store),
+            brain: self.brain_for(state),
+            connected: Arc::clone(&connected),
+        };
+        let task = tokio::spawn(supervisor.run(config, context_rx, control_rx));
+        let old = self.running().insert(
+            id,
+            RunningSatellite {
+                context: context_tx,
+                control: control_tx,
+                connected,
+                task,
+            },
+        );
+        if let Some(old) = old {
+            old.task.abort();
+        }
+    }
+
+    /// Stops the supervisor of `id` (its session says goodbye). `false` if none ran.
+    pub(crate) async fn stop(&self, id: &str) -> bool {
+        let Some(running) = self.running().remove(id) else {
+            return false;
+        };
+        running.task.abort();
+        let _ = running.task.await;
+        true
+    }
+
+    /// Stops every supervisor (at daemon shutdown).
+    pub async fn shutdown(&self) {
+        let all: Vec<RunningSatellite> =
+            std::mem::take(&mut *self.running()).into_values().collect();
+        for running in all {
+            running.task.abort();
+            let _ = running.task.await;
+        }
+    }
+
+    fn relabel(&self, config: &SatelliteConfig) {
+        if let Some(running) = self.running().get(config.id()) {
+            running.context.send_replace(SatelliteContext::of(config));
+        }
+    }
+
+    fn control(&self, id: &str) -> Option<(mpsc::Sender<Control>, bool)> {
+        self.running().get(id).map(|running| {
+            (
+                running.control.clone(),
+                running.connected.load(Ordering::SeqCst),
+            )
+        })
+    }
+}
+
+/// Clears the connected flag however the session ends (including an abort).
+struct ConnectedGuard(Arc<AtomicBool>);
+
+impl ConnectedGuard {
+    fn new(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(Arc::clone(flag))
+    }
+}
+
+impl Drop for ConnectedGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct Supervisor {
+    manager: Arc<SatelliteManager>,
+    store: Arc<SqliteStore>,
+    brain: Arc<dyn SatelliteBrain>,
+    connected: Arc<AtomicBool>,
+}
+
+impl Supervisor {
+    fn backoff(&self, failures: u32) -> Duration {
+        let timings = &self.manager.timings;
+        let factor = 1u32 << failures.saturating_sub(1).min(16);
+        timings
+            .backoff_min
+            .saturating_mul(factor)
+            .min(timings.backoff_max)
+    }
+
+    async fn run(
+        self,
+        mut config: SatelliteConfig,
+        context: watch::Receiver<SatelliteContext>,
+        mut control: mpsc::Receiver<Control>,
+    ) {
+        let id = config.id().to_owned();
+        let mut failures: u32 = 0;
+        loop {
+            let client = match self.manager.net.dial(&config).await {
+                Ok(client) => client,
+                Err(err) => {
+                    failures = failures.saturating_add(1);
+                    warn!(%id, reason = %err, failures, "voice satellite not reachable");
+                    let healed = if failures.is_multiple_of(HEAL_EVERY) {
+                        self.manager.net.heal(&config).await
+                    } else {
+                        None
+                    };
+                    match healed {
+                        Some((healed, client)) => match self.adopt(&id, &healed).await {
+                            Ok(Some(adopted)) => {
+                                info!(%id, "voice satellite found at a new LAN address");
+                                config = adopted;
+                                client
+                            }
+                            Ok(None) => return,
+                            Err(()) => {
+                                tokio::time::sleep(self.backoff(failures)).await;
+                                continue;
+                            }
+                        },
+                        None => {
+                            tokio::time::sleep(self.backoff(failures)).await;
+                            continue;
+                        }
+                    }
+                }
+            };
+            let started = Instant::now();
+            match self.session(client, &context, &mut control).await {
+                Ok(end) => info!(%id, ?end, "voice satellite session ended"),
+                Err(err) => warn!(%id, reason = %err, "voice satellite session failed"),
+            }
+            if started.elapsed() >= STABLE_SESSION {
+                failures = 0;
+            }
+            failures = failures.saturating_add(1);
+            tokio::time::sleep(self.backoff(failures)).await;
+        }
+    }
+
+    /// Subscribes to the voice assistant and runs the voice loop until the session ends.
+    async fn session(
+        &self,
+        mut client: SatelliteClient,
+        context: &watch::Receiver<SatelliteContext>,
+        control: &mut mpsc::Receiver<Control>,
+    ) -> SatelliteResult<LoopEnd> {
+        // Legacy authentication (a no-op on ESPHome 2026.1+), then audio over this connection.
+        client.connect().await?;
+        client
+            .send_message(&Message::SubscribeVoiceAssistantRequest(
+                SubscribeVoiceAssistantRequest {
+                    subscribe: true,
+                    flags: VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO,
+                },
+            ))
+            .await?;
+        let (sender, receiver, task) = core_satellites::spawn_session(client);
+        let _connected = ConnectedGuard::new(&self.connected);
+        let end = run_voice_loop(
+            sender,
+            receiver,
+            Arc::clone(&self.brain),
+            context.clone(),
+            control,
+            self.manager.timings,
+        )
+        .await;
+        // Every sender is gone with the loop, so the session task says goodbye and ends.
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        Ok(end)
+    }
+
+    /// Seals the healed address, keeping the vault's current labels. `Ok(None)` if the satellite
+    /// was removed meanwhile (the supervisor then ends).
+    async fn adopt(&self, id: &str, healed: &SatelliteConfig) -> Result<Option<SatelliteConfig>, ()> {
+        let _ordered = self.manager.write.lock().await;
+        let current = match read_config(&self.store, id).await {
+            Ok(Some(current)) => current,
+            Ok(None) => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let moved = current.with_host_ip(healed.host_ip()).map_err(|_| ())?;
+        let sealed = moved.to_vault_bytes().map_err(|_| ())?;
+        self.store
+            .put_secret(&vault_key(id), &sealed)
+            .await
+            .map_err(|_| ())?;
+        Ok(Some(moved))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The vault store
+// ---------------------------------------------------------------------------------------------
+
+/// The satellite sealed under `id`, if any. One whose payload names another id is refused: a
+/// value moved between vault keys must not take over another satellite's room.
+async fn read_config(store: &SqliteStore, id: &str) -> StoreResult<Option<SatelliteConfig>> {
+    let Some(value) = store.get_secret(&vault_key(id)).await? else {
+        return Ok(None);
+    };
+    Ok(open_sealed(id, &value))
+}
+
+fn open_sealed(id: &str, value: &[u8]) -> Option<SatelliteConfig> {
+    match SatelliteConfig::from_vault_bytes(value) {
+        Ok(config) if config.id() == id => Some(config),
+        Ok(_) => {
+            warn!(%id, "a sealed voice satellite names another id; left out");
+            None
+        }
+        Err(err) => {
+            warn!(%id, reason = %err, "a sealed voice satellite is not usable; left out");
+            None
+        }
+    }
+}
+
+/// Every usable satellite in the vault, by id.
+pub(crate) async fn load_configs(store: &SqliteStore) -> StoreResult<Vec<SatelliteConfig>> {
+    let mut out = Vec::new();
+    for key in store.list_secret_keys().await? {
+        let Some(id) = id_of_vault_key(&key) else {
+            continue;
+        };
+        let Some(value) = store.get_secret(&key).await? else {
+            continue;
+        };
+        if let Some(config) = open_sealed(id, &value) {
+            out.push(config);
+        }
+    }
+    Ok(out)
+}
+
+/// Starts the supervisor of every satellite paired in the vault and returns how many. With none
+/// paired nothing is spawned.
+pub async fn start_satellites(state: &AppState) -> StoreResult<usize> {
+    let _ordered = state.satellites.write.lock().await;
+    let configs = load_configs(&state.store).await?;
+    for config in &configs {
+        info!(id = %config.id(), "following the paired voice satellite");
+        state.satellites.start(state, config.clone());
+    }
+    Ok(configs.len())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routes (this machine only)
+// ---------------------------------------------------------------------------------------------
+
+fn this_machine_only(actor: Actor) -> Result<(), ApiError> {
+    match actor {
+        Actor::Device(_) => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this_machine_only",
+            "Voice satellites are managed on this machine only.",
+        )),
+        Actor::LocalUser | Actor::ConfigFile => Ok(()),
+    }
+}
+
+/// A body error that never echoes the body (it may hold the key).
+fn body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    body.map(|Json(value)| value).map_err(|rejection| {
+        ApiError::new(
+            rejection.status(),
+            "invalid_request",
+            "The request body is not a valid satellite request.",
+        )
+    })
+}
+
+fn config_error(err: &SatelliteError) -> ApiError {
+    match err {
+        SatelliteError::AddressNotAllowed(_) => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "not_lan",
+            "host_ip must be the satellite's private LAN address, such as 192.168.1.40.",
+        ),
+        SatelliteError::PortNotAllowed(_) => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_port",
+            "port must be 1024 or above (ESPHome uses 6053).",
+        ),
+        SatelliteError::InvalidPsk => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_psk",
+            "The encryption key must be the 44-character base64 key from the device's ESPHome configuration.",
+        ),
+        SatelliteError::InvalidConfig(field) => ApiError::invalid(format!(
+            "{field} is not valid (the room must be at most 64 characters of plain text)"
+        )),
+        other => ApiError::internal(other),
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= core_satellites::registry::MAX_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// A lowercase slug of `name` ("Kitchen Satellite" -> `kitchen-satellite`).
+fn slug_of(name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            slug.push(c);
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.trim_end_matches('-').chars().take(32).collect();
+    let slug = slug.trim_end_matches('-').to_owned();
+    if slug.is_empty() {
+        "satellite".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// What the API shows of a satellite. Never the key.
+fn public_view(config: &SatelliteConfig, connected: bool) -> Value {
+    json!({
+        "id": config.id(),
+        "name": config.name(),
+        "room": config.room(),
+        "host_ip": config.host_ip(),
+        "port": config.port(),
+        "mac": config.mac(),
+        "connected": connected,
+    })
+}
+
+async fn audit(state: &AppState, actor: Actor, outcome: &str, id: &str) -> Result<(), ApiError> {
+    let event = audit_event(actor, "voice_satellite", outcome, json!({ "id": id }));
+    state.store.append_audit_event(&event).await?;
+    Ok(())
+}
+
+/// `GET /satellites`: the paired satellites and whether each is connected. Never the key.
+pub async fn list(State(state): State<AppState>, actor: Actor) -> Result<Json<Value>, ApiError> {
+    this_machine_only(actor)?;
+    let configs = load_configs(&state.store).await?;
+    let satellites: Vec<Value> = configs
+        .iter()
+        .map(|config| public_view(config, state.satellites.is_connected(config.id())))
+        .collect();
+    Ok(Json(json!({ "satellites": satellites })))
+}
+
+/// `POST /satellites`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewSatellite {
+    /// A lowercase slug; made from `name` when left out.
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    room: Option<String>,
+    host_ip: String,
+    /// ESPHome's 6053 when left out.
+    #[serde(default)]
+    port: Option<u16>,
+    mac: String,
+    /// The 44-character base64 `api: encryption: key:`. Wiped when dropped; never echoed.
+    #[serde(with = "crate::connectors::zstr")]
+    psk: Zeroizing<String>,
+}
+
+/// `POST /satellites`: validates (LAN unicast address, port of at least 1024, canonical base64
+/// key that is not all zeros, plain-text room), seals into the vault and starts the supervisor.
+pub async fn create(
+    State(state): State<AppState>,
+    actor: Actor,
+    request: Result<Json<NewSatellite>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    this_machine_only(actor)?;
+    let request = body(request)?;
+    let host_ip: IpAddr = request
+        .host_ip
+        .trim()
+        .parse()
+        .map_err(|_| config_error(&SatelliteError::InvalidConfig("host_ip")))?;
+    let psk = SatellitePsk::from_base64(&request.psk).map_err(|err| config_error(&err))?;
+    drop(request.psk);
+    let id = match request.id.as_deref() {
+        Some(id) if valid_id(id) => id.to_owned(),
+        Some(_) => return Err(ApiError::invalid("id must be a lowercase slug of letters, digits, - and _")),
+        None => slug_of(&request.name),
+    };
+    let config = SatelliteConfig::new(
+        &id,
+        request.name.trim(),
+        request.room.as_deref().map(str::trim),
+        host_ip,
+        request.port.unwrap_or(DEFAULT_PORT),
+        &request.mac,
+        psk,
+    )
+    .map_err(|err| config_error(&err))?;
+    to_completion(async move {
+        let _ordered = state.satellites.write.lock().await;
+        let key = vault_key(config.id());
+        if state.store.get_secret(&key).await?.is_some() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "id_taken",
+                "A voice satellite is already paired under this id. Remove it first.",
+            ));
+        }
+        let paired = load_configs(&state.store).await?;
+        if paired.len() >= MAX_SATELLITES {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "too_many",
+                "Too many voice satellites are paired.",
+            ));
+        }
+        if paired.iter().any(|other| other.mac() == config.mac()) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "already_paired",
+                "This voice satellite is already paired.",
+            ));
+        }
+        let sealed = config.to_vault_bytes().map_err(|err| config_error(&err))?;
+        state.store.put_secret(&key, &sealed).await?;
+        drop(sealed);
+        state.satellites.start(&state, config.clone());
+        audit(&state, actor, "satellite_paired", config.id()).await?;
+        info!(id = %config.id(), "voice satellite paired");
+        Ok((StatusCode::CREATED, Json(public_view(&config, false))))
+    })
+    .await
+}
+
+/// `Some(value)` for a present field, also `null` (`Some(None)`); absent stays `None`.
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+/// `PATCH /satellites/:id`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SatellitePatch {
+    #[serde(default)]
+    name: Option<String>,
+    /// `null` clears the room.
+    #[serde(default, deserialize_with = "present")]
+    room: Option<Option<String>>,
+}
+
+/// `PATCH /satellites/:id`: renames it or changes its room; the next turn uses the new room.
+pub async fn update(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<String>,
+    request: Result<Json<SatellitePatch>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    this_machine_only(actor)?;
+    if !valid_id(&id) {
+        return Err(ApiError::not_found("voice satellite"));
+    }
+    let patch = body(request)?;
+    if patch.name.is_none() && patch.room.is_none() {
+        return Err(ApiError::invalid("name or room must be given"));
+    }
+    to_completion(async move {
+        let _ordered = state.satellites.write.lock().await;
+        let current = read_config(&state.store, &id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("voice satellite"))?;
+        let name = patch.name.as_deref().map_or(current.name(), str::trim);
+        let room = match &patch.room {
+            None => current.room(),
+            Some(room) => room.as_deref().map(str::trim),
+        };
+        let updated = current
+            .with_labels(name, room)
+            .map_err(|err| config_error(&err))?;
+        let sealed = updated.to_vault_bytes().map_err(|err| config_error(&err))?;
+        state.store.put_secret(&vault_key(&id), &sealed).await?;
+        drop(sealed);
+        state.satellites.relabel(&updated);
+        audit(&state, actor, "satellite_updated", &id).await?;
+        Ok(Json(public_view(&updated, state.satellites.is_connected(&id))))
+    })
+    .await
+}
+
+/// `DELETE /satellites/:id`: stops the supervisor and wipes the satellite from the vault.
+pub async fn delete(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    this_machine_only(actor)?;
+    if !valid_id(&id) {
+        return Err(ApiError::not_found("voice satellite"));
+    }
+    to_completion(async move {
+        let _ordered = state.satellites.write.lock().await;
+        let stopped = state.satellites.stop(&id).await;
+        let existed = state.store.delete_secret(&vault_key(&id)).await?;
+        if !existed && !stopped {
+            return Err(ApiError::not_found("voice satellite"));
+        }
+        audit(&state, actor, "satellite_removed", &id).await?;
+        info!(%id, "voice satellite removed");
+        Ok(Json(json!({ "deleted": true, "id": id })))
+    })
+    .await
+}
+
+/// `POST /satellites/:id/test-chime`: plays a short synthesized chime over the live session.
+pub async fn test_chime(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    this_machine_only(actor)?;
+    if !valid_id(&id) {
+        return Err(ApiError::not_found("voice satellite"));
+    }
+    let not_connected = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "not_connected",
+            "The voice satellite is not connected right now.",
+        )
+    };
+    let (control, connected) = state
+        .satellites
+        .control(&id)
+        .ok_or_else(|| ApiError::not_found("voice satellite"))?;
+    if !connected {
+        return Err(not_connected());
+    }
+    let (reply, started) = oneshot::channel();
+    control
+        .send(Control::Chime(reply))
+        .await
+        .map_err(|_| not_connected())?;
+    match tokio::time::timeout(CHIME_START_TIMEOUT, started).await {
+        Ok(Ok(Ok(()))) => Ok((StatusCode::ACCEPTED, Json(json!({ "status": "playing" })))),
+        Ok(Ok(Err(_busy))) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "busy",
+            "The voice satellite is answering right now. Try again in a moment.",
+        )),
+        _ => Err(not_connected()),
+    }
+}

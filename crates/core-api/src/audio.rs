@@ -195,6 +195,33 @@ impl AudioMemoService {
     fn decodes(&self, format: AudioMemoFormat) -> bool {
         format != AudioMemoFormat::OpusOgg || self.has_opus
     }
+
+    /// Issue #92: transcribes a voice satellite's 16 kHz mono WAV in RAM only, like
+    /// `POST /audio/transcribe` (nothing is stored), and one at a time with the memos
+    /// ([`MAX_RUNNING_MEMOS`]). The WAV is wiped when the transcription ends.
+    pub(crate) async fn transcribe_wav_in_ram(
+        &self,
+        wav: Zeroizing<Vec<u8>>,
+    ) -> AudioResult<Zeroizing<String>> {
+        let _turn = Arc::clone(&self.running)
+            .acquire_owned()
+            .await
+            .map_err(|_| AudioError::AsrError("transcription queue closed".to_owned()))?;
+        let transcriber = Arc::clone(&self.transcriber);
+        let received_at = Utc::now();
+        let summary = tokio::task::spawn_blocking(move || {
+            let result =
+                transcriber.transcribe_ephemeral(AudioMemoFormat::WavPcm16, &wav, received_at);
+            drop(wav);
+            result
+        })
+        .await
+        .map_err(|_| AudioError::AsrError("transcription panicked".to_owned()))??;
+        let mut transcripts = summary.transcripts;
+        let text = Zeroizing::new(transcripts.join(" "));
+        transcripts.iter_mut().for_each(Zeroize::zeroize);
+        Ok(text)
+    }
 }
 
 /// Maps `Content-Type` to a memo format. `None` for anything else.
@@ -537,6 +564,18 @@ impl TtsService {
     }
 }
 
+impl TtsService {
+    /// Issue #92: speaks one sentence for a voice satellite, waiting for a slot among
+    /// [`MAX_RUNNING_TTS`] instead of refusing (a satellite turn has nobody to retry).
+    pub(crate) async fn synthesize_sentence(&self, text: &str) -> AudioResult<Zeroizing<Vec<u8>>> {
+        let _slot = Arc::clone(&self.running)
+            .acquire_owned()
+            .await
+            .map_err(|_| AudioError::TtsError("speech queue closed".to_owned()))?;
+        self.engine.synthesize(text, None, None).await
+    }
+}
+
 /// Body of `POST /audio/tts`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -547,7 +586,7 @@ pub struct TtsRequest {
 }
 
 /// Splits stripped text into sentence chunks packed up to the chunker's limit.
-fn speech_chunks(spoken: &str) -> Vec<String> {
+pub(crate) fn speech_chunks(spoken: &str) -> Vec<String> {
     let mut chunker = SentenceChunker::new(DEFAULT_SENTENCE_MAX_CHARS);
     let mut chunks = chunker.push(spoken);
     chunks.extend(chunker.finish());

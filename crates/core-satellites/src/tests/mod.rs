@@ -1,8 +1,10 @@
 //! Adversarial tests of the satellite client against an in-process ESPHome Noise server.
 
+mod audio_tests;
 mod mock;
 mod proto_tests;
 mod registry_tests;
+mod session_tests;
 mod transport;
 
 use zeroize::Zeroizing;

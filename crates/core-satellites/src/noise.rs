@@ -24,6 +24,12 @@
 //! decryption, nonce, framing, I/O or write-timeout error — or a `NoiseStream::send` future
 //! dropped mid-write — the session is closed for good.
 //!
+//! The write bound is a *cumulative stall deadline* (Issue #92, closing #90 re-check note N-1):
+//! it is anchored when the outbox goes from empty to pending and cleared only once the outbox is
+//! drained. A caller that keeps interrupting the flush (for example `recv_message_timeout` polls
+//! shorter than [`WRITE_TIMEOUT`] while an automatic `PingResponse` is stuck) therefore cannot
+//! restart the clock: the first flush attempt after the deadline fails with `Stage::Write`.
+//!
 //! Encrypted frames go through an *outbox* in nonce order, and bytes leave it only once the
 //! socket accepted them. `NoiseStream::send_resumable` (used for automatic replies such as a
 //! `PingResponse` while receiving) is therefore cancel-safe: a dropped write resumes on the next
@@ -36,6 +42,7 @@ use std::time::Duration;
 
 use snow::{Builder, TransportState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::error::{transport_noise_error, SatelliteError, SatelliteResult, Stage};
@@ -226,8 +233,12 @@ pub(crate) struct NoiseStream<S> {
     /// Encrypted frames not yet accepted by the socket, in nonce order. Only whole frames are
     /// appended, and bytes are removed only after a write completed, so a dropped write resumes.
     outbox: Vec<u8>,
-    /// Bound on one [`Self::flush_outbox`] ([`WRITE_TIMEOUT`]; shorter in tests).
+    /// Bound on draining the outbox ([`WRITE_TIMEOUT`]; shorter in tests).
     write_timeout: Duration,
+    /// When the pending outbox must be drained by: set when a flush finds the outbox pending and
+    /// no deadline yet, cleared only when the outbox is empty. Interrupted flushes keep it, so the
+    /// stall bound is cumulative (Issue #92, #90 note N-1).
+    stall_deadline: Option<Instant>,
     /// Set on any failure, and while a [`Self::send`] is in flight (so a dropped send closes).
     failed: bool,
 }
@@ -261,6 +272,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
                 server_hello,
                 outbox: Vec::new(),
                 write_timeout: WRITE_TIMEOUT,
+                stall_deadline: None,
                 failed: false,
             }),
             // Dropping `stream` closes the socket.
@@ -285,6 +297,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
     pub(crate) fn close_now(&mut self) {
         self.failed = true;
         self.outbox.clear();
+        self.stall_deadline = None;
     }
 
     fn ensure_open(&self) -> SatelliteResult<()> {
@@ -325,19 +338,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
         Ok(())
     }
 
-    /// Writes the outbox out, bounded by the write timeout.
+    /// Writes the outbox out, bounded by the cumulative stall deadline.
     ///
     /// Cancel-safe: bytes leave the outbox only after the socket accepted them, so a dropped call
-    /// resumes where it stopped. A timeout ([`Stage::Write`]) or I/O error closes the session.
+    /// resumes where it stopped. The deadline is anchored the first time a flush finds the outbox
+    /// pending and survives dropped calls, so repeated short interruptions cannot extend it. A
+    /// missed deadline ([`Stage::Write`]) or an I/O error closes the session.
     async fn flush_outbox(&mut self) -> SatelliteResult<()> {
         if self.outbox.is_empty() {
+            self.stall_deadline = None;
             return Ok(());
         }
         let limit = self.write_timeout;
+        let deadline = *self
+            .stall_deadline
+            .get_or_insert_with(|| Instant::now() + limit);
         let outcome =
-            tokio::time::timeout(limit, write_out(&mut self.stream, &mut self.outbox)).await;
+            tokio::time::timeout_at(deadline, write_out(&mut self.stream, &mut self.outbox)).await;
         match outcome {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                self.stall_deadline = None;
+                Ok(())
+            }
             Ok(Err(err)) => Err(self.fail(err.into())),
             Err(_) => Err(self.fail(SatelliteError::Timeout(Stage::Write))),
         }

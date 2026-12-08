@@ -6,6 +6,7 @@ mod config;
 mod integrations;
 mod keystore;
 mod launch;
+mod satellites;
 mod secrets;
 mod voice;
 
@@ -810,6 +811,9 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     core_api::start_hue_bridges(&state)
         .await
         .context("cannot read the paired Hue bridges")?;
+    // Voice satellites paired in the web app (Issue #92): one LAN-only supervisor each, every
+    // turn on this machine. `POST /satellites` and `DELETE /satellites/:id` start and stop them.
+    satellites::start(&state).await?;
     // Spotify accounts connected in the web app (Issue #26b): their listening-history pollers and
     // the built-in `spotify` tools. The OAuth callback and disconnect start and stop them live.
     core_api::start_spotify_accounts(&state)
@@ -880,6 +884,7 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     core_api::stop_managed_voice(&stopping).await;
     stopping.connectors().shutdown().await;
     stopping.hue().shutdown().await;
+    satellites::stop(&stopping).await;
     background.shutdown().await;
     core_api::stop_lan(&stopping).await;
     core_api::stop_relay(&stopping).await;
