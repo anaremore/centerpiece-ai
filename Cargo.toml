@@ -14,6 +14,7 @@ members = [
     "crates/core-mcp",
     "crates/core-api",
     "crates/core-voice",
+    "crates/core-satellites",
     "crates/daemon",
     "crates/eval-harness",
 ]

@@ -1,0 +1,38 @@
+[package]
+name = "core-satellites"
+description = "LAN-only ESPHome Native API (Noise_NNpsk0_25519_ChaChaPoly_SHA256) client for local voice satellites"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Constant-time base64 for the 44-character ESPHome `api: encryption: key:` PSK.
+base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+# `lan_guard::is_lan_unicast_ip`: the one LAN-only address policy shared with the Hue bridge and
+# the LAN-direct listener (ADR-052).
+core-connectors = { path = "../core-connectors" }
+# Issue #90 (ADR-054): optional live `_esphomelib._tcp.local.` browse; the same pinned version as
+# the LAN beacon in `core-api`.
+mdns-sd = { version = "=0.22.0", default-features = false, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+# The Noise Protocol Framework (pure Rust). Only the primitives ESPHome's single protocol needs:
+# X25519, ChaCha20-Poly1305, SHA-256, OS randomness for the ephemeral key.
+snow = { version = "0.10.3", default-features = false, features = [
+    "std",
+    "use-chacha20poly1305",
+    "use-curve25519",
+    "use-getrandom",
+    "use-sha2",
+] }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[features]
+default = []
+# Live mDNS discovery of ESPHome devices. The address filter and the IP-heal logic are always
+# built; only the multicast browse needs this.
+mdns = ["dep:mdns-sd"]
