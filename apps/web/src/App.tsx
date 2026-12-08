@@ -79,7 +79,7 @@ function ViewLoading() {
   return (
     <div className="flex flex-col gap-6">
       <Skeleton className="h-8 w-40" label="Loading view" />
-      <Skeleton className="h-24" label="Loading view" />
+      <Skeleton className="h-24" />
     </div>
   );
 }
@@ -93,10 +93,16 @@ function useAttention(view: string): boolean {
   const [attention, setAttention] = useState(false);
   useEffect(() => {
     let live = true;
+    let gen = 0;
+    let lastAt = 0;
     const check = () => {
       if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (gen > 0 && now - lastAt < 150) return;
+      lastAt = now;
+      const seq = ++gen;
       void Promise.allSettled([api.listApprovals(undefined, 50), api.pulse()]).then(([approvals, pulse]) => {
-        if (!live) return;
+        if (!live || seq !== gen) return;
         setAttention(
           needsAttention({
             approvals: approvals.status === "fulfilled" ? approvals.value : undefined,

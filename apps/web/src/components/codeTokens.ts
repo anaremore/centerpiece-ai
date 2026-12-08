@@ -60,9 +60,11 @@ function commentStyle(lang: string): CommentStyle {
   return "c";
 }
 
-/** `"…"` and `'…'` end at the line; a `` `…` `` template may span lines. */
-const STRING = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\[\s\S])*`/.source;
-const NUMBER = /\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)[a-zA-Z0-9]*\b/.source;
+/** `"…"` and `'…'` end at the line (or EOL if unclosed); a `` `…` `` template may span lines. */
+const STRING = /"(?:[^"\\\n]|\\.)*(?:"|\n|$)|'(?:[^'\\\n]|\\.)*(?:'|\n|$)|`(?:[^`\\]|\\[\s\S])*(?:`|$)/.source;
+const NUMBER =
+  /\b(?:0[xX][0-9a-fA-F_]+(?:[g-zG-Z][a-zA-Z0-9]*)?|0[bB][01_]+(?:[2-9a-zA-Z][a-zA-Z0-9]*)?|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?(?:[a-zA-Z][a-zA-Z0-9]*)?)\b/
+    .source;
 const WORD = /[A-Za-z_$][\w$]*/.source;
 
 const COMMENT: Record<CommentStyle, string> = {
@@ -80,7 +82,7 @@ const PATTERNS: Record<CommentStyle, RegExp> = {
 
 function wordKind(word: string): TokenKind {
   if (KEYWORDS.has(word)) return "keyword";
-  if (PRIMITIVES.has(word) || /^[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*$/u.test(word)) return "type";
+  if (PRIMITIVES.has(word) || /^[A-Z][A-Z0-9_]*[a-z][A-Za-z0-9_]*$/u.test(word)) return "type";
   return "plain";
 }
 

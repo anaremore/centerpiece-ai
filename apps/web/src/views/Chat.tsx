@@ -3272,6 +3272,10 @@ export function Bubble({
   // Touch only: hidden (not merely transparent, so nothing invisible takes a tap) until shown.
   const touchRow = touchActionsShown(latest, toggled) ? "" : "[@media(hover:none)]:hidden";
   const onTap = (event: MouseEvent<HTMLElement>) => {
+    if (latest) {
+      pressedWith.current = undefined;
+      return;
+    }
     const target = event.target as Element;
     if (
       tapTogglesActions({

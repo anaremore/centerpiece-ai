@@ -279,6 +279,11 @@ function Lightbox({
   };
   const onSwipeDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.pointerType === "mouse") return; // A mouse has the arrows, ← → and Esc.
+    if (!event.isPrimary) {
+      swipe.current = undefined;
+      place("", "", true);
+      return;
+    }
     if ((event.target as Element).closest("button,a")) return;
     event.currentTarget.setPointerCapture?.(event.pointerId);
     const velocity = new Velocity();

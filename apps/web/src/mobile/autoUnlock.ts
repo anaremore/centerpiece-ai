@@ -35,8 +35,9 @@ export class AutoUnlock {
    * open. Taking it disarms it, whatever the prompt's outcome.
    */
   take(locked: boolean): boolean {
-    if (!this.#armed || !locked || this.#prompting) return false;
+    if (!this.#armed) return false;
     this.#armed = false;
+    if (!locked || this.#prompting) return false;
     return true;
   }
 

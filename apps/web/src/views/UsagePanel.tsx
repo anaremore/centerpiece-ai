@@ -449,7 +449,8 @@ function TokensTab({ report }: { report: UsageReport }) {
   // Issue #94: the bar under a finger or the mouse, read out above the chart (touch has no hover).
   const [scrub, setScrub] = useState<number | null>(null);
   const pressed = useRef(false);
-  const picked = scrub === null ? undefined : columns[scrub];
+  const activeScrub = scrub !== null && scrub < columns.length ? scrub : null;
+  const picked = activeScrub === null ? undefined : columns[activeScrub];
   const scrubTo = (event: PointerEvent<HTMLDivElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
     setScrub(scrubIndex(event.clientX, box.left, box.width, columns.length));
@@ -514,7 +515,7 @@ function TokensTab({ report }: { report: UsageReport }) {
               {columns.map((column, i) => {
                 let y = 100;
                 return (
-                  <g key={column.start} opacity={scrub === null || scrub === i ? 1 : 0.4}>
+                  <g key={column.start} opacity={activeScrub === null || activeScrub === i ? 1 : 0.4}>
                     {TOKEN_SERIES.map((series) => {
                       const h = (column[series.key] / max) * 100;
                       y -= h;

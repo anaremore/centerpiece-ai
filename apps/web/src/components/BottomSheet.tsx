@@ -38,8 +38,13 @@ export function BottomSheet({
   const drag = useRef<{ id: number; startY: number; dy: number; velocity: Velocity }>(undefined);
 
   const settle = (element: HTMLDialogElement, dismiss: boolean) => {
-    // Dismissed, it closes from where the finger left it (a closing modal leaves at once).
-    if (dismiss) return onClose();
+    if (dismiss) {
+      onClose();
+      // If onClose declined dismissal (e.g. delete in flight), snap the open sheet back cleanly.
+      element.style.transition = "transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1)";
+      element.style.transform = "";
+      return;
+    }
     element.style.transition = "transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1)";
     element.style.transform = "";
   };

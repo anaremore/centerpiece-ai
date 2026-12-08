@@ -73,6 +73,23 @@ describe("tokenizeCode (Issue #94)", () => {
     const code = "let x = 1;\n".repeat(HIGHLIGHT_MAX_CHARS / 10);
     assert.deepEqual(tokenizeCode(code, "ts"), [{ kind: "plain", text: code }]);
   });
+
+  it("stays linear on pathological 20k-char inputs (zero quadratic backtracking)", () => {
+    const cases = [
+      "0".repeat(19_998) + "a_",
+      "0x" + "0".repeat(19_996) + "g_",
+      "A" + "a".repeat(19_998) + "$",
+      '"' + '\\"'.repeat(9_999),
+      "`" + "\\`".repeat(9_999),
+    ];
+    const start = performance.now();
+    for (const input of cases) {
+      const tokens = tokenizeCode(input, "ts");
+      assert.equal(tokens.map((t) => t.text).join(""), input);
+    }
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 100, `expected <100ms for all 5 pathological 20k cases, got ${elapsed.toFixed(1)}ms`);
+  });
 });
 
 describe("renderCodeTokens: zero HTML injection", () => {
