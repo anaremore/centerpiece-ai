@@ -211,7 +211,7 @@ export function PrivacySection({ onChange = noop }: { onChange?: () => void }) {
 export function DevicesSection() {
   const [eventType, setEventType] = useState("");
   const audit = useResource(() => api.audit(eventType || undefined), eventType, "audit");
-  const isRemote = useRemote().mode === "remote";
+  const isRemote = useRemote().mode !== "local";
   return (
     <>
       <Devices onChange={audit.reload} />

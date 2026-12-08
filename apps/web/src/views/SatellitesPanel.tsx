@@ -277,6 +277,8 @@ function SatellitesLocal({ onChange }: { onChange?: () => void }) {
                   <Button
                     look="primary"
                     className="shrink-0"
+                    disabled={!device.noise}
+                    title={!device.noise ? "Enable Noise API encryption in ESPHome YAML before pairing" : undefined}
                     onClick={() => prefillDiscovered(device)}
                   >
                     Pair
@@ -422,7 +424,9 @@ function SatellitesLocal({ onChange }: { onChange?: () => void }) {
                 ref={pskInputRef}
                 id={`${formId}-psk`}
                 type="password"
-                autoComplete="off"
+                autoComplete="new-password"
+                data-1p-ignore
+                data-lpignore="true"
                 spellCheck={false}
                 placeholder="44-character base64 key"
                 className="font-mono text-sm"
@@ -555,13 +559,15 @@ function SatelliteRow({
         <div className="min-w-0 flex flex-col gap-1.5">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-medium wrap-anywhere">{satellite.name}</span>
-            <Badge className={STATUS_TEXT[status.accent]}>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border border-line bg-raised px-2.5 py-0.5 text-xs font-medium ${STATUS_TEXT[status.accent]}`}
+            >
               <span
                 aria-hidden
                 className={`size-1.5 rounded-full ${STATUS_DOT[status.accent]}`}
               />
               {status.label}
-            </Badge>
+            </span>
             {!editingRoom && (
               satellite.room ? (
                 <Badge>{satellite.room}</Badge>
