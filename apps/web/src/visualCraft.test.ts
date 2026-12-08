@@ -311,9 +311,9 @@ describe("grouped command palette", () => {
     const trigger = /aria-label="Quick actions"\s+aria-haspopup="dialog"\s+className="[^"]*size-11[^"]*"/u;
     assert.match(app, trigger, "the views' phone header");
     assert.match(app.slice(app.indexOf('aria-haspopup="dialog"')), /md:hidden/u);
-    const chat = source("./views/Chat.tsx");
-    assert.match(chat, /window\.dispatchEvent\(new Event\(OPEN_PALETTE_EVENT\)\)/u);
-    assert.match(chat, trigger, "the chat list's header");
+    const sidebar = source("./views/chat/ThreadSidebar.tsx");
+    assert.match(sidebar, /window\.dispatchEvent\(new Event\(OPEN_PALETTE_EVENT\)\)/u);
+    assert.match(sidebar, trigger, "the chat list's header");
   });
 });
 
@@ -365,8 +365,9 @@ describe("↑ to edit the last message", () => {
 
   it("is wired into the Chat composer through the non-destructive Edit & resend", () => {
     const chat = source("./views/Chat.tsx");
+    const composer = source("./views/chat/ComposerBar.tsx");
     assert.match(chat, /const last = lastUserMessage\(messages\);\s+if \(!last\) return false;\s+editAndResend\(last\);/u);
-    assert.match(chat, /recallsLastMessage\(\s*\{[\s\S]*?\},\s*\{ draft, files: files\.length, busy: waiting, editing \},\s*\) &&\s*onRecallLast\(\)/u);
+    assert.match(composer, /recallsLastMessage\(\s*\{[\s\S]*?\},\s*\{ draft, files: files\.length, busy: waiting, editing \},\s*\) &&\s*onRecallLast\(\)/u);
     // Edit & resend still keeps the earlier draft for Cancel.
     assert.match(chat, /setEditing\(\(current\) => current \?\? \{ previousDraft: draft \}\);/u);
   });
@@ -421,15 +422,20 @@ describe("mineral / archival inks (Issue #93)", () => {
       rule(css, "@utility lamp-wash"),
       /radial-gradient\(\s*560px circle at 50% 0%,\s*color-mix\(in oklab, var\(--lamp\) 4%, transparent\),\s*transparent\s*\)/u,
     );
-    assert.match(source("./views/Chat.tsx"), /className="lamp-wash pointer-events-none absolute inset-x-0 top-0/u);
+    assert.match(source("./views/chat/ChatTranscript.tsx"), /className="lamp-wash pointer-events-none absolute inset-x-0 top-0/u);
   });
 
   it("moves focus, search marks, the Settings tab and the user's bubble off the privacy hues", () => {
     const chat = source("./views/Chat.tsx");
-    assert.match(chat, /focus-within:border-accent\/45/u);
-    assert.match(chat, /const FLASH = \["bg-accent\/12", "ring-1", "ring-accent\/35",/u);
-    assert.ok(!/bg-ask\/10|ring-ask\/30/u.test(chat), "a found message is not a consent prompt");
-    assert.match(chat, /border-accent\/15 bg-\[color-mix\(in_oklab,var\(--raised\)_94%,var\(--accent\)\)\]/u);
+    const composer = source("./views/chat/ComposerBar.tsx");
+    const transcript = source("./views/chat/Transcript.tsx");
+    const messageList = source("./views/chat/MessageList.tsx");
+    assert.match(composer, /focus-within:border-accent\/45/u);
+    assert.match(transcript, /const FLASH = \["bg-accent\/12", "ring-1", "ring-accent\/35",/u);
+    for (const file of [chat, composer, transcript, messageList]) {
+      assert.ok(!/bg-ask\/10|ring-ask\/30/u.test(file), "a found message is not a consent prompt");
+    }
+    assert.match(messageList, /border-accent\/15 bg-\[color-mix\(in_oklab,var\(--raised\)_94%,var\(--accent\)\)\]/u);
     assert.match(source("./components/PaletteChatSearch.tsx"), /<mark key=\{index\} className="rounded bg-accent\/12 /u);
     assert.match(source("./views/Settings.tsx"), /aria-selected:border-accent /u);
   });
@@ -472,7 +478,7 @@ describe("mineral / archival inks (Issue #93)", () => {
     assert.match(cards, /<MicroBar value=\{progress\} ink="rose" \/>/u);
     assert.match(cards, /<MicroBar value=\{view\.progress\} ink="plum" \/>/u);
     assert.match(cards, /rounded-xl bg-panel wrap-normal/u);
-    assert.match(source("./views/Chat.tsx"), /INK_WELL\[kindInk\(kind\)\]/u);
+    assert.match(source("./views/chat/RecoveryAndStarters.tsx"), /INK_WELL\[kindInk\(kind\)\]/u);
   });
 
   it("puts the phone's current tab in a soft capsule", () => {

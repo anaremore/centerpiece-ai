@@ -53,7 +53,7 @@ describe("Quick Chat at the 420px minimum", () => {
     assert.match(header, /hidden whitespace-nowrap @\[680px\]:inline">Open Control Plane</u);
     assert.match(header, /aria-label="Open Control Plane"/u, "the icon-only button keeps a name");
     assert.match(header, /<PrivacyPill[\s\S]*?compact\s*\/>/u);
-    assert.match(source("./views/Chat.tsx"), /const detail = compact \? "hidden @\[520px\]:inline" : "";/u);
+    assert.match(source("./views/chat/PrivacyControls.tsx"), /const detail = compact \? "hidden @\[520px\]:inline" : "";/u);
   });
 
   it("wraps the composer bar", () => {

@@ -83,13 +83,22 @@ describe("relative time on chat rows", () => {
 describe("chat list source invariants", () => {
   const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
   const chat = source("./Chat.tsx");
+  const sidebar = source("./chat/ThreadSidebar.tsx");
+  const threadRow = source("./chat/ThreadRow.tsx");
 
   it("is brand-neutral and renders no raw HTML", () => {
-    for (const file of [chat, source("./chatListModel.ts"), source("../App.tsx"), source("../settingsRoute.ts")]) {
+    for (const file of [
+      chat,
+      sidebar,
+      threadRow,
+      source("./chatListModel.ts"),
+      source("../App.tsx"),
+      source("../settingsRoute.ts"),
+    ]) {
       assert.doesNotMatch(file, /centerpiece/iu);
       assert.doesNotMatch(file, /dangerouslySetInnerHTML/u);
     }
-    const list = chat.slice(chat.indexOf("function ChatList("), chat.indexOf("function ChatListRow("));
+    const list = sidebar.slice(sidebar.indexOf("export function ChatList("), sidebar.indexOf("function SearchHits("));
     assert.match(list, /const brand = useBrand\(\);/u);
     assert.match(list, /\{brand\.display_name\}/u);
   });
@@ -239,8 +248,11 @@ describe("threadTopics (Issue #93)", () => {
   });
 
   it("feeds the row's squircle and chips, without the old +N overflow", () => {
-    const chat = readFileSync(new URL("./Chat.tsx", import.meta.url), "utf8");
-    const row = chat.slice(chat.indexOf("function ChatListRow("), chat.indexOf("function ThreadActionsSheet("));
+    const threadRow = readFileSync(new URL("./chat/ThreadRow.tsx", import.meta.url), "utf8");
+    const row = threadRow.slice(
+      threadRow.indexOf("export function ChatListRow("),
+      threadRow.indexOf("const rowAction ="),
+    );
     assert.match(row, /const topics = threadTopics\(item\);/u);
     assert.match(row, /<DomainSquircle domain=\{topics\[0\]\} \/>/u);
     assert.ok(!row.includes("taint_domains"), "the row reads topics, not the raw union");

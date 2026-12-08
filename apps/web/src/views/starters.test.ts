@@ -100,17 +100,19 @@ describe("connectedDomains", () => {
 });
 
 describe("Chat.tsx starters", () => {
-  const source = readFileSync(new URL("./Chat.tsx", import.meta.url), "utf8");
+  const recovery = readFileSync(new URL("./chat/RecoveryAndStarters.tsx", import.meta.url), "utf8");
+  const stream = readFileSync(new URL("./chat/useTurnStream.ts", import.meta.url), "utf8");
 
   it("no longer hardcodes the four starters and reads what is connected", () => {
-    assert.ok(!source.includes('prompt: "Check my recent emails"'), "the list lives in starters.ts");
-    assert.match(source, /pickStarters\(/);
-    assert.match(source, /connectedDomains\(/);
+    assert.ok(!recovery.includes('prompt: "Check my recent emails"'), "the list lives in starters.ts");
+    assert.match(recovery, /pickStarters\(/);
+    assert.match(recovery, /connectedDomains\(/);
   });
 
   it("offers Retry and Models & Voice when the local model server is not reachable", () => {
-    assert.match(source, /"local_server_unreachable"/);
-    assert.match(source, /openSettings\("models"\)/);
-    assert.ok(!source.includes("dangerouslySetInnerHTML"));
+    assert.match(stream, /"local_server_unreachable"/);
+    assert.match(recovery, /openSettings\("models"\)/);
+    assert.ok(!recovery.includes("dangerouslySetInnerHTML"));
+    assert.ok(!stream.includes("dangerouslySetInnerHTML"));
   });
 });

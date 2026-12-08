@@ -80,14 +80,19 @@ describe("isConnectionLoss", () => {
 });
 
 describe("Stop", () => {
-  for (const file of ["Chat.tsx", "QuickChat.tsx"]) {
+  for (const [file, streamFile] of [
+    ["Chat.tsx", "chat/useTurnStream.ts"],
+    ["QuickChat.tsx", "QuickChat.tsx"],
+  ] as const) {
     const source = readFileSync(new URL(`./${file}`, import.meta.url), "utf8");
+    const streamSource = readFileSync(new URL(`./${streamFile}`, import.meta.url), "utf8");
     it(`${file} asks the hub to stop, as hanging up no longer does`, () => {
       assert.match(source, /async function stop\(id: string\) \{[^}]*api\.cancelThread\(id\)/);
     });
     it(`${file} never takes a message back without a confirmed history`, () => {
       assert.doesNotMatch(source, /stored\.findLast\(/);
-      assert.match(source, /reconcile\(stored,/);
+      assert.doesNotMatch(streamSource, /stored\.findLast\(/);
+      assert.match(streamSource, /reconcile\(stored,/);
     });
   }
 });

@@ -19,7 +19,7 @@ import {
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 const component = source("./InlineApproval.tsx");
 const quickChat = source("../views/QuickChat.tsx");
-const chat = source("../views/Chat.tsx");
+const chat = source("../views/chat/ChatTranscript.tsx");
 
 const PROMPT = {
   approval_id: "6b1c3a8e-0f4e-4c55-9b1e-2f8a7f0c9d11",

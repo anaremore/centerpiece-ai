@@ -351,41 +351,45 @@ describe("read aloud player (Issue #44)", () => {
 
 describe("tap-to-speak and read aloud wiring in Chat.tsx (Issue #44)", () => {
   const chat = source("./views/Chat.tsx");
+  const composer = source("./views/chat/ComposerBar.tsx");
+  const voice = source("./views/chat/VoiceControls.tsx");
+  const player = source("./views/chat/replyPlayer.ts");
+  const messageList = source("./views/chat/MessageList.tsx");
 
   it("puts the live mic in the trailing slot and keeps the WAV upload in the options", () => {
     // Issue #64: rendered once per layout; the phone's instance also takes `Speak` from the list.
-    assert.match(chat, /trailing=\{\(mobile\) => \(\s*<LiveMicButton/u);
-    assert.match(chat, /startRef=\{mobile \? micStart : undefined\}/u);
-    assert.doesNotMatch(chat, /trailing=\{\s*<MemoButton/u);
+    assert.match(composer, /trailing=\{\(mobile\) => \(\s*<LiveMicButton/u);
+    assert.match(composer, /startRef=\{mobile \? micStart : undefined\}/u);
+    assert.doesNotMatch(composer, /trailing=\{\s*<MemoButton/u);
     // The `.wav` picker is a child of the composer (the `+` tray on phones, the bar on desktop).
-    assert.match(chat, />\s*<MemoButton busy=\{memo\?\.kind === "uploading"\}/u);
+    assert.match(composer, />\s*<MemoButton busy=\{memo\?\.kind === "uploading"\}/u);
   });
 
   it("transcribes in RAM over the active transport and appends to the draft", () => {
-    assert.match(chat, /await api\.transcribeEphemeral\(wav, controller\.signal\)/u);
+    assert.match(voice, /await api\.transcribeEphemeral\(wav, controller\.signal\)/u);
     assert.match(chat, /setDraft\(\(current\) => appendTranscript\(current, text\)\)/u);
-    assert.match(chat, /finally \{\s*wav\.fill\(0\);/u);
+    assert.match(voice, /finally \{\s*wav\.fill\(0\);/u);
   });
 
   it("releases the mic on unmount and tab hide, guards double-tap, and stops a reply when recording starts", () => {
-    assert.match(chat, /function resetLive\(\) \{[\s\S]*?recording\.current\?\.cancel\(\);/u);
-    assert.match(chat, /return \(\) => \{\s*mounted\.current = false;\s*resetLive\(\);/u);
-    assert.match(chat, /useEffect\(\(\) => \{\s*if \(active\) return;\s*resetLive\(\);/u);
-    assert.match(chat, /async function start\(\) \{\s*if \(busyRef\.current \|\| !activeRef\.current\) return;[\s\S]*?replyPlayer\.stop\(\);/u);
-    assert.match(chat, /if \(!mounted\.current \|\| !activeRef\.current \|\| gen\.current !== myGen\) \{\s*started\.cancel\(\);/u);
+    assert.match(voice, /function resetLive\(\) \{[\s\S]*?recording\.current\?\.cancel\(\);/u);
+    assert.match(voice, /return \(\) => \{\s*mounted\.current = false;\s*resetLive\(\);/u);
+    assert.match(voice, /useEffect\(\(\) => \{\s*if \(active\) return;\s*resetLive\(\);/u);
+    assert.match(voice, /async function start\(\) \{\s*if \(busyRef\.current \|\| !activeRef\.current\) return;[\s\S]*?replyPlayer\.stop\(\);/u);
+    assert.match(voice, /if \(!mounted\.current \|\| !activeRef\.current \|\| gen\.current !== myGen\) \{\s*started\.cancel\(\);/u);
     assert.match(chat, /useEffect\(\(\) => \(\) => replyPlayer\.stop\(\), \[\]\);/u);
   });
 
   it("reads replies aloud through api.speakReply from an object URL", () => {
-    assert.match(chat, /speak: \(text, signal\) => api\.speakReply\(text, signal\)/u);
-    assert.match(chat, /revokeUrl: \(url\) => URL\.revokeObjectURL\(url\)/u);
-    assert.match(chat, /speakKey=\{mine \|\| compact \? undefined : message\.id\}/u);
+    assert.match(player, /speak: \(text, signal\) => api\.speakReply\(text, signal\)/u);
+    assert.match(player, /revokeUrl: \(url\) => URL\.revokeObjectURL\(url\)/u);
+    assert.match(messageList, /speakKey=\{mine \|\| compact \? undefined : message\.id\}/u);
     // Issue #71: the answer alone, never the card summary that Copy appends.
-    assert.match(chat, /<ReadAloudButton speakKey=\{speakKey\} text=\{speakText \?\? copyText\} \/>/u);
+    assert.match(messageList, /<ReadAloudButton speakKey=\{speakKey\} text=\{speakText \?\? copyText\} \/>/u);
   });
 
   it("never renders raw HTML or a hardcoded product name", () => {
-    for (const file of [chat, source("./micRecorder.ts")]) {
+    for (const file of [chat, composer, voice, player, messageList, source("./micRecorder.ts")]) {
       assert.doesNotMatch(file, /dangerouslySetInnerHTML/u);
       assert.doesNotMatch(file, /Centerpiece/u);
     }

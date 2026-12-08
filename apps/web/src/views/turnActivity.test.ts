@@ -487,6 +487,9 @@ describe("Chat wiring", () => {
   const read = (path: string) =>
     readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const chat = read("./Chat.tsx");
+  const transcript = read("./chat/ChatTranscript.tsx");
+  const messageList = read("./chat/MessageList.tsx");
+  const composer = read("./chat/ComposerBar.tsx");
   const helper = read("./turnActivity.ts");
   const body = (name: string) => {
     const at = chat.indexOf(`function ${name}(`);
@@ -499,7 +502,10 @@ describe("Chat wiring", () => {
     assert.match(body("retry"), /!canStartTurn\(Boolean\(turn\), prompt\.content\)/);
     assert.match(body("editAndResend"), /^function editAndResend\(message: Message\) \{\n\s+if \(turn\) return;/);
     // The buttons are disabled too, not only guarded.
-    const actionButtons = chat.slice(chat.indexOf("export const HistoryMessage"), chat.indexOf("export function StreamingReply"));
+    const actionButtons = messageList.slice(
+      messageList.indexOf("export const HistoryMessage"),
+      messageList.indexOf("export function StreamingReply"),
+    );
     assert.equal((actionButtons.match(/disabled=\{busy\}/g) ?? []).length, 4);
     assert.match(chat, /const busy = Boolean\(turn\);/);
   });
@@ -509,43 +515,47 @@ describe("Chat wiring", () => {
     assert.match(retry, /target: retryTarget\[origin\]/);
     assert.doesNotMatch(retry, /setTarget|setOverride|setEffort|setDraft/);
     // Canceling a consent prompt on a retried turn must pass `turn.origin` so it doesn't clobber the user's draft.
-    assert.match(chat, /onCancel=\{\(\) => takeBack\(turn\.request, turn\.origin, turn\.files\)\}/);
+    assert.match(chat, /takeBack\(currentTurn\.request, currentTurn\.origin, currentTurn\.files\)/);
+    assert.match(transcript, /onCancel=\{\(\) => onCancelConsent\(turn\)\}/);
   });
 
   it("keeps the files of a message out of Retry and Edit & resend (Issue #45)", () => {
     assert.match(body("retry"), /if \(!isRetryablePrompt\(prompt\)\) return;/);
     assert.match(body("editAndResend"), /setDraft\(editableText\(message\)\);/);
-    assert.match(chat, /canRetry=\{isRetryablePrompt\(prompt\)\}/);
+    assert.match(transcript, /canRetry=\{isRetryablePrompt\(prompt\)\}/);
   });
 
   it("re-checks cloud eligibility when Retry on cloud fires, and shows it only when allowed", () => {
     assert.match(body("retry"), /origin === "retry_cloud" &&\s+!canRetryOnCloud\(/);
-    assert.match(chat, /canRetryCloud && \(\s+<MessageActionButton\s+label="Retry on cloud"/);
+    assert.match(messageList, /canRetryCloud && \(\s+<MessageActionButton\s+label="Retry on cloud"/);
   });
 
   it("shows Ask Cloud only where canAskCloud allows it, through the Retry on cloud path (Issue #54)", () => {
-    assert.match(chat, /askCloud=\{canAskCloud\(\{\s+\.\.\.cloudRetry,\s+latest: index === messages\.length - 1,\s+threadLocked: thread\?\.locked_local,/);
+    assert.match(transcript, /askCloud=\{canAskCloud\(\{\s+\.\.\.cloudRetry,\s+latest: index === messages\.length - 1,\s+threadLocked: thread\?\.locked_local,/);
     assert.match(
-      chat,
+      messageList,
       /\{askCloud \? \(\s+<AskCloudChip\s+disabled=\{busy\}\s+onClick=\{\(\) => onAction\(\{ kind: "retry", message, origin: "retry_cloud" \}\)\}/,
     );
     // Never a second, direct send path: the chip only calls onAction.
-    const chip = chat.slice(chat.indexOf("function AskCloudChip("), chat.indexOf("function MessageActionButton("));
+    const chip = messageList.slice(
+      messageList.indexOf("function AskCloudChip("),
+      messageList.indexOf("function MessageActionButton("),
+    );
     assert.doesNotMatch(chip, /api\.|begin\(|force_cloud|dangerouslySetInnerHTML/);
   });
 
   it("never rewrites stored history for Edit & resend", () => {
     const edit = body("editAndResend");
     assert.doesNotMatch(edit, /api\.|setMessages/);
-    assert.match(chat, /Editing an earlier message\. It sends as a new message; the original stays\./);
+    assert.match(composer, /Editing an earlier message\. It sends as a new message; the original stays\./);
   });
 
   it("makes the activity pill an accessible toggle", () => {
-    assert.match(chat, /<button\s+type="button"\s+aria-expanded=\{open\}\s+aria-controls=\{id\}/);
+    assert.match(messageList, /<button\s+type="button"\s+aria-expanded=\{open\}\s+aria-controls=\{id\}/);
   });
 
   it("renders no raw HTML and no hardcoded product name", () => {
-    for (const source of [chat, helper]) {
+    for (const source of [chat, transcript, messageList, composer, helper]) {
       assert.doesNotMatch(source, /dangerouslySetInnerHTML/);
       assert.doesNotMatch(source, /Centerpiece/);
     }
@@ -610,10 +620,10 @@ describe("recalled items on the activity pill (Issue #65)", () => {
   it("renders the recalled list as text with an accessible Forget button", () => {
     const read = (path: string) =>
       readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
-    const chat = read("./Chat.tsx");
-    const at = chat.indexOf("function RecalledList(");
+    const messageList = read("./chat/MessageList.tsx");
+    const at = messageList.indexOf("function RecalledList(");
     assert.ok(at >= 0);
-    const body = chat.slice(at, chat.indexOf("\nfunction ", at + 1));
+    const body = messageList.slice(at, messageList.indexOf("\nfunction ", at + 1));
     assert.match(body, /api\.deleteMemory\(id\)/);
     assert.match(body, /aria-label=\{`Forget the memory \$\{item\.label\}`\}/);
     assert.match(body, /canForget\(item\)/);
@@ -651,12 +661,14 @@ describe("sibling vision routing and recovery (Issue #95)", () => {
   it("wires VisionModelRecovery for vision_unsupported with owner-clicked install only", () => {
     const read = (path: string) =>
       readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
-    const chat = read("./Chat.tsx");
-    assert.match(chat, /ended\.failureCode === "vision_unsupported"/);
-    assert.match(chat, /<VisionModelRecovery[\s\S]*recommendedModel=\{localModels\.data\?\.recommended_vision_model/);
-    const at = chat.indexOf("function VisionModelRecovery(");
+    const stream = read("./chat/useTurnStream.ts");
+    const transcript = read("./chat/ChatTranscript.tsx");
+    const recovery = read("./chat/RecoveryAndStarters.tsx");
+    assert.match(stream, /ended\.failureCode === "vision_unsupported"/);
+    assert.match(transcript, /<VisionModelRecovery[\s\S]*recommendedModel=\{localModels\?\.recommended_vision_model/);
+    const at = recovery.indexOf("export function VisionModelRecovery(");
     assert.ok(at >= 0, "VisionModelRecovery exists");
-    const body = chat.slice(at, chat.indexOf("\n/** The calm line under a reply", at));
+    const body = recovery.slice(at, recovery.indexOf("\nconst STARTER_ICONS", at));
     assert.match(body, /backend === "ollama"/);
     assert.match(body, /api\.pullModel\(recommendedModel\)/);
     assert.match(body, /openSettings\("models"\)/);
