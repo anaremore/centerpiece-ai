@@ -7,7 +7,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 #[cfg(windows)]
-use process_wrap::tokio::JobObject;
+use process_wrap::tokio::{CreationFlags, JobObject};
 #[cfg(unix)]
 use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
@@ -73,20 +73,22 @@ impl Drop for ProcessTree {
     }
 }
 
-/// Stops Windows from flashing a console window when the daemon has none. Must be registered after
-/// `JobObject`, whose `CREATE_SUSPENDED` flag it has to repeat.
+/// `CREATE_NO_WINDOW`: stops Windows from flashing a console window when the daemon has none.
+/// Passed through `CreationFlags`, which `JobObject` combines with its own `CREATE_SUSPENDED`.
 #[cfg(windows)]
-#[derive(Debug)]
-struct NoWindow;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[cfg(windows)]
-impl process_wrap::tokio::CommandWrapper for NoWindow {
-    fn pre_spawn(&mut self, command: &mut Command, _core: &CommandWrap) -> io::Result<()> {
-        const CREATE_SUSPENDED: u32 = 0x0000_0004;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-        Ok(())
-    }
+/// The command, wrapped so that killing or dropping it kills everything it started: on Windows a
+/// Job Object that kills its processes when closed, without a console window; on Unix its own
+/// process group.
+fn wrap_tree(command: Command) -> CommandWrap {
+    let mut command = CommandWrap::from(command);
+    command.wrap(KillOnDrop);
+    #[cfg(unix)]
+    command.wrap(ProcessGroup::leader());
+    #[cfg(windows)]
+    command.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(JobObject);
+    command
 }
 
 fn spawn(
@@ -110,14 +112,7 @@ fn spawn(
         .stdout(Stdio::piped());
     configure(&mut command);
 
-    let mut command = CommandWrap::from(command);
-    command.wrap(KillOnDrop);
-    #[cfg(unix)]
-    command.wrap(ProcessGroup::leader());
-    #[cfg(windows)]
-    command.wrap(JobObject).wrap(NoWindow);
-
-    let child = command
+    let child = wrap_tree(command)
         .spawn()
         .map_err(|err| io_error(provider, "could not start", &err))?;
     Ok(ProcessTree { child, gone: false })
@@ -470,5 +465,36 @@ mod tests {
             assert!(read_all(b"ab\ncdef\n", capacity, 3, 100).await.is_err());
             assert!(read_all(b"ab\ncde\nf", capacity, 3, 7).await.is_err());
         }
+    }
+
+    /// Issue #87b: dropping the wrapped child without an explicit kill, which is all that happens
+    /// when the daemon crashes, must still kill what it started. `cmd /c ping` makes `ping` a
+    /// grandchild that holds our end of stdout open until it is gone. process-wrap 9.1.1 never set
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so `ping` outlived the dropped job for its full minute.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dropping_the_wrapped_child_kills_its_grandchildren() {
+        let mut command = Command::new("cmd");
+        command
+            .args(["/d", "/c", "ping -n 60 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = wrap_tree(command).spawn().expect("spawn");
+        let mut stdout = child.stdout().take().expect("stdout");
+        // `ping` has started inside the job once it prints.
+        let mut first = [0u8; 64];
+        let read = timeout(Duration::from_secs(10), stdout.read(&mut first))
+            .await
+            .expect("ping did not start")
+            .expect("read");
+        assert!(read > 0);
+
+        drop(child);
+        let mut rest = Vec::new();
+        timeout(Duration::from_secs(10), stdout.read_to_end(&mut rest))
+            .await
+            .expect("the grandchild outlived the dropped job")
+            .expect("read");
     }
 }
