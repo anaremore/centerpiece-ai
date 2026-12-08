@@ -905,7 +905,7 @@ fn clean_text(text: &mut String, max: usize) {
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                && !matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
                     | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{00AD}')
         })
         .collect();

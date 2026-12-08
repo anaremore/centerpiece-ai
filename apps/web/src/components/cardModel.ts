@@ -682,7 +682,7 @@ export function publicHttpsUrl(url: unknown): string | null {
 }
 
 /** Plain text of at most `max` characters, with no angle brackets or control characters. */
-function untrustedText(value: unknown, max: number): string {
+export function untrustedText(value: unknown, max: number): string {
   const text = plainText(value)
     .replace(/[<>\uFF1C\uFF1E]/gu, "")
     .replace(/[\p{Cc}\p{Cf}]/gu, " ")

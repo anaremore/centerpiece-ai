@@ -609,11 +609,12 @@ fn decision(domains: &[DomainTag], locked: bool) -> core_router::RoutingDecision
 /// The call-time re-check: the switch of now, and everything the model saw (history included).
 #[test]
 fn a_call_runs_only_for_a_model_that_saw_public_alone() {
-    assert!(call_allowed(&on(), &decision(&[DomainTag::Public], false)));
-    assert!(!call_allowed(&PrivacyPolicy::default(), &decision(&[DomainTag::Public], false)), "switched off since");
-    assert!(!call_allowed(&on(), &decision(&[DomainTag::Public, DomainTag::Email], false)), "personal history");
-    assert!(!call_allowed(&on(), &decision(&[DomainTag::Public, DomainTag::Calendar], false)), "ambient calendar");
-    assert!(!call_allowed(&on(), &decision(&[DomainTag::Public], true)), "locked local");
+    assert!(call_allowed(&on(), &decision(&[DomainTag::Public], false), false));
+    assert!(!call_allowed(&PrivacyPolicy::default(), &decision(&[DomainTag::Public], false), false), "switched off since");
+    assert!(!call_allowed(&on(), &decision(&[DomainTag::Public, DomainTag::Email], false), false), "personal history");
+    assert!(!call_allowed(&on(), &decision(&[DomainTag::Public, DomainTag::Calendar], false), false), "ambient calendar");
+    assert!(!call_allowed(&on(), &decision(&[DomainTag::Public], true), false), "locked local");
+    assert!(!call_allowed(&on(), &decision(&[DomainTag::Public], false), true), "background");
 }
 
 // --- The whole daemon -------------------------------------------------------------------------------
@@ -723,4 +724,38 @@ async fn a_thread_with_personal_history_is_not_offered_search() {
     let first = &daemon.local.requests()[0];
     assert!(!offered(first).contains(&"web__search"), "{:?}", offered(first));
     assert!(net.hits().is_empty());
+}
+
+/// Issue #97 Fix R1 (B-1 / SF2): offering `web__search` alone on a non-question local `Public`
+/// turn must NOT arm `ActionGuard` (no forced `tool_choice: "required"` retry or
+/// `UNEXECUTED_ACTION_NOTE` on valid JSON/prose replies). Fails without the `router.rs` guard.
+#[tokio::test]
+async fn non_question_public_turn_streams_intact_without_forced_web_search() {
+    let net = fake_net();
+    let daemon = daemon(on(), false, &net).await;
+    // Remove the test fixture's always-ranked `home` MCP server so `web__search` is the sole
+    // offered tool — matching a real hub on a casual `Public` prompt.
+    assert!(daemon.state.mcp.remove_server("home"));
+    daemon.local.will_say(r#"{"name": "Ada"}"#);
+    let thread = daemon.new_thread("t").await;
+    daemon
+        .chat_body(json!({
+            "thread_id": thread,
+            "message": "Write a JSON object with a name key for Ada",
+            "target": "force_local",
+            "domains": ["public"],
+        }))
+        .await;
+    let reqs = daemon.local.requests();
+    assert_eq!(
+        reqs.len(),
+        1,
+        "must not trigger an ActionGuard retry; tools={:?}",
+        reqs.iter().map(offered).collect::<Vec<_>>()
+    );
+    assert_eq!(offered(&reqs[0]), vec!["web__search"]);
+    assert!(net.hits().is_empty(), "must not coerce an involuntary web__search call");
+    let messages = stored(&daemon, &thread).await;
+    let reply = messages.iter().rev().find(|m| m["role"] == "assistant").expect("reply");
+    assert_eq!(reply["content"].as_str(), Some(r#"{"name": "Ada"}"#));
 }

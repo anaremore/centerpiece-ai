@@ -9,12 +9,15 @@
  * - Titles, domains and snippets are untrusted plain text, rendered as React text nodes only.
  */
 import type { ResponseCard } from "../api";
-import { webSearchHits } from "./cardModel";
+import { untrustedText, webSearchHits } from "./cardModel";
+
+const KNOWN_SOURCES = new Set(["Brave Search", "Wikipedia", "Hacker News"]);
 
 export function WebSearchBody({ card }: { card: Extract<ResponseCard, { kind: "web_search" }> }) {
   const hits = webSearchHits(card);
-  const source = typeof card.source_label === "string" ? card.source_label : "";
-  const query = typeof card.query === "string" ? card.query : "";
+  const rawSource = typeof card.source_label === "string" ? card.source_label.trim() : "";
+  const source = KNOWN_SOURCES.has(rawSource) ? rawSource : "";
+  const query = untrustedText(card.query, 200);
   return (
     <div className="flex flex-col gap-2">
       <ol className="flex flex-col gap-2">

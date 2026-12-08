@@ -185,7 +185,7 @@ impl SearchSource {
         }
     }
 
-    fn url(self, query: &str) -> Url {
+    fn url(self, query: &str) -> Option<Url> {
         let count = MAX_WEB_SEARCH_RESULTS.to_string();
         match self {
             Self::Brave => Url::parse_with_params(
@@ -220,7 +220,7 @@ impl SearchSource {
                 ],
             ),
         }
-        .expect("constant base URLs parse")
+        .ok()
     }
 
     /// The validated results of an answer, best first, at most [`MAX_WEB_SEARCH_RESULTS`].
@@ -419,7 +419,10 @@ impl WebSearch {
                 (SearchSource::Brave, Some(key)) => vec![("x-subscription-token", key.clone())],
                 _ => Vec::new(),
             };
-            let answer = match self.net.get_json(&source.url(query), &headers).await {
+            let Some(url) = source.url(query) else {
+                continue;
+            };
+            let answer = match self.net.get_json(&url, &headers).await {
                 Ok(answer) => answer,
                 Err(err) => {
                     tracing::warn!(source = source.label(), error = %err, "web search failed");
@@ -551,7 +554,7 @@ pub(crate) async fn call(
         ..
     } = &card
     else {
-        unreachable!("search returns a web_search card");
+        return answer("Web search returned an unexpected result.", true);
     };
     if results.is_empty() {
         return answer(
@@ -647,8 +650,15 @@ pub(crate) fn web_search_offered(turn: &WebSearchTurn<'_>) -> bool {
 pub(crate) fn call_allowed(
     policy: &PrivacyPolicy,
     decision: &core_router::RoutingDecision,
+    is_background: bool,
 ) -> bool {
-    cloud_web_search_allowed(policy, &decision.domains, false, decision.locked_local, false)
+    cloud_web_search_allowed(
+        policy,
+        &decision.domains,
+        false,
+        decision.locked_local,
+        is_background,
+    )
 }
 
 /// Whether `call` is the built-in `web__search`.

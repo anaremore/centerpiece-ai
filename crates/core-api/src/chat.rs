@@ -291,6 +291,11 @@ pub async fn chat(
             // The policy may have become stricter while the user was deciding.
             let policy = state.router.policy().await;
             request.tools.retain(|tool| {
+                if tool.name == crate::web_search::NEVER_RANKED
+                    && !policy.allow_cloud_web_search
+                {
+                    return false;
+                }
                 tools::server_domain(&state.mcp, &tool.name)
                     .is_some_and(|d| policy.policy_for(d) == DomainPolicy::CloudAllowed)
             });
@@ -1590,10 +1595,15 @@ async fn use_tools(
         // model saw is `public`, checked again here with the policy of now.
         if crate::web_search::is_web_search(&call)
             && state.web_images.is_registered()
-            && !crate::web_search::call_allowed(&policy, decision)
+            && !crate::web_search::call_allowed(
+                &policy,
+                decision,
+                request.priority == core_router::LocalPriority::Background,
+            )
         {
             notes.push(
-                "Web search was not used: it is only for questions about public topics, with                  web search on public questions turned on in Settings → Privacy."
+                "Web search was not used: it is only for questions about public topics, with \
+                 web search on public questions turned on in Settings → Privacy."
                     .to_owned(),
             );
             continue;
