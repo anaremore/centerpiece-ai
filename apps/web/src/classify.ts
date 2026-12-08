@@ -92,73 +92,16 @@ const LEXICON: [Domain, Set<string>, Set<string>][] = [
 const RELATIONS = words(
   "baby boss boyfriend brother coworker coworkers dad daughter family father fiance fiancee girlfriend grandma grandpa husband kid kids mom mother partner roommate sister son wife",
 );
-const WEAK = words("i i'm i've i'd i'll im me mine myself we we're we've we'll we'd ours");
-/** Only nouns that never mean anything but software; see `TECH_POSSESSIONS` in Rust. */
-const TECH_POSSESSIONS = words(
-  "api cli code codebase compiler cpu crate css database dockerfile frontend backend function gpu html javascript json kubernetes makefile module python regex repo repository rust script server sql struct typescript",
-);
-const GENERIC_ME = words("tell show give help teach let explain walk");
-const GENERIC_I = words("do can could should would shall will");
-
 /**
- * Issue #54 (ADR-032): first-person frames that only say the writer wants to know or learn
- * something ("I'm trying to understand", "I wonder", "I'd like to learn"), exactly as
- * `EPISTEMIC_FRAMES` in Rust: each pronoun spelling (one or two tokens) pairs with its own tails.
- * Only the pronoun that starts the frame is exempt, and only when the phrase follows it word for
- * word; every other cue still counts on its own.
+ * Issue #99 (ADR-060): weak first-person words, exactly `WEAK_FIRST_PERSON` in Rust. They are no
+ * longer part of the daemon's Stage 1 floor (its local intent router judges them; the deleted
+ * ADR-032 epistemic frames and the "how do I" / "tell me" / "my code" exemptions are gone in both
+ * places). This preview cannot ask the local intent router, so it shows the daemon's fail-closed
+ * fallback: any of them is `notes`. It can only over-warn, never under-warn.
  */
-const phrases = (...list: string[]) => list.map((phrase) => phrase.split(" "));
-export const EPISTEMIC_FRAMES: readonly [string[][], string[][]][] = [
-  [
-    phrases("i'm", "im", "i am"),
-    phrases(
-      "trying to understand",
-      "trying to learn",
-      "trying to figure out how",
-      "curious",
-      "wondering",
-      "learning about",
-    ),
-  ],
-  [
-    phrases("i"),
-    phrases(
-      "wonder",
-      "want to learn",
-      "want to understand",
-      "want to compare",
-      "need to understand",
-      "need to learn",
-    ),
-  ],
-  [
-    phrases("i'd", "i would"),
-    phrases(
-      "like to understand",
-      "like to learn",
-      "like to compare",
-      "love to understand",
-      "love to learn",
-      "love to compare",
-    ),
-  ],
-];
-
-/** Whether `tokens[at..]` starts with `phrase`, word for word. */
-function startsWith(tokens: readonly string[], at: number, phrase: readonly string[]): boolean {
-  return phrase.every((word, k) => tokens[at + k] === word);
-}
-
-/** Whether the tokens from `i` on start an epistemic frame (`starts_epistemic_frame` in Rust). */
-function startsEpistemicFrame(tokens: readonly string[], i: number): boolean {
-  return EPISTEMIC_FRAMES.some(([subjects, tails]) =>
-    subjects.some(
-      (subject) =>
-        startsWith(tokens, i, subject) &&
-        tails.some((tail) => startsWith(tokens, i + subject.length, tail)),
-    ),
-  );
-}
+export const WEAK_FIRST_PERSON = words(
+  "i i'm i've i'd i'll im me mine myself my we we're we've we'll we'd our ours",
+);
 
 /** US SSN written with dashes, or a 13 to 19 digit number with a valid Luhn check digit. */
 function hasHardPii(text: string): boolean {
@@ -226,18 +169,10 @@ export function previewTopic(text: string): TopicPreview {
   });
   if (found.size > 0) return { domains: [...found], personal: false };
 
-  const personal = tokens.some((token, i) => {
+  const personal = tokens.some((token) => {
     const parts = apostropheParts(token);
-    if (RELATIONS.has(token) || parts.some((p) => RELATIONS.has(p))) return true;
-    if (token === "my" || token === "our" || parts.some((p) => p === "my" || p === "our")) {
-      return !(i + 1 < tokens.length && (TECH_POSSESSIONS.has(tokens[i + 1] ?? "") || excluded[i + 1]));
-    }
-    if (!WEAK.has(token) && !parts.some((p) => WEAK.has(p))) return false;
-    const prev = tokens[i - 1] ?? "";
-    if (token === "i") return !GENERIC_I.has(prev) && !startsEpistemicFrame(tokens, i);
-    if (token === "i'm" || token === "im" || token === "i'd") return !startsEpistemicFrame(tokens, i);
-    if (token === "me") return !GENERIC_ME.has(prev);
-    return true;
+    const any = (set: Set<string>) => set.has(token) || parts.some((p) => set.has(p));
+    return any(RELATIONS) || any(WEAK_FIRST_PERSON);
   });
   return personal ? { domains: ["notes"], personal } : { domains: ["public"], personal };
 }

@@ -494,6 +494,7 @@ pub async fn create_memory(
     }
     // Issue #41: embedded locally in the background, if at all; the write never waits for it.
     state.memory_embeddings().nudge();
+    state.invalidate_entities();
     let life = state.store.memory_lifecycles(&[entry.id]).await?;
     let view = MemoryView::from(entry.clone()).with_lifecycle(life.get(&entry.id));
     Ok((StatusCode::CREATED, Json(view)))
@@ -601,6 +602,7 @@ pub async fn update_memory(
         event.domains = BTreeSet::from([old_domain, stored.domain]);
         state.store.append_audit_event(&event).await?;
         state.memory_embeddings().nudge();
+        state.invalidate_entities();
         Ok(Json(MemoryView::from(stored)))
     })
     .await

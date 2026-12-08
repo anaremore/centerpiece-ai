@@ -10,6 +10,7 @@
 //!   recording fake, so a live run costs $0.
 #![forbid(unsafe_code)]
 
+mod intent_cases;
 pub mod live;
 pub mod replay;
 pub mod report;

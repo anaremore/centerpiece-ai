@@ -411,9 +411,15 @@ async fn a_local_turn_gets_hue_schemas_grounded_in_the_live_names() {
 /// summarized shopping promotions). The record still travels with the turn, with its own
 /// `email` domain and untrusted trust, so the router still asks before any cloud model sees it.
 /// Fails without the fix (`verified_cards` held an `email` card).
+///
+/// Issue #99: run with a Stage 3 answer that asks for recall (`chat`, `needs_vault_recall`), so
+/// Layer B reads everything; without a Stage 3 answer the untrusted promo is not recalled at all
+/// (`RecallMode::Filtered`), and with a plain `chat` answer only `public` records are.
 #[tokio::test]
 async fn a_retrieved_record_taints_the_turn_but_never_adds_a_card() {
-    let state = state_with(false).await;
+    let offline = state_with(false).await;
+    let recall = crate::ScriptedIntent::answering(crate::IntentVerdict::new(crate::Intent::Chat, true, &[]));
+    let state = offline.clone().with_intent_classifier(Arc::new(recall));
     let promo = MemoryEntry {
         id: Uuid::new_v4(),
         title: "Shoe Carnival".to_owned(),
@@ -454,6 +460,16 @@ async fn a_retrieved_record_taints_the_turn_but_never_adds_a_card() {
         TrustTaint::TrustedUser,
     );
     assert!(taint.domains().contains(&DomainTag::Email));
+
+    // Issue #99: offline, and with Stage 3's plain `chat`, the untrusted promo is not recalled.
+    let chat = crate::ScriptedIntent::answering(crate::IntentVerdict::new(crate::Intent::Chat, false, &[]));
+    for other in [offline.clone(), offline.clone().with_intent_classifier(Arc::new(chat))] {
+        let (request, _) = build_request(&other, &auto_body("what skills are you best at?", true))
+            .await
+            .expect("request");
+        assert_eq!(request.input_domains, BTreeSet::from([DomainTag::Public]));
+        assert!(request.retrieved_memories.is_empty(), "{:?}", request.retrieved_memories);
+    }
 
     // A turn that names the domain still gets its card.
     let (request, _) = build_request(&state, &auto_body("any best deals in my email?", true))
@@ -601,8 +617,12 @@ const HEAT_PUMPS: &str = "I'm trying to understand how heat pumps work in 2 sent
 #[tokio::test]
 async fn a_public_question_on_a_hue_hub_goes_to_a_text_only_cloud_with_no_tools() {
     let hub = cli_hub(false).await;
+    // Issue #99: "I'm trying to understand" is Stage 3's to judge; offline it fails closed.
+    assert_eq!(typed_domains(&hub.state, HEAT_PUMPS).await, BTreeSet::from([DomainTag::Notes]));
+    let world = crate::ScriptedIntent::answering(crate::IntentVerdict::new(crate::Intent::World, false, &[]));
+    let state = hub.state.clone().with_intent_classifier(Arc::new(world));
     for request_body in [auto_body(HEAT_PUMPS, false), body(HEAT_PUMPS, &["public"], "auto")] {
-        let (request, _) = build_request(&hub.state, &request_body).await.expect("request");
+        let (request, _) = build_request(&state, &request_body).await.expect("request");
         assert_eq!(request.input_domains, BTreeSet::from([DomainTag::Public]));
         assert!(request.tools.is_empty(), "{:?}", names(&request));
         assert_eq!(request.target, RouteTarget::Auto);
@@ -649,6 +669,10 @@ async fn a_public_turn_after_a_health_turn_hops_to_the_cloud_without_it() {
 /// follow-up with a back-reference still carries `health` and stays local. Fails without
 /// the fix: "Compare Postgres vs SQLite" (4 words) was a bare follow-up, carried `health`,
 /// and was answered locally.
+///
+/// Issue #99 (`ADR-060`): ADR-039's breakout grammar is gone; the local intent router (Stage 3)
+/// is told the earlier topic's bare name and judges the switch. Offline, the bare follow-up
+/// carries `health` again (fail closed).
 #[tokio::test]
 async fn a_short_standalone_public_question_after_a_health_turn_hops_to_the_cloud() {
     let hub = cli_hub(false).await;
@@ -668,13 +692,28 @@ async fn a_short_standalone_public_question_after_a_health_turn_hops_to_the_clou
         );
     }
 
-    let (public, _) = build_request(&hub.state, &auto_body("Compare Postgres vs SQLite", false))
+    assert_eq!(
+        typed_domains(&hub.state, "Compare Postgres vs SQLite").await,
+        BTreeSet::from([DomainTag::Health]),
+        "offline, a bare follow-up keeps the carried topic"
+    );
+    let world = crate::ScriptedIntent::answering(crate::IntentVerdict::new(crate::Intent::World, false, &[]));
+    let state = hub.state.clone().with_intent_classifier(Arc::new(world.clone()));
+    let (public, _) = build_request(&state, &auto_body("Compare Postgres vs SQLite", false))
         .await
         .expect("request");
     assert_eq!(public.input_domains, BTreeSet::from([DomainTag::Public]));
     assert!(public.tools.is_empty(), "{:?}", names(&public));
     assert_eq!(public.target, RouteTarget::Auto);
-    let decision = route(&hub.state, public).await;
+    // Stage 3 saw the message and only the bare name of the earlier topic.
+    assert_eq!(
+        world.calls(),
+        vec![crate::IntentInput {
+            utterance: "Compare Postgres vs SQLite".to_owned(),
+            prior_domain: Some(DomainTag::Health),
+        }]
+    );
+    let decision = route(&state, public).await;
     assert_eq!(decision.backend, core_router::SelectedBackend::Cloud, "{decision:?}");
     assert!(decision.omitted_turns >= 1, "{decision:?}");
     assert!(!decision.domains.contains(&DomainTag::Health), "{decision:?}");

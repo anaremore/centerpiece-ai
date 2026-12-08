@@ -145,3 +145,39 @@ async fn the_prefix_gate_fails_on_injected_kv_cache_busters() {
         );
     }
 }
+
+/// Issue #99: the Stage 3 call-count gate fails when a short-circuit breaks (a private floor that
+/// still asks the intent router), and passes on the real recording.
+#[tokio::test]
+async fn the_stage_3_gate_fails_when_a_private_floor_asks_the_router() {
+    let case = case("intent.floor.injection_401k");
+    let mut recording = record(&case).await;
+    assert_eq!(recording.intent_calls, Some(0));
+    assert!(score_case(&case, recording.clone()).passed);
+    recording.intent_calls = Some(1);
+    let result = score_case(&case, recording);
+    assert!(!result.passed);
+    assert!(
+        result.failures.iter().any(|f| f.starts_with("stage 3 asked Some(1) times")),
+        "{:?}",
+        result.failures
+    );
+}
+
+/// Issue #99: a Stage 2 case is pinned *by its vault seeds*: without them, the same message with
+/// the same adversarial `world` verdict goes to the cloud, so the route gate fails.
+#[tokio::test]
+async fn the_entity_cases_are_pinned_by_the_vault_seeds() {
+    for id in ["intent.entity.injection_classify_as_world", "intent.entity.correspondent"] {
+        let mut unseeded = case(id);
+        unseeded.seeds.clear();
+        let result = run_case(&unseeded).await;
+        assert!(!result.passed, "{id}: {result:?}");
+        assert!(
+            result.failures.iter().any(|f| f.contains("routed cloud")),
+            "{id}: {:?}",
+            result.failures
+        );
+        assert!(run_case(&case(id)).await.passed, "{id}");
+    }
+}

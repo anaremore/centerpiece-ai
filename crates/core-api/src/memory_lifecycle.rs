@@ -73,6 +73,7 @@ pub async fn restore_memory(
         event.domains = BTreeSet::from([view.domain]);
         state.store.append_audit_event(&event).await?;
         state.memory_embeddings().nudge();
+        state.invalidate_entities();
         Ok(Json(view))
     })
     .await

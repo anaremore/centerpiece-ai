@@ -9,7 +9,7 @@ use core_store::{
     HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit, MemoryStore,
     RawCaptureFilter, RawCaptureStore, TaskFilter, TaskStore, TimeSeriesStore,
 };
-use core_types::{DomainTag, HealthMetric, LedgerTransaction, MemoryEntry, TaskStatus};
+use core_types::{DomainTag, HealthMetric, LedgerTransaction, MemoryEntry, TaskStatus, TrustTaint};
 use serde::Serialize;
 
 use crate::{error::ApiError, AppState};
@@ -58,6 +58,22 @@ const LEDGER_SUMMARY_PREFIX: &str = "Recent transactions summary: ";
 const READING_CONTEXT_PREFIX: &str = "Health reading: ";
 pub(super) const CAPTURE_CONTEXT_PREFIX: &str = "Recent capture (";
 
+/// Issue #99 (`ADR-060`): how much of the vault a turn's Layer B may read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallMode {
+    /// Every record that matches the turn's words, each keeping its own domain and trust.
+    Full,
+    /// Only records stored as `public`: an explicit `public` choice, or a turn the local intent
+    /// router (Stage 3) found to be about the world or small talk, with nothing personal in its
+    /// Stage 1 floor or Stage 2 entities.
+    PublicOnly,
+    /// Stage 3 was unavailable and nothing personal was found: everything [`Self::Full`] reads,
+    /// except `UntrustedExternal` records (newsletters, captured mail and pages) and ledger rows
+    /// matched only through an everyday word or brand (`APPLE`, `SHELL`, `TARGET`). The user's own
+    /// records still pin the turn.
+    Filtered,
+}
+
 /// Layer B: records across the stores that match the salient words of `message`, each carrying
 /// its own stored domain and trust into the router. Bounded per store, so a turn stays fast.
 ///
@@ -71,6 +87,7 @@ pub(super) const CAPTURE_CONTEXT_PREFIX: &str = "Recent capture (";
 /// metric. A `finance` turn also gets up to 8 SimpleFIN account balances. None of this ever runs
 /// for `public_only` or for a turn whose `domains` lack the domain, so a public turn never pulls
 /// in personal records it did not name.
+#[cfg(test)]
 pub async fn retrieve_turn_context(
     state: &AppState,
     message: &str,
@@ -78,6 +95,24 @@ pub async fn retrieve_turn_context(
     domains: &BTreeSet<DomainTag>,
     public_only: bool,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
+    let mode = if public_only {
+        RecallMode::PublicOnly
+    } else {
+        RecallMode::Full
+    };
+    retrieve_turn_context_with(state, message, carried, domains, mode).await
+}
+
+/// [`retrieve_turn_context`] in `mode` ([`RecallMode`]).
+pub async fn retrieve_turn_context_with(
+    state: &AppState,
+    message: &str,
+    carried: &[String],
+    domains: &BTreeSet<DomainTag>,
+    mode: RecallMode,
+) -> Result<Vec<RetrievedContext>, ApiError> {
+    let public_only = mode == RecallMode::PublicOnly;
+    let filtered = mode == RecallMode::Filtered;
     // Issue #37: generic action verbs ("play", "turn", "check", ...) never match records.
     let own = crate::cards::retrieval_tokens(message);
     // Issue #55: the salient words a follow-up carries from the turns before it. They only ever
@@ -123,6 +158,11 @@ pub async fn retrieve_turn_context(
             .search_transactions_salient(&tokens, MAX_RETRIEVED_TRANSACTIONS)
             .await?
     };
+    if filtered {
+        // Issue #99: a one-word everyday merchant (`APPLE.COM/BILL` for "what's new at apple?")
+        // or a category word is a coincidence, not a question about the ledger.
+        transactions.retain(|tx| distinctive_merchant_match(&tx.merchant, &own));
+    }
     let recent_ledger = transactions.is_empty() && broad_finance;
     if recent_ledger {
         let filter = LedgerFilter {
@@ -162,11 +202,26 @@ pub async fn retrieve_turn_context(
     }
     out.extend(readings.iter().map(reading_context));
 
-    if tokens.is_empty() {
-        return Ok(out);
+    if !tokens.is_empty() {
+        out.extend(tasks_and_captures(state, &tokens, own.len(), None).await?);
     }
-    out.extend(tasks_and_captures(state, &tokens, own.len(), None).await?);
+    if filtered {
+        out.retain(|context| context.trust != TrustTaint::UntrustedExternal);
+    }
     Ok(out)
+}
+
+/// Issue #99: whether one of the message's own salient words names `merchant` through a word that
+/// is not an everyday word or brand ([`super::entities::COMMON_WORDS`]).
+fn distinctive_merchant_match(merchant: &str, own: &[String]) -> bool {
+    let common = |word: &str| super::entities::COMMON_WORDS.contains(&word);
+    let merchant_words = core_store::salient::tokenize(merchant);
+    own.iter().filter(|word| !common(word)).any(|word| {
+        merchant_words
+            .iter()
+            .filter(|m| !common(m))
+            .any(|m| core_store::salient::same_word(m, word))
+    })
 }
 
 /// Memories for a turn (Issue #41): the salient-word matches, fused by Reciprocal Rank Fusion with

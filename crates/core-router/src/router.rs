@@ -278,6 +278,12 @@ pub struct RouteRequest {
     /// never a consent, audit or budget decision, and only on a `continues_turn` request when it
     /// is no later than the clock and at most [`MAX_PROMPT_TIME_AGE_SECS`] older.
     pub prompt_time: Option<DateTime<Utc>>,
+    /// Issue #99 (`ADR-060`): the public image-search topic the local intent router (Stage 3)
+    /// read from the message, set by the host only on a turn whose every domain is `public`.
+    /// Never read by the router: no route, taint, consent or prompt depends on it. The host's
+    /// text-only-cloud image pre-hydration uses it (still behind its own `public`-only checks and
+    /// the MCP privacy gate) instead of its offline word-list fallback.
+    pub image_query: Option<String>,
 }
 
 /// Issue #74: how old a [`RouteRequest::prompt_time`] may be. A tool round that took longer gets
@@ -308,6 +314,7 @@ impl fmt::Debug for RouteRequest {
             .field("action_breadcrumbs_len", &self.action_breadcrumbs.len())
             .field("has_local_ambient", &self.local_ambient.is_some())
             .field("answer_only", &self.answer_only)
+            .field("has_image_query", &self.image_query.is_some())
             .field("response_format", &self.response_format)
             .field("target", &self.target)
             .field("priority", &self.priority)
@@ -362,6 +369,7 @@ impl RouteRequest {
             local_ambient: None,
             answer_only: false,
             prompt_time: None,
+            image_query: None,
         }
     }
 

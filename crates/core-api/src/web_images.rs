@@ -1331,6 +1331,9 @@ fn is_explicit_image_request(message: &str, tokens: &[&str], noun_at: usize) -> 
 
 /// Issue #39a: what to search for when `message` explicitly asks to see images ("show me photos
 /// of nudibranchs", "pictures of Japanese joinery"), else `None`.
+///
+/// Issue #99 (`ADR-060`): only the fallback for a turn the local intent router (Stage 3) did not
+/// answer; its `image_query` ([`RouteRequest::image_query`]) is used first.
 #[must_use]
 pub fn explicit_image_query(message: &str) -> Option<String> {
     let lower = message.to_lowercase();
@@ -1354,7 +1357,8 @@ pub fn explicit_image_query(message: &str) -> Option<String> {
 /// (`cloud_takes_tools == Some(false)`), the turn may go to it, its thread is not locked to this
 /// device (`locked_local`), the message does not lean on earlier turns (which may hold private
 /// data the query would be about), everything it carries is `public`, `public` is
-/// `CloudAllowed`, and the message explicitly asks to see images.
+/// `CloudAllowed`, and the message explicitly asks to see images: Stage 3's `image_query`
+/// (Issue #99), else the offline word-list fallback ([`explicit_image_query`]).
 pub(crate) fn prehydration_query(
     registered: bool,
     cloud_takes_tools: Option<bool>,
@@ -1380,7 +1384,10 @@ pub(crate) fn prehydration_query(
     if !only_public {
         return None;
     }
-    explicit_image_query(&request.user_message)
+    match request.image_query.as_deref() {
+        Some(query) => outbound_query(query),
+        None => explicit_image_query(&request.user_message),
+    }
 }
 
 /// Issue #39a: for a cloud backend that cannot use tools (a text-only subscription CLI), a turn

@@ -813,6 +813,17 @@ impl core_api::WebImagesNet for FakeImages {
     }
 }
 
+/// Issue #99 (`ADR-060`): the intent router's verdict for a public image request ("show **me**
+/// photos of …" has a weak first-person word, so without it the turn fails closed to `notes`).
+fn image_router(image_query: Option<&str>) -> Arc<core_api::ScriptedIntent> {
+    let verdict = core_api::IntentVerdict::new(core_api::Intent::World, false, &[]);
+    let verdict = match image_query {
+        Some(query) => verdict.with_image_query(query),
+        None => verdict,
+    };
+    Arc::new(core_api::ScriptedIntent::answering(verdict))
+}
+
 /// Issue #39a, end to end: a local model calls `web__search_images`; the turn shows a
 /// `web_images` card whose images load same-origin by opaque id (no third-party URL reaches the
 /// client), and the card is stored with the answer. A turn that carries `finance` sends nothing.
@@ -821,7 +832,7 @@ async fn a_web_image_search_shows_a_same_origin_card_and_local_only_turns_send_n
     let net = Arc::new(FakeImages::default());
     let hooked = Arc::clone(&net);
     let daemon = Daemon::with_policy_and(PrivacyPolicy::default(), move |state| {
-        state.with_web_images_net(hooked)
+        state.with_web_images_net(hooked).with_intent_classifier(image_router(None))
     })
     .await;
     core_api::start_web_tools(&daemon.state).await;
@@ -895,13 +906,14 @@ async fn a_web_image_search_shows_a_same_origin_card_and_local_only_turns_send_n
 
 /// Issue #39a review SF1: on `auto` with a cloud that cannot use tools, an explicit request for
 /// images of a public topic is pre-hydrated even though the search tool was offered, and the
-/// turn then goes to that cloud with the card (the tool is not offered again).
+/// turn then goes to that cloud with the card (the tool is not offered again). Issue #99: the
+/// search uses the intent router's `image_query` ("sea slugs", not the request's own words).
 #[tokio::test]
 async fn a_text_only_cloud_on_auto_gets_a_pre_hydrated_web_images_card() {
     let net = Arc::new(FakeImages::default());
     let hooked = Arc::clone(&net);
     let daemon = Daemon::with_setup(PrivacyPolicy::default(), true, move |state| {
-        state.with_web_images_net(hooked)
+        state.with_web_images_net(hooked).with_intent_classifier(image_router(Some("sea slugs")))
     })
     .await;
     core_api::start_web_tools(&daemon.state).await;
@@ -922,7 +934,10 @@ async fn a_text_only_cloud_on_auto_gets_a_pre_hydrated_web_images_card() {
     assert!(prompt.contains("Nudibranch 0"), "{prompt}");
     assert!(offered(&asked[0]).is_empty(), "{prompt}");
     assert!(!prompt.contains("upload.wikimedia.org"), "{prompt}");
-    assert!(net.0.lock().expect("lock").iter().any(|hit| hit.starts_with("search ")));
+    let searches: Vec<String> =
+        net.0.lock().expect("lock").iter().filter(|hit| hit.starts_with("search ")).cloned().collect();
+    assert!(searches.iter().any(|hit| hit.contains("sea") && hit.contains("slugs")), "{searches:?}");
+    assert!(!searches.iter().any(|hit| hit.contains("nudibranch")), "{searches:?}");
 }
 
 /// Issue #43 (live dogfooding on a subscription CLI): "Show me images from the web" on `auto`
@@ -939,7 +954,7 @@ async fn a_text_only_cloud_on_auto_answers_a_public_web_image_request_from_the_c
         let net = Arc::new(FakeImages::default());
         let hooked = Arc::clone(&net);
         let daemon = Daemon::with_setup(PrivacyPolicy::default(), true, move |state| {
-            state.with_web_images_net(hooked)
+            state.with_web_images_net(hooked).with_intent_classifier(image_router(None))
         })
         .await;
         core_api::start_web_tools(&daemon.state).await;
