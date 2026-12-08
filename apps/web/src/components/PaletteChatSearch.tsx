@@ -8,7 +8,7 @@ import type { Command } from "./CommandPalette";
 export function Highlight({ text, query }: { text: string; query: string }) {
   return highlightParts(text, query).map((part, index) =>
     part.hit ? (
-      <mark key={index} className="rounded bg-ask/10 text-text">
+      <mark key={index} className="rounded bg-accent/12 text-text ring-1 ring-accent/35">
         {part.text}
       </mark>
     ) : (

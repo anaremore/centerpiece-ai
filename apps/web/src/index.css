@@ -3,7 +3,8 @@
 @import "@fontsource-variable/geist-mono/wght.css";
 
 /* Colour carries one meaning here: where data may go. Green stays on this machine, blue leaves it,
-   amber asks first. Everything else is neutral. */
+   amber asks first. Everything else is neutral, save the quiet mineral inks of Issue #93 (focus,
+   lights and domain marks), which never stand in for those three. */
 
 /* Issue #82: warm obsidian (dark) and archival paper (light) neutrals. Surfaces step up in quiet
    levels (bg → panel → raised → float for the palette and sheets), separated by hairlines rather
@@ -25,6 +26,15 @@
   --cloud: #8db7fb;
   --ask: #e8b96c;
   --danger: #f28b80;
+  /* Issue #93: mineral / archival inks. Editorial colour only, never a privacy state: terracotta
+     for focus and selection, brass for physical lights, then one quiet ink per domain family. */
+  --accent: #d98a63;
+  --accent-soft: rgba(217, 138, 99, 0.14);
+  --lamp: #eab364;
+  --ink-plum: #c497cf;
+  --ink-indigo: #a59ff0;
+  --ink-rose: #e0919c;
+  --ink-ochre: #d6b772;
   /* The tick of a checked squircle box: drawn in the page colour on a --text fill. */
   --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23111110' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.5 8.5 3 3 6-7'/%3E%3C/svg%3E");
 }
@@ -45,6 +55,13 @@
     --cloud: #1f55b0;
     --ask: #80510a;
     --danger: #b1362b;
+    --accent: #9e4722;
+    --accent-soft: rgba(158, 71, 34, 0.10);
+    --lamp: #94580c;
+    --ink-plum: #6e397a;
+    --ink-indigo: #4840a3;
+    --ink-rose: #9c3547;
+    --ink-ochre: #7a5c16;
     --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.5 8.5 3 3 6-7'/%3E%3C/svg%3E");
   }
 }
@@ -64,6 +81,13 @@
   --cloud: #1f55b0;
   --ask: #80510a;
   --danger: #b1362b;
+  --accent: #9e4722;
+  --accent-soft: rgba(158, 71, 34, 0.10);
+  --lamp: #94580c;
+  --ink-plum: #6e397a;
+  --ink-indigo: #4840a3;
+  --ink-rose: #9c3547;
+  --ink-ochre: #7a5c16;
   --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.5 8.5 3 3 6-7'/%3E%3C/svg%3E");
 }
 
@@ -82,6 +106,13 @@
   --color-cloud: var(--cloud);
   --color-ask: var(--ask);
   --color-danger: var(--danger);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-lamp: var(--lamp);
+  --color-ink-plum: var(--ink-plum);
+  --color-ink-indigo: var(--ink-indigo);
+  --color-ink-rose: var(--ink-rose);
+  --color-ink-ochre: var(--ink-ochre);
 }
 
 @layer base {
@@ -98,7 +129,8 @@
     scrollbar-color: var(--line-strong) transparent;
   }
   ::selection {
-    background: color-mix(in srgb, var(--cloud) 30%, transparent);
+    /* Issue #93: terracotta, not the cloud's blue: a selection says nothing about where data goes. */
+    background: color-mix(in oklab, var(--accent) 26%, transparent);
   }
   button:not(:disabled),
   select:not(:disabled) {
@@ -136,6 +168,15 @@
 @utility page-safe {
   padding: calc(1rem + var(--safe-top)) calc(1rem + var(--safe-right)) calc(1rem + var(--safe-bottom))
     calc(1rem + var(--safe-left));
+}
+
+/* Issue #93: an empty chat's canvas, lit from above by the faintest brass. */
+@utility lamp-wash {
+  background-image: radial-gradient(
+    560px circle at 50% 0%,
+    color-mix(in oklab, var(--lamp) 4%, transparent),
+    transparent
+  );
 }
 
 /* A one-pixel light edge along the top of a raised surface. */

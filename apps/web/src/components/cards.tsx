@@ -67,6 +67,7 @@ import {
   shortDate,
   syncCaption,
 } from "./cardModel";
+import { INK_FILL, INK_WELL, type Ink, kindInk } from "./domainInk";
 import { WebImagesBody } from "./WebImages";
 
 interface CardContext {
@@ -131,7 +132,10 @@ function cardBody(card: ResponseCard, compact: boolean): ReactNode {
 // Primitives
 // ---------------------------------------------------------------------------------------------
 
-/** A small neutral mark per kind; colour stays reserved for where data may go. */
+/**
+ * A small mark per kind in its mineral ink (Issue #93, `domainInk.ts`). The privacy hues stay
+ * reserved for where data may go; the card itself (shell, tiles, tables) stays neutral.
+ */
 const kindIcon: Partial<Record<string, LucideIcon>> = {
   finance: Wallet,
   email: Mail,
@@ -153,6 +157,7 @@ export function CardShell({ card, children }: { card: HydratedCard; children: Re
   const caption = syncCaption(card.sync);
   const Icon = kindIcon[card.card.kind];
   const title = kindTitle[card.card.kind] ?? domainLabel[card.domain] ?? card.card.kind;
+  const ink = kindInk(card.card.kind);
   return (
     <section
       aria-label={`${title} card`}
@@ -160,7 +165,14 @@ export function CardShell({ card, children }: { card: HydratedCard; children: Re
     >
       <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 border-b border-line px-3 py-2">
         <h3 className="flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wide whitespace-nowrap text-text uppercase">
-          {Icon && <Icon aria-hidden className="size-3.5 shrink-0 text-muted" />}
+          {Icon && (
+            <span
+              data-ink={ink}
+              className={`grid size-5 shrink-0 place-items-center rounded-md ${INK_WELL[ink]}`}
+            >
+              <Icon aria-hidden className="size-3.5" />
+            </span>
+          )}
           {title}
         </h3>
         <p className="min-w-0 truncate text-xs text-muted">
@@ -286,13 +298,13 @@ export function ItemFeed({ rows }: { rows: FeedRow[] }) {
   );
 }
 
-/** A tiny progress bar: two rects, no chart library. */
-export function MicroBar({ value }: { value: number }) {
+/** A tiny progress bar: two rects, no chart library. `ink` tints the fill (Issue #93). */
+export function MicroBar({ value, ink = "neutral" }: { value: number; ink?: Ink }) {
   const width = Math.round(Math.min(1, Math.max(0, value)) * 100);
   return (
     <svg viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true" className="h-1 w-full">
       <rect width="100" height="4" rx="2" className="fill-raised" />
-      <rect width={width} height="4" rx="2" className="fill-muted" />
+      <rect width={width} height="4" rx="2" className={INK_FILL[ink]} />
     </svg>
   );
 }
@@ -513,7 +525,7 @@ function MetricTile({ metric }: { metric: HealthMetricItem }) {
     <div className="flex min-w-0 flex-col gap-1 rounded-lg bg-raised px-2.5 py-2 ring-1 ring-line ring-inset">
       <span className="truncate text-xs text-muted">{metricLabel(metric.label)}</span>
       <span className="truncate font-medium tabular-nums">{metric.value}</span>
-      {progress !== null && <MicroBar value={progress} />}
+      {progress !== null && <MicroBar value={progress} ink="rose" />}
     </div>
   );
 }
@@ -704,7 +716,7 @@ function RoomToggle({
   return (
     <div
       className={`flex min-w-0 flex-col gap-1 rounded-lg px-2 py-1.5 ring-1 ring-inset transition-colors ${
-        shown.on ? "bg-ask/10 ring-ask/30" : "bg-raised ring-line"
+        shown.on ? "bg-lamp/10 ring-lamp/30" : "bg-raised ring-line"
       }`}
     >
       <div className="flex min-w-0 items-center gap-1">
@@ -718,7 +730,7 @@ function RoomToggle({
         >
           <span
             className={`grid size-7 shrink-0 place-items-center rounded-full ${
-              shown.on ? "bg-ask/20 text-ask" : "bg-panel text-muted"
+              shown.on ? "bg-lamp/20 text-lamp" : "bg-panel text-muted"
             }`}
           >
             <Lightbulb aria-hidden className="size-3.5" />
@@ -832,7 +844,7 @@ function Dimmer({
         }
       }}
       className={`h-5 w-full min-w-0 cursor-pointer disabled:cursor-default disabled:opacity-60 ${
-        lit ? "accent-ask" : "accent-muted"
+        lit ? "accent-lamp" : "accent-muted"
       }`}
     />
   );
@@ -979,7 +991,7 @@ function LightControl({ light, onNote }: { light: LightRow; onNote: (note: strin
       >
         <span
           className={`grid size-6 shrink-0 place-items-center rounded-full ${
-            lit ? "bg-ask/20 text-ask" : "bg-panel text-muted"
+            lit ? "bg-lamp/20 text-lamp" : "bg-panel text-muted"
           }`}
         >
           <Lightbulb aria-hidden className="size-3" />
@@ -1080,7 +1092,7 @@ function MediaBody({
               </span>
             )}
           </div>
-          {view.progress !== null && <MicroBar value={view.progress} />}
+          {view.progress !== null && <MicroBar value={view.progress} ink="plum" />}
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-muted tabular-nums">{view.times ?? (playing ? "Playing" : "Paused")}</span>
             <div className="flex items-center gap-1">

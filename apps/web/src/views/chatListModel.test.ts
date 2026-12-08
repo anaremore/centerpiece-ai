@@ -4,8 +4,10 @@ import { describe, it } from "node:test";
 import {
   CHAT_FILTERS,
   filterThreads,
+  MAX_ROW_TOPICS,
   mergeThreadPages,
   relativeTime,
+  threadTopics,
   visibleHits,
   withoutThread,
 } from "./chatListModel.ts";
@@ -194,5 +196,54 @@ describe("search hits in the chat list", () => {
     assert.deepEqual(key(visibleHits(hits, "archived", [])), ["m3"]);
     assert.deepEqual(key(visibleHits(hits, "local", [])), ["m4"]);
     assert.deepEqual(key(visibleHits(hits, undefined, [])), ["t1", "m1", "t2", "m3", "m4"]);
+  });
+});
+
+describe("threadTopics (Issue #93)", () => {
+  // What the owner's Pixel 8 showed: every local turn reads the LifeMap ambient context (steps,
+  // unread mail, open tasks), so its domains join the thread's sticky privacy union.
+  const ambient = ["activity", "email", "health", "tasks"] as const;
+
+  it("drops ambient domains a chat about the lights never asked about", () => {
+    const item = {
+      title: "Hey, what can you tell me about my lights?",
+      taint_domains: [...ambient, "smart_home"] as const,
+    };
+    assert.deepEqual(threadTopics({ ...item, taint_domains: [...item.taint_domains] }), ["smart_home"]);
+  });
+
+  it("shows nothing for a general question, however tainted its thread", () => {
+    assert.deepEqual(
+      threadTopics({ title: "I'm trying to understand how heat pumps work", taint_domains: [...ambient, "public"] }),
+      [],
+    );
+  });
+
+  it("names only domains the thread really touched", () => {
+    // The title says email, but no turn read any: no chip.
+    assert.deepEqual(threadTopics({ title: "Draft an email to my landlord", taint_domains: ["public"] }), []);
+    assert.deepEqual(
+      threadTopics({ title: "Check my recent emails", taint_domains: ["email", "health", "finance"] }),
+      ["email"],
+    );
+  });
+
+  it("never shows Public, and at most two chips", () => {
+    assert.equal(MAX_ROW_TOPICS, 2);
+    const busy = threadTopics({
+      title: "My spending, my doctor appointment, my emails and my tasks",
+      taint_domains: ["finance", "health", "calendar", "email", "tasks", "public"],
+    });
+    assert.equal(busy.length, 2);
+    assert.ok(!busy.includes("public"));
+  });
+
+  it("feeds the row's squircle and chips, without the old +N overflow", () => {
+    const chat = readFileSync(new URL("./Chat.tsx", import.meta.url), "utf8");
+    const row = chat.slice(chat.indexOf("function ChatListRow("), chat.indexOf("function ThreadActionsSheet("));
+    assert.match(row, /const topics = threadTopics\(item\);/u);
+    assert.match(row, /<DomainSquircle domain=\{topics\[0\]\} \/>/u);
+    assert.ok(!row.includes("taint_domains"), "the row reads topics, not the raw union");
+    assert.ok(!row.includes("topics.length - 2"));
   });
 });

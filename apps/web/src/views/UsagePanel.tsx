@@ -57,10 +57,14 @@ const LANE_COLOR: Record<UsageLane, string> = {
   cloud_api: "var(--ask)",
 };
 
+/**
+ * Issue #93: token kinds are not privacy lanes, so they draw in the mineral inks (indigo, its
+ * quieter shade, terracotta) and leave green/blue/amber to `LANE_COLOR`.
+ */
 const TOKEN_SERIES = [
-  { key: "uncached", label: "Uncached input", color: "var(--cloud)" },
-  { key: "cached", label: "Cached input", color: "var(--local)" },
-  { key: "output", label: "Output", color: "var(--ask)" },
+  { key: "uncached", label: "Uncached input", color: "var(--ink-indigo)" },
+  { key: "cached", label: "Cached input", color: "color-mix(in oklab, var(--ink-indigo) 42%, var(--raised))" },
+  { key: "output", label: "Output", color: "var(--accent)" },
 ] as const;
 
 const dayFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });

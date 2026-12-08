@@ -92,7 +92,7 @@ export function Settings({
             aria-controls={`settings-panel-${tab.id}`}
             tabIndex={tab.id === active ? 0 : -1}
             onClick={() => select(tab.id)}
-            className="-mb-px min-h-10 shrink-0 whitespace-nowrap border-b-2 border-transparent px-3 text-sm text-muted transition-colors hover:text-text aria-selected:border-text aria-selected:font-medium aria-selected:text-text"
+            className="-mb-px min-h-10 shrink-0 whitespace-nowrap border-b-2 border-transparent px-3 text-sm text-muted transition-colors hover:text-text aria-selected:border-accent aria-selected:font-medium aria-selected:text-text"
           >
             {tab.label}
           </button>

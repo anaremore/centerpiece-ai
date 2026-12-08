@@ -481,9 +481,12 @@ function Shell({ name }: { name: string }) {
               event.preventDefault();
               open(id);
             }}
-            className={`flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-1 py-1 text-center text-[11px] leading-tight text-muted transition-colors hover:text-text aria-[current]:text-text md:min-h-9 md:flex-none md:flex-row md:gap-0 md:rounded-lg md:py-0 md:text-sm md:hover:bg-raised/60 md:aria-[current]:bg-raised md:aria-[current]:font-medium md:aria-[current]:shadow-[inset_0_0_0_1px_var(--line)] ${navCollapsed ? "md:justify-center md:px-0" : "md:justify-start md:gap-2.5 md:px-2.5"}`}
+            className={`group flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-1 py-1 text-center text-[11px] leading-tight text-muted transition-colors hover:text-text aria-[current]:text-text md:min-h-9 md:flex-none md:flex-row md:gap-0 md:rounded-lg md:py-0 md:text-sm md:hover:bg-raised/60 md:aria-[current]:bg-raised md:aria-[current]:font-medium md:aria-[current]:shadow-[inset_0_0_0_1px_var(--line)] ${navCollapsed ? "md:justify-center md:px-0" : "md:justify-start md:gap-2.5 md:px-2.5"}`}
           >
-            <Icon aria-hidden className="size-[18px] shrink-0 md:size-4" />
+            {/* Issue #93: on a phone the current tab's icon sits in a soft capsule. */}
+            <span className="flex h-7 w-14 items-center justify-center rounded-full transition-colors group-aria-[current]:bg-raised md:contents">
+              <Icon aria-hidden className="size-[18px] shrink-0 md:size-4" />
+            </span>
             <span className="md:hidden">{short}</span>
             {!navCollapsed && <span className="truncate max-md:hidden">{label}</span>}
           </a>
