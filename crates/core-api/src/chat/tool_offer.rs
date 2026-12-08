@@ -138,9 +138,14 @@ pub(super) async fn offered_tools(
             .is_some_and(|d| policy.policy_for(d) == DomainPolicy::CloudAllowed)
     };
     let builtin = builtin_server_offered(state, &body.message, domains);
+    // Issue #99 review (SF1): a turn that dropped the private topic of the turn before it is
+    // offered no outbound search tool at all.
+    let searches = !request.public_search_blocked;
     // Descriptions come from the server and can tell something about the data behind it.
     let mut tools = tools::offer(&state.mcp, &body.message, |tool| {
-        builtin(&tool.server_id) && (!may_leave || cloud_allowed(&tool.server_id))
+        builtin(&tool.server_id)
+            && (searches || tool.server_id != crate::web_images::WEB_SERVER_ID)
+            && (!may_leave || cloud_allowed(&tool.server_id))
     });
     // Issue #97b (`ADR-030`): only when a provider is configured, so a hub without one keeps the
     // tool slot and the turn's local ambient context.
@@ -154,7 +159,7 @@ pub(super) async fn offered_tools(
         thread_taint: &thread.taint_domains,
         request,
     });
-    if web_search && tools.len() < tools::MAX_OFFERED {
+    if web_search && searches && tools.len() < tools::MAX_OFFERED {
         tools.push(crate::web_search::tool_definition());
     }
     let mut pin_local = cloud_takes_tools

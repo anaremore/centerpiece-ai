@@ -1259,16 +1259,16 @@ async fn intent_daemon(policy: PrivacyPolicy, text_only_cloud: bool, net: &Arc<F
 
 /// Issue #99 (`ADR-060`, replaces Issue #97b's web-search opener grammar): a turn the local
 /// intent router (Stage 3) finds to be about the world, with nothing in its Stage 1 floor or
-/// Stage 2 entities, recalls no personal record, so AI newsletters (`UntrustedExternal` and even a
-/// `TrustedUser` email row) and an `APPLE` ledger row neither join the turn nor take `web__search`
-/// away, with or without "search the web for". Fails without the Stage 3 `PublicOnly` recall
-/// (the email rows and the `APPLE` row are recalled, the turn is not `public`, no search).
+/// Stage 2 entities, recalls `Filtered`: AI newsletters (`UntrustedExternal`) and an `APPLE`
+/// ledger row neither join the turn nor take `web__search` away, with or without "search the web
+/// for". Fails without the filtered recall (the newsletter rows and the `APPLE` row are recalled,
+/// the turn is not `public`, no search). Review B1: the user's own record about the topic is
+/// still recalled and pins the turn (it is no longer `PublicOnly`).
 #[tokio::test]
 async fn a_world_turn_recalls_no_personal_records_and_keeps_web_search() {
     let net = fake_net();
     let intent = crate::ScriptedIntent::answering(crate::IntentVerdict::new(crate::Intent::World, false, &[DomainTag::Public]));
     let daemon = intent_daemon(on(), false, &net, &intent).await;
-    remember(&daemon, "Newsletter: latest AI news", "The latest AI news digest from the newsletter", DomainTag::Email).await;
     remember_as(&daemon, "AI Weekly", "The latest AI news, Apple and more", DomainTag::Email, TrustTaint::UntrustedExternal).await;
     seed_noise(&daemon).await;
     let thread = daemon.new_thread("t").await;
@@ -1289,6 +1289,12 @@ async fn a_world_turn_recalls_no_personal_records_and_keeps_web_search() {
     assert_eq!(intent.calls().len(), messages.len());
     assert!(intent.calls().iter().all(|c| c.prior_domain.is_none()));
     assert!(net.hits().is_empty());
+    // Review B1: the user's own email row about the same news is recalled on the same `world`
+    // answer and pins the turn.
+    remember(&daemon, "Newsletter: latest AI news", "The latest AI news digest from the newsletter", DomainTag::Email).await;
+    let (request, _) = crate::chat::build_request(&daemon.state, &chat_body(&thread, "what's the latest ai news?", "auto")).await.expect("request");
+    assert!(request.retrieved_memories.iter().any(|m| m.domain == DomainTag::Email && m.trust == TrustTaint::TrustedUser), "{:?}", request.retrieved_memories);
+    assert!(!offers_search(&request), "a turn pinned by the user's own email row is not searched");
 }
 
 /// Issue #99, decision 3 (fail closed, but no newsletter noise): with the local intent router

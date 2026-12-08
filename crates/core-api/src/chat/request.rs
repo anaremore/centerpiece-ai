@@ -72,8 +72,10 @@ pub(crate) async fn build_request_with(
     );
     request.target = body.target;
     // Issue #99: Stage 3's image topic, only on a turn that is `public` alone. Pre-hydration
-    // checks again everything the turn carries (`web_images::prehydration_query`).
-    if domains.iter().all(|d| *d == DomainTag::Public) {
+    // checks again everything the turn carries (`web_images::prehydration_query`). A turn that
+    // dropped the private topic of the turn before it searches nothing at all (review SF1).
+    request.public_search_blocked = routing.search_blocked;
+    if !routing.search_blocked && domains.iter().all(|d| *d == DomainTag::Public) {
         request.image_query = routing.image_query.clone();
     }
     let mut wants_ambient = false;
@@ -162,6 +164,10 @@ pub(crate) struct TurnRouting {
     pub(crate) recall: RecallMode,
     /// Stage 3's image-search topic (Issue #99), only on a turn that is `public` alone.
     pub(crate) image_query: Option<String>,
+    /// Issue #99 review (SF1): Stage 3 dropped a private topic the message carried from the turn
+    /// before it (a soft carry). The turn may still go to the cloud, but nothing about it is
+    /// searched on the web: no image pre-hydration, no `web__search_images`, no `web__search`.
+    pub(crate) search_blocked: bool,
     /// What Stage 3 did (tests and the eval harness read it).
     pub(crate) stage3: Stage3,
 }
@@ -180,6 +186,7 @@ fn explicit_routing(own: &BTreeSet<DomainTag>) -> TurnRouting {
             RecallMode::Full
         },
         image_query: None,
+        search_blocked: false,
         stage3: Stage3::Skipped,
     }
 }
@@ -193,13 +200,15 @@ fn explicit_routing(own: &BTreeSet<DomainTag>) -> TurnRouting {
 /// - Stage 2 is the vault entity index.
 /// - Stage 3 is asked unless Stage 1 already found a personal domain or the turn has attachments.
 ///
-/// Personal recall (Layer B) runs when the merge says so (a back-reference to a private topic
-/// does: the carried domain is in the floor), or the thread is locked to this device, or the turn
-/// has attachments. A back-reference word alone ("is **it** worth it?", "what's new **this**
-/// week?") never forces it: on a public or fresh thread it would let one-word ledger merchants
-/// and newsletters taint a world turn. Otherwise a Stage 3 `world` / `chat`
-/// turn recalls `public` records only; without a Stage 3 answer it recalls everything but
-/// `UntrustedExternal` records and one-word everyday merchant coincidences (`Filtered`).
+/// Full personal recall (Layer B) runs when the merge says so (a back-reference to a private
+/// topic does: the carried domain is in the floor), or the thread is locked to this device, or
+/// the turn has attachments. A back-reference word alone ("is **it** worth it?", "what's new
+/// **this** week?") never forces it: on a public or fresh thread it would let one-word ledger
+/// merchants and newsletters taint a world turn. Otherwise, whether Stage 3 said `world` /
+/// `chat` or did not answer, the turn recalls `Filtered`: the user's own records (which still
+/// pin it) without `UntrustedExternal` memories, tasks and captures or one-word everyday merchant
+/// coincidences. `PublicOnly` is an explicit `public` choice only (review B1): a Stage 3 answer
+/// never hides a `TrustedUser` record whose body names the topic.
 pub(crate) async fn auto_routing(
     state: &AppState,
     body: &ChatRequest,
@@ -243,11 +252,14 @@ pub(crate) async fn auto_routing(
     );
     let recall = if merged.run_vault_recall || thread.locked_local || has_attachments {
         RecallMode::Full
-    } else if merged.answered {
-        RecallMode::PublicOnly
     } else {
         RecallMode::Filtered
     };
+    // Review SF1: the message carried a private topic and Stage 3's answer dropped it.
+    let search_blocked = matches!(stage3, Stage3::Answered(_))
+        && soft_carry
+            .iter()
+            .any(|d| *d != DomainTag::Public && !merged.domains.contains(d));
     let mut own = typed.own.clone();
     own.extend(merged.ai_domains.iter().copied());
     if !own.is_empty() && own.iter().any(|d| *d != DomainTag::Public) {
@@ -257,7 +269,8 @@ pub(crate) async fn auto_routing(
         domains: merged.domains,
         own,
         recall,
-        image_query: merged.image_query,
+        image_query: if search_blocked { None } else { merged.image_query },
+        search_blocked,
         stage3,
     })
 }
@@ -316,13 +329,18 @@ async fn follow_up_carry(
         .store
         .list_messages(thread_id, Some(FOLLOW_UP_LOOKBACK_MESSAGES))
         .await?;
-    Ok(core_types::follow_up_domains_with_capabilities(
+    // Issue #99 review (B2): each earlier turn's stored domains (AEAD-bound with its row) join
+    // what its text alone shows, so a topic Stage 2, Stage 3 or a retrieved record found on that
+    // turn ("Who is Zephyrine Okafor?", "Costco totals?") is carried like a typed one.
+    let stored: Vec<(&str, Vec<DomainTag>)> = earlier
+        .iter()
+        .rev()
+        .filter(|m| m.role == ChatRole::User)
+        .map(|m| (m.content.as_str(), m.domains.iter().copied().collect()))
+        .collect();
+    Ok(core_types::follow_up_domains_with_stored(
         message,
-        earlier
-            .iter()
-            .rev()
-            .filter(|m| m.role == ChatRole::User)
-            .map(|m| m.content.as_str()),
+        stored.iter().map(|(text, domains)| (*text, domains.as_slice())),
         capabilities,
     ))
 }

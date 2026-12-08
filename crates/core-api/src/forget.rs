@@ -56,6 +56,8 @@ pub async fn forget_recent(
     to_completion(async move {
         let since = Utc::now() - request.window.duration();
         let counts = state.store.forget_since(since).await?;
+        // Issue #99 review: names of the forgotten records leave RAM at once.
+        state.invalidate_entities();
         let consents = state.consents.forget_turns();
         // Issue #39a: web images fetched in the window leave RAM at once.
         let web_images = state.web_images.cache.forget_since(since);

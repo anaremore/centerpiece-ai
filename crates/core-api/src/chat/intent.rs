@@ -18,7 +18,11 @@
 //! never reaches here. Offline, timed out or answering outside the schema, it fails closed: a weak
 //! first-person word is `Notes`, a short follow-up keeps its carried topic, and the chat goes on.
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use core_router::ModelRouter;
@@ -43,6 +47,9 @@ const MAX_INTENT_BODY_BYTES: usize = 64 * 1024;
 const MAX_INTENT_REPLY_BYTES: usize = 2_048;
 /// Longest image-search topic kept from a reply, in characters.
 pub const MAX_IMAGE_QUERY_CHARS: usize = 80;
+/// Issue #99 review (B1/SF3): how long a check of the intent model against Ollama's `/api/tags`
+/// is trusted, like `core_router::EMBED_MODEL_CACHE_TTL`.
+pub const INTENT_MODEL_CHECK_TTL: Duration = Duration::from_secs(60);
 
 /// What a message is, as the intent router sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -170,11 +177,26 @@ question is world. Answer only with the JSON object.";
 
 /// The intent router on the local Ollama server: the chat model the router uses, or a dedicated
 /// one (`[daemon] intent_router_model`, optionally CPU-only).
+///
+/// Issue #99 review: before any `/api/chat`, the model it would ask is checked against the same
+/// server's `/api/tags` (`core_router::verify_local_model`, strict): it must be listed as a model
+/// of this machine, and not marked `remote_host` / `remote_model` (Ollama can serve a cloud model
+/// under a plain tag). A list that cannot be read counts as a failed check. The answer is kept
+/// for [`INTENT_MODEL_CHECK_TTL`]; a failed check leaves the turn to the fail-closed fallback.
 pub struct LocalIntentRouter {
     client: reqwest::Client,
     router: Arc<ModelRouter>,
     model: Option<String>,
     cpu_only: bool,
+    checked: std::sync::Mutex<Option<ModelCheck>>,
+}
+
+/// The last `/api/tags` check: for which server root and model, its answer, and when.
+struct ModelCheck {
+    root: String,
+    model: String,
+    local: bool,
+    at: Instant,
 }
 
 impl std::fmt::Debug for LocalIntentRouter {
@@ -188,8 +210,9 @@ impl std::fmt::Debug for LocalIntentRouter {
 
 impl LocalIntentRouter {
     /// `model`: a dedicated intent model (`None`: the router's local chat model). `cpu_only`:
-    /// `num_gpu: 0`, so a dedicated model never takes VRAM from the chat model. `None` if no HTTP
-    /// client can be built.
+    /// `num_gpu: 0`, so a dedicated model never takes VRAM from the chat model; ignored without a
+    /// dedicated model (review N1: it would move the shared chat model to the CPU). `None` if no
+    /// HTTP client can be built.
     #[must_use]
     pub fn new(router: Arc<ModelRouter>, model: Option<String>, cpu_only: bool) -> Option<Self> {
         let client = reqwest::Client::builder()
@@ -199,16 +222,55 @@ impl LocalIntentRouter {
             .timeout(INTENT_TIMEOUT)
             .build()
             .ok()?;
+        let model = model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
         Some(Self {
             client,
             router,
-            model: model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
-            cpu_only,
+            cpu_only: cpu_only && model.is_some(),
+            model,
+            checked: std::sync::Mutex::new(None),
         })
     }
 
-    /// The `/api/chat` body for `input`.
-    fn body(&self, local: &core_router::LocalProviderConfig, input: &IntentInput) -> Option<Zeroizing<Vec<u8>>> {
+    /// Whether `model` on the Ollama server at `root` is a model of this machine (see the type's
+    /// docs), from the cache while it is fresh.
+    async fn model_is_local(
+        &self,
+        local: &core_router::LocalProviderConfig,
+        root: &str,
+        model: &str,
+    ) -> bool {
+        let lock = || self.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = lock().as_ref().filter(|hit| {
+            hit.root == root && hit.model == model && hit.at.elapsed() < INTENT_MODEL_CHECK_TTL
+        }) {
+            return hit.local;
+        }
+        let config = core_router::LocalProviderConfig {
+            backend: core_router::LocalBackendKind::Ollama,
+            base_url: root.to_owned(),
+            allow_non_loopback: false,
+            ..local.clone()
+        };
+        let verdict = core_router::verify_local_model(&self.client, &config, model, true)
+            .await
+            .is_ok();
+        *lock() = Some(ModelCheck {
+            root: root.to_owned(),
+            model: model.to_owned(),
+            local: verdict,
+            at: Instant::now(),
+        });
+        verdict
+    }
+
+    /// The `/api/chat` body for `input`, asking `model` (the one [`Self::model_is_local`] checked).
+    fn body(
+        &self,
+        local: &core_router::LocalProviderConfig,
+        model: &str,
+        input: &IntentInput,
+    ) -> Option<Zeroizing<Vec<u8>>> {
         let utterance: String = input.utterance.chars().take(MAX_INTENT_INPUT_CHARS).collect();
         let user = Zeroizing::new(
             serde_json::to_string(&json!({
@@ -217,9 +279,10 @@ impl LocalIntentRouter {
             }))
             .ok()?,
         );
-        let (model, num_ctx) = match &self.model {
-            Some(model) => (model.clone(), DEDICATED_INTENT_NUM_CTX),
-            None => (local.model.clone(), local.ollama_num_ctx),
+        let num_ctx = if self.model.is_some() {
+            DEDICATED_INTENT_NUM_CTX
+        } else {
+            local.ollama_num_ctx
         };
         let mut options = json!({
             "temperature": 0.0,
@@ -248,10 +311,11 @@ impl LocalIntentRouter {
         let local = self.router.local_config();
         // Strict loopback Ollama only, whatever `allow_non_loopback` says for chat.
         let root = core_router::embedder_root(&local).ok()?;
-        if let Some(model) = &self.model {
-            core_router::validate_local_model_tag(model).ok()?;
+        let model = self.model.as_deref().unwrap_or(&local.model).trim().to_owned();
+        if !self.model_is_local(&local, root.as_str(), &model).await {
+            return None;
         }
-        let body = self.body(&local, input)?;
+        let body = self.body(&local, &model, input)?;
         let url = format!("{}/api/chat", root.as_str().trim_end_matches('/'));
         let mut response = self
             .client

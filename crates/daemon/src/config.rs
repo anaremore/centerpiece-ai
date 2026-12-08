@@ -555,6 +555,12 @@ impl Config {
         if let Some(model) = &daemon.intent_router_model {
             validate_local_model_tag(model).context("daemon.intent_router_model")?;
         }
+        // Issue #99 review (N1): CPU-only is for a dedicated intent model. Without one it would
+        // move the shared chat model off the GPU.
+        ensure!(
+            !daemon.intent_router_cpu_only || daemon.intent_router_model.is_some(),
+            "daemon.intent_router_cpu_only needs daemon.intent_router_model"
+        );
         let cloud = match &daemon.cloud {
             Some(cloud) => Some(cloud_provider(cloud, &env)?),
             None => None,
@@ -1183,6 +1189,13 @@ intent_router_cpu_only = true")
         assert!(dedicated.daemon.intent_router_cpu_only);
         assert!(parse("[daemon]
 intent_router_model = \"gpt-oss:120b-cloud\"").is_err());
+        // Review N1: CPU-only without a dedicated model is refused (it would evict the chat
+        // model from the GPU).
+        let Err(err) = parse("[daemon]
+intent_router_cpu_only = true") else {
+            panic!("cpu-only without a model must be refused");
+        };
+        assert!(format!("{err:#}").contains("intent_router_cpu_only"), "{err:#}");
         let on = parse("[daemon]
 enable_contradiction_judge = true").expect("on");
         assert!(on.daemon.enable_contradiction_judge);

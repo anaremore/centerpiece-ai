@@ -211,3 +211,21 @@ async fn the_index_is_cached_until_its_ttl_or_an_invalidation() {
     assert!(fresh.matches_from(first, "zephyrine okafor").await.is_hit());
     assert!(fresh.matches_from(second, "quillfeather okafor").await.is_hit());
 }
+
+/// Review SF1/SF4: `invalidate` drops the built index (plaintext names) from RAM at once, even
+/// with a long TTL, not at the next turn's rebuild. Fails if it only bumps the generation.
+#[tokio::test]
+async fn invalidate_drops_the_index_from_ram_at_once() {
+    let index = VaultEntityIndex::with_ttl(Duration::from_secs(60));
+    let sources = || EntitySources {
+        names: vec![name("Zephyrine Okafor", DomainTag::Notes, EntityKind::Contact)],
+        emails: Vec::new(),
+    };
+    assert!(index.matches_from(sources, "zephyrine okafor").await.is_hit());
+    assert!(index.is_cached());
+    index.invalidate();
+    assert!(!index.is_cached(), "the names stayed in RAM after invalidate");
+    // The next turn rebuilds it from what the vault holds now.
+    let empty = || EntitySources::default();
+    assert!(!index.matches_from(empty, "zephyrine okafor").await.is_hit());
+}

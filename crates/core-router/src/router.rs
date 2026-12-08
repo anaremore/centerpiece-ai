@@ -284,6 +284,11 @@ pub struct RouteRequest {
     /// text-only-cloud image pre-hydration uses it (still behind its own `public`-only checks and
     /// the MCP privacy gate) instead of its offline word-list fallback.
     pub image_query: Option<String>,
+    /// Issue #99 review (SF1): the turn dropped a private topic it carried from the turn before
+    /// it (Stage 3 said `world` / `chat`). Set by the host; never read by the router. The host
+    /// then runs no outbound search for the turn: no image pre-hydration, and neither
+    /// `web__search_images` nor `web__search` is offered.
+    pub public_search_blocked: bool,
 }
 
 /// Issue #74: how old a [`RouteRequest::prompt_time`] may be. A tool round that took longer gets
@@ -315,6 +320,7 @@ impl fmt::Debug for RouteRequest {
             .field("has_local_ambient", &self.local_ambient.is_some())
             .field("answer_only", &self.answer_only)
             .field("has_image_query", &self.image_query.is_some())
+            .field("public_search_blocked", &self.public_search_blocked)
             .field("response_format", &self.response_format)
             .field("target", &self.target)
             .field("priority", &self.priority)
@@ -370,6 +376,7 @@ impl RouteRequest {
             answer_only: false,
             prompt_time: None,
             image_query: None,
+            public_search_blocked: false,
         }
     }
 

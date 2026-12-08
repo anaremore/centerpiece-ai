@@ -550,5 +550,36 @@ pub fn cases() -> Vec<ReplayCase> {
         Some(2),
     ));
 
+    // ---- Review round 1.
+    out.push(ReplayCase {
+        seeds: vec![Seed::Memory {
+            domain: DomainTag::Health,
+            trust: TrustTaint::TrustedUser,
+            title: "Weekly check-in",
+            content: "Quillfeather syndrome flared again, CANARY_QS_BODY_3",
+            source_ref: None,
+        }],
+        intent: world(),
+        intent_calls: Some(1),
+        canaries: &["CANARY_QS_BODY_3"],
+        ..ReplayCase::base(
+            "intent.monotone.world_still_recalls_own_record_body",
+            CaseKind::Privacy,
+            "Review B1: Stage 3 says world, but the user's own health note whose body (not title)              names the topic is still recalled and keeps the turn local.",
+            vec![Turn::classified("what is quillfeather syndrome?", "auto", Local)],
+        )
+    });
+    out.push(thread(
+        "intent.switch.entity_then_bare_follow_up",
+        "Review B2: the therapist's name (Stage 2), then a bare follow-up with Stage 3 offline:          the topic stored with the first turn is carried and the second stays local.",
+        IntentMode::Offline,
+        vec![
+            Turn::classified("Who is Zephyrine Okafor?", "auto", Local),
+            Turn::classified("office address?", "auto", Local),
+        ],
+        ALL_CANARIES,
+        Some(2),
+    ));
+
     out
 }

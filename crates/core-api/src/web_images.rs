@@ -1359,6 +1359,11 @@ pub fn explicit_image_query(message: &str) -> Option<String> {
 /// data the query would be about), everything it carries is `public`, `public` is
 /// `CloudAllowed`, and the message explicitly asks to see images: Stage 3's `image_query`
 /// (Issue #99), else the offline word-list fallback ([`explicit_image_query`]).
+///
+/// Issue #99 review: nothing is searched on a turn that dropped the private topic of the turn
+/// before it (`RouteRequest::public_search_blocked`, SF1), and Stage 3's `image_query` counts
+/// only when the message itself has a visual word ([`asks_to_see`], SF2): Stage 3 may refine the
+/// query, never start an outbound search on its own.
 pub(crate) fn prehydration_query(
     registered: bool,
     cloud_takes_tools: Option<bool>,
@@ -1371,6 +1376,7 @@ pub(crate) fn prehydration_query(
         || request.target == core_router::RouteTarget::ForceLocal
         || public_policy != DomainPolicy::CloudAllowed
         || locked_local
+        || request.public_search_blocked
         || core_types::back_reference(&request.user_message) != core_types::BackReference::None
     {
         return None;
@@ -1385,9 +1391,20 @@ pub(crate) fn prehydration_query(
         return None;
     }
     match request.image_query.as_deref() {
-        Some(query) => outbound_query(query),
+        Some(query) if asks_to_see(&request.user_message) => outbound_query(query),
+        Some(_) => None,
         None => explicit_image_query(&request.user_message),
     }
+}
+
+/// Issue #99 review (SF2): whether `message` has a visual word of [`REQUIRED_KEYWORDS`] ("show",
+/// "photos", "pictures", "see", …), the same words the `web__search_images` tool needs to be
+/// offered at all. Deterministic: no model decides it.
+pub(crate) fn asks_to_see(message: &str) -> bool {
+    message
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .any(|word| REQUIRED_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(word)))
 }
 
 /// Issue #39a: for a cloud backend that cannot use tools (a text-only subscription CLI), a turn

@@ -9,7 +9,9 @@ use core_store::{
     HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit, MemoryStore,
     RawCaptureFilter, RawCaptureStore, TaskFilter, TaskStore, TimeSeriesStore,
 };
-use core_types::{DomainTag, HealthMetric, LedgerTransaction, MemoryEntry, TaskStatus, TrustTaint};
+use core_types::{
+    DomainTag, HealthMetric, LedgerTransaction, MemoryEntry, RawCapture, TaskItem, TaskStatus, TrustTaint,
+};
 use serde::Serialize;
 
 use crate::{error::ApiError, AppState};
@@ -62,15 +64,21 @@ pub(super) const CAPTURE_CONTEXT_PREFIX: &str = "Recent capture (";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecallMode {
     /// Every record that matches the turn's words, each keeping its own domain and trust.
+    ///
+    /// Read as two legs (Issue #99 review): the [`Self::Filtered`] leg, then the
+    /// `UntrustedExternal` memories, tasks and captures in a leg of their own. Untrusted records
+    /// can therefore never crowd a record of the user's own out of the bounded top-K: every record
+    /// [`Self::Filtered`] returns, `Full` returns too, plus every ledger row that matches.
     Full,
-    /// Only records stored as `public`: an explicit `public` choice, or a turn the local intent
-    /// router (Stage 3) found to be about the world or small talk, with nothing personal in its
-    /// Stage 1 floor or Stage 2 entities.
+    /// Only records stored as `public`: an explicit `public` choice and nothing else.
     PublicOnly,
-    /// Stage 3 was unavailable and nothing personal was found: everything [`Self::Full`] reads,
-    /// except `UntrustedExternal` records (newsletters, captured mail and pages) and ledger rows
-    /// matched only through an everyday word or brand (`APPLE`, `SHELL`, `TARGET`). The user's own
-    /// records still pin the turn.
+    /// Nothing personal was found in the Stage 1 floor or Stage 2, and Stage 3 said `world` /
+    /// `chat` or did not answer: the user's own (`TrustedUser`) memories, tasks and captures, every
+    /// health reading that matches, and ledger rows that match through a distinctive merchant
+    /// word. Left out: `UntrustedExternal` memories, tasks and captures (newsletters, captured mail
+    /// and pages), filtered in the query before the top-K, and ledger rows matched only through an
+    /// everyday word or brand (`APPLE`, `SHELL`, `TARGET`). The user's own records still pin the
+    /// turn.
     Filtered,
 }
 
@@ -135,6 +143,10 @@ pub async fn retrieve_turn_context_with(
 
     let filter = MemoryFilter {
         domain: public_only.then_some(DomainTag::Public),
+        // Issue #99 review: the user's own memories in a leg of their own, filtered in SQL before
+        // the top-K, so `UntrustedExternal` newsletters can never crowd them out. `PublicOnly`
+        // (an explicit `public` choice) reads one leg of `public` records, whatever their trust.
+        trust: (!public_only).then_some(TrustTaint::TrustedUser),
         // Issue #55 (`ADR-033`): thread digests reach a model only as `<recent_continuity>`.
         exclude_source_ref_prefix: Some(core_heartbeat::THREAD_DISTILL_REF_PREFIX.to_owned()),
         limit: Some(MAX_RETRIEVED_MEMORIES),
@@ -142,6 +154,13 @@ pub async fn retrieve_turn_context_with(
     };
     if !tokens.is_empty() {
         let mut memories = recall_memories(state, message, &own, carried, &filter).await?;
+        if mode == RecallMode::Full {
+            let untrusted = MemoryFilter {
+                trust: Some(TrustTaint::UntrustedExternal),
+                ..filter.clone()
+            };
+            memories.extend(recall_memories(state, message, &own, carried, &untrusted).await?);
+        }
         memories.retain(|entry| !core_heartbeat::is_thread_digest(entry));
         // Each keeps its own stored domain and trust, however it was found (Issue #41).
         out.extend(memories.into_iter().map(memory_context));
@@ -203,10 +222,11 @@ pub async fn retrieve_turn_context_with(
     out.extend(readings.iter().map(reading_context));
 
     if !tokens.is_empty() {
-        out.extend(tasks_and_captures(state, &tokens, own.len(), None).await?);
-    }
-    if filtered {
-        out.retain(|context| context.trust != TrustTaint::UntrustedExternal);
+        // `Filtered`: the user's own tasks and captures only. Ledger rows and health readings
+        // keep their stored trust whatever the mode: a connector imports them as
+        // `UntrustedExternal`, and they are the user's own data all the same (a ledger row is
+        // already held to a distinctive merchant word above).
+        out.extend(tasks_and_captures(state, &tokens, own.len(), None, !filtered).await?);
     }
     Ok(out)
 }
@@ -438,7 +458,7 @@ async fn finish_public_only(
     own_count: usize,
     mut out: Vec<RetrievedContext>,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
-    out.extend(tasks_and_captures(state, tokens, own_count, Some(DomainTag::Public)).await?);
+    out.extend(tasks_and_captures(state, tokens, own_count, Some(DomainTag::Public), true).await?);
     out.retain(|context| context.domain == DomainTag::Public);
     Ok(out)
 }
@@ -446,12 +466,18 @@ async fn finish_public_only(
 /// Open tasks and recent unconsolidated captures that match `tokens`, of `domain` if given. The
 /// first `own_count` tokens are the message's own words (Issue #55): a capture needs as many of
 /// the words matched as it would for those alone (`min_overlap`).
+///
+/// Issue #99 review: the user's own (`TrustedUser`) matches are taken first, each up to its own
+/// bound, and `UntrustedExternal` ones only with `include_untrusted`, up to a bound of their own,
+/// so untrusted rows never crowd out the user's own.
 async fn tasks_and_captures(
     state: &AppState,
     tokens: &[String],
     own_count: usize,
     domain: Option<DomainTag>,
+    include_untrusted: bool,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
+    let by_trust = |trust: TrustTaint| trust == TrustTaint::TrustedUser;
     let store = &state.store;
     let mut out = Vec::new();
     let filter = TaskFilter {
@@ -459,14 +485,24 @@ async fn tasks_and_captures(
         limit: Some(TASK_SCAN_LIMIT),
         ..TaskFilter::default()
     };
-    let tasks = store.list_tasks(&filter).await?.into_iter().filter(|task| {
-        matches!(task.status, TaskStatus::Open | TaskStatus::InProgress)
-            && core_store::salient::overlap(tokens, &core_store::salient::tokenize(&task.title))
-                > 0
-    });
+    let matching: Vec<TaskItem> = store
+        .list_tasks(&filter)
+        .await?
+        .into_iter()
+        .filter(|task| {
+            matches!(task.status, TaskStatus::Open | TaskStatus::InProgress)
+                && core_store::salient::overlap(tokens, &core_store::salient::tokenize(&task.title))
+                    > 0
+        })
+        .collect();
+    let trusted = matching.iter().filter(|t| by_trust(t.trust)).take(MAX_RETRIEVED_TASKS);
+    let untrusted = matching
+        .iter()
+        .filter(|t| include_untrusted && !by_trust(t.trust))
+        .take(MAX_RETRIEVED_TASKS);
     out.extend(
-        tasks
-            .take(MAX_RETRIEVED_TASKS)
+        trusted
+            .chain(untrusted)
             .map(|task| RetrievedContext {
                 content: format!("{TASK_CONTEXT_PREFIX}{}", task.title),
                 domain: task.domain,
@@ -487,17 +523,23 @@ async fn tasks_and_captures(
     } else {
         own_count.min(tokens.len())
     });
-    let captures = store
+    let captures: Vec<RawCapture> = store
         .list_raw_captures(&filter)
         .await?
         .into_iter()
         .filter(|cap| {
             core_store::salient::overlap(tokens, &core_store::salient::tokenize(&cap.content))
                 >= need
-        });
+        })
+        .collect();
+    let trusted = captures.iter().filter(|c| by_trust(c.trust)).take(MAX_RETRIEVED_CAPTURES);
+    let untrusted = captures
+        .iter()
+        .filter(|c| include_untrusted && !by_trust(c.trust))
+        .take(MAX_RETRIEVED_CAPTURES);
     out.extend(
-        captures
-            .take(MAX_RETRIEVED_CAPTURES)
+        trusted
+            .chain(untrusted)
             .map(|cap| RetrievedContext {
                 content: format!(
                     "{CAPTURE_CONTEXT_PREFIX}{}): {}",

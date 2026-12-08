@@ -7,7 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{extract::State, routing::post, Json, Router};
+use axum::{
+    extract::State,
+    routing::{get, post},
+    Json, Router,
+};
 use core_router::{LocalBackendKind, LocalProviderConfig, ModelRouter, RouterConfig};
 use core_store::{SqliteStore, StoreKey};
 use core_types::{DomainTag, PrivacyPolicy};
@@ -235,6 +239,20 @@ struct FakeOllama {
     seen: Arc<Mutex<Vec<Value>>>,
     reply: Arc<Mutex<String>>,
     delay: Arc<Mutex<Duration>>,
+    /// `/api/tags` entries; empty means the two test models, both local.
+    tags: Arc<Mutex<Vec<Value>>>,
+    tag_reads: Arc<Mutex<usize>>,
+}
+
+async fn fake_tags(State(fake): State<FakeOllama>) -> Json<Value> {
+    *fake.tag_reads.lock().expect("lock") += 1;
+    let tags = fake.tags.lock().expect("lock").clone();
+    let models = if tags.is_empty() {
+        vec![json!({ "name": "chat-model:8b" }), json!({ "name": "qwen3:0.6b" })]
+    } else {
+        tags
+    };
+    Json(json!({ "models": models }))
 }
 
 async fn fake_chat(State(fake): State<FakeOllama>, Json(body): Json<Value>) -> Json<Value> {
@@ -248,7 +266,10 @@ async fn fake_chat(State(fake): State<FakeOllama>, Json(body): Json<Value>) -> J
 async fn spawn_fake(fake: &FakeOllama) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
-    let app = Router::new().route("/api/chat", post(fake_chat)).with_state(fake.clone());
+    let app = Router::new()
+        .route("/api/chat", post(fake_chat))
+        .route("/api/tags", get(fake_tags))
+        .with_state(fake.clone());
     tokio::spawn(async move { axum::serve(listener, app).await });
     url
 }
@@ -309,6 +330,70 @@ async fn the_local_request_is_bounded_and_carries_only_the_message() {
     assert_eq!(body["model"], "qwen3:0.6b");
     assert_eq!(body["options"]["num_gpu"], 0);
     assert_eq!(body["options"]["num_ctx"], DEDICATED_INTENT_NUM_CTX);
+
+    // Review N1: CPU-only is ignored without a dedicated model, so the shared chat model is
+    // never moved off the GPU. Fails if `num_gpu: 0` is sent for the chat model.
+    let shared = LocalIntentRouter::new(Arc::clone(&router), None, true).expect("client");
+    shared.classify(&input).await.expect("answered");
+    let body = fake.seen.lock().expect("lock").last().cloned().expect("third");
+    assert_eq!(body["model"], "chat-model:8b");
+    assert!(body["options"].get("num_gpu").is_none(), "{body}");
+}
+
+/// Review B1/SF3: Ollama can serve a cloud model under a plain tag and marks it in `/api/tags`
+/// with `remote_host` / `remote_model`. Such a model, as the chat model or as the dedicated one,
+/// is never asked: `None` (the fail-closed fallback) with zero `/api/chat` calls. So is a model
+/// the list does not name, or a server whose list cannot be read. A good check is kept for
+/// `INTENT_MODEL_CHECK_TTL`. Fails without the `/api/tags` check (the remote model is asked).
+#[tokio::test]
+async fn a_cloud_passthrough_model_under_a_plain_tag_is_never_asked() {
+    let fake = FakeOllama::default();
+    *fake.reply.lock().expect("lock") =
+        r#"{"intent":"world","needs_vault_recall":false,"domains":[],"image_query":null}"#.to_owned();
+    *fake.tags.lock().expect("lock") = vec![
+        json!({ "name": "chat-model:8b" }),
+        json!({ "name": "deepseek-v3.1:671b", "remote_host": "https://ollama.com:443" }),
+        json!({ "name": "kimi-k2:1t", "remote_model": "kimi-k2:1t" }),
+    ];
+    let url = spawn_fake(&fake).await;
+    let input = IntentInput {
+        utterance: "what's the latest ai news?".to_owned(),
+        prior_domain: None,
+    };
+    for model in ["deepseek-v3.1:671b", "kimi-k2:1t", "not-installed:3b"] {
+        // As the dedicated intent model.
+        let (router, _dir) = router_for(&url, LocalBackendKind::Ollama);
+        let dedicated = LocalIntentRouter::new(router, Some(model.to_owned()), false).expect("client");
+        assert_eq!(dedicated.classify(&input).await, None, "{model}");
+        // As the router's own chat model.
+        let (router, _dir) = router_for(&url, LocalBackendKind::Ollama);
+        let mut local = router.local_config();
+        local.model = model.to_owned();
+        router.update_local_config(local).expect("plain tag");
+        let shared = LocalIntentRouter::new(router, None, false).expect("client");
+        assert_eq!(shared.classify(&input).await, None, "{model}");
+    }
+    assert!(fake.seen.lock().expect("lock").is_empty(), "a remote or unknown model was asked");
+
+    // A local model is asked, and its check is cached.
+    let (router, _dir) = router_for(&url, LocalBackendKind::Ollama);
+    let local = LocalIntentRouter::new(router, None, false).expect("client");
+    let reads = *fake.tag_reads.lock().expect("lock");
+    assert!(local.classify(&input).await.is_some());
+    assert!(local.classify(&input).await.is_some());
+    assert_eq!(fake.seen.lock().expect("lock").len(), 2);
+    assert_eq!(*fake.tag_reads.lock().expect("lock"), reads + 1, "the check is cached");
+
+    // A server whose model list cannot be read: never asked.
+    let broken = FakeOllama::default();
+    let app = Router::new().route("/api/chat", post(fake_chat)).with_state(broken.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let (router, _dir) = router_for(&url, LocalBackendKind::Ollama);
+    let local = LocalIntentRouter::new(router, None, false).expect("client");
+    assert_eq!(local.classify(&input).await, None);
+    assert!(broken.seen.lock().expect("lock").is_empty(), "an unverifiable model was asked");
 }
 
 /// Unavailable is `None`, quickly: a reply outside the schema, a server slower than

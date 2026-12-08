@@ -838,15 +838,37 @@ pub fn follow_up_domains_with_capabilities<'a>(
     earlier_user_messages: impl IntoIterator<Item = &'a str>,
     capabilities: ActiveCapabilities,
 ) -> Option<Vec<DomainTag>> {
+    follow_up_domains_with_stored(
+        text,
+        earlier_user_messages.into_iter().map(|m| (m, &[][..])),
+        capabilities,
+    )
+}
+
+/// Issue #99 review (B2): [`follow_up_domains_with_capabilities`] where each earlier user message
+/// also brings the domains stored with it (`ChatMessage::domains`, AEAD-bound with the row): what
+/// Stage 2 (a vault name), Stage 3 or a retrieved record found for that turn, which its text alone
+/// does not show ("Who is Zephyrine Okafor?" was `notes`; "Costco totals?" was `finance`). Their
+/// union with the text's own topical domains is carried; a stored domain the hub cannot serve
+/// (`capabilities`) is not. Additive only: the text alone carries a subset of it.
+#[must_use]
+pub fn follow_up_domains_with_stored<'a>(
+    text: &str,
+    earlier_user_messages: impl IntoIterator<Item = (&'a str, &'a [DomainTag])>,
+    capabilities: ActiveCapabilities,
+) -> Option<Vec<DomainTag>> {
     let classify = |text: &str| classify_prompt_with_capabilities(text, capabilities).domains;
     if !is_short_follow_up(text) || classify(text).into_iter().any(is_topical) {
         return None;
     }
-    for earlier in earlier_user_messages {
-        let topical: Vec<DomainTag> = classify(earlier)
+    for (earlier, stored) in earlier_user_messages {
+        let mut topical: Vec<DomainTag> = classify(earlier)
             .into_iter()
+            .chain(stored.iter().copied().filter(|d| capabilities.allows(*d)))
             .filter(|d| is_topical(*d))
             .collect();
+        topical.sort();
+        topical.dedup();
         if !topical.is_empty() {
             return Some(topical);
         }

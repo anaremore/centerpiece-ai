@@ -307,10 +307,17 @@ struct Cached {
 }
 
 /// The vault entity index of a hub: built lazily, kept in RAM for [`ENTITY_TTL`].
+///
+/// Issue #99 review (SF1/SF4): [`Self::invalidate`] drops the built index from RAM at once (the
+/// names in it are plaintext), and a build an invalidation overtook is used for its own turn but
+/// never kept.
 pub struct VaultEntityIndex {
     ttl: Duration,
     generation: AtomicU64,
-    cached: tokio::sync::Mutex<Option<Cached>>,
+    /// Never held across an `await`, so [`Self::invalidate`] (sync) can always clear it.
+    cached: std::sync::Mutex<Option<Cached>>,
+    /// One rebuild at a time; the others wait for it and read its result.
+    building: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for VaultEntityIndex {
@@ -334,13 +341,34 @@ impl VaultEntityIndex {
         Self {
             ttl,
             generation: AtomicU64::new(0),
-            cached: tokio::sync::Mutex::new(None),
+            cached: std::sync::Mutex::new(None),
+            building: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// Makes the next turn rebuild the index (after a memory, task or ledger write).
+    /// Drops the built index from RAM now and makes the next turn rebuild it (after a write or
+    /// delete of anything it reads: a memory, task, ledger row or contact, or `forget-recent`).
     pub fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        *self.lock_cached() = None;
+    }
+
+    fn lock_cached(&self) -> std::sync::MutexGuard<'_, Option<Cached>> {
+        self.cached.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The kept index, if it is still current for `generation`.
+    fn fresh(&self, generation: u64) -> Option<std::sync::Arc<EntitySet>> {
+        self.lock_cached()
+            .as_ref()
+            .filter(|hit| hit.generation == generation && hit.built_at.elapsed() < self.ttl)
+            .map(|hit| std::sync::Arc::clone(&hit.set))
+    }
+
+    /// Whether a built index is held in RAM (tests).
+    #[cfg(test)]
+    pub(crate) fn is_cached(&self) -> bool {
+        self.lock_cached().is_some()
     }
 
     /// The current index, rebuilt with `load` when it is older than the TTL or invalidated.
@@ -349,19 +377,24 @@ impl VaultEntityIndex {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<EntitySources, ApiError>>,
     {
+        if let Some(set) = self.fresh(self.generation.load(Ordering::SeqCst)) {
+            return Ok(set);
+        }
+        let _building = self.building.lock().await;
         let generation = self.generation.load(Ordering::SeqCst);
-        let mut cached = self.cached.lock().await;
-        if let Some(hit) = cached.as_ref() {
-            if hit.generation == generation && hit.built_at.elapsed() < self.ttl {
-                return Ok(std::sync::Arc::clone(&hit.set));
-            }
+        if let Some(set) = self.fresh(generation) {
+            return Ok(set);
         }
         let set = std::sync::Arc::new(EntitySet::build(load().await?));
-        *cached = Some(Cached {
-            built_at: Instant::now(),
-            generation,
-            set: std::sync::Arc::clone(&set),
-        });
+        let mut cached = self.lock_cached();
+        // Invalidated while it was built: it may hold a deleted name, so it is not kept.
+        if self.generation.load(Ordering::SeqCst) == generation {
+            *cached = Some(Cached {
+                built_at: Instant::now(),
+                generation,
+                set: std::sync::Arc::clone(&set),
+            });
+        }
         Ok(set)
     }
 
