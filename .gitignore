@@ -15,3 +15,4 @@ master.key
 .DS_Store
 /apps/web/public/e2ee
 /dist
+/apps/desktop-agent/binaries

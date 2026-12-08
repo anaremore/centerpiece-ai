@@ -9,19 +9,41 @@
 
     Both programs write their logs to <data_dir>/logs/ (the tray menu has "Open Logs").
 
+    -Bundle additionally builds installers (NSIS/MSI on Windows, app/DMG on macOS, AppImage/deb on
+    Linux) with the Tauri CLI. It stages the daemon as the Tauri sidecar
+    apps/desktop-agent/binaries/<daemon_name>-<target-triple>[.exe] and passes
+    apps/desktop-agent/tauri.bundle.conf.json, which adds it as `externalBin`; installers put it
+    back next to the agent as <daemon_name>[.exe]. Needs `cargo install tauri-cli --version "^2" --locked`.
+
 .PARAMETER Launch
     After building, start the desktop agent detached, with no console window.
+
+.PARAMETER Bundle
+    Also build installers with `cargo tauri build` (see above). The dist/desktop staging still runs.
+
+.PARAMETER Bundles
+    Comma-separated Tauri bundle types for -Bundle (default: nsis,msi / app,dmg / appimage,deb).
+
+.PARAMETER Sqlcipher
+    Build the daemon with page-level SQLCipher encryption (`--features sqlcipher`), as release
+    builds do. On Windows MSVC the vendored OpenSSL needs a full Perl (e.g. Strawberry Perl).
 
 .PARAMETER SkipWeb
     Do not rebuild apps/web (use the existing apps/web/dist).
 
 .EXAMPLE
     pwsh scripts/build-desktop.ps1 -Launch
+
+.EXAMPLE
+    pwsh scripts/build-desktop.ps1 -Bundle -Sqlcipher
 #>
 [CmdletBinding()]
 param(
     [switch]$Launch,
-    [switch]$SkipWeb
+    [switch]$SkipWeb,
+    [switch]$Bundle,
+    [string]$Bundles,
+    [switch]$Sqlcipher
 )
 
 $ErrorActionPreference = 'Stop'
@@ -48,7 +70,8 @@ function Invoke-Step {
 
 $DaemonName = Read-BrandValue 'daemon_name'
 $DisplayName = Read-BrandValue 'display_name'
-$Exe = if (((Test-Path Variable:IsWindows) -and $IsWindows) -or $env:OS -eq 'Windows_NT') { '.exe' } else { '' }
+$OnWindows = ((Test-Path Variable:IsWindows) -and $IsWindows) -or $env:OS -eq 'Windows_NT'
+$Exe = if ($OnWindows) { '.exe' } else { '' }
 
 Push-Location $Root
 try {
@@ -62,8 +85,9 @@ try {
         }
     }
 
-    Invoke-Step "Building $DaemonName (release)" {
-        cargo build --locked --release -p daemon
+    $DaemonFeatures = if ($Sqlcipher) { @('--features', 'sqlcipher') } else { @() }
+    Invoke-Step "Building $DaemonName (release$(if ($Sqlcipher) { ', sqlcipher' }))" {
+        cargo build --locked --release -p daemon @DaemonFeatures
     }
     Invoke-Step 'Building desktop-agent (release)' {
         cargo build --locked --release --manifest-path apps/desktop-agent/Cargo.toml
@@ -95,6 +119,37 @@ try {
     Write-Host "  Debug console for the daemon:          & '$Daemon' serve --verbose"
     Write-Host "  Debug logging for the tray agent:      Start-Process -FilePath '$Agent' -ArgumentList '--verbose'"
     Write-Host "  Logs: <data_dir>/logs/ (tray menu: Open Logs)"
+
+    if ($Bundle) {
+        $TauriCli = $false
+        try { cargo tauri --version *> $null; $TauriCli = ($LASTEXITCODE -eq 0) } catch { $TauriCli = $false }
+        if (-not $TauriCli) {
+            throw 'The Tauri CLI is not installed. Run: cargo install tauri-cli --version "^2" --locked'
+        }
+        $HostLine = rustc -vV | Where-Object { $_ -like 'host: *' } | Select-Object -First 1
+        if (-not $HostLine) { throw 'could not read the host target triple from rustc -vV' }
+        $Triple = $HostLine.Substring(6).Trim()
+        if (-not $Bundles) {
+            $Bundles = if ($OnWindows) { 'nsis,msi' } elseif ($IsMacOS) { 'app,dmg' } else { 'appimage,deb' }
+        }
+
+        $AgentDir = Join-Path $Root 'apps/desktop-agent'
+        $SidecarDir = Join-Path $AgentDir 'binaries'
+        New-Item -ItemType Directory -Force -Path $SidecarDir | Out-Null
+        $Sidecar = Join-Path $SidecarDir "$DaemonName-$Triple$Exe"
+        Copy-Item -LiteralPath $DaemonSource -Destination $Sidecar -Force
+        Write-Host "==> Staged Tauri sidecar $Sidecar" -ForegroundColor Cyan
+
+        Invoke-Step "Bundling $DisplayName installers ($Bundles)" {
+            Push-Location $AgentDir
+            try {
+                cargo tauri build --config tauri.bundle.conf.json --bundles $Bundles -- --locked
+            } finally { Pop-Location }
+        }
+        $BundleRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $AgentDir 'target' }
+        Write-Host ''
+        Write-Host "$DisplayName installers: $(Join-Path $BundleRoot 'release/bundle')" -ForegroundColor Green
+    }
 
     if ($Launch) {
         Write-Host ''

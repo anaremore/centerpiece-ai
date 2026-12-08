@@ -67,6 +67,8 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
+      - name: Release artifact helper (Issue #87)
+        run: node --test scripts/release-artifacts.test.mjs
       - name: Install
         working-directory: apps/web
         run: npm ci

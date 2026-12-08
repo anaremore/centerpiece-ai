@@ -8,12 +8,13 @@ use std::{
     env, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{ChildStdin, Command, Stdio},
     sync::Mutex,
     time::Duration,
 };
 
 use core_types::{config_file_path, data_dir, env_var_name, AppConfig, DAEMON_NAME};
+use process_wrap::std::{ChildWrapper, CommandWrap, KillOnDrop};
 use reqwest::{Method, Url};
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -175,26 +176,49 @@ impl DaemonSettings {
         Ok(Zeroizing::new(trimmed))
     }
 
-    /// Finds the sibling or PATH daemon executable.
+    /// Finds the daemon executable: the `<ENV_PREFIX>_DAEMON_BIN` override, else
+    /// [`find_daemon_binary`] next to this executable.
     pub fn resolve_daemon_binary(&self) -> PathBuf {
         if let Some(path) = &self.daemon_bin_override {
             return path.clone();
         }
-        let exe_name = if cfg!(windows) {
-            format!("{DAEMON_NAME}.exe")
-        } else {
-            DAEMON_NAME.to_owned()
-        };
-        if let Ok(current) = env::current_exe() {
-            if let Some(dir) = current.parent() {
-                let sibling = dir.join(&exe_name);
-                if sibling.is_file() {
-                    return sibling;
-                }
+        let exe_dir = env::current_exe()
+            .ok()
+            .and_then(|current| current.parent().map(Path::to_path_buf));
+        find_daemon_binary(exe_dir.as_deref(), BUILD_TARGET_TRIPLE)
+    }
+}
+
+/// The Rust target triple this agent was built for (set by `build.rs`). Tauri names a bundled
+/// sidecar `<name>-<target-triple>[.exe]` when it is staged under `binaries/` (Issue #87).
+pub const BUILD_TARGET_TRIPLE: &str = env!("DESKTOP_AGENT_TARGET_TRIPLE");
+
+/// File names the daemon may have next to the agent, in lookup order (Issue #87):
+/// 1. `<daemon_name>[.exe]` — `dist/desktop` staging, and every Tauri installer (NSIS, MSI, DMG
+///    `Contents/MacOS`, AppImage/deb `usr/bin`), whose bundler strips the triple from `externalBin`;
+/// 2. `<daemon_name>-<target-triple>[.exe]` — a sidecar copied as staged under `binaries/`.
+pub fn daemon_binary_names(target_triple: &str) -> [String; 2] {
+    let suffix = env::consts::EXE_SUFFIX;
+    [
+        format!("{DAEMON_NAME}{suffix}"),
+        format!("{DAEMON_NAME}-{target_triple}{suffix}"),
+    ]
+}
+
+/// The first of [`daemon_binary_names`] that is a file in `exe_dir`; otherwise the bare
+/// `<daemon_name>[.exe]`, which the OS resolves on `PATH` (a `cargo install`ed or dev daemon).
+pub fn find_daemon_binary(exe_dir: Option<&Path>, target_triple: &str) -> PathBuf {
+    let names = daemon_binary_names(target_triple);
+    if let Some(dir) = exe_dir {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
             }
         }
-        PathBuf::from(exe_name)
     }
+    let [plain, _] = names;
+    PathBuf::from(plain)
 }
 
 /// Validates that an IPC request path stays strictly under `/api/v1` and builds the full
@@ -263,24 +287,35 @@ pub fn parse_api_method(method: &str) -> Result<Method, String> {
     }
 }
 
+/// The daemon this agent spawned. On Windows it lives in a kill-on-close Job Object owned by
+/// `child` (Issue #87), so Windows terminates it if this process dies without running `Drop`.
 struct ManagedChild {
     stdin: Option<ChildStdin>,
-    child: Child,
+    child: Box<dyn ChildWrapper>,
 }
 
 impl ManagedChild {
     fn shutdown(&mut self) {
         // Closing stdin triggers `--stop-on-stdin-close` inside the daemon.
         let _ = self.stdin.take();
-        for _ in 0..20 {
+        if self.wait_exit(20) {
+            return;
+        }
+        // On Windows this terminates the whole job (the daemon and anything it started).
+        let _ = self.child.start_kill();
+        let _ = self.wait_exit(20);
+    }
+
+    /// Polls for exit up to `tries` x 50 ms.
+    fn wait_exit(&mut self, tries: u32) -> bool {
+        for _ in 0..tries {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => return true,
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => break,
+                Err(_) => return false,
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        false
     }
 }
 
@@ -640,16 +675,33 @@ fn spawn_daemon(bin: &Path) -> Result<ManagedChild, std::io::Error> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    spawn_managed(cmd)
+}
 
+/// Spawns `cmd` (with `stdin` piped) as a managed child, killed when dropped.
+///
+/// Windows (Issue #87): no console window, and inside a Job Object with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`process-wrap` sets it for `JobObject` + `KillOnDrop`).
+/// The child is created suspended and resumed only once it is in the job, so neither it nor
+/// anything it starts ever runs outside the job. The job handle is not inheritable and only this
+/// process holds it: when the agent exits for any reason — including a crash or *End task* — the
+/// kernel closes it and terminates every process in the job. If the job cannot be set up the
+/// spawn fails (the suspended child is killed) rather than running a daemon that could be orphaned.
+///
+/// Elsewhere the child keeps this process's group (a terminal `Ctrl+C` reaches both), as before.
+fn spawn_managed(cmd: Command) -> Result<ManagedChild, std::io::Error> {
+    let mut wrap = CommandWrap::from(cmd);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
+        use process_wrap::std::{CreationFlags, JobObject};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        wrap.wrap(CreationFlags(CREATE_NO_WINDOW));
+        wrap.wrap(JobObject);
     }
-
-    let mut child = cmd.spawn()?;
-    let stdin = child.stdin.take();
+    // Last, so its drop guard kills through every other wrapper (the job on Windows).
+    wrap.wrap(KillOnDrop);
+    let mut child = wrap.spawn()?;
+    let stdin = child.stdin().take();
     Ok(ManagedChild { stdin, child })
 }
 
@@ -775,5 +827,238 @@ mod tests {
         for bad in ["", "pulse", "//evil.example", "/pulse#x", "/pulse?x=1", "/settings", "@evil"] {
             assert!(LaunchUrl::with_route(8420, bad, valid).is_none(), "accepted {bad:?}");
         }
+    }
+
+    /// A fresh, empty scratch directory under the OS temp dir (no `tempfile` dependency).
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "desktop-agent-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    const TRIPLE: &str = "x86_64-pc-windows-msvc";
+
+    /// Issue #87: `dist/desktop` staging and every installer put `<daemon>[.exe]` next to the agent.
+    #[test]
+    fn daemon_lookup_prefers_the_plain_sibling() {
+        let dir = scratch_dir("sibling");
+        let [plain, tripled] = daemon_binary_names(TRIPLE);
+        fs::write(dir.join(&plain), b"").unwrap();
+        fs::write(dir.join(&tripled), b"").unwrap();
+        assert_eq!(find_daemon_binary(Some(&dir), TRIPLE), dir.join(&plain));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #87: a sidecar copied as staged for Tauri (`<daemon>-<target-triple>[.exe]`) is found.
+    #[test]
+    fn daemon_lookup_finds_a_target_tripled_sidecar() {
+        let dir = scratch_dir("tripled");
+        let [plain, tripled] = daemon_binary_names(TRIPLE);
+        assert_eq!(
+            tripled,
+            format!("{DAEMON_NAME}-{TRIPLE}{}", env::consts::EXE_SUFFIX)
+        );
+        fs::write(dir.join(&tripled), b"").unwrap();
+        assert_eq!(find_daemon_binary(Some(&dir), TRIPLE), dir.join(&tripled));
+        // A sidecar for another target is never picked.
+        assert_eq!(
+            find_daemon_binary(Some(&dir), "aarch64-apple-darwin"),
+            PathBuf::from(&plain)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// With nothing next to the agent (a dev `cargo run`), the bare name is left to `PATH`; a
+    /// directory with the daemon's name is not mistaken for the program.
+    #[test]
+    fn daemon_lookup_falls_back_to_path() {
+        let dir = scratch_dir("fallback");
+        let [plain, _] = daemon_binary_names(TRIPLE);
+        fs::create_dir_all(dir.join(&plain)).unwrap();
+        assert_eq!(
+            find_daemon_binary(Some(&dir), TRIPLE),
+            PathBuf::from(&plain)
+        );
+        assert_eq!(find_daemon_binary(None, TRIPLE), PathBuf::from(&plain));
+        assert!(plain.starts_with(DAEMON_NAME));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `<ENV_PREFIX>_DAEMON_BIN` wins over any sibling; the build triple is a real Rust triple.
+    #[test]
+    fn daemon_lookup_honours_the_override_and_build_triple() {
+        let settings = DaemonSettings::parse("", |key| {
+            (key == "DAEMON_BIN").then(|| "/opt/custom/daemon-bin".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            settings.resolve_daemon_binary(),
+            PathBuf::from("/opt/custom/daemon-bin")
+        );
+        assert!(
+            BUILD_TARGET_TRIPLE.split('-').count() >= 3,
+            "{BUILD_TARGET_TRIPLE}"
+        );
+        if cfg!(windows) {
+            assert!(
+                BUILD_TARGET_TRIPLE.contains("windows"),
+                "{BUILD_TARGET_TRIPLE}"
+            );
+        }
+    }
+
+    /// A command that prints `ready`, runs until its stdin closes (like `--stop-on-stdin-close`)
+    /// and then exits with code 7 — a code neither a kill nor a job termination (1) produces.
+    fn exits_7_on_stdin_eof() -> Command {
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = Command::new("cmd");
+            cmd.raw_arg("/D /C \"echo ready& findstr never-matches >NUL & exit 7\"");
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "echo ready; cat >/dev/null; exit 7"]);
+            cmd
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd
+    }
+
+    /// The graceful path is unchanged: closing stdin lets the child exit by itself (code 7)
+    /// within the grace period, rather than being killed by the fallback.
+    #[test]
+    fn shutdown_closes_stdin_and_reaps_the_child() {
+        use std::io::{BufRead, BufReader};
+
+        let mut managed = spawn_managed(exits_7_on_stdin_eof()).expect("spawn");
+        assert!(managed.stdin.is_some(), "stdin is piped to the child");
+        let stdout = managed.child.stdout().take().expect("stdout is piped");
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+        assert!(
+            managed.child.try_wait().unwrap().is_none(),
+            "child is running"
+        );
+        managed.shutdown();
+        let status = managed.child.try_wait().unwrap().expect("child exited");
+        assert_eq!(status.code(), Some(7), "{status:?}");
+    }
+
+    /// Env var that turns `job_helper_holds_a_managed_child` into the helper process.
+    #[cfg(windows)]
+    const JOB_HELPER_ENV: &str = "DESKTOP_AGENT_JOB_HELPER";
+
+    /// Whether a process with `pid` and image `image` still exists (`tasklist`, no unsafe code).
+    #[cfg(windows)]
+    fn process_alive(pid: u32, image: &str) -> bool {
+        let out = std::process::Command::new("tasklist")
+            .args([
+                "/FI",
+                &format!("PID eq {pid}"),
+                "/FI",
+                &format!("IMAGENAME eq {image}"),
+                "/NH",
+                "/FO",
+                "CSV",
+            ])
+            .output()
+            .expect("tasklist runs");
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+
+    /// Helper half of `managed_daemon_dies_when_the_agent_is_killed`: run in a separate test
+    /// process, it spawns a long-lived stand-in daemon through `spawn_managed`, prints its pid and
+    /// waits to be killed. A no-op unless `JOB_HELPER_ENV` is set.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "helper process for managed_daemon_dies_when_the_agent_is_killed"]
+    fn job_helper_holds_a_managed_child() {
+        use std::io::Write;
+        if env::var_os(JOB_HELPER_ENV).is_none() {
+            return;
+        }
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "120", "127.0.0.1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let managed = spawn_managed(cmd).expect("spawn the stand-in daemon");
+        let pid = managed.child.id();
+        println!("STAND_IN_PID={pid}");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(120));
+        drop(managed);
+    }
+
+    /// Issue #87: killing the agent outright (`TerminateProcess`, what Task Manager's *End task*
+    /// does, so no `Drop` runs) must take the managed daemon with it. Without the kill-on-close
+    /// job the stand-in (`ping -n 120`) survives as an orphan and this test fails.
+    #[cfg(windows)]
+    #[test]
+    fn managed_daemon_dies_when_the_agent_is_killed() {
+        use std::io::{BufRead, BufReader};
+
+        let mut helper = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::tests::job_helper_holds_a_managed_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(JOB_HELPER_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the helper test process");
+        let stdout = helper.stdout.take().unwrap();
+        let pid: u32 = BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            // libtest prints `test <name> ... ` first, on the same line.
+            .find_map(|line| {
+                line.split_once("STAND_IN_PID=")
+                    .map(|(_, pid)| pid.to_owned())
+            })
+            .expect("helper printed the stand-in pid")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(process_alive(pid, "PING.EXE"), "stand-in daemon is running");
+
+        helper
+            .kill()
+            .expect("terminate the helper like Task Manager does");
+        let _ = helper.wait();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            alive = process_alive(pid, "PING.EXE");
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if alive {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .output();
+        }
+        assert!(!alive, "the managed child {pid} outlived its killed parent");
     }
 }

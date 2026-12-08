@@ -525,4 +525,97 @@ mod tests {
             "the quick-chat window must set \"dragDropEnabled\": false"
         );
     }
+
+    fn tauri_config() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json parses")
+    }
+
+    /// Issue #87: names in the bundle come from `brand.toml` (via `core-types`), so an installer
+    /// can never ship a stale product name or identifier after `scripts/rename.sh`.
+    #[test]
+    fn bundle_identity_matches_brand_toml() {
+        let config = tauri_config();
+        assert_eq!(config["productName"], core_types::APP_NAME);
+        assert_eq!(config["identifier"], core_types::BUNDLE_ID);
+        assert_eq!(
+            config["version"],
+            env!("CARGO_PKG_VERSION"),
+            "tauri.conf.json and Cargo.toml versions differ"
+        );
+    }
+
+    /// Issue #87: the base config bundles on every platform, its icons exist, and it never names
+    /// the daemon sidecar or turns on signed updater artifacts. `tauri-build` copies every
+    /// `externalBin` at compile time and fails if it is missing, so the sidecar lives only in
+    /// `tauri.bundle.conf.json` (passed to `tauri build --config`) and `cargo test` needs no staged
+    /// daemon; updater signing needs a key only release CI holds.
+    #[test]
+    fn base_bundle_config_builds_without_a_staged_sidecar_or_signing_key() {
+        let config = tauri_config();
+        let bundle = &config["bundle"];
+        assert_eq!(bundle["active"], true);
+        assert_eq!(bundle["targets"], "all");
+        assert!(bundle.get("externalBin").is_none(), "externalBin belongs in tauri.bundle.conf.json");
+        assert!(
+            bundle.get("createUpdaterArtifacts").is_none_or(|v| v == false),
+            "updater artifacts are enabled only by release CI"
+        );
+        assert!(config["plugins"].get("updater").is_none());
+        let icons = bundle["icon"].as_array().expect("bundle.icon is an array");
+        assert!(icons.iter().any(|icon| icon.as_str().is_some_and(|i| i.ends_with(".ico"))));
+        for icon in icons {
+            let icon = icon.as_str().expect("icon path is a string");
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(icon);
+            assert!(path.is_file(), "missing bundle icon {}", path.display());
+        }
+        let text = include_str!("../tauri.conf.json").to_ascii_lowercase();
+        for secret in ["private", "password", "signing", "pubkey", "certificate"] {
+            assert!(!text.contains(secret), "tauri.conf.json mentions {secret:?}");
+        }
+    }
+
+    /// Issue #87: the bundle overlay adds exactly the daemon sidecar, named after `brand.toml`'s
+    /// `daemon_name`, and nothing that could loosen the WebView (CSP, windows, capabilities).
+    #[test]
+    fn bundle_overlay_adds_only_the_daemon_sidecar() {
+        let overlay: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.bundle.conf.json"))
+                .expect("tauri.bundle.conf.json parses");
+        let keys: Vec<&str> = overlay
+            .as_object()
+            .expect("overlay is an object")
+            .keys()
+            .map(String::as_str)
+            .filter(|key| *key != "$schema")
+            .collect();
+        assert_eq!(keys, ["bundle"]);
+        let bundle = overlay["bundle"].as_object().expect("bundle is an object");
+        assert_eq!(bundle.keys().collect::<Vec<_>>(), ["externalBin"]);
+        assert_eq!(
+            overlay["bundle"]["externalBin"],
+            serde_json::json!([format!("binaries/{}", core_types::DAEMON_NAME)])
+        );
+    }
+
+    /// Issue #87: packaging must not loosen the WebView: the CSP still pins scripts to `'self'`
+    /// with no `eval`/inline script, and the capability grants no wildcard or default permission set.
+    #[test]
+    fn packaging_keeps_the_csp_and_least_privilege_capability() {
+        assert_eq!(csp_sources("default-src"), ["'self'"]);
+        assert_eq!(csp_sources("script-src"), ["'self'"]);
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("capabilities/default.json parses");
+        assert_eq!(capability["windows"], serde_json::json!(["quick-chat"]));
+        for permission in capability["permissions"].as_array().expect("permissions array") {
+            let name = permission
+                .as_str()
+                .or_else(|| permission["identifier"].as_str())
+                .unwrap_or_default();
+            assert!(
+                !name.contains('*') && !name.ends_with(":default") && name != "default",
+                "broad permission {name}"
+            );
+        }
+    }
 }

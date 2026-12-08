@@ -100,8 +100,8 @@ pub fn decode_wav_mono(bytes: &[u8]) -> Result<SpeechClip, String> {
             let mut samples = Zeroizing::new(Vec::with_capacity(body.len() / frame_bytes));
             for frame in body.chunks_exact(frame_bytes) {
                 let mut sum = 0.0_f32;
-                for pair in frame.chunks_exact(2) {
-                    sum += f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32_768.0;
+                for pair in frame.as_chunks::<2>().0 {
+                    sum += f32::from(i16::from_le_bytes(*pair)) / 32_768.0;
                 }
                 samples.push(sum / ch as f32);
             }

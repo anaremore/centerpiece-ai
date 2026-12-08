@@ -1,0 +1,165 @@
+# Release builds (Issue #87): SQLCipher daemon + desktop installers + SHA256SUMS (+ signed updater
+# manifest when the signing secret exists). Runs only on a `v*` tag or by hand. It never publishes a
+# GitHub Release: everything lands in workflow artifacts, and the Owner decides what ships.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sqlcipher:
+    name: core-store (SQLCipher)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check tag matches the app version
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: node scripts/release-artifacts.mjs info ${TAG:+--tag "$TAG"}
+      - name: Test release-artifacts helper
+        run: node --test scripts/release-artifacts.test.mjs
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy core-store --features sqlcipher
+        run: cargo clippy -p core-store --all-targets --locked --features sqlcipher -- -D warnings
+      - name: Test core-store --features sqlcipher
+        run: cargo test -p core-store --locked --features sqlcipher
+
+  bundle:
+    name: Bundle (${{ matrix.platform }})
+    needs: sqlcipher
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+            bundles: nsis,msi
+          - os: macos-latest
+            platform: darwin-aarch64
+            bundles: app,dmg
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+            bundles: appimage,deb
+    runs-on: ${{ matrix.os }}
+    env:
+      # Empty on forks and pull requests: signing steps are then skipped, never failed.
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Linux system libraries (WebKitGTK, tray, ALSA)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libasound2-dev libxdo-dev libssl-dev patchelf file
+      - name: Build web app
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop-agent -> target
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Brand and version
+        id: info
+        shell: bash
+        run: node scripts/release-artifacts.mjs info >> "$GITHUB_OUTPUT"
+      - name: Build daemon (release, sqlcipher)
+        shell: pwsh
+        run: |
+          # The vendored OpenSSL needs a full Perl on Windows MSVC; Git's Perl lacks modules it uses.
+          if ($IsWindows -and (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
+            $env:OPENSSL_SRC_PERL = 'C:\Strawberry\perl\bin\perl.exe'
+          }
+          cargo build --locked --release -p daemon --features sqlcipher
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage the daemon as the Tauri sidecar
+        shell: pwsh
+        run: |
+          $exe = if ($IsWindows) { '.exe' } else { '' }
+          $triple = ((rustc -vV | Where-Object { $_ -like 'host: *' }) -replace '^host: ', '').Trim()
+          $name = '${{ steps.info.outputs.daemon_name }}'
+          New-Item -ItemType Directory -Force -Path apps/desktop-agent/binaries | Out-Null
+          Copy-Item -LiteralPath "target/release/$name$exe" -Destination "apps/desktop-agent/binaries/$name-$triple$exe"
+          Get-ChildItem apps/desktop-agent/binaries
+      - name: Updater signing overlay
+        if: env.TAURI_SIGNING_PRIVATE_KEY != '' && env.TAURI_UPDATER_PUBKEY != ''
+        shell: bash
+        # Built with node from the environment so the key text never passes through a shell.
+        run: |
+          node -e 'require("fs").writeFileSync("apps/desktop-agent/tauri.updater.conf.json", JSON.stringify({bundle: {createUpdaterArtifacts: true}, plugins: {updater: {pubkey: process.env.TAURI_UPDATER_PUBKEY}}}))'
+          echo "UPDATER_CONFIG=--config tauri.updater.conf.json" >> "$GITHUB_ENV"
+      - name: Bundle installers
+        working-directory: apps/desktop-agent
+        shell: bash
+        run: cargo tauri build --config tauri.bundle.conf.json $UPDATER_CONFIG --bundles ${{ matrix.bundles }} -- --locked
+      - name: Collect installers
+        shell: bash
+        run: node scripts/release-artifacts.mjs collect --bundle-dir apps/desktop-agent/target/release/bundle --platform ${{ matrix.platform }} --out dist/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.platform }}
+          path: dist/release/*
+          if-no-files-found: error
+
+  assets:
+    name: Checksums (+ updater manifest)
+    needs: bundle
+    runs-on: ubuntu-latest
+    env:
+      SIGNED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && vars.TAURI_UPDATER_PUBKEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          path: dist/release
+          merge-multiple: true
+      - name: Updater manifest (latest.json)
+        # Only a tag has a release URL for the manifest to point at.
+        if: env.SIGNED == 'true' && github.ref_type == 'tag'
+        env:
+          BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: node scripts/release-artifacts.mjs manifest --dir dist/release --base-url "$BASE_URL"
+      - name: SHA256SUMS.txt
+        run: |
+          node scripts/release-artifacts.mjs checksums --dir dist/release
+          cd dist/release && sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          path: dist/release/*
+          if-no-files-found: error
