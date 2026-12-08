@@ -76,21 +76,15 @@ import {
 import {
   AttachButton,
   AttachmentChips,
-  Bubble,
-  ConsentCard,
   DropOverlay,
-  followKey,
-  HistoryMessage,
-  LocalModelSelect,
-  PrivacyPill,
-  SendButton,
   SentFiles,
-  StreamingReply,
-  Transcript,
-  type Turn,
   useAttachmentTray,
   useFileDrop,
-} from "./Chat";
+} from "./chat/Attachments";
+import { Bubble, HistoryMessage, StreamingReply } from "./chat/MessageList";
+import { ConsentCard, LocalModelSelect, PrivacyPill, SendButton } from "./chat/PrivacyControls";
+import { followKey, Transcript } from "./chat/Transcript";
+import type { Turn } from "./chat/types";
 
 type PttState = PttPhase;
 

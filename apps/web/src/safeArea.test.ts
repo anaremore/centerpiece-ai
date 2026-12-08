@@ -51,14 +51,28 @@ describe("safe-area insets", () => {
     assert.match(nav[1]!, /\$\{chatDetail \? "max-md:hidden" : ""\}/u);
     assert.doesNotMatch(nav[1]!, /(^|\s)hidden(\s|$)/u);
     assert.match(app, /const chatDetail = view === "chat" && isChatDetail\(route\.chat\);/u);
-    const chat = source("./views/Chat.tsx");
-    const form = chat.slice(chat.indexOf("function Composer("), chat.indexOf("export function SendButton"));
+    const composer = source("./views/chat/ComposerBar.tsx");
+    const form = composer.slice(composer.indexOf("export function Composer("), composer.indexOf("export function OptionRow"));
     assert.match(form, /className="[^"]*\bpb-\[calc\(0\.5rem\+var\(--safe-bottom\)\)\] [^"]*\bmd:pb-4\b/u);
-    assert.doesNotMatch(chat, /env\(safe-area-inset/u);
+    assert.doesNotMatch(composer, /env\(safe-area-inset/u);
   });
 
   it("reads every inset through the shared variables", () => {
-    for (const file of ["./App.tsx", "./views/Chat.tsx", "./views/Pair.tsx", "./SignIn.tsx", "./mobile/LockScreen.tsx", "./components/BottomSheet.tsx", "./views/Setup.tsx"]) {
+    for (const file of [
+      "./App.tsx",
+      "./views/Chat.tsx",
+      "./views/chat/ComposerBar.tsx",
+      "./views/chat/ThreadRow.tsx",
+      "./views/chat/ThreadSidebar.tsx",
+      "./views/chat/ChatHeader.tsx",
+      "./views/chat/ChatTranscript.tsx",
+      "./views/chat/MessageList.tsx",
+      "./views/Pair.tsx",
+      "./SignIn.tsx",
+      "./mobile/LockScreen.tsx",
+      "./components/BottomSheet.tsx",
+      "./views/Setup.tsx",
+    ]) {
       assert.doesNotMatch(source(file), /env\(safe-area-inset/u, `${file} bypasses --safe-*`);
     }
   });

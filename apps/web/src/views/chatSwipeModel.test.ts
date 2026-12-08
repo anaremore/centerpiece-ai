@@ -223,8 +223,11 @@ describe("safe-area reading", () => {
 });
 
 describe("ChatListRow wiring", () => {
-  const chat = readFileSync(new URL("./Chat.tsx", import.meta.url), "utf8").replace(/\r\n/gu, "\n");
-  const row = chat.slice(chat.indexOf("function ChatListRow("), chat.indexOf("function ThreadActionsSheet("));
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/gu, "\n");
+  const chat = read("./Chat.tsx");
+  const threadRow = read("./chat/ThreadRow.tsx");
+  const sidebar = read("./chat/ThreadSidebar.tsx");
+  const row = threadRow.slice(threadRow.indexOf("export function ChatListRow("), threadRow.indexOf("const rowAction ="));
 
   it("lets the list scroll vertically while the row takes horizontal drags", () => {
     assert.match(row, /className="relative flex touch-pan-y /u);
@@ -248,12 +251,12 @@ describe("ChatListRow wiring", () => {
   it("archives on commit, and Delete… only opens the confirmation", () => {
     assert.match(row, /flushSync\(onArchive\);/u);
     assert.ok(!/onDelete\(\)|flushSync\(onDelete\)/u.test(row.slice(row.indexOf("function finish"))));
-    assert.match(chat, /onDelete=\{setDeleting\}/u);
-    assert.match(chat, /onArchive=\{\(item\) => void \(item\.archived_at \? unarchiveThread\(item\) : archiveThread\(item\)\)\}/u);
+    assert.match(chat, /onDelete=\{list\.setDeleting\}/u);
+    assert.match(chat, /onArchive=\{\(item\) =>\s*void \(item\.archived_at \? list\.unarchiveThread\(item\) : list\.archiveThread\(item\)\)\s*\}/u);
   });
 
   it("keeps one row open, closed by scrolling, filters, search and taps", () => {
-    const list = chat.slice(chat.indexOf("function ChatList("), chat.indexOf("function SearchHits("));
+    const list = sidebar.slice(sidebar.indexOf("export function ChatList("), sidebar.indexOf("function SearchHits("));
     assert.match(list, /const \[swipedId, setSwipedId\] = useState<string>\(\);/u);
     assert.match(list, /onScroll=\{\(\) => swipedId !== undefined && closeSwipe\(\)\}/u);
     assert.match(list, /onClick=\{\(\) => \{\s+closeSwipe\(\);\s+setFilter\(choice\.id\);/u);

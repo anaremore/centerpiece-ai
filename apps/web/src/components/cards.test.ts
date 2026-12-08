@@ -171,7 +171,7 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
   });
 
   it("explains voice setup in plain words, not config keys", () => {
-    for (const file of ["../views/Chat.tsx", "../views/QuickChat.tsx"]) {
+    for (const file of ["../views/chat/useVoiceMemo.ts", "../views/QuickChat.tsx"]) {
       const text = source(file);
       assert.doesNotMatch(text, /\[daemon\.audio\]/u, file);
       assert.match(text, /local speech-to-text server \(for example, Speaches or whisper\.cpp/u);

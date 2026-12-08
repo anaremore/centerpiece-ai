@@ -373,23 +373,26 @@ describe("markdownFileName", () => {
 });
 
 describe("Chat wiring (Issue #71)", () => {
-  const chat = readFileSync(new URL("../views/Chat.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const messageList = read("../views/chat/MessageList.tsx");
+  const threadList = read("../views/chat/useThreadList.ts");
+  const sidebar = read("../views/chat/ThreadSidebar.tsx");
 
   it("copies a reply with its cards and reads aloud the answer alone", () => {
-    assert.match(chat, /formatMessageForCopy\(message\.content, message\.cards\)/u);
-    assert.match(chat, /speakText=\{mine \? undefined : replyText\}/u);
-    assert.match(chat, /text=\{speakText \?\? copyText\}/u);
+    assert.match(messageList, /formatMessageForCopy\(message\.content, message\.cards\)/u);
+    assert.match(messageList, /speakText=\{mine \? undefined : replyText\}/u);
+    assert.match(messageList, /text=\{speakText \?\? copyText\}/u);
   });
 
   it("shows Share only where the browser has a share sheet", () => {
-    const at = chat.indexOf("function ShareButton(");
+    const at = messageList.indexOf("function ShareButton(");
     assert.ok(at >= 0);
-    const body = chat.slice(at, chat.indexOf("\nfunction ", at + 1));
+    const body = messageList.slice(at, messageList.indexOf("\nfunction ", at + 1));
     assert.match(body, /if \(!canNativeShare\(\)\) return null;/u);
   });
 
   it("exports with the brand's display name, never a hardcoded one", () => {
-    assert.match(chat, /formatThreadAsMarkdown\(chat\.thread, chat\.messages, brand\.display_name\)/u);
-    assert.match(chat, /Export Markdown/u);
+    assert.match(threadList, /formatThreadAsMarkdown\(chat\.thread, chat\.messages, brand\.display_name\)/u);
+    assert.match(sidebar, /Export Markdown/u);
   });
 });
