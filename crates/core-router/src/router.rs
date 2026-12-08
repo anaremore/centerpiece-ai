@@ -2507,13 +2507,15 @@ impl ModelRouter {
         let retrieved = local_context_items(req);
         // Issue #74: a tool follow-up round states its first round's time (prompt only).
         let prompt_time = prompt_time_for(req, now);
-        // Issue #95: strip tools when Ollama `/api/show` explicitly says this model lacks "tools"
-        // (for example, an auto-routed vision sibling such as `qwen2.5vl:7b`). Unknown stays open.
-        let local_tools: &[ToolDefinition] = if caps.tools == Capability::Unsupported {
-            &[]
-        } else {
-            &req.tools
-        };
+        // Issue #95 review S3: strip tools only on vision-routed turns when Ollama `/api/show`
+        // explicitly says the auto-routed vision sibling lacks "tools" (matching ADR-045: non-image
+        // turns keep tools unchanged).
+        let local_tools: &[ToolDefinition] =
+            if vision_routed && caps.tools == Capability::Unsupported {
+                &[]
+            } else {
+                &req.tools
+            };
         let local_prepared = build_three_zone_prompt(BuildPromptParams {
             model: model.clone(),
             system_prompt: Some(&profile.system_prompt),
@@ -2872,11 +2874,6 @@ impl LocalFallback {
         validate_local_model_tag(&model)?;
         verify_local_model(&models_http, &local, &model, req.local_model.is_some()).await?;
         let caps = model_caps.caps(&models_http, &local, &model).await;
-        let local_tools: &[ToolDefinition] = if caps.tools == Capability::Unsupported {
-            &[]
-        } else {
-            &req.tools
-        };
         let mut prepared = build_three_zone_prompt(BuildPromptParams {
             model: model.clone(),
             system_prompt: Some(profile.system_prompt.as_str()),
@@ -2890,7 +2887,7 @@ impl LocalFallback {
             local_ambient: None,
             answer_only: req.answer_only,
             user_message: &req.user_message,
-            tools: local_tools,
+            tools: &req.tools,
             is_local: true,
             response_format: req.response_format.clone(),
             temperature: req.temperature,

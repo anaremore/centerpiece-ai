@@ -3717,6 +3717,17 @@ function VisionModelRecovery({
   const command = `ollama pull ${recommendedModel}`;
 
   if (isRemote) {
+    if (backend === "llama_server") {
+      return (
+        <div
+          role="group"
+          aria-label="Enable a local vision model on your computer"
+          className="text-sm text-muted"
+        >
+          Load a vision-capable local model on your computer, then send the image again.
+        </div>
+      );
+    }
     return (
       <div
         role="group"

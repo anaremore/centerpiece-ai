@@ -539,23 +539,13 @@ impl ModelCapabilities {
     }
 
     /// Updates only the remembered reasoning `effort` of `model`, preserving cached vision/tools.
+    /// Does not insert a stub entry if `model` is not cached (prevents bypassing vision probe).
     pub fn remember_effort(&self, config: &LocalProviderConfig, model: &str, effort: EffortSupport) {
         let mut known = self.known();
         let key = Self::key(config, model);
         if let Some(existing) = known.get_mut(&key) {
             existing.effort = effort;
-            return;
         }
-        if known.len() >= MAX_CACHED_CAPABILITIES {
-            known.clear();
-        }
-        known.insert(
-            key,
-            LocalModelCaps {
-                effort,
-                ..LocalModelCaps::default()
-            },
-        );
     }
 
     /// The capabilities of `model`: remembered, or probed now from a single `/api/show` call.
@@ -614,8 +604,12 @@ impl ModelCapabilities {
             .map(with_latest)
             .collect();
         let skip = with_latest(current_model.trim());
+        // Issue #95 review S2: prefer smaller local models first (unknown size last) so an 8–12 GB
+        // GPU picks `gemma3:4b` ahead of a 72B vision model listed more recently in `/api/tags`.
+        let mut candidates = parse_model_list(&parsed);
+        candidates.sort_by_key(|info| info.size_bytes.unwrap_or(u64::MAX));
         let mut uncached_probes = 0usize;
-        for info in parse_model_list(&parsed) {
+        for info in candidates {
             let normalized = with_latest(&info.name);
             if normalized == skip || remote_names.contains(&normalized) {
                 continue;
