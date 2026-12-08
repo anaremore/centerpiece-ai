@@ -1,4 +1,9 @@
 fn main() {
+    // Issue #87: the daemon lookup also accepts a Tauri sidecar named `<daemon>-<target-triple>`.
+    println!(
+        "cargo:rustc-env=DESKTOP_AGENT_TARGET_TRIPLE={}",
+        std::env::var("TARGET").expect("cargo sets TARGET for build scripts")
+    );
     // Re-embed the frontend bundle whenever `apps/web/dist` is rebuilt.
     println!("cargo:rerun-if-changed=../web/dist/index.html");
     println!("cargo:rerun-if-changed=../web/dist/assets");

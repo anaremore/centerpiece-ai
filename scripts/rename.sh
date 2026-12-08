@@ -104,6 +104,7 @@ replace_in_file "$ROOT_DIR/apps/web/capacitor.config.ts" "appId: '${OLD_BUNDLE}'
 replace_in_file "$ROOT_DIR/apps/web/capacitor.config.ts" "appName: '${OLD_DISPLAY}'" "appName: '${NEW_DISPLAY}'"
 replace_in_file "$ROOT_DIR/apps/desktop-agent/tauri.conf.json" "\"productName\": \"${OLD_DISPLAY}\"" "\"productName\": \"${NEW_DISPLAY}\""
 replace_in_file "$ROOT_DIR/apps/desktop-agent/tauri.conf.json" "\"identifier\": \"${OLD_BUNDLE}\"" "\"identifier\": \"${NEW_BUNDLE}\""
+replace_in_file "$ROOT_DIR/apps/desktop-agent/tauri.bundle.conf.json" "\"binaries/${OLD_DAEMON}\"" "\"binaries/${NEW_DAEMON}\""
 
 OLD_UNIT="$ROOT_DIR/deploy/systemd/${OLD_DAEMON}.service"
 NEW_UNIT="$ROOT_DIR/deploy/systemd/${NEW_DAEMON}.service"

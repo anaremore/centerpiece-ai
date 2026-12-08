@@ -3,7 +3,7 @@ name = "desktop-agent"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.87"
+rust-version = "1.88"
 description = "Native Tauri v2 tray companion, Quick Chat spotlight on a rebindable global shortcut, and cpal Push-to-Talk"
 
 [lib]
@@ -24,6 +24,10 @@ core-types = { path = "../../crates/core-types" }
 cpal = "0.15"
 futures-util = "0.3"
 open = "5"
+# Issue #87: the managed daemon runs in a kill-on-close Job Object on Windows. 11.x (not the
+# workspace's 9.1): 9.1 empties its wrapper map before running the hooks, so `JobObject` never sees
+# `KillOnDrop` and never sets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (measured, see daemon.rs tests).
+process-wrap = { version = "11.0.0", default-features = false, features = ["std", "job-object", "creation-flags", "kill-on-drop"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 rtrb = "0.3"
 serde = { version = "1.0", features = ["derive"] }

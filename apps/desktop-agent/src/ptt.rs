@@ -675,8 +675,10 @@ mod tests {
         assert_eq!(out.len(), input.len() * 2);
 
         let decoded: Vec<i16> = out
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
             .collect();
         assert_eq!(decoded[0], 0);
         assert!((decoded[1] - 16_384).abs() <= 1);
@@ -698,8 +700,8 @@ mod tests {
             (15_998..=16_002).contains(&sample_count),
             "expected ~16000 samples, got {sample_count}"
         );
-        for pair in out.chunks_exact(2) {
-            let v = i16::from_le_bytes([pair[0], pair[1]]);
+        for pair in out.as_chunks::<2>().0 {
+            let v = i16::from_le_bytes(*pair);
             assert!((v - 8_192).abs() <= 2, "unexpected sample value {v}");
         }
     }
@@ -739,8 +741,10 @@ mod tests {
         assert!(!full);
         assert_eq!(out.len(), 6);
         let samples: Vec<i16> = out
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
             .collect();
         assert_eq!(samples[0], 0);
         assert!((samples[1] - 16_384).abs() <= 1);
