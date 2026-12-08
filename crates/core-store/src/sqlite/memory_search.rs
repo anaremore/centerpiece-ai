@@ -11,7 +11,7 @@ use crate::crypto::VaultCipher;
 use crate::error::{StoreError, StoreResult};
 use crate::fusion::rrf_fuse;
 use crate::salient;
-use crate::traits::{MemoryFilter, MemorySearchHit, MemoryStore, QueryEmbedding};
+use crate::traits::{MemoryFilter, MemorySearchHit, QueryEmbedding};
 
 use super::memories::{
     lifecycle_clauses, push_source_ref_prefix, read_memory_row, EXCLUDE_SOURCE_REF_CLAUSE,
@@ -257,138 +257,10 @@ impl SqliteStore {
         query: &str,
         filter: &MemoryFilter,
     ) -> StoreResult<Vec<MemorySearchHit>> {
-        #[cfg(feature = "sqlcipher")]
-        {
-            let fts_query = sanitize_fts_query(query);
-            if fts_query.is_empty() {
-                return Ok(Vec::new());
-            }
-            let filter = filter.clone();
-            self.with_reader(move |conn, cipher| {
-                let mut sql = String::from(
-                    "SELECT m.id, m.title_enc, m.content_enc, m.domain, m.trust, m.source_refs_json, m.embedding, m.created_at, m.updated_at, bm25(memories_fts) AS rank_score
-                     FROM memories_fts
-                     JOIN memories m ON m.rowid = memories_fts.rowid
-                     WHERE memories_fts MATCH ?",
-                );
-                let mut p: Vec<Value> = vec![Value::Text(fts_query)];
-
-                for clause in lifecycle_clauses(&filter, "m.") {
-                    sql.push_str(" AND ");
-                    sql.push_str(&clause);
-                }
-                if let Some(domain) = filter.domain {
-                    sql.push_str(" AND m.domain = ?");
-                    p.push(Value::Text(domain.as_str().to_owned()));
-                }
-                if let Some(trust) = filter.trust {
-                    sql.push_str(" AND m.trust = ?");
-                    p.push(Value::Text(trust.as_str().to_owned()));
-                }
-                if let Some(since) = filter.since {
-                    sql.push_str(" AND m.created_at >= ?");
-                    p.push(Value::Text(fmt_ts(since)));
-                }
-                if let Some(until) = filter.until {
-                    sql.push_str(" AND m.created_at <= ?");
-                    p.push(Value::Text(fmt_ts(until)));
-                }
-                if let Some(prefix) = filter.exclude_source_ref_prefix {
-                    sql.push_str(" AND ");
-                    sql.push_str(EXCLUDE_SOURCE_REF_CLAUSE_M);
-                    push_source_ref_prefix(&mut p, prefix);
-                }
-                sql.push_str(" ORDER BY rank_score ASC");
-                let limit = filter.limit.unwrap_or(20);
-                sql.push_str(" LIMIT ?");
-                p.push(Value::Integer(limit_to_i64(limit)));
-
-                let mut stmt = conn.prepare(&sql)?;
-                let mut rows = stmt.query(params_from_iter(p.iter()))?;
-                let mut hits = Vec::new();
-                let mut idx = 1_usize;
-                while let Some(row) = rows.next()? {
-                    let entry = read_memory_row(row, cipher)?;
-                    let bm25_raw: f64 = row.get(9)?;
-                    hits.push(MemorySearchHit {
-                        entry,
-                        score: -bm25_raw,
-                        bm25_rank: Some(idx),
-                        vector_rank: None,
-                    });
-                    idx += 1;
-                }
-                Ok(hits)
-            })
+        let query = query.to_owned();
+        let filter = filter.clone();
+        self.with_reader(move |conn, cipher| fts_hits(conn, cipher, &query, &filter))
             .await
-        }
-
-        #[cfg(not(feature = "sqlcipher"))]
-        {
-            let query_tokens = tokenize_text(query);
-            if query_tokens.is_empty() {
-                return Ok(Vec::new());
-            }
-            let filter = filter.clone();
-            let limit = filter.limit.unwrap_or(20);
-            self.with_reader(move |conn, cipher| {
-                let mut sql = String::from(
-                    "SELECT id, title_enc, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at
-                     FROM memories",
-                );
-                let mut clauses: Vec<String> = lifecycle_clauses(&filter, "");
-                let mut p: Vec<Value> = Vec::new();
-
-                if let Some(domain) = filter.domain {
-                    clauses.push("domain = ?".to_owned());
-                    p.push(Value::Text(domain.as_str().to_owned()));
-                }
-                if let Some(trust) = filter.trust {
-                    clauses.push("trust = ?".to_owned());
-                    p.push(Value::Text(trust.as_str().to_owned()));
-                }
-                if let Some(since) = filter.since {
-                    clauses.push("created_at >= ?".to_owned());
-                    p.push(Value::Text(fmt_ts(since)));
-                }
-                if let Some(until) = filter.until {
-                    clauses.push("created_at <= ?".to_owned());
-                    p.push(Value::Text(fmt_ts(until)));
-                }
-                if let Some(prefix) = filter.exclude_source_ref_prefix {
-                    clauses.push(EXCLUDE_SOURCE_REF_CLAUSE.to_owned());
-                    push_source_ref_prefix(&mut p, prefix);
-                }
-                if !clauses.is_empty() {
-                    sql.push_str(" WHERE ");
-                    sql.push_str(&clauses.join(" AND "));
-                }
-
-                let mut stmt = conn.prepare(&sql)?;
-                let mut rows = stmt.query(params_from_iter(p.iter()))?;
-                let mut scored: Vec<(MemoryEntry, f64)> = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let entry = read_memory_row(row, cipher)?;
-                    if let Some(score) = score_decrypted_memory_tokens(&entry, &query_tokens) {
-                        scored.push((entry, score));
-                    }
-                }
-                scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-                scored.truncate(limit);
-
-                Ok(scored
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, (entry, score))| MemorySearchHit {
-                        entry,
-                        score,
-                        bm25_rank: Some(idx + 1),
-                        vector_rank: None,
-                    })
-                    .collect())
-            })
-            .await
-        }
     }
 
     pub(super) async fn search_memories_salient_inner(
@@ -510,7 +382,7 @@ impl SqliteStore {
 
         let mut text_filter = filter.clone();
         text_filter.limit = Some(top_k);
-        let text_hits = self.search_memories_fts(query, &text_filter).await?;
+        let query = query.to_owned();
 
         // A malformed query vector or model name only turns the semantic leg off.
         let query_embedding = query_embedding
@@ -519,6 +391,11 @@ impl SqliteStore {
         let filter = filter.clone();
 
         self.with_reader(move |conn, cipher| {
+            // Issue #100 review: both legs and the fetch of the winners read one WAL snapshot, so
+            // a concurrent relabel or delete cannot slip between them.
+            let tx = conn.unchecked_transaction()?;
+            let conn: &Connection = &tx;
+            let text_hits = fts_hits(conn, cipher, &query, &text_filter)?;
             let mut entries_by_id: HashMap<Uuid, MemoryEntry> = HashMap::new();
 
             // 1. Lexical leg (FTS5 BM25 under sqlcipher, or encrypted-token rank without sqlcipher)
@@ -538,13 +415,20 @@ impl SqliteStore {
                      FROM memories WHERE id = ?1",
                 )?;
                 for (id, _sim) in scored {
-                    semantic.push(id);
                     if let std::collections::hash_map::Entry::Vacant(slot) = entries_by_id.entry(id)
                     {
                         let mut r = fetch_stmt.query(params![id.to_string()])?;
                         if let Some(row) = r.next()? {
                             slot.insert(read_memory_row(row, cipher)?);
                         }
+                    }
+                    // Defense in depth: the hydrated row must still match the filter.
+                    let matches = entries_by_id.get(&id).is_some_and(|entry| {
+                        filter.domain.is_none_or(|d| d == entry.domain)
+                            && filter.trust.is_none_or(|t| t == entry.trust)
+                    });
+                    if matches {
+                        semantic.push(id);
                     }
                 }
             }
@@ -562,13 +446,14 @@ impl SqliteStore {
                 })
                 .collect();
             hits.truncate(limit);
+            tx.commit()?;
             Ok(hits)
         })
         .await
     }
 }
 
-/// The semantic leg of [`MemoryStore::search_memories_hybrid`]: `(id, cosine)` of the best
+/// The semantic leg of [`crate::traits::MemoryStore::search_memories_hybrid`]: `(id, cosine)` of the best
 /// `top_k` rows embedded by `query.model()`, best first. A row whose sealed embedding does not
 /// open under its own row-bound AAD, or whose length differs from the query's, is skipped.
 fn score_sealed_embeddings(
@@ -663,3 +548,142 @@ pub(super) fn score_sealed_rows(
     scored.truncate(top_k);
     Ok(scored)
 }
+
+/// The body of [`crate::traits::MemoryStore::search_memories_fts`] on `conn`: also the lexical leg of
+/// [`crate::traits::MemoryStore::search_memories_hybrid`], inside the same read transaction as its semantic leg.
+fn fts_hits(
+    conn: &Connection,
+    cipher: &VaultCipher,
+    query: &str,
+    filter: &MemoryFilter,
+) -> StoreResult<Vec<MemorySearchHit>> {
+    #[cfg(feature = "sqlcipher")]
+    {
+        let fts_query = sanitize_fts_query(query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filter = filter.clone();
+        {
+            let mut sql = String::from(
+                "SELECT m.id, m.title_enc, m.content_enc, m.domain, m.trust, m.source_refs_json, m.embedding, m.created_at, m.updated_at, bm25(memories_fts) AS rank_score
+                 FROM memories_fts
+                 JOIN memories m ON m.rowid = memories_fts.rowid
+                 WHERE memories_fts MATCH ?",
+            );
+            let mut p: Vec<Value> = vec![Value::Text(fts_query)];
+
+            for clause in lifecycle_clauses(&filter, "m.") {
+                sql.push_str(" AND ");
+                sql.push_str(&clause);
+            }
+            if let Some(domain) = filter.domain {
+                sql.push_str(" AND m.domain = ?");
+                p.push(Value::Text(domain.as_str().to_owned()));
+            }
+            if let Some(trust) = filter.trust {
+                sql.push_str(" AND m.trust = ?");
+                p.push(Value::Text(trust.as_str().to_owned()));
+            }
+            if let Some(since) = filter.since {
+                sql.push_str(" AND m.created_at >= ?");
+                p.push(Value::Text(fmt_ts(since)));
+            }
+            if let Some(until) = filter.until {
+                sql.push_str(" AND m.created_at <= ?");
+                p.push(Value::Text(fmt_ts(until)));
+            }
+            if let Some(prefix) = filter.exclude_source_ref_prefix {
+                sql.push_str(" AND ");
+                sql.push_str(EXCLUDE_SOURCE_REF_CLAUSE_M);
+                push_source_ref_prefix(&mut p, prefix);
+            }
+            sql.push_str(" ORDER BY rank_score ASC");
+            let limit = filter.limit.unwrap_or(20);
+            sql.push_str(" LIMIT ?");
+            p.push(Value::Integer(limit_to_i64(limit)));
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(p.iter()))?;
+            let mut hits = Vec::new();
+            let mut idx = 1_usize;
+            while let Some(row) = rows.next()? {
+                let entry = read_memory_row(row, cipher)?;
+                let bm25_raw: f64 = row.get(9)?;
+                hits.push(MemorySearchHit {
+                    entry,
+                    score: -bm25_raw,
+                    bm25_rank: Some(idx),
+                    vector_rank: None,
+                });
+                idx += 1;
+            }
+            Ok(hits)
+        }
+    }
+
+    #[cfg(not(feature = "sqlcipher"))]
+    {
+        let query_tokens = tokenize_text(query);
+        if query_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filter = filter.clone();
+        let limit = filter.limit.unwrap_or(20);
+        {
+            let mut sql = String::from(
+                "SELECT id, title_enc, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at
+                 FROM memories",
+            );
+            let mut clauses: Vec<String> = lifecycle_clauses(&filter, "");
+            let mut p: Vec<Value> = Vec::new();
+
+            if let Some(domain) = filter.domain {
+                clauses.push("domain = ?".to_owned());
+                p.push(Value::Text(domain.as_str().to_owned()));
+            }
+            if let Some(trust) = filter.trust {
+                clauses.push("trust = ?".to_owned());
+                p.push(Value::Text(trust.as_str().to_owned()));
+            }
+            if let Some(since) = filter.since {
+                clauses.push("created_at >= ?".to_owned());
+                p.push(Value::Text(fmt_ts(since)));
+            }
+            if let Some(until) = filter.until {
+                clauses.push("created_at <= ?".to_owned());
+                p.push(Value::Text(fmt_ts(until)));
+            }
+            if let Some(prefix) = filter.exclude_source_ref_prefix {
+                clauses.push(EXCLUDE_SOURCE_REF_CLAUSE.to_owned());
+                push_source_ref_prefix(&mut p, prefix);
+            }
+            if !clauses.is_empty() {
+                sql.push_str(" WHERE ");
+                sql.push_str(&clauses.join(" AND "));
+            }
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(p.iter()))?;
+            let mut scored: Vec<(MemoryEntry, f64)> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let entry = read_memory_row(row, cipher)?;
+                if let Some(score) = score_decrypted_memory_tokens(&entry, &query_tokens) {
+                    scored.push((entry, score));
+                }
+            }
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.truncate(limit);
+
+            Ok(scored
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (entry, score))| MemorySearchHit {
+                    entry,
+                    score,
+                    bm25_rank: Some(idx + 1),
+                    vector_rank: None,
+                })
+                .collect())
+        }
+    }}

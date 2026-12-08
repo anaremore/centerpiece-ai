@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use super::retrieval::{retrieve_turn_context_embedded, retrieve_turn_context_with, RecallMode};
 use crate::test_support::TestDaemon;
+use crate::{Intent, IntentVerdict, ScriptedIntent};
 
 const MODEL: &str = "nomic-embed-text:latest";
 const FLIGHT: &str = "Subject: Delta flight to Denver confirmed for Friday\nFrom: Delta <no-reply@delta.example>\n\nYour booking CANARY_FLIGHT_100 is confirmed.";
@@ -201,6 +202,10 @@ impl Ollama {
             return StatusCode::BAD_REQUEST.into_response();
         }
         let input = request["input"].as_str().unwrap_or_default().to_owned();
+        if input.contains("FAIL_EMBED") {
+            mock.inputs.lock().expect("lock").push(input);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         let vector = toy_vector(&input);
         mock.inputs.lock().expect("lock").push(input);
         let answer = json!({ "model": MODEL, "embeddings": [vector] });
@@ -213,7 +218,15 @@ impl Ollama {
 }
 
 async fn daemon_with_ollama() -> (TestDaemon, Ollama) {
-    let daemon = TestDaemon::start().await;
+    daemon_with_ollama_and(ScriptedIntent::offline()).await
+}
+
+async fn daemon_with_ollama_and(intent: ScriptedIntent) -> (TestDaemon, Ollama) {
+    let intent = Arc::new(intent);
+    let daemon = TestDaemon::with_setup(core_types::PrivacyPolicy::default(), false, move |state| {
+        state.with_intent_classifier(intent)
+    })
+    .await;
     let (ollama, url) = Ollama::spawn().await;
     daemon
         .state
@@ -229,13 +242,17 @@ async fn daemon_with_ollama() -> (TestDaemon, Ollama) {
 }
 
 async fn remember(daemon: &TestDaemon, title: &str, trust: TrustTaint) {
+    remember_text(daemon, title, "Colorado trip notes", trust).await;
+}
+
+async fn remember_text(daemon: &TestDaemon, title: &str, content: &str, trust: TrustTaint) {
     let now = Utc::now();
     daemon
         .store
         .upsert_memory(&MemoryEntry {
             id: Uuid::new_v4(),
             title: title.to_owned(),
-            content: "Colorado trip notes".to_owned(),
+            content: content.to_owned(),
             domain: DomainTag::Notes,
             trust,
             source_refs: Vec::new(),
@@ -303,4 +320,162 @@ async fn a_created_task_is_embedded_in_the_background() {
         assert!(tokio::time::Instant::now() < deadline, "the new task was never embedded");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Review B1 (`Filtered ⊆ Full`): through real turns (`build_request`, a scripted Stage 3, the
+/// prompt embedded by the loopback stand-in), every `TrustedUser` record the fallback (`Filtered`)
+/// recalls by meaning, a `TrustedUser` audio capture and a `health` task outside the turn's
+/// domains, is recalled by every Stage 3 answer, including `personal: ["email"]` and
+/// `action: ["smart_home"]`. Fails if the user's own semantic leg is narrowed to the turn's
+/// domains in `Full`.
+#[tokio::test]
+async fn every_stage_3_answer_recalls_the_users_own_records_the_fallback_recalls_by_meaning() {
+    let (daemon, _ollama) = daemon_with_ollama().await;
+    let audio = capture("Voice memo: pack the ski boots for Denver", DomainTag::Audio, TrustTaint::TrustedUser, 1);
+    daemon.store.insert_raw_capture(&audio).await.expect("audio");
+    let mut health = task("Altitude pills for the Denver ski week", TrustTaint::TrustedUser);
+    health.domain = DomainTag::Health;
+    daemon.store.upsert_task(&health).await.expect("health task");
+    let newsletter = capture("Subject: Flight deals to Denver this Friday", DomainTag::Email, TrustTaint::UntrustedExternal, 1);
+    daemon.store.insert_raw_capture(&newsletter).await.expect("newsletter");
+    assert_eq!(daemon.state.memory_embeddings().backfill_once().await, 3);
+
+    let thread = daemon.new_thread("t").await;
+    let body = |message: &str| -> super::ChatRequest {
+        serde_json::from_value(json!({ "thread_id": thread, "message": message })).expect("body")
+    };
+    let own = |request: &core_router::RouteRequest| -> BTreeSet<String> {
+        request
+            .retrieved_memories
+            .iter()
+            .filter(|m| m.trust == TrustTaint::TrustedUser)
+            .filter_map(|m| m.source_ref.clone())
+            .collect()
+    };
+    let answers = [
+        IntentVerdict::new(Intent::World, false, &[]),
+        IntentVerdict::new(Intent::Chat, false, &[]),
+        IntentVerdict::new(Intent::Personal, false, &[]),
+        IntentVerdict::new(Intent::Personal, true, &[DomainTag::Email]),
+        IntentVerdict::new(Intent::Personal, true, &[DomainTag::Email, DomainTag::Calendar]),
+        IntentVerdict::new(Intent::Action, false, &[DomainTag::SmartHome]),
+    ];
+    let mut checked = 0;
+    for message in [COLORADO, "how long is the flight to colorado?"] {
+        let (fallback, _) = super::build_request(&daemon.state, &body(message)).await.expect("fallback");
+        let fallback = own(&fallback);
+        // The property is not vacuous: the fallback recalls both by meaning alone.
+        assert!(fallback.contains(&audio.id.to_string()), "{message}: {fallback:?}");
+        assert!(fallback.contains(&health.id.to_string()), "{message}: {fallback:?}");
+        for answer in &answers {
+            let state = daemon
+                .state
+                .clone()
+                .with_intent_classifier(Arc::new(ScriptedIntent::answering(answer.clone())));
+            let (request, _) = super::build_request(&state, &body(message)).await.expect("answered");
+            let got = own(&request);
+            let missing: Vec<&String> = fallback.difference(&got).collect();
+            assert!(missing.is_empty(), "{message} / {answer:?}: lost {missing:?}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2 * answers.len());
+
+    // The same at the retrieval level, mode by mode: `Filtered` (a `world` turn) ⊆ `Full` with
+    // any domains a Stage 3 answer can bring.
+    let ids = |out: &[core_router::RetrievedContext]| -> BTreeSet<String> {
+        out.iter()
+            .filter(|c| c.trust == TrustTaint::TrustedUser)
+            .filter_map(|c| c.source_ref.clone())
+            .collect()
+    };
+    let q = query(toy_vector(COLORADO));
+    let world = BTreeSet::from([DomainTag::Public]);
+    let filtered = retrieve_turn_context_embedded(&daemon.state, COLORADO, &world, RecallMode::Filtered, Some(q.clone()))
+        .await
+        .expect("filtered");
+    let filtered = ids(&filtered);
+    assert!(filtered.contains(&audio.id.to_string()) && filtered.contains(&health.id.to_string()), "{filtered:?}");
+    for domains in [
+        BTreeSet::from([DomainTag::Email]),
+        BTreeSet::from([DomainTag::SmartHome]),
+        BTreeSet::from([DomainTag::Email, DomainTag::Calendar]),
+        BTreeSet::from([DomainTag::Notes]),
+        BTreeSet::from([DomainTag::Public]),
+        BTreeSet::new(),
+    ] {
+        let full = retrieve_turn_context_embedded(&daemon.state, COLORADO, &domains, RecallMode::Full, Some(q.clone()))
+            .await
+            .expect("full");
+        let full = ids(&full);
+        assert!(filtered.is_subset(&full), "{domains:?}: {filtered:?} not in {full:?}");
+    }
+}
+
+/// Review SF1: a `Full` turn that names no personal domain (a locked thread, attachments, an
+/// `action` naming none) never searches `UntrustedExternal` captures or tasks by meaning, even
+/// one with a perfect vector; the user's own still are. Fails if an empty narrowing reads as
+/// "every domain" on the untrusted leg.
+#[tokio::test]
+async fn a_full_turn_naming_no_personal_domain_never_recalls_untrusted_records_by_meaning() {
+    let daemon = TestDaemon::start().await;
+    let newsletter = capture("Weekly deals CANARY_UNTRUSTED_MAIL", DomainTag::Email, TrustTaint::UntrustedExternal, 1);
+    sealed_capture(&daemon, &newsletter, [1.0, 0.0, 0.0]).await;
+    sealed_task(&daemon, &task("Imported CANARY_UNTRUSTED_TASK", TrustTaint::UntrustedExternal), [1.0, 0.0, 0.0]).await;
+    let own = capture("Own note CANARY_OWN_FULL", DomainTag::Notes, TrustTaint::TrustedUser, 1);
+    sealed_capture(&daemon, &own, [0.9, 0.1, 0.0]).await;
+    for domains in [BTreeSet::from([DomainTag::Public]), BTreeSet::new()] {
+        let recalled = retrieve_turn_context_embedded(
+            &daemon.state,
+            "how do volcanoes form?",
+            &domains,
+            RecallMode::Full,
+            Some(query([1.0, 0.0, 0.0])),
+        )
+        .await
+        .expect("recall");
+        assert!(recalled.iter().any(|c| c.content.contains("CANARY_OWN_FULL")), "{domains:?}: {recalled:?}");
+        assert!(
+            recalled.iter().all(|c| !c.content.contains("CANARY_UNTRUSTED")),
+            "{domains:?}: {recalled:?}"
+        );
+    }
+    // Named personal domains: the untrusted leg searches by meaning within them.
+    let email = BTreeSet::from([DomainTag::Email]);
+    let scoped = retrieve_turn_context_embedded(&daemon.state, "how do volcanoes form?", &email, RecallMode::Full, Some(query([1.0, 0.0, 0.0])))
+        .await
+        .expect("recall");
+    assert!(scoped.iter().any(|c| c.content.contains("CANARY_UNTRUSTED_MAIL")), "{scoped:?}");
+}
+
+/// Review SF1/SF2 (backfill): failing memories never starve tasks or captures (each kind has its
+/// own failure budget), blank text is skipped without counting as a failure, and a memory is cut
+/// to `MAX_VAULT_EMBED_CHARS` like a task or capture. Fails with one shared budget, with blank
+/// text counted (or ending the pass), or with uncapped memory text.
+#[tokio::test]
+async fn failing_memories_and_blank_captures_never_starve_the_other_kinds() {
+    let (daemon, ollama) = daemon_with_ollama().await;
+    for n in 0..4 {
+        remember_text(&daemon, &format!("Broken {n}"), "FAIL_EMBED", TrustTaint::TrustedUser).await;
+    }
+    let long = format!("Meeting minutes {}", "lorem ipsum ".repeat(2_000));
+    remember_text(&daemon, "Long", &long, TrustTaint::TrustedUser).await;
+    let pending_task = task("Book Denver hotel", TrustTaint::TrustedUser);
+    daemon.store.upsert_task(&pending_task).await.expect("task");
+    let real = capture(FLIGHT, DomainTag::Email, TrustTaint::UntrustedExternal, 5);
+    daemon.store.insert_raw_capture(&real).await.expect("capture");
+    // Newer than the real capture, so listed (and tried) first.
+    for _ in 0..4 {
+        daemon.store.insert_raw_capture(&capture("   \n\t ", DomainTag::Notes, TrustTaint::TrustedUser, 1)).await.expect("blank");
+    }
+
+    let stored = daemon.state.memory_embeddings().backfill_once().await;
+    assert!(daemon.store.list_unembedded_tasks(MODEL, 10).await.expect("tasks").is_empty(), "tasks starved");
+    let left: Vec<Uuid> = daemon.store.list_unembedded_captures(MODEL, 10).await.expect("captures").iter().map(|c| c.id).collect();
+    assert!(!left.contains(&real.id), "the real capture was starved by blank ones");
+    assert_eq!(stored, 3, "the long memory, the task and the real capture");
+    let inputs = ollama.inputs.lock().expect("lock").clone();
+    assert!(inputs.iter().all(|i| !i.trim().is_empty()), "blank text was sent");
+    let longest = inputs.iter().map(|i| i.chars().count()).max().unwrap_or_default();
+    assert!(longest <= crate::MAX_VAULT_EMBED_CHARS, "{longest}");
 }

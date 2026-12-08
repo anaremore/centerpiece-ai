@@ -9,18 +9,20 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use core_router::{LocalEmbedder, ModelRouter, MEMORY_EMBED_TIMEOUT, QUERY_EMBED_TIMEOUT};
+use core_router::{EmbedFailure, LocalEmbedder, ModelRouter, MEMORY_EMBED_TIMEOUT, QUERY_EMBED_TIMEOUT};
 use core_store::{MemoryStore, QueryEmbedding, SqliteStore, VaultRecallStore};
 use core_types::{MemoryEntry, RawCapture, TaskItem};
 use zeroize::Zeroizing;
 
 /// Memories embedded per backfill pass, and likewise tasks and captures (Issue #100).
 pub const EMBED_BACKFILL_BATCH: usize = 32;
-/// Issue #100: longest text of a task (title, then notes) or a capture (its start: a mail's
-/// subject, sender and preview) sent to `/api/embed`, in characters. Never a whole blob.
+/// Issue #100: longest text of a memory (title, then content), a task (title, then notes) or a
+/// capture (its start: a mail's subject, sender and preview) sent to `/api/embed`, in characters.
+/// Never a whole blob, so a long note cannot time out on a CPU embedder pass after pass.
 pub const MAX_VAULT_EMBED_CHARS: usize = 2_000;
-/// Stop a backfill pass after this many consecutive embed failures (e.g. Ollama offline),
-/// so one bad/slow memory does not starve older memories in the batch.
+/// Stop embedding one kind (memories, tasks or captures) in a pass after this many consecutive
+/// failed records; each kind has its own budget (Issue #100 review), so failing memories never
+/// starve tasks or captures. An unreachable server ends the whole pass at once.
 const MAX_CONSECUTIVE_EMBED_FAILURES: usize = 3;
 /// Cosine similarity a memory must reach to be recalled by meaning alone. Keeps a turn about
 /// nothing in particular from pulling in (and being pinned local by) unrelated memories.
@@ -83,8 +85,9 @@ impl MemoryEmbeddings {
     }
 
     /// One pass: up to [`EMBED_BACKFILL_BATCH`] each of memories, tasks and captures, in that
-    /// order, sharing one budget of [`MAX_CONSECUTIVE_EMBED_FAILURES`]. Returns how many were
-    /// stored and whether any kind had a full batch pending.
+    /// order, each kind with its own budget of [`MAX_CONSECUTIVE_EMBED_FAILURES`]. Blank text is
+    /// skipped without counting. An unreachable server (or a model gone) ends the whole pass.
+    /// Returns how many were stored and whether any kind had a full batch pending.
     async fn backfill_batch(&self) -> (usize, bool) {
         let Some(embedder) = self.embedder.as_ref() else {
             return (0, false);
@@ -120,34 +123,45 @@ impl MemoryEmbeddings {
         let more = [memories.len(), tasks.len(), captures.len()]
             .iter()
             .any(|&n| n >= EMBED_BACKFILL_BATCH);
-        let pending = memories
-            .into_iter()
-            .map(Pending::Memory)
-            .chain(tasks.into_iter().map(Pending::Task))
-            .chain(captures.into_iter().map(Pending::Capture));
+        let kinds: [Vec<Pending>; 3] = [
+            memories.into_iter().map(Pending::Memory).collect(),
+            tasks.into_iter().map(Pending::Task).collect(),
+            captures.into_iter().map(Pending::Capture).collect(),
+        ];
 
         let mut stored = 0;
-        let mut consecutive_failures = 0;
-        for item in pending {
-            let text = item.embed_text();
-            let Some(vector) = embedder.embed(&local, &text, MEMORY_EMBED_TIMEOUT).await else {
-                consecutive_failures += 1;
-                if consecutive_failures >= MAX_CONSECUTIVE_EMBED_FAILURES {
-                    break;
+        'pass: for pending in kinds {
+            let mut consecutive_failures = 0;
+            for item in pending {
+                let text = item.embed_text();
+                if text.trim().is_empty() {
+                    continue;
                 }
-                continue;
-            };
-            consecutive_failures = 0;
-            // The model changed under us: the next pass lists again for the new one.
-            if vector.model() != model {
-                break;
-            }
-            match item.store(&self.store, &vector).await {
-                Ok(true) => stored += 1,
-                Ok(false) => {}
-                Err(_) => {
-                    tracing::warn!(kind = item.kind(), "an embedding could not be stored");
-                    break;
+                let vector = match embedder.try_embed(&local, &text, MEMORY_EMBED_TIMEOUT).await {
+                    Ok(vector) => vector,
+                    Err(EmbedFailure::Failed) => {
+                        consecutive_failures += 1;
+                        if consecutive_failures >= MAX_CONSECUTIVE_EMBED_FAILURES {
+                            // This kind only: the next one gets its own budget.
+                            break;
+                        }
+                        continue;
+                    }
+                    // The server is gone or has no embedding model: nothing else can work now.
+                    Err(EmbedFailure::Unreachable | EmbedFailure::Unavailable) => break 'pass,
+                };
+                consecutive_failures = 0;
+                // The model changed under us: the next pass lists again for the new one.
+                if vector.model() != model {
+                    break 'pass;
+                }
+                match item.store(&self.store, &vector).await {
+                    Ok(true) => stored += 1,
+                    Ok(false) => {}
+                    Err(_) => {
+                        tracing::warn!(kind = item.kind(), "an embedding could not be stored");
+                        break 'pass;
+                    }
                 }
             }
         }
@@ -218,14 +232,17 @@ impl Pending {
         }
     }
 
-    /// What is embedded. Memories as before (the embedder caps them); tasks and captures at most
-    /// [`MAX_VAULT_EMBED_CHARS`]. Zeroized when dropped.
+    /// What is embedded: at most [`MAX_VAULT_EMBED_CHARS`] characters (whole `char`s, so UTF-8
+    /// safe). Zeroized when dropped.
     fn embed_text(&self) -> Zeroizing<String> {
         let bounded = |text: &str| -> Zeroizing<String> {
             Zeroizing::new(text.chars().take(MAX_VAULT_EMBED_CHARS).collect())
         };
         match self {
-            Self::Memory(entry) => Zeroizing::new(format!("{}\n{}", entry.title, entry.content)),
+            Self::Memory(entry) => {
+                let joined = Zeroizing::new(format!("{}\n{}", entry.title, entry.content));
+                bounded(&joined)
+            }
             Self::Task(task) => {
                 let joined = Zeroizing::new(match &task.notes {
                     Some(notes) => format!("{}\n{notes}", task.title),

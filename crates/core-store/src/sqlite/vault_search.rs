@@ -5,8 +5,11 @@
 //! ([`score_sealed_rows`]), the compare-and-set write ([`SqliteStore::write_sealed_embedding`])
 //! and Reciprocal Rank Fusion ([`rrf_fuse`]). Every filter (domain, trust, status, window) is a
 //! SQL `WHERE` clause, so it applies before any top-K: rows of another trust can never crowd out
-//! the rows a caller asked for.
+//! the rows a caller asked for. Each search runs in one deferred read transaction (one WAL
+//! snapshot for both legs and the fetch of the winners), and every semantic winner is re-checked
+//! against the filter after it is decrypted.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -103,27 +106,54 @@ fn where_sql(clauses: &[String]) -> String {
     }
 }
 
-/// Fetches (decrypts) the rows of `ids` that `found` does not hold yet: only the semantic
-/// winners, never the whole scan.
-fn fetch_missing<T>(
+/// Fetches (decrypts) the rows of the semantic winners `ids` that `found` does not hold yet,
+/// never the whole scan, and returns the winners, in order, whose row still satisfies `keep`.
+/// The SQL already filtered them in the same read transaction; `keep` re-checks the filter on the
+/// decrypted row as defense in depth, so a row can never be returned against its filter.
+fn hydrate_semantic<T>(
     conn: &Connection,
     cipher: &VaultCipher,
     sql: &str,
-    ids: &[Uuid],
+    ids: Vec<Uuid>,
     found: &mut HashMap<Uuid, T>,
     read: impl Fn(&rusqlite::Row<'_>, &VaultCipher) -> StoreResult<T>,
-) -> StoreResult<()> {
+    keep: impl Fn(&T) -> bool,
+) -> StoreResult<Vec<Uuid>> {
     let mut stmt = conn.prepare(sql)?;
+    let mut kept = Vec::with_capacity(ids.len());
     for id in ids {
-        if found.contains_key(id) {
-            continue;
+        if let Entry::Vacant(slot) = found.entry(id) {
+            let mut rows = stmt.query(params![id.to_string()])?;
+            if let Some(row) = rows.next()? {
+                slot.insert(read(row, cipher)?);
+            }
         }
-        let mut rows = stmt.query(params![id.to_string()])?;
-        if let Some(row) = rows.next()? {
-            found.insert(*id, read(row, cipher)?);
+        if found.get(&id).is_some_and(&keep) {
+            kept.push(id);
         }
     }
-    Ok(())
+    Ok(kept)
+}
+
+fn in_domains(domains: &[DomainTag], domain: DomainTag) -> bool {
+    domains.is_empty() || domains.contains(&domain)
+}
+
+/// Whether a capture the semantic leg found satisfies `filter` (both legs' clauses and the
+/// semantic-only narrowing) at `now`.
+pub(super) fn capture_matches(filter: &CaptureSearchFilter, now: DateTime<Utc>, capture: &RawCapture) -> bool {
+    capture.expires_at > now
+        && filter.trust.is_none_or(|t| t == capture.trust)
+        && in_domains(&filter.domains, capture.domain)
+        && in_domains(&filter.semantic_domains, capture.domain)
+}
+
+/// Whether a task the semantic leg found satisfies `filter`.
+pub(super) fn task_matches(filter: &TaskSearchFilter, task: &TaskItem) -> bool {
+    filter.trust.is_none_or(|t| t == task.trust)
+        && in_domains(&filter.domains, task.domain)
+        && in_domains(&filter.semantic_domains, task.domain)
+        && (!filter.open_only || matches!(task.status, TaskStatus::Open | TaskStatus::InProgress))
 }
 
 fn search_captures(
@@ -182,9 +212,11 @@ fn search_captures(
             p,
             semantic_top_k(limit),
         )?;
-        semantic = scored.into_iter().map(|(id, _)| id).collect();
+        let ids = scored.into_iter().map(|(id, _)| id).collect();
         let sql = format!("SELECT {CAPTURE_COLUMNS} FROM raw_captures WHERE id = ?1");
-        fetch_missing(conn, cipher, &sql, &semantic, &mut found, read_capture_row)?;
+        semantic = hydrate_semantic(conn, cipher, &sql, ids, &mut found, read_capture_row, |c| {
+            capture_matches(filter, now, c)
+        })?;
     }
 
     // 3. Reciprocal Rank Fusion. Each hit keeps its own stored domain and trust.
@@ -251,9 +283,11 @@ fn search_tasks(
             p,
             semantic_top_k(limit),
         )?;
-        semantic = scored.into_iter().map(|(id, _)| id).collect();
+        let ids = scored.into_iter().map(|(id, _)| id).collect();
         let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1");
-        fetch_missing(conn, cipher, &sql, &semantic, &mut found, read_task_row)?;
+        semantic = hydrate_semantic(conn, cipher, &sql, ids, &mut found, read_task_row, |t| {
+            task_matches(filter, t)
+        })?;
     }
 
     // 3. Reciprocal Rank Fusion.
@@ -289,7 +323,11 @@ impl VaultRecallStore for SqliteStore {
         let filter = filter.clone();
         let now = Utc::now();
         self.with_reader(move |conn, cipher| {
-            search_captures(conn, cipher, &tokens, query.as_ref(), &filter, now)
+            // Issue #100 review: both legs and the fetch of the winners read one WAL snapshot.
+            let tx = conn.unchecked_transaction()?;
+            let hits = search_captures(&tx, cipher, &tokens, query.as_ref(), &filter, now)?;
+            tx.commit()?;
+            Ok(hits)
         })
         .await
     }
@@ -304,7 +342,10 @@ impl VaultRecallStore for SqliteStore {
         let query = usable(query_embedding);
         let filter = filter.clone();
         self.with_reader(move |conn, cipher| {
-            search_tasks(conn, cipher, &tokens, query.as_ref(), &filter)
+            let tx = conn.unchecked_transaction()?;
+            let hits = search_tasks(&tx, cipher, &tokens, query.as_ref(), &filter)?;
+            tx.commit()?;
+            Ok(hits)
         })
         .await
     }

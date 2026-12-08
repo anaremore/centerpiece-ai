@@ -275,6 +275,47 @@ async fn every_failure_is_none_and_fast() {
     assert_eq!(server.hits(), 0);
 }
 
+/// Issue #100 review: a background pass must tell "this input failed" from "the server is gone".
+/// Fails if a refused request reads as unreachable (a bad record would stop every table), or a
+/// closed port as a per-record failure (an offline server would be retried record after record).
+#[tokio::test]
+async fn failures_say_whether_the_input_or_the_server_failed() {
+    let embedder = LocalEmbedder::new(None).expect("embedder");
+    let server = spawn(EmbedReply::Status(500)).await;
+    let local = ollama(&server.url);
+    assert_eq!(
+        embedder.try_embed(&local, "text", MEMORY_EMBED_TIMEOUT).await.err(),
+        Some(EmbedFailure::Failed)
+    );
+    assert_eq!(
+        embedder.try_embed(&local, "   ", MEMORY_EMBED_TIMEOUT).await.err(),
+        Some(EmbedFailure::Unavailable)
+    );
+    // The model choice is cached; then the server goes away (a port nothing listens on).
+    let closed = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("addr")
+    };
+    let gone = spawn(EmbedReply::Vector(VECTOR)).await;
+    let cached = LocalEmbedder::new(None).expect("embedder");
+    assert!(cached.try_embed(&ollama(&gone.url), "text", MEMORY_EMBED_TIMEOUT).await.is_ok());
+    *cached.cache.lock().expect("lock") = Some(CachedChoice {
+        base_url: format!("http://{closed}/"),
+        at: Instant::now(),
+        model: Some("nomic-embed-text:latest".to_owned()),
+    });
+    assert_eq!(
+        cached.try_embed(&ollama(&format!("http://{closed}")), "text", MEMORY_EMBED_TIMEOUT).await.err(),
+        Some(EmbedFailure::Unreachable)
+    );
+    // No embedding model at all.
+    let bare = spawn_with(r#"{"models":[{"name":"qwen3:8b"}]}"#, EmbedReply::Vector(VECTOR), None).await;
+    assert_eq!(
+        embedder.try_embed(&ollama(&bare.url), "text", MEMORY_EMBED_TIMEOUT).await.err(),
+        Some(EmbedFailure::Unavailable)
+    );
+}
+
 #[test]
 fn the_configured_model_wins_then_the_preferred_families() {
     let installed = [info("qwen3:8b"), info("all-minilm:l6-v2"), info("mxbai-embed-large:latest")];

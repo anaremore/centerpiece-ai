@@ -191,13 +191,31 @@ impl LocalEmbedder {
         text: &str,
         deadline: Duration,
     ) -> Option<QueryEmbedding> {
+        self.try_embed(local, text, deadline).await.ok()
+    }
+
+    /// [`Self::embed`], saying why it failed (Issue #100): a background pass stops at once when the
+    /// server is gone ([`EmbedFailure::Unreachable`], [`EmbedFailure::Unavailable`]) but only counts
+    /// a failure against the record's own budget when that one input failed
+    /// ([`EmbedFailure::Failed`]).
+    pub async fn try_embed(
+        &self,
+        local: &LocalProviderConfig,
+        text: &str,
+        deadline: Duration,
+    ) -> Result<QueryEmbedding, EmbedFailure> {
         if text.trim().is_empty() {
-            return None;
+            return Err(EmbedFailure::Unavailable);
         }
         let started = Instant::now();
-        let root = embedder_root(local).ok()?;
-        let model = tokio::time::timeout(deadline, self.model(local)).await.ok()??;
-        let remaining = deadline.checked_sub(started.elapsed())?;
+        let root = embedder_root(local).map_err(|_| EmbedFailure::Unavailable)?;
+        let model = tokio::time::timeout(deadline, self.model(local))
+            .await
+            .map_err(|_| EmbedFailure::Unreachable)?
+            .ok_or(EmbedFailure::Unavailable)?;
+        let remaining = deadline
+            .checked_sub(started.elapsed())
+            .ok_or(EmbedFailure::Failed)?;
         let input: Zeroizing<String> = Zeroizing::new(text.chars().take(MAX_EMBED_INPUT_CHARS).collect());
         // Issue #53 (`ADR-031`): `num_gpu: 0` runs the embedding model on the CPU, so loading it
         // never evicts the resident GPU chat model or thrashes its KV cache on an 8-12 GB card.
@@ -208,7 +226,7 @@ impl LocalEmbedder {
                 "truncate": true,
                 "options": { "num_gpu": EMBED_NUM_GPU },
             }))
-            .ok()?,
+            .map_err(|_| EmbedFailure::Failed)?,
         );
         let request = self
             .client
@@ -217,19 +235,35 @@ impl LocalEmbedder {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_vec());
         let outcome = tokio::time::timeout(remaining, async {
-            let response = request.send().await.ok()?;
+            let response = match request.send().await {
+                Ok(response) => response,
+                // Nothing listening (or refused): the server is gone, not this input.
+                Err(err) if err.is_connect() => return Err(EmbedFailure::Unreachable),
+                Err(_) => return Err(EmbedFailure::Failed),
+            };
             // A redirect is not followed and so ends up here as a failure as well.
             if !response.status().is_success() {
                 tracing::debug!(status = %response.status(), "local embedding request refused");
-                return None;
+                return Err(EmbedFailure::Failed);
             }
-            let raw = read_bounded(response).await?;
-            parse_embedding(&raw)
+            let raw = read_bounded(response).await.ok_or(EmbedFailure::Failed)?;
+            parse_embedding(&raw).ok_or(EmbedFailure::Failed)
         })
         .await;
-        let vector = outcome.ok().flatten()?;
-        Some(QueryEmbedding::new(model, vector))
+        let vector = outcome.map_err(|_| EmbedFailure::Failed)??;
+        Ok(QueryEmbedding::new(model, vector))
     }
+}
+
+/// Why [`LocalEmbedder::try_embed`] gave no vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedFailure {
+    /// Nothing to do: empty text, not loopback Ollama, or no local embedding model.
+    Unavailable,
+    /// The server could not be reached (connection refused, or its model list timed out).
+    Unreachable,
+    /// This one request failed: refused, timed out, malformed or oversized answer.
+    Failed,
 }
 
 async fn read_bounded(mut response: reqwest::Response) -> Option<Zeroizing<Vec<u8>>> {

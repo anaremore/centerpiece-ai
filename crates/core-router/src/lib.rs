@@ -55,7 +55,7 @@ pub use effort::{
     resolve_effort, EffortSignals, ResolvedEffort,
 };
 pub use embed::{
-    choose_embedding_model, embedder_root, LocalEmbedder, EMBED_MODEL_CACHE_TTL, MAX_EMBED_BODY_BYTES,
+    choose_embedding_model, embedder_root, EmbedFailure, LocalEmbedder, EMBED_MODEL_CACHE_TTL, MAX_EMBED_BODY_BYTES,
     MAX_EMBED_INPUT_CHARS, MEMORY_EMBED_TIMEOUT, PREFERRED_EMBEDDING_MODELS, QUERY_EMBED_TIMEOUT,
 };
 pub use error::{CliFailureKind, RouterError, RouterResult};

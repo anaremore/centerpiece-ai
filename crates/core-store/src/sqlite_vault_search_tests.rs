@@ -532,3 +532,56 @@ async fn unembedded_listings_are_bounded_and_model_aware() {
     store.upsert_memory(&memory).await.expect("memory");
     assert!(store.set_memory_embedding(memory.id, MODEL, &[1.0]).await.expect("memory seal"));
 }
+
+/// Review SF2 (defense in depth): a semantic winner is kept only if its decrypted row still
+/// matches the filter: trust, both domain lists, `open_only` and expiry. Fails if any of those
+/// checks is dropped from `capture_matches` / `task_matches`.
+#[test]
+fn semantic_winners_are_rechecked_against_the_filter() {
+    use super::vault_search::{capture_matches, task_matches};
+    let now = Utc::now();
+    let filter = CaptureSearchFilter {
+        domains: vec![DomainTag::Email, DomainTag::Calendar],
+        semantic_domains: vec![DomainTag::Email],
+        trust: Some(TrustTaint::TrustedUser),
+        ..CaptureSearchFilter::default()
+    };
+    let ok = capture("x", DomainTag::Email, TrustTaint::TrustedUser);
+    assert!(capture_matches(&filter, now, &ok));
+    let mut wrong_trust = ok.clone();
+    wrong_trust.trust = TrustTaint::UntrustedExternal;
+    let mut outside_both = ok.clone();
+    outside_both.domain = DomainTag::Health;
+    let mut outside_semantic = ok.clone();
+    outside_semantic.domain = DomainTag::Calendar;
+    let mut expired = ok.clone();
+    expired.expires_at = now - Duration::seconds(1);
+    for bad in [&wrong_trust, &outside_both, &outside_semantic, &expired] {
+        assert!(!capture_matches(&filter, now, bad), "{:?} {:?}", bad.domain, bad.trust);
+    }
+    assert!(capture_matches(&CaptureSearchFilter::default(), now, &outside_both));
+
+    let filter = TaskSearchFilter {
+        domains: vec![DomainTag::Tasks, DomainTag::Email],
+        semantic_domains: vec![DomainTag::Tasks],
+        trust: Some(TrustTaint::TrustedUser),
+        open_only: true,
+        ..TaskSearchFilter::default()
+    };
+    let ok = task("t", DomainTag::Tasks, TrustTaint::TrustedUser);
+    assert!(task_matches(&filter, &ok));
+    let mut done = ok.clone();
+    done.status = TaskStatus::Done;
+    let mut wrong_trust = ok.clone();
+    wrong_trust.trust = TrustTaint::UntrustedExternal;
+    let mut outside_semantic = ok.clone();
+    outside_semantic.domain = DomainTag::Email;
+    let mut outside_both = ok.clone();
+    outside_both.domain = DomainTag::Health;
+    for bad in [&done, &wrong_trust, &outside_semantic, &outside_both] {
+        assert!(!task_matches(&filter, bad), "{:?} {:?} {:?}", bad.domain, bad.trust, bad.status);
+    }
+    let mut in_progress = ok.clone();
+    in_progress.status = TaskStatus::InProgress;
+    assert!(task_matches(&filter, &in_progress));
+}

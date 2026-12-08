@@ -67,8 +67,9 @@ pub enum RecallMode {
     /// [`Self::Filtered`] returns, `Full` returns too, plus every ledger row that matches.
     ///
     /// Issue #100 (`ADR-061`): tasks and captures are also recalled by meaning (hybrid RRF over
-    /// their sealed embeddings), narrowed to the turn's own personal domains (`email`, `calendar`
-    /// for "when is my Colorado trip?"; tasks also always from `tasks`).
+    /// their sealed embeddings): the user's own in every domain, as in [`Self::Filtered`], and
+    /// `UntrustedExternal` ones only within the turn's own personal domains (`email`, `calendar`
+    /// for "when is my Colorado trip?"), never by meaning when the turn names none.
     Full,
     /// Only records stored as `public`: an explicit `public` choice and nothing else. Issue #100:
     /// tasks and captures are never recalled by meaning here, only by their words.
@@ -82,7 +83,8 @@ pub enum RecallMode {
     /// turn.
     ///
     /// Issue #100: the semantic leg over tasks and captures reads `TrustedUser` rows only (in SQL,
-    /// before the top-K), so no newsletter can reach a `world` / `chat` turn by fuzzy similarity.
+    /// before the top-K), in every domain, so no newsletter can reach a `world` / `chat` turn by
+    /// fuzzy similarity.
     Filtered,
 }
 
@@ -275,18 +277,19 @@ async fn retrieve(
             domain: None,
             include_untrusted: !filtered,
             query: query.as_ref(),
-            semantic_domains: semantic_domains(domains),
+            untrusted_semantic_domains: untrusted_semantic_domains(domains),
         };
         out.extend(tasks_and_captures(state, &tokens, own.len(), &scope).await?);
     }
     Ok(out)
 }
 
-/// Issue #100: the domains a turn's semantic task and capture recall is narrowed to: the turn's
-/// own personal domains ("when is my Colorado trip?" → `email`, `calendar`). Empty (no
-/// narrowing) when the turn names none, as a `Filtered` turn does; its semantic leg is held to
-/// `TrustedUser` rows instead.
-fn semantic_domains(domains: &BTreeSet<DomainTag>) -> Vec<DomainTag> {
+/// Issue #100: the domains a `Full` turn's `UntrustedExternal` semantic task and capture recall is
+/// narrowed to: the turn's own personal (non-`public`) domains ("when is my Colorado trip?" →
+/// `email`, `calendar`). Empty when the turn names none (a locked thread, attachments, an `action`
+/// naming no domain): the untrusted leg then runs by words only. The `TrustedUser` leg is never
+/// narrowed, in any mode, so `Filtered ⊆ Full` holds.
+fn untrusted_semantic_domains(domains: &BTreeSet<DomainTag>) -> Vec<DomainTag> {
     domains
         .iter()
         .copied()
@@ -522,7 +525,7 @@ async fn finish_public_only(
         domain: Some(DomainTag::Public),
         include_untrusted: true,
         query: None,
-        semantic_domains: Vec::new(),
+        untrusted_semantic_domains: Vec::new(),
     };
     out.extend(tasks_and_captures(state, tokens, own_count, &scope).await?);
     out.retain(|context| context.domain == DomainTag::Public);
@@ -537,15 +540,34 @@ struct VaultScope<'a> {
     include_untrusted: bool,
     /// The turn's query vector (Issue #100). `None`: by words only.
     query: Option<&'a QueryEmbedding>,
-    /// The semantic leg only: narrowed to these domains ([`semantic_domains`]); empty: none.
-    semantic_domains: Vec<DomainTag>,
+    /// The `UntrustedExternal` semantic leg only: narrowed to these domains
+    /// ([`untrusted_semantic_domains`]); empty: that leg runs by words only.
+    untrusted_semantic_domains: Vec<DomainTag>,
+}
+
+impl VaultScope<'_> {
+    /// The query vector and the semantic-only domain narrowing of one trust leg (Issue #100
+    /// review). `TrustedUser`: the vector, unscoped (the user's own records, as for memories), so
+    /// every record `Filtered` recalls, `Full` recalls too. `UntrustedExternal`: the vector only
+    /// when the turn names personal domains, and then strictly within them, so a newsletter is
+    /// never searched by meaning across the whole vault.
+    fn semantic_leg(&self, trust: TrustTaint) -> (Option<&QueryEmbedding>, Vec<DomainTag>) {
+        match trust {
+            TrustTaint::TrustedUser => (self.query, Vec::new()),
+            TrustTaint::UntrustedExternal if self.untrusted_semantic_domains.is_empty() => (None, Vec::new()),
+            TrustTaint::UntrustedExternal => (self.query, self.untrusted_semantic_domains.clone()),
+        }
+    }
 }
 
 /// Open tasks and captures that match the turn: by `tokens` (recent unconsolidated captures, open
 /// task titles), fused by RRF with those closest in meaning to the turn's query vector (Issue
 /// #100: unexpired captures and open tasks with a sealed embedding of the same model, above the
-/// similarity floor). The first `own_count` tokens are the message's own words (Issue #55): a
-/// capture needs as many of the words matched as it would for those alone (`min_overlap`).
+/// similarity floor; [`VaultScope::semantic_leg`] says which leg may search by meaning, and
+/// where). A task is embedded from its title and notes but put in front of the model as its title
+/// only (`Open task: <title>`), as lexical task recall always did. The first `own_count` tokens
+/// are the message's own words (Issue #55): a capture needs as many of the words matched as it
+/// would for those alone (`min_overlap`).
 ///
 /// Issue #99 review: the user's own (`TrustedUser`) matches are taken first, each up to its own
 /// bound, and `UntrustedExternal` ones only with `include_untrusted`, up to a bound of their own.
@@ -565,21 +587,17 @@ async fn tasks_and_captures(
     let domains: Vec<DomainTag> = scope.domain.into_iter().collect();
     let mut out = Vec::new();
 
-    // A task recalled by meaning may sit in `tasks` whatever the turn is about.
-    let mut task_semantic_domains = scope.semantic_domains.clone();
-    if !task_semantic_domains.is_empty() && !task_semantic_domains.contains(&DomainTag::Tasks) {
-        task_semantic_domains.push(DomainTag::Tasks);
-    }
     for &trust in &legs {
+        let (query, semantic_domains) = scope.semantic_leg(trust);
         let filter = TaskSearchFilter {
             domains: domains.clone(),
-            semantic_domains: task_semantic_domains.clone(),
+            semantic_domains,
             trust: Some(trust),
             open_only: true,
             min_overlap: 1,
             limit: Some(MAX_RETRIEVED_TASKS),
         };
-        let hits = store.search_tasks_hybrid(tokens, scope.query, &filter).await?;
+        let hits = store.search_tasks_hybrid(tokens, query, &filter).await?;
         out.extend(hits.into_iter().map(|hit| RetrievedContext {
             content: format!("{TASK_CONTEXT_PREFIX}{}", hit.task.title),
             domain: hit.task.domain,
@@ -595,16 +613,17 @@ async fn tasks_and_captures(
     });
     let since = Utc::now() - chrono::Duration::hours(CAPTURE_LOOKBACK_HOURS);
     for &trust in &legs {
+        let (query, semantic_domains) = scope.semantic_leg(trust);
         let filter = CaptureSearchFilter {
             domains: domains.clone(),
-            semantic_domains: scope.semantic_domains.clone(),
+            semantic_domains,
             trust: Some(trust),
             lexical_since: Some(since),
             lexical_unconsolidated_only: true,
             min_overlap: need,
             limit: Some(MAX_RETRIEVED_CAPTURES),
         };
-        let hits = store.search_captures_hybrid(tokens, scope.query, &filter).await?;
+        let hits = store.search_captures_hybrid(tokens, query, &filter).await?;
         out.extend(hits.into_iter().map(|hit| {
             let cap = hit.capture;
             RetrievedContext {
