@@ -460,9 +460,10 @@ async fn the_tool_is_remote_public_read_only_and_offered_only_for_visual_request
     assert_eq!(rig.mcp.locality(WEB_SERVER_ID), Some(McpServerLocality::RemoteCloud));
     assert_eq!(rig.mcp.domain(WEB_SERVER_ID), Some(DomainTag::Public));
     let tools = rig.mcp.tools();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].qualified_name(), "web__search_images");
-    assert_eq!(tools[0].effect, EffectClass::ReadOnly);
+    // Issue #97: the same server also holds `web__search`, which the keyword ranker never offers.
+    assert_eq!(tools.len(), 2);
+    let images = tools.iter().find(|t| t.qualified_name() == "web__search_images").expect("images");
+    assert_eq!(images.effect, EffectClass::ReadOnly);
     for visual in ["show me photos of nudibranchs", "what does a pangolin look like", "pictures of Japanese joinery"] {
         assert!(!rig.mcp.select_tools_for_turn(visual, 4).is_empty(), "{visual}");
     }

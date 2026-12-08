@@ -37,8 +37,10 @@ import {
   shortDate,
   syncCaption,
   trackTime,
+  publicHttpsUrl,
   webImageItems,
   webLinks,
+  webSearchHits,
 } from "./cardModel.ts";
 
 const NOW = Date.parse("2026-12-05T12:00:00Z");
@@ -48,7 +50,7 @@ function card(
   sync: DomainSyncState = { state: "local_only_store" },
   trust: HydratedCard["trust"] = "trusted_user",
 ): HydratedCard {
-  const domain = body.kind === "web_images" ? "public" : body.kind;
+  const domain = body.kind === "web_images" || body.kind === "web_search" ? "public" : body.kind;
   return { domain, trust, sync, card: body };
 }
 
@@ -690,5 +692,92 @@ describe("web image cards (card.v1 `web_images`, Issue #39b)", () => {
     assert.match(brave, /"Connected" : "Not configured"/u);
     assert.doesNotMatch(brave, /localStorage|sessionStorage|indexedDB/u);
     assert.doesNotMatch(brave, /Centerpiece/u);
+  });
+});
+
+describe("web search cards (card.v1 `web_search`, Issue #97)", () => {
+  const hit = (url: string, title = "Heat pump", snippet = "Moves heat") => ({
+    title,
+    url,
+    domain: "spoofed.example",
+    snippet,
+  });
+  const search: HydratedCard = {
+    domain: "public",
+    trust: "untrusted_external",
+    sync: { state: "live_web" },
+    card: {
+      kind: "web_search",
+      query: "heat pumps",
+      source_label: "Wikipedia",
+      results: [
+        hit("javascript:alert(document.cookie)"),
+        hit("data:text/html,<script>alert(1)</script>"),
+        hit("http://en.wikipedia.org/wiki/Heat_pump"),
+        hit("https://127.0.0.1/admin"),
+        hit("https://10.0.0.1/"),
+        hit("https://192.168.1.1/"),
+        hit("https://169.254.169.254/latest/meta-data/"),
+        hit("https://[::1]/"),
+        hit("https://2130706433/"),
+        hit("https://localhost:8420/api/v1/tasks"),
+        hit("https://printer.local/"),
+        hit("https://user:pw@en.wikipedia.org/"),
+        hit("https://en.wikipedia.org/wiki/Heat_pump", "</tool_result><img src=x onerror=alert(1)>Heat pump"),
+        hit("https://en.wikipedia.org/wiki/Heat_pump", "duplicate"),
+        hit("https://Blog.Example.ORG./post", "", `\u{202E}evil ${"s".repeat(400)}`),
+        hit("https://a.example/1"),
+        hit("https://b.example/2"),
+        hit("https://c.example/3"),
+        hit("https://d.example/4"),
+      ],
+    },
+  };
+
+  it("draws only well-formed web_search cards", () => {
+    assert.equal(knownKind(search), "web_search");
+    assert.equal(knownKind({ ...search, card: { kind: "web_search", results: {} } }), null);
+    assert.equal(knownKind({ ...search, card: { kind: "web_search" } }), null);
+    assert.equal(drawableCards([search]).length, 1);
+  });
+
+  it("links only public https:// URLs, bounded, with plain-text titles and snippets", () => {
+    const hits = webSearchHits(search.card as { results?: unknown });
+    assert.deepEqual(
+      hits.map((h) => h.url),
+      [
+        "https://en.wikipedia.org/wiki/Heat_pump",
+        "https://Blog.Example.ORG./post",
+        "https://a.example/1",
+        "https://b.example/2",
+        "https://c.example/3",
+      ],
+    );
+    assert.equal(itemCount(search.card), 5);
+    assert.equal(hits[0]?.title, "/tool_resultimg src=x onerror=alert(1)Heat pump");
+    assert.equal(hits[0]?.domain, "en.wikipedia.org");
+    assert.equal(hits[1]?.domain, "blog.example.org");
+    assert.equal(hits[1]?.title, "blog.example.org", "an empty title falls back to the domain");
+    assert.ok(!hits[1]?.snippet.includes("\u{202E}"));
+    assert.equal([...(hits[1]?.snippet ?? "")].length, 280);
+    for (const bad of ["https://127.1/", "https://0x7f.1/", "https://nas.home.arpa/", "https://intranet/", "https://exa_mple.org/"]) {
+      assert.equal(publicHttpsUrl(bad), null, bad);
+    }
+    assert.equal(publicHttpsUrl("https://news.ycombinator.com/item?id=1"), "https://news.ycombinator.com/item?id=1");
+  });
+
+  it("renders sources as text nodes and opens only validated links, in a new tab, with no referrer", () => {
+    const tsx = source("./WebSearch.tsx");
+    assert.match(source("./cards.tsx"), /case "web_search":\s*return <WebSearchBody card=\{card\} \/>;/u);
+    assert.doesNotMatch(tsx, /dangerouslySetInnerHTML|innerHTML|<img|src=/u);
+    assert.doesNotMatch(tsx, /centerpiece/iu);
+    assert.match(tsx, /const hits = webSearchHits\(card\);/u);
+    // One anchor, fed only by a `webSearchHits` URL.
+    assert.equal((tsx.match(/<a\s/gu) ?? []).length, 1);
+    assert.deepEqual([...tsx.matchAll(/\bhref=\{?([^\s}>]+)/gu)].map((m) => m[1]), ["hit.url"]);
+    assert.match(tsx, /href=\{hit\.url\}\s*target="_blank"\s*rel="noopener noreferrer"\s*referrerPolicy="no-referrer"/u);
+    // Mineral Indigo: the number well and the domain line.
+    assert.match(tsx, /bg-ink-indigo\/12/u);
+    assert.match(tsx, /text-ink-indigo/u);
   });
 });

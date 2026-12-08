@@ -16,6 +16,7 @@ export const KNOWN_CARD_KINDS = [
   "smart_home",
   "media",
   "web_images",
+  "web_search",
 ] as const;
 export type KnownCardKind = (typeof KNOWN_CARD_KINDS)[number];
 
@@ -64,6 +65,8 @@ export function knownKind(card: unknown): KnownCardKind | null {
         : null;
     case "web_images":
       return Array.isArray(record.items) && Array.isArray(record.links) ? "web_images" : null;
+    case "web_search":
+      return Array.isArray(record.results) ? "web_search" : null;
   }
 }
 
@@ -98,6 +101,8 @@ export function itemCount(card: ResponseCard): number {
       return (card.now_playing ? 1 : 0) + card.recent.length + card.devices.length;
     case "web_images":
       return webImageItems(card).length + webLinks(card).length;
+    case "web_search":
+      return webSearchHits(card).length;
     default:
       return 0;
   }
@@ -635,6 +640,79 @@ export function webLinks(card: { links?: unknown }): WebLinkView[] {
     if (!url) continue;
     const host = httpsHostOf(url);
     views.push({ title: plainText(link.title).trim() || host, host, url });
+  }
+  return views;
+}
+
+/** Same bounds as `core_types::cards` (`MAX_WEB_SEARCH_*`). */
+export const MAX_WEB_SEARCH_RESULTS = 5;
+export const MAX_WEB_SEARCH_TITLE_CHARS = 140;
+export const MAX_WEB_SEARCH_SNIPPET_CHARS = 280;
+
+/** One source of a `web_search` card as drawn (Issue #97): every field checked again. */
+export interface WebSearchView {
+  title: string;
+  /** Derived here from `url`, never the wire's `domain`. */
+  domain: string;
+  /** A safe `https://` link to a public host. */
+  url: string;
+  snippet: string;
+}
+
+/**
+ * `url` when a `web_search` source may link to it (Issue #97): `safeHttpsUrl`, and a public DNS
+ * name. Every IP literal (`127.0.0.1`, `10.0.0.1`, `169.254.169.254`, `[::1]`, `2130706433`),
+ * `localhost` and private-network names (`.local`, `.internal`, `.lan`, `.home.arpa`) are refused,
+ * as `core_types::public_https_host` does.
+ */
+export function publicHttpsUrl(url: unknown): string | null {
+  const safe = safeHttpsUrl(url);
+  if (!safe) return null;
+  const authority = safe.slice("https://".length).split(/[/?#]/u, 1)[0] ?? "";
+  if (authority.startsWith("[")) return null;
+  const host = (authority.split(":", 1)[0] ?? "").replace(/\.+$/u, "").toLowerCase();
+  const labels = host.split(".");
+  if (labels.length < 2) return null;
+  if (!labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label))) return null;
+  const last = labels[labels.length - 1] ?? "";
+  if (!/[a-z]/u.test(last) || last.startsWith("0x")) return null;
+  const privateSuffixes = ["localhost", "local", "internal", "intranet", "lan", "home", "corp", "private", "home.arpa", "localdomain"];
+  if (privateSuffixes.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) return null;
+  return safe;
+}
+
+/** Plain text of at most `max` characters, with no angle brackets or control characters. */
+export function untrustedText(value: unknown, max: number): string {
+  const text = plainText(value)
+    .replace(/[<>\uFF1C\uFF1E]/gu, "")
+    .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  return [...text].slice(0, max).join("");
+}
+
+/**
+ * The sources of a `web_search` card that can be drawn: a safe public `https://` link, at most
+ * [`MAX_WEB_SEARCH_RESULTS`], no duplicate link. Anything else is dropped, never repaired.
+ */
+export function webSearchHits(card: { results?: unknown }): WebSearchView[] {
+  if (!Array.isArray(card.results)) return [];
+  const views: WebSearchView[] = [];
+  const seen = new Set<string>();
+  for (const raw of card.results) {
+    if (views.length >= MAX_WEB_SEARCH_RESULTS) break;
+    if (!raw || typeof raw !== "object") continue;
+    const hit = raw as Record<string, unknown>;
+    const url = publicHttpsUrl(hit.url);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    const domain = httpsHostOf(url).replace(/\.+$/u, "");
+    views.push({
+      title: untrustedText(hit.title, MAX_WEB_SEARCH_TITLE_CHARS) || domain,
+      domain,
+      url,
+      snippet: untrustedText(hit.snippet, MAX_WEB_SEARCH_SNIPPET_CHARS),
+    });
   }
   return views;
 }

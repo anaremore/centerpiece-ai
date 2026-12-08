@@ -17,7 +17,7 @@ use core_types::{DomainTag, TaintedContext};
 use serde_json::{Map, Value};
 
 /// Most tools offered for one turn. Small models get lost with more.
-const MAX_OFFERED: usize = 4;
+pub(crate) const MAX_OFFERED: usize = 4;
 /// Most calls carried out for one answer of a model.
 const MAX_CALLS: usize = 4;
 /// Longest tool result given to a model.

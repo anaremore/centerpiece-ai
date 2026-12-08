@@ -2688,8 +2688,11 @@ impl ModelRouter {
         announce_cold_load(req.status.as_ref(), &self.models_http, &local, &model).await;
         // Issue #48: a first round that offers tools, for a message that is not a read-only
         // question, is held back until the model acts (see `ActionGuard`).
+        // Issue #97 Fix R1 (B-1 / SF2): never arm `ActionGuard` when the only offered tools are
+        // optional read-only `web__*` lookups — otherwise casual local `Public` prose/JSON replies
+        // stall TTFT and can coerce an involuntary `tool_choice: "required"` third-party search.
         let guarded = !req.continues_turn
-            && !local_prepared.tools.is_empty()
+            && local_prepared.tools.iter().any(|t| !t.name.starts_with("web__"))
             && matches!(local_prepared.response_format, ResponseFormat::Text)
             && !is_read_only_question(&req.user_message);
         let retry_prepared = guarded.then(|| {

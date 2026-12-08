@@ -630,23 +630,25 @@ impl HttpsWebImagesNet {
             .map_err(|_| WebImageError::Network)?;
         Ok(Self { search, images })
     }
+}
 
-    async fn get_capped(
-        request: reqwest::RequestBuilder,
-        cap: usize,
-    ) -> Result<Zeroizing<Vec<u8>>, WebImageError> {
-        let response = request.send().await.map_err(|_| WebImageError::Network)?;
-        if response.status() != reqwest::StatusCode::OK {
-            return Err(WebImageError::Status(response.status().as_u16()));
-        }
-        if response
-            .content_length()
-            .is_some_and(|len| len > cap as u64)
-        {
-            return Err(WebImageError::TooLarge);
-        }
-        read_capped(Box::pin(response.bytes_stream()), cap).await
+/// Sends `request` and reads its `200` answer, at most `cap` bytes (refused early when the
+/// stated length is larger, aborted at the first byte beyond it otherwise).
+pub(crate) async fn get_capped(
+    request: reqwest::RequestBuilder,
+    cap: usize,
+) -> Result<Zeroizing<Vec<u8>>, WebImageError> {
+    let response = request.send().await.map_err(|_| WebImageError::Network)?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(WebImageError::Status(response.status().as_u16()));
     }
+    if response
+        .content_length()
+        .is_some_and(|len| len > cap as u64)
+    {
+        return Err(WebImageError::TooLarge);
+    }
+    read_capped(Box::pin(response.bytes_stream()), cap).await
 }
 
 #[async_trait]
@@ -674,13 +676,13 @@ impl WebImagesNet for HttpsWebImagesNet {
             value.set_sensitive(true);
             request = request.header(*name, value);
         }
-        let body = Self::get_capped(request, MAX_SEARCH_JSON_BYTES).await?;
+        let body = get_capped(request, MAX_SEARCH_JSON_BYTES).await?;
         serde_json::from_slice(&body).map_err(|_| WebImageError::Malformed)
     }
 
     async fn fetch_image(&self, url: &Url) -> Result<Zeroizing<Vec<u8>>, WebImageError> {
         check_fetch_url(url)?;
-        Self::get_capped(self.images.get(url.clone()), MAX_IMAGE_BYTES).await
+        get_capped(self.images.get(url.clone()), MAX_IMAGE_BYTES).await
     }
 }
 
@@ -849,9 +851,11 @@ impl Candidate {
 // ---------------------------------------------------------------------------------------------
 
 /// Web image search: the network, the RAM cache, and whether the built-in `web` tools are ours.
+/// Issue #97: also the daemon-side web search (`web__search`) of the same server.
 pub struct WebImages {
     net: Arc<dyn WebImagesNet>,
     pub(crate) cache: ImageCache,
+    pub(crate) search: Arc<crate::web_search::WebSearch>,
     /// The built-in server `web` is registered (not one of `config.toml`). Only its results ever
     /// become a card.
     registered: AtomicBool,
@@ -872,20 +876,34 @@ impl WebImages {
         Self {
             net,
             cache: ImageCache::default(),
+            search: Arc::new(crate::web_search::WebSearch::unavailable()),
             registered: AtomicBool::new(false),
         }
+    }
+
+    /// The same service with `search` behind `web__search` (Issue #97).
+    #[must_use]
+    pub fn with_search(mut self, search: Arc<crate::web_search::WebSearch>) -> Self {
+        self.search = search;
+        self
+    }
+
+    /// The image network, to build a sibling service with another search network.
+    pub(crate) fn net(&self) -> Arc<dyn WebImagesNet> {
+        Arc::clone(&self.net)
     }
 
     /// The production service. Without a usable TLS client, every search fails (and says so).
     #[must_use]
     pub fn production() -> Self {
-        match HttpsWebImagesNet::new() {
+        let images = match HttpsWebImagesNet::new() {
             Ok(net) => Self::new(Arc::new(net)),
             Err(err) => {
                 tracing::warn!(error = %err, "web image search is unavailable");
                 Self::new(Arc::new(Unavailable))
             }
-        }
+        };
+        images.with_search(Arc::new(crate::web_search::WebSearch::production()))
     }
 
     /// The images held in RAM.
@@ -1045,17 +1063,26 @@ const REQUIRED_KEYWORDS: &[&str] = &[
 ];
 
 /// The server: remote (a third party sees the query), `public`, read-only.
+///
+/// Issue #97: its `search` tool (`web__search`) is never ranked by keywords (its required keyword
+/// can never be a request word); `chat::offered_tools` offers it only through
+/// [`crate::web_search::web_search_offered`].
 #[must_use]
 pub fn web_server_config() -> McpServerConfig {
     McpServerConfig::new(WEB_SERVER_ID, DomainTag::Public)
         .with_effect(SEARCH_IMAGES, EffectClass::ReadOnly)
+        .with_effect(crate::web_search::SEARCH_WEB, EffectClass::ReadOnly)
         .with_keywords(REQUIRED_KEYWORDS.iter().copied())
         .with_keywords(["search", "web", "like"])
-        .with_required_keywords(REQUIRED_KEYWORDS.iter().copied())
+        .with_tool_required_keywords(SEARCH_IMAGES, REQUIRED_KEYWORDS.iter().copied())
+        .with_tool_required_keywords(
+            crate::web_search::SEARCH_WEB,
+            [crate::web_search::NEVER_RANKED],
+        )
 }
 
 fn descriptors() -> Vec<ToolDescriptor> {
-    vec![ToolDescriptor {
+    vec![crate::web_search::descriptor(), ToolDescriptor {
         name: SEARCH_IMAGES.to_owned(),
         description: "Search the public web for images of a general topic (animals, places, objects, \
             art, diagrams) and show them to the user as a card. Only for things in the world, never \
@@ -1086,8 +1113,8 @@ fn answer(text: impl Into<String>, is_error: bool) -> McpToolOutput {
     }
 }
 
-/// The in-process transport behind `web__search_images`. It is a **remote** transport: it can
-/// only be handed a `CloudCleared` call.
+/// The in-process transport behind `web__search_images` and `web__search` (Issue #97). It is a
+/// **remote** transport: it can only be handed a `CloudCleared` call.
 pub struct WebImageTools {
     service: Arc<WebImages>,
     store: Arc<SqliteStore>,
@@ -1096,7 +1123,7 @@ pub struct WebImageTools {
 #[async_trait]
 impl RemoteMcpTransport for WebImageTools {
     fn fingerprint(&self) -> String {
-        "builtin:web-images:v1".to_owned()
+        "builtin:web:v2".to_owned()
     }
 
     async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
@@ -1104,6 +1131,9 @@ impl RemoteMcpTransport for WebImageTools {
     }
 
     async fn call_tool(&self, call: CloudCleared<McpToolCall>) -> McpResult<McpToolOutput> {
+        if call.payload().tool_name() == crate::web_search::SEARCH_WEB {
+            return Ok(crate::web_search::call(&self.service, &self.store, call).await);
+        }
         let call = call.into_inner();
         if call.tool_name() != SEARCH_IMAGES {
             return Err(McpError::UnknownTool);
@@ -1220,11 +1250,12 @@ pub(crate) fn card_from_results(
     })
 }
 
-/// `cards` with `web` in place of any earlier `web_images` card, within [`MAX_TURN_CARDS`].
+/// `cards` with `web` in place of any earlier card of its kind (`web_images` or, Issue #97,
+/// `web_search`), within [`MAX_TURN_CARDS`].
 pub(crate) fn with_web_card(cards: &[HydratedCard], web: HydratedCard) -> Vec<HydratedCard> {
     let mut out: Vec<HydratedCard> = cards
         .iter()
-        .filter(|card| !matches!(card.card, ResponseCard::WebImages { .. }))
+        .filter(|card| card.card.kind() != web.card.kind())
         .cloned()
         .collect();
     out.truncate(MAX_TURN_CARDS - 1);

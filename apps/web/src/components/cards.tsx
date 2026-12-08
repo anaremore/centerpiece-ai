@@ -1,8 +1,9 @@
 /**
  * Structured domain cards (`card.v1`, Issue #17b): the records behind an answer, drawn by the
  * daemon from stored data rather than by a model. Every field is untrusted plain text, so it is
- * only ever a React text node here — no HTML, no links, no images. The one exception, the
- * `web_images` card, lives in `WebImages.tsx` under its own stricter rules (Issue #39b).
+ * only ever a React text node here — no HTML, no links, no images. The exceptions, the
+ * `web_images` card (Issue #39b) and the `web_search` card (Issue #97), live in `WebImages.tsx` and
+ * `WebSearch.tsx` under their own stricter rules.
  *
  * Layout follows the container, not the viewport (`@container`): the same card is 2-across in
  * the narrow quick chat and 4-across in the full chat.
@@ -19,6 +20,7 @@ import {
   Music,
   Pause,
   Play,
+  Search,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -69,6 +71,7 @@ import {
 } from "./cardModel";
 import { INK_FILL, INK_WELL, type Ink, kindInk } from "./domainInk";
 import { WebImagesBody } from "./WebImages";
+import { WebSearchBody } from "./WebSearch";
 
 interface CardContext {
   /** Connected over the E2EE relay: connectors are out of reach, so they are named, not linked. */
@@ -122,6 +125,8 @@ function cardBody(card: ResponseCard, compact: boolean): ReactNode {
       return <MediaBody card={card} compact={compact} />;
     case "web_images":
       return <WebImagesBody card={card} />;
+    case "web_search":
+      return <WebSearchBody card={card} />;
     default:
       // Adaptive Cards rule: an unknown schema fails silently instead of breaking the thread.
       return null;
@@ -145,11 +150,13 @@ const kindIcon: Partial<Record<string, LucideIcon>> = {
   smart_home: Lightbulb,
   media: Music,
   web_images: Image,
+  web_search: Search,
 };
 
 /** A header title per kind where the domain's own name says too little. */
 const kindTitle: Partial<Record<string, string>> = {
   web_images: "Images",
+  web_search: "Web sources",
 };
 
 /** The frame: domain, then a quiet line on where the data comes from. */

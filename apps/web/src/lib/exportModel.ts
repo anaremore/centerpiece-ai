@@ -15,6 +15,7 @@ import {
   shortDate,
   webImageItems,
   webLinks,
+  webSearchHits,
 } from "../components/cardModel.ts";
 import { splitActionBreadcrumbs } from "../views/turnActivity.ts";
 
@@ -142,6 +143,11 @@ function cardBody(card: ResponseCard): { title: string; lines: string[] } {
           ...webImageItems(card).map((item) => `${flat(item.title)} (${item.url})`),
           ...webLinks(card).map((link) => `${flat(link.title)} (${link.url})`),
         ],
+      };
+    case "web_search":
+      return {
+        title: join(" · ", "Web sources", card.query ? `"${flat(card.query)}"` : ""),
+        lines: webSearchHits(card).map((hit, index) => `[${index + 1}] ${flat(hit.title)} (${hit.url})`),
       };
     default:
       return { title: "", lines: [] };

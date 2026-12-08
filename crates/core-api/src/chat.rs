@@ -291,6 +291,11 @@ pub async fn chat(
             // The policy may have become stricter while the user was deciding.
             let policy = state.router.policy().await;
             request.tools.retain(|tool| {
+                if tool.name == crate::web_search::NEVER_RANKED
+                    && !policy.allow_cloud_web_search
+                {
+                    return false;
+                }
                 tools::server_domain(&state.mcp, &tool.name)
                     .is_some_and(|d| policy.policy_for(d) == DomainPolicy::CloudAllowed)
             });
@@ -432,10 +437,17 @@ pub(crate) async fn build_request_with(
         }
     }
     request.attachments = attachments;
-    let offer = offered_tools(state, body, &request, &domains, thread.locked_local).await;
+    let offer = offered_tools(state, body, &request, &domains, &thread).await;
     request.tools = offer.tools;
     request.on_device_tools = tools::on_device_tools(&state.mcp, &request.tools);
-    if wants_ambient {
+    // Issue #97 (`ADR-059`): a turn offered `web__search` gets no local ambient context. The
+    // LifeMap names personal domains; a model that saw them could put them in a query, and the
+    // call would then be refused as not strictly `public` (`web_search::call_allowed`).
+    let offers_web_search = request
+        .tools
+        .iter()
+        .any(|tool| tool.name == crate::web_search::tool_definition().name);
+    if wants_ambient && !offers_web_search {
         // Issue #55 (`ADR-033`): local-only ambient context. Inert here: never part of the turn's
         // taint, so it cannot decide the route; the router renders it into a local prompt only,
         // after the turn was decided to run on this device. Built after the tool offer (Issue
@@ -1158,15 +1170,19 @@ pub(crate) fn turn_stays_local(
 /// Issue #59 (`ADR-036`): the built-in `hue` and `spotify` tools are offered only to a turn about
 /// them ([`builtin_server_offered`]), so a `public` question never carries them (which would keep
 /// it off a cloud that cannot use tools).
+///
+/// Issue #97 (`ADR-059`): `web__search` is never ranked by keywords; it is added, within the
+/// budget, only when [`crate::web_search::web_search_offered`] says so.
 async fn offered_tools(
     state: &AppState,
     body: &ChatRequest,
     request: &RouteRequest,
     domains: &BTreeSet<DomainTag>,
-    thread_locked: bool,
+    thread: &core_types::ChatThread,
 ) -> ToolOffer {
-    let cloud = state.router.cloud_info();
-    let cloud_takes_tools = cloud.is_some_and(|cloud| cloud.supports_tools);
+    let thread_locked = thread.locked_local;
+    let cloud_tools = state.router.cloud_info().map(|cloud| cloud.supports_tools);
+    let cloud_takes_tools = cloud_tools == Some(true);
     if body.target == RouteTarget::ForceCloud && !cloud_takes_tools {
         return ToolOffer { tools: Vec::new(), pin_local: false };
     }
@@ -1186,6 +1202,17 @@ async fn offered_tools(
     let mut tools = tools::offer(&state.mcp, &body.message, |tool| {
         builtin(&tool.server_id) && (!may_leave || cloud_allowed(&tool.server_id))
     });
+    let web_search = crate::web_search::web_search_offered(&crate::web_search::WebSearchTurn {
+        registered: state.web_images.is_registered(),
+        policy: &policy,
+        cloud_takes_tools: cloud_tools,
+        thread_locked,
+        thread_taint: &thread.taint_domains,
+        request,
+    });
+    if web_search && tools.len() < tools::MAX_OFFERED {
+        tools.push(crate::web_search::tool_definition());
+    }
     let mut pin_local = cloud_takes_tools
         && body.target == RouteTarget::Auto
         && tools.iter().any(|tool| {
@@ -1307,6 +1334,9 @@ fn running_tool_label(server: &str, tool: &str) -> String {
         (crate::spotify_tools::SPOTIFY_SERVER_ID, _) => "Checking Spotify…".to_owned(),
         (crate::web_images::WEB_SERVER_ID, crate::web_images::SEARCH_IMAGES) => {
             "Searching web images…".to_owned()
+        }
+        (crate::web_images::WEB_SERVER_ID, crate::web_search::SEARCH_WEB) => {
+            core_router::WEB_SEARCH_STATUS_LABEL.to_owned()
         }
         (crate::os_tools::PERSONAL_SERVER_ID, crate::os_tools::CREATE_TASK) => "Saving task…".to_owned(),
         (crate::os_tools::PERSONAL_SERVER_ID, crate::os_tools::UPDATE_TASK) => "Updating task…".to_owned(),
@@ -1561,6 +1591,23 @@ async fn use_tools(
                 continue;
             }
         };
+        // Issue #97 (`ADR-059`): `web__search` runs only while the switch is on and everything the
+        // model saw is `public`, checked again here with the policy of now.
+        if crate::web_search::is_web_search(&call)
+            && state.web_images.is_registered()
+            && !crate::web_search::call_allowed(
+                &policy,
+                decision,
+                request.priority == core_router::LocalPriority::Background,
+            )
+        {
+            notes.push(
+                "Web search was not used: it is only for questions about public topics, with \
+                 web search on public questions turned on in Settings → Privacy."
+                    .to_owned(),
+            );
+            continue;
+        }
         let gate = GateContext {
             policy: &policy,
             consent: None,
@@ -1631,8 +1678,11 @@ async fn use_tools(
     // Issue #39a: the images `web__search_images` found are shown as a `web_images` card.
     let web_card =
         crate::web_images::card_from_results(&state.web_images, &results, decision.thread_id);
+    // Issue #97 (`ADR-059`): the sources `web__search` found are shown as a `web_search` card,
+    // `UntrustedExternal`, which the answer and its stored reply then carry.
+    let search_card = crate::web_search::card_from_results(&state.web_images, &results);
     let mut next = tools::follow_up(&state.mcp, request, decision.prompt_time, results);
-    if let Some(card) = web_card {
+    for card in [web_card, search_card].into_iter().flatten() {
         let cards = crate::web_images::with_web_card(&next.verified_cards, card);
         let _ = events.send(cards_event(&cards)).await;
         next.verified_cards = cards;
