@@ -108,8 +108,8 @@ impl Background {
         }));
         // Issue #41: memories from connectors and consolidation are embedded on the loopback
         // Ollama server, a bounded batch at a time; nothing happens without a local model. Issue
-        // #100 (`ADR-061`): the same pass, under the same single-flight lock and failure budget,
-        // embeds open tasks and connector captures (mail, calendar, notes, ...).
+        // #100 (`ADR-061`): the same pass, under the same single-flight lock with independent
+        // per-kind failure budgets, embeds open tasks and connector captures (mail, calendar, notes, ...).
         let embeddings = state.clone();
         tasks.spawn(every(stopped.clone(), EMBED_BACKFILL_PERIOD, move || {
             embed_memories(embeddings.clone())

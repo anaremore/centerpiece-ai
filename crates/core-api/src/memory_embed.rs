@@ -1,7 +1,7 @@
 //! Encrypted loopback semantic recall (Issue #41, ADR-027): memory embeddings made by the local
 //! Ollama server, stored AEAD-sealed, and the query side used by chat recall. Issue #100
 //! (ADR-061): the same backfill also embeds vault captures (mail, calendar, notes, ...) and open
-//! tasks, under the same single-flight lock and failure budget.
+//! tasks, under the same single-flight lock with independent per-kind failure budgets.
 //!
 //! Everything here is best effort. Without a loopback Ollama that has a local embedding model,
 //! nothing is embedded, recall stays lexical, and no write or turn fails because of it.
