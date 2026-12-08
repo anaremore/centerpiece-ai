@@ -377,6 +377,7 @@ describe("Chat wiring (Issue #71)", () => {
   const messageList = read("../views/chat/MessageList.tsx");
   const threadList = read("../views/chat/useThreadList.ts");
   const sidebar = read("../views/chat/ThreadSidebar.tsx");
+  const header = read("../views/chat/ChatHeader.tsx");
 
   it("copies a reply with its cards and reads aloud the answer alone", () => {
     assert.match(messageList, /formatMessageForCopy\(message\.content, message\.cards\)/u);
@@ -394,5 +395,6 @@ describe("Chat wiring (Issue #71)", () => {
   it("exports with the brand's display name, never a hardcoded one", () => {
     assert.match(threadList, /formatThreadAsMarkdown\(chat\.thread, chat\.messages, brand\.display_name\)/u);
     assert.match(sidebar, /Export Markdown/u);
+    assert.match(header, /Export Markdown/u);
   });
 });

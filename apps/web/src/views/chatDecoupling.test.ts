@@ -16,7 +16,11 @@ describe("Chat / QuickChat decoupling (Issue #98c)", () => {
 
   it("keeps QuickChat.tsx completely decoupled from Chat.tsx", () => {
     const quick = read("./QuickChat.tsx");
-    assert.doesNotMatch(quick, /from\s+["']\.\/Chat["']/u, "QuickChat must not import from ./Chat");
+    assert.doesNotMatch(
+      quick,
+      /["']\.\/Chat(?:\.tsx?)?["']/u,
+      "QuickChat must not import ./Chat (static, dynamic, or side-effect)",
+    );
     assert.match(quick, /from\s+["']\.\/chat\//u, "QuickChat imports shared conversation primitives");
   });
 
@@ -24,7 +28,11 @@ describe("Chat / QuickChat decoupling (Issue #98c)", () => {
     assert.ok(chatModules.length >= 10, "Chat.tsx is split into focused modules");
     for (const file of chatModules) {
       const text = read(`./chat/${file}`);
-      assert.doesNotMatch(text, /from\s+["']\.\.\/Chat["']/u, `${file} must not import ../Chat`);
+      assert.doesNotMatch(
+        text,
+        /["']\.\.\/Chat(?:\.tsx?)?["']/u,
+        `${file} must not import ../Chat (static, dynamic, or side-effect)`,
+      );
     }
   });
 
