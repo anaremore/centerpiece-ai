@@ -549,8 +549,10 @@ describe("native shims: Health Connect permissions and background sync (Issues #
       const at = doWork.indexOf(gate);
       assert.ok(at > 0 && at < changes, gate);
     }
-    // Nothing changed: nothing staged, nothing written but the token.
-    assert.match(doWork, /if \(staged\.length\(\) > 0 && !HealthConnectBackgroundStore\.append\(context, staged\)\)/);
+    // Nothing changed and the same position: nothing written at all (N1).
+    assert.match(doWork, /if \(pageRecords\.length\(\) > 0 \|\| next != token\) \{/);
+    // Only the granted per-record types are encoded, whatever a page holds (N4).
+    assert.match(doWork, /if \(types\.values\.none \{ it\.isInstance\(record\) \}\) continue\s+HealthConnectPlugin\.encode\(record\)/);
     // Meals are never staged.
     assert.match(plugin, /STAGED_TYPES: Map<String, KClass<out Record>> = TYPES\.filterKeys \{ it != "NutritionRecord" \}/);
     assert.match(doWork, /HealthConnectPlugin\.STAGED_TYPES\.filter/);
@@ -564,16 +566,108 @@ describe("native shims: Health Connect permissions and background sync (Issues #
     assert.match(worker, /TRANSFORMATION = "AES\/GCM\/NoPadding"/);
     assert.match(worker, /\.setKeySize\(256\)/);
     assert.match(worker, /\.setRandomizedEncryptionRequired\(true\)/);
-    assert.match(worker, /cipher\.init\(Cipher\.ENCRYPT_MODE, key\(\)\)/, "the Keystore picks the IV");
+    assert.match(worker, /cipher\.init\(Cipher\.ENCRYPT_MODE, getOrCreateKey\(\)\)/, "the Keystore picks the IV");
     assert.doesNotMatch(worker, /SecureRandom|\/ECB\/|\/CBC\//);
     assert.equal((worker.match(/cipher\.updateAAD\(AAD\)/g) ?? []).length, 2);
     // The records file is only ever written sealed.
     assert.equal((worker.match(/RECORDS_FILE\), /g) ?? []).length, 1);
     assert.match(worker, /writeAtomically\(File\(dir\(context\), RECORDS_FILE\), seal\(json\)\)/);
     assert.match(worker, /const val MAX_RECORDS = 2000/);
-    assert.match(worker, /if \(current\.length\(\) \+ records\.length\(\) > MAX_RECORDS\) return false/);
+    assert.match(worker, /if \(current\.length\(\) \+ records\.length\(\) > MAX_RECORDS\) return Commit\.FULL/);
+    assert.match(worker, /if \(json\.size > MAX_JSON_BYTES\) return Commit\.FULL/);
     // Unpair / disable: records, token and the key go.
     assert.match(worker, /store\.deleteEntry\(KEY_ALIAS\)/);
   });
 });
 
+describe("native shims: Health Connect background sync review round 1 (Issue #89)", () => {
+  const worker = kotlin("HealthConnectBackgroundWorker.kt");
+  const doWork = worker.slice(worker.indexOf("override suspend fun doWork()"), worker.indexOf("internal object HealthConnectBackgroundStore"));
+  const store = worker.slice(worker.indexOf("internal object HealthConnectBackgroundStore"));
+  /** Body of a `fun name(` in the store, up to the next top-level member. */
+  const fn = (name: string) => {
+    const at = store.indexOf(`fun ${name}(`);
+    assert.ok(at > 0, name);
+    const next = store.slice(at + 1).search(/\n    (private |internal |)fun |\n    enum class /);
+    return next < 0 ? store.slice(at) : store.slice(at, at + 1 + next);
+  };
+
+  it("B1: clearRecords and wipe bump the generation under the lock", () => {
+    assert.match(store, /private var generation = 0L/);
+    assert.match(fn("currentGeneration"), /synchronized\(lock\) \{ generation \}/);
+    for (const name of ["clearRecords", "wipe"]) {
+      assert.match(fn(name), /synchronized\(lock\) \{\s+generation\+\+/, name);
+    }
+    assert.equal((store.match(/generation\+\+/g) ?? []).length, 2, "only those two bump it");
+  });
+
+  it("B1: one commit method, generation and isStopped checked first inside the lock, before any key or file", () => {
+    const commit = fn("appendAndSaveToken");
+    const locked = commit.indexOf("synchronized(lock) {");
+    const guard = commit.indexOf("if (generation != expectedGen || stopped()) return Commit.ABORTED");
+    assert.ok(locked > 0 && guard > locked, "the guard is inside the lock");
+    for (const later of ["loadRecords(", "seal(", "writeAtomically("]) {
+      const at = commit.indexOf(later);
+      assert.ok(at > guard, `${later} only after the guard`);
+    }
+    // Records and token are written in that one critical section.
+    assert.match(commit, /writeAtomically\(File\(dir\(context\), RECORDS_FILE\), seal\(json\)\)[\s\S]*writeAtomically\(File\(dir\(context\), TOKEN_FILE\), tokenJson\)/);
+    // No other write path: the old separate saveToken / append are gone.
+    assert.doesNotMatch(store, /fun saveToken\(|fun append\(/);
+    assert.equal((worker.match(/TOKEN_FILE\), tokenJson\)/g) ?? []).length, 1);
+    assert.equal((worker.match(/writeAtomically\(/g) ?? []).length, 3, "the definition and the two writes in the commit");
+  });
+
+  it("B1: the worker captures the generation before any Health Connect read and commits only through it", () => {
+    const gen = doWork.indexOf("val expectedGen = HealthConnectBackgroundStore.currentGeneration()");
+    assert.ok(gen > 0);
+    for (const read of ["HealthConnectBackgroundStore.token(", "client.getChangesToken(", "client.getChanges("]) {
+      const at = doWork.indexOf(read);
+      assert.ok(at > gen, `${read} after the generation is taken`);
+    }
+    assert.match(doWork, /val stopped = \{ isStopped \}/);
+    const commits = doWork.match(/HealthConnectBackgroundStore\.appendAndSaveToken\(\s*context, expectedGen, scopeKey, [^,]+, [^,]+, stopped,?\s*\)/g) ?? [];
+    assert.equal(commits.length, 4, "first token, expired token, page, oversize page");
+    assert.doesNotMatch(doWork, /\.saveToken\(|\.append\(context/);
+  });
+
+  it("B1: cancellation is rethrown before the catch-all", () => {
+    assert.match(worker, /import kotlinx\.coroutines\.CancellationException/);
+    assert.match(doWork, /\} catch \(e: CancellationException\) \{\s+throw e\s+\} catch \(_: Exception\) \{\s+Result\.success\(\)/);
+  });
+
+  it("SF1: each page is committed with its own token; a full buffer stops the run there", () => {
+    assert.match(doWork, /while \(pages < MAX_PAGES\) \{/);
+    assert.match(doWork, /appendAndSaveToken\(\s*context, expectedGen, scopeKey, pageRecords, next, stopped,?\s*\)/);
+    assert.match(doWork, /if \(outcome != HealthConnectBackgroundStore\.Commit\.COMMITTED\) break/);
+    // The token only moves after a committed page.
+    const brk = doWork.indexOf("if (outcome != HealthConnectBackgroundStore.Commit.COMMITTED) break");
+    assert.ok(doWork.indexOf("token = next") > brk);
+    // No accumulation across pages any more.
+    assert.doesNotMatch(doWork, /val staged = JSONArray\(\)/);
+  });
+
+  it("SF2: reading never creates a key; only sealing may", () => {
+    assert.match(fn("existingKey"), /return store\.getKey\(KEY_ALIAS, null\) as\? SecretKey/);
+    assert.doesNotMatch(fn("existingKey"), /KeyGenerator|generateKey/);
+    assert.match(fn("unseal"), /val key = existingKey\(\) \?: throw AEADBadTagException\(\)/);
+    assert.doesNotMatch(fn("unseal"), /getOrCreateKey/);
+    assert.equal((store.match(/getOrCreateKey\(\)/g) ?? []).length, 2, "its definition and seal()");
+    assert.match(fn("seal"), /cipher\.init\(Cipher\.ENCRYPT_MODE, getOrCreateKey\(\)\)/);
+    assert.doesNotMatch(store, /\bkey\(\)/);
+    assert.doesNotMatch(worker, /setIsStrongBoxBacked/, "TEE on purpose; documented in the header and ARCHITECTURE.md");
+  });
+
+  it("SF3: schedule and cancel wait for WorkManager", () => {
+    assert.match(worker, /enqueueUniquePeriodicWork\(WORK_NAME, ExistingPeriodicWorkPolicy\.KEEP, request\)\s*\.result\.get\(\)/);
+    assert.match(worker, /cancelUniqueWork\(WORK_NAME\)\.result\.get\(\)\s+HealthConnectBackgroundStore\.wipe\(context\)/);
+  });
+
+  it("N4: UTF-8 everywhere, IV and length checks, temp file removed on a failed write", () => {
+    assert.match(store, /AAD = "health_background\.records\.v1"\.toByteArray\(Charsets\.UTF_8\)/);
+    assert.doesNotMatch(worker, /\.toByteArray\(\)|readText\(\)|String\(unseal\(file\.readBytes\(\)\)\)/);
+    assert.match(fn("seal"), /if \(iv == null \|\| iv\.size != IV_BYTES\) throw IllegalStateException\(\)/);
+    assert.match(fn("unseal"), /if \(sealed\.size <= IV_BYTES \+ TAG_BITS \/ 8\) throw AEADBadTagException\(\)/);
+    assert.match(fn("writeAtomically"), /try \{\s+tmp\.writeBytes\(bytes\)\s+\} catch \(e: Exception\) \{\s+tmp\.delete\(\)\s+throw e\s+\}/);
+  });
+});

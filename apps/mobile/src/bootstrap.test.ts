@@ -1103,6 +1103,62 @@ describe("startMobileCompanion: Health Connect background sync (Issue #89)", () 
     assert.equal(weights(sent).length, 1);
   });
 
+  it("a failing foreground read keeps the staged records for the next sync (taken only after every read)", async () => {
+    const clock = new Clock();
+    const f = android(clock);
+    const hc = f.healthConnect!;
+    const bg = withBackground(hc);
+    hc.records.push(weight("w1", T0 - 60 * MINUTE));
+    const { companion } = await start(f);
+    await companion.syncInBackground(collecting().send);
+
+    bg.calls.length = 0;
+    clock.t = T0 + 40 * DAY;
+    const gap = weight("w-gap", T0 + 2 * DAY, 71);
+    bg.staged.push(gap);
+    const readDelta = hc.readDelta;
+    let readFails = true;
+    hc.readDelta = async (options) => {
+      // A transient IPC error on the last per-record type, after the others were read.
+      if (readFails && options.recordTypes[0] === "WeightRecord") throw new Error("unavailable");
+      return readDelta(options);
+    };
+    const first = await companion.syncInBackground(collecting().send);
+    assert.ok(Object.keys(first.errors).length > 0, "the read error is reported");
+    assert.ok(!bg.calls.includes("consume"), "nothing taken before every read succeeded");
+    assert.equal(bg.staged.length, 1, "the staged gap record is still there");
+
+    readFails = false;
+    clock.t += 10 * MINUTE;
+    const { sent, send } = collecting();
+    assert.deepEqual((await companion.syncInBackground(send)).errors, {});
+    assert.ok(weights(sent).some((id) => id.includes("w-gap")), "and goes out on the next good sync");
+    assert.equal(bg.staged.length, 0);
+  });
+
+  it("with nothing shared, sync reads nothing, takes nothing and does not claim a sync", async () => {
+    const clock = new Clock();
+    const f = android(clock);
+    const hc = f.healthConnect!;
+    const bg = withBackground(hc);
+    hc.granted = [];
+    hc.grantOnRequest = [...ALL];
+    bg.staged.push(weight("w1", T0 - 60 * MINUTE));
+    const { companion } = await start(f);
+    assert.deepEqual((await companion.syncInBackground(failing)).errors, {});
+    assert.equal(hc.reads.length, 0, "no readDelta while disconnected");
+    assert.ok(!bg.calls.includes("consume"));
+    assert.equal(bg.staged.length, 1);
+    const control = companion.healthConnect!;
+    assert.equal((await control.status()).lastSyncAt, null, "never synced");
+    // First connect: still no "last synced" until a sync really read something.
+    assert.equal((await control.connect()).lastSyncAt, null);
+    clock.t += MINUTE;
+    await companion.syncInBackground(collecting().send);
+    assert.equal((await control.status()).lastSyncAt, clock.t);
+    assert.equal(hc.reads.length, ALL.length);
+  });
+
   it("forget-recent deletes staged records; unpair turns background reads off and deletes them", async () => {
     const f = android(new Clock());
     const bg = withBackground(f.healthConnect!);

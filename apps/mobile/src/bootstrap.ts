@@ -482,8 +482,9 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
 
   /**
    * Issue #89: what the background worker staged, by type. Taken (and so deleted natively) once per
-   * sync; anything not of a per-record type is ignored. A failing take only loses the gap fill: the
-   * foreground read below runs exactly as without background sync.
+   * sync, after every foreground read succeeded; anything not of a per-record type is ignored. A
+   * failing take only loses the gap fill: the foreground reads are used exactly as without
+   * background sync.
    */
   async function takeStaged(): Promise<Map<string, HealthConnectRecord[]>> {
     const byType = new Map<string, HealthConnectRecord[]>();
@@ -507,14 +508,22 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
   }
 
   async function syncHealthConnect(hc: NativeHealthConnectPlugin, startEpoch: number): Promise<number> {
+    // Nothing shared (not connected yet, or every type revoked): no reads, no "last synced", and
+    // anything the worker staged stays for when sharing is back.
+    if (grantedTypes((await hc.checkPermissions())?.granted).length === 0) return 0;
     const at = now();
-    const staged = await takeStaged();
     // Per-record types: from each watermark (minus the overlap), never more than the catch-up window back.
-    const records: HealthConnectRecord[] = [];
+    const reads: Array<{ recordType: HealthConnectRecordType; since: number; read: HealthConnectRecord[] }> = [];
     for (const recordType of HEALTH_CONNECT_TYPES) {
       const since = Math.max(tracker.since(`health_connect:${recordType}`), at - HEALTH_CONNECT_CATCH_UP_MS);
       const got = await readType(hc, recordType, since, HEALTH_CONNECT_READ_LIMIT);
-      const read = got.records as HealthConnectRecord[];
+      reads.push({ recordType, since, read: got.records as HealthConnectRecord[] });
+    }
+    // Taken (deleted natively) only once every read above succeeded: a read error must not cost
+    // the staged gap records.
+    const staged = await takeStaged();
+    const records: HealthConnectRecord[] = [];
+    for (const { recordType, since, read } of reads) {
       records.push(...read, ...stagedGap(staged.get(recordType) ?? [], since, read));
     }
     const plan = await tracker.planHealthConnect(records, at);
