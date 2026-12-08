@@ -28,7 +28,6 @@ snow = { version = "0.10.3", default-features = false, features = [
 ] }
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 zeroize.workspace = true
 
 [features]

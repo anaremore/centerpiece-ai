@@ -167,6 +167,33 @@ fn resampling_keeps_the_band_and_removes_aliases() {
     let _ = resample_24k_to_16k(&loud);
 }
 
+/// Review S2: the precomputed polyphase kernel gives the same samples as the tap-by-tap filter
+/// (to rounding) for every usual TTS rate, including the edges where the input is zero-padded.
+#[test]
+fn polyphase_resampling_matches_the_direct_filter() {
+    for rate in [24_000, 22_050, 44_100, 48_000, 11_025, 12_000, 8_000] {
+        let input: Vec<i16> = tone(440.0, rate, rate as usize / 4, 9_000.0)
+            .iter()
+            .zip(tone(5_100.0, rate, rate as usize / 4, 6_000.0))
+            .map(|(a, b)| a.saturating_add(b))
+            .collect();
+        let fast = resample_to_16k(&input, rate).expect("polyphase");
+        let direct = crate::audio::resample_to_16k_direct(&input, rate);
+        assert_eq!(fast.len(), direct.len(), "{rate} Hz");
+        let worst = fast
+            .iter()
+            .zip(direct.iter())
+            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 1, "{rate} Hz differs by {worst}");
+    }
+    // A rate whose reduced ratio has too many phases still resamples (directly).
+    let odd = tone(300.0, 47_999, 4_800, 8_000.0);
+    let out = resample_to_16k(&odd, 47_999).expect("direct path");
+    assert_eq!(out.len(), 4_800 * 16_000 / 47_999);
+}
+
 #[test]
 fn other_rates_resample_or_are_refused() {
     let same = tone(500.0, 16_000, 1600, 5_000.0);

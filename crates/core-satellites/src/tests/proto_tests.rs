@@ -209,7 +209,8 @@ fn size_caps_are_enforced() {
     assert_eq!(too_long.encode(), Err(ProtoError::StringTooLong));
     let too_much_audio = Message::VoiceAssistantAudio(VoiceAssistantAudio {
         data: vec![0; MAX_AUDIO_CHUNK + 1],
-        ..VoiceAssistantAudio::default()
+        end: false,
+        data2: Vec::new(),
     });
     assert_eq!(too_much_audio.encode(), Err(ProtoError::BytesTooLong));
     let too_many = Message::VoiceAssistantEventResponse(VoiceAssistantEventResponse {
@@ -257,7 +258,8 @@ fn password_and_audio_are_not_printed() {
     assert!(!format!("{request:?}").contains("hunter2"));
     let audio = Message::VoiceAssistantAudio(VoiceAssistantAudio {
         data: vec![0xab; 4],
-        ..VoiceAssistantAudio::default()
+        end: false,
+        data2: Vec::new(),
     });
     let text = format!("{audio:?}");
     assert!(!text.contains("171") && text.contains("data_len: 4"), "{text}");
@@ -284,7 +286,7 @@ fn fuzz_decoding_never_panics() {
     let types: Vec<u16> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 89, 90, 91, 92, 106, 999];
     let seeds: Vec<Vec<u8>> = samples()
         .iter()
-        .map(|m| m.encode().expect("encode"))
+        .map(|m| m.encode().expect("encode").to_vec())
         .collect();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for _ in 0..30_000 {

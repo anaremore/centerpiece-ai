@@ -396,7 +396,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
     /// (an interrupted automatic reply) are written first.
     ///
     /// Cancel-safe: dropping the future before it returns loses no bytes in either direction.
-    pub(crate) async fn recv(&mut self) -> SatelliteResult<(u16, Vec<u8>)> {
+    /// The decrypted body (microphone audio, for a voice turn) is wiped when dropped (review S3).
+    pub(crate) async fn recv(&mut self) -> SatelliteResult<(u16, Zeroizing<Vec<u8>>)> {
         self.ensure_open()?;
         self.flush_outbox().await?;
         let frame = match self.reader.read_frame(&mut self.stream, MAX_FRAME_LEN).await {
@@ -422,7 +423,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
                 "message length does not match the frame",
             )));
         }
-        Ok((msg_type, body.to_vec()))
+        Ok((msg_type, Zeroizing::new(body.to_vec())))
     }
 
     /// Closes the session (best effort, bounded by one second).

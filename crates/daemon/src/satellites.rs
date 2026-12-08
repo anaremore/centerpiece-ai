@@ -1,4 +1,4 @@
-//! Voice satellites (Issue #92, ADR-056): the daemon starts one supervisor per satellite paired
+//! Voice satellites (Issue #92, ADR-057): the daemon starts one supervisor per satellite paired
 //! in the web app and stops them all on shutdown.
 //!
 //! The supervisors, the voice turns and the pairing routes live in `core_api::satellites`; this

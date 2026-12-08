@@ -23,8 +23,14 @@
 //! runs past the buffer, a string over [`MAX_STRING_LEN`], audio over [`MAX_AUDIO_CHUNK`], more
 //! than [`MAX_EVENT_DATA`] event entries, invalid UTF-8 and out-of-range `uint32` values are all
 //! errors. Nothing here can panic on input.
+//!
+//! Audio and spoken text are wiped from memory (review S3): encoding writes into one
+//! [`Zeroizing`] buffer sized up front (so it does not reallocate and leave copies), and a
+//! [`VoiceAssistantAudio`] wipes its samples when dropped.
 
 use std::fmt;
+
+use zeroize::{Zeroize, Zeroizing};
 
 /// Longest string field accepted or sent.
 pub const MAX_STRING_LEN: usize = 1024;
@@ -233,10 +239,14 @@ fn for_each_field<'a>(
 // Wire writer
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Default)]
-struct Writer(Vec<u8>);
+/// The encoder's output, wiped when dropped (it may hold audio or a transcript).
+struct Writer(Zeroizing<Vec<u8>>);
 
 impl Writer {
+    fn with_capacity(capacity: usize) -> Self {
+        Self(Zeroizing::new(Vec::with_capacity(capacity)))
+    }
+
     fn varint(&mut self, mut value: u64) {
         while value >= 0x80 {
             self.0.push((value as u8) | 0x80);
@@ -495,12 +505,21 @@ pub struct VoiceAssistantEventResponse {
     pub data: Vec<VoiceAssistantEventData>,
 }
 
-/// `VoiceAssistantAudio` (106). `Debug` shows lengths, never audio.
+/// `VoiceAssistantAudio` (106). `Debug` shows lengths, never audio; the samples are wiped when
+/// it is dropped (so build it with every field named: `..Default::default()` cannot move out of
+/// a type with `Drop`).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct VoiceAssistantAudio {
     pub data: Vec<u8>,
     pub end: bool,
     pub data2: Vec<u8>,
+}
+
+impl Drop for VoiceAssistantAudio {
+    fn drop(&mut self) {
+        self.data.zeroize();
+        self.data2.zeroize();
+    }
 }
 
 impl fmt::Debug for VoiceAssistantAudio {
@@ -560,9 +579,26 @@ impl Message {
         }
     }
 
-    /// Encodes the protobuf payload. [`Message::Unknown`] encodes as empty.
-    pub fn encode(&self) -> ProtoResult<Vec<u8>> {
-        let mut w = Writer::default();
+    /// An upper bound on [`Self::encode`]'s output for the messages that carry audio or text a
+    /// person said, so their buffer is allocated once; a small default for the others.
+    fn encoded_capacity(&self) -> usize {
+        match self {
+            Self::VoiceAssistantAudio(m) => m.data.len() + m.data2.len() + 16,
+            Self::VoiceAssistantEventResponse(m) => {
+                8 + m
+                    .data
+                    .iter()
+                    .map(|e| e.name.len() + e.value.len() + 16)
+                    .sum::<usize>()
+            }
+            _ => 256,
+        }
+    }
+
+    /// Encodes the protobuf payload, in a buffer wiped when dropped. [`Message::Unknown`] encodes
+    /// as empty.
+    pub fn encode(&self) -> ProtoResult<Zeroizing<Vec<u8>>> {
+        let mut w = Writer::with_capacity(self.encoded_capacity());
         match self {
             Self::HelloRequest(m) => {
                 w.string(1, &m.client_info)?;
@@ -612,7 +648,7 @@ impl Message {
                 w.string(2, &m.conversation_id)?;
                 w.uint32(3, m.flags);
                 if let Some(settings) = &m.audio_settings {
-                    let mut nested = Writer::default();
+                    let mut nested = Writer::with_capacity(32);
                     nested.uint32(1, settings.noise_suppression_level);
                     nested.uint32(2, settings.auto_gain);
                     nested.float(3, settings.volume_multiplier);
@@ -631,7 +667,8 @@ impl Message {
                 }
                 w.uint32(1, m.event_type.as_u32());
                 for entry in &m.data {
-                    let mut nested = Writer::default();
+                    let mut nested =
+                        Writer::with_capacity(entry.name.len() + entry.value.len() + 16);
                     nested.string(1, &entry.name)?;
                     nested.string(2, &entry.value)?;
                     w.len_delimited(2, &nested.0);
@@ -791,9 +828,18 @@ impl Message {
                 let mut m = VoiceAssistantAudio::default();
                 for_each_field(payload, |n, v| {
                     match n {
-                        1 => m.data = as_bytes(n, v, MAX_AUDIO_CHUNK)?.to_vec(),
+                        // A repeated field replaces the earlier one, which is wiped first.
+                        1 => {
+                            let data = as_bytes(n, v, MAX_AUDIO_CHUNK)?.to_vec();
+                            m.data.zeroize();
+                            m.data = data;
+                        }
                         2 => m.end = as_bool(n, v)?,
-                        3 => m.data2 = as_bytes(n, v, MAX_AUDIO_CHUNK)?.to_vec(),
+                        3 => {
+                            let data2 = as_bytes(n, v, MAX_AUDIO_CHUNK)?.to_vec();
+                            m.data2.zeroize();
+                            m.data2 = data2;
+                        }
                         _ => {}
                     }
                     Ok(())

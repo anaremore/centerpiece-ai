@@ -21,6 +21,14 @@
 //! polite, bounded `DisconnectRequest` first). Outbound messages are refused with
 //! [`SatelliteError::Closed`] from then on.
 //!
+//! **The task never waits on the consumer outside its `select!`** (Issue #92 review B1). A
+//! consumer may itself be waiting in [`SessionSender::send`] for this task to write (the voice
+//! loop answers a wake word with events before it reads on), so a task parked on a full inbound
+//! queue would deadlock both. Instead a received message that does not fit is held in a one-slot
+//! `pending` buffer; while it is held the task stops reading the socket (real TCP backpressure to
+//! the device) but keeps writing outbound messages, and it hands the message over through
+//! `Sender::reserve` as an arm of the same `select!`, so a freed slot wakes it at once.
+//!
 //! Known limit: while one outbound frame is being written the task does not read. Frames are at
 //! most a few KiB and the write is bounded, so this delays reads by milliseconds; a device that
 //! stops reading *and* floods writes is cut off by the write deadline rather than deadlocking.
@@ -33,8 +41,8 @@ use crate::client::SatelliteClient;
 use crate::error::{SatelliteError, SatelliteResult};
 use crate::proto::Message;
 
-/// Inbound messages buffered between the session task and its consumer. When full, the task
-/// waits (TCP backpressure to the device) instead of buffering more.
+/// Inbound messages buffered between the session task and its consumer. When full, the task holds
+/// one more and stops reading the socket (TCP backpressure to the device), while still writing.
 pub const SESSION_INBOUND_CAPACITY: usize = 64;
 /// Outbound messages queued before [`SessionSender::send`] waits.
 pub const SESSION_OUTBOUND_CAPACITY: usize = 16;
@@ -120,6 +128,9 @@ async fn drive<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    // A received message the consumer has no room for yet. While it is held the socket is not
+    // read; outbound messages keep going out.
+    let mut pending: Option<Message> = None;
     loop {
         tokio::select! {
             // Outbound first: a device flooding audio must not starve our events or keepalives.
@@ -142,8 +153,22 @@ where
                     }
                 }
             }
-            // Cancel-safe: dropped whenever an outbound message is ready.
-            received = client.recv_message() => {
+            // Cancel-safe (this task is the only sender, so losing a queue place costs nothing):
+            // wakes as soon as the consumer frees a slot.
+            permit = inbound.reserve(), if pending.is_some() => {
+                let Ok(permit) = permit else {
+                    // The consumer is gone.
+                    outbound.close();
+                    let _ = client.disconnect().await;
+                    return Ok(());
+                };
+                if let Some(message) = pending.take() {
+                    permit.send(message);
+                }
+            }
+            // Cancel-safe: dropped whenever an outbound message is ready. Not polled while a
+            // message is pending, so at most one message waits outside the queue.
+            received = client.recv_message(), if pending.is_none() => {
                 let message = match received {
                     Ok(message) => message,
                     Err(err) => {
@@ -151,11 +176,15 @@ where
                         return Err(err);
                     }
                 };
-                if inbound.send(message).await.is_err() {
-                    // The consumer is gone.
-                    outbound.close();
-                    let _ = client.disconnect().await;
-                    return Ok(());
+                match inbound.try_send(message) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(message)) => pending = Some(message),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        // The consumer is gone.
+                        outbound.close();
+                        let _ = client.disconnect().await;
+                        return Ok(());
+                    }
                 }
             }
         }

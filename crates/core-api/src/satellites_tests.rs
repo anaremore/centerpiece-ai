@@ -1,4 +1,4 @@
-//! Issue #92 (`ADR-056`): live satellite voice turns, end to end against the in-process mock
+//! Issue #92 (`ADR-057`): live satellite voice turns, end to end against the in-process mock
 //! ESPHome device (`core_satellites::test_support`) over real loopback TCP and the real Noise
 //! session; and the loopback-only, key-free management API.
 
@@ -21,7 +21,7 @@ use core_satellites::{
     },
     registry::{vault_key, DiscoveredSatellite},
     test_support::{MockConn, MockSession},
-    Message, SatelliteConfig, SatellitePsk,
+    Message, SatelliteClient, SatelliteConfig, SatellitePsk,
 };
 use core_store::{SecretVaultStore, SqliteStore, StoreKey, ThreadStore};
 use core_types::{DomainPolicy, DomainTag, PrivacyPolicy};
@@ -31,8 +31,9 @@ use tower::ServiceExt;
 use zeroize::Zeroizing;
 
 use crate::satellites::{
-    room_hinted, SatelliteBrain, SatelliteContext, SatelliteManager, SatelliteNet, StateBrain,
-    TurnError, VoiceTimings, MAX_CAPTURE_BYTES,
+    room_hinted, run_voice_loop, satellite_tool_refusal, LoopEnd, SatelliteBrain,
+    SatelliteContext, SatelliteManager, SatelliteNet, StateBrain, TurnError, VoiceTimings,
+    MAX_CAPTURE_BYTES,
 };
 use crate::{auth, AccessPolicy, AppState, DeviceService, PairingConfig};
 
@@ -494,6 +495,157 @@ async fn satellite_barge_in_cancels_the_streaming_reply() {
         assert_eq!(log.outcomes, vec!["chat_local"], "turn 1 was aborted, not finished");
     });
     state.satellites().shutdown().await;
+}
+
+/// Review B1: a wake word followed at once by more microphone frames than the session's inbound
+/// queue holds (80 > 64), all buffered before the voice loop reads any of them. The loop answers
+/// the wake word by sending (and waiting for the write) before it reads on; before the fix the
+/// session task was parked on its full inbound queue and never wrote, so both hung for good. Now
+/// the whole turn runs to `RunEnd` and every frame is transcribed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_voice_loop_survives_a_burst_larger_than_the_session_queue() {
+    const FRAMES: usize = core_satellites::session::SESSION_INBOUND_CAPACITY + 16;
+    const FRAME_BYTES: usize = 640; // 20 ms
+    let brain = ScriptedBrain::new("Turn off the lights.", "unused", 100);
+    let (listener, addr) = listener().await;
+    let (burst_sent, burst_done) = tokio::sync::oneshot::channel();
+    let device = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut device = MockConn::new(stream).handshake(&PSK_BYTES).await.ok().expect("handshake");
+        device.send_message(&wake()).await;
+        for i in 0..FRAMES {
+            device.send_message(&mic(FRAME_BYTES, i + 1 == FRAMES)).await;
+        }
+        let _ = burst_sent.send(());
+        let Message::VoiceAssistantResponse(_) = next(&mut device).await else {
+            panic!("expected VoiceAssistantResponse");
+        };
+        let turn = until_run_end(&mut device).await;
+        (events(&turn), device)
+    });
+    let psk = SatellitePsk::from_bytes(Zeroizing::new(PSK_BYTES)).expect("psk");
+    let client = SatelliteClient::connect_loopback_for_test(addr, &psk, "test", LONG)
+        .await
+        .expect("dial");
+    let (sender, receiver, session) = core_satellites::spawn_session(client);
+    burst_done.await.expect("the device sent its burst");
+    // Let the session task fill its inbound queue before the loop reads anything.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_context_tx, context) = tokio::sync::watch::channel(SatelliteContext {
+        id: "kitchen".to_owned(),
+        name: "Kitchen Satellite".to_owned(),
+        room: Some("Kitchen".to_owned()),
+    });
+    let (_control_tx, mut control) = tokio::sync::mpsc::channel(1);
+    let (stop_tx, mut stop) = tokio::sync::watch::channel(false);
+    let loop_brain: Arc<dyn SatelliteBrain> = Arc::clone(&brain) as _;
+    let voice = tokio::spawn(async move {
+        run_voice_loop(sender, receiver, loop_brain, context, &mut control, &mut stop, timings()).await
+    });
+
+    let (turn, mut device) = tokio::time::timeout(LONG, device)
+        .await
+        .expect("the turn completes instead of deadlocking")
+        .expect("device");
+    assert_eq!(
+        turn,
+        vec![
+            VoiceAssistantEvent::RunStart,
+            VoiceAssistantEvent::SttStart,
+            VoiceAssistantEvent::SttEnd,
+            VoiceAssistantEvent::IntentStart,
+            VoiceAssistantEvent::IntentEnd,
+            VoiceAssistantEvent::TtsStart,
+            VoiceAssistantEvent::TtsStreamStart,
+            VoiceAssistantEvent::TtsStreamEnd,
+            VoiceAssistantEvent::TtsEnd,
+            VoiceAssistantEvent::RunEnd,
+        ]
+    );
+    brain.log(|log| {
+        assert_eq!(log.transcribed_wav_bytes, vec![44 + FRAMES * FRAME_BYTES], "every frame heard");
+        assert_eq!(log.outcomes, vec!["reflex_room"]);
+    });
+
+    // A requested stop ends the loop; the session then says goodbye.
+    stop_tx.send_replace(true);
+    let end = tokio::time::timeout(LONG, voice).await.expect("bounded").expect("joined");
+    assert_eq!(end, LoopEnd::Stopped);
+    assert!(matches!(next(&mut device).await, Message::DisconnectRequest(_)));
+    device.send_message(&Message::DisconnectResponse).await;
+    let closed = tokio::time::timeout(LONG, session).await.expect("bounded").expect("joined");
+    assert!(closed.is_ok(), "{closed:?}");
+}
+
+/// Review SF1: `DELETE` stops the supervisor gracefully and only then answers. The streaming
+/// run is closed with `RunEnd`, the device gets a `DisconnectRequest`, and the socket is closed,
+/// all before the response. Before the fix the supervisor was aborted: no `RunEnd`, and the
+/// goodbye (if any) came from a detached task after `DELETE` had already returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_delete_closes_the_session_before_it_answers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let brain = ScriptedBrain::new("Tell me a story", "Once upon a time. The end.", 3000);
+    let (state, app, mut device) = paired_kitchen(brain).await;
+    start_run(&mut device).await;
+    device.send_message(&mic(3200, true)).await;
+    let mut streaming = Vec::new();
+    while audio_bytes(&streaming) < 4 * 2048 {
+        streaming.push(next(&mut device).await);
+    }
+
+    let said_goodbye = Arc::new(AtomicBool::new(false));
+    let device_side = {
+        let said_goodbye = Arc::clone(&said_goodbye);
+        tokio::spawn(async move {
+            let mut seen = Vec::new();
+            loop {
+                match next(&mut device).await {
+                    Message::DisconnectRequest(_) => {
+                        said_goodbye.store(true, Ordering::SeqCst);
+                        device.send_message(&Message::DisconnectResponse).await;
+                        break;
+                    }
+                    other => seen.push(other),
+                }
+            }
+            let after = tokio::time::timeout(LONG, device.try_recv_message())
+                .await
+                .expect("the hub closes the socket");
+            (seen, after)
+        })
+    };
+    let started = std::time::Instant::now();
+    let (status, _, _) = call(&app, Method::DELETE, "/api/v1/satellites/kitchen", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(said_goodbye.load(Ordering::SeqCst), "the device was told goodbye before DELETE answered");
+    assert!(started.elapsed() < Duration::from_secs(3), "no stop timeout was needed");
+    let (seen, after) = tokio::time::timeout(Duration::from_secs(2), device_side)
+        .await
+        .expect("the socket was already closing")
+        .expect("device");
+    let seen_events = events(&seen);
+    assert_eq!(seen_events.last(), Some(&VoiceAssistantEvent::RunEnd), "the active run is closed: {seen_events:?}");
+    assert!(!seen_events.contains(&VoiceAssistantEvent::TtsEnd), "the reply was cut, not finished");
+    assert!(after.is_none(), "nothing after the goodbye; the socket is closed");
+    assert!(state.satellites().running_ids().is_empty());
+    assert!(!state.satellites().is_connected("kitchen"));
+}
+
+/// Review N1: a reflex the privacy gate refuses is answered aloud with a satellite-specific
+/// sentence, not the chat's "change Settings → Privacy" advice (no setting lets a satellite turn
+/// reach a cloud service), and no internal error text is ever spoken.
+#[test]
+fn satellite_tool_refusals_are_spoken_plainly() {
+    use core_mcp::McpError;
+    use core_types::CloudGateError;
+    let blocked = McpError::CloudGate(CloudGateError::BlockedLocalOnly {
+        domains: std::collections::BTreeSet::from([DomainTag::Media]),
+    });
+    let spoken = satellite_tool_refusal(&blocked);
+    assert!(spoken.contains("only use this hub"), "{spoken}");
+    assert!(!spoken.contains("Settings") && !spoken.contains("Privacy"), "{spoken}");
+    let other = McpError::InvalidConfig("secret-internal-detail".to_owned());
+    assert_eq!(satellite_tool_refusal(&other), "That could not be done.");
 }
 
 /// More than 30 s of microphone audio fails closed with an `Error` event and `RunEnd`: nothing

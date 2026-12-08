@@ -129,3 +129,52 @@ async fn a_failed_session_refuses_sends() {
     assert!(sender.is_closed());
     assert!(matches!(sender.send(Message::PingRequest).await, Err(SatelliteError::Closed)));
 }
+
+/// Issue #92 review B1: a device that bursts more messages than the inbound queue holds while the
+/// consumer is itself waiting to send must not deadlock the session. The consumer here does what
+/// the voice loop does on a wake word: it sends (and waits for the write) before it reads on.
+/// Before the fix the task parked on the full inbound queue and never wrote, so the send hung.
+#[tokio::test]
+async fn an_inbound_burst_never_blocks_outbound_writes() {
+    const BURST: usize = crate::session::SESSION_INBOUND_CAPACITY + 16;
+    let (burst_sent, burst_done) = tokio::sync::oneshot::channel();
+    let (addr, server) = mock::spawn(|conn| async move {
+        let mut s = conn.handshake(&PSK_BYTES).await.ok().expect("handshake");
+        for i in 0..BURST {
+            s.send_message(&audio((i % 251) as u8, i + 1 == BURST)).await;
+        }
+        let _ = burst_sent.send(());
+        match s.recv_message().await {
+            Message::VoiceAssistantEventResponse(event) => assert_eq!(event.data[0].value, "0"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(s.recv_message().await, Message::DisconnectRequest(_)));
+        s.send_message(&Message::DisconnectResponse).await;
+    })
+    .await;
+    let client = SatelliteClient::connect_loopback_for_test(addr, &psk(), CLIENT_INFO, LONG)
+        .await
+        .expect("handshake");
+    let (sender, mut receiver, task) = spawn_session(client);
+    burst_done.await.expect("the device sent its burst");
+    // Let the session task fill the inbound queue while nobody reads it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(LONG, sender.send(numbered_event(0)))
+        .await
+        .expect("the write is not stuck behind the full inbound queue")
+        .expect("written");
+    for i in 0..BURST {
+        let message = tokio::time::timeout(LONG, receiver.recv())
+            .await
+            .expect("bounded")
+            .expect("open");
+        let Message::VoiceAssistantAudio(chunk) = message else {
+            panic!("unexpected {message:?}");
+        };
+        assert_eq!(chunk.data, vec![(i % 251) as u8; 1024], "every chunk, in order");
+    }
+    drop((sender, receiver));
+    let outcome = tokio::time::timeout(LONG, task).await.expect("bounded").expect("joined");
+    assert!(outcome.is_ok(), "{outcome:?}");
+    server.await.expect("device saw the event and the goodbye");
+}

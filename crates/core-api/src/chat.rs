@@ -1259,7 +1259,7 @@ pub fn tainted_call(call: McpToolCall, decision: &RoutingDecision) -> TaintedCon
 /// Issue #57: the note of a call waiting for approval, ``Waiting for your approval: `tool` on
 /// `server`.``. The names are code spans, so markdown never reads the underscores of
 /// `set_room_light` as emphasis.
-pub(crate) fn approval_wait_note(tool: &str, server: &str) -> String {
+fn approval_wait_note(tool: &str, server: &str) -> String {
     format!(
         "Waiting for your approval: {} on {}.",
         inline_code(tool),
@@ -1516,7 +1516,7 @@ async fn run_turn(
 
 /// What the user reads when a tool call fails (Issue #37). A privacy-gate refusal is calm, plain
 /// English that says what to do; it never echoes the gate's internal wording or domain sets.
-pub(crate) fn tool_failure_note(call: &McpToolCall, err: &core_mcp::McpError) -> String {
+fn tool_failure_note(call: &McpToolCall, err: &core_mcp::McpError) -> String {
     use core_mcp::McpError;
     use core_types::CloudGateError;
     let (tool, server) = (call.tool_name(), call.server_id());

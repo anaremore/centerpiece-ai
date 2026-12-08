@@ -199,17 +199,22 @@ impl AudioMemoService {
     /// Issue #92: transcribes a voice satellite's 16 kHz mono WAV in RAM only, like
     /// `POST /audio/transcribe` (nothing is stored), and one at a time with the memos
     /// ([`MAX_RUNNING_MEMOS`]). The WAV is wiped when the transcription ends.
+    ///
+    /// The running permit moves into the blocking job (review S1): a satellite barge-in drops this
+    /// future, but the CPU-bound transcription it started keeps running on its blocking thread, so
+    /// the slot is freed only when that job really ends, never while it still holds the engine.
     pub(crate) async fn transcribe_wav_in_ram(
         &self,
         wav: Zeroizing<Vec<u8>>,
     ) -> AudioResult<Zeroizing<String>> {
-        let _turn = Arc::clone(&self.running)
+        let turn = Arc::clone(&self.running)
             .acquire_owned()
             .await
             .map_err(|_| AudioError::AsrError("transcription queue closed".to_owned()))?;
         let transcriber = Arc::clone(&self.transcriber);
         let received_at = Utc::now();
         let summary = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
             let result =
                 transcriber.transcribe_ephemeral(AudioMemoFormat::WavPcm16, &wav, received_at);
             drop(wav);
@@ -719,6 +724,87 @@ mod tests {
             );
         }
         assert_eq!(memo_format(&HeaderMap::new()), None);
+    }
+
+    /// Speech-to-text that holds every transcription until it is opened (bounded, so a
+    /// regression fails instead of hanging).
+    #[derive(Default)]
+    struct GatedAsr {
+        calls: std::sync::atomic::AtomicUsize,
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl AsrEngine for GatedAsr {
+        fn transcribe(&self, pcm_16k: &[f32]) -> AudioResult<core_audio::TranscriptResult> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let open = self.open.lock().expect("gate");
+            let _open = self
+                .opened
+                .wait_timeout_while(open, std::time::Duration::from_secs(30), |open| !*open)
+                .expect("gate");
+            Ok(core_audio::TranscriptResult {
+                text: "hello".to_owned(),
+                language: None,
+                confidence: Some(0.9),
+                duration_ms: (pcm_16k.len() / 16) as u64,
+            })
+        }
+
+        fn model_name(&self) -> &str {
+            "gated"
+        }
+    }
+
+    async fn until(mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Issue #92 review S1: a satellite barge-in drops `transcribe_wav_in_ram` while the blocking
+    /// STT job it started is still running. The single transcription slot must stay taken until
+    /// that job really ends, or a second transcription would run beside it on the CPU.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_satellite_transcription_keeps_the_slot_until_the_engine_returns() {
+        let asr = Arc::new(GatedAsr::default());
+        let store = Arc::new(
+            core_store::SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([5; 32]))
+                .expect("store"),
+        );
+        let service = AudioMemoService::new(
+            AudioPipelineConfig::default(),
+            core_audio::EnergyVad::default(),
+            Arc::clone(&asr),
+            store as Arc<dyn RawCaptureStore>,
+            None,
+        )
+        .expect("service");
+        let tone: Vec<i16> = (0..32_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                ((2.0 * std::f32::consts::PI * 330.0 * t).sin() * 11_000.0) as i16
+            })
+            .collect();
+        let wav = core_satellites::audio::pcm16_wav(&tone, 16_000);
+        let turn = {
+            let service = service.clone();
+            tokio::spawn(async move { service.transcribe_wav_in_ram(wav).await })
+        };
+        until(|| asr.calls.load(std::sync::atomic::Ordering::SeqCst) > 0).await;
+        // Barge-in: the turn is aborted while the engine is busy.
+        turn.abort();
+        assert!(turn.await.is_err_and(|err| err.is_cancelled()));
+        assert_eq!(
+            service.running.available_permits(),
+            0,
+            "the slot stays taken while the blocking transcription still runs"
+        );
+        *asr.open.lock().expect("gate") = true;
+        asr.opened.notify_all();
+        until(|| service.running.available_permits() == MAX_RUNNING_MEMOS).await;
     }
 
     #[test]

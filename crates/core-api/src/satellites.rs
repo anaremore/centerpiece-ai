@@ -1,4 +1,4 @@
-//! Issue #92 (`ADR-056`): live voice turns on paired ESPHome voice satellites.
+//! Issue #92 (`ADR-057`): live voice turns on paired ESPHome voice satellites.
 //!
 //! A satellite (an ESP32-S3 with a microphone and a speaker running ESPHome) is paired on this
 //! machine with its LAN address, MAC and 32-byte Noise key. Its configuration is one JSON value in
@@ -21,8 +21,13 @@
 //!    preallocated at [`MAX_CAPTURE_BYTES`] (30 s), so it is never reallocated (no stray copies)
 //!    and wiped when dropped. More than 30 s fails closed with an `Error` event. The turn starts
 //!    at `end = true`, or after [`VoiceTimings::capture_idle`] without audio.
-//! 3. The PCM, wrapped as a WAV, is transcribed by the local STT in RAM (`SttEnd`). No audio and
-//!    no transcript is written to disk or SQLite by this path.
+//! 3. The PCM, wrapped as a WAV, is transcribed by the local STT in RAM (`SttEnd`). **Audio is
+//!    RAM-only**: no byte of it is written to disk or SQLite, and every buffer holding it (the
+//!    capture, the WAV, decrypted frames, TTS PCM) is wiped when dropped. **Text is not**: a
+//!    local chat turn (step 4) stores the transcript and the reply as messages of the satellite's
+//!    encrypted `locked_local` thread, like any chat, so forget-recent (`forget_since`) or
+//!    deleting the thread removes them; a reflex turn stores no text (its audit event names only
+//!    the outcome).
 //! 4. `IntentStart`: the transcript, first rewritten with the satellite's trusted room
 //!    ([`room_hinted`]: "turn off the lights" -> "turn off the kitchen lights"), goes to the
 //!    deterministic reflex fast path ([`crate::reflex`]); otherwise to a **local-only** chat turn:
@@ -36,7 +41,12 @@
 //!
 //! **Barge-in**: a new `VoiceAssistantRequest` while a turn is still running (most often while
 //! its reply is streaming) aborts that turn at once (its synthesis tasks too), sends `RunEnd`
-//! for it, and starts the new run cleanly.
+//! for it, and starts the new run cleanly. A transcription already running on its blocking thread
+//! finishes there and keeps the single STT slot until it does.
+//!
+//! **Stopping** (`DELETE`, daemon shutdown) is graceful: the supervisor is signalled, the active
+//! run gets its `RunEnd`, the device a `DisconnectRequest`, and the socket is closed before
+//! `SatelliteManager::stop` returns; the task is aborted only after a bounded wait.
 //!
 //! The management routes (`/satellites`, `/satellites/:id`, `/satellites/:id/test-chime`) are for
 //! the browser on this machine only: they are not part of the API paired devices reach (which
@@ -87,7 +97,7 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 use tracing::{info, warn};
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::{
     auth::Actor,
@@ -109,6 +119,12 @@ const MAX_CHAT_TOKENS: u32 = 400;
 const MAX_EVENT_TEXT_BYTES: usize = MAX_STRING_LEN - 24;
 /// Bound on waiting for the voice loop to start a test chime.
 const CHIME_START_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on a session task's goodbye (`DisconnectRequest` and the socket close) once the voice
+/// loop ended; the task is aborted after it.
+const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bound on a stopping supervisor (its run's `RunEnd` plus [`SESSION_CLOSE_TIMEOUT`]); it is
+/// aborted after it.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// A session that lasted this long resets the backoff.
 const STABLE_SESSION: Duration = Duration::from_secs(30);
 /// Every this many failed dials in a row, an mDNS browse may heal a DHCP move.
@@ -462,6 +478,22 @@ pub(crate) enum LoopEnd {
     SessionEnded,
     /// Nothing arrived for [`VoiceTimings::dead_after`].
     KeepaliveLost,
+    /// The supervisor was asked to stop (`DELETE`, daemon shutdown).
+    Stopped,
+}
+
+/// Resolves once a stop is requested, or once the stop sender is gone (which means the same).
+async fn stop_requested(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// Sleeps for `pause`; `true` if a stop was requested first.
+async fn pause_or_stop(stop: &mut watch::Receiver<bool>, pause: Duration) -> bool {
+    tokio::select! {
+        biased;
+        () = stop_requested(stop) => true,
+        () = tokio::time::sleep(pause) => false,
+    }
 }
 
 /// Everything a running turn shares with the loop.
@@ -523,13 +555,16 @@ fn spawn_turn(
     Phase::Responding { run, task }
 }
 
-/// Runs the voice loop over one session until it ends (see the module docs).
+/// Runs the voice loop over one session until it ends (see the module docs). A requested `stop`
+/// ends the active run (its `RunEnd` is sent) and returns [`LoopEnd::Stopped`]; dropping the
+/// session handles then lets the session task say goodbye.
 pub(crate) async fn run_voice_loop(
     sender: SessionSender,
     mut receiver: SessionReceiver,
     brain: Arc<dyn SatelliteBrain>,
     satellite: watch::Receiver<SatelliteContext>,
     control: &mut mpsc::Receiver<Control>,
+    stop: &mut watch::Receiver<bool>,
     timings: VoiceTimings,
 ) -> LoopEnd {
     let (done_tx, mut done_rx) = mpsc::channel::<u64>(4);
@@ -549,6 +584,10 @@ pub(crate) async fn run_voice_loop(
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            () = stop_requested(stop) => {
+                end_active_run(&sender, &mut phase).await;
+                return LoopEnd::Stopped;
+            }
             message = receiver.recv() => {
                 let Some(message) = message else {
                     return LoopEnd::SessionEnded;
@@ -568,7 +607,8 @@ pub(crate) async fn run_voice_loop(
                         // The device stopped the run itself.
                         end_active_run(&sender, &mut phase).await;
                     }
-                    Message::VoiceAssistantAudio(mut chunk) => {
+                    // The chunk (decrypted room audio) is wiped when dropped at the end of this arm.
+                    Message::VoiceAssistantAudio(chunk) => {
                         let mut finished = None;
                         if let Phase::Capturing(capture) = &mut phase {
                             if !capture.push(&chunk.data) {
@@ -577,8 +617,7 @@ pub(crate) async fn run_voice_loop(
                                 finished = Some(Ok(()));
                             }
                         }
-                        chunk.data.zeroize();
-                        chunk.data2.zeroize();
+                        drop(chunk);
                         match finished {
                             None => {}
                             Some(Err(err)) => {
@@ -758,8 +797,12 @@ async fn speak(parts: &TurnParts, reply: &str) -> Result<(), TurnError> {
     while let Some(pending) = next.take() {
         let wav = pending.join().await.map_err(|_| TurnError::TtsFailed)??;
         next = sentences.next().map(synthesize);
-        let pcm = tts_wav_to_satellite_pcm(&wav).map_err(|_| TurnError::TtsFailed)?;
-        drop(wav);
+        // Parsing and resampling is CPU work: off the async workers (review S2). The WAV is wiped
+        // in the blocking task, also if this turn is aborted meanwhile.
+        let pcm = tokio::task::spawn_blocking(move || tts_wav_to_satellite_pcm(&wav))
+            .await
+            .map_err(|_| TurnError::TtsFailed)?
+            .map_err(|_| TurnError::TtsFailed)?;
         stream_pcm(&parts.sender, &mut pacer, &pcm).await?;
     }
     end_audio_stream(&parts.sender).await
@@ -785,6 +828,19 @@ async fn play_chime(parts: &TurnParts) {
 // ---------------------------------------------------------------------------------------------
 // The production brain
 // ---------------------------------------------------------------------------------------------
+
+/// What a satellite says aloud when a reflex's tool call is refused or fails. Spoken in the room,
+/// so it is short and never repeats internal error text. A privacy-gate refusal does not send the
+/// listener to `Settings → Privacy`: satellite turns are local-only whatever the policy says, so
+/// no setting there would let it through.
+pub(crate) fn satellite_tool_refusal(err: &core_mcp::McpError) -> &'static str {
+    match err {
+        core_mcp::McpError::CloudGate(_) => {
+            "That needs an online service, and voice satellites only use this hub. Try it in the app instead."
+        }
+        _ => "That could not be done.",
+    }
+}
 
 /// The hub's own STT, reflexes, local model and TTS.
 pub(crate) struct StateBrain {
@@ -854,9 +910,9 @@ impl SatelliteBrain for StateBrain {
         if let Some(domain) = self.state.mcp.domain(action.server) {
             domains.insert(domain);
         }
-        // A satellite's command is local-only whatever the policy says (ADR-056).
+        // A satellite's command is local-only whatever the policy says (ADR-057).
         let tainted =
-            TaintedContext::new_multi(call.clone(), domains, TrustTaint::TrustedUser).force_local();
+            TaintedContext::new_multi(call, domains, TrustTaint::TrustedUser).force_local();
         let policy = self.state.router.policy().await;
         let gate = GateContext {
             policy: &policy,
@@ -874,7 +930,7 @@ impl SatelliteBrain for StateBrain {
             Ok(McpInvokeOutcome::ApprovalRequired { .. }) => {
                 "That needs your approval in the app first.".to_owned()
             }
-            Err(err) => crate::chat::tool_failure_note(&call, &err),
+            Err(err) => satellite_tool_refusal(&err).to_owned(),
         })
     }
 
@@ -1043,7 +1099,23 @@ struct RunningSatellite {
     context: watch::Sender<SatelliteContext>,
     control: mpsc::Sender<Control>,
     connected: Arc<AtomicBool>,
+    /// `true` asks the supervisor to end its session politely and return (review SF1).
+    stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+impl RunningSatellite {
+    /// Asks the supervisor to stop and waits until it did: its run gets `RunEnd`, the device a
+    /// `DisconnectRequest`, and the socket is closed. Aborted only after [`STOP_TIMEOUT`].
+    async fn close(self) {
+        let Self { stop, mut task, .. } = self;
+        stop.send_replace(true);
+        if tokio::time::timeout(STOP_TIMEOUT, &mut task).await.is_err() {
+            warn!("a voice satellite supervisor did not stop in time; aborted");
+            task.abort();
+            let _ = task.await;
+        }
+    }
 }
 
 /// The supervisors of every paired satellite.
@@ -1118,6 +1190,7 @@ impl SatelliteManager {
     fn start(self: &Arc<Self>, state: &AppState, config: SatelliteConfig) {
         let (context_tx, context_rx) = watch::channel(SatelliteContext::of(&config));
         let (control_tx, control_rx) = mpsc::channel(4);
+        let (stop_tx, stop_rx) = watch::channel(false);
         let connected = Arc::new(AtomicBool::new(false));
         let id = config.id().to_owned();
         let supervisor = Supervisor {
@@ -1126,39 +1199,37 @@ impl SatelliteManager {
             brain: self.brain_for(state),
             connected: Arc::clone(&connected),
         };
-        let task = tokio::spawn(supervisor.run(config, context_rx, control_rx));
+        let task = tokio::spawn(supervisor.run(config, context_rx, control_rx, stop_rx));
         let old = self.running().insert(
             id,
             RunningSatellite {
                 context: context_tx,
                 control: control_tx,
                 connected,
+                stop: stop_tx,
                 task,
             },
         );
         if let Some(old) = old {
-            old.task.abort();
+            tokio::spawn(old.close());
         }
     }
 
-    /// Stops the supervisor of `id` (its session says goodbye). `false` if none ran.
+    /// Stops the supervisor of `id` and waits until its session said goodbye and closed (bounded
+    /// by [`STOP_TIMEOUT`]). `false` if none ran.
     pub(crate) async fn stop(&self, id: &str) -> bool {
         let Some(running) = self.running().remove(id) else {
             return false;
         };
-        running.task.abort();
-        let _ = running.task.await;
+        running.close().await;
         true
     }
 
-    /// Stops every supervisor (at daemon shutdown).
+    /// Stops every supervisor at once (at daemon shutdown), each as [`Self::stop`] does.
     pub async fn shutdown(&self) {
         let all: Vec<RunningSatellite> =
             std::mem::take(&mut *self.running()).into_values().collect();
-        for running in all {
-            running.task.abort();
-            let _ = running.task.await;
-        }
+        futures_util::future::join_all(all.into_iter().map(RunningSatellite::close)).await;
     }
 
     fn relabel(&self, config: &SatelliteConfig) {
@@ -1210,47 +1281,69 @@ impl Supervisor {
             .min(timings.backoff_max)
     }
 
+    /// Dials, runs sessions and redials until `stop` (every wait races it: a dial, a heal, a
+    /// backoff pause and the voice loop itself).
     async fn run(
         self,
         mut config: SatelliteConfig,
         context: watch::Receiver<SatelliteContext>,
         mut control: mpsc::Receiver<Control>,
+        mut stop: watch::Receiver<bool>,
     ) {
         let id = config.id().to_owned();
         let mut failures: u32 = 0;
         loop {
-            let client = match self.manager.net.dial(&config).await {
+            let dialed = tokio::select! {
+                biased;
+                () = stop_requested(&mut stop) => return,
+                dialed = self.manager.net.dial(&config) => dialed,
+            };
+            let client = match dialed {
                 Ok(client) => client,
                 Err(err) => {
                     failures = failures.saturating_add(1);
                     warn!(%id, reason = %err, failures, "voice satellite not reachable");
                     let healed = if failures.is_multiple_of(HEAL_EVERY) {
-                        self.manager.net.heal(&config).await
+                        tokio::select! {
+                            biased;
+                            () = stop_requested(&mut stop) => return,
+                            healed = self.manager.net.heal(&config) => healed,
+                        }
                     } else {
                         None
                     };
-                    match healed {
-                        Some((healed, client)) => match self.adopt(&id, &healed).await {
-                            Ok(Some(adopted)) => {
-                                info!(%id, "voice satellite found at a new LAN address");
-                                config = adopted;
-                                client
-                            }
-                            Ok(None) => return,
-                            Err(()) => {
-                                tokio::time::sleep(self.backoff(failures)).await;
-                                continue;
-                            }
+                    let adopted = match healed {
+                        // The vault write lock may be held by a `DELETE` that is waiting for this
+                        // supervisor to stop, so the wait for it races the stop as well.
+                        Some((healed, client)) => tokio::select! {
+                            biased;
+                            () = stop_requested(&mut stop) => return,
+                            adopted = self.adopt(&id, &healed) => adopted.map(|a| a.map(|a| (a, client))),
                         },
-                        None => {
-                            tokio::time::sleep(self.backoff(failures)).await;
+                        None => Err(()),
+                    };
+                    match adopted {
+                        Ok(Some((adopted, client))) => {
+                            info!(%id, "voice satellite found at a new LAN address");
+                            config = adopted;
+                            client
+                        }
+                        Ok(None) => return,
+                        Err(()) => {
+                            if pause_or_stop(&mut stop, self.backoff(failures)).await {
+                                return;
+                            }
                             continue;
                         }
                     }
                 }
             };
             let started = Instant::now();
-            match self.session(client, &context, &mut control).await {
+            match self.session(client, &context, &mut control, &mut stop).await {
+                Ok(LoopEnd::Stopped) => {
+                    info!(%id, "voice satellite session closed");
+                    return;
+                }
                 Ok(end) => info!(%id, ?end, "voice satellite session ended"),
                 Err(err) => warn!(%id, reason = %err, "voice satellite session failed"),
             }
@@ -1258,28 +1351,46 @@ impl Supervisor {
                 failures = 0;
             }
             failures = failures.saturating_add(1);
-            tokio::time::sleep(self.backoff(failures)).await;
+            if pause_or_stop(&mut stop, self.backoff(failures)).await {
+                return;
+            }
         }
     }
 
-    /// Subscribes to the voice assistant and runs the voice loop until the session ends.
+    /// Subscribes to the voice assistant and runs the voice loop until the session ends or `stop`
+    /// is requested; either way the device gets a bounded `DisconnectRequest` and the socket is
+    /// closed before this returns.
     async fn session(
         &self,
         mut client: SatelliteClient,
         context: &watch::Receiver<SatelliteContext>,
         control: &mut mpsc::Receiver<Control>,
+        stop: &mut watch::Receiver<bool>,
     ) -> SatelliteResult<LoopEnd> {
         // Legacy authentication (a no-op on ESPHome 2026.1+), then audio over this connection.
-        client.connect().await?;
-        client
-            .send_message(&Message::SubscribeVoiceAssistantRequest(
-                SubscribeVoiceAssistantRequest {
-                    subscribe: true,
-                    flags: VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO,
-                },
-            ))
-            .await?;
-        let (sender, receiver, task) = core_satellites::spawn_session(client);
+        let setup = tokio::select! {
+            biased;
+            () = stop_requested(stop) => None,
+            setup = async {
+                client.connect().await?;
+                client
+                    .send_message(&Message::SubscribeVoiceAssistantRequest(
+                        SubscribeVoiceAssistantRequest {
+                            subscribe: true,
+                            flags: VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO,
+                        },
+                    ))
+                    .await
+            } => Some(setup),
+        };
+        match setup {
+            None => {
+                let _ = client.disconnect().await;
+                return Ok(LoopEnd::Stopped);
+            }
+            Some(setup) => setup?,
+        }
+        let (sender, receiver, mut task) = core_satellites::spawn_session(client);
         let _connected = ConnectedGuard::new(&self.connected);
         let end = run_voice_loop(
             sender,
@@ -1287,11 +1398,14 @@ impl Supervisor {
             Arc::clone(&self.brain),
             context.clone(),
             control,
+            stop,
             self.manager.timings,
         )
         .await;
         // Every sender is gone with the loop, so the session task says goodbye and ends.
-        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        if tokio::time::timeout(SESSION_CLOSE_TIMEOUT, &mut task).await.is_err() {
+            task.abort();
+        }
         Ok(end)
     }
 

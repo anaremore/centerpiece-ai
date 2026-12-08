@@ -6,9 +6,10 @@
 //!
 //! - [`wav_to_pcm16_mono`]: a bounded RIFF/WAVE reader (PCM or `WAVE_FORMAT_EXTENSIBLE` PCM,
 //!   16-bit, one or two channels, 8–48 kHz; stereo is averaged to mono).
-//! - [`resample_to_16k`]: a windowed-sinc low-pass resampler. For 24 kHz -> 16 kHz (3:2) the
-//!   anti-aliasing filter removes everything above the new 8 kHz Nyquist frequency instead of
-//!   folding it back into the audible band, as naive sample dropping would.
+//! - [`resample_to_16k`]: a windowed-sinc low-pass resampler with a precomputed polyphase kernel.
+//!   For 24 kHz -> 16 kHz (3:2) the anti-aliasing filter removes everything above the new 8 kHz
+//!   Nyquist frequency instead of folding it back into the audible band, as naive sample dropping
+//!   would. It is CPU work: async callers run it on a blocking thread.
 //! - [`tts_wav_to_satellite_pcm`] and [`pcm_chunks`]: a TTS WAV as 16 kHz PCM bytes, in chunks of
 //!   [`MIN_CHUNK_BYTES`]..=[`MAX_CHUNK_BYTES`] for `VoiceAssistantAudio`.
 //! - [`pcm16_16k_wav`]: microphone PCM wrapped in a 16 kHz mono WAV header for the local STT.
@@ -213,9 +214,101 @@ fn blackman(x: f64) -> f64 {
     0.42 - 0.5 * t.cos() + 0.08 * (2.0 * t).cos()
 }
 
+/// Rates whose reduced ratio to 16 kHz has more output phases than this are resampled by the
+/// direct computation instead of a precomputed polyphase kernel (none of the usual rates: 24 kHz
+/// has 2 phases, 44.1 kHz 160, 11.025 kHz 640).
+const MAX_POLYPHASE_PHASES: u64 = 1024;
+
+/// The windowed-sinc low-pass for `from_rate` -> 16 kHz: cutoff in cycles per input sample, and
+/// the kernel's half-width and reach in input samples.
+struct LowPass {
+    cutoff: f64,
+    half_width: f64,
+    reach: i64,
+}
+
+impl LowPass {
+    fn new(from_rate: u32) -> Self {
+        let to_rate = SATELLITE_SAMPLE_RATE;
+        let cutoff = 0.5 * PASSBAND * (f64::from(to_rate) / f64::from(from_rate)).min(1.0);
+        // Wider in input samples when decimating, so the kernel spans the same number of lobes.
+        let half_width = KERNEL_HALF_WIDTH * (f64::from(from_rate) / f64::from(to_rate)).max(1.0);
+        Self {
+            cutoff,
+            half_width,
+            reach: half_width.ceil() as i64,
+        }
+    }
+
+    /// The taps for an output sample `frac` (in `[0, 1)`) past input sample `whole`: one weight
+    /// per input sample `whole + j` for `j` in `1 - reach ..= reach`, normalized to unity DC gain
+    /// (over the whole kernel, so samples past either end of the input count as silence).
+    fn taps(&self, frac: f64) -> Vec<f64> {
+        let mut taps: Vec<f64> = (1 - self.reach..=self.reach)
+            .map(|j| {
+                let distance = frac - j as f64;
+                let window = blackman(distance / self.half_width);
+                if window == 0.0 {
+                    0.0
+                } else {
+                    2.0 * self.cutoff * sinc(2.0 * self.cutoff * distance) * window
+                }
+            })
+            .collect();
+        let sum: f64 = taps.iter().sum();
+        if sum.abs() > f64::EPSILON {
+            taps.iter_mut().for_each(|tap| *tap /= sum);
+        } else {
+            taps.iter_mut().for_each(|tap| *tap = 0.0);
+        }
+        taps
+    }
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn to_sample(value: f64) -> i16 {
+    value.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+}
+
+/// `taps · input[first..]`, over the overlap only, with four independent accumulators (so the
+/// multiply-adds are not one long dependency chain).
+fn dot(taps: &[f64], input: &[i16], first: i64) -> f64 {
+    let skip = usize::try_from(-first).unwrap_or(0).min(taps.len());
+    let start = usize::try_from(first.max(0)).unwrap_or(usize::MAX);
+    let Some(samples) = input.get(start..) else {
+        return 0.0;
+    };
+    let taps = &taps[skip..];
+    let n = taps.len().min(samples.len());
+    let (taps, samples) = (&taps[..n], &samples[..n]);
+    let mut acc = [0.0f64; 4];
+    let (tap_quads, tap_rest) = taps.as_chunks::<4>();
+    let (sample_quads, sample_rest) = samples.as_chunks::<4>();
+    for (t, x) in tap_quads.iter().zip(sample_quads) {
+        acc[0] += t[0] * f64::from(x[0]);
+        acc[1] += t[1] * f64::from(x[1]);
+        acc[2] += t[2] * f64::from(x[2]);
+        acc[3] += t[3] * f64::from(x[3]);
+    }
+    for (t, x) in tap_rest.iter().zip(sample_rest) {
+        acc[0] += t * f64::from(*x);
+    }
+    (acc[0] + acc[1]) + (acc[2] + acc[3])
+}
+
 /// Resamples mono `input` at `from_rate` to 16 kHz with a Blackman-windowed sinc low-pass (cutoff
 /// at 90 % of the lower Nyquist frequency, unity DC gain), so tones above 8 kHz are removed instead
 /// of aliased. 16 kHz input is copied unchanged.
+///
+/// The output positions repeat every `16 000 / gcd(from_rate, 16 000)` samples, so the kernel is
+/// computed once per phase and every output sample is one dot product (review S2: for Kokoro's
+/// 24 kHz that is 2 phases of 48 taps, instead of a sine and two cosines per tap per sample).
 pub fn resample_to_16k(
     input: &[i16],
     from_rate: u32,
@@ -223,48 +316,51 @@ pub fn resample_to_16k(
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&from_rate) {
         return Err(AudioFormatError::UnsupportedRate(from_rate));
     }
-    let to_rate = SATELLITE_SAMPLE_RATE;
-    if from_rate == to_rate {
+    if from_rate == SATELLITE_SAMPLE_RATE {
         return Ok(Zeroizing::new(input.to_vec()));
     }
-    let from = u64::from(from_rate);
-    let to = u64::from(to_rate);
-    // Cycles per input sample.
-    let cutoff = 0.5 * PASSBAND * (f64::from(to_rate) / f64::from(from_rate)).min(1.0);
-    // Wider in input samples when decimating, so the kernel spans the same number of lobes.
-    let half_width = KERNEL_HALF_WIDTH * (f64::from(from_rate) / f64::from(to_rate)).max(1.0);
-    let len = input.len() as u64;
-    let out_len = usize::try_from(len * to / from).unwrap_or(0);
+    let common = gcd(u64::from(from_rate), u64::from(SATELLITE_SAMPLE_RATE));
+    let (from, to) = (
+        u64::from(from_rate) / common,
+        u64::from(SATELLITE_SAMPLE_RATE) / common,
+    );
+    if to > MAX_POLYPHASE_PHASES {
+        return Ok(resample_direct(input, from_rate));
+    }
+    let filter = LowPass::new(from_rate);
+    let phases: Vec<Vec<f64>> = (0..to).map(|p| filter.taps(p as f64 / to as f64)).collect();
+    let out_len = usize::try_from(input.len() as u64 * to / from).unwrap_or(0);
     let mut out = Zeroizing::new(Vec::with_capacity(out_len));
-    let reach = half_width.ceil() as i64;
     for n in 0..out_len as u64 {
-        // Position of output sample `n` in input samples: n * from / to.
+        // Output sample `n` sits at input position n * from / to.
         let whole = (n * from / to) as i64;
-        let frac = ((n * from) % to) as f64 / to as f64;
-        let mut acc = 0.0f64;
-        let mut weight_sum = 0.0f64;
-        for k in (whole - reach + 1)..=(whole + reach) {
-            let distance = (whole - k) as f64 + frac;
-            let window = blackman(distance / half_width);
-            if window == 0.0 {
-                continue;
-            }
-            let weight = 2.0 * cutoff * sinc(2.0 * cutoff * distance) * window;
-            weight_sum += weight;
-            if let Ok(index) = usize::try_from(k) {
-                if let Some(sample) = input.get(index) {
-                    acc += weight * f64::from(*sample);
-                }
-            }
-        }
-        let value = if weight_sum.abs() > f64::EPSILON {
-            acc / weight_sum
-        } else {
-            0.0
-        };
-        out.push(value.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
+        let phase = &phases[((n * from) % to) as usize];
+        out.push(to_sample(dot(phase, input, whole + 1 - filter.reach)));
     }
     Ok(out)
+}
+
+/// The same filter computed tap by tap (for reduced ratios with too many phases to precompute,
+/// and as the reference the polyphase path is tested against).
+fn resample_direct(input: &[i16], from_rate: u32) -> Zeroizing<Vec<i16>> {
+    let from = u64::from(from_rate);
+    let to = u64::from(SATELLITE_SAMPLE_RATE);
+    let filter = LowPass::new(from_rate);
+    let out_len = usize::try_from(input.len() as u64 * to / from).unwrap_or(0);
+    let mut out = Zeroizing::new(Vec::with_capacity(out_len));
+    for n in 0..out_len as u64 {
+        let whole = (n * from / to) as i64;
+        let frac = ((n * from) % to) as f64 / to as f64;
+        let taps = filter.taps(frac);
+        out.push(to_sample(dot(&taps, input, whole + 1 - filter.reach)));
+    }
+    out
+}
+
+/// For tests: the direct, tap-by-tap computation of [`resample_to_16k`].
+#[cfg(test)]
+pub(crate) fn resample_to_16k_direct(input: &[i16], from_rate: u32) -> Zeroizing<Vec<i16>> {
+    resample_direct(input, from_rate)
 }
 
 /// [`resample_to_16k`] for Kokoro's 24 kHz output.
