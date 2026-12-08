@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { searxngUrlProblem, webSearchStatusLine } from "./webSearchModel.ts";
 
@@ -71,13 +71,16 @@ describe("the web search card and settings (Issue #97b)", () => {
   });
 
   it("keeps the SearXNG settings on this machine and renders no raw HTML", () => {
-    const setup = read("./Setup.tsx");
+    const setup = read("./setup/WebSearchCard.tsx");
     assert.match(setup, /Web &amp; image search \(optional\)|Web & image search \(optional\)/u);
     assert.doesNotMatch(setup, /Web image search \(optional\)/u);
     assert.match(setup, /api\.saveSearxngUrl/u);
     const privacy = read("./Privacy.tsx");
     assert.match(privacy, /webSearchStatusLine/u);
-    for (const source of [setup, privacy, read("../components/WebSearch.tsx")]) {
+    const setupFiles = readdirSync(new URL("./setup/", import.meta.url))
+      .filter((name) => name.endsWith(".ts") || name.endsWith(".tsx"))
+      .map((name) => read(`./setup/${name}`));
+    for (const source of [read("./Setup.tsx"), ...setupFiles, privacy, read("../components/WebSearch.tsx")]) {
       assert.doesNotMatch(source, /dangerouslySetInnerHTML/u);
     }
   });

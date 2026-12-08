@@ -138,7 +138,7 @@ describe("download size and progress", () => {
   });
 
   it("the primary button's size comes from the status, never a constant", () => {
-    const source = readFileSync(new URL("./Setup.tsx", import.meta.url), "utf8");
+    const source = readFileSync(new URL("./setup/VoiceCard.tsx", import.meta.url), "utf8");
     assert.match(source, /Download & enable voice \(~\$\{formatVoiceMb\(bothBytes\)\}\)/);
     assert.doesNotMatch(source, /Download & enable voice \(~\d/);
   });

@@ -289,17 +289,18 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
   });
 
   it("keeps Spotify setup loopback-only, secret-free and brand-neutral (Issue #26b)", () => {
-    const setup = source("../views/Setup.tsx");
+    const connections = source("../views/setup/ConnectionsSection.tsx");
+    const cards = source("../views/setup/FinanceMediaHueCards.tsx");
     assert.match(
-      setup,
+      cards,
       /function SpotifyCard\(.*\) \{\s*\/\/[^\n]*\n\s*if \(useRemote\(\)\.mode === "remote"\) return null;/u,
     );
-    assert.match(setup, /<SpotifyCard connectors=/u);
-    assert.match(setup, /href=\{SPOTIFY_DASHBOARD\}\s*target="_blank"\s*rel="noopener noreferrer"/u);
-    assert.match(setup, /navigator\.clipboard\?\.writeText\(redirectUri\)/u);
-    assert.match(setup, /api\.spotifySetPreferredDevice\(/u);
-    assert.match(setup, /Spotify Premium is needed for playback control — listening history still syncs/u);
-    const card = setup.slice(setup.indexOf("const SPOTIFY_DASHBOARD"), setup.indexOf("function HueCard()"));
+    assert.match(connections, /<SpotifyCard connectors=/u);
+    assert.match(cards, /href=\{SPOTIFY_DASHBOARD\}\s*target="_blank"\s*rel="noopener noreferrer"/u);
+    assert.match(cards, /navigator\.clipboard\?\.writeText\(redirectUri\)/u);
+    assert.match(cards, /api\.spotifySetPreferredDevice\(/u);
+    assert.match(cards, /Spotify Premium is needed for playback control — listening history still syncs/u);
+    const card = cards.slice(cards.indexOf("const SPOTIFY_DASHBOARD"), cards.indexOf("export function HueCard()"));
     assert.ok(card.length > 0);
     assert.doesNotMatch(card, /client_secret|type="password"/u, "PKCE: no secret field");
     assert.doesNotMatch(card, /Centerpiece/u);
@@ -676,13 +677,14 @@ describe("web image cards (card.v1 `web_images`, Issue #39b)", () => {
   });
 
   it("offers an optional, loopback-only Brave Search key that is never kept in the browser", () => {
-    const setup = source("../views/Setup.tsx");
-    assert.match(setup, /<BraveSearchCard \/>/u);
+    const connections = source("../views/setup/ConnectionsSection.tsx");
+    const webSearch = source("../views/setup/WebSearchCard.tsx");
+    assert.match(connections, /<BraveSearchCard \/>/u);
     assert.match(
-      setup,
+      webSearch,
       /function BraveSearchCard\(\) \{\s*\/\/[^\n]*\n\s*if \(useRemote\(\)\.mode === "remote"\) return null;/u,
     );
-    const brave = setup.slice(setup.indexOf("function BraveSearchCardLocal"), setup.indexOf("function PairStep"));
+    const brave = webSearch.slice(webSearch.indexOf("function BraveSearchCardLocal"));
     assert.ok(brave.length > 0);
     assert.match(brave, /type="password"/u);
     assert.match(brave, /autoComplete="off"/u);

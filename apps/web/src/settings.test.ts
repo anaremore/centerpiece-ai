@@ -161,7 +161,7 @@ describe("Day-2 Settings never silently overwrite what is in use", () => {
   });
 
   it("puts a model picker on every CLI profile row in Models & Voice", () => {
-    const setup = readFileSync(new URL("./views/Setup.tsx", import.meta.url), "utf8");
+    const setup = readFileSync(new URL("./views/setup/ModelsVoiceSection.tsx", import.meta.url), "utf8");
     assert.match(setup, /aria-label=\{`Model for \$\{row\.folder\}`\}/u);
     assert.match(setup, /modelChoices\(row\.provider, row\.model\)/u);
     assert.match(setup, /"Default model"/u);
@@ -311,7 +311,7 @@ describe("Settings source invariants", () => {
   });
 
   it("saves Models & Voice field by field through PUT /setup/settings", () => {
-    const setup = source("./views/Setup.tsx");
+    const setup = source("./views/setup/ModelsVoiceSection.tsx");
     const editor = setup.slice(setup.indexOf("function ModelsVoiceEditor"), setup.indexOf("function useSerialSave"));
     assert.ok(editor.length > 0);
     assert.match(setup, /api\.saveSettings\(settings\)/u);

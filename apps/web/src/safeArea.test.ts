@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 
 /**
@@ -58,20 +58,20 @@ describe("safe-area insets", () => {
   });
 
   it("reads every inset through the shared variables", () => {
+    const dirFiles = (relDir: string) =>
+      readdirSync(new URL(relDir, import.meta.url))
+        .filter((name) => name.endsWith(".ts") || name.endsWith(".tsx"))
+        .map((name) => `${relDir}${name}`);
     for (const file of [
       "./App.tsx",
       "./views/Chat.tsx",
-      "./views/chat/ComposerBar.tsx",
-      "./views/chat/ThreadRow.tsx",
-      "./views/chat/ThreadSidebar.tsx",
-      "./views/chat/ChatHeader.tsx",
-      "./views/chat/ChatTranscript.tsx",
-      "./views/chat/MessageList.tsx",
+      ...dirFiles("./views/chat/"),
       "./views/Pair.tsx",
       "./SignIn.tsx",
       "./mobile/LockScreen.tsx",
       "./components/BottomSheet.tsx",
       "./views/Setup.tsx",
+      ...dirFiles("./views/setup/"),
     ]) {
       assert.doesNotMatch(source(file), /env\(safe-area-inset/u, `${file} bypasses --safe-*`);
     }

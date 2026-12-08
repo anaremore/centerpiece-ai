@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   FINANCE_IMPORT_MAX_BYTES,
@@ -64,8 +64,17 @@ describe("financeImportBody", () => {
 
 describe("Settings → Connections", () => {
   it("loads the Finance import card lazily, off the core bundle", () => {
-    const setup = readFileSync(new URL("./Setup.tsx", import.meta.url), "utf8");
-    assert.match(setup, /lazy\(\(\) =>\s*import\("\.\/FinanceImport"\)/);
-    assert.doesNotMatch(setup, /^import .*from "\.\/FinanceImport"/m);
+    const setup = readFileSync(new URL("./setup/ConnectionsSection.tsx", import.meta.url), "utf8");
+    assert.match(setup, /lazy\(\(\) =>\s*import\("\.\.\/FinanceImport"\)/);
+    const setupFiles = [
+      "./Setup.tsx",
+      ...readdirSync(new URL("./setup/", import.meta.url))
+        .filter((name) => name.endsWith(".ts") || name.endsWith(".tsx"))
+        .map((name) => `./setup/${name}`),
+    ];
+    for (const file of setupFiles) {
+      const text = readFileSync(new URL(file, import.meta.url), "utf8");
+      assert.doesNotMatch(text, /^import .*from ["']\.\.?\/FinanceImport["']/m, `${file} eagerly imports FinanceImport`);
+    }
   });
 });
