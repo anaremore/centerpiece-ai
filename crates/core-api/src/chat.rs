@@ -396,23 +396,41 @@ pub(crate) async fn build_request_with(
     request.target = body.target;
     let mut wants_ambient = false;
     if body.use_memory {
+        // Issue #55: a follow-up carries the salient words of the turns before it into Layer B,
+        // read only from turns it may see. All of them only if it certainly stays on this device.
+        let policy = state.router.policy().await;
         // An explicit `public` choice pulls in no personal records. It does not lower anything
-        // the thread already carries. Issue #97b: nor does an `auto` turn that Layer A found
-        // strictly `public` and that opens with an explicit request to search the web ("search
-        // the web for the latest ai news"), so an incidental personal record matching its words
-        // never joins it (and never takes `web__search` away from it).
+        // the thread already carries. Issue #97b (Fix R1, B1 / SF-2): an `auto` turn that Layer A
+        // found strictly `public` and that opens with an explicit request to search the web
+        // ("search the web for the latest ai news") also skips personal recall, ONLY when web
+        // search is enabled and actually usable for this turn (policy switch on, `public`
+        // CloudAllowed, no attachment, unlocked thread, no back-reference, and either a daemon
+        // search provider is configured or a native-WebSearch Cloud CLI can handle the turn).
         let only_public = [DomainTag::Public];
         let public_only = match &body.domains {
             Some(chosen) => chosen.iter().eq(only_public.iter()),
             None => {
-                domains.iter().eq(only_public.iter())
+                let candidate = domains.iter().eq(only_public.iter())
                     && own_domains.iter().eq(only_public.iter())
-                    && explicit_web_search_request(&body.message)
+                    && policy.allow_cloud_web_search
+                    && policy.policy_for(DomainTag::Public) == DomainPolicy::CloudAllowed
+                    && !thread.locked_local
+                    && attachments.is_none()
+                    && core_types::back_reference(&body.message)
+                        == core_types::BackReference::None
+                    && explicit_web_search_request(&body.message);
+                if candidate {
+                    let cli_search = state
+                        .router
+                        .cloud_info()
+                        .is_some_and(|cloud| !cloud.supports_tools)
+                        && body.target != RouteTarget::ForceLocal;
+                    cli_search || state.web_images.search.configured(&state.store).await
+                } else {
+                    false
+                }
             }
         };
-        // Issue #55: a follow-up carries the salient words of the turns before it into Layer B,
-        // read only from turns it may see. All of them only if it certainly stays on this device.
-        let policy = state.router.policy().await;
         let may_read_local = thread.locked_local
             || attachments.is_some()
             || body.target == RouteTarget::ForceLocal

@@ -722,10 +722,12 @@ impl WebSearch {
         })
     }
 
-    /// Whether a search provider is configured: decides whether `web__search` is offered at all.
+    /// Whether a valid, non-reserved search provider is configured: decides whether `web__search`
+    /// is offered at all (Issue #97b Fix R1, SF-1).
     pub(crate) async fn configured(&self, store: &SqliteStore) -> bool {
-        match self.settings(store).await {
-            Ok(settings) => settings.provider().is_some(),
+        match self.provider(store).await {
+            Ok(Some(Provider::Searxng(Ok(_)) | Provider::Brave(_))) => true,
+            Ok(Some(Provider::Searxng(Err(_))) | None) => false,
             Err(err) => {
                 tracing::warn!(error = %err, "the web search settings could not be read");
                 false
@@ -1157,6 +1159,13 @@ pub async fn delete_searxng(
     actor: Actor,
 ) -> Result<impl IntoResponse, ApiError> {
     this_machine_only(actor)?;
+    if state.web_images.search.config_searxng_url().is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "managed_by_config",
+            "The SearXNG address is set in config.toml; change it there.",
+        ));
+    }
     to_completion(async move {
         let removed = state.store.delete_secret(SEARXNG_VAULT_KEY).await?;
         let event = audit_event(actor, "searxng_url", "deleted", json!({ "removed": removed }));

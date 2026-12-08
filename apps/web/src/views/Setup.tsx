@@ -2506,7 +2506,8 @@ function BraveSearchCard() {
 function BraveSearchCardLocal() {
   const status = useResource(api.braveSearchStatus);
   const webSearch = useResource(api.webSearchStatus);
-  const configured = status.data?.configured === true;
+  const configured =
+    status.data?.configured === true || webSearch.data?.searxng.configured === true;
   const [key, setKey] = useState("");
   const save = useAction();
   const remove = useAction();

@@ -505,8 +505,33 @@ impl Config {
         );
         if let Some(url) = &daemon.web_search.searxng_url {
             let target = core_api::parse_searxng_url(url).context("in [daemon.web_search]")?;
-            // The ports known now; the daemon checks the live ones again at every search.
-            let own = std::collections::BTreeSet::from([bind.port(), daemon.lan.port]);
+            // Issue #97b Fix R1 (SF-1): include every statically configured daemon/local-service
+            // port so collisions fail fast at startup; live ports are checked again on every search.
+            let mut own = std::collections::BTreeSet::from([
+                bind.port(),
+                daemon.lan.port,
+                core_api::DEFAULT_LAN_PORT,
+                11434,
+            ]);
+            if let Ok(parsed) = reqwest::Url::parse(&app.local_llm_base_url) {
+                if let Some(port) = parsed.port_or_known_default() {
+                    own.insert(port);
+                }
+            }
+            if let Some(audio) = &daemon.audio {
+                if let Ok(parsed) = reqwest::Url::parse(&audio.stt_base_url) {
+                    if let Some(port) = parsed.port_or_known_default() {
+                        own.insert(port);
+                    }
+                }
+                if let Some(tts) = &audio.tts_base_url {
+                    if let Ok(parsed) = reqwest::Url::parse(tts) {
+                        if let Some(port) = parsed.port_or_known_default() {
+                            own.insert(port);
+                        }
+                    }
+                }
+            }
             target
                 .check_reserved(&own)
                 .context("in [daemon.web_search]")?;

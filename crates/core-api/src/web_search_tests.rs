@@ -1168,6 +1168,8 @@ async fn searxng_routes_are_this_machine_only_and_refuse_self_ports() {
     assert_eq!((status["provider"].as_str(), &status["searxng"]["from_config"]), (Some("searxng"), &json!(true)));
     let (code, _) = daemon.post("connectors/searxng", json!({ "url": "http://127.0.0.1:9999" })).await;
     assert_eq!(code, axum::http::StatusCode::CONFLICT);
+    let (code, _) = daemon.call(axum::http::Method::DELETE, "connectors/searxng", None).await;
+    assert_eq!(code, axum::http::StatusCode::CONFLICT);
     assert!(net.hits().is_empty());
 }
 
@@ -1269,4 +1271,61 @@ fn explicit_web_search_openers_are_matched_at_the_start_only() {
     ] {
         assert!(!explicit(no), "{no}");
     }
+}
+
+/// Issue #97b Fix R1 (B1 / SF-2): the Layer B explicit web-search guard MUST stay off when
+/// `allow_cloud_web_search` is off or when no search path is usable (no daemon provider on an
+/// HTTP/local hub), preserving Layer B's personal record-match backstop; on a native-WebSearch
+/// Cloud CLI with the switch on, `auto` turns still skip incidental personal recall.
+#[tokio::test]
+async fn layer_b_guard_stays_off_when_web_search_is_off_or_unconfigured() {
+    let net = fake_net();
+
+    // 1. Default policy (web search OFF): Layer B still recalls the Notes record.
+    let off = bare_daemon(PrivacyPolicy::default(), false, &net).await;
+    remember(&off, "Zephyrine Okafor", "Zephyrine Okafor is my therapist", DomainTag::Notes).await;
+    let thread = off.new_thread("t").await;
+    let (request, _) = crate::chat::build_request(
+        &off.state,
+        &chat_body(&thread, "search the web for zephyrine okafor", "auto"),
+    )
+    .await
+    .expect("request");
+    assert!(
+        request.retrieved_memories.iter().any(|m| m.domain == DomainTag::Notes),
+        "switch off must keep Layer B personal recall: {:?}",
+        request.retrieved_memories
+    );
+
+    // 2. Switch ON, HTTP cloud, NO daemon provider configured: Layer B still recalls Notes.
+    let no_provider = bare_daemon(on(), false, &net).await;
+    remember(&no_provider, "Zephyrine Okafor", "Zephyrine Okafor is my therapist", DomainTag::Notes).await;
+    let thread = no_provider.new_thread("t").await;
+    let (request, _) = crate::chat::build_request(
+        &no_provider.state,
+        &chat_body(&thread, "search the web for zephyrine okafor", "auto"),
+    )
+    .await
+    .expect("request");
+    assert!(
+        request.retrieved_memories.iter().any(|m| m.domain == DomainTag::Notes),
+        "unconfigured HTTP hub must keep Layer B personal recall: {:?}",
+        request.retrieved_memories
+    );
+
+    // 3. Switch ON, text-only Cloud CLI (native WebSearch), NO daemon provider: auto skips Email.
+    let cli = bare_daemon(on(), true, &net).await;
+    remember(&cli, "Newsletter: latest AI news", "The latest AI news digest", DomainTag::Email).await;
+    let thread = cli.new_thread("t").await;
+    let (request, _) = crate::chat::build_request(
+        &cli.state,
+        &chat_body(&thread, "search the web for the latest ai news", "auto"),
+    )
+    .await
+    .expect("request");
+    assert!(
+        request.retrieved_memories.is_empty(),
+        "Cloud CLI with switch on must skip incidental email recall: {:?}",
+        request.retrieved_memories
+    );
 }
