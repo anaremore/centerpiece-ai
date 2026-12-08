@@ -22,6 +22,7 @@ import {
   ErrorNote,
   Input,
   Select,
+  Skeleton,
   type Tone,
   toneText,
 } from "../components/ui";
@@ -36,6 +37,10 @@ const PasskeyList = lazy(() => import("./Passkeys").then((m) => ({ default: m.Pa
 // Issue #42: the relay is set on this machine only, so a paired device never downloads the card.
 const RelaySettings = lazy(() =>
   import("./RelaySettings").then((m) => ({ default: m.RelaySettings })),
+);
+// Hardware Track PR 3: ESP32-S3 voice satellites UI loads lazily to keep the core bundle lean.
+const SatellitesPanel = lazy(() =>
+  import("./SatellitesPanel").then((m) => ({ default: m.SatellitesPanel })),
 );
 
 const policyTone: Record<DomainPolicy, Tone> = {
@@ -69,6 +74,8 @@ const EVENT_TYPES = [
   "privacy_forget_recent",
   "device_updated",
   "passkey",
+  "voice_satellite",
+  "satellite_turn",
 ];
 
 type PresetId = "open_default" | "balanced_ask" | "strict_local";
@@ -200,13 +207,17 @@ export function PrivacySection({ onChange = noop }: { onChange?: () => void }) {
   );
 }
 
-/** Settings → Devices (Issue #34): paired devices and the audit log. */
+/** Settings → Devices (Issue #34): paired devices, voice satellites and the audit log. */
 export function DevicesSection() {
   const [eventType, setEventType] = useState("");
   const audit = useResource(() => api.audit(eventType || undefined), eventType, "audit");
+  const isRemote = useRemote().mode !== "local";
   return (
     <>
       <Devices onChange={audit.reload} />
+      <Suspense fallback={<Skeleton label="Loading voice satellites" />}>
+        <SatellitesPanel isRemote={isRemote} onChange={audit.reload} />
+      </Suspense>
       <Section
         title="Audit log"
         description="Every routing decision and every change made in Settings. Entries cannot be edited or removed."

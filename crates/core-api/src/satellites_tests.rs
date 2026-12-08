@@ -815,7 +815,10 @@ async fn satellite_api_validates_and_never_returns_the_psk() {
     let entry = &listed["satellites"][0];
     let mut keys: Vec<&str> = entry.as_object().expect("object").keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["connected", "host_ip", "id", "mac", "name", "port", "room"]);
+    assert_eq!(
+        keys,
+        ["connected", "host_ip", "id", "last_error", "mac", "name", "port", "room", "state"]
+    );
 
     // The same id or the same MAC again is a conflict.
     let (status, body, _) = call(&app, Method::POST, "/api/v1/satellites", Some(pairing("10.0.0.21", None)), false).await;
@@ -870,6 +873,7 @@ async fn satellite_api_is_for_this_machine_only() {
     let routes = [
         (Method::GET, "/api/v1/satellites"),
         (Method::POST, "/api/v1/satellites"),
+        (Method::POST, "/api/v1/satellites/discover"),
         (Method::PATCH, "/api/v1/satellites/kitchen"),
         (Method::DELETE, "/api/v1/satellites/kitchen"),
         (Method::POST, "/api/v1/satellites/kitchen/test-chime"),
@@ -912,6 +916,80 @@ async fn satellite_start_with_none_paired_is_free() {
     let state = base_state().await;
     assert_eq!(crate::start_satellites(&state).await.expect("start"), 0);
     assert!(state.satellites().running_ids().is_empty());
+}
+
+/// `POST /api/v1/satellites/discover` returns LAN-filtered mDNS hints on this machine.
+#[tokio::test]
+async fn satellite_discover_returns_lan_devices() {
+    let device = DiscoveredSatellite::from_mdns(
+        "kitchen-satellite",
+        6053,
+        vec![lan(40)],
+        Some(MAC),
+        Some("Noise_NNpsk0_25519_ChaChaPoly_SHA256"),
+    )
+    .expect("discovered");
+    let state = state_with(Vec::new(), vec![device], ScriptedBrain::new("", "", 1)).await;
+    let app = crate::app(state);
+    let (status, body, text) = call(&app, Method::POST, "/api/v1/satellites/discover", None, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_no_psk(&text);
+    assert_eq!(
+        body["satellites"],
+        json!([{
+            "instance": "kitchen-satellite",
+            "mac": "aabbccddeeff",
+            "host_ip": "192.168.1.40",
+            "addresses": ["192.168.1.40"],
+            "port": 6053,
+            "noise": true,
+        }])
+    );
+}
+
+/// Live status transitions from `connecting` to `connected` (clearing `last_error`), and a MAC
+/// mismatch reports `error` with a sanitized message and never leaks the PSK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_status_reports_connected_and_sanitized_errors() {
+    let (listener, addr) = listener().await;
+    let state = state_with(vec![(lan(50), addr)], Vec::new(), ScriptedBrain::new("", "", 1)).await;
+    let app = crate::app(state.clone());
+    let (status, created, text) =
+        call(&app, Method::POST, "/api/v1/satellites", Some(pairing("192.168.1.50", Some("Kitchen"))), false).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_no_psk(&text);
+    assert_eq!(created["state"], "connecting");
+    assert_eq!(created["last_error"], Value::Null);
+
+    // First dial: wrong MAC -> sanitized error state.
+    let (stream, _) = tokio::time::timeout(LONG, listener.accept()).await.expect("dial").expect("accept");
+    let mut impostor = MockConn::new(stream).handshake(&PSK_BYTES).await.ok().expect("handshake");
+    assert_eq!(tokio::time::timeout(LONG, impostor.serve_setup("AA:BB:CC:DD:EE:00")).await.expect("bounded"), None);
+
+    // Wait until the error shows up on GET /api/v1/satellites.
+    let deadline = std::time::Instant::now() + LONG;
+    loop {
+        let (_, listed, raw) = call(&app, Method::GET, "/api/v1/satellites", None, false).await;
+        assert_no_psk(&raw);
+        if listed["satellites"][0]["state"] == "error" {
+            let msg = listed["satellites"][0]["last_error"].as_str().unwrap_or("");
+            assert!(msg.contains("MAC"), "expected sanitized MAC error, got: {msg}");
+            assert_eq!(listed["satellites"][0]["connected"], false);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for error status: {listed}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Second dial: real device with matching MAC -> connected, last_error cleared.
+    let _device = accept_device(&listener, MAC).await;
+    wait_for(|| state.satellites().is_connected("kitchen")).await;
+    let (_, listed, raw) = call(&app, Method::GET, "/api/v1/satellites", None, false).await;
+    assert_no_psk(&raw);
+    assert_eq!(listed["satellites"][0]["connected"], true);
+    assert_eq!(listed["satellites"][0]["state"], "connected");
+    assert_eq!(listed["satellites"][0]["last_error"], Value::Null);
+    state.satellites().shutdown().await;
 }
 
 // ---------------------------------------------------------------------------------------------
