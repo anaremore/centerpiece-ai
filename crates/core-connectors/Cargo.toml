@@ -16,6 +16,10 @@ chrono-tz.workspace = true
 # features: no `rayon` (the `pdf` module's decode budget is per thread) and no date crates.
 lopdf = { version = "0.48", default-features = false }
 core-store = { path = "../core-store" }
+# Issue #77b (ADR-055): the disposable PDF worker process, in a kill-on-close Job Object
+# (Windows) or its own process group (Unix), killed on drop. Same version and features as the
+# daemon's voice sidecar.
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "job-object", "creation-flags", "kill-on-drop", "process-group"] }
 core-types = { path = "../core-types" }
 rand = "0.8"
 reqwest.workspace = true
@@ -36,6 +40,14 @@ webpki-roots = "1.0"
 # the tree through `webauthn-rs`.
 x509-parser = "0.18"
 zeroize.workspace = true
+
+# Issue #77b: the PDF worker's OS memory limit (`pdf_sandbox_os`), the same versions
+# `process-wrap` and `tokio` already use.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 default = []

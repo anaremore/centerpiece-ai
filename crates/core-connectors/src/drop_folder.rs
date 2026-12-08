@@ -21,7 +21,8 @@ use crate::mfp::{
     detect_csv_dialect, parse_mfp_measurement_csv, parse_mfp_nutrition_csv, CsvDialect, WeightUnit,
 };
 use crate::ofx::parse_ofx;
-use crate::pdf::{chunk_pdf_pages, extract_pdf_text_blocking, PdfLimits, PdfText, MAX_PDF_FILE_BYTES};
+use crate::pdf::{chunk_pdf_pages, PdfLimits, PdfText, MAX_PDF_FILE_BYTES};
+use crate::pdf_sandbox::extract_pdf_blocking;
 use crate::takeout::{parse_takeout_json, MAX_TAKEOUT_JSON_BYTES};
 use crate::webhook::parse_flexible_timestamp;
 
@@ -435,9 +436,14 @@ impl PdfScanCache {
             .map(|&(_, outcome)| outcome)
     }
 
-    /// Records a read. A PDF refused only for lack of a slot or of time is read again next scan.
+    /// Records a read. A PDF refused only for lack of a slot, of time or of a worker process is
+    /// read again next scan. One that ran its worker out of memory (Issue #77b) is not: it would
+    /// do so again.
     fn record(&self, path: &Path, fingerprint: PdfFingerprint, outcome: Option<PdfRejection>) {
-        if matches!(outcome, Some(PdfRejection::Busy | PdfRejection::Timeout)) {
+        if matches!(
+            outcome,
+            Some(PdfRejection::Busy | PdfRejection::Timeout | PdfRejection::Unavailable)
+        ) {
             self.forget(path);
             return;
         }
@@ -1122,8 +1128,9 @@ fn process_file_entry(
         },
         // Issue #77: the text of a PDF, read by the sandboxed extractor and chunked into memories
         // for semantic recall. A PDF is never the user's own words: always untrusted, whatever
-        // the folder's rule says.
-        "pdf" => match extract_pdf_text_blocking(&bytes, &PdfLimits::DROP_FOLDER) {
+        // the folder's rule says. Issue #77b: in the daemon, the extractor runs in a disposable,
+        // memory-limited worker process (`pdf_sandbox`).
+        "pdf" => match extract_pdf_blocking(&bytes, &PdfLimits::DROP_FOLDER) {
             Ok(text) => {
                 if text.truncated {
                     stats.errors.push(format!(
@@ -2034,10 +2041,20 @@ mod tests {
             len: 10,
             modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
         };
-        for transient in [PdfRejection::Busy, PdfRejection::Timeout] {
+        for transient in [
+            PdfRejection::Busy,
+            PdfRejection::Timeout,
+            PdfRejection::Unavailable,
+        ] {
             cache.record(path, then, Some(transient));
             assert_eq!(cache.unchanged(path, then), None, "{transient:?}");
         }
+        // Issue #77b: a PDF that ran its worker out of memory would do so again.
+        cache.record(path, then, Some(PdfRejection::ResourceLimitExceeded));
+        assert_eq!(
+            cache.unchanged(path, then),
+            Some(Some(PdfRejection::ResourceLimitExceeded))
+        );
         cache.record(path, then, Some(PdfRejection::Encrypted));
         assert_eq!(
             cache.unchanged(path, then),

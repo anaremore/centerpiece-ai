@@ -3,5 +3,6 @@
 //! from its imports. Tests that change the process environment keep their own binaries.
 
 mod live;
+mod pdf_worker;
 mod pull_connectors;
 mod serve;

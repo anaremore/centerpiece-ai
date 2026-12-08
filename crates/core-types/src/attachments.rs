@@ -180,6 +180,12 @@ pub enum PdfRejection {
     Timeout,
     #[error("other PDFs are being read right now; try again in a moment")]
     Busy,
+    /// Issue #77b: the extraction worker went over its OS memory limit or died.
+    #[error("the PDF needs too much memory to be read safely")]
+    ResourceLimitExceeded,
+    /// Issue #77b: the extraction worker could not be started.
+    #[error("PDFs cannot be read right now; try again later")]
+    Unavailable,
 }
 
 impl PdfRejection {
@@ -216,7 +222,10 @@ impl AttachmentRejection {
     /// Whether the daemon is busy and the same request may succeed later (`503`).
     #[must_use]
     pub const fn is_busy(self) -> bool {
-        matches!(self, Self::Pdf(PdfRejection::Busy))
+        matches!(
+            self,
+            Self::Pdf(PdfRejection::Busy | PdfRejection::Unavailable)
+        )
     }
 }
 

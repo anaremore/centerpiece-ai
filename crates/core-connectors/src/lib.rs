@@ -18,7 +18,11 @@
 //!   (`finance_import`), and
 //! - a strictly read-only local directory / git repository indexer (`local_repo`, `gitignore`),
 //!   and
-//! - sandboxed pure-Rust PDF text extraction for chat attachments and drop-folder PDFs (`pdf`).
+//! - sandboxed pure-Rust PDF text extraction for chat attachments and drop-folder PDFs (`pdf`),
+//!   run in a disposable, OS-memory-limited worker process inside the daemon (`pdf_sandbox`).
+
+// Issue #77b: `unsafe` only where a module allows it, which only `pdf_sandbox_os` does.
+#![deny(unsafe_code)]
 
 pub mod caldav;
 pub mod drop_folder;
@@ -42,6 +46,9 @@ pub mod netguard;
 pub mod oauth;
 pub mod ofx;
 pub mod pdf;
+pub mod pdf_sandbox;
+// Issue #77b: the only `unsafe` of this crate, the OS memory limit of the PDF worker process.
+mod pdf_sandbox_os;
 pub mod simplefin;
 pub mod spotify;
 pub mod spotify_oauth;

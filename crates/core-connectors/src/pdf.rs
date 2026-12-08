@@ -97,8 +97,9 @@ pub const PDF_CHUNK_OVERLAP_CHARS: usize = 150;
 /// Content operators between two deadline checks.
 const DEADLINE_CHECK_OPS: usize = 1_024;
 
-/// The process-wide extraction slots.
-static PDF_PERMITS: Semaphore = Semaphore::const_new(PDF_EXTRACT_CONCURRENCY);
+/// The process-wide extraction slots, also taken by the worker processes of
+/// [`crate::pdf_sandbox`] (Issue #77b).
+pub(crate) static PDF_PERMITS: Semaphore = Semaphore::const_new(PDF_EXTRACT_CONCURRENCY);
 
 /// The caller-specific bounds of one extraction. The structural caps above are fixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

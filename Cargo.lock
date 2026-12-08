@@ -747,7 +747,9 @@ dependencies = [
  "core-store",
  "core-types",
  "flate2",
+ "libc",
  "lopdf",
+ "process-wrap",
  "rand 0.8.8",
  "reqwest",
  "rustls",
@@ -764,6 +766,7 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots 1.0.12",
+ "windows",
  "x509-parser",
  "zeroize",
 ]
