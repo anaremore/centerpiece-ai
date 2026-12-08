@@ -58,7 +58,16 @@ describe("safe-area insets", () => {
   });
 
   it("reads every inset through the shared variables", () => {
-    for (const file of ["./App.tsx", "./views/Chat.tsx", "./views/Pair.tsx", "./SignIn.tsx", "./mobile/LockScreen.tsx", "./components/BottomSheet.tsx", "./views/Setup.tsx"]) {
+    for (const file of [
+      "./App.tsx",
+      "./views/Chat.tsx",
+      "./views/Pair.tsx",
+      "./SignIn.tsx",
+      "./mobile/LockScreen.tsx",
+      "./components/BottomSheet.tsx",
+      "./views/Setup.tsx",
+      "./views/setup/SetupWizard.tsx",
+    ]) {
       assert.doesNotMatch(source(file), /env\(safe-area-inset/u, `${file} bypasses --safe-*`);
     }
   });

@@ -71,7 +71,7 @@ describe("the web search card and settings (Issue #97b)", () => {
   });
 
   it("keeps the SearXNG settings on this machine and renders no raw HTML", () => {
-    const setup = read("./Setup.tsx");
+    const setup = read("./setup/WebSearchCard.tsx");
     assert.match(setup, /Web &amp; image search \(optional\)|Web & image search \(optional\)/u);
     assert.doesNotMatch(setup, /Web image search \(optional\)/u);
     assert.match(setup, /api\.saveSearxngUrl/u);

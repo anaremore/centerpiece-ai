@@ -1,0 +1,279 @@
+import { Check } from "lucide-react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { uniqueSlug } from "../../accountSlug";
+import {
+  api,
+  type ConfiguredConnector,
+  type GoogleAccount,
+  type GoogleScope,
+} from "../../api";
+import { Button, ErrorNote, Input } from "../../components/ui";
+import { useAction, useResource } from "../../hooks";
+import { useRemote } from "../../relay/remote";
+import { SyncLine } from "./shared";
+
+const GooglePhotosImport = lazy(() =>
+  import("../GooglePhotosImport").then((m) => ({ default: m.GooglePhotosImport })),
+);
+
+const GOOGLE_SCOPES: { id: GoogleScope; label: string }[] = [
+  { id: "gmail_readonly", label: "Gmail" },
+  { id: "calendar_readonly", label: "Calendar" },
+  { id: "tasks_readonly", label: "Tasks" },
+  { id: "contacts_readonly", label: "Contacts" },
+  // Opt-in (Issue #13d): Pixel Watch / Fitbit data, and photos the user picks one session at a time.
+  { id: "health_readonly", label: "Health" },
+  { id: "photos_picker", label: "Photos" },
+];
+
+/** The scope checkboxes of a Google connect form. */
+function ScopePicker(props: { scopes: GoogleScope[]; onChange: (scopes: GoogleScope[]) => void }) {
+  return (
+    <div role="group" aria-label="Google data to read" className="flex flex-wrap gap-3">
+      {GOOGLE_SCOPES.map((scope) => (
+        <label key={scope.id} className="flex items-center gap-1">
+          <input
+            type="checkbox"
+            checked={props.scopes.includes(scope.id)}
+            onChange={(event) =>
+              props.onChange(
+                event.target.checked
+                  ? [...props.scopes, scope.id]
+                  : props.scopes.filter((id) => id !== scope.id),
+              )
+            }
+          />
+          {scope.label}
+        </label>
+      ))}
+    </div>
+  );
+}
+
+/** Paste or choose a `client_secret.json`. */
+function ClientSecretInput(props: { value: string; onChange: (text: string) => void }) {
+  return (
+    <>
+      <input
+        type="file"
+        accept=".json,application/json"
+        aria-label="client_secret.json file"
+        onChange={(event) => void event.target.files?.[0]?.text().then(props.onChange)}
+      />
+      <textarea
+        className="min-h-16 rounded-md border border-line bg-transparent p-2 font-mono text-xs"
+        aria-label="client_secret.json contents"
+        autoComplete="off"
+        spellCheck={false}
+        value={props.value}
+        onChange={(event) => props.onChange(event.target.value)}
+        placeholder='{"installed": {…}}'
+      />
+    </>
+  );
+}
+
+const GOOGLE_STATUS_TEXT: Record<GoogleAccount["status"], string> = {
+  active: "Connected",
+  reauth_required: "Reconnect needed",
+  client_only: "Not signed in",
+};
+
+/**
+ * Google with the user's own Desktop OAuth client: read-only, revocable, scopes one by one.
+ * Issue #20: every connected account is listed with its own controls; more can be added, reusing
+ * an existing account's client by default.
+ */
+export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSync: () => void }) {
+  const status = useResource(api.googleStatus);
+  // The Photos Picker routes exist on this machine only.
+  const remote = useRemote();
+  const [clientJson, setClientJson] = useState("");
+  const [scopes, setScopes] = useState<GoogleScope[]>(["gmail_readonly", "calendar_readonly"]);
+  const [label, setLabel] = useState("");
+  const [reuse, setReuse] = useState(true);
+  const [adding, setAdding] = useState(false);
+  // The account whose consent page is open, and its link.
+  const [pending, setPending] = useState<{ slug: string; url: string }>();
+  const action = useAction();
+  const accounts = status.data?.accounts ?? [];
+  const reuseFrom = accounts.find((a) => a.has_client)?.slug;
+  const pendingDone = accounts.some((a) => a.slug === pending?.slug && a.status === "active");
+  const reload = status.reload;
+
+  // While Google's consent page is open, look for the result now and then (at most 10 minutes).
+  useEffect(() => {
+    if (!pending || pendingDone) return;
+    const started = Date.now();
+    const timer = setInterval(() => {
+      if (Date.now() - started > 600_000) setPending(undefined);
+      else void reload();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [pending, pendingDone, reload]);
+
+  const open = (slug: string, url: string) => {
+    setPending({ slug, url });
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
+
+  /** Sign in again with the account's own stored client. */
+  const reconnect = (account: GoogleAccount) =>
+    void action.run(async () => {
+      const started = await api.startGoogle(
+        account.scopes.length ? account.scopes : scopes,
+        undefined,
+        account.slug,
+      );
+      open(started.slug, started.authorize_url);
+    });
+
+  const showForm = accounts.length === 0 || adding;
+  const reusing = accounts.length > 0 && reuse && Boolean(reuseFrom);
+  const submit = () =>
+    void action.run(async () => {
+      const slug =
+        accounts.length === 0 && !label.trim()
+          ? undefined
+          : uniqueSlug(label, "google", accounts.map((a) => a.slug));
+      const started = await api.startGoogle(
+        scopes,
+        reusing ? undefined : clientJson.trim(),
+        slug,
+        reusing ? reuseFrom : undefined,
+      );
+      setClientJson("");
+      setLabel("");
+      setAdding(false);
+      open(started.slug, started.authorize_url);
+    });
+
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
+      <p className="font-medium">Google Accounts (OAuth)</p>
+      {accounts.length > 0 && (
+        <ul className="flex flex-col divide-y divide-line">
+          {accounts.map((account) => (
+            <li key={account.slug} className="flex flex-col gap-1 py-2 first:pt-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p role="status" className="min-w-0">
+                  <span className="font-medium">{account.slug}</span>{" "}
+                  <span className="text-muted">
+                    {account.status === "active" && <Check aria-hidden className="inline size-4" />}{" "}
+                    {GOOGLE_STATUS_TEXT[account.status]}
+                  </span>
+                </p>
+                <div className="flex flex-wrap items-center gap-1">
+                  {account.status !== "active" && account.has_client && (
+                    <Button disabled={action.busy} onClick={() => reconnect(account)}>
+                      Reconnect
+                    </Button>
+                  )}
+                  {pending?.slug === account.slug && account.status !== "active" && (
+                    <a className="underline" href={pending.url} target="_blank" rel="noopener noreferrer">
+                      Open Google sign-in
+                    </a>
+                  )}
+                  <Button
+                    look="ghost"
+                    disabled={action.busy}
+                    onClick={() =>
+                      void action.run(async () => {
+                        await api.disconnectGoogle(account.slug);
+                        if (pending?.slug === account.slug) setPending(undefined);
+                        await reload();
+                      })
+                    }
+                  >
+                    Disconnect
+                  </Button>
+                </div>
+              </div>
+              {account.status === "active" && (
+                <SyncLine
+                  connector={props.connectors.find((c) => c.slug === account.slug)}
+                  onSynced={props.reloadSync}
+                />
+              )}
+              {account.scopes.length > 0 && (
+                <p className="text-xs text-muted">
+                  {account.scopes
+                    .map((id) => GOOGLE_SCOPES.find((s) => s.id === id)?.label ?? id)
+                    .join(" · ")}
+                </p>
+              )}
+              {account.status === "active" &&
+                account.scopes.includes("photos_picker") &&
+                remote.mode === "local" && (
+                  <Suspense fallback={null}>
+                    <GooglePhotosImport slug={account.slug} />
+                  </Suspense>
+                )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {showForm ? (
+        <form
+          className="flex flex-col gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            submit();
+          }}
+        >
+          {accounts.length > 0 && (
+            <Input
+              aria-label="Short name for this account"
+              autoComplete="off"
+              maxLength={32}
+              value={label}
+              onChange={(event) => setLabel(event.target.value)}
+              placeholder="Short name, e.g. work"
+            />
+          )}
+          {reuseFrom && accounts.length > 0 && (
+            <label className="flex items-center gap-1">
+              <input type="checkbox" checked={reuse} onChange={(event) => setReuse(event.target.checked)} />
+              Use the same client_secret.json as {reuseFrom}
+            </label>
+          )}
+          {!reusing && (
+            <>
+              <p className="text-muted">
+                Use your own Google Cloud “Desktop app” OAuth client. Paste or choose its
+                client_secret.json; it stays encrypted on this machine. Access is read-only.
+              </p>
+              <ClientSecretInput value={clientJson} onChange={setClientJson} />
+            </>
+          )}
+          <ScopePicker scopes={scopes} onChange={setScopes} />
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="submit"
+              disabled={action.busy || scopes.length === 0 || (!reusing && !clientJson.trim())}
+            >
+              Connect Google
+            </Button>
+            {adding && (
+              <Button look="ghost" disabled={action.busy} onClick={() => setAdding(false)}>
+                Cancel
+              </Button>
+            )}
+          </div>
+        </form>
+      ) : (
+        <div>
+          <Button look="ghost" disabled={action.busy} onClick={() => setAdding(true)}>
+            + Add another Google account
+          </Button>
+        </div>
+      )}
+      {pending && !accounts.some((a) => a.slug === pending.slug) && (
+        <a className="underline" href={pending.url} target="_blank" rel="noopener noreferrer">
+          Open Google sign-in
+        </a>
+      )}
+      <ErrorNote>{action.error ?? status.error}</ErrorNote>
+    </div>
+  );
+}

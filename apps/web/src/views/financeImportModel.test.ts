@@ -64,8 +64,8 @@ describe("financeImportBody", () => {
 
 describe("Settings → Connections", () => {
   it("loads the Finance import card lazily, off the core bundle", () => {
-    const setup = readFileSync(new URL("./Setup.tsx", import.meta.url), "utf8");
-    assert.match(setup, /lazy\(\(\) =>\s*import\("\.\/FinanceImport"\)/);
-    assert.doesNotMatch(setup, /^import .*from "\.\/FinanceImport"/m);
+    const setup = readFileSync(new URL("./setup/ConnectionsSection.tsx", import.meta.url), "utf8");
+    assert.match(setup, /lazy\(\(\) =>\s*import\("\.\.\/FinanceImport"\)/);
+    assert.doesNotMatch(setup, /^import .*from "\.\.\/FinanceImport"/m);
   });
 });
