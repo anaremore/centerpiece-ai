@@ -28,8 +28,9 @@ const MAX_CONSOLIDATION_BATCHES: usize = 20;
 /// How often idle chat threads are looked at for sleep-time distillation (Issue #55). A thread is
 /// distilled once it has been idle for `ThreadDistillConfig::thread_distill_idle_secs`.
 const THREAD_DISTILL_PERIOD: Duration = Duration::from_secs(60);
-/// How often memories without a local embedding are embedded (Issue #41), and how many
-/// batches of `core_api::EMBED_BACKFILL_BATCH` one run may embed.
+/// How often memories (Issue #41), open tasks and unexpired vault captures (Issue #100) without a
+/// local embedding are embedded, and how many batches of `core_api::EMBED_BACKFILL_BATCH` (each
+/// kind) one run may embed.
 const EMBED_BACKFILL_PERIOD: Duration = Duration::from_secs(5 * 60);
 const EMBED_BACKFILL_MAX_BATCHES: usize = 8;
 /// How often the idle-time contradiction judge may run (Issue #80): its own 5-minute budget.
@@ -106,7 +107,9 @@ impl Background {
             distill_threads(distiller.clone())
         }));
         // Issue #41: memories from connectors and consolidation are embedded on the loopback
-        // Ollama server, a bounded batch at a time; nothing happens without a local model.
+        // Ollama server, a bounded batch at a time; nothing happens without a local model. Issue
+        // #100 (`ADR-061`): the same pass, under the same single-flight lock and failure budget,
+        // embeds open tasks and connector captures (mail, calendar, notes, ...).
         let embeddings = state.clone();
         tasks.spawn(every(stopped.clone(), EMBED_BACKFILL_PERIOD, move || {
             embed_memories(embeddings.clone())

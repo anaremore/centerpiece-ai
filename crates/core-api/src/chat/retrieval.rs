@@ -6,12 +6,11 @@ use std::collections::BTreeSet;
 use chrono::Utc;
 use core_router::RetrievedContext;
 use core_store::{
-    HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemorySearchHit, MemoryStore,
-    RawCaptureFilter, RawCaptureStore, TaskFilter, TaskStore, TimeSeriesStore,
+    CaptureSearchFilter, HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter,
+    MemorySearchHit, MemoryStore, QueryEmbedding, TaskSearchFilter, TimeSeriesStore,
+    VaultRecallStore,
 };
-use core_types::{
-    DomainTag, HealthMetric, LedgerTransaction, MemoryEntry, RawCapture, TaskItem, TaskStatus, TrustTaint,
-};
+use core_types::{DomainTag, HealthMetric, LedgerTransaction, MemoryEntry, TrustTaint};
 use serde::Serialize;
 
 use crate::{error::ApiError, AppState};
@@ -41,9 +40,6 @@ const MAX_RETRIEVED_TASKS: usize = 3;
 /// Unconsolidated captures added to a turn, and how far back they are looked for.
 const MAX_RETRIEVED_CAPTURES: usize = 2;
 const CAPTURE_LOOKBACK_HOURS: i64 = 72;
-/// Open tasks and recent captures scanned per turn. Bounds the cost of a turn.
-const TASK_SCAN_LIMIT: usize = 200;
-const CAPTURE_SCAN_LIMIT: usize = 100;
 /// Longest piece of a capture put in front of the model.
 const MAX_CAPTURE_CHARS: usize = 600;
 /// Longest piece of a memory's text put in front of the model. Drop-folder notes can be whole
@@ -69,8 +65,13 @@ pub enum RecallMode {
     /// `UntrustedExternal` memories, tasks and captures in a leg of their own. Untrusted records
     /// can therefore never crowd a record of the user's own out of the bounded top-K: every record
     /// [`Self::Filtered`] returns, `Full` returns too, plus every ledger row that matches.
+    ///
+    /// Issue #100 (`ADR-061`): tasks and captures are also recalled by meaning (hybrid RRF over
+    /// their sealed embeddings), narrowed to the turn's own personal domains (`email`, `calendar`
+    /// for "when is my Colorado trip?"; tasks also always from `tasks`).
     Full,
-    /// Only records stored as `public`: an explicit `public` choice and nothing else.
+    /// Only records stored as `public`: an explicit `public` choice and nothing else. Issue #100:
+    /// tasks and captures are never recalled by meaning here, only by their words.
     PublicOnly,
     /// Nothing personal was found in the Stage 1 floor or Stage 2, and Stage 3 said `world` /
     /// `chat` or did not answer: the user's own (`TrustedUser`) memories, tasks and captures, every
@@ -79,6 +80,9 @@ pub enum RecallMode {
     /// and pages), filtered in the query before the top-K, and ledger rows matched only through an
     /// everyday word or brand (`APPLE`, `SHELL`, `TARGET`). The user's own records still pin the
     /// turn.
+    ///
+    /// Issue #100: the semantic leg over tasks and captures reads `TrustedUser` rows only (in SQL,
+    /// before the top-K), so no newsletter can reach a `world` / `chat` turn by fuzzy similarity.
     Filtered,
 }
 
@@ -112,12 +116,46 @@ pub async fn retrieve_turn_context(
 }
 
 /// [`retrieve_turn_context`] in `mode` ([`RecallMode`]).
+///
+/// Issue #100: the turn's text is embedded at most once (one loopback `/api/embed` call), and
+/// that one query vector serves every semantic leg: memories, tasks and captures, each trust leg.
 pub async fn retrieve_turn_context_with(
     state: &AppState,
     message: &str,
     carried: &[String],
     domains: &BTreeSet<DomainTag>,
     mode: RecallMode,
+) -> Result<Vec<RetrievedContext>, ApiError> {
+    retrieve(state, message, carried, domains, mode, TurnQuery::Embed).await
+}
+
+/// [`retrieve_turn_context_with`] with a given query vector instead of the local embedder (tests).
+#[cfg(test)]
+pub(crate) async fn retrieve_turn_context_embedded(
+    state: &AppState,
+    message: &str,
+    domains: &BTreeSet<DomainTag>,
+    mode: RecallMode,
+    query: Option<QueryEmbedding>,
+) -> Result<Vec<RetrievedContext>, ApiError> {
+    retrieve(state, message, &[], domains, mode, TurnQuery::Given(query)).await
+}
+
+/// Where a turn's query vector comes from.
+enum TurnQuery {
+    /// The local loopback embedder, asked once per turn.
+    Embed,
+    #[cfg(test)]
+    Given(Option<QueryEmbedding>),
+}
+
+async fn retrieve(
+    state: &AppState,
+    message: &str,
+    carried: &[String],
+    domains: &BTreeSet<DomainTag>,
+    mode: RecallMode,
+    query: TurnQuery,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
     let public_only = mode == RecallMode::PublicOnly;
     let filtered = mode == RecallMode::Filtered;
@@ -138,6 +176,13 @@ pub async fn retrieve_turn_context_with(
     if tokens.is_empty() && !broad_finance && !broad_health {
         return Ok(Vec::new());
     }
+    // Issue #100: one embedding per turn, reused by every semantic leg below.
+    let query = match query {
+        TurnQuery::Embed if !tokens.is_empty() => state.memory_embeddings().embed_query(message).await,
+        TurnQuery::Embed => None,
+        #[cfg(test)]
+        TurnQuery::Given(query) => query,
+    };
     let store = &state.store;
     let mut out = Vec::new();
 
@@ -153,13 +198,13 @@ pub async fn retrieve_turn_context_with(
         ..MemoryFilter::default()
     };
     if !tokens.is_empty() {
-        let mut memories = recall_memories(state, message, &own, carried, &filter).await?;
+        let mut memories = recall_memories(state, query.as_ref(), &own, carried, &filter).await?;
         if mode == RecallMode::Full {
             let untrusted = MemoryFilter {
                 trust: Some(TrustTaint::UntrustedExternal),
                 ..filter.clone()
             };
-            memories.extend(recall_memories(state, message, &own, carried, &untrusted).await?);
+            memories.extend(recall_memories(state, query.as_ref(), &own, carried, &untrusted).await?);
         }
         memories.retain(|entry| !core_heartbeat::is_thread_digest(entry));
         // Each keeps its own stored domain and trust, however it was found (Issue #41).
@@ -226,9 +271,27 @@ pub async fn retrieve_turn_context_with(
         // keep their stored trust whatever the mode: a connector imports them as
         // `UntrustedExternal`, and they are the user's own data all the same (a ledger row is
         // already held to a distinctive merchant word above).
-        out.extend(tasks_and_captures(state, &tokens, own.len(), None, !filtered).await?);
+        let scope = VaultScope {
+            domain: None,
+            include_untrusted: !filtered,
+            query: query.as_ref(),
+            semantic_domains: semantic_domains(domains),
+        };
+        out.extend(tasks_and_captures(state, &tokens, own.len(), &scope).await?);
     }
     Ok(out)
+}
+
+/// Issue #100: the domains a turn's semantic task and capture recall is narrowed to: the turn's
+/// own personal domains ("when is my Colorado trip?" → `email`, `calendar`). Empty (no
+/// narrowing) when the turn names none, as a `Filtered` turn does; its semantic leg is held to
+/// `TrustedUser` rows instead.
+fn semantic_domains(domains: &BTreeSet<DomainTag>) -> Vec<DomainTag> {
+    domains
+        .iter()
+        .copied()
+        .filter(|d| *d != DomainTag::Public)
+        .collect()
 }
 
 /// Issue #99: whether one of the message's own salient words names `merchant` through a word that
@@ -245,15 +308,15 @@ fn distinctive_merchant_match(merchant: &str, own: &[String]) -> bool {
 }
 
 /// Memories for a turn (Issue #41): the salient-word matches, fused by Reciprocal Rank Fusion with
-/// the memories closest in meaning to `message` when the loopback Ollama server has a local
-/// embedding model. The prompt is embedded on this machine only, within 2 s; without a model, or
-/// on any failure, the result is the salient matches alone. `filter` applies to both legs in SQL.
+/// the memories closest in meaning to the turn's `query` vector (made on this machine only, once
+/// per turn, Issue #100); without one, the result is the salient matches alone. `filter` applies
+/// to both legs in SQL.
 ///
 /// Issue #55: words `carried` from the turns before add the matches of the message's own words
 /// and those words together, after the matches of its own words alone.
 async fn recall_memories(
     state: &AppState,
-    message: &str,
+    query: Option<&QueryEmbedding>,
     own: &[String],
     carried: &[String],
     filter: &MemoryFilter,
@@ -275,11 +338,11 @@ async fn recall_memories(
         }
         lexical.truncate(filter.limit.unwrap_or(MAX_RETRIEVED_MEMORIES));
     }
-    let Some(query) = state.memory_embeddings().embed_query(message).await else {
+    let Some(query) = query else {
         return Ok(lexical.into_iter().map(|hit| hit.entry).collect());
     };
     // The semantic leg alone: the salient search above is the lexical one for chat.
-    let semantic = match state.store.search_memories_hybrid("", Some(&query), filter).await {
+    let semantic = match state.store.search_memories_hybrid("", Some(query), filter).await {
         Ok(hits) => hits,
         Err(_) => {
             tracing::warn!("semantic memory recall failed; using lexical recall");
@@ -290,35 +353,31 @@ async fn recall_memories(
     Ok(fuse_recall(lexical, semantic, limit))
 }
 
-/// Reciprocal Rank Fusion (`1 / (60 + rank)`) of the lexical and the semantic hits, best first;
-/// ties go to the better lexical rank, then the id.
+/// Reciprocal Rank Fusion (`1 / (60 + rank)`, [`core_store::rrf_fuse`]) of the lexical and the
+/// semantic hits, best first; ties go to the better lexical rank, then the id.
 pub(super) fn fuse_recall(
     lexical: Vec<MemorySearchHit>,
     semantic: Vec<MemorySearchHit>,
     limit: usize,
 ) -> Vec<MemoryEntry> {
-    const RRF_K: f64 = 60.0;
-    let mut fused: Vec<(MemoryEntry, f64, usize)> = Vec::new();
-    for (idx, hit) in lexical.into_iter().enumerate() {
-        fused.push((hit.entry, 1.0 / (RRF_K + (idx + 1) as f64), idx + 1));
-    }
-    let semantic_ranked = semantic
+    let mut semantic: Vec<(usize, MemoryEntry)> = semantic
         .into_iter()
-        .filter_map(|hit| hit.vector_rank.map(|rank| (hit.entry, rank)));
-    for (entry, rank) in semantic_ranked {
-        let score = 1.0 / (RRF_K + rank as f64);
-        match fused.iter_mut().find(|(e, _, _)| e.id == entry.id) {
-            Some(slot) => slot.1 += score,
-            None => fused.push((entry, score, usize::MAX)),
-        }
-    }
-    fused.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then(a.2.cmp(&b.2))
-            .then_with(|| a.0.id.cmp(&b.0.id))
-    });
-    fused.truncate(limit);
-    fused.into_iter().map(|(entry, _, _)| entry).collect()
+        .filter_map(|hit| hit.vector_rank.map(|rank| (rank, hit.entry)))
+        .collect();
+    semantic.sort_by_key(|(rank, _)| *rank);
+    let lexical_ids: Vec<uuid::Uuid> = lexical.iter().map(|hit| hit.entry.id).collect();
+    let semantic_ids: Vec<uuid::Uuid> = semantic.iter().map(|(_, entry)| entry.id).collect();
+    let mut entries: std::collections::HashMap<uuid::Uuid, MemoryEntry> = semantic
+        .into_iter()
+        .map(|(_, entry)| (entry.id, entry))
+        .collect();
+    // The lexical copy of a record found by both legs wins, as before.
+    entries.extend(lexical.into_iter().map(|hit| (hit.entry.id, hit.entry)));
+    core_store::rrf_fuse(lexical_ids, semantic_ids)
+        .into_iter()
+        .take(limit)
+        .filter_map(|fused| entries.remove(&fused.key))
+        .collect()
 }
 
 pub(super) fn transaction_context(tx: &LedgerTransaction) -> RetrievedContext {
@@ -458,103 +517,108 @@ async fn finish_public_only(
     own_count: usize,
     mut out: Vec<RetrievedContext>,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
-    out.extend(tasks_and_captures(state, tokens, own_count, Some(DomainTag::Public), true).await?);
+    // Issue #100: no semantic leg on an explicit `public` choice, only the words.
+    let scope = VaultScope {
+        domain: Some(DomainTag::Public),
+        include_untrusted: true,
+        query: None,
+        semantic_domains: Vec::new(),
+    };
+    out.extend(tasks_and_captures(state, tokens, own_count, &scope).await?);
     out.retain(|context| context.domain == DomainTag::Public);
     Ok(out)
 }
 
-/// Open tasks and recent unconsolidated captures that match `tokens`, of `domain` if given. The
-/// first `own_count` tokens are the message's own words (Issue #55): a capture needs as many of
-/// the words matched as it would for those alone (`min_overlap`).
+/// What [`tasks_and_captures`] may read.
+struct VaultScope<'a> {
+    /// Both legs: only this domain (`public` for an explicit `public` choice).
+    domain: Option<DomainTag>,
+    /// Whether the `UntrustedExternal` leg runs at all (`Full` and `PublicOnly`).
+    include_untrusted: bool,
+    /// The turn's query vector (Issue #100). `None`: by words only.
+    query: Option<&'a QueryEmbedding>,
+    /// The semantic leg only: narrowed to these domains ([`semantic_domains`]); empty: none.
+    semantic_domains: Vec<DomainTag>,
+}
+
+/// Open tasks and captures that match the turn: by `tokens` (recent unconsolidated captures, open
+/// task titles), fused by RRF with those closest in meaning to the turn's query vector (Issue
+/// #100: unexpired captures and open tasks with a sealed embedding of the same model, above the
+/// similarity floor). The first `own_count` tokens are the message's own words (Issue #55): a
+/// capture needs as many of the words matched as it would for those alone (`min_overlap`).
 ///
 /// Issue #99 review: the user's own (`TrustedUser`) matches are taken first, each up to its own
-/// bound, and `UntrustedExternal` ones only with `include_untrusted`, up to a bound of their own,
-/// so untrusted rows never crowd out the user's own.
+/// bound, and `UntrustedExternal` ones only with `include_untrusted`, up to a bound of their own.
+/// Each trust is a query of its own, filtered in SQL before its top-K, so untrusted rows never
+/// crowd out the user's own, by words or by meaning. Each record keeps its stored domain and trust.
 async fn tasks_and_captures(
     state: &AppState,
     tokens: &[String],
     own_count: usize,
-    domain: Option<DomainTag>,
-    include_untrusted: bool,
+    scope: &VaultScope<'_>,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
-    let by_trust = |trust: TrustTaint| trust == TrustTaint::TrustedUser;
     let store = &state.store;
+    let mut legs = vec![TrustTaint::TrustedUser];
+    if scope.include_untrusted {
+        legs.push(TrustTaint::UntrustedExternal);
+    }
+    let domains: Vec<DomainTag> = scope.domain.into_iter().collect();
     let mut out = Vec::new();
-    let filter = TaskFilter {
-        domain,
-        limit: Some(TASK_SCAN_LIMIT),
-        ..TaskFilter::default()
-    };
-    let matching: Vec<TaskItem> = store
-        .list_tasks(&filter)
-        .await?
-        .into_iter()
-        .filter(|task| {
-            matches!(task.status, TaskStatus::Open | TaskStatus::InProgress)
-                && core_store::salient::overlap(tokens, &core_store::salient::tokenize(&task.title))
-                    > 0
-        })
-        .collect();
-    let trusted = matching.iter().filter(|t| by_trust(t.trust)).take(MAX_RETRIEVED_TASKS);
-    let untrusted = matching
-        .iter()
-        .filter(|t| include_untrusted && !by_trust(t.trust))
-        .take(MAX_RETRIEVED_TASKS);
-    out.extend(
-        trusted
-            .chain(untrusted)
-            .map(|task| RetrievedContext {
-                content: format!("{TASK_CONTEXT_PREFIX}{}", task.title),
-                domain: task.domain,
-                trust: task.trust,
-                source_ref: Some(task.id.to_string()),
-            }),
-    );
 
-    let filter = RawCaptureFilter {
-        domain,
-        unconsolidated_only: true,
-        since: Some(Utc::now() - chrono::Duration::hours(CAPTURE_LOOKBACK_HOURS)),
-        limit: Some(CAPTURE_SCAN_LIMIT),
-        ..RawCaptureFilter::default()
-    };
+    // A task recalled by meaning may sit in `tasks` whatever the turn is about.
+    let mut task_semantic_domains = scope.semantic_domains.clone();
+    if !task_semantic_domains.is_empty() && !task_semantic_domains.contains(&DomainTag::Tasks) {
+        task_semantic_domains.push(DomainTag::Tasks);
+    }
+    for &trust in &legs {
+        let filter = TaskSearchFilter {
+            domains: domains.clone(),
+            semantic_domains: task_semantic_domains.clone(),
+            trust: Some(trust),
+            open_only: true,
+            min_overlap: 1,
+            limit: Some(MAX_RETRIEVED_TASKS),
+        };
+        let hits = store.search_tasks_hybrid(tokens, scope.query, &filter).await?;
+        out.extend(hits.into_iter().map(|hit| RetrievedContext {
+            content: format!("{TASK_CONTEXT_PREFIX}{}", hit.task.title),
+            domain: hit.task.domain,
+            trust: hit.task.trust,
+            source_ref: Some(hit.task.id.to_string()),
+        }));
+    }
+
     let need = core_store::salient::min_overlap(if own_count == 0 {
         tokens.len()
     } else {
         own_count.min(tokens.len())
     });
-    let captures: Vec<RawCapture> = store
-        .list_raw_captures(&filter)
-        .await?
-        .into_iter()
-        .filter(|cap| {
-            core_store::salient::overlap(tokens, &core_store::salient::tokenize(&cap.content))
-                >= need
-        })
-        .collect();
-    let trusted = captures.iter().filter(|c| by_trust(c.trust)).take(MAX_RETRIEVED_CAPTURES);
-    let untrusted = captures
-        .iter()
-        .filter(|c| include_untrusted && !by_trust(c.trust))
-        .take(MAX_RETRIEVED_CAPTURES);
-    out.extend(
-        trusted
-            .chain(untrusted)
-            .map(|cap| RetrievedContext {
+    let since = Utc::now() - chrono::Duration::hours(CAPTURE_LOOKBACK_HOURS);
+    for &trust in &legs {
+        let filter = CaptureSearchFilter {
+            domains: domains.clone(),
+            semantic_domains: scope.semantic_domains.clone(),
+            trust: Some(trust),
+            lexical_since: Some(since),
+            lexical_unconsolidated_only: true,
+            min_overlap: need,
+            limit: Some(MAX_RETRIEVED_CAPTURES),
+        };
+        let hits = store.search_captures_hybrid(tokens, scope.query, &filter).await?;
+        out.extend(hits.into_iter().map(|hit| {
+            let cap = hit.capture;
+            RetrievedContext {
                 content: format!(
                     "{CAPTURE_CONTEXT_PREFIX}{}): {}",
                     cap.source,
-                    cap.content
-                        .chars()
-                        .take(MAX_CAPTURE_CHARS)
-                        .collect::<String>()
+                    cap.content.chars().take(MAX_CAPTURE_CHARS).collect::<String>()
                 ),
                 domain: cap.domain,
                 trust: cap.trust,
                 source_ref: Some(cap.id.to_string()),
-            }),
-    );
-
+            }
+        }));
+    }
     Ok(out)
 }
 

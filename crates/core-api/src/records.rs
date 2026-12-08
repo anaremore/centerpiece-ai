@@ -213,6 +213,8 @@ pub async fn create_task(
     };
     state.store.upsert_task(&task).await?;
     state.invalidate_entities();
+    // Issue #100: embedded locally in the background; never delays the answer.
+    state.memory_embeddings().nudge();
     Ok((StatusCode::CREATED, Json(task)))
 }
 
@@ -310,6 +312,9 @@ pub async fn update_task(
         task.updated_at = Utc::now();
         state.store.upsert_task(&task).await?;
         state.invalidate_entities();
+        // Issue #100: an edited title or notes dropped the sealed embedding (in the store); the
+        // background embedder makes a new one.
+        state.memory_embeddings().nudge();
         Ok(Json(task))
     })
     .await

@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod custom_views;
 pub mod error;
+pub mod fusion;
 mod hardening;
 mod memory_lifecycle;
 mod profile;
@@ -19,6 +20,7 @@ pub use custom_views::{
 };
 pub use surface_eval::{evaluate_surface, SurfaceEvalError, SurfaceSource, MAX_SURFACE_SCAN_ROWS};
 pub use error::{StoreError, StoreResult};
+pub use fusion::{rrf_fuse, FusedRank, RRF_K};
 pub use hardening::{
     ForgetCounts, ForgetStore, PasskeyStore, StoredPasskey, MAX_PASSKEYS,
 };
@@ -30,7 +32,7 @@ pub use search::{
 };
 pub use sqlite::SqliteStore;
 pub use traits::{
-    ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
+    ApprovalFilter, ApprovalStore, AuditFilter, CaptureSearchFilter, CaptureSearchHit, TaskSearchFilter, TaskSearchHit, VaultRecallStore, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
     InsightCompletion, InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
     ConflictResolveOutcome, GoalFilter, JudgedConflictOutcome, JudgedMemoryRef, MemoryConflict, MemoryFilter, MemoryLifecycle, MemorySearchHit, MemoryStore,
     RememberOutcome, TaskInsertOutcome, QueryEmbedding, ProfileStore, ProposalOutcome, UndoOutcome, UndoScope, RawCaptureFilter, RawCaptureStore,

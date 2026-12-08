@@ -17,7 +17,7 @@ use crate::traits::{
     MemoryLifecycle, MemorySearchHit, MemoryStore, QueryEmbedding, RememberOutcome,
 };
 
-use super::memory_search::is_valid_embedding_model;
+use super::memory_search::{is_valid_embedding_model, EmbeddedTable};
 use super::{fmt_ts, limit_to_i64, parse_domain, parse_ts, parse_trust, parse_uuid, SqliteStore};
 
 pub(super) fn read_memory_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<MemoryEntry> {
@@ -185,7 +185,7 @@ impl MemoryStore for SqliteStore {
         model: &str,
         embedding: &[f32],
     ) -> StoreResult<bool> {
-        self.write_memory_embedding(id, model, embedding, None).await
+        self.write_sealed_embedding(EmbeddedTable::Memories, id, model, embedding, None).await
     }
 
     async fn set_memory_embedding_if_unchanged(
@@ -195,7 +195,7 @@ impl MemoryStore for SqliteStore {
         embedding: &[f32],
         expected_updated_at: DateTime<Utc>,
     ) -> StoreResult<bool> {
-        self.write_memory_embedding(id, model, embedding, Some(expected_updated_at))
+        self.write_sealed_embedding(EmbeddedTable::Memories, id, model, embedding, Some(expected_updated_at))
             .await
     }
 

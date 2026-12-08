@@ -74,6 +74,8 @@ mod disconnect_tests;
 mod tool_status_tests;
 
 #[cfg(test)]
+mod semantic_vault_tests;
+#[cfg(test)]
 mod stage_tests;
 
 /// There is deliberately no field for a consent grant, a trust level or a cloud model: those are

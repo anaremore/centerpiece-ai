@@ -188,11 +188,19 @@ impl PersonalLocalTools {
         self
     }
 
-    /// Saved notes are embedded locally through `embeddings` (Issue #41).
+    /// Saved notes (Issue #41) and created or edited tasks (Issue #100) are embedded locally
+    /// through `embeddings`.
     #[must_use]
     pub fn with_embeddings(mut self, embeddings: Arc<crate::MemoryEmbeddings>) -> Self {
         self.embeddings = Some(embeddings);
         self
+    }
+
+    /// Embeds what is pending in the background; never blocks the tool call.
+    fn nudge_embeddings(&self) {
+        if let Some(embeddings) = &self.embeddings {
+            embeddings.nudge();
+        }
     }
 }
 
@@ -788,6 +796,7 @@ impl PersonalLocalTools {
             .await
             .map_err(|err| store_error(&err))?;
         self.record_creation();
+        self.nudge_embeddings();
         Ok(match due_at {
             Some(due) => format!("Added {} to the tasks, due {}.", quoted(&task.title), day(due)),
             None => format!("Added {} to the tasks.", quoted(&task.title)),
@@ -870,6 +879,7 @@ impl PersonalLocalTools {
             .upsert_task(&task)
             .await
             .map_err(|err| store_error(&err))?;
+        self.nudge_embeddings();
         Ok(if said.is_empty() {
             format!("{name} already looked like that; nothing changed.")
         } else {
@@ -928,9 +938,7 @@ impl PersonalLocalTools {
                 .map_err(|err| store_error(&err))?,
         }
         self.record_creation();
-        if let Some(embeddings) = &self.embeddings {
-            embeddings.nudge();
-        }
+        self.nudge_embeddings();
         Ok(format!("Saved a note: {}.", quoted(&entry.title)))
     }
 
@@ -977,6 +985,7 @@ impl PersonalLocalTools {
             .await
             .map_err(|err| store_error(&err))?;
         self.record_creation();
+        self.nudge_embeddings();
         Ok(format!(
             "Reminder set for {}: {}.",
             day_and_time(at),

@@ -289,6 +289,67 @@ pub struct RawCaptureFilter {
     pub newest_first: bool,
 }
 
+/// Filter of [`VaultRecallStore::search_captures_hybrid`] (Issue #100, `ADR-061`). Every field is
+/// applied in SQL, before any top-K, so rows it leaves out can never crowd out rows it keeps.
+/// Expired captures are never returned.
+#[derive(Debug, Clone, Default)]
+pub struct CaptureSearchFilter {
+    /// Both legs: only captures of these domains. Empty: every domain.
+    pub domains: Vec<DomainTag>,
+    /// The semantic leg only: narrows it further to these domains. Empty: no narrowing.
+    pub semantic_domains: Vec<DomainTag>,
+    /// Both legs: only captures stored with this trust.
+    pub trust: Option<TrustTaint>,
+    /// The lexical leg only (it decrypts what it scans): captured at or after this time.
+    pub lexical_since: Option<DateTime<Utc>>,
+    /// The lexical leg only: captures not yet consolidated.
+    pub lexical_unconsolidated_only: bool,
+    /// The lexical leg: how many of the query tokens a capture must contain as whole words
+    /// (`crate::salient::overlap`); at least 1.
+    pub min_overlap: usize,
+    /// Most hits returned (default 20).
+    pub limit: Option<usize>,
+}
+
+/// Filter of [`VaultRecallStore::search_tasks_hybrid`] (Issue #100, `ADR-061`). Every field is
+/// applied in SQL, before any top-K.
+#[derive(Debug, Clone, Default)]
+pub struct TaskSearchFilter {
+    /// Both legs: only tasks of these domains. Empty: every domain.
+    pub domains: Vec<DomainTag>,
+    /// The semantic leg only: narrows it further to these domains. Empty: no narrowing.
+    pub semantic_domains: Vec<DomainTag>,
+    /// Both legs: only tasks stored with this trust.
+    pub trust: Option<TrustTaint>,
+    /// Both legs: only `open` and `in_progress` tasks.
+    pub open_only: bool,
+    /// The lexical leg: how many of the query tokens a task's title must contain; at least 1.
+    pub min_overlap: usize,
+    /// Most hits returned (default 20).
+    pub limit: Option<usize>,
+}
+
+/// A vault capture found by [`VaultRecallStore::search_captures_hybrid`], with its stored domain
+/// and trust (in `capture`) and its place in each leg.
+#[derive(Debug, Clone)]
+pub struct CaptureSearchHit {
+    pub capture: RawCapture,
+    /// Reciprocal Rank Fusion score.
+    pub score: f64,
+    pub lexical_rank: Option<usize>,
+    pub vector_rank: Option<usize>,
+}
+
+/// A task found by [`VaultRecallStore::search_tasks_hybrid`], with its stored domain and trust.
+#[derive(Debug, Clone)]
+pub struct TaskSearchHit {
+    pub task: TaskItem,
+    /// Reciprocal Rank Fusion score.
+    pub score: f64,
+    pub lexical_rank: Option<usize>,
+    pub vector_rank: Option<usize>,
+}
+
 /// Filter parameters for querying `health_metrics` (ALL pushed into SQL `WHERE`).
 #[derive(Debug, Clone, Default)]
 pub struct HealthMetricFilter {
@@ -620,6 +681,58 @@ pub trait RawCaptureStore: Send + Sync {
     async fn purge_expired_raw_captures(&self, now: DateTime<Utc>) -> StoreResult<u64>;
     /// Panic "Forget Last 15m / 1h" control: deletes all raw captures with `captured_at >= since`.
     async fn purge_since(&self, since: DateTime<Utc>) -> StoreResult<u64>;
+}
+
+/// Issue #100 (`ADR-061`): encrypted local semantic hybrid recall over vault captures (mail,
+/// calendar, notes, ...) and tasks, on the same footing as memories (Issue #41, `ADR-027`).
+///
+/// Embeddings are sealed with the vault AEAD, bound to the row: captures to
+/// `captures:embedding:{id}:{domain}:{trust}:{model}`, tasks to
+/// `tasks:embedding:{id}:{domain}:{trust}:{model}`. No plaintext vector is ever stored.
+#[async_trait]
+pub trait VaultRecallStore: Send + Sync {
+    /// Hybrid lexical + semantic search over unexpired captures, fused by Reciprocal Rank Fusion.
+    ///
+    /// Lexical leg: the captures in the filter's window, oldest first (at most
+    /// `crate::sqlite::MAX_CAPTURE_LEXICAL_SCAN` of them), that contain at least `min_overlap` of
+    /// `tokens` as whole words. Semantic leg, only with `query_embedding`: the captures embedded by
+    /// its model whose cosine similarity reaches its `min_similarity` (and is above zero); a
+    /// sealed embedding that does not open under its row's AAD, or differs in length, is skipped.
+    /// With `None` the result is the lexical leg alone, in its own order.
+    async fn search_captures_hybrid(
+        &self,
+        tokens: &[String],
+        query_embedding: Option<&QueryEmbedding>,
+        filter: &CaptureSearchFilter,
+    ) -> StoreResult<Vec<CaptureSearchHit>>;
+    /// The same over tasks. The lexical leg matches titles (by priority, then age; at most
+    /// `crate::sqlite::MAX_TASK_LEXICAL_SCAN` tasks), the semantic leg the title and notes.
+    async fn search_tasks_hybrid(
+        &self,
+        tokens: &[String],
+        query_embedding: Option<&QueryEmbedding>,
+        filter: &TaskSearchFilter,
+    ) -> StoreResult<Vec<TaskSearchHit>>;
+    /// Seals `embedding` (made by the local `model`) for capture `id`, replacing any earlier one.
+    /// Captures are never updated in place, so no compare-and-set is needed: the domain and trust
+    /// are re-checked in the write transaction. `false` if there is no such capture. Refuses an
+    /// empty, oversized or non-finite vector and a malformed model name.
+    async fn set_capture_embedding(&self, id: Uuid, model: &str, embedding: &[f32]) -> StoreResult<bool>;
+    /// Seals `embedding` for task `id`, only if its `updated_at` still equals
+    /// `expected_updated_at` inside the write transaction (as `set_memory_embedding_if_unchanged`),
+    /// so a slow embed of pre-edit text never lands over a newer edit.
+    async fn set_task_embedding_if_unchanged(
+        &self,
+        id: Uuid,
+        model: &str,
+        embedding: &[f32],
+        expected_updated_at: DateTime<Utc>,
+    ) -> StoreResult<bool>;
+    /// Newest first, up to `limit` unexpired captures with no embedding by `model`.
+    async fn list_unembedded_captures(&self, model: &str, limit: usize) -> StoreResult<Vec<RawCapture>>;
+    /// Most recently updated first, up to `limit` open or in-progress tasks with no embedding by
+    /// `model`.
+    async fn list_unembedded_tasks(&self, model: &str, limit: usize) -> StoreResult<Vec<TaskItem>>;
 }
 
 #[async_trait]

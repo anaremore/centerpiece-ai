@@ -147,7 +147,9 @@ pub use voice_install::{
     ManagedVoiceStatus, PinnedFile, PinnedRuntime, VoicePins, MAX_REDIRECTS,
     ONNXRUNTIME_VERSION, PINNED_VOICE_CDN_HOSTS, PINNED_VOICE_CDN_SUFFIXES,
 };
-pub use memory_embed::{MemoryEmbeddings, EMBED_BACKFILL_BATCH, SEMANTIC_MIN_SIMILARITY};
+pub use memory_embed::{
+    MemoryEmbeddings, EMBED_BACKFILL_BATCH, MAX_VAULT_EMBED_CHARS, SEMANTIC_MIN_SIMILARITY,
+};
 pub use os_tools::{start_personal_tools, PERSONAL_SERVER_ID};
 pub use web_images::{
     check_fetch_url, read_capped, start_web_tools, validate_raster_image, HttpsWebImagesNet,

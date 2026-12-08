@@ -9,6 +9,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::crypto::VaultCipher;
 use crate::error::{StoreError, StoreResult};
+use crate::fusion::rrf_fuse;
 use crate::salient;
 use crate::traits::{MemoryFilter, MemorySearchHit, MemoryStore, QueryEmbedding};
 
@@ -18,19 +19,69 @@ use super::memories::{
 };
 use super::{fmt_ts, limit_to_i64, parse_ts, parse_uuid, SqliteStore};
 
-const RRF_K: f64 = 60.0;
-
 /// Largest embedding stored or compared (Issue #41). Local embedding models stay far below it.
 pub const MAX_EMBEDDING_DIMS: usize = 8192;
 /// Longest embedding model name stored.
 const MAX_EMBEDDING_MODEL_LEN: usize = 256;
 /// Most sealed embeddings one semantic query decrypts, newest first.
-const MAX_VECTOR_SCAN_ROWS: usize = 50_000;
+pub(super) const MAX_VECTOR_SCAN_ROWS: usize = 50_000;
 
-/// The associated data of a memory's sealed embedding: moving the blob to another row, or
-/// changing the row's domain, trust or model tag in SQLite, makes it fail to decrypt.
+/// A table whose rows carry an AEAD-sealed embedding (`embedding_enc`) and the local model that
+/// made it (`embedding_model`): memories (Issue #41, `ADR-027`), vault captures and tasks
+/// (Issue #100, `ADR-061`). The SQL fragments below are fixed strings, never user input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EmbeddedTable {
+    Memories,
+    Captures,
+    Tasks,
+}
+
+impl EmbeddedTable {
+    const fn table(self) -> &'static str {
+        match self {
+            Self::Memories => "memories",
+            Self::Captures => "raw_captures",
+            Self::Tasks => "tasks",
+        }
+    }
+
+    /// The first field of the row-bound AAD.
+    const fn aad_prefix(self) -> &'static str {
+        match self {
+            Self::Memories => "memories",
+            Self::Captures => "captures",
+            Self::Tasks => "tasks",
+        }
+    }
+
+    /// The column a write re-checks (compare-and-set) and the semantic scan's newest-first order.
+    /// A capture is never updated in place, so its capture time stands in for a version.
+    const fn version_column(self) -> &'static str {
+        match self {
+            Self::Memories | Self::Tasks => "updated_at",
+            Self::Captures => "captured_at",
+        }
+    }
+
+    const fn scan_order_column(self) -> &'static str {
+        match self {
+            Self::Memories => "created_at",
+            Self::Captures => "captured_at",
+            Self::Tasks => "updated_at",
+        }
+    }
+
+    /// The associated data of a row's sealed embedding: moving the blob to another row or table,
+    /// or changing the row's domain, trust or model tag in SQLite, makes it fail to decrypt.
+    pub(super) fn aad(self, id: &str, domain: &str, trust: &str, model: &str) -> String {
+        format!("{}:embedding:{id}:{domain}:{trust}:{model}", self.aad_prefix())
+    }
+}
+
+/// `memories:embedding:{id}:{domain}:{trust}:{model}` ([`EmbeddedTable::aad`]).
+#[cfg(test)]
 pub(super) fn embedding_aad(id: &str, domain: &str, trust: &str, model: &str) -> String {
-    format!("memories:embedding:{id}:{domain}:{trust}:{model}")
+    EmbeddedTable::Memories.aad(id, domain, trust, model)
 }
 
 pub(super) fn is_valid_embedding_model(model: &str) -> bool {
@@ -39,7 +90,7 @@ pub(super) fn is_valid_embedding_model(model: &str) -> bool {
         && model.chars().all(|c| c.is_ascii_graphic())
 }
 
-fn is_valid_embedding(vector: &[f32]) -> bool {
+pub(super) fn is_valid_embedding(vector: &[f32]) -> bool {
     !vector.is_empty() && vector.len() <= MAX_EMBEDDING_DIMS && vector.iter().all(|v| v.is_finite())
 }
 
@@ -140,12 +191,17 @@ fn score_decrypted_memory_tokens(entry: &MemoryEntry, query_tokens: &[String]) -
 }
 
 impl SqliteStore {
-    pub(super) async fn write_memory_embedding(
+    /// Seals `embedding` for row `id` of `table`, bound to the row's domain, trust and `model`
+    /// ([`EmbeddedTable::aad`]). With `expected_version`, only while the row's version column
+    /// ([`EmbeddedTable::version_column`]) still holds it. `Ok(false)` if the row is gone or
+    /// changed; the domain, trust and version are re-checked in the same write transaction.
+    pub(super) async fn write_sealed_embedding(
         &self,
+        table: EmbeddedTable,
         id: Uuid,
         model: &str,
         embedding: &[f32],
-        expected_updated_at: Option<DateTime<Utc>>,
+        expected_version: Option<DateTime<Utc>>,
     ) -> StoreResult<bool> {
         if !is_valid_embedding_model(model) {
             return Err(StoreError::InvalidData(
@@ -159,35 +215,37 @@ impl SqliteStore {
         }
         let model = model.to_owned();
         let vector = Zeroizing::new(embedding.to_vec());
+        let (name, version) = (table.table(), table.version_column());
+        // Memories also wipe the legacy plaintext column (always `NULL` since migration 11).
+        let legacy = if table == EmbeddedTable::Memories {
+            "embedding = NULL, "
+        } else {
+            ""
+        };
+        let select = format!("SELECT domain, trust, {version} FROM {name} WHERE id = ?1");
+        let update = format!(
+            "UPDATE {name} SET {legacy}embedding_enc = ?1, embedding_model = ?2
+             WHERE id = ?3 AND domain = ?4 AND trust = ?5 AND {version} = ?6"
+        );
         self.with_writer(move |conn, cipher| {
             let id_str = id.to_string();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let row: Option<(String, String, String)> = tx
-                .query_row(
-                    "SELECT domain, trust, updated_at FROM memories WHERE id = ?1",
-                    params![&id_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
+                .query_row(&select, params![&id_str], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
                 .optional()?;
-            let Some((domain, trust, updated_at)) = row else {
+            let Some((domain, trust, current)) = row else {
                 return Ok(false);
             };
-            if let Some(expected) = expected_updated_at {
-                if parse_ts(&updated_at)? != expected {
+            if let Some(expected) = expected_version {
+                if parse_ts(&current)? != expected {
                     return Ok(false);
                 }
             }
-            let sealed = seal_embedding(
-                cipher,
-                &embedding_aad(&id_str, &domain, &trust, &model),
-                &vector,
-            )?;
-            // Bound to the domain, trust, and updated_at just read, inside the same write transaction.
-            let changed = tx.execute(
-                "UPDATE memories SET embedding = NULL, embedding_enc = ?1, embedding_model = ?2
-                 WHERE id = ?3 AND domain = ?4 AND trust = ?5 AND updated_at = ?6",
-                params![sealed, model, id_str, domain, trust, updated_at],
-            )?;
+            let sealed = seal_embedding(cipher, &table.aad(&id_str, &domain, &trust, &model), &vector)?;
+            // Bound to the domain, trust and version just read, inside the same write transaction.
+            let changed = tx.execute(&update, params![sealed, model, id_str, domain, trust, current])?;
             tx.commit()?;
             Ok(changed == 1)
         })
@@ -462,25 +520,25 @@ impl SqliteStore {
 
         self.with_reader(move |conn, cipher| {
             let mut entries_by_id: HashMap<Uuid, MemoryEntry> = HashMap::new();
-            let mut bm25_ranks: HashMap<Uuid, usize> = HashMap::new();
-            let mut vector_ranks: HashMap<Uuid, usize> = HashMap::new();
 
             // 1. Lexical leg (FTS5 BM25 under sqlcipher, or encrypted-token rank without sqlcipher)
-            for (idx, hit) in text_hits.into_iter().enumerate() {
-                bm25_ranks.insert(hit.entry.id, idx + 1);
+            let mut lexical: Vec<Uuid> = Vec::with_capacity(text_hits.len());
+            for hit in text_hits {
+                lexical.push(hit.entry.id);
                 entries_by_id.insert(hit.entry.id, hit.entry);
             }
 
             // 2. Semantic leg: open only the sealed embeddings of the query's model (filters in
             //    SQL), score them, and decrypt the text of the top-K winners alone.
+            let mut semantic: Vec<Uuid> = Vec::new();
             if let Some(query) = query_embedding.as_ref() {
                 let scored = score_sealed_embeddings(conn, cipher, query, &filter, top_k)?;
                 let mut fetch_stmt = conn.prepare(
                     "SELECT id, title_enc, content_enc, domain, trust, source_refs_json, embedding, created_at, updated_at
                      FROM memories WHERE id = ?1",
                 )?;
-                for (idx, (id, _sim)) in scored.into_iter().enumerate() {
-                    vector_ranks.insert(id, idx + 1);
+                for (id, _sim) in scored {
+                    semantic.push(id);
                     if let std::collections::hash_map::Entry::Vacant(slot) = entries_by_id.entry(id)
                     {
                         let mut r = fetch_stmt.query(params![id.to_string()])?;
@@ -491,46 +549,23 @@ impl SqliteStore {
                 }
             }
 
-            // 3. Reciprocal Rank Fusion (RRF)
-            let mut hits: Vec<MemorySearchHit> = entries_by_id
+            // 3. Reciprocal Rank Fusion (RRF), shared with every hybrid search.
+            let mut hits: Vec<MemorySearchHit> = rrf_fuse(lexical, semantic)
                 .into_iter()
-                .map(|(id, entry)| {
-                    let b_rank = bm25_ranks.get(&id).copied();
-                    let v_rank = vector_ranks.get(&id).copied();
-                    let mut rrf = 0.0_f64;
-                    if let Some(r) = b_rank {
-                        rrf += 1.0 / (RRF_K + r as f64);
-                    }
-                    if let Some(r) = v_rank {
-                        rrf += 1.0 / (RRF_K + r as f64);
-                    }
-                    MemorySearchHit {
+                .filter_map(|fused| {
+                    entries_by_id.remove(&fused.key).map(|entry| MemorySearchHit {
                         entry,
-                        score: rrf,
-                        bm25_rank: b_rank,
-                        vector_rank: v_rank,
-                    }
+                        score: fused.score,
+                        bm25_rank: fused.lexical_rank,
+                        vector_rank: fused.vector_rank,
+                    })
                 })
                 .collect();
-
-            // Ties (same fused score) go to the better lexical rank, then the id, so the order
-            // never depends on hash-map iteration.
-            hits.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| {
-                        a.bm25_rank
-                            .unwrap_or(usize::MAX)
-                            .cmp(&b.bm25_rank.unwrap_or(usize::MAX))
-                    })
-                    .then_with(|| a.entry.id.cmp(&b.entry.id))
-            });
             hits.truncate(limit);
             Ok(hits)
         })
         .await
     }
-
 }
 
 /// The semantic leg of [`MemoryStore::search_memories_hybrid`]: `(id, cosine)` of the best
@@ -543,42 +578,64 @@ fn score_sealed_embeddings(
     filter: &MemoryFilter,
     top_k: usize,
 ) -> StoreResult<Vec<(Uuid, f64)>> {
-    let mut sql = String::from(
-        "SELECT id, domain, trust, embedding_enc FROM memories
-         WHERE embedding_enc IS NOT NULL AND embedding_model = ?",
-    );
-    let mut p: Vec<Value> = vec![Value::Text(query.model().to_owned())];
-    for clause in lifecycle_clauses(filter, "") {
-        sql.push_str(" AND ");
-        sql.push_str(&clause);
-    }
+    let mut clauses = lifecycle_clauses(filter, "");
+    let mut p: Vec<Value> = Vec::new();
     if let Some(domain) = filter.domain {
-        sql.push_str(" AND domain = ?");
+        clauses.push("domain = ?".to_owned());
         p.push(Value::Text(domain.as_str().to_owned()));
     }
     if let Some(trust) = filter.trust {
-        sql.push_str(" AND trust = ?");
+        clauses.push("trust = ?".to_owned());
         p.push(Value::Text(trust.as_str().to_owned()));
     }
     if let Some(since) = filter.since {
-        sql.push_str(" AND created_at >= ?");
+        clauses.push("created_at >= ?".to_owned());
         p.push(Value::Text(fmt_ts(since)));
     }
     if let Some(until) = filter.until {
-        sql.push_str(" AND created_at <= ?");
+        clauses.push("created_at <= ?".to_owned());
         p.push(Value::Text(fmt_ts(until)));
     }
     if let Some(prefix) = filter.exclude_source_ref_prefix.clone() {
-        sql.push_str(" AND ");
-        sql.push_str(EXCLUDE_SOURCE_REF_CLAUSE);
+        clauses.push(EXCLUDE_SOURCE_REF_CLAUSE.to_owned());
         push_source_ref_prefix(&mut p, prefix);
     }
-    sql.push_str(" ORDER BY created_at DESC LIMIT ?");
-    p.push(Value::Integer(limit_to_i64(MAX_VECTOR_SCAN_ROWS)));
+    score_sealed_rows(conn, cipher, query, EmbeddedTable::Memories, &clauses, p, top_k)
+}
+
+/// The semantic leg of every hybrid search: `(id, cosine)` of the best `top_k` rows of `table`
+/// embedded by `query.model()` that match `clauses` (SQL with `?` placeholders bound to `p`, in
+/// order), best first. At most [`MAX_VECTOR_SCAN_ROWS`] rows are opened, newest first. A row
+/// whose sealed embedding does not open under its own row-bound AAD ([`EmbeddedTable::aad`]),
+/// whose length differs from the query's, or whose similarity is not above zero and at least
+/// `query.min_similarity()`, is skipped. Every opened vector is zeroized when dropped.
+pub(super) fn score_sealed_rows(
+    conn: &Connection,
+    cipher: &VaultCipher,
+    query: &QueryEmbedding,
+    table: EmbeddedTable,
+    clauses: &[String],
+    p: Vec<Value>,
+    top_k: usize,
+) -> StoreResult<Vec<(Uuid, f64)>> {
+    let mut sql = format!(
+        "SELECT id, domain, trust, embedding_enc FROM {}
+         WHERE embedding_enc IS NOT NULL AND embedding_model = ?",
+        table.table()
+    );
+    let mut params: Vec<Value> = Vec::with_capacity(p.len() + 2);
+    params.push(Value::Text(query.model().to_owned()));
+    params.extend(p);
+    for clause in clauses {
+        sql.push_str(" AND ");
+        sql.push_str(clause);
+    }
+    sql.push_str(&format!(" ORDER BY {} DESC LIMIT ?", table.scan_order_column()));
+    params.push(Value::Integer(limit_to_i64(MAX_VECTOR_SCAN_ROWS)));
 
     let qvec = query.vector();
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(p.iter()))?;
+    let mut rows = stmt.query(params_from_iter(params.iter()))?;
     let mut scored: Vec<(Uuid, f64)> = Vec::new();
     let mut skipped = 0_usize;
     while let Some(row) = rows.next()? {
@@ -586,7 +643,7 @@ fn score_sealed_embeddings(
         let domain: String = row.get(1)?;
         let trust: String = row.get(2)?;
         let mut blob: Vec<u8> = row.get(3)?;
-        let aad = embedding_aad(&id_str, &domain, &trust, query.model());
+        let aad = table.aad(&id_str, &domain, &trust, query.model());
         let opened = open_embedding(cipher, &aad, &blob);
         blob.zeroize();
         let Some(emb) = opened.filter(|emb| emb.len() == qvec.len()) else {
@@ -600,10 +657,9 @@ fn score_sealed_embeddings(
     }
     if skipped > 0 {
         // Counts only: never a row's id or content.
-        tracing::debug!(skipped, "sealed memory embeddings skipped (model, length or integrity)");
+        tracing::debug!(skipped, table = table.table(), "sealed embeddings skipped (model, length or integrity)");
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     scored.truncate(top_k);
     Ok(scored)
 }
-

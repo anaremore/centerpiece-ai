@@ -30,13 +30,15 @@ mod tasks;
 mod threads;
 mod usage;
 mod vault;
+mod vault_search;
 
 pub(crate) use memories::upsert_memory_tx;
 pub use memory_search::MAX_EMBEDDING_DIMS;
+pub use vault_search::{MAX_CAPTURE_LEXICAL_SCAN, MAX_TASK_LEXICAL_SCAN};
 pub(crate) use tasks::upsert_task_tx;
 
 #[cfg(test)]
-use memory_search::{embedding_aad, open_embedding, seal_embedding};
+use memory_search::{embedding_aad, open_embedding, seal_embedding, EmbeddedTable};
 
 #[derive(Debug)]
 struct ReaderCustomizer {
@@ -263,6 +265,10 @@ pub(super) fn deserialize_domains(json: &str) -> StoreResult<BTreeSet<DomainTag>
 #[cfg(test)]
 #[path = "../sqlite_embedding_tests.rs"]
 mod embedding_tests;
+
+#[cfg(test)]
+#[path = "../sqlite_vault_search_tests.rs"]
+mod vault_search_tests;
 
 #[cfg(test)]
 #[path = "../sqlite_insight_tests.rs"]

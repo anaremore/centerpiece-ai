@@ -116,6 +116,13 @@ impl TaskStore for SqliteStore {
     }
 }
 
+/// The columns [`read_task_row`] reads, in its order.
+pub(super) const TASK_COLUMNS: &str =
+    "id, title_enc, notes_enc, status, priority, due_at, domain, trust, source_ref, created_at, updated_at";
+
+/// A stored task's domain, trust, sealed title and sealed notes, as `upsert_task_tx` reads them.
+type StoredTaskText = (String, String, Vec<u8>, Option<Vec<u8>>);
+
 /// The body of [`TaskStore::upsert_task`], inside the caller's write transaction.
 pub(crate) fn upsert_task_tx(
     tx: &Transaction<'_>,
@@ -123,15 +130,19 @@ pub(crate) fn upsert_task_tx(
     task: &TaskItem,
 ) -> StoreResult<()> {
     let id_str = task.id.to_string();
-    let existing: Option<(String, String)> = tx
+    let existing: Option<StoredTaskText> = tx
         .query_row(
-            "SELECT domain, trust FROM tasks WHERE id = ?1",
+            "SELECT domain, trust, title_enc, notes_enc FROM tasks WHERE id = ?1",
             params![&id_str],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
 
-    let effective_trust = if let Some((existing_domain_s, existing_trust_s)) = existing {
+    // Issue #100 (ADR-061): a sealed embedding survives an update only if it still describes the
+    // task and still decrypts: same trust (bound into its AAD), same title and notes. Otherwise it
+    // is cleared in this same statement, so a stale vector is never served.
+    let mut keep_embedding = false;
+    let effective_trust = if let Some((existing_domain_s, existing_trust_s, old_title, old_notes)) = existing {
         let existing_domain = parse_domain(&existing_domain_s)?;
         if existing_domain != task.domain {
             return Err(StoreError::InvalidData(format!(
@@ -140,7 +151,25 @@ pub(crate) fn upsert_task_tx(
             )));
         }
         let existing_trust = parse_trust(&existing_trust_s)?;
-        existing_trust.combine(task.trust)
+        let effective = existing_trust.combine(task.trust);
+        let same_title = cipher
+            .decrypt_str(
+                &format!("tasks:title:{id_str}:{existing_domain_s}:{existing_trust_s}"),
+                &old_title,
+            )
+            .is_ok_and(|title| title == task.title);
+        let same_notes = match (&old_notes, &task.notes) {
+            (None, None) => true,
+            (Some(blob), Some(notes)) => cipher
+                .decrypt_str(
+                    &format!("tasks:notes:{id_str}:{existing_domain_s}:{existing_trust_s}"),
+                    blob,
+                )
+                .is_ok_and(|old| old == *notes),
+            _ => false,
+        };
+        keep_embedding = same_title && same_notes && effective == existing_trust;
+        effective
     } else {
         task.trust
     };
@@ -177,6 +206,8 @@ pub(crate) fn upsert_task_tx(
             due_at = excluded.due_at,
             trust = excluded.trust,
             source_ref = excluded.source_ref,
+            embedding_enc = CASE WHEN ?12 THEN tasks.embedding_enc ELSE NULL END,
+            embedding_model = CASE WHEN ?12 THEN tasks.embedding_model ELSE NULL END,
             updated_at = excluded.updated_at",
         params![
             id_str,
@@ -190,12 +221,13 @@ pub(crate) fn upsert_task_tx(
             task.source_ref,
             fmt_ts(task.created_at),
             fmt_ts(task.updated_at),
+            keep_embedding,
         ],
     )?;
     Ok(())
 }
 
-fn read_task_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<TaskItem> {
+pub(super) fn read_task_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<TaskItem> {
     let id_str: String = row.get(0)?;
     let title_enc: Vec<u8> = row.get(1)?;
     let notes_enc: Option<Vec<u8>> = row.get(2)?;

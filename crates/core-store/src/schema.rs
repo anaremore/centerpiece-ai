@@ -620,6 +620,22 @@ CREATE INDEX IF NOT EXISTS idx_custom_view_revisions_created
     ON custom_view_revisions(created_at);
 "#;
 
+/// Version 17 (Issue #100, ADR-061): encrypted semantic recall for vault captures and tasks.
+///
+/// `raw_captures.embedding_enc` / `tasks.embedding_enc` hold an embedding sealed with the vault
+/// AEAD, bound to `captures:embedding:{id}:{domain}:{trust}:{model}` and
+/// `tasks:embedding:{id}:{domain}:{trust}:{model}`; `embedding_model` names the local model that
+/// made it, so only vectors of the query's own model are compared. No plaintext vector column
+/// exists. Deleting a row (pruning, `forget_since`, `DELETE /tasks/:id`) takes its embedding.
+const MIGRATION_V17: &str = r#"
+ALTER TABLE raw_captures ADD COLUMN embedding_enc BLOB;
+ALTER TABLE raw_captures ADD COLUMN embedding_model TEXT;
+ALTER TABLE tasks ADD COLUMN embedding_enc BLOB;
+ALTER TABLE tasks ADD COLUMN embedding_model TEXT;
+CREATE INDEX IF NOT EXISTS idx_raw_captures_embedding_model ON raw_captures(embedding_model);
+CREATE INDEX IF NOT EXISTS idx_tasks_embedding_model ON tasks(embedding_model);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -800,6 +816,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![16_i64, &now],
+        )?;
+    }
+    let has_v17: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 17)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v17 {
+        tx.execute_batch(MIGRATION_V17)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![17_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -1528,5 +1556,66 @@ mod tests {
             .query_row("SELECT count(*) FROM custom_view_revisions", [], |r| r.get(0))
             .expect("left");
         assert_eq!(left, 0);
+    }
+
+    /// Issue #100 (ADR-061): a version-16 database gains the sealed-embedding columns on
+    /// `raw_captures` and `tasks` once, keeps its rows (with no embedding), and gains no plaintext
+    /// vector column. Fails without V17 (no such column).
+    #[test]
+    fn version_16_database_gains_sealed_capture_and_task_embeddings_once() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+            MIGRATION_V14,
+            MIGRATION_V15,
+            MIGRATION_V16,
+        ] {
+            conn.execute_batch(batch).expect("old schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''), (11, ''), (12, ''), (13, ''), (14, ''), (15, ''), (16, '');
+             INSERT INTO raw_captures (id, source, content_enc, domain, trust, captured_at, expires_at)
+                VALUES ('c1', 'imap:x', x'00', 'email', 'untrusted_external', '1', '2');
+             INSERT INTO tasks (id, title_enc, status, priority, domain, trust, created_at, updated_at)
+                VALUES ('t1', x'00', 'open', 1, 'tasks', 'trusted_user', '1', '1');",
+        )
+        .expect("v16 data");
+
+        apply_migrations(&mut conn).expect("upgrade");
+        apply_migrations(&mut conn).expect("reopen is a no-op");
+
+        let (v17, unembedded): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM schema_migrations WHERE version = 17),
+                        (SELECT count(*) FROM raw_captures WHERE embedding_enc IS NULL AND embedding_model IS NULL)
+                      + (SELECT count(*) FROM tasks WHERE embedding_enc IS NULL AND embedding_model IS NULL)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("counts");
+        assert_eq!((v17, unembedded), (1, 2));
+        for table in ["raw_captures", "tasks"] {
+            let plaintext: i64 = conn
+                .query_row(
+                    &format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name = 'embedding'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("columns");
+            assert_eq!(plaintext, 0, "{table} must have no plaintext embedding column");
+        }
     }
 }

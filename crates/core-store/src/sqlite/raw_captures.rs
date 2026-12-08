@@ -2,9 +2,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use core_types::RawCapture;
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Row, TransactionBehavior};
 use uuid::Uuid;
 
+use crate::crypto::VaultCipher;
 use crate::error::StoreResult;
 use crate::traits::{RawCaptureFilter, RawCaptureStore};
 
@@ -99,38 +100,7 @@ impl RawCaptureStore for SqliteStore {
             let mut rows = stmt.query(params_from_iter(p.iter()))?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
-                let id_str: String = row.get(0)?;
-                let source: String = row.get(1)?;
-                let content_enc: Vec<u8> = row.get(2)?;
-                let domain_str: String = row.get(3)?;
-                let trust_str: String = row.get(4)?;
-                let metadata_enc: Option<Vec<u8>> = row.get(5)?;
-                let captured_at_str: String = row.get(6)?;
-                let expires_at_str: String = row.get(7)?;
-                let consolidated_int: i64 = row.get(8)?;
-
-                let content = cipher.decrypt_str(
-                    &format!("raw_captures:content:{id_str}:{domain_str}:{trust_str}"),
-                    &content_enc,
-                )?;
-                let metadata_json = match metadata_enc {
-                    Some(blob) => Some(cipher.decrypt_str(
-                        &format!("raw_captures:metadata:{id_str}:{domain_str}:{trust_str}"),
-                        &blob,
-                    )?),
-                    None => None,
-                };
-                out.push(RawCapture {
-                    id: parse_uuid(&id_str)?,
-                    source,
-                    content,
-                    domain: parse_domain(&domain_str)?,
-                    trust: parse_trust(&trust_str)?,
-                    metadata_json,
-                    captured_at: parse_ts(&captured_at_str)?,
-                    expires_at: parse_ts(&expires_at_str)?,
-                    consolidated: consolidated_int != 0,
-                });
+                out.push(read_capture_row(row, cipher)?);
             }
             Ok(out)
         })
@@ -181,3 +151,43 @@ impl RawCaptureStore for SqliteStore {
     }
 }
 
+
+/// The columns [`read_capture_row`] reads, in its order.
+pub(super) const CAPTURE_COLUMNS: &str =
+    "id, source, content_enc, domain, trust, metadata_enc, captured_at, expires_at, consolidated";
+
+/// One `raw_captures` row of [`CAPTURE_COLUMNS`], decrypted under its row-bound AADs.
+pub(super) fn read_capture_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<RawCapture> {
+    let id_str: String = row.get(0)?;
+    let source: String = row.get(1)?;
+    let content_enc: Vec<u8> = row.get(2)?;
+    let domain_str: String = row.get(3)?;
+    let trust_str: String = row.get(4)?;
+    let metadata_enc: Option<Vec<u8>> = row.get(5)?;
+    let captured_at_str: String = row.get(6)?;
+    let expires_at_str: String = row.get(7)?;
+    let consolidated_int: i64 = row.get(8)?;
+
+    let content = cipher.decrypt_str(
+        &format!("raw_captures:content:{id_str}:{domain_str}:{trust_str}"),
+        &content_enc,
+    )?;
+    let metadata_json = match metadata_enc {
+        Some(blob) => Some(cipher.decrypt_str(
+            &format!("raw_captures:metadata:{id_str}:{domain_str}:{trust_str}"),
+            &blob,
+        )?),
+        None => None,
+    };
+    Ok(RawCapture {
+        id: parse_uuid(&id_str)?,
+        source,
+        content,
+        domain: parse_domain(&domain_str)?,
+        trust: parse_trust(&trust_str)?,
+        metadata_json,
+        captured_at: parse_ts(&captured_at_str)?,
+        expires_at: parse_ts(&expires_at_str)?,
+        consolidated: consolidated_int != 0,
+    })
+}
