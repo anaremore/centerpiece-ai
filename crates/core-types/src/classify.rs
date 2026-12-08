@@ -848,7 +848,7 @@ pub fn follow_up_domains_with_capabilities<'a>(
 /// Issue #99 review (B2): [`follow_up_domains_with_capabilities`] where each earlier user message
 /// also brings the domains stored with it (`ChatMessage::domains`, AEAD-bound with the row): what
 /// Stage 2 (a vault name), Stage 3 or a retrieved record found for that turn, which its text alone
-/// does not show ("Who is Zephyrine Okafor?" was `notes`; "Costco totals?" was `finance`). Their
+/// does not show ("Who is Zephyrine Okafor?" was `health`; "Costco totals?" was `finance`). Their
 /// union with the text's own topical domains is carried; a stored domain the hub cannot serve
 /// (`capabilities`) is not. Additive only: the text alone carries a subset of it.
 #[must_use]

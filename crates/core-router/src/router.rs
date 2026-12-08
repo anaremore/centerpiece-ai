@@ -284,10 +284,10 @@ pub struct RouteRequest {
     /// text-only-cloud image pre-hydration uses it (still behind its own `public`-only checks and
     /// the MCP privacy gate) instead of its offline word-list fallback.
     pub image_query: Option<String>,
-    /// Issue #99 review (SF1): the turn dropped a private topic it carried from the turn before
-    /// it (Stage 3 said `world` / `chat`). Set by the host; never read by the router. The host
-    /// then runs no outbound search for the turn: no image pre-hydration, and neither
-    /// `web__search_images` nor `web__search` is offered.
+    /// Issue #99 review (SF1 + SF-R2-1): the turn dropped a private topic it carried from the turn
+    /// before it (Stage 3 said `world` / `chat`). The host runs no outbound search for the turn
+    /// (no image pre-hydration, and neither `web__search_images` nor `web__search` is offered), and
+    /// the router also suppresses subscription CLI server-side `allow_web_search` (`ADR-058`).
     pub public_search_blocked: bool,
 }
 
@@ -2116,15 +2116,18 @@ impl ModelRouter {
                 });
                 let mut cloud_prepared = cloud_prepared;
                 cloud_prepared.effort = Some(profile.effort.effort);
-                // Issue #96 (`ADR-058`): decided from what the clean room carries, never from the
-                // turn's own input alone. The CLI dispatcher checks the cleared domains again.
-                let web_search = cloud_web_search_allowed(
-                    &policy,
-                    &clean.domains,
-                    req.answer_only,
-                    force_local,
-                    req.priority == LocalPriority::Background,
-                );
+                // Issue #96 (`ADR-058`) + Issue #99 (`SF-R2-1`): decided from what the clean room
+                // carries, never from the turn's own input alone, and blocked whenever a dropped
+                // soft carry set `public_search_blocked`. The CLI dispatcher checks the cleared
+                // domains again.
+                let web_search = !req.public_search_blocked
+                    && cloud_web_search_allowed(
+                        &policy,
+                        &clean.domains,
+                        req.answer_only,
+                        force_local,
+                        req.priority == LocalPriority::Background,
+                    );
                 cloud_prepared.allow_web_search = web_search;
                 let goal_count = select_goals_for_turn(&profile.goals, &clean.domains).len();
 
