@@ -519,17 +519,18 @@ export async function startMobileCompanion(options: MobileCompanionOptions): Pro
       const got = await readType(hc, recordType, since, HEALTH_CONNECT_READ_LIMIT);
       reads.push({ recordType, since, read: got.records as HealthConnectRecord[] });
     }
-    // Taken (deleted natively) only once every read above succeeded: a read error must not cost
-    // the staged gap records.
+    // Nutrition: whole local days, re-summed, sent only when a day's figure changed. Read before
+    // `takeStaged()` so a transient nutrition IPC error never loses staged gap records.
+    const readStartMs = nutritionReadStart(tracker, at, options.localDays);
+    const meals = await readType(hc, NUTRITION_RECORD_TYPE, readStartMs, HEALTH_CONNECT_NUTRITION_READ_LIMIT);
+    // Taken (deleted natively) only once all 6 foreground reads above succeeded: a read error must
+    // not cost the staged gap records.
     const staged = await takeStaged();
     const records: HealthConnectRecord[] = [];
     for (const { recordType, since, read } of reads) {
       records.push(...read, ...stagedGap(staged.get(recordType) ?? [], since, read));
     }
     const plan = await tracker.planHealthConnect(records, at);
-    // Nutrition: whole local days, re-summed, sent only when a day's figure changed.
-    const readStartMs = nutritionReadStart(tracker, at, options.localDays);
-    const meals = await readType(hc, NUTRITION_RECORD_TYPE, readStartMs, HEALTH_CONNECT_NUTRITION_READ_LIMIT);
     const nutrition = await planNutritionDays(meals.records as HealthConnectNutritionRecord[], {
       tracker,
       now: at,
