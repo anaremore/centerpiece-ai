@@ -25,6 +25,13 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 
 ---
 
+## Parked for Carbon Architecture Review (When Carbon Frees Up)
+
+- **Spotify `shunt` (`spotify/portal-ai-plugins`):** `PreToolUse` local-model digest for big files (`>350` lines) / noisy logs to cut cloud token burn — evaluate for our own factory workflow and `Public`/`CloudAllowed` turns (never `LocalOnly` per `ADR-025`).
+- **Local Boss → Cloud Consultant (`ask_cloud_reasoner`, non-ablated):** Invert `shunt` for private turns so the local model holds 100% of `TaintedContext` and can call a gated `ask_cloud_reasoner(abstract_question)` tool to get frontier reasoning on a de-identified sub-problem, then join the answer locally. Security boundary strictly in Rust: (1) deterministic Hard-PII + vault-entity scan rejecting leaks before egress, (2) 1-tap exact-payload inline approval (`/api/v1/approvals`) showing the verbatim outgoing query as the *only* gate minting `CloudCleared<T>`, and (3) `UntrustedExternal` prompt-injection hardening.
+
+---
+
 ## Deferred (On Hold by Owner Direction)
 
 - **Issue #4c (`apps/web`, Tier B):** Flagship PWA UI & 4-Piece Performance Spine (`docs/archive/research/ui-ux-and-performance.md`, reference mockups in `docs/mockups/`) — held until `#7` + `#6c` are wired so UX grows from real capabilities.
