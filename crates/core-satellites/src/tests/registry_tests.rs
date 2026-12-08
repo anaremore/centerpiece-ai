@@ -13,8 +13,9 @@ use crate::error::{SatelliteError, SatelliteResult, Stage};
 use crate::proto::{DeviceInfoResponse, HelloResponse, Message};
 use crate::psk::SatellitePsk;
 use crate::registry::{
-    heal_address_with, heal_candidates, id_of_vault_key, normalize_mac, record_discovery,
-    vault_key, verify_identity, DiscoveredSatellite, SatelliteConfig, MAX_HEAL_CANDIDATES,
+    connect_verified_with, heal_address_with, heal_candidates, id_of_vault_key, normalize_mac,
+    record_discovery, valid_room, vault_key, verify_identity, DiscoveredSatellite,
+    SatelliteConfig, MAX_HEAL_CANDIDATES, MAX_ROOM_LEN, VAULT_KEY_PREFIX,
 };
 
 const LONG: Duration = Duration::from_secs(5);
@@ -94,6 +95,22 @@ fn config_is_validated() {
     assert!(make("k", "", None, lan(5), 6053, "aabbccddeeff").is_err());
     assert!(make("k", "a\u{7}b", None, lan(5), 6053, "aabbccddeeff").is_err());
     assert!(make("k", "n", Some(""), lan(5), 6053, "aabbccddeeff").is_err());
+    // Issue #92: the room is injected into spoken commands, so it is short plain text.
+    assert!(make("k", "n", Some("   "), lan(5), 6053, "aabbccddeeff").is_err(), "blank room");
+    assert!(make("k", "n", Some("<b>Kitchen</b>"), lan(5), 6053, "aabbccddeeff").is_err());
+    assert!(make("k", "n", Some("Kitchen>"), lan(5), 6053, "aabbccddeeff").is_err());
+    assert!(make("k", "n", Some("Kit\nchen"), lan(5), 6053, "aabbccddeeff").is_err());
+    let long_room = "r".repeat(MAX_ROOM_LEN + 1);
+    assert!(make("k", "n", Some(&long_room), lan(5), 6053, "aabbccddeeff").is_err());
+    let max_room = "r".repeat(MAX_ROOM_LEN);
+    assert!(make("k", "n", Some(&max_room), lan(5), 6053, "aabbccddeeff").is_ok());
+    assert!(make("k", "n", Some("Küche"), lan(5), 6053, "aabbccddeeff").is_ok(), "unicode room");
+    assert!(valid_room("Living room") && !valid_room("") && !valid_room("a\u{0}b"));
+    assert_eq!(VAULT_KEY_PREFIX, "satellite:esphome:");
+    let relabeled = config().with_labels("Den Satellite", Some("Den")).expect("relabel");
+    assert_eq!((relabeled.name(), relabeled.room()), ("Den Satellite", Some("Den")));
+    assert_eq!(relabeled.mac(), config().mac());
+    assert!(config().with_labels("Den", Some("<Den>")).is_err());
     assert!(matches!(
         make("k", "n", None, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 6053, "aabbccddeeff"),
         Err(SatelliteError::AddressNotAllowed(_))
@@ -270,6 +287,31 @@ async fn mac_mismatch_closes_the_session() {
     assert!(client.is_closed(), "no live session to a wrong-MAC device");
     assert!(matches!(client.ping().await, Err(SatelliteError::Closed)));
     // The mock asserts it saw the connection close.
+    server.await.expect("mock finished");
+}
+
+/// Issue #92 (#90 note N1): every dial verifies the MAC inside the encrypted session. A device that
+/// holds the (shared) PSK but reports another MAC, as after DHCP gave its address to another
+/// satellite, is refused with `MacMismatch` and never returned as a live session.
+#[tokio::test]
+async fn every_dial_verifies_the_mac() {
+    let key = psk();
+    let (addr, server) = identity_device(PSK_BYTES, "AA:BB:CC:DD:EE:00", true).await;
+    let outcome = connect_verified_with(&config(), |_lan_addr| {
+        SatelliteClient::connect_loopback_for_test(addr, &key, CLIENT_INFO, LONG)
+    })
+    .await;
+    assert!(matches!(outcome, Err(SatelliteError::MacMismatch)), "{outcome:?}");
+    server.await.expect("the mock saw the connection close");
+
+    let (addr, server) = identity_device(PSK_BYTES, "aa-bb-cc-dd-ee-ff", false).await;
+    let mut client = connect_verified_with(&config(), |lan_addr| {
+        assert_eq!(lan_addr, config().addr(), "the configured LAN address is dialed");
+        SatelliteClient::connect_loopback_for_test(addr, &key, CLIENT_INFO, LONG)
+    })
+    .await
+    .expect("the configured device");
+    client.ping().await.expect("verified session is live");
     server.await.expect("mock finished");
 }
 

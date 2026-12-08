@@ -45,6 +45,7 @@ mod quota_probe;
 mod records;
 mod reflex;
 mod relay;
+mod satellites;
 pub mod rpc;
 mod schedules;
 mod session;
@@ -105,6 +106,9 @@ pub use notifications::{load_prefs as load_notification_prefs, NOTIFICATION_PREF
 pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};
 pub use lan::{lan_tag, service_type as lan_service_type, start_lan, stop_lan, LanError, LanInfo, DEFAULT_LAN_PORT};
 pub use relay::{start_relay, stop_relay, RelayClient};
+pub use satellites::{
+    start_satellites, SatelliteManager, MAX_CAPTURE_BYTES, MAX_SATELLITES,
+};
 pub use session::{is_secret_shaped, LAUNCH_TICKET_TTL, MAX_LAUNCH_TICKETS, SESSION_TTL_DAYS};
 pub use setup::{
     load_vault_settings, AudioFactory, CliProfileSetting, CliProvider, ManagedByConfig,
@@ -229,6 +233,8 @@ pub struct AppState {
     web_images: Arc<web_images::WebImages>,
     /// Loopback-only local embeddings for semantic memory recall (Issue #41).
     memory_embeddings: Arc<MemoryEmbeddings>,
+    /// Paired ESPHome voice satellites and their supervisors (Issue #92).
+    satellites: Arc<satellites::SatelliteManager>,
     /// Issue #63a: the owner's optional `quota_probe_cmd`. `None` (the default): never spawned.
     quota_probe: Option<Arc<QuotaProbe>>,
 }
@@ -343,6 +349,7 @@ impl AppState {
             spotify,
             web_images: Arc::new(web_images::WebImages::production()),
             memory_embeddings,
+            satellites: Arc::default(),
             quota_probe: None,
         }
     }
@@ -410,6 +417,21 @@ impl AppState {
     pub fn with_hue_net(mut self, net: HueNet) -> Self {
         self.hue = Arc::new(hue::HueManager::new(net));
         self.rebuild_jobs();
+        self
+    }
+
+    /// Paired voice satellites (Issue #92). The daemon starts the saved ones
+    /// ([`start_satellites`]) and stops them all at shutdown; the routes pair and remove them live.
+    pub fn satellites(&self) -> &SatelliteManager {
+        &self.satellites
+    }
+
+    /// Reaches satellites through `net` with the voice loop's `timings`, instead of the LAN. For
+    /// tests; call it before any satellite starts. Not compiled into production.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_satellites(mut self, manager: satellites::SatelliteManager) -> Self {
+        self.satellites = Arc::new(manager);
         self
     }
 
@@ -976,6 +998,17 @@ pub fn app(state: AppState) -> Router {
             "/connectors/google/:slug/photos/session/:session_id/import",
             post(google_photos::import),
         )
+        // Local voice satellites (Issue #92): paired, listed, renamed, removed and chimed on this
+        // machine only. Never echoes a key; the handlers also refuse a paired device (`403`).
+        .route(
+            "/satellites",
+            get(satellites::list).post(satellites::create),
+        )
+        .route(
+            "/satellites/:id",
+            patch(satellites::update).delete(satellites::delete),
+        )
+        .route("/satellites/:id/test-chime", post(satellites::test_chime))
         .route("/auth/logout", post(session::logout))
         // Unknown paths are behind the token too, so the API surface cannot be probed without it.
         .fallback(|| async { ApiError::not_found("endpoint") })
@@ -1058,6 +1091,9 @@ mod contradiction_judge_tests;
 
 #[cfg(test)]
 mod usage_tests;
+
+#[cfg(test)]
+mod satellites_tests;
 
 #[cfg(test)]
 mod thread_search_tests;

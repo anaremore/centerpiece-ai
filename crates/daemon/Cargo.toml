@@ -64,6 +64,8 @@ keyring = { version = "3.6.3", default-features = false, features = ["apple-nati
 
 [dev-dependencies]
 core-e2ee = { path = "../core-e2ee" }
+# Seals test vault entries for the satellite start-up tests (Issue #92).
+core-satellites = { path = "../core-satellites" }
 tempfile = "3.13"
 tokio-tungstenite = "0.24"
 uuid.workspace = true

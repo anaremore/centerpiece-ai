@@ -28,7 +28,6 @@ snow = { version = "0.10.3", default-features = false, features = [
 ] }
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 zeroize.workspace = true
 
 [features]
@@ -36,3 +35,6 @@ default = []
 # Live mDNS discovery of ESPHome devices. The address filter and the IP-heal logic are always
 # built; only the multicast browse needs this.
 mdns = ["dep:mdns-sd"]
+# The in-process mock ESPHome device and the loopback-only dial path, for the tests of dependent
+# crates (Issue #92). Only ever enabled from `[dev-dependencies]`; never in a release build.
+test-support = []

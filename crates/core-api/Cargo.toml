@@ -17,6 +17,9 @@ core-e2ee = { path = "../core-e2ee" }
 core-heartbeat = { path = "../core-heartbeat" }
 core-mcp = { path = "../core-mcp" }
 core-router = { path = "../core-router" }
+# Local voice satellites over the ESPHome Native API (Issue #92): the LAN-only Noise client, its
+# full-duplex session and the PCM helpers; `mdns` for the IP heal after a DHCP move.
+core-satellites = { path = "../core-satellites", features = ["mdns"] }
 core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
 # The managed local voice (Issue #35a): its file layout. The sidecar itself runs in its own process.
@@ -70,6 +73,8 @@ test-support = ["dep:tempfile"]
 [dev-dependencies]
 # The integration tests use `test_support` (Issue #73).
 core-api = { path = ".", features = ["test-support"] }
+# The in-process mock ESPHome device and loopback dial path for the satellite tests (Issue #92).
+core-satellites = { path = "../core-satellites", features = ["mdns", "test-support"] }
 # The local TLS stand-in bridge for the Hue route tests (Issue #25a).
 core-connectors = { path = "../core-connectors", features = ["test-support"] }
 # A software authenticator for the passkey tests.

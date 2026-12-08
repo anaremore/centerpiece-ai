@@ -23,10 +23,15 @@ use crate::psk::SatellitePsk;
 pub const ESPHOME_SERVICE_TYPE: &str = "_esphomelib._tcp.local.";
 /// Vault key prefix of a satellite's sealed configuration.
 pub const VAULT_PREFIX: &str = "satellite:esphome:";
+/// The same prefix under the name the daemon's satellite store uses (Issue #92).
+pub const VAULT_KEY_PREFIX: &str = VAULT_PREFIX;
 /// Longest satellite id (a slug).
 pub const MAX_ID_LEN: usize = 64;
-/// Longest display name or room.
+/// Longest display name.
 pub const MAX_LABEL_LEN: usize = 128;
+/// Longest room (Issue #92). The room is a trusted hint the daemon puts into a spoken command
+/// ("turn off the lights" -> "turn off the kitchen lights"), so it is short and plain text.
+pub const MAX_ROOM_LEN: usize = 64;
 /// Version of [`SatelliteConfig::to_vault_bytes`]'s payload.
 const VAULT_VERSION: u32 = 1;
 /// Most addresses kept per discovered device.
@@ -63,6 +68,18 @@ fn valid_id(id: &str) -> bool {
 
 fn valid_label(label: &str) -> bool {
     label.len() <= MAX_LABEL_LEN && !label.chars().any(char::is_control)
+}
+
+/// Whether `room` may be stored as a satellite's room: non-empty, at most [`MAX_ROOM_LEN`]
+/// characters, not only whitespace, and free of control characters and angle brackets (it is
+/// injected into commands and must never carry markup).
+#[must_use]
+pub fn valid_room(room: &str) -> bool {
+    !room.trim().is_empty()
+        && room.chars().count() <= MAX_ROOM_LEN
+        && !room
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>'))
 }
 
 /// The vault key of satellite `id`.
@@ -122,7 +139,7 @@ impl SatelliteConfig {
         if name.is_empty() || !valid_label(name) {
             return Err(SatelliteError::InvalidConfig("name"));
         }
-        if room.is_some_and(|room| room.is_empty() || !valid_label(room)) {
+        if room.is_some_and(|room| !valid_room(room)) {
             return Err(SatelliteError::InvalidConfig("room"));
         }
         crate::client::check_lan_target(SocketAddr::new(host_ip, port))?;
@@ -177,6 +194,19 @@ impl SatelliteConfig {
     #[must_use]
     pub const fn psk(&self) -> &SatellitePsk {
         &self.psk
+    }
+
+    /// This configuration with another display name and room (validated like [`Self::new`]).
+    pub fn with_labels(&self, name: &str, room: Option<&str>) -> SatelliteResult<Self> {
+        Self::new(
+            &self.id,
+            name,
+            room,
+            self.host_ip,
+            self.port,
+            &self.mac,
+            self.psk.clone(),
+        )
     }
 
     /// This configuration at another address (validated like [`Self::new`]).
@@ -363,6 +393,39 @@ where
     }
 }
 
+/// Dials `config` on the LAN ([`SatelliteClient::connect_lan`]) and runs [`verify_identity`]
+/// before returning the session (Issue #92, closing #90 note N1).
+///
+/// The Noise handshake only proves that the device holds the PSK. When several satellites share
+/// one PSK and DHCP hands one's address to another, the handshake alone would succeed against the
+/// wrong room; the MAC inside the encrypted `DeviceInfoResponse` is what pins the session to this
+/// configuration. A mismatch is [`SatelliteError::MacMismatch`] and the session is closed.
+pub async fn connect_verified(
+    config: &SatelliteConfig,
+    client_info: &str,
+) -> SatelliteResult<SatelliteClient> {
+    let psk = config.psk();
+    connect_verified_with(config, |addr| {
+        SatelliteClient::connect_lan(addr, psk, client_info)
+    })
+    .await
+}
+
+/// [`connect_verified`] with the dialer supplied (tests dial an in-process mock on loopback).
+pub async fn connect_verified_with<S, D, Fut>(
+    config: &SatelliteConfig,
+    dial: D,
+) -> SatelliteResult<SatelliteClient<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    D: FnOnce(SocketAddr) -> Fut,
+    Fut: Future<Output = SatelliteResult<SatelliteClient<S>>>,
+{
+    let mut client = dial(config.addr()).await?;
+    verify_identity(&mut client, config).await?;
+    Ok(client)
+}
+
 /// Tries each candidate from [`heal_candidates`] (at most [`MAX_HEAL_CANDIDATES`], all within
 /// [`HEAL_TIMEOUT`]); the first that completes the Noise handshake with `config`'s PSK **and**
 /// reports `config`'s MAC inside the session becomes the new address. Returns the healed
@@ -380,10 +443,11 @@ pub async fn heal_address(
     .await
 }
 
-/// [`heal_address`] with the dialer and overall bound supplied (tests dial an in-process mock).
-/// `dial` receives each candidate's LAN address, already checked by
-/// [`SatelliteConfig::with_host_ip`].
-pub(crate) async fn heal_address_with<S, D, Fut>(
+/// [`heal_address`] with the dialer and overall bound supplied (the daemon's supervisor passes its
+/// own dialer, which tests point at an in-process mock). `dial` receives each candidate's LAN
+/// address, already checked by [`SatelliteConfig::with_host_ip`]; the identity check is still done
+/// here, whatever the dialer.
+pub async fn heal_address_with<S, D, Fut>(
     config: &SatelliteConfig,
     discovered: &[DiscoveredSatellite],
     limit: Duration,

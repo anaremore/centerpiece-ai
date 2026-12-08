@@ -105,9 +105,12 @@ impl SatelliteClient<TcpStream> {
         Self::dial(addr, psk, client_info, HANDSHAKE_TIMEOUT).await
     }
 
-    /// Test-only dial path to an in-process mock on loopback. Never compiled into a release.
-    #[cfg(test)]
-    pub(crate) async fn connect_loopback_for_test(
+    /// Test-only dial path to an in-process mock on loopback. Compiled only for this crate's tests
+    /// and behind the `test-support` feature, which only `[dev-dependencies]` enable; never in a
+    /// release build. Refuses anything but a loopback address.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn connect_loopback_for_test(
         addr: SocketAddr,
         psk: &SatellitePsk,
         client_info: &str,
