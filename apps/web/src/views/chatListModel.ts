@@ -3,6 +3,8 @@
  * relative time on each row. No DOM, no React.
  */
 
+import type { Domain } from "../api.ts";
+import { previewTopic } from "../classify.ts";
 import { fuzzyScore } from "../components/commandPaletteModel.ts";
 
 export type ChatFilter = "all" | "local" | "archived";
@@ -106,4 +108,23 @@ export function mergeThreadPages<T extends { id: string; updated_at: string }>(
 /** The chats without the one with `id`. */
 export function withoutThread<T extends { id: string }>(list: readonly T[], id: string): T[] {
   return list.filter((item) => item.id !== id);
+}
+
+/** At most this many topic chips on a phone's chat row. */
+export const MAX_ROW_TOPICS = 2;
+
+/**
+ * Issue #93: the topics a chat row shows, most telling first. A thread's `taint_domains` is the
+ * sticky union of everything its turns were allowed to see, including the LifeMap ambient context
+ * (status lines such as steps or unread mail, open tasks) that every local turn reads. That union
+ * is a privacy record and stays as it is; as a label it is noise ("Health · Email +2" on a chat
+ * about the lights). So a row names only the tainted domains its own title is about, by the same
+ * Layer A preview as the composer's topic chip. A title about nothing personal shows none, and
+ * its squircle is the neutral General mark.
+ */
+export function threadTopics(item: { title: string; taint_domains: readonly Domain[] }): Domain[] {
+  const tainted = new Set(item.taint_domains);
+  return previewTopic(item.title)
+    .domains.filter((domain) => domain !== "public" && tainted.has(domain))
+    .slice(0, MAX_ROW_TOPICS);
 }

@@ -1,4 +1,5 @@
 import {
+  Activity,
   Archive,
   ArchiveRestore,
   ArrowDown,
@@ -17,6 +18,7 @@ import {
   FileAudio,
   FileText,
   HardDrive,
+  HeartPulse,
   ImageIcon,
   Lightbulb,
   ListChecks,
@@ -82,6 +84,7 @@ import {
 import { useBrand } from "../brand";
 import { previewTopic } from "../classify";
 import { DomainCards } from "../components/cards";
+import { DOMAIN_INK, INK_WELL, kindInk } from "../components/domainInk";
 import { BottomSheet } from "../components/BottomSheet";
 import {
   clearFocusMessage,
@@ -128,9 +131,23 @@ import {
   filterThreads,
   mergeThreadPages,
   relativeTime,
+  threadTopics,
   visibleHits,
   withoutThread,
 } from "./chatListModel";
+import {
+  acceptsPointer,
+  browserHapticEnv,
+  crossedDeep,
+  hapticTick,
+  moveSwipe,
+  pxOf,
+  releaseSwipe,
+  restingOffset,
+  SNAP_PX,
+  type SwipeState,
+  startSwipe,
+} from "./chatSwipeModel";
 import { composerRoute } from "./turnRouting";
 import { createUndoSlot } from "./archiveUndo";
 import { type ConnectableDomain, connectedDomains, pickStarters, type StarterKind } from "./starters";
@@ -283,8 +300,11 @@ function useChatSearch(query: string, archived?: ThreadArchiveFilter) {
   return found;
 }
 
-/** Issue #68: how a message a search hit opened is marked for a moment (existing utilities). */
-const FLASH = ["bg-ask/10", "ring-1", "ring-ask/30", "rounded-lg", "motion-safe:animate-pulse"];
+/**
+ * Issue #68: how a message a search hit opened is marked for a moment (existing utilities). Issue
+ * #93: in terracotta, since a found message is not waiting on a decision.
+ */
+const FLASH = ["bg-accent/12", "ring-1", "ring-accent/35", "rounded-lg", "motion-safe:animate-pulse"];
 
 /**
  * Issue #68: scrolls a message into the middle of the transcript and marks it briefly. After two
@@ -1386,6 +1406,8 @@ export function Chat({
         error={threads.error ?? railError}
         onOpen={openFromList}
         onMore={setActionsFor}
+        onArchive={(item) => void (item.archived_at ? unarchiveThread(item) : archiveThread(item))}
+        onDelete={setDeleting}
         onNew={() => newChat()}
         onSpeak={() => newChat(true)}
       />
@@ -1521,7 +1543,10 @@ export function Chat({
 
         <Transcript active={active} follow={followKey(thread?.id, messages, turn)}>
           {messages.length === 0 && !turn && !error && (
-            <div className="m-auto flex w-full max-w-xl flex-col items-center gap-6 text-center text-muted">
+            <>
+            {/* Issue #93: the empty canvas's faint brass light, behind the welcome. */}
+            <div aria-hidden className="lamp-wash pointer-events-none absolute inset-x-0 top-0 h-[560px]" />
+            <div className="relative m-auto flex w-full max-w-xl flex-col items-center gap-6 text-center text-muted">
               <div>
                 <p className="text-lg font-medium tracking-tight text-text">What is on your mind?</p>
                 <p className="mt-1">
@@ -1532,6 +1557,7 @@ export function Chat({
               </div>
               <StarterPrompts onPick={(prompt) => void submit(prompt)} />
             </div>
+            </>
           )}
           {messages.map((message, index) => {
             const prompt =
@@ -1743,6 +1769,9 @@ export function Chat({
  * Issue #64: a phone's chat list (Level 1), the first screen of the app. The product name, a
  * search, `All | Local | Archived`, chats by Today / Yesterday / Earlier, and `+ New chat` with a
  * `Speak` button in thumb reach. Each row's `⋯` opens Rename, Archive and Delete.
+ *
+ * Issue #93: a row also swipes left (touch only) onto Archive and Delete…, and a deep swipe
+ * archives. One row is open at a time; scrolling, a new filter or search, or a tap closes it.
  */
 function ChatList({
   className,
@@ -1753,6 +1782,8 @@ function ChatList({
   error,
   onOpen,
   onMore,
+  onArchive,
+  onDelete,
   onNew,
   onSpeak,
   canLoadMore,
@@ -1775,6 +1806,10 @@ function ChatList({
   error?: string;
   onOpen: (item: Thread) => void;
   onMore: (item: Thread) => void;
+  /** Archive, or Unarchive for an archived chat; the swipe's commit and its round button. */
+  onArchive: (item: Thread) => void;
+  /** Asks first, in the permanent-delete sheet. */
+  onDelete: (item: Thread) => void;
   onNew: () => void;
   onSpeak: () => void;
 }) {
@@ -1782,12 +1817,16 @@ function ChatList({
   const [filter, setFilter] = useState<ChatFilter>("all");
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
+  /** Issue #93: the one row swiped open, if any. */
+  const [swipedId, setSwipedId] = useState<string>();
+  const closeSwipe = () => setSwipedId(undefined);
   const shown = filterThreads(active, archived, filter, searching ? query : "");
   const groups = recencyGroups(shown);
   const found = useChatSearch(searching ? query : "", filter === "archived" ? true : false);
   const hits = visibleHits(found.hits, filter, shown);
   const now = Date.now();
   const closeSearch = () => {
+    closeSwipe();
     setSearching(false);
     setQuery("");
   };
@@ -1802,7 +1841,10 @@ function ChatList({
               placeholder="Search chats"
               autoFocus
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                closeSwipe();
+                setQuery(event.target.value);
+              }}
               onKeyDown={(event) => {
                 if (event.key === "Escape") closeSearch();
               }}
@@ -1827,7 +1869,11 @@ function ChatList({
           )}
           <button
             type="button"
-            onClick={() => (searching ? closeSearch() : setSearching(true))}
+            onClick={() => {
+              closeSwipe();
+              if (searching) closeSearch();
+              else setSearching(true);
+            }}
             aria-label={searching ? "Close search" : "Search chats"}
             className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text"
           >
@@ -1840,7 +1886,10 @@ function ChatList({
               key={choice.id}
               type="button"
               aria-pressed={filter === choice.id}
-              onClick={() => setFilter(choice.id)}
+              onClick={() => {
+                closeSwipe();
+                setFilter(choice.id);
+              }}
               className="inline-flex min-h-8 items-center rounded-full border border-line px-3 text-xs font-medium text-muted transition-colors hover:text-text aria-pressed:border-transparent aria-pressed:bg-text aria-pressed:text-bg"
             >
               {choice.label}
@@ -1849,7 +1898,10 @@ function ChatList({
           ))}
         </div>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-2 pb-36">
+      <div
+        onScroll={() => swipedId !== undefined && closeSwipe()}
+        className="min-h-0 flex-1 overflow-y-auto px-2 pt-2 pb-36"
+      >
         {groups.length === 0 && hits.length === 0 && (
           <p className="px-3 py-10 text-center text-muted">
             {query.trim() && searching
@@ -1874,8 +1926,21 @@ function ChatList({
                   current={item.id === currentId}
                   replying={item.id === replyingId}
                   time={relativeTime(item.updated_at, now)}
-                  onOpen={() => onOpen(item)}
-                  onMore={() => onMore(item)}
+                  open={swipedId === item.id}
+                  // A tap while a row is open only closes it.
+                  onOpen={() => (swipedId === undefined ? onOpen(item) : closeSwipe())}
+                  onMore={() => (swipedId === undefined ? onMore(item) : closeSwipe())}
+                  onSwipeStart={() => swipedId !== undefined && swipedId !== item.id && closeSwipe()}
+                  onSwipeOpen={() => setSwipedId(item.id)}
+                  onSwipeClose={() => swipedId === item.id && closeSwipe()}
+                  onArchive={() => {
+                    closeSwipe();
+                    onArchive(item);
+                  }}
+                  onDelete={() => {
+                    closeSwipe();
+                    onDelete(item);
+                  }}
                 />
               ))}
             </ul>
@@ -1972,63 +2037,246 @@ function LoadMoreButton({ busy, onClick }: { busy: boolean; onClick: () => void 
   );
 }
 
-/** One chat on a phone's list: title, time, lock, topics, `Replying…`, and its `⋯` actions. */
+/** Issue #93: a domain's glyph in a chat row's squircle. */
+const DOMAIN_ICON: Record<Domain, LucideIcon> = {
+  calendar: Calendar,
+  tasks: CheckSquare,
+  finance: Wallet,
+  health: HeartPulse,
+  smart_home: Lightbulb,
+  media: Music,
+  notes: FileText,
+  audio: FileAudio,
+  email: Mail,
+  vision: ImageIcon,
+  activity: Activity,
+  public: MessageCircle,
+};
+
+/**
+ * Issue #93: a 20×20 low-chroma squircle for a chat's main topic, in its mineral ink, so a list
+ * scans at a glance. A general chat gets the neutral mark.
+ */
+function DomainSquircle({ domain = "public" }: { domain?: Domain }) {
+  const Icon = DOMAIN_ICON[domain];
+  return (
+    <span
+      aria-hidden
+      data-ink={DOMAIN_INK[domain]}
+      className={`grid size-5 shrink-0 place-items-center rounded-[6px] ${INK_WELL[DOMAIN_INK[domain]]}`}
+    >
+      <Icon className="size-3" />
+    </span>
+  );
+}
+
+/** The current safe-area inset on one side, in px (0 off a phone). */
+function safeInset(side: "left" | "right"): number {
+  return pxOf(getComputedStyle(document.documentElement).getPropertyValue(`--safe-${side}`));
+}
+
+/**
+ * One chat on a phone's list: its topic squircle, title, time, lock, topics, `Replying…`, and its
+ * `⋯` actions. Issue #93: it swipes left onto Archive (Unarchive) and Delete… (`chatSwipeModel`).
+ * The drag writes the row's transform directly, so it never re-renders mid-swipe; only a release
+ * that opens, closes or archives tells the list.
+ */
 function ChatListRow({
   item,
   current,
   replying,
   time,
+  open,
   onOpen,
   onMore,
+  onSwipeStart,
+  onSwipeOpen,
+  onSwipeClose,
+  onArchive,
+  onDelete,
 }: {
   item: Thread;
   current: boolean;
   replying: boolean;
   time: string;
+  /** Swiped open on its two round actions. */
+  open: boolean;
   onOpen: () => void;
   onMore: () => void;
+  onSwipeStart: () => void;
+  onSwipeOpen: () => void;
+  onSwipeClose: () => void;
+  onArchive: () => void;
+  onDelete: () => void;
 }) {
-  const topics = item.taint_domains.filter((domain) => domain !== "public");
+  const topics = threadTopics(item);
+  const archived = Boolean(item.archived_at);
+  const ArchiveIcon = archived ? ArchiveRestore : Archive;
+  const archiveLabel = archived ? "Unarchive" : "Archive";
+  const rowRef = useRef<HTMLLIElement>(null);
+  const slideRef = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ pointer: number; state: SwipeState } | null>(null);
+  /** Set once a touch became a swipe: the click that may follow it must not open the chat. */
+  const swallowClick = useRef(false);
+
+  function paint(offset: number, deep: boolean, animate: boolean) {
+    const row = rowRef.current;
+    const slide = slideRef.current;
+    if (!row || !slide) return;
+    slide.style.transition = animate ? "transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1)" : "none";
+    slide.style.transform = offset === 0 ? "" : `translate3d(${offset}px, 0, 0)`;
+    row.style.setProperty("--swipe", `${-offset}px`);
+    row.toggleAttribute("data-deep", deep);
+  }
+
+  useEffect(() => {
+    if (!drag.current) paint(open ? -SNAP_PX : 0, false, true);
+  }, [open]);
+
+  function finish(pointer: number, release: ReturnType<typeof releaseSwipe>, state: SwipeState) {
+    if (drag.current?.pointer !== pointer) return;
+    drag.current = null;
+    rowRef.current?.removeAttribute("data-dragging");
+    if (release === "none") return;
+    paint(restingOffset(release, state), release === "commit", true);
+    if (release === "commit") {
+      // Synchronously, so the row leaves the list before it could paint back at rest.
+      flushSync(onArchive);
+      paint(0, false, false);
+    } else if (release === "open") onSwipeOpen();
+    else onSwipeClose();
+  }
+
   return (
-    <li className="flex items-stretch rounded-xl aria-[current]:bg-raised" aria-current={current ? "true" : undefined}>
-      <button
-        type="button"
-        onClick={onOpen}
-        className="flex min-h-14 min-w-0 grow flex-col justify-center gap-0.5 rounded-xl py-2 pl-3 text-left transition-colors active:bg-raised"
+    <li
+      ref={rowRef}
+      aria-current={current ? "true" : undefined}
+      className="group relative overflow-hidden rounded-xl"
+    >
+      {/* Under the row: revealed as it slides left. Hidden from AT and Tab while closed. */}
+      <div
+        aria-hidden={!open}
+        className="absolute inset-y-0 right-0 flex w-[var(--swipe,0px)] items-center justify-end gap-3 overflow-hidden px-3 transition-[width] duration-200 group-data-[dragging]:transition-none"
       >
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 grow truncate font-medium">{item.title}</span>
-          <span className="shrink-0 text-xs text-muted tabular-nums">{time}</span>
-        </span>
-        <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
-          {replying && (
-            <span role="status" className="shrink-0 font-medium text-text motion-safe:animate-pulse">
-              Replying…
-            </span>
-          )}
-          {item.locked_local && (
-            <Badge tone="local" className="shrink-0">
-              <Lock aria-hidden className="size-3" />
-              Local
-            </Badge>
-          )}
-          {topics.slice(0, 2).map((domain) => (
-            <span key={domain} className="shrink-0 rounded-md bg-panel px-1.5 py-px ring-1 ring-line ring-inset">
-              {domainLabel[domain]}
-            </span>
-          ))}
-          {topics.length > 2 && <span className="shrink-0">+{topics.length - 2}</span>}
-        </span>
-      </button>
-      <button
-        type="button"
-        onClick={onMore}
-        aria-label={`Actions for ${item.title}`}
-        aria-haspopup="dialog"
-        className="flex w-11 shrink-0 items-center justify-center rounded-xl text-muted transition-colors hover:text-text active:bg-raised"
+        <button
+          type="button"
+          tabIndex={open ? 0 : -1}
+          onClick={onDelete}
+          aria-label={`Delete ${item.title}…`}
+          title="Delete…"
+          className="grid size-11 shrink-0 place-items-center rounded-full bg-danger/15 text-danger group-data-[deep]:hidden"
+        >
+          <Trash2 aria-hidden className="size-5" />
+        </button>
+        <button
+          type="button"
+          tabIndex={open ? 0 : -1}
+          onClick={onArchive}
+          aria-label={`${archiveLabel} ${item.title}`}
+          title={archiveLabel}
+          className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-2 rounded-full bg-raised text-text ring-1 ring-line ring-inset group-data-[deep]:grow group-data-[deep]:justify-start group-data-[deep]:bg-text group-data-[deep]:px-4 group-data-[deep]:text-bg group-data-[deep]:ring-0"
+        >
+          <ArchiveIcon aria-hidden className="size-5 shrink-0" />
+          <span className="hidden text-sm font-medium group-data-[deep]:inline">{archiveLabel}</span>
+        </button>
+      </div>
+      <div
+        ref={slideRef}
+        className="relative flex touch-pan-y items-stretch rounded-xl bg-bg group-aria-[current]:bg-raised"
+        onPointerDown={(event) => {
+          swallowClick.current = false;
+          if (!event.isPrimary) return;
+          const viewport = {
+            innerWidth: window.innerWidth,
+            safeLeft: safeInset("left"),
+            safeRight: safeInset("right"),
+          };
+          if (!acceptsPointer(event, viewport)) return;
+          onSwipeStart();
+          drag.current = {
+            pointer: event.pointerId,
+            state: startSwipe(event.clientX, event.clientY, event.timeStamp, event.currentTarget.offsetWidth, open),
+          };
+        }}
+        onPointerMove={(event) => {
+          const held = drag.current;
+          if (!held || held.pointer !== event.pointerId) return;
+          const next = moveSwipe(held.state, event.clientX, event.clientY, event.timeStamp);
+          if (next.phase === "scroll") {
+            drag.current = null;
+            return;
+          }
+          if (next.phase === "swipe") {
+            if (held.state.phase === "pending") {
+              swallowClick.current = true;
+              event.currentTarget.setPointerCapture?.(event.pointerId);
+              rowRef.current?.setAttribute("data-dragging", "");
+            }
+            if (crossedDeep(held.state, next)) hapticTick(browserHapticEnv());
+            paint(next.offset, next.deep, false);
+          }
+          held.state = next;
+        }}
+        onPointerUp={(event) => {
+          const held = drag.current;
+          if (!held || held.pointer !== event.pointerId) return;
+          const last = moveSwipe(held.state, event.clientX, event.clientY, event.timeStamp);
+          finish(event.pointerId, releaseSwipe(last), last);
+        }}
+        onPointerCancel={(event) => {
+          const held = drag.current;
+          if (!held || held.pointer !== event.pointerId) return;
+          // The browser took the touch: settle back where the row rested.
+          finish(event.pointerId, held.state.phase === "swipe" ? (open ? "open" : "close") : "none", held.state);
+        }}
+        onClickCapture={(event) => {
+          if (!swallowClick.current) return;
+          swallowClick.current = false;
+          event.preventDefault();
+          event.stopPropagation();
+        }}
       >
-        <Ellipsis aria-hidden className="size-5" />
-      </button>
+        <button
+          type="button"
+          onClick={onOpen}
+          className="flex min-h-14 min-w-0 grow items-center gap-3 rounded-xl py-2 pl-3 text-left transition-colors active:bg-raised"
+        >
+          <DomainSquircle domain={topics[0]} />
+          <span className="flex min-w-0 grow flex-col justify-center gap-0.5">
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="min-w-0 grow truncate font-medium">{item.title}</span>
+              <span className="shrink-0 text-xs text-muted tabular-nums">{time}</span>
+            </span>
+            <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
+              {replying && (
+                <span role="status" className="shrink-0 font-medium text-text motion-safe:animate-pulse">
+                  Replying…
+                </span>
+              )}
+              {item.locked_local && (
+                <Badge tone="local" className="shrink-0">
+                  <Lock aria-hidden className="size-3" />
+                  Local
+                </Badge>
+              )}
+              {topics.map((domain) => (
+                <span key={domain} className="shrink-0 rounded-md bg-panel px-1.5 py-px ring-1 ring-line ring-inset">
+                  {domainLabel[domain]}
+                </span>
+              ))}
+            </span>
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={onMore}
+          aria-label={`Actions for ${item.title}`}
+          aria-haspopup="dialog"
+          className="flex w-11 shrink-0 items-center justify-center rounded-xl text-muted transition-colors hover:text-text active:bg-raised"
+        >
+          <Ellipsis aria-hidden className="size-5" />
+        </button>
+      </div>
     </li>
   );
 }
@@ -2928,7 +3176,7 @@ export function Bubble({
     const bubble = (
       <article
         id={copyText || actions ? undefined : anchor}
-        className="max-w-[85%] self-end rounded-2xl border border-line bg-raised px-3.5 py-2 text-[0.9375rem] leading-[1.6] whitespace-pre-wrap wrap-anywhere"
+        className="max-w-[85%] self-end rounded-2xl border border-accent/15 bg-[color-mix(in_oklab,var(--raised)_94%,var(--accent))] px-3.5 py-2 text-[0.9375rem] leading-[1.6] whitespace-pre-wrap wrap-anywhere"
       >
         {children}
       </article>
@@ -3356,7 +3604,9 @@ export function StarterPrompts({ onPick }: { onPick: (prompt: string) => void })
               className="hairline-top flex w-full flex-col gap-1 rounded-xl border border-line bg-panel px-3.5 py-3 text-left transition-colors hover:border-line-strong hover:bg-raised"
             >
               <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
-                <Icon aria-hidden className="size-3.5" />
+                <span className={`grid size-5 shrink-0 place-items-center rounded-md ${INK_WELL[kindInk(kind)]}`}>
+                  <Icon aria-hidden className="size-3.5" />
+                </span>
                 {label}
               </span>
               <span className="text-text">{prompt}</span>
@@ -3529,7 +3779,7 @@ function Composer({
           {notice}
         </p>
       )}
-      <div className="rounded-[24px] border border-line bg-panel shadow-lg transition-colors focus-within:border-text/30 md:rounded-2xl">
+      <div className="rounded-[24px] border border-line bg-panel shadow-lg transition-colors focus-within:border-accent/45 md:rounded-2xl">
         <AttachmentChips files={files} onRemove={onRemoveFile} className="px-2.5 pt-2 md:px-3" />
         <div className="flex items-end gap-1 px-1.5 py-1 md:block md:p-0">
           <button

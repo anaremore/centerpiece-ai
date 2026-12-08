@@ -10,6 +10,7 @@ import {
   PALETTE_GROUPS,
   type PaletteItem,
 } from "./components/commandPaletteModel.ts";
+import { DOMAIN_INK, INK_FILL, INK_WELL, kindInk } from "./components/domainInk.ts";
 import { applyTheme, syncThemeColor, THEME_COLOR } from "./theme.ts";
 import { type ComposerKey, lastUserMessage, recallsLastMessage } from "./views/turnActivity.ts";
 
@@ -365,5 +366,115 @@ describe("↑ to edit the last message", () => {
     assert.match(chat, /recallsLastMessage\(\s*\{[\s\S]*?\},\s*\{ draft, files: files\.length, busy: waiting, editing \},\s*\) &&\s*onRecallLast\(\)/u);
     // Edit & resend still keeps the earlier draft for Cancel.
     assert.match(chat, /setEditing\(\(current\) => current \?\? \{ previousDraft: draft \}\);/u);
+  });
+});
+
+describe("mineral / archival inks (Issue #93)", () => {
+  const dark = rule(css, ":root");
+  const systemLight = rule(rule(css, "@media (prefers-color-scheme: light)"), ':root:not([data-theme="dark"])');
+  const explicitLight = rule(css, ':root[data-theme="light"]');
+  const inks: Record<string, [string, string]> = {
+    accent: ["#d98a63", "#9e4722"],
+    "accent-soft": ["rgba(217, 138, 99, 0.14)", "rgba(158, 71, 34, 0.10)"],
+    lamp: ["#eab364", "#94580c"],
+    "ink-plum": ["#c497cf", "#6e397a"],
+    "ink-indigo": ["#a59ff0", "#4840a3"],
+    "ink-rose": ["#e0919c", "#9c3547"],
+    "ink-ochre": ["#d6b772", "#7a5c16"],
+  };
+
+  it("defines every ink in the dark and both light blocks", () => {
+    for (const [name, [inDark, inLight]] of Object.entries(inks)) {
+      assert.equal(token(dark, name), inDark, `dark --${name}`);
+      assert.equal(token(systemLight, name), inLight, `system light --${name}`);
+      assert.equal(token(explicitLight, name), inLight, `explicit light --${name}`);
+    }
+  });
+
+  it("never reuses a privacy hue as an ink", () => {
+    const privacy = new Set(
+      ["local", "cloud", "ask"].flatMap((name) => [token(dark, name), token(explicitLight, name)]),
+    );
+    for (const [name, values] of Object.entries(inks)) {
+      for (const value of values) assert.ok(!privacy.has(value), `--${name} copies a privacy hue`);
+    }
+  });
+
+  it("exposes the inks to Tailwind", () => {
+    const theme = rule(css, "@theme inline");
+    for (const name of ["accent", "lamp", "ink-plum", "ink-indigo", "ink-rose", "ink-ochre"]) {
+      assert.ok(theme.includes(`--color-${name}: var(--${name});`), `--color-${name}`);
+    }
+  });
+
+  it("selects text in terracotta, not the cloud's blue", () => {
+    const selection = rule(rule(css, "@layer base"), "::selection");
+    assert.match(selection, /color-mix\(in oklab, var\(--accent\) 26%, transparent\)/u);
+    assert.ok(!/--(cloud|local|ask)/u.test(selection));
+  });
+
+  it("lights the empty chat with the faintest brass", () => {
+    assert.match(
+      rule(css, "@utility lamp-wash"),
+      /radial-gradient\(\s*560px circle at 50% 0%,\s*color-mix\(in oklab, var\(--lamp\) 4%, transparent\),\s*transparent\s*\)/u,
+    );
+    assert.match(source("./views/Chat.tsx"), /className="lamp-wash pointer-events-none absolute inset-x-0 top-0/u);
+  });
+
+  it("moves focus, search marks, the Settings tab and the user's bubble off the privacy hues", () => {
+    const chat = source("./views/Chat.tsx");
+    assert.match(chat, /focus-within:border-accent\/45/u);
+    assert.match(chat, /const FLASH = \["bg-accent\/12", "ring-1", "ring-accent\/35",/u);
+    assert.ok(!/bg-ask\/10|ring-ask\/30/u.test(chat), "a found message is not a consent prompt");
+    assert.match(chat, /border-accent\/15 bg-\[color-mix\(in_oklab,var\(--raised\)_94%,var\(--accent\)\)\]/u);
+    assert.match(source("./components/PaletteChatSearch.tsx"), /<mark key=\{index\} className="rounded bg-accent\/12 /u);
+    assert.match(source("./views/Settings.tsx"), /aria-selected:border-accent /u);
+  });
+
+  it("draws token kinds in inks and keeps the privacy hues for the privacy lanes", () => {
+    const usage = source("./views/UsagePanel.tsx");
+    const series = usage.slice(usage.indexOf("const TOKEN_SERIES"), usage.indexOf("] as const;", usage.indexOf("const TOKEN_SERIES")));
+    assert.match(series, /color: "var\(--ink-indigo\)"/u);
+    assert.match(series, /color: "color-mix\(in oklab, var\(--ink-indigo\) 42%, var\(--raised\)\)"/u);
+    assert.match(series, /color: "var\(--accent\)"/u);
+    assert.ok(!/--(local|cloud|ask)/u.test(series));
+    const lanes = usage.slice(usage.indexOf("const LANE_COLOR"), usage.indexOf("const TOKEN_SERIES"));
+    assert.match(lanes, /local: "var\(--local\)"/u);
+    assert.match(lanes, /cloud_cli: "var\(--cloud\)"/u);
+    assert.match(lanes, /cloud_api: "var\(--ask\)"/u);
+  });
+
+  it("gives each card kind and chat domain its ink, never a privacy hue", () => {
+    assert.equal(kindInk("calendar"), "accent");
+    assert.equal(kindInk("tasks"), "accent");
+    assert.equal(kindInk("finance"), "ochre");
+    assert.equal(kindInk("health"), "rose");
+    assert.equal(kindInk("smart_home"), "lamp");
+    assert.equal(kindInk("media"), "plum");
+    assert.equal(kindInk("email"), "indigo");
+    assert.equal(kindInk("web_images"), "indigo");
+    assert.equal(kindInk("toString"), "neutral", "no prototype keys");
+    assert.equal(kindInk("general"), "neutral");
+    assert.equal(DOMAIN_INK.public, "neutral");
+    assert.equal(DOMAIN_INK.smart_home, "lamp");
+    for (const classes of [...Object.values(INK_WELL), ...Object.values(INK_FILL)]) {
+      assert.ok(!/-(local|cloud|ask)\b/u.test(classes), classes);
+    }
+  });
+
+  it("tints card glyphs and the Health and Now Playing bars, and keeps the shells neutral", () => {
+    const cards = source("./components/cards.tsx");
+    assert.match(cards, /className=\{`grid size-5 shrink-0 place-items-center rounded-md \$\{INK_WELL\[ink\]\}`\}/u);
+    assert.match(cards, /<MicroBar value=\{progress\} ink="rose" \/>/u);
+    assert.match(cards, /<MicroBar value=\{view\.progress\} ink="plum" \/>/u);
+    assert.match(cards, /rounded-xl bg-panel wrap-normal/u);
+    assert.match(source("./views/Chat.tsx"), /INK_WELL\[kindInk\(kind\)\]/u);
+  });
+
+  it("puts the phone's current tab in a soft capsule", () => {
+    assert.match(
+      source("./App.tsx"),
+      /<span className="flex h-7 w-14 items-center justify-center rounded-full transition-colors group-aria-\[current\]:bg-raised md:contents">/u,
+    );
   });
 });

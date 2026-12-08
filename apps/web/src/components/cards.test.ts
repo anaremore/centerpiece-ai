@@ -219,8 +219,12 @@ describe("structured domain cards (card.v1, Issue #17b)", () => {
     const tsx = source("./cards.tsx");
     assert.match(tsx, /case "smart_home":\s*return <SmartHomeBody/u);
     // The dimmer is warm only when the room is on (Issue #32 replaced the warm bar with it).
+    // Issue #93: warm in brass (`--lamp`); amber (`--ask`) means only "asks before the cloud".
     assert.match(tsx, /lit=\{shown\.on\}/u);
-    assert.match(tsx, /lit \? "accent-ask" : "accent-muted"/u);
+    assert.match(tsx, /lit \? "accent-lamp" : "accent-muted"/u);
+    const lights = tsx.slice(tsx.indexOf("function RoomToggle"));
+    assert.ok(!/\b(bg|ring|text|accent)-ask\b/u.test(lights), "a lit light is not a consent state");
+    assert.match(lights, /shown\.on \? "bg-lamp\/10 ring-lamp\/30" : "bg-raised ring-line"/u);
   });
 
   it("renders the media Now Playing card from clamped wire numbers, without images (Issue #26b)", () => {
