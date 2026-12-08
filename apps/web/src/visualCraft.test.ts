@@ -168,7 +168,10 @@ describe("content-visibility rows", () => {
   });
 
   it("leaves table rows alone, where CSS containment does not apply", () => {
-    assert.ok(!source("./components/DataTable.tsx").includes("cv-row"));
+    const table = source("./components/DataTable.tsx");
+    assert.doesNotMatch(table, /<tr[^>]*cv-row/u);
+    // Issue #94: the phone's stacked list rows are list items, where it does apply.
+    assert.match(table, /<li key=\{rowKey\(row\)\} className="cv-row /u);
   });
 });
 

@@ -1,4 +1,4 @@
-import type { ComponentProps, ReactNode } from "react";
+import { type ComponentProps, type ReactNode, useEffect, useState } from "react";
 import type { Domain, Trust } from "../api";
 import { DOMAINS } from "../api";
 import { domainLabel } from "../labels";
@@ -122,5 +122,29 @@ export function ErrorNote({ children }: { children: ReactNode }) {
     <p role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-danger">
       {children}
     </p>
+  );
+}
+
+/** Issue #94: how long a load may take before its skeleton shows (none on a fast loopback). */
+export const SKELETON_DELAY_MS = 120;
+
+/**
+ * Issue #94: a warm `--raised` placeholder for something loading. It holds its space from the
+ * first frame, so nothing jumps when the content lands, but stays blank for the first 120ms, so a
+ * fast load never flashes it. The pulse is left out under reduced motion.
+ */
+export function Skeleton({ className = "h-24", label = "Loading" }: { className?: string; label?: string }) {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setShown(true), SKELETON_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label={label}
+      className={`rounded-xl transition-colors duration-200 ${shown ? "bg-raised motion-safe:animate-pulse" : ""} ${className}`}
+    />
   );
 }

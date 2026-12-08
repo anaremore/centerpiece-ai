@@ -233,7 +233,12 @@ describe("Settings source invariants", () => {
     assert.match(settings, /role="tablist"/u);
     assert.match(settings, /role="tab"/u);
     assert.match(settings, /aria-selected=/u);
-    assert.match(settings, /flex-wrap/u, "the tabs wrap at 320px instead of scrolling sideways");
+    // Issue #94: one row that scrolls sideways (no scrollbar), the selected tab brought into view.
+    assert.match(settings, /flex-nowrap gap-1 overflow-x-auto/u);
+    assert.match(settings, /"scrollbar-none /u);
+    assert.doesNotMatch(settings, /flex-wrap/u);
+    assert.match(settings, /scrollIntoView\(\{ inline: "center", block: "nearest"/u);
+    assert.match(settings, /prefers-reduced-motion: reduce/u);
     assert.doesNotMatch(settings, /dangerouslySetInnerHTML/u);
     assert.doesNotMatch(settings, /centerpiece/iu);
   });

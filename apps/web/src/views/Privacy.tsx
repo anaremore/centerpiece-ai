@@ -304,26 +304,24 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
   const locked = action.busy;
   const presetLocked = locked || pending.size > 0;
 
+  const choice = (domain: Domain, stacked = false) =>
+    current && (
+      <PolicyChoice
+        domain={domain}
+        value={current.domain_policies[domain]}
+        disabled={locked || pending.has(domain)}
+        stacked={stacked}
+        onChange={(next) =>
+          change([domain], (prev) => ({
+            ...prev,
+            domain_policies: { ...prev.domain_policies, [domain]: next },
+          }))
+        }
+      />
+    );
   const columns: Column<Domain>[] = [
     { id: "domain", header: "Domain", grow: true, cell: (domain) => domainLabel[domain] },
-    {
-      id: "policy",
-      header: "Where it may be processed",
-      cell: (domain) =>
-        current && (
-          <PolicyChoice
-            domain={domain}
-            value={current.domain_policies[domain]}
-            disabled={locked || pending.has(domain)}
-            onChange={(choice) =>
-              change([domain], (prev) => ({
-                ...prev,
-                domain_policies: { ...prev.domain_policies, [domain]: choice },
-              }))
-            }
-          />
-        ),
-    },
+    { id: "policy", header: "Where it may be processed", cell: (domain) => choice(domain) },
   ];
 
   const isStrict =
@@ -374,6 +372,13 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
         rows={current && [...DOMAINS]}
         rowKey={(domain) => domain}
         empty=""
+        // Issue #94: a phone stacks each domain above its full-width 3-way choice.
+        mobileRow={(domain) => (
+          <div className="flex flex-col gap-2">
+            <span className="font-medium">{domainLabel[domain]}</span>
+            {choice(domain, true)}
+          </div>
+        )}
       />
       {current && (
         <label className="flex items-start gap-3 rounded-xl border border-line bg-panel p-4">
@@ -405,20 +410,31 @@ function PolicyChoice({
   domain,
   value,
   disabled,
+  stacked = false,
   onChange,
 }: {
   domain: Domain;
   value: DomainPolicy;
   disabled: boolean;
+  /**
+   * Issue #94: the phone's stacked row: full width, 44px segments, and its own radio group name
+   * (the hidden table's copy of this choice is a separate group).
+   */
+  stacked?: boolean;
   onChange: (policy: DomainPolicy) => void;
 }) {
   return (
-    <fieldset disabled={disabled} className="inline-flex rounded-lg bg-raised p-0.5">
+    <fieldset
+      disabled={disabled}
+      className={`rounded-lg bg-raised p-0.5 ${stacked ? "flex w-full" : "inline-flex"}`}
+    >
       <legend className="sr-only">{domainLabel[domain]}</legend>
       {(Object.keys(policyLabel) as DomainPolicy[]).map((policy) => (
         <label
           key={policy}
           className={`relative cursor-pointer rounded-md px-2 py-1.5 text-xs font-medium has-focus-visible:outline-2 sm:px-3 ${
+            stacked ? "flex min-h-11 flex-1 items-center justify-center text-center" : ""
+          } ${
             policy === value
               ? `bg-panel ${toneText[policyTone[policy]]}`
               : "text-muted hover:text-text"
@@ -427,7 +443,7 @@ function PolicyChoice({
           <input
             type="radio"
             className="sr-only"
-            name={`policy-${domain}`}
+            name={`policy-${stacked ? "stacked-" : ""}${domain}`}
             checked={policy === value}
             onChange={() => onChange(policy)}
           />

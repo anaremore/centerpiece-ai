@@ -47,6 +47,8 @@ import {
   Fragment,
   type KeyboardEvent,
   memo,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
   useEffect,
@@ -150,6 +152,7 @@ import {
 } from "./chatSwipeModel";
 import { composerRoute } from "./turnRouting";
 import { createUndoSlot } from "./archiveUndo";
+import { INTERACTIVE_SELECTOR, tapTogglesActions, touchActionsShown } from "./messageActionsModel";
 import { type ConnectableDomain, connectedDomains, pickStarters, type StarterKind } from "./starters";
 import {
   isConnectionLoss,
@@ -1292,6 +1295,8 @@ export function Chat({
   const filesBlocked = files.length > 0 && target === "force_cloud";
 
   const replyingId = turn && !turn.question ? thread?.id : undefined;
+  // Issue #94: a touchscreen shows the action row of this reply alone until another is tapped.
+  const latestReply = messages.findLastIndex((message) => message.role === "assistant");
   const privacyPill = (
     <PrivacyPill
       locked={composer.pillLocked || (!turn && files.length > 0)}
@@ -1588,6 +1593,7 @@ export function Chat({
                   cloudModels,
                 })}
                 onAction={onMessageAction}
+                latest={!turn && index === latestReply}
               />
             );
           })}
@@ -1711,6 +1717,67 @@ export function Chat({
               onTranscript={(text) => setDraft((current) => appendTranscript(current, text))}
               onError={(message) => setMemo({ kind: "failed", name: "recording", message })}
             />
+          )}
+          options={(close) => (
+            <>
+              <OptionRow label="Topic">
+                <Select
+                  className="max-w-[60%]"
+                  value={override ?? ""}
+                  onChange={(event) => setOverride((event.target.value || undefined) as Domain | undefined)}
+                >
+                  <option value="">Auto</option>
+                  {DOMAINS.map((domain) => (
+                    <option key={domain} value={domain}>
+                      {domainLabel[domain]}
+                    </option>
+                  ))}
+                </Select>
+              </OptionRow>
+              <OptionRow label="Search saved memories & records">
+                <input
+                  type="checkbox"
+                  className="size-5 shrink-0 accent-local"
+                  checked={useMemory}
+                  onChange={(event) => setUseMemory(event.target.checked)}
+                />
+              </OptionRow>
+              <OptionRow label="Model">
+                <Select
+                  className="max-w-[60%]"
+                  value={composer.target}
+                  disabled={composer.pickerDisabled}
+                  onChange={(event) => setTarget(event.target.value as RouteTarget)}
+                >
+                  <option value="auto">Auto</option>
+                  <option value="force_local">Local model</option>
+                  <option value="force_cloud" disabled={!cloudModel}>
+                    Cloud model
+                  </option>
+                </Select>
+              </OptionRow>
+              <LocalModelSelect
+                models={localModels.data}
+                value={localModel}
+                onChange={setLocalModel}
+                hidden={target === "force_cloud"}
+                wrap={(select) => <OptionRow label="Local model">{select}</OptionRow>}
+              />
+              <EffortSelect
+                support={effortSupport}
+                value={effort}
+                onChange={setEffort}
+                wrap={(select) => <OptionRow label="Thinking">{select}</OptionRow>}
+              />
+              <MemoButton
+                wide
+                busy={memo?.kind === "uploading"}
+                onFile={(file) => {
+                  close();
+                  void sendMemo(file);
+                }}
+              />
+            </>
           )}
         >
           <MemoButton busy={memo?.kind === "uploading"} onFile={(file) => void sendMemo(file)} />
@@ -2532,6 +2599,7 @@ export const HistoryMessage = memo(function HistoryMessage({
   canRetry = false,
   canRetryCloud = false,
   askCloud = false,
+  latest = true,
   onAction,
 }: {
   message: Message;
@@ -2550,6 +2618,8 @@ export const HistoryMessage = memo(function HistoryMessage({
   canRetryCloud?: boolean;
   /** Issue #54: the 1-click "Ask Cloud" chip is allowed for this reply (see `canAskCloud`). */
   askCloud?: boolean;
+  /** Issue #94: the newest reply, whose action row a touchscreen shows without a tap. */
+  latest?: boolean;
   /** Message actions (Issue #46). Must be stable. Without it there are none (Quick Chat). */
   onAction?: (action: MessageAction) => void;
 }) {
@@ -2618,6 +2688,7 @@ export const HistoryMessage = memo(function HistoryMessage({
       // Read aloud is for the main Chat view; the desktop Quick Chat speaks replies natively.
       speakKey={mine || compact ? undefined : message.id}
       actions={actions}
+      latest={latest}
       header={
         hasActivity(shownActivity) ? <TurnActivityPill activity={shownActivity} /> : undefined
       }
@@ -2872,20 +2943,23 @@ export function LocalModelSelect({
   value,
   onChange,
   hidden,
+  wrap,
 }: {
   models?: LocalModels;
   value: string;
   onChange: (model: string) => void;
   hidden: boolean;
+  /** Issue #94: shown as a labelled 44px field row (the phone's options sheet). */
+  wrap?: (select: ReactNode) => ReactNode;
 }) {
   const choices = models?.models.filter((model) => model.name !== models.default_model) ?? [];
   if (hidden || !models?.reachable || choices.length === 0) return null;
-  return (
+  const select = (
     <Select
-      look="ghost"
-      aria-label="Local model"
+      look={wrap ? "field" : "ghost"}
+      aria-label={wrap ? undefined : "Local model"}
       title="Model on this machine, for answers that stay local"
-      className="max-w-44 font-mono"
+      className={wrap ? "max-w-[60%] font-mono" : "max-w-44 font-mono"}
       value={value}
       onChange={(event) => onChange(event.target.value)}
     >
@@ -2898,6 +2972,7 @@ export function LocalModelSelect({
       ))}
     </Select>
   );
+  return wrap ? wrap(select) : select;
 }
 
 const supportRank: Record<EffortSupport, number> = { none: 0, toggle: 1, levels: 2 };
@@ -2931,16 +3006,20 @@ export function EffortSelect({
   support,
   value,
   onChange,
+  wrap,
 }: {
   support?: EffortSupport;
   value: ReasoningEffort;
   onChange: (effort: ReasoningEffort) => void;
+  /** Issue #94: shown as a labelled 44px field row (the phone's options sheet). */
+  wrap?: (select: ReactNode) => ReactNode;
 }) {
   if (!support || support === "none") return null;
-  return (
+  const select = (
     <Select
-      look="ghost"
-      aria-label="Thinking"
+      look={wrap ? "field" : "ghost"}
+      aria-label={wrap ? undefined : "Thinking"}
+      className={wrap ? "max-w-[60%]" : ""}
       title="How hard the model thinks about this message"
       value={value}
       onChange={(event) => onChange(event.target.value as ReasoningEffort)}
@@ -2952,6 +3031,7 @@ export function EffortSelect({
       ))}
     </Select>
   );
+  return wrap ? wrap(select) : select;
 }
 
 /** A thinking model's progress: a live line while it thinks, a collapsed note once it answers. */
@@ -3162,6 +3242,7 @@ export function Bubble({
   speakKey,
   actions,
   header,
+  latest = true,
   children,
 }: {
   mine?: boolean;
@@ -3178,8 +3259,34 @@ export function Bubble({
   header?: ReactNode;
   /** Issue #68: the element id a search hit scrolls to (`msg-<message id>`). */
   anchor?: string;
+  /**
+   * Issue #94: on a touchscreen the action row shows by default only under the latest reply; a
+   * tap on an older message toggles it.
+   */
+  latest?: boolean;
   children: ReactNode;
 }) {
+  const [toggled, setToggled] = useState(false);
+  /** The kind of pointer that pressed last: a click carries no reliable `pointerType` everywhere. */
+  const pressedWith = useRef<string>(undefined);
+  // Touch only: hidden (not merely transparent, so nothing invisible takes a tap) until shown.
+  const touchRow = touchActionsShown(latest, toggled) ? "" : "[@media(hover:none)]:hidden";
+  const onTap = (event: MouseEvent<HTMLElement>) => {
+    const target = event.target as Element;
+    if (
+      tapTogglesActions({
+        pointerType: pressedWith.current,
+        onInteractive: Boolean(target.closest?.(INTERACTIVE_SELECTOR)),
+        selecting: Boolean(window.getSelection?.()?.toString()),
+      })
+    ) {
+      setToggled((value) => !value);
+    }
+    pressedWith.current = undefined;
+  };
+  const onPress = (event: ReactPointerEvent<HTMLElement>) => {
+    pressedWith.current = event.pointerType;
+  };
   if (mine) {
     const bubble = (
       <article
@@ -3191,9 +3298,9 @@ export function Bubble({
     );
     if (!copyText && !actions) return bubble;
     return (
-      <div id={anchor} className="group/answer flex flex-col items-end">
+      <div id={anchor} className="group/answer flex flex-col items-end" onPointerDown={onPress} onClick={onTap}>
         {bubble}
-        <div className="mt-1 flex min-h-7 items-center gap-0.5">
+        <div className={`mt-1 flex min-h-7 items-center gap-0.5 ${touchRow}`}>
           {copyText && <CopyButton text={copyText} label="Copy message" />}
           {actions}
         </div>
@@ -3201,18 +3308,25 @@ export function Bubble({
     );
   }
   return (
-    <article id={anchor} className="group/answer">
+    <article
+      id={anchor}
+      className="group/answer"
+      onPointerDown={copyText || actions ? onPress : undefined}
+      onClick={copyText || actions ? onTap : undefined}
+    >
       {header}
       <div className="text-[0.9375rem] leading-[1.6] wrap-anywhere">{children}</div>
       {(note || copyText || actions) && (
         <div className="mt-1.5 flex min-h-7 min-w-0 items-center gap-0.5">
           {note && <p className="mr-1.5 min-w-0 truncate font-mono text-xs text-muted">{note}</p>}
-          {copyText && <CopyButton text={copyText} label="Copy reply" />}
-          {copyText && <ShareButton text={copyText} />}
-          {copyText && (speakText ?? copyText).trim() && speakKey && (
-            <ReadAloudButton speakKey={speakKey} text={speakText ?? copyText} />
-          )}
-          {actions}
+          <div className={`flex min-w-0 items-center gap-0.5 ${touchRow}`}>
+            {copyText && <CopyButton text={copyText} label="Copy reply" />}
+            {copyText && <ShareButton text={copyText} />}
+            {copyText && (speakText ?? copyText).trim() && speakKey && (
+              <ReadAloudButton speakKey={speakKey} text={speakText ?? copyText} />
+            )}
+            {actions}
+          </div>
         </div>
       )}
       {speakKey && <ReadAloudNotice speakKey={speakKey} />}
@@ -3222,7 +3336,7 @@ export function Bubble({
 
 /** A quiet icon button of a message's action row: shown on hover and focus, always on touch. */
 const messageAction =
-  "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-[opacity,color,background-color] group-hover/answer:opacity-100 hover:bg-raised hover:text-text focus-visible:opacity-100 disabled:cursor-not-allowed disabled:text-muted/40 disabled:hover:bg-transparent [@media(hover:none)]:opacity-100";
+  "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted opacity-0 [@media(hover:none)]:size-9 transition-[opacity,color,background-color] group-hover/answer:opacity-100 hover:bg-raised hover:text-text focus-visible:opacity-100 disabled:cursor-not-allowed disabled:text-muted/40 disabled:hover:bg-transparent [@media(hover:none)]:opacity-100";
 
 /**
  * Issue #54: the 1-click "Ask Cloud" chip under the latest local reply. Always visible (not only on
@@ -3240,7 +3354,7 @@ function AskCloudChip({ disabled, onClick }: { disabled: boolean; onClick: () =>
       }
       disabled={disabled}
       onClick={onClick}
-      className="ml-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line px-2.5 text-xs font-medium text-muted transition-colors hover:border-line-strong hover:bg-raised hover:text-text disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+      className="ml-1 inline-flex h-7 shrink-0 items-center [@media(hover:none)]:h-9 gap-1 rounded-full border border-line px-2.5 text-xs font-medium text-muted transition-colors hover:border-line-strong hover:bg-raised hover:text-text disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
     >
       <Cloud aria-hidden className="size-3.5" />
       Ask Cloud
@@ -3433,7 +3547,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
           () => {},
         );
       }}
-      className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-[opacity,color,background-color] group-hover/answer:opacity-100 hover:bg-raised hover:text-text focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+      className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted opacity-0 [@media(hover:none)]:size-9 transition-[opacity,color,background-color] group-hover/answer:opacity-100 hover:bg-raised hover:text-text focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
     >
       {copied ? (
         <Check aria-hidden className="size-3.5 text-local" />
@@ -3493,7 +3607,7 @@ function ReadAloudButton({ speakKey, text }: { speakKey: string; text: string })
       title={label}
       aria-pressed={mine !== "idle"}
       onClick={() => void replyPlayer.toggle(speakKey, text)}
-      className={`inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-[opacity,color,background-color] hover:bg-raised hover:text-text focus-visible:opacity-100 [@media(hover:none)]:opacity-100 ${mine === "idle" ? "text-muted opacity-0 group-hover/answer:opacity-100" : "text-text opacity-100"}`}
+      className={`inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-[opacity,color,background-color] [@media(hover:none)]:size-9 hover:bg-raised hover:text-text focus-visible:opacity-100 [@media(hover:none)]:opacity-100 ${mine === "idle" ? "text-muted opacity-0 group-hover/answer:opacity-100" : "text-text opacity-100"}`}
     >
       {mine === "playing" ? (
         <Square aria-hidden className="size-3 fill-current" />
@@ -3699,6 +3813,7 @@ function Composer({
   canSend,
   notice,
   trailing,
+  options,
   children,
 }: {
   draft: string;
@@ -3720,9 +3835,16 @@ function Composer({
   notice?: string;
   /** The live mic, once for the phone's row (`mobile`) and once for the wide bar. */
   trailing?: (mobile: boolean) => ReactNode;
+  /**
+   * Issue #94: the phone's `+` options, in a bottom sheet of 44px rows (clear of the keyboard,
+   * never a clipped popover). `close` dismisses the sheet.
+   */
+  options: (close: () => void) => ReactNode;
+  /** The wide composer bar's inline controls. */
   children: ReactNode;
 }) {
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const closeOptions = () => setOptionsOpen(false);
 
   function onKeyDown(event: KeyboardEvent) {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -3750,89 +3872,109 @@ function Composer({
     }
   }
   return (
-    <form
-      // Issue #64: on a phone the conversation hides the tab bar, so the composer is the bottom
-      // edge and clears the gesture bar itself.
-      className="mx-auto w-full max-w-3xl px-2.5 pt-1 pb-[calc(0.5rem+var(--safe-bottom))] md:px-4 md:pb-4"
-      onSubmit={(event) => {
-        event.preventDefault();
-        onSubmit();
-      }}
-    >
-      {editing && (
-        <div
-          role="status"
-          className="mb-1.5 flex items-center gap-2 rounded-xl border border-line bg-panel py-1 pr-1 pl-3 text-xs text-muted"
-        >
-          <Pencil aria-hidden className="size-3.5 shrink-0" />
-          <span className="min-w-0 grow">
-            Editing an earlier message. It sends as a new message; the original stays.
-          </span>
-          <button
-            type="button"
-            onClick={onCancelEdit}
-            className="inline-flex min-h-7 shrink-0 items-center rounded-md px-2 font-medium text-text transition-colors hover:bg-raised"
+    <>
+      <form
+        // Issue #64: on a phone the conversation hides the tab bar, so the composer is the bottom
+        // edge and clears the gesture bar itself.
+        className="mx-auto w-full max-w-3xl px-2.5 pt-1 pb-[calc(0.5rem+var(--safe-bottom))] md:px-4 md:pb-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onSubmit();
+        }}
+      >
+        {editing && (
+          <div
+            role="status"
+            className="mb-1.5 flex items-center gap-2 rounded-xl border border-line bg-panel py-1 pr-1 pl-3 text-xs text-muted"
           >
-            Cancel
-          </button>
-        </div>
-      )}
-      {optionsOpen && (
-        <div className="mb-1.5 flex flex-wrap items-center gap-1 rounded-xl border border-line bg-panel px-2 py-1.5 shadow-md md:hidden">
-          {children}
-        </div>
-      )}
-      {notice && (
-        <p role="status" className="mb-1.5 px-2 text-xs text-ask">
-          {notice}
-        </p>
-      )}
-      <div className="rounded-[24px] border border-line bg-panel shadow-lg transition-colors focus-within:border-accent/45 md:rounded-2xl">
-        <AttachmentChips files={files} onRemove={onRemoveFile} className="px-2.5 pt-2 md:px-3" />
-        <div className="flex items-end gap-1 px-1.5 py-1 md:block md:p-0">
-          <button
-            type="button"
-            onClick={() => setOptionsOpen((open) => !open)}
-            aria-label="Chat options"
-            aria-expanded={optionsOpen}
-            className={`inline-flex size-8 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-raised hover:text-text md:hidden ${optionsOpen ? "bg-raised text-text" : ""}`}
-          >
-            <Plus
-              aria-hidden
-              className={`size-4 transition-transform duration-150 ${optionsOpen ? "rotate-45" : ""}`}
+            <Pencil aria-hidden className="size-3.5 shrink-0" />
+            <span className="min-w-0 grow">
+              Editing an earlier message. It sends as a new message; the original stays.
+            </span>
+            <button
+              type="button"
+              onClick={onCancelEdit}
+              className="inline-flex min-h-7 shrink-0 items-center rounded-md px-2 font-medium text-text transition-colors hover:bg-raised"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+        {notice && (
+          <p role="status" className="mb-1.5 px-2 text-xs text-ask">
+            {notice}
+          </p>
+        )}
+        <div className="rounded-[24px] border border-line bg-panel shadow-lg transition-colors focus-within:border-accent/45 md:rounded-2xl">
+          <AttachmentChips files={files} onRemove={onRemoveFile} className="px-2.5 pt-2 md:px-3" />
+          <div className="flex items-end gap-1 px-1.5 py-1 md:block md:p-0">
+            <button
+              type="button"
+              onClick={() => setOptionsOpen((open) => !open)}
+              aria-label="Chat options"
+              aria-haspopup="dialog"
+              aria-expanded={optionsOpen}
+              className={`inline-flex size-8 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-raised hover:text-text md:hidden ${optionsOpen ? "bg-raised text-text" : ""}`}
+            >
+              <Plus
+                aria-hidden
+                className={`size-4 transition-transform duration-150 ${optionsOpen ? "rotate-45" : ""}`}
+              />
+            </button>
+            <textarea
+              ref={inputRef}
+              aria-label="Message"
+              placeholder="Ask anything…"
+              rows={1}
+              className="field-sizing-content max-h-36 min-h-8 w-full flex-1 resize-none bg-transparent px-1.5 py-1 text-[0.9375rem] leading-[1.5] outline-none placeholder:text-muted md:max-h-48 md:min-h-[3.25rem] md:px-4 md:pt-3 md:pb-1 md:leading-[1.6]"
+              value={draft}
+              onChange={(event) => onDraft(event.target.value)}
+              onKeyDown={onKeyDown}
+              onPaste={(event) => {
+                // Only a paste of files (a screenshot, a copied image or file) attaches; text pastes.
+                const pasted = pastedFiles(event.clipboardData);
+                if (pasted.length === 0) return;
+                event.preventDefault();
+                onFiles(pasted);
+              }}
             />
-          </button>
-          <textarea
-            ref={inputRef}
-            aria-label="Message"
-            placeholder="Ask anything…"
-            rows={1}
-            className="field-sizing-content max-h-36 min-h-8 w-full flex-1 resize-none bg-transparent px-1.5 py-1 text-[0.9375rem] leading-[1.5] outline-none placeholder:text-muted md:max-h-48 md:min-h-[3.25rem] md:px-4 md:pt-3 md:pb-1 md:leading-[1.6]"
-            value={draft}
-            onChange={(event) => onDraft(event.target.value)}
-            onKeyDown={onKeyDown}
-            onPaste={(event) => {
-              // Only a paste of files (a screenshot, a copied image or file) attaches; text pastes.
-              const pasted = pastedFiles(event.clipboardData);
-              if (pasted.length === 0) return;
-              event.preventDefault();
-              onFiles(pasted);
-            }}
-          />
-          <div className="flex shrink-0 items-center gap-0.5 md:hidden">
+            <div className="flex shrink-0 items-center gap-0.5 md:hidden">
+              <AttachButton onFiles={onFiles} />
+              {trailing?.(true)}
+              <SendButton onStop={onStop} disabled={waiting || !canSend} />
+            </div>
+          </div>
+          <div className="hidden flex-wrap items-center gap-0.5 px-2 pb-2 md:flex">
+            {children}
             <AttachButton onFiles={onFiles} />
-            {trailing?.(true)}
+            {trailing?.(false)}
             <SendButton onStop={onStop} disabled={waiting || !canSend} />
           </div>
         </div>
-        <div className="hidden flex-wrap items-center gap-0.5 px-2 pb-2 md:flex">
-          {children}
-          <AttachButton onFiles={onFiles} />
-          {trailing?.(false)}
-          <SendButton onStop={onStop} disabled={waiting || !canSend} />
-        </div>
-      </div>
-    </form>
+      </form>
+      <BottomSheet
+        open={optionsOpen}
+        onClose={closeOptions}
+        title="Chat options"
+        actions={
+          <Button look="primary" onClick={closeOptions}>
+            Done
+          </Button>
+        }
+      >
+        <div className="flex flex-col divide-y divide-line">{options(closeOptions)}</div>
+      </BottomSheet>
+    </>
+  );
+}
+
+/** Issue #94: one 44px row of the phone's chat options sheet: a label and its control. */
+function OptionRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="flex min-h-11 items-center justify-between gap-3 py-1">
+      <span className="shrink-0 text-sm text-muted">{label}</span>
+      {children}
+    </label>
   );
 }
 
@@ -4192,7 +4334,16 @@ export function AttachButton({ onFiles }: { onFiles: (files: File[]) => void }) 
 }
 
 /** Picks a WAV file and hands it over. */
-function MemoButton({ busy, onFile }: { busy: boolean; onFile: (file: File) => void }) {
+function MemoButton({
+  busy,
+  onFile,
+  wide = false,
+}: {
+  busy: boolean;
+  onFile: (file: File) => void;
+  /** Issue #94: a labelled 44px row of the phone's options sheet. */
+  wide?: boolean;
+}) {
   const input = useRef<HTMLInputElement>(null);
   return (
     <>
@@ -4213,9 +4364,14 @@ function MemoButton({ busy, onFile }: { busy: boolean; onFile: (file: File) => v
         title="Transcribe a voice memo (WAV, up to 2 MiB) on this machine"
         disabled={busy}
         onClick={() => input.current?.click()}
-        className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-50"
+        className={
+          wide
+            ? "flex min-h-11 w-full items-center gap-3 text-left text-sm text-text disabled:opacity-50"
+            : "inline-flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-50"
+        }
       >
-        <FileAudio aria-hidden className="size-4" />
+        <FileAudio aria-hidden className="size-4 shrink-0 text-muted" />
+        {wide && "Transcribe a voice memo"}
       </button>
     </>
   );
