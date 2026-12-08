@@ -111,6 +111,11 @@ impl AccessPolicy {
         format!("http://{}", self.loopback_ip_host)
     }
 
+    /// The port the daemon's HTTP API listens on (Issue #97b: a SearXNG address may not name it).
+    pub(crate) const fn port(&self) -> u16 {
+        self.port
+    }
+
     /// `http://localhost:<port>`.
     pub fn canonical_origin(&self) -> String {
         format!("http://{}", self.canonical_host())

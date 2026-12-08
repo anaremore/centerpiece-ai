@@ -11,7 +11,8 @@
 import type { ResponseCard } from "../api";
 import { untrustedText, webSearchHits } from "./cardModel";
 
-const KNOWN_SOURCES = new Set(["Brave Search", "Wikipedia", "Hacker News"]);
+// Issue #97b: the owner's Brave Search key or a self-hosted SearXNG; nothing else.
+const KNOWN_SOURCES = new Set(["Brave Search", "SearXNG"]);
 
 export function WebSearchBody({ card }: { card: Extract<ResponseCard, { kind: "web_search" }> }) {
   const hits = webSearchHits(card);

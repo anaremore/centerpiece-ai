@@ -1205,6 +1205,11 @@ pub async fn register_web_tools(
 /// Adds the built-in web image search to the daemon's MCP host. Called after the servers of
 /// `config.toml` are registered, so one of them named `web` wins.
 pub async fn start_web_tools(state: &AppState) {
+    // Issue #97b: a SearXNG address may never name a port of this app's own services.
+    state
+        .web_images
+        .search
+        .set_reserved_ports(Arc::new(crate::web_search::DaemonPorts::of(state)));
     match register_web_tools(&state.mcp, Arc::clone(&state.web_images), Arc::clone(&state.store)).await {
         Ok(true) => tracing::info!("web image search added"),
         Ok(false) => {}

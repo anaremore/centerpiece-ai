@@ -705,6 +705,8 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
         access,
     )
     .with_embedding_model(config.daemon.local_embedding_model.clone())
+    // Issue #97b: a self-hosted SearXNG for `web__search`, if `config.toml` names one.
+    .with_searxng_url(config.daemon.web_search.searxng_url.clone())
     // Issue #80 (ADR-050): local-only, idle-only, opt-in.
     .with_contradiction_judge(config.daemon.enable_contradiction_judge)
     .with_webhooks(webhooks)

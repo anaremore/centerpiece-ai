@@ -557,7 +557,7 @@ export type ResponseCard =
       kind: "web_search";
       /** The search as it was sent (after the hard-PII scrub). Plain text. */
       query: string;
-      /** `Brave Search`, `Wikipedia` or `Hacker News`. Plain text. */
+      /** `Brave Search` or `SearXNG` (Issue #97b). Plain text. */
       source_label: string;
       results: WebSearchHit[];
     };
@@ -599,6 +599,17 @@ export interface WebLinkItem {
 /** `GET /connectors/brave-search/status`: whether a Brave Search key is saved (never the key). */
 export interface BraveSearchStatus {
   configured: boolean;
+}
+
+/** Issue #97b: the one provider the daemon's `web__search` uses. */
+export type WebSearchProvider = "searxng" | "brave";
+
+/** `GET /connectors/web-search/status` (this machine only). Never an address or a key. */
+export interface WebSearchStatus {
+  /** `searxng` when an address is configured, else `brave` with a saved key, else `null`. */
+  provider: WebSearchProvider | null;
+  searxng: { configured: boolean; from_config: boolean };
+  brave: { configured: boolean };
 }
 
 export type CardKind = ResponseCard["kind"];
@@ -2085,9 +2096,17 @@ export const api = {
   /** Saves the owner's Brave Search API key, encrypted in the vault. It is never echoed back. */
   saveBraveSearchKey: (apiKey: string) =>
     json<BraveSearchStatus>("POST", "/connectors/brave-search", { api_key: apiKey }),
-  /** Forgets the key (`204`); searches use Wikimedia Commons and Openverse again. */
+  /** Forgets the key (`204`); image searches use Wikimedia Commons and Openverse again. */
   deleteBraveSearchKey: async () => {
     await send("DELETE", "/connectors/brave-search");
+  },
+  /** Issue #97b (loopback only): which provider local and API models search with. */
+  webSearchStatus: () => json<WebSearchStatus>("GET", "/connectors/web-search/status"),
+  /** Saves a self-hosted SearXNG address (loopback or private LAN IP, port >= 1024). */
+  saveSearxngUrl: (url: string) => json<WebSearchStatus>("POST", "/connectors/searxng", { url }),
+  /** Forgets the saved SearXNG address (`204`). */
+  deleteSearxngUrl: async () => {
+    await send("DELETE", "/connectors/searxng");
   },
   disconnect: (kind: ConnectorKind, slug: string) =>
     json<{ deleted: boolean }>(

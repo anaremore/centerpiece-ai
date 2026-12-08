@@ -31,6 +31,7 @@ import { domainLabel, formatDate, humanize, policyLabel } from "../labels";
 import { hardening } from "../hardeningClient";
 import { useRemote } from "../relay/remote";
 import { TRANSPORT_LABEL, useTransportPath } from "../relay/transportPath";
+import { webSearchStatusLine } from "./webSearchModel";
 
 // WebAuthn's ceremony and the list load only where passkeys can be used.
 const PasskeyList = lazy(() => import("./Passkeys").then((m) => ({ default: m.PasskeyList })));
@@ -440,10 +441,26 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
               {WEB_SEARCH_HINT}
               {!onThisMachine && " Change it on the computer that runs the app."}
             </span>
+            {onThisMachine && current.allow_cloud_web_search && <WebSearchProviderLine />}
           </span>
         </label>
       )}
     </Section>
+  );
+}
+
+/**
+ * Issue #97b: one quiet line naming the provider local and API models search with, or how to add
+ * one. The status route is on this machine only, so a paired device never asks for it.
+ */
+function WebSearchProviderLine() {
+  const status = useResource(api.webSearchStatus);
+  const line = webSearchStatusLine(status.error ? undefined : status.data?.provider);
+  if (!line) return null;
+  return (
+    <span role="status" className="mt-1 block text-xs text-muted">
+      {line}
+    </span>
   );
 }
 

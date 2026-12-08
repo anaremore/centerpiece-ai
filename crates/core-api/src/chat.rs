@@ -397,11 +397,19 @@ pub(crate) async fn build_request_with(
     let mut wants_ambient = false;
     if body.use_memory {
         // An explicit `public` choice pulls in no personal records. It does not lower anything
-        // the thread already carries.
-        let public_only = body
-            .domains
-            .as_ref()
-            .is_some_and(|d| d.iter().eq([DomainTag::Public].iter()));
+        // the thread already carries. Issue #97b: nor does an `auto` turn that Layer A found
+        // strictly `public` and that opens with an explicit request to search the web ("search
+        // the web for the latest ai news"), so an incidental personal record matching its words
+        // never joins it (and never takes `web__search` away from it).
+        let only_public = [DomainTag::Public];
+        let public_only = match &body.domains {
+            Some(chosen) => chosen.iter().eq(only_public.iter()),
+            None => {
+                domains.iter().eq(only_public.iter())
+                    && own_domains.iter().eq(only_public.iter())
+                    && explicit_web_search_request(&body.message)
+            }
+        };
         // Issue #55: a follow-up carries the salient words of the turns before it into Layer B,
         // read only from turns it may see. All of them only if it certainly stays on this device.
         let policy = state.router.policy().await;
@@ -467,6 +475,37 @@ pub(crate) async fn build_request_with(
     request.effort = body.effort;
     request.surface = body.surface;
     Ok((request, thread.updated_at))
+}
+
+/// Issue #97b: the polite openers allowed before an explicit web search request.
+const WEB_SEARCH_POLITE: &[&str] = &["please ", "can you ", "could you "];
+/// Issue #97b: the openers of an explicit public web search request.
+const WEB_SEARCH_OPENERS: &[&str] = &[
+    "search the web for ",
+    "search the internet for ",
+    "search online for ",
+    "look up online ",
+    "web search for ",
+];
+
+/// Issue #97b: whether `message` (trimmed, lowercased, whitespace squeezed) opens with an explicit
+/// request to search the public web, optionally after one polite opener, and asks for something.
+/// Only words, never a domain: Layer A decides the domains, and this is used only on a turn Layer A
+/// already found strictly `public`.
+pub(crate) fn explicit_web_search_request(message: &str) -> bool {
+    let lower = message
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rest = WEB_SEARCH_POLITE
+        .iter()
+        .find_map(|polite| lower.strip_prefix(polite))
+        .unwrap_or(&lower);
+    WEB_SEARCH_OPENERS.iter().any(|opener| {
+        rest.strip_prefix(opener)
+            .is_some_and(|asked| asked.chars().any(char::is_alphanumeric))
+    })
 }
 
 /// The domains of a new turn's typed text.
@@ -1202,8 +1241,12 @@ async fn offered_tools(
     let mut tools = tools::offer(&state.mcp, &body.message, |tool| {
         builtin(&tool.server_id) && (!may_leave || cloud_allowed(&tool.server_id))
     });
+    // Issue #97b (`ADR-030`): only when a provider is configured, so a hub without one keeps the
+    // tool slot and the turn's local ambient context.
+    let provider_configured = state.web_images.search.configured(&state.store).await;
     let web_search = crate::web_search::web_search_offered(&crate::web_search::WebSearchTurn {
         registered: state.web_images.is_registered(),
+        provider_configured,
         policy: &policy,
         cloud_takes_tools: cloud_tools,
         thread_locked,

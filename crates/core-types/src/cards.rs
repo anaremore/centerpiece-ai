@@ -60,8 +60,9 @@ pub const MAX_WEB_SEARCH_RESULTS: usize = 5;
 pub const MAX_WEB_SEARCH_TITLE_CHARS: usize = 140;
 /// Longest result snippet on a `web_search` card, in characters.
 pub const MAX_WEB_SEARCH_SNIPPET_CHARS: usize = 280;
-/// The search backends a `web_search` card may name as its source.
-pub const WEB_SEARCH_SOURCE_LABELS: [&str; 3] = ["Brave Search", "Wikipedia", "Hacker News"];
+/// The search backends a `web_search` card may name as its source (Issue #97b: the owner's Brave
+/// Search key or a self-hosted SearXNG; nothing else).
+pub const WEB_SEARCH_SOURCE_LABELS: [&str; 2] = ["Brave Search", "SearXNG"];
 
 /// The domains that have a card kind, in the order cards are offered when a turn touches several.
 pub const CARD_DOMAINS: [DomainTag; 7] = [
@@ -1454,7 +1455,7 @@ mod tests {
         results[6].title = "<>".to_owned();
         let mut card = ResponseCard::WebSearch {
             query: "how do heat pumps\u{0000} work".to_owned(),
-            source_label: "Wikipedia".to_owned(),
+            source_label: "SearXNG".to_owned(),
             results,
         };
         assert_eq!(card.domain(), DomainTag::Public);
@@ -1466,7 +1467,7 @@ mod tests {
             panic!("web search");
         };
         assert_eq!(query, "how do heat pumps work");
-        assert_eq!(source_label, "Wikipedia");
+        assert_eq!(source_label, "SearXNG");
         assert_eq!(results.len(), MAX_WEB_SEARCH_RESULTS);
         for r in results {
             assert_eq!(r.url, good);
@@ -1495,5 +1496,17 @@ mod tests {
         forged.enforce_bounds();
         assert!(forged.is_empty());
         assert!(matches!(&forged, ResponseCard::WebSearch { source_label, .. } if source_label.is_empty()));
+
+        // Issue #97b: the removed backends are no longer a source; the two providers are.
+        for (label, kept) in [("Wikipedia", false), ("Hacker News", false), ("Brave Search", true), ("SearXNG", true)] {
+            let mut card = ResponseCard::WebSearch {
+                query: "q".to_owned(),
+                source_label: label.to_owned(),
+                results: Vec::new(),
+            };
+            card.enforce_bounds();
+            let ResponseCard::WebSearch { source_label, .. } = &card else { panic!("web search") };
+            assert_eq!(source_label == label, kept, "{label}");
+        }
     }
 }
