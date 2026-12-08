@@ -697,6 +697,53 @@ export interface PinOffer {
   expires_at: string;
 }
 
+/** Live supervisor state of a paired ESPHome voice satellite (loopback only). */
+export type SatelliteState = "connected" | "connecting" | "disconnected" | "error";
+
+/** A paired ESP32-S3 / ESPHome voice satellite (`GET /satellites`). Never includes the Noise PSK. */
+export interface VoiceSatellite {
+  id: string;
+  name: string;
+  room: string | null;
+  host_ip: string;
+  port: number;
+  /** 12 lowercase hex digits. */
+  mac: string;
+  connected: boolean;
+  /** Absent on older daemons; falls back to `connected`. */
+  state?: SatelliteState;
+  last_error?: string | null;
+}
+
+/** One `_esphomelib._tcp.local.` mDNS hint returned by `POST /satellites/discover`. */
+export interface DiscoveredVoiceSatellite {
+  instance: string;
+  /** Normalized 12 lowercase hex digits when announced in mDNS TXT, else `null`. */
+  mac: string | null;
+  host_ip: string;
+  addresses: string[];
+  port: number;
+  /** Whether TXT `api_encryption` advertised the Noise protocol. */
+  noise: boolean;
+}
+
+/** Payload for `POST /satellites`. The PSK is 44-char base64 and never echoed back. */
+export interface NewVoiceSatellite {
+  id?: string;
+  name: string;
+  room?: string | null;
+  host_ip: string;
+  port?: number;
+  mac: string;
+  psk: string;
+}
+
+/** Payload for `PATCH /satellites/:id`. `room: null` clears the room assignment. */
+export interface VoiceSatellitePatch {
+  name?: string;
+  room?: string | null;
+}
+
 export interface Approval {
   id: string;
   server_name: string;
@@ -1855,6 +1902,24 @@ export const api = {
   pairPin: () => json<PinOffer>("POST", "/devices/pair/pin"),
   revoke: (id: string) => json<{ revoked: boolean }>("POST", `/devices/${id}/revoke`),
   revokeAll: () => json<{ revoked: number }>("POST", "/devices/revoke-all"),
+  /** Local ESPHome voice satellites (loopback only; `404` on paired devices). */
+  satellites: async () =>
+    (await json<{ satellites: VoiceSatellite[] }>("GET", "/satellites")).satellites,
+  /** 3 s LAN-only mDNS scan for `_esphomelib._tcp.local.` devices (loopback only). */
+  discoverSatellites: async () =>
+    (await json<{ satellites: DiscoveredVoiceSatellite[] }>("POST", "/satellites/discover"))
+      .satellites,
+  /** Pairs a satellite into the encrypted vault and starts its LAN supervisor. Never returns the PSK. */
+  pairSatellite: (body: NewVoiceSatellite) => json<VoiceSatellite>("POST", "/satellites", body),
+  /** Renames a satellite or updates its room (`room: null` clears). */
+  updateSatellite: (id: string, patch: VoiceSatellitePatch) =>
+    json<VoiceSatellite>("PATCH", `/satellites/${encodeURIComponent(id)}`, patch),
+  /** Stops the supervisor gracefully and removes the satellite from the vault. */
+  removeSatellite: (id: string) =>
+    json<{ deleted: boolean; id: string }>("DELETE", `/satellites/${encodeURIComponent(id)}`),
+  /** Plays a short synthesized test chime over the live session (`202`, or `409` if offline/busy). */
+  testSatelliteChime: (id: string) =>
+    json<{ status: string }>("POST", `/satellites/${encodeURIComponent(id)}/test-chime`),
   /**
    * Uploads a voice memo to be transcribed by the daemon's local speech-to-text: over the relay
    * when this is a paired device, else same-origin `fetch` (also inside the desktop app, whose

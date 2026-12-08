@@ -1005,6 +1005,7 @@ pub fn app(state: AppState) -> Router {
             "/satellites",
             get(satellites::list).post(satellites::create),
         )
+        .route("/satellites/discover", post(satellites::discover))
         .route(
             "/satellites/:id",
             patch(satellites::update).delete(satellites::delete),

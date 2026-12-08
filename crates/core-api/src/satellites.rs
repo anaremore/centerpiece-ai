@@ -1095,10 +1095,71 @@ impl SatelliteNet {
     }
 }
 
+/// Live connection state of a satellite supervisor, shown in `GET /satellites`.
+/// Never carries PSK material, device text or internal socket details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SatelliteStatus {
+    state: &'static str,
+    last_error: Option<String>,
+}
+
+impl SatelliteStatus {
+    const fn connecting() -> Self {
+        Self {
+            state: "connecting",
+            last_error: None,
+        }
+    }
+
+    const fn connected() -> Self {
+        Self {
+            state: "connected",
+            last_error: None,
+        }
+    }
+
+    const fn disconnected() -> Self {
+        Self {
+            state: "disconnected",
+            last_error: None,
+        }
+    }
+
+    fn error(message: &'static str) -> Self {
+        Self {
+            state: "error",
+            last_error: Some(message.to_owned()),
+        }
+    }
+}
+
+/// Maps a satellite client error to a fixed, user-readable message for the UI.
+/// Never echoes device text, OS details, or key material.
+const fn safe_satellite_error(err: &SatelliteError) -> &'static str {
+    match err {
+        SatelliteError::AuthenticationFailed | SatelliteError::Decrypt => {
+            "Authentication failed — check the encryption key."
+        }
+        SatelliteError::MacMismatch => "Device MAC address did not match the paired satellite.",
+        SatelliteError::PlaintextRefused => "Device does not have Noise encryption enabled.",
+        SatelliteError::Timeout(_) => "Connection timed out.",
+        SatelliteError::Io(_) => "Could not reach the satellite on the LAN.",
+        SatelliteError::ConnectionClosed { .. }
+        | SatelliteError::Disconnected
+        | SatelliteError::Closed => "Connection closed by satellite.",
+        SatelliteError::ApiVersionMismatch(_) | SatelliteError::UnsupportedProtocol(_) => {
+            "Unsupported ESPHome API version."
+        }
+        SatelliteError::InvalidPassword => "Device rejected the API password.",
+        _ => "Connection error.",
+    }
+}
+
 struct RunningSatellite {
     context: watch::Sender<SatelliteContext>,
     control: mpsc::Sender<Control>,
     connected: Arc<AtomicBool>,
+    status: Arc<StdMutex<SatelliteStatus>>,
     /// `true` asks the supervisor to end its session politely and return (review SF1).
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -1178,6 +1239,23 @@ impl SatelliteManager {
             .is_some_and(|running| running.connected.load(Ordering::SeqCst))
     }
 
+    fn status_of(&self, id: &str) -> SatelliteStatus {
+        self.running().get(id).map_or_else(
+            SatelliteStatus::disconnected,
+            |running| {
+                running
+                    .status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            },
+        )
+    }
+
+    async fn discover(&self) -> Vec<DiscoveredSatellite> {
+        self.net.scan().await
+    }
+
     fn brain_for(&self, state: &AppState) -> Arc<dyn SatelliteBrain> {
         self.brain
             .read()
@@ -1192,12 +1270,14 @@ impl SatelliteManager {
         let (control_tx, control_rx) = mpsc::channel(4);
         let (stop_tx, stop_rx) = watch::channel(false);
         let connected = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(StdMutex::new(SatelliteStatus::connecting()));
         let id = config.id().to_owned();
         let supervisor = Supervisor {
             manager: Arc::clone(self),
             store: Arc::clone(&state.store),
             brain: self.brain_for(state),
             connected: Arc::clone(&connected),
+            status: Arc::clone(&status),
         };
         let task = tokio::spawn(supervisor.run(config, context_rx, control_rx, stop_rx));
         let old = self.running().insert(
@@ -1206,6 +1286,7 @@ impl SatelliteManager {
                 context: context_tx,
                 control: control_tx,
                 connected,
+                status,
                 stop: stop_tx,
                 task,
             },
@@ -1249,18 +1330,29 @@ impl SatelliteManager {
 }
 
 /// Clears the connected flag however the session ends (including an abort).
-struct ConnectedGuard(Arc<AtomicBool>);
+struct ConnectedGuard {
+    connected: Arc<AtomicBool>,
+    status: Arc<StdMutex<SatelliteStatus>>,
+}
 
 impl ConnectedGuard {
-    fn new(flag: &Arc<AtomicBool>) -> Self {
-        flag.store(true, Ordering::SeqCst);
-        Self(Arc::clone(flag))
+    fn new(connected: &Arc<AtomicBool>, status: &Arc<StdMutex<SatelliteStatus>>) -> Self {
+        connected.store(true, Ordering::SeqCst);
+        *status.lock().unwrap_or_else(PoisonError::into_inner) = SatelliteStatus::connected();
+        Self {
+            connected: Arc::clone(connected),
+            status: Arc::clone(status),
+        }
     }
 }
 
 impl Drop for ConnectedGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.connected.store(false, Ordering::SeqCst);
+        let mut guard = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.state == "connected" {
+            *guard = SatelliteStatus::disconnected();
+        }
     }
 }
 
@@ -1269,9 +1361,14 @@ struct Supervisor {
     store: Arc<SqliteStore>,
     brain: Arc<dyn SatelliteBrain>,
     connected: Arc<AtomicBool>,
+    status: Arc<StdMutex<SatelliteStatus>>,
 }
 
 impl Supervisor {
+    fn set_status(&self, next: SatelliteStatus) {
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+
     fn backoff(&self, failures: u32) -> Duration {
         let timings = &self.manager.timings;
         let factor = 1u32 << failures.saturating_sub(1).min(16);
@@ -1303,6 +1400,7 @@ impl Supervisor {
                 Err(err) => {
                     failures = failures.saturating_add(1);
                     warn!(%id, reason = %err, failures, "voice satellite not reachable");
+                    self.set_status(SatelliteStatus::error(safe_satellite_error(&err)));
                     let healed = if failures.is_multiple_of(HEAL_EVERY) {
                         tokio::select! {
                             biased;
@@ -1344,8 +1442,14 @@ impl Supervisor {
                     info!(%id, "voice satellite session closed");
                     return;
                 }
-                Ok(end) => info!(%id, ?end, "voice satellite session ended"),
-                Err(err) => warn!(%id, reason = %err, "voice satellite session failed"),
+                Ok(end) => {
+                    info!(%id, ?end, "voice satellite session ended");
+                    self.set_status(SatelliteStatus::disconnected());
+                }
+                Err(err) => {
+                    warn!(%id, reason = %err, "voice satellite session failed");
+                    self.set_status(SatelliteStatus::error(safe_satellite_error(&err)));
+                }
             }
             if started.elapsed() >= STABLE_SESSION {
                 failures = 0;
@@ -1391,7 +1495,7 @@ impl Supervisor {
             Some(setup) => setup?,
         }
         let (sender, receiver, mut task) = core_satellites::spawn_session(client);
-        let _connected = ConnectedGuard::new(&self.connected);
+        let _connected = ConnectedGuard::new(&self.connected, &self.status);
         let end = run_voice_loop(
             sender,
             receiver,
@@ -1562,7 +1666,7 @@ fn slug_of(name: &str) -> String {
 }
 
 /// What the API shows of a satellite. Never the key.
-fn public_view(config: &SatelliteConfig, connected: bool) -> Value {
+fn public_view(config: &SatelliteConfig, status: &SatelliteStatus) -> Value {
     json!({
         "id": config.id(),
         "name": config.name(),
@@ -1570,7 +1674,9 @@ fn public_view(config: &SatelliteConfig, connected: bool) -> Value {
         "host_ip": config.host_ip(),
         "port": config.port(),
         "mac": config.mac(),
-        "connected": connected,
+        "connected": status.state == "connected",
+        "state": status.state,
+        "last_error": status.last_error,
     })
 }
 
@@ -1580,13 +1686,43 @@ async fn audit(state: &AppState, actor: Actor, outcome: &str, id: &str) -> Resul
     Ok(())
 }
 
-/// `GET /satellites`: the paired satellites and whether each is connected. Never the key.
+/// `GET /satellites`: the paired satellites and their live connection status. Never the key.
 pub async fn list(State(state): State<AppState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     this_machine_only(actor)?;
     let configs = load_configs(&state.store).await?;
     let satellites: Vec<Value> = configs
         .iter()
-        .map(|config| public_view(config, state.satellites.is_connected(config.id())))
+        .map(|config| public_view(config, &state.satellites.status_of(config.id())))
+        .collect();
+    Ok(Json(json!({ "satellites": satellites })))
+}
+
+/// `POST /satellites/discover`: browses `_esphomelib._tcp.local.` on private LAN interfaces and
+/// returns the discovered ESPHome devices. Unauthenticated mDNS hints only.
+pub async fn discover(
+    State(state): State<AppState>,
+    actor: Actor,
+) -> Result<Json<Value>, ApiError> {
+    this_machine_only(actor)?;
+    let discovered = state.satellites.discover().await;
+    let satellites: Vec<Value> = discovered
+        .into_iter()
+        .filter_map(|device| {
+            let host_ip = device
+                .addresses
+                .iter()
+                .find(|ip| ip.is_ipv4())
+                .or_else(|| device.addresses.first())
+                .copied()?;
+            Some(json!({
+                "instance": device.instance,
+                "mac": device.mac,
+                "host_ip": host_ip,
+                "addresses": device.addresses,
+                "port": device.port,
+                "noise": device.noise,
+            }))
+        })
         .collect();
     Ok(Json(json!({ "satellites": satellites })))
 }
@@ -1673,7 +1809,8 @@ pub async fn create(
         state.satellites.start(&state, config.clone());
         audit(&state, actor, "satellite_paired", config.id()).await?;
         info!(id = %config.id(), "voice satellite paired");
-        Ok((StatusCode::CREATED, Json(public_view(&config, false))))
+        let status = state.satellites.status_of(config.id());
+        Ok((StatusCode::CREATED, Json(public_view(&config, &status))))
     })
     .await
 }
@@ -1727,7 +1864,8 @@ pub async fn update(
         drop(sealed);
         state.satellites.relabel(&updated);
         audit(&state, actor, "satellite_updated", &id).await?;
-        Ok(Json(public_view(&updated, state.satellites.is_connected(&id))))
+        let status = state.satellites.status_of(&id);
+        Ok(Json(public_view(&updated, &status)))
     })
     .await
 }
