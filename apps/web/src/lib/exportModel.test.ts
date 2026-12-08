@@ -22,7 +22,7 @@ function card(
   body: ResponseCard,
   sync: DomainSyncState = { state: "local_only_store" },
 ): HydratedCard {
-  const domain = body.kind === "web_images" ? "public" : body.kind;
+  const domain = body.kind === "web_images" || body.kind === "web_search" ? "public" : body.kind;
   return { domain, trust: "trusted_user", sync, card: body } as HydratedCard;
 }
 
@@ -146,6 +146,20 @@ const webImages = card({
   links: [{ title: "Wiki", host: "en.wikipedia.org", url: "https://en.wikipedia.org/wiki/Red_panda" }],
 });
 
+const webSearch = card(
+  {
+    kind: "web_search",
+    query: "heat pumps",
+    source_label: "Wikipedia",
+    results: [
+      { title: "Heat pump", url: "https://en.wikipedia.org/wiki/Heat_pump", domain: "x", snippet: "Moves heat" },
+      { title: "Router", url: "https://192.168.1.1/", domain: "x", snippet: "private" },
+      { title: "Script", url: "javascript:alert(1)", domain: "x", snippet: "bad" },
+    ],
+  },
+  { state: "live_web" },
+);
+
 describe("formatMessageForCopy", () => {
   it("gives the prose alone when there are no cards", () => {
     assert.equal(formatMessageForCopy("Hello **there**."), "Hello **there**.");
@@ -202,6 +216,13 @@ describe("formatMessageForCopy", () => {
       assert.ok(text.split("\n").includes(line), `missing line: ${line}\n---\n${text}`);
     }
     assert.doesNotMatch(text, /javascript:|Unsafe/u, "unsafe links are dropped as the card drops them");
+  });
+
+  it("writes web search sources as numbered public https links only (Issue #97)", () => {
+    const text = formatMessageForCopy("Heat pumps move heat [1].", [webSearch]);
+    assert.ok(text.split("\n").includes('**Web sources · "heat pumps"**'), text);
+    assert.ok(text.split("\n").includes("- [1] Heat pump (https://en.wikipedia.org/wiki/Heat_pump)"), text);
+    assert.doesNotMatch(text, /192\.168|javascript:|Router|Script/u);
   });
 
   it("ignores NotConnected and ReauthRequired placeholder cards", () => {

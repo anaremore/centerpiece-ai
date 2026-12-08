@@ -368,7 +368,9 @@ export type DomainSyncState =
   | { state: "reauth_required"; source_label: string }
   | { state: "pending_first_sync"; sources: string[] }
   | { state: "synced"; sources: string[]; last_synced_at: string }
-  | { state: "local_only_store" };
+  | { state: "local_only_store" }
+  /** Read live from the public web for this turn (`web_images`, `web_search`). */
+  | { state: "live_web" };
 
 /** A SimpleFIN account balance. Amounts are pre-formatted (`1234.56`). */
 export interface AccountBalanceItem {
@@ -549,6 +551,15 @@ export type ResponseCard =
       provider: string;
       items: WebImageItem[];
       links: WebLinkItem[];
+    }
+  | {
+      /** Issue #97 (`ADR-059`): the sources of a daemon-side web search (`web__search`). */
+      kind: "web_search";
+      /** The search as it was sent (after the hard-PII scrub). Plain text. */
+      query: string;
+      /** `Brave Search`, `Wikipedia` or `Hacker News`. Plain text. */
+      source_label: string;
+      results: WebSearchHit[];
     };
 
 /**
@@ -565,6 +576,16 @@ export interface WebImageItem {
   width: number;
   height: number;
   alt: string;
+}
+
+/** One source of a `web_search` card (Issue #97). Every field is untrusted plain text. */
+export interface WebSearchHit {
+  title: string;
+  /** `https://` to a public host only. Validated again before it is a link. */
+  url: string;
+  /** The host of `url`, as the daemon derived it. Derived again here before it is shown. */
+  domain: string;
+  snippet: string;
 }
 
 /** A plain web link of a `web_images` card (Issue #39a). */

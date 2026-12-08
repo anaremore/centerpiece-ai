@@ -298,7 +298,7 @@ describe("Settings source invariants", () => {
     assert.match(privacy, /"Web search on public questions"/u);
     assert.match(
       privacy,
-      /Off by default\. Allows cloud CLIs to run server-side web search on Public questions only — never on personal domains\./u,
+      /Off by default\. Allows web search on Public questions only — by cloud CLIs, or by this app for local and API models — never on personal domains\./u,
     );
     assert.match(privacy, /checked=\{current\.allow_cloud_web_search \?\? false\}/u);
     assert.match(privacy, /disabled=\{!onThisMachine \|\| locked \|\| pending\.has\("web_search"\)\}/u);

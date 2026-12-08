@@ -60,6 +60,7 @@ mod tools;
 mod usage;
 mod voice_install;
 mod web_images;
+mod web_search;
 
 use std::sync::{
     atomic::{AtomicI64, Ordering},
@@ -146,6 +147,10 @@ pub use web_images::{
     check_fetch_url, read_capped, start_web_tools, validate_raster_image, HttpsWebImagesNet,
     ImageCache, ImageFormat, ImageRejection, RasterInfo, WebImageError, WebImages, WebImagesNet,
     BRAVE_VAULT_KEY, WEB_SERVER_ID,
+};
+pub use web_search::{
+    HttpsWebSearchNet, SearchSource, WebSearch, WebSearchNet, MAX_SEARCH_BODY_BYTES,
+    MAX_WEB_QUERY_CHARS, SEARCH_WEB, WEB_SEARCH_TIMEOUT,
 };
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
@@ -401,7 +406,18 @@ impl AppState {
     /// tests; call it before [`start_web_tools`].
     #[must_use]
     pub fn with_web_images_net(mut self, net: Arc<dyn WebImagesNet>) -> Self {
-        self.web_images = Arc::new(web_images::WebImages::new(net));
+        let search = Arc::clone(&self.web_images.search);
+        self.web_images = Arc::new(web_images::WebImages::new(net).with_search(search));
+        self
+    }
+
+    /// Issue #97: reaches the web search APIs (`web__search`) through `net` instead of the
+    /// internet. For tests; call it before [`start_web_tools`].
+    #[must_use]
+    pub fn with_web_search_net(mut self, net: Arc<dyn WebSearchNet>) -> Self {
+        let images = web_images::WebImages::new(self.web_images.net())
+            .with_search(Arc::new(web_search::WebSearch::new(net)));
+        self.web_images = Arc::new(images);
         self
     }
 

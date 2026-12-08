@@ -242,7 +242,7 @@ type PolicyPart = Domain | "background" | "web_search";
 /** Issue #96 (`ADR-058`): the words of the web search switch. */
 const WEB_SEARCH_TITLE = "Web search on public questions";
 const WEB_SEARCH_HINT =
-  "Off by default. Allows cloud CLIs to run server-side web search on Public questions only — never on personal domains.";
+  "Off by default. Allows web search on Public questions only — by cloud CLIs, or by this app for local and API models — never on personal domains.";
 
 function PolicyEditor({ onChange }: { onChange: () => void }) {
   const policy = useResource(api.policy, "", "policy");
