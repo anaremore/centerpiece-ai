@@ -641,13 +641,25 @@ fn search_get_fetch_and_pull_requests_are_recognised() {
         ("Searching online for a photo of the Eiffel Tower", "eiffel tower"),
         ("get me a pic of a corgi", "corgi"),
         ("Fetch some images of the northern lights", "northern lights"),
-        ("pull up photos of Saturn", "up saturn"),
+        ("pull up photos of Saturn", "saturn"),
     ] {
         assert_eq!(explicit_image_query(message).as_deref(), Some(query), "{message}");
     }
     // Still nothing without an image noun, or with nothing left to search for.
     assert_eq!(explicit_image_query("search the web for the weather"), None);
     assert_eq!(explicit_image_query("search the web for a pic"), None);
+    // Issue #96 Fix R1 (SF-1 / S2): routine technical questions, code snippets, and unrelated
+    // sentences containing get/fetch/pull/search + image/photo must NOT trigger web image fetches.
+    for unrelated in [
+        "How do I pull a Docker image from ghcr.io?",
+        "Why does fetch() fail on cross-origin images in Safari?",
+        "How do I get image dimensions in Rust?",
+        "How does reverse image search work?",
+        "I need to get my passport photos renewed",
+        "fn fetch_image() {\n    let pic = get();\n}",
+    ] {
+        assert_eq!(explicit_image_query(unrelated), None, "{unrelated}");
+    }
 }
 
 /// Issue #96: such a request is pre-hydrated on `Auto` and `ForceCloud` turns to a text-only

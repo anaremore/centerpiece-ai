@@ -156,10 +156,12 @@ pub fn cloud_web_search_allowed(
     cloud_domains: &BTreeSet<DomainTag>,
     answer_only: bool,
     force_local: bool,
+    is_background: bool,
 ) -> bool {
     policy.allow_cloud_web_search
         && !force_local
         && !answer_only
+        && !is_background
         && cloud_domains.len() == 1
         && cloud_domains.contains(&DomainTag::Public)
 }
@@ -2095,6 +2097,7 @@ impl ModelRouter {
                     &clean.domains,
                     req.answer_only,
                     force_local,
+                    req.priority == LocalPriority::Background,
                 );
                 cloud_prepared.allow_web_search = web_search;
                 let goal_count = select_goals_for_turn(&profile.goals, &clean.domains).len();
@@ -2965,17 +2968,25 @@ mod web_search_gate_tests {
             for domains in &sets {
                 for answer_only in [false, true] {
                     for force_local in [false, true] {
-                        let allowed =
-                            cloud_web_search_allowed(&policy, domains, answer_only, force_local);
-                        let expected = toggle
-                            && !answer_only
-                            && !force_local
-                            && *domains == BTreeSet::from([DomainTag::Public]);
-                        assert_eq!(
-                            allowed, expected,
-                            "toggle={toggle} {domains:?} answer_only={answer_only} \
-                             force_local={force_local}"
-                        );
+                        for is_background in [false, true] {
+                            let allowed = cloud_web_search_allowed(
+                                &policy,
+                                domains,
+                                answer_only,
+                                force_local,
+                                is_background,
+                            );
+                            let expected = toggle
+                                && !answer_only
+                                && !force_local
+                                && !is_background
+                                && *domains == BTreeSet::from([DomainTag::Public]);
+                            assert_eq!(
+                                allowed, expected,
+                                "toggle={toggle} {domains:?} answer_only={answer_only} \
+                                 force_local={force_local} is_background={is_background}"
+                            );
+                        }
                     }
                 }
             }

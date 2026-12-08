@@ -256,11 +256,12 @@ impl PrivacyPolicy {
     }
 
     /// Whether this policy lets exactly the same data leave the device as `preset`. The budget is
-    /// not part of a preset, and neither is [`Self::allow_cloud_web_search`], which only adds a
-    /// search to turns that already go to the cloud.
+    /// not part of a preset; [`Self::allow_cloud_web_search`] is ignored for `BalancedAsk` and
+    /// `OpenDefault`, while `StrictLocal` requires it to be off (Issue #96 Fix R1).
     #[must_use]
     pub fn matches_preset(&self, preset: PrivacyPreset) -> bool {
         !self.background_allow_cloud
+            && (preset != PrivacyPreset::StrictLocal || !self.allow_cloud_web_search)
             && DomainTag::ALL
                 .into_iter()
                 .all(|domain| self.policy_for(domain) == preset.policy_for(domain))
@@ -1186,5 +1187,23 @@ mod tests {
             ctx.try_into_cloud_payload(&open, None),
             Err(CloudGateError::BlockedLocalOnly { .. })
         ));
+    }
+
+    /// Issue #96 Fix R1 (SF-2 / S1): `StrictLocal` does not match when `allow_cloud_web_search`
+    /// is on, while `BalancedAsk` and `OpenDefault` keep matching.
+    #[test]
+    fn strict_local_preset_requires_cloud_web_search_off() {
+        let mut strict = PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal);
+        assert!(strict.matches_preset(PrivacyPreset::StrictLocal));
+        strict.allow_cloud_web_search = true;
+        assert!(!strict.matches_preset(PrivacyPreset::StrictLocal));
+
+        let mut balanced = PrivacyPolicy::from_preset(PrivacyPreset::BalancedAsk);
+        balanced.allow_cloud_web_search = true;
+        assert!(balanced.matches_preset(PrivacyPreset::BalancedAsk));
+
+        let mut open = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+        open.allow_cloud_web_search = true;
+        assert!(open.matches_preset(PrivacyPreset::OpenDefault));
     }
 }

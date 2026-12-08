@@ -334,6 +334,7 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
   const isStrict =
     current !== undefined &&
     !current.background_allow_cloud &&
+    !current.allow_cloud_web_search &&
     DOMAINS.every((domain) =>
       domain === "public"
         ? current.domain_policies[domain] !== "cloud_allowed"

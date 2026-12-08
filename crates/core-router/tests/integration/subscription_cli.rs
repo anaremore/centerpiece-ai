@@ -1215,6 +1215,7 @@ fn assert_search_off(provider: SubscriptionCliProvider, args: &[String]) {
         }
         Codex => {
             assert!(has_pair(args, "-c", "web_search=\"disabled\""), "{args:?}");
+            assert!(!args.iter().any(|arg| arg == "web_search=\"cached\""), "{args:?}");
             assert!(!args.iter().any(|arg| arg == "web_search=\"live\""), "{args:?}");
         }
         Gemini => {}
@@ -1230,7 +1231,7 @@ fn assert_search_on(provider: SubscriptionCliProvider, args: &[String]) {
             assert!(args.iter().any(|arg| arg == "--restricted"), "{args:?}");
             assert!(args.iter().any(|arg| arg == "--strict-mcp-config"), "{args:?}");
         }
-        Codex => assert!(has_pair(args, "-c", "web_search=\"live\""), "{args:?}"),
+        Codex => assert!(has_pair(args, "-c", "web_search=\"cached\""), "{args:?}"),
         Gemini => {}
     }
 }
@@ -1322,7 +1323,7 @@ async fn a_public_turn_searches_the_web_and_the_reply_is_untrusted() {
 /// carries anything but `Public`: a consented `Email` or `Notes` turn, the same domains under an
 /// `open_default`-style policy that sends them without asking, or `Public` mixed with one. Nor
 /// on a tool follow-up (`answer_only`), nor with the toggle off. Fails without the gate: the
-/// argv would carry `--tools WebSearch` / `web_search="live"`.
+/// argv would carry `--tools WebSearch` / `web_search="cached"`.
 #[tokio::test]
 async fn personal_domains_never_get_web_search_even_when_consented_or_open() {
     for provider in [Claude, Codex] {

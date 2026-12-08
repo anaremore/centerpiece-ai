@@ -784,6 +784,7 @@ impl StripTools for PreparedRequest {
     fn strip_tools(&mut self) {
         self.tools.clear();
         self.tool_choice = None;
+        self.allow_web_search = false;
     }
 }
 

@@ -72,10 +72,11 @@ const CODEX_CONFIG_OVERRIDES: &[&str] = &[
     "include_permissions_instructions=false",
 ];
 
-/// Codex's own web search: off, or (Issue #96, `ADR-058`) live on a turn that allows it.
+/// Codex's own web search: off, or (Issue #96, `ADR-058`) cached-index search on a turn that
+/// allows it (never `"live"`, so Codex cannot open arbitrary attacker-chosen URLs).
 const fn codex_web_search(web_search: bool) -> &'static str {
     if web_search {
-        "web_search=\"live\""
+        "web_search=\"cached\""
     } else {
         "web_search=\"disabled\""
     }
@@ -801,7 +802,7 @@ mod tests {
 
     /// Issue #96 (`ADR-058`): a web search turn adds the CLI's own web search and nothing else.
     /// Every lockdown flag stays, Claude gets `WebSearch` alone (pre-approved, nobody to answer a
-    /// prompt), Codex `web_search="live"`, and Gemini nothing at all.
+    /// prompt), Codex `web_search="cached"`, and Gemini nothing at all.
     #[test]
     fn web_search_adds_only_web_search_and_keeps_every_lockdown_flag() {
         for provider in ALL {
@@ -838,8 +839,9 @@ mod tests {
                 }
                 SubscriptionCliProvider::Codex => {
                     assert!(has_pair(&off, "-c", "web_search=\"disabled\""));
-                    assert!(has_pair(&on, "-c", "web_search=\"live\""));
+                    assert!(has_pair(&on, "-c", "web_search=\"cached\""));
                     assert!(!has_pair(&on, "-c", "web_search=\"disabled\""));
+                    assert!(!has_pair(&on, "-c", "web_search=\"live\""));
                     // Apart from the one setting, the same argv.
                     let swap = |args: &[String]| -> Vec<String> {
                         args.iter()
