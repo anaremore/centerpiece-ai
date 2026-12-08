@@ -412,6 +412,7 @@ pub(crate) async fn build_request_with(
             None => {
                 let candidate = domains.iter().eq(only_public.iter())
                     && own_domains.iter().eq(only_public.iter())
+                    && thread.taint_domains.iter().all(|d| *d == DomainTag::Public)
                     && policy.allow_cloud_web_search
                     && policy.policy_for(DomainTag::Public) == DomainPolicy::CloudAllowed
                     && !thread.locked_local
@@ -423,9 +424,11 @@ pub(crate) async fn build_request_with(
                     let cli_search = state
                         .router
                         .cloud_info()
-                        .is_some_and(|cloud| !cloud.supports_tools)
+                        .is_some_and(|cloud| !cloud.supports_tools && cloud.provider_kind != "gemini_cli")
                         && body.target != RouteTarget::ForceLocal;
-                    cli_search || state.web_images.search.configured(&state.store).await
+                    cli_search
+                        || (state.web_images.is_registered()
+                            && state.web_images.search.configured(&state.store).await)
                 } else {
                     false
                 }

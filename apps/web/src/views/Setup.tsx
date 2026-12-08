@@ -2506,8 +2506,8 @@ function BraveSearchCard() {
 function BraveSearchCardLocal() {
   const status = useResource(api.braveSearchStatus);
   const webSearch = useResource(api.webSearchStatus);
-  const configured =
-    status.data?.configured === true || webSearch.data?.searxng.configured === true;
+  const braveConfigured = status.data?.configured === true;
+  const anyConfigured = braveConfigured || webSearch.data?.searxng.configured === true;
   const [key, setKey] = useState("");
   const save = useAction();
   const remove = useAction();
@@ -2519,8 +2519,8 @@ function BraveSearchCardLocal() {
           <Image aria-hidden className="size-4 text-muted" /> Web & image search (optional)
         </p>
         {status.data !== undefined && (
-          <Badge tone={configured ? "local" : "neutral"}>
-            {configured ? "Connected" : "Not configured"}
+          <Badge tone={anyConfigured ? "local" : "neutral"}>
+            {anyConfigured ? "Connected" : "Not configured"}
           </Badge>
         )}
       </div>
@@ -2532,7 +2532,7 @@ function BraveSearchCardLocal() {
       </p>
       {status.data === undefined && status.error === undefined ? (
         <p className="text-muted">Checking status…</p>
-      ) : configured ? (
+      ) : braveConfigured ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p role="status">
             <Check aria-hidden className="inline size-4" /> Brave Search key saved.

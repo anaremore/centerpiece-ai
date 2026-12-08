@@ -1328,4 +1328,28 @@ async fn layer_b_guard_stays_off_when_web_search_is_off_or_unconfigured() {
         "Cloud CLI with switch on must skip incidental email recall: {:?}",
         request.retrieved_memories
     );
+
+    // 4. Thread already tainted with a personal domain: Layer B must keep personal recall (SF-R1-1).
+    let tainted = daemon(on(), false, &net).await;
+    remember(&tainted, "Zephyrine Okafor", "Zephyrine Okafor is my therapist", DomainTag::Notes).await;
+    let thread = tainted.new_thread("t").await;
+    tainted
+        .chat_body(json!({
+            "thread_id": thread,
+            "message": "my notes say the boiler is old",
+            "target": "force_local",
+            "domains": ["notes"],
+        }))
+        .await;
+    let (request, _) = crate::chat::build_request(
+        &tainted.state,
+        &chat_body(&thread, "search the web for zephyrine okafor", "auto"),
+    )
+    .await
+    .expect("request");
+    assert!(
+        request.retrieved_memories.iter().any(|m| m.domain == DomainTag::Notes),
+        "personally tainted thread must keep Layer B personal recall: {:?}",
+        request.retrieved_memories
+    );
 }
