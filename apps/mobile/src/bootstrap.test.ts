@@ -1080,7 +1080,7 @@ describe("startMobileCompanion: Health Connect background sync (Issue #89)", () 
     assert.ok(ids.some((id) => id.includes("w-gap")), "the gap record goes out");
     assert.equal(ids.filter((id) => id.includes("w-new")).length, 1, "read fresh, not twice");
     assert.ok(!ids.some((id) => id.includes("w-inside")), "a staged record inside the read window is left to the read");
-    assert.deepEqual(bg.staged, [], "taken");
+    assert.equal(bg.staged.length, 0, "taken");
 
     clock.t += 10 * MINUTE;
     hc.reads.length = 0;
@@ -1112,11 +1112,11 @@ describe("startMobileCompanion: Health Connect background sync (Issue #89)", () 
     events.emit({ type: "forget_recent", windowMs: 15 * MINUTE });
     await companion.wipesSettled();
     assert.ok(bg.calls.includes("clear"));
-    assert.deepEqual(bg.staged, []);
+    assert.equal(bg.staged.length, 0);
     bg.staged.push(weight("w2", T0 - 30 * MINUTE));
     await companion.unpair();
     assert.equal(bg.enabled, false);
-    assert.deepEqual(bg.staged, []);
+    assert.equal(bg.staged.length, 0);
     assert.ok(bg.calls.includes("disable"));
   });
 });
