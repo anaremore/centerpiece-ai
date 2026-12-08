@@ -150,6 +150,53 @@ fn main() {
             say(&provider, "I did not listen");
             finish(&provider);
         }
+        // Issue #96: a turn that searches the web first, thinks, then answers. Like the real
+        // CLIs, Claude reports `WebSearch` as its tool only when it was given it.
+        "web-search" => {
+            match provider.as_str() {
+                "claude" => {
+                    start_claude(&args);
+                    emit(r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"WebSearch","input":{}}}}"#);
+                    emit(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"WebSearch","input":{"query":"weather"}}]}}"#);
+                    emit(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"Web search results: sunny"}]}}"#);
+                    emit(r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"The results say sunny."}}}"#);
+                }
+                "codex" => {
+                    start(&provider);
+                    emit(r#"{"type":"item.started","item":{"id":"ws_1","type":"web_search","query":"weather"}}"#);
+                    emit(r#"{"type":"item.completed","item":{"id":"ws_1","type":"web_search","query":"weather"}}"#);
+                    emit(r#"{"type":"item.completed","item":{"id":"r_1","type":"reasoning","text":"The results say sunny."}}"#);
+                }
+                _ => start(&provider),
+            }
+            say(&provider, "It is sunny.");
+            finish(&provider);
+        }
+        // Issue #96: tools that are never allowed, used before any text.
+        "tool-WebFetch" | "tool-Bash" | "tool-Read" => {
+            let name = &scenario["tool-".len()..];
+            start_claude(&args);
+            emit(&format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"toolu_x","name":"{name}","input":{{}}}}}}}}"#
+            ));
+            say(&provider, "should never be seen");
+            finish(&provider);
+            sleep(HANG);
+        }
+        "mcp-servers" => {
+            emit(r#"{"type":"system","subtype":"init","tools":["WebSearch"],"mcp_servers":[{"name":"files","status":"connected"}]}"#);
+            say(&provider, "should never be seen");
+            finish(&provider);
+            sleep(HANG);
+        }
+        "item-command_execution" | "item-mcp_tool_call" | "item-file_change" => {
+            let kind = &scenario["item-".len()..];
+            start(&provider);
+            emit(&format!(r#"{{"type":"item.started","item":{{"id":"x","type":"{kind}"}}}}"#));
+            say(&provider, "should never be seen");
+            finish(&provider);
+            sleep(HANG);
+        }
         other => panic!("unknown scenario {other:?}"),
     }
 }
@@ -239,6 +286,16 @@ fn start(provider: &str) {
         "codex" => r#"{"type":"thread.started","thread_id":"t"}"#,
         _ => r#"{"type":"init","session_id":"s","model":"m"}"#,
     });
+}
+
+/// Claude's `init`, listing `WebSearch` when the argv offered it (`--tools WebSearch`).
+fn start_claude(args: &[String]) {
+    let offered = args.windows(2).any(|pair| pair[0] == "--tools" && pair[1] == "WebSearch");
+    if offered {
+        emit(r#"{"type":"system","subtype":"init","tools":["WebSearch"],"mcp_servers":[]}"#);
+    } else {
+        start("claude");
+    }
 }
 
 fn say(provider: &str, text: &str) {

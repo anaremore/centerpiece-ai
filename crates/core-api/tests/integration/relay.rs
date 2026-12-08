@@ -983,6 +983,9 @@ async fn the_privacy_policy_is_read_only_for_devices() {
     let mut looser = before.clone();
     looser["domain_policies"]["health"] = json!("cloud_allowed");
     looser["monthly_cloud_budget_usd"] = json!(1000.0);
+    // Issue #96 (`ADR-058`): nor can a device turn on cloud web search.
+    assert_eq!(before["allow_cloud_web_search"], json!(false));
+    looser["allow_cloud_web_search"] = json!(true);
     assert_ne!(looser, before);
     let path = "/api/v1/privacy/policy";
     let answer = remote.request("PUT", path, looser.clone()).await;

@@ -1,5 +1,7 @@
 //! Prompt encoding and parsing of each CLI's JSON-lines output.
 
+use std::collections::HashSet;
+
 use core_types::ChatRole;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -66,24 +68,48 @@ pub(super) fn encode_prompt(request: &PreparedRequest) -> RouterResult<Zeroizing
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CliEvent {
     Text(String),
+    /// Issue #96: what the model thinks before it answers. Progress only, never stored.
+    Reasoning(String),
+    /// Issue #96 (`ADR-058`): the CLI started one of its own server-side web searches, on a turn
+    /// that allows it. Carries nothing the search was about.
+    WebSearch,
     /// The turn finished successfully. Nothing after this is read.
     Finished(UsageMetrics),
 }
 
+/// The only tool Claude Code may have, and only on a turn that allows web search (`ADR-058`).
+pub(super) const CLAUDE_WEB_SEARCH_TOOL: &str = "WebSearch";
+/// The API's own name for the server-side search that Claude Code's `WebSearch` runs.
+const CLAUDE_SERVER_WEB_SEARCH: &str = "web_search";
+
 /// Turns CLI output lines into events, failing closed on tool use.
 pub(super) struct OutputParser {
     provider: SubscriptionCliProvider,
-    /// Claude only: the session reported that it started with no tools and no MCP servers.
+    /// Issue #96 (`ADR-058`): this turn may use the CLI's server-side web search, and nothing
+    /// else. When `false`, a search is tool use like any other and aborts the turn.
+    web_search: bool,
+    /// Claude only: the session reported that it started with no tools other than the allowed
+    /// ones, and no MCP servers.
     lockdown_confirmed: bool,
     reply_bytes: usize,
+    reasoning_bytes: usize,
+    /// Ids of the web searches this turn started, each announced once. A Claude tool result is
+    /// accepted only for one of them.
+    search_ids: HashSet<String>,
+    /// A search ran since the last text: the next text starts a new paragraph.
+    after_search: bool,
 }
 
 impl OutputParser {
-    pub(super) const fn new(provider: SubscriptionCliProvider) -> Self {
+    pub(super) fn new(provider: SubscriptionCliProvider, web_search: bool) -> Self {
         Self {
             provider,
+            web_search,
             lockdown_confirmed: false,
             reply_bytes: 0,
+            reasoning_bytes: 0,
+            search_ids: HashSet::new(),
+            after_search: false,
         }
     }
 
@@ -98,43 +124,86 @@ impl OutputParser {
             SubscriptionCliProvider::Codex => self.parse_codex(&event),
             SubscriptionCliProvider::Gemini => self.parse_gemini(&event),
         }?;
-        for event in &events {
-            if let CliEvent::Text(text) = event {
-                self.reply_bytes += text.len();
+        let mut kept = Vec::with_capacity(events.len());
+        for event in events {
+            match &event {
+                CliEvent::Text(text) => self.reply_bytes += text.len(),
+                // Progress only: past the limit it is dropped, and the turn goes on.
+                CliEvent::Reasoning(text) => {
+                    self.reasoning_bytes += text.len();
+                    if self.reasoning_bytes > MAX_CLI_REPLY_BYTES {
+                        continue;
+                    }
+                }
+                CliEvent::WebSearch | CliEvent::Finished(_) => {}
             }
+            kept.push(event);
         }
         if self.reply_bytes > MAX_CLI_REPLY_BYTES {
             return Err(RouterError::SubscriptionCli(format!(
                 "the reply exceeded the {MAX_CLI_REPLY_BYTES} byte limit"
             )));
         }
-        Ok(events)
+        Ok(kept)
     }
 
     fn parse_claude(&mut self, event: &Value) -> RouterResult<Vec<CliEvent>> {
         match str_at(event, "/type") {
             "system" if str_at(event, "/subtype") == "init" => {
-                let is_empty =
-                    |key: &str| event[key].as_array().is_some_and(|items| items.is_empty());
-                if !is_empty("tools") || !is_empty("mcp_servers") {
+                // No tools at all, or (on a web search turn) `WebSearch` alone. A version that
+                // stops reporting its tools is not trusted either.
+                let web_search = self.web_search;
+                let tools_allowed = event["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .all(|tool| web_search && tool.as_str() == Some(CLAUDE_WEB_SEARCH_TOOL))
+                });
+                let no_mcp = event["mcp_servers"]
+                    .as_array()
+                    .is_some_and(|items| items.is_empty());
+                if !tools_allowed || !no_mcp {
                     return Err(tool_use_error());
                 }
                 self.lockdown_confirmed = true;
             }
             "stream_event" => match str_at(event, "/event/type") {
                 "content_block_start" if is_tool_block(&event["event"]["content_block"]) => {
-                    return Err(tool_use_error());
+                    return self.claude_tool_block(&event["event"]["content_block"]);
                 }
-                "content_block_delta" if str_at(event, "/event/delta/type") == "text_delta" => {
-                    self.require_lockdown()?;
-                    return Ok(text(str_at(event, "/event/delta/text")));
-                }
+                // Output of a call inside a tool (a sub-request of the search) is never the
+                // answer; its tool blocks above are still checked.
+                "content_block_delta" if event["parent_tool_use_id"].is_string() => {}
+                "content_block_delta" => match str_at(event, "/event/delta/type") {
+                    "text_delta" => {
+                        self.require_lockdown()?;
+                        return Ok(self.answer_text(str_at(event, "/event/delta/text")));
+                    }
+                    "thinking_delta" => {
+                        self.require_lockdown()?;
+                        return Ok(reasoning(str_at(event, "/event/delta/thinking")));
+                    }
+                    _ => {}
+                },
                 _ => {}
             },
             "assistant" => {
-                let blocks = event["message"]["content"].as_array();
-                if blocks.is_some_and(|blocks| blocks.iter().any(is_tool_block)) {
-                    return Err(tool_use_error());
+                let mut events = Vec::new();
+                for block in event["message"]["content"].as_array().into_iter().flatten() {
+                    if is_tool_block(block) {
+                        events.extend(self.claude_tool_block(block)?);
+                    }
+                }
+                return Ok(events);
+            }
+            // Tool results come back as a user message: only those of this turn's own searches.
+            "user" => {
+                for block in event["message"]["content"].as_array().into_iter().flatten() {
+                    if is_tool_block(block)
+                        && !(str_at(block, "/type") == "tool_result"
+                            && self.search_ids.contains(str_at(block, "/tool_use_id")))
+                    {
+                        return Err(tool_use_error());
+                    }
                 }
             }
             "result" => {
@@ -167,6 +236,49 @@ impl OutputParser {
         Ok(Vec::new())
     }
 
+    /// A Claude content block that names a tool. Only a web search, on a turn that allows it,
+    /// after the session confirmed its lockdown, is let through; anything else ends the turn.
+    fn claude_tool_block(&mut self, block: &Value) -> RouterResult<Vec<CliEvent>> {
+        if !self.web_search || !self.lockdown_confirmed {
+            return Err(tool_use_error());
+        }
+        let name = str_at(block, "/name");
+        match str_at(block, "/type") {
+            "tool_use" if name == CLAUDE_WEB_SEARCH_TOOL => Ok(self.search_started(block)),
+            "server_tool_use" if name == CLAUDE_SERVER_WEB_SEARCH || name == CLAUDE_WEB_SEARCH_TOOL => {
+                Ok(self.search_started(block))
+            }
+            "web_search_tool_result" => Ok(Vec::new()),
+            _ => Err(tool_use_error()),
+        }
+    }
+
+    /// Announces a search once, however often its block is repeated (streamed, then in full).
+    fn search_started(&mut self, item: &Value) -> Vec<CliEvent> {
+        let id = str_at(item, "/id");
+        if id.is_empty() || self.search_ids.insert(id.to_owned()) {
+            self.after_search = true;
+            vec![CliEvent::WebSearch]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Answer text. After a search the model writes on in a new message, so that text starts a
+    /// new paragraph instead of running on from what it wrote before searching.
+    fn answer_text(&mut self, content: &str) -> Vec<CliEvent> {
+        if content.is_empty() {
+            return Vec::new();
+        }
+        let separator = if self.after_search && self.reply_bytes > 0 {
+            "\n\n"
+        } else {
+            ""
+        };
+        self.after_search = false;
+        vec![CliEvent::Text(format!("{separator}{content}"))]
+    }
+
     fn require_lockdown(&self) -> RouterResult<()> {
         if self.lockdown_confirmed {
             Ok(())
@@ -177,7 +289,7 @@ impl OutputParser {
         }
     }
 
-    fn parse_codex(&self, event: &Value) -> RouterResult<Vec<CliEvent>> {
+    fn parse_codex(&mut self, event: &Value) -> RouterResult<Vec<CliEvent>> {
         match str_at(event, "/type") {
             kind @ ("item.started" | "item.updated" | "item.completed") => {
                 match str_at(event, "/item/type") {
@@ -186,8 +298,22 @@ impl OutputParser {
                         let message = str_at(event, "/item/text");
                         return Ok(text(&format!("{separator}{message}")));
                     }
+                    // A reasoning summary, once it is complete (Issue #96).
+                    "reasoning" if kind == "item.completed" => {
+                        let separator = if self.reasoning_bytes == 0 { "" } else { "\n\n" };
+                        let summary = str_at(event, "/item/text");
+                        if summary.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        return Ok(reasoning(&format!("{separator}{summary}")));
+                    }
+                    // Issue #96 (`ADR-058`): only on a turn that allows it.
+                    "web_search" if self.web_search => {
+                        return Ok(self.search_started(&event["item"]));
+                    }
                     "agent_message" | "reasoning" | "error" | "todo_list" => {}
-                    // Commands, file changes, MCP calls, web searches, and anything added later.
+                    // Commands, file changes, MCP calls, web searches that are not allowed, and
+                    // anything added later.
                     _ => return Err(tool_use_error()),
                 }
             }
@@ -251,7 +377,16 @@ fn text(content: &str) -> Vec<CliEvent> {
     }
 }
 
-/// Matches `tool_use`, `server_tool_use`, `mcp_tool_use` and their results.
+fn reasoning(content: &str) -> Vec<CliEvent> {
+    if content.is_empty() {
+        Vec::new()
+    } else {
+        vec![CliEvent::Reasoning(content.to_owned())]
+    }
+}
+
+/// Matches `tool_use`, `server_tool_use`, `mcp_tool_use`, `web_search_tool_result` and the other
+/// results.
 fn is_tool_block(block: &Value) -> bool {
     str_at(block, "/type").contains("tool")
 }
@@ -375,6 +510,7 @@ mod tests {
             priority: LocalPriority::Interactive,
             effort: None,
             tool_choice: None,
+            allow_web_search: false,
         }
     }
 
@@ -383,7 +519,15 @@ mod tests {
     }
 
     fn parse(provider: SubscriptionCliProvider, lines: &[Value]) -> RouterResult<Vec<CliEvent>> {
-        let mut parser = OutputParser::new(provider);
+        parse_with(provider, false, lines)
+    }
+
+    fn parse_with(
+        provider: SubscriptionCliProvider,
+        web_search: bool,
+        lines: &[Value],
+    ) -> RouterResult<Vec<CliEvent>> {
+        let mut parser = OutputParser::new(provider, web_search);
         let mut events = Vec::new();
         for line in lines {
             events.extend(parser.parse_line(line.to_string().as_bytes())?);
@@ -603,6 +747,259 @@ mod tests {
         }
     }
 
+    fn claude_search_init() -> Value {
+        json!({"type": "system", "subtype": "init", "tools": ["WebSearch"], "mcp_servers": []})
+    }
+
+    fn claude_block_start(block: Value) -> Value {
+        json!({"type": "stream_event", "event": {"type": "content_block_start", "index": 0,
+               "content_block": block}})
+    }
+
+    fn claude_delta(delta: Value) -> Value {
+        json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+               "delta": delta}})
+    }
+
+    fn claude_success() -> Value {
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "x",
+               "usage": {"input_tokens": 11, "output_tokens": 5}})
+    }
+
+    /// Issue #96 (`ADR-058`): on a turn that allows it, Claude Code's `WebSearch` (and the API's
+    /// server-side `web_search` it runs) streams, is announced once per search, its result is
+    /// accepted, thinking is forwarded as reasoning, and the answer after the search starts a new
+    /// paragraph.
+    #[test]
+    fn claude_web_search_and_thinking_stream_when_allowed() {
+        let search = json!({"type": "tool_use", "id": "toolu_1", "name": "WebSearch",
+                            "input": {}});
+        let events = parse_with(
+            Claude,
+            true,
+            &[
+                claude_search_init(),
+                claude_delta(json!({"type": "thinking_delta", "thinking": "Need fresh data."})),
+                claude_delta(json!({"type": "signature_delta", "signature": "sig"})),
+                claude_delta(json!({"type": "text_delta", "text": "Let me check."})),
+                claude_block_start(search.clone()),
+                claude_delta(json!({"type": "input_json_delta", "partial_json": "{\"query\""})),
+                json!({"type": "assistant", "message": {"content": [search]}}),
+                json!({"type": "user", "message": {"content": [{"type": "tool_result",
+                       "tool_use_id": "toolu_1", "content": "Web search results ..."}]}}),
+                claude_block_start(json!({"type": "server_tool_use", "id": "srvtoolu_1",
+                                          "name": "web_search"})),
+                claude_block_start(json!({"type": "web_search_tool_result",
+                                          "tool_use_id": "srvtoolu_1", "content": []})),
+                claude_delta(json!({"type": "text_delta", "text": "It is sunny."})),
+                claude_success(),
+            ],
+        )
+        .expect("an allowed web search streams");
+        assert_eq!(
+            events[..5],
+            [
+                CliEvent::Reasoning("Need fresh data.".to_owned()),
+                CliEvent::Text("Let me check.".to_owned()),
+                CliEvent::WebSearch,
+                CliEvent::WebSearch,
+                CliEvent::Text("\n\nIt is sunny.".to_owned()),
+            ]
+        );
+        assert!(matches!(events[5], CliEvent::Finished(_)));
+        assert_eq!(events.len(), 6);
+    }
+
+    /// Issue #96: text streamed by a call inside a tool (`parent_tool_use_id`) is not the answer.
+    #[test]
+    fn claude_text_of_a_nested_call_is_not_the_answer() {
+        let mut nested = claude_delta(json!({"type": "text_delta", "text": "raw page text"}));
+        nested["parent_tool_use_id"] = json!("toolu_1");
+        let events = parse_with(
+            Claude,
+            true,
+            &[
+                claude_search_init(),
+                nested,
+                claude_delta(json!({"type": "text_delta", "text": "Answer"})),
+                claude_success(),
+            ],
+        )
+        .expect("parse");
+        assert_eq!(events[0], CliEvent::Text("Answer".to_owned()));
+        assert_eq!(events.len(), 2);
+    }
+
+    /// Issue #96 (`ADR-058`): thinking is forwarded on every turn, also one without web search.
+    #[test]
+    fn claude_thinking_is_reasoning_without_web_search() {
+        let events = parse(
+            Claude,
+            &[
+                claude_init(),
+                claude_delta(json!({"type": "thinking_delta", "thinking": "hmm"})),
+                claude_delta(json!({"type": "text_delta", "text": "Hi"})),
+                claude_success(),
+            ],
+        )
+        .expect("parse");
+        assert_eq!(events[0], CliEvent::Reasoning("hmm".to_owned()));
+        assert_eq!(events[1], CliEvent::Text("Hi".to_owned()));
+    }
+
+    /// Issue #96 (`ADR-058`): every tool other than `WebSearch`, a `WebSearch` on a turn that
+    /// does not allow it, MCP servers, and a tool result for a call this turn never made, end the
+    /// turn before any text, whether web search is allowed or not.
+    #[test]
+    fn claude_aborts_on_anything_but_an_allowed_web_search() {
+        let tool = |kind: &str, name: &str| json!({"type": kind, "id": "t1", "name": name});
+        let mut cases: Vec<(bool, Vec<Value>)> = Vec::new();
+        for web_search in [false, true] {
+            let init = if web_search { claude_search_init() } else { claude_init() };
+            for name in ["WebFetch", "Bash", "Read", "Write", "Glob", "Task", "mcp__x__y", ""] {
+                cases.push((web_search, vec![init.clone(), claude_block_start(tool("tool_use", name))]));
+                cases.push((
+                    web_search,
+                    vec![init.clone(), json!({"type": "assistant",
+                                               "message": {"content": [tool("tool_use", name)]}})],
+                ));
+            }
+            for block in [
+                tool("server_tool_use", "web_fetch"),
+                tool("server_tool_use", "code_execution"),
+                tool("mcp_tool_use", "x"),
+                json!({"type": "web_fetch_tool_result", "tool_use_id": "t1"}),
+            ] {
+                cases.push((web_search, vec![init.clone(), claude_block_start(block)]));
+            }
+            // A tool result for a call this turn never made.
+            cases.push((
+                web_search,
+                vec![init.clone(), json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_forged", "content": "x"}]}})],
+            ));
+            for tools in [json!(["WebSearch", "WebFetch"]), json!(["Bash"]), json!(["WebFetch"]),
+                          json!(null)] {
+                cases.push((
+                    web_search,
+                    vec![json!({"type": "system", "subtype": "init", "tools": tools,
+                                "mcp_servers": []})],
+                ));
+            }
+            cases.push((
+                web_search,
+                vec![json!({"type": "system", "subtype": "init", "tools": [],
+                            "mcp_servers": [{"name": "x", "status": "connected"}]})],
+            ));
+        }
+        // `WebSearch` itself when the turn does not allow it: in the session, or used.
+        cases.push((false, vec![claude_search_init()]));
+        cases.push((false, vec![claude_init(), claude_block_start(tool("tool_use", "WebSearch"))]));
+        cases.push((
+            false,
+            vec![claude_init(), claude_block_start(tool("server_tool_use", "web_search"))],
+        ));
+        cases.push((
+            false,
+            vec![claude_init(), json!({"type": "assistant",
+                                       "message": {"content": [tool("tool_use", "WebSearch")]}})],
+        ));
+        // A nested call's tool, even on a search turn.
+        cases.push((
+            true,
+            vec![claude_search_init(), json!({"type": "stream_event", "parent_tool_use_id": "toolu_1",
+                 "event": {"type": "content_block_start", "content_block": tool("tool_use", "Bash")}})],
+        ));
+        // A search before the session confirmed its lockdown.
+        cases.push((true, vec![claude_block_start(tool("tool_use", "WebSearch"))]));
+        for (web_search, lines) in cases {
+            assert!(
+                matches!(
+                    parse_with(Claude, web_search, &lines),
+                    Err(RouterError::SubscriptionCli(_))
+                ),
+                "web_search={web_search}: expected {lines:?} to abort"
+            );
+        }
+    }
+
+    /// Issue #96 (`ADR-058`): Codex's `web_search` item streams on a turn that allows it, and its
+    /// completed reasoning summaries are forwarded.
+    #[test]
+    fn codex_web_search_and_reasoning_stream_when_allowed() {
+        let search = |kind: &str| {
+            json!({"type": kind, "item": {"id": "ws_1", "type": "web_search", "query": "q"}})
+        };
+        let events = parse_with(
+            Codex,
+            true,
+            &[
+                json!({"type": "thread.started", "thread_id": "t"}),
+                json!({"type": "turn.started"}),
+                json!({"type": "item.started", "item": {"id": "r0", "type": "reasoning", "text": ""}}),
+                json!({"type": "item.completed",
+                       "item": {"id": "r0", "type": "reasoning", "text": "**Looking it up**"}}),
+                search("item.started"),
+                search("item.completed"),
+                json!({"type": "item.completed",
+                       "item": {"id": "r1", "type": "reasoning", "text": "**Summarizing**"}}),
+                json!({"type": "item.completed",
+                       "item": {"id": "m", "type": "agent_message", "text": "It is sunny."}}),
+                json!({"type": "turn.completed", "usage": {"input_tokens": 11,
+                       "output_tokens": 5}}),
+            ],
+        )
+        .expect("an allowed web search streams");
+        assert_eq!(
+            events[..4],
+            [
+                CliEvent::Reasoning("**Looking it up**".to_owned()),
+                CliEvent::WebSearch,
+                CliEvent::Reasoning("\n\n**Summarizing**".to_owned()),
+                CliEvent::Text("It is sunny.".to_owned()),
+            ]
+        );
+        assert!(matches!(events[4], CliEvent::Finished(_)));
+    }
+
+    /// Issue #96 (`ADR-058`): commands, MCP calls, file changes, anything unknown, and a
+    /// `web_search` on a turn that does not allow it, end a Codex turn.
+    #[test]
+    fn codex_aborts_on_anything_but_an_allowed_web_search() {
+        for web_search in [false, true] {
+            for kind in ["command_execution", "mcp_tool_call", "file_change", "collab_tool_call",
+                         "image_generation", "something_new"] {
+                let line = json!({"type": "item.started", "item": {"id": "x", "type": kind}});
+                assert!(
+                    matches!(parse_with(Codex, web_search, &[line]), Err(RouterError::SubscriptionCli(_))),
+                    "{kind} web_search={web_search}"
+                );
+            }
+        }
+        for kind in ["item.started", "item.updated", "item.completed"] {
+            let line = json!({"type": kind, "item": {"id": "ws", "type": "web_search", "query": "q"}});
+            assert!(
+                matches!(parse_with(Codex, false, &[line]), Err(RouterError::SubscriptionCli(_))),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_past_the_limit_is_dropped_without_ending_the_turn() {
+        let mut parser = OutputParser::new(Claude, false);
+        parser.parse_line(claude_init().to_string().as_bytes()).expect("init");
+        let line = claude_delta(json!({"type": "thinking_delta", "thinking": "x".repeat(600 * 1024)}))
+            .to_string();
+        assert_eq!(parser.parse_line(line.as_bytes()).expect("first").len(), 1);
+        assert!(parser.parse_line(line.as_bytes()).expect("second").is_empty());
+        let answer = claude_delta(json!({"type": "text_delta", "text": "ok"})).to_string();
+        assert_eq!(
+            parser.parse_line(answer.as_bytes()).expect("answer"),
+            [CliEvent::Text("ok".to_owned())]
+        );
+    }
+
     #[test]
     fn failures_never_quote_cli_output() {
         let secret = "PROMPT_SENTINEL please run /login";
@@ -686,7 +1083,7 @@ mod tests {
 
     #[test]
     fn reply_size_is_bounded() {
-        let mut parser = OutputParser::new(Gemini);
+        let mut parser = OutputParser::new(Gemini, false);
         let line =
             json!({"type": "message", "role": "assistant", "content": "x".repeat(400 * 1024)})
                 .to_string();

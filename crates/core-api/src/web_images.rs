@@ -1232,16 +1232,19 @@ pub(crate) fn with_web_card(cards: &[HydratedCard], web: HydratedCard) -> Vec<Hy
     out
 }
 
-/// Words of a request for images that say nothing about what to find.
+/// Words of a request for images that say nothing about what to find. Issue #96: also the words
+/// of "search the web for …" / "get me …" / "fetch …" / "pull up …" requests.
 const REQUEST_WORDS: &[&str] = &[
-    "a", "an", "any", "can", "could", "display", "do", "does", "find", "for", "give", "i",
-    "image", "images", "like", "look", "looks", "me", "of", "photo", "photos", "pic", "pics",
-    "picture", "pictures", "please", "see", "show", "some", "the", "what", "would", "you",
+    "a", "an", "any", "can", "could", "display", "do", "does", "fetch", "find", "for", "get",
+    "give", "i", "image", "images", "internet", "like", "look", "looks", "me", "of", "online",
+    "photo", "photos", "pic", "pics", "picture", "pictures", "please", "pull", "search",
+    "searching", "see", "show", "some", "the", "web", "what", "would", "you",
 ];
 /// Nouns that ask for images.
 const IMAGE_NOUNS: &[&str] = &["image", "images", "photo", "photos", "picture", "pictures", "pic", "pics"];
-/// Verbs that ask to be shown something.
-const SHOW_VERBS: &[&str] = &["show", "see", "find", "display", "look"];
+/// Verbs that ask to be shown something. Issue #96: "search the web for a funny pic", "get me a
+/// photo of …", "fetch some pictures of …", "pull up images of …" ask for images too.
+const SHOW_VERBS: &[&str] = &["show", "see", "find", "display", "look", "search", "get", "fetch", "pull"];
 
 /// Issue #39a: what to search for when `message` explicitly asks to see images ("show me photos
 /// of nudibranchs", "pictures of Japanese joinery"), else `None`.

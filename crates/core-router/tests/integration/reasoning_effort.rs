@@ -442,6 +442,7 @@ fn cloud_request(effort: Option<EffectiveEffort>, format: ResponseFormat) -> Pre
         priority: core_router::LocalPriority::Interactive,
         effort,
         tool_choice: None,
+        allow_web_search: false,
     }
 }
 

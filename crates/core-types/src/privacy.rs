@@ -201,6 +201,12 @@ pub struct PrivacyPolicy {
     pub domain_policies: BTreeMap<DomainTag, DomainPolicy>,
     pub background_allow_cloud: bool,
     pub monthly_cloud_budget_usd: f64,
+    /// Issue #96 (`ADR-058`): lets a subscription CLI run its own server-side web search, only on
+    /// a cloud turn whose every carried domain is `Public` (never a personal domain, consented or
+    /// not). Off by default and in every preset; [`Self::tightened_to_strict_local`] turns it off.
+    /// Changed only on this machine (`PUT /privacy/policy` is loopback-only).
+    #[serde(default)]
+    pub allow_cloud_web_search: bool,
 }
 
 impl Default for PrivacyPolicy {
@@ -228,6 +234,7 @@ impl Default for PrivacyPolicy {
             domain_policies,
             background_allow_cloud: false,
             monthly_cloud_budget_usd: 10.0,
+            allow_cloud_web_search: false,
         }
     }
 }
@@ -244,11 +251,13 @@ impl PrivacyPolicy {
                 .collect(),
             background_allow_cloud: false,
             monthly_cloud_budget_usd: Self::default().monthly_cloud_budget_usd,
+            allow_cloud_web_search: false,
         }
     }
 
     /// Whether this policy lets exactly the same data leave the device as `preset`. The budget is
-    /// not part of a preset.
+    /// not part of a preset, and neither is [`Self::allow_cloud_web_search`], which only adds a
+    /// search to turns that already go to the cloud.
     #[must_use]
     pub fn matches_preset(&self, preset: PrivacyPreset) -> bool {
         !self.background_allow_cloud
@@ -273,6 +282,7 @@ impl PrivacyPolicy {
                 .collect(),
             background_allow_cloud: false,
             monthly_cloud_budget_usd: self.monthly_cloud_budget_usd,
+            allow_cloud_web_search: false,
         }
     }
 
@@ -873,12 +883,39 @@ mod tests {
         }
     }
 
+    /// Issue #96 (`ADR-058`): cloud web search is off unless turned on, a policy saved before it
+    /// existed loads with it off, no preset turns it on, and "strict local" turns it off.
+    #[test]
+    fn cloud_web_search_is_off_by_default_and_strict_local_turns_it_off() {
+        assert!(!PrivacyPolicy::default().allow_cloud_web_search);
+        for preset in PrivacyPreset::ALL {
+            assert!(!PrivacyPolicy::from_preset(preset).allow_cloud_web_search, "{preset}");
+        }
+        let mut saved = serde_json::to_value(PrivacyPolicy::default()).expect("json");
+        saved
+            .as_object_mut()
+            .expect("object")
+            .remove("allow_cloud_web_search");
+        let old: PrivacyPolicy = serde_json::from_value(saved).expect("an older policy loads");
+        assert!(!old.allow_cloud_web_search);
+
+        let mut on = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+        on.allow_cloud_web_search = true;
+        // Not part of what a preset lets leave: the domains still match.
+        assert!(on.matches_preset(PrivacyPreset::OpenDefault));
+        let round_trip: PrivacyPolicy =
+            serde_json::from_value(serde_json::to_value(&on).expect("json")).expect("load");
+        assert!(round_trip.allow_cloud_web_search);
+        assert!(!on.tightened_to_strict_local().allow_cloud_web_search);
+    }
+
     #[test]
     fn missing_domain_in_policy_fails_closed_to_local_only() {
         let empty = PrivacyPolicy {
             domain_policies: BTreeMap::new(),
             background_allow_cloud: true,
             monthly_cloud_budget_usd: 50.0,
+            allow_cloud_web_search: true,
         };
         assert_eq!(empty.policy_for(DomainTag::Public), DomainPolicy::LocalOnly);
     }

@@ -13,13 +13,16 @@ use core_router::{
     CooldownStore, FailoverCloudDispatcher, LocalProviderConfig, ModelRouter, ProfileState,
     ResponseFormat, RetrievedContext, RouteRequest, RouteTarget, RouterConfig, RouterError,
     SelectedBackend, StreamChunk, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,
-    SubscriptionCliProvider, ToolDefinition, VaultCooldownStore, CLOUD_COOLDOWNS_KEY,
+    SubscriptionCliProvider, ToolDefinition, TurnStatus, TurnStatusSink, VaultCooldownStore,
+    CLOUD_COOLDOWNS_KEY, WEB_SEARCH_STATUS_LABEL,
 };
 use core_store::{AuditFilter, AuditStore, SecretVaultStore, SqliteStore, StoreKey, ThreadStore};
 use core_types::{ChatThread, DomainTag, PrivacyPolicy, TrustTaint};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use support::{clear, cleared, collect, prepared, scratch_dir, wait_until, FakeCli, ALL_PROVIDERS};
+use support::{
+    clear, clear_as, cleared, collect, prepared, scratch_dir, wait_until, FakeCli, ALL_PROVIDERS,
+};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -1185,4 +1188,330 @@ async fn the_router_routes_through_failover_and_stores_only_the_answer() {
         messages.last().map(|m| m.content.as_str()),
         Some("Hello from the CLI")
     );
+}
+
+// --- Strictly-public server-side web search (Issue #96, ADR-058) ---------------------------------
+
+/// What a CLI was started with, as plain strings.
+fn argv(cli: &FakeCli) -> Vec<String> {
+    cli.record()["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .filter_map(|arg| arg.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+    args.windows(2).any(|pair| pair[0] == flag && pair[1] == value)
+}
+
+/// The CLI ran with its web search off: `--tools ""` (Claude) or `web_search="disabled"` (Codex).
+fn assert_search_off(provider: SubscriptionCliProvider, args: &[String]) {
+    match provider {
+        Claude => {
+            assert!(has_pair(args, "--tools", ""), "{args:?}");
+            assert!(!args.iter().any(|arg| arg.contains("WebSearch")), "{args:?}");
+        }
+        Codex => {
+            assert!(has_pair(args, "-c", "web_search=\"disabled\""), "{args:?}");
+            assert!(!args.iter().any(|arg| arg == "web_search=\"live\""), "{args:?}");
+        }
+        Gemini => {}
+    }
+}
+
+fn assert_search_on(provider: SubscriptionCliProvider, args: &[String]) {
+    match provider {
+        Claude => {
+            assert!(has_pair(args, "--tools", "WebSearch"), "{args:?}");
+            assert!(has_pair(args, "--allowedTools", "WebSearch"), "{args:?}");
+            assert!(has_pair(args, "--permission-prompts", "none"), "{args:?}");
+            assert!(args.iter().any(|arg| arg == "--restricted"), "{args:?}");
+            assert!(args.iter().any(|arg| arg == "--strict-mcp-config"), "{args:?}");
+        }
+        Codex => assert!(has_pair(args, "-c", "web_search=\"live\""), "{args:?}"),
+        Gemini => {}
+    }
+}
+
+/// A policy with web search on, every personal domain the CLI could see allowed to leave.
+fn web_search_policy(open_personal: bool) -> PrivacyPolicy {
+    let mut policy = PrivacyPolicy {
+        allow_cloud_web_search: true,
+        ..PrivacyPolicy::default()
+    };
+    if open_personal {
+        // `open_default`-style: personal domains go to the cloud without asking.
+        for domain in [DomainTag::Email, DomainTag::Notes, DomainTag::Calendar, DomainTag::Tasks] {
+            policy.set_policy(domain, core_types::DomainPolicy::CloudAllowed);
+        }
+    }
+    policy
+}
+
+/// Issue #96 (`ADR-058`): with the toggle on, a strictly-public turn runs the CLI with its web
+/// search, streams the search and the thinking, shows "Searching the web…", and stores the reply
+/// as `UntrustedExternal`. Reasoning is never part of the stored answer.
+#[tokio::test]
+async fn a_public_turn_searches_the_web_and_the_reply_is_untrusted() {
+    for provider in [Claude, Codex] {
+        let cli = FakeCli::new(provider, "web-search");
+        let harness = Harness::new(&cli).await;
+        harness.router.update_policy(web_search_policy(false)).await;
+
+        let statuses = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut request = harness.request(DomainTag::Public, RouteTarget::Auto).await;
+        let thread_id = request.thread_id;
+        let sink = Arc::clone(&statuses);
+        request.status = Some(TurnStatusSink::new(move |status| {
+            sink.lock().expect("statuses").push(status);
+        }));
+        let mut stream = harness.router.route_stream(request).await.expect("routed");
+        let mut reasoning = Vec::new();
+        while let Some(chunk) = stream.next_chunk().await {
+            match chunk.expect("chunk") {
+                StreamChunk::Done => break,
+                StreamChunk::ReasoningDelta(text) => reasoning.push(text),
+                StreamChunk::WebSearch => panic!("a search never reaches the caller"),
+                _ => {}
+            }
+        }
+        assert!(stream.web_searched(), "{provider:?}");
+        assert_eq!(stream.decision.trust, TrustTaint::UntrustedExternal);
+        stream.persist_turn().await.expect("persist");
+        stream.settle_usage().await;
+
+        assert_search_on(provider, &argv(&cli));
+        assert_eq!(reasoning, ["The results say sunny."], "{provider:?}");
+        assert_eq!(
+            *statuses.lock().expect("statuses"),
+            [TurnStatus::RunningTool {
+                label: WEB_SEARCH_STATUS_LABEL.to_owned()
+            }],
+            "{provider:?}: announced once"
+        );
+        let messages = harness
+            .store
+            .list_messages(thread_id, None)
+            .await
+            .expect("messages");
+        let reply = messages.last().expect("reply");
+        assert_eq!(reply.role, core_types::ChatRole::Assistant);
+        assert!(reply.content.ends_with("It is sunny."), "{:?}", reply.content);
+        assert!(!reply.content.contains("The results say sunny."));
+        assert_eq!(reply.trust, TrustTaint::UntrustedExternal, "{provider:?}");
+        // The user's own message keeps its own trust.
+        assert_eq!(messages[0].trust, TrustTaint::TrustedUser);
+        // Audited as allowed for this turn.
+        let events = harness
+            .store
+            .query_audit_events(&AuditFilter::default())
+            .await
+            .expect("audit events");
+        let routed: Value = events
+            .iter()
+            .find(|event| event.outcome == "routed_cloud")
+            .map(|event| serde_json::from_str(&event.detail_json).expect("detail"))
+            .expect("routed_cloud");
+        assert_eq!(routed["web_search_allowed"], true);
+    }
+}
+
+/// Issue #96 (`ADR-058`): with the toggle on, web search is still never offered when the turn
+/// carries anything but `Public`: a consented `Email` or `Notes` turn, the same domains under an
+/// `open_default`-style policy that sends them without asking, or `Public` mixed with one. Nor
+/// on a tool follow-up (`answer_only`), nor with the toggle off. Fails without the gate: the
+/// argv would carry `--tools WebSearch` / `web_search="live"`.
+#[tokio::test]
+async fn personal_domains_never_get_web_search_even_when_consented_or_open() {
+    for provider in [Claude, Codex] {
+        // Consented, under the default (`AskBeforeCloud`) policy.
+        for domain in [DomainTag::Email, DomainTag::Notes] {
+            let cli = FakeCli::new(provider, "reply");
+            let harness = Harness::new(&cli).await;
+            harness.router.update_policy(web_search_policy(false)).await;
+            let mut request = harness.request(domain, RouteTarget::ForceCloud).await;
+            let now = Utc::now();
+            request.consent_grant = Some(
+                core_types::CloudConsentGrant::new(
+                    [domain],
+                    now - chrono::Duration::seconds(10),
+                    now + chrono::Duration::minutes(5),
+                )
+                .for_thread(request.thread_id),
+            );
+            let turn = harness
+                .router
+                .route_stream(request)
+                .await
+                .expect("consented turn goes to the CLI")
+                .collect_and_persist()
+                .await
+                .expect("reply");
+            assert_eq!(turn.decision.backend, SelectedBackend::Cloud);
+            assert_search_off(provider, &argv(&cli));
+        }
+
+        // `open_default`-style policy: personal domains leave without asking, alone or mixed.
+        for domains in [
+            vec![DomainTag::Email],
+            vec![DomainTag::Notes],
+            vec![DomainTag::Public, DomainTag::Calendar],
+        ] {
+            let cli = FakeCli::new(provider, "reply");
+            let harness = Harness::new(&cli).await;
+            harness.router.update_policy(web_search_policy(true)).await;
+            let mut request = harness.request(DomainTag::Public, RouteTarget::Auto).await;
+            request.input_domains = domains.iter().copied().collect();
+            let turn = harness
+                .router
+                .route_stream(request)
+                .await
+                .expect("routed")
+                .collect_and_persist()
+                .await
+                .expect("reply");
+            assert_eq!(turn.decision.backend, SelectedBackend::Cloud, "{domains:?}");
+            assert_search_off(provider, &argv(&cli));
+        }
+
+        // A public turn whose clean room carries an earlier personal turn.
+        let cli = FakeCli::new(provider, "reply");
+        let harness = Harness::new(&cli).await;
+        harness.router.update_policy(web_search_policy(true)).await;
+        let mut request = harness.request(DomainTag::Public, RouteTarget::Auto).await;
+        request.retrieved_memories.push(RetrievedContext {
+            content: "Dinner with Sam on Friday".to_owned(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+        });
+        harness
+            .router
+            .route_stream(request)
+            .await
+            .expect("routed")
+            .collect_and_persist()
+            .await
+            .expect("reply");
+        assert_search_off(provider, &argv(&cli));
+
+        // Public, but a tool follow-up, or the toggle off.
+        for (toggle, answer_only) in [(true, true), (false, false)] {
+            let cli = FakeCli::new(provider, "reply");
+            let harness = Harness::new(&cli).await;
+            harness.router.update_policy(web_search_policy(false)).await;
+            if !toggle {
+                harness.router.update_policy(PrivacyPolicy::default()).await;
+            }
+            let mut request = harness.request(DomainTag::Public, RouteTarget::Auto).await;
+            request.answer_only = answer_only;
+            harness
+                .router
+                .route_stream(request)
+                .await
+                .expect("routed")
+                .collect_and_persist()
+                .await
+                .expect("reply");
+            assert_search_off(provider, &argv(&cli));
+        }
+    }
+}
+
+/// Issue #96 (`ADR-058`): the dispatcher does not take the request's word for it. A request
+/// that asks for web search but was cleared with any domain besides `Public` runs with search
+/// off, and Gemini never gets it.
+#[tokio::test]
+async fn the_dispatcher_rechecks_the_cleared_domains() {
+    for provider in ALL_PROVIDERS {
+        for (domains, allowed) in [
+            (vec![DomainTag::Public], provider != Gemini),
+            (vec![DomainTag::Email], false),
+            (vec![DomainTag::Public, DomainTag::Notes], false),
+        ] {
+            let cli = FakeCli::new(provider, "reply");
+            let mut request = prepared("weather?");
+            request.allow_web_search = true;
+            let stream = cli
+                .dispatcher()
+                .dispatch(clear_as(request, domains.clone()))
+                .await
+                .expect("start");
+            collect(stream).await.result.expect("turn succeeds");
+            let args = argv(&cli);
+            if allowed {
+                assert_search_on(provider, &args);
+            } else {
+                assert_search_off(provider, &args);
+            }
+            if provider == Gemini {
+                assert!(!args.iter().any(|arg| arg.to_lowercase().contains("search")), "{args:?}");
+            }
+        }
+    }
+}
+
+/// Issue #96 (`ADR-058`): forbidden tools end the turn with `SubscriptionCli` before a single
+/// byte of text, also on a turn that allows web search: `WebFetch`, `Bash`, `Read`, MCP servers,
+/// and Codex commands, MCP calls and file changes. A web search on a turn that does not allow it
+/// too.
+#[tokio::test]
+async fn forbidden_tools_abort_before_any_text_even_with_web_search_on() {
+    let public_search = || {
+        let mut request = prepared("weather?");
+        request.allow_web_search = true;
+        clear_as(request, [DomainTag::Public])
+    };
+    let cases: Vec<(SubscriptionCliProvider, &str, bool)> = vec![
+        (Claude, "tool-WebFetch", true),
+        (Claude, "tool-Bash", true),
+        (Claude, "tool-Read", true),
+        (Claude, "mcp-servers", true),
+        (Claude, "tool-WebFetch", false),
+        (Codex, "item-command_execution", true),
+        (Codex, "item-mcp_tool_call", true),
+        (Codex, "item-file_change", true),
+        // A search the turn did not allow.
+        (Claude, "web-search", false),
+        (Codex, "web-search", false),
+    ];
+    for (provider, scenario, allow) in cases {
+        let cli = FakeCli::new(provider, scenario);
+        let started = Instant::now();
+        let cleared = if allow { public_search() } else { cleared("weather?") };
+        let collected = collect(cli.dispatcher().dispatch(cleared).await.expect("start")).await;
+        assert!(
+            matches!(collected.result, Err(RouterError::SubscriptionCli(_))),
+            "{provider:?} {scenario} allow={allow}: {:?}",
+            collected.result
+        );
+        assert!(collected.deltas.is_empty(), "{provider:?} {scenario}: {:?}", collected.deltas);
+        assert!(collected.reasoning.is_empty(), "{provider:?} {scenario}");
+        assert_eq!(collected.web_searches, 0, "{provider:?} {scenario}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+}
+
+/// Issue #96: with web search allowed, both CLIs stream the search, the thinking and the answer
+/// straight from the dispatcher.
+#[tokio::test]
+async fn an_allowed_search_streams_from_the_dispatcher() {
+    for provider in [Claude, Codex] {
+        let cli = FakeCli::new(provider, "web-search");
+        let mut request = prepared("weather?");
+        request.allow_web_search = true;
+        let collected = collect(
+            cli.dispatcher()
+                .dispatch(clear_as(request, [DomainTag::Public]))
+                .await
+                .expect("start"),
+        )
+        .await;
+        collected.result.expect("turn succeeds");
+        assert_eq!(collected.web_searches, 1, "{provider:?}");
+        assert_eq!(collected.reasoning, ["The results say sunny."], "{provider:?}");
+        assert_eq!(collected.deltas, ["It is sunny."], "{provider:?}");
+    }
 }

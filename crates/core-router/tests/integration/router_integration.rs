@@ -1338,7 +1338,12 @@ async fn anthropic_sse_streaming_and_json_schema_wire_format_work_end_to_end() {
         let bodies = anthropic_mock.captured_bodies.lock().await;
         assert_eq!(bodies[0]["model"], json!("claude-sonnet-4-20250514"));
         assert_eq!(bodies[0]["stream"], json!(true));
-        assert!(bodies[0]["system"].as_str().unwrap().contains(APP_NAME));
+        // Issue #96 (`ADR-058`): Zone 1 is one cached text block.
+        assert!(bodies[0]["system"][0]["text"].as_str().unwrap().contains(APP_NAME));
+        assert_eq!(
+            bodies[0]["system"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
         assert_eq!(
             bodies[0]["output_config"]["format"],
             json!({
@@ -1572,6 +1577,7 @@ fn unscrubbed_request() -> PreparedRequest {
         priority: LocalPriority::Interactive,
         effort: None,
         tool_choice: None,
+        allow_web_search: false,
     }
 }
 

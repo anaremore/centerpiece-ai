@@ -19,6 +19,19 @@ use crate::error::{RouterError, RouterResult};
 /// application instructions travel over stdin with the rest of the prompt.
 const BACKEND_SYSTEM_PROMPT: &str = "You are a text-only assistant behind another application. You have no tools and cannot read files. Follow the instructions and conversation supplied in the user message.";
 
+/// Issue #96 (`ADR-058`): the same, for a turn that may search the web, which is then its only
+/// tool. Constant too: whether to search is the model's choice, never the prompt's wording.
+const WEB_SEARCH_SYSTEM_PROMPT: &str = "You are a text-only assistant behind another application. Your only tool is web search, for public information when the question needs current or outside facts; you cannot read files, fetch pages or run commands. Follow the instructions and conversation supplied in the user message.";
+
+/// The system prompt of a turn, with or without web search.
+pub(super) const fn system_prompt(web_search: bool) -> &'static str {
+    if web_search {
+        WEB_SEARCH_SYSTEM_PROMPT
+    } else {
+        BACKEND_SYSTEM_PROMPT
+    }
+}
+
 /// Codex features that expose tools, run commands, or load user extensions. `--disable` rejects
 /// names it does not know, so a Codex version this list does not fit fails instead of running
 /// with tools on.
@@ -42,11 +55,16 @@ const CODEX_DISABLED_FEATURES: &[&str] = &[
     "skill_search",
     "tool_suggest",
     "sleep_tool",
+    // Stable since Codex 0.160.1 (Issue #96).
+    "browser_use_full_cdp_access",
+    "unified_exec_tty",
+    "code_mode_host",
+    "skill_mcp_dependency_install",
+    "in_app_local_automation",
 ];
 
-/// Codex settings that remove web search and instructions picked up from disk.
+/// Codex settings that remove instructions picked up from disk.
 const CODEX_CONFIG_OVERRIDES: &[&str] = &[
-    "web_search=\"disabled\"",
     "project_doc_max_bytes=0",
     "skills.include_instructions=false",
     "skills.bundled.enabled=false",
@@ -54,17 +72,41 @@ const CODEX_CONFIG_OVERRIDES: &[&str] = &[
     "include_permissions_instructions=false",
 ];
 
+/// Codex's own web search: off, or (Issue #96, `ADR-058`) live on a turn that allows it.
+const fn codex_web_search(web_search: bool) -> &'static str {
+    if web_search {
+        "web_search=\"live\""
+    } else {
+        "web_search=\"disabled\""
+    }
+}
+
+/// Issue #96: the reasoning levels a Codex turn may ask for (`model_reasoning_effort`), the same
+/// closed set [`effort_arguments`] sends.
+const CODEX_REASONING_LEVELS: [(&str, &str); 3] = [
+    ("low", "Fast responses with lighter reasoning"),
+    ("medium", "Balances speed and reasoning depth"),
+    ("high", "Greater reasoning depth for complex problems"),
+];
+
 /// Describes the one model a Codex turn may use.
 ///
 /// Codex ships metadata for each model it knows, and that metadata can add tools back regardless
 /// of `--disable`: a JavaScript `exec`, `apply_patch` and sub-agents. A catalog passed with
 /// `model_catalog_json` replaces the built-in one. Codex exits if it is missing or malformed.
-fn codex_model_catalog(model: &str) -> String {
+///
+/// Issue #96 (`ADR-058`): web search is the only tool it may add back, and only for a turn that
+/// allows it (`web_search`).
+fn codex_model_catalog(model: &str, web_search: bool) -> String {
+    let levels: Vec<serde_json::Value> = CODEX_REASONING_LEVELS
+        .iter()
+        .map(|(effort, description)| json!({ "effort": effort, "description": description }))
+        .collect();
     json!({ "models": [{
         "slug": model,
         "display_name": model,
         "description": null,
-        "base_instructions": BACKEND_SYSTEM_PROMPT,
+        "base_instructions": system_prompt(web_search),
         "visibility": "list",
         "supported_in_api": true,
         "priority": 0,
@@ -75,12 +117,15 @@ fn codex_model_catalog(model: &str) -> String {
         "apply_patch_tool_type": null,
         "tool_mode": "direct",
         "experimental_supported_tools": [],
-        "supports_search_tool": false,
+        "supports_search_tool": web_search,
         "supports_parallel_tool_calls": false,
-        // Leaves reasoning and verbosity at the server's defaults for the model.
+        // Leaves the default reasoning level and verbosity to the server. The levels are listed
+        // so a turn's `model_reasoning_effort` applies, and summaries are asked for so the
+        // model's reasoning can be shown as progress (never stored).
         "default_reasoning_level": null,
-        "supported_reasoning_levels": [],
-        "supports_reasoning_summaries": false,
+        "supported_reasoning_levels": levels,
+        "supports_reasoning_summaries": true,
+        "default_reasoning_summary": "auto",
         "support_verbosity": false,
         "default_verbosity": null,
         // Only used to trim history, and a turn here is a single message of at most 1 MiB.
@@ -309,23 +354,36 @@ pub(super) fn effort_arguments(
 
 /// Builds the full argv. Nothing here depends on the prompt; `model` has been validated and
 /// `effort` comes from a closed set.
+///
+/// Issue #96 (`ADR-058`): `web_search` adds the CLI's own server-side web search, and nothing
+/// else, on a turn the router and the dispatcher both allowed it for. Every other lockdown flag
+/// stays. Gemini never gets it.
 pub(super) fn arguments(
     provider: SubscriptionCliProvider,
     model: Option<&str>,
     effort: Option<EffectiveEffort>,
+    web_search: bool,
     scratch: &Scratch,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let mut push = |items: &[&str]| args.extend(items.iter().map(OsString::from));
     match provider {
         SubscriptionCliProvider::Claude => {
-            push(&["-p", "--tools", "", "--strict-mcp-config"]);
+            if web_search {
+                // The one built-in tool, pre-approved; anything that would still ask for
+                // permission is denied, because nobody is there to answer.
+                push(&["-p", "--tools", super::protocol::CLAUDE_WEB_SEARCH_TOOL]);
+                push(&["--allowedTools", super::protocol::CLAUDE_WEB_SEARCH_TOOL]);
+                push(&["--permission-prompts", "none", "--strict-mcp-config"]);
+            } else {
+                push(&["-p", "--tools", "", "--strict-mcp-config"]);
+            }
             // Skips user hooks, CLAUDE.md and plugins, and confines file access to the empty cwd.
             push(&["--setting-sources", "", "--restricted"]);
             push(&["--disable-slash-commands", "--no-session-persistence"]);
             push(&["--output-format", "stream-json", "--verbose"]);
             push(&["--include-partial-messages"]);
-            push(&["--system-prompt", BACKEND_SYSTEM_PROMPT]);
+            push(&["--system-prompt", system_prompt(web_search)]);
         }
         SubscriptionCliProvider::Codex => {
             push(&["exec", "--json", "--sandbox", "read-only"]);
@@ -334,6 +392,7 @@ pub(super) fn arguments(
             for feature in CODEX_DISABLED_FEATURES {
                 push(&["--disable", feature]);
             }
+            push(&["-c", codex_web_search(web_search)]);
             for setting in CODEX_CONFIG_OVERRIDES {
                 push(&["-c", setting]);
             }
@@ -432,6 +491,7 @@ impl Scratch {
         provider: SubscriptionCliProvider,
         model: Option<&str>,
         config_dir: Option<&Path>,
+        web_search: bool,
     ) -> io::Result<Self> {
         let is_gemini = provider == SubscriptionCliProvider::Gemini;
         let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
@@ -456,7 +516,7 @@ impl Scratch {
             SubscriptionCliProvider::Claude => {}
             SubscriptionCliProvider::Codex => {
                 if let Some(model) = model {
-                    fs::write(scratch.codex_catalog(), codex_model_catalog(model))?;
+                    fs::write(scratch.codex_catalog(), codex_model_catalog(model, web_search))?;
                 }
             }
             SubscriptionCliProvider::Gemini => {
@@ -537,8 +597,8 @@ mod tests {
         model: Option<&str>,
         effort: Option<EffectiveEffort>,
     ) -> Vec<String> {
-        let scratch = Scratch::create(provider, model, None).expect("scratch");
-        arguments(provider, model, effort, &scratch)
+        let scratch = Scratch::create(provider, model, None, false).expect("scratch");
+        arguments(provider, model, effort, false, &scratch)
             .into_iter()
             .map(|arg| arg.into_string().expect("utf-8 argument"))
             .collect()
@@ -619,9 +679,9 @@ mod tests {
         for provider in ALL {
             for model in models {
                 // One scratch directory, so the paths in both argvs are the same.
-                let scratch = Scratch::create(provider, model, None).expect("scratch");
+                let scratch = Scratch::create(provider, model, None, false).expect("scratch");
                 let argv = |effort| -> Vec<String> {
-                    arguments(provider, model, effort, &scratch)
+                    arguments(provider, model, effort, false, &scratch)
                         .into_iter()
                         .map(|arg| arg.into_string().expect("utf-8 argument"))
                         .collect()
@@ -693,12 +753,12 @@ mod tests {
     #[test]
     fn codex_gets_a_catalog_without_tools_for_exactly_its_model() {
         let codex = SubscriptionCliProvider::Codex;
-        let scratch = Scratch::create(codex, Some("gpt-5.5"), None).expect("scratch");
+        let scratch = Scratch::create(codex, Some("gpt-5.5"), None, false).expect("scratch");
         let path = scratch.codex_catalog();
         assert_eq!(path.parent(), scratch.work_dir().parent());
 
         // The flag has to survive Codex's TOML parser, backslashes included.
-        let args = arguments(codex, Some("gpt-5.5"), None, &scratch);
+        let args = arguments(codex, Some("gpt-5.5"), None, false, &scratch);
         let value = args
             .iter()
             .filter_map(|arg| arg.to_str()?.strip_prefix("model_catalog_json="))
@@ -719,12 +779,117 @@ mod tests {
         assert_eq!(model["experimental_supported_tools"], json!([]));
         assert_eq!(model["supports_search_tool"], false);
         assert!(!model.contains_key("multi_agent_version"));
+        // Issue #96: the reasoning levels `effort_arguments` can send, and summaries.
+        let levels: Vec<&str> = model["supported_reasoning_levels"]
+            .as_array()
+            .expect("levels")
+            .iter()
+            .map(|level| level["effort"].as_str().expect("effort"))
+            .collect();
+        assert_eq!(levels, ["low", "medium", "high"]);
+        assert_eq!(model["supports_reasoning_summaries"], true);
+        assert_eq!(model["base_instructions"], BACKEND_SYSTEM_PROMPT);
+        // Web search stays off on such a turn.
+        assert!(has_pair(&stringify(&args), "-c", "web_search=\"disabled\""));
+    }
+
+    fn stringify(args: &[OsString]) -> Vec<String> {
+        args.iter()
+            .map(|arg| arg.to_str().expect("utf-8 argument").to_owned())
+            .collect()
+    }
+
+    /// Issue #96 (`ADR-058`): a web search turn adds the CLI's own web search and nothing else.
+    /// Every lockdown flag stays, Claude gets `WebSearch` alone (pre-approved, nobody to answer a
+    /// prompt), Codex `web_search="live"`, and Gemini nothing at all.
+    #[test]
+    fn web_search_adds_only_web_search_and_keeps_every_lockdown_flag() {
+        for provider in ALL {
+            let scratch = Scratch::create(provider, Some("m"), None, true).expect("scratch");
+            let off = stringify(&arguments(provider, Some("m"), None, false, &scratch));
+            let on = stringify(&arguments(provider, Some("m"), None, true, &scratch));
+            for arg in &on {
+                for banned in ["WebFetch", "Bash", "dangerously", "yolo", "bypass"] {
+                    assert!(!arg.contains(banned), "{provider:?}: {arg}");
+                }
+            }
+            assert!(!has_pair(&on, "--tools", "default"));
+            match provider {
+                SubscriptionCliProvider::Claude => {
+                    assert!(has_pair(&off, "--tools", ""));
+                    assert!(!off.iter().any(|arg| arg.contains("WebSearch")));
+                    assert!(has_pair(&off, "--system-prompt", BACKEND_SYSTEM_PROMPT));
+                    assert!(has_pair(&on, "--tools", "WebSearch"));
+                    assert!(has_pair(&on, "--allowedTools", "WebSearch"));
+                    assert!(has_pair(&on, "--permission-prompts", "none"));
+                    assert!(!has_pair(&on, "--tools", ""));
+                    assert!(has_pair(&on, "--setting-sources", ""));
+                    assert!(has_pair(&on, "--system-prompt", WEB_SEARCH_SYSTEM_PROMPT));
+                    assert!(has_all(
+                        &on,
+                        &[
+                            "--strict-mcp-config",
+                            "--restricted",
+                            "--no-session-persistence",
+                            "--disable-slash-commands",
+                        ]
+                    ));
+                    assert_eq!(on[0], "-p");
+                }
+                SubscriptionCliProvider::Codex => {
+                    assert!(has_pair(&off, "-c", "web_search=\"disabled\""));
+                    assert!(has_pair(&on, "-c", "web_search=\"live\""));
+                    assert!(!has_pair(&on, "-c", "web_search=\"disabled\""));
+                    // Apart from the one setting, the same argv.
+                    let swap = |args: &[String]| -> Vec<String> {
+                        args.iter()
+                            .filter(|arg| !arg.starts_with("web_search="))
+                            .cloned()
+                            .collect()
+                    };
+                    assert_eq!(swap(&on), swap(&off));
+                    for feature in CODEX_DISABLED_FEATURES {
+                        assert!(has_pair(&on, "--disable", feature), "{feature}");
+                    }
+                }
+                SubscriptionCliProvider::Gemini => assert_eq!(on, off),
+            }
+        }
+
+        let catalog = |web_search| -> serde_json::Value {
+            serde_json::from_str(&codex_model_catalog("m", web_search)).expect("catalog")
+        };
+        let on = &catalog(true)["models"][0];
+        assert_eq!(on["supports_search_tool"], true);
+        assert_eq!(on["base_instructions"], WEB_SEARCH_SYSTEM_PROMPT);
+        // Web search adds no other tool.
+        assert_eq!(on["shell_type"], "disabled");
+        assert_eq!(on["apply_patch_tool_type"], json!(null));
+        assert_eq!(on["experimental_supported_tools"], json!([]));
+        let off = &catalog(false)["models"][0];
+        assert_eq!(off["supports_search_tool"], false);
+    }
+
+    /// Issue #96: the five features Codex 0.160.1 made stable that could add tools back are
+    /// switched off.
+    #[test]
+    fn codex_0_160_1_features_are_disabled() {
+        let args = args_for(SubscriptionCliProvider::Codex, Some("gpt-5.5"));
+        for feature in [
+            "browser_use_full_cdp_access",
+            "unified_exec_tty",
+            "code_mode_host",
+            "skill_mcp_dependency_install",
+            "in_app_local_automation",
+        ] {
+            assert!(has_pair(&args, "--disable", feature), "missing {feature}");
+        }
     }
 
     #[test]
     fn gemini_finds_an_empty_env_file_before_anyone_elses() {
         let scratch =
-            Scratch::create(SubscriptionCliProvider::Gemini, None, None).expect("scratch");
+            Scratch::create(SubscriptionCliProvider::Gemini, None, None, false).expect("scratch");
         let guard = scratch.work_dir().parent().expect("root").join(".env");
         assert_eq!(fs::read(guard).expect("guard file"), b"");
         assert_eq!(
@@ -753,7 +918,7 @@ mod tests {
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
 
         for provider in ALL {
-            let scratch = Scratch::create(provider, None, None).expect("scratch");
+            let scratch = Scratch::create(provider, None, None, false).expect("scratch");
             let env = environment(provider, parent.clone(), None, &scratch);
             assert!(!env
                 .iter()
@@ -793,7 +958,7 @@ mod tests {
         ] {
             let parent = [("PATH", "/bin"), (name, "/inherited-profile")]
                 .map(|(name, value)| (OsString::from(name), OsString::from(value)));
-            let scratch = Scratch::create(provider, None, Some(&profile)).expect("scratch");
+            let scratch = Scratch::create(provider, None, Some(&profile), false).expect("scratch");
             let env = environment(provider, parent, Some(&profile), &scratch);
             let values: Vec<&OsString> = env
                 .iter()
@@ -810,7 +975,7 @@ mod tests {
     #[test]
     fn working_directory_is_empty_and_everything_is_removed() {
         for provider in ALL {
-            let scratch = Scratch::create(provider, Some("m"), None).expect("scratch");
+            let scratch = Scratch::create(provider, Some("m"), None, false).expect("scratch");
             let work = scratch.work_dir();
             assert_eq!(fs::read_dir(&work).expect("read work dir").count(), 0);
             drop(scratch);
@@ -822,7 +987,7 @@ mod tests {
     fn gemini_transcripts_of_this_run_only_are_removed() {
         let state = TempDir::new().expect("gemini state dir");
         let mut scratch =
-            Scratch::create(SubscriptionCliProvider::Gemini, None, None).expect("scratch");
+            Scratch::create(SubscriptionCliProvider::Gemini, None, None, false).expect("scratch");
         scratch.gemini_state = Some(state.path().to_path_buf());
 
         let ours = state.path().join("tmp").join(&scratch.work_name);

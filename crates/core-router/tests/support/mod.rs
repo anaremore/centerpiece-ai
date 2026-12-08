@@ -166,7 +166,22 @@ pub fn prepared(prompt: &str) -> PreparedRequest {
         priority: LocalPriority::Interactive,
         effort: None,
         tool_choice: None,
+        allow_web_search: false,
     }
+}
+
+/// Clears `request` for the cloud with `domains`, under a policy that lets all of them go.
+pub fn clear_as(
+    request: PreparedRequest,
+    domains: impl IntoIterator<Item = DomainTag>,
+) -> CloudCleared<PreparedRequest> {
+    let mut policy = PrivacyPolicy::default();
+    for domain in DomainTag::ALL {
+        policy.set_policy(domain, core_types::DomainPolicy::CloudAllowed);
+    }
+    TaintedContext::new_multi(request, domains, TrustTaint::TrustedUser)
+        .try_into_cloud_payload(&policy, None)
+        .expect("cleared for cloud")
 }
 
 pub fn clear(request: PreparedRequest) -> CloudCleared<PreparedRequest> {
@@ -182,6 +197,10 @@ pub fn cleared(prompt: &str) -> CloudCleared<PreparedRequest> {
 /// Everything a stream produced, up to `Done` or the first error.
 pub struct Collected {
     pub deltas: Vec<String>,
+    /// Issue #96: reasoning (thinking) chunks, in order.
+    pub reasoning: Vec<String>,
+    /// Issue #96: server-side web searches the CLI announced.
+    pub web_searches: usize,
     pub usage: Option<UsageMetrics>,
     /// Failover notices, in order.
     pub switches: Vec<BackendSwitch>,
@@ -199,11 +218,15 @@ impl Collected {
 
 pub async fn collect(mut stream: ProviderStream) -> Collected {
     let mut deltas = Vec::new();
+    let mut reasoning = Vec::new();
+    let mut web_searches = 0;
     let mut usage = None;
     let mut switches = Vec::new();
     let result = loop {
         match stream.next().await {
             Some(Ok(StreamChunk::TextDelta(text))) => deltas.push(text),
+            Some(Ok(StreamChunk::ReasoningDelta(text))) => reasoning.push(text),
+            Some(Ok(StreamChunk::WebSearch)) => web_searches += 1,
             Some(Ok(StreamChunk::Usage(metrics))) => usage = Some(metrics),
             Some(Ok(StreamChunk::BackendSwitched(switch))) => switches.push(switch),
             Some(Ok(StreamChunk::Done)) => break Ok(()),
@@ -215,6 +238,8 @@ pub async fn collect(mut stream: ProviderStream) -> Collected {
     assert!(stream.next().await.is_none(), "nothing may follow the end");
     Collected {
         deltas,
+        reasoning,
+        web_searches,
         usage,
         switches,
         result,

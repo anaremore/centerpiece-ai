@@ -1,4 +1,10 @@
-import type { CliProfileSetting, Discovery, SetupSettings, SetupStatus } from "../api.ts";
+import type {
+  CliProfileSetting,
+  CliProvider,
+  Discovery,
+  SetupSettings,
+  SetupStatus,
+} from "../api.ts";
 
 /**
  * What the Models & Voice step starts from, shared by the first-run wizard and Settings. Kept free
@@ -15,6 +21,23 @@ export interface LocalChoice {
 }
 
 export type ProfileRow = CliProfileSetting & { key: string; folder: string; enabled: boolean };
+
+/**
+ * Issue #96: models offered per CLI in Settings → Models & Voice. The empty choice is the CLI's own
+ * default. Claude Code takes its aliases; the Codex ones are the listed slugs of Codex 0.160.1.
+ */
+export const CLI_MODEL_CHOICES: Record<CliProvider, readonly string[]> = {
+  claude: ["sonnet", "opus", "haiku"],
+  codex: ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.5"],
+  gemini: ["gemini-2.5-pro", "gemini-2.5-flash"],
+};
+
+/** A profile's model choices: the default (`""`), the offered ones, and a saved one not offered. */
+export function modelChoices(provider: CliProvider, current?: string | null): string[] {
+  const offered = CLI_MODEL_CHOICES[provider];
+  const saved = current?.trim();
+  return ["", ...offered, ...(saved && !offered.includes(saved) ? [saved] : [])];
+}
 
 /**
  * The local model to show as chosen. Once setup is done (Settings), it is the model in use, so the
@@ -89,7 +112,12 @@ export function profileRows(found: Discovery, status?: SetupStatus): ProfileRow[
       );
       if (match) {
         used.add(match.key);
-        rows.push({ ...match, label: setting.label ?? match.label, enabled: true });
+        rows.push({
+          ...match,
+          label: setting.label ?? match.label,
+          model: setting.model ?? null,
+          enabled: true,
+        });
       } else {
         const folder = setting.label ?? setting.config_dir ?? setting.provider;
         const key = `saved:${setting.provider}:${folder}`;
@@ -101,6 +129,7 @@ export function profileRows(found: Discovery, status?: SetupStatus): ProfileRow[
           provider: setting.provider,
           label: setting.label ?? null,
           config_dir: setting.config_dir ?? null,
+          model: setting.model ?? null,
           enabled: true,
         });
       }
@@ -119,9 +148,15 @@ export function profileRows(found: Discovery, status?: SetupStatus): ProfileRow[
   });
 }
 
-/** The enabled rows as the daemon stores them, in failover order. */
+/**
+ * The enabled rows as the daemon stores them, in failover order. A profile on its CLI's default
+ * model is sent without `model` (Issue #96).
+ */
 export function enabledProfiles(rows: ProfileRow[]): CliProfileSetting[] {
   return rows
     .filter((row) => row.enabled)
-    .map(({ provider, label, config_dir }) => ({ provider, label, config_dir }));
+    .map(({ provider, label, config_dir, model }) => {
+      const chosen = model?.trim();
+      return chosen ? { provider, label, config_dir, model: chosen } : { provider, label, config_dir };
+    });
 }

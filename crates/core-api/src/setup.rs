@@ -75,6 +75,10 @@ pub struct CliProfileSetting {
     pub label: Option<String>,
     /// The account's own CLI folder (`~/.claude-work`). `None`: the CLI's default sign-in.
     pub config_dir: Option<PathBuf>,
+    /// Issue #96: the model this account runs (`sonnet`, `opus`, `gpt-5.5`). `None`: the CLI's
+    /// own default. Checked like `[daemon] cloud_cli_model`, so it can never be read as a flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +176,9 @@ impl VaultSettings {
             let mut config = SubscriptionCliConfig::new(provider).with_label(label);
             if let Some(dir) = &profile.config_dir {
                 config = config.with_config_dir(dir);
+            }
+            if let Some(model) = &profile.model {
+                config = config.with_model(model);
             }
             dispatchers.push(
                 SubscriptionCliCloudDispatcher::new(config)
@@ -444,6 +451,17 @@ fn valid_config_dir(dir: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Issue #96: a CLI profile's model, checked by the same rule the dispatcher applies
+/// (`SubscriptionCliConfig::with_model`), so a model can never be read as a flag.
+fn valid_cli_model(provider: CliProvider, model: &str) -> Result<(), ApiError> {
+    let config = SubscriptionCliConfig::new(provider.into()).with_model(model);
+    SubscriptionCliCloudDispatcher::new(config).map(|_| ()).map_err(|_| {
+        ApiError::invalid(
+            "model must be a plain model id (letters, digits and ._:/@-[]), not starting with '-'",
+        )
+    })
+}
+
 /// Checks a request against the managed fields and the rules, and merges it into `current`.
 fn merged(
     managed: ManagedByConfig,
@@ -486,12 +504,25 @@ fn merged(
         next.local_llm_model = Some(model.to_owned());
     }
     if let Some(profiles) = &request.cloud_cli_profiles {
+        let mut checked = Vec::with_capacity(profiles.len());
         for profile in profiles {
             if let Some(dir) = &profile.config_dir {
                 valid_config_dir(dir)?;
             }
+            let mut profile = profile.clone();
+            // Issue #96: blank is the CLI's default; anything else must be a plain model id.
+            profile.model = profile
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_owned);
+            if let Some(model) = &profile.model {
+                valid_cli_model(profile.provider, model)?;
+            }
+            checked.push(profile);
         }
-        next.cloud_cli_profiles = Some(profiles.clone());
+        next.cloud_cli_profiles = Some(checked);
     }
     if let Some(preset) = request.privacy_preset {
         next.privacy_preset = Some(preset);
@@ -656,10 +687,13 @@ async fn prepare(
     } else {
         None
     };
-    // A preset decides what may leave the machine; the budget is not part of it and stays.
-    let budget = state.router.policy().await.monthly_cloud_budget_usd;
+    // A preset decides what may leave the machine; the budget is not part of it and stays, and
+    // so does the owner's web search choice (Issue #96), except that "strict local" turns it off.
+    let current = state.router.policy().await;
     let policy = request.privacy_preset.map(|preset| PrivacyPolicy {
-        monthly_cloud_budget_usd: budget,
+        monthly_cloud_budget_usd: current.monthly_cloud_budget_usd,
+        allow_cloud_web_search: current.allow_cloud_web_search
+            && preset != PrivacyPreset::StrictLocal,
         ..PrivacyPolicy::from_preset(preset)
     });
     // Never `ws://` to another machine, nor anything that is not a plain relay URL: refused here,
@@ -989,6 +1023,7 @@ mod tests {
             provider: CliProvider::Claude,
             label: label.map(str::to_owned),
             config_dir: None,
+            model: None,
         };
         let twice = VaultSettings {
             cloud_cli_profiles: Some(vec![profile(Some("work")), profile(Some("work"))]),
@@ -1015,6 +1050,44 @@ mod tests {
             ..VaultSettings::default()
         };
         assert!(ok.cloud_dispatcher().is_ok());
+    }
+
+    /// Issue #96: a profile's model is saved trimmed (blank: the CLI's default), reaches the
+    /// dispatcher, and anything that could be read as a flag is refused before it is saved.
+    #[test]
+    fn cli_profile_models_are_checked_and_saved() {
+        let none = ManagedByConfig::default();
+        let current = VaultSettings::default();
+        let saved = merged(
+            none,
+            &current,
+            &request(json!({"cloud_cli_profiles": [
+                {"provider": "claude", "model": " opus "},
+                {"provider": "codex", "label": "work", "model": "gpt-5.5"},
+                {"provider": "gemini", "label": "g", "model": "  "},
+            ]})),
+        )
+        .expect("valid models");
+        let profiles = saved.cloud_cli_profiles.clone().expect("profiles");
+        let models: Vec<Option<&str>> = profiles.iter().map(|p| p.model.as_deref()).collect();
+        assert_eq!(models, [Some("opus"), Some("gpt-5.5"), None]);
+        assert!(saved.cloud_dispatcher().expect("dispatcher").is_some());
+        // Without a model the field is left out, so older readers still load the settings.
+        let json = serde_json::to_value(&profiles[2]).expect("json");
+        assert!(json.get("model").is_none(), "{json}");
+
+        for bad in [
+            "--dangerously-skip-permissions",
+            "-p",
+            "opus --yolo",
+            "opus
+--tools",
+            "sonnet;calc",
+            "\"opus\"",
+        ] {
+            let body = json!({"cloud_cli_profiles": [{"provider": "claude", "model": bad}]});
+            assert!(merged(none, &current, &request(body)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

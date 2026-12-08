@@ -650,6 +650,11 @@ export interface PrivacyPolicy {
   domain_policies: Record<Domain, DomainPolicy>;
   background_allow_cloud: boolean;
   monthly_cloud_budget_usd: number;
+  /**
+   * Issue #96 (`ADR-058`): cloud CLIs may run their own web search on strictly-`public` turns.
+   * Off by default; changed on this machine only.
+   */
+  allow_cloud_web_search?: boolean;
 }
 
 export interface AuditEvent {
@@ -839,6 +844,8 @@ export interface CliProfileSetting {
   provider: CliProvider;
   label?: string | null;
   config_dir?: string | null;
+  /** Issue #96: the model this account runs (`sonnet`, `opus`, …). Left out: the CLI's default. */
+  model?: string | null;
 }
 
 /** What the setup wizard saves. Fields left out stay as they are; an empty URL clears it. */

@@ -24,7 +24,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use core_types::{CloudCleared, EffortSupport};
+use core_types::{CloudCleared, DomainTag, EffortSupport};
 
 use crate::cloud::{CloudBackendInfo, CloudDispatcher};
 use crate::error::{RouterError, RouterResult};
@@ -282,6 +282,7 @@ impl CloudDispatcher for SubscriptionCliCloudDispatcher {
     ) -> RouterResult<ProviderStream> {
         // The router has done this already; other callers of this public sink may not have.
         let _ = cleared.scrub_hard_pii();
+        let web_search = web_search_allowed(self.config.provider, &cleared);
         let request = cleared.into_inner();
         if !request.tools.is_empty() {
             return Err(RouterError::SubscriptionCli(
@@ -295,11 +296,27 @@ impl CloudDispatcher for SubscriptionCliCloudDispatcher {
             &program,
             self.config.effective_model(),
             request.effort,
+            web_search,
             self.config.config_dir.as_deref(),
             payload,
             self.config.timeout,
         )
     }
+}
+
+/// Issue #96 (`ADR-058`): whether this turn may use the CLI's own server-side web search. The
+/// router asks for it only on strictly-`Public` turns; checked here again against the domains the
+/// privacy gate cleared, so no other caller of this public sink can turn it on for personal data.
+/// Gemini's CLI never gets it.
+fn web_search_allowed(
+    provider: SubscriptionCliProvider,
+    cleared: &CloudCleared<PreparedRequest>,
+) -> bool {
+    let domains = cleared.domains();
+    cleared.payload().allow_web_search
+        && provider != SubscriptionCliProvider::Gemini
+        && domains.len() == 1
+        && domains.contains(&DomainTag::Public)
 }
 
 /// Allows only characters that appear in real model ids, starting with a letter or digit, so a

@@ -130,8 +130,9 @@ fn create_scratch(
     provider: SubscriptionCliProvider,
     model: Option<&str>,
     config_dir: Option<&Path>,
+    web_search: bool,
 ) -> RouterResult<Scratch> {
-    Scratch::create(provider, model, config_dir)
+    Scratch::create(provider, model, config_dir, web_search)
         .map_err(|err| io_error(provider, "could not create a working directory", &err))
 }
 
@@ -153,7 +154,7 @@ pub(super) async fn probe_version(
     config_dir: Option<&Path>,
     limit: Duration,
 ) -> RouterResult<String> {
-    let scratch = create_scratch(provider, None, config_dir)?;
+    let scratch = create_scratch(provider, None, config_dir, false)?;
     let mut tree = spawn(provider, program, config_dir, &scratch, |command| {
         command
             .arg("--version")
@@ -196,19 +197,24 @@ pub(super) async fn probe_version(
 
 /// Starts one turn. The child is owned by a background task, so the deadline holds even if the
 /// returned stream is never polled, and dropping the stream ends the child.
+///
+/// `web_search` (Issue #96, `ADR-058`): the CLI may run its own server-side web search on this
+/// turn. Decided by the dispatcher from the cleared request; nothing the prompt says changes it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start_turn(
     provider: SubscriptionCliProvider,
     program: &ResolvedProgram,
     model: Option<&str>,
     effort: Option<EffectiveEffort>,
+    web_search: bool,
     config_dir: Option<&Path>,
     payload: Zeroizing<Vec<u8>>,
     limit: Duration,
 ) -> RouterResult<ProviderStream> {
-    let scratch = create_scratch(provider, model, config_dir)?;
+    let scratch = create_scratch(provider, model, config_dir, web_search)?;
     let mut tree = spawn(provider, program, config_dir, &scratch, |command| {
         command
-            .args(arguments(provider, model, effort, &scratch))
+            .args(arguments(provider, model, effort, web_search, &scratch))
             .stdin(Stdio::piped())
             .stderr(Stdio::piped());
     })?;
@@ -221,6 +227,7 @@ pub(super) fn start_turn(
     };
     let turn = Turn {
         provider,
+        web_search,
         tree,
         scratch,
     };
@@ -235,6 +242,7 @@ pub(super) fn start_turn(
 /// Field order matters: the process tree is dropped, and so killed, before its directory.
 struct Turn {
     provider: SubscriptionCliProvider,
+    web_search: bool,
     tree: ProcessTree,
     scratch: Scratch,
 }
@@ -285,6 +293,7 @@ impl Turn {
         sender: &ChunkSender,
     ) -> RouterResult<UsageMetrics> {
         let provider = self.provider;
+        let web_search = self.web_search;
         let mut stdout = BufReader::new(stdout);
         let mut stderr_head = Vec::new();
 
@@ -294,8 +303,9 @@ impl Turn {
                 // does, so the failure is only recorded here.
                 Ok::<_, RouterError>(write_prompt(stdin, payload).await.is_ok())
             };
-            let converse =
-                async { tokio::try_join!(deliver, forward_reply(provider, &mut stdout, sender)) };
+            let converse = async {
+                tokio::try_join!(deliver, forward_reply(provider, web_search, &mut stdout, sender))
+            };
             // A CLI must not be able to block on a full stderr pipe.
             while_running(converse, drain_stderr(&mut stderr, &mut stderr_head)).await?
         };
@@ -352,10 +362,11 @@ async fn write_prompt(mut stdin: ChildStdin, payload: Zeroizing<Vec<u8>>) -> io:
 /// Forwards text until the CLI reports the end of the turn. Returns `None` if stdout ends first.
 async fn forward_reply(
     provider: SubscriptionCliProvider,
+    web_search: bool,
     stdout: &mut (impl AsyncBufRead + Unpin),
     sender: &ChunkSender,
 ) -> RouterResult<Option<UsageMetrics>> {
-    let mut parser = OutputParser::new(provider);
+    let mut parser = OutputParser::new(provider, web_search);
     let mut lines = BoundedLines::new(MAX_SSE_LINE_BYTES, MAX_STDOUT_BYTES);
     while let Some(line) = lines
         .next(stdout)
@@ -367,6 +378,13 @@ async fn forward_reply(
                 // A send fails only when the stream was dropped, which ends the turn elsewhere.
                 CliEvent::Text(text) => {
                     let _ = sender.send(Ok(StreamChunk::TextDelta(text))).await;
+                }
+                // Issue #96: progress only. The router never stores it.
+                CliEvent::Reasoning(text) => {
+                    let _ = sender.send(Ok(StreamChunk::ReasoningDelta(text))).await;
+                }
+                CliEvent::WebSearch => {
+                    let _ = sender.send(Ok(StreamChunk::WebSearch)).await;
                 }
                 CliEvent::Finished(usage) => return Ok(Some(usage)),
             }

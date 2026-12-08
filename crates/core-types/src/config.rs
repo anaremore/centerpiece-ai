@@ -89,6 +89,7 @@ impl TryFrom<AppConfigFile> for AppConfig {
             // Spells out domains that the file leaves out, so that saving writes a complete policy.
             (Some(preset), Some(privacy)) => PrivacyPolicy {
                 monthly_cloud_budget_usd: privacy.monthly_cloud_budget_usd,
+                allow_cloud_web_search: privacy.allow_cloud_web_search,
                 ..PrivacyPolicy::from_preset(preset)
             },
         };
