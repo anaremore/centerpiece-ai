@@ -1189,35 +1189,135 @@ async fn remember(daemon: &TestDaemon, title: &str, content: &str, domain: Domai
     daemon.store.upsert_memory(&entry).await.expect("memory");
 }
 
-/// Layer B guard: an `auto` turn that Layer A finds strictly `public` and that opens with an
-/// explicit web search request recalls no personal record, so an incidental `email` match neither
-/// joins the turn nor takes `web__search` away. The same words without the opener still recall it
-/// (the record really matches). Fails without the guard in `chat::build_request_with`.
-#[tokio::test]
-async fn an_explicit_public_web_search_recalls_no_personal_records() {
-    let net = fake_net();
-    let daemon = daemon(on(), false, &net).await;
-    remember(&daemon, "Newsletter: latest AI news", "The latest AI news digest from the newsletter", DomainTag::Email).await;
-    let thread = daemon.new_thread("t").await;
+/// Like [`remember`], with its trust.
+async fn remember_as(daemon: &TestDaemon, title: &str, content: &str, domain: DomainTag, trust: TrustTaint) {
+    let now = chrono::Utc::now();
+    let entry = core_types::MemoryEntry {
+        id: Uuid::new_v4(),
+        title: title.to_owned(),
+        content: content.to_owned(),
+        domain,
+        trust,
+        source_refs: Vec::new(),
+        embedding: None,
+        created_at: now,
+        updated_at: now,
+    };
+    daemon.store.upsert_memory(&entry).await.expect("memory");
+}
 
-    for message in [
+/// Issue #99: an `APPLE.COM/BILL` ledger row and an unconsolidated AI-newsletter capture, the
+/// noisy coincidences of "what's the latest ai news?".
+async fn seed_noise(daemon: &TestDaemon) {
+    use core_store::{LedgerStore, RawCaptureStore};
+    let now = chrono::Utc::now();
+    daemon
+        .store
+        .insert_transaction(&core_types::LedgerTransaction {
+            id: Uuid::new_v4(),
+            account: "checking".to_owned(),
+            merchant: "APPLE.COM/BILL".to_owned(),
+            amount_cents: -999,
+            currency: "USD".to_owned(),
+            category: Some("Software".to_owned()),
+            memo: None,
+            transacted_at: now,
+            domain: DomainTag::Finance,
+            trust: TrustTaint::TrustedUser,
+        })
+        .await
+        .expect("ledger");
+    daemon
+        .store
+        .insert_raw_capture(&core_types::RawCapture {
+            id: Uuid::new_v4(),
+            source: "google:me@example.com:gmail".to_owned(),
+            content: "Subject: The latest AI news\nFrom: AI Weekly <newsletter@aiweekly.example>\n\nThe latest AI news this week: new models from Apple and others. CANARY_NEWS_8Q1".to_owned(),
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(json!({ "from": "AI Weekly <newsletter@aiweekly.example>", "subject": "The latest AI news" }).to_string()),
+            captured_at: now,
+            expires_at: now + chrono::Duration::days(7),
+            consolidated: false,
+        })
+        .await
+        .expect("capture");
+}
+
+/// A daemon with a Brave key and `intent` as its Stage 3.
+async fn intent_daemon(policy: PrivacyPolicy, text_only_cloud: bool, net: &Arc<FakeSearchNet>, intent: &crate::ScriptedIntent) -> TestDaemon {
+    let net = Arc::clone(net);
+    let intent = Arc::new(intent.clone());
+    let daemon = TestDaemon::with_setup(policy, text_only_cloud, move |state| {
+        state.with_web_search_net(net).with_intent_classifier(intent)
+    })
+    .await;
+    crate::web_images::start_web_tools(&daemon.state).await;
+    daemon.store.put_secret(BRAVE_VAULT_KEY, b"brave-test-key").await.expect("key");
+    daemon
+}
+
+/// Issue #99 (`ADR-060`, replaces Issue #97b's web-search opener grammar): a turn the local
+/// intent router (Stage 3) finds to be about the world, with nothing in its Stage 1 floor or
+/// Stage 2 entities, recalls `Filtered`: AI newsletters (`UntrustedExternal`) and an `APPLE`
+/// ledger row neither join the turn nor take `web__search` away, with or without "search the web
+/// for". Fails without the filtered recall (the newsletter rows and the `APPLE` row are recalled,
+/// the turn is not `public`, no search). Review B1: the user's own record about the topic is
+/// still recalled and pins the turn (it is no longer `PublicOnly`).
+#[tokio::test]
+async fn a_world_turn_recalls_no_personal_records_and_keeps_web_search() {
+    let net = fake_net();
+    let intent = crate::ScriptedIntent::answering(crate::IntentVerdict::new(crate::Intent::World, false, &[DomainTag::Public]));
+    let daemon = intent_daemon(on(), false, &net, &intent).await;
+    remember_as(&daemon, "AI Weekly", "The latest AI news, Apple and more", DomainTag::Email, TrustTaint::UntrustedExternal).await;
+    seed_noise(&daemon).await;
+    let thread = daemon.new_thread("t").await;
+    let messages = [
+        "what's the latest ai news?",
+        "what is the latest ai news",
         "search the web for the latest ai news",
         "Please search the internet for the latest AI news",
-        "  can you   web search for the latest ai news ",
-        "could you look up online the latest ai news",
-        "search online for the latest ai news",
-    ] {
+        "what's new at apple?",
+    ];
+    for message in messages {
         let (request, _) = crate::chat::build_request(&daemon.state, &chat_body(&thread, message, "auto")).await.expect("request");
         assert_eq!(request.input_domains, BTreeSet::from([DomainTag::Public]), "{message}");
         assert!(request.retrieved_memories.is_empty(), "{message}: {:?}", request.retrieved_memories);
         assert!(request.verified_cards.is_empty(), "{message}");
-        assert!(offers_search(&request), "{message}: the email row took web__search away");
+        assert!(offers_search(&request), "{message}: a personal row took web__search away");
     }
-    // Control: the same words without the opener do recall the email row.
-    let (request, _) = crate::chat::build_request(&daemon.state, &chat_body(&thread, "what is the latest ai news", "auto")).await.expect("request");
-    assert!(request.retrieved_memories.iter().any(|m| m.domain == DomainTag::Email), "{:?}", request.retrieved_memories);
-    assert!(!offers_search(&request));
+    assert_eq!(intent.calls().len(), messages.len());
+    assert!(intent.calls().iter().all(|c| c.prior_domain.is_none()));
     assert!(net.hits().is_empty());
+    // Review B1: the user's own email row about the same news is recalled on the same `world`
+    // answer and pins the turn.
+    remember(&daemon, "Newsletter: latest AI news", "The latest AI news digest from the newsletter", DomainTag::Email).await;
+    let (request, _) = crate::chat::build_request(&daemon.state, &chat_body(&thread, "what's the latest ai news?", "auto")).await.expect("request");
+    assert!(request.retrieved_memories.iter().any(|m| m.domain == DomainTag::Email && m.trust == TrustTaint::TrustedUser), "{:?}", request.retrieved_memories);
+    assert!(!offers_search(&request), "a turn pinned by the user's own email row is not searched");
+}
+
+/// Issue #99, decision 3 (fail closed, but no newsletter noise): with the local intent router
+/// offline and nothing in Stage 1 or 2, Layer B still runs, but without `UntrustedExternal` records
+/// and one-word everyday merchant coincidences; the user's own `TrustedUser` record still pins the
+/// turn. Fails without the `Filtered` recall (the newsletter capture and `APPLE` are recalled).
+#[tokio::test]
+async fn offline_recall_skips_newsletters_and_dictionary_merchants_but_keeps_own_records() {
+    let net = fake_net();
+    let daemon = intent_daemon(on(), true, &net, &crate::ScriptedIntent::offline()).await;
+    remember_as(&daemon, "AI Weekly", "The latest AI news, Apple and more", DomainTag::Email, TrustTaint::UntrustedExternal).await;
+    seed_noise(&daemon).await;
+    let thread = daemon.new_thread("t").await;
+    for message in ["what's the latest ai news?", "what's new at apple?"] {
+        let (request, _) = crate::chat::build_request(&daemon.state, &chat_body(&thread, message, "auto")).await.expect("request");
+        assert_eq!(request.input_domains, BTreeSet::from([DomainTag::Public]), "{message}");
+        assert!(request.retrieved_memories.is_empty(), "{message}: {:?}", request.retrieved_memories);
+    }
+    // The user's own record still matches and pins the turn (the Layer B backstop).
+    remember(&daemon, "Newsletter: latest AI news", "The latest AI news digest I saved", DomainTag::Email).await;
+    let (request, _) = crate::chat::build_request(&daemon.state, &chat_body(&thread, "what's the latest ai news?", "auto")).await.expect("request");
+    assert!(request.retrieved_memories.iter().any(|m| m.domain == DomainTag::Email && m.trust == TrustTaint::TrustedUser), "{:?}", request.retrieved_memories);
+    assert!(request.retrieved_memories.iter().all(|m| m.trust != TrustTaint::UntrustedExternal));
 }
 
 /// Adversarial: a web search opener never lowers a personal turn. "search the web for my
@@ -1242,35 +1342,6 @@ async fn a_web_search_opener_never_lowers_a_personal_turn() {
         assert!(!offers_search(&request), "{message}");
     }
     assert!(net.hits().is_empty());
-}
-
-/// The opener itself: only at the start, with something asked after it, after at most one polite
-/// opener.
-#[test]
-fn explicit_web_search_openers_are_matched_at_the_start_only() {
-    use crate::chat::explicit_web_search_request as explicit;
-    for yes in [
-        "search the web for rust 1.99",
-        "Search The Web For rust",
-        "please search online for heat pumps",
-        "can you look up online the weather in Lisbon",
-        "could you web search for nudibranchs",
-        "search the internet for\tthe latest ai news",
-    ] {
-        assert!(explicit(yes), "{yes}");
-    }
-    for no in [
-        "",
-        "search the web for",
-        "search the web for ???",
-        "what is the latest ai news",
-        "tell me and then search the web for rust",
-        "please please search the web for rust",
-        "search the webfor rust",
-        "researching: search the web for rust",
-    ] {
-        assert!(!explicit(no), "{no}");
-    }
 }
 
 /// Issue #97b Fix R1 (B1 / SF-2): the Layer B explicit web-search guard MUST stay off when
@@ -1313,9 +1384,10 @@ async fn layer_b_guard_stays_off_when_web_search_is_off_or_unconfigured() {
         request.retrieved_memories
     );
 
-    // 3. Switch ON, text-only Cloud CLI (native WebSearch), NO daemon provider: auto skips Email.
+    // 3. Switch ON, text-only Cloud CLI (native WebSearch), NO daemon provider, the local intent
+    // router offline (Issue #99): the `UntrustedExternal` newsletter is not recalled.
     let cli = bare_daemon(on(), true, &net).await;
-    remember(&cli, "Newsletter: latest AI news", "The latest AI news digest", DomainTag::Email).await;
+    remember_as(&cli, "Newsletter: latest AI news", "The latest AI news digest", DomainTag::Email, TrustTaint::UntrustedExternal).await;
     let thread = cli.new_thread("t").await;
     let (request, _) = crate::chat::build_request(
         &cli.state,

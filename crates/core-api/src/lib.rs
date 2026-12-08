@@ -125,6 +125,12 @@ pub use connectors::{
 };
 pub use google_oauth::{start_google_accounts, GoogleOAuth};
 pub use hue::{start_hue_bridges, HueManager, HueNet};
+pub use chat::intent::{
+    monotonic_merge, Intent, IntentClassifier, IntentInput, IntentVerdict, LocalIntentRouter,
+    OfflineIntent, INTENT_TIMEOUT,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use chat::intent::ScriptedIntent;
 pub use spotify_oauth::SpotifyOAuth;
 pub use quota_probe::{
     ExternalQuota, QuotaProbe, QuotaProbeCommand, MAX_QUOTA_PROBE_BYTES, QUOTA_PROBE_CACHE,
@@ -244,6 +250,10 @@ pub struct AppState {
     satellites: Arc<satellites::SatelliteManager>,
     /// Issue #63a: the owner's optional `quota_probe_cmd`. `None` (the default): never spawned.
     quota_probe: Option<Arc<QuotaProbe>>,
+    /// Issue #99 (`ADR-060`): Stage 2, the RAM-only vault entity index.
+    entities: Arc<chat::entities::VaultEntityIndex>,
+    /// Issue #99 (`ADR-060`): Stage 3, the local intent router (loopback Ollama only).
+    intent: Arc<dyn chat::intent::IntentClassifier>,
 }
 
 impl AppState {
@@ -293,6 +303,7 @@ impl AppState {
             .with_policy(router.shared_policy())
             .with_local_router(Arc::clone(&router)),
         );
+        let intent = default_intent_router(&router, None, false);
         let contradiction_judge = Arc::new(contradiction_judge(
             &store,
             &router,
@@ -358,7 +369,32 @@ impl AppState {
             memory_embeddings,
             satellites: Arc::default(),
             quota_probe: None,
+            entities: Arc::default(),
+            intent,
         }
+    }
+
+    /// Issue #99 (`ADR-060`): asks `model` (`[daemon] intent_router_model`; `None`: the local chat
+    /// model) for Stage 3, on the CPU only with `cpu_only` (`[daemon] intent_router_cpu_only`).
+    /// Always the loopback Ollama server. Call it before anything takes a copy.
+    #[must_use]
+    pub fn with_intent_router(mut self, model: Option<String>, cpu_only: bool) -> Self {
+        self.intent = default_intent_router(&self.router, model, cpu_only);
+        self
+    }
+
+    /// Issue #99: uses `classifier` as Stage 3 (tests and the eval harness). Call it before
+    /// anything takes a copy.
+    #[must_use]
+    pub fn with_intent_classifier(mut self, classifier: Arc<dyn chat::intent::IntentClassifier>) -> Self {
+        self.intent = classifier;
+        self
+    }
+
+    /// Issue #99: makes the next turn rebuild the vault entity index (Stage 2), after a write the
+    /// index may read (a memory, task, ledger row or contact).
+    pub fn invalidate_entities(&self) {
+        self.entities.invalidate();
     }
 
     /// Issue #80 (ADR-050): turns the idle-time contradiction judge on (`enabled`) or leaves it
@@ -706,6 +742,22 @@ impl AppState {
     fn touch(&self) {
         self.last_active
             .store(Utc::now().timestamp(), Ordering::Relaxed);
+    }
+}
+
+/// Issue #99: the local intent router (Stage 3) over `router`'s loopback Ollama server, or one
+/// that is never available when no HTTP client can be built.
+fn default_intent_router(
+    router: &Arc<ModelRouter>,
+    model: Option<String>,
+    cpu_only: bool,
+) -> Arc<dyn chat::intent::IntentClassifier> {
+    match chat::intent::LocalIntentRouter::new(Arc::clone(router), model, cpu_only) {
+        Some(local) => Arc::new(local),
+        None => {
+            tracing::warn!("the local intent router is unavailable: no HTTP client");
+            Arc::new(chat::intent::OfflineIntent)
+        }
     }
 }
 

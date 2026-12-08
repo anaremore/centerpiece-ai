@@ -48,6 +48,8 @@ pub async fn archive_memory(
         if state.store.archive_memory(id, Utc::now()).await?.is_none() {
             return Err(ApiError::not_found("memory"));
         }
+        // Issue #99 review: an archived memory's title leaves the vault entity index now.
+        state.invalidate_entities();
         let view = view(&state, id).await?;
         let mut event = audit_event(actor, "memory_archived", "archived", json!({ "memory_id": id }));
         event.domains = BTreeSet::from([view.domain]);
@@ -73,6 +75,7 @@ pub async fn restore_memory(
         event.domains = BTreeSet::from([view.domain]);
         state.store.append_audit_event(&event).await?;
         state.memory_embeddings().nudge();
+        state.invalidate_entities();
         Ok(Json(view))
     })
     .await
@@ -159,6 +162,8 @@ pub async fn resolve_conflict(
             .resolve_memory_conflict(id, resolution, Utc::now())
             .await?
             .ok_or_else(|| ApiError::not_found("conflict"))?;
+        // Issue #99 review: a superseded memory's title leaves the vault entity index.
+        state.invalidate_entities();
         let conflict = match outcome {
             ConflictResolveOutcome::Resolved(conflict) => conflict,
             ConflictResolveOutcome::NotOpen(_) => {

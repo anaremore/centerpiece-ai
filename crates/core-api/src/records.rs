@@ -212,6 +212,7 @@ pub async fn create_task(
         updated_at: now,
     };
     state.store.upsert_task(&task).await?;
+    state.invalidate_entities();
     Ok((StatusCode::CREATED, Json(task)))
 }
 
@@ -234,6 +235,8 @@ pub async fn set_task_status(
     task.status = body.status;
     task.updated_at = Utc::now();
     state.store.upsert_task(&task).await?;
+    // Issue #99: a task that is no longer open leaves the vault entity index.
+    state.invalidate_entities();
     Ok(Json(task))
 }
 
@@ -306,6 +309,7 @@ pub async fn update_task(
         // The trust stays as stored: an edit never makes an imported task look typed by the user.
         task.updated_at = Utc::now();
         state.store.upsert_task(&task).await?;
+        state.invalidate_entities();
         Ok(Json(task))
     })
     .await
@@ -327,6 +331,8 @@ pub async fn delete_task(
         if !state.store.delete_task(id).await? {
             return Err(ApiError::not_found("task"));
         }
+        // Issue #99 review: its title leaves RAM now, not when the index expires.
+        state.invalidate_entities();
         let mut event = audit_event(actor, "task_deleted", "deleted", json!({ "task_id": id }));
         event.domains = BTreeSet::from([task.domain]);
         state.store.append_audit_event(&event).await?;
@@ -494,6 +500,7 @@ pub async fn create_memory(
     }
     // Issue #41: embedded locally in the background, if at all; the write never waits for it.
     state.memory_embeddings().nudge();
+    state.invalidate_entities();
     let life = state.store.memory_lifecycles(&[entry.id]).await?;
     let view = MemoryView::from(entry.clone()).with_lifecycle(life.get(&entry.id));
     Ok((StatusCode::CREATED, Json(view)))
@@ -601,6 +608,7 @@ pub async fn update_memory(
         event.domains = BTreeSet::from([old_domain, stored.domain]);
         state.store.append_audit_event(&event).await?;
         state.memory_embeddings().nudge();
+        state.invalidate_entities();
         Ok(Json(MemoryView::from(stored)))
     })
     .await
@@ -622,6 +630,8 @@ pub async fn delete_memory(
         if !state.store.delete_memory(id).await? {
             return Err(ApiError::not_found("memory"));
         }
+        // Issue #99 review: its title (a contact's name) leaves RAM now.
+        state.invalidate_entities();
         let mut event = audit_event(actor, "memory_deleted", "deleted", json!({ "memory_id": id }));
         event.domains = BTreeSet::from([entry.domain]);
         state.store.append_audit_event(&event).await?;

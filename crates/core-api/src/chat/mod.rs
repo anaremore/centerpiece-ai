@@ -2,8 +2,11 @@
 //!
 //! - `routes`: the HTTP handlers: a chat turn, and listing, searching, renaming, archiving,
 //!   stopping and deleting threads (Issues #21, #67, #68).
-//! - `request`: a new turn's `RouteRequest`: its domains (Layer A, a carried follow-up topic),
-//!   Layer B context, cards, tool offer and local ambient context.
+//! - `request`: a new turn's `RouteRequest`: its domains (Issue #99: the Stage 1 floor, a carried
+//!   follow-up topic, Stage 2 and Stage 3, merged monotonically), Layer B context, cards, tool
+//!   offer and local ambient context.
+//! - `entities`: Stage 2, the vault entity index (Issue #99, `ADR-060`).
+//! - `intent`: Stage 3, the short-circuited local intent router, and the monotonic merge.
 //! - `retrieval`: Layer B, the stored records that match a turn's words, and what it recalled.
 //! - `tool_offer`: which tools a turn is offered, and which device domains this hub serves.
 //! - `stream`: a routed turn as server-sent events, its failovers and its errors.
@@ -25,6 +28,8 @@ use uuid::Uuid;
 use crate::attachments::ChatAttachmentInput;
 
 mod active_turns;
+pub mod entities;
+pub mod intent;
 mod reflex_turn;
 mod request;
 mod retrieval;
@@ -46,7 +51,7 @@ pub use active_turns::TurnStop;
 #[cfg(test)]
 pub(crate) use reflex_turn::REFLEX_MODEL;
 #[cfg(test)]
-pub(crate) use request::{build_request, explicit_web_search_request};
+pub(crate) use request::build_request;
 #[cfg(test)]
 pub use retrieval::retrieve_turn_context;
 #[cfg(test)]
@@ -68,6 +73,9 @@ mod disconnect_tests;
 #[cfg(test)]
 mod tool_status_tests;
 
+#[cfg(test)]
+mod stage_tests;
+
 /// There is deliberately no field for a consent grant, a trust level or a cloud model: those are
 /// decided here. Unknown fields are refused.
 #[derive(Deserialize)]
@@ -75,7 +83,8 @@ mod tool_status_tests;
 pub struct ChatRequest {
     thread_id: Uuid,
     message: String,
-    /// What the typed text is about. Absent or `null`: decided here (`classify_prompt`, Layer A).
+    /// What the typed text is about. Absent or `null`: decided here (Issue #99, `ADR-060`: the
+    /// Stage 1 floor, the Stage 2 vault entities and the Stage 3 local intent router).
     /// A set is the user's explicit choice; hard PII in the text still adds `finance`.
     #[serde(default)]
     domains: Option<BTreeSet<DomainTag>>,

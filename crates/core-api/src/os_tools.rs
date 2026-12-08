@@ -130,7 +130,8 @@ async fn register_personal_tools_with(mcp: &McpHost, tools: PersonalLocalTools) 
 /// `config.toml` are registered, so one of them named `personal` wins and is left alone.
 pub async fn start_personal_tools(state: &crate::AppState) {
     let tools = PersonalLocalTools::new(Arc::clone(&state.store))
-        .with_embeddings(Arc::clone(state.memory_embeddings()));
+        .with_embeddings(Arc::clone(state.memory_embeddings()))
+        .with_entities(Arc::clone(&state.entities));
     match register_personal_tools_with(&state.mcp, tools).await {
         Ok(true) => tracing::info!("personal tools (tasks, notes, reminders) added"),
         Ok(false) => {}
@@ -158,6 +159,8 @@ pub struct PersonalLocalTools {
     created: StdMutex<VecDeque<Instant>>,
     /// Embeds a saved note locally, in the background (Issue #41).
     embeddings: Option<Arc<crate::MemoryEmbeddings>>,
+    /// Issue #99 review: rebuilt after every task, note or reminder this transport writes.
+    entities: Option<Arc<crate::chat::entities::VaultEntityIndex>>,
 }
 
 impl fmt::Debug for PersonalLocalTools {
@@ -174,7 +177,15 @@ impl PersonalLocalTools {
             write: Mutex::new(()),
             created: StdMutex::new(VecDeque::new()),
             embeddings: None,
+            entities: None,
         }
+    }
+
+    /// Every successful write invalidates `entities` (Issue #99, the vault entity index).
+    #[must_use]
+    pub fn with_entities(mut self, entities: Arc<crate::chat::entities::VaultEntityIndex>) -> Self {
+        self.entities = Some(entities);
+        self
     }
 
     /// Saved notes are embedded locally through `embeddings` (Issue #41).
@@ -982,7 +993,13 @@ impl PersonalLocalTools {
             _ => return Err(McpError::UnknownTool),
         };
         Ok(match result {
-            Ok(text) => answer(text, false),
+            Ok(text) => {
+                // Every tool of this transport writes (a task, note or reminder) when it succeeds.
+                if let Some(entities) = &self.entities {
+                    entities.invalidate();
+                }
+                answer(text, false)
+            }
             Err(text) => answer(text, true),
         })
     }

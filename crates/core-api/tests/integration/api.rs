@@ -1029,11 +1029,12 @@ async fn retrieved_local_only_memories_pin_the_turn_not_the_thread() {
     })
     .await;
     let thread = daemon.new_thread().await;
-    // Layer A finds nothing personal in this text; the retrieved record is what makes it health.
+    // Layer A finds nothing personal in this text; the vault does: the memory's title is a Stage 2
+    // entity (Issue #99), and the retrieved record carries it to the local model.
     let request = json!({ "thread_id": thread, "message": "lipid panel results?" });
     let events = daemon.chat(&request).await;
     assert_eq!(events[0].1["backend"], "local");
-    assert_eq!(events[0].1["domains"], json!(["health", "public"]));
+    assert_eq!(events[0].1["domains"], json!(["health"]));
     assert_eq!(events[0].1["retrieved_count"], 1);
     assert!(daemon
         .local
@@ -1104,6 +1105,9 @@ async fn an_explicit_public_choice_pulls_in_no_personal_records() {
 /// Issue #12a: "Costco totals?" says nothing personal by itself. With records turned on (the
 /// default), the matching ledger row is retrieved, the turn becomes `finance` and stays local,
 /// and the turn (not the thread, Issue #38) is pinned. Fails without the ledger leg of Layer B.
+/// Issue #99 (`ADR-060`): with records off, no row is retrieved, but Stage 2 still knows the
+/// distinctive merchant's name (it only ever adds domains and sends nothing), so the turn no
+/// longer goes to the cloud either.
 #[tokio::test]
 async fn auto_turn_retrieves_ledger_rows_and_becomes_finance() {
     let daemon = Daemon::start_with(None, |store| async move {
@@ -1123,14 +1127,15 @@ async fn auto_turn_retrieves_ledger_rows_and_becomes_finance() {
     })
     .await;
 
-    // Records off: Layer A alone sees a public question.
+    // Records off: nothing is retrieved, and the merchant's name keeps the turn on this device.
     let thread = daemon.new_thread().await;
     let off = json!({ "thread_id": thread, "message": "Costco totals?", "use_memory": false });
     let events = daemon.chat(&off).await;
-    assert_eq!(events[0].1["backend"], "cloud");
-    assert_eq!(events[0].1["domains"], json!(["public"]));
+    assert_eq!(events[0].1["backend"], "local", "{events:?}");
+    assert_eq!(events[0].1["domains"], json!(["finance"]));
+    assert_eq!(events[0].1["retrieved_count"], 0);
     assert!(!daemon
-        .cloud
+        .local
         .last_body
         .lock()
         .expect("lock")
@@ -1141,7 +1146,7 @@ async fn auto_turn_retrieves_ledger_rows_and_becomes_finance() {
     let events = daemon.chat(&request).await;
     assert_eq!(names(&events)[0], "start", "{events:?}");
     assert_eq!(events[0].1["backend"], "local");
-    assert_eq!(events[0].1["domains"], json!(["finance", "public"]));
+    assert_eq!(events[0].1["domains"], json!(["finance"]));
     assert_eq!(events[0].1["retrieved_count"], 1);
     assert_eq!(events[0].1["locked_local"], true);
     let local = daemon.local.last_body.lock().expect("lock").clone();
@@ -1149,7 +1154,7 @@ async fn auto_turn_retrieves_ledger_rows_and_becomes_finance() {
         local.contains("COSTCO WHOLESALE") && local.contains("-212.45"),
         "{local}"
     );
-    assert_eq!(daemon.cloud.hits(), 1, "only the records-off turn went out");
+    assert_eq!(daemon.cloud.hits(), 0, "neither turn went out");
     let threads = daemon.get("/api/v1/threads").await;
     let locked = threads["threads"]
         .as_array()
@@ -2724,9 +2729,11 @@ async fn latest_email_card_survives_consolidation_and_waits_for_consent() {
 
 /// Issue #52 regression: "what skills are you best at?" matched one stored `email` memory by the
 /// word "best" and showed a whole EMAIL card of shopping promotions. A retrieved record no longer
-/// adds a card, but it still taints the turn: the `email` record makes the turn ask before the
-/// cloud (nothing sent, no `cards` event), and after consent the reply has no card and the cloud
-/// prompt no `<verified_cards>`. Fails without the fix (an `email` card followed `start`).
+/// adds a card (`chat::offer_tests::a_retrieved_record_taints_the_turn_but_never_adds_a_card`).
+/// Issue #99 (`ADR-060`): without an intent router answer, recall is `Filtered`, so the
+/// `UntrustedExternal` promotion is not retrieved for this question at all: the turn is
+/// `public`, goes to the cloud with no card, and the promotion never reaches its prompt. Fails if
+/// the filtered recall keeps untrusted records (the turn asks for consent, `email`).
 #[tokio::test]
 async fn a_stray_retrieved_email_taints_the_turn_but_shows_no_card() {
     let daemon = Daemon::start_with(None, |store| async move {
@@ -2748,18 +2755,14 @@ async fn a_stray_retrieved_email_taints_the_turn_but_shows_no_card() {
     let request = json!({ "thread_id": thread, "message": "what skills are you best at?" });
 
     let events = daemon.chat(&request).await;
-    assert_eq!(names(&events), ["consent_required"], "{events:?}");
-    assert!(events[0].1["domains"].as_array().expect("domains").contains(&json!("email")));
-    assert_eq!(events[0].1["retrieved_count"], 1);
-    assert_eq!((daemon.cloud.hits(), daemon.local.hits()), (0, 0));
-
-    let mut allowed = request.clone();
-    allowed["consent_token"] = events[0].1["consent_token"].clone();
-    let events = daemon.chat(&allowed).await;
     assert_eq!(names(&events)[0], "start", "{events:?}");
+    assert_eq!(events[0].1["backend"], "cloud", "{events:?}");
+    assert_eq!(events[0].1["domains"], json!(["public"]));
+    assert_eq!(events[0].1["retrieved_count"], 0);
     assert!(cards_of(&events).is_empty(), "{events:?}");
     let sent = daemon.cloud.last_body.lock().expect("lock").clone();
     assert!(!sent.contains("<verified_cards>"), "{sent}");
+    assert!(!sent.contains("best deals of the season"), "{sent}");
     let stored = daemon
         .get(&format!("/api/v1/threads/{}/messages", thread.as_str().expect("id")))
         .await;

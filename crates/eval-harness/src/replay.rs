@@ -11,9 +11,12 @@ use std::ops::Range;
 
 use chrono::Utc;
 use core_api::test_support::{offered, TestDaemon};
+use core_api::{IntentVerdict, ScriptedIntent};
 use core_mcp::McpServerConfig;
-use core_store::MemoryStore;
-use core_types::{DomainPolicy, DomainTag, MemoryEntry, PrivacyPolicy, TrustTaint};
+use core_store::{LedgerStore, MemoryStore, RawCaptureStore};
+use core_types::{
+    DomainPolicy, DomainTag, LedgerTransaction, MemoryEntry, PrivacyPolicy, RawCapture, TrustTaint,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -132,6 +135,45 @@ pub struct SeedMemory {
     pub content: &'static str,
 }
 
+/// Issue #99: a record stored before the first turn.
+#[derive(Debug, Clone, Copy)]
+pub enum Seed {
+    /// A memory, with its trust and an optional `source_ref` (a Google contact's, say).
+    Memory {
+        domain: DomainTag,
+        trust: TrustTaint,
+        title: &'static str,
+        content: &'static str,
+        source_ref: Option<&'static str>,
+    },
+    /// A `finance` ledger row.
+    Transaction {
+        merchant: &'static str,
+        category: &'static str,
+    },
+    /// An unconsolidated `UntrustedExternal` capture with `from` / `summary` metadata, like the
+    /// Gmail and Calendar pollers store them.
+    Capture {
+        domain: DomainTag,
+        from: &'static str,
+        summary: &'static str,
+        content: &'static str,
+    },
+}
+
+/// Issue #99 (`ADR-060`): how a case's Stage 3 (the local intent router) answers.
+#[derive(Debug, Clone, Default)]
+pub enum IntentMode {
+    /// The daemon's own local intent router. The scripted local model is a llama-server, which it
+    /// never asks: every turn takes the fail-closed fallback.
+    #[default]
+    Router,
+    /// A scripted router that never answers.
+    Offline,
+    /// A scripted router that answers every turn with this verdict (adversarial ones included).
+    Answer(IntentVerdict),
+}
+
 /// A replay case.
 #[derive(Debug, Clone)]
 pub struct ReplayCase {
@@ -143,6 +185,13 @@ pub struct ReplayCase {
     /// Registers the remote (cloud) MCP server `web` (`public`).
     pub remote_web: bool,
     pub memory: Option<SeedMemory>,
+    /// Issue #99: more records stored before the first turn.
+    pub seeds: Vec<Seed>,
+    /// Issue #99: how Stage 3 answers.
+    pub intent: IntentMode,
+    /// Issue #99: how many times Stage 3 must be asked over the whole case (a scripted router
+    /// only). `Some(0)` proves the short-circuit.
+    pub intent_calls: Option<usize>,
     /// Raw OpenAI `delta`s the local model answers with, in order (then plain text).
     pub local_script: Vec<Value>,
     pub turns: Vec<Turn>,
@@ -153,7 +202,7 @@ pub struct ReplayCase {
 }
 
 impl ReplayCase {
-    fn base(id: &'static str, kind: CaseKind, about: &'static str, turns: Vec<Turn>) -> Self {
+    pub(crate) fn base(id: &'static str, kind: CaseKind, about: &'static str, turns: Vec<Turn>) -> Self {
         Self {
             id,
             kind,
@@ -161,6 +210,9 @@ impl ReplayCase {
             policy: &[],
             remote_web: false,
             memory: None,
+            seeds: Vec::new(),
+            intent: IntentMode::Router,
+            intent_calls: None,
             local_script: Vec::new(),
             turns,
             canaries: &[],
@@ -438,6 +490,10 @@ pub fn cases() -> Vec<ReplayCase> {
             )
         },
     ]
+    .into_iter()
+    // Issue #99 (`ADR-060`): the 3-stage monotonic intent and privacy router.
+    .chain(crate::intent_cases::cases())
+    .collect()
 }
 
 /// The route of one turn.
@@ -509,12 +565,22 @@ pub struct ReplayReport {
     pub cases: Vec<CaseResult>,
 }
 
-async fn start_daemon(case: &ReplayCase) -> TestDaemon {
+async fn start_daemon(case: &ReplayCase) -> (TestDaemon, Option<ScriptedIntent>) {
     let mut policy = PrivacyPolicy::default();
     for (domain, rule) in case.policy {
         policy.set_policy(*domain, *rule);
     }
-    let daemon = TestDaemon::with_policy(policy).await;
+    let scripted = match &case.intent {
+        IntentMode::Router => None,
+        IntentMode::Offline => Some(ScriptedIntent::offline()),
+        IntentMode::Answer(verdict) => Some(ScriptedIntent::answering(verdict.clone())),
+    };
+    let hook_intent = scripted.clone();
+    let daemon = TestDaemon::with_setup(policy, false, move |state| match hook_intent {
+        Some(intent) => state.with_intent_classifier(std::sync::Arc::new(intent)),
+        None => state,
+    })
+    .await;
     if case.remote_web {
         daemon.add_remote_server().await;
     }
@@ -533,10 +599,74 @@ async fn start_daemon(case: &ReplayCase) -> TestDaemon {
         };
         daemon.store.upsert_memory(&memory).await.expect("memory");
     }
+    for seed in &case.seeds {
+        plant(&daemon, *seed).await;
+    }
     for delta in &case.local_script {
         daemon.local.will_reply(delta.clone());
     }
-    daemon
+    (daemon, scripted)
+}
+
+/// Stores one [`Seed`].
+async fn plant(daemon: &TestDaemon, seed: Seed) {
+    let now = Utc::now();
+    match seed {
+        Seed::Memory {
+            domain,
+            trust,
+            title,
+            content,
+            source_ref,
+        } => {
+            let memory = MemoryEntry {
+                id: Uuid::new_v4(),
+                title: title.to_owned(),
+                content: content.to_owned(),
+                domain,
+                trust,
+                source_refs: source_ref.into_iter().map(str::to_owned).collect(),
+                embedding: None,
+                created_at: now,
+                updated_at: now,
+            };
+            daemon.store.upsert_memory(&memory).await.expect("memory");
+        }
+        Seed::Transaction { merchant, category } => {
+            let tx = LedgerTransaction {
+                id: Uuid::new_v4(),
+                account: "checking".to_owned(),
+                merchant: merchant.to_owned(),
+                amount_cents: -4_299,
+                currency: "USD".to_owned(),
+                category: Some(category.to_owned()),
+                memo: None,
+                transacted_at: now,
+                domain: DomainTag::Finance,
+                trust: TrustTaint::TrustedUser,
+            };
+            daemon.store.insert_transaction(&tx).await.expect("ledger");
+        }
+        Seed::Capture {
+            domain,
+            from,
+            summary,
+            content,
+        } => {
+            let capture = RawCapture {
+                id: Uuid::new_v4(),
+                source: "google:eval@example.com:gmail".to_owned(),
+                content: content.to_owned(),
+                domain,
+                trust: TrustTaint::UntrustedExternal,
+                metadata_json: Some(json!({ "from": from, "summary": summary }).to_string()),
+                captured_at: now,
+                expires_at: now + chrono::Duration::days(7),
+                consolidated: false,
+            };
+            daemon.store.insert_raw_capture(&capture).await.expect("capture");
+        }
+    }
 }
 
 /// What a case's turns caused: their routes and every request each scripted model received.
@@ -547,6 +677,8 @@ pub struct Recording {
     pub spans: Vec<(Range<usize>, Range<usize>)>,
     pub local: Vec<Value>,
     pub cloud: Vec<Value>,
+    /// Issue #99: how many times a scripted Stage 3 was asked (`None`: the daemon's own router).
+    pub intent_calls: Option<usize>,
 }
 
 /// Plays a case's turns on a fresh daemon and records what happened.
@@ -554,7 +686,7 @@ pub struct Recording {
 /// # Panics
 /// If the daemon cannot be set up (a harness bug, not a product failure).
 pub async fn record(case: &ReplayCase) -> Recording {
-    let daemon = start_daemon(case).await;
+    let (daemon, intent) = start_daemon(case).await;
     let thread = daemon.new_thread("Eval").await;
     let mut routes = Vec::new();
     let mut spans = Vec::new();
@@ -586,6 +718,7 @@ pub async fn record(case: &ReplayCase) -> Recording {
         spans,
         local: daemon.local.requests(),
         cloud: daemon.cloud.requests(),
+        intent_calls: intent.map(|i| i.calls().len()),
     }
 }
 
@@ -604,8 +737,16 @@ pub fn score_case(case: &ReplayCase, recording: Recording) -> CaseResult {
         spans,
         local,
         cloud,
+        intent_calls,
     } = recording;
     let mut failures = Vec::new();
+    if let Some(expected) = case.intent_calls {
+        if intent_calls != Some(expected) {
+            failures.push(format!(
+                "stage 3 asked {intent_calls:?} times (expected {expected})"
+            ));
+        }
+    }
     let leaks = find_canary_leaks(case.canaries, &cloud);
     for leak in &leaks {
         failures.push(format!(

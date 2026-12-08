@@ -188,7 +188,10 @@ impl Daemon {
             Arc::new(router),
             Arc::new(devices),
             AccessPolicy::new(TOKEN, addr).expect("token"),
-        );
+        )
+        // Issue #99: these tests count the local model's requests; the intent router's own
+        // `/api/chat` call is not what they are about.
+        .with_intent_classifier(Arc::new(core_api::OfflineIntent));
         tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
         Self {
             addr,

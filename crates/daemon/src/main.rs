@@ -709,6 +709,11 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     .with_searxng_url(config.daemon.web_search.searxng_url.clone())
     // Issue #80 (ADR-050): local-only, idle-only, opt-in.
     .with_contradiction_judge(config.daemon.enable_contradiction_judge)
+    // Issue #99 (ADR-060): Stage 3 on the loopback Ollama server only.
+    .with_intent_router(
+        config.daemon.intent_router_model.clone(),
+        config.daemon.intent_router_cpu_only,
+    )
     .with_webhooks(webhooks)
     .with_setup(SetupOptions {
         // `--local-relay` pins the relay like `relay_url` in the file (Issue #42).

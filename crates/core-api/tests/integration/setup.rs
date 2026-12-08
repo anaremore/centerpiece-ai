@@ -299,6 +299,9 @@ impl Daemon {
             Arc::new(devices),
             AccessPolicy::new(TOKEN, addr).expect("policy"),
         )
+        // Issue #99: these tests count the local model's requests; the intent router's own
+        // `/api/chat` call is not what they are about.
+        .with_intent_classifier(Arc::new(core_api::OfflineIntent))
         .with_setup(SetupOptions {
             managed,
             pinned_policy: managed.privacy.then(PrivacyPolicy::default),

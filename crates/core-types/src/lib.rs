@@ -39,8 +39,10 @@ pub use cards::{
     MAX_WEB_URL_CHARS, WEB_SEARCH_SOURCE_LABELS,
 };
 pub use classify::{
-    back_reference, classify_prompt, classify_prompt_with_capabilities, follow_up_domains,
-    follow_up_domains_with_capabilities, is_short_follow_up, ActiveCapabilities, BackReference,
+    back_reference, classify_floor, classify_floor_with_capabilities, classify_prompt,
+    classify_prompt_with_capabilities, follow_up_domains, follow_up_domains_with_capabilities,
+    follow_up_domains_with_stored,
+    has_weak_first_person, is_short_follow_up, ActiveCapabilities, BackReference,
     ClassificationResult, CAPABILITY_GATED_DOMAINS, MAX_BARE_FOLLOW_UP_WORDS, MAX_FOLLOW_UP_WORDS,
 };
 pub use config::AppConfig;

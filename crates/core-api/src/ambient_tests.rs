@@ -653,8 +653,14 @@ async fn cozy_turn(seed: Seed) -> CozyTurn {
     let pairing = crate::PairingConfig { app_url: "https://app.example".to_owned(), relay_url: None };
     let devices = crate::DeviceService::load(Arc::clone(&store), pairing).await.expect("devices");
     let access = crate::AccessPolicy::new(TOKEN, "127.0.0.1:8420".parse().expect("address")).expect("policy");
-    let state = AppState::new(Arc::clone(&store), Arc::new(router), Arc::new(devices), access)
+    let mut state = AppState::new(Arc::clone(&store), Arc::new(router), Arc::new(devices), access)
         .with_hue_net(crate::hue::HueNet::for_tests(test_anchors(), bridge.addr));
+    if seed.retrieved {
+        // Issue #99: personal recall runs because the intent router calls the turn what it is
+        // (`action`, `smart_home`); a back-reference word ("make **it** cozy") no longer forces it.
+        let verdict = crate::IntentVerdict::new(crate::Intent::Action, true, &[DomainTag::SmartHome]);
+        state = state.with_intent_classifier(Arc::new(crate::ScriptedIntent::answering(verdict)));
+    }
     state.hue.start_test_bridge("hue").await;
     // Issue #59: as on the live hub, "the office" is a room of the bridge; that is what offers the
     // `hue` tools to a message with no lighting word.

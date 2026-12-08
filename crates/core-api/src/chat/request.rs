@@ -1,5 +1,6 @@
-//! A new turn's `RouteRequest`: its domains (Layer A and the topic a short follow-up carries),
-//! Layer B context, cards, tool offer and local ambient context.
+//! A new turn's `RouteRequest`: its domains (Issue #99, `ADR-060`: the Stage 1 floor, the topic a
+//! short follow-up carries, the Stage 2 vault entities and the Stage 3 local intent router, merged
+//! monotonically), Layer B context, cards, tool offer and local ambient context.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -7,15 +8,15 @@ use chrono::{DateTime, Utc};
 use core_router::{RouteRequest, RouteTarget, TurnAttachments};
 use core_store::ThreadStore;
 use core_types::{
-    ActiveCapabilities, ChatRole, DomainPolicy, DomainTag, TaintedContext, TrustTaint,
-    CAPABILITY_GATED_DOMAINS,
+    ActiveCapabilities, ChatRole, DomainTag, TaintedContext, TrustTaint, CAPABILITY_GATED_DOMAINS,
 };
 use uuid::Uuid;
 
 use crate::{cards::hydrate_turn_cards, error::ApiError, tools, AppState};
 
 use super::{
-    retrieval::retrieve_turn_context,
+    intent::{monotonic_merge, IntentInput, Stage3, StageInputs},
+    retrieval::{retrieve_turn_context_with, RecallMode},
     tool_offer::{active_capabilities, offered_tools},
     turn_domains, ChatRequest,
 };
@@ -42,17 +43,27 @@ pub(crate) async fn build_request_with(
         .get_thread(body.thread_id)
         .await?
         .ok_or_else(|| ApiError::not_found("thread"))?;
-    let TypedDomains { mut domains, own: mut own_domains } =
-        typed_turn_domains(state, body, ActiveCapabilities::ALL).await?;
+    let mut typed = typed_turn_domains(state, body, ActiveCapabilities::ALL).await?;
     // Issue #52: a device domain found in the typed words counts only on a hub that can serve it.
-    // Read only when Layer A or a carried topic found one; an explicit choice is never gated.
-    if body.domains.is_none() && domains.iter().any(|d| CAPABILITY_GATED_DOMAINS.contains(d)) {
+    // Read only when Stage 1 or a carried topic found one; an explicit choice is never gated.
+    if body.domains.is_none()
+        && typed
+            .own
+            .iter()
+            .chain(&typed.carried)
+            .any(|d| CAPABILITY_GATED_DOMAINS.contains(d))
+    {
         let capabilities = active_capabilities(state).await?;
         if capabilities != ActiveCapabilities::ALL {
-            TypedDomains { domains, own: own_domains } =
-                typed_turn_domains(state, body, capabilities).await?;
+            typed = typed_turn_domains(state, body, capabilities).await?;
         }
     }
+    let routing = match &body.domains {
+        Some(_) => explicit_routing(&typed.own),
+        None => auto_routing(state, body, &thread, attachments.is_some(), &typed).await?,
+    };
+    let domains = routing.domains.clone();
+    let own_domains = routing.own.clone();
     let mut request = RouteRequest::new(
         body.thread_id,
         body.message.clone(),
@@ -60,46 +71,18 @@ pub(crate) async fn build_request_with(
         TrustTaint::TrustedUser,
     );
     request.target = body.target;
+    // Issue #99: Stage 3's image topic, only on a turn that is `public` alone. Pre-hydration
+    // checks again everything the turn carries (`web_images::prehydration_query`). A turn that
+    // dropped the private topic of the turn before it searches nothing at all (review SF1).
+    request.public_search_blocked = routing.search_blocked;
+    if !routing.search_blocked && domains.iter().all(|d| *d == DomainTag::Public) {
+        request.image_query = routing.image_query.clone();
+    }
     let mut wants_ambient = false;
     if body.use_memory {
         // Issue #55: a follow-up carries the salient words of the turns before it into Layer B,
         // read only from turns it may see. All of them only if it certainly stays on this device.
         let policy = state.router.policy().await;
-        // An explicit `public` choice pulls in no personal records. It does not lower anything
-        // the thread already carries. Issue #97b (Fix R1, B1 / SF-2): an `auto` turn that Layer A
-        // found strictly `public` and that opens with an explicit request to search the web
-        // ("search the web for the latest ai news") also skips personal recall, ONLY when web
-        // search is enabled and actually usable for this turn (policy switch on, `public`
-        // CloudAllowed, no attachment, unlocked thread, no back-reference, and either a daemon
-        // search provider is configured or a native-WebSearch Cloud CLI can handle the turn).
-        let only_public = [DomainTag::Public];
-        let public_only = match &body.domains {
-            Some(chosen) => chosen.iter().eq(only_public.iter()),
-            None => {
-                let candidate = domains.iter().eq(only_public.iter())
-                    && own_domains.iter().eq(only_public.iter())
-                    && thread.taint_domains.iter().all(|d| *d == DomainTag::Public)
-                    && policy.allow_cloud_web_search
-                    && policy.policy_for(DomainTag::Public) == DomainPolicy::CloudAllowed
-                    && !thread.locked_local
-                    && attachments.is_none()
-                    && core_types::back_reference(&body.message)
-                        == core_types::BackReference::None
-                    && explicit_web_search_request(&body.message);
-                if candidate {
-                    let cli_search = state
-                        .router
-                        .cloud_info()
-                        .is_some_and(|cloud| !cloud.supports_tools && cloud.provider_kind != "gemini_cli")
-                        && body.target != RouteTarget::ForceLocal;
-                    cli_search
-                        || (state.web_images.is_registered()
-                            && state.web_images.search.configured(&state.store).await)
-                } else {
-                    false
-                }
-            }
-        };
         let may_read_local = thread.locked_local
             || attachments.is_some()
             || body.target == RouteTarget::ForceLocal
@@ -115,8 +98,14 @@ pub(crate) async fn build_request_with(
             &policy,
         )
         .await?;
-        request.retrieved_memories =
-            retrieve_turn_context(state, &body.message, &carried, &domains, public_only).await?;
+        request.retrieved_memories = retrieve_turn_context_with(
+            state,
+            &body.message,
+            &carried,
+            &domains,
+            routing.recall,
+        )
+        .await?;
         // Issue #17a: deterministic cards for the card domains the turn is about. Their domains
         // and trust are merged by the router before it decides anything, and a consent question
         // keeps them with the request, so nothing about them is sent before consent. Issue #52:
@@ -126,7 +115,7 @@ pub(crate) async fn build_request_with(
         // hue lights" keeps `smart_home` for its route, taint and tool offer, but does not show
         // the same card again (with its grounding directive, the model re-summarized the lights
         // instead of answering). A tool that changes the home still refreshes its card.
-        if !public_only {
+        if routing.recall != RecallMode::PublicOnly {
             request.verified_cards = hydrate_turn_cards(state, &body.message, &own_domains).await?;
             wants_ambient = true;
         }
@@ -164,66 +153,161 @@ pub(crate) async fn build_request_with(
     Ok((request, thread.updated_at))
 }
 
-/// Issue #97b: the polite openers allowed before an explicit web search request.
-const WEB_SEARCH_POLITE: &[&str] = &["please ", "can you ", "could you "];
-/// Issue #97b: the openers of an explicit public web search request.
-const WEB_SEARCH_OPENERS: &[&str] = &[
-    "search the web for ",
-    "search the internet for ",
-    "search online for ",
-    "look up online ",
-    "web search for ",
-];
+/// A turn's domains and recall, decided by [`explicit_routing`] or [`auto_routing`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnRouting {
+    /// They decide the turn's route, taint and tool offer.
+    pub(crate) domains: BTreeSet<DomainTag>,
+    /// The message's own domains, without a carried topic: they choose its read-only cards
+    /// (Issue #57).
+    pub(crate) own: BTreeSet<DomainTag>,
+    pub(crate) recall: RecallMode,
+    /// Stage 3's image-search topic (Issue #99), only on a turn that is `public` alone.
+    pub(crate) image_query: Option<String>,
+    /// Issue #99 review (SF1): Stage 3 dropped a private topic the message carried from the turn
+    /// before it (a soft carry). The turn may still go to the cloud, but nothing about it is
+    /// searched on the web: no image pre-hydration, no `web__search_images`, no `web__search`.
+    pub(crate) search_blocked: bool,
+    /// What Stage 3 did (tests and the eval harness read it).
+    pub(crate) stage3: Stage3,
+}
 
-/// Issue #97b: whether `message` (trimmed, lowercased, whitespace squeezed) opens with an explicit
-/// request to search the public web, optionally after one polite opener, and asks for something.
-/// Only words, never a domain: Layer A decides the domains, and this is used only on a turn Layer A
-/// already found strictly `public`.
-pub(crate) fn explicit_web_search_request(message: &str) -> bool {
-    let lower = message
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let rest = WEB_SEARCH_POLITE
-        .iter()
-        .find_map(|polite| lower.strip_prefix(polite))
-        .unwrap_or(&lower);
-    WEB_SEARCH_OPENERS.iter().any(|opener| {
-        rest.strip_prefix(opener)
-            .is_some_and(|asked| asked.chars().any(char::is_alphanumeric))
+/// An explicit domain choice: kept exactly as given (plus hard PII, [`turn_domains`]). An
+/// explicit `public` pulls in no personal records; it does not lower anything the thread
+/// already carries.
+fn explicit_routing(own: &BTreeSet<DomainTag>) -> TurnRouting {
+    let public_only = own.iter().eq([DomainTag::Public].iter());
+    TurnRouting {
+        domains: own.clone(),
+        own: own.clone(),
+        recall: if public_only {
+            RecallMode::PublicOnly
+        } else {
+            RecallMode::Full
+        },
+        image_query: None,
+        search_blocked: false,
+        stage3: Stage3::Skipped,
+    }
+}
+
+/// Issue #99 (`ADR-060`): an `auto` turn through the three stages and their monotonic merge
+/// ([`super::intent::monotonic_merge`]).
+///
+/// - Stage 1 is `typed.own` (the floor), plus the topic a short follow-up carries when the
+///   message leans on the turn before (`back_reference`). Without a back-reference, the carried
+///   topic is Stage 3's to keep or drop (it is told the topic's bare name).
+/// - Stage 2 is the vault entity index.
+/// - Stage 3 is asked unless Stage 1 already found a personal domain or the turn has attachments.
+///
+/// Full personal recall (Layer B) runs when the merge says so (a back-reference to a private
+/// topic does: the carried domain is in the floor), or the thread is locked to this device, or
+/// the turn has attachments. A back-reference word alone ("is **it** worth it?", "what's new
+/// **this** week?") never forces it: on a public or fresh thread it would let one-word ledger
+/// merchants and newsletters taint a world turn. Otherwise, whether Stage 3 said `world` /
+/// `chat` or did not answer, the turn recalls `Filtered`: the user's own records (which still
+/// pin it) without `UntrustedExternal` memories, tasks and captures or one-word everyday merchant
+/// coincidences. `PublicOnly` is an explicit `public` choice only (review B1): a Stage 3 answer
+/// never hides a `TrustedUser` record whose body names the topic.
+pub(crate) async fn auto_routing(
+    state: &AppState,
+    body: &ChatRequest,
+    thread: &core_types::ChatThread,
+    has_attachments: bool,
+    typed: &TypedDomains,
+) -> Result<TurnRouting, ApiError> {
+    let leans_back = core_types::back_reference(&body.message) != core_types::BackReference::None;
+    let mut floor = typed.own.clone();
+    let soft_carry: &[DomainTag] = if leans_back {
+        floor.extend(typed.carried.iter().copied());
+        &[]
+    } else {
+        &typed.carried
+    };
+    if floor.iter().any(|d| *d != DomainTag::Public) {
+        floor.remove(&DomainTag::Public);
+    }
+    let entities = state.entities.matches(state, &body.message).await?;
+    let concrete = floor.iter().any(|d| *d != DomainTag::Public);
+    let stage3 = if concrete || has_attachments {
+        Stage3::Skipped
+    } else {
+        let input = IntentInput {
+            utterance: body.message.clone(),
+            prior_domain: typed.carried.first().copied(),
+        };
+        match state.intent.classify(&input).await {
+            Some(verdict) => Stage3::Answered(verdict),
+            None => Stage3::Unavailable,
+        }
+    };
+    let merged = monotonic_merge(
+        StageInputs {
+            message: &body.message,
+            floor: &floor,
+            soft_carry,
+            entities: &entities,
+        },
+        &stage3,
+    );
+    let recall = if merged.run_vault_recall || thread.locked_local || has_attachments {
+        RecallMode::Full
+    } else {
+        RecallMode::Filtered
+    };
+    // Review SF1: the message carried a private topic and Stage 3's answer dropped it.
+    let search_blocked = matches!(stage3, Stage3::Answered(_))
+        && soft_carry
+            .iter()
+            .any(|d| *d != DomainTag::Public && !merged.domains.contains(d));
+    let mut own = typed.own.clone();
+    own.extend(merged.ai_domains.iter().copied());
+    if !own.is_empty() && own.iter().any(|d| *d != DomainTag::Public) {
+        own.remove(&DomainTag::Public);
+    }
+    Ok(TurnRouting {
+        domains: merged.domains,
+        own,
+        recall,
+        image_query: if search_blocked { None } else { merged.image_query },
+        search_blocked,
+        stage3,
     })
 }
 
 /// The domains of a new turn's typed text.
-struct TypedDomains {
-    /// The turn's domains: its own and, without an explicit choice, the topic a short follow-up
-    /// carries. They decide its route, taint and tool offer.
-    domains: BTreeSet<DomainTag>,
-    /// Only the message's own (explicit or Layer A) domains. They choose its read-only cards
-    /// (Issue #57).
-    own: BTreeSet<DomainTag>,
+pub(crate) struct TypedDomains {
+    /// Only the message's own domains: the explicit choice, or the Stage 1 floor.
+    pub(crate) own: BTreeSet<DomainTag>,
+    /// Without an explicit choice, the topic a short follow-up carries from the turns before it.
+    pub(crate) carried: Vec<DomainTag>,
 }
 
-/// The domains of the typed text ([`turn_domains`]) and, without an explicit choice, the topic
-/// a short follow-up carries ([`follow_up_carry`]), both on a hub that serves `capabilities`.
+/// The domains of the typed text, both on a hub that serves `capabilities`: an explicit choice
+/// ([`turn_domains`], plus hard PII), or the Stage 1 floor and the topic a short follow-up
+/// carries ([`follow_up_carry`]).
 async fn typed_turn_domains(
     state: &AppState,
     body: &ChatRequest,
     capabilities: ActiveCapabilities,
 ) -> Result<TypedDomains, ApiError> {
-    let own = turn_domains(&body.message, body.domains.as_ref(), capabilities);
-    let mut domains = own.clone();
-    if body.domains.is_none() {
-        if let Some(carried) =
-            follow_up_carry(state, body.thread_id, &body.message, capabilities).await?
-        {
-            domains.remove(&DomainTag::Public);
-            domains.extend(carried);
-        }
+    if body.domains.is_some() {
+        return Ok(TypedDomains {
+            own: turn_domains(&body.message, body.domains.as_ref(), capabilities),
+            carried: Vec::new(),
+        });
     }
-    Ok(TypedDomains { domains, own })
+    let own: BTreeSet<DomainTag> =
+        core_types::classify_floor_with_capabilities(&body.message, capabilities)
+            .domains
+            .into_iter()
+            .collect();
+    let carried = follow_up_carry(state, body.thread_id, &body.message, capabilities)
+        .await?
+        .unwrap_or_default();
+    Ok(TypedDomains { own, carried })
 }
+
 
 /// Earlier user messages read to find the topic a short follow-up continues.
 const FOLLOW_UP_LOOKBACK_MESSAGES: usize = 8;
@@ -245,13 +329,18 @@ async fn follow_up_carry(
         .store
         .list_messages(thread_id, Some(FOLLOW_UP_LOOKBACK_MESSAGES))
         .await?;
-    Ok(core_types::follow_up_domains_with_capabilities(
+    // Issue #99 review (B2): each earlier turn's stored domains (AEAD-bound with its row) join
+    // what its text alone shows, so a topic Stage 2, Stage 3 or a retrieved record found on that
+    // turn ("Who is Zephyrine Okafor?", "Costco totals?") is carried like a typed one.
+    let stored: Vec<(&str, Vec<DomainTag>)> = earlier
+        .iter()
+        .rev()
+        .filter(|m| m.role == ChatRole::User)
+        .map(|m| (m.content.as_str(), m.domains.iter().copied().collect()))
+        .collect();
+    Ok(core_types::follow_up_domains_with_stored(
         message,
-        earlier
-            .iter()
-            .rev()
-            .filter(|m| m.role == ChatRole::User)
-            .map(|m| m.content.as_str()),
+        stored.iter().map(|(text, domains)| (*text, domains.as_slice())),
         capabilities,
     ))
 }

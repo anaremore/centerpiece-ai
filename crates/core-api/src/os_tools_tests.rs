@@ -985,3 +985,30 @@ async fn ambient_scope_never_releases_owned_or_sensitive_domains() {
     assert!(is_error, "a locked turn stored a row under tasks: {text}");
     assert!(all_tasks(&rig.store).await.iter().all(|t| t.title != "Private errand"));
 }
+
+/// Issue #99 review (SF4): every task, note or reminder the personal tools write drops the vault
+/// entity index from RAM, so the next turn sees the new title (and never a deleted one). A refused
+/// call changes nothing and keeps it. Fails without `with_entities` / the invalidation in
+/// `dispatch`.
+#[tokio::test]
+async fn a_personal_tool_write_invalidates_the_vault_entity_index() {
+    use crate::chat::entities::{EntitySources, VaultEntityIndex};
+    let store = store(99);
+    let mcp = McpHost::new(Arc::clone(&store));
+    let index = Arc::new(VaultEntityIndex::with_ttl(std::time::Duration::from_secs(60)));
+    let tools = PersonalLocalTools::new(Arc::clone(&store)).with_entities(Arc::clone(&index));
+    assert!(register_personal_tools_with(&mcp, tools).await.expect("register"));
+    let rig = Rig { mcp, store };
+    for (tool, args) in [
+        (CREATE_TASK, json!({ "title": "Call Zephyrine about Tuesday" })),
+        (REMEMBER_NOTE, json!({ "content": "Quillfeather draft is due Friday" })),
+    ] {
+        index.matches_from(EntitySources::default, "anything").await;
+        assert!(index.is_cached());
+        ok(&rig, tool, args).await;
+        assert!(!index.is_cached(), "{tool} left the old index in RAM");
+    }
+    index.matches_from(EntitySources::default, "anything").await;
+    refused(&rig, CREATE_TASK, json!({ "title": "" })).await;
+    assert!(index.is_cached(), "a refused call invalidated the index");
+}

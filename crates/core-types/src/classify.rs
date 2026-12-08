@@ -14,14 +14,20 @@
 //! on a hub that can serve their domain ([`ActiveCapabilities`]), and no English-grammar heuristic
 //! (prepositions, capital letters) decides a domain.
 //!
-//! Issue #54 (ADR-032): a first-person pronoun that starts a fixed epistemic phrase ("I'm trying
-//! to understand", "I wonder", "I'd like to learn") is not a personal anchor, like the "I" of
-//! "how do I". The exemption covers that one pronoun only; it never hides another cue.
+//! Issue #99 (`ADR-060`): this is **Stage 1** of the 3-stage monotonic intent and privacy
+//! router, the hard deterministic floor ([`classify_floor_with_capabilities`]): hard PII, the
+//! monosemous domain lexicons, the capability-gated device lexicons and family/relation words.
+//! Weak first-person words ("I", "my", "me") are no longer part of it; English phrase grammars
+//! that tried to tell "I'm trying to understand async Rust" from a personal remark (ADR-032's
+//! epistemic frames, "how do I", "tell me", "my code") and ADR-039's short-question breakout forms
+//! are deleted. Stage 2 (the vault entity index) and Stage 3 (the local intent router) live in
+//! `core-api`; neither can remove a domain the floor found. Without Stage 3, a weak first-person
+//! word still fails closed to `Notes` ([`classify_prompt_with_capabilities`]).
 //!
 //! Known limits (documented in `docs/ARCHITECTURE.md`): it is lexical, so a personal topic phrased
-//! without any listed cue and without a first-person anchor ("what does a 6.4 mean for
-//! someone") classifies as `Public`; the tech-phrase exclusions can hide one specific bigram but
-//! never another cue elsewhere in the text.
+//! without any listed cue and without a first-person word ("what does a 6.4 mean for someone")
+//! classifies as `Public`; the tech-phrase exclusions can hide one specific bigram but never
+//! another cue elsewhere in the text.
 
 use crate::privacy::DomainTag;
 use crate::scrub::{scrub_hard_pii, RedactionKind};
@@ -31,8 +37,9 @@ use crate::scrub::{scrub_hard_pii, RedactionKind};
 pub struct ClassificationResult {
     /// Never empty, sorted, without duplicates. `[Public]` only when nothing personal was found.
     pub domains: Vec<DomainTag>,
-    /// No specific domain matched, but the text speaks about the writer's own life, so it was
-    /// classified as `Notes`.
+    /// No specific domain matched, but the text speaks about the writer's own life (a relation
+    /// word in the floor; also a weak first-person word in the fail-closed
+    /// [`classify_prompt_with_capabilities`]), so it was classified as `Notes`.
     pub matched_personal_anchor: bool,
 }
 
@@ -525,85 +532,18 @@ const RELATION_WORDS: &[&str] = &[
     "wife",
 ];
 
-/// First-person words. Personal unless the word only stands for "one" in a how-to question
-/// ("how do I ...", "tell me ..."). Nothing elsewhere in the text can switch them off.
-const WEAK_ANCHORS: &[&str] = &[
-    "i", "i'm", "i've", "i'd", "i'll", "im", "me", "mine", "myself", "we", "we're", "we've",
-    "we'll", "we'd", "ours",
-];
-
-/// Possessives that anchor unless the very next word is an unambiguous technical noun
-/// ("my code", "our repo") or starts a technical compound ("my task manager").
-const POSSESSIVES: &[&str] = &["my", "our"];
-
-/// Nouns that only ever name software or hardware. Deliberately excludes everyday words that
-/// also name software (`test`, `app`, `error`, `project`, `build`, `class`, `loop`, `library`,
-/// `query`, `container`, `laptop`): "my test" may be a pregnancy test.
-const TECH_POSSESSIONS: &[&str] = &[
-    "api", "cli", "code", "codebase", "compiler", "cpu", "crate", "css", "database", "dockerfile",
-    "frontend", "backend", "function", "gpu", "html", "javascript", "json", "kubernetes",
-    "makefile", "module", "python", "regex", "repo", "repository", "rust", "script", "server",
-    "sql", "struct", "typescript",
-];
-
-/// Verbs after which "me" means "the asker" in a generic request.
-const GENERIC_ME_VERBS: &[&str] = &[
-    "tell", "show", "give", "help", "teach", "let", "explain", "walk",
-];
-/// Auxiliaries before which "I" means "one" ("how do I", "can I").
-const GENERIC_I_AUX: &[&str] = &[
-    "do", "can", "could", "should", "would", "shall", "will",
-];
-
-/// A list of phrases, each a run of whole tokens.
-type Phrases = &'static [&'static [&'static str]];
-
-/// Issue #54 (ADR-032): how the pronoun of an epistemic frame is written: one token (`i'm`) or
-/// two (`i am`). Each group pairs with its own tails in [`EPISTEMIC_FRAMES`].
-const BE_SUBJECTS: &[&[&str]] = &[&["i'm"], &["im"], &["i", "am"]];
-const PLAIN_SUBJECTS: &[&[&str]] = &[&["i"]];
-const WOULD_SUBJECTS: &[&[&str]] = &[&["i'd"], &["i", "would"]];
-
-/// Tails after a `BE_SUBJECTS` pronoun: "I'm trying to understand ...", "I'm curious ...".
-const BE_TAILS: &[&[&str]] = &[
-    &["trying", "to", "understand"],
-    &["trying", "to", "learn"],
-    &["trying", "to", "figure", "out", "how"],
-    &["curious"],
-    &["wondering"],
-    &["learning", "about"],
-];
-/// Tails after a bare "I": "I wonder ...", "I want to learn ...", "I need to understand ...".
-const PLAIN_TAILS: &[&[&str]] = &[
-    &["wonder"],
-    &["want", "to", "learn"],
-    &["want", "to", "understand"],
-    &["want", "to", "compare"],
-    &["need", "to", "understand"],
-    &["need", "to", "learn"],
-];
-/// Tails after a `WOULD_SUBJECTS` pronoun: "I'd like to understand ...", "I'd love to learn ...".
-const WOULD_TAILS: &[&[&str]] = &[
-    &["like", "to", "understand"],
-    &["like", "to", "learn"],
-    &["like", "to", "compare"],
-    &["love", "to", "understand"],
-    &["love", "to", "learn"],
-    &["love", "to", "compare"],
-];
-
-/// Issue #54 (ADR-032): first-person frames that only say the writer wants to know or learn
-/// something ("I'm trying to understand", "I wonder", "I'd like to learn"). Such a frame states no
-/// fact about the writer's life, so its own pronoun is not a personal anchor: the prompt is judged
-/// as if asked without it ("explain how heat pumps work"). Only the pronoun that *starts* the
-/// frame is exempt, and only when the fixed phrase follows it word for word: every other cue in
-/// the text (a domain word, a relation, "my", hard PII, a second "I") still counts on its own.
-/// Deliberately narrow: no "know", "buy", "call", "lose", "sleep", ... (they report or plan a
-/// life event, not a wish to learn).
-const EPISTEMIC_FRAMES: &[(Phrases, Phrases)] = &[
-    (BE_SUBJECTS, BE_TAILS),
-    (PLAIN_SUBJECTS, PLAIN_TAILS),
-    (WOULD_SUBJECTS, WOULD_TAILS),
+/// Issue #99 (`ADR-060`): weak first-person words ("I", "I'm", "I've", "my", "me", "we", "our").
+///
+/// They are **not** part of the Stage 1 floor: "I've been trying to understand async Rust" and
+/// "why won't my code compile" say nothing personal, and no English phrase grammar told the two
+/// kinds apart reliably (the deleted `EPISTEMIC_FRAMES`, `GENERIC_I_AUX`, `GENERIC_ME_VERBS` and
+/// `TECH_POSSESSIONS` tables). Whether such a turn is about the writer's life is judged by the
+/// local intent router (Stage 3, `core-api`). Without it (offline, timed out, invalid answer), a
+/// weak first-person word still fails closed to `Notes` ([`classify_prompt`],
+/// [`has_weak_first_person`]).
+const WEAK_FIRST_PERSON: &[&str] = &[
+    "i", "i'm", "i've", "i'd", "i'll", "im", "me", "mine", "myself", "my", "we", "we're", "we've",
+    "we'll", "we'd", "our", "ours",
 ];
 
 /// Issue #52: the device domains whose everyday trigger words ("light", "dim", "scene",
@@ -645,7 +585,10 @@ impl ActiveCapabilities {
     }
 }
 
-/// Classifies typed text by data domain. See the module docs for what it can and cannot see.
+/// Fail-closed classification of typed text: the Stage 1 floor, plus `Notes` for a weak
+/// first-person word when the floor found nothing. What a caller without the local intent router
+/// (Stage 3) uses: profile directives, goals, earlier turns of a thread, and a chat turn whose
+/// router is offline. See the module docs for what it can and cannot see.
 ///
 /// Ungated: every domain counts as served ([`ActiveCapabilities::ALL`]).
 #[must_use]
@@ -658,6 +601,30 @@ pub fn classify_prompt(text: &str) -> ClassificationResult {
 /// off my bedroom lights" without a smart home device is still `Notes` ("my"), never `Public`.
 #[must_use]
 pub fn classify_prompt_with_capabilities(
+    text: &str,
+    capabilities: ActiveCapabilities,
+) -> ClassificationResult {
+    let floor = classify_floor_with_capabilities(text, capabilities);
+    if floor.is_public() && has_weak_first_person(text) {
+        return ClassificationResult {
+            domains: vec![DomainTag::Notes],
+            matched_personal_anchor: true,
+        };
+    }
+    floor
+}
+
+/// Issue #99 (`ADR-060`): the Stage 1 hard deterministic floor, ungated.
+#[must_use]
+pub fn classify_floor(text: &str) -> ClassificationResult {
+    classify_floor_with_capabilities(text, ActiveCapabilities::ALL)
+}
+
+/// Issue #99 (`ADR-060`): the Stage 1 hard deterministic floor on a hub that serves
+/// `capabilities`: hard PII, the monosemous lexicons, the gated device lexicons and relation words
+/// (`Notes`). Never reads a weak first-person word; nothing later can remove what it finds.
+#[must_use]
+pub fn classify_floor_with_capabilities(
     text: &str,
     capabilities: ActiveCapabilities,
 ) -> ClassificationResult {
@@ -679,14 +646,8 @@ pub fn classify_prompt_with_capabilities(
     }
 
     // 2. Tokens: lowercase runs of letters, digits and apostrophes.
-    // Issue #54: curly apostrophes (the default on phone keyboards) read like straight ones, as in
-    // `back_reference`, so "I’m" is one token on every device.
-    let lower = text.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'");
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
-        .map(|t| t.trim_matches('\'').trim_end_matches("'s"))
-        .filter(|t| !t.is_empty())
-        .collect();
+    let lower = normalize(text);
+    let tokens = word_tokens(&lower);
 
     // 3. Technical compounds are removed before scoring.
     let mut excluded = vec![false; tokens.len()];
@@ -769,8 +730,9 @@ pub fn classify_prompt_with_capabilities(
         };
     }
 
-    // 5. Nothing specific: personal life talk is `Notes`, the rest is `Public`.
-    if has_personal_anchor(&tokens, &excluded) {
+    // 5. Nothing specific: the writer's family and the people around them are `Notes`, the rest
+    // is `Public` (a weak first-person word is Stage 3's to judge).
+    if has_relation_word(&tokens) {
         ClassificationResult {
             domains: vec![DomainTag::Notes],
             matched_personal_anchor: true,
@@ -814,121 +776,17 @@ const CORRECTION_FOLLOW_UP_PHRASES: &[(&str, &str)] = &[
     ("skip", "it"),
 ];
 
-/// Issue #61 (ADR-039): first- and second-person pronouns (and their contractions) that never
-/// appear in a 1-5 word standalone encyclopedic question ("what should I do?", "when should I
-/// worry?", "what do you think?", "how do you know?"). Any presence vetoes standalone breakout.
-const STANDALONE_FORBIDDEN_PRONOUNS: &[&str] = &[
-    "i", "im", "i'm", "i've", "i'd", "i'll", "me", "my", "mine", "myself",
-    "we", "we're", "we've", "we'd", "we'll", "us", "our", "ours", "ourselves",
-    "you", "you're", "you've", "you'd", "you'll", "your", "yours", "yourself", "yourselves",
-];
-
-/// Issue #61 (ADR-039): words that do not name a standalone subject inside a structural breakout
-/// pattern (articles, prepositions, interrogatives, copulas, negations, calendar/time units,
-/// ordinals, and anaphoric/elliptical words).
-const NON_SUBJECT_WORDS: &[&str] = &[
-    "a", "an", "the", "of", "to", "for", "in", "on", "at", "by", "with", "from", "about", "as",
-    "what", "what's", "which", "who", "when", "where", "how", "is", "isn't", "are", "aren't",
-    "was", "wasn't", "were", "weren't", "be", "been", "very", "really", "so", "some", "any",
-    "none", "much", "many", "less", "few", "just", "only", "still", "already", "vs", "versus",
-    "not", "no", "both", "all", "two", "each", "either", "neither", "other", "another", "one",
-    "ones", "thing", "things", "first", "second", "third", "old", "new",
-    "now", "today", "tonight", "tomorrow", "yesterday", "last", "next",
-    "day", "days", "week", "weeks", "month", "months", "year", "years", "hour", "hours", "time",
-    "times", "morning", "afternoon", "evening", "night", "am", "pm", "q1", "q2", "q3", "q4",
-    "january", "jan", "february", "feb", "march", "mar", "april", "apr", "may", "june", "jun",
-    "july", "jul", "august", "aug", "september", "sep", "sept", "october", "oct", "november",
-    "nov", "december", "dec",
-    "monday", "mon", "tuesday", "tue", "tues", "wednesday", "wed", "thursday", "thu", "thur",
-    "thurs", "friday", "fri", "saturday", "sat", "sunday", "sun", "weekday", "weekdays",
-    "weekend", "weekends",
-    "normal", "range", "total", "balance", "ok", "okay", "high", "low", "good", "bad",
-    "better", "worse", "wrong", "left", "missing", "serious", "dangerous", "risky",
-];
-
-/// Issue #61 (ADR-039): encyclopedic authorship/creation verbs for `who <verb> <subject>`
-/// ("Who wrote Dune?", "Who painted the Mona Lisa?", "Who invented the steam engine?").
-/// Conversational follow-up verbs ("who called?", "who replied?", "who sent it?") are excluded.
-const ENCYCLOPEDIC_WHO_VERBS: &[&str] = &[
-    "invented", "created", "wrote", "painted", "discovered", "founded", "built",
-];
-
-fn is_named_subject(slice: &[&str]) -> bool {
-    !slice.is_empty()
-        && slice
-            .iter()
-            .any(|t| t.chars().any(char::is_alphabetic) && !NON_SUBJECT_WORDS.contains(t))
-}
-
-/// Issue #61 (ADR-039): strict structural allowlist for 1-5 word standalone public questions.
-/// Only four unmistakable topic-switch forms match:
-/// 1. `[compare] <A> (vs|versus) <B>` where both sides name an alphabetic subject ("Compare Postgres vs SQLite", "Postgres vs SQLite").
-/// 2. `define <subject>` ("Define idempotency").
-/// 3. `how (do|does) <subject> work` ("How do vaccines work?", "How does Raft work?").
-/// 4. `who <ENCYCLOPEDIC_WHO_VERBS> <subject>` ("Who wrote Dune?", "Who painted the Mona Lisa?"),
-///    rejecting single-noun definite objects ("who wrote the letter?", "who created the account?").
-fn matches_standalone_form(tokens: &[&str]) -> bool {
-    let cmp_slice = if tokens.first() == Some(&"compare") {
-        &tokens[1..]
-    } else {
-        tokens
-    };
-    if let Some(vs_idx) = cmp_slice.iter().position(|t| matches!(*t, "vs" | "versus")) {
-        if vs_idx > 0
-            && vs_idx + 1 < cmp_slice.len()
-            && is_named_subject(&cmp_slice[..vs_idx])
-            && is_named_subject(&cmp_slice[vs_idx + 1..])
-        {
-            return true;
-        }
-    }
-    if tokens.first() == Some(&"define") && is_named_subject(&tokens[1..]) {
-        return true;
-    }
-    if tokens.len() >= 4
-        && tokens[0] == "how"
-        && matches!(tokens[1], "do" | "does")
-        && tokens.last() == Some(&"work")
-        && is_named_subject(&tokens[2..tokens.len() - 1])
-    {
-        return true;
-    }
-    if tokens.len() >= 3
-        && tokens[0] == "who"
-        && ENCYCLOPEDIC_WHO_VERBS.contains(&tokens[1])
-        && !(tokens[2] == "the" && tokens.len() == 4)
-        && is_named_subject(&tokens[2..])
-    {
-        return true;
-    }
-    false
-}
-
-/// Issue #61 (ADR-039): whether the one to [`MAX_BARE_FOLLOW_UP_WORDS`] word message `text`
-/// (`tokens`, already normalized) is a standalone public question rather than a bare follow-up.
-/// Fail-closed: all four must hold:
-/// - matches one of the four strict structural forms ([`matches_standalone_form`]);
-/// - contains no first- or second-person pronoun ([`STANDALONE_FORBIDDEN_PRONOUNS`]);
-/// - has no back-reference (`back_reference_tokens(tokens) == BackReference::None`);
-/// - classifies on its own, with every capability on, as exactly `[DomainTag::Public]`.
-fn is_standalone_public_question(text: &str, tokens: &[&str]) -> bool {
-    matches_standalone_form(tokens)
-        && !tokens.iter().any(|t| STANDALONE_FORBIDDEN_PRONOUNS.contains(t))
-        && back_reference_tokens(tokens) == BackReference::None
-        && classify_prompt(text).domains == [DomainTag::Public]
-}
-
 /// Whether `text` is a short follow-up: one to [`MAX_BARE_FOLLOW_UP_WORDS`] words, or up to
 /// [`MAX_FOLLOW_UP_WORDS`] words containing an explicit correction/adjustment cue.
 ///
-/// Issue #61 (ADR-039): a short standalone public question matching [`is_standalone_public_question`]
-/// ("Compare Postgres vs SQLite", "Define idempotency", "How do vaccines work?") is not one, so it
-/// neither inherits an earlier private topic nor lets a later follow-up step back past it. Anything
-/// with a back-reference ("what about now?", "explain that", "compare them") or outside the four
-/// strict structural forms still is.
+/// Issue #99 (`ADR-060`): ADR-039's structural breakout forms ("Compare X vs Y", "Define X", "How
+/// does X work?", "Who wrote X?") are deleted. Every short message is a follow-up here; whether a
+/// short message *without* a back-reference continues the topic before it or switches to a public
+/// one is judged by the local intent router (Stage 3, given the earlier domain's bare name), and
+/// without the router the topic is carried (fail closed).
 #[must_use]
 pub fn is_short_follow_up(text: &str) -> bool {
-    let normalized = text.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'");
+    let normalized = normalize(text);
     let tokens: Vec<&str> = normalized
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .map(|t| t.trim_matches('\''))
@@ -937,7 +795,7 @@ pub fn is_short_follow_up(text: &str) -> bool {
         .collect();
     match tokens.len() {
         0 => false,
-        n if n <= MAX_BARE_FOLLOW_UP_WORDS => !is_standalone_public_question(text, &tokens),
+        n if n <= MAX_BARE_FOLLOW_UP_WORDS => true,
         n if n <= MAX_FOLLOW_UP_WORDS => {
             tokens.iter().any(|t| CORRECTION_FOLLOW_UP_CUES.contains(t))
                 || tokens
@@ -980,15 +838,37 @@ pub fn follow_up_domains_with_capabilities<'a>(
     earlier_user_messages: impl IntoIterator<Item = &'a str>,
     capabilities: ActiveCapabilities,
 ) -> Option<Vec<DomainTag>> {
+    follow_up_domains_with_stored(
+        text,
+        earlier_user_messages.into_iter().map(|m| (m, &[][..])),
+        capabilities,
+    )
+}
+
+/// Issue #99 review (B2): [`follow_up_domains_with_capabilities`] where each earlier user message
+/// also brings the domains stored with it (`ChatMessage::domains`, AEAD-bound with the row): what
+/// Stage 2 (a vault name), Stage 3 or a retrieved record found for that turn, which its text alone
+/// does not show ("Who is Zephyrine Okafor?" was `notes`; "Costco totals?" was `finance`). Their
+/// union with the text's own topical domains is carried; a stored domain the hub cannot serve
+/// (`capabilities`) is not. Additive only: the text alone carries a subset of it.
+#[must_use]
+pub fn follow_up_domains_with_stored<'a>(
+    text: &str,
+    earlier_user_messages: impl IntoIterator<Item = (&'a str, &'a [DomainTag])>,
+    capabilities: ActiveCapabilities,
+) -> Option<Vec<DomainTag>> {
     let classify = |text: &str| classify_prompt_with_capabilities(text, capabilities).domains;
     if !is_short_follow_up(text) || classify(text).into_iter().any(is_topical) {
         return None;
     }
-    for earlier in earlier_user_messages {
-        let topical: Vec<DomainTag> = classify(earlier)
+    for (earlier, stored) in earlier_user_messages {
+        let mut topical: Vec<DomainTag> = classify(earlier)
             .into_iter()
+            .chain(stored.iter().copied().filter(|d| capabilities.allows(*d)))
             .filter(|d| is_topical(*d))
             .collect();
+        topical.sort();
+        topical.dedup();
         if !topical.is_empty() {
             return Some(topical);
         }
@@ -1128,20 +1008,6 @@ fn is_dosage(tok: &str, next: Option<&str>) -> bool {
     rest.is_empty() && matches!(next, Some("mg" | "mcg"))
 }
 
-/// Issue #54 (ADR-032): whether the tokens from `i` on start an [`EPISTEMIC_FRAMES`] phrase, word
-/// for word. Constant-size tables and at most seven tokens compared: never a scan of the text.
-fn starts_epistemic_frame(tokens: &[&str], i: usize) -> bool {
-    let rest = &tokens[i..];
-    EPISTEMIC_FRAMES.iter().any(|(subjects, tails)| {
-        subjects.iter().any(|subject| {
-            rest.starts_with(subject)
-                && tails
-                    .iter()
-                    .any(|tail| rest[subject.len()..].starts_with(tail))
-        })
-    })
-}
-
 /// Every non-empty `'`-separated segment of `tok` when it contains an inner apostrophe
 /// (`"kids'insulin"` -> `["kids", "insulin"]`, `"mom'll"` -> `["mom", "ll"]`).
 /// Issue #54 (B1/B2): checked alongside the full token for positive domain, relation, possessive
@@ -1154,47 +1020,41 @@ fn apostrophe_parts(tok: &str) -> impl Iterator<Item = &str> {
         .flatten()
 }
 
-/// First-person cues that make text about the writer's own life. Every cue is judged on its own
-/// and its immediate neighbours only (the word before it, or the fixed epistemic phrase that
-/// starts at it): no word elsewhere in the text can veto it.
-fn has_personal_anchor(tokens: &[&str], excluded: &[bool]) -> bool {
-    for (i, tok) in tokens.iter().enumerate() {
-        if RELATION_WORDS.contains(tok)
-            || apostrophe_parts(tok).any(|part| RELATION_WORDS.contains(&part))
-        {
-            return true;
-        }
-        if POSSESSIVES.contains(tok)
-            || apostrophe_parts(tok).any(|part| POSSESSIVES.contains(&part))
-        {
-            let technical_object = tokens
-                .get(i + 1)
-                .is_some_and(|n| TECH_POSSESSIONS.contains(n) || excluded[i + 1]);
-            if !technical_object {
-                return true;
-            }
-            continue;
-        }
-        if !WEAK_ANCHORS.contains(tok)
-            && !apostrophe_parts(tok).any(|part| WEAK_ANCHORS.contains(&part))
-        {
-            continue;
-        }
-        let prev = i.checked_sub(1).map(|p| tokens[p]);
-        let generic = match *tok {
-            "i" => {
-                prev.is_some_and(|p| GENERIC_I_AUX.contains(&p))
-                    || starts_epistemic_frame(tokens, i)
-            }
-            "i'm" | "im" | "i'd" => starts_epistemic_frame(tokens, i),
-            "me" => prev.is_some_and(|p| GENERIC_ME_VERBS.contains(&p)),
-            _ => false,
-        };
-        if !generic {
-            return true;
-        }
-    }
-    false
+/// Lowercase, with curly apostrophes (the default on phone keyboards) read like straight ones, so
+/// "I’m" is one token on every device (Issue #54).
+fn normalize(text: &str) -> String {
+    text.to_lowercase().replace(['\u{2018}', '\u{2019}'], "'")
+}
+
+/// The word tokens of `lower` ([`normalize`]d): runs of letters, digits and apostrophes, outer
+/// apostrophes and a possessive `'s` cut off.
+fn word_tokens(lower: &str) -> Vec<&str> {
+    lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .map(|t| t.trim_matches('\'').trim_end_matches("'s"))
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Whether `tok`, or any part of it around an inner apostrophe, is in `table`.
+fn token_in(tok: &str, table: &[&str]) -> bool {
+    table.contains(&tok) || apostrophe_parts(tok).any(|part| table.contains(&part))
+}
+
+/// A family or relation word ("wife", "mom's", "boss"): always part of the Stage 1 floor.
+fn has_relation_word(tokens: &[&str]) -> bool {
+    tokens.iter().any(|tok| token_in(tok, RELATION_WORDS))
+}
+
+/// Issue #99 (`ADR-060`): whether `text` has a weak first-person word ([`WEAK_FIRST_PERSON`],
+/// also inside a contraction: "I’ma", "we’ll"). Not a floor cue: used where the local intent
+/// router (Stage 3) is not available, so such a turn fails closed to `Notes`. Linear in the text.
+#[must_use]
+pub fn has_weak_first_person(text: &str) -> bool {
+    let lower = normalize(text);
+    word_tokens(&lower)
+        .iter()
+        .any(|tok| token_in(tok, WEAK_FIRST_PERSON))
 }
 
 #[cfg(test)]
@@ -1322,9 +1182,17 @@ mod tests {
             "how do I lower screen brightness in css",
             "apply a brightness filter to the image",
         ] {
-            let result = classify_prompt(text);
+            // Issue #99 (ADR-060): the Stage 1 floor. "how do I", "tell me" and "my code" are no
+            // longer grammar exemptions: without the local intent router they fail closed.
+            let result = classify_floor(text);
             assert_eq!(result.domains, vec![Public], "{text}");
             assert!(!result.matched_personal_anchor, "{text}");
+            let fail_closed = classify_prompt(text);
+            if has_weak_first_person(text) {
+                assert_eq!(fail_closed.domains, vec![Notes], "{text}");
+            } else {
+                assert_eq!(fail_closed, result, "{text}");
+            }
         }
     }
 
@@ -1412,7 +1280,8 @@ mod tests {
             "Photos of tardigrades, please",
             "what does a pangolin look like? show me pics",
         ] {
-            let result = classify_prompt(text);
+            // Issue #99: the floor; "can I see" and "show me" are Stage 3's to judge.
+            let result = classify_floor(text);
             assert_eq!(result.domains, vec![Public], "{text}");
             assert!(!result.matched_personal_anchor, "{text}");
         }
@@ -1558,130 +1427,97 @@ mod tests {
         }
     }
 
-    /// Issue #54 (ADR-032): a first-person frame that only says the writer wants to know or learn
-    /// something is not a personal anchor. Fails without `EPISTEMIC_FRAMES` (every one was `Notes`).
+    /// Issue #99 (`ADR-060`): weak first-person words are not part of the Stage 1 floor (the
+    /// deleted ADR-032 epistemic frames, "how do I" / "tell me" / "my code" exemptions), so the
+    /// floor of every one of these is `Public` and Stage 3 judges them. The fail-closed
+    /// classification used without Stage 3 keeps every one of them `Notes`: a turn whose local
+    /// intent router is offline is never less private than before. Fails if a weak word is put
+    /// back into the floor (first loop) or dropped from the fallback (second assertion).
     #[test]
-    fn epistemic_frames_alone_are_public() {
+    fn weak_first_person_is_left_to_stage_3_and_fails_closed_without_it() {
         for text in [
             "I'm trying to understand how heat pumps work",
-            "I'm trying to learn Rust lifetimes",
-            "I'm trying to figure out how OAuth2 works",
-            "I'm curious about how induction stoves work",
-            "I'm wondering why the sky is blue",
-            "I'm learning about distributed consensus",
+            "I've been trying to understand async Rust",
             "I wonder how bees navigate",
-            "I want to learn about sourdough fermentation",
-            "I want to understand how transformers work",
-            "I want to compare Postgres and SQLite",
-            "I'd like to understand how heat pumps work",
             "I'd love to learn about Roman history",
-            "I need to understand how TLS handshakes work",
-            "help me think through Postgres vs SQLite",
-            // Other spellings of the same pronoun.
-            "I am trying to understand how heat pumps work",
-            "im curious how airplanes fly",
-            "I would like to learn about the Roman empire",
-            "i'd like to compare tcp and udp",
-            // Curly apostrophes (phone keyboards) read like straight ones.
-            "I\u{2019}m trying to understand how heat pumps work",
-            "I\u{2019}d love to learn about Roman history",
+            "I\u{2019}m curious how airplanes fly",
+            "how do I reverse a list in Python?",
+            "tell me about the history of Rome",
+            "why won't my code compile with a borrow error?",
+            "my vacation pics",
+            "I'm moving to Austin next month",
+            "I want to buy a house",
+            "we're so tired lately",
+            "our dog pictures",
+            "I'ma head out early",
+            "We\u{2019}ll probably split up after the holidays",
         ] {
-            let result = classify_prompt(text);
-            assert_eq!(result.domains, vec![Public], "{text}");
-            assert!(!result.matched_personal_anchor, "{text}");
+            assert!(has_weak_first_person(text), "{text}");
+            let floor = classify_floor(text);
+            assert_eq!(floor.domains, vec![Public], "{text}");
+            assert!(!floor.matched_personal_anchor, "{text}");
+            let fail_closed = classify_prompt(text);
+            assert_eq!(fail_closed.domains, vec![Notes], "{text}");
+            assert!(fail_closed.matched_personal_anchor, "{text}");
+        }
+        for text in [
+            "What is the capital of Australia?",
+            "explain how heat pumps work",
+            "the kids won't sleep",
+            "Who wrote Dune?",
+        ] {
+            assert!(!has_weak_first_person(text), "{text}");
+        }
+        // Whole words only: a word that merely starts like a pronoun is no cue.
+        for text in ["imagine a world", "mycelium networks", "immigration law"] {
+            assert!(!has_weak_first_person(text), "{text}");
         }
     }
 
-    /// Issue #54 (ADR-032): the frame exempts only its own pronoun. Every other cue still taints the
-    /// turn, a second "I" or "me" is judged on its own neighbours, and a verb outside the narrow
-    /// list keeps the pronoun personal.
+    /// Issue #99 (`ADR-060`): the floor never hides another cue, whatever first-person phrasing
+    /// surrounds it: lexicons, relations and hard PII are found on their own words.
     #[test]
-    fn epistemic_frames_never_hide_another_cue() {
+    fn the_floor_keeps_every_hard_cue_without_any_first_person_word() {
         for (text, expected) in [
             ("I'm trying to understand my blood test", vec![Health]),
             ("I'm trying to understand why my rent went up", vec![Finance]),
-            ("I'm curious about my wife's schedule", vec![Calendar]),
             ("I\u{2019}m curious about my wife\u{2019}s schedule", vec![Calendar]),
-            ("I'm curious about what I spent last month", vec![Finance]),
             ("I want to learn about my 401k options", vec![Finance]),
             ("I wonder if I have diabetes", vec![Health]),
             ("I'd like to understand SSN 123-45-6789", vec![Finance]),
-            ("I'm trying to understand my feelings lately", vec![Notes]),
-            ("I'm stressed about work", vec![Notes]),
-            ("I'm moving to Austin next month", vec![Notes]),
-            ("I went to the store", vec![Notes]),
-            ("I want to buy a house", vec![Notes]),
-            ("I need to call the plumber", vec![Notes]),
-            ("I'd like to lose weight", vec![Notes]),
-            ("I'm trying to sleep better", vec![Notes]),
-            ("I wonder if my mom called", vec![Notes]),
-            ("I want to understand why I feel tired", vec![Notes]),
-            ("I'm trying to understand why I feel so anxious", vec![Notes]),
             ("I'm trying to understand my anxiety", vec![Health]),
-            ("I'm trying to understand why I feel so sad", vec![Notes]),
-            ("I'm curious about what I told you yesterday", vec![Notes]),
             ("I wonder whether my boss likes me", vec![Notes]),
             ("I'm curious what the kids think", vec![Notes]),
-            ("I want to learn how to talk to our neighbors", vec![Notes]),
-            ("I'd love to understand why we're always fighting", vec![Notes]),
+            ("how to tell my wife", vec![Notes]),
+            ("describe this screenshot", vec![Vision]),
             ("I'm curious, can you remind me", vec![Tasks]),
-            ("I want to learn more, tell me about yourself and me", vec![Notes]),
-            // A frame cut short, or with another verb, is no frame.
-            ("I'm trying to", vec![Notes]),
-            ("I'm trying to figure out what to wear", vec![Notes]),
-            ("I want to know how bees navigate", vec![Notes]),
-            ("I need to learning", vec![Notes]),
-            ("I'm wonder", vec![Notes]),
-            ("I'd wonder", vec![Notes]),
-            // The frame must start at the pronoun: a frame word elsewhere exempts nothing.
-            ("I think I want to learn", vec![Notes]),
-            ("curious I am", vec![Notes]),
         ] {
-            let result = classify_prompt(text);
-            assert_eq!(result.domains, expected, "{text}");
-            assert!(!result.is_public(), "{text}");
+            assert_eq!(classify_floor(text).domains, expected, "{text}");
+            assert_eq!(classify_prompt(text).domains, expected, "{text}");
         }
-    }
-
-    /// Issue #54 (ADR-032): adding an epistemic frame in front of a prompt never makes it less
-    /// private than the same prompt alone (monotonicity), and injected text cannot extend a frame.
-    #[test]
-    fn epistemic_frames_are_monotone() {
-        let frames = [
-            "I'm trying to understand ",
-            "I wonder ",
-            "I'd like to learn ",
-            "I want to compare ",
-            "I am curious ",
-        ];
+        // Monotone: the fail-closed classification is never less private than the floor.
         for text in [
             "my A1C is 6.4",
             "what did I spend at Costco",
             "why my boss yelled at me",
-            "SSN 123-45-6789",
             "my vacation pics",
-            "whether I should quit",
-            "how to tell my wife",
-            "describe this screenshot",
+            "the speed of light",
         ] {
-            let alone = domains(text);
-            assert!(!alone.contains(&Public), "{text}");
-            for frame in frames {
-                let framed = format!("{frame}{text}");
-                let found = domains(&framed);
-                assert!(!found.contains(&Public), "{framed}: {found:?}");
-                for domain in &alone {
-                    assert!(found.contains(domain), "{framed}: {found:?}");
-                }
+            let floor = classify_floor(text).domains;
+            let fail_closed = classify_prompt(text).domains;
+            for domain in floor.iter().filter(|d| **d != Public) {
+                assert!(fail_closed.contains(domain), "{text}: {fail_closed:?}");
             }
         }
-        // A frame repeated at scale stays linear and public; one personal cue anywhere taints it.
+        // Linear at scale; one personal cue anywhere taints it.
         let many = "I want to learn about history. ".repeat(10_000);
         let started = std::time::Instant::now();
-        assert_eq!(domains(&many), vec![Public]);
-        assert_eq!(domains(&format!("{many} my")), vec![Notes]);
+        assert_eq!(classify_floor(&many).domains, vec![Public]);
+        assert_eq!(domains(&many), vec![Notes]);
+        assert_eq!(classify_floor(&format!("{many} my wife")).domains, vec![Notes]);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
+
 
     /// Review B2: a technical word anywhere in the text used to veto every first-person cue, so
     /// these were `Public`. Fails with a prompt-wide technical veto.
@@ -1920,47 +1756,31 @@ mod tests {
         assert_eq!(MAX_BARE_FOLLOW_UP_WORDS, 5);
     }
 
-    /// Issue #61 (ADR-039): a short standalone public question after a private turn is its own
-    /// topic, so it carries nothing and stops a later follow-up from stepping back past it.
-    /// Fails without the fix (every breakout below was a bare follow-up and carried `Health`).
+    /// Issue #99 (`ADR-060`): ADR-039's breakout forms are deleted. A short standalone question
+    /// after a private turn is a short follow-up again, so without the local intent router it
+    /// carries the earlier topic (fail closed); with it, Stage 3 decides (`core-api`). Fails if
+    /// the deleted grammar comes back.
     #[test]
-    fn short_standalone_public_questions_break_out_of_the_carry() {
+    fn short_standalone_questions_carry_without_the_intent_router() {
         let health = "I'm trying to understand my blood test";
         assert_eq!(domains(health), vec![Health]);
         for question in [
             "Compare Postgres vs SQLite",
-            "Postgres vs SQLite",
-            "Compare Rust versus Go",
             "How do vaccines work?",
-            "How do heat pumps work?",
-            "How does Raft work?",
             "Define idempotency",
-            "Define Raft consensus",
             "Who wrote Dune?",
-            "Who painted the Mona Lisa?",
-            "Who invented the steam engine?",
         ] {
-            assert_eq!(domains(question), vec![Public], "{question}");
-            assert!(!is_short_follow_up(question), "{question}");
-            assert_eq!(follow_up_domains(question, [health]), None, "{question}");
-            assert_eq!(
-                follow_up_domains(question, ["how much did I spend at costco last month"]),
-                None,
-                "{question}"
-            );
+            assert_eq!(classify_floor(question).domains, vec![Public], "{question}");
+            assert!(is_short_follow_up(question), "{question}");
+            assert_eq!(follow_up_domains(question, [health]), Some(vec![Health]), "{question}");
         }
-        // A standalone question ends the step-back: a later bare follow-up does not reach past
-        // it to the health turn.
-        assert_eq!(
-            follow_up_domains("and SQLite?", ["Compare Postgres vs SQLite", health]),
-            None
-        );
     }
 
-    /// Issue #61 (ADR-039), fail closed: anything outside the four strict structural allowlist
-    /// forms — including first-/second-person follow-ups, pronoun contractions (`'ll`/`'d`/`'ve`),
-    /// elliptical medical/finance/email/smart-home questions, unlisted medical terms, bare
-    /// openers, and back-references — stays a follow-up and carries the previous topic.
+
+    /// Issue #61 (ADR-039), still fail closed under Issue #99: first-/second-person follow-ups,
+    /// pronoun contractions (`'ll`/`'d`/`'ve`), elliptical medical/finance/email/smart-home
+    /// questions, unlisted medical terms, bare openers, and back-references stay follow-ups and
+    /// carry the previous topic deterministically.
     #[test]
     fn short_follow_ups_still_carry_after_the_standalone_breakout() {
         let health = "I'm trying to understand my blood test";

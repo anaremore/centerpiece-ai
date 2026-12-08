@@ -178,6 +178,14 @@ pub struct DaemonSection {
     /// at most 20 pairs per 5 minutes, and list what it finds under "Possible conflicts" for the
     /// user to settle. Never changes a memory by itself. Off by default.
     pub enable_contradiction_judge: bool,
+    /// Issue #99 (`ADR-060`): a dedicated local Ollama model for the Stage 3 intent router (for
+    /// example a tiny classifier). Unset (the default): the local chat model answers it, with
+    /// thinking off, temperature 0 and at most 48 tokens, within 800 ms. Always the loopback
+    /// Ollama server; never a cloud tag.
+    pub intent_router_model: Option<String>,
+    /// Issue #99: run `intent_router_model` on the CPU only (`num_gpu: 0`), so it never takes VRAM
+    /// from the chat model. Off by default.
+    pub intent_router_cpu_only: bool,
     pub cloud: Option<CloudSection>,
     /// Signed-in CLI to use as the cloud model. Needs no API key.
     pub cloud_cli_provider: Option<CloudCliChoice>,
@@ -260,6 +268,8 @@ impl Default for DaemonSection {
             local_keep_alive: None,
             local_embedding_model: None,
             enable_contradiction_judge: false,
+            intent_router_model: None,
+            intent_router_cpu_only: false,
             cloud: None,
             cloud_cli_provider: None,
             cloud_cli_model: None,
@@ -542,6 +552,15 @@ impl Config {
         if let Some(model) = &daemon.local_embedding_model {
             validate_local_model_tag(model).context("daemon.local_embedding_model")?;
         }
+        if let Some(model) = &daemon.intent_router_model {
+            validate_local_model_tag(model).context("daemon.intent_router_model")?;
+        }
+        // Issue #99 review (N1): CPU-only is for a dedicated intent model. Without one it would
+        // move the shared chat model off the GPU.
+        ensure!(
+            !daemon.intent_router_cpu_only || daemon.intent_router_model.is_some(),
+            "daemon.intent_router_cpu_only needs daemon.intent_router_model"
+        );
         let cloud = match &daemon.cloud {
             Some(cloud) => Some(cloud_provider(cloud, &env)?),
             None => None,
@@ -1158,6 +1177,25 @@ notify_on_cloud_exhausted = \"yes\"
     #[test]
     fn the_contradiction_judge_is_off_unless_turned_on() {
         assert!(!parse("[daemon]").expect("default").daemon.enable_contradiction_judge);
+        // Issue #99: the intent router uses the chat model unless a local tag is named.
+        let default = parse("[daemon]").expect("default");
+        assert_eq!(default.daemon.intent_router_model, None);
+        assert!(!default.daemon.intent_router_cpu_only);
+        let dedicated = parse("[daemon]
+intent_router_model = \"qwen3:0.6b\"
+intent_router_cpu_only = true")
+            .expect("dedicated");
+        assert_eq!(dedicated.daemon.intent_router_model.as_deref(), Some("qwen3:0.6b"));
+        assert!(dedicated.daemon.intent_router_cpu_only);
+        assert!(parse("[daemon]
+intent_router_model = \"gpt-oss:120b-cloud\"").is_err());
+        // Review N1: CPU-only without a dedicated model is refused (it would evict the chat
+        // model from the GPU).
+        let Err(err) = parse("[daemon]
+intent_router_cpu_only = true") else {
+            panic!("cpu-only without a model must be refused");
+        };
+        assert!(format!("{err:#}").contains("intent_router_cpu_only"), "{err:#}");
         let on = parse("[daemon]
 enable_contradiction_judge = true").expect("on");
         assert!(on.daemon.enable_contradiction_judge);
