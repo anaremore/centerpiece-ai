@@ -57,6 +57,8 @@ export interface TurnActivity {
    * `hue__set_room_light(color="purple", room="Office")`, from the reply's `[Action run: …]` lines.
    */
   actions?: string[];
+  /** Issue #95: this image turn was auto-routed to a locally installed sibling vision model. */
+  visionRouted?: boolean;
 }
 
 /** Extra signals that arrived after `start`, for `activityFromTurn`. */
@@ -133,6 +135,7 @@ export function activityFromTurn(start: TurnStart, extras: TurnExtras = {}): Tur
       ? { from: extras.failover.from_profile, to: extras.failover.to_model }
       : undefined,
     actions: extras.actions?.length ? [...extras.actions] : undefined,
+    visionRouted: start.vision_routed === true ? true : undefined,
   };
 }
 
@@ -206,6 +209,7 @@ export function hasActivity(activity: TurnActivity | undefined): activity is Tur
         activity.cards.length > 0 ||
         activity.reasoning ||
         stayedLocal(activity) ||
+        activity.visionRouted ||
         activity.omittedTurns > 0 ||
         activity.failover),
   );
@@ -238,6 +242,7 @@ export function activitySummary(activity: TurnActivity | undefined): string | un
   if (activity.tools.length > 0) parts.push(plural(activity.tools.length, "tool", "tools"));
   if (activity.reasoning) parts.push("Thought it over");
   if (activity.failover) parts.push("Switched model");
+  if (activity.visionRouted && activity.model) parts.push(`Viewed with ${activity.model}`);
   const route = routeWord(activity);
   if (route) parts.push(route);
   return parts.join(" · ");

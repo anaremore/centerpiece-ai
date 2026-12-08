@@ -879,6 +879,7 @@ fn ambient_decision(thread: Uuid, own: &[DomainTag], ambient_only: &[DomainTag],
         locked_local_before_ambient: locked,
         profile_label: None,
         prompt_time: chrono::Utc::now(),
+        vision_routed: false,
     }
 }
 

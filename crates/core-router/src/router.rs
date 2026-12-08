@@ -28,7 +28,8 @@ use crate::cloud::{CloudBackendInfo, CloudDispatcher, CloudProbe, HttpCloudDispa
 use crate::config::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     CloudProviderConfig, LocalBackendKind, LocalPriority, LocalProviderConfig, ResponseFormat,
-    RouteTarget, RouterConfig, ToolDefinition,
+    RouteTarget, RouterConfig, ToolDefinition, DEFAULT_RECOMMENDED_VISION_MODEL,
+    VISION_SIBLING_KEEP_ALIVE, VISION_SIBLING_MAX_NUM_CTX,
 };
 use crate::ledger::{cloud_lane, usage_surface, RateLimitSnapshot, UsageLedger};
 use crate::cooldown::{CloudProfileHealth, CooldownStore, ProfileState};
@@ -36,7 +37,7 @@ use crate::effort::{resolve_effort, EffortSignals, ResolvedEffort};
 use crate::error::{RouterError, RouterResult};
 use crate::local_models::{
     list_local_models, local_models_client, probe_local_model_loaded, verify_local_model,
-    EffortCapabilities, LocalModelInfo,
+    Capability, LocalModelInfo, ModelCapabilities,
 };
 use crate::breadcrumb::with_action_breadcrumbs;
 use crate::promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXECUTED_ACTION_NOTE};
@@ -128,6 +129,9 @@ pub struct RoutingDecision {
     /// Issue #74: the time stated in this turn's Zone 3 (`[Current time: ...]`), so a tool
     /// follow-up round can state the same one ([`RouteRequest::prompt_time`]).
     pub prompt_time: DateTime<Utc>,
+    /// Issue #95: `true` when this image turn was auto-routed for one turn to a locally installed
+    /// sibling vision model because the default local model is text-only.
+    pub vision_routed: bool,
 }
 
 /// What a turn is doing before its first chunk arrives (Issue #28). Metadata only: never a prompt.
@@ -459,6 +463,10 @@ pub struct LocalModelsReport {
     pub models: Vec<LocalModelInfo>,
     /// How far the default model's reasoning can be controlled (Issue #12e).
     pub effort_support: EffortSupport,
+    /// Issue #95: configured local backend (`ollama` or `llama_server`).
+    pub backend: LocalBackendKind,
+    /// Issue #95: VRAM-appropriate local vision model tag (e.g. `qwen2.5vl:7b` or `gemma3:4b`).
+    pub recommended_vision_model: String,
 }
 
 /// Collected response from consuming a `RoutedStream` to completion.
@@ -1217,8 +1225,9 @@ pub struct ModelRouter {
     topology: std::sync::RwLock<OsTopology>,
     /// Where the approved style and goals live. Without one, Zone 1 has no style and Zone 3 no goals.
     profile: std::sync::RwLock<Option<Arc<dyn ProfileStore>>>,
-    /// Reasoning control of each local model, from Ollama's `/api/show` (Issue #12e).
-    effort_caps: Arc<EffortCapabilities>,
+    /// Per-model capabilities (reasoning, vision, tools) from Ollama's `/api/show`
+    /// (Issues #12e, #95).
+    model_caps: Arc<ModelCapabilities>,
     /// Issue #63a: the usage ledger, pending paid spend and official rate limits.
     usage: Arc<UsageLedger>,
 }
@@ -1300,7 +1309,7 @@ impl ModelRouter {
             thread_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             topology: std::sync::RwLock::new(OsTopology::default()),
             profile: std::sync::RwLock::new(None),
-            effort_caps: Arc::new(EffortCapabilities::default()),
+            model_caps: Arc::new(ModelCapabilities::default()),
             usage,
         })
     }
@@ -1598,7 +1607,7 @@ impl ModelRouter {
     pub async fn local_effort_support(&self, model: Option<&str>) -> EffortSupport {
         let local = self.local_config();
         let model = model.unwrap_or(&local.model).to_owned();
-        self.effort_caps
+        self.model_caps
             .support(&self.models_http, &local, &model)
             .await
     }
@@ -1666,11 +1675,11 @@ impl ModelRouter {
         let mut models = listed.unwrap_or_default();
         let mut effort_support = EffortSupport::None;
         if reachable {
-            self.effort_caps
+            self.model_caps
                 .annotate(&self.models_http, &local, &mut models)
                 .await;
             effort_support = self
-                .effort_caps
+                .model_caps
                 .support(&self.models_http, &local, &local.model)
                 .await;
         }
@@ -1679,6 +1688,8 @@ impl ModelRouter {
             default_model: local.model,
             models,
             effort_support,
+            backend: local.backend,
+            recommended_vision_model: DEFAULT_RECOMMENDED_VISION_MODEL.to_owned(),
         }
     }
 
@@ -2155,6 +2166,7 @@ impl ModelRouter {
                                 .is_none()
                                 .then(|| cloud_info.provider_kind.to_owned()),
                             prompt_time: now,
+                            vision_routed: false,
                         };
                         let mut meta =
                             UsageMeta::new(&req, &self.local_config(), est_input_tokens);
@@ -2170,7 +2182,7 @@ impl ModelRouter {
                                 local_http: self.local_http.clone(),
                                 models_http: self.models_http.clone(),
                                 gpu: self.local_gate(),
-                                effort_caps: Arc::clone(&self.effort_caps),
+                                model_caps: Arc::clone(&self.model_caps),
                                 req: req.clone(),
                                 history: clean.history.clone(),
                                 profile: profile.clone(),
@@ -2361,8 +2373,8 @@ impl ModelRouter {
             context.sees_local_only = true;
         }
         // One snapshot for the whole turn, even if the settings change while it runs.
-        let local = self.local_config();
-        let model = req
+        let mut local = self.local_config();
+        let mut model = req
             .local_model
             .clone()
             .unwrap_or_else(|| local.model.clone());
@@ -2422,18 +2434,93 @@ impl ModelRouter {
             return Err(err);
         }
 
+        // Issue #95: pre-persist capability check and zero-config sibling vision auto-routing.
+        // Resolved from one cached `/api/show` call BEFORE persisting the user turn so an
+        // unsupported image turn never leaves an orphaned user message in the thread.
+        let images = req
+            .attachments
+            .as_ref()
+            .map_or(&[][..], |a| a.as_local_ref().images.as_slice());
+        let mut caps = self
+            .model_caps
+            .caps(&self.models_http, &local, &model)
+            .await;
+        let mut vision_routed = false;
+        if !images.is_empty() && caps.vision == Capability::Unsupported {
+            if req.local_model.is_some() {
+                self.record_audit(
+                    request_id,
+                    req.thread_id,
+                    &context.domains,
+                    context.trust,
+                    "vision_unsupported",
+                    json!({
+                        "request_id": request_id,
+                        "thread_id": req.thread_id,
+                        "model": model,
+                        "explicit_local_model": true,
+                    }),
+                    now,
+                )
+                .await?;
+                return Err(RouterError::LocalVisionUnsupported { model });
+            }
+            match self
+                .model_caps
+                .find_vision_sibling(&self.models_http, &local, &model)
+                .await
+            {
+                Some((sibling, sibling_caps)) => {
+                    model = sibling;
+                    caps = sibling_caps;
+                    vision_routed = true;
+                    // Short keep_alive & bounded num_ctx so an image turn does not permanently
+                    // evict the daily text model on 8-12 GB GPUs.
+                    local.ollama_keep_alive = VISION_SIBLING_KEEP_ALIVE.to_owned();
+                    local.ollama_num_ctx = local.ollama_num_ctx.min(VISION_SIBLING_MAX_NUM_CTX);
+                    context.pinned = true;
+                    context.sees_local_only = true;
+                }
+                None => {
+                    self.record_audit(
+                        request_id,
+                        req.thread_id,
+                        &context.domains,
+                        context.trust,
+                        "vision_unsupported",
+                        json!({
+                            "request_id": request_id,
+                            "thread_id": req.thread_id,
+                            "model": model,
+                            "explicit_local_model": false,
+                        }),
+                        now,
+                    )
+                    .await?;
+                    return Err(RouterError::LocalVisionUnsupported { model });
+                }
+            }
+        }
+
         // Issue #55 (`ADR-033`): decided after the route, from the context this turn runs with.
         let ambient = ambient_admitted(req, &context);
         let retrieved = local_context_items(req);
         // Issue #74: a tool follow-up round states its first round's time (prompt only).
         let prompt_time = prompt_time_for(req, now);
+        // Issue #95: strip tools when Ollama `/api/show` explicitly says this model lacks "tools"
+        // (for example, an auto-routed vision sibling such as `qwen2.5vl:7b`). Unknown stays open.
+        let local_tools: &[ToolDefinition] = if caps.tools == Capability::Unsupported {
+            &[]
+        } else {
+            &req.tools
+        };
         let local_prepared = build_three_zone_prompt(BuildPromptParams {
             model: model.clone(),
             system_prompt: Some(&profile.system_prompt),
             history: &context.history,
             retrieved_memories: &retrieved,
             user_message: &req.user_message,
-            tools: &req.tools,
+            tools: local_tools,
             is_local: true,
             response_format: req.response_format.clone(),
             temperature: req.temperature,
@@ -2483,11 +2570,7 @@ impl ModelRouter {
         }
 
         let est_input_tokens = local_prepared.estimated_input_tokens();
-        // Probed before anything is stored: a probe that fails just sends no effort.
-        let effort_support = self
-            .effort_caps
-            .support(&self.models_http, &local, &model)
-            .await;
+        let effort_support = caps.effort;
 
         // Persist the user message with the turn's own taint and pin before releasing the lock.
         self.persist_user_turn(req, turn, &context, now).await?;
@@ -2505,6 +2588,7 @@ impl ModelRouter {
                     "backend": "local",
                     "local_backend": local.backend,
                     "model": model,
+                    "vision_routed": vision_routed,
                     "priority": req.priority,
                     "id_slot": req.priority.llama_slot_id(),
                     "locked_local": context.sees_local_only,
@@ -2532,10 +2616,6 @@ impl ModelRouter {
         let permit = self.acquire_local_permit(req.priority).await?;
         // Asked once the turn holds the GPU, right before the request that would load the model.
         announce_cold_load(req.status.as_ref(), &self.models_http, &local, &model).await;
-        let images = req
-            .attachments
-            .as_ref()
-            .map_or(&[][..], |a| a.as_local_ref().images.as_slice());
         // Issue #48: a first round that offers tools, for a message that is not a read-only
         // question, is held back until the model acts (see `ActionGuard`).
         let guarded = !req.continues_turn
@@ -2557,8 +2637,8 @@ impl ModelRouter {
         )
         .await?;
         if dispatched.effort_rejected {
-            self.effort_caps
-                .remember(&local, &model, EffortSupport::None);
+            self.model_caps
+                .remember_effort(&local, &model, EffortSupport::None);
         }
         let action_guard = retry_prepared.map(|prepared| ActionGuard {
             user_message: req.user_message.clone(),
@@ -2597,6 +2677,7 @@ impl ModelRouter {
                 locked_local_before_ambient,
                 profile_label: None,
                 prompt_time,
+                vision_routed,
             },
             dispatched.stream,
             self,
@@ -2759,7 +2840,7 @@ struct LocalFallback {
     local_http: reqwest::Client,
     models_http: reqwest::Client,
     gpu: LocalGate,
-    effort_caps: Arc<EffortCapabilities>,
+    model_caps: Arc<ModelCapabilities>,
     req: RouteRequest,
     history: Vec<ChatMessage>,
     profile: TurnProfile,
@@ -2775,7 +2856,7 @@ impl LocalFallback {
             local_http,
             models_http,
             gpu,
-            effort_caps,
+            model_caps,
             req,
             history,
             profile,
@@ -2790,6 +2871,12 @@ impl LocalFallback {
         validate_local_endpoint(&local.base_url, local.allow_non_loopback)?;
         validate_local_model_tag(&model)?;
         verify_local_model(&models_http, &local, &model, req.local_model.is_some()).await?;
+        let caps = model_caps.caps(&models_http, &local, &model).await;
+        let local_tools: &[ToolDefinition] = if caps.tools == Capability::Unsupported {
+            &[]
+        } else {
+            &req.tools
+        };
         let mut prepared = build_three_zone_prompt(BuildPromptParams {
             model: model.clone(),
             system_prompt: Some(profile.system_prompt.as_str()),
@@ -2803,7 +2890,7 @@ impl LocalFallback {
             local_ambient: None,
             answer_only: req.answer_only,
             user_message: &req.user_message,
-            tools: &req.tools,
+            tools: local_tools,
             is_local: true,
             response_format: req.response_format.clone(),
             temperature: req.temperature,
@@ -2813,12 +2900,12 @@ impl LocalFallback {
             utc_offset,
         });
         prepared.effort = Some(profile.effort.effort);
-        let support = effort_caps.support(&models_http, &local, &model).await;
+        let support = caps.effort;
         let permit = gpu.acquire(req.priority).await?;
         announce_cold_load(req.status.as_ref(), &models_http, &local, &model).await;
         let dispatched = dispatch_local(&local_http, &local, prepared, permit, support).await?;
         if dispatched.effort_rejected {
-            effort_caps.remember(&local, &model, EffortSupport::None);
+            model_caps.remember_effort(&local, &model, EffortSupport::None);
         }
         Ok((dispatched.stream, model))
     }

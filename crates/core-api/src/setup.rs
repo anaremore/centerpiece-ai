@@ -265,6 +265,23 @@ pub(crate) struct SetupContext {
     pub(crate) voice_install: VoiceInstaller,
     pub(crate) voice_sidecar: Option<Arc<dyn ManagedVoiceControl>>,
     pub(crate) voice_enabled: AtomicBool,
+    /// Issue #95: cached hardware probe for VRAM-appropriate vision model recommendations.
+    pub(crate) hardware: tokio::sync::OnceCell<crate::discovery::Hardware>,
+}
+
+impl SetupContext {
+    pub(crate) async fn hardware(&self) -> crate::discovery::Hardware {
+        self.hardware
+            .get_or_init(|| async {
+                if self.targets.probe_hardware {
+                    crate::discovery::probe_hardware().await
+                } else {
+                    crate::discovery::Hardware::default()
+                }
+            })
+            .await
+            .clone()
+    }
 }
 
 impl From<SetupOptions> for SetupContext {
@@ -287,6 +304,7 @@ impl From<SetupOptions> for SetupContext {
             ),
             voice_sidecar: options.voice_sidecar,
             voice_enabled: AtomicBool::new(options.voice_managed_enabled),
+            hardware: tokio::sync::OnceCell::new(),
         }
     }
 }

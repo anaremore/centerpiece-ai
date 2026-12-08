@@ -59,6 +59,13 @@ describe("reconcile", () => {
     const stored = [message("user", SENT), message("assistant", "Old answer."), message("user", "Thanks")];
     assert.equal(reconcile(stored, SENT, true, false), "take_back");
   });
+
+  it("takes back draft and attachment chips on pre-persist vision_unsupported failure (Issue #95)", () => {
+    // Hub rejected the image turn before persisting any user message, then sent event: error.
+    assert.equal(reconcile([], "What is in this screenshot?", false, false), "take_back");
+    assert.equal(reconcile(earlier, "What is in this screenshot?", false, false), "take_back");
+    assert.equal(reconcile(earlier, "Please look at the attached file(s).", false, false), "take_back");
+  });
 });
 
 describe("isConnectionLoss", () => {

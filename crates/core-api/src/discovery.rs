@@ -989,6 +989,17 @@ pub fn recommended_models(hardware: &Hardware) -> Vec<String> {
     tags.iter().map(|tag| (*tag).to_owned()).collect()
 }
 
+/// Issue #95: Ollama vision model tag sized for the hardware, matching the VRAM tiers of
+/// [`recommended_models`]: `qwen2.5vl:7b` (~6 GB at Q4) when usable memory is at least 8 GiB,
+/// otherwise `gemma3:4b` (~3.3 GB at Q4).
+#[must_use]
+pub fn recommended_vision_model(hardware: &Hardware) -> String {
+    match usable_model_memory_gib(hardware) {
+        Some(gib) if gib >= TIER_8B_GIB => "qwen2.5vl:7b".to_owned(),
+        _ => core_router::DEFAULT_RECOMMENDED_VISION_MODEL.to_owned(),
+    }
+}
+
 fn recommend(hardware: &Hardware, servers: &[LocalServer]) -> Recommendation {
     let models = recommended_models(hardware);
     let reachable = || servers.iter().filter(|server| server.reachable);
@@ -1077,6 +1088,21 @@ mod tests {
             for tag in tags {
                 core_router::validate_local_model_tag(&tag).expect("never a cloud tag");
             }
+        }
+
+        // Issue #95: VRAM-appropriate local vision recommendation.
+        assert_eq!(recommended_vision_model(&gpu(24.0, false)), "qwen2.5vl:7b");
+        assert_eq!(recommended_vision_model(&gpu(10.0, false)), "qwen2.5vl:7b");
+        assert_eq!(recommended_vision_model(&gpu(8.0, false)), "qwen2.5vl:7b");
+        assert_eq!(recommended_vision_model(&gpu(12.0, true)), "qwen2.5vl:7b");
+        assert_eq!(recommended_vision_model(&gpu(7.9, false)), "gemma3:4b");
+        assert_eq!(recommended_vision_model(&gpu(8.0, true)), "gemma3:4b");
+        assert_eq!(recommended_vision_model(&Hardware::default()), "gemma3:4b");
+        for tag in [
+            recommended_vision_model(&gpu(10.0, false)),
+            recommended_vision_model(&Hardware::default()),
+        ] {
+            core_router::validate_local_model_tag(&tag).expect("never a cloud tag");
         }
     }
 

@@ -96,11 +96,12 @@ pub enum RouterError {
     #[error("local model '{model}' was not found on the local server (check installed models)")]
     LocalModelNotFound { model: String },
 
-    /// The local server refused a turn that carried attached images (Issue #45): the model is
-    /// most likely text-only. Only the model name is kept, never the server's answer.
+    /// The local model cannot read images (Issues #45, #95): either Ollama's `/api/show` reported
+    /// a text-only model with no local vision sibling installed, or the local server refused an
+    /// image turn. Only the model name is kept, never the server's answer.
     #[error(
-        "the local model '{model}' cannot read images; choose a vision model (for example llava, \
-         gemma3, qwen2.5vl or llama3.2-vision) and send the image again"
+        "Your local model '{model}' is text-only and cannot read images. Install or pick a local \
+         vision model (such as qwen2.5vl or gemma3) — image messages stay on this machine."
     )]
     LocalVisionUnsupported { model: String },
 

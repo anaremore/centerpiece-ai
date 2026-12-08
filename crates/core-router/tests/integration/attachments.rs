@@ -4,20 +4,21 @@
 //! mocks and reads exactly what each mock was sent. The attachments are built the way `core-api`
 //! hands them over: `force_local`, `UntrustedExternal`, tagged `vision` / `notes`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use core_router::{
     AttachedImage, AttachedText, CloudProviderConfig, CloudProviderKind, CompletedTurn,
     LocalBackendKind, LocalProviderConfig, ModelRouter, RouteRequest, RouteTarget, RouterConfig,
-    RouterError, SelectedBackend, TurnAttachments,
+    RouterError, SelectedBackend, ToolDefinition, TurnAttachments, DEFAULT_OLLAMA_KEEP_ALIVE,
+    VISION_SIBLING_KEEP_ALIVE, VISION_SIBLING_MAX_NUM_CTX,
 };
 use core_store::{SqliteStore, StoreKey, ThreadStore};
 use core_types::{
@@ -349,12 +350,12 @@ async fn a_text_only_local_model_says_it_cannot_read_images() {
         matches!(&err, RouterError::LocalVisionUnsupported { model } if model == "gemma3:4b"),
         "{err:?}"
     );
-    assert!(err.to_string().contains("cannot read images"));
-    // One space between the examples: the message is shown to the user as is.
+    assert!(err.to_string().contains("cannot read images"), "{err}");
     assert!(
-        err.to_string().contains("(for example llava, gemma3, qwen2.5vl or llama3.2-vision)"),
+        err.to_string().contains("qwen2.5vl") && err.to_string().contains("gemma3"),
         "{err}"
     );
+    assert!(!err.to_string().contains("Centerpiece"), "{err}");
     assert_eq!(rig.cloud.hits(), 0);
     // The request that was refused did carry the image, only to the loopback server.
     assert_eq!(
@@ -377,4 +378,305 @@ async fn attachments_stay_local_under_every_preset() {
         assert!(done.decision.pinned_local, "{preset}");
         assert_eq!(rig.cloud.hits(), 0, "{preset}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Issue #95: Ollama `/api/show` capability probe, pre-persist vision gate, and sibling routing
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct OllamaMock {
+    tags: Value,
+    shows: Arc<HashMap<String, Value>>,
+    chat_hits: Arc<AtomicUsize>,
+    chat_bodies: Arc<Mutex<Vec<Value>>>,
+    url: String,
+}
+
+impl OllamaMock {
+    async fn spawn(tags: Value, shows: HashMap<String, Value>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let mock = Self {
+            tags,
+            shows: Arc::new(shows),
+            chat_hits: Arc::default(),
+            chat_bodies: Arc::default(),
+            url: format!("http://{}", listener.local_addr().expect("addr")),
+        };
+        let app = Router::new()
+            .route("/api/tags", get(Self::tags))
+            .route("/api/show", post(Self::show))
+            .route("/api/chat", post(Self::chat))
+            .with_state(mock.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        mock
+    }
+
+    async fn tags(State(mock): State<Self>) -> Json<Value> {
+        Json(mock.tags)
+    }
+
+    async fn show(State(mock): State<Self>, Json(body): Json<Value>) -> impl IntoResponse {
+        let model = body["model"].as_str().unwrap_or_default();
+        match mock.shows.get(model) {
+            Some(resp) => (StatusCode::OK, Json(resp.clone())).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn chat(State(mock): State<Self>, Json(body): Json<Value>) -> impl IntoResponse {
+        mock.chat_hits.fetch_add(1, Ordering::SeqCst);
+        let model = body["model"].as_str().unwrap_or("unknown").to_owned();
+        mock.chat_bodies.lock().expect("lock").push(body);
+        // Native Ollama `/api/chat` NDJSON `200 OK` — reproduces Ollama silently accepting
+        // `message.images` even on a text-only model unless the pre-persist gate catches it.
+        let ndjson = format!(
+            "{}\n{}\n",
+            json!({"model": model, "message": {"role": "assistant", "content": format!("answered by {model}")}, "done": false}),
+            json!({"model": model, "message": {"role": "assistant", "content": ""}, "done": true, "prompt_eval_count": 12, "eval_count": 4}),
+        );
+        ([(header::CONTENT_TYPE, "application/x-ndjson")], ndjson).into_response()
+    }
+
+    fn chat_hits(&self) -> usize {
+        self.chat_hits.load(Ordering::SeqCst)
+    }
+
+    fn chat_bodies(&self) -> Vec<Value> {
+        self.chat_bodies.lock().expect("lock").clone()
+    }
+}
+
+struct OllamaRig {
+    _dir: TempDir,
+    store: Arc<SqliteStore>,
+    router: ModelRouter,
+    ollama: OllamaMock,
+}
+
+async fn ollama_rig(
+    default_model: &str,
+    ollama_num_ctx: u32,
+    tags: Value,
+    shows: HashMap<String, Value>,
+) -> OllamaRig {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(
+        SqliteStore::open(dir.path().join("ollama_vision.db"), StoreKey::from_bytes(KEY))
+            .expect("store"),
+    );
+    let ollama = OllamaMock::spawn(tags, shows).await;
+    let config = RouterConfig {
+        local: LocalProviderConfig {
+            backend: LocalBackendKind::Ollama,
+            base_url: ollama.url.clone(),
+            model: default_model.to_owned(),
+            ollama_keep_alive: DEFAULT_OLLAMA_KEEP_ALIVE.to_owned(),
+            ollama_num_ctx,
+            ..LocalProviderConfig::default()
+        },
+        cloud: None,
+        request_timeout_secs: 30,
+    };
+    let router = ModelRouter::new(config, wide_open_policy(), store.clone(), store.clone())
+        .expect("router");
+    OllamaRig {
+        _dir: dir,
+        store,
+        router,
+        ollama,
+    }
+}
+
+fn sample_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "home__set_light".to_owned(),
+        description: "Turn a light on or off".to_owned(),
+        parameters: json!({"type": "object", "properties": {"on": {"type": "boolean"}}}),
+    }
+}
+
+/// Issue #95 silent-ignore regression test: Ollama's `/api/chat` silently returns `200 OK` when
+/// handed `message.images` for text-only `qwen2.5:7b`. The pre-persist `/api/show` capability
+/// check must return `Err(LocalVisionUnsupported)`, send `0` requests to `/api/chat`, and leave
+/// `ThreadStore::list_messages` empty so the client cleanly restores the draft + image chip.
+#[tokio::test]
+async fn ollama_text_only_model_fails_pre_persist_instead_of_silently_ignoring_images() {
+    let tags = json!({"models": [{"name": "qwen2.5:7b", "size": 4_700_000_000_u64}]});
+    let shows = HashMap::from([(
+        "qwen2.5:7b".to_owned(),
+        json!({"capabilities": ["completion", "tools"]}),
+    )]);
+    let rig = ollama_rig("qwen2.5:7b", 16_384, tags, shows).await;
+    let thread = new_thread(&rig.store).await;
+
+    let mut req = public_request(thread, "What is in this screenshot?", RouteTarget::Auto);
+    req.attachments = Some(tainted(image()));
+    let err = rig.router.route_stream(req).await.err().expect("must fail closed");
+    assert!(
+        matches!(&err, RouterError::LocalVisionUnsupported { model } if model == "qwen2.5:7b"),
+        "{err:?}"
+    );
+    assert_eq!(rig.ollama.chat_hits(), 0, "/api/chat must not be called");
+    let stored = rig.store.list_messages(thread, None).await.expect("messages");
+    assert!(stored.is_empty(), "no orphaned user turn may be persisted: {stored:?}");
+}
+
+/// Issue #95 sibling vision auto-routing + `keep_alive: "2m"` + `num_ctx <= 16_384` + non-tool
+/// vision safety: image turn with offered MCP tools auto-routes to `qwen2.5vl:7b` without `tools`,
+/// and the next text-only turn returns to `qwen3:8b` with `keep_alive: "30m"`, full `num_ctx`,
+/// and `tools` intact.
+#[tokio::test]
+async fn ollama_image_turn_auto_routes_to_local_vision_sibling_and_returns_next_turn() {
+    let tags = json!({"models": [
+        {"name": "qwen3:8b", "size": 5_200_000_000_u64},
+        {"name": "qwen2.5vl:7b", "size": 6_000_000_000_u64},
+    ]});
+    let shows = HashMap::from([
+        (
+            "qwen3:8b".to_owned(),
+            json!({"capabilities": ["completion", "tools", "thinking"]}),
+        ),
+        (
+            "qwen2.5vl:7b".to_owned(),
+            json!({"capabilities": ["completion", "vision"]}),
+        ),
+    ]);
+    // Start with a 32k context so clamping to `<= 16_384` is measurably verified.
+    let rig = ollama_rig("qwen3:8b", 32_768, tags, shows).await;
+    let thread = new_thread(&rig.store).await;
+
+    let mut img_req = public_request(thread, "What does this screenshot show?", RouteTarget::Auto);
+    img_req.attachments = Some(tainted(image()));
+    img_req.tools = vec![sample_tool()];
+    img_req.on_device_tools = BTreeSet::from(["home__set_light".to_owned()]);
+    let img_done = rig
+        .router
+        .route_stream(img_req)
+        .await
+        .expect("vision sibling route")
+        .collect_and_persist()
+        .await
+        .expect("collect");
+
+    assert_eq!(img_done.decision.backend, SelectedBackend::Local);
+    assert_eq!(img_done.decision.model, "qwen2.5vl:7b");
+    assert!(img_done.decision.vision_routed);
+    assert!(img_done.decision.pinned_local);
+    assert!(img_done.decision.locked_local);
+
+    let mut text_req = public_request(thread, "Turn on the lamp", RouteTarget::Auto);
+    text_req.tools = vec![sample_tool()];
+    text_req.on_device_tools = BTreeSet::from(["home__set_light".to_owned()]);
+    let text_done = rig
+        .router
+        .route_stream(text_req)
+        .await
+        .expect("text turn route")
+        .collect_and_persist()
+        .await
+        .expect("collect");
+
+    assert_eq!(text_done.decision.backend, SelectedBackend::Local);
+    assert_eq!(text_done.decision.model, "qwen3:8b");
+    assert!(!text_done.decision.vision_routed);
+
+    let bodies = rig.ollama.chat_bodies();
+    assert_eq!(bodies.len(), 2);
+
+    // Turn 1: vision sibling, short keep_alive, bounded num_ctx, images attached, tools stripped.
+    let first = &bodies[0];
+    assert_eq!(first["model"], "qwen2.5vl:7b");
+    assert_eq!(first["keep_alive"], VISION_SIBLING_KEEP_ALIVE);
+    assert!(
+        first["options"]["num_ctx"].as_u64().expect("num_ctx") <= u64::from(VISION_SIBLING_MAX_NUM_CTX),
+        "{first}"
+    );
+    assert_eq!(first["options"]["num_ctx"], VISION_SIBLING_MAX_NUM_CTX);
+    let first_last_msg = first["messages"].as_array().expect("messages").last().expect("user");
+    assert_eq!(first_last_msg["images"], json!([IMAGE_B64]));
+    assert!(first.get("tools").is_none(), "tools must be stripped for non-tool vision model: {first}");
+
+    // Turn 2: back to daily text model with full keep_alive, num_ctx, and tools intact.
+    let second = &bodies[1];
+    assert_eq!(second["model"], "qwen3:8b");
+    assert_eq!(second["keep_alive"], DEFAULT_OLLAMA_KEEP_ALIVE);
+    assert_eq!(second["options"]["num_ctx"], 32_768);
+    assert_eq!(second["tools"][0]["function"]["name"], "home__set_light");
+}
+
+/// Issue #95 adversarial remote/cloud tag rejection: `/api/tags` entries with `remote_host` or a
+/// `:cloud` tag must NEVER be selected as a vision sibling, even if `/api/show` claims `["vision"]`.
+#[tokio::test]
+async fn ollama_vision_sibling_scan_strictly_rejects_remote_and_cloud_entries() {
+    let tags = json!({"models": [
+        {"name": "qwen2.5:7b", "size": 4_700_000_000_u64},
+        {"name": "qwen2.5vl:7b", "remote_host": "https://ollama.com", "size": 384},
+        {"name": "gemma3:27b-cloud", "size": 384},
+        {"name": "llava:cloud", "size": 384},
+    ]});
+    let shows = HashMap::from([
+        (
+            "qwen2.5:7b".to_owned(),
+            json!({"capabilities": ["completion", "tools"]}),
+        ),
+        (
+            "qwen2.5vl:7b".to_owned(),
+            json!({"capabilities": ["completion", "vision"]}),
+        ),
+        (
+            "gemma3:27b-cloud".to_owned(),
+            json!({"capabilities": ["completion", "vision"]}),
+        ),
+        (
+            "llava:cloud".to_owned(),
+            json!({"capabilities": ["completion", "vision"]}),
+        ),
+    ]);
+    let rig = ollama_rig("qwen2.5:7b", 16_384, tags, shows).await;
+    let thread = new_thread(&rig.store).await;
+
+    let mut req = public_request(thread, "Describe this photo", RouteTarget::Auto);
+    req.attachments = Some(tainted(image()));
+    let err = rig.router.route_stream(req).await.err().expect("must fail closed");
+    assert!(
+        matches!(&err, RouterError::LocalVisionUnsupported { model } if model == "qwen2.5:7b"),
+        "{err:?}"
+    );
+    assert_eq!(rig.ollama.chat_hits(), 0);
+    assert!(rig.store.list_messages(thread, None).await.expect("messages").is_empty());
+}
+
+/// Issue #95 explicit `req.local_model` respected: if the caller explicitly pinned a text-only
+/// model, fail closed with `LocalVisionUnsupported` rather than silently overriding it with an
+/// installed vision sibling.
+#[tokio::test]
+async fn explicit_local_model_is_respected_and_not_overridden_by_vision_sibling() {
+    let tags = json!({"models": [
+        {"name": "qwen3:8b", "size": 5_200_000_000_u64},
+        {"name": "qwen2.5vl:7b", "size": 6_000_000_000_u64},
+    ]});
+    let shows = HashMap::from([
+        (
+            "qwen3:8b".to_owned(),
+            json!({"capabilities": ["completion", "tools", "thinking"]}),
+        ),
+        (
+            "qwen2.5vl:7b".to_owned(),
+            json!({"capabilities": ["completion", "vision"]}),
+        ),
+    ]);
+    let rig = ollama_rig("qwen3:8b", 16_384, tags, shows).await;
+    let thread = new_thread(&rig.store).await;
+
+    let mut req = public_request(thread, "Read this image", RouteTarget::Auto);
+    req.local_model = Some("qwen3:8b".to_owned());
+    req.attachments = Some(tainted(image()));
+    let err = rig.router.route_stream(req).await.err().expect("must fail closed");
+    assert!(
+        matches!(&err, RouterError::LocalVisionUnsupported { model } if model == "qwen3:8b"),
+        "{err:?}"
+    );
+    assert_eq!(rig.ollama.chat_hits(), 0);
+    assert!(rig.store.list_messages(thread, None).await.expect("messages").is_empty());
 }
