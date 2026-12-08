@@ -5,11 +5,15 @@
 //! hello are unauthenticated hints: they can suggest a new address, never prove one.
 
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use core_connectors::lan_guard::is_lan_unicast_ip;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
+
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::client::{SatelliteClient, MIN_PORT};
 use crate::error::{SatelliteError, SatelliteResult};
@@ -27,6 +31,12 @@ pub const MAX_LABEL_LEN: usize = 128;
 const VAULT_VERSION: u32 = 1;
 /// Most addresses kept per discovered device.
 const MAX_ADDRESSES: usize = 8;
+/// Most addresses one [`heal_address`] dials. mDNS answers are unauthenticated, so without a cap
+/// a spoofer announcing 64 devices × 8 addresses with our MAC would make one heal probe 512
+/// attacker-chosen LAN endpoints in sequence.
+pub const MAX_HEAL_CANDIDATES: usize = 8;
+/// Bound on a whole [`heal_address`] (every dial, handshake and identity check together).
+pub const HEAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Normalizes a MAC to 12 lowercase hex digits, accepting `AA:BB:..`, `aa-bb-..` and `aabb..`.
 #[must_use]
@@ -300,7 +310,8 @@ impl DiscoveredSatellite {
 }
 
 /// Addresses worth trying to heal `config`: discovered devices announcing its MAC, at a LAN
-/// address other than the configured one. Only *candidates*: see [`heal_address`].
+/// address other than the configured one, sorted, at most [`MAX_HEAL_CANDIDATES`]. Only
+/// *candidates*: see [`heal_address`].
 #[must_use]
 pub fn heal_candidates(config: &SatelliteConfig, discovered: &[DiscoveredSatellite]) -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = discovered
@@ -311,17 +322,35 @@ pub fn heal_candidates(config: &SatelliteConfig, discovered: &[DiscoveredSatelli
         .collect();
     out.sort_unstable();
     out.dedup();
+    out.truncate(MAX_HEAL_CANDIDATES);
     out
 }
 
 /// Whether the device at `client` is `config`'s: after the Noise handshake (which already proved
 /// it holds the PSK), `hello` then `DeviceInfo`, whose MAC travels inside the encrypted session.
+///
+/// On any error, including [`SatelliteError::MacMismatch`], the session is closed first, so no
+/// caller keeps a live session to a device that failed the check.
 pub async fn verify_identity<S>(
     client: &mut SatelliteClient<S>,
     config: &SatelliteConfig,
 ) -> SatelliteResult<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let outcome = check_identity(client, config).await;
+    if outcome.is_err() {
+        client.close().await;
+    }
+    outcome
+}
+
+async fn check_identity<S>(
+    client: &mut SatelliteClient<S>,
+    config: &SatelliteConfig,
+) -> SatelliteResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     if client.hello_response().is_none() {
         client.hello().await?;
@@ -334,29 +363,79 @@ where
     }
 }
 
-/// Tries each candidate from [`heal_candidates`]; the first that completes the Noise handshake
-/// with `config`'s PSK **and** reports `config`'s MAC inside the session becomes the new address.
-/// Returns the healed configuration (to re-seal) with its open client, or `None`.
+/// Tries each candidate from [`heal_candidates`] (at most [`MAX_HEAL_CANDIDATES`], all within
+/// [`HEAL_TIMEOUT`]); the first that completes the Noise handshake with `config`'s PSK **and**
+/// reports `config`'s MAC inside the session becomes the new address. Returns the healed
+/// configuration (to re-seal) with its open client, or `None`. Every dial goes through
+/// [`SatelliteClient::connect_lan`].
 pub async fn heal_address(
     config: &SatelliteConfig,
     discovered: &[DiscoveredSatellite],
     client_info: &str,
 ) -> Option<(SatelliteConfig, SatelliteClient)> {
-    for ip in heal_candidates(config, discovered) {
-        let Ok(healed) = config.with_host_ip(ip) else {
-            continue;
-        };
-        let Ok(mut client) =
-            SatelliteClient::connect_lan(healed.addr(), healed.psk(), client_info).await
-        else {
-            continue;
-        };
-        if verify_identity(&mut client, &healed).await.is_ok() {
-            return Some((healed, client));
+    let psk = config.psk();
+    heal_address_with(config, discovered, HEAL_TIMEOUT, |addr| {
+        SatelliteClient::connect_lan(addr, psk, client_info)
+    })
+    .await
+}
+
+/// [`heal_address`] with the dialer and overall bound supplied (tests dial an in-process mock).
+/// `dial` receives each candidate's LAN address, already checked by
+/// [`SatelliteConfig::with_host_ip`].
+pub(crate) async fn heal_address_with<S, D, Fut>(
+    config: &SatelliteConfig,
+    discovered: &[DiscoveredSatellite],
+    limit: Duration,
+    mut dial: D,
+) -> Option<(SatelliteConfig, SatelliteClient<S>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    D: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = SatelliteResult<SatelliteClient<S>>>,
+{
+    let attempts = async {
+        for ip in heal_candidates(config, discovered) {
+            let Ok(healed) = config.with_host_ip(ip) else {
+                continue;
+            };
+            let Ok(mut client) = dial(healed.addr()).await else {
+                continue;
+            };
+            if verify_identity(&mut client, &healed).await.is_ok() {
+                return Some((healed, client));
+            }
+            // `verify_identity` already closed it; dropping it closes the socket.
         }
-        let _ = client.disconnect().await;
+        None
+    };
+    // On timeout the in-flight client is dropped, which closes its socket.
+    tokio::time::timeout(limit, attempts).await.unwrap_or(None)
+}
+
+/// Adds `device` to `found`, or, when its instance is already there (a later `ServiceResolved`
+/// for the same device), refreshes that entry in place: the latest port, MAC and protocol win and
+/// the address lists merge (sorted, at most eight). A new instance is added only below
+/// `max_devices`.
+#[cfg(any(feature = "mdns", test))]
+pub(crate) fn record_discovery(
+    found: &mut Vec<DiscoveredSatellite>,
+    device: DiscoveredSatellite,
+    max_devices: usize,
+) {
+    if let Some(known) = found.iter_mut().find(|d| d.instance == device.instance) {
+        let mut addresses = device.addresses;
+        addresses.extend(known.addresses.iter().copied());
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses.truncate(MAX_ADDRESSES);
+        *known = DiscoveredSatellite {
+            addresses,
+            ..device
+        };
+    } else if found.len() < max_devices {
+        found.push(device);
     }
-    None
 }
 
 /// Live mDNS browse for ESPHome devices (feature `mdns`).
@@ -364,17 +443,20 @@ pub async fn heal_address(
 pub mod mdns {
     use std::time::{Duration, Instant};
 
-    use mdns_sd::{ServiceDaemon, ServiceEvent};
+    use core_connectors::lan_guard::is_lan_unicast_ip;
+    use mdns_sd::{IfKind, IfPredicate, ServiceDaemon, ServiceEvent};
 
-    use super::{DiscoveredSatellite, ESPHOME_SERVICE_TYPE};
+    use super::{record_discovery, DiscoveredSatellite, ESPHOME_SERVICE_TYPE};
 
     /// Longest browse accepted.
     pub const MAX_WINDOW: Duration = Duration::from_secs(10);
     /// Most devices one browse reports.
     pub const MAX_DEVICES: usize = 64;
 
-    /// Browses `_esphomelib._tcp.local.` for `window` (capped at [`MAX_WINDOW`]). Every result
-    /// went through [`DiscoveredSatellite::from_mdns`]. Errors yield an empty list.
+    /// Browses `_esphomelib._tcp.local.` for `window` (capped at [`MAX_WINDOW`]) on LAN unicast
+    /// interfaces only (the same [`is_lan_unicast_ip`] policy as the LAN listener: never
+    /// loopback, link-local, CGNAT or a public interface). Every result went through
+    /// [`DiscoveredSatellite::from_mdns`]. Errors yield an empty list.
     pub async fn browse(window: Duration) -> Vec<DiscoveredSatellite> {
         let window = window.min(MAX_WINDOW);
         tokio::task::spawn_blocking(move || browse_blocking(window))
@@ -386,6 +468,17 @@ pub mod mdns {
         let Ok(daemon) = ServiceDaemon::new() else {
             return Vec::new();
         };
+        // Selections apply in order and the last match wins: nothing, then LAN unicast only.
+        let restricted = daemon.disable_interface(IfKind::All).is_ok()
+            && daemon
+                .enable_interface(IfKind::Predicate(IfPredicate::new(|intf| {
+                    is_lan_unicast_ip(intf.ip())
+                })))
+                .is_ok();
+        if !restricted {
+            let _ = daemon.shutdown();
+            return Vec::new();
+        }
         let mut found: Vec<DiscoveredSatellite> = Vec::new();
         if let Ok(events) = daemon.browse(ESPHOME_SERVICE_TYPE) {
             let deadline = Instant::now() + window;
@@ -411,9 +504,7 @@ pub mod mdns {
                         service.get_property_val_str("api_encryption"),
                     );
                     if let Some(device) = device {
-                        if !found.iter().any(|d| d.instance == device.instance) {
-                            found.push(device);
-                        }
+                        record_discovery(&mut found, device, MAX_DEVICES);
                     }
                 }
             }

@@ -1,20 +1,23 @@
 //! PSK parsing and redaction, configuration and vault payload, discovery filtering, IP heal.
 
-use std::net::{IpAddr, Ipv4Addr};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
 use super::mock;
 use super::{assert_no_psk, psk, CLIENT_INFO, PSK_BYTES};
 use crate::client::SatelliteClient;
-use crate::error::SatelliteError;
+use crate::error::{SatelliteError, SatelliteResult, Stage};
 use crate::proto::{DeviceInfoResponse, HelloResponse, Message};
 use crate::psk::SatellitePsk;
 use crate::registry::{
-    heal_candidates, id_of_vault_key, normalize_mac, vault_key, verify_identity,
-    DiscoveredSatellite, SatelliteConfig,
+    heal_address_with, heal_candidates, id_of_vault_key, normalize_mac, record_discovery,
+    vault_key, verify_identity, DiscoveredSatellite, SatelliteConfig, MAX_HEAL_CANDIDATES,
 };
+
+const LONG: Duration = Duration::from_secs(5);
 
 fn lan(last: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(192, 168, 1, last))
@@ -209,10 +212,18 @@ fn heal_candidates_match_mac_and_skip_current_address() {
     assert_eq!(heal_candidates(&config, &[ours, other, unknown]), vec![lan(51)]);
 }
 
-async fn identity_check(reported_mac: &'static str) -> Result<(), SatelliteError> {
-    let (addr, server) = mock::spawn(move |conn| async move {
-        let mut s = conn.handshake(&PSK_BYTES).await.ok().expect("handshake");
-        let _ = s.recv_message().await;
+/// A mock device holding `key` that reports `reported_mac` inside the session. With
+/// `expect_close` it then asserts the client closes the connection; otherwise it answers one ping.
+async fn identity_device(
+    key: [u8; 32],
+    reported_mac: &'static str,
+    expect_close: bool,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    mock::spawn(move |conn| async move {
+        let Ok(mut s) = conn.handshake(&key).await else {
+            return; // Wrong PSK: rejected like ESPHome does.
+        };
+        assert!(matches!(s.recv_message().await, Message::HelloRequest(_)));
         s.send_message(&Message::HelloResponse(HelloResponse {
             api_version_major: 1,
             ..HelloResponse::default()
@@ -224,22 +235,153 @@ async fn identity_check(reported_mac: &'static str) -> Result<(), SatelliteError
             ..DeviceInfoResponse::default()
         })))
         .await;
+        if expect_close {
+            s.conn.expect_closed().await;
+        } else {
+            // A live session: answer one ping.
+            assert_eq!(s.recv_message().await, Message::PingRequest);
+            s.send_message(&Message::PingResponse).await;
+        }
     })
-    .await;
-    let mut client =
-        SatelliteClient::connect_loopback_for_test(addr, &psk(), CLIENT_INFO, Duration::from_secs(5))
-            .await
-            .expect("handshake");
-    let outcome = verify_identity(&mut client, &config()).await;
-    server.await.expect("mock finished");
-    outcome
+    .await
 }
 
 #[tokio::test]
 async fn identity_is_the_mac_reported_inside_the_session() {
-    identity_check("AA:BB:CC:DD:EE:FF").await.expect("same device");
+    let (addr, server) = identity_device(PSK_BYTES, "AA:BB:CC:DD:EE:FF", false).await;
+    let mut client = SatelliteClient::connect_loopback_for_test(addr, &psk(), CLIENT_INFO, LONG)
+        .await
+        .expect("handshake");
+    verify_identity(&mut client, &config()).await.expect("same device");
+    client.ping().await.expect("the verified session stays open");
+    server.await.expect("mock finished");
+}
+
+#[tokio::test]
+async fn mac_mismatch_closes_the_session() {
+    let (addr, server) = identity_device(PSK_BYTES, "AA:BB:CC:DD:EE:00", true).await;
+    let mut client = SatelliteClient::connect_loopback_for_test(addr, &psk(), CLIENT_INFO, LONG)
+        .await
+        .expect("handshake");
     assert!(matches!(
-        identity_check("AA:BB:CC:DD:EE:00").await,
+        verify_identity(&mut client, &config()).await,
         Err(SatelliteError::MacMismatch)
     ));
+    assert!(client.is_closed(), "no live session to a wrong-MAC device");
+    assert!(matches!(client.ping().await, Err(SatelliteError::Closed)));
+    // The mock asserts it saw the connection close.
+    server.await.expect("mock finished");
+}
+
+/// Dials `addr` (a LAN candidate) at the loopback mock `routes` maps it to.
+async fn dial_route(target: Option<SocketAddr>) -> SatelliteResult<SatelliteClient> {
+    let target = target.ok_or(SatelliteError::Timeout(Stage::Connect))?;
+    SatelliteClient::connect_loopback_for_test(target, &psk(), CLIENT_INFO, LONG).await
+}
+
+#[tokio::test]
+async fn heal_skips_impostors_and_adopts_the_verified_device() {
+    let mut wrong_key = PSK_BYTES;
+    wrong_key[31] ^= 0x01;
+    let (wrong_psk, s1) = identity_device(wrong_key, "AA:BB:CC:DD:EE:FF", false).await;
+    let (wrong_mac, s2) = identity_device(PSK_BYTES, "00:11:22:33:44:55", true).await;
+    let (genuine, s3) = identity_device(PSK_BYTES, "AA:BB:CC:DD:EE:FF", false).await;
+    let routes: HashMap<IpAddr, SocketAddr> =
+        HashMap::from([(lan(51), wrong_psk), (lan(52), wrong_mac), (lan(53), genuine)]);
+    // Every candidate announces our MAC (mDNS is unauthenticated).
+    let announced = DiscoveredSatellite::from_mdns(
+        "kitchen",
+        6053,
+        vec![lan(53), lan(52), lan(51), lan(50)],
+        Some("aabbccddeeff"),
+        None,
+    )
+    .expect("device");
+    let mut dialed = Vec::new();
+    let (healed, mut client) = heal_address_with(&config(), &[announced], LONG, |addr| {
+        dialed.push(addr);
+        dial_route(routes.get(&addr.ip()).copied())
+    })
+    .await
+    .expect("the genuine device heals");
+    assert_eq!(healed.host_ip(), lan(53));
+    assert_eq!((healed.id(), healed.mac(), healed.port()), ("kitchen", "aabbccddeeff", 6053));
+    assert_eq!(healed.psk().expose(), &PSK_BYTES);
+    // Candidates in order, the configured address skipped, LAN addresses handed to the dialer.
+    assert_eq!(
+        dialed,
+        vec![
+            SocketAddr::new(lan(51), 6053),
+            SocketAddr::new(lan(52), 6053),
+            SocketAddr::new(lan(53), 6053),
+        ]
+    );
+    client.ping().await.expect("the healed session is live");
+    for server in [s1, s2, s3] {
+        server.await.expect("mock finished");
+    }
+}
+
+#[tokio::test]
+async fn heal_dials_at_most_the_candidate_cap() {
+    let many = |name: &str, range: std::ops::Range<u8>| {
+        DiscoveredSatellite::from_mdns(
+            name,
+            6053,
+            range.map(lan).collect::<Vec<_>>(),
+            Some("aabbccddeeff"),
+            None,
+        )
+        .expect("device")
+    };
+    let discovered = [many("spoof-a", 100..108), many("spoof-b", 110..118)];
+    assert_eq!(heal_candidates(&config(), &discovered).len(), MAX_HEAL_CANDIDATES);
+    let mut dialed = 0usize;
+    let healed = heal_address_with(&config(), &discovered, LONG, |_addr| {
+        dialed += 1;
+        dial_route(None)
+    })
+    .await;
+    assert!(healed.is_none());
+    assert_eq!(dialed, MAX_HEAL_CANDIDATES);
+}
+
+#[tokio::test]
+async fn heal_has_an_overall_deadline() {
+    let discovered = [DiscoveredSatellite::from_mdns(
+        "kitchen",
+        6053,
+        vec![lan(51), lan(52)],
+        Some("aabbccddeeff"),
+        None,
+    )
+    .expect("device")];
+    let started = Instant::now();
+    let healed = heal_address_with(&config(), &discovered, Duration::from_millis(200), |_addr| {
+        std::future::pending::<SatelliteResult<SatelliteClient>>()
+    })
+    .await;
+    assert!(healed.is_none());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn repeated_mdns_resolution_refreshes_the_entry() {
+    let seen = |port: u16, addrs: Vec<IpAddr>, mac: Option<&str>| {
+        DiscoveredSatellite::from_mdns("kitchen", port, addrs, mac, None).expect("device")
+    };
+    let mut found = Vec::new();
+    record_discovery(&mut found, seen(6053, vec![lan(7)], None), 64);
+    record_discovery(&mut found, seen(6054, vec![lan(9), lan(7)], Some("aabbccddeeff")), 64);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].addresses, vec![lan(7), lan(9)]);
+    assert_eq!((found[0].port, found[0].mac.as_deref()), (6054, Some("aabbccddeeff")));
+    // The merged list stays bounded.
+    record_discovery(&mut found, seen(6054, (20..40).map(lan).collect(), None), 64);
+    assert_eq!(found[0].addresses.len(), 8);
+    // A new instance beyond the cap is dropped; a known one still refreshes.
+    let other = DiscoveredSatellite::from_mdns("other", 6053, vec![lan(3)], None, None)
+        .expect("device");
+    record_discovery(&mut found, other, 1);
+    assert_eq!(found.len(), 1);
 }

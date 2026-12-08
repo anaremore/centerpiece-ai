@@ -1,4 +1,8 @@
 //! An in-process ESPHome Noise server (the `snow` responder) for tests, scriptable per test.
+//!
+//! The Noise pattern and the `NoiseAPIInit` prologue are spelled out here, independently of the
+//! client's constants (as ESPHome's `api_frame_helper_noise.cpp` builds them), so an accidental
+//! change on the client side fails the handshake tests instead of being mirrored by the mock.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -8,8 +12,20 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use crate::noise::{FrameReader, MAX_FRAME_LEN, NOISE_PATTERN, PROLOGUE};
+use crate::noise::{FrameReader, MAX_FRAME_LEN};
 use crate::proto::Message;
+
+/// ESPHome's protocol name, written out (not `crate::noise::NOISE_PATTERN`).
+const ESPHOME_NOISE_PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256";
+
+/// ESPHome's prologue: `"NoiseAPIInit"`, the big-endian length of the client hello payload, then
+/// that payload, built from the bytes actually received (not `crate::noise::PROLOGUE`).
+fn esphome_prologue(client_hello: &[u8]) -> Vec<u8> {
+    let mut prologue = b"NoiseAPIInit".to_vec();
+    prologue.extend_from_slice(&u16::try_from(client_hello.len()).expect("fits").to_be_bytes());
+    prologue.extend_from_slice(client_hello);
+    prologue
+}
 
 /// One accepted connection, before the handshake.
 pub(crate) struct MockConn<S> {
@@ -49,9 +65,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MockConn<S> {
 
     /// Reads the client hello (must be empty) and returns the client's handshake frame.
     pub async fn read_hello(&mut self) -> Vec<u8> {
+        self.read_hello_and_handshake().await.1
+    }
+
+    /// The client hello payload and the client's handshake frame.
+    async fn read_hello_and_handshake(&mut self) -> (Vec<u8>, Vec<u8>) {
         let hello = self.read_frame().await;
         assert!(hello.is_empty(), "client hello must be empty");
-        self.read_frame().await
+        let handshake = self.read_frame().await;
+        (hello, handshake)
+    }
+
+    /// Reads until the client closes the connection (EOF or reset), failing on any frame.
+    pub async fn expect_closed(&mut self) {
+        let outcome = self.reader.read_frame(&mut self.stream, MAX_FRAME_LEN).await;
+        assert!(outcome.is_err(), "the client must close the connection, not send a frame");
     }
 
     /// Sends a server hello for `name` / `mac`.
@@ -67,10 +95,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MockConn<S> {
     /// Runs the whole responder side like ESPHome: hello, server hello, then either the second
     /// handshake message or `0x01 "Handshake MAC failure"` if `psk` does not match.
     pub async fn handshake(mut self, psk: &[u8; 32]) -> Result<MockSession<S>, Self> {
-        let client_hs = self.read_hello().await;
+        let (client_hello, client_hs) = self.read_hello_and_handshake().await;
         self.send_server_hello("kitchen-satellite", "aabbccddeeff").await;
-        let mut responder = Builder::new(NOISE_PATTERN.parse().expect("params"))
-            .prologue(PROLOGUE)
+        let prologue = esphome_prologue(&client_hello);
+        let mut responder = Builder::new(ESPHOME_NOISE_PATTERN.parse().expect("params"))
+            .prologue(&prologue)
             .and_then(|b| b.psk(0, psk))
             .and_then(Builder::build_responder)
             .expect("responder");

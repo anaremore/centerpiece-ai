@@ -16,6 +16,8 @@ pub enum Stage {
     Response,
     /// A caller-supplied wait for the next message.
     Receive,
+    /// Writing a frame to the socket ([`crate::WRITE_TIMEOUT`]). The session is closed.
+    Write,
 }
 
 impl fmt::Display for Stage {
@@ -25,6 +27,7 @@ impl fmt::Display for Stage {
             Self::Handshake => "handshake",
             Self::Response => "response",
             Self::Receive => "receive",
+            Self::Write => "write",
         })
     }
 }

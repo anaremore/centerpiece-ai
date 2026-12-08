@@ -6,7 +6,8 @@
 //! ```text
 //! frame        = 0x01 len_hi len_lo payload[len]          (every frame, both directions)
 //! client hello = 0x01 0x00 0x00                           (empty payload)
-//! server hello = 0x01 <node_name> 0x00 [<mac> 0x00]       (payload; the 0x01 picks Noise NNpsk0)
+//! server hello = 0x01 <node_name> 0x00 [<mac> 0x00 [<hint> 0x00]...]
+//!                                                         (payload; the 0x01 picks Noise NNpsk0)
 //! client hs    = 0x00 <Noise message 1>                   (payload)
 //! server hs    = 0x00 <Noise message 2>                   (payload; or 0x01 <reason> = rejected)
 //! transport    = Noise ciphertext of: type_hi type_lo len_hi len_lo <protobuf>
@@ -19,8 +20,14 @@
 //!
 //! Fail-closed rules: a `0x00` preamble (the plaintext API) or any other unknown preamble is
 //! refused as soon as its first byte arrives; handshake frames are capped at
-//! [`MAX_HANDSHAKE_FRAME_LEN`]; after any decryption, nonce, framing or I/O error — or a send
-//! future dropped mid-write — the session is closed for good.
+//! [`MAX_HANDSHAKE_FRAME_LEN`]; every write is bounded by [`WRITE_TIMEOUT`]; after any
+//! decryption, nonce, framing, I/O or write-timeout error — or a `NoiseStream::send` future
+//! dropped mid-write — the session is closed for good.
+//!
+//! Encrypted frames go through an *outbox* in nonce order, and bytes leave it only once the
+//! socket accepted them. `NoiseStream::send_resumable` (used for automatic replies such as a
+//! `PingResponse` while receiving) is therefore cancel-safe: a dropped write resumes on the next
+//! send or receive, so the wire never carries a torn frame or frames out of nonce order.
 //!
 //! Note that the server hello is *not* covered by the handshake (the prologue binds only the
 //! client hello), so the node name and MAC it carries are unauthenticated hints.
@@ -57,6 +64,9 @@ pub const MAX_MAC_LEN: usize = 32;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on the hello and handshake together.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on writing out pending frames (one send, or the automatic replies before a receive). A
+/// satellite that stops reading for this long closes the session instead of wedging the caller.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// ChaCha20-Poly1305 tag length.
 const TAG_LEN: usize = 16;
@@ -83,10 +93,18 @@ pub struct ServerHello {
     pub mac: Option<String>,
 }
 
-/// Parses a server hello payload: `0x01`, then at most two NUL-terminated UTF-8 strings without
-/// control characters. Anything else (an empty payload, another protocol byte, an unterminated or
-/// over-long string, bytes after the second string) is refused.
+/// Parses a server hello payload of at most [`MAX_HANDSHAKE_FRAME_LEN`] bytes: `0x01`, then
+/// NUL-terminated fields. The first two (node name, MAC) must be UTF-8 without control characters
+/// and within [`MAX_NODE_NAME_LEN`] / [`MAX_MAC_LEN`]. Later fields are hints newer firmware may
+/// add: they must be NUL-terminated too, and are ignored. Anything else (an empty or over-long
+/// payload, another protocol byte, an unterminated field, an invalid name or MAC) is refused.
 pub fn parse_server_hello(payload: &[u8]) -> SatelliteResult<ServerHello> {
+    if payload.len() > MAX_HANDSHAKE_FRAME_LEN {
+        return Err(SatelliteError::FrameTooLarge {
+            len: payload.len(),
+            max: MAX_HANDSHAKE_FRAME_LEN,
+        });
+    }
     let (&protocol, mut rest) = payload
         .split_first()
         .ok_or(SatelliteError::Handshake("empty server hello"))?;
@@ -94,17 +112,21 @@ pub fn parse_server_hello(payload: &[u8]) -> SatelliteResult<ServerHello> {
         return Err(SatelliteError::UnsupportedProtocol(protocol));
     }
     let mut fields: Vec<String> = Vec::with_capacity(2);
+    let mut index = 0usize;
     while !rest.is_empty() {
-        let cap = match fields.len() {
-            0 => MAX_NODE_NAME_LEN,
-            1 => MAX_MAC_LEN,
-            _ => return Err(SatelliteError::Handshake("trailing bytes in server hello")),
-        };
         let nul = rest
             .iter()
             .position(|b| *b == 0)
             .ok_or(SatelliteError::Handshake("unterminated server hello field"))?;
         let raw = &rest[..nul];
+        rest = &rest[nul + 1..];
+        let cap = match index {
+            0 => MAX_NODE_NAME_LEN,
+            1 => MAX_MAC_LEN,
+            // A future hint field: terminated (checked above), bounded by the frame cap, ignored.
+            _ => continue,
+        };
+        index += 1;
         if raw.len() > cap {
             return Err(SatelliteError::Handshake("server hello field too long"));
         }
@@ -114,7 +136,6 @@ pub fn parse_server_hello(payload: &[u8]) -> SatelliteResult<ServerHello> {
             return Err(SatelliteError::Handshake("control character in server hello"));
         }
         fields.push(text.to_owned());
-        rest = &rest[nul + 1..];
     }
     let mut fields = fields.into_iter();
     Ok(ServerHello {
@@ -195,13 +216,19 @@ fn frame(payload_parts: &[&[u8]]) -> SatelliteResult<Vec<u8>> {
     Ok(out)
 }
 
-/// An established Noise session over `S`.
-pub struct NoiseStream<S> {
+/// An established Noise session over `S`. Crate-private: [`crate::SatelliteClient::connect_lan`]
+/// is the only public way to open one.
+pub(crate) struct NoiseStream<S> {
     stream: S,
     reader: FrameReader,
     transport: TransportState,
     server_hello: ServerHello,
-    /// Set on any failure, and while a write is in flight (so a dropped send closes the session).
+    /// Encrypted frames not yet accepted by the socket, in nonce order. Only whole frames are
+    /// appended, and bytes are removed only after a write completed, so a dropped write resumes.
+    outbox: Vec<u8>,
+    /// Bound on one [`Self::flush_outbox`] ([`WRITE_TIMEOUT`]; shorter in tests).
+    write_timeout: Duration,
+    /// Set on any failure, and while a [`Self::send`] is in flight (so a dropped send closes).
     failed: bool,
 }
 
@@ -209,18 +236,15 @@ impl<S> std::fmt::Debug for NoiseStream<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NoiseStream")
             .field("server_hello", &self.server_hello)
+            .field("pending_out", &self.outbox.len())
             .field("failed", &self.failed)
             .finish_non_exhaustive()
     }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
-    /// Runs the client hello and Noise handshake on `stream`, bounded by [`HANDSHAKE_TIMEOUT`].
-    pub async fn handshake(stream: S, psk: &SatellitePsk) -> SatelliteResult<Self> {
-        Self::handshake_within(stream, psk, HANDSHAKE_TIMEOUT).await
-    }
-
-    /// [`Self::handshake`] with another bound (tests).
+    /// Runs the client hello and Noise handshake on `stream`, bounded by `limit` (the dial path
+    /// passes [`HANDSHAKE_TIMEOUT`]; tests pass shorter bounds).
     pub(crate) async fn handshake_within(
         mut stream: S,
         psk: &SatellitePsk,
@@ -235,6 +259,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
                 reader,
                 transport,
                 server_hello,
+                outbox: Vec::new(),
+                write_timeout: WRITE_TIMEOUT,
                 failed: false,
             }),
             // Dropping `stream` closes the socket.
@@ -245,14 +271,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
 
     /// The (unauthenticated) server hello.
     #[must_use]
-    pub fn server_hello(&self) -> &ServerHello {
+    pub(crate) fn server_hello(&self) -> &ServerHello {
         &self.server_hello
     }
 
     /// Whether the session has failed or been closed.
     #[must_use]
-    pub fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         self.failed
+    }
+
+    /// Marks the session closed without touching the socket (closed when dropped).
+    pub(crate) fn close_now(&mut self) {
+        self.failed = true;
+        self.outbox.clear();
     }
 
     fn ensure_open(&self) -> SatelliteResult<()> {
@@ -264,15 +296,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
     }
 
     fn fail(&mut self, err: SatelliteError) -> SatelliteError {
-        self.failed = true;
+        self.close_now();
         err
     }
 
-    /// Encrypts and sends one message.
-    ///
-    /// Not cancel-safe by nature (a partial write cannot be undone): dropping this future after it
-    /// started writing leaves the session closed, never desynchronised.
-    pub async fn send(&mut self, msg_type: u16, payload: &[u8]) -> SatelliteResult<()> {
+    /// Encrypts one message into the outbox (behind any frame still pending). Nothing is
+    /// written yet; a refused payload changes nothing.
+    fn queue(&mut self, msg_type: u16, payload: &[u8]) -> SatelliteResult<()> {
         self.ensure_open()?;
         if payload.len() > MAX_MESSAGE_PAYLOAD {
             return Err(SatelliteError::PayloadTooLarge(payload.len()));
@@ -291,20 +321,62 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
         let wire_len = u16::try_from(written).map_err(|_| self.fail(SatelliteError::Noise))?;
         out[0] = PREAMBLE_NOISE;
         out[1..3].copy_from_slice(&wire_len.to_be_bytes());
-        out.truncate(3 + written);
+        self.outbox.extend_from_slice(&out[..3 + written]);
+        Ok(())
+    }
+
+    /// Writes the outbox out, bounded by the write timeout.
+    ///
+    /// Cancel-safe: bytes leave the outbox only after the socket accepted them, so a dropped call
+    /// resumes where it stopped. A timeout ([`Stage::Write`]) or I/O error closes the session.
+    async fn flush_outbox(&mut self) -> SatelliteResult<()> {
+        if self.outbox.is_empty() {
+            return Ok(());
+        }
+        let limit = self.write_timeout;
+        let outcome =
+            tokio::time::timeout(limit, write_out(&mut self.stream, &mut self.outbox)).await;
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(self.fail(err.into())),
+            Err(_) => Err(self.fail(SatelliteError::Timeout(Stage::Write))),
+        }
+    }
+
+    /// Encrypts and sends one message, bounded by [`WRITE_TIMEOUT`] (which closes the session).
+    ///
+    /// Not cancel-safe by contract (the caller cannot know whether a dropped message went out):
+    /// dropping this future after it started writing leaves the session closed, never
+    /// desynchronised.
+    pub(crate) async fn send(&mut self, msg_type: u16, payload: &[u8]) -> SatelliteResult<()> {
+        self.queue(msg_type, payload)?;
         // The nonce is spent: from here until the bytes are out, a dropped future must close.
         self.failed = true;
-        self.stream.write_all(&out).await?;
-        self.stream.flush().await?;
+        self.flush_outbox().await?;
         self.failed = false;
         Ok(())
     }
 
-    /// Receives and decrypts one message: `(message type, protobuf bytes)`.
+    /// Encrypts one message and writes it with any pending frames, cancel-safely: if this future
+    /// is dropped mid-write, the session stays open and the rest goes out first on the next
+    /// [`Self::send`], [`Self::send_resumable`] or [`Self::recv`]. For automatic replies (a
+    /// `PingResponse`) that nobody waits on. A [`WRITE_TIMEOUT`] still closes the session.
+    pub(crate) async fn send_resumable(
+        &mut self,
+        msg_type: u16,
+        payload: &[u8],
+    ) -> SatelliteResult<()> {
+        self.queue(msg_type, payload)?;
+        self.flush_outbox().await
+    }
+
+    /// Receives and decrypts one message: `(message type, protobuf bytes)`. Pending outbox bytes
+    /// (an interrupted automatic reply) are written first.
     ///
-    /// Cancel-safe: dropping the future before it returns loses no bytes.
-    pub async fn recv(&mut self) -> SatelliteResult<(u16, Vec<u8>)> {
+    /// Cancel-safe: dropping the future before it returns loses no bytes in either direction.
+    pub(crate) async fn recv(&mut self) -> SatelliteResult<(u16, Vec<u8>)> {
         self.ensure_open()?;
+        self.flush_outbox().await?;
         let frame = match self.reader.read_frame(&mut self.stream, MAX_FRAME_LEN).await {
             Ok(frame) => frame,
             Err(err) => return Err(self.fail(err)),
@@ -332,8 +404,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
     }
 
     /// Closes the session (best effort, bounded by one second).
-    pub async fn shutdown(&mut self) {
-        self.failed = true;
+    pub(crate) async fn shutdown(&mut self) {
+        self.close_now();
         let _ = tokio::time::timeout(Duration::from_secs(1), self.stream.shutdown()).await;
     }
 
@@ -342,6 +414,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
     pub(crate) fn set_receiving_nonce_for_test(&mut self, nonce: u64) {
         self.transport.set_receiving_nonce(nonce);
     }
+
+    /// Test hook: a shorter [`WRITE_TIMEOUT`].
+    #[cfg(test)]
+    pub(crate) fn set_write_timeout_for_test(&mut self, limit: Duration) {
+        self.write_timeout = limit;
+    }
+}
+
+/// Writes all of `outbox` to `stream`, removing each chunk only after the socket accepted it
+/// (`poll_write` returning `Pending` wrote nothing), then flushes.
+async fn write_out<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    outbox: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    while !outbox.is_empty() {
+        let written = stream.write(outbox).await?;
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        outbox.drain(..written);
+    }
+    stream.flush().await
 }
 
 /// The client side of the hello and handshake. On success the reader may already hold

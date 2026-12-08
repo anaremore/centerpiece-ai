@@ -7,6 +7,8 @@
 //!
 //! - [`noise`]: wire framing and the Noise handshake (through the `snow` crate; no hand-rolled
 //!   Noise state machine). Plaintext ESPHome API (`0x00` preamble) is refused unconditionally.
+//!   The session type is crate-private: [`SatelliteClient::connect_lan`] is the only public
+//!   initiator.
 //! - [`proto`]: a small, bounded protobuf codec for the handful of `api.proto` messages used here.
 //! - [`client`]: [`SatelliteClient`], whose only production dial path ([`SatelliteClient::connect_lan`])
 //!   checks [`core_connectors::lan_guard::is_lan_unicast_ip`] and the port before opening a socket.
@@ -31,7 +33,9 @@ pub use client::{
     MAX_PENDING_MESSAGES, MIN_PORT, RESPONSE_TIMEOUT,
 };
 pub use error::{SatelliteError, SatelliteResult, Stage};
-pub use noise::{ServerHello, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, MAX_FRAME_LEN, NOISE_PATTERN};
+pub use noise::{
+    ServerHello, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, MAX_FRAME_LEN, NOISE_PATTERN, WRITE_TIMEOUT,
+};
 pub use proto::{Message, ProtoError};
 pub use psk::SatellitePsk;
 pub use registry::{DiscoveredSatellite, SatelliteConfig, ESPHOME_SERVICE_TYPE};

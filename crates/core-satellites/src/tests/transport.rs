@@ -332,17 +332,32 @@ fn server_hello_parsing() {
         parse_server_hello(b"\x01node\x00AA:BB\x00").expect("name and mac"),
         ServerHello { node_name: Some("node".into()), mac: Some("AA:BB".into()) }
     );
+    // Hint fields newer firmware may append are tolerated (and ignored) when NUL-terminated.
+    assert_eq!(
+        parse_server_hello(b"\x01node\x00AA:BB\x00extra\x00\x00more \xff\x00").expect("hints"),
+        ServerHello { node_name: Some("node".into()), mac: Some("AA:BB".into()) }
+    );
     for bad in [
         &b""[..],
         b"\x00node\x00",
         b"\x01node",
         b"\x01node\x00mac",
-        b"\x01node\x00mac\x00extra\x00",
+        b"\x01node\x00mac\x00extra",
+        b"\x01node\x00mac\x00extra\x00tail",
         b"\x01no\xffde\x00",
         b"\x01no\x1bde\x00",
+        b"\x01node\x00m\x1bac\x00",
     ] {
         assert!(parse_server_hello(bad).is_err(), "{bad:?}");
     }
+    // The 256-byte handshake cap holds for the parser itself, hint fields included.
+    let mut huge = b"\x01n\x00m\x00".to_vec();
+    huge.extend(std::iter::repeat_n(b'h', 251));
+    huge.push(0);
+    assert!(matches!(
+        parse_server_hello(&huge),
+        Err(SatelliteError::FrameTooLarge { max: 256, .. })
+    ));
     let mut long = vec![0x01];
     long.extend(std::iter::repeat_n(b'a', 65));
     long.push(0);
@@ -586,6 +601,154 @@ async fn send_cancelled_mid_write_closes_the_session() {
     assert!(client.is_closed(), "a half-written frame must close the session");
     assert!(matches!(client.send_message(&Message::PingRequest).await, Err(SatelliteError::Closed)));
     device.abort();
+}
+
+/// A device that stops reading: a send is bounded by the write timeout and closes the session.
+#[tokio::test]
+async fn stalled_send_times_out_and_closes() {
+    let (client_end, device_end) = tokio::io::duplex(256);
+    let device = tokio::spawn(async move {
+        let session = MockConn::new(device_end)
+            .handshake(&PSK_BYTES)
+            .await
+            .ok()
+            .expect("handshake");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(session);
+    });
+    let mut noise = NoiseStream::handshake_within(client_end, &psk(), LONG)
+        .await
+        .expect("handshake");
+    noise.set_write_timeout_for_test(Duration::from_millis(200));
+    let mut client = SatelliteClient::from_noise(noise, CLIENT_INFO);
+    let audio = Message::VoiceAssistantAudio(VoiceAssistantAudio {
+        data: vec![1; 16 * 1024],
+        end: false,
+        data2: Vec::new(),
+    });
+    let outcome = tokio::time::timeout(Duration::from_secs(2), client.send_message(&audio))
+        .await
+        .expect("the send must be bounded by the write timeout");
+    assert!(matches!(outcome, Err(SatelliteError::Timeout(Stage::Write))), "{outcome:?}");
+    assert!(client.is_closed());
+    assert!(matches!(client.send_message(&Message::PingRequest).await, Err(SatelliteError::Closed)));
+    assert!(matches!(client.recv_message().await, Err(SatelliteError::Closed)));
+    device.abort();
+}
+
+/// The automatic `PingResponse` is bounded by the write timeout too, while receiving.
+#[tokio::test]
+async fn stalled_auto_pong_times_out_and_closes() {
+    // 32 bytes per direction: one 23-byte pong fits, the second cannot be written completely.
+    let (client_end, device_end) = tokio::io::duplex(32);
+    let device = tokio::spawn(async move {
+        let mut s = MockConn::new(device_end)
+            .handshake(&PSK_BYTES)
+            .await
+            .ok()
+            .expect("handshake");
+        for _ in 0..3 {
+            s.send_message(&Message::PingRequest).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut noise = NoiseStream::handshake_within(client_end, &psk(), LONG)
+        .await
+        .expect("handshake");
+    noise.set_write_timeout_for_test(Duration::from_millis(200));
+    let mut client = SatelliteClient::from_noise(noise, CLIENT_INFO);
+    let outcome = client.recv_message_timeout(Duration::from_secs(2)).await;
+    assert!(matches!(outcome, Err(SatelliteError::Timeout(Stage::Write))), "{outcome:?}");
+    assert!(client.is_closed());
+    device.abort();
+}
+
+/// A receive timeout that interrupts an automatic `PingResponse` mid-write leaves the session
+/// usable: the rest of the pong goes out first on the next call, intact and in nonce order.
+#[tokio::test]
+async fn receive_timeout_during_auto_pong_keeps_the_session() {
+    let (client_end, device_end) = tokio::io::duplex(32);
+    let device = tokio::spawn(async move {
+        let mut s = MockConn::new(device_end)
+            .handshake(&PSK_BYTES)
+            .await
+            .ok()
+            .expect("handshake");
+        s.send_message(&Message::PingRequest).await;
+        s.send_message(&Message::PingRequest).await;
+        // Not reading yet: the client's second pong is stuck part-way when its timeout fires.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        // `recv_message` decrypts with the mock's own nonce counter: a torn, duplicated or
+        // reordered frame fails here.
+        assert_eq!(s.recv_message().await, Message::PingResponse);
+        assert_eq!(s.recv_message().await, Message::PingResponse);
+        s.send_message(&Message::VoiceAssistantAudio(VoiceAssistantAudio {
+            data: vec![9; 4],
+            end: true,
+            data2: Vec::new(),
+        }))
+        .await;
+    });
+    let noise = NoiseStream::handshake_within(client_end, &psk(), LONG)
+        .await
+        .expect("handshake");
+    let mut client = SatelliteClient::from_noise(noise, CLIENT_INFO);
+    let first = client.recv_message_timeout(Duration::from_millis(200)).await;
+    assert!(matches!(first, Err(SatelliteError::Timeout(Stage::Receive))), "{first:?}");
+    assert!(!client.is_closed(), "an interrupted automatic pong must not close the session");
+    let Message::VoiceAssistantAudio(audio) =
+        client.recv_message_timeout(LONG).await.expect("session still usable")
+    else {
+        panic!("expected audio");
+    };
+    assert_eq!(audio.data, vec![9; 4]);
+    device.await.expect("the device received both pongs intact");
+}
+
+/// A response that misses `RESPONSE_TIMEOUT` closes the session, so it cannot answer a later
+/// request.
+#[tokio::test]
+async fn response_timeout_closes_the_session() {
+    let (addr, server) = mock::spawn(|conn| async move {
+        let mut s = conn.handshake(&PSK_BYTES).await.ok().expect("handshake");
+        assert_eq!(s.recv_message().await, Message::DeviceInfoRequest);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Late: the client gave up and closed.
+        s.send_message(&Message::DeviceInfoResponse(Box::new(device_info())))
+            .await;
+        s.conn.expect_closed().await;
+    })
+    .await;
+    let mut client = dial(addr).await.expect("handshake");
+    client.set_response_timeout_for_test(Duration::from_millis(100));
+    let err = client.device_info().await.expect_err("late response");
+    assert!(matches!(err, SatelliteError::Timeout(Stage::Response)), "{err:?}");
+    assert!(client.is_closed());
+    assert!(matches!(client.device_info().await, Err(SatelliteError::Closed)));
+    assert!(matches!(client.recv_message().await, Err(SatelliteError::Closed)));
+    server.await.expect("mock finished");
+}
+
+/// A request future dropped before its response arrived leaves the session closed: the late
+/// response must never be read as the answer to something else.
+#[tokio::test]
+async fn abandoned_request_closes_the_session() {
+    let (addr, server) = mock::spawn(|conn| async move {
+        let mut s = conn.handshake(&PSK_BYTES).await.ok().expect("handshake");
+        assert_eq!(s.recv_message().await, Message::DeviceInfoRequest);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        s.send_message(&Message::DeviceInfoResponse(Box::new(device_info())))
+            .await;
+    })
+    .await;
+    let mut client = dial(addr).await.expect("handshake");
+    let dropped = tokio::time::timeout(Duration::from_millis(100), client.device_info()).await;
+    assert!(dropped.is_err(), "the caller gave up first");
+    assert!(client.is_closed());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(matches!(client.recv_message().await, Err(SatelliteError::Closed)));
+    assert!(matches!(client.ping().await, Err(SatelliteError::Closed)));
+    server.await.expect("mock finished");
 }
 
 #[tokio::test]

@@ -6,9 +6,20 @@
 //! link-local, CGNAT, multicast or public address) and every port below [`MIN_PORT`].
 //!
 //! Cancellation: every method is an ordinary future, so dropping it (for example from a
-//! `tokio::select!` or [`tokio::time::timeout`]) cancels it. [`SatelliteClient::recv_message`] is
-//! cancel-safe. A method that was dropped while *writing* leaves the session closed (every later
-//! call returns [`SatelliteError::Closed`]) rather than half-written; redial in that case.
+//! `tokio::select!` or [`tokio::time::timeout`]) cancels it.
+//!
+//! - [`SatelliteClient::recv_message`] and [`SatelliteClient::recv_message_timeout`] are
+//!   cancel-safe, including while answering a device `PingRequest`: the `PingResponse` is queued
+//!   in nonce order and a write interrupted by the cancellation is finished by the next call.
+//! - [`SatelliteClient::send_message`] dropped while writing, and a request
+//!   ([`SatelliteClient::hello`], [`SatelliteClient::connect`], [`SatelliteClient::device_info`],
+//!   [`SatelliteClient::ping`]) dropped before its response arrived, leave the session closed:
+//!   every later call returns [`SatelliteError::Closed`], so a torn frame or a late response can
+//!   never be mistaken for something else. Redial in that case.
+//! - Fail-closed timeouts: a request whose response does not arrive within [`RESPONSE_TIMEOUT`]
+//!   ([`Stage::Response`]) and any write that stalls for [`crate::WRITE_TIMEOUT`]
+//!   ([`Stage::Write`]) close the session. Only the caller's own receive bound
+//!   ([`Stage::Receive`] from [`SatelliteClient::recv_message_timeout`]) leaves it open.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -72,6 +83,11 @@ pub struct SatelliteClient<S = TcpStream> {
     client_info: String,
     pending: VecDeque<Message>,
     hello: Option<HelloResponse>,
+    /// [`RESPONSE_TIMEOUT`] (shorter in tests).
+    response_timeout: Duration,
+    /// Set while a request waits for its response. Still set on entry to another call means that
+    /// request's future was dropped, and its late response could pair with the wrong request.
+    awaiting_response: bool,
 }
 
 impl SatelliteClient<TcpStream> {
@@ -126,6 +142,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SatelliteClient<S> {
             client_info: client_info.to_owned(),
             pending: VecDeque::new(),
             hello: None,
+            response_timeout: RESPONSE_TIMEOUT,
+            awaiting_response: false,
         }
     }
 
@@ -133,6 +151,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SatelliteClient<S> {
     #[cfg(test)]
     pub(crate) fn noise_mut(&mut self) -> &mut NoiseStream<S> {
         &mut self.noise
+    }
+
+    /// Test hook: a shorter [`RESPONSE_TIMEOUT`].
+    #[cfg(test)]
+    pub(crate) fn set_response_timeout_for_test(&mut self, limit: Duration) {
+        self.response_timeout = limit;
+    }
+
+    /// Closes the session (best effort, bounded); every later call returns
+    /// [`SatelliteError::Closed`].
+    pub(crate) async fn close(&mut self) {
+        self.awaiting_response = false;
+        self.noise.shutdown().await;
+    }
+
+    /// Refuses to go on after a request whose future was dropped before its response arrived.
+    fn ensure_no_abandoned_request(&mut self) -> SatelliteResult<()> {
+        if self.awaiting_response {
+            self.noise.close_now();
+            return Err(SatelliteError::Closed);
+        }
+        Ok(())
     }
 
     /// What the device's (unauthenticated) server hello announced.
@@ -147,10 +187,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SatelliteClient<S> {
         self.hello.as_ref()
     }
 
-    /// Whether the session has failed or been closed.
+    /// Whether the session has failed or been closed (including by a request dropped before its
+    /// response arrived).
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.noise.is_closed()
+        self.noise.is_closed() || self.awaiting_response
     }
 
     /// Sends `HelloRequest` and waits for `HelloResponse`. A device with another API major
@@ -217,8 +258,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SatelliteClient<S> {
         Ok(())
     }
 
-    /// Encodes and sends one message.
+    /// Encodes and sends one message, bounded by [`crate::WRITE_TIMEOUT`] (which closes the
+    /// session). Dropping this future mid-write closes the session.
     pub async fn send_message(&mut self, message: &Message) -> SatelliteResult<()> {
+        self.ensure_no_abandoned_request()?;
+        self.send_unchecked(message).await
+    }
+
+    async fn send_unchecked(&mut self, message: &Message) -> SatelliteResult<()> {
         if matches!(message, Message::Unknown { .. }) {
             return Err(SatelliteError::Protocol("cannot send an unknown message"));
         }
@@ -228,16 +275,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SatelliteClient<S> {
 
     /// The next message from the device (earlier unsolicited ones first). The device's own
     /// `PingRequest`s are answered here and not returned; its `DisconnectRequest` is answered,
-    /// closes the session and returns [`SatelliteError::Disconnected`]. Cancel-safe while waiting.
+    /// closes the session and returns [`SatelliteError::Disconnected`].
+    ///
+    /// Cancel-safe: dropping it loses no received bytes, and an automatic `PingResponse` whose
+    /// write was interrupted is finished by the next call. A pending reply that cannot be
+    /// written within [`crate::WRITE_TIMEOUT`] closes the session ([`Stage::Write`]).
     pub async fn recv_message(&mut self) -> SatelliteResult<Message> {
+        self.ensure_no_abandoned_request()?;
         if let Some(message) = self.pending.pop_front() {
             return Ok(message);
         }
         self.recv_inner().await
     }
 
-    /// [`Self::recv_message`] bounded by `limit` ([`SatelliteError::Timeout`] leaves the session
-    /// usable).
+    /// [`Self::recv_message`] bounded by `limit`. Its [`Stage::Receive`] timeout leaves the session
+    /// usable (see [`Self::recv_message`] for why that holds even mid-`PingResponse`).
     pub async fn recv_message_timeout(&mut self, limit: Duration) -> SatelliteResult<Message> {
         tokio::time::timeout(limit, self.recv_message())
             .await
@@ -280,9 +332,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SatelliteClient<S> {
                 }
             };
             match message {
-                Message::PingRequest => self.send_message(&Message::PingResponse).await?,
+                Message::PingRequest => {
+                    // Queued (nonce spent) before the first await, and written resumably: a
+                    // cancelled receive keeps a usable session and the next call finishes it.
+                    let pong = Message::PingResponse;
+                    self.noise
+                        .send_resumable(pong.msg_type(), &pong.encode()?)
+                        .await?;
+                }
                 Message::DisconnectRequest(_) => {
-                    let _ = self.send_message(&Message::DisconnectResponse).await;
+                    let _ = self.send_unchecked(&Message::DisconnectResponse).await;
                     self.noise.shutdown().await;
                     return Err(SatelliteError::Disconnected);
                 }
@@ -296,7 +355,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SatelliteClient<S> {
         self.request_any(&[expected]).await
     }
 
+    /// Waits up to [`RESPONSE_TIMEOUT`] for a message of one of the `expected` types, queuing
+    /// others. Fails closed: on timeout the session is shut down (a late response would otherwise
+    /// answer the next request), and a dropped call leaves the session closed.
     async fn request_any(&mut self, expected: &[u16]) -> SatelliteResult<Message> {
+        self.ensure_no_abandoned_request()?;
+        self.awaiting_response = true;
+        let limit = self.response_timeout;
         let wait = async {
             loop {
                 let message = self.recv_inner().await?;
@@ -310,8 +375,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SatelliteClient<S> {
                 self.pending.push_back(message);
             }
         };
-        tokio::time::timeout(RESPONSE_TIMEOUT, wait)
-            .await
-            .map_err(|_| SatelliteError::Timeout(Stage::Response))?
+        let outcome = tokio::time::timeout(limit, wait).await;
+        self.awaiting_response = false;
+        match outcome {
+            Ok(result) => result,
+            Err(_) => {
+                self.noise.close_now();
+                self.noise.shutdown().await;
+                Err(SatelliteError::Timeout(Stage::Response))
+            }
+        }
     }
 }
