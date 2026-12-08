@@ -18,16 +18,10 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
 2. **#88 (`v0.8` Release Polish, Tier C):** Refresh `README.md`, capture fresh zero-PII high-DPI desktop & mobile screenshots (showing `#82` warm obsidian/paper UI, Usage, Memory Lifecycle/Conflicts, Health Connect + Finance), and update docs/release notes at the `v0.8` milestone.
 3. **Follow-up (#77b, Tier A):** OS-memory-limited subprocess sandbox for PDF extraction (Job Object / `setrlimit`) to bound hostile `lopdf` integer-array AST expansion (`ARCHITECTURE.md` §6.6a).
 4. **Hardware Track — ESP32-S3 Voice Satellite (Waveshare ESP32-S3-Audio-Board ordered; ESPHome Native API):**
-   - **PR 1 (Tier A):** `crates/core-satellites` pure-Rust ESPHome Native API client (`Noise_NNpsk0_25519_ChaChaPoly_SHA256` outbound LAN TCP `:6053`, `lan_guard::is_lan_unicast_ip`, Vault-sealed PSK, mDNS IP heal).
+   - **#90 / PR 1 (Tier A, Active Now):** `crates/core-satellites` pure-Rust ESPHome Native API client (`Noise_NNpsk0_25519_ChaChaPoly_SHA256` outbound LAN TCP `:6053`, `lan_guard::is_lan_unicast_ip`, Vault-sealed PSK, mDNS IP heal).
    - **PR 2 (Tier A/B):** Live satellite voice turn (`microWakeWord` v2 + SpeexDSP AEC → 16 kHz PCM → Parakeet STT → `< 30 ms` room-hint reflex / local Qwen → streaming Kokoro TTS 24k→16k + barge-in cancellation).
    - **PR 3 (Tier B):** `Settings → Devices` satellite discovery, room assignment & `[Chime / Test]` UI (Phase 2 ready for ESPHome `lvgl` display + `esp32_camera` local vision).
-
----
-
-## Parked for Carbon Architecture Review (When Carbon Frees Up)
-
-- **Spotify `shunt` (`spotify/portal-ai-plugins`):** `PreToolUse` local-model digest for big files (`>350` lines) / noisy logs to cut cloud token burn — evaluate for our own factory workflow and `Public`/`CloudAllowed` turns (never `LocalOnly` per `ADR-025`).
-- **Local Boss → Cloud Consultant (`ask_cloud_reasoner`, non-ablated):** Invert `shunt` for private turns so the local model holds 100% of `TaintedContext` and can call a gated `ask_cloud_reasoner(abstract_question)` tool to get frontier reasoning on a de-identified sub-problem, then join the answer locally. Security boundary strictly in Rust: (1) deterministic Hard-PII + vault-entity scan rejecting leaks before egress, (2) 1-tap exact-payload inline approval (`/api/v1/approvals`) showing the verbatim outgoing query as the *only* gate minting `CloudCleared<T>`, and (3) `UntrustedExternal` prompt-injection hardening.
+5. **#91 (Post-`v0.8`, Tier A, gated on `eval-harness`): User-Triggered `ADR-032` Extension — *"Ask Cloud (De-identified)…"* (Local Boss → Cloud Consultant → Local Join):** On `LocalOnly`/pinned replies, user taps `Ask Cloud (De-identified)…` → `ForceLocal` RAM-only draft (`<= 600` chars) → 3-layer Rust scan (`scrub_hard_pii` + vault entity dict + turn/PDF overlap) → editable exact-payload approval (`SHA-256`-bound single-use token, loopback or mobile `BiometricGate`, blocked under `StrictLocal`, honest account-linkability + `UntrustedExternal` disclosure) → stateless 1-shot cloud call (`0` history, `0` tools, fixed 1-line prompt) → `ForceLocal` synthesis persisted with `pinned_local = true` forever. *(Carbon consultation: Spotify `shunt` and autonomous `ask_cloud_reasoner` tool skipped.)*
 
 ---
 
