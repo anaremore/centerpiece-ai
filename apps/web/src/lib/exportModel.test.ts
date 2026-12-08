@@ -150,7 +150,7 @@ const webSearch = card(
   {
     kind: "web_search",
     query: "heat pumps",
-    source_label: "Wikipedia",
+    source_label: "SearXNG",
     results: [
       { title: "Heat pump", url: "https://en.wikipedia.org/wiki/Heat_pump", domain: "x", snippet: "Moves heat" },
       { title: "Router", url: "https://192.168.1.1/", domain: "x", snippet: "private" },

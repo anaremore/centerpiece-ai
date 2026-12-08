@@ -149,8 +149,9 @@ pub use web_images::{
     BRAVE_VAULT_KEY, WEB_SERVER_ID,
 };
 pub use web_search::{
-    HttpsWebSearchNet, SearchSource, WebSearch, WebSearchNet, MAX_SEARCH_BODY_BYTES,
-    MAX_WEB_QUERY_CHARS, SEARCH_WEB, WEB_SEARCH_TIMEOUT,
+    parse_searxng_url, HttpsWebSearchNet, PinnedSearxngResolver, ReservedPorts, SearchSource,
+    SearxngTarget, SearxngUrlError, WebSearch, WebSearchNet, MAX_SEARCH_BODY_BYTES,
+    MAX_WEB_QUERY_CHARS, MIN_SEARXNG_PORT, SEARCH_WEB, SEARXNG_VAULT_KEY, WEB_SEARCH_TIMEOUT,
 };
 pub use simplefin_claim::{
     claim_url_of_token, simplefin_slug_of_vault_key, simplefin_vault_key, ClaimError,
@@ -415,9 +416,18 @@ impl AppState {
     /// internet. For tests; call it before [`start_web_tools`].
     #[must_use]
     pub fn with_web_search_net(mut self, net: Arc<dyn WebSearchNet>) -> Self {
-        let images = web_images::WebImages::new(self.web_images.net())
-            .with_search(Arc::new(web_search::WebSearch::new(net)));
+        let search = web_search::WebSearch::new(net);
+        search.set_config_searxng_url(self.web_images.search.config_searxng_url());
+        let images = web_images::WebImages::new(self.web_images.net()).with_search(Arc::new(search));
         self.web_images = Arc::new(images);
+        self
+    }
+
+    /// Issue #97b: `[daemon.web_search] searxng_url` of `config.toml`, already checked by
+    /// [`parse_searxng_url`]. It pins the address over one saved in Settings.
+    #[must_use]
+    pub fn with_searxng_url(self, url: Option<String>) -> Self {
+        self.web_images.search.set_config_searxng_url(url);
         self
     }
 
@@ -1005,6 +1015,13 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/connectors/brave-search",
             post(web_images::brave_save).delete(web_images::brave_delete),
+        )
+        // Issue #97b: a self-hosted SearXNG for `web__search`, and which provider is in use. This
+        // machine only (the handlers also refuse a paired device); never echoes the address.
+        .route("/connectors/web-search/status", get(web_search::status))
+        .route(
+            "/connectors/searxng",
+            post(web_search::save_searxng).delete(web_search::delete_searxng),
         )
         // Google Photos Picker import (Issue #13d): this machine only, like the rest of Google.
         .route(

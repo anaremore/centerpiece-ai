@@ -709,7 +709,7 @@ describe("web search cards (card.v1 `web_search`, Issue #97)", () => {
     card: {
       kind: "web_search",
       query: "heat pumps",
-      source_label: "Wikipedia",
+      source_label: "SearXNG",
       results: [
         hit("javascript:alert(document.cookie)"),
         hit("data:text/html,<script>alert(1)</script>"),

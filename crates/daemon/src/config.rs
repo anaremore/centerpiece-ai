@@ -213,6 +213,18 @@ pub struct DaemonSection {
     pub quota_probe_cmd: Option<Vec<String>>,
     /// Issue #86 (ADR-052): LAN-direct for paired devices at home. Off unless `enabled = true`.
     pub lan: LanSection,
+    /// Issue #97b (`ADR-059`): the provider of the daemon's `web__search`.
+    pub web_search: WebSearchSection,
+}
+
+/// `[daemon.web_search]`: an optional self-hosted SearXNG for `web__search`. It pins the address
+/// over one saved in Settings. Only `http://` on loopback (`127.0.0.1`, `[::1]`, `localhost`) or
+/// `http(s)://` on a private LAN IP literal, with an explicit port of 1024 or higher
+/// (`core_api::parse_searxng_url`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebSearchSection {
+    pub searxng_url: Option<String>,
 }
 
 /// `[daemon.lan]`: a TLS WebSocket listener on this machine's RFC 1918 / ULA addresses only,
@@ -268,6 +280,7 @@ impl Default for DaemonSection {
             push: None,
             quota_probe_cmd: None,
             lan: LanSection::default(),
+            web_search: WebSearchSection::default(),
         }
     }
 }
@@ -490,6 +503,39 @@ impl Config {
             daemon.lan.port >= 1024,
             "daemon.lan.port must be 1024 or higher"
         );
+        if let Some(url) = &daemon.web_search.searxng_url {
+            let target = core_api::parse_searxng_url(url).context("in [daemon.web_search]")?;
+            // Issue #97b Fix R1 (SF-1): include every statically configured daemon/local-service
+            // port so collisions fail fast at startup; live ports are checked again on every search.
+            let mut own = std::collections::BTreeSet::from([
+                bind.port(),
+                daemon.lan.port,
+                core_api::DEFAULT_LAN_PORT,
+                11434,
+            ]);
+            if let Ok(parsed) = reqwest::Url::parse(&app.local_llm_base_url) {
+                if let Some(port) = parsed.port_or_known_default() {
+                    own.insert(port);
+                }
+            }
+            if let Some(audio) = &daemon.audio {
+                if let Ok(parsed) = reqwest::Url::parse(&audio.stt_base_url) {
+                    if let Some(port) = parsed.port_or_known_default() {
+                        own.insert(port);
+                    }
+                }
+                if let Some(tts) = &audio.tts_base_url {
+                    if let Ok(parsed) = reqwest::Url::parse(tts) {
+                        if let Some(port) = parsed.port_or_known_default() {
+                            own.insert(port);
+                        }
+                    }
+                }
+            }
+            target
+                .check_reserved(&own)
+                .context("in [daemon.web_search]")?;
+        }
         if let Some(keep_alive) = &daemon.local_keep_alive {
             validate_ollama_keep_alive(keep_alive.trim()).context("daemon.local_keep_alive")?;
         }
@@ -978,6 +1024,36 @@ bind = \"0.0.0.0\"",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Issue #97b: `[daemon.web_search] searxng_url` is optional and strict: loopback or a LAN IP
+    /// literal with an explicit port of 1024 or higher, never the daemon's own ports.
+    #[test]
+    fn searxng_url_is_optional_and_checked() {
+        assert!(parse("").expect("defaults").daemon.web_search.searxng_url.is_none());
+        for good in ["http://127.0.0.1:8888", "http://localhost:8888/", "http://192.168.1.20:8080/searx"] {
+            let text = format!("[daemon.web_search]
+searxng_url = \"{good}\"");
+            let config = parse(&text).unwrap_or_else(|err| panic!("{good}: {err:#}"));
+            assert_eq!(config.daemon.web_search.searxng_url.as_deref(), Some(good));
+        }
+        for bad in [
+            "https://searx.example.org:8888",
+            "http://169.254.169.254:8888",
+            "http://127.0.0.1",
+            "http://127.0.0.1:80",
+            "http://127.0.0.1:8420",
+            "http://127.0.0.1:47480",
+            "http://127.0.0.1:11434",
+            "http://u:p@127.0.0.1:8888",
+            "http://127.0.0.1:8888/?q=x",
+        ] {
+            let text = format!("[daemon.web_search]
+searxng_url = \"{bad}\"");
+            assert!(parse(&text).is_err(), "{bad}");
+        }
+        assert!(parse("[daemon.web_search]
+brave = true").is_err(), "unknown keys are refused");
     }
 
     #[test]
