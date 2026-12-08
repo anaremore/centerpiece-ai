@@ -105,13 +105,15 @@ export function moveSwipe(state: SwipeState, x: number, y: number, t: number): S
 /** What letting go does: back to rest, open on the two actions, or archive. */
 export type SwipeRelease = "none" | "close" | "open" | "commit";
 
-export function releaseSwipe(state: SwipeState): SwipeRelease {
+export function releaseSwipe(state: SwipeState, endTime?: number): SwipeRelease {
   if (state.phase !== "swipe") return "none";
   const travelled = -state.offset;
   if (state.deep) return "commit";
-  if (state.vx < -FLICK_VELOCITY && travelled >= FLICK_MIN_PX) return "commit";
-  if (state.vx > FLICK_VELOCITY) return "close";
-  if (state.vx < -FLICK_VELOCITY) return "open";
+  // A finger that pauses for > VELOCITY_WINDOW_MS before lifting settles by distance, not an old flick.
+  const vx = endTime !== undefined && endTime - state.lastT > VELOCITY_WINDOW_MS ? 0 : state.vx;
+  if (vx < -FLICK_VELOCITY && travelled >= FLICK_MIN_PX) return "commit";
+  if (vx > FLICK_VELOCITY) return "close";
+  if (vx < -FLICK_VELOCITY) return "open";
   return travelled >= SNAP_PX / 2 ? "open" : "close";
 }
 

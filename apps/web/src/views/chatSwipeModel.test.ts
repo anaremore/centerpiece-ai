@@ -136,6 +136,14 @@ describe("release", () => {
     assert.equal(releaseSwipe(state), "close");
   });
 
+  it("preserves flick velocity across a short pointerup gap, but clears it after a pause", () => {
+    const flick = drag([[-12, 0, 10], [-96, 0, 80]]);
+    assert.equal(releaseSwipe(flick, 88), "commit");
+    assert.equal(releaseSwipe(flick, 250), "open");
+    const closeFlick = drag([[12, 0, 10], [48, 0, 40]], true);
+    assert.equal(releaseSwipe(closeFlick, 48), "close");
+  });
+
   it("lets a finger that stops before lifting decide by distance, not a stale flick", () => {
     let state = drag([[-12, 0, 10], [-60, 0, 60]]);
     state = moveSwipe(state, 140, 300, 400);

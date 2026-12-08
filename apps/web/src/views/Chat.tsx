@@ -1545,7 +1545,7 @@ export function Chat({
           {messages.length === 0 && !turn && !error && (
             <>
             {/* Issue #93: the empty canvas's faint brass light, behind the welcome. */}
-            <div aria-hidden className="lamp-wash pointer-events-none absolute inset-x-0 top-0 h-[560px]" />
+            <div aria-hidden className="lamp-wash pointer-events-none absolute inset-x-0 top-0 h-[560px] max-h-full" />
             <div className="relative m-auto flex w-full max-w-xl flex-col items-center gap-6 text-center text-muted">
               <div>
                 <p className="text-lg font-medium tracking-tight text-text">What is on your mind?</p>
@@ -2192,7 +2192,6 @@ function ChatListRow({
             safeRight: safeInset("right"),
           };
           if (!acceptsPointer(event, viewport)) return;
-          onSwipeStart();
           drag.current = {
             pointer: event.pointerId,
             state: startSwipe(event.clientX, event.clientY, event.timeStamp, event.currentTarget.offsetWidth, open),
@@ -2208,6 +2207,7 @@ function ChatListRow({
           }
           if (next.phase === "swipe") {
             if (held.state.phase === "pending") {
+              onSwipeStart();
               swallowClick.current = true;
               event.currentTarget.setPointerCapture?.(event.pointerId);
               rowRef.current?.setAttribute("data-dragging", "");
@@ -2220,8 +2220,16 @@ function ChatListRow({
         onPointerUp={(event) => {
           const held = drag.current;
           if (!held || held.pointer !== event.pointerId) return;
-          const last = moveSwipe(held.state, event.clientX, event.clientY, event.timeStamp);
-          finish(event.pointerId, releaseSwipe(last), last);
+          const moved = event.clientX !== held.state.lastX;
+          const last = moved ? moveSwipe(held.state, event.clientX, event.clientY, event.timeStamp) : held.state;
+          if (last.phase === "swipe") {
+            if (held.state.phase === "pending") onSwipeStart();
+            swallowClick.current = true;
+            window.setTimeout(() => {
+              swallowClick.current = false;
+            }, 400);
+          }
+          finish(event.pointerId, releaseSwipe(last, event.timeStamp), last);
         }}
         onPointerCancel={(event) => {
           const held = drag.current;
