@@ -171,6 +171,7 @@ fn prepared() -> PreparedRequest {
         priority: LocalPriority::Interactive,
         effort: None,
         tool_choice: None,
+        allow_web_search: false,
     }
 }
 

@@ -142,6 +142,30 @@ pub enum TurnStatus {
     RunningTool { label: String },
 }
 
+/// Issue #96 (`ADR-058`): the status shown while a subscription CLI runs its own web search.
+pub const WEB_SEARCH_STATUS_LABEL: &str = "Searching the web…";
+
+/// Issue #96 (`ADR-058`): whether a cloud turn may use the subscription CLI's own server-side web
+/// search. Only when the owner turned it on, the turn is not kept on this device, it is not a tool
+/// follow-up (`answer_only`), and everything it carries to the cloud is `Public` and nothing else:
+/// never a personal domain, also not one the user consented to send (`Email`, `Notes`) or one the
+/// policy lets go without asking (`open_default`).
+#[must_use]
+pub fn cloud_web_search_allowed(
+    policy: &PrivacyPolicy,
+    cloud_domains: &BTreeSet<DomainTag>,
+    answer_only: bool,
+    force_local: bool,
+    is_background: bool,
+) -> bool {
+    policy.allow_cloud_web_search
+        && !force_local
+        && !answer_only
+        && !is_background
+        && cloud_domains.len() == 1
+        && cloud_domains.contains(&DomainTag::Public)
+}
+
 /// Receives the [`TurnStatus`] of a turn as it happens. Called synchronously from the router, so it
 /// must not block.
 #[derive(Clone)]
@@ -525,6 +549,10 @@ pub struct RoutedStream {
     reserved_micro_usd: u64,
     /// Every paid dispatch of this turn (`BackendSwitch::est_cost_micro_usd`).
     switch_cost_micro_usd: u64,
+    /// Issue #96: where "Searching the web…" goes (`RouteRequest::status`).
+    status: Option<TurnStatusSink>,
+    /// Issue #96 (`ADR-058`): the cloud backend ran a web search for this turn.
+    web_searched: bool,
 }
 
 /// Issue #63a: what a turn's `usage_events` row needs beyond the stream itself, fixed when the
@@ -658,7 +686,33 @@ impl RoutedStream {
             usage_settled: false,
             reserved_micro_usd: initial_paid,
             switch_cost_micro_usd: initial_paid,
+            status: None,
+            web_searched: false,
         }
+    }
+
+    fn with_status(mut self, status: Option<TurnStatusSink>) -> Self {
+        self.status = status;
+        self
+    }
+
+    /// Issue #96 (`ADR-058`): the cloud backend searched the web. What came back is outside text
+    /// the answer is built from, so the reply is `UntrustedExternal`, whatever the turn was.
+    /// Shown as a status, like one of the model's own tool calls.
+    fn note_web_search(&mut self) {
+        self.web_searched = true;
+        self.decision.trust = self.decision.trust.combine(TrustTaint::UntrustedExternal);
+        if let Some(status) = &self.status {
+            status.emit(TurnStatus::RunningTool {
+                label: WEB_SEARCH_STATUS_LABEL.to_owned(),
+            });
+        }
+    }
+
+    /// Issue #96: whether the cloud backend searched the web for this turn.
+    #[must_use]
+    pub const fn web_searched(&self) -> bool {
+        self.web_searched
     }
 
     fn with_action_breadcrumbs(mut self, breadcrumbs: &[String]) -> Self {
@@ -676,6 +730,7 @@ impl RoutedStream {
     async fn pull(&mut self) -> Option<RouterResult<StreamChunk>> {
         loop {
             match self.stream.next().await? {
+                Ok(StreamChunk::WebSearch) => self.note_web_search(),
                 Ok(StreamChunk::BackendSwitched(switch)) => {
                     if let Err(err) = self.record_switch(switch).await {
                         return Some(Err(err));
@@ -910,7 +965,7 @@ impl RoutedStream {
                         self.usage.load_ms = u.load_ms;
                     }
                 }
-                StreamChunk::Done | StreamChunk::BackendSwitched(_) => {}
+                StreamChunk::Done | StreamChunk::BackendSwitched(_) | StreamChunk::WebSearch => {}
             }
         }
         Some(item)
@@ -2035,6 +2090,16 @@ impl ModelRouter {
                 });
                 let mut cloud_prepared = cloud_prepared;
                 cloud_prepared.effort = Some(profile.effort.effort);
+                // Issue #96 (`ADR-058`): decided from what the clean room carries, never from the
+                // turn's own input alone. The CLI dispatcher checks the cleared domains again.
+                let web_search = cloud_web_search_allowed(
+                    &policy,
+                    &clean.domains,
+                    req.answer_only,
+                    force_local,
+                    req.priority == LocalPriority::Background,
+                );
+                cloud_prepared.allow_web_search = web_search;
                 let goal_count = select_goals_for_turn(&profile.goals, &clean.domains).len();
 
                 let est_input_tokens = cloud_prepared.estimated_input_tokens();
@@ -2124,6 +2189,7 @@ impl ModelRouter {
                                     "redactions": redaction_summary(&redactions),
                                     "effort": profile.effort.effort,
                                     "effort_reason": profile.effort.reason,
+                                    "web_search_allowed": web_search,
                                 }),
                                 now,
                             )
@@ -2196,7 +2262,8 @@ impl ModelRouter {
                                         req.verified_cards.clone(),
                                         meta,
                                     )
-                                    .with_action_breadcrumbs(&req.action_breadcrumbs);
+                                    .with_action_breadcrumbs(&req.action_breadcrumbs)
+                                    .with_status(req.status.clone());
                                     // Do not record a phantom cloud row if local fallback fails to start.
                                     routed.usage_settled = true;
                                     routed.fall_back_local(fallback).await?;
@@ -2216,7 +2283,8 @@ impl ModelRouter {
                             req.verified_cards.clone(),
                             meta,
                         )
-                        .with_action_breadcrumbs(&req.action_breadcrumbs))
+                        .with_action_breadcrumbs(&req.action_breadcrumbs)
+                        .with_status(req.status.clone()))
                     }
                     Err(CloudGateError::ConsentRequired { domains, trust }) => {
                         let domain_list: Vec<&str> =
@@ -2874,4 +2942,54 @@ pub(crate) fn estimate_cost_usd(
     let input_cost = (est_input_tokens as f64 / 1_000_000.0) * input_cost_per_million;
     let output_cost = (est_output_tokens as f64 / 1_000_000.0) * output_cost_per_million;
     ((input_cost + output_cost) * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod web_search_gate_tests {
+    use super::*;
+
+    /// Issue #96 (`ADR-058`): every combination of the toggle, the domains, `answer_only` and a
+    /// local lock. Only the toggle on, `Public` alone, not a follow-up and not kept local allows
+    /// it; a personal domain never does, whatever the policy says about it.
+    #[test]
+    fn only_strictly_public_turns_with_the_toggle_on_may_search() {
+        let mut open = PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault);
+        for domain in DomainTag::ALL {
+            open.set_policy(domain, DomainPolicy::CloudAllowed);
+        }
+        let mut sets: Vec<BTreeSet<DomainTag>> = vec![BTreeSet::new()];
+        for domain in DomainTag::ALL {
+            sets.push(BTreeSet::from([domain]));
+            sets.push(BTreeSet::from([DomainTag::Public, domain]));
+        }
+        for toggle in [false, true] {
+            let mut policy = open.clone();
+            policy.allow_cloud_web_search = toggle;
+            for domains in &sets {
+                for answer_only in [false, true] {
+                    for force_local in [false, true] {
+                        for is_background in [false, true] {
+                            let allowed = cloud_web_search_allowed(
+                                &policy,
+                                domains,
+                                answer_only,
+                                force_local,
+                                is_background,
+                            );
+                            let expected = toggle
+                                && !answer_only
+                                && !force_local
+                                && !is_background
+                                && *domains == BTreeSet::from([DomainTag::Public]);
+                            assert_eq!(
+                                allowed, expected,
+                                "toggle={toggle} {domains:?} answer_only={answer_only} \
+                                 force_local={force_local} is_background={is_background}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

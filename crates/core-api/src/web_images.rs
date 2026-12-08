@@ -1232,16 +1232,66 @@ pub(crate) fn with_web_card(cards: &[HydratedCard], web: HydratedCard) -> Vec<Hy
     out
 }
 
-/// Words of a request for images that say nothing about what to find.
+/// Words of a request for images that say nothing about what to find. Issue #96: also the words
+/// of "search the web for …" / "get me …" / "fetch …" / "pull up …" requests.
 const REQUEST_WORDS: &[&str] = &[
-    "a", "an", "any", "can", "could", "display", "do", "does", "find", "for", "give", "i",
-    "image", "images", "like", "look", "looks", "me", "of", "photo", "photos", "pic", "pics",
-    "picture", "pictures", "please", "see", "show", "some", "the", "what", "would", "you",
+    "a", "an", "any", "can", "could", "display", "do", "does", "fetch", "find", "for", "get",
+    "give", "i", "image", "images", "internet", "like", "look", "looks", "me", "of", "online",
+    "photo", "photos", "pic", "pics", "picture", "pictures", "please", "pull", "search",
+    "searching", "see", "show", "some", "the", "up", "web", "what", "would", "you",
 ];
 /// Nouns that ask for images.
 const IMAGE_NOUNS: &[&str] = &["image", "images", "photo", "photos", "picture", "pictures", "pic", "pics"];
-/// Verbs that ask to be shown something.
+/// Unambiguous verbs that ask to be shown something.
 const SHOW_VERBS: &[&str] = &["show", "see", "find", "display", "look"];
+
+/// Whether `tokens` (with an image noun at `noun_at`) is an explicit request to be shown images
+/// rather than a technical question or unrelated sentence mentioning `get`/`fetch`/`pull`/`search`
+/// (Issue #96 Fix R1, SF-1 / S2).
+fn is_explicit_image_request(message: &str, tokens: &[&str], noun_at: usize) -> bool {
+    if message.contains('\n')
+        || message.contains("()")
+        || message.contains("::")
+        || message.contains('`')
+    {
+        return false;
+    }
+    if let [first, second, ..] = tokens {
+        if matches!(
+            (*first, *second),
+            ("how", "do" | "does" | "to" | "can") | ("why", "do" | "does" | "is" | "are" | "did")
+        ) {
+            return false;
+        }
+    }
+    let before = &tokens[..noun_at];
+    if before.iter().any(|t| SHOW_VERBS.contains(t)) {
+        return true;
+    }
+    // "search [the web/internet/online] for <image>"
+    if let Some(search_at) = before.iter().position(|t| *t == "search" || *t == "searching") {
+        if before[search_at + 1..].contains(&"for") {
+            return true;
+        }
+    }
+    // "pull up <image>"
+    if before.windows(2).any(|w| w == ["pull", "up"]) {
+        return true;
+    }
+    // "get me <image>" or leading "[please|can you|could you] fetch <image>"
+    let lead_end = match before {
+        ["please", ..] => 1,
+        ["can" | "could", "you", ..] => 2,
+        _ => 0,
+    };
+    let rest = &before[lead_end..];
+    if matches!(rest, ["get", "me", ..] | ["fetch", ..]) {
+        return true;
+    }
+    // Bare noun phrase like "pictures of Japanese joinery".
+    tokens.get(noun_at + 1) == Some(&"of")
+        && !matches!(tokens.first(), Some(&"i" | &"we" | &"my" | &"our"))
+}
 
 /// Issue #39a: what to search for when `message` explicitly asks to see images ("show me photos
 /// of nudibranchs", "pictures of Japanese joinery"), else `None`.
@@ -1253,9 +1303,7 @@ pub fn explicit_image_query(message: &str) -> Option<String> {
         .filter(|t| !t.is_empty())
         .collect();
     let noun_at = tokens.iter().position(|t| IMAGE_NOUNS.contains(t))?;
-    let asks = tokens.iter().any(|t| SHOW_VERBS.contains(t))
-        || tokens.get(noun_at + 1) == Some(&"of");
-    if !asks {
+    if !is_explicit_image_request(message, &tokens, noun_at) {
         return None;
     }
     let topic: Vec<&str> = tokens

@@ -106,6 +106,11 @@ pub enum StreamChunk {
     BackendSwitched(BackendSwitch),
     ToolCallDelta(ToolCallDelta),
     Usage(UsageMetrics),
+    /// Issue #96 (`ADR-058`): a subscription CLI started one of its own server-side web searches
+    /// (only ever on a turn the router allowed it for). Carries nothing the search was about.
+    /// Never reaches a `RoutedStream` caller: the router shows "Searching the web…" and marks the
+    /// reply `UntrustedExternal`.
+    WebSearch,
     Done,
 }
 
@@ -1019,10 +1024,20 @@ pub(crate) fn build_anthropic_request_body(request: &PreparedRequest) -> Value {
         Value::from(request.max_tokens.unwrap_or(4096)),
     );
     map.insert("stream".to_owned(), Value::Bool(true));
-    map.insert(
-        "system".to_owned(),
-        Value::String(request.system_prompt.clone()),
-    );
+    // Issue #96 (`ADR-058`): Zone 1 is the stable prefix of every turn, so it is marked as a
+    // prompt-cache breakpoint; `cache_read_input_tokens` (read in `parse_anthropic_sse_payload`)
+    // then reports the reuse. An empty text block is refused by the API, so an empty system
+    // prompt stays a plain (empty) string.
+    let system = if request.system_prompt.is_empty() {
+        Value::String(String::new())
+    } else {
+        json!([{
+            "type": "text",
+            "text": request.system_prompt,
+            "cache_control": { "type": "ephemeral" },
+        }])
+    };
+    map.insert("system".to_owned(), system);
     map.insert("messages".to_owned(), Value::Array(messages));
 
     if !request.tools.is_empty() {
@@ -1592,6 +1607,26 @@ mod tests {
         );
     }
 
+    /// Issue #96 (`ADR-058`): the Zone 1 system prompt is sent as one text block marked as an
+    /// ephemeral prompt-cache breakpoint, and an empty one stays a plain empty string (the API
+    /// refuses an empty text block). Fails without the fix: `system` was a bare string.
+    #[test]
+    fn anthropic_zone1_system_block_is_cached() {
+        let mut request = bare_request("claude-sonnet-5-5");
+        request.system_prompt = "Zone 1: who you are.".to_owned();
+        let body = build_anthropic_request_body(&request);
+        assert_eq!(
+            body["system"],
+            json!([{
+                "type": "text",
+                "text": "Zone 1: who you are.",
+                "cache_control": { "type": "ephemeral" },
+            }])
+        );
+        let empty = build_anthropic_request_body(&bare_request("claude-sonnet-5-5"));
+        assert_eq!(empty["system"], json!(""));
+    }
+
     #[test]
     fn anthropic_prompt_tokens_include_the_cached_prefix() {
         let start = json!({"type": "message_start", "message": {"usage": {
@@ -1625,6 +1660,7 @@ mod tests {
             priority: crate::config::LocalPriority::Interactive,
             effort: None,
             tool_choice: None,
+            allow_web_search: false,
         }
     }
 
@@ -1718,6 +1754,7 @@ mod tests {
             priority: crate::config::LocalPriority::Interactive,
             effort: None,
             tool_choice: None,
+            allow_web_search: false,
         };
         let mut body = build_openai_request_body(&request);
         assert_eq!(body["stream_options"], json!({ "include_usage": true }));

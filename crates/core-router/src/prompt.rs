@@ -697,6 +697,12 @@ pub struct PreparedRequest {
     /// local turn that promised an action without calling a tool ([`ToolChoice::Required`]) and a
     /// tool follow-up round ([`ToolChoice::None`], Issue #74).
     pub tool_choice: Option<ToolChoice>,
+    /// Issue #96 (`ADR-058`): the subscription CLI may run its own server-side web search on this
+    /// turn. Set only by the router, and only when the policy allows it and every domain the
+    /// cleared turn carries is `Public` ([`crate::cloud_web_search_allowed`]). The CLI
+    /// dispatcher checks the cleared domains again; every other backend ignores it. Never a fetch,
+    /// shell, file or MCP tool.
+    pub allow_web_search: bool,
 }
 
 /// The OpenAI-compatible `tool_choice` of a local request (Issue #48).
@@ -733,6 +739,7 @@ impl fmt::Debug for PreparedRequest {
             .field("priority", &self.priority)
             .field("effort", &self.effort)
             .field("tool_choice", &self.tool_choice)
+            .field("allow_web_search", &self.allow_web_search)
             .finish()
     }
 }
@@ -777,6 +784,7 @@ impl StripTools for PreparedRequest {
     fn strip_tools(&mut self) {
         self.tools.clear();
         self.tool_choice = None;
+        self.allow_web_search = false;
     }
 }
 
@@ -795,6 +803,7 @@ impl HardPiiScrub for PreparedRequest {
             priority: _,
             effort: _,
             tool_choice: _,
+            allow_web_search: _,
         } = self;
 
         // `messages[0]` usually repeats the system prompt; count its secrets once.
@@ -1080,6 +1089,7 @@ pub fn build_three_zone_prompt(params: BuildPromptParams<'_>) -> PreparedRequest
         priority: params.priority,
         effort: None,
         tool_choice,
+        allow_web_search: false,
     }
 }
 

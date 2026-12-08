@@ -89,9 +89,9 @@ pub use providers::{
     ProviderStream, StreamChunk, ToolCallDelta, UsageMetrics, MAX_SSE_LINE_BYTES,
 };
 pub use router::{
-    Clock, CompletedTurn, LocalModelsReport, ModelRouter, PromptPreview, RouteRequest,
-    RoutedStream, RoutingDecision, SelectedBackend, SystemClock, TurnStatus, TurnStatusSink,
-    Zone3Preview, MAX_PROMPT_TIME_AGE_SECS,
+    cloud_web_search_allowed, Clock, CompletedTurn, LocalModelsReport, ModelRouter, PromptPreview,
+    RouteRequest, RoutedStream, RoutingDecision, SelectedBackend, SystemClock, TurnStatus,
+    TurnStatusSink, Zone3Preview, MAX_PROMPT_TIME_AGE_SECS, WEB_SEARCH_STATUS_LABEL,
 };
 pub use subscription_cli::{
     FailoverCloudDispatcher, SubscriptionCliCloudDispatcher, SubscriptionCliConfig,

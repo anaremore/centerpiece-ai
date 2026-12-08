@@ -630,6 +630,60 @@ fn explicit_image_requests_are_recognised() {
     assert_eq!(explicit_image_query("show me photos"), None);
 }
 
+/// Issue #96: "search the web for a funny pic" and its kin are explicit image requests, and the
+/// request words never become part of the query. Fails without the fix: `search` was not a verb
+/// that asks for images, so nothing was searched before a text-only cloud turn.
+#[test]
+fn search_get_fetch_and_pull_requests_are_recognised() {
+    for (message, query) in [
+        ("Search the web for a funny pic", "funny"),
+        ("search the internet for pictures of red pandas", "red pandas"),
+        ("Searching online for a photo of the Eiffel Tower", "eiffel tower"),
+        ("get me a pic of a corgi", "corgi"),
+        ("Fetch some images of the northern lights", "northern lights"),
+        ("pull up photos of Saturn", "saturn"),
+    ] {
+        assert_eq!(explicit_image_query(message).as_deref(), Some(query), "{message}");
+    }
+    // Still nothing without an image noun, or with nothing left to search for.
+    assert_eq!(explicit_image_query("search the web for the weather"), None);
+    assert_eq!(explicit_image_query("search the web for a pic"), None);
+    // Issue #96 Fix R1 (SF-1 / S2): routine technical questions, code snippets, and unrelated
+    // sentences containing get/fetch/pull/search + image/photo must NOT trigger web image fetches.
+    for unrelated in [
+        "How do I pull a Docker image from ghcr.io?",
+        "Why does fetch() fail on cross-origin images in Safari?",
+        "How do I get image dimensions in Rust?",
+        "How does reverse image search work?",
+        "I need to get my passport photos renewed",
+        "fn fetch_image() {\n    let pic = get();\n}",
+    ] {
+        assert_eq!(explicit_image_query(unrelated), None, "{unrelated}");
+    }
+}
+
+/// Issue #96: such a request is pre-hydrated on `Auto` and `ForceCloud` turns to a text-only
+/// cloud, like "show me photos of …".
+#[test]
+fn a_search_the_web_request_is_pre_hydrated_for_text_only_clouds() {
+    use core_router::RouteTarget;
+    for target in [RouteTarget::Auto, RouteTarget::ForceCloud] {
+        let mut request = RouteRequest::new(
+            Uuid::new_v4(),
+            "Search the web for a funny pic".to_owned(),
+            [DomainTag::Public],
+            TrustTaint::TrustedUser,
+        );
+        request.target = target;
+        assert_eq!(
+            prehydration_query(true, Some(false), DomainPolicy::CloudAllowed, false, &request)
+                .as_deref(),
+            Some("funny"),
+            "{target:?}"
+        );
+    }
+}
+
 /// The text-only cloud pre-hydration runs only for an explicit image request of a turn that is
 /// `public` alone, may go to a cloud backend without tools, and has `public` cleared for the cloud.
 #[test]

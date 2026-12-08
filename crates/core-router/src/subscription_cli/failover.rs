@@ -979,6 +979,7 @@ mod tests {
             priority: LocalPriority::Interactive,
             effort: None,
             tool_choice: None,
+            allow_web_search: false,
         };
         TaintedContext::new_multi(request, [DomainTag::Public], TrustTaint::TrustedUser)
             .try_into_cloud_payload(&PrivacyPolicy::default(), None)

@@ -12,7 +12,13 @@ import {
   settingsTabs,
   settingsUrl,
 } from "./settingsRoute.ts";
-import { enabledProfiles, preselect, profileRows } from "./views/setupModel.ts";
+import {
+  CLI_MODEL_CHOICES,
+  enabledProfiles,
+  modelChoices,
+  preselect,
+  profileRows,
+} from "./views/setupModel.ts";
 
 /** Issue #34: Settings replaces Privacy & Devices and the re-opened wizard. */
 
@@ -115,6 +121,50 @@ describe("Day-2 Settings never silently overwrite what is in use", () => {
     );
     const gone = profileRows(discovery(), status({}, [{ provider: "gemini", label: "gemini", config_dir: null }]));
     assert.deepEqual(enabledProfiles(gone), [{ provider: "gemini", label: "gemini", config_dir: null }]);
+  });
+
+  it("keeps each profile's model, and sends none for the CLI's default (Issue #96)", () => {
+    const rows = profileRows(
+      discovery(),
+      status({}, [
+        { provider: "claude", label: "claude-work", config_dir: "/home/u/.claude-work", model: "opus" },
+        { provider: "codex", label: "codex", config_dir: null, model: null },
+      ]),
+    );
+    assert.equal(rows[0]?.model, "opus");
+    assert.equal(rows[1]?.model, null);
+    assert.deepEqual(enabledProfiles(rows), [
+      { provider: "claude", label: "claude-work", config_dir: "/home/u/.claude-work", model: "opus" },
+      { provider: "codex", label: "codex", config_dir: null },
+    ]);
+    // A blank model is the default, never an empty string the daemon would have to refuse.
+    const blank = rows.map((row) => ({ ...row, model: "  " }));
+    assert.ok(enabledProfiles(blank).every((profile) => !("model" in profile)));
+  });
+
+  it("offers the default, each CLI's own models, and a saved model it does not list", () => {
+    assert.deepEqual(modelChoices("claude"), ["", "sonnet", "opus", "haiku"]);
+    assert.deepEqual(modelChoices("claude", "opus"), ["", "sonnet", "opus", "haiku"]);
+    assert.deepEqual(modelChoices("claude", "claude-opus-5-5"), [
+      "",
+      "sonnet",
+      "opus",
+      "haiku",
+      "claude-opus-5-5",
+    ]);
+    for (const [provider, models] of Object.entries(CLI_MODEL_CHOICES)) {
+      for (const model of models) {
+        // Never something a CLI could read as a flag (the daemon checks again).
+        assert.match(model, /^[A-Za-z0-9][A-Za-z0-9._:/@\-[\]]*$/u, `${provider}: ${model}`);
+      }
+    }
+  });
+
+  it("puts a model picker on every CLI profile row in Models & Voice", () => {
+    const setup = readFileSync(new URL("./views/Setup.tsx", import.meta.url), "utf8");
+    assert.match(setup, /aria-label=\{`Model for \$\{row\.folder\}`\}/u);
+    assert.match(setup, /modelChoices\(row\.provider, row\.model\)/u);
+    assert.match(setup, /"Default model"/u);
   });
 
   it("enables every signed-in profile when nothing was saved yet", () => {
@@ -241,6 +291,23 @@ describe("Settings source invariants", () => {
     assert.match(settings, /prefers-reduced-motion: reduce/u);
     assert.doesNotMatch(settings, /dangerouslySetInnerHTML/u);
     assert.doesNotMatch(settings, /centerpiece/iu);
+  });
+
+  it("has a 1-tap web search switch in Privacy, off unless set and only on this machine (Issue #96)", () => {
+    const privacy = source("./views/Privacy.tsx");
+    assert.match(privacy, /"Web search on public questions"/u);
+    assert.match(
+      privacy,
+      /Off by default\. Allows cloud CLIs to run server-side web search on Public questions only — never on personal domains\./u,
+    );
+    assert.match(privacy, /checked=\{current\.allow_cloud_web_search \?\? false\}/u);
+    assert.match(privacy, /disabled=\{!onThisMachine \|\| locked \|\| pending\.has\("web_search"\)\}/u);
+    assert.match(
+      privacy,
+      /change\(\["web_search"\], \(prev\) => \(\{ \.\.\.prev, allow_cloud_web_search: allow \}\)\)/u,
+    );
+    assert.doesNotMatch(privacy, /dangerouslySetInnerHTML/u);
+    assert.doesNotMatch(privacy, /centerpiece/iu);
   });
 
   it("saves Models & Voice field by field through PUT /setup/settings", () => {

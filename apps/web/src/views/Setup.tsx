@@ -43,6 +43,7 @@ import { useRemote } from "../relay/remote";
 import { QrCard } from "./Privacy";
 import {
   enabledProfiles,
+  modelChoices,
   type LocalChoice,
   MAX_CLI_PROFILES,
   preselect,
@@ -563,7 +564,24 @@ function ModelsStep(props: {
                 />
                 <span className="font-mono">~/{row.folder}</span>
                 <span className="text-muted">{row.provider}</span>
-                <span className="ml-auto flex">
+                <select
+                  aria-label={`Model for ${row.folder}`}
+                  className="ml-auto min-h-8 max-w-40 rounded-md border border-line bg-panel px-2 text-sm"
+                  value={row.model ?? ""}
+                  onChange={(event) => {
+                    const model = event.target.value || null;
+                    setProfiles(
+                      profiles.map((other) => (other.key === row.key ? { ...other, model } : other)),
+                    );
+                  }}
+                >
+                  {modelChoices(row.provider, row.model).map((model) => (
+                    <option key={model} value={model}>
+                      {model || "Default model"}
+                    </option>
+                  ))}
+                </select>
+                <span className="flex">
                   <Button
                     look="ghost"
                     aria-label="Earlier in failover order"

@@ -237,10 +237,17 @@ export function DevicesSection() {
   );
 }
 
-type PolicyPart = Domain | "background";
+type PolicyPart = Domain | "background" | "web_search";
+
+/** Issue #96 (`ADR-058`): the words of the web search switch. */
+const WEB_SEARCH_TITLE = "Web search on public questions";
+const WEB_SEARCH_HINT =
+  "Off by default. Allows cloud CLIs to run server-side web search on Public questions only — never on personal domains.";
 
 function PolicyEditor({ onChange }: { onChange: () => void }) {
   const policy = useResource(api.policy, "", "policy");
+  // Issue #96: the policy can only be loosened on this machine (`PUT /privacy/policy`).
+  const onThisMachine = useRemote().mode === "local";
   const action = useAction();
   const current = policy.data;
   // Changes show at once. The whole policy is replaced on every save, so saves run one at a time
@@ -327,6 +334,7 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
   const isStrict =
     current !== undefined &&
     !current.background_allow_cloud &&
+    !current.allow_cloud_web_search &&
     DOMAINS.every((domain) =>
       domain === "public"
         ? current.domain_policies[domain] !== "cloud_allowed"
@@ -398,6 +406,28 @@ function PolicyEditor({ onChange }: { onChange: () => void }) {
             <span className="block text-muted">
               Off by default, so that nothing spends money or sends data while you are away. The
               domain rules above apply either way.
+            </span>
+          </span>
+        </label>
+      )}
+      {current && (
+        <label className="flex items-start gap-3 rounded-xl border border-line bg-panel p-4">
+          <input
+            type="checkbox"
+            role="switch"
+            className="mt-0.5 size-4 shrink-0 accent-cloud"
+            checked={current.allow_cloud_web_search ?? false}
+            disabled={!onThisMachine || locked || pending.has("web_search")}
+            onChange={(event) => {
+              const allow = event.target.checked;
+              change(["web_search"], (prev) => ({ ...prev, allow_cloud_web_search: allow }));
+            }}
+          />
+          <span>
+            <span className="font-medium">{WEB_SEARCH_TITLE}</span>
+            <span className="block text-muted">
+              {WEB_SEARCH_HINT}
+              {!onThisMachine && " Change it on the computer that runs the app."}
             </span>
           </span>
         </label>

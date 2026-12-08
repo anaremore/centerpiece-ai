@@ -2276,10 +2276,12 @@ async fn relay(
             Some(Ok(StreamChunk::ReasoningDelta(text))) => {
                 event("reasoning", json!({ "text": text }))
             }
+            // A web search (Issue #96) is shown by the router as a status, never handed out.
             Some(Ok(
                 StreamChunk::ToolCallDelta(_)
                 | StreamChunk::Usage(_)
-                | StreamChunk::BackendSwitched(_),
+                | StreamChunk::BackendSwitched(_)
+                | StreamChunk::WebSearch,
             )) => continue,
             Some(Ok(StreamChunk::Done)) | None => break,
             Some(Err(err)) => {
