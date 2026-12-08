@@ -257,6 +257,13 @@ async fn installed_local_models_are_listed_without_cloud_tags() {
         .expect("models");
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let body: Value = response.json().await.expect("json");
+    let recommended = body["recommended_vision_model"]
+        .as_str()
+        .expect("recommended_vision_model");
+    assert!(
+        matches!(recommended, "qwen2.5vl:7b" | "gemma3:4b"),
+        "unexpected recommended_vision_model: {recommended}"
+    );
     assert_eq!(
         body,
         json!({
@@ -268,6 +275,8 @@ async fn installed_local_models_are_listed_without_cloud_tags() {
                 {"name": "llama3.2:3b", "size_bytes": 2_019_393_189_u64, "effort_support": "none"},
             ],
             "effort_support": "none",
+            "backend": "ollama",
+            "recommended_vision_model": recommended,
         })
     );
 }
@@ -286,6 +295,13 @@ async fn an_offline_local_server_gives_an_empty_list_not_an_error() {
         .expect("models");
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let body: Value = response.json().await.expect("json");
+    let recommended = body["recommended_vision_model"]
+        .as_str()
+        .expect("recommended_vision_model");
+    assert!(
+        matches!(recommended, "qwen2.5vl:7b" | "gemma3:4b"),
+        "unexpected recommended_vision_model: {recommended}"
+    );
     assert_eq!(
         body,
         json!({
@@ -293,6 +309,8 @@ async fn an_offline_local_server_gives_an_empty_list_not_an_error() {
             "default_model": "qwen3:8b",
             "models": [],
             "effort_support": "none",
+            "backend": "ollama",
+            "recommended_vision_model": recommended,
         })
     );
 }

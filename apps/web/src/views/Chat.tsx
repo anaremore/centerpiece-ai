@@ -70,9 +70,11 @@ import {
   DOMAINS,
   type DomainPolicy,
   type EffortSupport,
+  type LocalBackend,
   type LocalModels,
   type Message,
   type PrivacyPolicy,
+  type PullStatus,
   type ReasoningEffort,
   type RecalledItem,
   type RouteTarget,
@@ -411,6 +413,8 @@ export function Chat({
    * request so `[Retry]` can send it again once the server is back.
    */
   const [unreachable, setUnreachable] = useState<{ request: ChatRequest; canRetry: boolean }>();
+  /** Issue #95: an image turn failed because the active local model is text-only. */
+  const [visionRecovery, setVisionRecovery] = useState(false);
   // Settings changes connectors over loopback only; a paired device is told where to go instead.
   const isRemote = useRemote().mode === "remote";
   const brand = useBrand();
@@ -517,6 +521,7 @@ export function Chat({
     setTurn(undefined);
     setError(undefined);
     setUnreachable(undefined);
+    setVisionRecovery(false);
     setApprovals([]);
     setFailover(undefined);
     setEditing(undefined);
@@ -916,6 +921,7 @@ export function Chat({
     profile.setUpdate(undefined);
     setError(undefined);
     setUnreachable(undefined);
+    setVisionRecovery(false);
     stream.reset();
     setTurn({ request, origin, files });
     if (!thread) {
@@ -1033,6 +1039,7 @@ export function Chat({
     const asked: ApprovalPrompt[] = [];
     setError(undefined);
     setUnreachable(undefined);
+    setVisionRecovery(false);
     setApprovals([]);
     setFailover(undefined);
     stream.reset();
@@ -1186,6 +1193,9 @@ export function Chat({
           request: { ...ended.request, attachments: undefined },
           canRetry: !ended.files?.length,
         });
+      }
+      if (ended.failureCode === "vision_unsupported") {
+        setVisionRecovery(true);
       }
     }
     // Some refusals come before anything is stored. Then the text goes back for another try.
@@ -1671,6 +1681,14 @@ export function Chat({
                     }
                   : undefined
               }
+            />
+          )}
+          {error && visionRecovery && (
+            <VisionModelRecovery
+              isRemote={isRemote}
+              backend={localModels.data?.backend}
+              recommendedModel={localModels.data?.recommended_vision_model || "gemma3:4b"}
+              onInstalled={() => void localModels.reload()}
             />
           )}
         </Transcript>
@@ -3648,6 +3666,150 @@ function LocalServerRecovery({
       )}
       {!isRemote && (
         <Button onClick={() => openSettings("models")}>Open Models &amp; Voice</Button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Issue #95: calm recovery under `<ErrorNote>` when an image turn fails with `vision_unsupported`.
+ * Desktop loopback with Ollama offers an explicit, owner-clicked 1-click install of the
+ * recommended local vision model (never automatic) plus Settings → Models & Voice; paired devices
+ * show the exact `ollama pull` command to run on the hub computer with a copy button.
+ */
+function VisionModelRecovery({
+  isRemote,
+  backend,
+  recommendedModel,
+  onInstalled,
+}: {
+  isRemote: boolean;
+  backend?: LocalBackend;
+  recommendedModel: string;
+  onInstalled: () => void;
+}) {
+  const [pull, setPull] = useState<PullStatus | null>(null);
+  const [pullBusy, setPullBusy] = useState(false);
+  const [pullError, setPullError] = useState<string>();
+  const [copied, setCopied] = useState(false);
+  const onInstalledRef = useRef(onInstalled);
+  onInstalledRef.current = onInstalled;
+
+  useEffect(() => {
+    if (pull?.state !== "running") return;
+    let active = true;
+    const timer = setInterval(() => {
+      api.pullStatus().then(
+        ({ pull: next }) => {
+          if (!active) return;
+          setPull(next);
+          if (next?.state === "done") onInstalledRef.current();
+        },
+        () => {},
+      );
+    }, 1000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [pull?.state]);
+
+  const command = `ollama pull ${recommendedModel}`;
+
+  if (isRemote) {
+    if (backend === "llama_server") {
+      return (
+        <div
+          role="group"
+          aria-label="Enable a local vision model on your computer"
+          className="text-sm text-muted"
+        >
+          Load a vision-capable local model on your computer, then send the image again.
+        </div>
+      );
+    }
+    return (
+      <div
+        role="group"
+        aria-label="Install a local vision model on your computer"
+        className="flex flex-wrap items-center gap-2 text-sm text-muted"
+      >
+        <span>
+          Run on your computer:{" "}
+          <code className="rounded bg-raised px-1.5 py-0.5 font-mono text-xs text-text">
+            {command}
+          </code>
+        </span>
+        <Button
+          onClick={() => {
+            void navigator.clipboard?.writeText(command).then(
+              () => {
+                setCopied(true);
+                setTimeout(() => setCopied(false), 2000);
+              },
+              () => {},
+            );
+          }}
+        >
+          {copied ? <Check aria-hidden className="size-4" /> : <Copy aria-hidden className="size-4" />}
+          {copied ? "Copied" : "Copy command"}
+        </Button>
+      </div>
+    );
+  }
+
+  const percent =
+    pull?.total_bytes && pull.completed_bytes
+      ? Math.round((100 * pull.completed_bytes) / pull.total_bytes)
+      : null;
+
+  async function installModel() {
+    setPullBusy(true);
+    setPullError(undefined);
+    try {
+      const { pull: started } = await api.pullModel(recommendedModel);
+      setPull(started);
+      if (started?.state === "done") onInstalledRef.current();
+    } catch (cause) {
+      setPullError(errorMessage(cause));
+    } finally {
+      setPullBusy(false);
+    }
+  }
+
+  return (
+    <div
+      role="group"
+      aria-label="Install a local vision model"
+      className="flex flex-col items-start gap-2"
+    >
+      <div className="flex flex-wrap gap-2">
+        {backend === "ollama" && (
+          <Button
+            disabled={pullBusy || pull?.state === "running" || pull?.state === "done"}
+            onClick={() => void installModel()}
+          >
+            <Download aria-hidden className="size-4" />
+            Install {recommendedModel}
+          </Button>
+        )}
+        <Button onClick={() => openSettings("models")}>Open Models &amp; Voice</Button>
+      </div>
+      {pull?.state === "running" && (
+        <p role="status" className="text-xs text-muted">
+          Installing {pull.model}…
+          {percent !== null ? ` ${percent}%` : pull.detail ? ` ${pull.detail}` : ""}
+        </p>
+      )}
+      {pull?.state === "done" && (
+        <p role="status" className="text-xs text-muted">
+          Installed {pull.model}. Send your message again to view the image.
+        </p>
+      )}
+      {(pullError || (pull?.state === "failed" && pull.detail)) && (
+        <p role="alert" className="text-xs text-danger">
+          {pullError ?? pull?.detail}
+        </p>
       )}
     </div>
   );

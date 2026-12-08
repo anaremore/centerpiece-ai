@@ -834,6 +834,10 @@ export interface LocalModels {
   models: { name: string; size_bytes: number | null; effort_support?: EffortSupport }[];
   /** The default model's thinking control. */
   effort_support?: EffortSupport;
+  /** Issue #95: configured local backend (`ollama` or `llama_server`). */
+  backend?: LocalBackend;
+  /** Issue #95: VRAM-appropriate local vision model tag (e.g. `qwen2.5vl:7b` or `gemma3:4b`). */
+  recommended_vision_model?: string;
 }
 
 export type PrivacyPreset = "open_default" | "balanced_ask" | "strict_local";
@@ -1151,6 +1155,8 @@ export interface TurnStart {
   effort_reason?: string;
   /** Issue #56: a deterministic reflex ran the command through the MCP host; no model answered. */
   reflex?: boolean;
+  /** Issue #95: this image turn was auto-routed to a locally installed sibling vision model. */
+  vision_routed?: boolean;
 }
 
 /** A stored record a turn recalled (Issue #65), named on its `start` event. */

@@ -97,10 +97,11 @@ pub use consent::CONSENT_TTL_SECS;
 pub use passkey::{PasskeyService, MAX_PASSKEY_CHALLENGES, PASSKEY_CHALLENGE_TTL, PASSKEY_RP_ID};
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
 pub use discovery::{
-    detect_voice, discover, probe_hardware, recommended_models, usable_model_memory_gib,
-    ActiveVoice, DetectedVoice, DetectedVoiceServer, Discovery, DiscoveryTargets, Hardware,
-    VoiceCandidate, VoiceCandidates, VoiceEndpoint, VoiceSource, VoiceStatus, CLI_PROBE_TIMEOUT,
-    HARDWARE_PROBE_TIMEOUT, HTTP_PROBE_TIMEOUT, VOICE_DETECT_TIMEOUT, WHISPER_CPP,
+    detect_voice, discover, probe_hardware, recommended_models, recommended_vision_model,
+    usable_model_memory_gib, ActiveVoice, DetectedVoice, DetectedVoiceServer, Discovery,
+    DiscoveryTargets, Hardware, VoiceCandidate, VoiceCandidates, VoiceEndpoint, VoiceSource,
+    VoiceStatus, CLI_PROBE_TIMEOUT, HARDWARE_PROBE_TIMEOUT, HTTP_PROBE_TIMEOUT,
+    VOICE_DETECT_TIMEOUT, WHISPER_CPP,
 };
 pub use notifications::{load_prefs as load_notification_prefs, NOTIFICATION_PREFS_KEY};
 pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};

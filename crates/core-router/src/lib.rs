@@ -42,7 +42,8 @@ pub use config::{
     validate_local_model_tag, validate_ollama_keep_alive, BackendCapabilities, CloudProviderConfig,
     CloudProviderKind, LocalBackendKind, LocalPriority, LocalProviderConfig, ResponseFormat,
     RouteTarget, RouterConfig, ToolDefinition, DEFAULT_OLLAMA_KEEP_ALIVE, DEFAULT_OLLAMA_NUM_CTX,
-    MAX_LOCAL_MODEL_TAG_LEN, OLLAMA_NUM_CTX_RANGE,
+    DEFAULT_RECOMMENDED_VISION_MODEL, MAX_LOCAL_MODEL_TAG_LEN, OLLAMA_NUM_CTX_RANGE,
+    VISION_SIBLING_KEEP_ALIVE, VISION_SIBLING_MAX_NUM_CTX,
 };
 pub use cooldown::{
     cooldown_until, parse_limit_hint, parse_retry_after, CloudProfileHealth, CooldownHint,
@@ -64,9 +65,10 @@ pub use ledger::{
 };
 pub use local_models::{
     is_local_model_installed, list_local_models, local_models_client, parse_effort_support,
-    parse_model_loaded, pick_installed_local_model, probe_effort_support, probe_local_model_loaded,
-    verify_local_model, EffortCapabilities, LocalModelInfo, LOCAL_MODELS_TIMEOUT, LOCAL_PS_TIMEOUT,
-    MAX_LOCAL_MODELS_BODY_BYTES, MAX_PS_BODY_BYTES, MAX_SHOW_BODY_BYTES,
+    parse_model_capabilities, parse_model_loaded, pick_installed_local_model, probe_effort_support,
+    probe_local_model_loaded, probe_model_capabilities, verify_local_model, Capability,
+    EffortCapabilities, LocalModelCaps, LocalModelInfo, ModelCapabilities, LOCAL_MODELS_TIMEOUT,
+    LOCAL_PS_TIMEOUT, MAX_LOCAL_MODELS_BODY_BYTES, MAX_PS_BODY_BYTES, MAX_SHOW_BODY_BYTES,
 };
 pub use prompt::{
     build_three_zone_prompt, compile_zone1, default_static_system_prompt, history_turns,

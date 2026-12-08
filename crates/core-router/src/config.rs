@@ -91,6 +91,16 @@ impl Default for LocalProviderConfig {
 /// conversation never waits for a reload, short enough that an idle machine gets its VRAM back.
 pub const DEFAULT_OLLAMA_KEEP_ALIVE: &str = "30m";
 
+/// Issue #95: how long Ollama keeps an auto-routed sibling vision model loaded after an image
+/// turn, so it does not permanently evict the daily text model on 8–12 GB GPUs.
+pub const VISION_SIBLING_KEEP_ALIVE: &str = "2m";
+
+/// Issue #95: upper bound on `options.num_ctx` for an auto-routed sibling vision model.
+pub const VISION_SIBLING_MAX_NUM_CTX: u32 = 16_384;
+
+/// Issue #95: default VRAM-safe Ollama vision model tag when hardware memory is unknown or `< 8 GiB`.
+pub const DEFAULT_RECOMMENDED_VISION_MODEL: &str = "gemma3:4b";
+
 /// Issue #74: Ollama `num_ctx` when the GPU is unknown: room for a full local prompt (Zone 1
 /// with tools, about 6,000 tokens of Zone 2, Zone 3 and the answer).
 pub const DEFAULT_OLLAMA_NUM_CTX: u32 = 16_384;

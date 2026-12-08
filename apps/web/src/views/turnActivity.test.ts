@@ -620,3 +620,51 @@ describe("recalled items on the activity pill (Issue #65)", () => {
     assert.doesNotMatch(body, /dangerouslySetInnerHTML/);
   });
 });
+
+describe("sibling vision routing and recovery (Issue #95)", () => {
+  it("renders Viewed with <model> · Stayed local when vision_routed is true, unchanged otherwise", () => {
+    const routed = activityFromTurn(
+      start({
+        model: "qwen2.5vl:7b",
+        pinned_local: true,
+        locked_local: true,
+        vision_routed: true,
+        domains: ["vision"],
+      }),
+    );
+    assert.equal(routed.visionRouted, true);
+    assert.equal(hasActivity(routed), true);
+    assert.equal(activitySummary(routed), "Viewed with qwen2.5vl:7b · Stayed local");
+
+    const normal = activityFromTurn(
+      start({
+        model: "gemma3:4b",
+        pinned_local: true,
+        locked_local: true,
+        domains: ["vision"],
+      }),
+    );
+    assert.equal(normal.visionRouted, undefined);
+    assert.equal(activitySummary(normal), "Stayed local");
+  });
+
+  it("wires VisionModelRecovery for vision_unsupported with owner-clicked install only", () => {
+    const read = (path: string) =>
+      readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    const chat = read("./Chat.tsx");
+    assert.match(chat, /ended\.failureCode === "vision_unsupported"/);
+    assert.match(chat, /<VisionModelRecovery[\s\S]*recommendedModel=\{localModels\.data\?\.recommended_vision_model/);
+    const at = chat.indexOf("function VisionModelRecovery(");
+    assert.ok(at >= 0, "VisionModelRecovery exists");
+    const body = chat.slice(at, chat.indexOf("\n/** The calm line under a reply", at));
+    assert.match(body, /backend === "ollama"/);
+    assert.match(body, /api\.pullModel\(recommendedModel\)/);
+    assert.match(body, /openSettings\("models"\)/);
+    assert.match(body, /ollama pull \$\{recommendedModel\}/);
+    assert.match(body, /Copy command/);
+    // Never auto-pulls inside an effect.
+    const effect = body.slice(body.indexOf("useEffect("), body.indexOf("const command ="));
+    assert.doesNotMatch(effect, /pullModel/);
+    assert.doesNotMatch(body, /dangerouslySetInnerHTML|Centerpiece/);
+  });
+});

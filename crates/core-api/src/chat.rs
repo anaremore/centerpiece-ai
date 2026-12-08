@@ -2204,29 +2204,31 @@ async fn relay(
     announce_cards: bool,
 ) -> Relayed {
     let decision = &stream.decision;
-    let start = event(
-        "start",
-        json!({
-            "request_id": decision.request_id,
-            "thread_id": decision.thread_id,
-            "backend": decision.backend,
-            "model": decision.model,
-            "domains": decision.domains,
-            "trust": decision.trust,
-            "locked_local": decision.locked_local,
-            // Issue #38: this turn is pinned local, and how many stored turns its prompt left out.
-            "pinned_local": decision.pinned_local,
-            // Issue #58: pinned only because the local LifeMap was admitted (display only).
-            "pinned_by_ambient": decision.pinned_by_ambient,
-            "omitted_turns": decision.omitted_turns,
-            "retrieved_count": retrieved_count,
-            // Issue #65: which records, by id, kind, a short label and domain. Session wire only.
-            "recalled_items": recalled,
-            // Issue #12e: the level the turn runs at and a short reason code. Metadata only.
-            "effort": decision.effort,
-            "effort_reason": decision.effort_reason,
-        }),
-    );
+    let mut start_payload = json!({
+        "request_id": decision.request_id,
+        "thread_id": decision.thread_id,
+        "backend": decision.backend,
+        "model": decision.model,
+        "domains": decision.domains,
+        "trust": decision.trust,
+        "locked_local": decision.locked_local,
+        // Issue #38: this turn is pinned local, and how many stored turns its prompt left out.
+        "pinned_local": decision.pinned_local,
+        // Issue #58: pinned only because the local LifeMap was admitted (display only).
+        "pinned_by_ambient": decision.pinned_by_ambient,
+        "omitted_turns": decision.omitted_turns,
+        "retrieved_count": retrieved_count,
+        // Issue #65: which records, by id, kind, a short label and domain. Session wire only.
+        "recalled_items": recalled,
+        // Issue #12e: the level the turn runs at and a short reason code. Metadata only.
+        "effort": decision.effort,
+        "effort_reason": decision.effort_reason,
+    });
+    // Issue #95: only emitted when this image turn was auto-routed to a sibling vision model.
+    if decision.vision_routed {
+        start_payload["vision_routed"] = json!(true);
+    }
+    let start = event("start", start_payload);
     // Issue #67: a client that hangs up (a phone switching from Wi-Fi to 5G, a relay stream that
     // resets) does not stop the answer. It is read to its end, for up to `DRAIN_GRACE` after the
     // client left, and stored, so the client finds it when it reconnects. Only an explicit stop

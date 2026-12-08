@@ -18,7 +18,10 @@ use crate::AppState;
 /// Asks the local server on loopback, with a 3 s deadline. A server that is not running gives
 /// `reachable: false` and an empty list, never an error. Cloud-passthrough tags are left out.
 pub async fn local(State(state): State<AppState>) -> Json<LocalModelsReport> {
-    Json(state.router.local_models().await)
+    let mut report = state.router.local_models().await;
+    let hardware = state.setup.hardware().await;
+    report.recommended_vision_model = crate::discovery::recommended_vision_model(&hardware);
+    Json(report)
 }
 
 /// What `GET /api/v1/models/cloud` shows: per profile a label, a provider kind, a model, a state

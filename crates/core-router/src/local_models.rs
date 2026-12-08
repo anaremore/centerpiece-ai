@@ -319,17 +319,83 @@ pub fn parse_effort_support(show: &Value) -> EffortSupport {
     }
 }
 
+/// Whether a local model supports a given feature (Issue #95), from Ollama's `/api/show`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    Supported,
+    Unsupported,
+    #[default]
+    Unknown,
+}
+
+/// Capabilities parsed from a single Ollama `/api/show` response (Issues #12e, #95).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalModelCaps {
+    pub effort: EffortSupport,
+    pub vision: Capability,
+    pub tools: Capability,
+}
+
+/// Reads effort, vision, and tool capabilities from a single Ollama `/api/show` answer
+/// (Issues #12e, #95).
+///
+/// - When `capabilities` is a JSON array (Ollama >= 0.6): `vision` is [`Capability::Supported`]
+///   iff `"vision"` is listed, else [`Capability::Unsupported`]; `tools` is
+///   [`Capability::Supported`] iff `"tools"` is listed, else [`Capability::Unsupported`].
+/// - Without `capabilities` (older Ollama): `vision` is [`Capability::Supported`] if
+///   `projector_info` is a JSON object, else [`Capability::Unknown`]; `tools` is
+///   [`Capability::Unknown`].
+#[must_use]
+pub fn parse_model_capabilities(show: &Value) -> LocalModelCaps {
+    let effort = parse_effort_support(show);
+    let (vision, tools) = match show.get("capabilities").and_then(Value::as_array) {
+        Some(caps) => {
+            let has = |wanted: &str| {
+                caps.iter()
+                    .any(|c| c.as_str().is_some_and(|s| s.eq_ignore_ascii_case(wanted)))
+            };
+            (
+                if has("vision") {
+                    Capability::Supported
+                } else {
+                    Capability::Unsupported
+                },
+                if has("tools") {
+                    Capability::Supported
+                } else {
+                    Capability::Unsupported
+                },
+            )
+        }
+        None => {
+            let vision = if show.get("projector_info").is_some_and(Value::is_object) {
+                Capability::Supported
+            } else {
+                Capability::Unknown
+            };
+            (vision, Capability::Unknown)
+        }
+    };
+    LocalModelCaps {
+        effort,
+        vision,
+        tools,
+    }
+}
+
 /// Asks Ollama's `/api/show` about `model`, through the same isolated client and endpoint checks as
 /// the model list, reading at most [`MAX_SHOW_BODY_BYTES`]. `llama-server` has no such endpoint and
-/// is reported as `none`. Errors never carry the answer.
-pub async fn probe_effort_support(
+/// reports [`LocalModelCaps::default`] (`effort: none`, `vision: unknown`, `tools: unknown`).
+/// Errors never carry the answer.
+pub async fn probe_model_capabilities(
     client: &reqwest::Client,
     config: &LocalProviderConfig,
     model: &str,
-) -> RouterResult<EffortSupport> {
+) -> RouterResult<LocalModelCaps> {
     validate_local_model_tag(model)?;
     if config.backend != LocalBackendKind::Ollama {
-        return Ok(EffortSupport::None);
+        return Ok(LocalModelCaps::default());
     }
     let base_url = validate_local_endpoint(&config.base_url, config.allow_non_loopback)?;
     let response = client
@@ -350,7 +416,18 @@ pub async fn probe_effort_support(
     let parsed: Value = serde_json::from_slice(&body).map_err(|_| {
         RouterError::ProviderStream("local model details are not valid JSON".to_owned())
     })?;
-    Ok(parse_effort_support(&parsed))
+    Ok(parse_model_capabilities(&parsed))
+}
+
+/// Asks Ollama's `/api/show` about `model` for its reasoning control alone (Issue #12e).
+pub async fn probe_effort_support(
+    client: &reqwest::Client,
+    config: &LocalProviderConfig,
+    model: &str,
+) -> RouterResult<EffortSupport> {
+    probe_model_capabilities(client, config, model)
+        .await
+        .map(|caps| caps.effort)
 }
 
 /// Deadline for Ollama's `/api/ps` loaded-model check (Issue #28). It runs right before a local
@@ -416,16 +493,22 @@ pub async fn probe_local_model_loaded(
         .flatten()
 }
 
-/// Per-model reasoning capabilities, keyed by endpoint and tag, probed once and remembered.
+/// Per-model capabilities (reasoning effort, vision, tools), keyed by endpoint and tag, probed
+/// once from a single `/api/show` call and remembered (Issues #12e, #95).
 ///
-/// A failed probe is not remembered (the server may just be starting) and counts as `none`, which
-/// sends nothing. A model that answers `400` to a `reasoning_effort` is remembered as `none`.
+/// A failed probe is not remembered (the server may just be starting) and returns
+/// [`LocalModelCaps::default`] (unknown vision/tools, `none` effort). A model that answers `400`
+/// to `reasoning_effort` / `think` updates its remembered effort to `none` without discarding its
+/// remembered vision/tool capabilities.
 #[derive(Debug, Default)]
-pub struct EffortCapabilities {
-    known: Mutex<HashMap<String, EffortSupport>>,
+pub struct ModelCapabilities {
+    known: Mutex<HashMap<String, LocalModelCaps>>,
 }
 
-impl EffortCapabilities {
+/// Compatibility alias for [`ModelCapabilities`].
+pub type EffortCapabilities = ModelCapabilities;
+
+impl ModelCapabilities {
     fn key(config: &LocalProviderConfig, model: &str) -> String {
         format!(
             "{}|{}",
@@ -434,51 +517,127 @@ impl EffortCapabilities {
         )
     }
 
-    fn known(&self) -> std::sync::MutexGuard<'_, HashMap<String, EffortSupport>> {
+    fn known(&self) -> std::sync::MutexGuard<'_, HashMap<String, LocalModelCaps>> {
         self.known
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The remembered support of `model`, without asking the server.
+    /// The remembered capabilities of `model`, without asking the server.
     #[must_use]
-    pub fn cached(&self, config: &LocalProviderConfig, model: &str) -> Option<EffortSupport> {
+    pub fn cached(&self, config: &LocalProviderConfig, model: &str) -> Option<LocalModelCaps> {
         self.known().get(&Self::key(config, model)).copied()
     }
 
-    /// Remembers `support` for `model`.
-    pub fn remember(&self, config: &LocalProviderConfig, model: &str, support: EffortSupport) {
+    /// Remembers `caps` for `model`.
+    pub fn remember(&self, config: &LocalProviderConfig, model: &str, caps: LocalModelCaps) {
         let mut known = self.known();
         if known.len() >= MAX_CACHED_CAPABILITIES {
             known.clear();
         }
-        known.insert(Self::key(config, model), support);
+        known.insert(Self::key(config, model), caps);
     }
 
-    /// The support of `model`: remembered, or probed now.
+    /// Updates only the remembered reasoning `effort` of `model`, preserving cached vision/tools.
+    /// Does not insert a stub entry if `model` is not cached (prevents bypassing vision probe).
+    pub fn remember_effort(&self, config: &LocalProviderConfig, model: &str, effort: EffortSupport) {
+        let mut known = self.known();
+        let key = Self::key(config, model);
+        if let Some(existing) = known.get_mut(&key) {
+            existing.effort = effort;
+        }
+    }
+
+    /// The capabilities of `model`: remembered, or probed now from a single `/api/show` call.
+    /// Non-Ollama backends immediately return [`LocalModelCaps::default`] without caching.
+    pub async fn caps(
+        &self,
+        client: &reqwest::Client,
+        config: &LocalProviderConfig,
+        model: &str,
+    ) -> LocalModelCaps {
+        if config.backend != LocalBackendKind::Ollama {
+            return LocalModelCaps::default();
+        }
+        if let Some(known) = self.cached(config, model) {
+            return known;
+        }
+        match probe_model_capabilities(client, config, model).await {
+            Ok(caps) => {
+                self.remember(config, model, caps);
+                caps
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "local model capabilities unknown");
+                LocalModelCaps::default()
+            }
+        }
+    }
+
+    /// The reasoning support of `model`: remembered, or probed now.
     pub async fn support(
         &self,
         client: &reqwest::Client,
         config: &LocalProviderConfig,
         model: &str,
     ) -> EffortSupport {
-        if let Some(known) = self.cached(config, model) {
-            return known;
+        self.caps(client, config, model).await.effort
+    }
+
+    /// Finds the first locally installed Ollama model (other than `current_model`) whose `/api/show`
+    /// reports `vision == Capability::Supported` (Issue #95).
+    ///
+    /// Strictly rejects any cloud-passthrough entry (`remote_host`, `remote_model`, or `:cloud` /
+    /// `-cloud` tags) before probing. Bounded to [`MAX_SHOW_PROBES_PER_LISTING`] uncached probes.
+    pub async fn find_vision_sibling(
+        &self,
+        client: &reqwest::Client,
+        config: &LocalProviderConfig,
+        current_model: &str,
+    ) -> Option<(String, LocalModelCaps)> {
+        if config.backend != LocalBackendKind::Ollama {
+            return None;
         }
-        match probe_effort_support(client, config, model).await {
-            Ok(support) => {
-                self.remember(config, model, support);
-                support
+        let parsed = fetch_model_list(client, config).await.ok()?;
+        let remote_names: BTreeSet<String> = remote_model_names(&parsed)
+            .into_iter()
+            .map(with_latest)
+            .collect();
+        let skip = with_latest(current_model.trim());
+        // Issue #95 review S2: prefer smaller local models first (unknown size last) so an 8–12 GB
+        // GPU picks `gemma3:4b` ahead of a 72B vision model listed more recently in `/api/tags`.
+        let mut candidates = parse_model_list(&parsed);
+        candidates.sort_by_key(|info| info.size_bytes.unwrap_or(u64::MAX));
+        let mut uncached_probes = 0usize;
+        for info in candidates {
+            let normalized = with_latest(&info.name);
+            if normalized == skip || remote_names.contains(&normalized) {
+                continue;
             }
-            Err(err) => {
-                tracing::debug!(error = %err, "local model reasoning support unknown");
-                EffortSupport::None
+            if info.name.to_ascii_lowercase().contains("embed") {
+                continue;
+            }
+            if validate_local_model_tag(&info.name).is_err() {
+                continue;
+            }
+            let caps = if let Some(cached) = self.cached(config, &info.name) {
+                cached
+            } else {
+                if uncached_probes >= MAX_SHOW_PROBES_PER_LISTING {
+                    break;
+                }
+                uncached_probes += 1;
+                self.caps(client, config, &info.name).await
+            };
+            if caps.vision == Capability::Supported {
+                return Some((info.name, caps));
             }
         }
+        None
     }
 
     /// Fills in `effort_support` for a model listing: remembered values, plus a bounded number of
-    /// concurrent probes for the rest.
+    /// concurrent probes for the rest (which also warms cached vision and tool capabilities).
     pub async fn annotate(
         &self,
         client: &reqwest::Client,
@@ -492,12 +651,14 @@ impl EffortCapabilities {
             .map(|info| info.name.clone())
             .collect();
         stream::iter(wanted)
-            .map(|name| async move { self.support(client, config, &name).await })
+            .map(|name| async move { self.caps(client, config, &name).await })
             .buffer_unordered(SHOW_PROBE_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
         for info in models {
-            info.effort_support = self.cached(config, &info.name).unwrap_or_default();
+            info.effort_support = self
+                .cached(config, &info.name)
+                .map_or(EffortSupport::None, |caps| caps.effort);
         }
     }
 }
@@ -731,5 +892,135 @@ mod tests {
             show_url("http://127.0.0.1:11434/v1/"),
             "http://127.0.0.1:11434/api/show"
         );
+    }
+
+    #[test]
+    fn show_answers_map_to_vision_and_tool_capabilities() {
+        // Ollama >= 0.6: capabilities array is authoritative.
+        let text_tools = json!({"capabilities": ["completion", "tools"]});
+        assert_eq!(
+            parse_model_capabilities(&text_tools),
+            LocalModelCaps {
+                effort: EffortSupport::None,
+                vision: Capability::Unsupported,
+                tools: Capability::Supported,
+            }
+        );
+
+        let vision_no_tools = json!({"capabilities": ["completion", "vision"]});
+        assert_eq!(
+            parse_model_capabilities(&vision_no_tools),
+            LocalModelCaps {
+                effort: EffortSupport::None,
+                vision: Capability::Supported,
+                tools: Capability::Unsupported,
+            }
+        );
+
+        let full = json!({"capabilities": ["completion", "tools", "thinking", "vision"]});
+        assert_eq!(
+            parse_model_capabilities(&full),
+            LocalModelCaps {
+                effort: EffortSupport::Toggle,
+                vision: Capability::Supported,
+                tools: Capability::Supported,
+            }
+        );
+
+        // Older Ollama without capabilities array: projector_info object signals vision; else Unknown.
+        let legacy_vision = json!({"projector_info": {"general.architecture": "clip"}});
+        assert_eq!(
+            parse_model_capabilities(&legacy_vision),
+            LocalModelCaps {
+                effort: EffortSupport::None,
+                vision: Capability::Supported,
+                tools: Capability::Unknown,
+            }
+        );
+        let legacy_unknown = json!({"details": {"family": "llama"}});
+        assert_eq!(
+            parse_model_capabilities(&legacy_unknown),
+            LocalModelCaps::default()
+        );
+        let legacy_null_projector = json!({"projector_info": null});
+        assert_eq!(
+            parse_model_capabilities(&legacy_null_projector),
+            LocalModelCaps::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn llama_server_returns_unknown_and_failed_ollama_probe_is_not_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use axum::{http::StatusCode, routing::post, Json, Router};
+
+        let client = local_models_client().expect("client");
+        let caps_cache = ModelCapabilities::default();
+
+        // llama-server never calls /api/show and always reports Unknown.
+        let llama = LocalProviderConfig {
+            backend: LocalBackendKind::LlamaServer,
+            base_url: "http://127.0.0.1:9".to_owned(),
+            ..LocalProviderConfig::default()
+        };
+        assert_eq!(
+            caps_cache.caps(&client, &llama, "gemma3:4b").await,
+            LocalModelCaps::default()
+        );
+        assert!(caps_cache.cached(&llama, "gemma3:4b").is_none());
+
+        // First call returns 500 -> Unknown, NOT cached; second call returns 200 -> cached!
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/api/show",
+            post(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "starting"})))
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({"capabilities": ["completion", "tools", "thinking"]})),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let cfg = ollama_at(&url);
+        assert_eq!(
+            caps_cache.caps(&client, &cfg, "qwen3:8b").await,
+            LocalModelCaps::default()
+        );
+        assert!(caps_cache.cached(&cfg, "qwen3:8b").is_none());
+
+        let probed = caps_cache.caps(&client, &cfg, "qwen3:8b").await;
+        assert_eq!(
+            probed,
+            LocalModelCaps {
+                effort: EffortSupport::Toggle,
+                vision: Capability::Unsupported,
+                tools: Capability::Supported,
+            }
+        );
+        // Remembering effort=None preserves vision and tools.
+        caps_cache.remember_effort(&cfg, "qwen3:8b", EffortSupport::None);
+        assert_eq!(
+            caps_cache.cached(&cfg, "qwen3:8b"),
+            Some(LocalModelCaps {
+                effort: EffortSupport::None,
+                vision: Capability::Unsupported,
+                tools: Capability::Supported,
+            })
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "cached after success");
     }
 }
