@@ -68,6 +68,10 @@ const EXPECTED = [
   "android/java/companion/shims/NotificationIngestService.kt",
   "android/java/companion/shims/ShareIntentHandler.kt",
   "android/java/companion/shims/LanTransportPlugin.kt",
+  "android/res/drawable/ic_launcher_foreground.xml",
+  "android/res/mipmap-anydpi-v26/ic_launcher.xml",
+  "android/res/mipmap-anydpi-v26/ic_launcher_round.xml",
+  "android/res/values/ic_launcher_background.xml",
   "android/res/xml/backup_rules.xml",
   "android/res/xml/data_extraction_rules.xml",
 ];
