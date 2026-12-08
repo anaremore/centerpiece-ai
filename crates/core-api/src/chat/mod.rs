@@ -1,0 +1,149 @@
+//! Chat turns (`POST /api/v1/chat`) and the thread routes around them.
+//!
+//! - `routes`: the HTTP handlers: a chat turn, and listing, searching, renaming, archiving,
+//!   stopping and deleting threads (Issues #21, #67, #68).
+//! - `request`: a new turn's `RouteRequest`: its domains (Layer A, a carried follow-up topic),
+//!   Layer B context, cards, tool offer and local ambient context.
+//! - `retrieval`: Layer B, the stored records that match a turn's words, and what it recalled.
+//! - `tool_offer`: which tools a turn is offered, and which device domains this hub serves.
+//! - `stream`: a routed turn as server-sent events, its failovers and its errors.
+//! - `use_tools`: carrying out a model's tool calls, approvals, and the cards they refresh.
+//! - `reflex_turn`: the turns no model answers: a reflex (Issue #56) and a not-connected guide
+//!   (Issue #66).
+//! - `active_turns`: the registry of running turns, their Stop and delete (Issues #21, #67).
+
+use std::collections::BTreeSet;
+
+use core_router::RouteTarget;
+use core_types::{
+    classify_prompt_with_capabilities, scrub_hard_pii, ActiveCapabilities, DomainTag,
+    ReasoningEffort, RedactionKind, TurnSurface,
+};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::attachments::ChatAttachmentInput;
+
+mod active_turns;
+mod reflex_turn;
+mod request;
+mod retrieval;
+mod routes;
+mod stream;
+mod tool_offer;
+mod use_tools;
+
+// What the rest of the crate calls. `lib.rs` mounts the handlers; `jobs.rs` and `satellites.rs`
+// use the rest.
+pub use active_turns::ActiveTurns;
+pub use retrieval::memory_context;
+pub use routes::{cancel_thread, chat, delete_thread, list_threads, search_threads, update_thread};
+pub use use_tools::tainted_call;
+
+// What only the crate's tests call, on the paths they have always used.
+#[cfg(test)]
+pub use active_turns::TurnStop;
+#[cfg(test)]
+pub(crate) use reflex_turn::REFLEX_MODEL;
+#[cfg(test)]
+pub(crate) use request::{build_request, explicit_web_search_request};
+#[cfg(test)]
+pub use retrieval::retrieve_turn_context;
+#[cfg(test)]
+pub use routes::{MAX_SEARCH_CHARS, MAX_SEARCH_HITS};
+#[cfg(test)]
+pub(crate) use tool_offer::turn_stays_local;
+#[cfg(test)]
+pub(crate) use use_tools::refreshed_tasks_cards;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod offer_tests;
+
+#[cfg(test)]
+mod disconnect_tests;
+
+#[cfg(test)]
+mod tool_status_tests;
+
+/// There is deliberately no field for a consent grant, a trust level or a cloud model: those are
+/// decided here. Unknown fields are refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatRequest {
+    thread_id: Uuid,
+    message: String,
+    /// What the typed text is about. Absent or `null`: decided here (`classify_prompt`, Layer A).
+    /// A set is the user's explicit choice; hard PII in the text still adds `finance`.
+    #[serde(default)]
+    domains: Option<BTreeSet<DomainTag>>,
+    #[serde(default)]
+    target: RouteTarget,
+    /// Look up stored memories and records that match the message (Layer B). Their domains then
+    /// apply to the thread. On unless the client turns it off.
+    #[serde(default = "yes")]
+    use_memory: bool,
+    /// Answers an earlier `consent_required` event for this same message with "allow once".
+    consent_token: Option<String>,
+    /// An installed local model to use for this turn instead of the configured one. Only applies
+    /// when the turn stays local; cloud-passthrough tags (`:cloud`, `-cloud`) are refused.
+    local_model: Option<String>,
+    /// Reasoning effort for this turn (Issue #12e). `auto` (the default) lets the router decide.
+    /// Bound into a consent question: an answer must ask for the same effort.
+    #[serde(default)]
+    effort: ReasoningEffort,
+    /// Where the message was typed: `full` (default) or `quick`. Shapes `auto` only.
+    #[serde(default)]
+    surface: TurnSurface,
+    /// Issue #45: files attached to this turn (at most 4). Any of them keeps the whole turn on
+    /// this device; only a badge per file is stored with the message.
+    #[serde(default)]
+    attachments: Vec<ChatAttachmentInput>,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+/// The domains of the typed text: the user's explicit choice, or Layer A's classification.
+///
+/// Hard PII adds `finance` either way. The router merges in the thread, its history and every
+/// retrieved record, so nothing here can make a turn less private than its context.
+///
+/// Never empty: an empty choice (refused by [`chat`] before this) is classified like no choice.
+///
+/// Issue #52: Layer A runs on a hub that serves only the device domains in `capabilities`
+/// ([`ActiveCapabilities::ALL`]: ungated). The user's explicit choice is kept exactly as given.
+pub fn turn_domains(
+    message: &str,
+    chosen: Option<&BTreeSet<DomainTag>>,
+    capabilities: ActiveCapabilities,
+) -> BTreeSet<DomainTag> {
+    match chosen.filter(|chosen| !chosen.is_empty()) {
+        None => classify_prompt_with_capabilities(message, capabilities)
+            .domains
+            .into_iter()
+            .collect(),
+        Some(chosen) => {
+            let mut domains = chosen.clone();
+            let pii = scrub_hard_pii(message).redactions;
+            if pii
+                .iter()
+                .any(|kind| matches!(kind, RedactionKind::Ssn | RedactionKind::CardNumber))
+            {
+                domains.insert(DomainTag::Finance);
+            }
+            domains
+        }
+    }
+}
+
+/// At most `max` characters of `text`, cut on a character boundary, with `…` if anything was cut.
+fn truncate_chars(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    match text.char_indices().nth(max) {
+        None => std::borrow::Cow::Borrowed(text),
+        Some((end, _)) => std::borrow::Cow::Owned(format!("{}…", &text[..end])),
+    }
+}
