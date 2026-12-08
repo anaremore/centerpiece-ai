@@ -1,0 +1,213 @@
+//! Which tools a new turn is offered (Issues #48, #53, #59, #97), and which capability-gated
+//! device domains this hub can serve (Issue #52).
+
+use std::{collections::BTreeSet, sync::atomic::Ordering};
+
+use core_router::{RouteRequest, RouteTarget, ToolDefinition};
+use core_store::{MemoryFilter, MemoryStore, RawCaptureFilter, RawCaptureStore, SecretVaultStore};
+use core_types::{ActiveCapabilities, DomainPolicy, DomainTag, PrivacyPolicy};
+
+use crate::{error::ApiError, tools, AppState};
+
+use super::ChatRequest;
+
+/// Issue #52: which capability-gated device domains this hub can serve, read from live state,
+/// never from the typed text ([`ActiveCapabilities`]).
+pub(crate) async fn active_capabilities(state: &AppState) -> Result<ActiveCapabilities, ApiError> {
+    Ok(ActiveCapabilities {
+        smart_home: serves_domain(state, DomainTag::SmartHome).await?,
+        media: serves_domain(state, DomainTag::Media).await?,
+    })
+}
+
+/// Whether the hub can serve `domain`: a paired Hue bridge, running or not (`smart_home`), or a
+/// connected Spotify account (`media`), a running connector or `config.toml` source of the
+/// domain, an MCP server of the domain with tools, or any memory or capture stored under it. The
+/// built-in `hue` server is registered at start even without a bridge, so it does not count by
+/// itself.
+async fn serves_domain(state: &AppState, domain: DomainTag) -> Result<bool, ApiError> {
+    let device = match domain {
+        DomainTag::SmartHome => {
+            state.hue.has_bridges()
+                || state
+                    .store
+                    .list_secret_keys()
+                    .await?
+                    .iter()
+                    .any(|key| crate::connectors::hue_slug_of_vault_key(key).is_some())
+        }
+        DomainTag::Media => crate::spotify_player::primary_slug(&state.store)
+            .await?
+            .is_some(),
+        _ => false,
+    };
+    let connectors = state.connectors();
+    if device || !connectors.sources_for(domain).is_empty() || connectors.is_base_domain(domain) {
+        return Ok(true);
+    }
+    let builtin_hue = state.hue.builtin_tools.load(Ordering::SeqCst);
+    let mcp_server = state.mcp.tools().iter().any(|tool| {
+        !(builtin_hue && tool.server_id == crate::hue_tools::HUE_SERVER_ID)
+            && state.mcp.domain(&tool.server_id) == Some(domain)
+    });
+    if mcp_server {
+        return Ok(true);
+    }
+    let memories = MemoryFilter {
+        domain: Some(domain),
+        limit: Some(1),
+        ..MemoryFilter::default()
+    };
+    if !state.store.list_memories(&memories).await?.is_empty() {
+        return Ok(true);
+    }
+    let captures = RawCaptureFilter {
+        domain: Some(domain),
+        limit: Some(1),
+        ..RawCaptureFilter::default()
+    };
+    Ok(!state.store.list_raw_captures(&captures).await?.is_empty())
+}
+
+/// The tools a new turn is offered, and whether the turn must be pinned local to keep them there.
+pub(crate) struct ToolOffer {
+    pub tools: Vec<ToolDefinition>,
+    /// The offer holds a tool whose domain may not simply leave the device, which is only made to a
+    /// turn that stays local: send it `ForceLocal`, so a policy loosened between this decision and
+    /// the router's cannot carry those tools to a cloud model.
+    pub pin_local: bool,
+}
+
+/// Issue #48: whether the router will certainly run `request` on this device, whatever cloud is
+/// configured: a thread created locked, attached files, unclassified input, or a `LocalOnly` domain
+/// in the turn's own taint (its input domains, retrieved records and cards, counted exactly as
+/// `ModelRouter::route_stream` counts them). Only ever a subset of the router's own reasons to stay
+/// local, so `true` here means local there.
+pub(crate) fn turn_stays_local(
+    policy: &PrivacyPolicy,
+    request: &RouteRequest,
+    thread_locked: bool,
+) -> bool {
+    if thread_locked || request.attachments.is_some() || request.input_domains.is_empty() {
+        return true;
+    }
+    let mut domains = request.input_domains.clone();
+    domains.extend(request.retrieved_memories.iter().map(|m| m.domain));
+    for card in &request.verified_cards {
+        domains.extend(card.taint_domains());
+    }
+    policy.contains_local_only(&domains)
+}
+
+/// Backends that cannot use tools get none (`CloudBackendInfo::supports_tools`). The router sees to
+/// that as well, for turns where it decides about the backend.
+///
+/// A turn that may go to a cloud model is offered only tools of `CloudAllowed` domains. Issue #48:
+/// a turn that stays on the device ([`turn_stays_local`], or `force_local`) is offered every
+/// relevant tool, so "make the office purple" keeps its `hue` tools when a cloud API is configured;
+/// such an offer is pinned local ([`ToolOffer::pin_local`]).
+///
+/// Issue #59 (`ADR-036`): the built-in `hue` and `spotify` tools are offered only to a turn about
+/// them ([`builtin_server_offered`]), so a `public` question never carries them (which would keep
+/// it off a cloud that cannot use tools).
+///
+/// Issue #97 (`ADR-059`): `web__search` is never ranked by keywords; it is added, within the
+/// budget, only when [`crate::web_search::web_search_offered`] says so.
+pub(super) async fn offered_tools(
+    state: &AppState,
+    body: &ChatRequest,
+    request: &RouteRequest,
+    domains: &BTreeSet<DomainTag>,
+    thread: &core_types::ChatThread,
+) -> ToolOffer {
+    let thread_locked = thread.locked_local;
+    let cloud_tools = state.router.cloud_info().map(|cloud| cloud.supports_tools);
+    let cloud_takes_tools = cloud_tools == Some(true);
+    if body.target == RouteTarget::ForceCloud && !cloud_takes_tools {
+        return ToolOffer { tools: Vec::new(), pin_local: false };
+    }
+    let policy = state.router.policy().await;
+    // A `force_cloud` turn never stays local: the router refuses it or asks first.
+    let stays_local = body.target != RouteTarget::ForceCloud
+        && turn_stays_local(&policy, request, thread_locked);
+    let may_leave = cloud_takes_tools && body.target != RouteTarget::ForceLocal && !stays_local;
+    let cloud_allowed = |server_id: &str| {
+        state
+            .mcp
+            .domain(server_id)
+            .is_some_and(|d| policy.policy_for(d) == DomainPolicy::CloudAllowed)
+    };
+    let builtin = builtin_server_offered(state, &body.message, domains);
+    // Descriptions come from the server and can tell something about the data behind it.
+    let mut tools = tools::offer(&state.mcp, &body.message, |tool| {
+        builtin(&tool.server_id) && (!may_leave || cloud_allowed(&tool.server_id))
+    });
+    // Issue #97b (`ADR-030`): only when a provider is configured, so a hub without one keeps the
+    // tool slot and the turn's local ambient context.
+    let provider_configured = state.web_images.search.configured(&state.store).await;
+    let web_search = crate::web_search::web_search_offered(&crate::web_search::WebSearchTurn {
+        registered: state.web_images.is_registered(),
+        provider_configured,
+        policy: &policy,
+        cloud_takes_tools: cloud_tools,
+        thread_locked,
+        thread_taint: &thread.taint_domains,
+        request,
+    });
+    if web_search && tools.len() < tools::MAX_OFFERED {
+        tools.push(crate::web_search::tool_definition());
+    }
+    let mut pin_local = cloud_takes_tools
+        && body.target == RouteTarget::Auto
+        && tools.iter().any(|tool| {
+            tool.name
+                .split_once("__")
+                .is_none_or(|(server, _)| !cloud_allowed(server))
+        });
+    // Issue #53 (`ADR-031`): ground the `hue__*` schemas in the live room, scene, light and plug
+    // names, but only on an offer no cloud model can receive: a text-only (or absent) cloud gets
+    // no tools at all, and a `force_local` or pinned turn (`ForceLocal`) never leaves. Names of
+    // the owner's home therefore never ride a tool schema to a cloud model, even when
+    // `smart_home` is `CloudAllowed`; such an offer keeps the plain string schemas.
+    // Also pin grounded `Auto` offers local so a concurrent settings update installing a
+    // tool-capable cloud dispatcher between `offered_tools` and `route_stream` cannot send them.
+    let local_only_offer =
+        !cloud_takes_tools || body.target == RouteTarget::ForceLocal || pin_local;
+    if local_only_offer {
+        let grounded = crate::hue_tools::ground_offered_tools(&state.hue, &mut tools);
+        pin_local |= grounded && body.target == RouteTarget::Auto;
+    }
+    ToolOffer { tools, pin_local }
+}
+
+/// Issue #59 (`ADR-036`): which built-in servers one turn may be offered tools of, as a test of a
+/// server id. Every other server is decided by its keywords alone ([`tools::offer`]).
+///
+/// - The built-in `hue` server: only with a paired bridge (Issue #52), and only for a `smart_home`
+///   turn (its own words, or a short follow-up carrying the topic) or one that names a live room,
+///   zone, light or scene ("make it cozy in the office"; [`crate::hue_tools::mentions_live_name`]).
+/// - The built-in `spotify` server: only for a `media` turn, or one that opens with a playback
+///   command ("play some jazz"; [`crate::spotify_tools::asks_for_playback`]).
+///
+/// Decided once per turn, from in-RAM state only; the live names never leave this function.
+fn builtin_server_offered(
+    state: &AppState,
+    message: &str,
+    domains: &BTreeSet<DomainTag>,
+) -> impl Fn(&str) -> bool {
+    let builtin_hue = state.hue.builtin_tools.load(Ordering::SeqCst);
+    let hue = !builtin_hue
+        || (state.hue.has_bridges()
+            && (domains.contains(&DomainTag::SmartHome)
+                || crate::hue_tools::mentions_live_hue_name(&state.hue, message)
+                || crate::hue_tools::asks_for_lighting(message)));
+    let builtin_spotify = state.spotify.tools_registered.load(Ordering::SeqCst);
+    let spotify = !builtin_spotify
+        || domains.contains(&DomainTag::Media)
+        || crate::spotify_tools::asks_for_playback(message);
+    move |server_id: &str| match server_id {
+        crate::hue_tools::HUE_SERVER_ID => hue,
+        crate::spotify_tools::SPOTIFY_SERVER_ID => spotify,
+        _ => true,
+    }
+}
