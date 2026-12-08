@@ -120,8 +120,9 @@ fn wrapped(command: &SidecarCommand) -> CommandWrap {
     #[cfg(windows)]
     {
         use process_wrap::tokio::{CreationFlags, JobObject, KillOnDrop};
+        // `JobObject` adds its `CREATE_SUSPENDED` to these flags, in either order.
         wrap.wrap(CreationFlags(
-            windows::Win32::System::Threading::CREATE_NO_WINDOW,
+            windows::Win32::System::Threading::CREATE_NO_WINDOW.0,
         ));
         wrap.wrap(JobObject);
         wrap.wrap(KillOnDrop);
@@ -484,6 +485,41 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// Issue #87b: dropping the wrapped sidecar without an explicit kill, which is all that happens
+    /// when the daemon crashes, must still kill what it started. `cmd /c ping` makes `ping` a
+    /// grandchild that holds our end of stdout open until it is gone. process-wrap 9.1.1 never set
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so `ping` outlived the dropped job for its full minute.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dropping_the_wrapped_sidecar_kills_its_grandchildren() {
+        use tokio::io::AsyncReadExt;
+
+        let command = SidecarCommand {
+            program: "cmd".into(),
+            args: vec![
+                "/d".into(),
+                "/c".into(),
+                "ping -n 60 127.0.0.1".into(),
+            ],
+        };
+        let mut child = wrapped(&command).spawn().expect("spawn");
+        let mut stdout = child.stdout().take().expect("stdout");
+        // `ping` has started inside the job once it prints.
+        let mut first = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(10), stdout.read(&mut first))
+            .await
+            .expect("ping did not start")
+            .expect("read");
+        assert!(read > 0);
+
+        drop(child);
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stdout.read_to_end(&mut rest))
+            .await
+            .expect("the grandchild outlived the dropped job")
+            .expect("read");
+    }
 
     /// A stand-in sidecar: prints `READY <url>`, then waits for its standard input to close
     /// (`exit_after_ready`: exits at once, like a crash).
