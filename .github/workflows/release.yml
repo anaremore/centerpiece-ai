@@ -105,10 +105,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stage the daemon as the Tauri sidecar
         shell: pwsh
+        env:
+          DAEMON_NAME: ${{ steps.info.outputs.daemon_name }}
         run: |
           $exe = if ($IsWindows) { '.exe' } else { '' }
           $triple = ((rustc -vV | Where-Object { $_ -like 'host: *' }) -replace '^host: ', '').Trim()
-          $name = '${{ steps.info.outputs.daemon_name }}'
+          $name = $env:DAEMON_NAME
           New-Item -ItemType Directory -Force -Path apps/desktop-agent/binaries | Out-Null
           Copy-Item -LiteralPath "target/release/$name$exe" -Destination "apps/desktop-agent/binaries/$name-$triple$exe"
           Get-ChildItem apps/desktop-agent/binaries

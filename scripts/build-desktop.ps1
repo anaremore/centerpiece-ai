@@ -87,6 +87,9 @@ try {
 
     $DaemonFeatures = if ($Sqlcipher) { @('--features', 'sqlcipher') } else { @() }
     Invoke-Step "Building $DaemonName (release$(if ($Sqlcipher) { ', sqlcipher' }))" {
+        if ($Sqlcipher -and $IsWindows -and -not $env:OPENSSL_SRC_PERL -and (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
+            $env:OPENSSL_SRC_PERL = 'C:\Strawberry\perl\bin\perl.exe'
+        }
         cargo build --locked --release -p daemon @DaemonFeatures
     }
     Invoke-Step 'Building desktop-agent (release)' {

@@ -40,11 +40,16 @@ const PLATFORM_RE = /^(windows|darwin|linux)-(x86_64|aarch64|i686|armv7)$/;
 /** The default updater artifact per OS (the plain `os-arch` key); others get `os-arch-kind`. */
 const DEFAULT_UPDATER = { windows: 'nsis', darwin: 'app', linux: 'appimage' };
 
+const SAFE_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+
 export function readBrand(root = ROOT) {
   const text = readFileSync(join(root, 'brand.toml'), 'utf8');
   const value = (key) => {
     const match = text.match(new RegExp(`^\\s*${key}\\s*=\\s*"([^"]*)"`, 'm'));
     if (!match) throw new Error(`brand.toml has no '${key}'`);
+    if (!SAFE_NAME_RE.test(match[1])) {
+      throw new Error(`brand.toml '${key}' has unsafe characters: ${JSON.stringify(match[1])}`);
+    }
     return match[1];
   };
   return { slug: value('slug'), daemonName: value('daemon_name') };
@@ -64,9 +69,14 @@ export function readVersion(root = ROOT, tag) {
 
 function walk(dir) {
   if (!existsSync(dir)) return [];
-  return readdirSync(dir).flatMap((name) => {
-    const path = join(dir, name);
-    return statSync(path).isDirectory() ? walk(path) : [path];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    if (entry.isSymbolicLink()) return [];
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name.endsWith('.app') || entry.name.endsWith('.AppDir')) return [];
+      return walk(path);
+    }
+    return entry.isFile() ? [path] : [];
   });
 }
 

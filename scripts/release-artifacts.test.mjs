@@ -96,3 +96,18 @@ test('manifest refuses plain http and an unsigned directory', (t) => {
   assert.throws(() => manifest({ dir, baseUrl: 'http://example.test', version: '0.1.0' }), /https/);
   assert.throws(() => manifest({ dir, baseUrl: 'https://example.test', version: '0.1.0' }), /no signed updater/);
 });
+
+test('collect skips unpacked .AppDir and .app bundles and readBrand rejects unsafe names', (t) => {
+  const dir = scratch(t);
+  const bundle = join(dir, 'bundle');
+  put(join(bundle, 'appimage', 'App_0.1.0_amd64.AppImage'), 'img');
+  put(join(bundle, 'appimage', 'App.AppDir', 'nested.AppImage'), 'should-be-ignored');
+  put(join(bundle, 'macos', 'App.app', 'Contents', 'nested.app.tar.gz'), 'should-be-ignored');
+  const out = join(dir, 'out');
+  const written = collect({ bundleDir: bundle, platform: 'linux-x86_64', outDir: out, slug: 'app', version: '0.1.0' });
+  assert.deepEqual(written, ['app_0.1.0_linux-x86_64.AppImage']);
+
+  const badRoot = join(dir, 'bad-brand');
+  put(join(badRoot, 'brand.toml'), 'slug = "app"\ndaemon_name = "bad\'name"\n');
+  assert.throws(() => readBrand(badRoot), /unsafe characters/);
+});

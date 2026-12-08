@@ -14,7 +14,7 @@ use std::{
 };
 
 use core_types::{config_file_path, data_dir, env_var_name, AppConfig, DAEMON_NAME};
-use process_wrap::std::{ChildWrapper, CommandWrap, KillOnDrop};
+use process_wrap::std::{ChildWrapper, CommandWrap};
 use reqwest::{Method, Url};
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -693,13 +693,15 @@ fn spawn_managed(cmd: Command) -> Result<ManagedChild, std::io::Error> {
     let mut wrap = CommandWrap::from(cmd);
     #[cfg(windows)]
     {
-        use process_wrap::std::{CreationFlags, JobObject};
+        use process_wrap::std::{CreationFlags, JobObject, KillOnDrop};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         wrap.wrap(CreationFlags(CREATE_NO_WINDOW));
         wrap.wrap(JobObject);
+        // Last, so its drop guard kills through the Job Object and sets KILL_ON_JOB_CLOSE.
+        // Kept Windows-only: on Unix `ManagedChild::drop` already closes stdin, reaps via
+        // `try_wait`, and only signals while unreaped, avoiding post-reap `SIGKILL` PID reuse.
+        wrap.wrap(KillOnDrop);
     }
-    // Last, so its drop guard kills through every other wrapper (the job on Windows).
-    wrap.wrap(KillOnDrop);
     let mut child = wrap.spawn()?;
     let stdin = child.stdin().take();
     Ok(ManagedChild { stdin, child })
