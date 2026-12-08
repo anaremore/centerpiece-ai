@@ -1,6 +1,7 @@
 import { Check, Copy } from "lucide-react";
 import { memo, type ReactNode, useState } from "react";
 import { tableToTsv } from "../lib/tsv";
+import { renderCodeTokens, tokenizeCode } from "./codeTokens";
 import { CopyTsvButton } from "./CopyTsvButton";
 import {
   type Block,
@@ -135,8 +136,10 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
     });
   };
   return (
-    <div className="my-2 overflow-hidden rounded-lg border border-line bg-panel">
-      <div className="flex items-center justify-between border-b border-line px-3 py-1.5 text-xs text-muted">
+    // Issue #94: `overflow-clip` (not `hidden`) keeps the rounded corners without making a scroll
+    // container, so the header sticks to the top of the transcript and Copy stays in reach.
+    <div className="my-2 overflow-clip rounded-lg border border-line bg-panel">
+      <div className="sticky top-0 z-10 flex items-center justify-between rounded-t-lg border-b border-line bg-panel/95 px-3 py-1.5 text-xs text-muted backdrop-blur-sm">
         <span className="font-mono">{lang || "code"}</span>
         <button
           type="button"
@@ -148,7 +151,7 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
         </button>
       </div>
       <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-text">
-        <code>{text}</code>
+        <code>{renderCodeTokens(tokenizeCode(text, lang))}</code>
       </pre>
     </div>
   );

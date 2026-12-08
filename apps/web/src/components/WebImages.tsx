@@ -12,8 +12,9 @@
  * - Object URLs are revoked, and loads aborted, when the card unmounts or its images change.
  */
 import { ChevronLeft, ChevronRight, ExternalLink, ImageOff, X } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type PointerEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { fetchMediaBlob, type ResponseCard } from "../api";
+import { type SwipeAxis, swipeAxis, swipeOutcome, Velocity } from "./dragModel";
 import {
   bentoLayout,
   isBlobUrl,
@@ -241,6 +242,9 @@ export function WebImagesBody({ card }: { card: Extract<ResponseCard, { kind: "w
 /**
  * The full image on a native `<dialog>` (focus trap, inert page, Esc). ← and → step through the
  * images; a click on the backdrop closes it only when the press started there, as in `BottomSheet`.
+ *
+ * Issue #94: on a touchscreen the image swipes: left for the next, right for the previous, down to
+ * close. The image follows the finger through `style.transform` alone, so a swipe never re-renders.
  */
 function Lightbox({
   items,
@@ -263,6 +267,62 @@ function Lightbox({
   const item = items[index]!;
   const url = blobOf(media[item.id]);
   const many = items.length > 1;
+  const stage = useRef<HTMLDivElement>(null);
+  const swipe = useRef<{ id: number; x: number; y: number; axis: SwipeAxis; velocity: Velocity }>(undefined);
+
+  const place = (transform: string, opacity: string, animate: boolean) => {
+    const element = stage.current;
+    if (!element) return;
+    element.style.transition = animate ? "transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 200ms" : "none";
+    element.style.transform = transform;
+    element.style.opacity = opacity;
+  };
+  const onSwipeDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "mouse") return; // A mouse has the arrows, ← → and Esc.
+    if (!event.isPrimary) {
+      swipe.current = undefined;
+      place("", "", true);
+      return;
+    }
+    if ((event.target as Element).closest("button,a")) return;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    const velocity = new Velocity();
+    velocity.add({ x: event.clientX, y: event.clientY, t: event.timeStamp });
+    swipe.current = { id: event.pointerId, x: event.clientX, y: event.clientY, axis: "pending", velocity };
+  };
+  const onSwipeMove = (event: PointerEvent<HTMLDivElement>) => {
+    const current = swipe.current;
+    if (!current || current.id !== event.pointerId) return;
+    const dx = event.clientX - current.x;
+    const dy = event.clientY - current.y;
+    current.velocity.add({ x: event.clientX, y: event.clientY, t: event.timeStamp });
+    if (current.axis === "pending") current.axis = swipeAxis(dx, dy);
+    if (current.axis === "x") place(`translateX(${many ? dx : dx * 0.25}px)`, "", false);
+    else if (current.axis === "y") {
+      const down = Math.max(0, dy);
+      place(`translateY(${down}px)`, String(Math.max(0.4, 1 - down / 400)), false);
+    }
+  };
+  const onSwipeEnd = (event: PointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const current = swipe.current;
+    if (!current || current.id !== event.pointerId) return;
+    swipe.current = undefined;
+    const { vx, vy } = current.velocity.at(event.timeStamp);
+    const outcome = cancelled
+      ? "none"
+      : swipeOutcome({
+          axis: current.axis,
+          dx: event.clientX - current.x,
+          dy: event.clientY - current.y,
+          vx,
+          vy,
+          many,
+        });
+    if (outcome === "close") return onClose();
+    if (outcome === "none") return place("", "", current.axis !== "pending");
+    place("", "", false);
+    onIndex(stepIndex(index, outcome === "next" ? 1 : -1, items.length));
+  };
 
   useEffect(() => {
     const element = dialog.current;
@@ -296,24 +356,32 @@ function Lightbox({
       className="m-auto w-[calc(100%-1.5rem)] max-w-3xl overflow-hidden rounded-2xl border border-line-strong bg-panel p-0 text-text shadow-2xl backdrop:bg-black/70 backdrop:backdrop-blur-[2px]"
     >
       <div className="flex max-h-[calc(100dvh-2rem)] flex-col">
-        <div className="relative grid min-h-0 flex-1 place-items-center bg-black/90">
-          {url ? (
-            <img
-              src={url}
-              alt={item.alt || item.title}
-              draggable={false}
-              className="max-h-[70dvh] w-auto max-w-full object-contain"
-            />
-          ) : media[item.id]?.state === "missing" ? (
-            <div className="aspect-[4/3] w-full text-text">
-              <MissingImage item={item} large />
-            </div>
-          ) : (
-            <span
-              aria-hidden
-              className="block aspect-[4/3] w-full animate-pulse bg-raised"
-            />
-          )}
+        <div
+          className="relative grid min-h-0 flex-1 touch-pinch-zoom place-items-center overflow-hidden bg-black/90"
+          onPointerDown={onSwipeDown}
+          onPointerMove={onSwipeMove}
+          onPointerUp={(event) => onSwipeEnd(event, false)}
+          onPointerCancel={(event) => onSwipeEnd(event, true)}
+        >
+          <div ref={stage} className="grid w-full place-items-center">
+            {url ? (
+              <img
+                src={url}
+                alt={item.alt || item.title}
+                draggable={false}
+                className="max-h-[70dvh] w-auto max-w-full object-contain"
+              />
+            ) : media[item.id]?.state === "missing" ? (
+              <div className="aspect-[4/3] w-full text-text">
+                <MissingImage item={item} large />
+              </div>
+            ) : (
+              <span
+                aria-hidden
+                className="block aspect-[4/3] w-full animate-pulse bg-raised"
+              />
+            )}
+          </div>
           {many && (
             <>
               <LightboxButton

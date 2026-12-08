@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import {
   api,
   type CloudProbe,
@@ -25,6 +25,7 @@ import {
   REFERENCE_RATES,
   resetsIn,
   savingsEstimate,
+  scrubIndex,
   tokenColumns,
   totalTokens,
   type CapacityMeter,
@@ -445,36 +446,88 @@ function TokensTab({ report }: { report: UsageReport }) {
   const width = columns.length * 10;
   const first = columns[0];
   const tokenRows = report.by_profile;
+  // Issue #94: the bar under a finger or the mouse, read out above the chart (touch has no hover).
+  const [scrub, setScrub] = useState<number | null>(null);
+  const pressed = useRef(false);
+  const activeScrub = scrub !== null && scrub < columns.length ? scrub : null;
+  const picked = activeScrub === null ? undefined : columns[activeScrub];
+  const scrubTo = (event: PointerEvent<HTMLDivElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    setScrub(scrubIndex(event.clientX, box.left, box.width, columns.length));
+  };
+  const minutes = Math.round(report.bucket_secs / 60);
   return (
     <>
       <Section title="Tokens over time" description={`${formatTokens(totalTokens(report.totals))} tokens in this window.`}>
         <div className="flex flex-col gap-2">
-          <svg
-            role="img"
-            aria-label={`Tokens per ${Math.round(report.bucket_secs / 60)} minutes, stacked by uncached input, cached input and output`}
-            viewBox={`0 0 ${Math.max(width, 10)} 100`}
-            preserveAspectRatio="none"
-            className="w-full"
-            style={{ height: 160 }}
-          >
-            {columns.map((column, i) => {
-              let y = 100;
-              return (
-                <g key={column.start}>
-                  <title>
-                    {`${timeFormat.format(new Date(column.start))}: ${formatTokens(column.uncached)} uncached, ${formatTokens(column.cached)} cached, ${formatTokens(column.output)} output`}
-                  </title>
-                  {TOKEN_SERIES.map((series) => {
-                    const h = (column[series.key] / max) * 100;
-                    y -= h;
-                    return h > 0 ? (
-                      <rect key={series.key} x={i * 10 + 1} y={y} width={8} height={h} fill={series.color} />
-                    ) : null;
-                  })}
-                </g>
+          <p aria-live="polite" className="min-h-5 text-sm tabular-nums">
+            {picked ? (
+              <>
+                <span className="font-medium">{timeFormat.format(new Date(picked.start))}</span>
+                <span className="text-muted">
+                  {` · ${formatTokens(picked.uncached)} uncached · ${formatTokens(picked.cached)} cached · ${formatTokens(picked.output)} output`}
+                </span>
+              </>
+            ) : (
+              <span className="text-muted">Drag across the bars to read each {minutes}-minute bucket.</span>
+            )}
+          </p>
+          <div
+            role="group"
+            tabIndex={columns.length > 0 ? 0 : undefined}
+            aria-label="Token chart: arrow keys step through the buckets"
+            className="touch-pan-y rounded-sm select-none focus-visible:outline-2 focus-visible:outline-offset-2"
+            onPointerDown={(event) => {
+              pressed.current = true;
+              event.currentTarget.setPointerCapture?.(event.pointerId);
+              scrubTo(event);
+            }}
+            onPointerMove={(event) => {
+              if (pressed.current || event.pointerType === "mouse") scrubTo(event);
+            }}
+            onPointerUp={() => {
+              pressed.current = false;
+            }}
+            onPointerCancel={() => {
+              pressed.current = false;
+            }}
+            onPointerLeave={(event) => {
+              // A mouse that leaves clears the readout; a finger's last bar stays read out.
+              if (event.pointerType === "mouse" && !pressed.current) setScrub(null);
+            }}
+            onKeyDown={(event) => {
+              const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+              if (!step || columns.length === 0) return;
+              event.preventDefault();
+              setScrub((at) =>
+                Math.min(columns.length - 1, Math.max(0, at === null ? (step > 0 ? 0 : columns.length - 1) : at + step)),
               );
-            })}
-          </svg>
+            }}
+          >
+            <svg
+              role="img"
+              aria-label={`Tokens per ${minutes} minutes, stacked by uncached input, cached input and output`}
+              viewBox={`0 0 ${Math.max(width, 10)} 100`}
+              preserveAspectRatio="none"
+              className="block w-full"
+              style={{ height: 160 }}
+            >
+              {columns.map((column, i) => {
+                let y = 100;
+                return (
+                  <g key={column.start} opacity={activeScrub === null || activeScrub === i ? 1 : 0.4}>
+                    {TOKEN_SERIES.map((series) => {
+                      const h = (column[series.key] / max) * 100;
+                      y -= h;
+                      return h > 0 ? (
+                        <rect key={series.key} x={i * 10 + 1} y={y} width={8} height={h} fill={series.color} />
+                      ) : null;
+                    })}
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
           <div className="flex justify-between text-xs text-muted tabular-nums">
             <span>{first && timeFormat.format(new Date(first.start))}</span>
             <span>Now</span>

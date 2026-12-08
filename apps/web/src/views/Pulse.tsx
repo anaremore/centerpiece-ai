@@ -31,6 +31,7 @@ import {
   ErrorNote,
   Input,
   Select,
+  Skeleton,
   type Tone,
   TrustBadge,
 } from "../components/ui";
@@ -568,7 +569,7 @@ function PendingApprovals() {
           </Button>
         </div>
       )}
-      {!waiting && <p className="text-muted">Loading…</p>}
+      {!waiting && <Skeleton className="h-20" label="Loading approvals" />}
       {waiting?.length === 0 && (
         <p className="rounded-xl border border-line bg-panel px-4 py-6 text-center text-muted">
           No pending approvals.
@@ -1097,7 +1098,7 @@ function SchedulesSection({ schedules }: { schedules: Schedules }) {
           </div>
         </form>
       )}
-      {!schedules.data && <p className="text-muted">Loading…</p>}
+      {!schedules.data && <Skeleton className="h-20" label="Loading schedules" />}
       {schedules.data?.length === 0 && (
         <p className="rounded-xl border border-line bg-panel px-4 py-6 text-center text-muted">
           No schedules configured yet.

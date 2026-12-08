@@ -38,19 +38,27 @@ function cellText(cell: HTMLTableCellElement): string {
   return parts.join(" ");
 }
 
-/** Rows of uniform records, with a 1-click Copy TSV once there are rows (Issue #71). */
+/**
+ * Rows of uniform records, with a 1-click Copy TSV once there are rows (Issue #71).
+ *
+ * Issue #94: with `mobileRow`, a phone (below `md`) gets a stacked single-column list instead of a
+ * table to scroll sideways. The table stays in the DOM (hidden), so Copy TSV still reads it.
+ */
 export function DataTable<Row>({
   label,
   columns,
   rows,
   rowKey,
   empty,
+  mobileRow,
 }: {
   label: string;
   columns: Column<Row>[];
   rows: Row[] | undefined;
   rowKey: (row: Row) => string;
   empty: ReactNode;
+  /** Issue #94: one row as a phone shows it, in place of the table below `md`. */
+  mobileRow?: (row: Row) => ReactNode;
 }) {
   const cellLook = (column: Column<Row>) =>
     `px-3 py-3 md:py-2 first:pl-4 last:pr-4 ${column.grow ? "w-full min-w-24" : "whitespace-nowrap"} ${column.secondary ? "max-md:hidden" : ""}`;
@@ -71,7 +79,24 @@ export function DataTable<Row>({
   };
   return (
     <div className="flex flex-col gap-1">
-      <div className="overflow-x-auto rounded-xl border border-line bg-panel">
+      {mobileRow && (
+        <ul aria-label={label} className="flex flex-col divide-y divide-line rounded-xl border border-line bg-panel md:hidden">
+          {rows?.map((row) => (
+            <li key={rowKey(row)} className="cv-row min-w-0 px-4 py-3">
+              {mobileRow(row)}
+            </li>
+          ))}
+          {rows?.length === 0 && <li className="px-4 py-8 text-center text-muted">{empty}</li>}
+          {!rows && (
+            <li aria-busy="true" className="px-4 py-3">
+              <span className="block h-11 rounded-lg bg-raised motion-safe:animate-pulse" />
+            </li>
+          )}
+        </ul>
+      )}
+      <div
+        className={`overflow-x-auto rounded-xl border border-line bg-panel ${mobileRow ? "max-md:hidden" : ""}`}
+      >
         <table ref={tableRef} aria-label={label} className="w-full border-collapse text-left">
           <thead>
             <tr className="border-b border-line text-xs text-muted">

@@ -485,3 +485,27 @@ describe("Usage panel source invariants", () => {
     assert.match(source("./UsagePanel.tsx"), /Est\. API equivalent/u);
   });
 });
+
+describe("scrubIndex (Issue #94)", () => {
+  it("maps a pointer across the chart onto its bars", async () => {
+    const { scrubIndex } = await import("./usageModel.ts");
+    assert.equal(scrubIndex(100, 100, 200, 10), 0);
+    assert.equal(scrubIndex(119.9, 100, 200, 10), 0);
+    assert.equal(scrubIndex(120, 100, 200, 10), 1);
+    assert.equal(scrubIndex(299.9, 100, 200, 10), 9);
+  });
+
+  it("clamps off either edge, so a drag past the chart keeps the end bar", async () => {
+    const { scrubIndex } = await import("./usageModel.ts");
+    assert.equal(scrubIndex(0, 100, 200, 10), 0);
+    assert.equal(scrubIndex(10_000, 100, 200, 10), 9);
+    assert.equal(scrubIndex(300, 100, 200, 10), 9);
+  });
+
+  it("has no bar to show without bars or width", async () => {
+    const { scrubIndex } = await import("./usageModel.ts");
+    assert.equal(scrubIndex(150, 100, 200, 0), null);
+    assert.equal(scrubIndex(150, 100, 0, 10), null);
+    assert.equal(scrubIndex(Number.NaN, 100, 200, 10), null);
+  });
+});

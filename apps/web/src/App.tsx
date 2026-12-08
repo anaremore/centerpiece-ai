@@ -18,11 +18,12 @@ import {
 } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { api, type SetupStatus } from "./api";
+import { ATTENTION_POLL_MS, needsAttention } from "./attention";
 import { passkeysAvailable } from "./apiHardening";
 import { BrandContext, useDaemonBrand } from "./brand";
 import { type Command, CommandPalette } from "./components/CommandPalette";
 import { ARCHIVE_CHAT_EVENT, NEW_CHAT_EVENT, OPEN_PALETTE_EVENT } from "./components/commandPaletteModel";
-import { Button, ErrorNote } from "./components/ui";
+import { Button, ErrorNote, Skeleton } from "./components/ui";
 import { OPEN_SETTINGS_EVENT, type SettingsTab } from "./hooks";
 import { startRemote, useRemote } from "./relay/remote";
 import { signOut, useSession } from "./session";
@@ -70,9 +71,59 @@ const MOD =
 
 const themeIcon = { dark: Moon, light: Sun, system: Monitor } as const;
 
-/** A calm placeholder while a view's code loads: no spinner flash on a fast connection. */
+/**
+ * A calm placeholder while a view's code loads: blank for 120ms (no flash on a fast loopback),
+ * then a warm skeleton in the space the view will take (no jump on a slow relay). Issue #94.
+ */
 function ViewLoading() {
-  return <div aria-busy="true" className="min-h-24" />;
+  return (
+    <div className="flex flex-col gap-6">
+      <Skeleton className="h-8 w-40" label="Loading view" />
+      <Skeleton className="h-24" />
+    </div>
+  );
+}
+
+/**
+ * Issue #94: whether Pulse needs the user (a tool call waiting, or an urgent insight), for the
+ * nav's quiet dot. Re-checked when the view changes (so leaving Pulse clears it), when the app
+ * comes back to the foreground, and every minute while it is on screen. A failed check is silent.
+ */
+function useAttention(view: string): boolean {
+  const [attention, setAttention] = useState(false);
+  useEffect(() => {
+    let live = true;
+    let gen = 0;
+    let lastAt = 0;
+    const check = () => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (gen > 0 && now - lastAt < 150) return;
+      lastAt = now;
+      const seq = ++gen;
+      void Promise.allSettled([api.listApprovals(undefined, 50), api.pulse()]).then(([approvals, pulse]) => {
+        if (!live || seq !== gen) return;
+        setAttention(
+          needsAttention({
+            approvals: approvals.status === "fulfilled" ? approvals.value : undefined,
+            insights: pulse.status === "fulfilled" ? pulse.value.insights : undefined,
+            now: Date.now(),
+          }),
+        );
+      });
+    };
+    check();
+    const timer = window.setInterval(check, ATTENTION_POLL_MS);
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("focus", check);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("focus", check);
+    };
+  }, [view]);
+  return attention;
 }
 
 // Issue #64: Chats first, the tab a phone opens on.
@@ -249,6 +300,7 @@ function readBool(key: string): boolean {
 function Shell({ name }: { name: string }) {
   const [route, open, selectTab, openChat] = useView();
   const view = route.view;
+  const attention = useAttention(view);
   // Issue #64: a phone's thread or new chat is full screen, its composer the bottom edge.
   const chatDetail = view === "chat" && isChatDetail(route.chat);
   const isRemote = useRemote().mode === "remote";
@@ -485,8 +537,15 @@ function Shell({ name }: { name: string }) {
           >
             {/* Issue #93: on a phone the current tab's icon sits in a soft capsule. */}
             <span className="flex h-7 w-14 items-center justify-center rounded-full transition-colors group-aria-[current]:bg-raised md:contents">
-              <Icon aria-hidden className="size-[18px] shrink-0 md:size-4" />
+              <span className="relative inline-flex shrink-0">
+                <Icon aria-hidden className="size-[18px] shrink-0 md:size-4" />
+                {/* Issue #94: a quiet dot, only while Pulse needs the user; nothing otherwise. */}
+                {id === "pulse" && attention && (
+                  <span aria-hidden className="absolute -top-0.5 -right-1 size-1.5 rounded-full bg-ask" />
+                )}
+              </span>
             </span>
+            {id === "pulse" && attention && <span className="sr-only">(needs your attention)</span>}
             <span className="md:hidden">{short}</span>
             {!navCollapsed && <span className="truncate max-md:hidden">{label}</span>}
           </a>

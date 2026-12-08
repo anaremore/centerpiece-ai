@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useSyncExternalStore, type KeyboardEvent } from "react";
+import { Skeleton } from "../components/ui";
 import type { SettingsTab } from "../hooks";
 import { healthConnectPanel, subscribeHealthConnectPanel } from "../mobile/healthConnectPanel.ts";
 import { useRemote } from "../relay/remote";
@@ -45,6 +46,14 @@ export function Settings({
     if (`${location.pathname}${location.search}` !== url) history.replaceState(history.state, "", url);
   }, [active, requested]);
 
+  // Issue #94: one scrolling row on a phone, with the tab on screen brought into view.
+  useEffect(() => {
+    const node = tabRefs.current.get(active);
+    if (!node?.scrollIntoView) return;
+    const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    node.scrollIntoView({ inline: "center", block: "nearest", behavior: still ? "auto" : "smooth" });
+  }, [active]);
+
   const select = (tab: SettingsTab, focus = false) => {
     onTab(tab);
     if (focus) tabRefs.current.get(tab)?.focus();
@@ -76,7 +85,7 @@ export function Settings({
         role="tablist"
         aria-label="Settings sections"
         onKeyDown={onKeyDown}
-        className="-mt-4 flex min-w-0 flex-wrap gap-1 border-b border-line"
+        className="scrollbar-none -mt-4 flex min-w-0 flex-nowrap gap-1 overflow-x-auto overscroll-x-contain shadow-[inset_0_-1px_0_var(--line)]"
       >
         {tabs.map((tab) => (
           <button
@@ -92,7 +101,7 @@ export function Settings({
             aria-controls={`settings-panel-${tab.id}`}
             tabIndex={tab.id === active ? 0 : -1}
             onClick={() => select(tab.id)}
-            className="-mb-px min-h-10 shrink-0 whitespace-nowrap border-b-2 border-transparent px-3 text-sm text-muted transition-colors hover:text-text aria-selected:border-accent aria-selected:font-medium aria-selected:text-text"
+            className="min-h-10 shrink-0 whitespace-nowrap border-b-2 border-transparent px-3 text-sm text-muted transition-colors hover:text-text aria-selected:border-accent aria-selected:font-medium aria-selected:text-text"
           >
             {tab.label}
           </button>
@@ -104,7 +113,7 @@ export function Settings({
         aria-labelledby={`settings-tab-${active}`}
         className="flex min-w-0 flex-col gap-8"
       >
-        <Suspense fallback={<div aria-busy="true" className="min-h-24" />}>
+        <Suspense fallback={<Skeleton />}>
           {active === "connections" && <ConnectionsSection />}
           {active === "models" && <ModelsVoiceSection />}
           {active === "usage" && <UsagePanel isRemote={isRemote} />}

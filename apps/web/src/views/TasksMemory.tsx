@@ -315,6 +315,9 @@ function Tasks() {
     },
   ];
 
+  /** Issue #94: one column's cell, for the phone's stacked row. */
+  const cellOf = (id: string, task: Task) => columns.find((column) => column.id === id)?.cell(task);
+
   return (
     <Section
       title="Tasks"
@@ -361,6 +364,26 @@ function Tasks() {
         rows={tasks.data}
         rowKey={(task) => task.id}
         empty={status ? "No tasks with this status." : "No tasks yet. Add the first one above."}
+        // Issue #94: Things-style on a phone: the check on the left, the title and notes wrapping
+        // beside it, and due date, domain and actions on one compact line underneath.
+        mobileRow={(task) => (
+          <div className="flex items-start gap-1">
+            <label className="-my-2.5 -ml-2.5 grid size-11 shrink-0 cursor-pointer place-items-center">
+              {cellOf("done", task)}
+            </label>
+            <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+              {cellOf("title", task)}
+              {editing?.id !== task.id && (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                  {cellOf("due", task)}
+                  {cellOf("domain", task)}
+                  {cellOf("trust", task)}
+                  <span className="ml-auto">{cellOf("actions", task)}</span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       />
     </Section>
   );

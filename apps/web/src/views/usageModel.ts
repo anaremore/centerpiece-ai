@@ -397,3 +397,14 @@ function count(value: number | null | undefined): number {
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
+
+/**
+ * Issue #94: which bar of an `count`-bar chart a pointer at `clientX` is over, for the touch and
+ * mouse scrub readout. Clamped to the first or last bar off either edge; `null` with no bars or no
+ * measurable width.
+ */
+export function scrubIndex(clientX: number, left: number, width: number, count: number): number | null {
+  if (count <= 0 || !(width > 0) || !Number.isFinite(clientX)) return null;
+  const index = Math.floor(((clientX - left) / width) * count);
+  return Math.min(count - 1, Math.max(0, index));
+}
