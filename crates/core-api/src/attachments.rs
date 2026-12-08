@@ -6,9 +6,11 @@
 //! without NUL bytes, and a file whose bytes start with `%PDF-` is a PDF whatever it was declared
 //! as (Issue #77): its text is extracted in RAM by the sandboxed, `forbid(unsafe_code)`
 //! [`core_connectors::pdf`] extractor (caps, decode budget, 2 at a time, 5 s) and only that text
-//! goes on, as a text attachment of type `application/pdf`. Every buffer is [`Zeroizing`]: the
-//! base64 the request carried, the decoded bytes (also those handed to the extractor's blocking
-//! task) and what is handed to the router are wiped when the turn drops them.
+//! goes on, as a text attachment of type `application/pdf`. In the daemon the extractor runs in a
+//! disposable, OS-memory-limited worker process ([`core_connectors::pdf_sandbox`], Issue #77b),
+//! which is handed the bytes over a pipe and nothing else. Every buffer is [`Zeroizing`]: the
+//! base64 the request carried, the decoded bytes (also those handed to the extractor) and what is
+//! handed to the router are wiped when the turn drops them.
 //!
 //! The result is a `TaintedContext` that is `force_local`, [`TrustTaint::UntrustedExternal`] and
 //! tagged with each file's domain (`vision` for images, `notes` for text files and PDFs): the
@@ -19,7 +21,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use axum::http::StatusCode;
 use base64ct::{Base64, Encoding};
-use core_connectors::pdf::{extract_pdf_text, PdfLimits};
+use core_connectors::{pdf::PdfLimits, pdf_sandbox::extract_pdf};
 use core_router::{AttachedImage, AttachedText, TurnAttachments};
 use core_types::{
     base64_len, is_pdf, sanitize_attachment_name, validate_attachment_text, AttachmentKind,
@@ -152,7 +154,8 @@ async fn validate_inner(
         // Issue #77: the bytes decide. A PDF is read as a PDF, whatever it was declared as (and
         // within the smaller cap of what it was declared as); a file declared as a PDF must be one.
         if is_pdf(&bytes) {
-            let text = extract_pdf_text(bytes, PdfLimits::CHAT)
+            // Issue #77b: the installed extractor (in the daemon, a memory-limited worker).
+            let text = extract_pdf(bytes, PdfLimits::CHAT)
                 .await
                 .map_err(AttachmentRejection::Pdf)?;
             files.texts.push(AttachedText {
@@ -518,10 +521,70 @@ mod tests {
         ] {
             assert_eq!(rejection_error(too_large).status(), StatusCode::PAYLOAD_TOO_LARGE);
         }
-        // Busy extractor slots: try again later.
+        // Busy extractor slots, or no worker process (Issue #77b): try again later.
+        for later in [PdfRejection::Busy, PdfRejection::Unavailable] {
+            assert_eq!(
+                rejection_error(AttachmentRejection::Pdf(later)).status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        // A PDF that ran its worker out of memory (Issue #77b) is the file's fault.
         assert_eq!(
-            rejection_error(AttachmentRejection::Pdf(PdfRejection::Busy)).status(),
-            StatusCode::SERVICE_UNAVAILABLE
+            rejection_error(AttachmentRejection::Pdf(PdfRejection::ResourceLimitExceeded)).status(),
+            StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+
+    /// Issue #77b: a chat PDF goes to the extractor the daemon installed (its memory-limited
+    /// worker process), never straight to the in-process parser, and keeps every #77 invariant.
+    /// The real worker is tested end to end by the daemon's integration tests.
+    #[tokio::test]
+    async fn a_chat_pdf_goes_to_the_installed_extractor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use core_connectors::{
+            pdf::PdfText,
+            pdf_sandbox::{install_extractor, InProcessExtractor, PdfExtractor},
+        };
+
+        const MARKER: &str = "Lease agreement 77b";
+
+        /// Counts what it is given and reads it in process, as every other test of this binary
+        /// expects.
+        struct Counting(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl PdfExtractor for Counting {
+            async fn extract(
+                &self,
+                bytes: Zeroizing<Vec<u8>>,
+                limits: PdfLimits,
+            ) -> Result<PdfText, PdfRejection> {
+                assert_eq!(limits, PdfLimits::CHAT);
+                // Other tests of this binary may read PDFs through it meanwhile: count this one.
+                if bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                InProcessExtractor.extract(bytes, limits).await
+            }
+        }
+
+        let counting = Arc::new(Counting(AtomicUsize::new(0)));
+        assert!(
+            install_extractor(Arc::clone(&counting) as Arc<dyn PdfExtractor>),
+            "installed once, by this test only"
+        );
+
+        let bytes = pdf(&[MARKER]);
+        let mut inputs = [input("lease.pdf", "application/pdf", &bytes)];
+        let files = validate_attachments(&mut inputs).await.expect("valid").expect("some");
+        assert_eq!(counting.0.load(Ordering::SeqCst), 1, "the installed extractor read it");
+        assert!(files.is_force_local_only());
+        assert_eq!(files.trust(), TrustTaint::UntrustedExternal);
+        assert_eq!(
+            files.as_local_ref().texts[0].text.as_str(),
+            "--- Page 1 ---\nLease agreement 77b"
+        );
+        assert!(!files.as_local_ref().summaries[0].badge().contains("Lease"));
     }
 }

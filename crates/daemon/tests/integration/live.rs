@@ -133,6 +133,12 @@ async fn a_subscription_cli_and_the_background_work_need_no_api_key() {
     let cli = fake_claude(&path("cli"));
     fs::create_dir(path("vault")).expect("folder");
     fs::write(path("vault").join("Plans.md"), "# Plans\n\nFly a kite\n").expect("note");
+    // Issue #77b: read by the daemon's memory-limited PDF worker process.
+    fs::write(
+        path("vault").join("Lease.pdf"),
+        crate::pdf_worker::text_pdf(&["The lease names a heliotrope door"]),
+    )
+    .expect("pdf");
     fs::write(path("notes.token"), NOTES_TOKEN).expect("token");
     let config = format!(
         "[daemon]\n\
@@ -208,6 +214,7 @@ async fn a_subscription_cli_and_the_background_work_need_no_api_key() {
 
     // The folder is read without being asked.
     api.eventually("memory?q=kite", "Fly a kite").await;
+    api.eventually("memory?q=heliotrope", "heliotrope door").await;
     let other = api.json(Method::GET, "memory?q=zeppelin", Value::Null).await;
     assert_eq!(other["memories"], json!([]), "{other}");
 
@@ -255,7 +262,7 @@ async fn a_subscription_cli_and_the_background_work_need_no_api_key() {
     assert!(log.contains("using a subscription CLI"), "{log}");
     assert!(log.contains("stopping"), "{log}");
     assert!(!log.contains("did not finish in time"), "{log}");
-    for private in ["Water the plants", "kite", "Shared from", "Plans.md", TOKEN] {
+    for private in ["Water the plants", "kite", "heliotrope", "Shared from", "Plans.md", TOKEN] {
         assert!(!log.contains(private), "{private:?} in {log}");
     }
 }

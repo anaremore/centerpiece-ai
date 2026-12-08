@@ -6,6 +6,7 @@ mod config;
 mod integrations;
 mod keystore;
 mod launch;
+mod pdf_worker;
 mod secrets;
 mod voice;
 
@@ -71,6 +72,10 @@ enum Command {
     /// The managed local voice sidecar, started by `serve` (Issue #35a). Not for direct use.
     #[command(hide = true)]
     VoiceServe(VoiceServeArgs),
+    /// The disposable PDF worker, started by `serve` once per PDF (Issue #77b). Reads one request
+    /// on standard input and answers on standard output. Not for direct use.
+    #[command(hide = true, name = core_connectors::pdf_sandbox::PDF_WORKER_SUBCOMMAND)]
+    ExtractPdf,
 }
 
 #[derive(Args)]
@@ -151,7 +156,13 @@ struct ServeArgs {
 }
 
 fn main() -> ExitCode {
-    let result = match Cli::parse().command {
+    let command = Cli::parse().command;
+    // Issue #77b: the PDF worker touches nothing of the daemon's, not even its log.
+    if matches!(command, Command::ExtractPdf) {
+        return pdf_worker::serve_worker();
+    }
+    let result = match command {
+        Command::ExtractPdf => Ok(()),
         Command::Serve(args) => run(serve(&args)),
         Command::PrintBrand => print_brand(),
         Command::CheckConfig(overrides) => check_config(&overrides),
@@ -494,6 +505,8 @@ async fn serve(args: &ServeArgs) -> anyhow::Result<()> {
             .unwrap_or_else(core_types::data_dir),
     };
     init_logging(&data_dir, args.verbose)?;
+    // Issue #77b: before anything can read a PDF, every PDF goes to a memory-limited worker.
+    pdf_worker::install_sandbox();
     // A parent process such as the desktop agent discards standard error, so a fatal error must
     // also reach the log file.
     let result = match config {
