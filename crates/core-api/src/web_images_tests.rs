@@ -730,7 +730,10 @@ fn pre_hydration_is_only_for_public_turns_to_text_only_clouds() {
         domain: DomainTag::Public,
         trust: TrustTaint::TrustedUser,
         sync: DomainSyncState::LiveWeb,
-        card: ResponseCard::Email { messages: Vec::new() },
+        card: ResponseCard::Email {
+            messages: Vec::new(),
+            total_matched: None,
+        },
     });
     assert_eq!(query(Some(false), allowed, false, &mislabelled), None);
     // Not an explicit image request: nothing.

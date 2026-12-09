@@ -627,7 +627,11 @@ fn briefing_card_query(prompt: &str) -> &'static str {
     match CalendarWindow::of(&words) {
         CalendarWindow::Today => "today",
         CalendarWindow::Tomorrow => "tomorrow",
+        CalendarWindow::ThisWeekend => "this weekend",
         CalendarWindow::Week => "",
+        CalendarWindow::NextWeek => "next week",
+        CalendarWindow::ThisMonth => "this month",
+        CalendarWindow::NextMonth => "next month",
     }
 }
 
@@ -878,7 +882,7 @@ mod tests {
         let (card, _) = crate::cards::build_card(&store, DomainTag::Email, "", now)
             .await
             .expect("email card");
-        let ResponseCard::Email { messages } = card else {
+        let ResponseCard::Email { messages, .. } = card else {
             panic!("not an email card");
         };
         let subjects: Vec<&str> = messages.iter().map(|m| m.subject.as_str()).collect();

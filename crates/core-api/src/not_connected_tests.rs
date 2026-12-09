@@ -23,6 +23,7 @@ fn empty_card(domain: DomainTag, sync: DomainSyncState) -> HydratedCard {
         },
         DomainTag::Email => ResponseCard::Email {
             messages: Vec::new(),
+            total_matched: None,
         },
         DomainTag::Finance => ResponseCard::Finance {
             balances: Vec::new(),
@@ -181,6 +182,7 @@ fn anything_to_answer_from_leaves_the_turn_to_the_model() {
             has_attachment: false,
             account: None,
         }],
+        total_matched: Some(1),
     };
     let request = turn("Check my recent emails", &[DomainTag::Email], vec![with_record]);
     assert_eq!(guide_reply(&request, &[], GUIDE), None, "stale records");

@@ -38,7 +38,7 @@ pub const ZONE3_CARDS_MAX_CHARS: usize = 3_000;
 /// row, asking to "authorize" a source that is already synced, echoing tags). Issue #57: the prose
 /// says "live cards", never "verified cards" (7B models echoed "your verified card" back to the
 /// user); the Zone 3 block itself is still `<verified_cards>`.
-pub const CARDS_GROUNDING_DIRECTIVE: &str = "The live cards above are already shown to the user directly above your reply. Write a concise 1-2 sentence plain-English takeaway using their exact pre-formatted figures, dates and names; do not repeat every item, never invent records, and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it. A card marked not connected has no records at all: never claim results exist or are ready.";
+pub const CARDS_GROUNDING_DIRECTIVE: &str = "The live cards above are already shown to the user directly above your reply. Write a concise 1-2 sentence plain-English takeaway using their exact pre-formatted figures, dates and names; do not repeat every item, never invent records, and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it. A card marked not connected has no records at all: never claim results exist or are ready. Each card covers only the window or count shown on it: if the user asked about a wider or different timeframe, state the card's actual window plainly instead of treating it as the full period.";
 
 /// Replayed in Zone 2 instead of an empty stored assistant reply (a turn answered by its cards
 /// alone, Issue #17a). Empty content is refused by the Anthropic Messages API, and dropping the
@@ -54,7 +54,7 @@ pub const QUICK_CHAT_CARDS_DIRECTIVE: &str = "This reply is spoken aloud: keep i
 /// purple") without calling a tool. This one puts the action first and says plainly that the cards
 /// are the state *before* the turn. Issue #57: "live cards" in the prose, as in
 /// [`CARDS_GROUNDING_DIRECTIVE`].
-pub const CARDS_ACTION_FIRST_DIRECTIVE: &str = "The live cards above show the state BEFORE this turn and are already shown to the user; they do not mean a requested change has happened. If the <user_request> asks to perform an action or change state, call the matching tool now and do not describe, claim or promise the change in text first. Only if the <user_request> is a read-only question, answer in 1-2 short plain-English sentences using the cards' exact figures and names; never invent records and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it. A card marked not connected has no records at all: never claim results exist or are ready.";
+pub const CARDS_ACTION_FIRST_DIRECTIVE: &str = "The live cards above show the state BEFORE this turn and are already shown to the user; they do not mean a requested change has happened. If the <user_request> asks to perform an action or change state, call the matching tool now and do not describe, claim or promise the change in text first. Only if the <user_request> is a read-only question, answer in 1-2 short plain-English sentences using the cards' exact figures and names; never invent records and never quote internal labels or XML/HTML tags. A card marked synced is connected and current: never ask the user to connect, authorize or sync it. A card marked not connected has no records at all: never claim results exist or are ready. Each card covers only the window or count shown on it: if the user asked about a wider or different timeframe, state the card's actual window plainly instead of treating it as the full period.";
 
 /// Added to [`CARDS_ACTION_FIRST_DIRECTIVE`] on a Quick Chat (spoken) turn.
 pub const QUICK_CHAT_ACTION_FIRST_DIRECTIVE: &str = "This reply is spoken aloud: no markdown, lists or tables.";
@@ -353,7 +353,7 @@ fn sync_line(sync: &DomainSyncState) -> String {
 }
 
 /// The digest lines of one card body, every user string escaped by [`card_text`].
-fn card_lines(card: &ResponseCard) -> Vec<String> {
+fn card_lines(card: &ResponseCard, sync: &DomainSyncState) -> Vec<String> {
     let mut lines = Vec::new();
     match card {
         ResponseCard::Finance {
@@ -372,6 +372,24 @@ fn card_lines(card: &ResponseCard) -> Vec<String> {
                     card_text(&b.updated),
                 ));
             }
+            if !transactions.is_empty() {
+                let mut dates = transactions
+                    .iter()
+                    .map(|t| t.date.trim())
+                    .filter(|d| !d.is_empty());
+                if let Some(first_date) = dates.next() {
+                    let (oldest, newest) = dates.fold((first_date, first_date), |(lo, hi), d| {
+                        (lo.min(d), hi.max(d))
+                    });
+                    lines.push(format!(
+                        "- showing {} most recent transactions ({} to {}); capped at {}, not filtered by month",
+                        transactions.len(),
+                        card_text(oldest),
+                        card_text(newest),
+                        core_types::MAX_FINANCE_TRANSACTIONS,
+                    ));
+                }
+            }
             for t in transactions {
                 lines.push(format!(
                     "- transaction {}: {} {} {}{}",
@@ -387,7 +405,22 @@ fn card_lines(card: &ResponseCard) -> Vec<String> {
                 lines.push(format!("- net of the transactions shown: {}", net.join(", ")));
             }
         }
-        ResponseCard::Email { messages } => {
+        ResponseCard::Email {
+            messages,
+            total_matched,
+        } => {
+            if !messages.is_empty() {
+                let matched = total_matched.unwrap_or(messages.len()).max(messages.len());
+                lines.push(format!(
+                    "- showing {} newest of {matched} recent synced emails (30-day window)",
+                    messages.len(),
+                ));
+            } else if matches!(
+                sync,
+                DomainSyncState::Synced { .. } | DomainSyncState::LocalOnlyStore
+            ) {
+                lines.push("- no matches in recent 30-day synced emails".to_owned());
+            }
             for m in messages {
                 lines.push(format!(
                     "- {} from {}: subject \"{}\"{}{}",
@@ -406,8 +439,19 @@ fn card_lines(card: &ResponseCard) -> Vec<String> {
         ResponseCard::Calendar {
             window_label,
             events,
+            total_in_window,
+            coverage_note,
         } => {
             lines.push(format!("- window: {}", card_text(window_label)));
+            if let Some(total) = total_in_window.filter(|total| *total > events.len()) {
+                lines.push(format!(
+                    "- showing first {} of {total} events in window",
+                    events.len()
+                ));
+            }
+            if let Some(note) = coverage_note.as_deref().filter(|n| !n.trim().is_empty()) {
+                lines.push(format!("- {}", card_text(note)));
+            }
             for e in events {
                 let when = if e.all_day {
                     "all day".to_owned()
@@ -452,6 +496,9 @@ fn card_lines(card: &ResponseCard) -> Vec<String> {
         } => {
             if !as_of_date.is_empty() {
                 lines.push(format!("- as of {}", card_text(as_of_date)));
+            }
+            if !metrics.is_empty() {
+                lines.push("- latest single reading per metric (not a multi-day trend)".to_owned());
             }
             for m in metrics {
                 lines.push(format!(
@@ -610,7 +657,14 @@ fn card_lines(card: &ResponseCard) -> Vec<String> {
             }
         }
     }
-    if card.is_empty() {
+    let email_empty_synced = matches!(
+        (card, sync),
+        (
+            ResponseCard::Email { messages, .. },
+            DomainSyncState::Synced { .. } | DomainSyncState::LocalOnlyStore
+        ) if messages.is_empty()
+    );
+    if card.is_empty() && !email_empty_synced {
         lines.push("- no records".to_owned());
     }
     lines
@@ -650,7 +704,8 @@ pub fn render_verified_cards(cards: &[HydratedCard]) -> Option<String> {
                 sync_line(&card.sync),
             )
         };
-        let lines = std::iter::once(header).chain(card_lines(&card.card).into_iter().map(|l| l + "\n"));
+        let lines = std::iter::once(header)
+            .chain(card_lines(&card.card, &card.sync).into_iter().map(|l| l + "\n"));
         for line in lines {
             let len = line.chars().count();
             if used + len > ZONE3_CARDS_MAX_CHARS {
@@ -2462,6 +2517,7 @@ mod tests {
                         has_attachment: true,
                         account: None,
                     }],
+                    total_matched: Some(1),
                 },
             },
         ]
@@ -3084,7 +3140,7 @@ mod tests {
     #[test]
     fn hard_pii_in_verified_cards_is_scrubbed() {
         let mut cards = hostile_cards();
-        if let ResponseCard::Email { messages } = &mut cards[1].card {
+        if let ResponseCard::Email { messages, .. } = &mut cards[1].card {
             messages[0].snippet = "my SSN is 123-45-6789 and key sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned();
         }
         let mut prepared = build(&cards, &[], TurnSurface::FullChat, &[], "hi");
@@ -3096,6 +3152,260 @@ mod tests {
         assert!(!zone3.contains("123-45-6789"), "{zone3}");
         assert!(!zone3.contains("sk-ant-api03-AAAA"), "{zone3}");
         assert!(zone3.contains("<verified_cards>"));
+    }
+
+    /// Issue #113: `<verified_cards>` stamps explicit coverage and truncation metadata for
+    /// calendar, finance, email, and health cards; both card directives carry the timeframe
+    /// honesty rule; and `compile_zone1` remains byte-identical.
+    #[test]
+    fn verified_cards_render_coverage_metadata_and_keep_zone1_stable() {
+        use core_types::{
+            CalendarCardItem, EmailCardItem, HealthMetricItem, TransactionItem,
+        };
+        let synced = DomainSyncState::Synced {
+            sources: vec!["google:me".to_owned()],
+            last_synced_at: Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap(),
+        };
+
+        // 1. Calendar: truncation + horizon note (and hostile angle brackets escaped).
+        let cal_events: Vec<CalendarCardItem> = (0..6)
+            .map(|i| CalendarCardItem {
+                title: format!("Event {i}"),
+                start_utc: None,
+                end_utc: None,
+                local_date: format!("2026-12-0{}", i + 1),
+                tzid: None,
+                all_day: true,
+                location: None,
+                source_label: "google:me:calendar".to_owned(),
+            })
+            .collect();
+        let calendar = HydratedCard {
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            sync: synced.clone(),
+            card: ResponseCard::Calendar {
+                window_label: "This month (Dec 8–31)".to_owned(),
+                events: cal_events,
+                total_in_window: Some(11),
+                coverage_note: Some(
+                    "synced calendar covers recent/upcoming 30-day horizon".to_owned(),
+                ),
+            },
+        };
+        let cal_block = render_verified_cards(std::slice::from_ref(&calendar)).expect("block");
+        assert!(cal_block.contains("- window: This month (Dec 8–31)\n"), "{cal_block}");
+        assert!(
+            cal_block.contains("- showing first 6 of 11 events in window\n"),
+            "{cal_block}"
+        );
+        assert!(
+            cal_block.contains("- synced calendar covers recent/upcoming 30-day horizon\n"),
+            "{cal_block}"
+        );
+
+        // 2. Finance: actual date span and 8-item cap.
+        let finance = HydratedCard {
+            domain: DomainTag::Finance,
+            trust: TrustTaint::UntrustedExternal,
+            sync: synced.clone(),
+            card: ResponseCard::Finance {
+                balances: Vec::new(),
+                transactions: vec![
+                    TransactionItem {
+                        merchant: "Costco".to_owned(),
+                        amount: "-84.12".to_owned(),
+                        currency: "USD".to_owned(),
+                        date: "2026-12-08".to_owned(),
+                        category: None,
+                        account: "Checking".to_owned(),
+                    },
+                    TransactionItem {
+                        merchant: "Trader Joe's".to_owned(),
+                        amount: "-42.50".to_owned(),
+                        currency: "USD".to_owned(),
+                        date: "2026-11-15".to_owned(),
+                        category: None,
+                        account: "Checking".to_owned(),
+                    },
+                    TransactionItem {
+                        merchant: "Coffee".to_owned(),
+                        amount: "-5.00".to_owned(),
+                        currency: "USD".to_owned(),
+                        date: "2026-12-01".to_owned(),
+                        category: None,
+                        account: "Checking".to_owned(),
+                    },
+                ],
+                period_net: vec!["-131.62 USD".to_owned()],
+            },
+        };
+        let fin_block = render_verified_cards(std::slice::from_ref(&finance)).expect("block");
+        assert!(
+            fin_block.contains(
+                "- showing 3 most recent transactions (2026-11-15 to 2026-12-08); capped at 8, not filtered by month\n"
+            ),
+            "{fin_block}"
+        );
+
+        // 3. Email: matched count, empty synced, and empty not-connected.
+        let email_many = HydratedCard {
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            sync: synced.clone(),
+            card: ResponseCard::Email {
+                messages: (0..2)
+                    .map(|i| EmailCardItem {
+                        sender: "alice@example.com".to_owned(),
+                        subject: format!("Note {i}"),
+                        received_at: Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap(),
+                        snippet: "hi".to_owned(),
+                        source_label: "google:me:gmail".to_owned(),
+                        has_attachment: false,
+                        account: None,
+                    })
+                    .collect(),
+                total_matched: Some(14),
+            },
+        };
+        let mail_block = render_verified_cards(&[email_many]).expect("block");
+        assert!(
+            mail_block.contains("- showing 2 newest of 14 recent synced emails (30-day window)\n"),
+            "{mail_block}"
+        );
+
+        let email_empty_synced = HydratedCard {
+            domain: DomainTag::Email,
+            trust: TrustTaint::TrustedUser,
+            sync: synced.clone(),
+            card: ResponseCard::Email {
+                messages: Vec::new(),
+                total_matched: Some(0),
+            },
+        };
+        let empty_synced_block = render_verified_cards(&[email_empty_synced]).expect("block");
+        assert!(
+            empty_synced_block.contains("- no matches in recent 30-day synced emails\n"),
+            "{empty_synced_block}"
+        );
+        assert!(
+            !empty_synced_block.contains("- no records\n"),
+            "{empty_synced_block}"
+        );
+
+        let email_not_connected = HydratedCard {
+            domain: DomainTag::Email,
+            trust: TrustTaint::TrustedUser,
+            sync: DomainSyncState::NotConnected,
+            card: ResponseCard::Email {
+                messages: Vec::new(),
+                total_matched: None,
+            },
+        };
+        let nc_block = render_verified_cards(&[email_not_connected]).expect("block");
+        assert!(
+            !nc_block.contains("no matches in recent 30-day synced emails"),
+            "{nc_block}"
+        );
+        assert!(nc_block.contains("- no records\n"), "{nc_block}");
+
+        // 4. Health: latest single reading note when metrics exist, omitted when empty.
+        let health = HydratedCard {
+            domain: DomainTag::Health,
+            trust: TrustTaint::UntrustedExternal,
+            sync: DomainSyncState::LocalOnlyStore,
+            card: ResponseCard::Health {
+                as_of_date: "2026-12-08".to_owned(),
+                metrics: vec![HealthMetricItem {
+                    label: "steps".to_owned(),
+                    value: "8123".to_owned(),
+                    recorded_date: "2026-12-08".to_owned(),
+                }],
+                latest_workout: None,
+            },
+        };
+        let health_block = render_verified_cards(&[health]).expect("block");
+        assert!(
+            health_block.contains("- latest single reading per metric (not a multi-day trend)\n"),
+            "{health_block}"
+        );
+
+        let health_empty = HydratedCard {
+            domain: DomainTag::Health,
+            trust: TrustTaint::TrustedUser,
+            sync: DomainSyncState::NotConnected,
+            card: ResponseCard::Health {
+                as_of_date: String::new(),
+                metrics: Vec::new(),
+                latest_workout: None,
+            },
+        };
+        let health_empty_block = render_verified_cards(&[health_empty]).expect("block");
+        assert!(
+            !health_empty_block.contains("latest single reading per metric"),
+            "{health_empty_block}"
+        );
+
+        // 5. Directives carry the timeframe-mismatch honesty rule without saying "verified".
+        let expected_rule = "Each card covers only the window or count shown on it: if the user asked about a wider or different timeframe, state the card's actual window plainly instead of treating it as the full period.";
+        for directive in [CARDS_GROUNDING_DIRECTIVE, CARDS_ACTION_FIRST_DIRECTIVE] {
+            assert!(directive.contains(expected_rule), "{directive}");
+            assert!(!directive.to_lowercase().contains("verified"), "{directive}");
+        }
+
+        // 6. `compile_zone1` output is untouched and byte-identical regardless of cards.
+        let topology = OsTopology {
+            connector_domains: BTreeSet::from([DomainTag::Calendar, DomainTag::Finance]),
+            mcp_tool_domains: BTreeSet::new(),
+            scheduler: true,
+            local_stt: true,
+        };
+        let zone1 = compile_zone1(&topology, Some(PrivacyPreset::BalancedAsk), &[]);
+        let p_plain = build_three_zone_prompt(BuildPromptParams {
+            model: "qwen3:8b".to_owned(),
+            system_prompt: Some(&zone1),
+            history: &[],
+            retrieved_memories: &[],
+            user_message: "whats on my calendar this month?",
+            tools: &[],
+            is_local: true,
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: None,
+            priority: LocalPriority::Interactive,
+            now: Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap(),
+            utc_offset: FixedOffset::east_opt(0).unwrap(),
+            active_goals: &[],
+            effective_domains: &BTreeSet::from([DomainTag::Calendar]),
+            verified_cards: &[],
+            surface: TurnSurface::FullChat,
+            local_ambient: None,
+            answer_only: false,
+        });
+        let p_cards = build_three_zone_prompt(BuildPromptParams {
+            model: "qwen3:8b".to_owned(),
+            system_prompt: Some(&zone1),
+            history: &[],
+            retrieved_memories: &[],
+            user_message: "whats on my calendar this month?",
+            tools: &[],
+            is_local: true,
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: None,
+            priority: LocalPriority::Interactive,
+            now: Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap(),
+            utc_offset: FixedOffset::east_opt(0).unwrap(),
+            active_goals: &[],
+            effective_domains: &BTreeSet::from([DomainTag::Calendar]),
+            verified_cards: &[calendar, finance],
+            surface: TurnSurface::FullChat,
+            local_ambient: None,
+            answer_only: false,
+        });
+        assert_eq!(p_plain.system_prompt, zone1);
+        assert_eq!(p_cards.system_prompt, zone1);
+        assert_eq!(p_plain.messages[0].content, p_cards.messages[0].content);
     }
 }
 

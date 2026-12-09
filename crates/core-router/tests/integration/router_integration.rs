@@ -1785,7 +1785,10 @@ fn empty_card(domain: DomainTag) -> core_types::HydratedCard {
             transactions: Vec::new(),
             period_net: Vec::new(),
         },
-        DomainTag::Email => core_types::ResponseCard::Email { messages: Vec::new() },
+        DomainTag::Email => core_types::ResponseCard::Email {
+            messages: Vec::new(),
+            total_matched: None,
+        },
         other => panic!("no test card for {other:?}"),
     };
     core_types::HydratedCard {

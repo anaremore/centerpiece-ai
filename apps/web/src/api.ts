@@ -519,8 +519,14 @@ export type ResponseCard =
       /** Pre-formatted net totals of the transactions shown, one per currency (`-84.12 USD`). */
       period_net: string[];
     }
-  | { kind: "email"; messages: EmailCardItem[] }
-  | { kind: "calendar"; window_label: string; events: CalendarCardItem[] }
+  | { kind: "email"; messages: EmailCardItem[]; total_matched?: number }
+  | {
+      kind: "calendar";
+      window_label: string;
+      events: CalendarCardItem[];
+      total_in_window?: number;
+      coverage_note?: string;
+    }
   | { kind: "tasks"; total_open: number; overdue_count: number; items: TaskCardItem[] }
   | {
       kind: "health";

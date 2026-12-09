@@ -178,10 +178,22 @@ pub enum ResponseCard {
     },
     Email {
         messages: Vec<EmailCardItem>,
+        /// Issue #113: total matching emails in the synced 30-day window before capping at
+        /// [`MAX_EMAIL_MESSAGES`]. Left off the wire when unset (cards stored before Issue #113).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_matched: Option<usize>,
     },
     Calendar {
         window_label: String,
         events: Vec<CalendarCardItem>,
+        /// Issue #113: total matching events in the window before capping at
+        /// [`MAX_CALENDAR_EVENTS`]. Left off the wire when unset or not truncated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_in_window: Option<usize>,
+        /// Issue #113: optional horizon/coverage note (e.g. synced 30-day horizon when the user
+        /// asks about a wider period). Left off the wire when unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coverage_note: Option<String>,
     },
     Tasks {
         total_open: usize,
@@ -294,7 +306,7 @@ impl ResponseCard {
                 transactions,
                 ..
             } => balances.is_empty() && transactions.is_empty(),
-            Self::Email { messages } => messages.is_empty(),
+            Self::Email { messages, .. } => messages.is_empty(),
             Self::Calendar { events, .. } => events.is_empty(),
             Self::Tasks {
                 items, total_open, ..
@@ -364,7 +376,7 @@ impl ResponseCard {
                     clamp(line, MAX_CARD_FIELD_CHARS);
                 }
             }
-            Self::Email { messages } => {
+            Self::Email { messages, .. } => {
                 messages.truncate(MAX_EMAIL_MESSAGES);
                 for m in messages {
                     clamp(&mut m.sender, MAX_CARD_FIELD_CHARS);
@@ -379,8 +391,13 @@ impl ResponseCard {
             Self::Calendar {
                 window_label,
                 events,
+                coverage_note,
+                ..
             } => {
                 clamp(window_label, MAX_CARD_FIELD_CHARS);
+                if let Some(note) = coverage_note {
+                    clamp(note, MAX_CARD_FIELD_CHARS);
+                }
                 events.truncate(MAX_CALENDAR_EVENTS);
                 for e in events {
                     clamp(&mut e.title, MAX_CARD_FIELD_CHARS);
@@ -515,10 +532,22 @@ impl fmt::Debug for ResponseCard {
                 .field("balances_len", &balances.len())
                 .field("transactions_len", &transactions.len())
                 .field("period_net_len", &period_net.len()),
-            Self::Email { messages } => s.field("messages_len", &messages.len()),
-            Self::Calendar { events, .. } => s
+            Self::Email {
+                messages,
+                total_matched,
+            } => s
+                .field("messages_len", &messages.len())
+                .field("total_matched", total_matched),
+            Self::Calendar {
+                events,
+                total_in_window,
+                coverage_note,
+                ..
+            } => s
                 .field("window_label", &"[REDACTED]")
-                .field("events_len", &events.len()),
+                .field("events_len", &events.len())
+                .field("total_in_window", total_in_window)
+                .field("has_coverage_note", &coverage_note.is_some()),
             Self::Tasks {
                 total_open,
                 overdue_count,
@@ -1024,6 +1053,7 @@ mod tests {
             sync: DomainSyncState::NotConnected,
             card: ResponseCard::Email {
                 messages: vec![email("Top secret subject")],
+                total_matched: None,
             },
         };
         let printed = format!("{mail:?}");
@@ -1035,9 +1065,10 @@ mod tests {
     fn bounds_cut_lists_and_snippets_on_char_boundaries() {
         let mut card = ResponseCard::Email {
             messages: (0..9).map(|i| email(&format!("s{i}"))).collect(),
+            total_matched: Some(9),
         };
         card.enforce_bounds();
-        let ResponseCard::Email { messages } = &card else {
+        let ResponseCard::Email { messages, .. } = &card else {
             panic!("email");
         };
         assert_eq!(messages.len(), MAX_EMAIL_MESSAGES);
@@ -1054,7 +1085,10 @@ mod tests {
         assert_eq!(old.account, None);
         let mut tagged = email("s");
         tagged.account = Some("w".repeat(500));
-        let mut card = ResponseCard::Email { messages: vec![tagged] };
+        let mut card = ResponseCard::Email {
+            messages: vec![tagged],
+            total_matched: None,
+        };
         card.enforce_bounds();
         let json = serde_json::to_value(&card).expect("json");
         let account = json["messages"][0]["account"].as_str().expect("account");
@@ -1508,5 +1542,67 @@ mod tests {
             let ResponseCard::WebSearch { source_label, .. } = &card else { panic!("web search") };
             assert_eq!(source_label == label, kept, "{label}");
         }
+    }
+
+    /// Issue #113: new coverage fields on Calendar and Email stay backwards-compatible with
+    /// existing `card.v1` JSON (omitted when unset, parsed cleanly when missing, bounded & redacted).
+    #[test]
+    fn coverage_fields_are_optional_on_wire_bounded_and_redacted() {
+        let old_calendar = serde_json::json!({
+            "kind": "calendar",
+            "window_label": "Today",
+            "events": []
+        });
+        let parsed: ResponseCard = serde_json::from_value(old_calendar).expect("old calendar");
+        assert_eq!(
+            parsed,
+            ResponseCard::Calendar {
+                window_label: "Today".to_owned(),
+                events: Vec::new(),
+                total_in_window: None,
+                coverage_note: None,
+            }
+        );
+        let serialized = serde_json::to_value(&parsed).expect("json");
+        assert!(serialized.get("total_in_window").is_none(), "{serialized}");
+        assert!(serialized.get("coverage_note").is_none(), "{serialized}");
+
+        let old_email = serde_json::json!({
+            "kind": "email",
+            "messages": []
+        });
+        let parsed_mail: ResponseCard = serde_json::from_value(old_email).expect("old email");
+        assert_eq!(
+            parsed_mail,
+            ResponseCard::Email {
+                messages: Vec::new(),
+                total_matched: None,
+            }
+        );
+        let serialized_mail = serde_json::to_value(&parsed_mail).expect("json");
+        assert!(serialized_mail.get("total_matched").is_none(), "{serialized_mail}");
+
+        let mut annotated = ResponseCard::Calendar {
+            window_label: "This month (Dec 8–31)".to_owned(),
+            events: Vec::new(),
+            total_in_window: Some(12),
+            coverage_note: Some(format!("secret-note {}", "x".repeat(400))),
+        };
+        let printed = format!("{annotated:?}");
+        assert!(!printed.contains("secret-note"), "{printed}");
+        annotated.enforce_bounds();
+        let ResponseCard::Calendar {
+            total_in_window,
+            coverage_note,
+            ..
+        } = &annotated
+        else {
+            panic!("calendar");
+        };
+        assert_eq!(*total_in_window, Some(12));
+        assert_eq!(
+            coverage_note.as_deref().expect("note").chars().count(),
+            MAX_CARD_FIELD_CHARS
+        );
     }
 }

@@ -3272,7 +3272,8 @@ async fn morning_briefing_stores_its_cards_and_never_asks_for_the_cloud() {
     let cards = messages[1]["cards"].as_array().expect("cards");
     let kinds: Vec<&str> = cards.iter().map(|c| c["card"]["kind"].as_str().expect("kind")).collect();
     assert_eq!(kinds, ["calendar", "email", "tasks"], "{cards:?}");
-    assert_eq!(cards[0]["card"]["window_label"], "Today");
+    let window_label = cards[0]["card"]["window_label"].as_str().expect("window_label");
+    assert!(window_label.starts_with("Today ("), "{window_label}");
     assert_eq!(cards[1]["card"]["messages"].as_array().expect("mail").len(), 5);
     assert_eq!(cards[1]["card"]["messages"][0]["subject"], "Mail 0");
     assert_eq!(cards[2]["card"]["total_open"], 2);
@@ -3304,7 +3305,8 @@ async fn evening_recap_with_a_finance_card_stays_local_under_open_default() {
     let kinds: Vec<&str> = cards.iter().map(|c| c["card"]["kind"].as_str().expect("kind")).collect();
     assert_eq!(kinds, ["finance", "calendar", "tasks"], "{cards:?}");
     assert_eq!(cards[0]["sync"]["state"], "not_connected");
-    assert_eq!(cards[1]["card"]["window_label"], "Tomorrow");
+    let window_label = cards[1]["card"]["window_label"].as_str().expect("window_label");
+    assert!(window_label.starts_with("Tomorrow ("), "{window_label}");
 }
 
 /// Issue #31: a briefing that stored an answer shows in Pulse as one "ready" insight per day, even

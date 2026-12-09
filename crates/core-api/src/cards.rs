@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use core_connectors::oauth::{google_of_vault_key, GoogleTokenStatus, GoogleVaultPart};
 use core_connectors::spotify_oauth::SpotifyTokenStatus;
 use core_connectors::{parse_simplefin_balance_memory, GoogleService};
@@ -59,9 +59,11 @@ use crate::{
 /// Generic words that say which kind of record is wanted, not which record. They are dropped
 /// before deciding between a filtered and a broad (latest records) query.
 const INTENT_WORDS: &[&str] = &[
-    "agenda", "calendar", "email", "emails", "inbox", "latest", "mail", "mails", "message",
-    "messages", "my", "newest", "open", "recent", "schedule", "show", "task", "tasks", "today",
-    "todo", "todos", "tomorrow", "upcoming", "whats",
+    "afternoon", "agenda", "calendar", "day", "days", "due", "email", "emails", "evening",
+    "inbox", "latest", "mail", "mails", "message", "messages", "month", "months", "morning",
+    "my", "newest", "open", "overdue", "recent", "schedule", "show", "task", "tasks", "today",
+    "todo", "todos", "tomorrow", "tonight", "upcoming", "week", "weekend", "weeks", "whats",
+    "year", "years", "yesterday",
 ];
 
 /// Captures read for one email card (filtered queries scan more and keep the matches).
@@ -736,20 +738,18 @@ async fn email_card(
         domain: Some(DomainTag::Email),
         unconsolidated_only: false,
         newest_first: true,
-        limit: Some(if tokens.is_empty() {
-            MAX_EMAIL_MESSAGES
-        } else {
-            EMAIL_SCAN_LIMIT
-        }),
+        limit: Some(EMAIL_SCAN_LIMIT),
         ..RawCaptureFilter::default()
     };
     let mut trust = TrustTaint::TrustedUser;
     let mut messages = Vec::new();
+    let mut total_matched = 0usize;
     for capture in store.list_raw_captures(&filter).await? {
-        if messages.len() >= MAX_EMAIL_MESSAGES {
-            break;
-        }
         if capture.domain != DomainTag::Email || !matches_tokens(tokens, &capture.content) {
+            continue;
+        }
+        total_matched += 1;
+        if messages.len() >= MAX_EMAIL_MESSAGES {
             continue;
         }
         let meta = metadata(&capture);
@@ -772,28 +772,114 @@ async fn email_card(
         });
     }
     tag_email_accounts(&mut messages);
-    Ok((ResponseCard::Email { messages }, trust))
+    Ok((
+        ResponseCard::Email {
+            messages,
+            total_matched: Some(total_matched),
+        },
+        trust,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
 // Calendar
 // ---------------------------------------------------------------------------------------------
 
+/// Normalized lowercase words of a calendar query, stripping trailing possessive `'s` / `’s`
+/// so phrases like `"next month's schedule"` or `"last month’s events"` match cleanly.
+fn calendar_words(message: &str) -> Vec<String> {
+    let normalized = message.replace('\u{2019}', "'");
+    tokenize(&normalized)
+        .into_iter()
+        .map(|w| w.strip_suffix("'s").map(str::to_owned).unwrap_or(w))
+        .collect()
+}
+
+/// Whether `message` asks about a timeframe beyond the synced 30-day calendar horizon (`"year"`,
+/// `"years"`, or `"last month"`).
+fn asks_beyond_calendar_horizon(message: &str) -> bool {
+    let words = calendar_words(message);
+    words.iter().any(|w| w == "year" || w == "years")
+        || words
+            .windows(2)
+            .any(|pair| pair[0] == "last" && pair[1] == "month")
+}
+
+/// Last valid calendar date of `(year, month)` (handles Dec → Jan and Feb leap years).
+fn last_day_of_month(year: i32, month: u32) -> NaiveDate {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(next_year, next_month, 1)
+        .and_then(|d| d.pred_opt())
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, month, 28).expect("valid date"))
+}
+
+/// Human-readable local date range for a calendar card header: `"Dec 8"`, `"Dec 8–14"`,
+/// `"Mar 30–Apr 5"`, or `"Dec 29, 2026–Jan 4, 2027"` across a year boundary.
+fn format_date_range(first: NaiveDate, last: NaiveDate) -> String {
+    if first == last {
+        format!("{} {}", first.format("%b"), first.day())
+    } else if first.year() == last.year() && first.month() == last.month() {
+        format!("{} {}–{}", first.format("%b"), first.day(), last.day())
+    } else if first.year() == last.year() {
+        format!(
+            "{} {}–{} {}",
+            first.format("%b"),
+            first.day(),
+            last.format("%b"),
+            last.day()
+        )
+    } else {
+        format!(
+            "{} {}, {}–{} {}, {}",
+            first.format("%b"),
+            first.day(),
+            first.year(),
+            last.format("%b"),
+            last.day(),
+            last.year()
+        )
+    }
+}
+
 /// The window a calendar question asks about, in the daemon's local time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalendarWindow {
     Today,
     Tomorrow,
+    /// Upcoming Saturday–Sunday (or Sunday only when today is Sunday).
+    ThisWeekend,
     /// From the start of today, seven days.
     Week,
+    /// Next Monday through next Sunday.
+    NextWeek,
+    /// Today through the last day of the current local month.
+    ThisMonth,
+    /// The 1st through the last day of the next local month.
+    NextMonth,
 }
 
 impl CalendarWindow {
     #[must_use]
     pub fn of(message: &str) -> Self {
-        let words = tokenize(message);
+        let words = calendar_words(message);
         let has = |w: &str| words.iter().any(|t| t == w);
-        if has("tomorrow") {
+        let has_pair =
+            |a: &str, b: &str| words.windows(2).any(|pair| pair[0] == a && pair[1] == b);
+        if has_pair("next", "month") {
+            Self::NextMonth
+        } else if has_pair("this", "month") {
+            Self::ThisMonth
+        } else if has_pair("next", "week") {
+            Self::NextWeek
+        } else if has_pair("this", "weekend") || has("weekend") {
+            Self::ThisWeekend
+        } else if has("month") {
+            Self::ThisMonth
+        } else if has("tomorrow") {
             Self::Tomorrow
         } else if has("today") || has("tonight") {
             Self::Today
@@ -806,19 +892,57 @@ impl CalendarWindow {
         match self {
             Self::Today => "Today",
             Self::Tomorrow => "Tomorrow",
+            Self::ThisWeekend => "This weekend",
             Self::Week => "Next 7 days",
+            Self::NextWeek => "Next week",
+            Self::ThisMonth => "This month",
+            Self::NextMonth => "Next month",
         }
     }
 
+    /// Explicit local window label including the date span (e.g. `"Today (Dec 8)"`,
+    /// `"This month (Dec 8–31)"`).
+    #[must_use]
+    pub fn label_for(self, today: NaiveDate) -> String {
+        let (first, last) = self.dates(today);
+        format!("{} ({})", self.label(), format_date_range(first, last))
+    }
+
     /// First and last local date of the window.
-    fn dates(self, today: NaiveDate) -> (NaiveDate, NaiveDate) {
+    #[must_use]
+    pub fn dates(self, today: NaiveDate) -> (NaiveDate, NaiveDate) {
         match self {
             Self::Today => (today, today),
             Self::Tomorrow => {
                 let t = today.succ_opt().unwrap_or(today);
                 (t, t)
             }
+            Self::ThisWeekend => {
+                let dow = today.weekday().num_days_from_monday();
+                if dow <= 5 {
+                    let sat = today + Duration::days(i64::from(5 - dow));
+                    (sat, sat + Duration::days(1))
+                } else {
+                    (today, today)
+                }
+            }
             Self::Week => (today, today + Duration::days(6)),
+            Self::NextWeek => {
+                let days_until_next_monday = 7 - i64::from(today.weekday().num_days_from_monday());
+                let start = today + Duration::days(days_until_next_monday);
+                (start, start + Duration::days(6))
+            }
+            Self::ThisMonth => (today, last_day_of_month(today.year(), today.month())),
+            Self::NextMonth => {
+                let (next_year, next_month) = if today.month() == 12 {
+                    (today.year() + 1, 1)
+                } else {
+                    (today.year(), today.month() + 1)
+                };
+                let first = NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap_or(today);
+                let last = last_day_of_month(next_year, next_month);
+                (first, last)
+            }
         }
     }
 }
@@ -911,14 +1035,15 @@ struct EventWindow {
 }
 
 /// The events of `captures` (newest capture first) inside `window`, matching `tokens`, sorted by
-/// start, at most [`MAX_CALENDAR_EVENTS`], and the least trust of those shown. Only the newest
-/// capture of each event counts; a cancelled newest capture hides the event.
+/// start, at most [`MAX_CALENDAR_EVENTS`], the total matching count in `window` before truncation,
+/// and the least trust of those matched. Only the newest capture of each event counts; a cancelled
+/// newest capture hides the event.
 fn select_events(
     captures: &[RawCapture],
     tokens: &[String],
     window: &EventWindow,
     local_midnight: impl Fn(NaiveDate) -> DateTime<Utc>,
-) -> (Vec<CalendarCardItem>, TrustTaint) {
+) -> (Vec<CalendarCardItem>, usize, TrustTaint) {
     let mut seen = HashSet::new();
     let mut trust = TrustTaint::TrustedUser;
     let mut events: Vec<(DateTime<Utc>, CalendarCardItem)> = Vec::new();
@@ -958,8 +1083,13 @@ fn select_events(
         events.push((sort_at, event.item));
     }
     events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    let total_in_window = events.len();
     events.truncate(MAX_CALENDAR_EVENTS);
-    (events.into_iter().map(|(_, item)| item).collect(), trust)
+    (
+        events.into_iter().map(|(_, item)| item).collect(),
+        total_in_window,
+        trust,
+    )
 }
 
 async fn calendar_card(
@@ -996,11 +1126,17 @@ async fn calendar_card(
         first,
         last,
     };
-    let (events, trust) = select_events(&captures, tokens, &window_bounds, local_midnight);
+    let (events, total_in_window, trust) =
+        select_events(&captures, tokens, &window_bounds, local_midnight);
+    let total_in_window = (total_in_window > events.len()).then_some(total_in_window);
+    let coverage_note = asks_beyond_calendar_horizon(message)
+        .then(|| "synced calendar covers recent/upcoming 30-day horizon".to_owned());
     Ok((
         ResponseCard::Calendar {
-            window_label: window.label().to_owned(),
+            window_label: window.label_for(today),
             events,
+            total_in_window,
+            coverage_note,
         },
         trust,
     ))
@@ -1038,7 +1174,7 @@ pub(crate) async fn upcoming_events_today(
     };
     let captures = store.list_raw_captures(&filter).await?;
     // The trust covers every event in the window, a superset of those returned (fail closed).
-    let (events, trust) = select_events(&captures, &[], &window, local_midnight);
+    let (events, _, trust) = select_events(&captures, &[], &window, local_midnight);
     Ok((events.into_iter().take(max).collect(), trust))
 }
 
@@ -1780,13 +1916,13 @@ mod tests {
         store.insert_raw_capture(&stored_email("google:work:gmail", 1)).await.expect("insert");
         store.insert_raw_capture(&stored_email("google:work:gmail", 2)).await.expect("insert");
         let (card, _) = email_card(&store, &[]).await.expect("card");
-        let ResponseCard::Email { messages } = card else { panic!("email card") };
+        let ResponseCard::Email { messages, .. } = card else { panic!("email card") };
         assert_eq!(messages.len(), 2);
         assert!(messages.iter().all(|m| m.account.is_none()));
 
         store.insert_raw_capture(&stored_email("imap:personal", 3)).await.expect("insert");
         let (card, _) = email_card(&store, &[]).await.expect("card");
-        let ResponseCard::Email { messages } = card else { panic!("email card") };
+        let ResponseCard::Email { messages, .. } = card else { panic!("email card") };
         let accounts: Vec<Option<&str>> = messages.iter().map(|m| m.account.as_deref()).collect();
         assert_eq!(accounts, [Some("work"), Some("work"), Some("personal")]);
     }
@@ -1945,13 +2081,474 @@ mod tests {
             last: today + Duration::days(7),
         };
         let midnight = |d: NaiveDate| d.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
-        let (events, trust) = select_events(&captures, &[], &window, midnight);
+        let (events, _, trust) = select_events(&captures, &[], &window, midnight);
         let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, ["Standup"]);
         assert_eq!(trust, TrustTaint::UntrustedExternal);
 
         // Without the tombstone, the active capture shows.
-        let (events, _) = select_events(&captures[1..], &[], &window, midnight);
+        let (events, _, _) = select_events(&captures[1..], &[], &window, midnight);
         assert_eq!(events.len(), 2);
+    }
+
+    /// Issue #113: `INTENT_WORDS` stays sorted and strips temporal/status words so time-bounded
+    /// calendar, email and task questions never filter record titles for literal `"month"`/`"week"`.
+    #[test]
+    fn intent_words_stay_sorted_and_drop_temporal_and_status_tokens() {
+        assert!(
+            INTENT_WORDS.windows(2).all(|w| w[0] < w[1]),
+            "INTENT_WORDS must stay sorted"
+        );
+        for broad in [
+            "whats on my calendar this month?",
+            "whats on my calendar this week?",
+            "what's on my schedule tonight?",
+            "what's on my calendar this weekend?",
+            "what's on my calendar next month?",
+            "emails from this week",
+            "emails from yesterday",
+            "tasks due this week",
+            "show overdue tasks",
+            "calendar this morning afternoon evening",
+            "calendar for the next few days and months and years",
+            "schedule for this day and year",
+        ] {
+            assert!(
+                filter_tokens(broad).is_empty(),
+                "{broad}: {:?}",
+                filter_tokens(broad)
+            );
+        }
+        // Specific subjects still filter cleanly.
+        assert_eq!(filter_tokens("emails from Alice this week"), ["alice"]);
+        assert_eq!(filter_tokens("dentist on my calendar this month"), ["dentist"]);
+        assert_eq!(filter_tokens("tasks due this week for taxes"), ["taxes"]);
+    }
+
+    /// Issue #113: `CalendarWindow::of`, `dates()`, and `label_for()` cover all 7 windows, check
+    /// multi-word phrases before single-word fallbacks, and handle Dec -> Jan & Feb leap years.
+    #[test]
+    fn calendar_window_parses_expanded_phrases_and_computes_exact_date_ranges() {
+        assert_eq!(
+            CalendarWindow::of("what's on my calendar next week?"),
+            CalendarWindow::NextWeek
+        );
+        assert_eq!(
+            CalendarWindow::of("what's on my calendar next month?"),
+            CalendarWindow::NextMonth
+        );
+        assert_eq!(
+            CalendarWindow::of("what's on next month's schedule?"),
+            CalendarWindow::NextMonth
+        );
+        assert_eq!(
+            CalendarWindow::of("what's on my calendar this weekend?"),
+            CalendarWindow::ThisWeekend
+        );
+        assert_eq!(
+            CalendarWindow::of("plans for the weekend"),
+            CalendarWindow::ThisWeekend
+        );
+        assert_eq!(
+            CalendarWindow::of("whats on my calendar this month?"),
+            CalendarWindow::ThisMonth
+        );
+        assert_eq!(
+            CalendarWindow::of("calendar for the month"),
+            CalendarWindow::ThisMonth
+        );
+        assert_eq!(
+            CalendarWindow::of("what's on my schedule tonight?"),
+            CalendarWindow::Today
+        );
+        assert_eq!(
+            CalendarWindow::of("what's on my calendar this week?"),
+            CalendarWindow::Week
+        );
+
+        let dec8 = NaiveDate::from_ymd_opt(2026, 12, 8).expect("Tue Dec 8 2026");
+        assert_eq!(CalendarWindow::Today.dates(dec8), (dec8, dec8));
+        assert_eq!(CalendarWindow::Today.label_for(dec8), "Today (Dec 8)");
+
+        let dec9 = NaiveDate::from_ymd_opt(2026, 12, 9).expect("date");
+        assert_eq!(CalendarWindow::Tomorrow.dates(dec8), (dec9, dec9));
+        assert_eq!(CalendarWindow::Tomorrow.label_for(dec8), "Tomorrow (Dec 9)");
+
+        let dec14 = NaiveDate::from_ymd_opt(2026, 12, 14).expect("date");
+        assert_eq!(CalendarWindow::Week.dates(dec8), (dec8, dec14));
+        assert_eq!(CalendarWindow::Week.label_for(dec8), "Next 7 days (Dec 8–14)");
+
+        let dec12 = NaiveDate::from_ymd_opt(2026, 12, 12).expect("Sat");
+        let dec13 = NaiveDate::from_ymd_opt(2026, 12, 13).expect("Sun");
+        assert_eq!(CalendarWindow::ThisWeekend.dates(dec8), (dec12, dec13));
+        assert_eq!(
+            CalendarWindow::ThisWeekend.label_for(dec8),
+            "This weekend (Dec 12–13)"
+        );
+        // When today is Sunday, "this weekend" covers today only (not yesterday).
+        assert_eq!(CalendarWindow::ThisWeekend.dates(dec13), (dec13, dec13));
+        assert_eq!(
+            CalendarWindow::ThisWeekend.label_for(dec13),
+            "This weekend (Dec 13)"
+        );
+
+        let dec20 = NaiveDate::from_ymd_opt(2026, 12, 20).expect("Sun");
+        assert_eq!(CalendarWindow::NextWeek.dates(dec8), (dec14, dec20));
+        assert_eq!(
+            CalendarWindow::NextWeek.label_for(dec8),
+            "Next week (Dec 14–20)"
+        );
+
+        let dec31 = NaiveDate::from_ymd_opt(2026, 12, 31).expect("date");
+        assert_eq!(CalendarWindow::ThisMonth.dates(dec8), (dec8, dec31));
+        assert_eq!(
+            CalendarWindow::ThisMonth.label_for(dec8),
+            "This month (Dec 8–31)"
+        );
+
+        // Dec -> Jan year rollover.
+        let jan1 = NaiveDate::from_ymd_opt(2027, 1, 1).expect("date");
+        let jan31 = NaiveDate::from_ymd_opt(2027, 1, 31).expect("date");
+        assert_eq!(CalendarWindow::NextMonth.dates(dec8), (jan1, jan31));
+        assert_eq!(
+            CalendarWindow::NextMonth.label_for(dec8),
+            "Next month (Jan 1–31)"
+        );
+
+        // Cross-year Next 7 days.
+        let dec29 = NaiveDate::from_ymd_opt(2026, 12, 29).expect("date");
+        let jan4 = NaiveDate::from_ymd_opt(2027, 1, 4).expect("date");
+        assert_eq!(CalendarWindow::Week.dates(dec29), (dec29, jan4));
+        assert_eq!(
+            CalendarWindow::Week.label_for(dec29),
+            "Next 7 days (Dec 29, 2026–Jan 4, 2027)"
+        );
+
+        // Leap year February (2024) vs non-leap year February (2026).
+        let jan15_leap = NaiveDate::from_ymd_opt(2024, 1, 15).expect("date");
+        assert_eq!(
+            CalendarWindow::NextMonth.dates(jan15_leap),
+            (
+                NaiveDate::from_ymd_opt(2024, 2, 1).expect("date"),
+                NaiveDate::from_ymd_opt(2024, 2, 29).expect("date"),
+            )
+        );
+        assert_eq!(
+            CalendarWindow::NextMonth.label_for(jan15_leap),
+            "Next month (Feb 1–29)"
+        );
+        let feb10_leap = NaiveDate::from_ymd_opt(2024, 2, 10).expect("date");
+        assert_eq!(
+            CalendarWindow::ThisMonth.dates(feb10_leap),
+            (feb10_leap, NaiveDate::from_ymd_opt(2024, 2, 29).expect("date"))
+        );
+
+        let jan15_non_leap = NaiveDate::from_ymd_opt(2026, 1, 15).expect("date");
+        assert_eq!(
+            CalendarWindow::NextMonth.dates(jan15_non_leap),
+            (
+                NaiveDate::from_ymd_opt(2026, 2, 1).expect("date"),
+                NaiveDate::from_ymd_opt(2026, 2, 28).expect("date"),
+            )
+        );
+        assert_eq!(
+            CalendarWindow::NextMonth.label_for(jan15_non_leap),
+            "Next month (Feb 1–28)"
+        );
+    }
+
+    /// Issue #113: time-bounded calendar, email, and task queries return matching records whose
+    /// titles do NOT contain `"month"`, `"week"`, `"tonight"`, or `"due"`. Fails without adding
+    /// those temporal/status words to `INTENT_WORDS`.
+    #[tokio::test]
+    async fn temporal_queries_return_events_emails_and_tasks_without_literal_word_match() {
+        let store =
+            SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([113; 32])).expect("store");
+        // Pick a mid-month local date so today, +2d, and +12d all fall inside the same local month.
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).expect("date");
+        let now = Local
+            .from_local_datetime(&today.and_hms_opt(10, 0, 0).expect("hms"))
+            .earliest()
+            .map_or_else(
+                || today.and_hms_opt(10, 0, 0).expect("hms").and_utc(),
+                |dt| dt.with_timezone(&Utc),
+            );
+        let put_event = |id: &str, title: &str, day_offset: i64, hour: u32| {
+            let d = today + Duration::days(day_offset);
+            let start = Local
+                .from_local_datetime(&d.and_hms_opt(hour, 0, 0).expect("hms"))
+                .earliest()
+                .map_or_else(
+                    || d.and_hms_opt(hour, 0, 0).expect("hms").and_utc(),
+                    |dt| dt.with_timezone(&Utc),
+                );
+            calendar_capture(
+                serde_json::json!({
+                    "calendar_id": "primary",
+                    "event_id": id,
+                    "status": "confirmed",
+                    "cancelled": false,
+                    "summary": title,
+                    "start_utc": start.to_rfc3339(),
+                    "end_utc": (start + Duration::hours(1)).to_rfc3339(),
+                    "local_date": d.format("%Y-%m-%d").to_string(),
+                    "all_day": false,
+                }),
+                1,
+            )
+        };
+        store
+            .insert_raw_capture(&put_event("e-tonight", "Dinner with Sam", 0, 19))
+            .await
+            .expect("insert");
+        store
+            .insert_raw_capture(&put_event("e-week", "Dentist checkup", 2, 14))
+            .await
+            .expect("insert");
+        store
+            .insert_raw_capture(&put_event("e-month", "Flight to Austin", 12, 9))
+            .await
+            .expect("insert");
+
+        // "whats on my calendar this month?" -> all 3 events in Dec 8–31.
+        let (card, _) = build_card(
+            &store,
+            DomainTag::Calendar,
+            "whats on my calendar this month?",
+            now,
+        )
+        .await
+        .expect("calendar month");
+        let ResponseCard::Calendar {
+            window_label,
+            events,
+            total_in_window,
+            coverage_note,
+        } = card
+        else {
+            panic!("calendar card");
+        };
+        assert_eq!(window_label, "This month (Dec 8–31)");
+        let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Dinner with Sam", "Dentist checkup", "Flight to Austin"]
+        );
+        assert_eq!(total_in_window, None);
+        assert_eq!(coverage_note, None);
+
+        // "whats on my calendar this week?" -> Dec 8–14 (2 events).
+        let (card, _) = build_card(
+            &store,
+            DomainTag::Calendar,
+            "whats on my calendar this week?",
+            now,
+        )
+        .await
+        .expect("calendar week");
+        let ResponseCard::Calendar {
+            window_label,
+            events,
+            ..
+        } = card
+        else {
+            panic!("calendar card");
+        };
+        assert_eq!(window_label, "Next 7 days (Dec 8–14)");
+        let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Dinner with Sam", "Dentist checkup"]);
+
+        // "what's on my schedule tonight?" -> Dec 8 (1 event).
+        let (card, _) = build_card(
+            &store,
+            DomainTag::Calendar,
+            "what's on my schedule tonight?",
+            now,
+        )
+        .await
+        .expect("calendar tonight");
+        let ResponseCard::Calendar {
+            window_label,
+            events,
+            ..
+        } = card
+        else {
+            panic!("calendar card");
+        };
+        assert_eq!(window_label, "Today (Dec 8)");
+        let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Dinner with Sam"]);
+
+        // "emails from this week" returns stored email without `"week"` in subject/body.
+        store
+            .insert_raw_capture(&RawCapture {
+                id: uuid::Uuid::new_v4(),
+                source: "google:me:gmail".to_owned(),
+                content: "Subject: Lease renewal\nFrom: landlord@example.com\n\nPlease sign."
+                    .to_owned(),
+                domain: DomainTag::Email,
+                trust: TrustTaint::UntrustedExternal,
+                metadata_json: None,
+                captured_at: now - Duration::hours(2),
+                expires_at: now + Duration::days(30),
+                consolidated: false,
+            })
+            .await
+            .expect("email");
+        let (card, _) = build_card(&store, DomainTag::Email, "emails from this week", now)
+            .await
+            .expect("email card");
+        let ResponseCard::Email {
+            messages,
+            total_matched,
+        } = card
+        else {
+            panic!("email card");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].subject, "Lease renewal");
+        assert_eq!(total_matched, Some(1));
+
+        // "tasks due this week" returns open task without `"due"` or `"week"` in title.
+        store
+            .upsert_task(&core_types::TaskItem {
+                id: uuid::Uuid::new_v4(),
+                title: "Renew car registration".to_owned(),
+                notes: None,
+                status: TaskStatus::Open,
+                priority: 1,
+                due_at: Some(now + Duration::days(3)),
+                domain: DomainTag::Tasks,
+                trust: TrustTaint::TrustedUser,
+                source_ref: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("task");
+        let (card, _) = build_card(&store, DomainTag::Tasks, "tasks due this week", now)
+            .await
+            .expect("tasks card");
+        let ResponseCard::Tasks { items, .. } = card else {
+            panic!("tasks card");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Renew car registration");
+    }
+
+    /// Issue #113: calendar truncation sets `total_in_window`, wider queries ("year" /
+    /// "last month") set the 30-day horizon `coverage_note`, and email cards report `total_matched`.
+    #[tokio::test]
+    async fn calendar_and_email_cards_populate_coverage_and_truncation_metadata() {
+        let store =
+            SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([114; 32])).expect("store");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).expect("date");
+        let now = Local
+            .from_local_datetime(&today.and_hms_opt(8, 0, 0).expect("hms"))
+            .earliest()
+            .map_or_else(
+                || today.and_hms_opt(8, 0, 0).expect("hms").and_utc(),
+                |dt| dt.with_timezone(&Utc),
+            );
+        // Seed 9 events inside this month (exceeds MAX_CALENDAR_EVENTS = 6).
+        for i in 0..9_i64 {
+            let d = today + Duration::days(i + 1);
+            let start = Local
+                .from_local_datetime(&d.and_hms_opt(10, 0, 0).expect("hms"))
+                .earliest()
+                .map_or_else(
+                    || d.and_hms_opt(10, 0, 0).expect("hms").and_utc(),
+                    |dt| dt.with_timezone(&Utc),
+                );
+            store
+                .insert_raw_capture(&calendar_capture(
+                    serde_json::json!({
+                        "calendar_id": "primary",
+                        "event_id": format!("ev-{i}"),
+                        "status": "confirmed",
+                        "cancelled": false,
+                        "summary": format!("Meeting {i}"),
+                        "start_utc": start.to_rfc3339(),
+                        "end_utc": (start + Duration::hours(1)).to_rfc3339(),
+                        "local_date": d.format("%Y-%m-%d").to_string(),
+                        "all_day": false,
+                    }),
+                    i + 1,
+                ))
+                .await
+                .expect("event");
+        }
+        let (card, _) = build_card(
+            &store,
+            DomainTag::Calendar,
+            "what's on my calendar this month?",
+            now,
+        )
+        .await
+        .expect("calendar");
+        let ResponseCard::Calendar {
+            events,
+            total_in_window,
+            coverage_note,
+            ..
+        } = card
+        else {
+            panic!("calendar");
+        };
+        assert_eq!(events.len(), MAX_CALENDAR_EVENTS);
+        assert_eq!(total_in_window, Some(9));
+        assert_eq!(coverage_note, None);
+
+        // Queries naming "year" or "last month" attach the 30-day horizon note.
+        for wider in [
+            "what's on my calendar this year?",
+            "what was on my calendar last month?",
+        ] {
+            let (card, _) = build_card(&store, DomainTag::Calendar, wider, now)
+                .await
+                .expect("calendar");
+            let ResponseCard::Calendar { coverage_note, .. } = card else {
+                panic!("calendar");
+            };
+            assert_eq!(
+                coverage_note.as_deref(),
+                Some("synced calendar covers recent/upcoming 30-day horizon"),
+                "{wider}"
+            );
+        }
+
+        // Seed 8 emails (exceeds MAX_EMAIL_MESSAGES = 5) and verify `total_matched == Some(8)`.
+        for i in 0..8_i64 {
+            store
+                .insert_raw_capture(&stored_email("google:me:gmail", i + 1))
+                .await
+                .expect("email");
+        }
+        let (card, _) = build_card(&store, DomainTag::Email, "whats my latest email?", now)
+            .await
+            .expect("email");
+        let ResponseCard::Email {
+            messages,
+            total_matched,
+        } = card
+        else {
+            panic!("email");
+        };
+        assert_eq!(messages.len(), MAX_EMAIL_MESSAGES);
+        assert_eq!(total_matched, Some(8));
+
+        // Unmatched filter still reports `total_matched == Some(0)`.
+        let (card, _) = build_card(&store, DomainTag::Email, "emails about xylophone", now)
+            .await
+            .expect("email");
+        let ResponseCard::Email {
+            messages,
+            total_matched,
+        } = card
+        else {
+            panic!("email");
+        };
+        assert!(messages.is_empty());
+        assert_eq!(total_matched, Some(0));
     }
 }
