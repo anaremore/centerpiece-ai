@@ -1057,14 +1057,16 @@ export interface ConnectorStatus {
   configured: ConfiguredConnector[];
 }
 
-/** Read-only Google scopes the user may grant one by one. */
+/** Google scopes the user may grant one by one (read-only by default; write scopes are opt-in). */
 export type GoogleScope =
   | "gmail_readonly"
   | "calendar_readonly"
   | "tasks_readonly"
   | "contacts_readonly"
   | "health_readonly"
-  | "photos_picker";
+  | "photos_picker"
+  | "gmail_send"
+  | "calendar_events";
 
 /** A Google OAuth account as `/connectors/google/status` lists it: never a secret or token. */
 export interface GoogleAccount {

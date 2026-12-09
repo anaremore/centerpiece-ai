@@ -73,7 +73,10 @@ const VAULT_PREFIX: &str = "connector:google_oauth:";
 // Scopes
 // ---------------------------------------------------------------------------------------------
 
-/// Read-only Google scopes a user can grant one by one.
+/// Google OAuth scopes a user can grant one by one.
+///
+/// Read-only scopes are offered by default; write scopes (`GmailSend`, `CalendarEvents`) are
+/// strictly opt-in (Issue #115b, ADR-064) and NEVER enabled by default in initial connect presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoogleScope {
@@ -85,10 +88,26 @@ pub enum GoogleScope {
     HealthReadonly,
     /// Google Photos Picker: only the items the user picks.
     PhotosPicker,
+    /// Opt-in write scope (Issue #115b, ADR-064): send emails via Gmail (1-tap approval required).
+    GmailSend,
+    /// Opt-in write scope (Issue #115b, ADR-064): create & edit Google Calendar events (1-tap approval required).
+    CalendarEvents,
 }
 
 impl GoogleScope {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
+        Self::GmailReadonly,
+        Self::CalendarReadonly,
+        Self::TasksReadonly,
+        Self::ContactsReadonly,
+        Self::HealthReadonly,
+        Self::PhotosPicker,
+        Self::GmailSend,
+        Self::CalendarEvents,
+    ];
+
+    /// Strictly read-only scopes (excludes opt-in write scopes).
+    pub const READ_ONLY: [Self; 6] = [
         Self::GmailReadonly,
         Self::CalendarReadonly,
         Self::TasksReadonly,
@@ -96,6 +115,12 @@ impl GoogleScope {
         Self::HealthReadonly,
         Self::PhotosPicker,
     ];
+
+    /// Whether this scope permits external writes (always opt-in, never granted by default).
+    #[must_use]
+    pub const fn is_write(self) -> bool {
+        matches!(self, Self::GmailSend | Self::CalendarEvents)
+    }
 
     /// The OAuth scope strings this choice asks Google for.
     #[must_use]
@@ -113,6 +138,8 @@ impl GoogleScope {
             Self::PhotosPicker => {
                 &["https://www.googleapis.com/auth/photospicker.mediaitems.readonly"]
             }
+            Self::GmailSend => &["https://www.googleapis.com/auth/gmail.send"],
+            Self::CalendarEvents => &["https://www.googleapis.com/auth/calendar.events"],
         }
     }
 
@@ -492,6 +519,8 @@ impl PendingAuthorizations {
             .append_pair("code_challenge_method", "S256")
             .append_pair("state", &state)
             .append_pair("access_type", "offline")
+            // Do not merge previously granted scopes on re-authorization (Issue #115b B-R2-1).
+            .append_pair("include_granted_scopes", "false")
             // Google returns a refresh token on every consent, so reconnecting always has one.
             .append_pair("prompt", "consent");
         let expires_at = now + PENDING_TTL;
@@ -758,7 +787,13 @@ pub async fn exchange_code(
         .into());
     };
     let granted_scopes = match response.scope.as_deref() {
-        Some(scope) => GoogleScope::granted_from(scope),
+        // Issue #115b review (B2): Google OAuth grants are cumulative, so intersect with the
+        // scopes requested in `pending.scopes` to ensure narrowing always removes dropped write
+        // scopes locally and a token response can never widen permissions beyond what was asked.
+        Some(scope) => GoogleScope::granted_from(scope)
+            .intersection(&pending.scopes)
+            .copied()
+            .collect(),
         None => pending.scopes.clone(),
     };
     Ok(GoogleTokens {
@@ -908,7 +943,12 @@ impl GoogleTokenProvider {
                     tokens.refresh_token = rotated;
                 }
                 if let Some(scope) = response.scope.as_deref() {
-                    tokens.granted_scopes = GoogleScope::granted_from(scope);
+                    // Issue #115b review (B2): a token refresh may only narrow scopes, never
+                    // re-widen a narrowed grant with previously dropped write scopes.
+                    tokens.granted_scopes = GoogleScope::granted_from(scope)
+                        .intersection(&tokens.granted_scopes)
+                        .copied()
+                        .collect();
                 }
                 tokens.expires_at = expires_at(now, response.expires_in);
                 self.store_tokens(slug, &tokens).await?;
@@ -1086,6 +1126,20 @@ mod tests {
         );
         let partial = GoogleScope::HealthReadonly.scope_urls()[0];
         assert!(GoogleScope::granted_from(partial).is_empty());
+
+        // Issue #115b (ADR-064): opt-in write scopes parse cleanly and are excluded from READ_ONLY.
+        let write_granted = GoogleScope::granted_from(
+            "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/calendar.events",
+        );
+        assert_eq!(
+            write_granted,
+            BTreeSet::from([GoogleScope::GmailSend, GoogleScope::CalendarEvents])
+        );
+        assert!(GoogleScope::GmailSend.is_write());
+        assert!(GoogleScope::CalendarEvents.is_write());
+        assert!(GoogleScope::READ_ONLY.iter().all(|s| !s.is_write()));
+        assert!(!GoogleScope::READ_ONLY.contains(&GoogleScope::GmailSend));
+        assert!(!GoogleScope::READ_ONLY.contains(&GoogleScope::CalendarEvents));
     }
 
     #[test]
@@ -1462,5 +1516,77 @@ mod tests {
         provider.store_tokens("google", &tokens(Utc::now())).await.expect("tokens");
         assert!(provider.forget("google").await.is_err());
         assert!(store.get_secret(&google_tokens_key("google")).await.expect("get").is_none());
+    }
+
+    /// Issue #115b review (B2): Google OAuth grants are cumulative, so when the user narrows
+    /// scopes (requesting only `GmailReadonly`), `exchange_code` and `access_token` refresh MUST
+    /// intersect Google's returned `scope` string with requested/stored scopes so dropped write
+    /// scopes (`GmailSend`) can never survive or re-appear.
+    #[tokio::test]
+    async fn exchange_and_refresh_intersect_cumulative_scopes_to_drop_write_scopes() {
+        let now = Utc::now();
+        let pending_store = PendingAuthorizations::default();
+        let redirect = format!("http://127.0.0.1:8420{GOOGLE_CALLBACK_PATH}");
+        let start = pending_store
+            .begin(
+                &good_client(),
+                "google",
+                &BTreeSet::from([GoogleScope::GmailReadonly]),
+                &redirect,
+                now,
+            )
+            .expect("start");
+        let state = Url::parse(&start.authorize_url)
+            .expect("url")
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .expect("state")
+            .1
+            .into_owned();
+        let pending = pending_store.take(&state, now).expect("pending");
+
+        let fake = FakeGoogle::new(
+            200,
+            r#"{"access_token":"ya29.narrowed","expires_in":3599,"refresh_token":"1//narrowed","scope":"https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"}"#,
+        );
+        let exchanged = exchange_code(fake.as_ref(), &good_client(), &pending, "auth-code", now)
+            .await
+            .expect("exchange");
+        assert_eq!(
+            exchanged.granted_scopes,
+            BTreeSet::from([GoogleScope::GmailReadonly]),
+            "exchange_code must intersect with pending.scopes and drop unrequested GmailSend"
+        );
+
+        let store = Arc::new(
+            SqliteStore::open_in_memory(StoreKey::from_bytes([77; 32])).expect("store"),
+        );
+        let refresh_fake = FakeGoogle::new(
+            200,
+            r#"{"access_token":"ya29.refreshed","expires_in":3599,"scope":"https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"}"#,
+        );
+        let provider = GoogleTokenProvider::new(
+            Arc::clone(&store) as _,
+            Arc::clone(&store) as _,
+            refresh_fake,
+        );
+        provider.store_client("google", &good_client()).await.expect("client");
+        provider
+            .store_tokens(
+                "google",
+                &GoogleTokens {
+                    expires_at: now - chrono::Duration::minutes(5),
+                    ..exchanged
+                },
+            )
+            .await
+            .expect("tokens");
+        let _ = provider.access_token("google", now).await.expect("refresh");
+        let summary = provider.summary("google").await.expect("summary").expect("exists");
+        assert_eq!(
+            summary.scopes,
+            BTreeSet::from([GoogleScope::GmailReadonly]),
+            "token refresh must never re-widen narrowed scopes with dropped GmailSend"
+        );
     }
 }

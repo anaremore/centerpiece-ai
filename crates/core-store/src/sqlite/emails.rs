@@ -430,6 +430,23 @@ impl EmailStore for SqliteStore {
         .await
     }
 
+    async fn get_email(&self, id: Uuid) -> StoreResult<Option<EmailRecord>> {
+        let id_str = id.to_string();
+        self.with_reader(move |conn, cipher| {
+            let mut stmt = conn.prepare(
+                "SELECT id, source, external_id_index, thread_key_index, received_at, is_unread, trust,
+                        payload_enc, updated_at, deleted_at
+                 FROM emails WHERE id = ?1 AND deleted_at IS NULL",
+            )?;
+            let mut rows = stmt.query(params![id_str])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(read_email_row(row, cipher)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
     async fn list_emails(&self, filter: &EmailFilter) -> StoreResult<Vec<EmailRecord>> {
         let filter = filter.clone();
         self.with_reader(move |conn, cipher| {

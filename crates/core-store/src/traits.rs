@@ -1084,6 +1084,8 @@ pub trait EmailStore: Send + Sync {
     /// Inserts or updates email rows keyed by `(source, external_id)`. Always enforces
     /// `TrustTaint::UntrustedExternal` and seals all PII under a row-bound AEAD AAD.
     async fn upsert_emails(&self, emails: &[EmailRecord]) -> StoreResult<usize>;
+    /// Reads a single non-deleted email by UUID.
+    async fn get_email(&self, id: Uuid) -> StoreResult<Option<EmailRecord>>;
     /// Lists matching emails newest first (`received_at DESC`).
     async fn list_emails(&self, filter: &EmailFilter) -> StoreResult<Vec<EmailRecord>>;
     /// Deletes every email row belonging to `source` (connector disconnect cleanup).
@@ -1125,6 +1127,8 @@ pub trait CalendarEventStore: Send + Sync {
     /// Always enforces `TrustTaint::UntrustedExternal` and seals all PII under a row-bound AEAD
     /// AAD. Cancelled tombstones mark an existing row `cancelled` without losing its identity.
     async fn upsert_calendar_events(&self, events: &[CalendarEventRecord]) -> StoreResult<usize>;
+    /// Reads a single calendar event by UUID.
+    async fn get_calendar_event(&self, id: Uuid) -> StoreResult<Option<CalendarEventRecord>>;
     /// Lists matching calendar events ordered chronologically (`starts_at ASC`).
     async fn list_calendar_events(
         &self,

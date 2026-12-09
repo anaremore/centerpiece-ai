@@ -294,6 +294,62 @@ pub(crate) fn is_email_write_intent(message: &str) -> bool {
         || has_pair("reply", "to")
 }
 
+/// Issue #115b review (B4): whether `message` asks to send, draft, compose, or reply to an email,
+/// for offering `email__send` / `email__reply` on scope-granted local turns.
+///
+/// Unlike [`is_email_write_intent`] (which yields to `EMAIL_READ_CUES` so combined prompts like
+/// `"reply to Sam's latest email"` still hydrate the inbox card), this still matches explicit
+/// compose/reply imperatives when words like `"latest"`, `"recent"`, `"unread"`, or `"inbox"`
+/// describe which email to reply to.
+#[must_use]
+pub(crate) fn asks_for_email_write(message: &str) -> bool {
+    let words = intent_words(message);
+    if words.is_empty() {
+        return false;
+    }
+    if matches!(
+        words.first().map(String::as_str),
+        Some(
+            "did" | "has" | "have" | "do" | "does" | "who" | "when" | "where" | "what"
+                | "whats" | "what's" | "any" | "are" | "is"
+        )
+    ) {
+        return false;
+    }
+    let trimmed = strip_polite_prefix(&words);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let starts_write_verb = match trimmed[0].as_str() {
+        "send" | "draft" | "compose" | "write" | "reply" | "respond" | "forward" => true,
+        "email" => trimmed.get(1).is_some_and(|next| {
+            !matches!(
+                next.as_str(),
+                "from" | "about" | "by" | "regarding" | "with" | "on" | "received" | "sent"
+            )
+        }),
+        _ => false,
+    };
+    if starts_write_verb {
+        return true;
+    }
+    let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    let has_triple = |a: &str, b: &str, c: &str| {
+        words.windows(3).any(|w| w[0] == a && w[1] == b && w[2] == c)
+    };
+    has_triple("send", "an", "email")
+        || has_triple("draft", "an", "email")
+        || has_triple("write", "an", "email")
+        || has_triple("compose", "an", "email")
+        || has_pair("send", "email")
+        || has_pair("draft", "email")
+        || has_pair("write", "email")
+        || has_pair("compose", "email")
+        || has_triple("draft", "a", "reply")
+        || has_pair("reply", "to")
+        || has_pair("respond", "to")
+}
+
 /// Issue #115a (`ADR-063`): whether `message` is creating/setting a reminder or recurring schedule
 /// (e.g. `"Remind me every weekday at 7:30am to check my calendar"`), so unrelated `CALENDAR` /
 /// `TASKS` / `EMAIL` read cards are not hydrated on top of the schedule-creation turn.
@@ -346,6 +402,99 @@ pub(crate) fn is_reminder_schedule_creation(message: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Issue #115b (`ADR-064`): whether `message` asks to create, schedule, add, move, or update a
+/// calendar event (e.g. `"add dentist tomorrow at 2pm to my calendar"`, `"schedule a meeting with
+/// Sam"`, `"reschedule my dentist appointment to 4pm"`).
+///
+/// Excludes read-only calendar questions (`"what's on my calendar tomorrow?"`) and recurring
+/// daemon reminder/schedule creation (`is_reminder_schedule_creation`).
+#[must_use]
+pub(crate) fn is_calendar_write_intent(message: &str) -> bool {
+    if is_reminder_schedule_creation(message) {
+        return false;
+    }
+    let words = intent_words(message);
+    if words.is_empty() {
+        return false;
+    }
+    // Past-tense / read-only calendar questions ("what's on my calendar?", "do I have meetings?")
+    if matches!(
+        words.first().map(String::as_str),
+        Some(
+            "what" | "whats" | "what's" | "when" | "where" | "who" | "which" | "do" | "does"
+                | "did" | "is" | "are" | "have" | "has" | "any" | "show" | "list" | "check"
+        )
+    ) {
+        return false;
+    }
+    let trimmed = strip_polite_prefix(&words);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mentions_calendar_target = words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "calendar"
+                | "event"
+                | "events"
+                | "meeting"
+                | "meetings"
+                | "appointment"
+                | "appointments"
+                | "invite"
+                | "standup"
+                | "call"
+                | "dentist"
+                | "doctor"
+                | "lunch"
+                | "dinner"
+                | "session"
+        )
+    });
+    let starts_write_verb = matches!(
+        trimmed[0].as_str(),
+        "add"
+            | "create"
+            | "schedule"
+            | "book"
+            | "put"
+            | "move"
+            | "reschedule"
+            | "update"
+            | "change"
+            | "edit"
+            | "rename"
+            | "postpone"
+            | "shift"
+    );
+    if starts_write_verb && mentions_calendar_target {
+        // Avoid matching explicit task creation ("add a task to call dentist") unless calendar/event is named.
+        let explicit_task_only = words.iter().any(|w| matches!(w.as_str(), "task" | "tasks" | "todo"))
+            && !words
+                .iter()
+                .any(|w| matches!(w.as_str(), "calendar" | "event" | "meeting" | "appointment"));
+        if !explicit_task_only {
+            return true;
+        }
+    }
+    let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    let has_triple = |a: &str, b: &str, c: &str| {
+        words.windows(3).any(|w| w[0] == a && w[1] == b && w[2] == c)
+    };
+    has_triple("to", "my", "calendar")
+        || has_triple("on", "my", "calendar")
+        || has_triple("add", "to", "calendar")
+        || has_triple("create", "an", "event")
+        || has_triple("create", "a", "meeting")
+        || has_triple("schedule", "a", "meeting")
+        || has_triple("book", "a", "meeting")
+        || has_pair("create", "event")
+        || has_pair("schedule", "meeting")
+        || has_pair("update", "event")
+        || has_pair("reschedule", "my")
+        || has_pair("reschedule", "the")
 }
 
 /// Card domains for a turn after surgical write-intent / reminder-creation suppression (Issue #115a).

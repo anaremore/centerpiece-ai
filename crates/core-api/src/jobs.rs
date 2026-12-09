@@ -929,6 +929,9 @@ impl JobRunner {
                         && tool.name == call.tool_name()
                         && tool.effect == EffectClass::ReadOnly
                 });
+                if self.mcp.refuses_unattended(call.server_id(), call.tool_name()) {
+                    return Err(core_mcp::McpError::UnattendedRefused);
+                }
                 if !is_read_only {
                     proposed_mutations.push(ProposedMutation {
                         tool_name: call.tool_name().to_owned(),

@@ -31,6 +31,7 @@ struct Route {
 struct FakeGoogleApi {
     routes: StdMutex<Vec<Route>>,
     calls: StdMutex<Vec<(Url, String)>>,
+    writes: StdMutex<Vec<(&'static str, Url, serde_json::Value)>>,
 }
 
 impl FakeGoogleApi {
@@ -77,6 +78,70 @@ impl GoogleApiTransport for FakeGoogleApi {
             .lock()
             .expect("calls")
             .push((url.clone(), access_token.to_owned()));
+        let q = query(url);
+        let routes = self.routes.lock().expect("routes");
+        let route = routes
+            .iter()
+            .rev()
+            .find(|r| r.path == url.path() && (r.matcher)(&q));
+        Ok(match route {
+            Some(r) => GoogleApiResponse {
+                status: r.status,
+                body: r.body.clone().into_bytes(),
+            },
+            None => GoogleApiResponse {
+                status: 599,
+                body: b"no route".to_vec(),
+            },
+        })
+    }
+
+    async fn post_json(
+        &self,
+        url: &Url,
+        access_token: &str,
+        body: &serde_json::Value,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push((url.clone(), access_token.to_owned()));
+        self.writes
+            .lock()
+            .expect("writes")
+            .push(("POST", url.clone(), body.clone()));
+        let q = query(url);
+        let routes = self.routes.lock().expect("routes");
+        let route = routes
+            .iter()
+            .rev()
+            .find(|r| r.path == url.path() && (r.matcher)(&q));
+        Ok(match route {
+            Some(r) => GoogleApiResponse {
+                status: r.status,
+                body: r.body.clone().into_bytes(),
+            },
+            None => GoogleApiResponse {
+                status: 599,
+                body: b"no route".to_vec(),
+            },
+        })
+    }
+
+    async fn patch_json(
+        &self,
+        url: &Url,
+        access_token: &str,
+        body: &serde_json::Value,
+    ) -> Result<GoogleApiResponse, ConnectorError> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push((url.clone(), access_token.to_owned()));
+        self.writes
+            .lock()
+            .expect("writes")
+            .push(("PATCH", url.clone(), body.clone()));
         let q = query(url);
         let routes = self.routes.lock().expect("routes");
         let route = routes
@@ -775,4 +840,612 @@ fn services_follow_granted_scopes() {
     let scopes = BTreeSet::from([GoogleScope::GmailReadonly, GoogleScope::TasksReadonly, GoogleScope::PhotosPicker]);
     assert_eq!(GoogleService::granted(&scopes), vec![GoogleService::Gmail, GoogleService::Tasks]);
     assert!(GoogleWorkspaceConfig::new("Bad:Slug", GoogleService::Gmail).is_err());
+}
+
+#[tokio::test]
+async fn workspace_writer_sends_gmail_and_rejects_mime_injection_without_leaking_pii() {
+    let h = Harness::new(&[GoogleScope::GmailSend], GoogleTokenStatus::Active).await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    // 1. MIME header injection in subject, to, cc, in_reply_to, and references must be rejected
+    //    before any API call and without echoing sensitive input in errors.
+    let bad_requests = [
+        SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec![],
+            subject: "Hi\r\nBcc: attacker@evil.com".to_owned(),
+            body: "Running late".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        },
+        SendGmailRequest {
+            to: vec!["a@b.com\nCc: evil@x.com".to_owned()],
+            cc: vec![],
+            subject: "Hi".to_owned(),
+            body: "Running late".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        },
+        SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec!["evil@x.com, stealth@y.com".to_owned()],
+            subject: "Hi".to_owned(),
+            body: "Running late".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        },
+        SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec![],
+            subject: "Hi".to_owned(),
+            body: "Running late".to_owned(),
+            thread_id: None,
+            in_reply_to: Some("<m1@example.com>\r\nBcc: evil@x.com".to_owned()),
+            references: None,
+        },
+        SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec![],
+            subject: "Invoice \u{202E}fdp.exe".to_owned(),
+            body: "Running late".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        },
+        SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec![],
+            subject: "Oversized".to_owned(),
+            body: "x".repeat(MAX_WRITE_EMAIL_BODY_BYTES + 1),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        },
+    ];
+    for req in &bad_requests {
+        assert!(!format!("{req:?}").contains("attacker@evil.com"));
+        let err = writer.send_gmail_message(req).await.expect_err("must reject bad mail");
+        let msg = format!("{err} {err:?}");
+        for secret in [ACCESS, REFRESH, "attacker@evil.com", "evil@x.com", "Running late", "sam@example.com"] {
+            assert!(!msg.contains(secret), "error leaked {secret}: {msg}");
+        }
+    }
+    assert!(h.api.writes.lock().expect("writes").is_empty(), "rejected writes must make 0 API calls");
+
+    // 2. Valid send (with reply headers & threadId) builds RFC 5322 MIME, base64url-encodes raw,
+    //    and posts to /gmail/v1/users/me/messages/send.
+    h.api.on(
+        "/gmail/v1/users/me/messages/send",
+        any,
+        200,
+        r#"{"id":"sent-msg-1","threadId":"thread-42"}"#,
+    );
+    let good = SendGmailRequest {
+        to: vec!["sam@example.com".to_owned()],
+        cc: vec!["alex@example.com".to_owned()],
+        subject: "Re: Running late".to_owned(),
+        body: "Be there in 10 minutes.".to_owned(),
+        thread_id: Some("thread-42".to_owned()),
+        in_reply_to: Some("<orig-1@example.com>".to_owned()),
+        references: Some("<orig-1@example.com>".to_owned()),
+    };
+    let sent = writer.send_gmail_message(&good).await.expect("send");
+    assert_eq!(sent.message_id, "sent-msg-1");
+    assert_eq!(sent.thread_id.as_deref(), Some("thread-42"));
+
+    {
+        let writes = h.api.writes.lock().expect("writes");
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, "POST");
+        assert_eq!(writes[0].1.path(), "/gmail/v1/users/me/messages/send");
+        assert_eq!(writes[0].2["threadId"], "thread-42");
+        let raw_bytes = Base64UrlUnpadded::decode_vec(writes[0].2["raw"].as_str().expect("raw"))
+            .expect("b64url");
+        let raw_mime = String::from_utf8(raw_bytes).expect("utf8");
+        assert!(raw_mime.contains("To: sam@example.com\r\n"), "{raw_mime}");
+        assert!(raw_mime.contains("Cc: alex@example.com\r\n"), "{raw_mime}");
+        assert!(raw_mime.contains("Subject: Re: Running late\r\n"), "{raw_mime}");
+        assert!(raw_mime.contains("In-Reply-To: <orig-1@example.com>\r\n"), "{raw_mime}");
+        assert!(raw_mime.contains("References: <orig-1@example.com>\r\n"), "{raw_mime}");
+    }
+
+    // 3. HTTP error never leaks token, URL, or response body.
+    h.api.on(
+        "/gmail/v1/users/me/messages/send",
+        any,
+        502,
+        format!("upstream failed for {ACCESS} sam@example.com"),
+    );
+    let err = writer.send_gmail_message(&good).await.expect_err("502");
+    let msg = format!("{err} {err:?}");
+    for secret in [ACCESS, REFRESH, "google.test", "sam@example.com", "Running late"] {
+        assert!(!msg.contains(secret), "502 leaked {secret}: {msg}");
+    }
+}
+
+#[tokio::test]
+async fn workspace_writer_creates_updates_calendar_and_blocks_path_traversal_and_bad_bounds() {
+    let h = Harness::new(&[GoogleScope::CalendarEvents], GoogleTokenStatus::Active).await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    let start = DateTime::parse_from_rfc3339("2026-12-10T14:00:00Z")
+        .expect("start")
+        .with_timezone(&Utc);
+    let end = start + ChronoDuration::hours(1);
+
+    // 1. Path traversal in event_id / calendar_id must be rejected cleanly with 0 API calls.
+    for bad_id in ["../other", "a/b", "ev?foo=bar", "ev#frag", "ev..1", "", "ev with space"] {
+        let err = writer
+            .update_calendar_event(&UpdateCalendarEventRequest {
+                calendar_id: "primary".to_owned(),
+                event_id: bad_id.to_owned(),
+                title: Some("Updated".to_owned()),
+                start: None,
+                end: None,
+                location: None,
+                description: None,
+            })
+            .await
+            .expect_err("must reject traversal event_id");
+        assert!(!err.to_string().contains(bad_id) || bad_id.is_empty());
+    }
+    // end <= start and out-of-range years must be rejected.
+    assert!(writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Bad range".to_owned(),
+            start: CalendarEventTimeInput::DateTime(end),
+            end: CalendarEventTimeInput::DateTime(start),
+            location: None,
+            description: None,
+            attendees: vec![],
+        })
+        .await
+        .is_err());
+    assert!(writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Year 2201".to_owned(),
+            start: CalendarEventTimeInput::Date(NaiveDate::from_ymd_opt(2201, 1, 1).unwrap()),
+            end: CalendarEventTimeInput::Date(NaiveDate::from_ymd_opt(2201, 1, 2).unwrap()),
+            location: None,
+            description: None,
+            attendees: vec![],
+        })
+        .await
+        .is_err());
+    assert!(h.api.writes.lock().expect("writes").is_empty());
+
+    // 2. Valid create POSTs and returns a CalendarEventRecord ready for local store write-back.
+    h.api.on(
+        "/calendar/v3/calendars/primary/events",
+        any,
+        200,
+        r#"{
+            "id": "gcal_ev_123",
+            "status": "confirmed",
+            "summary": "Dentist",
+            "location": "Main St Dental",
+            "start": { "dateTime": "2026-12-10T14:00:00Z" },
+            "end": { "dateTime": "2026-12-10T15:00:00Z" },
+            "attendees": [{ "email": "clinic@example.com" }]
+        }"#,
+    );
+    let created = writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Dentist".to_owned(),
+            start: CalendarEventTimeInput::DateTime(start),
+            end: CalendarEventTimeInput::DateTime(end),
+            location: Some("Main St Dental".to_owned()),
+            description: Some("Bring insurance card".to_owned()),
+            attendees: vec!["clinic@example.com".to_owned()],
+        })
+        .await
+        .expect("create");
+    assert_eq!(created.external_id, "gcal_ev_123");
+    assert_eq!(created.source, "google:acct:calendar");
+    assert_eq!(created.title, "Dentist");
+    assert_eq!(created.trust, TrustTaint::UntrustedExternal);
+
+    // 3. Valid update PATCHes /calendars/primary/events/gcal_ev_123 and returns updated record.
+    h.api.on(
+        "/calendar/v3/calendars/primary/events/gcal_ev_123",
+        any,
+        200,
+        r#"{
+            "id": "gcal_ev_123",
+            "status": "confirmed",
+            "summary": "Dentist (Rescheduled)",
+            "start": { "dateTime": "2026-12-10T16:00:00Z" },
+            "end": { "dateTime": "2026-12-10T17:00:00Z" }
+        }"#,
+    );
+    let updated = writer
+        .update_calendar_event(&UpdateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            event_id: "gcal_ev_123".to_owned(),
+            title: Some("Dentist (Rescheduled)".to_owned()),
+            start: Some(CalendarEventTimeInput::DateTime(start + ChronoDuration::hours(2))),
+            end: Some(CalendarEventTimeInput::DateTime(end + ChronoDuration::hours(2))),
+            location: None,
+            description: None,
+        })
+        .await
+        .expect("update");
+    assert_eq!(updated.id, created.id, "write-back row id must match created row id");
+    assert_eq!(updated.title, "Dentist (Rescheduled)");
+    let writes = h.api.writes.lock().expect("writes");
+    assert_eq!(writes[1].0, "PATCH");
+    assert_eq!(writes[1].1.path(), "/calendar/v3/calendars/primary/events/gcal_ev_123");
+}
+
+#[tokio::test]
+async fn workspace_writer_refuses_without_write_scope() {
+    // Only read-only scopes granted — writes must fail with ReauthRequired("scope_not_granted")
+    // and make 0 API calls.
+    let h = Harness::all().await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    let send_err = writer
+        .send_gmail_message(&SendGmailRequest {
+            to: vec!["sam@example.com".to_owned()],
+            cc: vec![],
+            subject: "Hi".to_owned(),
+            body: "Hello".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+        })
+        .await
+        .expect_err("must require GmailSend");
+    assert!(matches!(send_err, ConnectorError::ReauthRequired("scope_not_granted")));
+
+    let start = DateTime::parse_from_rfc3339("2026-12-10T14:00:00Z")
+        .expect("start")
+        .with_timezone(&Utc);
+    let cal_err = writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Test".to_owned(),
+            start: CalendarEventTimeInput::DateTime(start),
+            end: CalendarEventTimeInput::DateTime(start + ChronoDuration::hours(1)),
+            location: None,
+            description: None,
+            attendees: vec![],
+        })
+        .await
+        .expect_err("must require CalendarEvents");
+    assert!(matches!(cal_err, ConnectorError::ReauthRequired("scope_not_granted")));
+    assert!(h.api.writes.lock().expect("writes").is_empty());
+}
+
+/// Issue #115b review (B1): creating an event on `"primary"` resolves the canonical primary
+/// calendar ID from `organizer.email` (e.g. `me@example.com`), so write-back + subsequent
+/// `GoogleCalendarPoller::poll` produce **exactly 1 row** (zero duplicates!).
+#[tokio::test]
+async fn calendar_create_writeback_deduplicates_with_poller_canonical_primary_id() {
+    use core_store::{CalendarEventFilter, CalendarEventStore};
+
+    let h = Harness::new(
+        &[GoogleScope::CalendarReadonly, GoogleScope::CalendarEvents],
+        GoogleTokenStatus::Active,
+    )
+    .await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    let start = DateTime::parse_from_rfc3339("2026-12-15T14:00:00Z")
+        .expect("start")
+        .with_timezone(&Utc);
+    let end = start + ChronoDuration::hours(1);
+
+    h.api.on(
+        "/calendar/v3/calendars/primary/events",
+        any,
+        200,
+        r#"{
+            "id": "gcal_dedup_1",
+            "status": "confirmed",
+            "summary": "Dentist",
+            "organizer": { "email": "me@example.com" },
+            "start": { "dateTime": "2026-12-15T14:00:00Z" },
+            "end": { "dateTime": "2026-12-15T15:00:00Z" }
+        }"#,
+    );
+    let created = writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Dentist".to_owned(),
+            start: CalendarEventTimeInput::DateTime(start),
+            end: CalendarEventTimeInput::DateTime(end),
+            location: None,
+            description: None,
+            attendees: vec![],
+        })
+        .await
+        .expect("create");
+    assert_eq!(created.calendar_id, "me@example.com");
+    h.store
+        .upsert_calendar_events(std::slice::from_ref(&created))
+        .await
+        .expect("upsert write-back");
+
+    // Now run `GoogleCalendarPoller::poll` returning the same event on primary `me@example.com`.
+    h.api.on(
+        "/calendar/v3/users/me/calendarList",
+        any,
+        200,
+        r#"{"items":[{"id":"me@example.com","primary":true,"selected":true}]}"#,
+    );
+    h.api.on(
+        "/calendar/v3/calendars/me@example.com/events",
+        any,
+        200,
+        r#"{
+            "items":[{
+                "id":"gcal_dedup_1",
+                "status":"confirmed",
+                "summary":"Dentist (Synced)",
+                "organizer":{"email":"me@example.com"},
+                "start":{"dateTime":"2026-12-15T14:00:00Z"},
+                "end":{"dateTime":"2026-12-15T15:00:00Z"}
+            }],
+            "nextSyncToken":"sync-1"
+        }"#,
+    );
+    h.poller(GoogleService::Calendar)
+        .poll()
+        .await
+        .expect("calendar poll");
+
+    let rows = h
+        .store
+        .list_calendar_events(&CalendarEventFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(
+        rows.len(),
+        1,
+        "write-back + poller sync must update the exact same row (zero duplicates!): {rows:?}"
+    );
+    assert_eq!(rows[0].id, created.id);
+    assert_eq!(rows[0].title, "Dentist (Synced)");
+}
+
+/// Issue #115b review (B3 + SF3 + SF4 + N3):
+/// - Pure-ASCII subject containing `=?` is RFC 2047-encoded so mail clients cannot spoof it.
+/// - Long `To:`/`Cc:`/`References:` headers fold so every MIME header line is `<= 998` bytes.
+/// - `update_calendar_event` `PATCH` explicitly nulls out `date` vs `dateTime` on `all_day` toggle.
+/// - `validate_google_calendar_id(".")` is rejected.
+#[tokio::test]
+async fn writer_rfc2047_spoof_header_folding_all_day_patch_and_dot_calendar_id() {
+    assert!(validate_google_calendar_id(".").is_err());
+    assert!(validate_google_calendar_id("..").is_err());
+
+    let h = Harness::new(
+        &[GoogleScope::GmailSend, GoogleScope::CalendarEvents],
+        GoogleTokenStatus::Active,
+    )
+    .await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    // B3 + SF3: RFC 2047 encoded-word spoof in ASCII subject + 10 long recipients + long References.
+    h.api.on(
+        "/gmail/v1/users/me/messages/send",
+        any,
+        200,
+        r#"{"id":"m-spoof-test","threadId":"t-1"}"#,
+    );
+    let long_to: Vec<String> = (0..10)
+        .map(|i| {
+            format!(
+                "recipient-number-{i:02}-{}",
+                "a".repeat(40)
+            ) + "@very-long-subdomain-example-corp.example.com"
+        })
+        .collect();
+    let long_cc: Vec<String> = (0..10)
+        .map(|i| {
+            format!(
+                "carboncopy-number-{i:02}-{}",
+                "b".repeat(40)
+            ) + "@very-long-subdomain-example-corp.example.com"
+        })
+        .collect();
+    let long_refs: String = (0..8)
+        .map(|i| format!("<message-id-{i:02}-{}@example.com>", "c".repeat(120)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let spoof_subject = "Report =?UTF-8?B?U1BPT0Y=?=";
+    writer
+        .send_gmail_message(&SendGmailRequest {
+            to: long_to,
+            cc: long_cc,
+            subject: spoof_subject.to_owned(),
+            body: "Plain body".to_owned(),
+            thread_id: None,
+            in_reply_to: None,
+            references: Some(long_refs),
+        })
+        .await
+        .expect("send");
+
+    {
+        let writes = h.api.writes.lock().expect("writes");
+        let raw_b64 = writes[0].2["raw"].as_str().expect("raw");
+        let raw_mime = String::from_utf8(Base64UrlUnpadded::decode_vec(raw_b64).expect("b64"))
+            .expect("utf8");
+        let header_block = raw_mime.split("\r\n\r\n").next().expect("headers");
+        // B3: literal `Report =?UTF-8?B?U1BPT0Y=?=` must NOT appear unencoded in Subject header!
+        assert!(
+            !header_block.contains("Subject: Report =?UTF-8?B?U1BPT0Y=?="),
+            "B3: ASCII subject containing =? must be RFC 2047-encoded: {header_block}"
+        );
+        assert!(
+            header_block.contains("Subject: =?UTF-8?B?"),
+            "B3: expected outer RFC 2047 encoded-word on Subject: {header_block}"
+        );
+        // SF3: EVERY single MIME header line MUST be <= 998 octets!
+        for line in header_block.split("\r\n") {
+            assert!(
+                line.len() <= 998,
+                "SF3: MIME header line exceeded 998 octets ({} bytes): {line}",
+                line.len()
+            );
+        }
+    }
+
+    // SF4: PATCH start/end explicitly includes opposite null field for Google Calendar all_day toggles.
+    h.api.on(
+        "/calendar/v3/calendars/primary/events/ev_toggle_1",
+        any,
+        200,
+        r#"{
+            "id": "ev_toggle_1",
+            "status": "confirmed",
+            "summary": "All Day Event",
+            "start": { "date": "2026-12-20" },
+            "end": { "date": "2026-12-21" }
+        }"#,
+    );
+    writer
+        .update_calendar_event(&UpdateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            event_id: "ev_toggle_1".to_owned(),
+            title: None,
+            start: Some(CalendarEventTimeInput::Date(
+                NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
+            )),
+            end: Some(CalendarEventTimeInput::Date(
+                NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(),
+            )),
+            location: None,
+            description: None,
+        })
+        .await
+        .expect("patch to all_day");
+
+    let start_dt = DateTime::parse_from_rfc3339("2026-12-20T14:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    writer
+        .update_calendar_event(&UpdateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            event_id: "ev_toggle_1".to_owned(),
+            title: None,
+            start: Some(CalendarEventTimeInput::DateTime(start_dt)),
+            end: Some(CalendarEventTimeInput::DateTime(start_dt + ChronoDuration::hours(1))),
+            location: None,
+            description: None,
+        })
+        .await
+        .expect("patch to timed");
+
+    let writes = h.api.writes.lock().expect("writes");
+    let patch_all_day = &writes[1].2;
+    assert_eq!(patch_all_day["start"]["date"], "2026-12-20");
+    assert!(
+        patch_all_day["start"].get("dateTime") == Some(&serde_json::Value::Null),
+        "SF4: all-day PATCH must set dateTime: null: {patch_all_day}"
+    );
+    let patch_timed = &writes[2].2;
+    assert!(patch_timed["start"]["dateTime"].is_string());
+    assert!(
+        patch_timed["start"].get("date") == Some(&serde_json::Value::Null),
+        "SF4: timed PATCH must set date: null: {patch_timed}"
+    );
+}
+
+/// Issue #115b Round-2 review (`N-R2-1`): when `organizer.self == false`, `resolve_canonical_calendar_id`
+/// does NOT adopt `organizer.email` as the canonical primary calendar ID and instead falls back to
+/// `GET calendars/primary`.
+#[tokio::test]
+async fn resolve_canonical_calendar_id_ignores_non_self_organizer() {
+    let h = Harness::new(&[GoogleScope::CalendarEvents], GoogleTokenStatus::Active).await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    h.api.on(
+        "/calendar/v3/calendars/primary/events",
+        any,
+        200,
+        r#"{
+            "id": "gcal_non_self_1",
+            "status": "confirmed",
+            "summary": "Shared Invite",
+            "organizer": { "email": "other@example.com", "self": false },
+            "start": { "dateTime": "2026-12-18T14:00:00Z" },
+            "end": { "dateTime": "2026-12-18T15:00:00Z" }
+        }"#,
+    );
+    h.api.on(
+        "/calendar/v3/calendars/primary",
+        any,
+        200,
+        r#"{ "id": "me@example.com" }"#,
+    );
+
+    let start = DateTime::parse_from_rfc3339("2026-12-18T14:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let created = writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Shared Invite".to_owned(),
+            start: CalendarEventTimeInput::DateTime(start),
+            end: CalendarEventTimeInput::DateTime(start + ChronoDuration::hours(1)),
+            location: None,
+            description: None,
+            attendees: vec![],
+        })
+        .await
+        .expect("create");
+    assert_eq!(
+        created.calendar_id, "me@example.com",
+        "N-R2-1: organizer with self=false must not be used as canonical primary calendar ID"
+    );
 }

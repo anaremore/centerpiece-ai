@@ -202,6 +202,11 @@ pub(crate) fn normalize_user_action(mcp: &McpHost, action: JobAction) -> Result<
                     "There is no tool {server_id}__{tool_name} right now; nothing was scheduled."
                 ));
             }
+            if mcp.refuses_unattended(&server_id, &tool_name) {
+                return Err(format!(
+                    "{server_id}__{tool_name} cannot be scheduled to run unattended; nothing was scheduled."
+                ));
+            }
             let arguments: Map<String, Value> = serde_json::from_str(&arguments_json)
                 .map_err(|_| "The tool arguments must be a JSON object.".to_owned())?;
             let call = McpToolCall::new(&server_id, &tool_name, &arguments)
@@ -229,10 +234,13 @@ pub(crate) fn runs_unattended(
     mcp.tools()
         .iter()
         .find(|tool| tool.server_id == server_id && tool.name == tool_name)
-        .is_some_and(|tool| match tool.effect {
-            EffectClass::ReadOnly => true,
-            EffectClass::LowRiskLocal => local && trust == TrustTaint::TrustedUser,
-            EffectClass::LowRisk | EffectClass::Mutating => false,
+        .is_some_and(|tool| {
+            !tool.refuse_unattended
+                && match tool.effect {
+                    EffectClass::ReadOnly => true,
+                    EffectClass::LowRiskLocal => local && trust == TrustTaint::TrustedUser,
+                    EffectClass::LowRisk | EffectClass::Mutating => false,
+                }
         })
 }
 

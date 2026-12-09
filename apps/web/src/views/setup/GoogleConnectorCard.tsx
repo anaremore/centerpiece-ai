@@ -11,41 +11,63 @@ import { Button, ErrorNote, Input } from "../../components/ui";
 import { useAction, useResource } from "../../hooks";
 import { useRemote } from "../../relay/remote";
 import { SyncLine } from "./shared";
+import {
+  DEFAULT_GOOGLE_SCOPES,
+  GOOGLE_READ_SCOPES,
+  GOOGLE_WRITE_SCOPES,
+  googleScopeLabel,
+  isPendingAuthComplete,
+  scopeSignature,
+  type PendingGoogleAuth,
+} from "../googleScopes";
 
 const GooglePhotosImport = lazy(() =>
   import("../GooglePhotosImport").then((m) => ({ default: m.GooglePhotosImport })),
 );
 
-const GOOGLE_SCOPES: { id: GoogleScope; label: string }[] = [
-  { id: "gmail_readonly", label: "Gmail" },
-  { id: "calendar_readonly", label: "Calendar" },
-  { id: "tasks_readonly", label: "Tasks" },
-  { id: "contacts_readonly", label: "Contacts" },
-  // Opt-in (Issue #13d): Pixel Watch / Fitbit data, and photos the user picks one session at a time.
-  { id: "health_readonly", label: "Health" },
-  { id: "photos_picker", label: "Photos" },
-];
-
-/** The scope checkboxes of a Google connect form. */
+/** The scope checkboxes of a Google connect or re-authorization form. */
 function ScopePicker(props: { scopes: GoogleScope[]; onChange: (scopes: GoogleScope[]) => void }) {
+  const toggle = (id: GoogleScope, checked: boolean) =>
+    props.onChange(
+      checked
+        ? props.scopes.includes(id)
+          ? props.scopes
+          : [...props.scopes, id]
+        : props.scopes.filter((s) => s !== id),
+    );
   return (
-    <div role="group" aria-label="Google data to read" className="flex flex-wrap gap-3">
-      {GOOGLE_SCOPES.map((scope) => (
-        <label key={scope.id} className="flex items-center gap-1">
-          <input
-            type="checkbox"
-            checked={props.scopes.includes(scope.id)}
-            onChange={(event) =>
-              props.onChange(
-                event.target.checked
-                  ? [...props.scopes, scope.id]
-                  : props.scopes.filter((id) => id !== scope.id),
-              )
-            }
-          />
-          {scope.label}
-        </label>
-      ))}
+    <div className="flex flex-col gap-2">
+      <div role="group" aria-label="Google data to read" className="flex flex-wrap gap-3">
+        {GOOGLE_READ_SCOPES.map((scope) => (
+          <label key={scope.id} className="flex items-center gap-1">
+            <input
+              type="checkbox"
+              checked={props.scopes.includes(scope.id)}
+              onChange={(event) => toggle(scope.id, event.target.checked)}
+            />
+            {scope.label}
+          </label>
+        ))}
+      </div>
+      <div
+        role="group"
+        aria-label="Optional write actions (approval required)"
+        className="flex flex-col gap-1 border-t border-line pt-2 text-xs"
+      >
+        <span className="text-muted">Optional write permissions (unchecked by default):</span>
+        <div className="flex flex-wrap gap-3">
+          {GOOGLE_WRITE_SCOPES.map((scope) => (
+            <label key={scope.id} className="flex items-center gap-1">
+              <input
+                type="checkbox"
+                checked={props.scopes.includes(scope.id)}
+                onChange={(event) => toggle(scope.id, event.target.checked)}
+              />
+              {scope.label}
+            </label>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
@@ -89,17 +111,24 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
   // The Photos Picker routes exist on this machine only.
   const remote = useRemote();
   const [clientJson, setClientJson] = useState("");
-  const [scopes, setScopes] = useState<GoogleScope[]>(["gmail_readonly", "calendar_readonly"]);
+  const [scopes, setScopes] = useState<GoogleScope[]>([...DEFAULT_GOOGLE_SCOPES]);
   const [label, setLabel] = useState("");
   const [reuse, setReuse] = useState(true);
   const [adding, setAdding] = useState(false);
+  // Active account whose permissions the user is updating (re-authorizing with new scopes).
+  const [editing, setEditing] = useState<{ slug: string; scopes: GoogleScope[] }>();
   // The account whose consent page is open, and its link.
-  const [pending, setPending] = useState<{ slug: string; url: string }>();
+  const [pending, setPending] = useState<PendingGoogleAuth>();
   const action = useAction();
   const accounts = status.data?.accounts ?? [];
   const reuseFrom = accounts.find((a) => a.has_client)?.slug;
-  const pendingDone = accounts.some((a) => a.slug === pending?.slug && a.status === "active");
+  const pendingDone = isPendingAuthComplete(pending, accounts);
   const reload = status.reload;
+
+  // Clear the pending banner once polling observes completion.
+  useEffect(() => {
+    if (pending && pendingDone) setPending(undefined);
+  }, [pending, pendingDone]);
 
   // While Google's consent page is open, look for the result now and then (at most 10 minutes).
   useEffect(() => {
@@ -112,8 +141,8 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
     return () => clearInterval(timer);
   }, [pending, pendingDone, reload]);
 
-  const open = (slug: string, url: string) => {
-    setPending({ slug, url });
+  const open = (slug: string, url: string, baselineScopes?: string) => {
+    setPending({ slug, url, baselineScopes });
     window.open(url, "_blank", "noopener,noreferrer");
   };
 
@@ -126,6 +155,16 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
         account.slug,
       );
       open(started.slug, started.authorize_url);
+    });
+
+  /** Re-authorize an existing account with updated (opt-in or narrowed) scopes. */
+  const updatePermissions = (account: GoogleAccount, nextScopes: GoogleScope[]) =>
+    void action.run(async () => {
+      const started = await api.startGoogle(nextScopes, undefined, account.slug);
+      setEditing(undefined);
+      const baseline =
+        account.status === "active" ? scopeSignature(account.scopes) : undefined;
+      open(started.slug, started.authorize_url, baseline);
     });
 
   const showForm = accounts.length === 0 || adding;
@@ -144,6 +183,9 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
       );
       setClientJson("");
       setLabel("");
+      // Issue #115b review (SF5): always reset to read-only defaults so opt-in write scopes from
+      // one account never pre-check on a second account.
+      setScopes([...DEFAULT_GOOGLE_SCOPES]);
       setAdding(false);
       open(started.slug, started.authorize_url);
     });
@@ -164,15 +206,44 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
                   </span>
                 </p>
                 <div className="flex flex-wrap items-center gap-1">
+                  {account.status === "active" && account.has_client && (
+                    <Button
+                      look="ghost"
+                      disabled={action.busy}
+                      onClick={() =>
+                        setEditing((cur) =>
+                          cur?.slug === account.slug
+                            ? undefined
+                            : { slug: account.slug, scopes: [...account.scopes] },
+                        )
+                      }
+                    >
+                      Permissions
+                    </Button>
+                  )}
                   {account.status !== "active" && account.has_client && (
                     <Button disabled={action.busy} onClick={() => reconnect(account)}>
                       Reconnect
                     </Button>
                   )}
-                  {pending?.slug === account.slug && account.status !== "active" && (
-                    <a className="underline" href={pending.url} target="_blank" rel="noopener noreferrer">
-                      Open Google sign-in
-                    </a>
+                  {pending?.slug === account.slug && (
+                    <>
+                      <a className="underline" href={pending.url} target="_blank" rel="noopener noreferrer">
+                        Open Google sign-in
+                      </a>
+                      <Button
+                        look="ghost"
+                        disabled={action.busy}
+                        onClick={() =>
+                          void action.run(async () => {
+                            await reload();
+                            setPending(undefined);
+                          })
+                        }
+                      >
+                        Refresh status
+                      </Button>
+                    </>
                   )}
                   <Button
                     look="ghost"
@@ -197,10 +268,27 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
               )}
               {account.scopes.length > 0 && (
                 <p className="text-xs text-muted">
-                  {account.scopes
-                    .map((id) => GOOGLE_SCOPES.find((s) => s.id === id)?.label ?? id)
-                    .join(" · ")}
+                  {account.scopes.map(googleScopeLabel).join(" · ")}
                 </p>
+              )}
+              {editing?.slug === account.slug && (
+                <div className="mt-1 flex flex-col gap-2 rounded-md border border-line p-2">
+                  <ScopePicker
+                    scopes={editing.scopes}
+                    onChange={(next) => setEditing({ slug: account.slug, scopes: next })}
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      disabled={action.busy || editing.scopes.length === 0}
+                      onClick={() => updatePermissions(account, editing.scopes)}
+                    >
+                      Update permissions
+                    </Button>
+                    <Button look="ghost" disabled={action.busy} onClick={() => setEditing(undefined)}>
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
               )}
               {account.status === "active" &&
                 account.scopes.includes("photos_picker") &&
@@ -241,7 +329,8 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
             <>
               <p className="text-muted">
                 Use your own Google Cloud “Desktop app” OAuth client. Paste or choose its
-                client_secret.json; it stays encrypted on this machine. Access is read-only.
+                client_secret.json; it stays encrypted on this machine. Read-only by default;
+                optional write actions always require your 1-tap approval.
               </p>
               <ClientSecretInput value={clientJson} onChange={setClientJson} />
             </>
@@ -255,7 +344,14 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
               Connect Google
             </Button>
             {adding && (
-              <Button look="ghost" disabled={action.busy} onClick={() => setAdding(false)}>
+              <Button
+                look="ghost"
+                disabled={action.busy}
+                onClick={() => {
+                  setScopes([...DEFAULT_GOOGLE_SCOPES]);
+                  setAdding(false);
+                }}
+              >
                 Cancel
               </Button>
             )}
@@ -263,7 +359,14 @@ export function GoogleCard(props: { connectors: ConfiguredConnector[]; reloadSyn
         </form>
       ) : (
         <div>
-          <Button look="ghost" disabled={action.busy} onClick={() => setAdding(true)}>
+          <Button
+            look="ghost"
+            disabled={action.busy}
+            onClick={() => {
+              setScopes([...DEFAULT_GOOGLE_SCOPES]);
+              setAdding(true);
+            }}
+          >
             + Add another Google account
           </Button>
         </div>

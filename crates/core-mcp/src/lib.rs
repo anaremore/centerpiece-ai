@@ -16,7 +16,7 @@ mod protocol;
 pub mod registry;
 pub mod transport;
 
-pub use call::{McpToolCall, McpToolOutput, MAX_ARGUMENT_BYTES};
+pub use call::{reveal_invisible, McpToolCall, McpToolOutput, MAX_ARGUMENT_BYTES};
 pub use error::{McpError, McpResult};
 pub use gate::{GateContext, McpHost, McpInvokeOutcome, WeakMcpHost, DEFAULT_APPROVAL_TTL};
 pub use http::{HttpServerConfig, HttpTransport};

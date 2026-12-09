@@ -86,8 +86,20 @@ pub(super) fn running_tool_label(server: &str, tool: &str) -> String {
         (crate::mail_calendar_tools::CALENDAR_SERVER_ID, crate::mail_calendar_tools::LIST_EVENTS) => {
             "Checking calendar…".to_owned()
         }
+        (crate::mail_calendar_tools::CALENDAR_SERVER_ID, crate::mail_calendar_tools::CREATE_EVENT) => {
+            "Drafting calendar event…".to_owned()
+        }
+        (crate::mail_calendar_tools::CALENDAR_SERVER_ID, crate::mail_calendar_tools::UPDATE_EVENT) => {
+            "Drafting calendar update…".to_owned()
+        }
         (crate::mail_calendar_tools::EMAIL_SERVER_ID, crate::mail_calendar_tools::SEARCH_MESSAGES) => {
             "Searching emails…".to_owned()
+        }
+        (crate::mail_calendar_tools::EMAIL_SERVER_ID, crate::mail_calendar_tools::SEND_EMAIL) => {
+            "Drafting email…".to_owned()
+        }
+        (crate::mail_calendar_tools::EMAIL_SERVER_ID, crate::mail_calendar_tools::REPLY_EMAIL) => {
+            "Drafting email reply…".to_owned()
         }
         _ => {
             let clean = |name: &str| -> String {
@@ -133,6 +145,9 @@ pub(super) fn tool_failure_note(call: &McpToolCall, err: &core_mcp::McpError) ->
             "Paused by your Privacy settings: {tool} on {server} needs cloud access, and this \
              chat's privacy level asks for your permission first. You can adjust domain rules in \
              Settings → Privacy."
+        ),
+        McpError::UnattendedRefused => format!(
+            "Blocked for safety: {tool} on {server} cannot run or be queued while unattended."
         ),
         other => format!("{tool} on {server} could not be used: {other}."),
     }
