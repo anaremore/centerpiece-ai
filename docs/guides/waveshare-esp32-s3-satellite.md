@@ -138,7 +138,7 @@ speaker:
     num_channels: 2
     source_speakers:
       - id: announcement_mixing_input
-        timeout: never
+        timeout: 500ms
       - id: media_mixing_input
         timeout: never
 
