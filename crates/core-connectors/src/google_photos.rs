@@ -470,6 +470,15 @@ impl GooglePhotosPickerClient {
         let Some(base_url) = file.base_url.as_deref() else {
             return Ok(());
         };
+        let source = google_photos_source(&self.account);
+        let thumb_key = compute_dedup_key(&source, "google_photos_thumb", item.id.as_bytes());
+        let photo_id = deterministic_uuid(&thumb_key);
+        // Issue #114 (SF-1): skip re-downloading when this thumbnail is already sealed in
+        // `vault_photos`, avoiding redundant outbound fetches and preserving `ingested_at`
+        // across re-picks so `forget_since` never erases older thumbnails.
+        if matches!(sink.store().get_vault_photo_blob(photo_id).await, Ok(Some(_))) {
+            return Ok(());
+        }
         let sized_url = photo_thumbnail_url(base_url)
             .map_err(|_| "Google Photos thumbnail skipped: invalid media URL".to_owned())?;
         let token = google_access_token(&self.provider, &self.account)
@@ -525,13 +534,11 @@ impl GooglePhotosPickerClient {
             .join(" ");
         let created = parse_rfc3339(item.create_time.as_deref());
         let now = Utc::now();
-        let source = google_photos_source(&self.account);
-        let thumb_key = compute_dedup_key(&source, "google_photos_thumb", item.id.as_bytes());
         let byte_len = u32::try_from(bytes.len())
             .map_err(|_| "Google Photos thumbnail skipped: invalid byte length".to_owned())?;
 
         let record = VaultPhotoRecord {
-            id: deterministic_uuid(&thumb_key),
+            id: photo_id,
             source,
             external_id: item.id.clone(),
             filename: display_filename,

@@ -11,7 +11,7 @@
  *   or when the photo IDs change.
  */
 import { ChevronLeft, ChevronRight, ImageOff, X } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { fetchVaultPhotoBlob, type ResponseCard } from "../api";
 import { formatDate } from "../labels";
 import {
@@ -25,9 +25,15 @@ import {
 
 type MediaState = { state: "loading" } | { state: "ready"; url: string } | { state: "missing" };
 
-function useVaultPhotoUrls(ids: readonly string[]): Record<string, MediaState> {
+function useVaultPhotoUrls(ids: readonly string[]): {
+  media: Record<string, MediaState>;
+  markMissing: (id: string) => void;
+} {
   const key = ids.join(",");
   const [media, setMedia] = useState<Record<string, MediaState>>({});
+  const markMissing = useCallback((id: string) => {
+    setMedia((current) => ({ ...current, [id]: { state: "missing" } }));
+  }, []);
   useEffect(() => {
     const wanted = key ? key.split(",") : [];
     const controllers: AbortController[] = [];
@@ -57,7 +63,7 @@ function useVaultPhotoUrls(ids: readonly string[]): Record<string, MediaState> {
       for (const url of made) URL.revokeObjectURL(url);
     };
   }, [key]);
-  return media;
+  return { media, markMissing };
 }
 
 function blobOf(state: MediaState | undefined): string | null {
@@ -92,12 +98,14 @@ function PhotoTile({
   overflow,
   className,
   onOpen,
+  onMissing,
 }: {
   item: VaultPhotoView;
   media: MediaState | undefined;
   overflow: number;
   className: string;
   onOpen: () => void;
+  onMissing: () => void;
 }) {
   const url = blobOf(media);
   const frame = `relative min-h-0 min-w-0 overflow-hidden rounded-lg ring-1 ring-line ring-inset ${className}`;
@@ -131,6 +139,7 @@ function PhotoTile({
           alt={item.filename}
           draggable={false}
           decoding="async"
+          onError={onMissing}
           className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.02] motion-reduce:transition-none"
         />
       ) : (
@@ -151,7 +160,7 @@ export function VaultPhotosBody({
   card: Extract<ResponseCard, { kind: "vault_photos" }>;
 }) {
   const items = vaultPhotoItems(card);
-  const media = useVaultPhotoUrls(items.map((item) => item.id));
+  const { media, markMissing } = useVaultPhotoUrls(items.map((item) => item.id));
   const [open, setOpen] = useState<number | null>(null);
   const layout = bentoLayout(items.length);
 
@@ -187,6 +196,7 @@ export function VaultPhotosBody({
               overflow={index === layout.tiles - 1 ? layout.overflow : 0}
               className={tileClass(index)}
               onOpen={() => setOpen(index)}
+              onMissing={() => markMissing(item.id)}
             />
           ))}
         </div>
@@ -200,6 +210,7 @@ export function VaultPhotosBody({
           media={media}
           index={Math.min(open, items.length - 1)}
           onIndex={setOpen}
+          onMissing={markMissing}
           onClose={() => setOpen(null)}
         />
       )}
@@ -212,12 +223,14 @@ function VaultPhotoLightbox({
   media,
   index,
   onIndex,
+  onMissing,
   onClose,
 }: {
   items: VaultPhotoView[];
   media: Record<string, MediaState>;
   index: number;
   onIndex: (index: number) => void;
+  onMissing: (id: string) => void;
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -272,6 +285,7 @@ function VaultPhotoLightbox({
               src={url}
               alt={item.filename}
               draggable={false}
+              onError={() => onMissing(item.id)}
               className="max-h-[70dvh] w-auto max-w-full object-contain"
             />
           ) : media[item.id]?.state === "missing" ? (

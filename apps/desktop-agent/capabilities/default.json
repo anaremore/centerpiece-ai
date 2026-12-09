@@ -9,6 +9,7 @@
     "allow-api-chat-stream",
     "allow-api-chat-cancel",
     "allow-media-image",
+    "allow-media-vault-photo",
     "allow-ptt-start",
     "allow-ptt-preview",
     "allow-ptt-stop",

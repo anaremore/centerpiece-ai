@@ -458,3 +458,87 @@ async fn oversized_non_raster_and_pixel_bomb_thumbnails_are_refused() {
         "no rejected thumbnail may enter vault_photos"
     );
 }
+
+/// Issue #114 (`SF-1`): re-picking an already-imported photo makes zero additional `GET_PHOTO`
+/// requests and preserves the original `ingested_at` timestamp so `forget_since` does not erase
+/// older thumbnails.
+#[tokio::test]
+async fn repicking_existing_photo_skips_redownload_and_preserves_ingested_at() {
+    use core_store::ForgetStore;
+
+    let h = Harness::picker().await;
+    let png = minimal_png(800, 600);
+    let source = google_photos_source(ACCOUNT);
+    let thumb_key = compute_dedup_key(&source, "google_photos_thumb", b"already-imported");
+    let photo_id = deterministic_uuid(&thumb_key);
+    let old_ingested = Utc::now() - chrono::Duration::hours(4);
+
+    h.store
+        .upsert_vault_photo(
+            &VaultPhotoRecord {
+                id: photo_id,
+                source,
+                external_id: "already-imported".to_owned(),
+                filename: "IMG_KEEP.png".to_owned(),
+                taken_at: Utc::now() - chrono::Duration::days(10),
+                ingested_at: old_ingested,
+                mime_type: "image/png".to_owned(),
+                byte_len: u32::try_from(png.len()).expect("len"),
+                width: 800,
+                height: 600,
+                camera: Some("Google Pixel 9".to_owned()),
+                original_width: Some(4032),
+                original_height: Some(3024),
+                trust: TrustTaint::UntrustedExternal,
+            },
+            &png,
+        )
+        .await
+        .expect("seed existing photo");
+
+    h.api.on(
+        "GET",
+        ITEMS,
+        any,
+        200,
+        json!({ "mediaItems": [media_item("already-imported", "IMG_KEEP.png")] }).to_string(),
+    );
+    h.api.on_bytes(
+        "GET_PHOTO",
+        "/SECRET-PIXELS-LINK=w1280-h1280",
+        any,
+        200,
+        png.clone(),
+    );
+
+    let stats = h
+        .client
+        .list_and_ingest_media_items(SESSION, &h.sink)
+        .await
+        .expect("re-import");
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+
+    let photo_calls = h
+        .api
+        .calls()
+        .into_iter()
+        .filter(|c| c.method == "GET_PHOTO")
+        .count();
+    assert_eq!(photo_calls, 0, "already-stored thumbnail must not be re-downloaded");
+
+    let stored = h
+        .store
+        .list_vault_photos(&VaultPhotoFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].ingested_at.timestamp(), old_ingested.timestamp());
+
+    let counts = h
+        .store
+        .forget_since(Utc::now() - chrono::Duration::minutes(15))
+        .await
+        .expect("forget");
+    assert_eq!(counts.vault_photos, 0);
+    assert!(h.store.get_vault_photo_blob(photo_id).await.expect("get").is_some());
+}

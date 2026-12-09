@@ -67,18 +67,21 @@ pub(crate) fn vault_photo_meta_aad(
 }
 
 /// Row-bound AEAD AAD for `vault_photos.thumb_enc`.
-/// Binds `id`, `source`, `external_id_index`, `mime_type`, `byte_len`, and `trust` with length
-/// prefixes on variable fields.
+/// Binds `id`, `source`, `external_id_index`, `mime_type`, `byte_len`, `width`, `height`, and
+/// `trust` with length prefixes on variable fields.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn vault_photo_thumb_aad(
     id: &str,
     source: &str,
     external_id_index: &str,
     mime_type: &str,
     byte_len: i64,
+    width: i64,
+    height: i64,
     trust: &str,
 ) -> String {
     format!(
-        "vault_photos:thumb:v1:{}:{id}:{}:{source}:{}:{external_id_index}:{}:{mime_type}:{byte_len}:{}:{trust}",
+        "vault_photos:thumb:v1:{}:{id}:{}:{source}:{}:{external_id_index}:{}:{mime_type}:{byte_len}:{width}:{height}:{}:{trust}",
         id.len(),
         source.len(),
         external_id_index.len(),
@@ -202,23 +205,111 @@ impl VaultPhotoStore for SqliteStore {
                 original_height: record.original_height,
             };
 
-            let existing_id: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM vault_photos WHERE source = ?1 AND external_id_index = ?2",
-                    params![&record.source, &ext_idx],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            type ExistingVaultPhotoRow = (
+                String,
+                String,
+                String,
+                String,
+                i64,
+                i64,
+                i64,
+                String,
+                Vec<u8>,
+                Vec<u8>,
+            );
+            let query_existing = |sql: &str, p1: &str, p2: &str| -> StoreResult<Option<ExistingVaultPhotoRow>> {
+                tx.query_row(sql, params![p1, p2], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                })
+                .optional()
+                .map_err(Into::into)
+            };
 
-            let existing_id = match existing_id {
-                Some(id) => Some(id),
-                None => tx
-                    .query_row(
-                        "SELECT id FROM vault_photos WHERE id = ?1 AND source = ?2",
-                        params![record.id.to_string(), &record.source],
-                        |r| r.get(0),
-                    )
-                    .optional()?,
+            let existing = query_existing(
+                "SELECT id, external_id_index, taken_at, mime_type, byte_len, width, height, trust,
+                        meta_enc, thumb_enc
+                 FROM vault_photos WHERE source = ?1 AND external_id_index = ?2",
+                &record.source,
+                &ext_idx,
+            )?;
+            let existing = match existing {
+                Some(row) => Some(row),
+                None => query_existing(
+                    "SELECT id, external_id_index, taken_at, mime_type, byte_len, width, height, trust,
+                            meta_enc, thumb_enc
+                     FROM vault_photos WHERE id = ?1 AND source = ?2",
+                    &record.id.to_string(),
+                    &record.source,
+                )?,
+            };
+
+            let existing_id = if let Some((
+                ex_id,
+                ex_ext_idx,
+                ex_taken_at,
+                ex_mime,
+                ex_byte_len,
+                ex_width,
+                ex_height,
+                ex_trust,
+                ex_meta_enc,
+                ex_thumb_enc,
+            )) = existing
+            {
+                let ex_meta_aad = vault_photo_meta_aad(
+                    &ex_id,
+                    &record.source,
+                    &ex_ext_idx,
+                    &ex_taken_at,
+                    &ex_mime,
+                    ex_byte_len,
+                    ex_width,
+                    ex_height,
+                    &ex_trust,
+                );
+                let ex_meta_plain = cipher.decrypt_bytes(&ex_meta_aad, &ex_meta_enc)?;
+                let ex_meta: VaultPhotoMetaPayload = serde_json::from_slice(&ex_meta_plain)?;
+
+                let ex_thumb_aad = vault_photo_thumb_aad(
+                    &ex_id,
+                    &record.source,
+                    &ex_ext_idx,
+                    &ex_mime,
+                    ex_byte_len,
+                    ex_width,
+                    ex_height,
+                    &ex_trust,
+                );
+                let ex_thumb_plain = cipher.decrypt_bytes(&ex_thumb_aad, &ex_thumb_enc)?;
+
+                // If nothing changed on re-import, skip the write so `ingested_at` remains intact
+                // (prevents `forget_since` from erasing older thumbnails that were re-picked).
+                if ex_meta == meta_payload
+                    && ex_thumb_plain.as_slice() == thumb_bytes.as_slice()
+                    && ex_ext_idx == ext_idx
+                    && ex_taken_at == taken_at_s
+                    && ex_mime == record.mime_type
+                    && ex_byte_len == byte_len_i
+                    && ex_width == width_i
+                    && ex_height == height_i
+                    && ex_trust == trust_s
+                {
+                    return Ok(());
+                }
+                Some(ex_id)
+            } else {
+                None
             };
 
             let row_id = existing_id
@@ -245,6 +336,8 @@ impl VaultPhotoStore for SqliteStore {
                 &ext_idx,
                 &record.mime_type,
                 byte_len_i,
+                width_i,
+                height_i,
                 trust_s,
             );
             let thumb_enc = cipher.encrypt_bytes(&thumb_aad, &thumb_bytes)?;
@@ -380,6 +473,8 @@ impl VaultPhotoStore for SqliteStore {
                 &external_id_index,
                 &mime_type,
                 byte_len_i,
+                width_i,
+                height_i,
                 &trust_s,
             );
             let bytes = cipher.decrypt_bytes(&aad, &thumb_enc)?;
@@ -624,8 +719,31 @@ mod tests {
             Err(StoreError::Crypto(_))
         ));
 
-        // Restore `byte_len`, swap `meta_enc` from row B onto row A -> `list_vault_photos` must fail.
+        // Restore `byte_len`, tamper `width` -> both `get_vault_photo_blob` and `list_vault_photos`
+        // must fail with `StoreError::Crypto` (`SF-2`: width/height bound into both AADs).
+        let id_a_c = id_a.clone();
         let orig_len = i64::from(rec_a.byte_len);
+        store
+            .with_writer(move |conn, _| {
+                conn.execute(
+                    "UPDATE vault_photos SET byte_len = ?1, width = 4096 WHERE id = ?2",
+                    params![orig_len, &id_a_c],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("tamper width");
+        assert!(matches!(
+            store.get_vault_photo_blob(rec_a.id).await,
+            Err(StoreError::Crypto(_))
+        ));
+        assert!(matches!(
+            store.list_vault_photos(&VaultPhotoFilter::default()).await,
+            Err(StoreError::Crypto(_))
+        ));
+
+        // Restore `width`, swap `meta_enc` from row B onto row A -> `list_vault_photos` must fail.
+        let orig_width = i64::from(rec_a.width);
         store
             .with_writer(move |conn, _| {
                 let meta_b_enc: Vec<u8> = conn.query_row(
@@ -634,8 +752,8 @@ mod tests {
                     |r| r.get(0),
                 )?;
                 conn.execute(
-                    "UPDATE vault_photos SET byte_len = ?1, meta_enc = ?2 WHERE id = ?3",
-                    params![orig_len, meta_b_enc, &id_a],
+                    "UPDATE vault_photos SET width = ?1, meta_enc = ?2 WHERE id = ?3",
+                    params![orig_width, meta_b_enc, &id_a],
                 )?;
                 Ok(())
             })
@@ -645,6 +763,50 @@ mod tests {
             store.list_vault_photos(&VaultPhotoFilter::default()).await,
             Err(StoreError::Crypto(_))
         ));
+    }
+
+    /// Issue #114 (`SF-1`): re-upserting an unchanged `vault_photos` row with a newer `ingested_at`
+    /// is a no-op that preserves the original `ingested_at`, so `forget_since` never wipes an older
+    /// thumbnail that was re-picked.
+    #[tokio::test]
+    async fn unchanged_vault_photo_reupsert_preserves_ingested_at_across_forget_since() {
+        let store = SqliteStore::open_in_memory(StoreKey::from_bytes([0x66; 32])).expect("open");
+        let now = Utc::now();
+        let old_ingested = now - Duration::hours(6);
+        let thumb = sample_jpeg_bytes(b"UNCHANGED_PAYLOAD");
+        let first = sample_record(
+            "google:photos:personal",
+            "same-ext-id",
+            "IMG_OLD.jpg",
+            now - Duration::days(20),
+            old_ingested,
+            thumb.len(),
+        );
+        store.upsert_vault_photo(&first, &thumb).await.expect("first upsert");
+
+        // Re-upsert identical metadata + bytes with a fresh `ingested_at = now`.
+        let mut second = first.clone();
+        second.ingested_at = now;
+        store.upsert_vault_photo(&second, &thumb).await.expect("second upsert");
+
+        let listed = store
+            .list_vault_photos(&VaultPhotoFilter::default())
+            .await
+            .expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].ingested_at.timestamp(),
+            old_ingested.timestamp(),
+            "unchanged re-upsert must preserve original ingested_at"
+        );
+
+        // `forget_since` over the last 15 minutes must NOT erase the older thumbnail.
+        let counts = store
+            .forget_since(now - Duration::minutes(15))
+            .await
+            .expect("forget");
+        assert_eq!(counts.vault_photos, 0);
+        assert!(store.get_vault_photo_blob(first.id).await.expect("get").is_some());
     }
 
     /// Issue #114 (`ADR-067`): `forget_since` erases `vault_photos` ingested in the window without

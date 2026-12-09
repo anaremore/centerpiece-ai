@@ -738,19 +738,16 @@ pub(crate) async fn vault_photos_card(
     }
 
     if rows.is_empty() {
-        let sync = if let Some(source_label) = reauth {
-            DomainSyncState::ReauthRequired { source_label }
-        } else if !active_sources.is_empty() {
-            DomainSyncState::PendingFirstSync {
-                sources: active_sources,
-            }
-        } else {
+        // Issue #114 (SF-3): Google Photos Picker is on-demand with no background poller, so
+        // never emit `PendingFirstSync` ("The first sync is still running") when no photos have
+        // been picked yet; emit only `ReauthRequired` if an existing grant needs reconnection.
+        let Some(source_label) = reauth else {
             return Ok(None);
         };
         return Ok(Some(HydratedCard {
             domain: DomainTag::Vision,
             trust: TrustTaint::UntrustedExternal,
-            sync,
+            sync: DomainSyncState::ReauthRequired { source_label },
             card: ResponseCard::VaultPhotos {
                 items: Vec::new(),
                 total_stored: None,

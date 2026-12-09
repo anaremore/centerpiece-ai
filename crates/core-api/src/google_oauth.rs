@@ -2020,6 +2020,55 @@ mod tests {
         let body = to_bytes(resp.into_body(), 2 * 1024 * 1024).await.expect("body");
         assert_eq!(body.as_ref(), png.as_slice());
 
+        // 1b. Auth / CSRF / paired E2EE remote_app checks (Claude N-9).
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/media/vault-photo/{}", recent.id))
+                    .header(header::HOST, "127.0.0.1:8420")
+                    .body(Body::empty())
+                    .expect("unauth req"),
+            )
+            .await
+            .expect("unauth resp");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let no_csrf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/media/vault-photo/{}", recent.id))
+                    .header(header::HOST, "localhost:8420")
+                    .header("sec-fetch-site", "same-origin")
+                    .header(header::COOKIE, format!("{}=fake-session", state.access.cookie_name()))
+                    .body(Body::empty())
+                    .expect("no csrf req"),
+            )
+            .await
+            .expect("no csrf resp");
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+        let remote_resp = crate::remote_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/media/vault-photo/{}", recent.id))
+                    .body(Body::empty())
+                    .expect("remote req"),
+            )
+            .await
+            .expect("remote resp");
+        assert_eq!(remote_resp.status(), StatusCode::OK);
+        assert_eq!(
+            remote_resp.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox")
+        );
+        let remote_body = to_bytes(remote_resp.into_body(), 2 * 1024 * 1024).await.expect("remote body");
+        assert_eq!(remote_body.as_ref(), png.as_slice());
+
         // Malformed / unknown IDs -> 404.
         for bad in ["not-a-uuid", "..%2Fetc%2Fpasswd", &uuid::Uuid::new_v4().to_string()] {
             let r = fetch_photo(format!("/api/v1/media/vault-photo/{bad}")).await;

@@ -619,4 +619,49 @@ mod tests {
             );
         }
     }
+
+    /// Issue #114 (B1): every Tauri command declared in `build.rs` must have a matching
+    /// `"allow-<kebab-name>"` permission in `capabilities/default.json`, so Quick Chat can never
+    /// ship a registered IPC command that Tauri v2's capability ACL silently blocks at runtime.
+    #[test]
+    fn every_build_rs_command_is_allowed_in_default_capability() {
+        let build_rs = include_str!("../build.rs");
+        let after_commands = build_rs
+            .split_once(".commands(&[")
+            .expect("build.rs declares AppManifest::commands")
+            .1;
+        let block = after_commands
+            .split_once("])")
+            .expect("build.rs closes commands array")
+            .0;
+        let commands: Vec<&str> = block
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim().trim_end_matches(',');
+                trimmed.strip_prefix('"')?.strip_suffix('"')
+            })
+            .collect();
+        assert!(
+            !commands.is_empty(),
+            "parsed zero commands from build.rs"
+        );
+
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("capabilities/default.json parses");
+        let permissions: Vec<&str> = capability["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .iter()
+            .filter_map(|p| p.as_str().or_else(|| p["identifier"].as_str()))
+            .collect();
+
+        for cmd in commands {
+            let expected = format!("allow-{}", cmd.replace('_', "-"));
+            assert!(
+                permissions.contains(&expected.as_str()),
+                "command `{cmd}` in build.rs is missing `{expected}` in capabilities/default.json"
+            );
+        }
+    }
 }

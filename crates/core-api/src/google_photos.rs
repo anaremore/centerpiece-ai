@@ -22,7 +22,9 @@ use axum::{
     Json,
 };
 use core_connectors::{
-    oauth::valid_google_slug, valid_picker_session_id, ConnectorError, IngestSink,
+    google_photos_source,
+    oauth::{valid_google_slug, GoogleScope, GoogleTokenStatus},
+    valid_picker_session_id, ConnectorError, IngestSink,
 };
 use serde_json::json;
 use tracing::warn;
@@ -117,13 +119,42 @@ pub async fn import(
             return Ok(Json(json!({ "status": "pending" })));
         }
         let sink = IngestSink::new(Arc::clone(&state.store));
-        let stats = client
-            .list_and_ingest_media_items(&session_id, &sink)
-            .await
-            .map_err(|err| {
-                warn!(%slug, reason = poll_error_kind(&err), "Google Photos import failed");
-                picker_error(&err)
-            })?;
+        let ingest_result = client.list_and_ingest_media_items(&session_id, &sink).await;
+
+        // Issue #114 (SF-4): serialize against `disconnect` / `sync_google_pollers` and re-check
+        // that this account is still active with `PhotosPicker` granted. If the user disconnected
+        // or narrowed away `PhotosPicker` while the import was in flight, immediately erase any
+        // thumbnails written during the import so no stray photo survives.
+        let still_authorized = {
+            let _ordered = state.connectors.write.lock().await;
+            let authorized = matches!(
+                state.google.provider.summary(&slug).await,
+                Ok(Some(summary))
+                    if summary.status == GoogleTokenStatus::Active
+                        && summary.scopes.contains(&GoogleScope::PhotosPicker)
+            );
+            if !authorized {
+                if let Err(err) = state
+                    .store
+                    .delete_vault_photos_by_source(&google_photos_source(&slug))
+                    .await
+                {
+                    warn!(
+                        ?err,
+                        "failed to erase vault_photos after in-flight disconnect or scope narrowing"
+                    );
+                }
+            }
+            authorized
+        };
+
+        let stats = ingest_result.map_err(|err| {
+            warn!(%slug, reason = poll_error_kind(&err), "Google Photos import failed");
+            picker_error(&err)
+        })?;
+        if !still_authorized {
+            return Err(picker_error(&ConnectorError::ReauthRequired("reauth_required")));
+        }
         if let Err(err) = client.delete_session(&session_id).await {
             warn!(%slug, reason = poll_error_kind(&err), "Google Photos session cleanup failed");
         }

@@ -834,6 +834,39 @@ mod tests {
         assert_eq!(url.as_str(), "http://127.0.0.1:4317/api/v1/media/image/abc");
     }
 
+    /// Issue #114 (B1): the `media_vault_photo` command reaches only
+    /// `/media/vault-photo/<canonical-uuid>`; non-UUIDs, traversal, and queries are refused.
+    #[test]
+    fn vault_photo_path_accepts_only_uuids() {
+        let valid = "12345678-9abc-4def-8123-456789abcdef";
+        assert_eq!(
+            vault_photo_path(valid).as_deref(),
+            Ok("/media/vault-photo/12345678-9abc-4def-8123-456789abcdef")
+        );
+        assert!(vault_photo_path("12345678-9ABC-4DEF-8123-456789ABCDEF").is_ok());
+        for bad in [
+            "",
+            "abc",
+            "123456789abc4def8123456789abcdef", // missing hyphens
+            "12345678-9abc-4def-8123-456789abcdeg", // non-hex 'g'
+            "12345678-9abc-4def-8123-456789abcdef0", // too long
+            "../health",
+            "12345678-9abc-4def-8123-456789abcdef?x=1",
+            "12345678-9abc-4def-8123-456789abcdef#frag",
+            "a/b",
+            "a%2e",
+            "https://evil.example/x.png",
+        ] {
+            assert!(vault_photo_path(bad).is_err(), "accepted {bad:?}");
+        }
+        let url =
+            build_api_url("http://127.0.0.1:4317", &vault_photo_path(valid).unwrap()).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:4317/api/v1/media/vault-photo/12345678-9abc-4def-8123-456789abcdef"
+        );
+    }
+
     #[test]
     fn launch_url_requires_valid_43_char_ticket() {
         let valid = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ-_01234";
