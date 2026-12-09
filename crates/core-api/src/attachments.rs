@@ -24,10 +24,11 @@ use base64ct::{Base64, Encoding};
 use core_connectors::{pdf::PdfLimits, pdf_sandbox::extract_pdf};
 use core_router::{AttachedImage, AttachedText, TurnAttachments};
 use core_types::{
-    base64_len, is_pdf, sanitize_attachment_name, validate_attachment_text, AttachmentKind,
-    AttachmentRejection, AttachmentSummary, DeclaredType, DomainTag, PdfRejection, TaintedContext,
-    TrustTaint, MAX_ATTACHMENTS_PER_TURN, MAX_IMAGE_ATTACHMENT_BYTES, MAX_PDF_ATTACHMENT_BYTES,
-    MAX_TEXT_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES,
+    base64_len, is_pdf, sanitize_attachment_name, validate_attachment_text_with_cap,
+    AttachmentKind, AttachmentRejection, AttachmentSummary, DeclaredType, DomainTag, PdfRejection,
+    TaintedContext, TrustTaint, MAX_ATTACHMENTS_PER_TURN, MAX_IMAGE_ATTACHMENT_BYTES,
+    MAX_PDF_ATTACHMENT_BYTES, MAX_TABULAR_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES,
+    MAX_TOTAL_ATTACHMENT_BYTES,
 };
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
@@ -128,8 +129,11 @@ async fn validate_inner(
     for input in inputs.iter_mut() {
         let name = sanitize_attachment_name(&input.name);
         let declared = DeclaredType::from_mime(&input.mime_type);
+        let is_tabular_text = matches!(declared, DeclaredType::Text(fmt) if fmt.is_tabular())
+            || (matches!(declared, DeclaredType::Text(_)) && has_tabular_extension(&name));
         let cap = match declared {
             DeclaredType::Image => MAX_IMAGE_ATTACHMENT_BYTES,
+            DeclaredType::Text(_) if is_tabular_text => MAX_TABULAR_ATTACHMENT_BYTES,
             DeclaredType::Text(_) => MAX_TEXT_ATTACHMENT_BYTES,
             DeclaredType::Pdf => MAX_PDF_ATTACHMENT_BYTES,
             DeclaredType::Other => return Err(AttachmentRejection::UnsupportedType),
@@ -195,7 +199,7 @@ async fn validate_inner(
                 (AttachmentKind::Image, mime)
             }
             DeclaredType::Text(format) => {
-                let text = validate_attachment_text(&bytes)?;
+                let text = validate_attachment_text_with_cap(&bytes, cap)?;
                 files.texts.push(AttachedText {
                     name: name.clone(),
                     mime: format.mime(),
@@ -227,6 +231,15 @@ fn decode(encoded: &str) -> Result<Zeroizing<Vec<u8>>, AttachmentRejection> {
         .len();
     out.truncate(len);
     Ok(out)
+}
+
+/// Whether `name` ends with a tabular extension (`.csv`, `.tsv`, `.jsonl`, `.ndjson`).
+fn has_tabular_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".csv")
+        || lower.ends_with(".tsv")
+        || lower.ends_with(".jsonl")
+        || lower.ends_with(".ndjson")
 }
 
 #[cfg(test)]

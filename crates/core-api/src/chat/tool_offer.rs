@@ -276,6 +276,25 @@ pub(super) async fn offered_tools(
     if weather_ok && tools.len() < tools::MAX_OFFERED {
         tools.push(crate::weather::tool_definition());
     }
+    // Issue #105 (`ADR-071`): offer built-in read-only local `data__*` tools ONLY when the turn
+    // has attached tabular files (`.csv`, `.tsv`, `.jsonl`) or active RAM buffers — never on
+    // `ForceCloud` or clean `Public` turns without attachments/buffers!
+    let data_defs = data_tools_offered(state, body, request);
+    let has_data_tools = !data_defs.is_empty();
+    if has_data_tools {
+        let mut to_add: Vec<ToolDefinition> = data_defs
+            .into_iter()
+            .filter(|def| !tools.iter().any(|existing| existing.name == def.name))
+            .collect();
+        to_add.truncate(tools::MAX_OFFERED);
+        if !to_add.is_empty() {
+            let keep = tools::MAX_OFFERED.saturating_sub(to_add.len());
+            if tools.len() > keep {
+                tools.truncate(keep);
+            }
+            tools.extend(to_add);
+        }
+    }
     let mut pin_local = (cloud_takes_tools
         && body.target == RouteTarget::Auto
         && tools.iter().any(|tool| {
@@ -287,7 +306,8 @@ pub(super) async fn offered_tools(
             || calendar_query
             || email_query
             || email_write
-            || calendar_write)
+            || calendar_write
+            || has_data_tools)
             && body.target == RouteTarget::Auto);
     // Issue #53 (`ADR-031`): ground the `hue__*` schemas in the live room, scene, light and plug
     // names, but only on an offer no cloud model can receive: a text-only (or absent) cloud gets
@@ -580,6 +600,56 @@ async fn calendar_write_offered(
         .accounts_with_scope(&state.store, core_connectors::GoogleScope::CalendarEvents)
         .await
         .is_empty()
+}
+
+/// Issue #105 (`ADR-071`): built-in local `data__*` tools to offer for this turn, if any.
+///
+/// Offered ONLY when:
+/// - `body.target != RouteTarget::ForceCloud`,
+/// - the built-in local `data` server is registered (`LocalStdio`), AND
+/// - the turn carries attached tabular files (`.csv`, `.tsv`, `.jsonl` -> `data__inspect` +
+///   `data__query`) and/or active RAM tool buffers (`data__read_buffer` + `data__inspect`).
+///
+/// Clean `Public` turns without tabular attachments or buffers get zero `data__*` tools and
+/// continue routing to cloud unaffected.
+fn data_tools_offered(
+    state: &AppState,
+    body: &ChatRequest,
+    request: &RouteRequest,
+) -> Vec<ToolDefinition> {
+    if body.target == RouteTarget::ForceCloud {
+        return Vec::new();
+    }
+    if state.mcp.locality(crate::tabular::DATA_SERVER_ID)
+        != Some(core_mcp::McpServerLocality::LocalStdio)
+    {
+        return Vec::new();
+    }
+    let has_tabular = request
+        .attachments
+        .as_ref()
+        .is_some_and(|att| crate::tabular::has_tabular_attachments(att.as_local_ref()));
+    let has_buffers = crate::tabular::current_turn_has_buffers();
+    if !has_tabular && !has_buffers {
+        return Vec::new();
+    }
+    let registered_tools = state.mcp.tools();
+    let has_tool = |name: &str| {
+        registered_tools
+            .iter()
+            .any(|t| t.server_id == crate::tabular::DATA_SERVER_ID && t.name == name)
+    };
+    let mut out = Vec::new();
+    if has_tool(crate::tabular::INSPECT) {
+        out.push(crate::tabular::inspect_tool_definition());
+    }
+    if has_tabular && has_tool(crate::tabular::QUERY) {
+        out.push(crate::tabular::query_tool_definition());
+    }
+    if has_buffers && has_tool(crate::tabular::READ_BUFFER) {
+        out.push(crate::tabular::read_buffer_tool_definition());
+    }
+    out
 }
 
 /// Issue #112: whether `web__search_images` may be offered to the model on this turn.

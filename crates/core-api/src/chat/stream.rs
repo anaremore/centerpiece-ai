@@ -1,6 +1,8 @@
 //! A routed turn as server-sent events: `start`, its cards, `delta`/`reasoning`, `failover` and
 //! `status` events, then `done` or `error`, read to its end when the client hangs up (Issue #67).
 
+use std::sync::Arc;
+
 use axum::response::sse::Event;
 use chrono::{DateTime, Utc};
 use core_router::{
@@ -8,7 +10,7 @@ use core_router::{
     RouteRequest, RoutedStream, RouterError, RoutingDecision, StreamChunk, ToolCallDelta,
     TurnStatus, TurnStatusSink,
 };
-use core_types::{HydratedCard, CARD_SCHEMA};
+use core_types::{HydratedCard, TaintedContext, CARD_SCHEMA};
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -86,7 +88,7 @@ pub(super) async fn run_cancellable_turn(
 async fn run_turn(
     foreground_guard: ForegroundTurnGuard,
     state: AppState,
-    request: RouteRequest,
+    mut request: RouteRequest,
     asked: Asked,
     thread_updated_at: DateTime<Utc>,
     profile_update: Option<RevisionView>,
@@ -94,6 +96,58 @@ async fn run_turn(
 ) {
     // Issue #101b: kept alive across all rounds and tool calls; dropped on completion or cancel.
     let _foreground_guard = foreground_guard;
+    // Issue #105 (`ADR-071`): build the ephemeral in-memory `:memory:` SQLite tabular engine
+    // (if the turn carries CSV/TSV/JSONL attachments) inside `spawn_blocking` and bind a fresh
+    // per-turn `TurnDataContext` (tabular engine + RAM-only `TurnBufferPool`) strictly for the
+    // duration of this turn. Dropped and zeroized on completion, error, cancel, or panic.
+    let tabular_engine = if let Some(attachments) = request.attachments.clone() {
+        if crate::tabular::has_tabular_attachments(attachments.as_local_ref()) {
+            let domains = attachments.domains().clone();
+            let raw = Arc::clone(attachments.as_local_ref());
+            let built = tokio::task::spawn_blocking(move || {
+                crate::tabular::TabularEngine::from_turn_attachments(&raw, domains).map(Arc::new)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ref engine) = built {
+                let compacted = crate::tabular::compact_tabular_attachments_for_prompt(
+                    attachments.as_local_ref(),
+                    engine,
+                );
+                let mut rebuilt = TaintedContext::new_multi(
+                    Arc::new(compacted),
+                    attachments.domains().iter().copied(),
+                    attachments.trust(),
+                );
+                if attachments.is_force_local_only() {
+                    rebuilt = rebuilt.force_local();
+                }
+                request.attachments = Some(rebuilt);
+            }
+            built
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let turn_data = Arc::new(crate::tabular::TurnDataContext::new(tabular_engine));
+    crate::tabular::with_turn_data(
+        turn_data,
+        run_turn_inner(state, request, asked, thread_updated_at, profile_update, events),
+    )
+    .await;
+}
+
+async fn run_turn_inner(
+    state: AppState,
+    request: RouteRequest,
+    asked: Asked,
+    thread_updated_at: DateTime<Utc>,
+    profile_update: Option<RevisionView>,
+    events: mpsc::Sender<Event>,
+) {
     // A quiet inline confirmation with `[Undo]`, before the answer starts.
     if let Some(update) = profile_update {
         let _ = events.send(event("profile_updated", update)).await;

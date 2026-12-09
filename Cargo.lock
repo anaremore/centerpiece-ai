@@ -691,6 +691,7 @@ dependencies = [
  "rcgen",
  "relayd",
  "reqwest",
+ "rusqlite",
  "rust-embed",
  "rustls",
  "serde",

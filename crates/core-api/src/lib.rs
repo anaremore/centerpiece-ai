@@ -57,6 +57,7 @@ mod simplefin_claim;
 mod spotify_oauth;
 mod spotify_player;
 mod spotify_tools;
+pub mod tabular;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod tools;
@@ -171,6 +172,18 @@ pub use mail_calendar_tools::{
 };
 pub use os_tools::{start_personal_tools, PERSONAL_SERVER_ID};
 pub use schedule_tools::{start_schedule_tools, SCHEDULES_SERVER_ID};
+pub use tabular::{
+    detect_tabular_format, has_tabular_attachments, register_data_tools, start_data_tools,
+    with_turn_data, BufferError, BufferHandleSummary, BufferMetadata, BufferReadResult,
+    BufferSearchMatch, BufferSearchResult, ColumnSchema, ColumnType, QueryResult, TableSchema,
+    TabularEngine, TabularError, TabularFormat, TabularInput, TabularParseNotice, TurnBufferPool,
+    TurnDataContext, BUFFER_PREVIEW_CHARS, DATA_SERVER_ID, DEFAULT_BUFFER_SLICE_CHARS,
+    DEFAULT_QUERY_TIMEOUT, MAX_BUFFERS_PER_TURN, MAX_BUFFER_BYTES, MAX_BUFFER_SEARCH_MATCHES,
+    MAX_BUFFER_SLICE_CHARS, MAX_CELL_BYTES, MAX_DATA_TOOL_ROUNDS, MAX_INLINE_TABULAR_CHARS,
+    MAX_QUERY_OUTPUT_CHARS, MAX_QUERY_ROWS, MAX_SQL_BYTES, MAX_TABULAR_COLS,
+    MAX_TABULAR_INPUT_BYTES, MAX_TABULAR_ROWS, MAX_TOTAL_BUFFER_BYTES,
+    OVERSIZED_TOOL_RESULT_CHARS, SAMPLE_ROW_COUNT,
+};
 pub use web_images::{
     check_fetch_url, read_capped, start_web_tools, validate_raster_image, HttpsWebImagesNet,
     ImageCache, ImageFormat, ImageRejection, RasterInfo, WebImageError, WebImages, WebImagesNet,

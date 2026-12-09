@@ -905,6 +905,9 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     // Issue #115a (`ADR-063`): built-in ReadOnly local `calendar__list_events` and
     // `email__search_messages` query tools. Also after `config.toml`.
     core_api::start_mail_calendar_tools(&state).await;
+    // Issue #105 (`ADR-071`): built-in ReadOnly local `data__inspect`, `data__query`, and
+    // `data__read_buffer` tools backed by ephemeral `:memory:` SQLite and RAM-only turn buffers.
+    core_api::start_data_tools(&state).await;
     // Web image search (Issue #39a): the remote, `public`, read-only `web__search_images` tool.
     // Also after `config.toml`, so a configured server named `web` is left alone.
     core_api::start_web_tools(&state).await;
