@@ -84,6 +84,7 @@ import {
 import { Bubble, HistoryMessage, StreamingReply } from "./chat/MessageList";
 import { ConsentCard, LocalModelSelect, PrivacyPill, SendButton } from "./chat/PrivacyControls";
 import { followKey, Transcript } from "./chat/Transcript";
+import { LiveMicButton } from "./chat/VoiceControls";
 import type { Turn } from "./chat/types";
 
 type PttState = PttPhase;
@@ -1166,39 +1167,54 @@ export function QuickChat() {
                   hidden={target === "force_cloud"}
                 />
                 <AttachButton onFiles={addFiles} />
-                <Button
-                  look={ptt === "recording" ? "danger" : "ghost"}
-                  className="min-h-8 px-2 text-xs"
-                  aria-label={
-                    ptt === "recording"
-                      ? "Release to finish"
-                      : ptt === "transcribing"
-                        ? "Transcribing"
-                        : "Hold to speak"
-                  }
-                  aria-keyshortcuts={desktop.isDesktop ? "Space" : undefined}
-                  title={
-                    desktop.isDesktop
-                      ? "Hold to speak, or hold Space while the message box is empty"
-                      : "Push-to-Talk needs the desktop companion"
-                  }
-                  disabled={!desktop.isDesktop || ptt === "transcribing"}
-                  onPointerDown={(event) => {
-                    event.currentTarget.setPointerCapture(event.pointerId);
-                    void startPtt();
-                  }}
-                  onPointerUp={(event) => void stopPtt(event.shiftKey)}
-                  onPointerCancel={() => void stopPtt(true)}
-                >
-                  <Mic aria-hidden className="size-3.5" />
-                  {ptt === "recording" ? (
-                    <LevelBars level={level} />
-                  ) : ptt === "transcribing" ? (
-                    "Transcribing…"
-                  ) : (
-                    "Hold"
-                  )}
-                </Button>
+                {desktop.isDesktop ? (
+                  <Button
+                    look={ptt === "recording" ? "danger" : "ghost"}
+                    className="min-h-8 px-2 text-xs"
+                    aria-label={
+                      ptt === "recording"
+                        ? "Release to finish"
+                        : ptt === "transcribing"
+                          ? "Transcribing"
+                          : "Hold to speak"
+                    }
+                    aria-keyshortcuts="Space"
+                    title="Hold to speak, or hold Space while the message box is empty"
+                    disabled={ptt === "transcribing"}
+                    onPointerDown={(event) => {
+                      event.currentTarget.setPointerCapture(event.pointerId);
+                      void startPtt();
+                    }}
+                    onPointerUp={(event) => void stopPtt(event.shiftKey)}
+                    onPointerCancel={() => void stopPtt(true)}
+                  >
+                    <Mic aria-hidden className="size-3.5" />
+                    {ptt === "recording" ? (
+                      <LevelBars level={level} />
+                    ) : ptt === "transcribing" ? (
+                      "Transcribing…"
+                    ) : (
+                      "Hold"
+                    )}
+                  </Button>
+                ) : (
+                  <LiveMicButton
+                    active={!pttBlocked}
+                    autoStop
+                    onTranscript={(text) => {
+                      const spoken = text.trim();
+                      if (!spoken) return;
+                      voiceDraft.current = true;
+                      if (autoSend && draft.trim() === "" && !busyRef.current) {
+                        setVoiceSend(spoken);
+                      } else {
+                        setDraft((current) => appendTranscript(current, spoken));
+                        inputRef.current?.focus();
+                      }
+                    }}
+                    onError={(message) => setError(message)}
+                  />
+                )}
                 {desktop.isDesktop && (
                   <Button
                     look="ghost"
