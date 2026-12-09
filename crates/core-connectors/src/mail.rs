@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use core_store::{SyncCursor, SyncCursorStore};
-use core_types::{DomainTag, RawCapture, TrustTaint};
+use core_types::{DomainTag, EmailRecord, RawCapture, TrustTaint, MAX_EMAIL_SNIPPET_CHARS};
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -514,7 +514,8 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
         now: DateTime<Utc>,
     ) -> Result<IngestStats, ConnectorError> {
         let page = self.fetch_query_page(0, batch_limit).await?;
-        let (items, mut parse_errors, mut suppressed) = self.build_items(page.emails, batch_limit, now);
+        let (items, email_records, mut parse_errors, mut suppressed) =
+            self.build_items(page.emails, batch_limit, now);
         if page.dropped_ids {
             push_capped_error(
                 &mut parse_errors,
@@ -528,6 +529,11 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
             .sink
             .persist_batch(IngestBatch::new(self.config.source.slug.clone(), items))
             .await;
+        if !email_records.is_empty() {
+            if let Err(err) = self.sink.store().upsert_emails(&email_records).await {
+                stats.errors.push(err.to_string());
+            }
+        }
         stats.errors.extend(parse_errors);
 
         if stats.errors.is_empty() && !page.dropped_ids && !page.email_state.trim().is_empty() {
@@ -549,7 +555,7 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
         for _page_idx in 0..MAX_JMAP_CHANGES_PAGES {
             match self.fetch_changes_page(&current_state, batch_limit).await {
                 Ok(page) => {
-                    let (items, mut parse_errors, mut suppressed) =
+                    let (items, email_records, mut parse_errors, mut suppressed) =
                         self.build_items(page.emails, batch_limit, now);
                     if page.dropped_ids {
                         push_capped_error(
@@ -565,6 +571,11 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
                         .sink
                         .persist_batch(IngestBatch::new(self.config.source.slug.clone(), items))
                         .await;
+                    if !email_records.is_empty() {
+                        if let Err(err) = self.sink.store().upsert_emails(&email_records).await {
+                            page_stats.errors.push(err.to_string());
+                        }
+                    }
                     page_stats.errors.extend(parse_errors);
 
                     let page_clean = page_stats.errors.is_empty()
@@ -637,7 +648,7 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
                 })
                 .min();
 
-            let (items, mut parse_errors, mut suppressed) =
+            let (items, email_records, mut parse_errors, mut suppressed) =
                 self.build_items(page.emails, batch_limit, now);
             if page.dropped_ids {
                 push_capped_error(
@@ -652,6 +663,11 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
                 .sink
                 .persist_batch(IngestBatch::new(self.config.source.slug.clone(), items))
                 .await;
+            if !email_records.is_empty() {
+                if let Err(err) = self.sink.store().upsert_emails(&email_records).await {
+                    page_stats.errors.push(err.to_string());
+                }
+            }
             page_stats.errors.extend(parse_errors);
             total_stats.merge(page_stats);
 
@@ -691,8 +707,9 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
         emails: Vec<JmapEmail>,
         batch_limit: usize,
         now: DateTime<Utc>,
-    ) -> (Vec<IngestItem>, Vec<String>, usize) {
+    ) -> (Vec<IngestItem>, Vec<EmailRecord>, Vec<String>, usize) {
         let mut items = Vec::new();
+        let mut records = Vec::new();
         let mut errors = Vec::new();
         let mut suppressed = 0usize;
         let source_slug = &self.config.source.slug;
@@ -707,11 +724,14 @@ impl<S: IngestStore + SyncCursorStore> JmapMailPoller<S> {
                 continue;
             }
             match email_to_ingest_item(source_slug, &self.config.account_id, &email, now) {
-                Ok(item) => items.push(item),
+                Ok((item, record)) => {
+                    items.push(item);
+                    records.push(record);
+                }
                 Err(msg) => push_capped_error(&mut errors, &mut suppressed, msg),
             }
         }
-        (items, errors, suppressed)
+        (items, records, errors, suppressed)
     }
 
     async fn save_cursor(
@@ -1007,12 +1027,29 @@ fn format_addresses(addrs: Option<&[JmapEmailAddress]>) -> String {
         .join(", ")
 }
 
+fn jmap_snippet(body: &str) -> String {
+    let flat: String = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS).is_none() {
+        return flat;
+    }
+    match flat.char_indices().nth(MAX_EMAIL_SNIPPET_CHARS - 1) {
+        None => flat,
+        Some((end, _)) => format!("{}…", &flat[..end]),
+    }
+}
+
 fn email_to_ingest_item(
     source_slug: &str,
     account_id: &str,
     email: &JmapEmail,
     now: DateTime<Utc>,
-) -> Result<IngestItem, String> {
+) -> Result<(IngestItem, EmailRecord), String> {
     let canonical_key = format!("{account_id}\0{}", email.id.trim());
     let dedup_key = compute_dedup_key(source_slug, "jmap_email", canonical_key.as_bytes());
     let id = deterministic_uuid(&dedup_key);
@@ -1057,6 +1094,7 @@ fn email_to_ingest_item(
     }
 
     let metadata_json = serde_json::to_string(&json!({
+        "account_id": account_id,
         "email_id": email.id,
         "thread_id": email.thread_id,
         "subject": subject,
@@ -1072,9 +1110,37 @@ fn email_to_ingest_item(
         .and_then(|dt| validate_timestamp_bounds(dt).ok())
         .unwrap_or(now);
 
+    let source = format!("jmap:{source_slug}");
+    let email_record = EmailRecord {
+        id,
+        source: source.clone(),
+        external_id: format!("{account_id}:{}", email.id.trim()),
+        thread_key: email.thread_id.clone(),
+        message_id: None,
+        from,
+        to: to
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        cc: Vec::new(),
+        subject: subject.to_owned(),
+        snippet: jmap_snippet(preview),
+        body_preview: preview.to_owned(),
+        labels: Vec::new(),
+        account_label: Some(source_slug.to_owned()),
+        received_at,
+        is_unread: false,
+        has_attachment: email.has_attachment,
+        trust: TrustTaint::UntrustedExternal,
+        updated_at: now,
+        deleted_at: None,
+    };
+
     let capture = RawCapture {
         id,
-        source: format!("jmap:{source_slug}"),
+        source,
         content,
         domain: DomainTag::Email,
         trust: TrustTaint::UntrustedExternal,
@@ -1084,7 +1150,7 @@ fn email_to_ingest_item(
         consolidated: false,
     };
 
-    Ok(IngestItem::new(dedup_key, IngestRecord::RawCapture(capture)))
+    Ok((IngestItem::new(dedup_key, IngestRecord::RawCapture(capture)), email_record))
 }
 
 #[cfg(test)]

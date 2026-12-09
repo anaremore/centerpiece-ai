@@ -25,7 +25,7 @@
 //! [`PLAYER_READ_TIMEOUT`]) and the plays the history poller stored. Plain text only: no image or
 //! other URL is ever put into it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use core_connectors::oauth::{google_of_vault_key, GoogleTokenStatus, GoogleVaultPart};
@@ -33,18 +33,19 @@ use core_connectors::spotify_oauth::SpotifyTokenStatus;
 use core_connectors::{parse_simplefin_balance_memory, GoogleService};
 use core_store::salient::{min_overlap, overlap, tokenize};
 use core_store::{
-    salient_tokens, HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore,
-    RawCaptureFilter, RawCaptureStore, SecretVaultStore, SqliteStore, SyncCursorStore, TaskFilter,
-    TaskStore, TimeSeriesStore,
+    salient_tokens, CalendarEventFilter, CalendarEventStore, EmailFilter, EmailStore,
+    HealthMetricFilter, LedgerFilter, LedgerStore, MemoryFilter, MemoryStore, RawCaptureFilter,
+    RawCaptureStore, SecretVaultStore, SqliteStore, SyncCursorStore, TaskFilter, TaskStore,
+    TimeSeriesStore,
 };
 use core_types::{
-    AccountBalanceItem, CalendarCardItem, DomainSyncState, DomainTag, EmailCardItem,
-    HealthMetricItem, HydratedCard, MediaDeviceItem, MediaTrackItem, RawCapture, ResponseCard,
-    SmartHomeLightItem, SmartHomeRoomItem, TaskCardItem, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT,
-    TaskStatus, TransactionItem, TrustTaint, WorkoutCardItem, CARD_DOMAINS, MAX_CALENDAR_EVENTS,
+    AccountBalanceItem, CalendarCardItem, CalendarEventRecord, DomainSyncState, DomainTag,
+    EmailCardItem, EmailRecord, HealthMetricItem, HydratedCard, MediaDeviceItem, MediaTrackItem,
+    RawCapture, ResponseCard, SmartHomeLightItem, SmartHomeRoomItem, TaskCardItem, TaskStatus,
+    TransactionItem, TrustTaint, WorkoutCardItem, CARD_DOMAINS, MAX_CALENDAR_EVENTS,
     MAX_EMAIL_MESSAGES, MAX_EMAIL_SNIPPET_CHARS, MAX_FINANCE_BALANCES, MAX_FINANCE_TRANSACTIONS,
-    MAX_HEALTH_METRICS, MAX_SMARTHOME_ROOMS, MAX_SMARTHOME_ROOM_LIGHTS, MAX_TASK_ITEMS,
-    MAX_TURN_CARDS,
+    MAX_HEALTH_METRICS, MAX_MEDIA_DEVICES, MAX_MEDIA_RECENT, MAX_SMARTHOME_ROOMS,
+    MAX_SMARTHOME_ROOM_LIGHTS, MAX_TASK_ITEMS, MAX_TURN_CARDS,
 };
 use serde_json::Value;
 
@@ -67,10 +68,8 @@ const INTENT_WORDS: &[&str] = &[
     "yesterday",
 ];
 
-/// Captures read for one email card (filtered queries scan more and keep the matches).
+/// Maximum emails read from `emails` for one card (filtered queries scan more and keep matches).
 const EMAIL_SCAN_LIMIT: usize = 200;
-/// Calendar captures read for one calendar card. Event versions are de-duplicated.
-const CALENDAR_SCAN_LIMIT: usize = 2_000;
 /// Health captures read to find the latest workout.
 const WORKOUT_SCAN_LIMIT: usize = 100;
 /// Tasks and balance memories read for one card.
@@ -166,11 +165,203 @@ pub fn filter_tokens(message: &str) -> Vec<String> {
 /// before any cloud decision. It just does not decide what the turn is *about*. ("Costco totals?"
 /// therefore stays `finance` and local through the ledger row it retrieves, and is answered from
 /// that row, but shows no `finance` card; "how much did I spend at Costco?" names `finance`.)
+#[cfg(test)]
 #[must_use]
 pub fn card_domains(domains: &BTreeSet<DomainTag>) -> Vec<DomainTag> {
     let mut out: Vec<DomainTag> = CARD_DOMAINS
         .into_iter()
         .filter(|d| domains.contains(d))
+        .collect();
+    out.truncate(MAX_TURN_CARDS);
+    out
+}
+
+/// Normalized lowercase words of a message for surgical card-suppression intent checks.
+fn intent_words(message: &str) -> Vec<String> {
+    let normalized = message.replace(['\u{2019}', '\u{2018}'], "'");
+    normalized
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .map(|w| w.trim_matches('\'').to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Strips optional leading polite / modal prefixes (`please`, `can you`, `could you`, `would you`,
+/// `will you`, `help me`, `i want to`, `i need to`, `i'd like to`, `let's`).
+fn strip_polite_prefix(mut words: &[String]) -> &[String] {
+    loop {
+        if words.first().map(String::as_str) == Some("please") {
+            words = &words[1..];
+        } else if words.len() >= 2
+            && matches!(
+                (words[0].as_str(), words[1].as_str()),
+                ("can", "you")
+                    | ("could", "you")
+                    | ("would", "you")
+                    | ("will", "you")
+                    | ("help", "me")
+                    | ("let's", _)
+                    | ("lets", _)
+            )
+        {
+            words = if matches!(words[0].as_str(), "let's" | "lets") {
+                &words[1..]
+            } else {
+                &words[2..]
+            };
+        } else if words.len() >= 3
+            && matches!(
+                (words[0].as_str(), words[1].as_str(), words[2].as_str()),
+                ("i", "want", "to")
+                    | ("i", "need", "to")
+                    | ("i'd", "like", "to")
+                    | ("id", "like", "to")
+                    | ("i", "would", "like")
+            )
+        {
+            words = &words[3..];
+            if words.first().map(String::as_str) == Some("to") {
+                words = &words[1..];
+            }
+        } else {
+            break;
+        }
+    }
+    words
+}
+
+/// Explicit cues that the user wants to read/search/check their inbox (overrides write suppression).
+const EMAIL_READ_CUES: &[&str] = &[
+    "check", "show", "read", "list", "find", "search", "latest", "recent", "unread", "summarize",
+    "summary", "recap", "digest", "inbox",
+];
+
+/// Issue #115a (`ADR-063`): whether `message` is a compose/send/draft/reply email write intent
+/// that should NOT hydrate an inbox-reading `EMAIL` card.
+///
+/// Surgical & fail-closed on privacy: only suppresses the card, NEVER suppresses `DomainTag::Email`
+/// classification or privacy taint. Returns `false` when the user also explicitly asks to
+/// read/check/show/search their emails, or asks a past-tense question ("did Sam send me an email?").
+#[must_use]
+pub(crate) fn is_email_write_intent(message: &str) -> bool {
+    let words = intent_words(message);
+    if words.is_empty() {
+        return false;
+    }
+    if words.iter().any(|w| EMAIL_READ_CUES.contains(&w.as_str())) {
+        return false;
+    }
+    // Past-tense / received-mail questions ("did Sam send me an email?", "has Alice sent...")
+    if matches!(
+        words.first().map(String::as_str),
+        Some("did" | "has" | "have" | "who" | "when" | "where" | "what" | "whats" | "what's" | "any" | "are" | "is")
+    ) {
+        return false;
+    }
+    let trimmed = strip_polite_prefix(&words);
+    if trimmed.is_empty() {
+        return false;
+    }
+    // `"email"` is only an imperative compose verb when followed by a recipient/target, NOT a
+    // noun-phrase read query like `"email from Sam"` or `"email about the flight"` (SF5).
+    let starts_write_verb = match trimmed[0].as_str() {
+        "send" | "draft" | "compose" | "write" | "reply" | "respond" | "forward" => true,
+        "email" => trimmed.get(1).is_some_and(|next| {
+            !matches!(
+                next.as_str(),
+                "from" | "about" | "by" | "regarding" | "with" | "on" | "received" | "sent"
+            )
+        }),
+        _ => false,
+    };
+    if starts_write_verb {
+        return true;
+    }
+    // Embedded compose/send phrases ("draft an email", "send an email", "write an email", "reply to")
+    let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    let has_triple = |a: &str, b: &str, c: &str| {
+        words.windows(3).any(|w| w[0] == a && w[1] == b && w[2] == c)
+    };
+    has_triple("send", "an", "email")
+        || has_triple("draft", "an", "email")
+        || has_triple("write", "an", "email")
+        || has_triple("compose", "an", "email")
+        || has_pair("send", "email")
+        || has_pair("draft", "email")
+        || has_pair("write", "email")
+        || has_pair("compose", "email")
+        || has_triple("draft", "a", "reply")
+        || has_pair("reply", "to")
+}
+
+/// Issue #115a (`ADR-063`): whether `message` is creating/setting a reminder or recurring schedule
+/// (e.g. `"Remind me every weekday at 7:30am to check my calendar"`), so unrelated `CALENDAR` /
+/// `TASKS` / `EMAIL` read cards are not hydrated on top of the schedule-creation turn.
+///
+/// Surgical & fail-closed on privacy: only suppresses cards, NEVER suppresses domain classification
+/// or privacy taint. Questions like `"Remind me what's on my calendar today?"` or `"What's on my
+/// schedule today?"` return `false`.
+#[must_use]
+pub(crate) fn is_reminder_schedule_creation(message: &str) -> bool {
+    let words = intent_words(message);
+    if words.is_empty() {
+        return false;
+    }
+    let trimmed = strip_polite_prefix(&words);
+    if trimmed.is_empty() {
+        return false;
+    }
+    // "remind me ..." — distinguish setting a reminder from asking a question ("remind me what's on my calendar").
+    if trimmed.len() >= 2 && trimmed[0] == "remind" && trimmed[1] == "me" {
+        let third = trimmed.get(2).map(String::as_str);
+        if matches!(
+            third,
+            Some("what" | "whats" | "what's" | "who" | "when" | "where" | "which" | "how" | "why" | "if" | "whether" | "about")
+        ) {
+            return false;
+        }
+        return crate::schedule_tools::asks_for_schedule(message)
+            || matches!(third, Some("to" | "at" | "in" | "every" | "tomorrow" | "tonight" | "on"));
+    }
+    // "set/create/add/schedule a reminder ..."
+    if trimmed.len() >= 3
+        && matches!(trimmed[0].as_str(), "set" | "create" | "add" | "schedule" | "make")
+        && (trimmed[1] == "reminder"
+            || (matches!(trimmed[1].as_str(), "a" | "an" | "up")
+                && trimmed.get(2).is_some_and(|w| {
+                    matches!(
+                        w.as_str(),
+                        "reminder" | "schedule" | "timer" | "automation" | "daily" | "weekly" | "nightly" | "hourly" | "recurring"
+                    )
+                })))
+    {
+        return true;
+    }
+    // Starts with recurring cadence ("every weekday at 7:30am ...", "daily at 8am ...")
+    if matches!(
+        trimmed[0].as_str(),
+        "every" | "daily" | "weekly" | "nightly" | "hourly" | "weekdays" | "weekends"
+    ) && crate::schedule_tools::asks_for_schedule(message)
+    {
+        return true;
+    }
+    false
+}
+
+/// Card domains for a turn after surgical write-intent / reminder-creation suppression (Issue #115a).
+/// Never alters the turn's privacy taint domains.
+#[must_use]
+pub fn card_domains_for_message(domains: &BTreeSet<DomainTag>, message: &str) -> Vec<DomainTag> {
+    let suppress_email_write = is_email_write_intent(message);
+    let suppress_reminder_create = is_reminder_schedule_creation(message);
+    let mut out: Vec<DomainTag> = CARD_DOMAINS
+        .into_iter()
+        .filter(|d| domains.contains(d))
+        .filter(|d| match d {
+            DomainTag::Email => !suppress_email_write && !suppress_reminder_create,
+            DomainTag::Calendar | DomainTag::Tasks => !suppress_reminder_create,
+            _ => true,
+        })
         .collect();
     out.truncate(MAX_TURN_CARDS);
     out
@@ -214,7 +405,7 @@ pub async fn hydrate_cards(
     message: &str,
     domains: &BTreeSet<DomainTag>,
 ) -> Result<Vec<HydratedCard>, ApiError> {
-    let wanted = card_domains(domains);
+    let wanted = card_domains_for_message(domains, message);
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
@@ -665,16 +856,6 @@ fn meta_time(meta: &Value, key: &str) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
-/// The value of a `Name: value` header line of a capture's text.
-fn header_line(content: &str, name: &str) -> Option<String> {
-    content
-        .lines()
-        .take_while(|line| !line.is_empty())
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
 /// One-line plain text of an email's body (after the header block), at most
 /// [`MAX_EMAIL_SNIPPET_CHARS`] characters, with `…` when cut.
 #[must_use]
@@ -731,44 +912,114 @@ fn matches_tokens(tokens: &[String], text: &str) -> bool {
     tokens.is_empty() || overlap(tokens, &tokenize(text)) >= min_overlap(tokens.len())
 }
 
+/// Deduplicates identical emails synced across overlapping connectors (e.g. `gmail` and
+/// `google:google:gmail`, or `imap:personal` and `google:personal:gmail`). Messages from the SAME
+/// connector source are already keyed by `(source, external_id_index)` in SQLite and are never
+/// collapsed against each other here.
+///
+/// Issue #115a review SF2: when two messages BOTH carry non-empty, distinct RFC 5322
+/// `Message-ID`s, they are guaranteed to be distinct emails (e.g. two 2FA codes in the same minute)
+/// and are NEVER collapsed by the `(from, subject, minute, snippet)` fallback. The fallback only
+/// applies when at least one message lacks a `Message-ID`.
+pub(crate) fn dedup_emails_across_sources(emails: Vec<EmailRecord>) -> Vec<EmailRecord> {
+    type Sig = (String, String, i64, String);
+    let mut seen_msg_ids: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_any_sigs: BTreeMap<Sig, String> = BTreeMap::new();
+    let mut seen_no_mid_sigs: BTreeMap<Sig, String> = BTreeMap::new();
+    let mut out = Vec::with_capacity(emails.len());
+    for email in emails {
+        let norm_msg_id = email
+            .message_id
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let sig: Sig = (
+            email.from.trim().to_lowercase(),
+            email.subject.trim().to_lowercase(),
+            email.received_at.timestamp().div_euclid(60),
+            email.snippet.trim().to_lowercase(),
+        );
+        if let Some(ref mid) = norm_msg_id {
+            if let Some(prev_source) = seen_msg_ids.get(mid) {
+                if prev_source != &email.source {
+                    continue;
+                }
+            }
+            // Only fall back to signature comparison against earlier messages that lacked a
+            // Message-ID (e.g. JMAP without Message-ID vs Gmail with Message-ID).
+            if let Some(prev_source) = seen_no_mid_sigs.get(&sig) {
+                if prev_source != &email.source {
+                    continue;
+                }
+            }
+            seen_msg_ids
+                .entry(mid.clone())
+                .or_insert_with(|| email.source.clone());
+            seen_any_sigs
+                .entry(sig)
+                .or_insert_with(|| email.source.clone());
+        } else {
+            if let Some(prev_source) = seen_any_sigs.get(&sig) {
+                if prev_source != &email.source {
+                    continue;
+                }
+            }
+            seen_no_mid_sigs
+                .entry(sig.clone())
+                .or_insert_with(|| email.source.clone());
+            seen_any_sigs
+                .entry(sig)
+                .or_insert_with(|| email.source.clone());
+        }
+        out.push(email);
+    }
+    out
+}
+
+fn email_searchable_text(email: &EmailRecord) -> String {
+    format!(
+        "{}\n{}\n{}\n{}",
+        email.from, email.subject, email.snippet, email.body_preview
+    )
+}
+
 async fn email_card(
     store: &SqliteStore,
     tokens: &[String],
 ) -> Result<(ResponseCard, TrustTaint), ApiError> {
-    let filter = RawCaptureFilter {
-        domain: Some(DomainTag::Email),
-        unconsolidated_only: false,
-        newest_first: true,
+    let filter = EmailFilter {
         limit: Some(EMAIL_SCAN_LIMIT),
-        ..RawCaptureFilter::default()
+        ..EmailFilter::default()
     };
+    let rows = dedup_emails_across_sources(store.list_emails(&filter).await?);
     let mut trust = TrustTaint::TrustedUser;
     let mut messages = Vec::new();
     let mut total_matched = 0usize;
-    for capture in store.list_raw_captures(&filter).await? {
-        if capture.domain != DomainTag::Email || !matches_tokens(tokens, &capture.content) {
+    for email in rows {
+        if !tokens.is_empty() && !matches_tokens(tokens, &email_searchable_text(&email)) {
             continue;
         }
         total_matched += 1;
         if messages.len() >= MAX_EMAIL_MESSAGES {
             continue;
         }
-        let meta = metadata(&capture);
-        trust = trust.combine(capture.trust);
+        trust = trust.combine(email.trust);
+        let snippet = if email.snippet.is_empty() {
+            email_snippet(&format!("\n\n{}", email.body_preview))
+        } else {
+            email.snippet
+        };
         messages.push(EmailCardItem {
-            sender: meta_str(&meta, "from")
-                .or_else(|| header_line(&capture.content, "From"))
-                .unwrap_or_default(),
-            subject: meta_str(&meta, "subject")
-                .or_else(|| header_line(&capture.content, "Subject"))
-                .unwrap_or_else(|| "(No subject)".to_owned()),
-            received_at: meta_time(&meta, "received_at").unwrap_or(capture.captured_at),
-            snippet: email_snippet(&capture.content),
-            source_label: capture.source.clone(),
-            has_attachment: meta
-                .get("has_attachment")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            sender: email.from,
+            subject: if email.subject.is_empty() {
+                "(No subject)".to_owned()
+            } else {
+                email.subject
+            },
+            received_at: email.received_at,
+            snippet,
+            source_label: email.source,
+            has_attachment: email.has_attachment,
             account: None,
         });
     }
@@ -805,9 +1056,12 @@ fn calendar_coverage_note(message: &str) -> Option<&'static str> {
     let words = calendar_words(message);
     let has = |w: &str| words.iter().any(|t| t == w);
     let has_pair = |a: &str, b: &str| words.windows(2).any(|pair| pair[0] == a && pair[1] == b);
-    let asks_past = has_pair("last", "month") || has_pair("last", "week") || has("yesterday");
+    let asks_last_month = has_pair("last", "month");
+    let asks_other_past = has_pair("last", "week") || has("yesterday");
     let asks_year = has("year") || has("years");
-    if asks_past {
+    if asks_last_month {
+        Some("synced calendar lookback covers past 30 days; older events may not be synced")
+    } else if asks_other_past {
         Some("card shows only the window above (not past dates); synced calendar lookback covers past 30 days")
     } else if asks_year {
         Some("card shows only the window above; synced calendar covers past 30 days and up to 180 days ahead")
@@ -871,6 +1125,8 @@ pub enum CalendarWindow {
     ThisMonth,
     /// The 1st through the last day of the next local month.
     NextMonth,
+    /// The 1st through the last day of the previous local month (Issue #115a).
+    LastMonth,
 }
 
 impl CalendarWindow {
@@ -884,6 +1140,8 @@ impl CalendarWindow {
             Self::Tomorrow
         } else if has("today") || has("tonight") {
             Self::Today
+        } else if has_pair("last", "month") {
+            Self::LastMonth
         } else if has_pair("next", "month") {
             Self::NextMonth
         } else if has_pair("this", "month")
@@ -909,6 +1167,7 @@ impl CalendarWindow {
             Self::NextWeek => "Next week",
             Self::ThisMonth => "This month",
             Self::NextMonth => "Next month",
+            Self::LastMonth => "Last month",
         }
     }
 
@@ -955,153 +1214,56 @@ impl CalendarWindow {
                 let last = last_day_of_month(next_year, next_month);
                 (first, last)
             }
-        }
-    }
-}
-
-/// An event read from a Google Calendar or CalDAV capture's metadata.
-struct ParsedEvent {
-    key: String,
-    item: CalendarCardItem,
-    date: Option<NaiveDate>,
-}
-
-/// A calendar capture: an event, or the tombstone of a cancelled one.
-enum CalendarCapture {
-    Event(ParsedEvent),
-    /// Cancelled: supersedes every older capture of the same event.
-    Cancelled(String),
-}
-
-/// The identity of an event across its captures (Google event id, or CalDAV uid + recurrence).
-fn event_key(meta: &Value, capture: &RawCapture) -> String {
-    match (meta_str(meta, "event_id"), meta_str(meta, "uid")) {
-        (Some(id), _) => format!(
-            "g:{}:{id}",
-            meta_str(meta, "calendar_id").unwrap_or_default()
-        ),
-        (None, Some(uid)) => format!(
-            "c:{uid}:{}",
-            meta_str(meta, "recurrence_id").unwrap_or_default()
-        ),
-        (None, None) => capture.id.to_string(),
-    }
-}
-
-/// The key and cancellation are read before anything else, so a bare Google tombstone (no
-/// title, no times) still hides the older captures of its event.
-fn parse_event(capture: &RawCapture) -> Option<CalendarCapture> {
-    let meta = metadata(capture);
-    let key = event_key(&meta, capture);
-    let cancelled = meta
-        .get("cancelled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || meta_str(&meta, "status").is_some_and(|s| s.eq_ignore_ascii_case("cancelled"));
-    if cancelled {
-        return Some(CalendarCapture::Cancelled(key));
-    }
-    let title = meta_str(&meta, "summary")?;
-    let all_day = meta
-        .get("all_day")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    // Google (`start_utc`) or CalDAV (`dtstart_utc`).
-    let start_utc = meta_time(&meta, "start_utc").or_else(|| meta_time(&meta, "dtstart_utc"));
-    let end_utc = meta_time(&meta, "end_utc").or_else(|| meta_time(&meta, "dtend_utc"));
-    let tzid = meta_str(&meta, "time_zone").or_else(|| meta_str(&meta, "tzid"));
-    let local_date = meta_str(&meta, "local_date")
-        .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
-        .or_else(|| {
-            let raw = meta_str(&meta, "dtstart_raw")?;
-            NaiveDate::parse_from_str(raw.get(..8)?, "%Y%m%d").ok()
-        })
-        .or_else(|| start_utc.map(|at| at.with_timezone(&Local).date_naive()));
-    if start_utc.is_none() && local_date.is_none() {
-        return None;
-    }
-    Some(CalendarCapture::Event(ParsedEvent {
-        key,
-        date: local_date,
-        item: CalendarCardItem {
-            title,
-            start_utc,
-            end_utc,
-            local_date: local_date
-                .map(|d| d.format("%Y-%m-%d").to_string())
-                .unwrap_or_default(),
-            tzid,
-            all_day,
-            location: meta_str(&meta, "location"),
-            source_label: capture.source.clone(),
-        },
-    }))
-}
-
-/// The time window of a calendar card: `[from, until)` in UTC, and the same as local dates.
-struct EventWindow {
-    from: DateTime<Utc>,
-    until: DateTime<Utc>,
-    first: NaiveDate,
-    last: NaiveDate,
-}
-
-/// The events of `captures` (newest capture first) inside `window`, matching `tokens`, sorted by
-/// start, at most [`MAX_CALENDAR_EVENTS`], the total matching count in `window` before truncation,
-/// and the least trust of those matched. Only the newest capture of each event counts; a cancelled
-/// newest capture hides the event.
-fn select_events(
-    captures: &[RawCapture],
-    tokens: &[String],
-    window: &EventWindow,
-    local_midnight: impl Fn(NaiveDate) -> DateTime<Utc>,
-) -> (Vec<CalendarCardItem>, usize, TrustTaint) {
-    let mut seen = HashSet::new();
-    let mut trust = TrustTaint::TrustedUser;
-    let mut events: Vec<(DateTime<Utc>, CalendarCardItem)> = Vec::new();
-    for capture in captures {
-        if capture.domain != DomainTag::Calendar {
-            continue;
-        }
-        let event = match parse_event(capture) {
-            Some(CalendarCapture::Event(event)) => event,
-            Some(CalendarCapture::Cancelled(key)) => {
-                seen.insert(key);
-                continue;
+            Self::LastMonth => {
+                let (prev_year, prev_month) = if today.month() == 1 {
+                    (today.year() - 1, 12)
+                } else {
+                    (today.year(), today.month() - 1)
+                };
+                let first = NaiveDate::from_ymd_opt(prev_year, prev_month, 1).unwrap_or(today);
+                let last = last_day_of_month(prev_year, prev_month);
+                (first, last)
             }
-            None => continue,
-        };
-        // Newest version of each event first; older versions are skipped.
-        if !seen.insert(event.key.clone()) {
-            continue;
         }
-        let in_window = match (event.item.all_day, event.item.start_utc) {
-            (false, Some(start)) => {
-                let end = event.item.end_utc.unwrap_or(start);
-                start < window.until && end >= window.from
-            }
-            _ => event
-                .date
-                .is_some_and(|d| d >= window.first && d <= window.last),
-        };
-        if !in_window || !matches_tokens(tokens, &event.item.title) {
-            continue;
-        }
-        trust = trust.combine(capture.trust);
-        let sort_at = event
-            .item
-            .start_utc
-            .unwrap_or_else(|| local_midnight(event.date.unwrap_or(window.first)));
-        events.push((sort_at, event.item));
     }
-    events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
-    let total_in_window = events.len();
-    events.truncate(MAX_CALENDAR_EVENTS);
-    (
-        events.into_iter().map(|(_, item)| item).collect(),
-        total_in_window,
-        trust,
-    )
+}
+
+fn local_midnight_utc(date: NaiveDate) -> DateTime<Utc> {
+    date.and_hms_opt(0, 0, 0)
+        .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+        .map_or_else(
+            || date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),
+            |at| at.with_timezone(&Utc),
+        )
+}
+
+fn record_to_calendar_card_item(
+    record: CalendarEventRecord,
+    fallback_date: NaiveDate,
+) -> (DateTime<Utc>, CalendarCardItem, TrustTaint) {
+    let local_date = record
+        .local_date
+        .clone()
+        .unwrap_or_else(|| record.starts_at.with_timezone(&Local).format("%Y-%m-%d").to_string());
+    let sort_at = if record.all_day {
+        NaiveDate::parse_from_str(&local_date, "%Y-%m-%d")
+            .ok()
+            .map(local_midnight_utc)
+            .unwrap_or_else(|| local_midnight_utc(fallback_date))
+    } else {
+        record.starts_at
+    };
+    let item = CalendarCardItem {
+        title: record.title,
+        start_utc: (!record.all_day).then_some(record.starts_at),
+        end_utc: (!record.all_day).then_some(record.ends_at),
+        local_date,
+        tzid: record.tzid,
+        all_day: record.all_day,
+        location: record.location,
+        source_label: record.source,
+    };
+    (sort_at, item, record.trust)
 }
 
 async fn calendar_card(
@@ -1113,33 +1275,31 @@ async fn calendar_card(
     let window = CalendarWindow::of(message);
     let today = now.with_timezone(&Local).date_naive();
     let (first, last) = window.dates(today);
-    let local_midnight = |date: NaiveDate| {
-        date.and_hms_opt(0, 0, 0)
-            .and_then(|naive| Local.from_local_datetime(&naive).earliest())
-            .map_or_else(
-                || date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),
-                |at| at.with_timezone(&Utc),
-            )
-    };
-    let from = local_midnight(first);
-    let until = local_midnight(last + Duration::days(1));
+    let from = local_midnight_utc(first);
+    let until = local_midnight_utc(last + Duration::days(1));
 
-    let filter = RawCaptureFilter {
-        domain: Some(DomainTag::Calendar),
-        unconsolidated_only: false,
-        newest_first: true,
-        limit: Some(CALENDAR_SCAN_LIMIT),
-        ..RawCaptureFilter::default()
+    let filter = CalendarEventFilter {
+        from: Some(from),
+        to: Some(until),
+        local_date_range: Some((first, last)),
+        include_cancelled: false,
+        ..CalendarEventFilter::default()
     };
-    let captures = store.list_raw_captures(&filter).await?;
-    let window_bounds = EventWindow {
-        from,
-        until,
-        first,
-        last,
-    };
-    let (events, total_in_window, trust) =
-        select_events(&captures, tokens, &window_bounds, local_midnight);
+    let records = store.list_calendar_events(&filter).await?;
+    let mut trust = TrustTaint::TrustedUser;
+    let mut matched: Vec<(DateTime<Utc>, CalendarCardItem)> = Vec::new();
+    for record in records {
+        if !tokens.is_empty() && !matches_tokens(tokens, &record.title) {
+            continue;
+        }
+        let (sort_at, item, item_trust) = record_to_calendar_card_item(record, first);
+        trust = trust.combine(item_trust);
+        matched.push((sort_at, item));
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    let total_in_window = matched.len();
+    matched.truncate(MAX_CALENDAR_EVENTS);
+    let events: Vec<CalendarCardItem> = matched.into_iter().map(|(_, item)| item).collect();
     let total_in_window = (total_in_window > events.len()).then_some(total_in_window);
     let coverage_note = calendar_coverage_note(message).map(str::to_owned);
     Ok((
@@ -1153,40 +1313,32 @@ async fn calendar_card(
     ))
 }
 
-/// Issue #55 (`ADR-033`): today's local events that have not ended yet (all-day ones included),
-/// earliest first, at most `max`, and the least trust of those returned. Read from the stored
-/// calendar captures exactly as the `calendar` card reads them; no network call.
+/// Issue #55 (`ADR-033`) / #115a (`ADR-063`): today's local events that have not ended yet (all-day
+/// ones included), earliest first, at most `max`, and the least trust of those returned. Read from
+/// the indexed encrypted `calendar_events` table; no network call.
 pub(crate) async fn upcoming_events_today(
     store: &SqliteStore,
     now: DateTime<Utc>,
     max: usize,
 ) -> Result<(Vec<CalendarCardItem>, TrustTaint), ApiError> {
     let today = now.with_timezone(&Local).date_naive();
-    let local_midnight = |date: NaiveDate| {
-        date.and_hms_opt(0, 0, 0)
-            .and_then(|naive| Local.from_local_datetime(&naive).earliest())
-            .map_or_else(
-                || date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),
-                |at| at.with_timezone(&Utc),
-            )
+    let filter = CalendarEventFilter {
+        from: Some(now),
+        to: Some(local_midnight_utc(today + Duration::days(1))),
+        local_date_range: Some((today, today)),
+        include_cancelled: false,
+        ..CalendarEventFilter::default()
     };
-    let window = EventWindow {
-        from: now,
-        until: local_midnight(today + Duration::days(1)),
-        first: today,
-        last: today,
-    };
-    let filter = RawCaptureFilter {
-        domain: Some(DomainTag::Calendar),
-        unconsolidated_only: false,
-        newest_first: true,
-        limit: Some(CALENDAR_SCAN_LIMIT),
-        ..RawCaptureFilter::default()
-    };
-    let captures = store.list_raw_captures(&filter).await?;
-    // The trust covers every event in the window, a superset of those returned (fail closed).
-    let (events, _, trust) = select_events(&captures, &[], &window, local_midnight);
-    Ok((events.into_iter().take(max).collect(), trust))
+    let records = store.list_calendar_events(&filter).await?;
+    let mut trust = TrustTaint::TrustedUser;
+    let mut events: Vec<(DateTime<Utc>, CalendarCardItem)> = Vec::new();
+    for record in records {
+        let (sort_at, item, item_trust) = record_to_calendar_card_item(record, today);
+        trust = trust.combine(item_trust);
+        events.push((sort_at, item));
+    }
+    events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    Ok((events.into_iter().take(max).map(|(_, item)| item).collect(), trust))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1772,18 +1924,29 @@ mod tests {
         );
     }
 
-    fn stored_email(source: &str, minutes_ago: i64) -> RawCapture {
+    fn stored_email(source: &str, minutes_ago: i64) -> EmailRecord {
         let now = Utc::now();
-        RawCapture {
+        let received_at = now - Duration::minutes(minutes_ago);
+        EmailRecord {
             id: uuid::Uuid::new_v4(),
             source: source.to_owned(),
-            content: format!("Subject: from {source}\nFrom: x\n\nBody"),
-            domain: DomainTag::Email,
+            external_id: format!("msg-{source}-{minutes_ago}"),
+            thread_key: None,
+            message_id: None,
+            from: "x".to_owned(),
+            to: vec![],
+            cc: vec![],
+            subject: format!("from {source} #{minutes_ago}"),
+            snippet: "Body".to_owned(),
+            body_preview: "Body".to_owned(),
+            labels: vec![],
+            account_label: None,
+            received_at,
+            is_unread: false,
+            has_attachment: false,
             trust: TrustTaint::UntrustedExternal,
-            metadata_json: None,
-            captured_at: now - Duration::minutes(minutes_ago),
-            expires_at: now + Duration::days(30),
-            consolidated: false,
+            updated_at: received_at,
+            deleted_at: None,
         }
     }
 
@@ -1924,14 +2087,13 @@ mod tests {
     #[tokio::test]
     async fn email_card_tags_accounts_only_for_mixed_inboxes() {
         let store = SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([9; 32])).expect("store");
-        store.insert_raw_capture(&stored_email("google:work:gmail", 1)).await.expect("insert");
-        store.insert_raw_capture(&stored_email("google:work:gmail", 2)).await.expect("insert");
+        store.upsert_emails(&[stored_email("google:work:gmail", 1), stored_email("google:work:gmail", 2)]).await.expect("insert");
         let (card, _) = email_card(&store, &[]).await.expect("card");
         let ResponseCard::Email { messages, .. } = card else { panic!("email card") };
         assert_eq!(messages.len(), 2);
         assert!(messages.iter().all(|m| m.account.is_none()));
 
-        store.insert_raw_capture(&stored_email("imap:personal", 3)).await.expect("insert");
+        store.upsert_emails(&[stored_email("imap:personal", 3)]).await.expect("insert");
         let (card, _) = email_card(&store, &[]).await.expect("card");
         let ResponseCard::Email { messages, .. } = card else { panic!("email card") };
         let accounts: Vec<Option<&str>> = messages.iter().map(|m| m.account.as_deref()).collect();
@@ -2045,61 +2207,78 @@ mod tests {
         assert!(cut.ends_with('…'));
     }
 
-    fn calendar_capture(meta: serde_json::Value, minutes_ago: i64) -> RawCapture {
-        let now = Utc::now();
-        RawCapture {
+    fn stored_event(
+        external_id: &str,
+        title: &str,
+        starts_at: DateTime<Utc>,
+        ends_at: DateTime<Utc>,
+    ) -> CalendarEventRecord {
+        CalendarEventRecord {
             id: uuid::Uuid::new_v4(),
             source: "google:me:calendar".to_owned(),
-            content: String::new(),
-            domain: DomainTag::Calendar,
+            external_id: external_id.to_owned(),
+            calendar_id: "primary".to_owned(),
+            starts_at,
+            ends_at,
+            all_day: false,
+            local_date: Some(starts_at.with_timezone(&Local).format("%Y-%m-%d").to_string()),
+            tzid: None,
+            status: core_types::CalendarEventStatus::Confirmed,
             trust: TrustTaint::UntrustedExternal,
-            metadata_json: Some(meta.to_string()),
-            captured_at: now - Duration::minutes(minutes_ago),
-            expires_at: now + Duration::days(30),
-            consolidated: false,
+            title: title.to_owned(),
+            location: None,
+            description_preview: None,
+            attendees: vec![],
+            organizer: None,
+            html_link: None,
+            recurrence_id: None,
+            updated_at: Utc::now(),
         }
     }
 
-    /// Review S3: a bare Google tombstone (no title, no times) is the newest capture of an event;
-    /// the older active capture of the same event must not appear on the card.
-    #[test]
-    fn a_cancelled_tombstone_hides_older_captures_of_its_event() {
-        let start = Utc::now() + Duration::hours(2);
-        let active = |id: &str, title: &str| {
-            serde_json::json!({
-                "calendar_id": "primary", "event_id": id, "status": "confirmed",
-                "cancelled": false, "summary": title,
-                "start_utc": start.to_rfc3339(),
-                "end_utc": (start + Duration::hours(1)).to_rfc3339(),
-                "all_day": false,
-            })
+    /// Review S3 / Issue #115a: a bare Google cancellation tombstone marks the existing row
+    /// `cancelled` in `calendar_events` so the cancelled event never appears on the calendar card.
+    #[tokio::test]
+    async fn a_cancelled_tombstone_hides_older_captures_of_its_event() {
+        let store =
+            SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([17; 32])).expect("store");
+        let now = Utc::now();
+        let start = now + Duration::hours(2);
+        store
+            .upsert_calendar_events(&[
+                stored_event("e1", "Dentist", start, start + Duration::hours(1)),
+                stored_event("e2", "Standup", start, start + Duration::hours(1)),
+            ])
+            .await
+            .expect("seed");
+
+        // Before tombstone: both events show.
+        let (card, trust) = calendar_card(&store, &[], "what's on my calendar this week?", now)
+            .await
+            .expect("card");
+        let ResponseCard::Calendar { events, .. } = card else {
+            panic!("calendar card");
         };
-        let tombstone = serde_json::json!({
-            "calendar_id": "primary", "event_id": "e1", "status": "cancelled",
-            "start_utc": null, "local_date": null,
-        });
-        // Newest first, as the store returns them.
-        let captures = [
-            calendar_capture(tombstone, 1),
-            calendar_capture(active("e1", "Dentist"), 60),
-            calendar_capture(active("e2", "Standup"), 60),
-        ];
-        let today = Utc::now().date_naive();
-        let window = EventWindow {
-            from: Utc::now() - Duration::days(1),
-            until: Utc::now() + Duration::days(7),
-            first: today - Duration::days(1),
-            last: today + Duration::days(7),
+        let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Dentist", "Standup"]);
+        assert_eq!(trust, TrustTaint::UntrustedExternal);
+
+        // Bare cancellation tombstone for e1 hides it.
+        let mut tombstone = stored_event("e1", "", now, now);
+        tombstone.status = core_types::CalendarEventStatus::Cancelled;
+        store
+            .upsert_calendar_events(&[tombstone])
+            .await
+            .expect("tombstone");
+        let (card, trust) = calendar_card(&store, &[], "what's on my calendar this week?", now)
+            .await
+            .expect("card");
+        let ResponseCard::Calendar { events, .. } = card else {
+            panic!("calendar card");
         };
-        let midnight = |d: NaiveDate| d.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
-        let (events, _, trust) = select_events(&captures, &[], &window, midnight);
         let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, ["Standup"]);
         assert_eq!(trust, TrustTaint::UntrustedExternal);
-
-        // Without the tombstone, the active capture shows.
-        let (events, _, _) = select_events(&captures[1..], &[], &window, midnight);
-        assert_eq!(events.len(), 2);
     }
 
     /// Issue #113: `INTENT_WORDS` stays sorted and strips temporal/status words so time-bounded
@@ -2194,7 +2373,7 @@ mod tests {
         );
         assert_eq!(
             CalendarWindow::of("what was on my calendar last month?"),
-            CalendarWindow::Week
+            CalendarWindow::LastMonth
         );
         assert_eq!(
             CalendarWindow::of("what's on my calendar for the rest of the month"),
@@ -2317,31 +2496,14 @@ mod tests {
                     || d.and_hms_opt(hour, 0, 0).expect("hms").and_utc(),
                     |dt| dt.with_timezone(&Utc),
                 );
-            calendar_capture(
-                serde_json::json!({
-                    "calendar_id": "primary",
-                    "event_id": id,
-                    "status": "confirmed",
-                    "cancelled": false,
-                    "summary": title,
-                    "start_utc": start.to_rfc3339(),
-                    "end_utc": (start + Duration::hours(1)).to_rfc3339(),
-                    "local_date": d.format("%Y-%m-%d").to_string(),
-                    "all_day": false,
-                }),
-                1,
-            )
+            stored_event(id, title, start, start + Duration::hours(1))
         };
         store
-            .insert_raw_capture(&put_event("e-tonight", "Dinner with Sam", 0, 19))
-            .await
-            .expect("insert");
-        store
-            .insert_raw_capture(&put_event("e-week", "Dentist checkup", 2, 14))
-            .await
-            .expect("insert");
-        store
-            .insert_raw_capture(&put_event("e-month", "Flight to Austin", 12, 9))
+            .upsert_calendar_events(&[
+                put_event("e-tonight", "Dinner with Sam", 0, 19),
+                put_event("e-week", "Dentist checkup", 2, 14),
+                put_event("e-month", "Flight to Austin", 12, 9),
+            ])
             .await
             .expect("insert");
 
@@ -2415,21 +2577,13 @@ mod tests {
         assert_eq!(titles, ["Dinner with Sam"]);
 
         // "emails from this week" returns stored email without `"week"` in subject/body.
-        store
-            .insert_raw_capture(&RawCapture {
-                id: uuid::Uuid::new_v4(),
-                source: "google:me:gmail".to_owned(),
-                content: "Subject: Lease renewal\nFrom: landlord@example.com\n\nPlease sign."
-                    .to_owned(),
-                domain: DomainTag::Email,
-                trust: TrustTaint::UntrustedExternal,
-                metadata_json: None,
-                captured_at: now - Duration::hours(2),
-                expires_at: Utc::now() + Duration::days(30),
-                consolidated: false,
-            })
-            .await
-            .expect("email");
+        let mut lease_email = stored_email("google:me:gmail", 120);
+        lease_email.from = "landlord@example.com".to_owned();
+        lease_email.subject = "Lease renewal".to_owned();
+        lease_email.snippet = "Please sign.".to_owned();
+        lease_email.body_preview = "Please sign.".to_owned();
+        lease_email.received_at = now - Duration::hours(2);
+        store.upsert_emails(&[lease_email]).await.expect("email");
         let (card, _) = build_card(&store, DomainTag::Email, "emails from this week", now)
             .await
             .expect("email card");
@@ -2496,20 +2650,12 @@ mod tests {
                     |dt| dt.with_timezone(&Utc),
                 );
             store
-                .insert_raw_capture(&calendar_capture(
-                    serde_json::json!({
-                        "calendar_id": "primary",
-                        "event_id": format!("ev-{i}"),
-                        "status": "confirmed",
-                        "cancelled": false,
-                        "summary": format!("Meeting {i}"),
-                        "start_utc": start.to_rfc3339(),
-                        "end_utc": (start + Duration::hours(1)).to_rfc3339(),
-                        "local_date": d.format("%Y-%m-%d").to_string(),
-                        "all_day": false,
-                    }),
-                    i + 1,
-                ))
+                .upsert_calendar_events(&[stored_event(
+                    &format!("ev-{i}"),
+                    &format!("Meeting {i}"),
+                    start,
+                    start + Duration::hours(1),
+                )])
                 .await
                 .expect("event");
         }
@@ -2543,7 +2689,7 @@ mod tests {
             ),
             (
                 "what was on my calendar last month?",
-                "not past dates",
+                "past 30 days",
             ),
             (
                 "what did I have last week?",
@@ -2570,7 +2716,7 @@ mod tests {
         // Seed 8 emails (exceeds MAX_EMAIL_MESSAGES = 5) and verify `total_matched == Some(8)`.
         for i in 0..8_i64 {
             store
-                .insert_raw_capture(&stored_email("google:me:gmail", i + 1))
+                .upsert_emails(&[stored_email("google:me:gmail", i + 1)])
                 .await
                 .expect("email");
         }
@@ -2600,5 +2746,151 @@ mod tests {
         };
         assert!(messages.is_empty());
         assert_eq!(total_matched, Some(0));
+    }
+
+    /// Issue #115a (`ADR-063`): write-intent email prompts and recurring reminder/schedule
+    /// creation prompts suppress irrelevant read cards while NEVER altering domain classification
+    /// or privacy taint.
+    #[test]
+    fn write_intent_and_reminder_creation_suppress_read_cards_without_weakening_taint() {
+        // 1. Email compose/send/draft suppresses EMAIL card, still classifies as Email!
+        for prompt in [
+            "send an email to Sam saying I'm running late",
+            "Can you draft an email to my boss about Friday?",
+            "Reply to Sam's email saying I'll be there at 5",
+            "Write an email to Alice about the invoice",
+        ] {
+            let classified = core_types::classify_floor(prompt);
+            assert!(
+                classified.domains.contains(&DomainTag::Email),
+                "taint must remain Email for {prompt:?}: {:?}",
+                classified.domains
+            );
+            let domains: BTreeSet<DomainTag> = classified.domains.into_iter().collect();
+            let cards = card_domains_for_message(&domains, prompt);
+            assert!(
+                !cards.contains(&DomainTag::Email),
+                "EMAIL card must be suppressed for write-intent {prompt:?}: {cards:?}"
+            );
+        }
+
+        // Negative controls for email: reading, past-tense questions, noun-phrase queries ("email
+        // from Sam", "email about the flight" — SF5), or read+draft keep EMAIL card.
+        for prompt in [
+            "check my latest emails",
+            "did Sam send me an email?",
+            "check my inbox and draft a reply to Sam",
+            "show my unread emails",
+            "email from Sam",
+            "email about the flight",
+            "email received yesterday",
+            "email",
+        ] {
+            let domains = BTreeSet::from([DomainTag::Email]);
+            let cards = card_domains_for_message(&domains, prompt);
+            assert!(
+                cards.contains(&DomainTag::Email),
+                "EMAIL card must NOT be suppressed for {prompt:?}: {cards:?}"
+            );
+        }
+        // Imperative `"email <recipient> ..."` STILL suppresses the inbox-reading card.
+        let email_sam_cards = card_domains_for_message(
+            &BTreeSet::from([DomainTag::Email]),
+            "email Sam saying I'm running late",
+        );
+        assert!(!email_sam_cards.contains(&DomainTag::Email));
+
+        // 2. Recurring reminder / schedule creation suppresses CALENDAR and TASKS read cards,
+        //    while preserving Calendar + Tasks domains in classification/taint.
+        let reminder = "Remind me every weekday at 7:30am to check my calendar";
+        let classified = core_types::classify_floor(reminder);
+        assert!(classified.domains.contains(&DomainTag::Calendar));
+        assert!(classified.domains.contains(&DomainTag::Tasks));
+        let domains: BTreeSet<DomainTag> = classified.domains.into_iter().collect();
+        let cards = card_domains_for_message(&domains, reminder);
+        assert!(
+            cards.is_empty(),
+            "CALENDAR and TASKS cards must be suppressed for reminder creation: {cards:?}"
+        );
+
+        // Negative controls for calendar/tasks: viewing questions keep their cards.
+        for (prompt, expected) in [
+            ("what's on my schedule today?", DomainTag::Calendar),
+            ("remind me what's on my calendar today?", DomainTag::Calendar),
+            ("show my tasks due this week", DomainTag::Tasks),
+        ] {
+            let domains = BTreeSet::from([expected]);
+            let cards = card_domains_for_message(&domains, prompt);
+            assert!(
+                cards.contains(&expected),
+                "{expected:?} card must NOT be suppressed for {prompt:?}: {cards:?}"
+            );
+        }
+    }
+
+    /// Issue #115a: identical emails synced by overlapping connectors (`gmail` and
+    /// `google:google:gmail`) are deduplicated on the email card, while distinct emails on the
+    /// same connector are preserved.
+    #[tokio::test]
+    async fn email_card_deduplicates_overlapping_connectors_and_supports_last_month_calendar() {
+        let store =
+            SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([115; 32])).expect("store");
+        let now = Utc::now();
+        let mut a = stored_email("gmail", 5);
+        a.from = "alice@example.com".to_owned();
+        a.subject = "Quarterly Update".to_owned();
+        a.message_id = Some("<msg-q4@example.com>".to_owned());
+        a.received_at = now - Duration::minutes(5);
+        let mut b = a.clone();
+        b.id = uuid::Uuid::new_v4();
+        b.source = "google:google:gmail".to_owned();
+        b.external_id = "gmail-dup-1".to_owned();
+        store.upsert_emails(&[a, b]).await.expect("upsert");
+
+        let (card, _) = email_card(&store, &[]).await.expect("email card");
+        let ResponseCard::Email {
+            messages,
+            total_matched,
+        } = card
+        else {
+            panic!("email");
+        };
+        assert_eq!(messages.len(), 1, "overlapping connectors deduplicated");
+        assert_eq!(total_matched, Some(1));
+
+        // Review SF2: two distinct emails in the SAME minute with identical from/subject across
+        // two connectors that BOTH carry non-empty, DISTINCT RFC 5322 Message-IDs MUST NOT collapse.
+        let mut otp1 = stored_email("google:a:gmail", 10);
+        otp1.from = "noreply@github.com".to_owned();
+        otp1.subject = "Your GitHub verification code".to_owned();
+        otp1.snippet = "Use code 111111".to_owned();
+        otp1.message_id = Some("<otp-111@github.com>".to_owned());
+        otp1.received_at = now - Duration::minutes(1);
+        let mut otp2 = otp1.clone();
+        otp2.id = uuid::Uuid::new_v4();
+        otp2.source = "imap:b".to_owned();
+        otp2.external_id = "otp-2".to_owned();
+        otp2.message_id = Some("<otp-222@github.com>".to_owned());
+        let both = dedup_emails_across_sources(vec![otp1, otp2]);
+        assert_eq!(
+            both.len(),
+            2,
+            "distinct RFC 5322 Message-IDs in the same minute must NEVER be collapsed"
+        );
+
+        // LastMonth calendar window queries the previous local month directly.
+        let jan10 = NaiveDate::from_ymd_opt(2027, 1, 10).expect("d");
+        let (first, last) = CalendarWindow::LastMonth.dates(jan10);
+        assert_eq!(
+            (first, last),
+            (
+                NaiveDate::from_ymd_opt(2026, 12, 1).expect("d"),
+                NaiveDate::from_ymd_opt(2026, 12, 31).expect("d"),
+            )
+        );
+        assert_eq!(
+            CalendarWindow::LastMonth.label_for(jan10),
+            "Last month (Dec 1–31)"
+        );
     }
 }

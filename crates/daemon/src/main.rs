@@ -806,9 +806,33 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     // Built-in tasks, notes and reminders (Issue #29a). After the servers of `config.toml`, so
     // that one of them named `personal` is left alone.
     core_api::start_personal_tools(&state).await;
+    // Issue #115a (`ADR-063`): idempotent startup backfill of legacy `raw_captures` into the
+    // first-class encrypted `emails` and `calendar_events` tables so upgraded vaults see synced
+    // mail and calendar events immediately without waiting for a resync.
+    match store.backfill_email_and_calendar_from_raw_captures().await {
+        Ok(counts)
+            if counts.emails_backfilled > 0
+                || counts.calendar_events_backfilled > 0
+                || counts.calendar_tombstones_applied > 0 =>
+        {
+            info!(
+                emails = counts.emails_backfilled,
+                calendar_events = counts.calendar_events_backfilled,
+                calendar_tombstones = counts.calendar_tombstones_applied,
+                "backfilled synced emails and calendar events into encrypted tables"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(error = %err, "email/calendar raw_captures backfill failed");
+        }
+    }
     // Issue #101 (`ADR-062`): schedules in chat (reminders, local reports, timed tool calls). Also
     // after `config.toml`, so a configured server named `schedules` is left alone.
     core_api::start_schedule_tools(&state).await;
+    // Issue #115a (`ADR-063`): built-in ReadOnly local `calendar__list_events` and
+    // `email__search_messages` query tools. Also after `config.toml`.
+    core_api::start_mail_calendar_tools(&state).await;
     // Web image search (Issue #39a): the remote, `public`, read-only `web__search_images` tool.
     // Also after `config.toml`, so a configured server named `web` is left alone.
     core_api::start_web_tools(&state).await;

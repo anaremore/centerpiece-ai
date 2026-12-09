@@ -1084,6 +1084,7 @@ fn briefing_card_query(prompt: &str) -> &'static str {
         CalendarWindow::NextWeek => "next week",
         CalendarWindow::ThisMonth => "this month",
         CalendarWindow::NextMonth => "next month",
+        CalendarWindow::LastMonth => "last month",
     }
 }
 
@@ -1334,6 +1335,13 @@ mod tests {
             .await
             .expect("memories");
         assert!(memories.is_empty(), "no dump rows: {memories:?}");
+
+        // Issue #115a: backfill migrates legacy raw captures (including consolidated ones) into the
+        // first-class encrypted `emails` table that `build_card` reads directly.
+        store
+            .backfill_email_and_calendar_from_raw_captures()
+            .await
+            .expect("backfill");
 
         let (card, _) = crate::cards::build_card(&store, DomainTag::Email, "", now)
             .await

@@ -546,6 +546,10 @@ impl RawCaptureStore for FailOnceStore {
     async fn purge_since(&self, since: chrono::DateTime<Utc>) -> core_store::StoreResult<u64> {
         self.inner.purge_since(since).await
     }
+
+    async fn delete_raw_captures_by_source(&self, source: &str) -> core_store::StoreResult<u64> {
+        self.inner.delete_raw_captures_by_source(source).await
+    }
 }
 
 #[tokio::test]

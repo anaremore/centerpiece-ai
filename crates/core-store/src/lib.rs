@@ -32,12 +32,16 @@ pub use search::{
 };
 pub use sqlite::SqliteStore;
 pub use traits::{
-    ApprovalFilter, ApprovalStore, AuditFilter, CaptureSearchFilter, CaptureSearchHit, TaskSearchFilter, TaskSearchHit, VaultRecallStore, AuditStore, DeviceMetadataUpdate, DeviceStore, HealthMetricFilter,
-    InsightCompletion, InsightFilter, InsightStore, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore,
-    ConflictResolveOutcome, GoalFilter, JudgedConflictOutcome, JudgedMemoryRef, MemoryConflict, MemoryFilter, MemoryLifecycle, MemorySearchHit, MemoryStore,
-    RememberOutcome, TaskInsertOutcome, QueryEmbedding, ProfileStore, ProposalOutcome, UndoOutcome, UndoScope, RawCaptureFilter, RawCaptureStore,
-    ScheduledJobStore, SecretVaultStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
-    TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UsageStore,
+    ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, BackfillCounts, CalendarEventFilter,
+    CalendarEventStore, CaptureSearchFilter, CaptureSearchHit, ConflictResolveOutcome,
+    DeviceMetadataUpdate, DeviceStore, EmailFilter, EmailStore, GoalFilter, HealthMetricFilter,
+    InsightCompletion, InsightFilter, InsightStore, JudgedConflictOutcome, JudgedMemoryRef,
+    LedgerFilter, LedgerStore, LocalSession, LocalSessionStore, MemoryConflict, MemoryFilter,
+    MemoryLifecycle, MemorySearchHit, MemoryStore, ProfileStore, ProposalOutcome, QueryEmbedding,
+    RawCaptureFilter, RawCaptureStore, RememberOutcome, ScheduledJobStore, SecretVaultStore,
+    SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter, TaskInsertOutcome, TaskSearchFilter,
+    TaskSearchHit, TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore, UndoOutcome,
+    UndoScope, UsageStore, VaultRecallStore,
 };
 pub use usage::{
     sanitize_model_label, sanitize_profile_label, LaneTotals, PrivacyClass, ProfileTotals,

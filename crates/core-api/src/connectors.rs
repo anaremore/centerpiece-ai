@@ -1529,6 +1529,39 @@ pub async fn delete(
         }
         state.connectors.stop(&slug);
         state.store.delete_sync_cursor(&slug).await?;
+        // Issue #115a (`ADR-063`): erase first-class encrypted email / calendar rows AND matching
+        // `raw_captures` belonging to the disconnected connector so stale mail/events never linger
+        // or get resurrected on restart.
+        match kind {
+            ConnectorKind::Imap => {
+                use core_store::{EmailStore, RawCaptureStore};
+                let prefixed = format!("imap:{slug}");
+                state.store.delete_emails_by_source(&prefixed).await?;
+                state.store.delete_emails_by_source(&slug).await?;
+                state.store.delete_raw_captures_by_source(&prefixed).await?;
+                state.store.delete_raw_captures_by_source(&slug).await?;
+            }
+            ConnectorKind::Jmap => {
+                use core_store::{EmailStore, RawCaptureStore};
+                let prefixed = format!("jmap:{slug}");
+                state.store.delete_emails_by_source(&prefixed).await?;
+                state.store.delete_emails_by_source(&slug).await?;
+                state.store.delete_raw_captures_by_source(&prefixed).await?;
+                state.store.delete_raw_captures_by_source(&slug).await?;
+            }
+            ConnectorKind::Caldav => {
+                use core_store::{CalendarEventStore, RawCaptureStore};
+                let prefixed = format!("caldav:{slug}");
+                state
+                    .store
+                    .delete_calendar_events_by_source(&prefixed)
+                    .await?;
+                state.store.delete_calendar_events_by_source(&slug).await?;
+                state.store.delete_raw_captures_by_source(&prefixed).await?;
+                state.store.delete_raw_captures_by_source(&slug).await?;
+            }
+            ConnectorKind::Simplefin | ConnectorKind::Google | ConnectorKind::Spotify => {}
+        }
         audit(&state, actor, "deleted", kind, &slug, &preset).await?;
         info!(%slug, kind = kind.as_str(), "vault connector disconnected");
         Ok(Json(json!({ "deleted": true, "kind": kind, "slug": slug })))

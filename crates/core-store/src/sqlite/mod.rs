@@ -16,10 +16,13 @@ use crate::schema::apply_migrations;
 
 mod approvals;
 mod audit;
+mod calendar_events;
 mod devices;
+mod emails;
 mod health;
 mod insights;
 mod ledger;
+mod mail_calendar_backfill;
 mod memories;
 mod memory_search;
 mod raw_captures;
@@ -281,3 +284,7 @@ mod search_tests;
 #[cfg(test)]
 #[path = "../memory_lifecycle_tests.rs"]
 mod memory_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "../sqlite_mail_calendar_tests.rs"]
+mod mail_calendar_tests;

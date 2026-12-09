@@ -118,11 +118,11 @@ impl GoogleOAuth {
 /// Runs exactly the pollers the account's stored grant allows: one per granted service while it is
 /// `active`, none once it needs reconnecting or is gone. Caller holds `connectors.write`.
 pub(crate) async fn sync_google_pollers(state: &AppState, slug: &str) {
-    let services = match state.google.provider.summary(slug).await {
+    let (services, active_grant) = match state.google.provider.summary(slug).await {
         Ok(Some(summary)) if summary.status == GoogleTokenStatus::Active => {
-            GoogleService::granted(&summary.scopes)
+            (GoogleService::granted(&summary.scopes), true)
         }
-        Ok(_) => Vec::new(),
+        Ok(_) => (Vec::new(), false),
         Err(err) => {
             warn!(%slug, error = %err, "cannot read the Google grant; its pollers stay as they are");
             return;
@@ -132,6 +132,29 @@ pub(crate) async fn sync_google_pollers(state: &AppState, slug: &str) {
     state
         .connectors
         .set_google(slug, state.google.sources(slug, &services));
+    // Issue #115a (`ADR-063`, review B2): when an active Google grant has its scopes narrowed
+    // (dropping Gmail or Calendar), erase the dropped service's encrypted rows and raw captures.
+    if active_grant {
+        use core_store::{CalendarEventStore, EmailStore, RawCaptureStore};
+        if !services.contains(&GoogleService::Gmail) {
+            let src = google_cursor_slug(slug, GoogleService::Gmail);
+            if let Err(err) = state.store.delete_emails_by_source(&src).await {
+                warn!(%slug, error = %err, "failed to erase Gmail rows after scope narrowing");
+            }
+            if let Err(err) = state.store.delete_raw_captures_by_source(&src).await {
+                warn!(%slug, error = %err, "failed to erase Gmail raw captures after scope narrowing");
+            }
+        }
+        if !services.contains(&GoogleService::Calendar) {
+            let src = google_cursor_slug(slug, GoogleService::Calendar);
+            if let Err(err) = state.store.delete_calendar_events_by_source(&src).await {
+                warn!(%slug, error = %err, "failed to erase Calendar rows after scope narrowing");
+            }
+            if let Err(err) = state.store.delete_raw_captures_by_source(&src).await {
+                warn!(%slug, error = %err, "failed to erase Calendar raw captures after scope narrowing");
+            }
+        }
+    }
     info!(%slug, services = ?names, "Google pollers set");
 }
 
@@ -515,10 +538,32 @@ pub async fn disconnect(
         // Pollers stop and their cursors go even if the vault delete failed or nothing was there.
         let stopped = state.connectors.stop_google(&slug);
         for service in GoogleService::ALL {
-            state
-                .store
-                .delete_sync_cursor(&google_cursor_slug(&slug, service))
-                .await?;
+            let cursor_slug = google_cursor_slug(&slug, service);
+            state.store.delete_sync_cursor(&cursor_slug).await?;
+            // Issue #115a (`ADR-063`): erase first-class encrypted emails, calendar events, and
+            // matching `raw_captures` for the disconnected Google account.
+            match service {
+                GoogleService::Gmail => {
+                    use core_store::{EmailStore, RawCaptureStore};
+                    state.store.delete_emails_by_source(&cursor_slug).await?;
+                    state
+                        .store
+                        .delete_raw_captures_by_source(&cursor_slug)
+                        .await?;
+                }
+                GoogleService::Calendar => {
+                    use core_store::{CalendarEventStore, RawCaptureStore};
+                    state
+                        .store
+                        .delete_calendar_events_by_source(&cursor_slug)
+                        .await?;
+                    state
+                        .store
+                        .delete_raw_captures_by_source(&cursor_slug)
+                        .await?;
+                }
+                _ => {}
+            }
         }
         if !stopped.is_empty() {
             info!(%slug, pollers = stopped.len(), "Google Workspace pollers stopped");

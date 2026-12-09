@@ -1116,6 +1116,195 @@ impl fmt::Debug for JobRun {
     }
 }
 
+/// First-class synced email message (Issue #115a, ADR-063).
+///
+/// All PII fields (`from`, `to`, `cc`, `subject`, `snippet`, `body_preview`, `labels`,
+/// `account_label`, `message_id`) are stored encrypted in `emails.payload_enc` under a row-bound
+/// AEAD AAD and redacted from `Debug` output. Synced messages always carry
+/// `TrustTaint::UntrustedExternal` and `DomainTag::Email`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailRecord {
+    pub id: Uuid,
+    /// Connector slug (e.g. `google:personal:gmail`, `imap:work`, `jmap:fastmail`).
+    pub source: String,
+    /// Provider-local message identifier (unique within `source`).
+    pub external_id: String,
+    /// Opaque thread/conversation grouping key from the provider, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_key: Option<String>,
+    /// RFC 5322 `Message-ID` header when available, for cross-connector deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub from: String,
+    #[serde(default)]
+    pub to: Vec<String>,
+    #[serde(default)]
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub snippet: String,
+    pub body_preview: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    pub received_at: DateTime<Utc>,
+    #[serde(default)]
+    pub is_unread: bool,
+    #[serde(default)]
+    pub has_attachment: bool,
+    pub trust: TrustTaint,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for EmailRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailRecord")
+            .field("id", &self.id)
+            .field("source", &self.source)
+            .field("external_id", &"[REDACTED]")
+            .field("thread_key", &self.thread_key.as_ref().map(|_| "[REDACTED]"))
+            .field("from", &"[REDACTED]")
+            .field("to_count", &self.to.len())
+            .field("cc_count", &self.cc.len())
+            .field("subject", &"[REDACTED]")
+            .field("snippet", &"[REDACTED]")
+            .field("body_preview", &"[REDACTED]")
+            .field("labels_count", &self.labels.len())
+            .field("account_label", &self.account_label.as_ref().map(|_| "[REDACTED]"))
+            .field("received_at", &self.received_at)
+            .field("is_unread", &self.is_unread)
+            .field("has_attachment", &self.has_attachment)
+            .field("trust", &self.trust)
+            .field("updated_at", &self.updated_at)
+            .field("deleted_at", &self.deleted_at)
+            .finish()
+    }
+}
+
+/// Attendance/lifecycle status of a synced calendar event (Issue #115a, ADR-063).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarEventStatus {
+    #[default]
+    Confirmed,
+    Tentative,
+    Cancelled,
+}
+
+impl CalendarEventStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Tentative => "tentative",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl fmt::Display for CalendarEventStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("unknown calendar event status: {0}")]
+pub struct ParseCalendarEventStatusError(pub String);
+
+impl FromStr for CalendarEventStatus {
+    type Err = ParseCalendarEventStatusError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "confirmed" => Ok(Self::Confirmed),
+            "tentative" => Ok(Self::Tentative),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(ParseCalendarEventStatusError(other.to_owned())),
+        }
+    }
+}
+
+/// First-class synced calendar event (Issue #115a, ADR-063).
+///
+/// All PII fields (`title`, `location`, `description_preview`, `attendees`, `organizer`,
+/// `html_link`, `recurrence_id`) are stored encrypted in `calendar_events.payload_enc` under a
+/// row-bound AEAD AAD and redacted from `Debug` output. Synced events always carry
+/// `TrustTaint::UntrustedExternal` and `DomainTag::Calendar`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEventRecord {
+    pub id: Uuid,
+    /// Connector slug (e.g. `google:personal:calendar`, `caldav:work`).
+    pub source: String,
+    /// Provider-local event identifier (unique within `(source, calendar_id)`).
+    pub external_id: String,
+    /// Calendar identifier (e.g. `"primary"`).
+    pub calendar_id: String,
+    /// Event start instant in UTC (for all-day events, `YYYY-MM-DDT00:00:00Z`).
+    pub starts_at: DateTime<Utc>,
+    /// Event end instant in UTC (for all-day events, exclusive end `YYYY-MM-DDT00:00:00Z`).
+    pub ends_at: DateTime<Utc>,
+    #[serde(default)]
+    pub all_day: bool,
+    /// Event date (`YYYY-MM-DD`) in its original time zone or for all-day events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_date: Option<String>,
+    /// Original IANA time zone identifier when supplied by the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tzid: Option<String>,
+    #[serde(default)]
+    pub status: CalendarEventStatus,
+    pub trust: TrustTaint,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_preview: Option<String>,
+    #[serde(default)]
+    pub attendees: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organizer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrence_id: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for CalendarEventRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CalendarEventRecord")
+            .field("id", &self.id)
+            .field("source", &self.source)
+            .field("external_id", &"[REDACTED]")
+            .field("calendar_id", &"[REDACTED]")
+            .field("starts_at", &self.starts_at)
+            .field("ends_at", &self.ends_at)
+            .field("all_day", &self.all_day)
+            .field("local_date", &self.local_date)
+            .field("tzid", &self.tzid)
+            .field("status", &self.status)
+            .field("trust", &self.trust)
+            .field("title", &"[REDACTED]")
+            .field("location", &self.location.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "description_preview",
+                &self.description_preview.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("attendees_count", &self.attendees.len())
+            .field("organizer", &self.organizer.as_ref().map(|_| "[REDACTED]"))
+            .field("html_link", &self.html_link.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "recurrence_id",
+                &self.recurrence_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1293,6 +1482,52 @@ mod tests {
         };
         let run_dbg = format!("{run:?}");
         assert!(!run_dbg.contains(sentinel));
+
+        let email = EmailRecord {
+            id: Uuid::new_v4(),
+            source: "google:personal:gmail".to_owned(),
+            external_id: format!("Divorce-Lawyer-{sentinel}:1:42"),
+            thread_key: Some(format!("<{sentinel}@lawfirm.example>")),
+            message_id: Some(format!("<{sentinel}@example.com>")),
+            from: sentinel.to_owned(),
+            to: vec![sentinel.to_owned()],
+            cc: vec![sentinel.to_owned()],
+            subject: sentinel.to_owned(),
+            snippet: sentinel.to_owned(),
+            body_preview: sentinel.to_owned(),
+            labels: vec![sentinel.to_owned()],
+            account_label: Some(sentinel.to_owned()),
+            received_at: now,
+            is_unread: true,
+            has_attachment: false,
+            trust: TrustTaint::UntrustedExternal,
+            updated_at: now,
+            deleted_at: None,
+        };
+        assert!(!format!("{email:?}").contains(sentinel));
+
+        let cal = CalendarEventRecord {
+            id: Uuid::new_v4(),
+            source: "google:personal:calendar".to_owned(),
+            external_id: format!("uid-{sentinel}@example.com"),
+            calendar_id: format!("alice.{sentinel}@example.com"),
+            starts_at: now,
+            ends_at: now,
+            all_day: false,
+            local_date: Some("2026-12-09".to_owned()),
+            tzid: Some("America/Chicago".to_owned()),
+            status: CalendarEventStatus::Confirmed,
+            trust: TrustTaint::UntrustedExternal,
+            title: sentinel.to_owned(),
+            location: Some(sentinel.to_owned()),
+            description_preview: Some(sentinel.to_owned()),
+            attendees: vec![sentinel.to_owned()],
+            organizer: Some(sentinel.to_owned()),
+            html_link: Some(format!("https://calendar.example/{sentinel}")),
+            recurrence_id: Some(format!("rec-{sentinel}")),
+            updated_at: now,
+        };
+        assert!(!format!("{cal:?}").contains(sentinel));
 
         // Issue #101: the three scheduler primitives never print what the user wrote.
         for action in [

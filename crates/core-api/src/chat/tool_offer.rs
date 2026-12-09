@@ -4,7 +4,10 @@
 use std::{collections::BTreeSet, sync::atomic::Ordering};
 
 use core_router::{RouteRequest, RouteTarget, ToolDefinition};
-use core_store::{MemoryFilter, MemoryStore, RawCaptureFilter, RawCaptureStore, SecretVaultStore};
+use core_store::{
+    CalendarEventFilter, CalendarEventStore, EmailFilter, EmailStore, MemoryFilter, MemoryStore,
+    RawCaptureFilter, RawCaptureStore, SecretVaultStore,
+};
 use core_types::{ActiveCapabilities, DomainPolicy, DomainTag, PrivacyPolicy};
 
 use crate::{error::ApiError, tools, AppState};
@@ -175,6 +178,34 @@ pub(super) async fn offered_tools(
         }
         tools.push(crate::os_tools::search_conversations_tool_definition());
     }
+    // Issue #115a (`ADR-063`): offer built-in `ReadOnly` local query tools `calendar__list_events`
+    // and `email__search_messages` only on turns that are already running locally (`ForceLocal`,
+    // `stays_local`, or no cloud configured) when the turn or carried follow-up touches `Calendar`
+    // / `Email` and the corresponding store/connector is active. Never offered on `ForceCloud`,
+    // purely `Public` turns, or `Auto` turns that may ask for cloud consent (`BalancedAsk`) or
+    // route to cloud (`OpenDefault`).
+    let calendar_query =
+        calendar_query_offered(state, body, request, domains, cloud_tools, stays_local).await;
+    if calendar_query {
+        let def = crate::mail_calendar_tools::list_events_tool_definition();
+        if !tools.iter().any(|t| t.name == def.name) {
+            if tools.len() >= tools::MAX_OFFERED {
+                tools.truncate(tools::MAX_OFFERED - 1);
+            }
+            tools.push(def);
+        }
+    }
+    let email_query =
+        email_query_offered(state, body, request, domains, cloud_tools, stays_local).await;
+    if email_query {
+        let def = crate::mail_calendar_tools::search_messages_tool_definition();
+        if !tools.iter().any(|t| t.name == def.name) {
+            if tools.len() >= tools::MAX_OFFERED {
+                tools.truncate(tools::MAX_OFFERED - 1);
+            }
+            tools.push(def);
+        }
+    }
     // Issue #97b (`ADR-030`): only when a provider is configured, so a hub without one keeps the
     // tool slot and the turn's local ambient context.
     let provider_configured = state.web_images.search.configured(&state.store).await;
@@ -224,7 +255,8 @@ pub(super) async fn offered_tools(
                 .split_once("__")
                 .is_none_or(|(server, _)| !cloud_allowed(server))
         }))
-        || (search_conversations && body.target == RouteTarget::Auto);
+        || ((search_conversations || calendar_query || email_query)
+            && body.target == RouteTarget::Auto);
     // Issue #53 (`ADR-031`): ground the `hue__*` schemas in the live room, scene, light and plug
     // names, but only on an offer no cloud model can receive: a text-only (or absent) cloud gets
     // no tools at all, and a `force_local` or pinned turn (`ForceLocal`) never leaves. Names of
@@ -287,6 +319,138 @@ fn search_conversations_offered(
         RouteTarget::ForceLocal => true,
         RouteTarget::Auto => stays_local || cloud_tools.is_none() || !is_purely_public,
     }
+}
+
+fn is_request_purely_public(request: &RouteRequest) -> bool {
+    !request.input_domains.is_empty()
+        && request.input_domains.iter().all(|d| *d == DomainTag::Public)
+        && request
+            .retrieved_memories
+            .iter()
+            .all(|m| m.domain == DomainTag::Public)
+        && request
+            .verified_cards
+            .iter()
+            .all(|c| c.taint_domains().into_iter().all(|d| d == DomainTag::Public))
+}
+
+/// Issue #115a (`ADR-063`): whether `calendar__list_events` may be offered on this turn.
+///
+/// Offered only on turns already running locally (`ForceLocal`, `stays_local`, or no cloud
+/// configured — never `ForceCloud`, never purely `Public`, never hijacking `AskBeforeCloud`
+/// `consent_required` or `OpenDefault` cloud routing) when the turn or carried follow-up touches
+/// `Calendar`, is not a reminder/schedule creation prompt, and a calendar connector or stored
+/// `calendar_events` row is active.
+async fn calendar_query_offered(
+    state: &AppState,
+    body: &ChatRequest,
+    request: &RouteRequest,
+    domains: &BTreeSet<DomainTag>,
+    cloud_tools: Option<bool>,
+    stays_local: bool,
+) -> bool {
+    let local_turn = match body.target {
+        RouteTarget::ForceCloud => false,
+        RouteTarget::ForceLocal => true,
+        RouteTarget::Auto => stays_local || cloud_tools.is_none(),
+    };
+    if !local_turn || is_request_purely_public(request) {
+        return false;
+    }
+    let registered = state
+        .mcp
+        .locality(crate::mail_calendar_tools::CALENDAR_SERVER_ID)
+        == Some(core_mcp::McpServerLocality::LocalStdio)
+        && state.mcp.tools().iter().any(|tool| {
+            tool.server_id == crate::mail_calendar_tools::CALENDAR_SERVER_ID
+                && tool.name == crate::mail_calendar_tools::LIST_EVENTS
+        });
+    if !registered {
+        return false;
+    }
+    let touches_calendar = domains.contains(&DomainTag::Calendar)
+        || request
+            .verified_cards
+            .iter()
+            .any(|card| card.domain == DomainTag::Calendar);
+    if !touches_calendar || crate::cards::is_reminder_schedule_creation(&body.message) {
+        return false;
+    }
+    let connectors = state.connectors();
+    if !connectors.sources_for(DomainTag::Calendar).is_empty()
+        || connectors.is_base_domain(DomainTag::Calendar)
+    {
+        return true;
+    }
+    state
+        .store
+        .list_calendar_events(&CalendarEventFilter {
+            limit: Some(1),
+            ..CalendarEventFilter::default()
+        })
+        .await
+        .is_ok_and(|rows| !rows.is_empty())
+}
+
+/// Issue #115a (`ADR-063`): whether `email__search_messages` may be offered on this turn.
+///
+/// Offered only on turns already running locally (`ForceLocal`, `stays_local`, or no cloud
+/// configured — never `ForceCloud`, never purely `Public`, never hijacking `AskBeforeCloud`
+/// `consent_required` or `OpenDefault` cloud routing) when the turn or carried follow-up touches
+/// `Email`, is not an email compose/send or reminder-creation prompt, and an email connector or
+/// stored `emails` row is active.
+async fn email_query_offered(
+    state: &AppState,
+    body: &ChatRequest,
+    request: &RouteRequest,
+    domains: &BTreeSet<DomainTag>,
+    cloud_tools: Option<bool>,
+    stays_local: bool,
+) -> bool {
+    let local_turn = match body.target {
+        RouteTarget::ForceCloud => false,
+        RouteTarget::ForceLocal => true,
+        RouteTarget::Auto => stays_local || cloud_tools.is_none(),
+    };
+    if !local_turn || is_request_purely_public(request) {
+        return false;
+    }
+    let registered = state
+        .mcp
+        .locality(crate::mail_calendar_tools::EMAIL_SERVER_ID)
+        == Some(core_mcp::McpServerLocality::LocalStdio)
+        && state.mcp.tools().iter().any(|tool| {
+            tool.server_id == crate::mail_calendar_tools::EMAIL_SERVER_ID
+                && tool.name == crate::mail_calendar_tools::SEARCH_MESSAGES
+        });
+    if !registered {
+        return false;
+    }
+    let touches_email = domains.contains(&DomainTag::Email)
+        || request
+            .verified_cards
+            .iter()
+            .any(|card| card.domain == DomainTag::Email);
+    if !touches_email
+        || crate::cards::is_email_write_intent(&body.message)
+        || crate::cards::is_reminder_schedule_creation(&body.message)
+    {
+        return false;
+    }
+    let connectors = state.connectors();
+    if !connectors.sources_for(DomainTag::Email).is_empty()
+        || connectors.is_base_domain(DomainTag::Email)
+    {
+        return true;
+    }
+    state
+        .store
+        .list_emails(&EmailFilter {
+            limit: Some(1),
+            ..EmailFilter::default()
+        })
+        .await
+        .is_ok_and(|rows| !rows.is_empty())
 }
 
 /// Issue #112: whether `web__search_images` may be offered to the model on this turn.

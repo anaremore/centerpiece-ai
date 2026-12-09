@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 use core_store::{
-    LedgerStore, MemoryStore, RawCaptureStore, StoreError, TimeSeriesStore,
+    CalendarEventStore, EmailStore, LedgerStore, MemoryStore, RawCaptureStore, StoreError,
+    TimeSeriesStore,
 };
 use core_types::{
     DomainTag, HealthMetric, LedgerTransaction, MemoryEntry, RawCapture, TaintedContext, TrustTaint,
@@ -202,12 +203,26 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 
 /// Combined store supertrait required by `IngestSink`.
 pub trait IngestStore:
-    RawCaptureStore + MemoryStore + TimeSeriesStore + LedgerStore + Send + Sync
+    RawCaptureStore
+    + MemoryStore
+    + TimeSeriesStore
+    + LedgerStore
+    + EmailStore
+    + CalendarEventStore
+    + Send
+    + Sync
 {
 }
 
 impl<T> IngestStore for T where
-    T: RawCaptureStore + MemoryStore + TimeSeriesStore + LedgerStore + Send + Sync
+    T: RawCaptureStore
+        + MemoryStore
+        + TimeSeriesStore
+        + LedgerStore
+        + EmailStore
+        + CalendarEventStore
+        + Send
+        + Sync
 {
 }
 

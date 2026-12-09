@@ -8,11 +8,11 @@ use chrono::{Duration, Local, TimeZone, Utc};
 use core_heartbeat::{thread_digest_id, THREAD_DISTILL_PINNED_REF, THREAD_DISTILL_REF_PREFIX};
 use core_router::{CloudProviderConfig, CloudProviderKind, ModelRouter, RouteRequest, RouterConfig};
 use core_store::{
-    LedgerStore, MemoryStore, RawCaptureStore, SqliteStore, StoreKey, TaskStore, ThreadStore,
+    LedgerStore, MemoryStore, SqliteStore, StoreKey, TaskStore, ThreadStore,
 };
 use core_types::{
     ChatMessage, ChatRole, ChatThread, DomainTag, LedgerTransaction, MemoryEntry, PrivacyPolicy,
-    RawCapture, TaskItem, TaskStatus, TrustTaint,
+    TaskItem, TaskStatus, TrustTaint,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -224,32 +224,39 @@ fn the_carry_is_bounded_to_two_turns_and_six_words() {
 /// One Google Calendar capture of today, `UntrustedExternal` as every synced invite is: all day,
 /// or timed from `start` for an hour.
 async fn calendar_event(state: &AppState, id: &str, title: &str, start: Option<chrono::DateTime<Utc>>) {
+    use core_store::CalendarEventStore;
     let now = Utc::now();
-    let today = now.with_timezone(&Local).date_naive().format("%Y-%m-%d").to_string();
-    let meta = match start {
-        None => json!({
-            "calendar_id": "primary", "event_id": id, "status": "confirmed",
-            "summary": title, "all_day": true, "local_date": today,
-        }),
-        Some(start) => json!({
-            "calendar_id": "primary", "event_id": id, "status": "confirmed", "summary": title,
-            "all_day": false, "start_utc": start.to_rfc3339(),
-            "end_utc": (start + Duration::hours(1)).to_rfc3339(),
-        }),
+    let today = now.with_timezone(&Local).date_naive();
+    let (starts_at, ends_at, all_day) = match start {
+        None => {
+            let s = today.and_hms_opt(0, 0, 0).expect("hms").and_utc();
+            (s, s + Duration::days(1), true)
+        }
+        Some(s) => (s, s + Duration::hours(1), false),
     };
     state
         .store
-        .insert_raw_capture(&RawCapture {
+        .upsert_calendar_events(&[core_types::CalendarEventRecord {
             id: Uuid::new_v4(),
             source: "google:me:calendar".to_owned(),
-            content: String::new(),
-            domain: DomainTag::Calendar,
+            external_id: id.to_owned(),
+            calendar_id: "primary".to_owned(),
+            starts_at,
+            ends_at,
+            all_day,
+            local_date: Some(today.format("%Y-%m-%d").to_string()),
+            tzid: None,
+            status: core_types::CalendarEventStatus::Confirmed,
             trust: TrustTaint::UntrustedExternal,
-            metadata_json: Some(meta.to_string()),
-            captured_at: now,
-            expires_at: now + Duration::days(30),
-            consolidated: false,
-        })
+            title: title.to_owned(),
+            location: None,
+            description_preview: None,
+            attendees: vec![],
+            organizer: None,
+            html_link: None,
+            recurrence_id: None,
+            updated_at: now,
+        }])
         .await
         .expect("event");
 }

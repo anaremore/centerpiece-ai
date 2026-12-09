@@ -147,11 +147,20 @@ pub fn follow_up(
         .iter()
         .take(MAX_ACTION_BREADCRUMBS)
         .map(|(call, _)| {
-            // Issue #110 review (N1): never echo the search query into stored action breadcrumbs.
+            // Issue #110 review (N1) & Issue #115a: never echo PII search queries or sender
+            // filters into stored action breadcrumbs.
+            let redacted: String;
             let args_json = if call.server_id() == crate::os_tools::PERSONAL_SERVER_ID
                 && call.tool_name() == crate::os_tools::SEARCH_CONVERSATIONS
             {
                 "{}"
+            } else if (call.server_id() == crate::mail_calendar_tools::CALENDAR_SERVER_ID
+                && call.tool_name() == crate::mail_calendar_tools::LIST_EVENTS)
+                || (call.server_id() == crate::mail_calendar_tools::EMAIL_SERVER_ID
+                    && call.tool_name() == crate::mail_calendar_tools::SEARCH_MESSAGES)
+            {
+                redacted = crate::mail_calendar_tools::redact_query_breadcrumb_args(call);
+                &redacted
             } else {
                 call.arguments_json()
             };

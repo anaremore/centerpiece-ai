@@ -175,6 +175,12 @@ impl Daemon {
         let key = StoreKey::from_bytes([7; 32]);
         let store = Arc::new(SqliteStore::open(dir.path().join("test.db"), key).expect("store"));
         seed(Arc::clone(&store)).await;
+        // Mirror `daemon/src/main.rs` startup backfill (#115a) so pre-V20 `raw_captures`
+        // seeded by tests populate the first-class encrypted `emails` / `calendar_events` tables.
+        store
+            .backfill_email_and_calendar_from_raw_captures()
+            .await
+            .expect("backfill email and calendar");
 
         let local = MockLlm::spawn(local_reply).await;
         let cloud = MockLlm::spawn("cloud answer").await;
@@ -233,6 +239,10 @@ impl Daemon {
         if let Some(tts) = tts {
             state = state.with_tts(tts);
         }
+        // Mirror `daemon/src/main.rs` built-in local email/calendar query tools (#115a B4) so
+        // integration tests exercise the real production tool set (including `consent_required`
+        // under `BalancedAsk`).
+        core_api::start_mail_calendar_tools(&state).await;
         tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
         Self {
             addr,
