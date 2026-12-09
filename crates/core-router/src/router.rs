@@ -45,7 +45,7 @@ use crate::prompt::{
     build_three_zone_prompt, compile_zone1, history_turns, message_is_local_only,
     message_may_leave, project_cloud_history, render_active_goals, select_goals_for_turn,
     space_brief_context, ActiveGoal, BuildPromptParams, LocalAmbient, PreparedRequest,
-    ProjectedHistory, RetrievedContext, SPACE_BRIEF_SOURCE_PREFIX,
+    ProjectedHistory, PromptMessage, RetrievedContext, SPACE_BRIEF_SOURCE_PREFIX,
 };
 use crate::providers::{
     dispatch_local, dispatch_local_with_images, BackendSwitch, ProviderStream, StreamChunk,
@@ -144,6 +144,84 @@ pub enum TurnStatus {
     /// Issue #70: one of the model's tool calls is about to run. `label` is a fixed phrase or the
     /// call's server and tool names, never its arguments, so it carries no user text.
     RunningTool { label: String },
+}
+
+/// Fixed 1-line general-advice system prompt for de-identified cloud consultant calls (`ADR-074`).
+pub const DEIDENTIFIED_CLOUD_SYSTEM_PROMPT: &str =
+    "Answer the user's general question clearly and concisely.";
+
+/// Maximum length (in Unicode scalar values) accepted by [`ApprovedDeidentifiedQuestion`].
+pub const MAX_DEIDENTIFIED_QUESTION_CHARS: usize = 600;
+
+/// Maximum collected reply bytes for stateless 1-shot local/cloud calls (`ADR-074`).
+const MAX_ONESHOT_REPLY_BYTES: usize = 64 * 1024;
+
+/// A user-reviewed, server-scanned de-identified question approved for stateless 1-shot cloud
+/// consultation (`ADR-074`).
+///
+/// Wraps a private zeroized `String` so callers cannot accidentally pass an arbitrary raw `&str`
+/// into [`ModelRouter::complete_cloud_deidentified_oneshot`]. Construct only after enforcing
+/// `StrictLocal`, 3-layer PII/overlap scanning, and exact-byte `SHA-256` user approval.
+#[derive(Clone)]
+pub struct ApprovedDeidentifiedQuestion(zeroize::Zeroizing<String>);
+
+impl ApprovedDeidentifiedQuestion {
+    /// Wraps `text` after the caller has completed `StrictLocal`, 3-layer de-identification
+    /// scanning, and exact-byte `SHA-256` approval.
+    ///
+    /// Returns `None` if `text` is empty/whitespace-only or exceeds
+    /// [`MAX_DEIDENTIFIED_QUESTION_CHARS`] Unicode scalar values.
+    #[must_use]
+    pub fn from_approved(text: impl Into<String>) -> Option<Self> {
+        let text = text.into();
+        if text.trim().is_empty() || text.chars().count() > MAX_DEIDENTIFIED_QUESTION_CHARS {
+            return None;
+        }
+        Some(Self(zeroize::Zeroizing::new(text)))
+    }
+
+    /// Borrows the approved de-identified question text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for ApprovedDeidentifiedQuestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovedDeidentifiedQuestion")
+            .field("char_len", &self.0.chars().count())
+            .field("text", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Outcome of a stateless 1-shot de-identified cloud consultant call (`ADR-074`).
+#[derive(Clone)]
+pub struct DeidentifiedCloudReply {
+    pub content: String,
+    pub provider_kind: String,
+    pub model: String,
+}
+
+impl fmt::Debug for DeidentifiedCloudReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeidentifiedCloudReply")
+            .field("content", &"[REDACTED]")
+            .field("provider_kind", &self.provider_kind)
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+/// Returns `true` when `policy` is strict-local (no cloud allowed anywhere or `Public` is `LocalOnly`).
+#[must_use]
+pub fn is_strict_local_policy(policy: &PrivacyPolicy) -> bool {
+    policy.matches_preset(PrivacyPreset::StrictLocal)
+        || policy.policy_for(DomainTag::Public) == DomainPolicy::LocalOnly
+        || DomainTag::ALL
+            .iter()
+            .all(|d| policy.policy_for(*d) != DomainPolicy::CloudAllowed)
 }
 
 /// Issue #96 (`ADR-058`): the status shown while a subscription CLI runs its own web search.
@@ -2853,6 +2931,386 @@ impl ModelRouter {
         .with_action_breadcrumbs(&req.action_breadcrumbs))
     }
 
+    /// Runs a stateless, strictly local 1-shot completion without touching any cloud backend or
+    /// persisting messages to a thread (`ADR-074`).
+    ///
+    /// Validates the loopback endpoint and verifies the local model tag, acquires the local GPU
+    /// permit at `priority`, and collects text deltas up to [`MAX_ONESHOT_REPLY_BYTES`].
+    pub async fn complete_local_oneshot(
+        &self,
+        system_prompt: &str,
+        user_content: &str,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+        priority: LocalPriority,
+    ) -> RouterResult<(String, String)> {
+        let local = self.local_config();
+        let model = local.model.clone();
+        validate_local_endpoint(&local.base_url, local.allow_non_loopback)?;
+        validate_local_model_tag(&model)?;
+        verify_local_model(&self.models_http, &local, &model, false).await?;
+
+        let caps = self
+            .model_caps
+            .caps(&self.models_http, &local, &model)
+            .await;
+        let prepared = PreparedRequest {
+            model: model.clone(),
+            system_prompt: system_prompt.to_owned(),
+            messages: vec![
+                PromptMessage {
+                    role: ChatRole::System,
+                    content: system_prompt.to_owned(),
+                },
+                PromptMessage {
+                    role: ChatRole::User,
+                    content: user_content.to_owned(),
+                },
+            ],
+            tools: Vec::new(),
+            response_format: ResponseFormat::Text,
+            temperature,
+            max_tokens,
+            priority,
+            effort: Some(EffectiveEffort::Off),
+            tool_choice: None,
+            allow_web_search: false,
+        };
+        let permit = self.acquire_local_permit(priority).await?;
+        let dispatched = dispatch_local(
+            &self.local_http,
+            &local,
+            prepared,
+            permit,
+            caps.effort,
+        )
+        .await?;
+        if dispatched.effort_rejected {
+            self.model_caps
+                .remember_effort(&local, &model, EffortSupport::None);
+        }
+        let mut stream = dispatched.stream;
+        let mut out = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk? {
+                StreamChunk::TextDelta(delta) => {
+                    append_capped_utf8(&mut out, &delta, MAX_ONESHOT_REPLY_BYTES);
+                }
+                StreamChunk::Done => break,
+                StreamChunk::ReasoningDelta(_)
+                | StreamChunk::ToolCallDelta(_)
+                | StreamChunk::Usage(_)
+                | StreamChunk::BackendSwitched(_)
+                | StreamChunk::WebSearch => {}
+            }
+        }
+        Ok((out, model))
+    }
+
+    /// Runs a stateless 1-shot de-identified cloud consultant call (`ADR-074`) strictly through
+    /// `TaintedContext` -> `CloudCleared<PreparedRequest>` with:
+    /// - **0 conversation history**
+    /// - **0 tools** (and `allow_web_search = false`)
+    /// - **0 recalled memories, goals, cards, or ambient context**
+    /// - fixed 1-line general-advice system prompt ([`DEIDENTIFIED_CLOUD_SYSTEM_PROMPT`])
+    ///
+    /// Reserves in-flight paid spend in [`UsageLedger`], tracks `BackendSwitched` failover costs
+    /// and `StreamChunk::Usage`, and settles the final [`UsageEvent`] so paid API and failover
+    /// calls always count against `monthly_cloud_budget_usd` and `/api/v1/usage`.
+    pub async fn complete_cloud_deidentified_oneshot(
+        &self,
+        thread_id: Uuid,
+        question: &ApprovedDeidentifiedQuestion,
+    ) -> RouterResult<DeidentifiedCloudReply> {
+        let policy = self.policy.read().await.clone();
+        if is_strict_local_policy(&policy) {
+            return Err(RouterError::PrivacyBlocked {
+                reason: "strict_local_blocked".to_owned(),
+                domains: BTreeSet::from([DomainTag::Public]),
+            });
+        }
+        let cloud = self.cloud().ok_or(RouterError::CloudNotConfigured)?;
+        let cloud_info = cloud.info();
+        let now = self.clock.now();
+        let started = std::time::Instant::now();
+
+        let prepared = PreparedRequest {
+            model: cloud_info.model.clone(),
+            system_prompt: DEIDENTIFIED_CLOUD_SYSTEM_PROMPT.to_owned(),
+            messages: vec![
+                PromptMessage {
+                    role: ChatRole::System,
+                    content: DEIDENTIFIED_CLOUD_SYSTEM_PROMPT.to_owned(),
+                },
+                PromptMessage {
+                    role: ChatRole::User,
+                    content: question.as_str().to_owned(),
+                },
+            ],
+            tools: Vec::new(),
+            response_format: ResponseFormat::Text,
+            temperature: None,
+            max_tokens: Some(1024),
+            priority: LocalPriority::Interactive,
+            effort: None,
+            tool_choice: None,
+            allow_web_search: false,
+        };
+
+        let est_input_tokens = prepared.estimated_input_tokens() as u64;
+        let rates = (
+            cloud_info.input_cost_per_million_usd,
+            cloud_info.output_cost_per_million_usd,
+        );
+        let direct_est_usd = estimate_cost_usd(est_input_tokens as usize, 1024, rates.0, rates.1);
+        let direct_est_micros = if direct_est_usd.is_finite() && direct_est_usd > 0.0 {
+            (direct_est_usd * 1_000_000.0).ceil() as u64
+        } else {
+            0
+        };
+
+        // Deliberate relabelling (`ADR-074`): the payload has been drafted locally, scrubbed and
+        // 3-layer scanned in Rust, and approved byte-for-byte via SHA-256 by the human user, so
+        // this stateless general question is labelled `Public` / `TrustedUser` for the outbound
+        // `CloudCleared` gate (while the joined reply stays `pinned_local` with original domains).
+        let tainted = TaintedContext::new(prepared, DomainTag::Public, TrustTaint::TrustedUser)
+            .with_thread_id(thread_id);
+        let consent = (policy.policy_for(DomainTag::Public) == DomainPolicy::AskBeforeCloud)
+            .then(|| {
+                CloudConsentGrant::new([DomainTag::Public], now, now + chrono::Duration::seconds(60))
+                    .for_thread(thread_id)
+            });
+        let mut cleared = tainted
+            .try_into_cloud_payload_at(&policy, consent.as_ref(), now)
+            .map_err(|err| match err {
+                CloudGateError::BlockedLocalOnly { domains } => RouterError::PrivacyBlocked {
+                    reason: "strict_local_blocked".to_owned(),
+                    domains,
+                },
+                CloudGateError::BlockedBackgroundPolicy => RouterError::PrivacyBlocked {
+                    reason: "background_cloud_disabled".to_owned(),
+                    domains: BTreeSet::from([DomainTag::Public]),
+                },
+                CloudGateError::ConsentRequired { domains, .. } => RouterError::PrivacyBlocked {
+                    reason: "consent_required".to_owned(),
+                    domains,
+                },
+            })?
+            .without_tools();
+        let redactions = cleared.scrub_hard_pii();
+        let redaction_count = u32::try_from(redactions.len()).unwrap_or(u32::MAX);
+
+        cloud.check_ready(cleared.payload()).await?;
+        let mut stream = cloud.dispatch(cleared).await?;
+
+        // RAII reservation guard: holds in-flight paid spend in `UsageLedger::pending_micro_usd`
+        // so concurrent turns cannot overrun `monthly_cloud_budget_usd` while streaming, releases
+        // on cancellation/panic/settlement, and disarms on a SQLite write error (fail-closed).
+        struct PendingSpendGuard<'a> {
+            ledger: &'a UsageLedger,
+            reserved: u64,
+        }
+        impl<'a> PendingSpendGuard<'a> {
+            fn new(ledger: &'a UsageLedger, initial: u64) -> Self {
+                if initial > 0 {
+                    ledger.reserve(initial);
+                }
+                Self {
+                    ledger,
+                    reserved: initial,
+                }
+            }
+            fn reserve_more(&mut self, delta: u64) {
+                if delta > 0 {
+                    self.ledger.reserve(delta);
+                    self.reserved = self.reserved.saturating_add(delta);
+                }
+            }
+            fn disarm(&mut self) {
+                self.reserved = 0;
+            }
+        }
+        impl Drop for PendingSpendGuard<'_> {
+            fn drop(&mut self) {
+                if self.reserved > 0 {
+                    self.ledger.release(self.reserved);
+                }
+            }
+        }
+
+        let initial_paid = stream.initial_paid_cost_micro_usd().unwrap_or(0);
+        let initial_reserved = initial_paid.max(direct_est_micros);
+        let mut spend_guard = PendingSpendGuard::new(&self.usage, initial_reserved);
+        let mut switch_cost_micro_usd = initial_paid;
+        let mut failover_hops: u32 = 0;
+
+        let mut provider_kind = cloud_info.provider_kind.to_owned();
+        let mut profile_label = cloud
+            .as_failover()
+            .is_none()
+            .then(|| cloud_info.provider_kind.to_owned());
+        let mut model = cloud_info.model;
+        let mut usage = UsageMetrics::default();
+        let mut out = String::new();
+        let mut stream_err: Option<RouterError> = None;
+
+        while let Some(chunk) = stream.next().await {
+            if let Some(committed) = stream.committed_profile() {
+                provider_kind = committed.provider_kind.to_owned();
+                profile_label = Some(committed.label.clone());
+                model = committed.model.clone();
+            }
+            match chunk {
+                Ok(StreamChunk::TextDelta(delta)) => {
+                    append_capped_utf8(&mut out, &delta, MAX_ONESHOT_REPLY_BYTES);
+                }
+                Ok(StreamChunk::BackendSwitched(switch)) => {
+                    failover_hops = failover_hops.saturating_add(1);
+                    if let Some(micros) = switch.est_cost_micro_usd {
+                        let delta = micros.saturating_sub(switch_cost_micro_usd);
+                        if delta > 0 {
+                            spend_guard.reserve_more(delta);
+                            switch_cost_micro_usd = switch_cost_micro_usd.saturating_add(delta);
+                        }
+                    }
+                    provider_kind = switch.provider_kind.to_owned();
+                    profile_label = Some(switch.profile);
+                    model = switch.model;
+                }
+                Ok(StreamChunk::Usage(u)) => {
+                    if u.prompt_tokens.is_some() {
+                        usage.prompt_tokens = u.prompt_tokens;
+                    }
+                    if u.completion_tokens.is_some() {
+                        usage.completion_tokens = u.completion_tokens;
+                    }
+                    if u.cache_n.is_some() {
+                        usage.cache_n = u.cache_n;
+                    }
+                    if u.prompt_n.is_some() {
+                        usage.prompt_n = u.prompt_n;
+                    }
+                    if u.prompt_eval_ms.is_some() {
+                        usage.prompt_eval_ms = u.prompt_eval_ms;
+                    }
+                    if u.eval_ms.is_some() {
+                        usage.eval_ms = u.eval_ms;
+                    }
+                    if u.load_ms.is_some() {
+                        usage.load_ms = u.load_ms;
+                    }
+                }
+                Ok(StreamChunk::Done) => break,
+                Ok(
+                    StreamChunk::ReasoningDelta(_)
+                    | StreamChunk::ToolCallDelta(_)
+                    | StreamChunk::WebSearch,
+                ) => {}
+                Err(err) => {
+                    stream_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(committed) = stream.committed_profile() {
+            provider_kind = committed.provider_kind.to_owned();
+            profile_label = Some(committed.label.clone());
+            model = committed.model.clone();
+        }
+
+        let (prompt_tokens, prompt_estimated) = match usage.prompt_tokens {
+            Some(tokens) => (tokens, false),
+            None => (est_input_tokens, true),
+        };
+        let (completion_tokens, completion_estimated) = match usage.completion_tokens {
+            Some(tokens) => (tokens, false),
+            None => (est_tokens(out.chars().count()) as u64, true),
+        };
+        let direct = prompt_tokens as f64 * rates.0.max(0.0)
+            + completion_tokens as f64 * rates.1.max(0.0);
+        let direct_micros = if direct.is_finite() {
+            direct.ceil() as u64
+        } else {
+            0
+        };
+        let cost_micro_usd = switch_cost_micro_usd.saturating_add(direct_micros);
+
+        let should_record = stream_err.is_none()
+            || switch_cost_micro_usd > 0
+            || !out.is_empty()
+            || usage.prompt_tokens.is_some()
+            || usage.completion_tokens.is_some();
+        if should_record {
+            let usage_event = UsageEvent {
+                id: Uuid::new_v4(),
+                created_at: now,
+                lane: cloud_lane(&provider_kind),
+                provider_kind: provider_kind.clone(),
+                profile_label: profile_label
+                    .clone()
+                    .unwrap_or_else(|| provider_kind.clone()),
+                model: model.clone(),
+                surface: UsageSurface::Full,
+                privacy_class: PrivacyClass::CloudCleared,
+                prompt_tokens,
+                cached_tokens: usage.cache_n.unwrap_or(0).min(prompt_tokens),
+                completion_tokens,
+                tokens_estimated: prompt_estimated || completion_estimated,
+                cost_micro_usd,
+                omitted_turns: 0,
+                redaction_count,
+                failover_hops,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            };
+            if let Some(store) = self.usage.store() {
+                if let Err(err) = store.record_usage_event(&usage_event).await {
+                    tracing::warn!(
+                        error = %err,
+                        "cannot record de-identified cloud turn in the usage ledger"
+                    );
+                    spend_guard.disarm();
+                }
+            } else if cost_micro_usd > 0 {
+                // Fallback when no UsageStore is attached: record `est_cost_usd` in the router
+                // audit trail so `AuditBudgetGate` still accounts for paid spend.
+                let outcome = if failover_hops > 0 {
+                    "cloud_failover"
+                } else {
+                    "routed_cloud"
+                };
+                let _ = self
+                    .record_audit(
+                        Uuid::new_v4(),
+                        thread_id,
+                        &BTreeSet::from([DomainTag::Public]),
+                        TrustTaint::TrustedUser,
+                        outcome,
+                        json!({
+                            "thread_id": thread_id,
+                            "backend": "cloud",
+                            "provider_kind": provider_kind,
+                            "model": model,
+                            "est_cost_usd": cost_micro_usd as f64 / 1_000_000.0,
+                            "ask_cloud_deidentified": true,
+                        }),
+                        now,
+                    )
+                    .await;
+            }
+        }
+        drop(spend_guard);
+
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
+
+        Ok(DeidentifiedCloudReply {
+            content: out,
+            provider_kind,
+            model,
+        })
+    }
+
     /// Reserves the local GPU admission queue for the full lifetime of an interactive foreground
     /// chat turn across multi-round tool calls (Issue #101b).
     ///
@@ -3164,6 +3622,23 @@ fn local_context_items(req: &RouteRequest) -> std::borrow::Cow<'_, [RetrievedCon
     }
 }
 
+/// Appends `delta` into `out` without exceeding `max_bytes`, slicing cleanly on a UTF-8 boundary.
+fn append_capped_utf8(out: &mut String, delta: &str, max_bytes: usize) {
+    let remaining = max_bytes.saturating_sub(out.len());
+    if remaining == 0 {
+        return;
+    }
+    if delta.len() <= remaining {
+        out.push_str(delta);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !delta.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&delta[..end]);
+    }
+}
+
 /// Audit metadata on what was scrubbed: how many of each kind, never the text.
 fn redaction_summary(redactions: &[RedactionKind]) -> serde_json::Value {
     let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -3429,5 +3904,171 @@ mod foreground_gpu_reservation_tests {
             .expect("bg2 unblocks once foreground turn finishes")
             .expect("bg2 join");
         drop(bg2_permit);
+    }
+
+    /// Issue #91 Round 1 (`B-1` + `SF-3`): `complete_cloud_deidentified_oneshot` requires
+    /// `ApprovedDeidentifiedQuestion` (redacted Debug), reserves `initial_paid_cost_micro_usd()`
+    /// in `UsageLedger::pending_micro_usd()` while streaming, tracks `BackendSwitched` spend and
+    /// `StreamChunk::Usage`, settles the final `UsageEvent` into `UsageStore`, and releases
+    /// pending spend via RAII on completion or task cancellation.
+    #[tokio::test]
+    async fn deidentified_cloud_oneshot_reserves_and_settles_paid_usage_and_redacts_newtype() {
+        use async_trait::async_trait;
+        use core_store::{SqliteStore, StoreKey, UsageStore as _};
+        use core_types::CloudCleared;
+        use tokio::sync::Notify;
+
+        // Newtype validation & Debug redaction.
+        assert!(ApprovedDeidentifiedQuestion::from_approved("   ").is_none());
+        assert!(
+            ApprovedDeidentifiedQuestion::from_approved(
+                "x".repeat(MAX_DEIDENTIFIED_QUESTION_CHARS + 1)
+            )
+            .is_none()
+        );
+        let q = ApprovedDeidentifiedQuestion::from_approved("SECRET_GENERAL_QUESTION_TEXT")
+            .expect("valid approved question");
+        let dbg = format!("{q:?}");
+        assert!(!dbg.contains("SECRET_GENERAL_QUESTION_TEXT"), "{dbg}");
+
+        struct PaidSwitchDispatcher {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl CloudDispatcher for PaidSwitchDispatcher {
+            fn info(&self) -> CloudBackendInfo {
+                CloudBackendInfo {
+                    provider_kind: "failover",
+                    model: "cli-default".to_owned(),
+                    input_cost_per_million_usd: 0.0,
+                    output_cost_per_million_usd: 0.0,
+                    supports_tools: false,
+                }
+            }
+
+            fn preflight(&self) -> RouterResult<()> {
+                Ok(())
+            }
+
+            async fn dispatch(
+                &self,
+                _cleared: CloudCleared<PreparedRequest>,
+            ) -> RouterResult<ProviderStream> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                let first = futures_util::stream::once(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(StreamChunk::BackendSwitched(BackendSwitch {
+                        provider_kind: "anthropic",
+                        model: "claude-paid-api".to_owned(),
+                        profile: "paid-api".to_owned(),
+                        est_cost_micro_usd: Some(250_000),
+                    }))
+                });
+                let rest = futures_util::stream::iter(vec![
+                    Ok(StreamChunk::Usage(UsageMetrics {
+                        prompt_tokens: Some(120),
+                        completion_tokens: Some(45),
+                        ..UsageMetrics::default()
+                    })),
+                    Ok(StreamChunk::TextDelta("Concise general guidance.".to_owned())),
+                    Ok(StreamChunk::Done),
+                ]);
+                let s = first.chain(rest);
+                Ok(ProviderStream::new(Box::pin(s), None).with_initial_paid_cost(Some(100_000)))
+            }
+        }
+
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([7; 32])).expect("store"));
+        let policy = PrivacyPolicy {
+            monthly_cloud_budget_usd: 0.30,
+            ..PrivacyPolicy::default()
+        };
+        let router = Arc::new(
+            ModelRouter::new(
+                RouterConfig::default(),
+                policy,
+                Arc::clone(&store) as _,
+                Arc::clone(&store) as _,
+            )
+            .expect("router"),
+        );
+        router.set_usage_store(Arc::clone(&store) as _);
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        router.set_cloud_dispatcher(Some(Arc::new(PaidSwitchDispatcher {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        })));
+
+        let r_clone = Arc::clone(&router);
+        let q_clone = q.clone();
+        let thread_id = Uuid::new_v4();
+        let handle = tokio::spawn(async move {
+            r_clone
+                .complete_cloud_deidentified_oneshot(thread_id, &q_clone)
+                .await
+        });
+
+        started.notified().await;
+        // While streaming, initial paid cost (100_000 micro-USD = $0.10) must be reserved.
+        assert_eq!(router.usage_ledger().pending_micro_usd(), 100_000);
+        let in_flight_spent = router.spent_this_month().await.expect("spent");
+        assert!((in_flight_spent - 0.10).abs() < 1e-6, "{in_flight_spent}");
+
+        release.notify_one();
+        let reply = handle.await.expect("join").expect("cloud reply");
+        assert_eq!(reply.content, "Concise general guidance.");
+        assert_eq!(reply.provider_kind, "anthropic");
+        assert_eq!(reply.model, "claude-paid-api");
+
+        // After settlement, pending reservation is released and $0.25 (250_000 micro-USD) is in SQLite.
+        assert_eq!(router.usage_ledger().pending_micro_usd(), 0);
+        let settled_micros = store
+            .sum_cost_micro_usd_since(crate::month_start(Utc::now()))
+            .await
+            .expect("sum");
+        assert_eq!(settled_micros, 250_000);
+        let spent = router.spent_this_month().await.expect("spent");
+        assert!((spent - 0.25).abs() < 1e-6, "{spent}");
+
+        // AuditBudgetGate now sees $0.25 spent against $0.30 monthly_cloud_budget_usd.
+        let gate = AuditBudgetGate::new(
+            Arc::clone(&store) as _,
+            Arc::clone(&router.policy),
+            Arc::clone(&router.clock),
+        )
+        .with_usage_ledger(router.usage_ledger());
+        assert!(crate::PaidBudgetGate::allows(&gate, 0.04).await);
+        assert!(!crate::PaidBudgetGate::allows(&gate, 0.10).await);
+
+        // Cancellation mid-stream MUST release the RAII pending reservation (no leak).
+        let started2 = Arc::new(Notify::new());
+        let release2 = Arc::new(Notify::new());
+        router.set_cloud_dispatcher(Some(Arc::new(PaidSwitchDispatcher {
+            started: Arc::clone(&started2),
+            release: Arc::clone(&release2),
+        })));
+        let r_clone2 = Arc::clone(&router);
+        let q_clone2 = q.clone();
+        let cancel_handle = tokio::spawn(async move {
+            r_clone2
+                .complete_cloud_deidentified_oneshot(thread_id, &q_clone2)
+                .await
+        });
+        started2.notified().await;
+        assert_eq!(router.usage_ledger().pending_micro_usd(), 100_000);
+        cancel_handle.abort();
+        let _ = cancel_handle.await;
+        assert_eq!(
+            router.usage_ledger().pending_micro_usd(),
+            0,
+            "RAII guard must release pending_micro_usd on task cancellation"
+        );
     }
 }

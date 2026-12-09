@@ -28,10 +28,11 @@ export interface Turn {
   reconnecting?: boolean;
 }
 
-/** What a message's action row asks the view to do (Issue #46). */
+/** What a message's action row asks the view to do (Issue #46, Issue #91). */
 export type MessageAction =
   | { kind: "edit"; message: Message }
-  | { kind: "retry"; message: Message; origin: TurnOrigin };
+  | { kind: "retry"; message: Message; origin: TurnOrigin }
+  | { kind: "ask_cloud_deidentified"; message: Message };
 
 /** The last voice memo sent from this view. */
 export type MemoState =

@@ -53,6 +53,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle = { version = "2.6", default-features = false }
+# Issue #91 (`ADR-074`, SF-A): NFKC normalization before Layer 1 hard-PII scanning (already in Cargo.lock).
+unicode-normalization = "0.1"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true

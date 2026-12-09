@@ -506,7 +506,7 @@ describe("Chat wiring", () => {
       messageList.indexOf("export const HistoryMessage"),
       messageList.indexOf("export function StreamingReply"),
     );
-    assert.equal((actionButtons.match(/disabled=\{busy\}/g) ?? []).length, 4);
+    assert.equal((actionButtons.match(/disabled=\{busy\}/g) ?? []).length, 5);
     assert.match(chat, /const busy = Boolean\(turn\);/);
   });
 

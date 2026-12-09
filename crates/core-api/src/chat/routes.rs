@@ -501,6 +501,8 @@ pub async fn update_thread(
             .await?
             .ok_or_else(not_found)?;
         state.consents.forget_thread_turns(id);
+        // Issue #91 (`ADR-074`): reassigning a thread's Space invalidates pending drafts for it.
+        state.ask_cloud_drafts.forget_thread(id);
     }
     Ok(Json(thread))
 }
@@ -531,6 +533,8 @@ pub async fn delete_thread(
         }
         state.turns.cancel_and_wait(id, CANCEL_WAIT).await;
         state.consents.forget_thread_turns(id);
+        // Issue #91 (`ADR-074`): pending de-identified drafts for this thread leave RAM with it.
+        state.ask_cloud_drafts.forget_thread(id);
         // Issue #39a: the web images the thread showed leave RAM with it.
         state.web_images.cache.forget_thread(id);
         if !state.store.delete_thread(id).await? {

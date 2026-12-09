@@ -136,11 +136,36 @@ pub struct EntitySources {
     pub emails: Vec<(String, DomainTag, TrustTaint, EntityKind)>,
 }
 
+/// Everyday English stop-words ignored by the Layer 2 de-identification dictionary scanner
+/// (`ADR-074`) so single-word vault tokens do not false-positive on ordinary prose.
+const DEIDENTIFY_STOP_WORDS: &[&str] = &[
+    "about", "after", "again", "also", "and", "any", "are", "because", "been", "before", "being",
+    "between", "both", "but", "can", "could", "did", "does", "doing", "done", "down", "during",
+    "each", "few", "for", "from", "get", "got", "had", "has", "have", "her", "here", "hers", "him",
+    "his", "how", "into", "its", "just", "like", "make", "many", "may", "more", "most", "much",
+    "must", "need", "not", "now", "off", "once", "only", "other", "out", "over", "own", "same",
+    "see", "she", "should", "some", "such", "take", "than", "that", "their", "theirs", "them",
+    "then", "there", "these", "they", "this", "those", "through", "too", "under", "until", "very",
+    "want", "was", "way", "were", "what", "when", "where", "which", "while", "who", "whom", "why",
+    "will", "with", "would", "you", "your", "yours",
+    // Common titles / domain words
+    "mrs", "miss", "prof", "doctor", "clinic", "hospital", "medical", "check", "checking",
+    "savings", "account", "balance", "payment", "invoice", "budget", "salary", "income", "taxes",
+    "tax", "blood", "pressure", "test", "results", "lab", "labs", "appointment", "follow", "visit",
+    "call", "email", "mail", "message", "letter", "draft", "reply", "question", "help", "advice",
+    "general", "normal", "high", "low", "good", "bad", "best", "better", "worse", "review",
+];
+
 /// A built index. See the module documentation.
 #[derive(Debug, Default)]
 pub struct EntitySet {
     phrases: HashMap<String, EntityTag>,
     emails: HashMap<String, EntityTag>,
+    /// Issue #91 (`ADR-074`): additional case-insensitive terms (distinctive single-word contact /
+    /// organization / merchant / account tokens >= 3 chars) for Layer 2 de-identification scanning.
+    /// Deliberately separate from `phrases` so Stage 2 intent routing (`Self::matches` / `count`)
+    /// keeps its exact Issue #99 semantics.
+    deidentify_terms: HashMap<String, EntityTag>,
 }
 
 /// The lowercase word tokens of `text`: runs of letters and digits, a possessive `'s` cut off.
@@ -212,6 +237,10 @@ fn parse_mailbox(from: &str) -> (Option<String>, Option<String>) {
     (None, address.contains('@').then_some(address))
 }
 
+fn is_deidentify_stop_word(word: &str) -> bool {
+    word.chars().count() < 3 || is_common(word) || DEIDENTIFY_STOP_WORDS.contains(&word)
+}
+
 impl EntitySet {
     /// Builds an index of at most [`MAX_ENTITIES`] entries. A name stored under several domains
     /// keeps the first one read; `public` entries are skipped.
@@ -239,6 +268,31 @@ impl EntitySet {
                 }
                 set.phrases.entry(phrase).or_insert(tag);
             }
+            // Issue #91 (`ADR-074`): populate Layer 2 de-identification dictionary with both full
+            // distinctive phrases and distinctive single words (>= 3 chars) from contacts,
+            // correspondents, merchants, and single-word vault titles/orgs/locations.
+            if set.deidentify_terms.len() < MAX_ENTITIES {
+                let raw_tokens: Vec<String> = words(&name)
+                    .into_iter()
+                    .filter(|t| !t.chars().any(|c| c.is_ascii_digit()))
+                    .collect();
+                if raw_tokens.len() == 1 {
+                    let only = &raw_tokens[0];
+                    if only.chars().all(char::is_alphabetic) && !is_deidentify_stop_word(only) {
+                        set.deidentify_terms.entry(only.clone()).or_insert(tag);
+                    }
+                } else if matches!(kind, EntityKind::Contact | EntityKind::Correspondent) {
+                    for token in &raw_tokens {
+                        if set.deidentify_terms.len() >= MAX_ENTITIES {
+                            break;
+                        }
+                        if token.chars().all(char::is_alphabetic) && !is_deidentify_stop_word(token)
+                        {
+                            set.deidentify_terms.entry(token.clone()).or_insert(tag);
+                        }
+                    }
+                }
+            }
         }
         for (address, domain, trust, kind) in sources.emails {
             if domain == DomainTag::Public || set.count() >= MAX_ENTITIES {
@@ -250,6 +304,87 @@ impl EntitySet {
             }
         }
         set
+    }
+
+    /// Issue #91 (`ADR-074`): case-insensitive word-boundary scan of `text` against live vault
+    /// entities (people, organizations, correspondents, merchants, accounts, locations/titles),
+    /// ignoring short stop-words (`< 3` chars). Returns deduplicated `(matched_term, EntityTag)`
+    /// pairs preferring longer multi-word phrase matches over constituent single-word hits.
+    #[must_use]
+    pub fn deidentify_hits(&self, text: &str) -> Vec<(String, EntityTag)> {
+        let mut phrase_hits: Vec<(String, EntityTag)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let tokens = words(text);
+        if !self.phrases.is_empty() && !tokens.is_empty() {
+            let mut window = String::new();
+            // Longest phrase match first so "zephyrine okafor" wins before single-word hits.
+            for len in (1..=MAX_PHRASE_TOKENS).rev() {
+                if tokens.len() < len {
+                    continue;
+                }
+                for start in 0..=tokens.len() - len {
+                    window.clear();
+                    for (n, token) in tokens[start..start + len].iter().enumerate() {
+                        if n > 0 {
+                            window.push(' ');
+                        }
+                        window.push_str(token);
+                    }
+                    if window.chars().count() < 3 {
+                        continue;
+                    }
+                    if let Some(tag) = self.phrases.get(&window) {
+                        if seen.insert(window.clone()) {
+                            phrase_hits.push((window.clone(), *tag));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.deidentify_terms.is_empty() && !tokens.is_empty() {
+            for token in &tokens {
+                if is_deidentify_stop_word(token) {
+                    continue;
+                }
+                // Skip single-word warning if already covered inside a matched multi-word phrase.
+                let covered_by_phrase = phrase_hits
+                    .iter()
+                    .any(|(phrase, _)| phrase.split(' ').any(|part| part == token));
+                if covered_by_phrase {
+                    continue;
+                }
+                if let Some(tag) = self.deidentify_terms.get(token) {
+                    if seen.insert(token.clone()) {
+                        phrase_hits.push((token.clone(), *tag));
+                    }
+                }
+            }
+        }
+
+        if !self.emails.is_empty() && text.contains('@') {
+            for word in text.split_whitespace() {
+                let word = word
+                    .trim_matches(|c: char| {
+                        !(c.is_alphanumeric()
+                            || c == '@'
+                            || c == '.'
+                            || c == '_'
+                            || c == '-'
+                            || c == '+')
+                    })
+                    .trim_end_matches('.')
+                    .to_lowercase();
+                if let Some(tag) = self.emails.get(&word) {
+                    if seen.insert(word.clone()) {
+                        phrase_hits.push((word, *tag));
+                    }
+                }
+            }
+        }
+
+        phrase_hits
     }
 
     /// How many entities the index holds.
@@ -405,6 +540,34 @@ impl VaultEntityIndex {
     pub async fn matches(&self, state: &AppState, message: &str) -> Result<EntityMatch, ApiError> {
         let set = self.current(|| load_sources(state)).await?;
         Ok(set.matches(message))
+    }
+
+    /// Issue #91 (`ADR-074`): returns the current [`EntitySet`] snapshot for Layer 2 scanning.
+    ///
+    /// # Errors
+    /// If the store cannot be read to build the index.
+    pub async fn snapshot(&self, state: &AppState) -> Result<std::sync::Arc<EntitySet>, ApiError> {
+        self.current(|| load_sources(state)).await
+    }
+
+    /// Returns the currently cached [`EntitySet`] without touching the store, if one is warm.
+    #[must_use]
+    pub fn cached_snapshot(&self) -> Option<std::sync::Arc<EntitySet>> {
+        self.lock_cached()
+            .as_ref()
+            .map(|hit| std::sync::Arc::clone(&hit.set))
+    }
+
+    /// Seeds a built [`EntitySet`] directly in RAM (tests).
+    #[cfg(test)]
+    pub(crate) fn seed_for_tests(&self, sources: EntitySources) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let set = std::sync::Arc::new(EntitySet::build(sources));
+        *self.lock_cached() = Some(Cached {
+            built_at: Instant::now(),
+            generation,
+            set,
+        });
     }
 
     /// The entities `message` names in an index built from `sources` (tests).

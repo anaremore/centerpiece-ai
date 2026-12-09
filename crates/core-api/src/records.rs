@@ -796,6 +796,9 @@ pub async fn put_policy(
         let _ordered = state.policy_write.lock().await;
         save_policy(&state.store, &policy).await?;
         state.router.update_policy(policy.clone()).await;
+        if core_router::is_strict_local_policy(&policy) {
+            state.ask_cloud_drafts.forget_all();
+        }
         let event = audit_event(actor, "privacy_policy", "updated", json!(policy));
         state.store.append_audit_event(&event).await?;
         Ok(Json(policy))
@@ -814,6 +817,8 @@ pub async fn tighten_policy(
         let policy = state.router.policy().await.tightened_to_strict_local();
         // First, so that it is in effect even if it cannot be saved.
         state.router.update_policy(policy.clone()).await;
+        // Issue #91 (`ADR-074`): drop any pending ask-cloud drafts when StrictLocal activates.
+        state.ask_cloud_drafts.forget_all();
         save_policy(&state.store, &policy).await?;
         // With a pinned policy the file wins at the next start; the latch keeps this until the
         // file's privacy settings change.
