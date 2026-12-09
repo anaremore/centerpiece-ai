@@ -110,6 +110,9 @@ export function LiveMicButton({
 
   function completeSession(myGen: number, text?: string, errorText?: string) {
     if (gen.current !== myGen) return;
+    // Advance generation so any still-pending `startMicRecording()` resolves into cancellation
+    // rather than leaving the microphone active underneath an error banner.
+    gen.current += 1;
     stream.current = undefined;
     recording.current?.cancel();
     recording.current = undefined;

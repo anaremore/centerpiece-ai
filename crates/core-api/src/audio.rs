@@ -1750,6 +1750,53 @@ mod tests {
             other => panic!("cookie without Origin must fail 403, got {other:?}"),
         }
 
+        // 2b. Cookie with non-canonical loopback alias Origin (`127.0.0.1` instead of `localhost`) -> 403.
+        let mut alias_origin_req = format!("ws://{addr}{}", crate::AUDIO_TRANSCRIBE_STREAM_PATH)
+            .into_client_request()
+            .expect("req");
+        alias_origin_req
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_str(&host).expect("host"));
+        alias_origin_req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_str(&format!("http://127.0.0.1:{}", addr.port())).expect("origin"),
+        );
+        alias_origin_req.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&cookie_pair).expect("cookie"),
+        );
+        match tokio_tungstenite::connect_async(alias_origin_req).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            }
+            other => panic!("cookie with non-canonical 127.0.0.1 Origin must fail 403, got {other:?}"),
+        }
+
+        // 2c. Cookie with `Sec-Fetch-Site: cross-site` -> 403.
+        let mut cross_site_req = format!("ws://{addr}{}", crate::AUDIO_TRANSCRIBE_STREAM_PATH)
+            .into_client_request()
+            .expect("req");
+        cross_site_req
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_str(&host).expect("host"));
+        cross_site_req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_str(&origin).expect("origin"),
+        );
+        cross_site_req
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        cross_site_req.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&cookie_pair).expect("cookie"),
+        );
+        match tokio_tungstenite::connect_async(cross_site_req).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            }
+            other => panic!("cookie with Sec-Fetch-Site: cross-site must fail 403, got {other:?}"),
+        }
+
         // 3. Cookie with exact Origin + Host succeeds without X-CP-CSRF (which browsers cannot set on WS).
         let mut good_cookie_req = format!("ws://{addr}{}", crate::AUDIO_TRANSCRIBE_STREAM_PATH)
             .into_client_request()

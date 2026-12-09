@@ -490,10 +490,10 @@ export function createStreamingSttClient(options: StreamingSttOptions): Streamin
     },
     stop() {
       if (settled || !usable || !socket) return false;
-      stopped = true;
       if (opened && socket.readyState === WS_OPEN) {
         try {
           socket.send(JSON.stringify({ op: "stop" }));
+          stopped = true;
           return true;
         } catch {
           failToFallback();
@@ -501,7 +501,11 @@ export function createStreamingSttClient(options: StreamingSttOptions): Streamin
         }
       }
       // Still connecting: onopen will flush pending frames and send `stop`.
-      return socket.readyState === WS_CONNECTING;
+      if (socket.readyState === WS_CONNECTING) {
+        stopped = true;
+        return true;
+      }
+      return false;
     },
     cancel() {
       if (settled) return;
