@@ -9,6 +9,7 @@
 //!   monotonic `TrustTaint::UntrustedExternal` propagation.
 //! - Compile-time `TaintedContext` -> `CloudCleared` outbound push gate with automatic
 //!   redaction to `insight.redacted_summary` and immutable `AuditEvent` logging.
+#![forbid(unsafe_code)]
 
 pub mod calendar;
 pub mod calm_rules;

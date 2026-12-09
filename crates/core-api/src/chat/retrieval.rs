@@ -411,72 +411,19 @@ async fn recall_memories(
     pinned_sources: &[String],
 ) -> Result<Vec<MemoryEntry>, ApiError> {
     let limit = filter.limit.unwrap_or(MAX_RETRIEVED_MEMORIES);
-    let mut pinned_entries = Vec::new();
-    if !pinned_sources.is_empty() && limit > 0 {
-        let mut pinned_lex: Vec<MemorySearchHit> = Vec::new();
-        let mut pinned_sem: Vec<MemorySearchHit> = Vec::new();
-        for slug in pinned_sources {
-            let scoped = MemoryFilter {
-                source_ref_prefix: Some(slug.clone()),
-                ..filter.clone()
-            };
-            let slug_slice = std::slice::from_ref(slug);
-            if !own.is_empty() {
-                for hit in state
-                    .store
-                    .search_memories_salient(&own.join(" "), &scoped)
-                    .await?
-                {
-                    if matches_pinned_source(&hit.entry.source_refs, slug_slice)
-                        && !pinned_lex.iter().any(|h| h.entry.id == hit.entry.id)
-                    {
-                        pinned_lex.push(hit);
-                    }
-                }
-            }
-            if !carried.is_empty() {
-                let all: Vec<&str> = own.iter().chain(carried).map(String::as_str).collect();
-                for hit in state
-                    .store
-                    .search_memories_salient(&all.join(" "), &scoped)
-                    .await?
-                {
-                    if matches_pinned_source(&hit.entry.source_refs, slug_slice)
-                        && !pinned_lex.iter().any(|h| h.entry.id == hit.entry.id)
-                    {
-                        pinned_lex.push(hit);
-                    }
-                }
-            }
-            if let Some(q) = query {
-                if let Ok(hits) = state
-                    .store
-                    .search_memories_hybrid("", Some(q), &scoped)
-                    .await
-                {
-                    for hit in hits {
-                        if matches_pinned_source(&hit.entry.source_refs, slug_slice)
-                            && !pinned_sem.iter().any(|h| h.entry.id == hit.entry.id)
-                        {
-                            pinned_sem.push(hit);
-                        }
-                    }
-                }
-            }
-        }
-        pinned_lex.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b.entry.updated_at.cmp(&a.entry.updated_at))
-                .then_with(|| a.entry.id.cmp(&b.entry.id))
-        });
-        if query.is_some() {
-            pinned_entries = fuse_recall(pinned_lex, pinned_sem, limit);
-        } else {
-            pinned_lex.truncate(limit);
-            pinned_entries = pinned_lex.into_iter().map(|h| h.entry).collect();
-        }
-    }
+    let mut pinned_entries = if !pinned_sources.is_empty() && limit > 0 {
+        // Single parameterized SQL predicate across all pinned slugs on exact delimiter
+        // boundaries (`slug`, `slug:`, `slug/`, `slug#`) before SQL top-K truncation.
+        let scoped = MemoryFilter {
+            source_ref_prefixes: pinned_sources.to_vec(),
+            ..filter.clone()
+        };
+        let mut entries = recall_memories_unscoped(state, query, own, carried, &scoped).await?;
+        entries.retain(|entry| matches_pinned_source(&entry.source_refs, pinned_sources));
+        entries
+    } else {
+        Vec::new()
+    };
 
     let regular = recall_memories_unscoped(state, query, own, carried, filter).await?;
     if pinned_entries.is_empty() {

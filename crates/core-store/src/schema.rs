@@ -2262,4 +2262,125 @@ mod tests {
             assert!(conn.execute(bad_sql, []).is_err(), "expected CHECK failure: {bad_sql}");
         }
     }
+
+    /// Issue #107 (`ADR-072`, review N3 / N-8): a version-22 database with `PRAGMA foreign_keys = ON`
+    /// and pre-existing `chat_threads` upgrades idempotently to version 23, gaining `spaces`,
+    /// `chat_threads.space_id` (`ON DELETE SET NULL`), indexes, and `CHECK (local_only_floor IN (0, 1))`.
+    #[test]
+    fn version_22_database_gains_spaces_and_thread_space_id() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign_keys");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+            MIGRATION_V14,
+            MIGRATION_V15,
+            MIGRATION_V16,
+            MIGRATION_V17,
+            MIGRATION_V18,
+            MIGRATION_V19,
+            MIGRATION_V20,
+            MIGRATION_V21,
+            MIGRATION_V22,
+        ] {
+            conn.execute_batch(batch).expect("v22 schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''),
+                       (11, ''), (12, ''), (13, ''), (14, ''), (15, ''), (16, ''), (17, ''), (18, ''), (19, ''), (20, ''), (21, ''), (22, '');
+             INSERT INTO chat_threads (id, title_enc, taint_domains_json, trust, created_at, updated_at)
+                VALUES ('t-pre-v23', x'00', '[]', 'trusted_user', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .expect("v22 seed");
+
+        apply_migrations(&mut conn).expect("upgrade to v23");
+        apply_migrations(&mut conn).expect("reopen is idempotent");
+
+        let v23: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version = 23",
+                [],
+                |r| r.get(0),
+            )
+            .expect("v23");
+        assert_eq!(v23, 1);
+
+        // Pre-existing thread survives with `space_id IS NULL`.
+        let pre_space_id: Option<String> = conn
+            .query_row(
+                "SELECT space_id FROM chat_threads WHERE id = 't-pre-v23'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("pre-v23 thread");
+        assert_eq!(pre_space_id, None);
+
+        for index in ["idx_spaces_updated_at", "idx_chat_threads_space_id"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                    [index],
+                    |r| r.get(0),
+                )
+                .expect("index");
+            assert!(exists, "{index}");
+        }
+
+        // Valid `local_only_floor` values (0 and 1) succeed.
+        conn.execute(
+            "INSERT INTO spaces (id, domain, local_only_floor, payload_enc, created_at, updated_at)
+             VALUES ('s1', 'finance', 1, x'00', '2026-12-09T00:00:00Z', '2026-12-09T00:00:00Z')",
+            [],
+        )
+        .expect("insert local_only_floor=1");
+        conn.execute(
+            "INSERT INTO spaces (id, domain, local_only_floor, payload_enc, created_at, updated_at)
+             VALUES ('s0', 'public', 0, x'00', '2026-12-09T00:00:00Z', '2026-12-09T00:00:00Z')",
+            [],
+        )
+        .expect("insert local_only_floor=0");
+
+        // `CHECK (local_only_floor IN (0, 1))` rejects invalid integers.
+        for bad_floor in [-1_i64, 2, 99] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO spaces (id, domain, local_only_floor, payload_enc, created_at, updated_at)
+                     VALUES (?1, 'finance', ?2, x'00', '2026-12-09T00:00:00Z', '2026-12-09T00:00:00Z')",
+                    rusqlite::params![format!("s-bad-{bad_floor}"), bad_floor],
+                )
+                .is_err(),
+                "expected CHECK failure for local_only_floor={bad_floor}"
+            );
+        }
+
+        // Foreign key ON DELETE SET NULL keeps the thread intact when its Space is deleted.
+        conn.execute(
+            "UPDATE chat_threads SET space_id = 's1' WHERE id = 't-pre-v23'",
+            [],
+        )
+        .expect("attach thread to space");
+        conn.execute("DELETE FROM spaces WHERE id = 's1'", [])
+            .expect("delete space");
+        let after_delete: Option<String> = conn
+            .query_row(
+                "SELECT space_id FROM chat_threads WHERE id = 't-pre-v23'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("thread survived space delete");
+        assert_eq!(after_delete, None);
+    }
 }

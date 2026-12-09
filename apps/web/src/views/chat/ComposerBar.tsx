@@ -390,6 +390,7 @@ export function ChatComposer({
   turnStart,
   policy,
   attachedDomains,
+  spaceLocalOnly = false,
 }: {
   active: boolean;
   onList: boolean;
@@ -430,6 +431,7 @@ export function ChatComposer({
   turnStart?: TurnStart;
   policy?: PrivacyPolicy;
   attachedDomains: Domain[];
+  spaceLocalOnly?: boolean;
 }) {
   return (
     <Composer
@@ -489,7 +491,7 @@ export function ChatComposer({
             >
               <option value="auto">Auto</option>
               <option value="force_local">Local model</option>
-              <option value="force_cloud" disabled={!cloudModel}>
+              <option value="force_cloud" disabled={!cloudModel || spaceLocalOnly}>
                 Cloud model
               </option>
             </Select>
@@ -527,7 +529,12 @@ export function ChatComposer({
         useMemory={useMemory}
         onUseMemory={onUseMemory}
         policy={policy}
-        local={target === "force_local" || !cloudModel || attachedDomains.length > 0}
+        local={
+          target === "force_local" ||
+          !cloudModel ||
+          attachedDomains.length > 0 ||
+          spaceLocalOnly
+        }
         attached={attachedDomains}
       />
       <Select
@@ -539,7 +546,7 @@ export function ChatComposer({
       >
         <option value="auto">Auto</option>
         <option value="force_local">Local model</option>
-        <option value="force_cloud" disabled={!cloudModel}>
+        <option value="force_cloud" disabled={!cloudModel || spaceLocalOnly}>
           Cloud model
         </option>
       </Select>

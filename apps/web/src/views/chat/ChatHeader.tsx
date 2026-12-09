@@ -83,21 +83,34 @@ export function ChatHeader({
         <div className="flex min-w-0 flex-col">
           <div className="flex min-w-0 items-center gap-2">
             <h1 className="min-w-0 truncate font-medium">{thread?.title ?? "New chat"}</h1>
-            {activeSpace && (
-              <button
-                type="button"
-                onClick={() => onEditSpace?.(activeSpace)}
-                title={
-                  spaceLocalOnly
-                    ? `${activeSpace.name} (Local-only Space)`
-                    : `${activeSpace.name} Space`
-                }
-                className="inline-flex max-w-[10rem] shrink-0 items-center gap-1 rounded-full border border-line bg-raised/70 px-2 py-0.5 text-[11px] font-medium text-muted transition-colors hover:border-line-strong hover:text-text"
-              >
-                {spaceLocalOnly && <Lock aria-hidden className="size-3 shrink-0" />}
-                <span className="truncate">{activeSpace.name}</span>
-              </button>
-            )}
+            {activeSpace &&
+              (onEditSpace ? (
+                <button
+                  type="button"
+                  onClick={() => onEditSpace(activeSpace)}
+                  title={
+                    spaceLocalOnly
+                      ? `${activeSpace.name} (Local-only Space)`
+                      : `${activeSpace.name} Space`
+                  }
+                  className="inline-flex max-w-[10rem] shrink-0 items-center gap-1 rounded-full border border-line bg-raised/70 px-2 py-0.5 text-[11px] font-medium text-muted transition-colors hover:border-line-strong hover:text-text"
+                >
+                  {spaceLocalOnly && <Lock aria-hidden className="size-3 shrink-0" />}
+                  <span className="truncate">{activeSpace.name}</span>
+                </button>
+              ) : (
+                <span
+                  title={
+                    spaceLocalOnly
+                      ? `${activeSpace.name} (Local-only Space)`
+                      : `${activeSpace.name} Space`
+                  }
+                  className="inline-flex max-w-[10rem] shrink-0 items-center gap-1 rounded-full border border-line bg-raised/70 px-2 py-0.5 text-[11px] font-medium text-muted"
+                >
+                  {spaceLocalOnly && <Lock aria-hidden className="size-3 shrink-0" />}
+                  <span className="truncate">{activeSpace.name}</span>
+                </span>
+              ))}
           </div>
           {/* Phones: where the chat goes, under its title, clear of Back and the actions. */}
           <div className="flex min-w-0 text-xs md:hidden">{privacyPill}</div>

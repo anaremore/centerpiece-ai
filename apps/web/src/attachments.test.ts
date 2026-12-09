@@ -338,14 +338,22 @@ describe("privacy preview", () => {
     assert.deepEqual(attachmentDomains([{ kind: "pdf" }, { kind: "text" }]), ["notes"]);
   });
 
-  it("locks the pill and the topic chip to Local while files are attached", () => {
+  it("locks the pill and the topic chip to Local while files are attached or in a LocalOnly Space", () => {
     const chat = source("./views/Chat.tsx");
     const composer = source("./views/chat/ComposerBar.tsx");
-    assert.match(chat, /locked=\{composer\.pillLocked \|\| \(!turn && files\.length > 0\)\}/);
-    assert.match(composer, /local=\{target === "force_local" \|\| !cloudModel \|\| attachedDomains\.length > 0\}/);
-    // A forced-cloud message with files is not sent at all (the daemon refuses it anyway).
+    assert.match(
+      chat,
+      /locked=\{composer\.pillLocked \|\| headerSpaceLocalOnly \|\| \(!turn && files\.length > 0\)\}/,
+    );
+    assert.match(
+      composer,
+      /local=\{\s*target === "force_local" \|\|\s*!cloudModel \|\|\s*attachedDomains\.length > 0 \|\|\s*spaceLocalOnly\s*\}/,
+    );
+    // A forced-cloud message with files or in a LocalOnly Space is not sent at all (the daemon refuses it anyway).
     assert.match(chat, /const filesBlocked = files\.length > 0 && target === "force_cloud"/);
-    assert.match(chat, /canSend=\{\(Boolean\(draft\.trim\(\)\) \|\| files\.length > 0\) && !filesBlocked\}/);
+    assert.match(chat, /const spaceBlocksCloud = headerSpaceLocalOnly && target === "force_cloud"/);
+    assert.match(chat, /const cloudBlocked = filesBlocked \|\| spaceBlocksCloud/);
+    assert.match(chat, /canSend=\{\(Boolean\(draft\.trim\(\)\) \|\| files\.length > 0\) && !cloudBlocked\}/);
   });
 });
 

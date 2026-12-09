@@ -121,6 +121,11 @@ impl MemoryStore for SqliteStore {
                 clauses.push(INCLUDE_SOURCE_REF_CLAUSE.to_owned());
                 push_source_ref_prefix(&mut p, prefix);
             }
+            if let Some(clause) =
+                push_source_ref_prefixes_clause("memories.", &filter.source_ref_prefixes, &mut p)
+            {
+                clauses.push(clause);
+            }
             if let Some(prefix) = filter.exclude_source_ref_prefix {
                 clauses.push(EXCLUDE_SOURCE_REF_CLAUSE.to_owned());
                 push_source_ref_prefix(&mut p, prefix);
@@ -489,5 +494,40 @@ pub(super) fn push_source_ref_prefix(p: &mut Vec<Value>, prefix: String) {
         i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX),
     ));
     p.push(Value::Text(prefix));
+}
+
+/// Issue #107 (`ADR-072`): builds a single parameterized SQL `EXISTS (...)` predicate matching
+/// `{alias}source_refs_json` against any slug in `prefixes` on an exact delimiter boundary
+/// (`slug`, `slug:`, `slug/`, or `slug#`).
+///
+/// Evaluated in SQL before `LIMIT` / `MEMORY_SCAN_LIMIT` truncation so similarly prefixed sources
+/// (e.g. `drop_folder:tax-archive:...`) can never starve `drop_folder:tax:...`, and all pinned
+/// sources execute in a single SQL query per trust leg.
+pub(super) fn push_source_ref_prefixes_clause(
+    alias: &str,
+    prefixes: &[String],
+    p: &mut Vec<Value>,
+) -> Option<String> {
+    let mut terms = Vec::new();
+    for slug in prefixes {
+        if slug.is_empty() {
+            continue;
+        }
+        terms.push("(value = ? OR substr(value, 1, ?) IN (?, ?, ?))".to_owned());
+        p.push(Value::Text(slug.clone()));
+        p.push(Value::Integer(
+            i64::try_from(slug.chars().count().saturating_add(1)).unwrap_or(i64::MAX),
+        ));
+        p.push(Value::Text(format!("{slug}:")));
+        p.push(Value::Text(format!("{slug}/")));
+        p.push(Value::Text(format!("{slug}#")));
+    }
+    if terms.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "EXISTS (SELECT 1 FROM json_each({alias}source_refs_json) WHERE {})",
+        terms.join(" OR ")
+    ))
 }
 

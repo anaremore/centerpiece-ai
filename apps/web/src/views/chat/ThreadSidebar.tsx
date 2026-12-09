@@ -72,8 +72,8 @@ function SpaceFilterBar({
   selectedSpaceId?: string;
   policy?: PrivacyPolicy;
   onSelect: (spaceId: string | undefined) => void;
-  onCreate: () => void;
-  onEdit: (space: Space) => void;
+  onCreate?: () => void;
+  onEdit?: (space: Space) => void;
 }) {
   const selected = spaces.find((s) => s.id === selectedSpaceId);
   return (
@@ -102,7 +102,7 @@ function SpaceFilterBar({
           </button>
         );
       })}
-      {selected && (
+      {selected && onEdit && (
         <button
           type="button"
           onClick={() => onEdit(selected)}
@@ -113,16 +113,18 @@ function SpaceFilterBar({
           <Pencil aria-hidden className="size-3" />
         </button>
       )}
-      <button
-        type="button"
-        onClick={onCreate}
-        aria-label="New Space"
-        title="New Space"
-        className="inline-flex min-h-7 items-center gap-0.5 rounded-full border border-dashed border-line px-2 text-xs text-muted transition-colors hover:border-line-strong hover:text-text"
-      >
-        <Plus aria-hidden className="size-3" />
-        Space
-      </button>
+      {onCreate && (
+        <button
+          type="button"
+          onClick={onCreate}
+          aria-label="New Space"
+          title="New Space"
+          className="inline-flex min-h-7 items-center gap-0.5 rounded-full border border-dashed border-line px-2 text-xs text-muted transition-colors hover:border-line-strong hover:text-text"
+        >
+          <Plus aria-hidden className="size-3" />
+          Space
+        </button>
+      )}
     </div>
   );
 }
@@ -165,8 +167,8 @@ export function DesktopThreadRail({
   selectedSpaceId?: string;
   policy?: PrivacyPolicy;
   onSelectSpace: (spaceId: string | undefined) => void;
-  onCreateSpace: () => void;
-  onEditSpace: (space: Space) => void;
+  onCreateSpace?: () => void;
+  onEditSpace?: (space: Space) => void;
   activeThreads: readonly Thread[];
   archivedThreads: readonly Thread[];
   currentId?: string;
@@ -330,8 +332,8 @@ export function ChatList({
   selectedSpaceId?: string;
   policy?: PrivacyPolicy;
   onSelectSpace: (spaceId: string | undefined) => void;
-  onCreateSpace: () => void;
-  onEditSpace: (space: Space) => void;
+  onCreateSpace?: () => void;
+  onEditSpace?: (space: Space) => void;
   active: readonly Thread[];
   archived: readonly Thread[];
   /** Issue #68: older active chats can be loaded. */

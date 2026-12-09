@@ -100,13 +100,17 @@ async fn reflex_turn(
 ) -> Result<Option<Event>, core_store::StoreError> {
     let request_id = Uuid::new_v4();
     let policy = state.router.policy().await;
-    let active_space = match thread.space_id {
-        Some(space_id) => state.store.get_space(space_id).await?,
-        None => None,
+    let (active_space, missing_space) = match thread.space_id {
+        Some(space_id) => match state.store.get_space(space_id).await? {
+            Some(space) => (Some(space), false),
+            None => (None, true),
+        },
+        None => (None, false),
     };
-    let space_local_only = active_space
-        .as_ref()
-        .is_some_and(|space| space.is_local_only(&policy));
+    let space_local_only = missing_space
+        || active_space
+            .as_ref()
+            .is_some_and(|space| space.is_local_only(&policy));
     let mut domains = turn_domains(message, None, ActiveCapabilities::ALL);
     if let Some(space) = &active_space {
         domains.insert(space.domain);
@@ -340,9 +344,20 @@ pub(super) async fn not_connected_guide(
         domains.extend(card.taint_domains());
     }
     let policy = state.router.policy().await;
+    let space_local_only = match thread.space_id {
+        Some(space_id) => match state.store.get_space(space_id).await? {
+            Some(space) => space.is_local_only(&policy),
+            // Missing Space row fails closed.
+            None => true,
+        },
+        None => false,
+    };
     Ok(Some(Guide {
         reply,
-        local_only: thread.locked_local || policy.contains_local_only(&domains),
+        local_only: thread.locked_local
+            || request.force_local_only
+            || space_local_only
+            || policy.contains_local_only(&domains),
     }))
 }
 

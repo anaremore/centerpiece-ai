@@ -435,6 +435,7 @@ pub struct ThreadPatch {
 /// `updated_at` stays.
 pub async fn update_thread(
     State(state): State<AppState>,
+    actor: Actor,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(patch): ApiJson<ThreadPatch>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -454,13 +455,27 @@ pub async fn update_thread(
             Ok(title.to_owned())
         })
         .transpose()?;
+    let not_found = || ApiError::not_found("thread");
+    let mut thread = state.store.get_thread(id).await?.ok_or_else(not_found)?;
+    // Issue #107 review (B-1): a paired remote device must never detach or move a thread out of
+    // its Space (failing closed regardless of whether the current Space row is LocalOnly, missing,
+    // or unreadable). Assigning an unattached thread into a Space remains allowed.
+    if matches!(actor, Actor::Device(_)) {
+        if let Some(new_space_id) = patch.space_id {
+            if thread.space_id.is_some() && new_space_id != thread.space_id {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "this_machine_only",
+                    "Threads can only be detached from or moved out of a Space on this machine.",
+                ));
+            }
+        }
+    }
     if let Some(Some(space_id)) = patch.space_id {
         if state.store.get_space(space_id).await?.is_none() {
             return Err(ApiError::not_found("space"));
         }
     }
-    let not_found = || ApiError::not_found("thread");
-    let mut thread = state.store.get_thread(id).await?.ok_or_else(not_found)?;
     if let Some(title) = title {
         thread = state
             .store
@@ -485,6 +500,7 @@ pub async fn update_thread(
             .set_thread_space(id, space_id)
             .await?
             .ok_or_else(not_found)?;
+        state.consents.forget_thread_turns(id);
     }
     Ok(Json(thread))
 }

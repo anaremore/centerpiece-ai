@@ -995,9 +995,9 @@ fn user_routes() -> Router<AppState> {
             "/threads",
             get(chat::list_threads).post(records::create_thread),
         )
-        // Issue #107 (`ADR-072`): taint-scoped Spaces, here and on paired E2EE devices.
-        .route("/spaces", get(spaces::list).post(spaces::create))
-        .route("/spaces/:id", patch(spaces::update).delete(spaces::delete))
+        // Issue #107 (`ADR-072`): read-only Spaces list on paired E2EE devices too (mutations are
+        // local-only on `app()` so a stolen phone can never weaken a Space's privacy floor).
+        .route("/spaces", get(spaces::list))
         // Issue #68: search of the user's own chats, decrypted in RAM only. Paired devices too:
         // they can already read every thread and message.
         .route("/threads/search", get(chat::search_threads))
@@ -1137,6 +1137,10 @@ pub fn app(state: AppState) -> Router {
         .route("/devices/pair/qr", post(devices::pair_qr))
         .route("/devices/pair/pin", post(devices::pair_pin))
         .route("/privacy/policy", put(records::put_policy))
+        // Issue #107 (`ADR-072`): Space mutations stay on this machine so paired devices can never
+        // weaken a Space's `local_only_floor`, domain, or brief. `GET /spaces` is in `user_routes`.
+        .route("/spaces", post(spaces::create))
+        .route("/spaces/:id", patch(spaces::update).delete(spaces::delete))
         // Renaming a device or changing its platform or role (Issue #10b): this machine only, so
         // a paired device can never raise its own role.
         .route("/devices/:id", patch(devices::update))

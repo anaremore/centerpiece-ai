@@ -1073,8 +1073,7 @@ pub(crate) async fn prehydrate_weather_card(
         Some(space_id) => {
             match core_store::SpaceStore::get_space(state.store.as_ref(), space_id).await {
                 Ok(Some(space)) => space.is_local_only(&policy) || space.domain != DomainTag::Public,
-                Ok(None) => false,
-                Err(_) => true,
+                Ok(None) | Err(_) => true,
             }
         }
         None => false,

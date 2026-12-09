@@ -12,6 +12,7 @@ mod local_models;
 mod ollama_native;
 mod reasoning_effort;
 mod router_integration;
+mod spaces;
 mod subscription_cli;
 mod tool_promise;
 mod usage_ledger;

@@ -1262,8 +1262,7 @@ pub(crate) async fn prehydrate_for_text_only_cloud(
                             Ok(Some(space)) => {
                                 space.is_local_only(&policy) || space.domain != DomainTag::Public
                             }
-                            Ok(None) => false,
-                            Err(_) => true,
+                            Ok(None) | Err(_) => true,
                         }
                     }
                     None => false,

@@ -44,10 +44,14 @@ pub(crate) async fn build_request_with(
         .await?
         .ok_or_else(|| ApiError::not_found("thread"))?;
     // Issue #107 (`ADR-072`): load the thread's taint-scoped Space if assigned.
-    // Fails closed if the Space row's AEAD authentication fails (e.g., tampered floor/domain).
-    let active_space = match thread.space_id {
-        Some(space_id) => state.store.get_space(space_id).await?,
-        None => None,
+    // Fails closed if the Space row's AEAD authentication fails (e.g., tampered floor/domain)
+    // or if the Space row is missing (`Ok(None)`).
+    let (active_space, missing_space) = match thread.space_id {
+        Some(space_id) => match state.store.get_space(space_id).await? {
+            Some(space) => (Some(space), false),
+            None => (None, true),
+        },
+        None => (None, false),
     };
     let mut typed = typed_turn_domains(state, body, ActiveCapabilities::ALL).await?;
     // Issue #52: a device domain found in the typed words counts only on a hub that can serve it.
@@ -72,7 +76,7 @@ pub(crate) async fn build_request_with(
     let mut domains = routing.domains.clone();
     let own_domains = routing.own.clone();
     let mut recall_mode = routing.recall;
-    let mut space_local_only = false;
+    let mut space_local_only = missing_space;
     if let Some(space) = &active_space {
         // Monotonically union the Space's domain into the turn's domains.
         domains.insert(space.domain);
@@ -85,6 +89,8 @@ pub(crate) async fn build_request_with(
         {
             recall_mode = RecallMode::Filtered;
         }
+    } else if missing_space && recall_mode == RecallMode::PublicOnly {
+        recall_mode = RecallMode::Filtered;
     }
     let mut request = RouteRequest::new(
         body.thread_id,

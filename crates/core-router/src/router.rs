@@ -1858,25 +1858,28 @@ impl ModelRouter {
         let mut history = self.threads.list_messages(req.thread_id, None).await?;
 
         // Issue #107 (`ADR-072`): load the thread's authoritative Space under the per-thread lock.
-        // Fails closed on AEAD tamper (`StoreError::Crypto`) or if a thread has `space_id` set
-        // without a configured `SpaceStore`.
-        let (active_space, missing_space_store) = match thread.space_id {
+        // Fails closed on AEAD tamper (`StoreError::Crypto`), on a missing Space row (`Ok(None)`),
+        // or if a thread has `space_id` set without a configured `SpaceStore`.
+        let (active_space, unresolved_space) = match thread.space_id {
             Some(space_id) => match self.space_store() {
-                Some(store) => (store.get_space(space_id).await?, false),
+                Some(store) => match store.get_space(space_id).await? {
+                    Some(space) => (Some(space), false),
+                    None => (None, true),
+                },
                 None => (None, true),
             },
             None => (None, false),
         };
+        // Always strip any pre-attached Space brief before re-injecting the live Space's brief
+        // under the per-thread lock so redeemed consent tokens never send a detached/edited brief.
+        req.retrieved_memories.retain(|m| {
+            !m.source_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with(SPACE_BRIEF_SOURCE_PREFIX))
+        });
         if let Some(space) = &active_space {
             if let Some(brief_ctx) = space_brief_context(space) {
-                let already_present = req.retrieved_memories.iter().any(|m| {
-                    m.source_ref
-                        .as_deref()
-                        .is_some_and(|r| r.starts_with(SPACE_BRIEF_SOURCE_PREFIX))
-                });
-                if !already_present {
-                    req.retrieved_memories.push(brief_ctx);
-                }
+                req.retrieved_memories.push(brief_ctx);
             }
         }
 
@@ -1945,7 +1948,7 @@ impl ModelRouter {
             }
         }
 
-        let space_local_only = missing_space_store
+        let space_local_only = unresolved_space
             || active_space
                 .as_ref()
                 .is_some_and(|space| space.is_local_only(&policy));

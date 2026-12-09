@@ -17,8 +17,9 @@ use crate::salient;
 use crate::traits::{MemoryFilter, MemorySearchHit, QueryEmbedding};
 
 use super::memories::{
-    lifecycle_clauses, push_source_ref_prefix, read_memory_row, EXCLUDE_SOURCE_REF_CLAUSE,
-    EXCLUDE_SOURCE_REF_CLAUSE_M, INCLUDE_SOURCE_REF_CLAUSE, INCLUDE_SOURCE_REF_CLAUSE_M,
+    lifecycle_clauses, push_source_ref_prefix, push_source_ref_prefixes_clause, read_memory_row,
+    EXCLUDE_SOURCE_REF_CLAUSE, EXCLUDE_SOURCE_REF_CLAUSE_M, INCLUDE_SOURCE_REF_CLAUSE,
+    INCLUDE_SOURCE_REF_CLAUSE_M,
 };
 use super::{fmt_ts, limit_to_i64, parse_ts, parse_uuid, SqliteStore};
 
@@ -525,6 +526,12 @@ fn search_memories_salient_single_trust(
         sql.push_str(INCLUDE_SOURCE_REF_CLAUSE_M);
         push_source_ref_prefix(&mut p, prefix.clone());
     }
+    if let Some(clause) =
+        push_source_ref_prefixes_clause("m.", &filter.source_ref_prefixes, &mut p)
+    {
+        sql.push_str(" AND ");
+        sql.push_str(&clause);
+    }
     if let Some(prefix) = filter.exclude_source_ref_prefix.as_ref() {
         sql.push_str(" AND ");
         sql.push_str(EXCLUDE_SOURCE_REF_CLAUSE_M);
@@ -783,6 +790,11 @@ fn score_sealed_embeddings(
         clauses.push(INCLUDE_SOURCE_REF_CLAUSE.to_owned());
         push_source_ref_prefix(&mut p, prefix);
     }
+    if let Some(clause) =
+        push_source_ref_prefixes_clause("memories.", &filter.source_ref_prefixes, &mut p)
+    {
+        clauses.push(clause);
+    }
     if let Some(prefix) = filter.exclude_source_ref_prefix.clone() {
         clauses.push(EXCLUDE_SOURCE_REF_CLAUSE.to_owned());
         push_source_ref_prefix(&mut p, prefix);
@@ -900,6 +912,12 @@ fn fts_hits(
                 sql.push_str(INCLUDE_SOURCE_REF_CLAUSE_M);
                 push_source_ref_prefix(&mut p, prefix);
             }
+            if let Some(clause) =
+                push_source_ref_prefixes_clause("m.", &filter.source_ref_prefixes, &mut p)
+            {
+                sql.push_str(" AND ");
+                sql.push_str(&clause);
+            }
             if let Some(prefix) = filter.exclude_source_ref_prefix {
                 sql.push_str(" AND ");
                 sql.push_str(EXCLUDE_SOURCE_REF_CLAUSE_M);
@@ -964,6 +982,11 @@ fn fts_hits(
             if let Some(prefix) = filter.source_ref_prefix {
                 clauses.push(INCLUDE_SOURCE_REF_CLAUSE.to_owned());
                 push_source_ref_prefix(&mut p, prefix);
+            }
+            if let Some(clause) =
+                push_source_ref_prefixes_clause("memories.", &filter.source_ref_prefixes, &mut p)
+            {
+                clauses.push(clause);
             }
             if let Some(prefix) = filter.exclude_source_ref_prefix {
                 clauses.push(EXCLUDE_SOURCE_REF_CLAUSE.to_owned());

@@ -60,8 +60,6 @@ import { ChatComposer } from "./chat/ComposerBar";
 import { PrivacyPill, richer } from "./chat/PrivacyControls";
 import { replyPlayer } from "./chat/replyPlayer";
 import { isSpaceLocalOnly } from "./chat/spacesModel";
-
-const SpaceModal = lazy(() => import("./chat/SpaceModal"));
 import {
   ArchivedUndoToast,
   ChatList,
@@ -74,6 +72,8 @@ import { type MessageAction, NO_MODELS, type Turn } from "./chat/types";
 import { useThreadList } from "./chat/useThreadList";
 import { type Unsettled, useTurnStream } from "./chat/useTurnStream";
 import { useVoiceMemo } from "./chat/useVoiceMemo";
+
+const SpaceModal = lazy(() => import("./chat/SpaceModal"));
 
 /** The browser's own idea of whether it is online. */
 function subscribeOnline(onChange: () => void) {
@@ -417,7 +417,7 @@ export function Chat({
     const sent = tray.getSnapshot();
     // Files alone may start a turn: the daemon then asks about them with ATTACHMENT_ONLY_PROMPT.
     const sending = text || (sent.length > 0 ? ATTACHMENT_ONLY_PROMPT : "");
-    if (!canStartTurn(Boolean(turn), sending) || filesBlocked || encoding.current) return;
+    if (!canStartTurn(Boolean(turn), sending) || cloudBlocked || encoding.current) return;
     const signal = shown.current.signal;
     let attachments;
     if (sent.length > 0) {
@@ -510,6 +510,7 @@ export function Chat({
     const prompt = promptBefore(messages, messages.findIndex((m) => m.id === reply.id));
     if (!prompt || !canStartTurn(Boolean(turn), prompt.content)) return;
     if (!isRetryablePrompt(prompt)) return;
+    if (origin === "retry_cloud" && headerSpaceLocalOnly) return;
     if (
       origin === "retry_cloud" &&
       !canRetryOnCloud({
@@ -638,13 +639,15 @@ export function Chat({
     ? spaceItems.find((s) => s.id === thread.space_id)
     : spaceItems.find((s) => s.id === selectedSpaceId);
   const headerSpaceLocalOnly = headerSpace ? isSpaceLocalOnly(headerSpace, policy.data) : false;
+  const spaceBlocksCloud = headerSpaceLocalOnly && target === "force_cloud";
+  const cloudBlocked = filesBlocked || spaceBlocksCloud;
 
   const replyingId = turn && !turn.question ? thread?.id : undefined;
   // Issue #94: a touchscreen shows the action row of this reply alone until another is tapped.
   const latestReply = messages.findLastIndex((message) => message.role === "assistant");
   const privacyPill = (
     <PrivacyPill
-      locked={composer.pillLocked || (!turn && files.length > 0)}
+      locked={composer.pillLocked || headerSpaceLocalOnly || (!turn && files.length > 0)}
       start={turn?.start}
       lastModel={lastModel}
       cloudModel={cloudModel}
@@ -663,8 +666,8 @@ export function Chat({
         selectedSpaceId={selectedSpaceId}
         policy={policy.data}
         onSelectSpace={setSelectedSpaceId}
-        onCreateSpace={() => setSpaceModal({ open: true })}
-        onEditSpace={(space) => setSpaceModal({ open: true, space })}
+        onCreateSpace={isRemote ? undefined : () => setSpaceModal({ open: true })}
+        onEditSpace={isRemote ? undefined : (space) => setSpaceModal({ open: true, space })}
         activeThreads={list.activeThreads}
         archivedThreads={list.archived.data ?? []}
         currentId={thread?.id}
@@ -695,8 +698,8 @@ export function Chat({
         selectedSpaceId={selectedSpaceId}
         policy={policy.data}
         onSelectSpace={setSelectedSpaceId}
-        onCreateSpace={() => setSpaceModal({ open: true })}
-        onEditSpace={(space) => setSpaceModal({ open: true, space })}
+        onCreateSpace={isRemote ? undefined : () => setSpaceModal({ open: true })}
+        onEditSpace={isRemote ? undefined : (space) => setSpaceModal({ open: true, space })}
         active={list.activeThreads}
         canLoadMore={Boolean(list.moreCursor)}
         loadingMore={list.loadingMore}
@@ -761,7 +764,7 @@ export function Chat({
           thread={thread}
           activeSpace={headerSpace}
           spaceLocalOnly={headerSpaceLocalOnly}
-          onEditSpace={(space) => setSpaceModal({ open: true, space })}
+          onEditSpace={isRemote ? undefined : (space) => setSpaceModal({ open: true, space })}
           hasMessages={messages.length > 0}
           threadsHidden={threadsHidden}
           isRemote={isRemote}
@@ -843,12 +846,15 @@ export function Chat({
           files={files}
           onRemoveFile={(id) => tray.remove(id)}
           onFiles={addFiles}
-          canSend={(Boolean(draft.trim()) || files.length > 0) && !filesBlocked}
+          canSend={(Boolean(draft.trim()) || files.length > 0) && !cloudBlocked}
           notice={
             filesBlocked
               ? "Attached files stay on this machine, so this message can't go to the cloud model. Choose Auto or Local model."
-              : fileNote
+              : spaceBlocksCloud
+                ? "This Space stays on this machine, so messages can't go to the cloud model. Choose Auto or Local model."
+                : fileNote
           }
+          spaceLocalOnly={headerSpaceLocalOnly}
           onTranscript={(text) => setDraft((current) => appendTranscript(current, text))}
           onMicError={(message) => setMemo({ kind: "failed", name: "recording", message })}
           override={override}
@@ -874,7 +880,7 @@ export function Chat({
         />
       </section>
       <ArchivedUndoToast archivedUndo={list.archivedUndo} onUndo={list.undoArchive} />
-      {spaceModal && (
+      {!isRemote && spaceModal && (
         <Suspense fallback={null}>
           <SpaceModal
             key={spaceModal.space?.id ?? "new"}

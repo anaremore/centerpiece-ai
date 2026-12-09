@@ -5,6 +5,7 @@
 //! server-authoritative `ChatThread` taint locking, 3-Zone Prefix-Stable Sandwich
 //! prompt assembly with `<context_data>` escape defense, direct SSE streaming, and
 //! immutable redacted `AuditEvent` logging.
+#![forbid(unsafe_code)]
 
 pub mod attachments;
 pub mod breadcrumb;
