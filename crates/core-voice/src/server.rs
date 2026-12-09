@@ -508,7 +508,34 @@ pub async fn serve_voice(
         stdout.write_all(ready_line(addr).as_bytes())?;
         stdout.flush()?;
     }
-    axum::serve(listener, router(VoiceServerState::new(stt, tts)))
+    let state = VoiceServerState::new(stt, tts);
+    // Warm up Kokoro's G2P dictionary and ONNX Runtime arena in the background right after `READY`
+    // so the first live wake-word turn pays zero cold-start penalty without delaying startup.
+    if let (Some(tts_engine), Some(voice)) = (
+        state.tts.clone(),
+        state
+            .voices
+            .iter()
+            .find(|v| v.as_str() == DEFAULT_TTS_VOICE)
+            .or_else(|| state.voices.first())
+            .cloned(),
+    ) {
+        let permit_sem = Arc::clone(&state.tts_permit);
+        tokio::spawn(async move {
+            let Ok(permit) = permit_sem.acquire_owned().await else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut engine = tts_engine
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = engine.synthesize("Hi.", &voice, DEFAULT_KOKORO_SPEED);
+            })
+            .await;
+        });
+    }
+    axum::serve(listener, router(state))
         .with_graceful_shutdown(stop_signal(stop_on_stdin_close))
         .await?;
     Ok(())

@@ -46,7 +46,8 @@ pub use server::{
 pub use wav::{decode_wav_16k, encode_wav_pcm16_mono};
 
 /// Threads of each ONNX Runtime session (`intra_op_num_threads`).
-pub const INTRA_OP_THREADS: usize = 4;
+/// Measured sweet spot on multi-core CPUs (6 avoids cross-CCD overhead while outperforming 4).
+pub const INTRA_OP_THREADS: usize = 6;
 
 /// Loads ONNX Runtime from `dylib` (the pinned library in `<voice_dir>/lib/`) and commits the
 /// process-wide environment. Call it once, before any engine is loaded.

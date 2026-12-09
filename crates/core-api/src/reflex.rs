@@ -20,6 +20,7 @@
 //! - Hue reflexes need the built-in `hue` tools and at least one paired bridge; Spotify reflexes
 //!   need the built-in `spotify` tools registered on the host.
 
+use chrono::{DateTime, Local};
 use core_connectors::{hue::parse_hue_color, HueSnapshot};
 use serde_json::{json, Map, Value};
 
@@ -525,6 +526,69 @@ fn resolve_scene(scene: &str, room: Option<&str>, snapshots: &[HueSnapshot]) -> 
         arguments,
         confirmation,
     })
+}
+
+/// Deterministic zero-LLM local replies (time, date, day of week) that need no MCP tool call and
+/// run in `< 1 ms` from the host's local clock. Returns `None` for anything ambiguous (e.g. a
+/// different city's timezone or relative days like "tomorrow") so the model handles it.
+pub(crate) fn match_local_reply(message: &str) -> Option<String> {
+    match_local_reply_at(message, Local::now())
+}
+
+pub(crate) fn match_local_reply_at(message: &str, now: DateTime<Local>) -> Option<String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_REFLEX_CHARS {
+        return None;
+    }
+    let lower = trimmed.to_lowercase().replace('\u{2019}', "'");
+    let body = lower.trim_end_matches(['.', '!', '?']).trim_end();
+    if body.is_empty()
+        || !body
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == ' ' || c == '\'')
+    {
+        return None;
+    }
+    let mut words: Vec<&str> = body.split_whitespace().collect();
+    if words.first() == Some(&"please") {
+        words.remove(0);
+    }
+    if words.last() == Some(&"please") {
+        words.pop();
+    }
+    if words.is_empty() || words.iter().any(|w| NOT_SINGLE_INTENT.contains(w)) {
+        return None;
+    }
+    let normalized = words.join(" ");
+    match normalized.as_str() {
+        "what time is it"
+        | "what's the time"
+        | "whats the time"
+        | "what is the time"
+        | "tell me the time"
+        | "current time"
+        | "time" => {
+            let formatted = now.format("%-I:%M %p").to_string();
+            Some(format!("It's {formatted}."))
+        }
+        "what's the date"
+        | "whats the date"
+        | "what is the date"
+        | "what's today's date"
+        | "whats todays date"
+        | "what is today's date"
+        | "what is todays date"
+        | "today's date"
+        | "todays date"
+        | "what day is it"
+        | "what day is today"
+        | "what's today"
+        | "whats today" => {
+            let formatted = now.format("%A, %B %-d").to_string();
+            Some(format!("Today is {formatted}."))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

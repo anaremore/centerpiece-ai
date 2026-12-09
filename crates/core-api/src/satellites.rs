@@ -70,12 +70,14 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use core_audio::{EndpointState, EndpointerConfig, SpeechEndpointer};
+use core_audio::{
+    EndpointState, EndpointerConfig, SentenceChunker, SpeechEndpointer, DEFAULT_SENTENCE_MAX_CHARS,
+};
 use core_mcp::{GateContext, McpInvokeOutcome, McpToolCall};
 use core_router::{RouteRequest, RouteTarget, SelectedBackend, StreamChunk};
 use core_satellites::{
     audio::{
-        pcm16_16k_wav, pcm_chunks, test_chime_pcm, tts_wav_to_satellite_pcm,
+        pcm16_16k_wav, pcm_chunks, test_chime_pcm, thinking_cue_pcm, tts_wav_to_satellite_pcm,
         SATELLITE_BYTES_PER_SECOND, TTS_CHUNK_BYTES,
     },
     bridge_speaker_name,
@@ -90,7 +92,8 @@ use core_satellites::{
 };
 use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult, ThreadStore};
 use core_types::{
-    ActiveCapabilities, ChatThread, DomainTag, TaintedContext, TrustTaint, TurnSurface, APP_NAME,
+    ActiveCapabilities, ChatThread, DomainTag, ReasoningEffort, TaintedContext, TrustTaint,
+    TurnSurface, APP_NAME,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
@@ -153,6 +156,9 @@ pub(crate) struct VoiceTimings {
     pub dead_after: Duration,
     /// How far TTS audio may run ahead of real time.
     pub tts_prebuffer: Duration,
+    /// Optional delay after `SttEnd` before playing a subtle in-RAM thinking cue on non-reflex
+    /// turns when the first real spoken PCM is not ready yet. `None` disables the cue.
+    pub backchannel_delay: Option<Duration>,
     /// First and largest pause between redials.
     pub backoff_min: Duration,
     pub backoff_max: Duration,
@@ -167,6 +173,7 @@ impl Default for VoiceTimings {
             keepalive: Duration::from_secs(20),
             dead_after: Duration::from_secs(65),
             tts_prebuffer: Duration::from_millis(500),
+            backchannel_delay: Some(Duration::from_millis(450)),
             backoff_min: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
         }
@@ -323,8 +330,30 @@ pub(crate) trait SatelliteBrain: Send + Sync {
         transcript: &str,
         satellite: &SatelliteContext,
     ) -> Result<String, TurnError>;
+    /// Streams a local-only chat answer as incremental text deltas so sentence 1 can enter TTS
+    /// before the full reply finishes. Defaults to forwarding [`Self::chat_local`].
+    async fn chat_local_stream(
+        &self,
+        transcript: &str,
+        satellite: &SatelliteContext,
+        deltas: mpsc::Sender<String>,
+    ) -> Result<(), TurnError> {
+        let reply = self.chat_local(transcript, satellite).await?;
+        let _ = deltas.send(reply).await;
+        Ok(())
+    }
     /// One sentence as a WAV (any rate the satellite helpers accept; Kokoro answers 24 kHz).
     async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError>;
+    /// One sentence directly as 16 kHz mono 16-bit LE PCM for a satellite. Defaults to
+    /// [`Self::synthesize`] + off-thread resampling; production caches short reflex confirmations
+    /// in RAM for 0 ms repeat TTS latency.
+    async fn synthesize_pcm(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
+        let wav = self.synthesize(sentence).await?;
+        tokio::task::spawn_blocking(move || tts_wav_to_satellite_pcm(&wav))
+            .await
+            .map_err(|_| TurnError::TtsFailed)?
+            .map_err(|_| TurnError::TtsFailed)
+    }
     /// Records how a turn ended (metadata only).
     async fn record(&self, _satellite: &SatelliteContext, _outcome: &'static str) {}
 }
@@ -384,25 +413,23 @@ pub(crate) fn room_hinted(transcript: &str, room: &str) -> Option<String> {
     Some(out.join(" "))
 }
 
-/// Lane 0 with the room hint first, then the transcript as said, then a local-only chat turn.
-/// Returns the reply and which lane answered.
-async fn respond(
+/// Lane 0 with the room hint first, then the transcript as said.
+async fn try_reflex(
     brain: &dyn SatelliteBrain,
     transcript: &str,
     satellite: &SatelliteContext,
-) -> Result<(String, &'static str), TurnError> {
+) -> Option<(String, &'static str)> {
     if let Some(room) = satellite.room.as_deref() {
         if let Some(hinted) = room_hinted(transcript, room) {
             if let Some(reply) = brain.reflex(&hinted, satellite).await {
-                return Ok((reply, "reflex_room"));
+                return Some((reply, "reflex_room"));
             }
         }
     }
     if let Some(reply) = brain.reflex(transcript, satellite).await {
-        return Ok((reply, "reflex"));
+        return Some((reply, "reflex"));
     }
-    let reply = brain.chat_local(transcript, satellite).await?;
-    Ok((reply, "chat_local"))
+    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -512,7 +539,8 @@ struct CaptureStep {
 
 /// Satellite room-mic endpointer parameters:
 /// - `min_speech_ms = 180`: ignore brief clicks/pops.
-/// - `trailing_silence_ms = 1_100`: natural conversational pause after speech.
+/// - `trailing_silence_ms = 700`: crisp endpointing for voice commands (saves 400 ms per turn vs
+///   the previous 1 100 ms while staying comfortably above natural intra-word pauses).
 /// - `max_utterance_ms = 30_000`: aligns with `MAX_CAPTURE_BYTES` (30 s at 16 kHz i16).
 /// - `max_initial_silence_ms = 5_000`: cleanly close false wake-word triggers in 5 s.
 /// - `min_rms_threshold = 0.0025`: far-field ES7210 room-mic floor (`~82` / `32768`, ~4–5× above
@@ -522,7 +550,7 @@ fn satellite_endpointer() -> SpeechEndpointer {
     let config = EndpointerConfig {
         sample_rate_hz: 16_000,
         min_speech_ms: 180,
-        trailing_silence_ms: 1_100,
+        trailing_silence_ms: 700,
         max_utterance_ms: 30_000,
         max_initial_silence_ms: 5_000,
         min_rms_threshold: 0.0025,
@@ -1147,11 +1175,61 @@ async fn turn_steps(
     let keep_paused = is_pause_or_stop_utterance(text);
     send_event(&parts.sender, VoiceAssistantEvent::SttEnd, &[("text", text)]).await?;
     send_event(&parts.sender, VoiceAssistantEvent::IntentStart, &[]).await?;
-    let (reply, lane) = respond(parts.brain.as_ref(), text, satellite).await?;
-    let reply = Zeroizing::new(reply);
-    send_event(&parts.sender, VoiceAssistantEvent::IntentEnd, &[]).await?;
-    speak(parts, &reply).await?;
-    Ok((lane, keep_paused))
+    if let Some((reply, lane)) = try_reflex(parts.brain.as_ref(), text, satellite).await {
+        let reply = Zeroizing::new(reply);
+        send_event(&parts.sender, VoiceAssistantEvent::IntentEnd, &[]).await?;
+        speak(parts, &reply).await?;
+        return Ok((lane, keep_paused));
+    }
+
+    // Local LLM turn: stream tokens straight into early-clause chunking -> pipelined Kokoro TTS
+    // so sentence/clause 1 begins synthesizing as soon as the first clause arrives.
+    let (delta_tx, mut delta_rx) = mpsc::channel::<String>(32);
+    let (sentence_tx, sentence_rx) = mpsc::channel::<Zeroizing<String>>(8);
+
+    let brain_for_chat = Arc::clone(&parts.brain);
+    let transcript_owned = Zeroizing::new(text.to_owned());
+    let sat_owned = satellite.clone();
+    let chat_task = AbortOnDrop::spawn(async move {
+        brain_for_chat
+            .chat_local_stream(&transcript_owned, &sat_owned, delta_tx)
+            .await
+    });
+
+    let chunker_task = AbortOnDrop::spawn(async move {
+        let mut chunker = SatelliteChunker::new(MAX_SPOKEN_CHARS);
+        while let Some(delta) = delta_rx.recv().await {
+            for piece in chunker.push(&delta) {
+                if sentence_tx.send(piece).await.is_err() {
+                    return;
+                }
+            }
+        }
+        for piece in chunker.finish() {
+            let _ = sentence_tx.send(piece).await;
+        }
+    });
+
+    let speak_res = speak_stream(parts, sentence_rx, true).await;
+    drop(chunker_task);
+    match speak_res {
+        Ok(()) => {
+            // Ensure the LLM stream itself didn't fail (e.g. NotLocal or mid-stream error).
+            match chat_task.join().await {
+                Ok(Ok(())) => Ok(("chat_local", keep_paused)),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(TurnError::ChatFailed),
+            }
+        }
+        Err(TurnError::NothingToSay) => {
+            // Propagate an underlying LLM error (e.g. NotLocal / ChatFailed) over NothingToSay.
+            match chat_task.join().await {
+                Ok(Err(err)) => Err(err),
+                _ => Err(TurnError::NothingToSay),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Keeps TTS audio at most `prebuffer` ahead of real time, so the satellite's playback buffer
@@ -1209,42 +1287,285 @@ async fn end_audio_stream(sender: &SessionSender) -> Result<(), TurnError> {
     send_event(sender, VoiceAssistantEvent::TtsStreamEnd, &[]).await
 }
 
-/// Speaks `reply`: `TtsStart`, `TtsEnd` (with a non-empty `url` so ESPHome transitions from
-/// `AWAITING_RESPONSE` into `STREAMING_RESPONSE` and drains `speaker_buffer_` in real time),
-/// `TtsStreamStart`, the audio sentence by sentence (the next sentence is synthesized while the
-/// current one streams), `TtsStreamEnd`.
+/// Minimum characters before splitting chunk 1 on a mid-sentence clause boundary (`,`, `;`, `:`,
+/// `—`) so Kokoro starts speaking the opening phrase immediately instead of waiting for a long
+/// first sentence.
+const FIRST_CLAUSE_MIN_CHARS: usize = 28;
+
+/// Streaming speech chunker for voice satellites:
+/// - Never packs multiple sentences together into a 240-char mega-chunk (which caused 6–10 s CPU
+///   Kokoro stalls).
+/// - For chunk 1 only, splits early on a clause separator (`,`, `;`, `:`, `—`) once at least
+///   [`FIRST_CLAUSE_MIN_CHARS`] have arrived so first audio starts as fast as possible.
+/// - Strips markdown per emitted chunk and bounds total spoken characters to `max_total_chars`.
+pub(crate) struct SatelliteChunker {
+    inner: SentenceChunker,
+    first_emitted: bool,
+    pending_first: Zeroizing<String>,
+    emitted_chars: usize,
+    max_total_chars: usize,
+}
+
+impl SatelliteChunker {
+    pub(crate) fn new(max_total_chars: usize) -> Self {
+        Self {
+            inner: SentenceChunker::new(DEFAULT_SENTENCE_MAX_CHARS),
+            first_emitted: false,
+            pending_first: Zeroizing::new(String::new()),
+            emitted_chars: 0,
+            max_total_chars,
+        }
+    }
+
+    pub(crate) fn push(&mut self, delta: &str) -> Vec<Zeroizing<String>> {
+        if self.emitted_chars >= self.max_total_chars || delta.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if !self.first_emitted {
+            self.pending_first.push_str(delta);
+            // Check if a sentence boundary or early clause boundary is ready in pending_first.
+            if let Some(cut) = find_first_chunk_cut(&self.pending_first) {
+                let head: String = self.pending_first.drain(..cut).collect();
+                let rest = std::mem::take(&mut *self.pending_first);
+                self.first_emitted = true;
+                self.push_cleaned(&head, &mut out);
+                if !rest.is_empty() {
+                    for chunk in self.inner.push(&rest) {
+                        self.push_cleaned(&chunk, &mut out);
+                    }
+                }
+            }
+            return out;
+        }
+        for chunk in self.inner.push(delta) {
+            self.push_cleaned(&chunk, &mut out);
+        }
+        out
+    }
+
+    pub(crate) fn finish(&mut self) -> Vec<Zeroizing<String>> {
+        let mut out = Vec::new();
+        if !self.first_emitted {
+            let rest = std::mem::take(&mut *self.pending_first);
+            self.first_emitted = true;
+            if !rest.is_empty() {
+                for chunk in self.inner.push(&rest) {
+                    self.push_cleaned(&chunk, &mut out);
+                }
+            }
+        }
+        if let Some(last) = self.inner.finish() {
+            self.push_cleaned(&last, &mut out);
+        }
+        out
+    }
+
+    fn push_cleaned(&mut self, raw: &str, out: &mut Vec<Zeroizing<String>>) {
+        if self.emitted_chars >= self.max_total_chars {
+            return;
+        }
+        let cleaned = Zeroizing::new(core_audio::strip_markdown_for_speech(raw));
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let remaining = self.max_total_chars - self.emitted_chars;
+        let bounded: String = trimmed.chars().take(remaining).collect();
+        let count = bounded.chars().count();
+        if count > 0 {
+            self.emitted_chars += count;
+            out.push(Zeroizing::new(bounded));
+        }
+    }
+}
+
+/// Finds the earliest natural cut for chunk 1:
+/// - Any sentence terminator (`.`, `!`, `?`, `…`, `\n`) followed by whitespace (avoiding decimals
+///   like `3.5`).
+/// - Or a clause separator (`,`, `;`, `:`, `—`) followed by whitespace once at least
+///   [`FIRST_CLAUSE_MIN_CHARS`] characters have accumulated.
+/// - Or a word boundary at [`DEFAULT_SENTENCE_MAX_CHARS`].
+fn find_first_chunk_cut(buf: &str) -> Option<usize> {
+    let mut chars_seen = 0usize;
+    let mut last_space: Option<usize> = None;
+    let mut iter = buf.char_indices().peekable();
+    while let Some((i, c)) = iter.next() {
+        chars_seen += 1;
+        if c.is_whitespace() {
+            last_space = Some(i);
+        }
+        if c == '\n' {
+            if !buf[..i].trim().is_empty() {
+                return Some(i + 1);
+            }
+            continue;
+        }
+        if matches!(c, '.' | '!' | '?' | '…') {
+            if let Some(&(_, next)) = iter.peek() {
+                if next.is_whitespace() && !buf[..i].trim().is_empty() {
+                    return Some(i + c.len_utf8());
+                }
+            }
+        }
+        if chars_seen >= FIRST_CLAUSE_MIN_CHARS && matches!(c, ',' | ';' | ':' | '—') {
+            if let Some(&(_, next)) = iter.peek() {
+                if next.is_whitespace() && !buf[..i].trim().is_empty() {
+                    return Some(i + c.len_utf8());
+                }
+            }
+        }
+        if chars_seen >= DEFAULT_SENTENCE_MAX_CHARS {
+            return Some(last_space.unwrap_or(i + c.len_utf8()));
+        }
+    }
+    None
+}
+
+async fn emit_tts_begin(sender: &SessionSender, text: &str) -> Result<(), TurnError> {
+    send_event(sender, VoiceAssistantEvent::TtsStart, &[("text", text)]).await?;
+    send_event(sender, VoiceAssistantEvent::TtsEnd, &[("url", "local://tts")]).await?;
+    send_event(sender, VoiceAssistantEvent::TtsStreamStart, &[]).await
+}
+
+/// Speaks a known reply (e.g. a reflex confirmation): synthesizes/fetches chunk 1 PCM BEFORE
+/// emitting `TtsStart`/`TtsEnd`/`TtsStreamStart` so byte 0 of audio follows `TtsStreamStart` with
+/// zero silent gap, and pipelines any remaining sentences 1-ahead.
 async fn speak(parts: &TurnParts, reply: &str) -> Result<(), TurnError> {
     let spoken = Zeroizing::new(core_audio::strip_markdown_for_speech(reply));
     let bounded: Zeroizing<String> = Zeroizing::new(spoken.chars().take(MAX_SPOKEN_CHARS).collect());
-    let sentences: Vec<Zeroizing<String>> = crate::audio::speech_chunks(&bounded)
+    let mut chunker = SentenceChunker::new(DEFAULT_SENTENCE_MAX_CHARS);
+    let mut sentences: Vec<Zeroizing<String>> = chunker
+        .push(&bounded)
         .into_iter()
+        .chain(chunker.finish())
+        .filter(|s| !s.trim().is_empty())
         .map(Zeroizing::new)
         .collect();
     if sentences.is_empty() {
         return Err(TurnError::NothingToSay);
     }
-    send_event(&parts.sender, VoiceAssistantEvent::TtsStart, &[("text", bounded.as_str())])
-        .await?;
-    send_event(&parts.sender, VoiceAssistantEvent::TtsEnd, &[("url", "local://tts")]).await?;
-    send_event(&parts.sender, VoiceAssistantEvent::TtsStreamStart, &[]).await?;
     let synthesize = |sentence: Zeroizing<String>| {
         let brain = Arc::clone(&parts.brain);
-        AbortOnDrop::spawn(async move { brain.synthesize(&sentence).await })
+        AbortOnDrop::spawn(async move { brain.synthesize_pcm(&sentence).await })
     };
     let mut pacer = Pacer::new(parts.timings.tts_prebuffer);
-    let mut sentences = sentences.into_iter();
-    let mut next = sentences.next().map(synthesize);
+    let mut sentences_iter = sentences.drain(..);
+    let mut next = sentences_iter.next().map(synthesize);
+    let mut tts_started = false;
     while let Some(pending) = next.take() {
-        let wav = pending.join().await.map_err(|_| TurnError::TtsFailed)??;
-        next = sentences.next().map(synthesize);
-        // Parsing and resampling is CPU work: off the async workers (review S2). The WAV is wiped
-        // in the blocking task, also if this turn is aborted meanwhile.
-        let pcm = tokio::task::spawn_blocking(move || tts_wav_to_satellite_pcm(&wav))
-            .await
-            .map_err(|_| TurnError::TtsFailed)?
-            .map_err(|_| TurnError::TtsFailed)?;
+        let pcm = pending.join().await.map_err(|_| TurnError::TtsFailed)??;
+        next = sentences_iter.next().map(synthesize);
+        if !tts_started {
+            emit_tts_begin(&parts.sender, bounded.as_str()).await?;
+            tts_started = true;
+        }
         stream_pcm(&parts.sender, &mut pacer, &pcm).await?;
     }
+    end_audio_stream(&parts.sender).await
+}
+
+/// Speaks a streaming sequence of sentences from an LLM turn:
+/// - Synthesizes sentence 1 as soon as it arrives while the LLM keeps generating sentence 2.
+/// - Emits `IntentEnd` + `TtsStart`/`TtsEnd`/`TtsStreamStart` only when first PCM is actually
+///   ready in RAM (eliminating dead air on ESPHome).
+/// - If `enable_backchannel` is true and `parts.timings.backchannel_delay` elapses before sentence
+///   1 PCM is ready, emits `IntentEnd` + TTS start headers and streams a subtle 140 ms in-RAM
+///   thinking cue (`< 1 ms`, zero Kokoro contention) so the user hears instant acknowledgement.
+async fn speak_stream(
+    parts: &TurnParts,
+    mut sentences: mpsc::Receiver<Zeroizing<String>>,
+    enable_backchannel: bool,
+) -> Result<(), TurnError> {
+    let synthesize = |sentence: Zeroizing<String>| {
+        let brain = Arc::clone(&parts.brain);
+        AbortOnDrop::spawn(async move { brain.synthesize_pcm(&sentence).await })
+    };
+
+    let mut pacer = Pacer::new(parts.timings.tts_prebuffer);
+    let mut tts_started = false;
+    let backchannel_deadline = if enable_backchannel {
+        parts.timings.backchannel_delay.map(|d| Instant::now() + d)
+    } else {
+        None
+    };
+
+    // Wait for the first sentence while racing the optional backchannel timer.
+    let first_sentence = loop {
+        match backchannel_deadline {
+            Some(deadline) if !tts_started => {
+                tokio::select! {
+                    biased;
+                    maybe = sentences.recv() => break maybe,
+                    () = tokio::time::sleep_until(deadline) => {
+                        send_event(&parts.sender, VoiceAssistantEvent::IntentEnd, &[]).await?;
+                        emit_tts_begin(&parts.sender, "...").await?;
+                        let cue = thinking_cue_pcm();
+                        stream_pcm(&parts.sender, &mut pacer, &cue).await?;
+                        tts_started = true;
+                    }
+                }
+            }
+            _ => break sentences.recv().await,
+        }
+    };
+
+    let Some(first_sentence) = first_sentence else {
+        if tts_started {
+            end_audio_stream(&parts.sender).await?;
+        }
+        return Err(TurnError::NothingToSay);
+    };
+
+    let first_text = first_sentence.clone();
+    let mut pending = synthesize(first_sentence);
+
+    // Wait for sentence 1's PCM while still racing the backchannel timer if it hasn't fired yet.
+    let first_pcm = loop {
+        match backchannel_deadline {
+            Some(deadline) if !tts_started => {
+                tokio::select! {
+                    biased;
+                    res = &mut pending.0 => break res.map_err(|_| TurnError::TtsFailed)??,
+                    () = tokio::time::sleep_until(deadline) => {
+                        send_event(&parts.sender, VoiceAssistantEvent::IntentEnd, &[]).await?;
+                        emit_tts_begin(&parts.sender, first_text.as_str()).await?;
+                        let cue = thinking_cue_pcm();
+                        stream_pcm(&parts.sender, &mut pacer, &cue).await?;
+                        tts_started = true;
+                    }
+                }
+            }
+            _ => break pending.join().await.map_err(|_| TurnError::TtsFailed)??,
+        }
+    };
+
+    if !tts_started {
+        send_event(&parts.sender, VoiceAssistantEvent::IntentEnd, &[]).await?;
+        emit_tts_begin(&parts.sender, first_text.as_str()).await?;
+        tts_started = true;
+    }
+
+    // Pipeline 1-ahead: if sentence 2 is already queued, start synthesizing it while sentence 1
+    // streams to the ESP32-S3.
+    let mut next = sentences.try_recv().ok().map(synthesize);
+    stream_pcm(&parts.sender, &mut pacer, &first_pcm).await?;
+    drop(first_pcm);
+
+    loop {
+        let current = match next.take() {
+            Some(task) => task,
+            None => match sentences.recv().await {
+                Some(sentence) => synthesize(sentence),
+                None => break,
+            },
+        };
+        let pcm = current.join().await.map_err(|_| TurnError::TtsFailed)??;
+        next = sentences.try_recv().ok().map(synthesize);
+        stream_pcm(&parts.sender, &mut pacer, &pcm).await?;
+    }
+
+    debug_assert!(tts_started);
     end_audio_stream(&parts.sender).await
 }
 
@@ -1283,11 +1604,21 @@ pub(crate) fn satellite_tool_refusal(err: &core_mcp::McpError) -> &'static str {
     }
 }
 
+/// Maximum number of short synthesized reflex/confirmation phrases kept in RAM for 0 ms repeat TTS.
+const MAX_PCM_CACHE_ENTRIES: usize = 64;
+/// Longest phrase eligible for the in-RAM reflex PCM cache.
+const MAX_PCM_CACHE_PHRASE_CHARS: usize = 64;
+
+/// RAM-only cache of 16 kHz mono PCM for short reflex confirmations, keyed by
+/// `(voice_and_speed_key, phrase)`. Every buffer is `Zeroizing` and wiped on drop.
+type PcmCacheMap = HashMap<(String, String), Zeroizing<Vec<u8>>>;
+
 /// The hub's own STT, reflexes, local model and TTS.
 pub(crate) struct StateBrain {
     state: AppState,
     /// One `locked_local` thread per satellite for its local chat turns, made on first use.
     threads: tokio::sync::Mutex<HashMap<String, Uuid>>,
+    pcm_cache: StdMutex<PcmCacheMap>,
 }
 
 impl StateBrain {
@@ -1295,7 +1626,19 @@ impl StateBrain {
         Self {
             state,
             threads: tokio::sync::Mutex::default(),
+            pcm_cache: StdMutex::default(),
         }
+    }
+
+    fn tts_cache_key(&self) -> String {
+        let prefs = if self.state.setup.managed.audio {
+            crate::setup::TtsPrefs::default()
+        } else {
+            self.state.setup.tts_prefs()
+        };
+        let voice = prefs.voice.as_deref().unwrap_or("");
+        let speed = prefs.speed.map(|s| (s * 100.0).round() as i32).unwrap_or(100);
+        format!("{voice}@{speed}")
     }
 
     async fn thread_for(&self, satellite: &SatelliteContext) -> Result<Uuid, TurnError> {
@@ -1343,6 +1686,9 @@ impl SatelliteBrain for StateBrain {
     }
 
     async fn reflex(&self, utterance: &str, satellite: &SatelliteContext) -> Option<String> {
+        if let Some(local_reply) = crate::reflex::match_local_reply(utterance) {
+            return Some(local_reply);
+        }
         let preferred_spotify = resolve_satellite_spotify_device(satellite);
         crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
             let action = crate::reflex::match_for_state(&self.state, utterance)?;
@@ -1409,6 +1755,7 @@ impl SatelliteBrain for StateBrain {
             );
             request.target = RouteTarget::ForceLocal;
             request.surface = TurnSurface::QuickChat;
+            request.effort = ReasoningEffort::Off;
             request.max_tokens = Some(MAX_CHAT_TOKENS);
             let _foreground_guard = self.state.router.begin_foreground_turn();
             let mut stream = self
@@ -1441,6 +1788,73 @@ impl SatelliteBrain for StateBrain {
         .await
     }
 
+    async fn chat_local_stream(
+        &self,
+        transcript: &str,
+        satellite: &SatelliteContext,
+        deltas: mpsc::Sender<String>,
+    ) -> Result<(), TurnError> {
+        let preferred_spotify = resolve_satellite_spotify_device(satellite);
+        crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
+            let thread_id = self.thread_for(satellite).await?;
+            let mut domains = crate::chat::turn_domains(transcript, None, ActiveCapabilities::ALL);
+            domains.insert(DomainTag::Audio);
+            // Room audio and spoken commands never leave the LAN: locked before anything routes it.
+            let context = TaintedContext::new_multi(
+                transcript.to_owned(),
+                domains,
+                TrustTaint::TrustedUser,
+            )
+            .with_thread_id(thread_id)
+            .force_local();
+            if !context.is_force_local_only() {
+                return Err(TurnError::NotLocal);
+            }
+            let mut request = RouteRequest::new(
+                thread_id,
+                context.as_local_ref().clone(),
+                context.domains().iter().copied(),
+                context.trust(),
+            );
+            request.target = RouteTarget::ForceLocal;
+            request.surface = TurnSurface::QuickChat;
+            request.effort = ReasoningEffort::Off;
+            request.max_tokens = Some(MAX_CHAT_TOKENS);
+            let _foreground_guard = self.state.router.begin_foreground_turn();
+            let mut stream = self
+                .state
+                .router
+                .route_stream(request)
+                .await
+                .map_err(|_| TurnError::ChatFailed)?;
+            // Fail closed if the router ever decided otherwise: nothing is read, stored or spoken.
+            if stream.decision.backend != SelectedBackend::Local || !stream.decision.pinned_local {
+                return Err(TurnError::NotLocal);
+            }
+            while let Some(chunk) = stream.next_chunk().await {
+                match chunk {
+                    Ok(StreamChunk::TextDelta(delta)) if !delta.is_empty() => {
+                        let _ = deltas.send(delta).await;
+                    }
+                    Ok(StreamChunk::Done) => break,
+                    Ok(_) => {}
+                    Err(_) => return Err(TurnError::ChatFailed),
+                }
+            }
+            drop(deltas);
+            stream.settle_usage().await;
+            let answer = stream.accumulated_text().trim().to_owned();
+            if answer.is_empty() {
+                return Err(TurnError::ChatFailed);
+            }
+            if let Err(err) = stream.persist_turn().await {
+                warn!(error = %err, "could not store a satellite turn");
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
         let service = self.state.tts_service().ok_or(TurnError::TtsUnavailable)?;
         let prefs = if self.state.setup.managed.audio {
@@ -1452,6 +1866,37 @@ impl SatelliteBrain for StateBrain {
             .synthesize_sentence(sentence, prefs.voice.as_deref(), prefs.speed)
             .await
             .map_err(|_| TurnError::TtsFailed)
+    }
+
+    async fn synthesize_pcm(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
+        let cacheable = sentence.chars().count() <= MAX_PCM_CACHE_PHRASE_CHARS;
+        let cache_key = if cacheable {
+            let key = (self.tts_cache_key(), sentence.to_owned());
+            if let Some(hit) = self
+                .pcm_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+            {
+                return Ok(hit);
+            }
+            Some(key)
+        } else {
+            None
+        };
+        let wav = self.synthesize(sentence).await?;
+        let pcm = tokio::task::spawn_blocking(move || tts_wav_to_satellite_pcm(&wav))
+            .await
+            .map_err(|_| TurnError::TtsFailed)?
+            .map_err(|_| TurnError::TtsFailed)?;
+        if let Some(key) = cache_key {
+            let mut cache = self.pcm_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.len() < MAX_PCM_CACHE_ENTRIES {
+                cache.insert(key, pcm.clone());
+            }
+        }
+        Ok(pcm)
     }
 
     async fn record(&self, satellite: &SatelliteContext, outcome: &'static str) {

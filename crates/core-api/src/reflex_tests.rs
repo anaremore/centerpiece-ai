@@ -627,3 +627,48 @@ async fn a_spotify_reflex_that_needs_approval_waits_for_it() {
     assert_eq!(note, "Waiting for your approval: `control` on `spotify`.");
     assert!(!note.contains("[Action run:"));
 }
+
+#[test]
+fn local_time_and_date_reflexes_answer_unambiguous_queries_and_skip_ambiguous_ones() {
+    use chrono::TimeZone;
+    let fixed = chrono::Local
+        .with_ymd_and_hms(2026, 12, 9, 16, 5, 0)
+        .single()
+        .expect("valid local timestamp");
+
+    for q in [
+        "What time is it?",
+        "what's the time",
+        "Please tell me the time.",
+        "current time",
+    ] {
+        assert_eq!(
+            match_local_reply_at(q, fixed).as_deref(),
+            Some("It's 4:05 PM."),
+            "{q}"
+        );
+    }
+
+    for q in [
+        "What's the date?",
+        "What day is it?",
+        "what is today's date",
+        "today's date please",
+    ] {
+        assert_eq!(
+            match_local_reply_at(q, fixed).as_deref(),
+            Some("Today is Wednesday, December 9."),
+            "{q}"
+        );
+    }
+
+    // Ambiguous / timezone / relative queries MUST fall through to the model.
+    for q in [
+        "What time is it in Tokyo?",
+        "What day is tomorrow?",
+        "Set a timer for 5 minutes",
+        "What time is my next meeting?",
+    ] {
+        assert_eq!(match_local_reply_at(q, fixed), None, "{q}");
+    }
+}

@@ -79,6 +79,7 @@ fn timings() -> VoiceTimings {
         keepalive: Duration::from_secs(60),
         dead_after: Duration::from_secs(120),
         tts_prebuffer: Duration::from_millis(100),
+        backchannel_delay: None,
         backoff_min: Duration::from_millis(30),
         backoff_max: Duration::from_millis(120),
     }
@@ -494,10 +495,20 @@ async fn satellite_barge_in_cancels_the_streaming_reply() {
     device.send_message(&mic(3200, true)).await;
     let second = until_run_end(&mut device).await;
     assert!(events(&second).contains(&VoiceAssistantEvent::TtsEnd));
-    // The short reply is synthesized as one 3 s chunk, played out in full this time.
-    assert_eq!(audio_bytes(&second), 3 * 32_000, "turn 2 plays its reply in full");
+    // Turn 2 runs to its end: each sentence is synthesized individually for lowest TTFA
+    // ("Once upon a time." then "The end."), so two 3 s chunks play out in full.
+    assert_eq!(audio_bytes(&second), 6 * 32_000, "turn 2 plays its reply in full");
     brain.log(|log| {
-        assert_eq!(log.spoken, vec!["Once upon a time. The end."; 2]);
+        assert_eq!(
+            log.spoken.first().map(String::as_str),
+            Some("Once upon a time."),
+            "turn 1 starts with sentence 1 alone"
+        );
+        assert!(
+            log.spoken.ends_with(&["Once upon a time.".to_owned(), "The end.".to_owned()]),
+            "turn 2 speaks both sentences in order: {:?}",
+            log.spoken
+        );
         assert_eq!(log.chats.len(), 2, "both turns reached the local chat");
         assert_eq!(log.chats[0], ("Tell me a story".to_owned(), Some("Kitchen".to_owned())));
         assert_eq!(log.outcomes, vec!["chat_local"], "turn 1 was aborted, not finished");
@@ -1988,4 +1999,213 @@ async fn satellite_reflex_enforces_local_only_boundary_for_remote_spotify() {
         web.writes().is_empty(),
         "zero outbound Spotify HTTP requests from local-only satellite turn"
     );
+}
+
+/// Streaming LLM tokens into `SatelliteChunker` + pipelined Kokoro TTS must start synthesizing
+/// and streaming sentence 1 BEFORE the LLM finishes generating sentence 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_streaming_llm_speaks_first_sentence_before_reply_finishes() {
+    struct StreamingBrain {
+        sent1_spoken: Arc<tokio::sync::Notify>,
+        allow_sent2: Arc<tokio::sync::Notify>,
+        spoken: Arc<StdMutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl SatelliteBrain for StreamingBrain {
+        async fn transcribe(&self, _wav: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, TurnError> {
+            Ok(Zeroizing::new("Give me a coffee tip.".to_owned()))
+        }
+        async fn reflex(&self, _utterance: &str, _sat: &SatelliteContext) -> Option<String> {
+            None
+        }
+        async fn chat_local(
+            &self,
+            _transcript: &str,
+            _sat: &SatelliteContext,
+        ) -> Result<String, TurnError> {
+            unreachable!("streaming turn must use chat_local_stream")
+        }
+        async fn chat_local_stream(
+            &self,
+            _transcript: &str,
+            _sat: &SatelliteContext,
+            deltas: tokio::sync::mpsc::Sender<String>,
+        ) -> Result<(), TurnError> {
+            deltas.send("Use fresh beans. ".to_owned()).await.unwrap();
+            // Block sentence 2 until sentence 1 has actually entered TTS!
+            self.allow_sent2.notified().await;
+            deltas.send("Grind them right before brewing.".to_owned()).await.unwrap();
+            Ok(())
+        }
+        async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
+            self.spoken.lock().unwrap().push(sentence.to_owned());
+            if sentence.contains("fresh beans") {
+                self.sent1_spoken.notify_one();
+            }
+            let tone = vec![1000i16; 24 * 120];
+            Ok(pcm16_wav(&tone, 24_000))
+        }
+    }
+
+    let sent1_spoken = Arc::new(tokio::sync::Notify::new());
+    let allow_sent2 = Arc::new(tokio::sync::Notify::new());
+    let spoken = Arc::new(StdMutex::new(Vec::new()));
+    let brain = Arc::new(StreamingBrain {
+        sent1_spoken: Arc::clone(&sent1_spoken),
+        allow_sent2: Arc::clone(&allow_sent2),
+        spoken: Arc::clone(&spoken),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let manager = SatelliteManager::new(
+        SatelliteNet::for_tests(vec![(lan(71), addr)], Vec::new()),
+        timings(),
+    );
+    manager.set_brain(brain);
+    let state = base_state().await.with_satellites(manager);
+    let app = crate::app(state.clone());
+    let (status, body, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites",
+        Some(pairing("192.168.1.71", Some("Office"))),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut device = accept_device(&listener, MAC).await;
+
+    start_run(&mut device).await;
+    device.send_message(&mic(3200, true)).await;
+
+    // Sentence 1 MUST enter TTS while sentence 2 is still blocked in the LLM stream!
+    tokio::time::timeout(Duration::from_secs(3), sent1_spoken.notified())
+        .await
+        .expect("sentence 1 entered TTS before sentence 2 finished generating");
+    allow_sent2.notify_one();
+
+    let turn = until_run_end(&mut device).await;
+    assert!(events(&turn).contains(&VoiceAssistantEvent::TtsStreamStart));
+    assert!(events(&turn).contains(&VoiceAssistantEvent::TtsStreamEnd));
+    assert_eq!(
+        *spoken.lock().unwrap(),
+        vec!["Use fresh beans.", "Grind them right before brewing."]
+    );
+    state.satellites().shutdown().await;
+}
+
+/// When `backchannel_delay` is configured and a non-reflex turn takes longer than that delay,
+/// the satellite emits a subtle in-RAM thinking cue before the spoken answer streams. When the
+/// turn is fast, zero thinking cue audio is added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_backchannel_fires_only_on_slow_turns() {
+    struct DelayedBrain {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl SatelliteBrain for DelayedBrain {
+        async fn transcribe(&self, _wav: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, TurnError> {
+            Ok(Zeroizing::new("Explain quantum tunneling.".to_owned()))
+        }
+        async fn reflex(&self, _u: &str, _s: &SatelliteContext) -> Option<String> {
+            None
+        }
+        async fn chat_local(&self, _t: &str, _s: &SatelliteContext) -> Result<String, TurnError> {
+            tokio::time::sleep(self.delay).await;
+            Ok("Particles can cross barriers.".to_owned())
+        }
+        async fn synthesize(&self, _sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
+            let tone = vec![500i16; 24 * 100]; // 100 ms = 3200 bytes at 16 kHz
+            Ok(pcm16_wav(&tone, 24_000))
+        }
+    }
+
+    let cue_len = core_satellites::audio::thinking_cue_pcm().len();
+    assert!(cue_len > 0);
+
+    // 1. Slow turn (120 ms > 30 ms backchannel_delay): plays cue + spoken sentence.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut t = timings();
+    t.backchannel_delay = Some(Duration::from_millis(30));
+    let manager = SatelliteManager::new(
+        SatelliteNet::for_tests(vec![(lan(72), addr)], Vec::new()),
+        t,
+    );
+    manager.set_brain(Arc::new(DelayedBrain {
+        delay: Duration::from_millis(120),
+    }));
+    let state = base_state().await.with_satellites(manager);
+    let app = crate::app(state.clone());
+    let (status, body, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites",
+        Some(pairing("192.168.1.72", None)),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut device = accept_device(&listener, MAC).await;
+    start_run(&mut device).await;
+    device.send_message(&mic(3200, true)).await;
+    let slow_turn = until_run_end(&mut device).await;
+    assert_eq!(
+        audio_bytes(&slow_turn),
+        cue_len + 3200,
+        "slow turn must emit thinking cue + spoken sentence"
+    );
+    state.satellites().shutdown().await;
+
+    // 2. Fast turn (0 ms < 500 ms backchannel_delay): zero thinking cue.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut t = timings();
+    t.backchannel_delay = Some(Duration::from_millis(500));
+    let manager = SatelliteManager::new(
+        SatelliteNet::for_tests(vec![(lan(73), addr)], Vec::new()),
+        t,
+    );
+    manager.set_brain(Arc::new(DelayedBrain {
+        delay: Duration::ZERO,
+    }));
+    let state = base_state().await.with_satellites(manager);
+    let app = crate::app(state.clone());
+    let (status, body, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/satellites",
+        Some(pairing("192.168.1.73", None)),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mut device = accept_device(&listener, MAC).await;
+    start_run(&mut device).await;
+    device.send_message(&mic(3200, true)).await;
+    let fast_turn = until_run_end(&mut device).await;
+    assert_eq!(
+        audio_bytes(&fast_turn),
+        3200,
+        "fast turn must NOT emit thinking cue"
+    );
+    state.satellites().shutdown().await;
+}
+
+/// Early clause-1 splitting breaks a long opening sentence on `,` after 28+ chars so Kokoro
+/// starts speaking the opening phrase immediately, while never packing subsequent sentences.
+#[test]
+fn satellite_chunker_splits_first_clause_early_and_never_packs() {
+    let mut chunker = crate::satellites::SatelliteChunker::new(1200);
+    let first = chunker.push("To make better pour-over coffee, use a gooseneck kettle. ");
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].as_str(), "To make better pour-over coffee,");
+    assert_eq!(first[1].as_str(), "use a gooseneck kettle.");
+    let rest = chunker.push("Keep water near 200 degrees.");
+    let tail = chunker.finish();
+    let all_rest: Vec<String> = rest.into_iter().chain(tail).map(|s| s.to_string()).collect();
+    assert_eq!(all_rest, vec!["Keep water near 200 degrees."]);
 }
