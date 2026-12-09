@@ -91,7 +91,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Vault key of the certificate and its key, as one record so they can never get out of step.
-const TLS_SECRET: &str = "lan_tls_v1";
+pub const TLS_SECRET: &str = "lan_tls_v1";
 /// Length of a base64url SHA-256 (tags and `hub_id`).
 const B64_SHA256_LEN: usize = 43;
 

@@ -16,7 +16,8 @@ use uuid::Uuid;
 use crate::call::{reveal_invisible, McpToolCall, McpToolOutput};
 use crate::error::{McpError, McpResult};
 use crate::registry::{
-    EffectClass, McpServerConfig, McpServerLocality, RegisteredTool, ToolDescriptor, ToolRegistry,
+    EffectClass, McpServerConfig, McpServerLocality, McpServerSnapshot, RegisteredTool,
+    ToolDescriptor, ToolRegistry,
 };
 use crate::transport::{digest, LocalMcpTransport, LocalOutputTaint, RemoteMcpTransport};
 
@@ -295,6 +296,13 @@ impl McpHost {
     pub fn tools(&self) -> Vec<RegisteredTool> {
         self.inner
             .with_servers(|servers| servers.registry.tools().cloned().collect())
+    }
+
+    /// Read-only audit snapshot of every registered MCP server and its tool-approval posture.
+    #[must_use]
+    pub fn server_snapshots(&self) -> Vec<McpServerSnapshot> {
+        self.inner
+            .with_servers(|servers| servers.registry.server_snapshots())
     }
 
     /// Domain of everything a server returns.

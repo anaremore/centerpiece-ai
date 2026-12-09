@@ -3,6 +3,7 @@
 
 mod background;
 mod config;
+mod doctor;
 mod integrations;
 mod keystore;
 mod launch;
@@ -61,6 +62,8 @@ enum Command {
     PrintBrand,
     /// Check the configuration without changing or starting anything.
     CheckConfig(Overrides),
+    /// Run a read-only security and privacy self-audit without modifying any files.
+    Doctor(DoctorArgs),
     /// Open the web app of the running daemon in the browser, signed in, with a one-time link.
     Open(OpenArgs),
     /// Start pairing a device with the running daemon, for machines without a browser.
@@ -114,6 +117,15 @@ struct RecoverArgs {
 }
 
 #[derive(Args)]
+struct DoctorArgs {
+    #[command(flatten)]
+    overrides: Overrides,
+    /// Emit the audit report as JSON on stdout (nothing else on stdout).
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct OpenArgs {
     #[command(flatten)]
     overrides: Overrides,
@@ -162,8 +174,11 @@ fn main() -> ExitCode {
     if matches!(command, Command::ExtractPdf) {
         return pdf_worker::serve_worker();
     }
+    if let Command::Doctor(args) = command {
+        return run_doctor_cli(&args);
+    }
     let result = match command {
-        Command::ExtractPdf => Ok(()),
+        Command::ExtractPdf | Command::Doctor(_) => Ok(()),
         Command::Serve(args) => run(serve(&args)),
         Command::PrintBrand => print_brand(),
         Command::CheckConfig(overrides) => check_config(&overrides),
@@ -188,6 +203,38 @@ fn run(serve: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
     // Reading a large folder, for example, cannot be cancelled and is not worth waiting for.
     runtime.shutdown_timeout(Duration::from_secs(2));
     result
+}
+
+fn run_doctor_cli(args: &DoctorArgs) -> ExitCode {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("{DAEMON_NAME}: {err:#}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = runtime.block_on(doctor::run_cli_doctor(&args.overrides, true));
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    match result {
+        Ok(report) => {
+            if args.json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("{DAEMON_NAME}: {err:#}");
+                        return ExitCode::from(2);
+                    }
+                }
+            } else {
+                print!("{}", doctor::format_human_report(&report));
+            }
+            ExitCode::from(report.summary.overall.exit_code())
+        }
+        Err(err) => {
+            eprintln!("{DAEMON_NAME}: {err:#}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// The sidecar logs to standard error only; standard output carries the `READY` line.
@@ -726,6 +773,7 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
         Arc::new(devices),
         access,
     )
+    .with_doctor_context(doctor::build_live_doctor_context(&config, addr))
     .with_embedding_model(config.daemon.local_embedding_model.clone())
     // Issue #97b: a self-hosted SearXNG for `web__search`, if `config.toml` names one.
     .with_searxng_url(config.daemon.web_search.searxng_url.clone())

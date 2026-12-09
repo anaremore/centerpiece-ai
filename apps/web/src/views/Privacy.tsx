@@ -43,6 +43,10 @@ const RelaySettings = lazy(() =>
 const SatellitesPanel = lazy(() =>
   import("./SatellitesPanel").then((m) => ({ default: m.SatellitesPanel })),
 );
+// Issue #106: loopback-only security self-audit card loads lazily so first-paint bytes stay flat.
+const PrivacyDiagnosticsCard = lazy(() =>
+  import("./PrivacyDiagnosticsCard").then((m) => ({ default: m.PrivacyDiagnosticsCard })),
+);
 
 const policyTone: Record<DomainPolicy, Tone> = {
   local_only: "local",
@@ -199,10 +203,14 @@ const noop = () => {};
  * and passkeys. Works on a paired device too.
  */
 export function PrivacySection({ onChange = noop }: { onChange?: () => void }) {
+  const isRemote = useRemote().mode !== "local";
   return (
     <>
       <ForgetRecent onChange={onChange} />
       <PolicyEditor onChange={onChange} />
+      <Suspense fallback={<Skeleton label="Loading privacy diagnostics" />}>
+        <PrivacyDiagnosticsCard isRemote={isRemote} />
+      </Suspense>
       <Passkeys onChange={onChange} />
     </>
   );

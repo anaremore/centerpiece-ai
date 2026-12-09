@@ -21,6 +21,7 @@ mod companion;
 mod connectors;
 mod consent;
 mod devices;
+pub mod diagnostics;
 mod discovery;
 mod error;
 mod finance_import;
@@ -101,6 +102,14 @@ pub use companion::{MAX_COMPANION_BODY_BYTES, MAX_COMPANION_ITEMS};
 pub use consent::CONSENT_TTL_SECS;
 pub use passkey::{PasskeyService, MAX_PASSKEY_CHALLENGES, PASSKEY_CHALLENGE_TTL, PASSKEY_RP_ID};
 pub use devices::{routing_secret_key, Clock, DeviceService, DeviceServiceError, PairingConfig};
+pub use diagnostics::{
+    check_mcp_posture, check_ollama_isolation, check_privacy_mode, check_transport_security,
+    check_vault_acl, check_vault_encryption, evaluate_icacls_output, evaluate_unix_mode,
+    is_builtin_mcp_server, run_doctor, run_doctor_for_state, sanitize_endpoint_label,
+    AclAuditInput, DoctorCheck, DoctorContext, DoctorInput, DoctorReport, DoctorStatus,
+    DoctorSummary, McpServerAuditInput, OllamaAuditInput, PrivacyAuditInput, TransportAuditInput,
+    VaultEncryptionState, WindowsAclFinding, OLLAMA_PROBE_TIMEOUT,
+};
 pub use discovery::{
     detect_voice, discover, probe_hardware, recommended_models, recommended_vision_model,
     usable_model_memory_gib, ActiveVoice, DetectedVoice, DetectedVoiceServer, Discovery,
@@ -110,7 +119,10 @@ pub use discovery::{
 };
 pub use notifications::{load_prefs as load_notification_prefs, NOTIFICATION_PREFS_KEY};
 pub use records::{initial_policy, load_policy, STRICT_LATCH_KEY};
-pub use lan::{lan_tag, service_type as lan_service_type, start_lan, stop_lan, LanError, LanInfo, DEFAULT_LAN_PORT};
+pub use lan::{
+    lan_tag, service_type as lan_service_type, start_lan, stop_lan, LanError, LanInfo,
+    DEFAULT_LAN_PORT, TLS_SECRET as LAN_TLS_SECRET_KEY,
+};
 pub use relay::{start_relay, stop_relay, RelayClient};
 pub use satellites::{
     start_satellites, SatelliteManager, MAX_CAPTURE_BYTES, MAX_SATELLITES,
@@ -277,6 +289,8 @@ pub struct AppState {
     /// Issue #112: MCP tool domains configured before built-in servers (`personal`, paired `hue`,
     /// connected `spotify`) register or disconnect live.
     base_mcp_domains: Arc<std::collections::BTreeSet<core_types::DomainTag>>,
+    /// Issue #106 (`ADR-070`): read-only startup/host metadata for `GET /api/v1/diagnostics/doctor`.
+    doctor_context: Arc<diagnostics::DoctorContext>,
 }
 
 impl AppState {
@@ -360,6 +374,10 @@ impl AppState {
                 None
             }
         };
+        let doctor_context = Arc::new(diagnostics::DoctorContext {
+            bind_addr: format!("127.0.0.1:{}", access.port()),
+            ..diagnostics::DoctorContext::default()
+        });
         Self {
             passkeys,
             google,
@@ -399,7 +417,16 @@ impl AppState {
             entities: Arc::default(),
             intent,
             base_mcp_domains,
+            doctor_context,
         }
+    }
+
+    /// Issue #106 (`ADR-070`): supplies read-only host/vault/MCP metadata for
+    /// `GET /api/v1/diagnostics/doctor`. Call before serving requests.
+    #[must_use]
+    pub fn with_doctor_context(mut self, context: diagnostics::DoctorContext) -> Self {
+        self.doctor_context = Arc::new(context);
+        self
     }
 
     /// Issue #99 (`ADR-060`): asks `model` (`[daemon] intent_router_model`; `None`: the local chat
@@ -1099,6 +1126,8 @@ pub fn app(state: AppState) -> Router {
         .route("/auth/session", get(session::current))
         // First-run setup and live settings: for the browser on this machine only (ADR-014).
         .route("/setup/status", get(setup::status))
+        // Issue #106 (`ADR-070`): read-only security self-audit, loopback only (`403` for devices).
+        .route("/diagnostics/doctor", get(diagnostics::doctor))
         .route("/setup/discovery", get(discovery::discovery))
         .route("/setup/complete", post(setup::complete))
         .route(
@@ -1281,6 +1310,9 @@ mod usage_tests;
 
 #[cfg(test)]
 mod satellites_tests;
+
+#[cfg(test)]
+mod diagnostics_tests;
 
 #[cfg(test)]
 mod thread_search_tests;

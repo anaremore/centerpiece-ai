@@ -1,4 +1,10 @@
 import type { ChatAttachmentInput } from "./attachments.ts";
+import type {
+  DoctorCheck,
+  DoctorReport,
+  DoctorStatus,
+  DoctorSummary,
+} from "./views/doctorModel.ts";
 import { CSRF_HEADERS, currentEpoch, markSignedOut } from "./session";
 import type { TurnStatus } from "./streamStore";
 import type { RelayState } from "./relayUrl";
@@ -35,6 +41,7 @@ export {
   type VoiceMemoOptions,
   type VoiceMemoResult,
 } from "./apiCore.ts";
+export type { DoctorCheck, DoctorReport, DoctorStatus, DoctorSummary };
 
 export const DOMAINS = [
   "audio",
@@ -2233,6 +2240,8 @@ export const api = {
   },
   /** Issue #97b (loopback only): which provider local and API models search with. */
   webSearchStatus: () => json<WebSearchStatus>("GET", "/connectors/web-search/status"),
+  /** Issue #106 (loopback only): read-only security self-audit and privacy diagnostics. */
+  diagnosticsDoctor: () => json<DoctorReport>("GET", "/diagnostics/doctor"),
   /** Saves a self-hosted SearXNG address (loopback or private LAN IP, port >= 1024). */
   saveSearxngUrl: (url: string) => json<WebSearchStatus>("POST", "/connectors/searxng", { url }),
   /** Forgets the saved SearXNG address (`204`). */

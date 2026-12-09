@@ -145,7 +145,7 @@ pub struct LocalRepoSection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerSection {
-    id: String,
+    pub(crate) id: String,
     domain: DomainTag,
     /// Absolute path.
     program: Option<PathBuf>,
@@ -157,14 +157,35 @@ pub struct McpServerSection {
     /// The program passes nothing on to a cloud service. Unless this is set, it gets only what may
     /// go to the cloud.
     #[serde(default)]
-    keeps_data_local: bool,
-    url: Option<String>,
+    pub(crate) keeps_data_local: bool,
+    pub(crate) url: Option<String>,
     token_file: Option<PathBuf>,
     /// Tools missing here count as `mutating` and always need approval.
     #[serde(default)]
-    tool_effects: BTreeMap<String, EffectClass>,
+    pub(crate) tool_effects: BTreeMap<String, EffectClass>,
     #[serde(default)]
     keywords: Vec<String>,
+}
+
+impl McpServerSection {
+    /// Read-only audit projection for `centerpieced doctor` (Issue #106, ADR-070).
+    #[must_use]
+    pub fn to_doctor_audit(&self) -> core_api::McpServerAuditInput {
+        let locality = if self.url.is_some() || !self.keeps_data_local {
+            McpServerLocality::RemoteCloud
+        } else {
+            McpServerLocality::LocalStdio
+        };
+        core_api::McpServerAuditInput {
+            id: self.id.clone(),
+            builtin: core_api::is_builtin_mcp_server(&self.id),
+            locality,
+            http_url: self.url.clone(),
+            configured_effects: self.tool_effects.clone(),
+            refuse_unattended_tools: BTreeSet::new(),
+            registered_tools: Vec::new(),
+        }
+    }
 }
 
 /// `[[daemon.caldav]]`: polls a CalDAV / `.ics` feed. Private `.ics` URLs carry capability tokens
