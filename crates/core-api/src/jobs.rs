@@ -177,12 +177,23 @@ impl JobRunner {
     ) -> HeartbeatResult<Executed> {
         let executed = self.execute_action(job, ctx).await?;
         if executed.thread_id.is_some() {
-            if matches!(job.action, JobAction::RunPrompt { .. }) {
-                if let Err(err) = self
-                    .store
-                    .reap_scheduled_threads(job.id, SCHEDULED_THREAD_RETENTION_LIMIT)
-                    .await
-                {
+            // Issue #101b (+ review S1 / S2): reap untouched scheduled threads for every
+            // thread-producing briefing kind (`RunPrompt`, `MorningBriefing`, `WeeklyReview`,
+            // `CustomPrompt`) and remove each reaped thread's sleep-time digest.
+            match self
+                .store
+                .reap_scheduled_threads(job.id, SCHEDULED_THREAD_RETENTION_LIMIT)
+                .await
+            {
+                Ok(reaped) => {
+                    for id in reaped {
+                        let _ = self
+                            .store
+                            .delete_memory(core_heartbeat::thread_digest_id(id))
+                            .await;
+                    }
+                }
+                Err(err) => {
                     tracing::warn!(
                         error = %err,
                         job_id = %job.id,
@@ -780,7 +791,7 @@ impl JobRunner {
         request.retrieved_memories = context;
         // Hydrate cards before creating the thread so a hydration error leaves no empty thread.
         request.verified_cards = self.briefing_cards(prompt, domains).await?;
-        self.store.create_thread(&thread).await?;
+        self.store.create_scheduled_thread(&thread, job.id).await?;
         request.priority = LocalPriority::Background;
         request.surface = core_types::TurnSurface::ScheduledBriefing;
         request.max_tokens = Some(MAX_TOKENS);
@@ -845,7 +856,19 @@ impl JobRunner {
     }
 
     async fn run(&self, request: RouteRequest) -> HeartbeatResult<Executed> {
-        let (mut answer, calls, decision, stored) = self.turn(request.clone()).await?;
+        let (mut answer, calls, decision, stored) = match self.turn(request.clone()).await {
+            Ok(turn) => turn,
+            Err(err) => {
+                // Issue #101b review (B2): remove the newly created empty scheduled thread when
+                // inference fails before storing an assistant reply (e.g. Ollama stopped).
+                let _ = self.store.delete_thread(request.thread_id).await;
+                let _ = self
+                    .store
+                    .delete_memory(core_heartbeat::thread_digest_id(request.thread_id))
+                    .await;
+                return Err(err.into());
+            }
+        };
         let mut results = Vec::new();
         let mut proposed_mutations = Vec::new();
         let policy = self.router.policy().await;

@@ -374,7 +374,12 @@ fn advance_next_run_after_with_jitter(
             }
         }
         TriggerSpec::WallClock { .. } => {
-            next_wall_clock_after_with_jitter(trigger, now, wall_clock_jitter)?
+            // Issue #101b review (B1): advance strictly past `scheduled_for + WALL_CLOCK_MAX_JITTER_SECS`
+            // so legacy pre-upgrade unjittered rows (e.g. 08:00:00) never fire a second time on the
+            // same day at 08:00:jj.
+            let floor =
+                now.max(scheduled_for + safe_duration_from_u64(WALL_CLOCK_MAX_JITTER_SECS));
+            next_wall_clock_after_with_jitter(trigger, floor, wall_clock_jitter)?
         }
         TriggerSpec::IdleMaintenance { min_interval_secs } => {
             now + safe_duration_from_u64(*min_interval_secs)
@@ -520,7 +525,8 @@ fn collect_catchup_slots(
             let mut cursor = scheduled_for;
             while slots.len() < cap && cursor <= now {
                 slots.push(cursor);
-                cursor = next_wall_clock_after_with_jitter(trigger, cursor, jitter)?;
+                let floor = cursor + safe_duration_from_u64(WALL_CLOCK_MAX_JITTER_SECS);
+                cursor = next_wall_clock_after_with_jitter(trigger, floor, jitter)?;
             }
             Ok(slots)
         }
@@ -964,7 +970,13 @@ impl SchedulerEngine {
             return;
         };
         let backoff_secs = error_backoff_secs(consecutive_failures);
-        let backoff_next = finished_at + safe_duration_from_u64(backoff_secs);
+        // Issue #101b review (B2): combine with `expected_next` via `max()` so fast Interval jobs
+        // throttle failures (`30s -> 60m`) while daily WallClock briefings never spam retries on
+        // the same day ahead of their natural next slot.
+        let backoff_next = expected_next.max(finished_at + safe_duration_from_u64(backoff_secs));
+        if backoff_next == expected_next {
+            return;
+        }
         if let Err(err) = validate_timestamp(backoff_next, "backoff_next_run_at") {
             errors.push((job.id, err.to_string()));
             return;
@@ -1692,8 +1704,8 @@ mod tests {
 
         let job = engine
             .schedule_job(ScheduledJob::new(
-                "Hourly check",
-                TriggerSpec::Interval { every_secs: 3600 },
+                "Minute check",
+                TriggerSpec::Interval { every_secs: 60 },
                 notify("ping"),
                 t0,
             ))
@@ -1701,7 +1713,9 @@ mod tests {
             .expect("schedule");
 
         let mut next_due = job.status.next_run_at.expect("initial next_run_at");
-        let expected_backoffs = [30_i64, 60, 120, 240, 480, 960, 1920, 3600, 3600];
+        // Throttle-only backoff (`max(expected_next, finished_at + backoff)`): never speeds up
+        // past the job's own 60s cadence, then backs off 120s -> 240s -> ... -> 3600s cap.
+        let expected_backoffs = [60_i64, 60, 120, 240, 480, 960, 1920, 3600, 3600];
 
         for (idx, expected_secs) in expected_backoffs.iter().enumerate() {
             let attempt = (idx + 1) as u32;
@@ -1778,7 +1792,7 @@ mod tests {
                 .expect("retry")
                 .signed_duration_since(normal_next)
                 .num_seconds(),
-            30
+            60
         );
     }
 
@@ -1980,5 +1994,119 @@ mod tests {
                 Some(DeliveryOutcome::SkippedStale),
             ]
         );
+    }
+
+    /// Issue #101b review (B1): a legacy pre-upgrade `WallClock` row with unjittered `08:00:00`
+    /// advances to tomorrow's jittered slot and never fires twice on the same day.
+    #[tokio::test]
+    async fn legacy_unjittered_wall_clock_row_does_not_double_fire_same_day() {
+        let store = Arc::new(
+            core_store::SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([109; 32]))
+                .expect("store"),
+        );
+        let job_id = (1u128..1000)
+            .map(Uuid::from_u128)
+            .find(|id| wall_clock_jitter_secs(*id) >= 10)
+            .expect("nonzero jitter id");
+        let jitter = wall_clock_jitter_secs(job_id);
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 9, 8, 0, 0).unwrap();
+        let clock = Arc::new(StepClock(std::sync::Mutex::new(t0)));
+        let exec = Arc::new(CountingExecutor(std::sync::Mutex::new(Vec::new())));
+        let engine = SchedulerEngine::with_store_and_clock(
+            Arc::clone(&store),
+            Arc::clone(&exec) as _,
+            Arc::clone(&clock) as _,
+        );
+
+        let mut legacy_job = ScheduledJob::new(
+            "Legacy Daily",
+            TriggerSpec::WallClock {
+                hour: 8,
+                minute: 0,
+                weekdays: Vec::new(),
+                timezone: "UTC".to_owned(),
+            },
+            core_types::JobAction::HeartbeatSweep,
+            t0,
+        );
+        legacy_job.id = job_id;
+        legacy_job.status.next_run_at = Some(t0); // Unjittered pre-upgrade slot at 08:00:00
+        store.upsert_scheduled_job(&legacy_job).await.expect("seed legacy");
+
+        let r1 = engine.tick().await.expect("first tick");
+        assert_eq!(r1.runs_recorded.len(), 1);
+        let after = store.get_scheduled_job(job_id).await.expect("get").expect("row");
+        let next = after.status.next_run_at.expect("next");
+        assert_eq!(
+            next,
+            Utc.with_ymd_and_hms(2026, 12, 10, 8, 0, 0).unwrap() + Duration::seconds(jitter as i64),
+            "must advance to tomorrow, not today + jitter"
+        );
+
+        // Ticking at 08:00:jj on the same day must NOT fire again.
+        clock.set(t0 + Duration::seconds(jitter as i64));
+        let r2 = engine.tick().await.expect("same-day jitter tick");
+        assert!(r2.runs_recorded.is_empty());
+        assert_eq!(exec.0.lock().expect("lock").len(), 1);
+    }
+
+    /// Issue #101b review (B2): a failed daily `WallClock` briefing keeps tomorrow's natural slot
+    /// instead of retrying 22 times in one day.
+    #[tokio::test]
+    async fn failed_daily_wall_clock_job_waits_for_next_day_instead_of_retrying_hourly() {
+        struct AlwaysFail(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl JobExecutor for AlwaysFail {
+            async fn execute(
+                &self,
+                _job: &ScheduledJob,
+                _ctx: &JobExecutionContext,
+            ) -> HeartbeatResult<JobExecutionOutput> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(HeartbeatError::InvalidSchedule("ollama down".to_owned()))
+            }
+        }
+
+        let store = Arc::new(
+            core_store::SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([110; 32]))
+                .expect("store"),
+        );
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 9, 7, 59, 0).unwrap();
+        let clock = Arc::new(StepClock(std::sync::Mutex::new(t0)));
+        let exec = Arc::new(AlwaysFail(std::sync::atomic::AtomicUsize::new(0)));
+        let engine = SchedulerEngine::with_store_and_clock(
+            Arc::clone(&store),
+            Arc::clone(&exec) as _,
+            Arc::clone(&clock) as _,
+        );
+
+        let mut job = ScheduledJob::new(
+            "Daily Briefing",
+            TriggerSpec::WallClock {
+                hour: 8,
+                minute: 0,
+                weekdays: Vec::new(),
+                timezone: "UTC".to_owned(),
+            },
+            core_types::JobAction::MorningBriefing,
+            t0,
+        );
+        job.misfire_policy = MisfirePolicy::SkipIfStale {
+            max_staleness_secs: 600,
+        };
+        let job = engine.schedule_job(job).await.expect("schedule");
+        let first_due = job.status.next_run_at.expect("first due");
+        clock.set(first_due);
+        let r1 = engine.tick().await.expect("fail tick");
+        assert_eq!(r1.runs_recorded.len(), 1);
+        assert_eq!(r1.runs_recorded[0].delivery_outcome, Some(DeliveryOutcome::Failed));
+
+        // Simulate ticking every 15 minutes for the rest of the day (23 hours): must NOT fire again.
+        for step in 1..=92 {
+            clock.set(first_due + Duration::minutes(15 * step));
+            let r = engine.tick().await.expect("later tick");
+            assert!(r.runs_recorded.is_empty(), "step {step} unexpectedly re-fired");
+        }
+        assert_eq!(exec.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
