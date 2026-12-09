@@ -405,8 +405,19 @@ pub struct InsightCompletion {
     pub task_completed: bool,
 }
 
-/// Filter parameters for querying `audit_events` (pushed into SQL `WHERE`).
-#[derive(Debug, Clone, Default)]
+/// Maximum characters accepted in an audit log search query (Issue #117).
+pub const MAX_AUDIT_QUERY_CHARS: usize = 200;
+/// Maximum whitespace-separated terms evaluated per audit log search query (Issue #117).
+pub const MAX_AUDIT_QUERY_TERMS: usize = 8;
+/// Maximum audit rows decrypted and inspected in RAM during a single search request (Issue #117).
+pub const MAX_AUDIT_SEARCH_SCAN: usize = 5_000;
+
+/// Filter parameters for querying `audit_events`.
+///
+/// Metadata filters (`event_type`, `domain`, `trust`, `since`, `until`, `before_created_at`,
+/// `before_id`) push into SQL `WHERE`; `query` runs strictly in RAM after `VaultCipher`
+/// decryption with zero plaintext FTS index on disk and zero query logging (Issue #117).
+#[derive(Clone, Default)]
 pub struct AuditFilter {
     pub event_type: Option<String>,
     pub domain: Option<DomainTag>,
@@ -414,6 +425,82 @@ pub struct AuditFilter {
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
     pub limit: Option<usize>,
+    /// Keyset cursor timestamp (`created_at`), paired with `before_id` (Issue #117).
+    pub before_created_at: Option<DateTime<Utc>>,
+    /// Keyset cursor tie-breaker (`id`), paired with `before_created_at` (Issue #117).
+    pub before_id: Option<Uuid>,
+    /// Case-insensitive multi-term whitespace-split substring search in RAM after decryption.
+    /// Never logged or persisted.
+    pub query: Option<String>,
+}
+
+impl fmt::Debug for AuditFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditFilter")
+            .field("event_type", &self.event_type)
+            .field("domain", &self.domain)
+            .field("trust", &self.trust)
+            .field("since", &self.since)
+            .field("until", &self.until)
+            .field("limit", &self.limit)
+            .field("before_created_at", &self.before_created_at)
+            .field("before_id", &self.before_id)
+            .field("query", &self.query.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Opaque keyset cursor for [`AuditStore::query_audit_page`] (Issue #117).
+///
+/// Orders deterministically by `created_at DESC, id DESC` so rows with identical timestamps are
+/// neither skipped nor repeated across pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+impl AuditCursor {
+    /// Longest RFC 3339 timestamp portion accepted by [`Self::decode`].
+    const MAX_TIMESTAMP_LEN: usize = 64;
+
+    /// Encodes the cursor as `<rfc3339_utc_nanos>~<uuid>`.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        format!(
+            "{}~{}",
+            self.created_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            self.id
+        )
+    }
+
+    /// Decodes [`Self::encode`]'s representation; returns `None` for any malformed input.
+    #[must_use]
+    pub fn decode(raw: &str) -> Option<Self> {
+        let (created_at, id) = raw.split_once('~')?;
+        if created_at.len() > Self::MAX_TIMESTAMP_LEN {
+            return None;
+        }
+        let parsed = DateTime::parse_from_rfc3339(created_at)
+            .ok()?
+            .with_timezone(&Utc);
+        Some(Self {
+            created_at: parsed,
+            id: Uuid::parse_str(id).ok()?,
+        })
+    }
+}
+
+/// One page of audit events returned by [`AuditStore::query_audit_page`] (Issue #117).
+#[derive(Debug, Clone)]
+pub struct AuditPage {
+    pub events: Vec<AuditEvent>,
+    /// Cursor to pass as `(before_created_at, before_id)` for the next page when `has_more` is
+    /// `true`. When a search hits [`MAX_AUDIT_SEARCH_SCAN`] before collecting `limit` matches,
+    /// this points to the last *scanned* row so pagination resumes without skips or repeats.
+    pub next_cursor: Option<AuditCursor>,
+    pub has_more: bool,
 }
 
 /// What `PATCH /api/v1/devices/:id` may change (Issue #10b). `None` keeps the stored value.
@@ -882,6 +969,9 @@ pub trait InsightStore: Send + Sync {
 pub trait AuditStore: Send + Sync {
     async fn append_audit_event(&self, event: &AuditEvent) -> StoreResult<()>;
     async fn query_audit_events(&self, filter: &AuditFilter) -> StoreResult<Vec<AuditEvent>>;
+    /// Issue #117: returns one keyset-paginated page of audit events ordered by
+    /// `created_at DESC, id DESC`, optionally filtered in RAM after `VaultCipher` decryption.
+    async fn query_audit_page(&self, filter: &AuditFilter) -> StoreResult<AuditPage>;
 }
 
 /// Issue #63a (`ADR-040`): the append-only, zero-PII usage ledger (`usage_events`).

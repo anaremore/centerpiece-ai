@@ -38,16 +38,18 @@ pub use search::{
 };
 pub use sqlite::{SqliteStore, VaultEncryptionAudit};
 pub use traits::{
-    ApprovalFilter, ApprovalStore, AuditFilter, AuditStore, BackfillCounts, CalendarEventFilter,
-    CalendarEventStore, CaptureSearchFilter, CaptureSearchHit, ConflictResolveOutcome,
-    DeviceMetadataUpdate, DeviceStore, EmailFilter, EmailStore, GoalFilter, HealthMetricFilter,
-    InsightCompletion, InsightFilter, InsightStore, JudgedConflictOutcome, JudgedMemoryRef,
-    LedgerFilter, LedgerStore, LocalSession, LocalSessionStore, MemoryConflict, MemoryFilter,
-    MemoryLifecycle, MemorySearchHit, MemoryStore, ProfileStore, ProposalOutcome, QueryEmbedding,
-    RawCaptureFilter, RawCaptureStore, RememberOutcome, ScheduledJobStore, SecretVaultStore,
-    SpaceStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter, TaskInsertOutcome,
-    TaskSearchFilter, TaskSearchHit, TaskStore, ThreadArchiveFilter, ThreadStore, TimeSeriesStore,
-    UndoOutcome, UndoScope, UsageStore, VaultPhotoFilter, VaultPhotoStore, VaultRecallStore,
+    ApprovalFilter, ApprovalStore, AuditCursor, AuditFilter, AuditPage, AuditStore, BackfillCounts,
+    CalendarEventFilter, CalendarEventStore, CaptureSearchFilter, CaptureSearchHit,
+    ConflictResolveOutcome, DeviceMetadataUpdate, DeviceStore, EmailFilter, EmailStore, GoalFilter,
+    HealthMetricFilter, InsightCompletion, InsightFilter, InsightStore, JudgedConflictOutcome,
+    JudgedMemoryRef, LedgerFilter, LedgerStore, LocalSession, LocalSessionStore, MemoryConflict,
+    MemoryFilter, MemoryLifecycle, MemorySearchHit, MemoryStore, ProfileStore, ProposalOutcome,
+    QueryEmbedding, RawCaptureFilter, RawCaptureStore, RememberOutcome, ScheduledJobStore,
+    SecretVaultStore, SpaceStore, SyncCursor, SyncCursorStatus, SyncCursorStore, TaskFilter,
+    TaskInsertOutcome, TaskSearchFilter, TaskSearchHit, TaskStore, ThreadArchiveFilter,
+    ThreadStore, TimeSeriesStore, UndoOutcome, UndoScope, UsageStore, VaultPhotoFilter,
+    VaultPhotoStore, VaultRecallStore, MAX_AUDIT_QUERY_CHARS, MAX_AUDIT_QUERY_TERMS,
+    MAX_AUDIT_SEARCH_SCAN,
 };
 pub use usage::{
     sanitize_model_label, sanitize_profile_label, LaneTotals, PrivacyClass, ProfileTotals,

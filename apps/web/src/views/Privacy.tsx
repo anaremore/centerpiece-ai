@@ -1,5 +1,5 @@
 import { Copy, QrCode, Smartphone, Unplug } from "lucide-react";
-import { lazy, Suspense, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { renderSVG } from "uqr";
 import {
   api,
@@ -26,11 +26,25 @@ import {
   type Tone,
   toneText,
 } from "../components/ui";
-import { message, useAction, useResource, useSecondsLeft } from "../hooks";
+import { message, useAction, useDebounced, useResource, useSecondsLeft } from "../hooks";
 import { domainLabel, formatDate, humanize, policyLabel } from "../labels";
 import { hardening } from "../hardeningClient";
 import { useRemote } from "../relay/remote";
 import { TRANSPORT_LABEL, useTransportPath } from "../relay/transportPath";
+import {
+  AUDIT_SEARCH_DEBOUNCE_MS,
+  type AuditLogState,
+  MAX_AUDIT_QUERY_CHARS,
+  applyAuditError,
+  applyAuditLoadMore,
+  applyAuditReload,
+  auditEmptyMessage,
+  beginAuditLoadMore,
+  beginAuditReload,
+  buildAuditQueryParams,
+  cancelAuditRequests,
+  createInitialAuditState,
+} from "./auditModel";
 import { webSearchStatusLine } from "./webSearchModel";
 
 // WebAuthn's ceremony and the list load only where passkeys can be used.
@@ -216,22 +230,107 @@ export function PrivacySection({ onChange = noop }: { onChange?: () => void }) {
   );
 }
 
-/** Settings → Devices (Issue #34): paired devices, voice satellites and the audit log. */
+function AuditMobileRow({ event }: { event: AuditEvent }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium">{humanize(event.event_type)}</span>
+        <Badge tone={outcomeTone[event.outcome]}>{humanize(event.outcome)}</Badge>
+      </div>
+      <time dateTime={event.created_at} className="text-xs text-muted tabular-nums">
+        {formatDate(event.created_at)}
+      </time>
+      {event.domains.length > 0 && (
+        <span className="flex flex-wrap gap-1">
+          {event.domains.map((domain) => (
+            <DomainBadge key={domain} domain={domain} />
+          ))}
+        </span>
+      )}
+      <details>
+        <summary className="cursor-pointer text-xs text-muted">Show details</summary>
+        <pre className="mt-2 overflow-x-auto rounded-lg bg-raised p-2 font-mono text-xs">
+          {formatDetailJson(event.detail_json)}
+        </pre>
+      </details>
+    </div>
+  );
+}
+
+/** Settings → Devices (Issue #34, #117): paired devices, voice satellites and the audit log. */
 export function DevicesSection() {
   const [eventType, setEventType] = useState("");
-  const audit = useResource(() => api.audit(eventType || undefined), eventType, "audit");
-  const isRemote = useRemote().mode !== "local";
+  const [searchText, setSearchText] = useState("");
+  const debouncedQuery = useDebounced(searchText.trim(), AUDIT_SEARCH_DEBOUNCE_MS);
+  const activeQuery = searchText.trim() === "" ? "" : debouncedQuery;
+
+  const [audit, setAudit] = useState<AuditLogState<AuditEvent>>(() => createInitialAuditState());
+  const auditRef = useRef(audit);
+  const filterRef = useRef({ eventType, query: activeQuery });
+  filterRef.current = { eventType, query: activeQuery };
+
+  const commitAudit = useCallback((next: AuditLogState<AuditEvent>) => {
+    auditRef.current = next;
+    setAudit(next);
+  }, []);
+
+  const loadFirstPage = useCallback(
+    async (filter: { eventType: string; query: string }) => {
+      const started = beginAuditReload(auditRef.current);
+      commitAudit(started.state);
+      try {
+        const page = await api.audit(buildAuditQueryParams(filter));
+        commitAudit(applyAuditReload(auditRef.current, started.requestId, page));
+      } catch (cause) {
+        commitAudit(applyAuditError(auditRef.current, started.requestId, message(cause)));
+      }
+    },
+    [commitAudit],
+  );
+
+  const reloadAudit = useCallback(() => {
+    void loadFirstPage(filterRef.current);
+  }, [loadFirstPage]);
+
+  const loadMoreAudit = useCallback(async () => {
+    const started = beginAuditLoadMore(auditRef.current);
+    if (!started) return;
+    commitAudit(started.state);
+    try {
+      const page = await api.audit(buildAuditQueryParams(filterRef.current, started.cursor));
+      commitAudit(applyAuditLoadMore(auditRef.current, started.requestId, page));
+    } catch (cause) {
+      commitAudit(applyAuditError(auditRef.current, started.requestId, message(cause)));
+    }
+  }, [commitAudit]);
+
+  const remote = useRemote();
+  const isRemote = remote.mode !== "local";
+
+  useEffect(() => {
+    void loadFirstPage({ eventType, query: activeQuery });
+    return () => {
+      auditRef.current = cancelAuditRequests(auditRef.current);
+    };
+  }, [eventType, activeQuery, remote.mode, remote.epoch, loadFirstPage]);
+
   return (
     <>
-      <Devices onChange={audit.reload} />
+      <Devices onChange={reloadAudit} />
       <Suspense fallback={<Skeleton label="Loading voice satellites" />}>
-        <SatellitesPanel isRemote={isRemote} onChange={audit.reload} />
+        <SatellitesPanel isRemote={isRemote} onChange={reloadAudit} />
       </Suspense>
       <Section
         title="Audit log"
         description="Every routing decision and every change made in Settings. Entries cannot be edited or removed."
         actions={
           <FilterBar
+            search={{
+              label: "Search audit log…",
+              value: searchText,
+              onChange: setSearchText,
+              maxLength: MAX_AUDIT_QUERY_CHARS,
+            }}
             filters={[
               {
                 id: "type",
@@ -248,10 +347,21 @@ export function DevicesSection() {
         <DataTable
           label="Audit log"
           columns={auditColumns}
-          rows={audit.data}
+          rows={audit.events}
           rowKey={(event) => event.id}
-          empty="Nothing recorded yet."
+          empty={auditEmptyMessage({ eventType, query: activeQuery })}
+          mobileRow={(event) => <AuditMobileRow event={event} />}
         />
+        {audit.hasMore && audit.nextCursor && (
+          <div className="flex justify-center">
+            <Button
+              disabled={audit.loading || audit.loadingMore}
+              onClick={() => void loadMoreAudit()}
+            >
+              {audit.loadingMore ? "Loading…" : "Load more"}
+            </Button>
+          </div>
+        )}
       </Section>
     </>
   );

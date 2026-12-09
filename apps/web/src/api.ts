@@ -808,6 +808,21 @@ export interface AuditEvent {
   created_at: string;
 }
 
+/** Issue #117: one keyset-paginated page of `GET /audit`. */
+export interface AuditPage {
+  events: AuditEvent[];
+  next_cursor: string | null;
+  has_more: boolean;
+}
+
+/** Issue #117: query options for `GET /audit`. */
+export interface AuditQueryOptions {
+  eventType?: string;
+  q?: string;
+  before?: string;
+  limit?: number;
+}
+
 export interface Device {
   id: string;
   name: string;
@@ -2128,8 +2143,29 @@ export const api = {
   /** Runs a schedule once, now; its next scheduled run stays where it was. */
   runSchedule: (id: string) => json<ScheduleRunResult>("POST", `/schedules/${id}/run`),
   listMcpTools: async () => (await json<{ tools: McpTool[] }>("GET", "/mcp/tools")).tools,
-  audit: async (event_type?: string) =>
-    (await json<{ events: AuditEvent[] }>("GET", `/audit${query({ event_type })}`)).events,
+  /** Issue #117: keyset-paginated audit log with optional in-RAM search. */
+  audit: async (options: AuditQueryOptions = {}): Promise<AuditPage> => {
+    const raw = await json<{
+      events?: AuditEvent[];
+      next_cursor?: string | null;
+      has_more?: boolean;
+    }>(
+      "GET",
+      `/audit${query({
+        event_type: options.eventType,
+        q: options.q?.trim() || undefined,
+        before: options.before,
+        limit: options.limit,
+      })}`,
+    );
+    const next_cursor = typeof raw.next_cursor === "string" ? raw.next_cursor : null;
+    const has_more = typeof raw.has_more === "boolean" ? raw.has_more : next_cursor !== null;
+    return {
+      events: Array.isArray(raw.events) ? raw.events : [],
+      next_cursor,
+      has_more,
+    };
+  },
   devices: () => json<Devices>("GET", "/devices"),
   pairQr: () => json<QrOffer>("POST", "/devices/pair/qr"),
   pairPin: () => json<PinOffer>("POST", "/devices/pair/pin"),

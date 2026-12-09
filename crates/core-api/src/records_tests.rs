@@ -591,3 +591,189 @@ async fn conflicts_are_listed_and_settled_without_letting_an_import_replace_a_sa
         assert!(!events[0].detail_json.to_lowercase().contains(secret));
     }
 }
+
+/// Issue #117: `GET /api/v1/audit` supports keyset pagination (`limit`, `before`, `next_cursor`,
+/// `has_more`) on both loopback and paired remote sessions, including identical-timestamp ties.
+#[tokio::test]
+async fn audit_endpoint_paginates_deterministically_over_local_and_remote() {
+    let state = state().await;
+    let base = chrono::DateTime::parse_from_rfc3339("2026-12-09T14:00:00.000000000Z")
+        .expect("ts")
+        .with_timezone(&Utc);
+
+    // 5 events, with 3 sharing the exact same timestamp to exercise `(created_at, id)` tie-breaking.
+    for idx in 0..5_usize {
+        let ts = if idx < 3 {
+            base
+        } else {
+            base - chrono::Duration::seconds((idx - 2) as i64)
+        };
+        let event = core_types::AuditEvent {
+            id: Uuid::from_u128(5000 + idx as u128),
+            event_type: "router_decision".to_owned(),
+            actor: "local".to_owned(),
+            domains: std::collections::BTreeSet::from([DomainTag::Notes]),
+            trust: TrustTaint::TrustedUser,
+            outcome: "routed_local".to_owned(),
+            detail_json: json!({ "seq": idx }).to_string(),
+            created_at: ts,
+        };
+        state.store.append_audit_event(&event).await.expect("append");
+    }
+
+    for caller in [Caller::Local, Caller::Device(Uuid::new_v4())] {
+        let mut seen = Vec::new();
+        let mut before: Option<String> = None;
+
+        loop {
+            let path = match &before {
+                Some(cursor) => {
+                    let encoded: String = url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect();
+                    format!("/api/v1/audit?limit=2&before={encoded}")
+                }
+                None => "/api/v1/audit?limit=2".to_owned(),
+            };
+            let (status, body) = call(&state, caller, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let events = body["events"].as_array().expect("events");
+            let has_more = body["has_more"].as_bool().expect("has_more");
+            let next_cursor = body["next_cursor"].as_str().map(str::to_owned);
+            assert_eq!(has_more, next_cursor.is_some(), "{body}");
+
+            for item in events {
+                seen.push(item["id"].as_str().expect("id").to_owned());
+            }
+            if !has_more {
+                assert!(body["next_cursor"].is_null(), "{body}");
+                break;
+            }
+            before = next_cursor;
+            assert!(seen.len() <= 5, "pagination loop exceeded total rows");
+        }
+
+        assert_eq!(seen.len(), 5);
+        let unique: std::collections::HashSet<&str> = seen.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 5, "no duplicates across pages");
+    }
+}
+
+/// Issue #117: `GET /api/v1/audit?q=` searches decrypted `detail_json` and metadata fields in RAM,
+/// combines cleanly with `event_type` and `before`, and rejects malformed cursors and oversized `q`.
+#[tokio::test]
+async fn audit_endpoint_search_and_input_validation() {
+    let state = state().await;
+    let base = Utc::now();
+
+    let ev_hue = core_types::AuditEvent {
+        id: Uuid::from_u128(6001),
+        event_type: "mcp_tool_call".to_owned(),
+        actor: "device:iphone".to_owned(),
+        domains: std::collections::BTreeSet::from([DomainTag::SmartHome]),
+        trust: TrustTaint::TrustedUser,
+        outcome: "approved".to_owned(),
+        detail_json: json!({ "tool": "hue__set_room", "room": "Conservatory" }).to_string(),
+        created_at: base - chrono::Duration::seconds(1),
+    };
+    let ev_policy = core_types::AuditEvent {
+        id: Uuid::from_u128(6002),
+        event_type: "privacy_policy".to_owned(),
+        actor: "local".to_owned(),
+        domains: std::collections::BTreeSet::from([DomainTag::Health]),
+        trust: TrustTaint::TrustedUser,
+        outcome: "tightened".to_owned(),
+        detail_json: json!({ "note": "Conservatory sensor policy" }).to_string(),
+        created_at: base - chrono::Duration::seconds(2),
+    };
+    for ev in [&ev_hue, &ev_policy] {
+        state.store.append_audit_event(ev).await.expect("append");
+    }
+
+    // 1. Search matching encrypted `detail_json` across both events, paginated 1 per page.
+    let (status, page1) = call(
+        &state,
+        Caller::Local,
+        Method::GET,
+        "/api/v1/audit?q=CONSERVATORY&limit=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page1}");
+    assert_eq!(page1["events"].as_array().expect("events").len(), 1);
+    assert_eq!(page1["events"][0]["id"], ev_hue.id.to_string());
+    assert_eq!(page1["has_more"], true);
+    let cursor = page1["next_cursor"].as_str().expect("next_cursor");
+
+    let encoded_cursor: String = url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect();
+    let (status, page2) = call(
+        &state,
+        Caller::Local,
+        Method::GET,
+        &format!("/api/v1/audit?q=CONSERVATORY&limit=1&before={encoded_cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page2}");
+    assert_eq!(page2["events"].as_array().expect("events").len(), 1);
+    assert_eq!(page2["events"][0]["id"], ev_policy.id.to_string());
+    assert_eq!(page2["has_more"], false);
+    assert!(page2["next_cursor"].is_null());
+
+    // 2. Combine `q` with `event_type`.
+    let (status, filtered) = call(
+        &state,
+        Caller::Device(Uuid::new_v4()),
+        Method::GET,
+        "/api/v1/audit?event_type=privacy_policy&q=conservatory%20health",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    let items = filtered["events"].as_array().expect("events");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], ev_policy.id.to_string());
+
+    // 3. Malformed `before` cursor -> 400.
+    for bad_cursor in ["", "not-a-cursor", "2026-12-09T00:00:00Z~bad-uuid", "bad-ts~00000000-0000-0000-0000-000000000000"] {
+        let encoded_bad: String = url::form_urlencoded::byte_serialize(bad_cursor.as_bytes()).collect();
+        let (status, body) = call(
+            &state,
+            Caller::Local,
+            Method::GET,
+            &format!("/api/v1/audit?before={encoded_bad}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "cursor={bad_cursor:?} body={body}");
+    }
+
+    // 4. Oversized `q` (> 200 chars) -> 400; exact 200 chars -> 200.
+    let too_long = "a".repeat(core_store::MAX_AUDIT_QUERY_CHARS + 1);
+    let (status, body) = call(
+        &state,
+        Caller::Local,
+        Method::GET,
+        &format!("/api/v1/audit?q={too_long}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let exact_max = "a".repeat(core_store::MAX_AUDIT_QUERY_CHARS);
+    let (status, _) = call(
+        &state,
+        Caller::Local,
+        Method::GET,
+        &format!("/api/v1/audit?q={exact_max}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 5. Searching never writes any audit event containing the query.
+    let all = state
+        .store
+        .query_audit_events(&AuditFilter::default())
+        .await
+        .expect("all");
+    assert_eq!(all.len(), 2, "search must not append audit events");
+}
