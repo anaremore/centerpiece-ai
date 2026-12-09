@@ -59,11 +59,12 @@ use crate::{
 /// Generic words that say which kind of record is wanted, not which record. They are dropped
 /// before deciding between a filtered and a broad (latest records) query.
 const INTENT_WORDS: &[&str] = &[
-    "afternoon", "agenda", "calendar", "day", "days", "due", "email", "emails", "evening",
-    "inbox", "latest", "mail", "mails", "message", "messages", "month", "months", "morning",
-    "my", "newest", "open", "overdue", "recent", "schedule", "show", "task", "tasks", "today",
-    "todo", "todos", "tomorrow", "tonight", "upcoming", "week", "weekend", "weeks", "whats",
-    "year", "years", "yesterday",
+    "afternoon", "agenda", "anything", "calendar", "day", "days", "due", "email", "emails",
+    "evening", "event", "events", "inbox", "latest", "mail", "mails", "meeting", "meetings",
+    "message", "messages", "month", "months", "morning", "my", "newest", "open", "overdue",
+    "past", "recent", "rest", "schedule", "show", "task", "tasks", "today", "todo", "todos",
+    "tomorrow", "tonight", "upcoming", "week", "weekend", "weeks", "whats", "year", "years",
+    "yesterday",
 ];
 
 /// Captures read for one email card (filtered queries scan more and keep the matches).
@@ -795,14 +796,24 @@ fn calendar_words(message: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether `message` asks about a timeframe beyond the synced 30-day calendar horizon (`"year"`,
-/// `"years"`, or `"last month"`).
-fn asks_beyond_calendar_horizon(message: &str) -> bool {
+/// Honest coverage note when `message` asks about a timeframe outside the card's forward window
+/// (e.g. `"last month"`, `"last week"`, `"yesterday"`, or `"year"` / `"years"`).
+///
+/// Google Calendar syncs with `timeMin = now - 30d` and no `timeMax`, so past lookback is capped
+/// at 30 days while upcoming events are bounded only by the card's chosen display window.
+fn calendar_coverage_note(message: &str) -> Option<&'static str> {
     let words = calendar_words(message);
-    words.iter().any(|w| w == "year" || w == "years")
-        || words
-            .windows(2)
-            .any(|pair| pair[0] == "last" && pair[1] == "month")
+    let has = |w: &str| words.iter().any(|t| t == w);
+    let has_pair = |a: &str, b: &str| words.windows(2).any(|pair| pair[0] == a && pair[1] == b);
+    let asks_past = has_pair("last", "month") || has_pair("last", "week") || has("yesterday");
+    let asks_year = has("year") || has("years");
+    if asks_past {
+        Some("card shows only the window above (not past dates); synced calendar lookback covers past 30 days")
+    } else if asks_year {
+        Some("card shows only the window above; synced calendar lookback covers past 30 days (upcoming events have no 30-day cap)")
+    } else {
+        None
+    }
 }
 
 /// Last valid calendar date of `(year, month)` (handles Dec → Jan and Feb leap years).
@@ -869,20 +880,21 @@ impl CalendarWindow {
         let has = |w: &str| words.iter().any(|t| t == w);
         let has_pair =
             |a: &str, b: &str| words.windows(2).any(|pair| pair[0] == a && pair[1] == b);
-        if has_pair("next", "month") {
+        if has("tomorrow") {
+            Self::Tomorrow
+        } else if has("today") || has("tonight") {
+            Self::Today
+        } else if has_pair("next", "month") {
             Self::NextMonth
-        } else if has_pair("this", "month") {
+        } else if has_pair("this", "month")
+            || has_pair("the", "month")
+            || words.windows(4).any(|w| w == ["rest", "of", "the", "month"])
+        {
             Self::ThisMonth
         } else if has_pair("next", "week") {
             Self::NextWeek
         } else if has_pair("this", "weekend") || has("weekend") {
             Self::ThisWeekend
-        } else if has("month") {
-            Self::ThisMonth
-        } else if has("tomorrow") {
-            Self::Tomorrow
-        } else if has("today") || has("tonight") {
-            Self::Today
         } else {
             Self::Week
         }
@@ -1129,8 +1141,7 @@ async fn calendar_card(
     let (events, total_in_window, trust) =
         select_events(&captures, tokens, &window_bounds, local_midnight);
     let total_in_window = (total_in_window > events.len()).then_some(total_in_window);
-    let coverage_note = asks_beyond_calendar_horizon(message)
-        .then(|| "synced calendar covers recent/upcoming 30-day horizon".to_owned());
+    let coverage_note = calendar_coverage_note(message).map(str::to_owned);
     Ok((
         ResponseCard::Calendar {
             window_label: window.label_for(today),
@@ -2112,6 +2123,11 @@ mod tests {
             "calendar this morning afternoon evening",
             "calendar for the next few days and months and years",
             "schedule for this day and year",
+            "anything on my calendar this weekend?",
+            "any meetings next week?",
+            "what events do I have next week",
+            "what's on my calendar for the rest of the month",
+            "emails from the past week",
         ] {
             assert!(
                 filter_tokens(broad).is_empty(),
@@ -2164,6 +2180,25 @@ mod tests {
         assert_eq!(
             CalendarWindow::of("what's on my calendar this week?"),
             CalendarWindow::Week
+        );
+        // Compound briefings & backward-looking queries (SF2 / SF3):
+        assert_eq!(
+            CalendarWindow::of(
+                "Give me an evening recap covering tomorrow's calendar and month-to-date spending"
+            ),
+            CalendarWindow::Tomorrow
+        );
+        assert_eq!(
+            CalendarWindow::of("what do I have today, and how much have I spent this month?"),
+            CalendarWindow::Today
+        );
+        assert_eq!(
+            CalendarWindow::of("what was on my calendar last month?"),
+            CalendarWindow::Week
+        );
+        assert_eq!(
+            CalendarWindow::of("what's on my calendar for the rest of the month"),
+            CalendarWindow::ThisMonth
         );
 
         let dec8 = NaiveDate::from_ymd_opt(2026, 12, 8).expect("Tue Dec 8 2026");
@@ -2390,7 +2425,7 @@ mod tests {
                 trust: TrustTaint::UntrustedExternal,
                 metadata_json: None,
                 captured_at: now - Duration::hours(2),
-                expires_at: now + Duration::days(30),
+                expires_at: Utc::now() + Duration::days(30),
                 consolidated: false,
             })
             .await
@@ -2499,21 +2534,36 @@ mod tests {
         assert_eq!(total_in_window, Some(9));
         assert_eq!(coverage_note, None);
 
-        // Queries naming "year" or "last month" attach the 30-day horizon note.
-        for wider in [
-            "what's on my calendar this year?",
-            "what was on my calendar last month?",
+        // Queries naming "year" or past windows ("last month", "last week", "yesterday")
+        // attach accurate coverage notes reflecting real sync/window limits (SF1 / SF2).
+        for (query, expected_substr) in [
+            (
+                "what's on my calendar this year?",
+                "upcoming events have no 30-day cap",
+            ),
+            (
+                "what was on my calendar last month?",
+                "not past dates",
+            ),
+            (
+                "what did I have last week?",
+                "not past dates",
+            ),
+            (
+                "what's on my calendar yesterday?",
+                "not past dates",
+            ),
         ] {
-            let (card, _) = build_card(&store, DomainTag::Calendar, wider, now)
+            let (card, _) = build_card(&store, DomainTag::Calendar, query, now)
                 .await
                 .expect("calendar");
             let ResponseCard::Calendar { coverage_note, .. } = card else {
                 panic!("calendar");
             };
-            assert_eq!(
-                coverage_note.as_deref(),
-                Some("synced calendar covers recent/upcoming 30-day horizon"),
-                "{wider}"
+            let note = coverage_note.as_deref().unwrap_or("");
+            assert!(
+                note.contains(expected_substr),
+                "{query}: expected {expected_substr:?} in {note:?}"
             );
         }
 

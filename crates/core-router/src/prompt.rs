@@ -411,15 +411,21 @@ fn card_lines(card: &ResponseCard, sync: &DomainSyncState) -> Vec<String> {
         } => {
             if !messages.is_empty() {
                 let matched = total_matched.unwrap_or(messages.len()).max(messages.len());
+                // `email_card` scans at most 200 recent captures, so `matched >= 200` is a lower bound.
+                let count_phrase = if matched >= 200 {
+                    format!("at least {matched}")
+                } else {
+                    matched.to_string()
+                };
                 lines.push(format!(
-                    "- showing {} newest of {matched} recent synced emails (30-day window)",
+                    "- showing {} newest of {count_phrase} recent synced emails (not filtered by date)",
                     messages.len(),
                 ));
             } else if matches!(
                 sync,
                 DomainSyncState::Synced { .. } | DomainSyncState::LocalOnlyStore
             ) {
-                lines.push("- no matches in recent 30-day synced emails".to_owned());
+                lines.push("- no matches in recent synced emails".to_owned());
             }
             for m in messages {
                 lines.push(format!(
@@ -481,6 +487,9 @@ fn card_lines(card: &ResponseCard, sync: &DomainSyncState) -> Vec<String> {
             ..
         } => {
             lines.push(format!("- {total_open} open, {overdue_count} overdue"));
+            if !items.is_empty() {
+                lines.push("- showing open tasks (not filtered by due-date window)".to_owned());
+            }
             for t in items {
                 let due = t
                     .due_at
@@ -3270,8 +3279,32 @@ mod tests {
         };
         let mail_block = render_verified_cards(&[email_many]).expect("block");
         assert!(
-            mail_block.contains("- showing 2 newest of 14 recent synced emails (30-day window)\n"),
+            mail_block.contains("- showing 2 newest of 14 recent synced emails (not filtered by date)\n"),
             "{mail_block}"
+        );
+
+        let email_capped = HydratedCard {
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            sync: synced.clone(),
+            card: ResponseCard::Email {
+                messages: vec![EmailCardItem {
+                    sender: "alice@example.com".to_owned(),
+                    subject: "Note".to_owned(),
+                    received_at: Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap(),
+                    snippet: "hi".to_owned(),
+                    source_label: "google:me:gmail".to_owned(),
+                    has_attachment: false,
+                    account: None,
+                }],
+                total_matched: Some(200),
+            },
+        };
+        let capped_block = render_verified_cards(&[email_capped]).expect("block");
+        assert!(
+            capped_block
+                .contains("- showing 1 newest of at least 200 recent synced emails (not filtered by date)\n"),
+            "{capped_block}"
         );
 
         let email_empty_synced = HydratedCard {
@@ -3285,7 +3318,7 @@ mod tests {
         };
         let empty_synced_block = render_verified_cards(&[email_empty_synced]).expect("block");
         assert!(
-            empty_synced_block.contains("- no matches in recent 30-day synced emails\n"),
+            empty_synced_block.contains("- no matches in recent synced emails\n"),
             "{empty_synced_block}"
         );
         assert!(
@@ -3304,7 +3337,7 @@ mod tests {
         };
         let nc_block = render_verified_cards(&[email_not_connected]).expect("block");
         assert!(
-            !nc_block.contains("no matches in recent 30-day synced emails"),
+            !nc_block.contains("no matches in recent synced emails"),
             "{nc_block}"
         );
         assert!(nc_block.contains("- no records\n"), "{nc_block}");
