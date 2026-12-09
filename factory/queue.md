@@ -28,6 +28,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
     - **#108c (Tier B, hands-free desktop):** Pure-Rust `openWakeWord` ONNX (`melspectrogram.onnx` + `embedding.onnx`) inside `core-voice` (`ort`, ~1% CPU, zero Python/cloud) for always-on desktop wake-word.
     - **#108d (Tier A, room-mic privacy):** Local `ECAPA-TDNN` ONNX speaker verification in `core-voice` for ESP32-S3 room satellites — guests/TV audio stay restricted to `Public`/`SmartHome`, while the Owner's enrolled voiceprint unlocks personal vault domains.
 11. **#109 (`v0.9`, Tier B):** **Zero-Key Local Weather Tool & `ResponseCard::Weather` (Open-Meteo)** — optional user-configured city/coordinates in Settings (never auto-GPS or IP geolocation), strictly-`{Public}` pinned-DNS HTTPS fetch to Open-Meteo (`api.open-meteo.com`), compact `ResponseCard::Weather` card + morning-briefing integration with `#101`.
+12. **#110 (`v0.9`, Tier B — privacy rigor on `search_conversations`):** **Original-Conversation Lookup Tool (`personal__search_conversations`) & Concurrent `ReadOnly` Tool Execution** — expose existing decrypted-in-RAM `ThreadStore::search_messages` (`#68`) as a strictly-`LocalOnly` / `ReadOnly` built-in tool (propagating strictest matched-thread taint, `pinned_local = true`, excluding current thread & `[Action run: ...]` breadcrumbs) so the model can verify exact past wording on demand; execute independent `EffectClass::ReadOnly` tool calls concurrently in `chat/use_tools.rs` (`join_all`) while keeping mutating calls strictly sequential.
 
 ---
 
