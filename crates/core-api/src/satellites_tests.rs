@@ -15,7 +15,7 @@ use axum::{
 };
 use core_router::{ModelRouter, RouterConfig};
 use core_satellites::{
-    audio::{pcm16_wav, wav_to_pcm16_mono, MAX_CHUNK_BYTES, WAV_HEADER_LEN},
+    audio::{pcm16_wav, wav_to_pcm16_mono, MAX_CHUNK_BYTES},
     proto::{
         ListEntitiesMediaPlayerResponse, MediaPlayerCommand, MediaPlayerState,
         MediaPlayerStateResponse, VoiceAssistantAudio, VoiceAssistantEvent,
@@ -1325,7 +1325,7 @@ async fn satellite_audio_bridge_enforces_lan_peer_and_constant_time_token() {
     let resp = app.clone().oneshot(req).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // Valid token from LAN peer returns 200 audio/wav with Cache-Control: no-store and valid WAV.
+    // Valid token from LAN peer returns 200 audio/flac with Cache-Control: no-store and valid FLAC.
     let mut req = Request::builder()
         .uri(format!("/lan/satellite-audio/{}", token.as_str()))
         .body(Body::empty())
@@ -1334,14 +1334,20 @@ async fn satellite_audio_bridge_enforces_lan_peer_and_constant_time_token() {
         .insert(ConnectInfo(SocketAddr::new(lan(40), 55000)));
     let resp = app.clone().oneshot(req).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/wav");
+    assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/flac");
     assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
     let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
         .await
-        .expect("wav body");
-    let pcm = wav_to_pcm16_mono(&body).expect("valid 400ms test chime WAV");
-    assert_eq!(pcm.sample_rate, 16_000);
-    assert_eq!(pcm.samples.len(), 6_400, "400 ms at 16 kHz");
+        .expect("flac body");
+    assert!(body.len() > core_satellites::audio::FLAC_STREAMINFO_LEN + 12_800);
+    assert_eq!(&body[0..4], b"fLaC");
+    assert_eq!(body[4], 0x80, "STREAMINFO must be the final metadata block");
+    assert_eq!(
+        &body[core_satellites::audio::FLAC_STREAMINFO_LEN
+            ..core_satellites::audio::FLAC_STREAMINFO_LEN + 2],
+        &[0xFF, 0xF9],
+        "first FLAC frame sync"
+    );
 
     // N-2: one-shot chime token is removed on first fetch (replaying it returns 401).
     let mut replay = Request::builder()
@@ -1373,7 +1379,7 @@ async fn satellite_audio_bridge_streams_live_wav_and_drops_lagged_frames() {
         .insert(ConnectInfo(SocketAddr::new(lan(40), 55001)));
     let resp = app.oneshot(req).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/wav");
+    assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/flac");
     assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
 
     // Flood more chunks than the bounded broadcast capacity so slow consumers drop oldest frames
@@ -1389,18 +1395,20 @@ async fn satellite_audio_bridge_streams_live_wav_and_drops_lagged_frames() {
     let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
         .await
         .expect("streamed body");
-    assert!(bytes.len() >= WAV_HEADER_LEN);
-    assert_eq!(&bytes[0..4], b"RIFF");
-    assert_eq!(&bytes[4..8], &0xFFFF_FFFFu32.to_le_bytes());
-    assert_eq!(&bytes[8..12], b"WAVE");
-    assert_eq!(&bytes[36..40], b"data");
-    assert_eq!(&bytes[40..44], &0xFFFF_FFFFu32.to_le_bytes());
-    // At most AUDIO_CHANNEL_CAPACITY chunks survived in the bounded channel.
-    let pcm_len = bytes.len() - WAV_HEADER_LEN;
-    assert!(pcm_len > 0);
+    assert!(bytes.len() > core_satellites::audio::FLAC_STREAMINFO_LEN);
+    assert_eq!(&bytes[0..4], b"fLaC");
+    assert_eq!(bytes[4], 0x80);
+    assert_eq!(
+        &bytes[core_satellites::audio::FLAC_STREAMINFO_LEN
+            ..core_satellites::audio::FLAC_STREAMINFO_LEN + 2],
+        &[0xFF, 0xF9]
+    );
+    // At most AUDIO_CHANNEL_CAPACITY chunks survived in the bounded channel (plus FLAC framing overhead).
+    let payload_len = bytes.len() - core_satellites::audio::FLAC_STREAMINFO_LEN;
+    assert!(payload_len > 0);
     assert!(
-        pcm_len <= AUDIO_CHANNEL_CAPACITY * MAX_PCM_CHUNK_BYTES,
-        "RAM bound enforced: {pcm_len}"
+        payload_len <= AUDIO_CHANNEL_CAPACITY * (MAX_PCM_CHUNK_BYTES + 128),
+        "RAM bound enforced: {payload_len}"
     );
 }
 
@@ -1516,17 +1524,16 @@ async fn satellite_discovers_media_player_and_serves_test_media_chime() {
     assert!(cmd.has_announcement && cmd.announcement);
     assert!(cmd.media_url.starts_with(&format!("http://{audio_addr}/lan/satellite-audio/")));
 
-    // Fetch the exact URL sent to the satellite and verify it returns the RAM-only WAV chime.
-    let wav_resp = reqwest::get(&cmd.media_url).await.expect("fetch chime");
-    assert_eq!(wav_resp.status(), reqwest::StatusCode::OK);
+    // Fetch the exact URL sent to the satellite and verify it returns the RAM-only FLAC chime.
+    let flac_resp = reqwest::get(&cmd.media_url).await.expect("fetch chime");
+    assert_eq!(flac_resp.status(), reqwest::StatusCode::OK);
     assert_eq!(
-        wav_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
-        "audio/wav"
+        flac_resp.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
+        "audio/flac"
     );
-    let wav_bytes = wav_resp.bytes().await.expect("wav bytes");
-    let pcm = wav_to_pcm16_mono(&wav_bytes).expect("valid wav");
-    assert_eq!(pcm.sample_rate, 16_000);
-    assert_eq!(pcm.samples.len(), 6_400);
+    let flac_bytes = flac_resp.bytes().await.expect("flac bytes");
+    assert_eq!(&flac_bytes[0..4], b"fLaC");
+    assert!(flac_bytes.len() > core_satellites::audio::FLAC_STREAMINFO_LEN + 12_800);
 
     // PATCH updates spotify_device_id and spotify_bridge_enabled persistently.
     let (status, patched, _) = call(

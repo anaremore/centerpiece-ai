@@ -33,7 +33,9 @@ use axum::{
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
 use core_connectors::lan_guard::is_lan_unicast_ip;
-use core_satellites::audio::{streaming_wav_header, test_media_chime_wav};
+use core_satellites::audio::{
+    encode_pcm16_le_to_verbatim_flac_frames, flac_streaminfo_header, test_media_chime_flac,
+};
 use futures_util::stream;
 use rand::{rngs::OsRng, RngCore};
 use subtle::ConstantTimeEq;
@@ -400,11 +402,11 @@ impl SatelliteAudioBridge {
         true
     }
 
-    /// Registers a pure-Rust 400 ms dual-tone sine chime WAV in RAM behind a fresh 256-bit token
+    /// Registers a pure-Rust 400 ms dual-tone sine chime FLAC in RAM behind a fresh 256-bit token
     /// (valid for [`CHIME_TTL`], zero disk writes).
     pub fn register_test_chime(&self) -> Zeroizing<String> {
         let token = generate_stream_token();
-        let wav = Arc::new(test_media_chime_wav());
+        let wav = Arc::new(test_media_chime_flac());
         let now = Instant::now();
         let mut chimes = self.chimes.lock().unwrap_or_else(PoisonError::into_inner);
         chimes.retain(|entry| entry.expires_at > now);
@@ -607,20 +609,40 @@ pub async fn serve_satellite_audio(
             Response::new(Body::from(wav.as_slice().to_vec()))
         }
         ResolvedAudioStream::Live { format, rx } => {
-            let header_bytes = Bytes::copy_from_slice(&streaming_wav_header(
+            let header_bytes = Bytes::copy_from_slice(&flac_streaminfo_header(
                 format.sample_rate,
                 format.channels,
                 format.bits_per_sample,
+                0,
             ));
             let body_stream = stream::unfold(
-                (Some(header_bytes), rx, permit),
-                |(mut initial, mut rx, permit)| async move {
+                (Some(header_bytes), rx, permit, 0u64, format),
+                |(mut initial, mut rx, permit, mut sample_number, format)| async move {
                     if let Some(first) = initial.take() {
-                        return Some((Ok::<Bytes, std::io::Error>(first), (None, rx, permit)));
+                        return Some((
+                            Ok::<Bytes, std::io::Error>(first),
+                            (None, rx, permit, sample_number, format),
+                        ));
                     }
                     loop {
                         match rx.recv().await {
-                            Ok(chunk) => return Some((Ok(chunk), (None, rx, permit))),
+                            Ok(chunk) => {
+                                let mut framed = Vec::with_capacity(chunk.len() + 64);
+                                sample_number = encode_pcm16_le_to_verbatim_flac_frames(
+                                    &chunk,
+                                    format.sample_rate,
+                                    format.channels,
+                                    sample_number,
+                                    &mut framed,
+                                );
+                                if framed.is_empty() {
+                                    continue;
+                                }
+                                return Some((
+                                    Ok(Bytes::from(framed)),
+                                    (None, rx, permit, sample_number, format),
+                                ));
+                            }
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => return None,
                         }
@@ -633,7 +655,7 @@ pub async fn serve_satellite_audio(
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("audio/wav"),
+        HeaderValue::from_static("audio/flac"),
     );
     headers.insert(
         header::CACHE_CONTROL,

@@ -1,9 +1,11 @@
 //! WAV reading, resampling and chunking (Issue #92).
 
 use crate::audio::{
-    pcm16_16k_wav, pcm16_le_bytes, pcm16_wav, pcm_chunks, resample_24k_to_16k, resample_to_16k,
-    test_chime_pcm, tts_wav_to_satellite_pcm, wav_to_pcm16_mono, AudioFormatError, MAX_CHUNK_BYTES,
-    MAX_WAV_BYTES, MIN_CHUNK_BYTES, WAV_HEADER_LEN,
+    encode_pcm16_le_to_verbatim_flac_frames, flac_streaminfo_header, pcm16_16k_wav, pcm16_le_bytes,
+    pcm16_wav, pcm_chunks, resample_24k_to_16k, resample_to_16k, test_chime_pcm,
+    test_media_chime_flac, tts_wav_to_satellite_pcm, wav_to_pcm16_mono, AudioFormatError,
+    FLAC_MAX_BLOCK_SIZE, FLAC_STREAMINFO_LEN, MAX_CHUNK_BYTES, MAX_WAV_BYTES, MIN_CHUNK_BYTES,
+    WAV_HEADER_LEN,
 };
 
 fn tone(freq: f64, rate: u32, samples: usize, amplitude: f64) -> Vec<i16> {
@@ -245,4 +247,37 @@ fn chime_is_short_and_audible() {
     assert_eq!(chime.len(), 2 * 2400 * 2, "two 150 ms tones at 16 kHz");
     let samples: Vec<i16> = chime.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
     assert!(rms(&samples) > 3000.0);
+}
+
+#[test]
+fn verbatim_flac_frames_have_valid_streaminfo_sync_and_sample_cursors() {
+    let chime = test_media_chime_flac();
+    assert_eq!(&chime[0..4], b"fLaC");
+    assert_eq!(chime[4], 0x80, "STREAMINFO must be the final metadata block");
+    assert_eq!(u16::from_be_bytes([chime[8], chime[9]]), 16, "min_block_size");
+    assert_eq!(
+        u16::from_be_bytes([chime[10], chime[11]]),
+        FLAC_MAX_BLOCK_SIZE as u16,
+        "max_block_size"
+    );
+    // First frame starts immediately after the 42-byte STREAMINFO header with sync 0xFFF9.
+    assert_eq!(&chime[FLAC_STREAMINFO_LEN..FLAC_STREAMINFO_LEN + 2], &[0xFF, 0xF9]);
+    // 6400 samples at 16 kHz mono -> 6 * 1024 + 256 = 7 verbatim frames; total > 12_800 PCM bytes.
+    assert!(chime.len() > FLAC_STREAMINFO_LEN + 6_400 * 2);
+
+    // Stereo 44.1 kHz live streaming header has total_samples = 0 and advances sample cursor.
+    let hdr = flac_streaminfo_header(44_100, 2, 16, 0);
+    assert_eq!(&hdr[0..4], b"fLaC");
+    let mut pcm = Vec::with_capacity(2048 * 4);
+    for i in 0..2048i16 {
+        pcm.extend_from_slice(&i.to_le_bytes());
+        pcm.extend_from_slice(&(-i).to_le_bytes());
+    }
+    let mut framed = Vec::new();
+    let next = encode_pcm16_le_to_verbatim_flac_frames(&pcm, 44_100, 2, 0, &mut framed);
+    assert_eq!(next, 2048);
+    assert_eq!(&framed[0..2], &[0xFF, 0xF9]);
+    // Sample-rate code 0b1001 (44.1 kHz) in low nibble of byte 2; stereo 0b0001 in high nibble of byte 3.
+    assert_eq!(framed[2] & 0x0F, 0b1001);
+    assert_eq!(framed[3] >> 4, 0b0001);
 }

@@ -466,10 +466,8 @@ pub fn streaming_wav_header(sample_rate: u32, channels: u16, bits_per_sample: u1
 }
 
 /// A pleasant 400 ms dual-tone harmonic sine chime (523.25 Hz C5 + 659.25 Hz E5 → 783.99 Hz G5 +
-/// 1046.5 Hz C6) as a complete 16 kHz 16-bit mono WAV in RAM (zero files), for testing a
-/// satellite's ESPHome `media_player` speaker (`POST /api/v1/satellites/:id/test-media`).
-#[must_use]
-pub fn test_media_chime_wav() -> Zeroizing<Vec<u8>> {
+/// 1046.5 Hz C6) as 16 kHz mono 16-bit samples in RAM (zero files).
+fn test_media_chime_samples() -> Zeroizing<Vec<i16>> {
     const TONE_MS: usize = 200;
     let per_tone = SATELLITE_SAMPLE_RATE as usize * TONE_MS / 1000;
     let fade = per_tone / 8;
@@ -490,7 +488,216 @@ pub fn test_media_chime_wav() -> Zeroizing<Vec<u8>> {
             samples.push((value * f64::from(i16::MAX)) as i16);
         }
     }
+    samples
+}
+
+/// A pleasant 400 ms dual-tone harmonic sine chime as a complete 16 kHz 16-bit mono WAV in RAM.
+#[must_use]
+pub fn test_media_chime_wav() -> Zeroizing<Vec<u8>> {
+    let samples = test_media_chime_samples();
     pcm16_wav(&samples, SATELLITE_SAMPLE_RATE)
+}
+
+/// Length of a minimal FLAC stream header (`"fLaC"` + 4-byte metadata block header + 34-byte
+/// `STREAMINFO` block).
+pub const FLAC_STREAMINFO_LEN: usize = 42;
+/// Maximum samples per channel in a single verbatim FLAC frame emitted by this crate.
+/// Kept compact (`1024` frames = `<= 4 KiB` PCM) for ESP32-S3 RAM budgets (`micro_flac`).
+pub const FLAC_MAX_BLOCK_SIZE: usize = 1024;
+
+/// RFC 9639 CRC-8 (polynomial `x^8 + x^2 + x + 1` = `0x07`) for FLAC frame headers.
+fn flac_crc8(bytes: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &b in bytes {
+        crc ^= b;
+        for _ in 0..8 {
+            if (crc & 0x80) != 0 {
+                crc = (crc << 1) ^ 0x07;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// RFC 9639 CRC-16 (polynomial `x^16 + x^15 + x^2 + 1` = `0x8005`) for FLAC frame footers.
+fn flac_crc16(bytes: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &b in bytes {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x8005;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Encodes a 36-bit sample number using FLAC's extended UTF-8 integer coding (RFC 9639 §9.1.5).
+fn push_flac_utf8_u64(v: u64, out: &mut Vec<u8>) {
+    if v < 0x80 {
+        out.push(v as u8);
+    } else if v < 0x800 {
+        out.push(0xC0 | ((v >> 6) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    } else if v < 0x1_0000 {
+        out.push(0xE0 | ((v >> 12) as u8));
+        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    } else if v < 0x20_0000 {
+        out.push(0xF0 | ((v >> 18) as u8));
+        out.push(0x80 | (((v >> 12) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    } else if v < 0x400_0000 {
+        out.push(0xF8 | ((v >> 24) as u8));
+        out.push(0x80 | (((v >> 18) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 12) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    } else if v < 0x8000_0000 {
+        out.push(0xFC | ((v >> 30) as u8));
+        out.push(0x80 | (((v >> 24) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 18) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 12) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    } else {
+        out.push(0xFE);
+        out.push(0x80 | (((v >> 30) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 24) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 18) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 12) & 0x3F) as u8));
+        out.push(0x80 | (((v >> 6) & 0x3F) as u8));
+        out.push(0x80 | ((v & 0x3F) as u8));
+    }
+}
+
+/// Builds a 42-byte RFC 9639 FLAC header (`"fLaC"` + final `STREAMINFO` block) suitable for
+/// ESPHome's `micro_flac` decoder on `speaker_media_player`. Pass `total_samples = 0` for
+/// indefinite live streams.
+#[must_use]
+pub fn flac_streaminfo_header(
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    total_samples: u64,
+) -> [u8; FLAC_STREAMINFO_LEN] {
+    let mut out = [0u8; FLAC_STREAMINFO_LEN];
+    out[0..4].copy_from_slice(b"fLaC");
+    // Last-metadata-block flag (0x80) | type 0 (STREAMINFO), length = 34 (0x000022).
+    out[4] = 0x80;
+    out[5] = 0x00;
+    out[6] = 0x00;
+    out[7] = 34;
+    // min_block_size = 16, max_block_size = FLAC_MAX_BLOCK_SIZE (1024).
+    out[8..10].copy_from_slice(&16u16.to_be_bytes());
+    out[10..12].copy_from_slice(&(FLAC_MAX_BLOCK_SIZE as u16).to_be_bytes());
+    // min_frame_size (3 bytes) = 0, max_frame_size (3 bytes) = 0 (unknown).
+    // Bytes 18..26 hold: sample_rate (20b) | (channels-1) (3b) | (bps-1) (5b) | total_samples (36b).
+    let sr = sample_rate & 0xF_FFFF;
+    let ch = u32::from(channels.saturating_sub(1)) & 0x7;
+    let bps = u32::from(bits_per_sample.saturating_sub(1)) & 0x1F;
+    let ts = total_samples & 0xF_FFFF_FFFF;
+    out[18] = (sr >> 12) as u8;
+    out[19] = (sr >> 4) as u8;
+    out[20] = (((sr & 0xF) << 4) | (ch << 1) | (bps >> 4)) as u8;
+    out[21] = (((bps & 0xF) << 4) as u8) | ((ts >> 32) as u8);
+    out[22] = (ts >> 24) as u8;
+    out[23] = (ts >> 16) as u8;
+    out[24] = (ts >> 8) as u8;
+    out[25] = ts as u8;
+    // Bytes 26..42: MD5 signature = 0 (unset, standard for streaming FLAC).
+    out
+}
+
+/// Encodes interleaved 16-bit little-endian PCM (`1` or `2` channels) into one or more RFC 9639
+/// verbatim FLAC frames (each `<= FLAC_MAX_BLOCK_SIZE` samples per channel) appended to `out`.
+/// Returns the updated `sample_number` cursor for the next chunk.
+pub fn encode_pcm16_le_to_verbatim_flac_frames(
+    pcm_le: &[u8],
+    sample_rate: u32,
+    channels: u16,
+    mut sample_number: u64,
+    out: &mut Vec<u8>,
+) -> u64 {
+    let ch = usize::from(channels);
+    if ch == 0 || ch > 2 {
+        return sample_number;
+    }
+    let frame_bytes = ch * 2;
+    let total_frames = pcm_le.len() / frame_bytes;
+    let mut offset_frames = 0usize;
+
+    let (sr_code, custom_sr): (u8, Option<u16>) = match sample_rate {
+        8_000 => (0b0100, None),
+        16_000 => (0b0101, None),
+        22_050 => (0b0110, None),
+        24_000 => (0b0111, None),
+        32_000 => (0b1000, None),
+        44_100 => (0b1001, None),
+        48_000 => (0b1010, None),
+        r if r <= u32::from(u16::MAX) => (0b1101, Some(r as u16)),
+        _ => (0b0000, None),
+    };
+    let ch_code: u8 = (channels - 1) as u8; // 0 = mono, 1 = stereo independent
+
+    while offset_frames < total_frames {
+        let block_size = (total_frames - offset_frames).min(FLAC_MAX_BLOCK_SIZE);
+        let frame_start = out.len();
+
+        // Frame header: sync 0xFFF9 (variable blocksize), block_size code 0b0111 (16-bit bs-1),
+        // sample_rate code, channel assignment, 16-bit sample size (0b100), reserved 0.
+        out.push(0xFF);
+        out.push(0xF9);
+        out.push((0b0111 << 4) | sr_code);
+        out.push((ch_code << 4) | (0b100 << 1));
+        push_flac_utf8_u64(sample_number, out);
+        out.extend_from_slice(&((block_size - 1) as u16).to_be_bytes());
+        if let Some(sr16) = custom_sr {
+            out.extend_from_slice(&sr16.to_be_bytes());
+        }
+        let header_crc = flac_crc8(&out[frame_start..]);
+        out.push(header_crc);
+
+        // One verbatim subframe per channel: 1-byte subframe header `0x02`
+        // (zero bit = 0, type = 000001 VERBATIM, wasted bits = 0) + big-endian i16 samples.
+        for c in 0..ch {
+            out.push(0x02);
+            for i in 0..block_size {
+                let idx = (offset_frames + i) * frame_bytes + c * 2;
+                // Convert LE i16 -> BE i16 directly (swap bytes).
+                out.push(pcm_le[idx + 1]);
+                out.push(pcm_le[idx]);
+            }
+        }
+
+        let footer_crc = flac_crc16(&out[frame_start..]);
+        out.extend_from_slice(&footer_crc.to_be_bytes());
+
+        sample_number = sample_number.wrapping_add(block_size as u64);
+        offset_frames += block_size;
+    }
+
+    sample_number
+}
+
+/// A pleasant 400 ms dual-tone harmonic sine chime as a complete 16 kHz 16-bit mono verbatim FLAC
+/// stream in RAM (zero files), compatible with stock ESPHome `speaker_media_player` firmwares
+/// (Home Assistant Voice PE, Waveshare ESP32-S3-Audio-Board) that compile `FLAC` by default.
+#[must_use]
+pub fn test_media_chime_flac() -> Zeroizing<Vec<u8>> {
+    let samples = test_media_chime_samples();
+    let pcm = pcm16_le_bytes(&samples);
+    let header = flac_streaminfo_header(SATELLITE_SAMPLE_RATE, 1, 16, samples.len() as u64);
+    let mut out = Zeroizing::new(Vec::with_capacity(FLAC_STREAMINFO_LEN + pcm.len() + 256));
+    out.extend_from_slice(&header);
+    encode_pcm16_le_to_verbatim_flac_frames(&pcm, SATELLITE_SAMPLE_RATE, 1, 0, &mut out);
+    out
 }
 
 /// A short two-tone chime (880 Hz then 1320 Hz, 150 ms each, gentle fade) as 16 kHz PCM bytes,
