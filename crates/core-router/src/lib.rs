@@ -10,6 +10,7 @@
 pub mod attachments;
 pub mod breadcrumb;
 pub mod budget;
+pub mod catalog;
 pub mod cloud;
 pub mod config;
 pub mod cooldown;
@@ -37,14 +38,18 @@ pub use budget::{
     month_resets_at, month_start, spent_this_month, spent_with_ledger, AuditBudgetGate,
     PaidBudgetGate, SPENDING_OUTCOMES,
 };
+pub use catalog::{
+    default_recommended_vision_model, model_catalog, CatalogError, CatalogModelEntry,
+    ChatTierEntry, EvalVerified, ModelCatalog, CATALOG_VERSION,
+};
 pub use cloud::{CloudBackendInfo, CloudDispatcher, CloudProbe, HttpCloudDispatcher};
 pub use config::{
     ollama_num_ctx_for_memory, validate_cloud_endpoint, validate_local_endpoint,
     validate_local_model_tag, validate_ollama_keep_alive, BackendCapabilities, CloudProviderConfig,
     CloudProviderKind, LocalBackendKind, LocalPriority, LocalProviderConfig, ResponseFormat,
     RouteTarget, RouterConfig, ToolDefinition, DEFAULT_OLLAMA_KEEP_ALIVE, DEFAULT_OLLAMA_NUM_CTX,
-    DEFAULT_RECOMMENDED_VISION_MODEL, MAX_LOCAL_MODEL_TAG_LEN, OLLAMA_NUM_CTX_RANGE,
-    VISION_SIBLING_KEEP_ALIVE, VISION_SIBLING_MAX_NUM_CTX,
+    MAX_LOCAL_MODEL_TAG_LEN, OLLAMA_NUM_CTX_RANGE, VISION_SIBLING_KEEP_ALIVE,
+    VISION_SIBLING_MAX_NUM_CTX,
 };
 pub use cooldown::{
     cooldown_until, parse_limit_hint, parse_retry_after, CloudProfileHealth, CooldownHint,
@@ -56,8 +61,8 @@ pub use effort::{
     resolve_effort, EffortSignals, ResolvedEffort,
 };
 pub use embed::{
-    choose_embedding_model, embedder_root, EmbedFailure, LocalEmbedder, EMBED_MODEL_CACHE_TTL, MAX_EMBED_BODY_BYTES,
-    MAX_EMBED_INPUT_CHARS, MEMORY_EMBED_TIMEOUT, PREFERRED_EMBEDDING_MODELS, QUERY_EMBED_TIMEOUT,
+    choose_embedding_model, embedder_root, EmbedFailure, LocalEmbedder, EMBED_MODEL_CACHE_TTL,
+    MAX_EMBED_BODY_BYTES, MAX_EMBED_INPUT_CHARS, MEMORY_EMBED_TIMEOUT, QUERY_EMBED_TIMEOUT,
 };
 pub use error::{CliFailureKind, RouterError, RouterResult};
 pub use ledger::{

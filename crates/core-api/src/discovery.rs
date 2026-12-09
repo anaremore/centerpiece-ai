@@ -949,15 +949,6 @@ pub fn parse_nvidia_smi(out: &str) -> Option<Hardware> {
         })
 }
 
-/// Usable model memory (GiB) from which the `qwen3:30b-a3b` mixture of experts (about 19 GB at
-/// Q4, 3B active parameters, so it runs at small-model speed) is recommended first (Issue #53).
-const TIER_30B_A3B_GIB: f64 = 24.0;
-/// Usable model memory (GiB) from which `qwen3:14b` (about 9 GB at Q4) leads, with room left for a
-/// long context's KV cache.
-const TIER_14B_GIB: f64 = 14.0;
-/// Usable model memory (GiB) from which `qwen3:8b` (about 5 GB at Q4) leads.
-const TIER_8B_GIB: f64 = 8.0;
-
 /// The memory a local model can use, in GiB: the VRAM, or three quarters of unified memory (it is
 /// shared with everything else). `None` when unknown.
 #[must_use]
@@ -971,33 +962,21 @@ pub fn usable_model_memory_gib(hardware: &Hardware) -> Option<f64> {
     })
 }
 
-/// Ollama tags that fit the memory a model can use, best first (Issue #53, `ADR-031`: the 2026
-/// local tiers). Unified memory is shared with everything else, so only three quarters of it
-/// count: a 16 GiB Mac (12 usable) gets the 8B tier, 24 GiB (18) the 14B tier and 32 GiB (24) the
-/// 30B-A3B tier. Less than 8 GiB, or unknown hardware, keeps the small `qwen2.5` defaults.
+/// Ollama tags that fit the memory a model can use, best first (Issue #53, `ADR-031`, Issue #111),
+/// sourced from the bundled `models.json` catalog ([`core_router::model_catalog`]). Unified memory
+/// is shared with everything else, so only three quarters of it count.
 #[must_use]
 pub fn recommended_models(hardware: &Hardware) -> Vec<String> {
-    let usable = usable_model_memory_gib(hardware);
-    let tags: &[&str] = match usable {
-        Some(gib) if gib >= TIER_30B_A3B_GIB => &["qwen3:30b-a3b", "qwen3:14b", "qwen3:8b"],
-        Some(gib) if gib >= TIER_14B_GIB => &["qwen3:14b", "qwen3:8b"],
-        Some(gib) if gib >= TIER_8B_GIB => &["qwen3:8b", "qwen2.5:7b"],
-        Some(_) => &["qwen2.5:3b"],
-        // Unknown hardware: something small that runs anywhere, then the common middle size.
-        None => &["qwen2.5:3b", "qwen2.5:7b"],
-    };
-    tags.iter().map(|tag| (*tag).to_owned()).collect()
+    core_router::model_catalog().recommended_chat_models(usable_model_memory_gib(hardware))
 }
 
-/// Issue #95: Ollama vision model tag sized for the hardware, matching the VRAM tiers of
-/// [`recommended_models`]: `qwen2.5vl:7b` (~6 GB at Q4) when usable memory is at least 8 GiB,
-/// otherwise `gemma3:4b` (~3.3 GB at Q4).
+/// Issue #95 / Issue #111: Ollama vision model tag sized for the hardware, sourced from the
+/// bundled `models.json` catalog ([`core_router::model_catalog`]).
 #[must_use]
 pub fn recommended_vision_model(hardware: &Hardware) -> String {
-    match usable_model_memory_gib(hardware) {
-        Some(gib) if gib >= TIER_8B_GIB => "qwen2.5vl:7b".to_owned(),
-        _ => core_router::DEFAULT_RECOMMENDED_VISION_MODEL.to_owned(),
-    }
+    core_router::model_catalog()
+        .recommended_vision_model(usable_model_memory_gib(hardware))
+        .to_owned()
 }
 
 fn recommend(hardware: &Hardware, servers: &[LocalServer]) -> Recommendation {
@@ -1010,7 +989,10 @@ fn recommend(hardware: &Hardware, servers: &[LocalServer]) -> Recommendation {
         })
     });
     let pick = recommended_installed.or_else(|| {
-        let preferred = models.first().map_or("qwen2.5:7b", String::as_str);
+        let preferred = models
+            .first()
+            .map(String::as_str)
+            .unwrap_or_else(|| core_router::model_catalog().tiers[0].tag.as_str());
         reachable().find_map(|server| {
             pick_installed_local_model(&server.models, preferred).map(|name| (name, server.kind))
         })

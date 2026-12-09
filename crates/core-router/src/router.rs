@@ -28,8 +28,7 @@ use crate::cloud::{CloudBackendInfo, CloudDispatcher, CloudProbe, HttpCloudDispa
 use crate::config::{
     validate_cloud_endpoint, validate_local_endpoint, validate_local_model_tag,
     CloudProviderConfig, LocalBackendKind, LocalPriority, LocalProviderConfig, ResponseFormat,
-    RouteTarget, RouterConfig, ToolDefinition, DEFAULT_RECOMMENDED_VISION_MODEL,
-    VISION_SIBLING_KEEP_ALIVE, VISION_SIBLING_MAX_NUM_CTX,
+    RouteTarget, RouterConfig, ToolDefinition, VISION_SIBLING_KEEP_ALIVE, VISION_SIBLING_MAX_NUM_CTX,
 };
 use crate::ledger::{cloud_lane, usage_surface, RateLimitSnapshot, UsageLedger};
 use crate::cooldown::{CloudProfileHealth, CooldownStore, ProfileState};
@@ -1867,7 +1866,7 @@ impl ModelRouter {
             models,
             effort_support,
             backend: local.backend,
-            recommended_vision_model: DEFAULT_RECOMMENDED_VISION_MODEL.to_owned(),
+            recommended_vision_model: crate::catalog::default_recommended_vision_model().to_owned(),
         }
     }
 
