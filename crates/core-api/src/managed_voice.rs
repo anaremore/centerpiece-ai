@@ -103,7 +103,15 @@ pub(crate) fn adopt_managed_url(state: &AppState, url: Option<&str>) {
         }
     }
     if installed.tts && replaceable(&voice.tts, voice.tts_turned_off) {
-        match LocalHttpTtsEngine::new(&LocalHttpTtsConfig::new(url)) {
+        let mut config = LocalHttpTtsConfig::new(url);
+        let prefs = state.setup.tts_prefs();
+        if let Some(voice) = prefs.voice {
+            config.voice = voice;
+        }
+        if let Some(speed) = prefs.speed {
+            config.speed = speed;
+        }
+        match LocalHttpTtsEngine::new(&config) {
             Ok(engine) => {
                 state.set_tts_service(Some(TtsService::new(engine)));
                 voice.tts = Some(endpoint());

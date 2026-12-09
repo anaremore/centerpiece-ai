@@ -13,6 +13,7 @@
 //! - The server refuses any bind address that is not loopback.
 #![forbid(unsafe_code)]
 
+mod catalog;
 mod engine;
 mod error;
 mod kokoro;
@@ -24,13 +25,19 @@ mod parakeet;
 mod server;
 mod wav;
 
+pub use catalog::{
+    installed_voice_pack_ids, is_valid_kokoro_voice_id_syntax, kokoro_voice_catalog,
+    kokoro_voices_for_pack, kokoro_voices_in_layout, speed_bucket, validate_kokoro_speed,
+    validate_kokoro_voice_id, KokoroVoiceInfo, DEFAULT_KOKORO_SPEED, KOKORO_SPEED_MAX,
+    KOKORO_SPEED_MIN, KOKORO_SPEED_RANGE, MAX_KOKORO_VOICE_ID_LEN,
+};
 pub use core_audio::DEFAULT_TTS_VOICE;
 pub use engine::{SpeechToText, TextToSpeech};
 pub use error::{VoiceError, VoiceResult};
-pub use kokoro::{KokoroEngine, KOKORO_MAX_TOKENS, KOKORO_SAMPLE_RATE_HZ};
+pub use kokoro::{is_english_voice, KokoroEngine, KOKORO_MAX_TOKENS, KOKORO_SAMPLE_RATE_HZ};
 pub use layout::{ort_dylib_name, VoiceComponent, VoiceLayout, STT_FILES, TTS_FILES};
 pub use mix::{parse_voice_mix, VoiceMix, MAX_VOICE_MIX_PARTS};
-pub use npy::read_voice_pack;
+pub use npy::{read_voice_pack, read_voice_pack_names};
 pub use parakeet::{decode_tokens, parse_vocab, ParakeetEngine, PARAKEET_SAMPLE_RATE_HZ};
 pub use server::{
     loopback_bind, ready_line, router, serve_voice, VoiceServerState, KOKORO_MODEL_ID,

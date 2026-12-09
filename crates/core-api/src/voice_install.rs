@@ -1252,6 +1252,15 @@ pub struct ManagedVoiceStatus {
     /// Bytes still to download, per choice, so the web app can show the size before asking.
     pub installable_bytes: InstallableBytes,
     pub install: VoiceInstallStatus,
+    /// Curated Kokoro voices available for selection (filtered against the installed
+    /// `voices-v1.0.bin` pack when present, or the curated catalog otherwise) (Issue #108a).
+    pub voices: Vec<core_voice::KokoroVoiceInfo>,
+    /// Effective selected TTS voice id (`VaultSettings::tts_voice`, active config default, or
+    /// `af_heart`) (Issue #108a).
+    pub tts_voice: String,
+    /// Effective selected TTS speaking rate (`VaultSettings::tts_speed`, active config default, or
+    /// `1.0`) (Issue #108a).
+    pub tts_speed: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -1273,6 +1282,34 @@ pub(crate) fn managed_status(state: &AppState) -> ManagedVoiceStatus {
                 stt: pins.installable_bytes(installed, Components::Stt),
                 tts: pins.installable_bytes(installed, Components::Tts),
             });
+    let prefs = state.setup.tts_prefs();
+    let engine_defaults = state.tts_service().map(|service| {
+        (
+            service.default_voice().to_owned(),
+            service.default_speed(),
+        )
+    });
+    let tts_voice = if state.setup.managed.audio {
+        engine_defaults
+            .as_ref()
+            .map(|(voice, _)| voice.clone())
+            .unwrap_or_else(|| core_voice::DEFAULT_TTS_VOICE.to_owned())
+    } else {
+        prefs
+            .voice
+            .or_else(|| engine_defaults.as_ref().map(|(voice, _)| voice.clone()))
+            .unwrap_or_else(|| core_voice::DEFAULT_TTS_VOICE.to_owned())
+    };
+    let tts_speed = if state.setup.managed.audio {
+        engine_defaults
+            .as_ref()
+            .map_or(core_voice::DEFAULT_KOKORO_SPEED, |(_, speed)| *speed)
+    } else {
+        prefs
+            .speed
+            .or_else(|| engine_defaults.as_ref().map(|(_, speed)| *speed))
+            .unwrap_or(core_voice::DEFAULT_KOKORO_SPEED)
+    };
     ManagedVoiceStatus {
         available: installer.layout.is_some() && installer.pins.is_some(),
         installed,
@@ -1282,6 +1319,9 @@ pub(crate) fn managed_status(state: &AppState) -> ManagedVoiceStatus {
         managed_by_config: state.setup.managed.audio,
         installable_bytes,
         install: installer.status().clone(),
+        voices: state.setup.available_kokoro_voices(),
+        tts_voice,
+        tts_speed,
     }
 }
 

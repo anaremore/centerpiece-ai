@@ -14,6 +14,39 @@ const MAX_VOICES: usize = 128;
 /// Largest `.npy` header accepted.
 const MAX_NPY_HEADER: usize = 4096;
 
+/// Voice names in a `.npz` pack that pass `keep`, sorted and deduplicated, without reading or
+/// allocating the style tensors.
+pub fn read_voice_pack_names(
+    npz: impl std::io::Read + std::io::Seek,
+    keep: impl Fn(&str) -> bool,
+) -> VoiceResult<Vec<String>> {
+    let bad = |what: &str| VoiceError::Missing(format!("the voice pack {what}"));
+    let mut archive = zip::ZipArchive::new(npz).map_err(|_| bad("is not a zip archive"))?;
+    if archive.len() > MAX_VOICES {
+        return Err(bad("has too many entries"));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|_| bad("has an unreadable entry"))?;
+        let entry_name = entry
+            .name()
+            .map_err(|_| bad("has an unreadable entry"))?
+            .into_owned();
+        let Some(name) = entry_name.strip_suffix(".npy").map(str::to_owned) else {
+            continue;
+        };
+        if keep(&name) {
+            names.insert(name);
+        }
+    }
+    if names.is_empty() {
+        return Err(bad("holds no usable voice"));
+    }
+    Ok(names.into_iter().collect())
+}
+
 /// Voices of a `.npz` pack whose names pass `keep`, each `STYLE_ROWS * STYLE_DIM` floats.
 pub fn read_voice_pack(
     npz: impl std::io::Read + std::io::Seek,

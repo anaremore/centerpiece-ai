@@ -323,6 +323,12 @@ function isWavBytes(bytes: Uint8Array): boolean {
   );
 }
 
+/** Optional per-request overrides for `POST /audio/tts` (Issue #108a). */
+export interface SpeakReplyOptions {
+  voice?: string;
+  speed?: number;
+}
+
 /**
  * `POST /audio/tts` over any transport whose responses have a `body` (loopback `fetch` or the
  * E2EE relay): the spoken `text` as an `audio/wav` Blob. Nothing is stored on the daemon.
@@ -331,9 +337,13 @@ export async function speakReplyOver(
   transport: Pick<ApiTransport, "request">,
   text: string,
   signal?: AbortSignal,
+  options?: SpeakReplyOptions,
 ): Promise<Blob> {
   signal?.throwIfAborted();
-  const response = await transport.request("POST", "/audio/tts", { text }, signal);
+  const payload: { text: string; voice?: string; speed?: number } = { text };
+  if (options?.voice) payload.voice = options.voice;
+  if (options?.speed !== undefined) payload.speed = options.speed;
+  const response = await transport.request("POST", "/audio/tts", payload, signal);
   if (!response.ok) throw await responseError(response);
   // Read `body` once: the relay transport hands its stream out a single time.
   const body = response.body;

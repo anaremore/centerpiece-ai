@@ -993,8 +993,13 @@ impl SatelliteBrain for StateBrain {
 
     async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
         let service = self.state.tts_service().ok_or(TurnError::TtsUnavailable)?;
+        let prefs = if self.state.setup.managed.audio {
+            crate::setup::TtsPrefs::default()
+        } else {
+            self.state.setup.tts_prefs()
+        };
         service
-            .synthesize_sentence(sentence)
+            .synthesize_sentence(sentence, prefs.voice.as_deref(), prefs.speed)
             .await
             .map_err(|_| TurnError::TtsFailed)
     }

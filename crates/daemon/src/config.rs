@@ -701,7 +701,20 @@ impl Config {
                 }
             }
             if let Some(url) = &settings.audio_tts_base_url {
-                let tts = LocalHttpTtsConfig::new(url.trim());
+                let mut tts = LocalHttpTtsConfig::new(url.trim());
+                if let Some(voice) = &settings.tts_voice {
+                    let trimmed = voice.trim();
+                    match core_voice::validate_kokoro_voice_id(trimmed, None) {
+                        Ok(()) => tts.voice = trimmed.to_owned(),
+                        Err(err) => skipped.push(format!("saved TTS voice: {err}")),
+                    }
+                }
+                if let Some(speed) = settings.tts_speed {
+                    match core_voice::validate_kokoro_speed(speed) {
+                        Ok(valid) => tts.speed = valid,
+                        Err(err) => skipped.push(format!("saved TTS speed: {err}")),
+                    }
+                }
                 match tts.validate() {
                     Ok(_) => self.tts = Some(tts),
                     Err(err) => skipped.push(format!("saved text-to-speech: {err}")),

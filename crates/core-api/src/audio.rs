@@ -567,17 +567,33 @@ impl TtsService {
             running: Arc::new(Semaphore::new(MAX_RUNNING_TTS)),
         }
     }
+
+    #[must_use]
+    pub(crate) fn default_voice(&self) -> &str {
+        self.engine.voice()
+    }
+
+    #[must_use]
+    pub(crate) fn default_speed(&self) -> f32 {
+        self.engine.speed()
+    }
 }
 
 impl TtsService {
-    /// Issue #92: speaks one sentence for a voice satellite, waiting for a slot among
-    /// [`MAX_RUNNING_TTS`] instead of refusing (a satellite turn has nobody to retry).
-    pub(crate) async fn synthesize_sentence(&self, text: &str) -> AudioResult<Zeroizing<Vec<u8>>> {
+    /// Issue #92 / #108a: speaks one sentence for a voice satellite, waiting for a slot among
+    /// [`MAX_RUNNING_TTS`] instead of refusing (a satellite turn has nobody to retry). Uses the
+    /// caller-provided `voice`/`speed` overrides when present, else the engine's defaults.
+    pub(crate) async fn synthesize_sentence(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: Option<f32>,
+    ) -> AudioResult<Zeroizing<Vec<u8>>> {
         let _slot = Arc::clone(&self.running)
             .acquire_owned()
             .await
             .map_err(|_| AudioError::TtsError("speech queue closed".to_owned()))?;
-        self.engine.synthesize(text, None, None).await
+        self.engine.synthesize(text, voice, speed).await
     }
 }
 
@@ -619,13 +635,36 @@ pub async fn tts(
             format!("text must be at most {MAX_TTS_INPUT_CHARS} characters"),
         ));
     }
+    let external_tts = crate::setup::lock_voice(&state)
+        .tts
+        .as_ref()
+        .is_some_and(|endpoint| endpoint.source != crate::discovery::VoiceSource::Managed);
     if let Some(voice) = &request.voice {
-        core_audio::validate_tts_voice(voice.trim())
-            .map_err(|err| ApiError::invalid(err.to_string()))?;
+        let trimmed = voice.trim();
+        if external_tts {
+            core_audio::validate_tts_voice(trimmed)
+                .map_err(|err| ApiError::invalid(err.to_string()))?;
+        } else {
+            let pack_voices = state.setup.installed_pack_voices();
+            core_voice::validate_kokoro_voice_id(trimmed, pack_voices.as_deref())
+                .map_err(|err| ApiError::invalid(err.to_string()))?;
+        }
     }
     if let Some(speed) = request.speed {
-        core_audio::validate_tts_speed(speed).map_err(|err| ApiError::invalid(err.to_string()))?;
+        core_voice::validate_kokoro_speed(speed)
+            .map_err(|err| ApiError::invalid(err.to_string()))?;
     }
+    let saved = if state.setup.managed.audio {
+        crate::setup::TtsPrefs::default()
+    } else {
+        state.setup.tts_prefs()
+    };
+    let effective_voice = request
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .or(saved.voice.as_deref());
+    let effective_speed = request.speed.or(saved.speed);
     let spoken = Zeroizing::new(strip_markdown_for_speech(&text));
     drop(text);
     let chunks = speech_chunks(&spoken);
@@ -642,11 +681,18 @@ pub async fn tts(
             )
         })?;
 
+    tracing::debug!(
+        voice = effective_voice.unwrap_or(service.default_voice()),
+        speed_bucket = core_voice::speed_bucket(effective_speed.unwrap_or(service.default_speed())),
+        chunks = chunks.len(),
+        "synthesizing spoken reply"
+    );
+
     let mut parts = Vec::with_capacity(chunks.len());
     for chunk in chunks.into_iter().map(Zeroizing::new) {
         let audio = service
             .engine
-            .synthesize(&chunk, request.voice.as_deref(), request.speed)
+            .synthesize(&chunk, effective_voice, effective_speed)
             .await
             .map_err(|err| tts_error(&err))?;
         parts.push(audio);

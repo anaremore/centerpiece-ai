@@ -11,15 +11,25 @@ import {
 import { Badge, Button, ErrorNote } from "../../components/ui";
 import { message, useAction } from "../../hooks";
 import {
+  clampTtsSpeed,
   encodeMono16kWav,
+  FALLBACK_KOKORO_VOICES,
+  formatTtsSpeed,
   formatVoiceMb,
   MANAGED_VOICE_CHOICE,
+  MAX_TTS_SPEED,
   MIC_TEST_SECONDS,
+  MIN_TTS_SPEED,
   micErrorText,
+  resolveVoiceChoice,
+  testSpeakerOptions,
   trackVoiceFiles,
+  TTS_SPEED_PRESETS,
+  TTS_SPEED_STEP,
   type VoiceCardState,
   voiceCardState,
   voiceInstallErrorText,
+  voicePrefsPayload,
   voiceProgressView,
 } from "../voiceModel";
 import { ManagedBadge } from "./shared";
@@ -43,6 +53,24 @@ export function VoiceCard(props: {
   const [live, setLive] = useState<VoiceInstallProgress | null>(null);
   const [files, setFiles] = useState<string[]>([]);
   const [installError, setInstallError] = useState<string>();
+  const initialVoices = props.initial?.voices?.length
+    ? props.initial.voices
+    : FALLBACK_KOKORO_VOICES;
+  const [selectedVoice, setSelectedVoice] = useState<string>(() =>
+    resolveVoiceChoice(props.initial?.tts_voice, initialVoices),
+  );
+  const [selectedSpeed, setSelectedSpeed] = useState<number>(() =>
+    clampTtsSpeed(props.initial?.tts_speed),
+  );
+  const [prefsSaveState, setPrefsSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [prefsError, setPrefsError] = useState<string>();
+  const savedVoice = useRef(selectedVoice);
+  const savedSpeed = useRef(selectedSpeed);
+  const touchedPrefs = useRef({ voice: false, speed: false });
+  const prefsQueue = useRef<Promise<void>>(Promise.resolve());
+  const prefsWaiting = useRef(0);
+  const prefsFailed = useRef(false);
+  const speedDebounce = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const stream = useRef<AbortController | undefined>(undefined);
   const mounted = useRef(true);
   const wasRunning = useRef(false);
@@ -60,6 +88,17 @@ export function VoiceCard(props: {
     }
     if (!mounted.current) return;
     setStatus(next);
+    const catalog = next.voices?.length ? next.voices : FALLBACK_KOKORO_VOICES;
+    if (!touchedPrefs.current.voice) {
+      const voiceId = resolveVoiceChoice(next.tts_voice, catalog);
+      setSelectedVoice(voiceId);
+      savedVoice.current = voiceId;
+    }
+    if (!touchedPrefs.current.speed) {
+      const speed = clampTtsSpeed(next.tts_speed);
+      setSelectedSpeed(speed);
+      savedSpeed.current = speed;
+    }
     const running = next.install.state === "running";
     if (running) setFiles((seen) => trackVoiceFiles(seen, next.install.file));
     // An install this card was only polling (after a reload) has just ended.
@@ -77,10 +116,93 @@ export function VoiceCard(props: {
     void refresh();
     return () => {
       mounted.current = false;
+      if (speedDebounce.current) clearTimeout(speedDebounce.current);
       // Stops listening only: the install itself goes on and the next visit picks it up.
       stream.current?.abort();
     };
   }, [refresh]);
+
+  const queuePrefSave = useCallback(
+    (patch: { voice?: string; speed?: number }, onCommit: () => void, onRollback: () => void) => {
+      if (prefsWaiting.current === 0) prefsFailed.current = false;
+      prefsWaiting.current += 1;
+      setPrefsSaveState("saving");
+      if (!prefsFailed.current) setPrefsError(undefined);
+      prefsQueue.current = prefsQueue.current.then(async () => {
+        try {
+          await api.saveSettings(voicePrefsPayload(patch));
+          if (!mounted.current) return;
+          onCommit();
+          if (prefsWaiting.current === 1) {
+            setPrefsSaveState(prefsFailed.current ? "idle" : "saved");
+          }
+        } catch (cause) {
+          if (!mounted.current) return;
+          onRollback();
+          prefsFailed.current = true;
+          setPrefsError(message(cause));
+          if (prefsWaiting.current === 1) setPrefsSaveState("idle");
+        } finally {
+          prefsWaiting.current -= 1;
+        }
+      });
+    },
+    [],
+  );
+
+  const chooseVoice = (next: string) => {
+    touchedPrefs.current.voice = true;
+    const rollbackTo = savedVoice.current;
+    setSelectedVoice(next);
+    queuePrefSave(
+      { voice: next },
+      () => {
+        savedVoice.current = next;
+      },
+      () => {
+        setSelectedVoice(rollbackTo);
+      },
+    );
+  };
+
+  const commitSpeed = useCallback(
+    (next: number) => {
+      const clamped = clampTtsSpeed(next);
+      const rollbackTo = savedSpeed.current;
+      queuePrefSave(
+        { speed: clamped },
+        () => {
+          savedSpeed.current = clamped;
+        },
+        () => {
+          setSelectedSpeed(rollbackTo);
+        },
+      );
+    },
+    [queuePrefSave],
+  );
+
+  const chooseSpeedImmediate = (next: number) => {
+    if (speedDebounce.current) {
+      clearTimeout(speedDebounce.current);
+      speedDebounce.current = undefined;
+    }
+    const clamped = clampTtsSpeed(next);
+    touchedPrefs.current.speed = true;
+    setSelectedSpeed(clamped);
+    commitSpeed(clamped);
+  };
+
+  const slideSpeed = (next: number) => {
+    const clamped = clampTtsSpeed(next);
+    touchedPrefs.current.speed = true;
+    setSelectedSpeed(clamped);
+    if (speedDebounce.current) clearTimeout(speedDebounce.current);
+    speedDebounce.current = setTimeout(() => {
+      speedDebounce.current = undefined;
+      commitSpeed(clamped);
+    }, 150);
+  };
 
   const polling = status?.install.state === "running" && live === null;
   const starting =
@@ -165,6 +287,11 @@ export function VoiceCard(props: {
     state === "ready_managed" ||
     state === "ready_external" ||
     (state === "ready_disabled" && !!(props.voice?.stt_available || props.voice?.tts_available));
+  const voices = status?.voices?.length ? status.voices : FALLBACK_KOKORO_VOICES;
+  const activeVoice = resolveVoiceChoice(selectedVoice, voices);
+  const showVoicePrefs =
+    (state === "ready_managed" && status?.installed.tts !== false) ||
+    (state === "ready_external" && !!props.voice?.tts_available);
 
   return (
     <div className="flex flex-col gap-3">
@@ -277,8 +404,84 @@ export function VoiceCard(props: {
           </div>
         )}
 
-        {canTest && <VoiceChecks />}
-        <ErrorNote>{installError ?? toggle.error ?? cancel.error}</ErrorNote>
+        {showVoicePrefs && (
+          <div className="flex flex-col gap-3 border-t border-line pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-medium">Speaking voice &amp; speed</span>
+              <span role="status" aria-live="polite" className="text-xs text-muted">
+                {prefsSaveState === "saving"
+                  ? "Saving…"
+                  : prefsSaveState === "saved"
+                    ? "Saved"
+                    : ""}
+              </span>
+            </div>
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-muted">Voice</span>
+              <select
+                aria-label="Speaking voice"
+                className="min-h-9 rounded-lg border border-line bg-bg px-2 text-sm"
+                value={activeVoice}
+                onChange={(event) => chooseVoice(event.target.value)}
+              >
+                {voices.map((voice) => (
+                  <option key={voice.id} value={voice.id}>
+                    {voice.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="flex flex-col gap-2 text-sm">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="voice-speed-slider" className="text-muted">
+                  Speaking speed
+                </label>
+                <span className="font-mono text-xs tabular-nums">
+                  {formatTtsSpeed(selectedSpeed)}
+                </span>
+              </div>
+              <input
+                id="voice-speed-slider"
+                type="range"
+                aria-label="Speaking speed"
+                min={MIN_TTS_SPEED}
+                max={MAX_TTS_SPEED}
+                step={TTS_SPEED_STEP}
+                value={selectedSpeed}
+                onChange={(event) => slideSpeed(Number(event.target.value))}
+                className="w-full accent-local"
+              />
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Speed presets">
+                {TTS_SPEED_PRESETS.map((preset) => {
+                  const active = Math.abs(selectedSpeed - preset) < 0.001;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => chooseSpeedImmediate(preset)}
+                      className={`rounded-md border px-2 py-1 font-mono text-xs tabular-nums transition-colors ${
+                        active
+                          ? "border-local bg-local/10 text-text"
+                          : "border-line bg-bg text-muted hover:text-text"
+                      }`}
+                    >
+                      {formatTtsSpeed(preset)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {canTest && (
+          <VoiceChecks
+            voice={showVoicePrefs ? activeVoice : undefined}
+            speed={showVoicePrefs ? selectedSpeed : undefined}
+          />
+        )}
+        <ErrorNote>{installError ?? prefsError ?? toggle.error ?? cancel.error}</ErrorNote>
       </div>
 
       {state !== "managed_by_config" && (
@@ -331,7 +534,7 @@ function InstallProgress(props: {
 const SPEAKER_TEST_TEXT = "Local voice is ready.";
 
 /** `[Test speaker]` and `[Test mic (3s)]`: nothing either sends or hears is stored. */
-function VoiceChecks() {
+function VoiceChecks(props: { voice?: string; speed?: number }) {
   const speaker = useAction();
   const mic = useAction();
   const [heard, setHeard] = useState<string>();
@@ -366,7 +569,11 @@ function VoiceChecks() {
       const controller = new AbortController();
       speakAbort.current = controller;
       try {
-        const wav = await api.testVoiceTts(SPEAKER_TEST_TEXT, controller.signal);
+        const wav = await api.testVoiceTts(
+          SPEAKER_TEST_TEXT,
+          controller.signal,
+          testSpeakerOptions(props.voice, props.speed),
+        );
         if (controller.signal.aborted) return;
         const url = URL.createObjectURL(new Blob([wav], { type: "audio/wav" }));
         const audio = new Audio(url);

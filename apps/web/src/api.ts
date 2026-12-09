@@ -15,6 +15,7 @@ import {
   fetchVaultPhotoBlobOver,
   readSse,
   responseError,
+  type SpeakReplyOptions,
   speakReplyOver,
   streamSseChat,
   uploadVoiceMemoOver,
@@ -29,6 +30,7 @@ export {
   isVaultPhotoId,
   MAX_MEDIA_IMAGE_BYTES,
   MAX_VOICE_MEMO_BYTES,
+  type SpeakReplyOptions,
   streamSseChat,
   type VoiceMemoOptions,
   type VoiceMemoResult,
@@ -1020,6 +1022,10 @@ export interface SetupSettings {
   relay_url?: string | null;
   /** Opt-in weather location (Issue #109). `null` clears it; omitted leaves it unchanged. */
   weather_location?: WeatherLocation | null;
+  /** Preferred Kokoro voice id (Issue #108a). Empty string resets to default (`af_heart`). */
+  tts_voice?: string;
+  /** Preferred Kokoro speaking rate in `0.75..=1.50` (Issue #108a). `null` resets to `1.0`. */
+  tts_speed?: number | null;
 }
 
 export interface ManagedByConfig {
@@ -1252,7 +1258,15 @@ export interface VoiceInstallProgress {
   error: string | null;
 }
 
-/** `GET /setup/voice/status` (Issue #35a). */
+/** One curated Kokoro voice returned by `GET /setup/voice/status` (Issue #108a, ADR-068). */
+export interface KokoroVoiceInfo {
+  id: string;
+  label: string;
+  accent: string;
+  gender: string;
+}
+
+/** `GET /setup/voice/status` (Issue #35a / #108a). */
 export interface ManagedVoiceStatus {
   /** There are pins for this platform and a voice directory. */
   available: boolean;
@@ -1266,6 +1280,12 @@ export interface ManagedVoiceStatus {
   /** Bytes still to download, per choice. */
   installable_bytes: Record<VoiceComponents, number>;
   install: VoiceInstallProgress;
+  /** Curated Kokoro voices available on this machine (Issue #108a). */
+  voices?: KokoroVoiceInfo[];
+  /** Effective selected TTS voice id (Issue #108a). */
+  tts_voice?: string;
+  /** Effective selected TTS speaking rate (Issue #108a). */
+  tts_speed?: number;
 }
 
 /** One event of `POST /setup/voice/install`. */
@@ -1844,8 +1864,12 @@ async function startVoiceInstall(
 }
 
 /** `POST /audio/tts`: the spoken `text` as `audio/wav` bytes. Nothing is stored. */
-async function testVoiceTts(text: string, signal?: AbortSignal): Promise<ArrayBuffer> {
-  return (await speakReplyOver(bodyTransport(), text, signal)).arrayBuffer();
+async function testVoiceTts(
+  text: string,
+  signal?: AbortSignal,
+  options?: SpeakReplyOptions,
+): Promise<ArrayBuffer> {
+  return (await speakReplyOver(bodyTransport(), text, signal, options)).arrayBuffer();
 }
 
 /**
