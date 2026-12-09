@@ -1201,6 +1201,7 @@ pub(crate) fn prehydration_query(
         || request.target == core_router::RouteTarget::ForceLocal
         || public_policy != DomainPolicy::CloudAllowed
         || locked_local
+        || request.force_local_only
         || request.public_search_blocked
         || core_types::back_reference(&request.user_message) != core_types::BackReference::None
     {
@@ -1249,10 +1250,28 @@ pub(crate) async fn prehydrate_for_text_only_cloud(
     let cloud_takes_tools = state.router.cloud_info().map(|cloud| cloud.supports_tools);
     let policy = state.router.policy().await;
     // A thread that cannot be read (or was deleted) is treated as locked.
-    let locked_local = match core_store::ThreadStore::get_thread(state.store.as_ref(), request.thread_id).await {
-        Ok(Some(thread)) => thread.locked_local,
-        _ => true,
-    };
+    // Issue #107 (`ADR-072`): a thread in a `LocalOnly` Space (or unreadable Space) is also locked.
+    let locked_local =
+        match core_store::ThreadStore::get_thread(state.store.as_ref(), request.thread_id).await {
+            Ok(Some(thread)) => {
+                let space_locked = match thread.space_id {
+                    Some(space_id) => {
+                        match core_store::SpaceStore::get_space(state.store.as_ref(), space_id)
+                            .await
+                        {
+                            Ok(Some(space)) => {
+                                space.is_local_only(&policy) || space.domain != DomainTag::Public
+                            }
+                            Ok(None) => false,
+                            Err(_) => true,
+                        }
+                    }
+                    None => false,
+                };
+                thread.locked_local || space_locked
+            }
+            _ => true,
+        };
     let query = prehydration_query(
         service.is_registered(),
         cloud_takes_tools,

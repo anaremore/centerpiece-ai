@@ -529,6 +529,7 @@ impl ContradictionJudge {
                 created_at: now,
                 updated_at: now,
                 archived_at: Some(now),
+                space_id: None,
             })
             .await
             .map_err(|_| Unavailable)?;

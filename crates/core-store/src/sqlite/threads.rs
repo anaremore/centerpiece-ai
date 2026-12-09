@@ -31,6 +31,7 @@ fn read_thread_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<ChatThrea
     let created_at_str: String = row.get(5)?;
     let updated_at_str: String = row.get(6)?;
     let archived_ms: Option<i64> = row.get(7)?;
+    let space_id_str: Option<String> = row.get(8)?;
 
     let title = cipher.decrypt_str(&thread_title_aad(&id_str), &title_enc)?;
 
@@ -43,6 +44,7 @@ fn read_thread_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<ChatThrea
         created_at: parse_ts(&created_at_str)?,
         updated_at: parse_ts(&updated_at_str)?,
         archived_at: archived_ms.map(parse_millis).transpose()?,
+        space_id: space_id_str.as_deref().map(parse_uuid).transpose()?,
     })
 }
 
@@ -58,14 +60,14 @@ fn parse_millis(ms: i64) -> StoreResult<DateTime<Utc>> {
 }
 
 /// Reads one thread by id inside `conn` (a connection or a transaction).
-fn select_thread(
+pub(super) fn select_thread(
     conn: &rusqlite::Connection,
     cipher: &VaultCipher,
     id: &str,
 ) -> StoreResult<Option<ChatThread>> {
     let mut stmt = conn.prepare(
         "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
-                archived_at
+                archived_at, space_id
          FROM chat_threads WHERE id = ?1",
     )?;
     let mut rows = stmt.query(params![id])?;
@@ -86,8 +88,8 @@ impl ThreadStore for SqliteStore {
             conn.execute(
                 "INSERT INTO chat_threads
                     (id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
-                     archived_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     archived_at, space_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     id_str,
                     title_enc,
@@ -97,6 +99,7 @@ impl ThreadStore for SqliteStore {
                     fmt_ts(thread.created_at),
                     fmt_ts(thread.updated_at),
                     thread.archived_at.map(|at| at.timestamp_millis()),
+                    thread.space_id.map(|sid| sid.to_string()),
                 ],
             )?;
             Ok(())
@@ -108,7 +111,7 @@ impl ThreadStore for SqliteStore {
         self.with_reader(move |conn, cipher| {
             let mut stmt = conn.prepare(
                 "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
-                        archived_at
+                        archived_at, space_id
                  FROM chat_threads WHERE id = ?1",
             )?;
             let mut rows = stmt.query(params![id.to_string()])?;
@@ -133,7 +136,7 @@ impl ThreadStore for SqliteStore {
         self.with_reader(move |conn, cipher| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
-                        archived_at
+                        archived_at, space_id
                  FROM chat_threads {condition} ORDER BY updated_at DESC, id DESC LIMIT ?1"
             ))?;
             let mut rows = stmt.query(params![limit_to_i64(limit)])?;
@@ -158,7 +161,7 @@ impl ThreadStore for SqliteStore {
             // its text order is time order; `id` breaks ties between equal timestamps.
             let mut stmt = conn.prepare(&format!(
                 "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
-                        archived_at
+                        archived_at, space_id
                  FROM chat_threads
                  WHERE {}
                    AND (?2 IS NULL OR updated_at < ?2 OR (updated_at = ?2 AND id < ?3))
@@ -286,7 +289,7 @@ impl ThreadStore for SqliteStore {
             let existing = {
                 let mut stmt = tx.prepare(
                     "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
-                        archived_at
+                        archived_at, space_id
                      FROM chat_threads WHERE id = ?1",
                 )?;
                 let mut rows = stmt.query(params![id.to_string()])?;
@@ -328,6 +331,7 @@ impl ThreadStore for SqliteStore {
                 created_at: existing.created_at,
                 updated_at,
                 archived_at: existing.archived_at,
+                space_id: existing.space_id,
             })
         })
         .await
@@ -361,7 +365,7 @@ impl ThreadStore for SqliteStore {
             let existing = {
                 let mut stmt = tx.prepare(
                     "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
-                        archived_at
+                        archived_at, space_id
                      FROM chat_threads WHERE id = ?1",
                 )?;
                 let mut rows = stmt.query(params![&thread_id_str])?;
@@ -517,8 +521,8 @@ impl ThreadStore for SqliteStore {
             conn.execute(
                 "INSERT INTO chat_threads
                     (id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
-                     archived_at, scheduled_job_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     archived_at, scheduled_job_id, space_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     id_str,
                     title_enc,
@@ -529,6 +533,7 @@ impl ThreadStore for SqliteStore {
                     fmt_ts(thread.updated_at),
                     thread.archived_at.map(|at| at.timestamp_millis()),
                     job_id.to_string(),
+                    thread.space_id.map(|sid| sid.to_string()),
                 ],
             )?;
             Ok(())
@@ -634,7 +639,7 @@ fn search_in(
     {
         let mut stmt = conn.prepare(&format!(
             "SELECT id, title_enc, taint_domains_json, trust, locked_local, created_at, updated_at,
-                    archived_at
+                    archived_at, space_id
              FROM chat_threads WHERE {condition} ORDER BY updated_at DESC, id DESC LIMIT ?1"
         ))?;
         let mut rows = stmt.query(params![limit_to_i64(MAX_SEARCH_SCAN_THREADS)])?;
@@ -806,6 +811,7 @@ mod scheduled_reaper_tests {
             created_at,
             updated_at: created_at,
             archived_at: None,
+            space_id: None,
         }
     }
 

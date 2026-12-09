@@ -7,12 +7,12 @@ use core_types::lifecycle::{
     ConflictKind, ConflictResolution, ConflictStatus, FactKey, SupersessionError, SupersessionWitness,
 };
 use core_types::{
-    ApprovalStatus, AuditEvent, CalendarEventRecord, ChatMessage, ChatThread, DevicePlatform,
-    DeviceRole, DomainTag, EmailRecord, HealthMetric, InsightResolutionReason, JobRun,
-    LedgerTransaction, MemoryEntry,
-    PairedDevice, PendingApproval, ProactiveInsight, ProfileProposal, ProfileRevision,
-    ProposalDecision, ProposalDraft, RawCapture, ScheduledJob, TaskItem, TaskStatus, TrustTaint,
-    TrustedProposalSource, UserGoal, UserProfile, VaultPhotoBlob, VaultPhotoRecord,
+    ApprovalStatus, AuditEvent, CalendarEventRecord, ChatMessage, ChatThread, CreateSpace,
+    DevicePlatform, DeviceRole, DomainTag, EmailRecord, HealthMetric, InsightResolutionReason,
+    JobRun, LedgerTransaction, MemoryEntry, PairedDevice, PendingApproval, ProactiveInsight,
+    ProfileProposal, ProfileRevision, ProposalDecision, ProposalDraft, RawCapture, ScheduledJob,
+    Space, TaskItem, TaskStatus, TrustTaint, TrustedProposalSource, UpdateSpace, UserGoal,
+    UserProfile, VaultPhotoBlob, VaultPhotoRecord,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -1233,4 +1233,34 @@ pub trait VaultPhotoStore: Send + Sync {
     async fn get_vault_photo_blob(&self, id: Uuid) -> StoreResult<Option<VaultPhotoBlob>>;
     /// Deletes every photo row belonging to `source` (OAuth disconnect / scope narrowing cleanup).
     async fn delete_vault_photos_by_source(&self, source: &str) -> StoreResult<u64>;
+}
+
+/// Encrypted taint-scoped Spaces store (`spaces`, Issue #107, `ADR-072`).
+#[async_trait]
+pub trait SpaceStore: Send + Sync {
+    /// Lists all Spaces ordered alphabetically by name (case-insensitive, then `id`).
+    async fn list_spaces(&self) -> StoreResult<Vec<Space>>;
+    /// Loads a single Space by UUID, verifying its row-bound AEAD AAD.
+    async fn get_space(&self, id: Uuid) -> StoreResult<Option<Space>>;
+    /// Creates a new Space after validating all caps and sealing `payload_enc` under its
+    /// row-bound AEAD AAD.
+    async fn create_space(&self, input: &CreateSpace) -> StoreResult<Space>;
+    /// Updates an existing Space, re-sealing `payload_enc` with the updated row-bound AEAD AAD.
+    /// Returns `Ok(None)` if no such Space exists.
+    async fn update_space(&self, id: Uuid, update: &UpdateSpace) -> StoreResult<Option<Space>>;
+    /// Non-destructively deletes a Space: explicitly detaches its threads (`space_id = NULL`)
+    /// inside the same write transaction before deleting the Space row. Never deletes threads,
+    /// messages, memories, or drop-folder sources.
+    async fn delete_space(&self, id: Uuid) -> StoreResult<bool>;
+    /// Assigns (`Some(space_id)`) or clears (`None`) a thread's Space without modifying
+    /// `updated_at`. Returns `Ok(None)` if the thread does not exist; returns
+    /// `Err(StoreError::NotFound)` if `space_id` is `Some` and that Space does not exist.
+    async fn set_thread_space(
+        &self,
+        thread_id: Uuid,
+        space_id: Option<Uuid>,
+    ) -> StoreResult<Option<ChatThread>>;
+    /// Lists validated, zero-PII source slugs available to pin (e.g. `drop_folder:<slug>`,
+    /// `local_repo:<slug>`, connector sync cursor slugs). Never exposes file paths or content.
+    async fn list_pinnable_sources(&self) -> StoreResult<Vec<String>>;
 }

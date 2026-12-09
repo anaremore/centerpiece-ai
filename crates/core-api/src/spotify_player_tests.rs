@@ -311,6 +311,7 @@ async fn play_it_after_a_media_turn_stays_media_and_never_pulls_google_play_mail
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         })
         .await
         .expect("thread");
@@ -427,6 +428,7 @@ async fn a_six_word_correction_after_a_hue_turn_stays_smart_home() {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         })
         .await
         .expect("thread");

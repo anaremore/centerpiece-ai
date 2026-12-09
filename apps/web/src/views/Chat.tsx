@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import {
   api,
@@ -9,6 +9,7 @@ import {
   type ReasoningEffort,
   type RouteTarget,
   type SearchHit,
+  type Space,
   type Thread,
 } from "../api";
 import {
@@ -58,6 +59,9 @@ import { ChatTranscript } from "./chat/ChatTranscript";
 import { ChatComposer } from "./chat/ComposerBar";
 import { PrivacyPill, richer } from "./chat/PrivacyControls";
 import { replyPlayer } from "./chat/replyPlayer";
+import { isSpaceLocalOnly } from "./chat/spacesModel";
+
+const SpaceModal = lazy(() => import("./chat/SpaceModal"));
 import {
   ArchivedUndoToast,
   ChatList,
@@ -117,6 +121,10 @@ export function Chat({
   const localModels = useResource(api.localModels);
   // For the topic chip's guess at where a message would go.
   const policy = useResource(api.policy);
+  // Issue #107 (`ADR-072`): taint-scoped Spaces & lazy modal state.
+  const spaces = useResource(api.listSpaces);
+  const [selectedSpaceId, setSelectedSpaceId] = useState<string>();
+  const [spaceModal, setSpaceModal] = useState<{ open: true; space?: Space }>();
   const [thread, setThread] = useState<Thread>();
   const [messages, setMessages] = useState<Message[]>([]);
   const [turn, setTurn] = useState<Turn>();
@@ -464,7 +472,10 @@ export function Chat({
     if (!thread) {
       const title = text || (sentFiles ?? []).map((file) => file.name).join(", ");
       try {
-        const created = await api.createThread(title.replace(/\s+/g, " ").slice(0, 60));
+        const created = await api.createThread(
+          title.replace(/\s+/g, " ").slice(0, 60),
+          selectedSpaceId,
+        );
         if (signal.aborted) return;
         request.thread_id = created.id;
         shownId.current = created.id;
@@ -622,6 +633,12 @@ export function Chat({
   const attachedDomains = attachmentDomains(files);
   const filesBlocked = files.length > 0 && target === "force_cloud";
 
+  const spaceItems = spaces.data?.spaces ?? [];
+  const headerSpace = thread
+    ? spaceItems.find((s) => s.id === thread.space_id)
+    : spaceItems.find((s) => s.id === selectedSpaceId);
+  const headerSpaceLocalOnly = headerSpace ? isSpaceLocalOnly(headerSpace, policy.data) : false;
+
   const replyingId = turn && !turn.question ? thread?.id : undefined;
   // Issue #94: a touchscreen shows the action row of this reply alone until another is tapped.
   const latestReply = messages.findLastIndex((message) => message.role === "assistant");
@@ -642,6 +659,12 @@ export function Chat({
     <div className="flex h-full flex-col md:flex-row">
       <DesktopThreadRail
         hidden={threadsHidden}
+        spaces={spaceItems}
+        selectedSpaceId={selectedSpaceId}
+        policy={policy.data}
+        onSelectSpace={setSelectedSpaceId}
+        onCreateSpace={() => setSpaceModal({ open: true })}
+        onEditSpace={(space) => setSpaceModal({ open: true, space })}
         activeThreads={list.activeThreads}
         archivedThreads={list.archived.data ?? []}
         currentId={thread?.id}
@@ -668,6 +691,12 @@ export function Chat({
       />
       <ChatList
         className={onList ? "flex md:hidden" : "hidden"}
+        spaces={spaceItems}
+        selectedSpaceId={selectedSpaceId}
+        policy={policy.data}
+        onSelectSpace={setSelectedSpaceId}
+        onCreateSpace={() => setSpaceModal({ open: true })}
+        onEditSpace={(space) => setSpaceModal({ open: true, space })}
         active={list.activeThreads}
         canLoadMore={Boolean(list.moreCursor)}
         loadingMore={list.loadingMore}
@@ -730,6 +759,9 @@ export function Chat({
         {drop.dropping && <DropOverlay />}
         <ChatHeader
           thread={thread}
+          activeSpace={headerSpace}
+          spaceLocalOnly={headerSpaceLocalOnly}
+          onEditSpace={(space) => setSpaceModal({ open: true, space })}
           hasMessages={messages.length > 0}
           threadsHidden={threadsHidden}
           isRemote={isRemote}
@@ -842,6 +874,32 @@ export function Chat({
         />
       </section>
       <ArchivedUndoToast archivedUndo={list.archivedUndo} onUndo={list.undoArchive} />
+      {spaceModal && (
+        <Suspense fallback={null}>
+          <SpaceModal
+            key={spaceModal.space?.id ?? "new"}
+            open
+            space={spaceModal.space}
+            availableSources={spaces.data?.available_sources ?? []}
+            policy={policy.data}
+            onClose={() => setSpaceModal(undefined)}
+            onSaved={(saved, created) => {
+              setSpaceModal(undefined);
+              if (created) setSelectedSpaceId(saved.id);
+              void spaces.reload();
+            }}
+            onDeleted={(deletedId) => {
+              setSpaceModal(undefined);
+              if (selectedSpaceId === deletedId) setSelectedSpaceId(undefined);
+              setThread((prev) =>
+                prev && prev.space_id === deletedId ? { ...prev, space_id: null } : prev,
+              );
+              void spaces.reload();
+              list.reloadRail();
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

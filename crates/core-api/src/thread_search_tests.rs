@@ -77,6 +77,7 @@ async fn thread(store: &SqliteStore, title: &str, minutes_ago: i64) -> ChatThrea
         created_at: at,
         updated_at: at,
         archived_at: None,
+        space_id: None,
     };
     store.create_thread(&thread).await.expect("thread");
     thread
@@ -238,6 +239,7 @@ async fn thread_list_pages_with_a_cursor_here_and_on_paired_devices() {
             // Four share one instant.
             updated_at: if n < 4 { at } else { at - Duration::seconds(n) },
             archived_at: None,
+            space_id: None,
         };
         store.create_thread(&thread).await.expect("thread");
         created.insert(thread.id.to_string());

@@ -14,7 +14,9 @@ use axum::{
 };
 use chrono::Utc;
 use core_router::{validate_local_model_tag, RouteTarget};
-use core_store::{AuditStore, MemoryStore, ThreadArchiveFilter, ThreadCursor, ThreadStore};
+use core_store::{
+    AuditStore, MemoryStore, SpaceStore, ThreadArchiveFilter, ThreadCursor, ThreadStore,
+};
 use core_types::{DomainPolicy, ATTACHMENT_ONLY_PROMPT};
 use serde::Deserialize;
 use serde_json::json;
@@ -409,22 +411,35 @@ pub async fn search_threads(
     Ok(Json(json!({ "hits": hits })))
 }
 
-/// `PATCH /threads/:id`: a new title, archived or not, or both. At least one is required.
+/// A field that is present, even as `null`, is `Some`; an absent one stays `None` (by `default`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// `PATCH /threads/:id`: a new title, archived or not, space assignment (`null` clears), or any
+/// combination. At least one is required.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadPatch {
     title: Option<String>,
     archived: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    space_id: Option<Option<Uuid>>,
 }
 
-/// Renames, archives or unarchives a thread. Neither moves it in the list: `updated_at` stays.
+/// Renames, archives/unarchives, or assigns/clears a thread's Space. None moves it in the list:
+/// `updated_at` stays.
 pub async fn update_thread(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(patch): ApiJson<ThreadPatch>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if patch.title.is_none() && patch.archived.is_none() {
-        return Err(ApiError::invalid("give a title, archived, or both"));
+    if patch.title.is_none() && patch.archived.is_none() && patch.space_id.is_none() {
+        return Err(ApiError::invalid("give a title, archived, space_id, or any combination"));
     }
     let title = patch
         .title
@@ -439,6 +454,11 @@ pub async fn update_thread(
             Ok(title.to_owned())
         })
         .transpose()?;
+    if let Some(Some(space_id)) = patch.space_id {
+        if state.store.get_space(space_id).await?.is_none() {
+            return Err(ApiError::not_found("space"));
+        }
+    }
     let not_found = || ApiError::not_found("thread");
     let mut thread = state.store.get_thread(id).await?.ok_or_else(not_found)?;
     if let Some(title) = title {
@@ -458,6 +478,13 @@ pub async fn update_thread(
                 .await?
                 .ok_or_else(not_found)?;
         }
+    }
+    if let Some(space_id) = patch.space_id {
+        thread = state
+            .store
+            .set_thread_space(id, space_id)
+            .await?
+            .ok_or_else(not_found)?;
     }
     Ok(Json(thread))
 }

@@ -118,15 +118,8 @@ impl MemoryStore for SqliteStore {
                 p.push(Value::Text(fmt_ts(until)));
             }
             if let Some(prefix) = filter.source_ref_prefix {
-                // `substr` compares the prefix literally (no LIKE wildcards to escape).
-                clauses.push(
-                    "EXISTS (SELECT 1 FROM json_each(memories.source_refs_json) WHERE substr(value, 1, ?) = ?)"
-                        .to_owned(),
-                );
-                p.push(Value::Integer(
-                    i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX),
-                ));
-                p.push(Value::Text(prefix));
+                clauses.push(INCLUDE_SOURCE_REF_CLAUSE.to_owned());
+                push_source_ref_prefix(&mut p, prefix);
             }
             if let Some(prefix) = filter.exclude_source_ref_prefix {
                 clauses.push(EXCLUDE_SOURCE_REF_CLAUSE.to_owned());
@@ -476,6 +469,12 @@ pub(super) fn lifecycle_clauses(filter: &MemoryFilter, prefix: &str) -> Vec<Stri
     out
 }
 
+/// `MemoryFilter::source_ref_prefix` on an unaliased `memories` query.
+pub(super) const INCLUDE_SOURCE_REF_CLAUSE: &str =
+    "EXISTS (SELECT 1 FROM json_each(memories.source_refs_json) WHERE substr(value, 1, ?) = ?)";
+/// The same on a query that names `memories` as `m`.
+pub(super) const INCLUDE_SOURCE_REF_CLAUSE_M: &str =
+    "EXISTS (SELECT 1 FROM json_each(m.source_refs_json) WHERE substr(value, 1, ?) = ?)";
 /// Issue #55 (ADR-033): `MemoryFilter::exclude_source_ref_prefix` on an unaliased `memories`
 /// query. `substr` compares the prefix literally (no LIKE wildcards to escape).
 pub(super) const EXCLUDE_SOURCE_REF_CLAUSE: &str =

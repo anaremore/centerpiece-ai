@@ -493,6 +493,7 @@ impl Consolidator {
             created_at: now,
             updated_at: now,
             archived_at: Some(now),
+            space_id: None,
         };
         if triage.threads.create_thread(&thread).await.is_err() {
             return None;

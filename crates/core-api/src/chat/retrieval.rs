@@ -121,6 +121,7 @@ pub async fn retrieve_turn_context(
 ///
 /// Issue #100: the turn's text is embedded at most once (one loopback `/api/embed` call), and
 /// that one query vector serves every semantic leg: memories, tasks and captures, each trust leg.
+#[cfg(test)]
 pub async fn retrieve_turn_context_with(
     state: &AppState,
     message: &str,
@@ -128,7 +129,32 @@ pub async fn retrieve_turn_context_with(
     domains: &BTreeSet<DomainTag>,
     mode: RecallMode,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
-    retrieve(state, message, carried, domains, mode, TurnQuery::Embed).await
+    retrieve_turn_context_with_pinned(state, message, carried, domains, mode, &[]).await
+}
+
+/// Issue #107 (`ADR-072`): [`retrieve_turn_context_with`] with optional Space `pinned_sources`.
+///
+/// Memories whose `source_refs` match a pinned source slug are prioritized ahead of unpinned
+/// noise independently within each trust leg, strictly preserving `Filtered ⊆ Full` monotonicity
+/// and each memory's stored domain and trust.
+pub async fn retrieve_turn_context_with_pinned(
+    state: &AppState,
+    message: &str,
+    carried: &[String],
+    domains: &BTreeSet<DomainTag>,
+    mode: RecallMode,
+    pinned_sources: &[String],
+) -> Result<Vec<RetrievedContext>, ApiError> {
+    retrieve(
+        state,
+        message,
+        carried,
+        domains,
+        mode,
+        pinned_sources,
+        TurnQuery::Embed,
+    )
+    .await
 }
 
 /// [`retrieve_turn_context_with`] with a given query vector instead of the local embedder (tests).
@@ -140,7 +166,43 @@ pub(crate) async fn retrieve_turn_context_embedded(
     mode: RecallMode,
     query: Option<QueryEmbedding>,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
-    retrieve(state, message, &[], domains, mode, TurnQuery::Given(query)).await
+    retrieve(state, message, &[], domains, mode, &[], TurnQuery::Given(query)).await
+}
+
+/// [`retrieve_turn_context_with_pinned`] with a given query vector (tests).
+#[cfg(test)]
+pub(crate) async fn retrieve_turn_context_pinned_embedded(
+    state: &AppState,
+    message: &str,
+    domains: &BTreeSet<DomainTag>,
+    mode: RecallMode,
+    pinned_sources: &[String],
+    query: Option<QueryEmbedding>,
+) -> Result<Vec<RetrievedContext>, ApiError> {
+    retrieve(
+        state,
+        message,
+        &[],
+        domains,
+        mode,
+        pinned_sources,
+        TurnQuery::Given(query),
+    )
+    .await
+}
+
+/// Exact-boundary matcher for Space `pinned_sources` against a memory's `source_refs`.
+///
+/// Matches when a ref equals `slug` or starts with `{slug}:`, `{slug}/`, or `{slug}#`,
+/// preventing `drop_folder:tax` from falsely matching `drop_folder:taxes:doc.md`.
+pub(crate) fn matches_pinned_source(source_refs: &[String], pinned_sources: &[String]) -> bool {
+    pinned_sources.iter().any(|slug| {
+        source_refs.iter().any(|r| {
+            r == slug
+                || r.strip_prefix(slug.as_str())
+                    .is_some_and(|rest| rest.starts_with([':', '/', '#']))
+        })
+    })
 }
 
 /// Where a turn's query vector comes from.
@@ -157,6 +219,7 @@ async fn retrieve(
     carried: &[String],
     domains: &BTreeSet<DomainTag>,
     mode: RecallMode,
+    pinned_sources: &[String],
     query: TurnQuery,
 ) -> Result<Vec<RetrievedContext>, ApiError> {
     let public_only = mode == RecallMode::PublicOnly;
@@ -200,13 +263,31 @@ async fn retrieve(
         ..MemoryFilter::default()
     };
     if !tokens.is_empty() {
-        let mut memories = recall_memories(state, query.as_ref(), &own, carried, &filter).await?;
+        let mut memories = recall_memories(
+            state,
+            query.as_ref(),
+            &own,
+            carried,
+            &filter,
+            pinned_sources,
+        )
+        .await?;
         if mode == RecallMode::Full {
             let untrusted = MemoryFilter {
                 trust: Some(TrustTaint::UntrustedExternal),
                 ..filter.clone()
             };
-            memories.extend(recall_memories(state, query.as_ref(), &own, carried, &untrusted).await?);
+            memories.extend(
+                recall_memories(
+                    state,
+                    query.as_ref(),
+                    &own,
+                    carried,
+                    &untrusted,
+                    pinned_sources,
+                )
+                .await?,
+            );
         }
         memories.retain(|entry| !core_heartbeat::is_thread_digest(entry));
         // Each keeps its own stored domain and trust, however it was found (Issue #41).
@@ -317,7 +398,102 @@ fn distinctive_merchant_match(merchant: &str, own: &[String]) -> bool {
 ///
 /// Issue #55: words `carried` from the turns before add the matches of the message's own words
 /// and those words together, after the matches of its own words alone.
+///
+/// Issue #107 (`ADR-072`): when `pinned_sources` is non-empty, matching memories from those
+/// sources are fetched with the exact same `filter` (preserving trust-leg isolation and
+/// `Filtered ⊆ Full` monotonicity) and placed ahead of unpinned matches within the turn's limit.
 async fn recall_memories(
+    state: &AppState,
+    query: Option<&QueryEmbedding>,
+    own: &[String],
+    carried: &[String],
+    filter: &MemoryFilter,
+    pinned_sources: &[String],
+) -> Result<Vec<MemoryEntry>, ApiError> {
+    let limit = filter.limit.unwrap_or(MAX_RETRIEVED_MEMORIES);
+    let mut pinned_entries = Vec::new();
+    if !pinned_sources.is_empty() && limit > 0 {
+        let mut pinned_lex: Vec<MemorySearchHit> = Vec::new();
+        let mut pinned_sem: Vec<MemorySearchHit> = Vec::new();
+        for slug in pinned_sources {
+            let scoped = MemoryFilter {
+                source_ref_prefix: Some(slug.clone()),
+                ..filter.clone()
+            };
+            let slug_slice = std::slice::from_ref(slug);
+            if !own.is_empty() {
+                for hit in state
+                    .store
+                    .search_memories_salient(&own.join(" "), &scoped)
+                    .await?
+                {
+                    if matches_pinned_source(&hit.entry.source_refs, slug_slice)
+                        && !pinned_lex.iter().any(|h| h.entry.id == hit.entry.id)
+                    {
+                        pinned_lex.push(hit);
+                    }
+                }
+            }
+            if !carried.is_empty() {
+                let all: Vec<&str> = own.iter().chain(carried).map(String::as_str).collect();
+                for hit in state
+                    .store
+                    .search_memories_salient(&all.join(" "), &scoped)
+                    .await?
+                {
+                    if matches_pinned_source(&hit.entry.source_refs, slug_slice)
+                        && !pinned_lex.iter().any(|h| h.entry.id == hit.entry.id)
+                    {
+                        pinned_lex.push(hit);
+                    }
+                }
+            }
+            if let Some(q) = query {
+                if let Ok(hits) = state
+                    .store
+                    .search_memories_hybrid("", Some(q), &scoped)
+                    .await
+                {
+                    for hit in hits {
+                        if matches_pinned_source(&hit.entry.source_refs, slug_slice)
+                            && !pinned_sem.iter().any(|h| h.entry.id == hit.entry.id)
+                        {
+                            pinned_sem.push(hit);
+                        }
+                    }
+                }
+            }
+        }
+        pinned_lex.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.entry.updated_at.cmp(&a.entry.updated_at))
+                .then_with(|| a.entry.id.cmp(&b.entry.id))
+        });
+        if query.is_some() {
+            pinned_entries = fuse_recall(pinned_lex, pinned_sem, limit);
+        } else {
+            pinned_lex.truncate(limit);
+            pinned_entries = pinned_lex.into_iter().map(|h| h.entry).collect();
+        }
+    }
+
+    let regular = recall_memories_unscoped(state, query, own, carried, filter).await?;
+    if pinned_entries.is_empty() {
+        return Ok(regular);
+    }
+    for entry in regular {
+        if pinned_entries.len() >= limit {
+            break;
+        }
+        if !pinned_entries.iter().any(|existing| existing.id == entry.id) {
+            pinned_entries.push(entry);
+        }
+    }
+    Ok(pinned_entries)
+}
+
+async fn recall_memories_unscoped(
     state: &AppState,
     query: Option<&QueryEmbedding>,
     own: &[String],
@@ -822,9 +998,17 @@ fn recalled_item(context: &RetrievedContext) -> RecalledItem {
 }
 
 /// The first [`MAX_RECALLED_ITEMS`] records a turn retrieved, for its `event: start`.
+/// Excludes Space project briefs (`SPACE_BRIEF_SOURCE_PREFIX`) so they are never offered as
+/// forgettable memories.
 pub(crate) fn recalled_items(retrieved: &[RetrievedContext]) -> Vec<RecalledItem> {
     retrieved
         .iter()
+        .filter(|context| {
+            !context
+                .source_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with(core_router::SPACE_BRIEF_SOURCE_PREFIX))
+        })
         .take(MAX_RECALLED_ITEMS)
         .map(recalled_item)
         .collect()

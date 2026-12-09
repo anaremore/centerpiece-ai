@@ -74,15 +74,15 @@ pub use prompt::{
     build_three_zone_prompt, compile_zone1, default_static_system_prompt, history_turns,
     message_is_local_only, message_may_leave, project_cloud_history, render_active_goals,
     render_verified_cards, sanitize_context_data, sanitize_user_message, select_goals_for_turn,
-    current_time_line, render_recent_continuity, render_situational_awareness, zone2_window,
-    ActiveGoal, BuildPromptParams, LocalAmbient, PreparedRequest, ProjectedHistory,
+    space_brief_context, current_time_line, render_recent_continuity, render_situational_awareness,
+    zone2_window, ActiveGoal, BuildPromptParams, LocalAmbient, PreparedRequest, ProjectedHistory,
     PromptMessage, RetrievedContext, ToolChoice, Zone2Budget, CARDS_ACTION_FIRST_DIRECTIVE,
     CARDS_GROUNDING_DIRECTIVE, EMPTY_REPLY_PLACEHOLDER, MAX_LOCAL_TOOLS, NO_TOOLS_GUARDRAIL,
     QUICK_CHAT_ACTION_FIRST_DIRECTIVE, QUICK_CHAT_CARDS_DIRECTIVE, RECENT_CONTINUITY_MAX_CHARS,
-    SITUATIONAL_AWARENESS_MAX_CHARS, TOOL_RESULTS_ANSWER_DIRECTIVE, TOOL_RETRY_NUDGE,
-    TOOL_USE_GUARDRAIL, TRAILING_GUARDRAIL_INSTRUCTION, VISION_CARD_TEXT_ONLY_NOTE,
-    VISION_METADATA_ONLY_NOTE, ZONE2_CLOUD,
-    ZONE2_DROP_CHUNK_TURNS, ZONE2_FULL_CHAT_LOCAL, ZONE2_QUICK_CHAT_LOCAL, ZONE3_CARDS_MAX_CHARS,
+    SITUATIONAL_AWARENESS_MAX_CHARS, SPACE_BRIEF_SOURCE_PREFIX, TOOL_RESULTS_ANSWER_DIRECTIVE,
+    TOOL_RETRY_NUDGE, TOOL_USE_GUARDRAIL, TRAILING_GUARDRAIL_INSTRUCTION,
+    VISION_CARD_TEXT_ONLY_NOTE, VISION_METADATA_ONLY_NOTE, ZONE2_CLOUD, ZONE2_DROP_CHUNK_TURNS,
+    ZONE2_FULL_CHAT_LOCAL, ZONE2_QUICK_CHAT_LOCAL, ZONE3_CARDS_MAX_CHARS,
 };
 pub use promise::{is_read_only_question, looks_like_unexecuted_promise, UNEXECUTED_ACTION_NOTE};
 pub use providers::{

@@ -172,7 +172,15 @@ async fn run_turn_inner(
     // Issue #109: pre-hydrate `ResponseCard::Weather` on weather queries when `weather_location`
     // is configured and `DomainTag::Public` is `CloudAllowed`. Runs inside the cancellable turn.
     let request = crate::weather::with_prehydrated_card(&state, request).await;
-    let retrieved = request.retrieved_memories.len();
+    let retrieved = request
+        .retrieved_memories
+        .iter()
+        .filter(|m| {
+            !m.source_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with(core_router::SPACE_BRIEF_SOURCE_PREFIX))
+        })
+        .count();
     let failovers = Failovers::starting_on(&state);
     // The request without the sink is what a consent question keeps.
     let mut routed = request.clone();

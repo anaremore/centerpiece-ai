@@ -56,6 +56,7 @@ async fn thread(state: &AppState, title: &str) -> Uuid {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         })
         .await
         .expect("thread");
@@ -1009,6 +1010,7 @@ async fn a_locked_thread_digest_keeps_storage_lock_on_ambient_turn() {
                 created_at: now,
                 updated_at: now,
                 archived_at: None,
+                space_id: None,
             };
             state.store.create_thread(&locked).await.expect("locked thread");
             thread_digest(

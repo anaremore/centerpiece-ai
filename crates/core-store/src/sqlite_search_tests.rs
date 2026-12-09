@@ -44,6 +44,7 @@ async fn thread_at(store: &SqliteStore, title: &str, at: DateTime<Utc>) -> ChatT
         created_at: at,
         updated_at: at,
         archived_at: None,
+        space_id: None,
     };
     store.create_thread(&thread).await.expect("thread");
     thread

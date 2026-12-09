@@ -54,6 +54,7 @@ mod schedules;
 mod session;
 mod setup;
 mod simplefin_claim;
+mod spaces;
 mod spotify_oauth;
 mod spotify_player;
 mod spotify_tools;
@@ -338,6 +339,9 @@ impl AppState {
         let spotify = Arc::new(SpotifyOAuth::production(&store));
         // Zone 1 style and Zone 3 goals come from the store on every turn (Issue #12d).
         router.set_profile_store(Arc::clone(&store) as _);
+        // Issue #107 (`ADR-072`): enforce Space domain, local_only_floor, and brief under the
+        // router's per-thread lock even on consent redemption or direct router calls.
+        router.set_space_store(Arc::clone(&store) as _);
         // Issue #63a: every settled turn goes into the zero-PII usage ledger, which the paid
         // fallback's budget reads.
         router.set_usage_store(Arc::clone(&store) as _);
@@ -991,6 +995,9 @@ fn user_routes() -> Router<AppState> {
             "/threads",
             get(chat::list_threads).post(records::create_thread),
         )
+        // Issue #107 (`ADR-072`): taint-scoped Spaces, here and on paired E2EE devices.
+        .route("/spaces", get(spaces::list).post(spaces::create))
+        .route("/spaces/:id", patch(spaces::update).delete(spaces::delete))
         // Issue #68: search of the user's own chats, decrypted in RAM only. Paired devices too:
         // they can already read every thread and message.
         .route("/threads/search", get(chat::search_threads))
@@ -2036,6 +2043,7 @@ END:VCALENDAR
                 created_at: now,
                 updated_at: now,
                 archived_at: None,
+                space_id: None,
             })
             .await
             .expect("thread");
@@ -2415,6 +2423,7 @@ END:VCALENDAR
                 created_at: now,
                 updated_at: now,
                 archived_at: None,
+                space_id: None,
             })
             .await
             .expect("thread");

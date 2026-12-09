@@ -1059,6 +1059,7 @@ async fn search_conversations_returns_other_threads_excludes_current_strips_brea
                 created_at: now,
                 updated_at: now,
                 archived_at: None,
+                space_id: None,
             })
             .await
             .expect("create thread");

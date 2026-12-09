@@ -1236,6 +1236,7 @@ async fn run_prompt_auto_reaps_untouched_threads_beyond_14_and_keeps_user_replie
             created_at: at,
             updated_at: at,
             archived_at: None,
+            space_id: None,
         };
         daemon
             .store

@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Command as CommandIcon,
   Download,
+  Lock,
   Mic,
   Pencil,
   Plus,
@@ -13,7 +14,14 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
-import { api, type SearchHit, type Thread, type ThreadArchiveFilter } from "../../api";
+import {
+  api,
+  type PrivacyPolicy,
+  type SearchHit,
+  type Space,
+  type Thread,
+  type ThreadArchiveFilter,
+} from "../../api";
 import { useBrand } from "../../brand";
 import { BottomSheet } from "../../components/BottomSheet";
 import { createDebouncedSearch } from "../../components/chatSearch";
@@ -27,6 +35,7 @@ import {
   relativeTime,
   visibleHits,
 } from "../chatListModel";
+import { filterThreadsBySpace, isSpaceLocalOnly } from "./spacesModel";
 import { ChatListRow, ThreadRow } from "./ThreadRow";
 
 /**
@@ -50,9 +59,83 @@ export function useChatSearch(query: string, archived?: ThreadArchiveFilter) {
   return found;
 }
 
-/** The desktop thread sidebar rail, with search, recency groups, pagination, and archived drawer. */
+/** Compact Spaces filter bar for desktop rail and mobile chat list (Issue #107, `ADR-072`). */
+function SpaceFilterBar({
+  spaces,
+  selectedSpaceId,
+  policy,
+  onSelect,
+  onCreate,
+  onEdit,
+}: {
+  spaces: readonly Space[];
+  selectedSpaceId?: string;
+  policy?: PrivacyPolicy;
+  onSelect: (spaceId: string | undefined) => void;
+  onCreate: () => void;
+  onEdit: (space: Space) => void;
+}) {
+  const selected = spaces.find((s) => s.id === selectedSpaceId);
+  return (
+    <div role="group" aria-label="Spaces" className="flex flex-wrap items-center gap-1">
+      <button
+        type="button"
+        aria-pressed={selectedSpaceId === undefined}
+        onClick={() => onSelect(undefined)}
+        className="inline-flex min-h-7 items-center rounded-full border border-line px-2.5 text-xs font-medium text-muted transition-colors hover:text-text aria-pressed:border-transparent aria-pressed:bg-text aria-pressed:text-bg"
+      >
+        All chats
+      </button>
+      {spaces.map((space) => {
+        const local = isSpaceLocalOnly(space, policy);
+        return (
+          <button
+            key={space.id}
+            type="button"
+            aria-pressed={selectedSpaceId === space.id}
+            onClick={() => onSelect(space.id)}
+            title={space.name}
+            className="inline-flex min-h-7 max-w-[9.5rem] items-center gap-1 rounded-full border border-line px-2.5 text-xs font-medium text-muted transition-colors hover:text-text aria-pressed:border-transparent aria-pressed:bg-text aria-pressed:text-bg"
+          >
+            {local && <Lock aria-hidden className="size-3 shrink-0" />}
+            <span className="truncate">{space.name}</span>
+          </button>
+        );
+      })}
+      {selected && (
+        <button
+          type="button"
+          onClick={() => onEdit(selected)}
+          aria-label={`Edit Space ${selected.name}`}
+          title={`Edit ${selected.name}`}
+          className="inline-flex size-7 items-center justify-center rounded-full border border-line text-muted transition-colors hover:bg-raised hover:text-text"
+        >
+          <Pencil aria-hidden className="size-3" />
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={onCreate}
+        aria-label="New Space"
+        title="New Space"
+        className="inline-flex min-h-7 items-center gap-0.5 rounded-full border border-dashed border-line px-2 text-xs text-muted transition-colors hover:border-line-strong hover:text-text"
+      >
+        <Plus aria-hidden className="size-3" />
+        Space
+      </button>
+    </div>
+  );
+}
+
+/** The desktop thread sidebar rail, with Spaces filter, search, recency groups, pagination, and archived drawer. */
 export function DesktopThreadRail({
   hidden,
+  spaces,
+  selectedSpaceId,
+  policy,
+  onSelectSpace,
+  onCreateSpace,
+  onEditSpace,
   activeThreads,
   archivedThreads,
   currentId,
@@ -78,6 +161,12 @@ export function DesktopThreadRail({
   onDelete,
 }: {
   hidden: boolean;
+  spaces: readonly Space[];
+  selectedSpaceId?: string;
+  policy?: PrivacyPolicy;
+  onSelectSpace: (spaceId: string | undefined) => void;
+  onCreateSpace: () => void;
+  onEditSpace: (space: Space) => void;
   activeThreads: readonly Thread[];
   archivedThreads: readonly Thread[];
   currentId?: string;
@@ -102,7 +191,9 @@ export function DesktopThreadRail({
   onUnarchive: (item: Thread) => void;
   onDelete: (item: Thread) => void;
 }) {
-  const railShown = filterThreads(activeThreads, [], "all", railQuery);
+  const selectedSpace = spaces.find((s) => s.id === selectedSpaceId);
+  const spaceThreads = filterThreadsBySpace(activeThreads, selectedSpaceId);
+  const railShown = filterThreads(spaceThreads, [], "all", railQuery);
   const groups = recencyGroups(railShown);
 
   return (
@@ -110,9 +201,19 @@ export function DesktopThreadRail({
       className={`hidden shrink-0 flex-col items-stretch gap-2 border-r border-line p-3 md:w-60 ${hidden ? "" : "md:flex"}`}
     >
       <Button onClick={onNew}>
-        <Plus aria-hidden className="size-4" />
-        New clean chat
+        <Plus aria-hidden className="size-4 shrink-0" />
+        <span className="truncate">
+          {selectedSpace ? `New in ${selectedSpace.name}` : "New clean chat"}
+        </span>
       </Button>
+      <SpaceFilterBar
+        spaces={spaces}
+        selectedSpaceId={selectedSpaceId}
+        policy={policy}
+        onSelect={onSelectSpace}
+        onCreate={onCreateSpace}
+        onEdit={onEditSpace}
+      />
       <Input
         type="search"
         aria-label="Search chats"
@@ -125,6 +226,11 @@ export function DesktopThreadRail({
         className="min-h-9 text-sm"
       />
       <div className="-mx-1 flex min-h-0 flex-col gap-3 overflow-y-auto px-1">
+        {!railQuery.trim() && selectedSpace && groups.length === 0 && (
+          <p className="px-2.5 py-6 text-center text-sm text-muted">
+            No chats in this Space yet.
+          </p>
+        )}
         {railQuery.trim() && groups.length === 0 && railHits.length === 0 && (
           <p className="px-2.5 py-6 text-center text-sm text-muted">No chats match.</p>
         )}
@@ -197,6 +303,12 @@ export function DesktopThreadRail({
 
 export function ChatList({
   className,
+  spaces,
+  selectedSpaceId,
+  policy,
+  onSelectSpace,
+  onCreateSpace,
+  onEditSpace,
   active,
   archived,
   currentId,
@@ -214,6 +326,12 @@ export function ChatList({
   onOpenHit,
 }: {
   className: string;
+  spaces: readonly Space[];
+  selectedSpaceId?: string;
+  policy?: PrivacyPolicy;
+  onSelectSpace: (spaceId: string | undefined) => void;
+  onCreateSpace: () => void;
+  onEditSpace: (space: Space) => void;
   active: readonly Thread[];
   archived: readonly Thread[];
   /** Issue #68: older active chats can be loaded. */
@@ -242,7 +360,9 @@ export function ChatList({
   /** Issue #93: the one row swiped open, if any. */
   const [swipedId, setSwipedId] = useState<string>();
   const closeSwipe = () => setSwipedId(undefined);
-  const shown = filterThreads(active, archived, filter, searching ? query : "");
+  const spaceActive = filterThreadsBySpace(active, selectedSpaceId);
+  const spaceArchived = filterThreadsBySpace(archived, selectedSpaceId);
+  const shown = filterThreads(spaceActive, spaceArchived, filter, searching ? query : "");
   const groups = recencyGroups(shown);
   const found = useChatSearch(searching ? query : "", filter === "archived" ? true : false);
   const hits = visibleHits(found.hits, filter, shown);
@@ -319,6 +439,17 @@ export function ChatList({
             </button>
           ))}
         </div>
+        <SpaceFilterBar
+          spaces={spaces}
+          selectedSpaceId={selectedSpaceId}
+          policy={policy}
+          onSelect={(id) => {
+            closeSwipe();
+            onSelectSpace(id);
+          }}
+          onCreate={onCreateSpace}
+          onEdit={onEditSpace}
+        />
       </div>
       <div
         onScroll={() => swipedId !== undefined && closeSwipe()}

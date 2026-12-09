@@ -819,6 +819,31 @@ pub struct RetrievedContext {
     pub source_ref: Option<String>,
 }
 
+/// Prefix of [`RetrievedContext::source_ref`] for a Space's Zone 3 project brief (`ADR-072`).
+pub const SPACE_BRIEF_SOURCE_PREFIX: &str = "space_brief:";
+
+/// Formats a Space's non-empty project brief as a Zone 3 [`RetrievedContext`] item (`ADR-072`).
+///
+/// Carries `domain = space.domain` and `trust = TrustTaint::TrustedUser`. `build_three_zone_prompt`
+/// passes the content through [`sanitize_context_data`] inside `<context_data>` in Zone 3,
+/// preserving Zone 1 `prefix_stability == 1.0`.
+#[must_use]
+pub fn space_brief_context(space: &core_types::Space) -> Option<RetrievedContext> {
+    let brief = space.brief.trim();
+    if brief.is_empty() {
+        return None;
+    }
+    Some(RetrievedContext {
+        content: format!(
+            "Active Space project brief ({}):\n{brief}",
+            space.name.trim()
+        ),
+        domain: space.domain,
+        trust: TrustTaint::TrustedUser,
+        source_ref: Some(format!("{SPACE_BRIEF_SOURCE_PREFIX}{}", space.id)),
+    })
+}
+
 impl fmt::Debug for RetrievedContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RetrievedContext")

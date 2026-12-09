@@ -1548,6 +1548,7 @@ async fn thread_distillation_uses_the_local_background_slot_and_falls_back_fast(
                 created_at: at,
                 updated_at: at,
                 archived_at: None,
+                space_id: None,
             })
             .await
             .expect("thread");

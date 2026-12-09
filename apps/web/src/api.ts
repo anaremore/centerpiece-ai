@@ -322,6 +322,41 @@ export interface Thread {
   updated_at: string;
   /** When the user archived the thread. Absent while it is active. */
   archived_at?: string;
+  /** Issue #107 (ADR-072): optional taint-scoped Space this thread belongs to. */
+  space_id?: string | null;
+}
+
+/** Issue #107 (ADR-072): a taint-scoped Space binding domain, privacy floor, brief, and sources. */
+export interface Space {
+  id: string;
+  name: string;
+  brief: string;
+  domain: Domain;
+  local_only_floor: boolean;
+  pinned_sources: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SpacesList {
+  spaces: Space[];
+  available_sources: string[];
+}
+
+export interface CreateSpaceInput {
+  name: string;
+  brief?: string;
+  domain: Domain;
+  local_only_floor?: boolean;
+  pinned_sources?: string[];
+}
+
+export interface UpdateSpaceInput {
+  name?: string;
+  brief?: string;
+  domain?: Domain;
+  local_only_floor?: boolean;
+  pinned_sources?: string[];
 }
 
 /** Which threads `api.threads` lists: active ones (the default), archived ones, or both. */
@@ -1960,9 +1995,11 @@ export const api = {
         `/threads/search${query({ q, archived: options.archived === undefined ? undefined : String(options.archived) })}`,
       )
     ).hits,
-  /** Renames, archives or unarchives a thread. */
-  updateThread: (id: string, patch: { title?: string; archived?: boolean }) =>
-    json<Thread>("PATCH", `/threads/${id}`, patch),
+  /** Renames, archives/unarchives, or moves a thread into/out of a Space. */
+  updateThread: (
+    id: string,
+    patch: { title?: string; archived?: boolean; space_id?: string | null },
+  ) => json<Thread>("PATCH", `/threads/${id}`, patch),
   /** Permanently deletes a thread with its messages; stops its running turn first. */
   deleteThread: async (id: string) => {
     await send("DELETE", `/threads/${id}`);
@@ -1971,7 +2008,16 @@ export const api = {
   cancelThread: async (id: string) => {
     await send("POST", `/threads/${id}/cancel`);
   },
-  createThread: (title: string) => json<Thread>("POST", "/threads", { title }),
+  createThread: (title: string, spaceId?: string) =>
+    json<Thread>("POST", "/threads", spaceId ? { title, space_id: spaceId } : { title }),
+  /** Issue #107 (ADR-072): taint-scoped Spaces, here and on paired E2EE devices. */
+  listSpaces: () => json<SpacesList>("GET", "/spaces"),
+  createSpace: (input: CreateSpaceInput) => json<Space>("POST", "/spaces", input),
+  updateSpace: (id: string, patch: UpdateSpaceInput) =>
+    json<Space>("PATCH", `/spaces/${encodeURIComponent(id)}`, patch),
+  deleteSpace: async (id: string) => {
+    await send("DELETE", `/spaces/${encodeURIComponent(id)}`);
+  },
   messages: (thread: string) =>
     json<{ thread: Thread; messages: Message[] }>("GET", `/threads/${thread}/messages?limit=500`),
   tasks: async (filter: { status?: TaskStatus; domain?: Domain; limit?: number } = {}) =>

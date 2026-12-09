@@ -165,6 +165,7 @@ impl Harness {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         };
         self.store.create_thread(&thread).await.expect("thread");
         let mut request =

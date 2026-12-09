@@ -437,6 +437,7 @@ async fn seed(store: &SqliteStore, at: DateTime<Utc>, word: &str) -> Seeded {
             created_at: at,
             updated_at: at,
             archived_at: None,
+            space_id: None,
         })
         .await
         .expect("thread");

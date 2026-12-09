@@ -122,6 +122,7 @@ async fn state_with(home: bool) -> AppState {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         })
         .await
         .expect("thread");
@@ -588,6 +589,7 @@ async fn cli_hub(spotify: bool) -> CliHub {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         })
         .await
         .expect("thread");
@@ -808,6 +810,7 @@ async fn fresh_thread(state: &AppState) -> Uuid {
             created_at: now,
             updated_at: now,
             archived_at: None,
+            space_id: None,
         })
         .await
         .expect("thread");

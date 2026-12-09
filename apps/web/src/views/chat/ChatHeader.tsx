@@ -1,10 +1,21 @@
-import { ArrowLeft, Download, Ellipsis, PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
+import {
+  ArrowLeft,
+  Download,
+  Ellipsis,
+  Lock,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+} from "lucide-react";
 import type { ReactNode } from "react";
-import type { Thread } from "../../api";
+import type { Space, Thread } from "../../api";
 
-/** Top bar of the conversation pane: navigation, title, privacy pill, export and mobile actions. */
+/** Top bar of the conversation pane: navigation, title, Space pill, privacy pill, export and mobile actions. */
 export function ChatHeader({
   thread,
+  activeSpace,
+  spaceLocalOnly,
+  onEditSpace,
   hasMessages,
   threadsHidden,
   isRemote,
@@ -18,6 +29,9 @@ export function ChatHeader({
   onOpenActions,
 }: {
   thread?: Thread;
+  activeSpace?: Space;
+  spaceLocalOnly?: boolean;
+  onEditSpace?: (space: Space) => void;
   hasMessages: boolean;
   threadsHidden: boolean;
   isRemote: boolean;
@@ -67,7 +81,24 @@ export function ChatHeader({
           </button>
         )}
         <div className="flex min-w-0 flex-col">
-          <h1 className="min-w-0 truncate font-medium">{thread?.title ?? "New chat"}</h1>
+          <div className="flex min-w-0 items-center gap-2">
+            <h1 className="min-w-0 truncate font-medium">{thread?.title ?? "New chat"}</h1>
+            {activeSpace && (
+              <button
+                type="button"
+                onClick={() => onEditSpace?.(activeSpace)}
+                title={
+                  spaceLocalOnly
+                    ? `${activeSpace.name} (Local-only Space)`
+                    : `${activeSpace.name} Space`
+                }
+                className="inline-flex max-w-[10rem] shrink-0 items-center gap-1 rounded-full border border-line bg-raised/70 px-2 py-0.5 text-[11px] font-medium text-muted transition-colors hover:border-line-strong hover:text-text"
+              >
+                {spaceLocalOnly && <Lock aria-hidden className="size-3 shrink-0" />}
+                <span className="truncate">{activeSpace.name}</span>
+              </button>
+            )}
+          </div>
           {/* Phones: where the chat goes, under its title, clear of Back and the actions. */}
           <div className="flex min-w-0 text-xs md:hidden">{privacyPill}</div>
         </div>
