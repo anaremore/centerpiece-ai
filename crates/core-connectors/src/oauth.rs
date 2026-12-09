@@ -519,6 +519,8 @@ impl PendingAuthorizations {
             .append_pair("code_challenge_method", "S256")
             .append_pair("state", &state)
             .append_pair("access_type", "offline")
+            // Do not merge previously granted scopes on re-authorization (Issue #115b B-R2-1).
+            .append_pair("include_granted_scopes", "false")
             // Google returns a refresh token on every consent, so reconnecting always has one.
             .append_pair("prompt", "consent");
         let expires_at = now + PENDING_TTL;

@@ -1393,3 +1393,59 @@ async fn writer_rfc2047_spoof_header_folding_all_day_patch_and_dot_calendar_id()
         "SF4: timed PATCH must set date: null: {patch_timed}"
     );
 }
+
+/// Issue #115b Round-2 review (`N-R2-1`): when `organizer.self == false`, `resolve_canonical_calendar_id`
+/// does NOT adopt `organizer.email` as the canonical primary calendar ID and instead falls back to
+/// `GET calendars/primary`.
+#[tokio::test]
+async fn resolve_canonical_calendar_id_ignores_non_self_organizer() {
+    let h = Harness::new(&[GoogleScope::CalendarEvents], GoogleTokenStatus::Active).await;
+    let origin = Url::parse("https://google.test/").expect("origin");
+    let writer = GoogleWorkspaceWriter::new(
+        ACCOUNT,
+        Arc::clone(&h.provider),
+        Arc::clone(&h.api) as Arc<dyn GoogleApiTransport>,
+        GoogleApiEndpoints::under(&origin),
+    )
+    .expect("writer");
+
+    h.api.on(
+        "/calendar/v3/calendars/primary/events",
+        any,
+        200,
+        r#"{
+            "id": "gcal_non_self_1",
+            "status": "confirmed",
+            "summary": "Shared Invite",
+            "organizer": { "email": "other@example.com", "self": false },
+            "start": { "dateTime": "2026-12-18T14:00:00Z" },
+            "end": { "dateTime": "2026-12-18T15:00:00Z" }
+        }"#,
+    );
+    h.api.on(
+        "/calendar/v3/calendars/primary",
+        any,
+        200,
+        r#"{ "id": "me@example.com" }"#,
+    );
+
+    let start = DateTime::parse_from_rfc3339("2026-12-18T14:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let created = writer
+        .create_calendar_event(&CreateCalendarEventRequest {
+            calendar_id: "primary".to_owned(),
+            title: "Shared Invite".to_owned(),
+            start: CalendarEventTimeInput::DateTime(start),
+            end: CalendarEventTimeInput::DateTime(start + ChronoDuration::hours(1)),
+            location: None,
+            description: None,
+            attendees: vec![],
+        })
+        .await
+        .expect("create");
+    assert_eq!(
+        created.calendar_id, "me@example.com",
+        "N-R2-1: organizer with self=false must not be used as canonical primary calendar ID"
+    );
+}

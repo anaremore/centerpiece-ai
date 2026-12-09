@@ -1091,6 +1091,8 @@ struct EventsPage {
 struct CalendarApiPerson {
     email: Option<String>,
     display_name: Option<String>,
+    #[serde(rename = "self")]
+    is_self: Option<bool>,
 }
 
 impl CalendarApiPerson {
@@ -2085,7 +2087,8 @@ pub fn validate_google_calendar_id(id: &str) -> Result<(), ConnectorError> {
     }
 }
 
-fn validate_gmail_thread_id(id: &str) -> Result<(), ConnectorError> {
+/// Validates a Gmail thread identifier (`1..=128` ASCII alphanumeric, `_`, or `-`).
+pub fn validate_gmail_thread_id(id: &str) -> Result<(), ConnectorError> {
     let valid = !id.is_empty()
         && id.len() <= 128
         && id
@@ -2774,6 +2777,7 @@ impl GoogleWorkspaceWriter {
         if let Some(org_email) = event
             .organizer
             .as_ref()
+            .filter(|o| o.is_self != Some(false))
             .and_then(|o| o.email.as_deref())
             .map(str::trim)
             .filter(|e| !e.is_empty() && validate_google_calendar_id(e).is_ok())

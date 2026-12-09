@@ -112,6 +112,22 @@ pub trait LocalMcpTransport: Send + Sync {
         Ok((output, LocalOutputTaint::default()))
     }
 
+    /// Optional pre-queue canonicalization hook for mutating calls (Issue #115b B-R2-2).
+    ///
+    /// Called by [`crate::McpHost::queue`] before storing `PendingApproval.arguments_json` and
+    /// before computing `human_diff`. In-process servers can resolve natural references (such as
+    /// `{from, subject}` or `{event_title, date}`) into immutable target UUIDs (`email_id` /
+    /// `event_id`) so the queued approval is immune to TOCTOU target swaps or newly arriving
+    /// items during the approval window. Returning `Ok(None)` keeps the original call unchanged.
+    ///
+    /// The returned [`McpToolCall`] must keep the same `server_id` and `tool_name`.
+    async fn prepare_for_approval(
+        &self,
+        _call: &TaintedContext<McpToolCall>,
+    ) -> McpResult<Option<McpToolCall>> {
+        Ok(None)
+    }
+
     /// Optional custom human-readable approval preview for a mutating call (Issue #115b).
     ///
     /// Receives the full `TaintedContext<McpToolCall>` (including taint domains and trust) so

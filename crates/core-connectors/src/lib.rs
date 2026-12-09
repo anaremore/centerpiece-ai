@@ -91,8 +91,9 @@ pub use google_photos::{
 };
 pub use google_workspace::{
     extract_bare_email_address, google_cursor_slug, has_invisible_or_bidi,
-    has_mime_header_injection, validate_email_address, validate_google_calendar_id,
-    validate_google_event_id, validate_rfc5322_message_id_list, CalendarEventTimeInput,
+    has_mime_header_injection, validate_email_address, validate_gmail_thread_id,
+    validate_google_calendar_id, validate_google_event_id, validate_rfc5322_message_id_list,
+    CalendarEventTimeInput,
     CreateCalendarEventRequest, GmailApiPoller, GoogleApiContext, GoogleApiEndpoints,
     GoogleApiResponse, GoogleApiTransport, GoogleCalendarPoller, GoogleContactsPoller,
     GoogleService, GoogleTasksPoller, GoogleWorkspaceConfig, GoogleWorkspacePoller,

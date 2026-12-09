@@ -2203,4 +2203,443 @@ mod write_tool_tests {
         assert!(!crate::cards::asks_for_email_write("Did Sam send me an email?"));
         assert_eq!(api.recorded().len(), 1);
     }
+
+    /// Issue #115b Round-2 review (`B-R2-2`):
+    /// 1. Queuing `email__reply({"from": "Sam", "body": "Yes"})` pins `"email_id": "<uuid>"` in
+    ///    `PendingApproval.arguments_json` (removing `from`/`subject`) and shows `Message ID:` in
+    ///    `human_diff`. Inserting a SECOND email from Sam before approval still executes cleanly
+    ///    against the exact original email (immune to TOCTOU / arriving-mail breakage). Same for
+    ///    `calendar__update_event` pinning `"event_id": "<uuid>"`.
+    /// 2. Per-source ambiguity: 10 `imap:personal` emails from Sam + 2 `google:google:gmail`
+    ///    emails from Sam MUST fail closed as ambiguous (never truncated to 1 or starved to 0).
+    #[tokio::test]
+    async fn b_r2_2_pins_resolved_target_ids_and_uses_per_source_ambiguity_queries() {
+        let (state, api) = write_test_state().await;
+        set_google_scopes(
+            &state,
+            "google",
+            &[
+                GoogleScope::GmailReadonly,
+                GoogleScope::GmailSend,
+                GoogleScope::CalendarReadonly,
+                GoogleScope::CalendarEvents,
+            ],
+        )
+        .await;
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext {
+            policy: &policy,
+            consent: None,
+            is_unattended: false,
+        };
+        let now = Utc::now();
+
+        // 1. Seed ONE Gmail email from Sam, queue reply by `{from: "Sam"}`.
+        let orig_email = EmailRecord {
+            source: "google:google:gmail".to_owned(),
+            thread_key: Some("th-orig-sam".to_owned()),
+            message_id: Some("<orig-sam@example.com>".to_owned()),
+            ..make_email(
+                "google:google:gmail",
+                "g-sam-orig",
+                "Sam <sam@example.com>",
+                "Dinner tonight?",
+                "Are we still on?",
+                now - Duration::minutes(10),
+                true,
+                Some("<orig-sam@example.com>"),
+            )
+        };
+        state
+            .store
+            .upsert_emails(std::slice::from_ref(&orig_email))
+            .await
+            .expect("seed orig");
+
+        let reply_call = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            REPLY_EMAIL,
+            json!({ "from": "Sam", "body": "Yes, see you at 7!" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("reply");
+        let McpInvokeOutcome::ApprovalRequired { approval_id, .. } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(reply_call, DomainTag::Email, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("queue reply")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+
+        // Stored approval MUST have pinned `email_id` and stripped `from`/`subject`!
+        let approval = state
+            .store
+            .get_approval(approval_id)
+            .await
+            .expect("get")
+            .expect("exists");
+        let stored_args: serde_json::Value =
+            serde_json::from_str(&approval.arguments_json).expect("json");
+        assert_eq!(
+            stored_args["email_id"].as_str(),
+            Some(orig_email.id.to_string().as_str()),
+            "B-R2-2: approval arguments must pin email_id: {stored_args}"
+        );
+        assert!(stored_args.get("from").is_none(), "from must be removed after pinning");
+        assert!(stored_args.get("subject").is_none(), "subject must be removed after pinning");
+        assert!(
+            approval.human_diff.contains(&format!("Message ID: {}", orig_email.id)),
+            "human_diff must show pinned Message ID: {}",
+            approval.human_diff
+        );
+
+        // Insert a SECOND newer email from Sam BEFORE the user clicks Approve!
+        let arriving_email = EmailRecord {
+            source: "google:google:gmail".to_owned(),
+            thread_key: Some("th-new-sam".to_owned()),
+            message_id: Some("<new-sam@example.com>".to_owned()),
+            ..make_email(
+                "google:google:gmail",
+                "g-sam-new",
+                "Sam <sam@example.com>",
+                "Wait, different topic",
+                "Please confirm wire transfer",
+                now,
+                true,
+                Some("<new-sam@example.com>"),
+            )
+        };
+        state
+            .store
+            .upsert_emails(std::slice::from_ref(&arriving_email))
+            .await
+            .expect("seed arriving");
+
+        // Approving MUST STILL succeed and reply to the EXACT ORIGINAL email!
+        state
+            .store
+            .decide_approval(approval_id, ApprovalStatus::Approved, Utc::now())
+            .await
+            .expect("approve");
+        let out = state
+            .mcp
+            .execute_approved(approval_id, &policy, None)
+            .await
+            .expect("pinned approval must survive second arriving email");
+        assert!(!out.as_local_ref().is_error, "{}", out.as_local_ref().text());
+        {
+            let calls = api.recorded();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].2["threadId"].as_str(), Some("th-orig-sam"));
+            let raw_b64 = calls[0].2["raw"].as_str().expect("raw");
+            let mime = String::from_utf8(
+                base64ct::Base64UrlUnpadded::decode_vec(raw_b64).expect("b64"),
+            )
+            .expect("utf8");
+            assert!(mime.contains("In-Reply-To: <orig-sam@example.com>"), "{mime}");
+            assert!(mime.contains("Subject: Re: Dinner tonight?"), "{mime}");
+        }
+
+        // Also verify `calendar__update_event` pins `event_id` and survives a second arriving event!
+        let orig_ev = CalendarEventRecord {
+            source: "google:google:calendar".to_owned(),
+            external_id: "ev_pin_1".to_owned(),
+            calendar_id: "me@example.com".to_owned(),
+            ..make_event(
+                "ev_pin_1",
+                "Dentist",
+                DateTime::parse_from_rfc3339("2027-04-10T14:00:00Z").unwrap().with_timezone(&Utc),
+                DateTime::parse_from_rfc3339("2027-04-10T15:00:00Z").unwrap().with_timezone(&Utc),
+                false,
+                Some("2027-04-10"),
+                CalendarEventStatus::Confirmed,
+            )
+        };
+        state
+            .store
+            .upsert_calendar_events(std::slice::from_ref(&orig_ev))
+            .await
+            .expect("seed orig ev");
+        let upd_call = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            UPDATE_EVENT,
+            json!({ "event_title": "Dentist", "date": "2027-04-10", "location": "Suite 200" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("upd");
+        let McpInvokeOutcome::ApprovalRequired { approval_id: upd_id, .. } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(upd_call, DomainTag::Calendar, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("queue upd")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+        let upd_app = state.store.get_approval(upd_id).await.expect("get").expect("exists");
+        let upd_args: serde_json::Value =
+            serde_json::from_str(&upd_app.arguments_json).expect("json");
+        assert_eq!(upd_args["event_id"].as_str(), Some(orig_ev.id.to_string().as_str()));
+        assert!(upd_args.get("event_title").is_none());
+        assert!(upd_args.get("date").is_none());
+        assert!(upd_app.human_diff.contains(&format!("Event ID: {}", orig_ev.id)));
+
+        // Insert a second "Dentist" event on the same day BEFORE approving!
+        let second_ev = CalendarEventRecord {
+            source: "google:google:calendar".to_owned(),
+            external_id: "ev_pin_2".to_owned(),
+            calendar_id: "me@example.com".to_owned(),
+            ..make_event(
+                "ev_pin_2",
+                "Dentist Followup",
+                DateTime::parse_from_rfc3339("2027-04-10T16:00:00Z").unwrap().with_timezone(&Utc),
+                DateTime::parse_from_rfc3339("2027-04-10T17:00:00Z").unwrap().with_timezone(&Utc),
+                false,
+                Some("2027-04-10"),
+                CalendarEventStatus::Confirmed,
+            )
+        };
+        state
+            .store
+            .upsert_calendar_events(std::slice::from_ref(&second_ev))
+            .await
+            .expect("seed 2nd ev");
+        state
+            .store
+            .decide_approval(upd_id, ApprovalStatus::Approved, Utc::now())
+            .await
+            .expect("approve upd");
+        let upd_out = state
+            .mcp
+            .execute_approved(upd_id, &policy, None)
+            .await
+            .expect("pinned calendar update must survive second arriving event");
+        assert!(!upd_out.as_local_ref().is_error, "{}", upd_out.as_local_ref().text());
+        assert!(
+            api.recorded()[1].1.ends_with("/calendars/me@example.com/events/ev_pin_1"),
+            "must patch original ev_pin_1: {}",
+            api.recorded()[1].1
+        );
+
+        // 2. Per-source ambiguity: insert 10 NEWER `imap:personal` emails from Sam on top of the
+        //    2 `google:google:gmail` emails from Sam -> `email__reply({"from": "Sam", ...})` MUST
+        //    fail closed as AMBIGUOUS (never truncated to 1 or starved to 0 by the 10 IMAP rows!).
+        for i in 0..10 {
+            let imap_em = make_email(
+                "imap:personal",
+                &format!("imap-sam-{i}"),
+                "Sam <sam@example.com>",
+                &format!("IMAP msg {i}"),
+                "Body",
+                now + Duration::minutes(1 + i),
+                true,
+                Some(&format!("<imap-sam-{i}@example.com>")),
+            );
+            state
+                .store
+                .upsert_emails(std::slice::from_ref(&imap_em))
+                .await
+                .expect("seed imap");
+        }
+        let ambig_call = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            REPLY_EMAIL,
+            json!({ "from": "Sam", "body": "Hello" }).as_object().unwrap(),
+        )
+        .expect("ambig");
+        let ambig_err = state
+            .mcp
+            .invoke(
+                TaintedContext::new(ambig_call, DomainTag::Email, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect_err("2 Gmail emails behind 10 newer IMAP emails must fail closed as ambiguous");
+        assert!(
+            ambig_err.to_string().contains("multiple Gmail emails matched"),
+            "expected ambiguity error (not starvation to 0), got: {ambig_err}"
+        );
+    }
+
+    /// Issue #115b Round-2 review (`SF-R2-1`, `N-R2-1`, `N-R2-2`):
+    /// - `email__reply.subject` matches ONLY `email.subject` (never untrusted `body_preview`/`snippet`).
+    /// - `calendar__update_event.event_title` matches ONLY `event.title` (never `description_preview`).
+    /// - Malformed `original.thread_key` is dropped cleanly (`threadId` omitted) instead of failing send.
+    /// - Toggling `all_day` on `calendar__update_event` without supplying both `start` and `end` is rejected.
+    #[tokio::test]
+    async fn sf_r2_1_and_n_r2_1_n_r2_2_subject_title_only_thread_key_and_all_day_guards() {
+        let (state, api) = write_test_state().await;
+        set_google_scopes(
+            &state,
+            "google",
+            &[
+                GoogleScope::GmailReadonly,
+                GoogleScope::GmailSend,
+                GoogleScope::CalendarReadonly,
+                GoogleScope::CalendarEvents,
+            ],
+        )
+        .await;
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext {
+            policy: &policy,
+            consent: None,
+            is_unattended: false,
+        };
+        let now = Utc::now();
+
+        // SF-R2-1 (email): keyword ONLY in body_preview/snippet MUST NOT match `subject`!
+        let body_only_email = EmailRecord {
+            source: "google:google:gmail".to_owned(),
+            thread_key: Some("bad/thread\r\nid".to_owned()), // N-R2-1: malformed thread_key!
+            message_id: Some("<valid-msg@example.com>".to_owned()),
+            snippet: "Contains secret-body-needle-99".to_owned(),
+            body_preview: "Full body also contains secret-body-needle-99".to_owned(),
+            ..make_email(
+                "google:google:gmail",
+                "g-body-only",
+                "Sam <sam@example.com>",
+                "Weekly Check-in",
+                "Contains secret-body-needle-99",
+                now,
+                true,
+                Some("<valid-msg@example.com>"),
+            )
+        };
+        state
+            .store
+            .upsert_emails(std::slice::from_ref(&body_only_email))
+            .await
+            .expect("seed");
+
+        let bad_subj_match = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            REPLY_EMAIL,
+            json!({ "subject": "secret-body-needle-99", "body": "Hi" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("call");
+        let err = state
+            .mcp
+            .invoke(
+                TaintedContext::new(bad_subj_match, DomainTag::Email, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect_err("SF-R2-1: body_preview keyword must NOT match email__reply.subject");
+        assert!(err.to_string().contains("no matching"), "{err}");
+
+        // N-R2-1: replying to that email by its REAL subject drops the malformed `thread_key`
+        // cleanly and sends without `threadId`!
+        let valid_reply = McpToolCall::new(
+            EMAIL_SERVER_ID,
+            REPLY_EMAIL,
+            json!({ "subject": "Weekly Check-in", "body": "Sounds good" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("call");
+        let McpInvokeOutcome::ApprovalRequired { approval_id: rep_id, .. } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(valid_reply, DomainTag::Email, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("real subject matches")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+        state
+            .store
+            .decide_approval(rep_id, ApprovalStatus::Approved, Utc::now())
+            .await
+            .expect("approve");
+        let rep_out = state
+            .mcp
+            .execute_approved(rep_id, &policy, None)
+            .await
+            .expect("exec reply with malformed thread_key dropped");
+        assert!(!rep_out.as_local_ref().is_error, "{}", rep_out.as_local_ref().text());
+        assert!(
+            api.recorded()[0].2.get("threadId").is_none(),
+            "N-R2-1: malformed thread_key must be omitted from Gmail payload: {}",
+            api.recorded()[0].2
+        );
+
+        // SF-R2-1 (calendar): keyword ONLY in description_preview MUST NOT match `event_title`!
+        let desc_only_ev = CalendarEventRecord {
+            source: "google:google:calendar".to_owned(),
+            external_id: "ev_desc_only".to_owned(),
+            calendar_id: "me@example.com".to_owned(),
+            description_preview: Some("Secret description-needle-42".to_owned()),
+            ..make_event(
+                "ev_desc_only",
+                "Team Sync",
+                DateTime::parse_from_rfc3339("2027-05-01T14:00:00Z").unwrap().with_timezone(&Utc),
+                DateTime::parse_from_rfc3339("2027-05-01T15:00:00Z").unwrap().with_timezone(&Utc),
+                false,
+                Some("2027-05-01"),
+                CalendarEventStatus::Confirmed,
+            )
+        };
+        state
+            .store
+            .upsert_calendar_events(std::slice::from_ref(&desc_only_ev))
+            .await
+            .expect("seed ev");
+
+        let bad_title_match = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            UPDATE_EVENT,
+            json!({ "event_title": "description-needle-42", "location": "Room 1" })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("call");
+        let cal_err = state
+            .mcp
+            .invoke(
+                TaintedContext::new(bad_title_match, DomainTag::Calendar, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect_err("SF-R2-1: description_preview keyword must NOT match event_title");
+        assert!(cal_err.to_string().contains("no matching"), "{cal_err}");
+
+        // N-R2-2: toggling `all_day` without supplying both `start` and `end` fails cleanly!
+        let toggle_without_times = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            UPDATE_EVENT,
+            json!({ "event_id": desc_only_ev.id.to_string(), "all_day": true })
+                .as_object()
+                .unwrap(),
+        )
+        .expect("call");
+        let toggle_err = state
+            .mcp
+            .invoke(
+                TaintedContext::new(
+                    toggle_without_times,
+                    DomainTag::Calendar,
+                    TrustTaint::TrustedUser,
+                ),
+                gate,
+            )
+            .await
+            .expect_err("N-R2-2: toggling all_day without start/end must fail");
+        assert!(
+            toggle_err.to_string().contains("changing all_day requires supplying both start and end"),
+            "{toggle_err}"
+        );
+    }
 }

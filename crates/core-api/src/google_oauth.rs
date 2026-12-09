@@ -482,21 +482,18 @@ async fn finish(
                 return (CallbackPage::Failed, "failed", pending.scopes.clone());
             }
         };
-        // Revoke the previous refresh token once the new grant is stored when either:
-        // (a) the OAuth client was replaced (different `client_id`), or
-        // (b) re-authorization narrowed away an opt-in write scope (`GmailSend` / `CalendarEvents`,
-        //     Issue #115b review B2), so the old write-capable refresh token does not linger at Google.
-        let prev_summary = provider.summary(&slug).await.ok().flatten();
-        let dropped_write_scope = prev_summary.as_ref().is_some_and(|prev| {
-            prev.scopes
-                .iter()
-                .any(|scope| scope.is_write() && !tokens.granted_scopes.contains(scope))
-        });
+        // Only revoke the previous refresh token when the OAuth client itself was replaced
+        // (different `client_id`). Google's `/revoke` tears down the entire `(user, client_id)`
+        // grant, so revoking `R_old` on a same-client re-auth would immediately invalidate the
+        // newly issued `(A_new, R_new)` tokens (`invalid_grant`, Issue #115b B-R2-1). Same-client
+        // scope narrowing relies on `include_granted_scopes=false`, local scope intersection
+        // (`exchange_code` + `access_token`), and vault overwrite/zeroization of `R_old`; full
+        // remote revocation runs on Disconnect (`DELETE /connectors/google/:slug`).
         let client_replaced = matches!(
             (&pending.new_client, &stored),
             (Some(new), Some(old)) if new.client_id != old.client_id
         );
-        let replaced_grant = if client_replaced || dropped_write_scope {
+        let replaced_grant = if client_replaced {
             provider.refresh_token(&slug).await.ok().flatten()
         } else {
             None
@@ -1723,11 +1720,12 @@ mod tests {
             .is_empty());
     }
 
-    /// Issue #115b review (B2): re-authorizing an active account to drop a write scope
-    /// (`GmailSend`) intersects Google's cumulative returned scope string with `pending.scopes`
-    /// AND revokes the previous write-capable refresh token at Google!
+    /// Issue #115b review (B2 + B-R2-1): re-authorizing an active account on the same `client_id`
+    /// to drop a write scope (`GmailSend`) sends `include_granted_scopes=false`, intersects Google's
+    /// cumulative returned scope string with `pending.scopes` locally, and MUST NOT call `/revoke`
+    /// (since Google `/revoke` invalidates the entire `(user, client_id)` grant including `R_new`).
     #[tokio::test]
-    async fn reauth_dropping_write_scope_intersects_granted_scopes_and_revokes_old_token() {
+    async fn reauth_dropping_write_scope_intersects_locally_without_revoking_same_client() {
         let (state, fake, _store, _api) = setup_with_api().await;
         // Seed stored client + active grant WITH GmailSend.
         state
@@ -1757,8 +1755,17 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{text}");
         let start_json: serde_json::Value = serde_json::from_str(&text).expect("json");
-        let oauth_state = url::Url::parse(start_json["authorize_url"].as_str().expect("url"))
-            .expect("url")
+        let auth_url = url::Url::parse(start_json["authorize_url"].as_str().expect("url")).expect("url");
+        assert_eq!(
+            auth_url
+                .query_pairs()
+                .find(|(k, _)| k == "include_granted_scopes")
+                .map(|(_, v)| v.into_owned())
+                .as_deref(),
+            Some("false"),
+            "authorize_url must pass include_granted_scopes=false"
+        );
+        let oauth_state = auth_url
             .query_pairs()
             .find(|(k, _)| k == "state")
             .expect("state")
@@ -1777,11 +1784,11 @@ mod tests {
             .expect("exists");
         assert_eq!(summary.scopes, BTreeSet::from([GoogleScope::GmailReadonly]));
 
-        // Best-effort revoke MUST have been called for the old write-capable refresh token!
+        // Same-client re-auth MUST NOT call Google `/revoke` (would invalidate `R_new`!).
         let calls = fake.calls.lock().expect("calls");
         assert!(
-            calls.iter().any(|(ep, _)| *ep == GoogleEndpoint::Revoke),
-            "expected best-effort revoke of old write-capable refresh token: {calls:?}"
+            !calls.iter().any(|(ep, _)| *ep == GoogleEndpoint::Revoke),
+            "same-client scope narrowing must NOT call /revoke: {calls:?}"
         );
     }
 }

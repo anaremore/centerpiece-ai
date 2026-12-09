@@ -77,6 +77,25 @@ impl Target {
         })
     }
 
+    async fn prepare_for_approval(
+        &self,
+        call: &TaintedContext<McpToolCall>,
+    ) -> McpResult<Option<McpToolCall>> {
+        if let Transport::Local(transport) = &self.transport {
+            if let Some(prepared) = transport.prepare_for_approval(call).await? {
+                if prepared.server_id() != call.as_local_ref().server_id()
+                    || prepared.tool_name() != call.as_local_ref().tool_name()
+                {
+                    return Err(McpError::InvalidConfig(
+                        "prepare_for_approval may not change server_id or tool_name".to_owned(),
+                    ));
+                }
+                return Ok(Some(prepared));
+            }
+        }
+        Ok(None)
+    }
+
     async fn human_diff_for(&self, call: &TaintedContext<McpToolCall>) -> McpResult<String> {
         if let Transport::Local(transport) = &self.transport {
             if let Some(custom) = transport.format_human_diff(call).await? {
@@ -461,10 +480,15 @@ impl McpHost {
         call: &TaintedContext<McpToolCall>,
         target: &Target,
     ) -> McpResult<McpInvokeOutcome> {
-        let request = call.as_local_ref();
+        let base_taint = ApprovalProvenance::capture(call);
+        let prepared_call = match target.prepare_for_approval(call).await? {
+            Some(pinned) => base_taint.restore(pinned),
+            None => call.clone(),
+        };
+        let request = prepared_call.as_local_ref();
         let taint = ApprovalProvenance {
             server_fingerprint: Some(target.fingerprint()),
-            ..ApprovalProvenance::capture(call)
+            ..base_taint
         };
         let now = Utc::now();
         let expires_at = TimeDelta::from_std(self.approval_ttl)
@@ -476,7 +500,7 @@ impl McpHost {
             tool_name: request.tool_name().to_owned(),
             server_name: request.server_id().to_owned(),
             arguments_json: request.arguments_json().to_owned(),
-            human_diff: target.human_diff_for(call).await?,
+            human_diff: target.human_diff_for(&prepared_call).await?,
             status: ApprovalStatus::Pending,
             requested_at: now,
             decided_at: None,

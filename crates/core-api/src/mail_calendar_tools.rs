@@ -25,9 +25,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use core_connectors::{
     extract_bare_email_address, has_invisible_or_bidi, has_mime_header_injection,
-    validate_google_calendar_id, validate_google_event_id, validate_rfc5322_message_id_list,
-    CalendarEventTimeInput, CreateCalendarEventRequest, GoogleScope, SendGmailRequest,
-    UpdateCalendarEventRequest, MAX_WRITE_CALENDAR_ATTENDEES,
+    validate_gmail_thread_id, validate_google_calendar_id, validate_google_event_id,
+    validate_rfc5322_message_id_list, CalendarEventTimeInput, CreateCalendarEventRequest,
+    GoogleScope, SendGmailRequest, UpdateCalendarEventRequest, MAX_WRITE_CALENDAR_ATTENDEES,
     MAX_WRITE_CALENDAR_DESCRIPTION_BYTES, MAX_WRITE_CALENDAR_LOCATION_CHARS,
     MAX_WRITE_CALENDAR_TITLE_CHARS, MAX_WRITE_EMAIL_BODY_BYTES, MAX_WRITE_EMAIL_RECIPIENTS,
     MAX_WRITE_EMAIL_SUBJECT_CHARS,
@@ -940,6 +940,16 @@ fn strip_invisible_and_control(raw: &str) -> String {
         .collect()
 }
 
+/// Checks that every whitespace-delimited term in `query` appears case-insensitively in
+/// `haystack` (used to restrict `email__reply.subject` and `calendar__update_event.event_title`
+/// strictly to subject/title rather than untrusted body/description text, Issue #115b SF-R2-1).
+fn matches_all_terms_case_insensitive(haystack: &str, query: &str) -> bool {
+    let lower = haystack.to_lowercase();
+    query
+        .split_whitespace()
+        .all(|term| lower.contains(&term.to_lowercase()))
+}
+
 fn local_midnight_utc(date: NaiveDate) -> DateTime<Utc> {
     date.and_hms_opt(0, 0, 0)
         .and_then(|naive| Local.from_local_datetime(&naive).earliest())
@@ -1421,24 +1431,51 @@ impl CalendarQueryTools {
                 Some((f, t, dr)) => (Some(f), Some(t), Some(dr)),
                 None => (None, None, None),
             };
-            let candidates: Vec<_> = self
-                .store
-                .list_calendar_events(&CalendarEventFilter {
-                    from,
-                    to,
-                    local_date_range,
-                    source: None,
-                    query: title_query,
-                    include_cancelled: false,
-                    limit: Some(10),
-                })
-                .await?
-                .into_iter()
-                .filter(|ev| {
-                    ev.status != CalendarEventStatus::Cancelled
-                        && google_slug_from_source(&ev.source, ":calendar").is_some()
-                })
-                .collect();
+            // Issue #115b review (B-R2-2 + SF-R2-1): query each active CalendarEvents-scoped
+            // Google Calendar source directly (never `source: None, limit: Some(10)`) so
+            // CalDAV/read-only accounts cannot starve or truncate matches, and restrict
+            // `event_title` strictly to `ev.title` (never untrusted description_preview).
+            let scoped_accounts = self
+                .google
+                .accounts_with_scope(&self.store, GoogleScope::CalendarEvents)
+                .await;
+            if scoped_accounts.is_empty() {
+                return Err(McpError::InvalidArguments(
+                    "no connected Google account has calendar write permission granted",
+                ));
+            }
+            let mut candidates = Vec::new();
+            for slug in scoped_accounts {
+                let source = format!("google:{slug}:calendar");
+                let rows = self
+                    .store
+                    .list_calendar_events(&CalendarEventFilter {
+                        from,
+                        to,
+                        local_date_range,
+                        source: Some(source),
+                        query: title_query.clone(),
+                        include_cancelled: false,
+                        limit: None,
+                    })
+                    .await?;
+                for ev in rows {
+                    if ev.status == CalendarEventStatus::Cancelled {
+                        continue;
+                    }
+                    if let Some(ref tq) = title_query {
+                        if !matches_all_terms_case_insensitive(&ev.title, tq) {
+                            continue;
+                        }
+                    }
+                    candidates.push(ev);
+                    if candidates.len() > 1 {
+                        return Err(McpError::InvalidArguments(
+                            "multiple calendar events matched; pass event_id from calendar__list_events or narrow event_title/date",
+                        ));
+                    }
+                }
+            }
             match candidates.len() {
                 0 => {
                     return Err(McpError::InvalidArguments(
@@ -1505,6 +1542,15 @@ impl CalendarQueryTools {
             }
         }
 
+        // Issue #115b review (N-R2-2): toggling all_day without supplying both start and end
+        // would either silently ignore the flag or mix Date and DateTime boundaries.
+        if let Some(requested_all_day) = args.all_day {
+            if requested_all_day != existing.all_day && (args.start.is_none() || args.end.is_none()) {
+                return Err(McpError::InvalidArguments(
+                    "changing all_day requires supplying both start and end",
+                ));
+            }
+        }
         let target_all_day = args.all_day.unwrap_or(existing.all_day);
         let parsed_start = match args.start.as_deref() {
             Some(s) => Some(parse_calendar_write_time(s, target_all_day).map_err(McpError::InvalidArguments)?),
@@ -1552,6 +1598,46 @@ impl CalendarQueryTools {
         Ok((args, existing, account, parsed_start, parsed_end))
     }
 
+    async fn prepare_update_for_approval(
+        &self,
+        call: &McpToolCall,
+    ) -> McpResult<Option<McpToolCall>> {
+        let (args, existing, _account, _parsed_start, _parsed_end) =
+            self.resolve_update(call).await?;
+        let needs_pin = args
+            .event_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+            || args.event_title.is_some()
+            || args.date.is_some();
+        if !needs_pin {
+            return Ok(None);
+        }
+        let mut pinned = Map::new();
+        pinned.insert("event_id".to_owned(), Value::String(existing.id.to_string()));
+        if let Some(title) = args.title {
+            pinned.insert("title".to_owned(), Value::String(title));
+        }
+        if let Some(start) = args.start {
+            pinned.insert("start".to_owned(), Value::String(start));
+        }
+        if let Some(end) = args.end {
+            pinned.insert("end".to_owned(), Value::String(end));
+        }
+        if let Some(all_day) = args.all_day {
+            pinned.insert("all_day".to_owned(), Value::Bool(all_day));
+        }
+        if let Some(location) = args.location {
+            pinned.insert("location".to_owned(), Value::String(location));
+        }
+        if let Some(description) = args.description {
+            pinned.insert("description".to_owned(), Value::String(description));
+        }
+        Ok(Some(McpToolCall::new(CALENDAR_SERVER_ID, UPDATE_EVENT, &pinned)?))
+    }
+
     async fn format_update_diff(
         &self,
         call: &TaintedContext<McpToolCall>,
@@ -1561,9 +1647,11 @@ impl CalendarQueryTools {
         let mut lines = taint_warning_lines(call, DomainTag::Calendar);
         lines.push("Update calendar event (via Google Calendar)".to_owned());
         lines.push(format!("Account: {}", single_line_diff_field(&account)));
-        // Issue #115b review (SF2): always display Calendar, current start-end in local time,
-        // and existing attendees so recurring instances are unambiguously identified.
+        // Issue #115b review (SF2 + B-R2-2): always display Calendar, pinned Event ID, current
+        // start-end in local time, and existing attendees so recurring instances are unambiguously
+        // identified and bound to one immutable target row.
         lines.push(format!("Calendar: {}", single_line_diff_field(&existing.calendar_id)));
+        lines.push(format!("Event ID: {}", existing.id));
         lines.push(format!("Event: {}", single_line_diff_field(&existing.title)));
         lines.push(format!("Current time: {}", format_existing_event_window(&existing)));
         if !existing.attendees.is_empty() {
@@ -1724,6 +1812,16 @@ impl LocalMcpTransport for CalendarQueryTools {
             CREATE_EVENT => self.create_event(call.as_local_ref()).await,
             UPDATE_EVENT => self.update_event(call.as_local_ref()).await,
             _ => Err(McpError::UnknownTool),
+        }
+    }
+
+    async fn prepare_for_approval(
+        &self,
+        call: &TaintedContext<McpToolCall>,
+    ) -> McpResult<Option<McpToolCall>> {
+        match call.as_local_ref().tool_name() {
+            UPDATE_EVENT => self.prepare_update_for_approval(call.as_local_ref()).await,
+            _ => Ok(None),
         }
     }
 
@@ -2052,23 +2150,50 @@ impl EmailQueryTools {
                     "email__reply requires email_id or from/subject",
                 ));
             }
-            let rows = self
-                .store
-                .list_emails(&EmailFilter {
-                    since: None,
-                    until: None,
-                    source: None,
-                    query: subject_query,
-                    from_filter,
-                    unread_only: false,
-                    limit: Some(10),
-                    include_deleted: false,
-                })
-                .await?;
-            let candidates: Vec<_> = crate::cards::dedup_emails_across_sources(rows)
-                .into_iter()
-                .filter(|em| google_slug_from_source(&em.source, ":gmail").is_some())
-                .collect();
+            // Issue #115b review (B-R2-2 + SF-R2-1): query each active GmailSend-scoped Google
+            // account directly (never `source: None, limit: Some(10)`, never deduplicating across
+            // distinct Google accounts) so IMAP/read-only accounts cannot starve or truncate
+            // ambiguity detection, and restrict `subject` strictly to `em.subject` (never
+            // untrusted body_preview or snippet).
+            let scoped_accounts = self
+                .google
+                .accounts_with_scope(&self.store, GoogleScope::GmailSend)
+                .await;
+            if scoped_accounts.is_empty() {
+                return Err(McpError::InvalidArguments(
+                    "no connected Google account has Gmail send permission granted",
+                ));
+            }
+            let mut candidates = Vec::new();
+            for slug in scoped_accounts {
+                let source = format!("google:{slug}:gmail");
+                let rows = self
+                    .store
+                    .list_emails(&EmailFilter {
+                        since: None,
+                        until: None,
+                        source: Some(source),
+                        query: subject_query.clone(),
+                        from_filter: from_filter.clone(),
+                        unread_only: false,
+                        limit: None,
+                        include_deleted: false,
+                    })
+                    .await?;
+                for em in rows {
+                    if let Some(ref sq) = subject_query {
+                        if !matches_all_terms_case_insensitive(&em.subject, sq) {
+                            continue;
+                        }
+                    }
+                    candidates.push(em);
+                    if candidates.len() > 1 {
+                        return Err(McpError::InvalidArguments(
+                            "multiple Gmail emails matched; pass email_id from email__search_messages or narrow from/subject",
+                        ));
+                    }
+                }
+            }
             match candidates.len() {
                 0 => {
                     return Err(McpError::InvalidArguments(
@@ -2136,7 +2261,14 @@ impl EmailQueryTools {
             .message_id
             .as_deref()
             .and_then(|id| validate_rfc5322_message_id_list(id, false).ok());
-        let thread_id = original.thread_key.clone().filter(|t| !t.trim().is_empty());
+        // Issue #115b review (N-R2-1): validate thread_key against Gmail thread ID syntax so a
+        // malformed thread_key in the local store never causes a post-approval send failure.
+        let thread_id = original
+            .thread_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| validate_gmail_thread_id(t).is_ok())
+            .map(str::to_owned);
 
         Ok((
             account,
@@ -2153,6 +2285,33 @@ impl EmailQueryTools {
         ))
     }
 
+    async fn prepare_reply_for_approval(
+        &self,
+        call: &McpToolCall,
+    ) -> McpResult<Option<McpToolCall>> {
+        let args: EmailReplyArgs = serde_json::from_str(call.arguments_json())
+            .map_err(|_| McpError::InvalidArguments("invalid arguments for email__reply"))?;
+        let (_account, original, _req) = self.resolve_reply(call).await?;
+        let needs_pin = args
+            .email_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+            || args.from.is_some()
+            || args.subject.is_some();
+        if !needs_pin {
+            return Ok(None);
+        }
+        let mut pinned = Map::new();
+        pinned.insert("email_id".to_owned(), Value::String(original.id.to_string()));
+        pinned.insert("body".to_owned(), Value::String(args.body));
+        if args.reply_all {
+            pinned.insert("reply_all".to_owned(), Value::Bool(true));
+        }
+        Ok(Some(McpToolCall::new(EMAIL_SERVER_ID, REPLY_EMAIL, &pinned)?))
+    }
+
     async fn format_reply_diff(&self, call: &TaintedContext<McpToolCall>) -> McpResult<String> {
         let (account, original, req) = self.resolve_reply(call.as_local_ref()).await?;
         let received_local = original
@@ -2163,6 +2322,7 @@ impl EmailQueryTools {
         let mut lines = taint_warning_lines(call, DomainTag::Email);
         lines.push("Reply to email (via Gmail)".to_owned());
         lines.push(format!("Account: {}", single_line_diff_field(&account)));
+        lines.push(format!("Message ID: {}", original.id));
         lines.push(format!("To: {}", req.to.join(", ")));
         if !req.cc.is_empty() {
             lines.push(format!("CC: {}", req.cc.join(", ")));
@@ -2239,6 +2399,16 @@ impl LocalMcpTransport for EmailQueryTools {
             SEND_EMAIL => self.send_email(call.as_local_ref()).await,
             REPLY_EMAIL => self.reply_email(call.as_local_ref()).await,
             _ => Err(McpError::UnknownTool),
+        }
+    }
+
+    async fn prepare_for_approval(
+        &self,
+        call: &TaintedContext<McpToolCall>,
+    ) -> McpResult<Option<McpToolCall>> {
+        match call.as_local_ref().tool_name() {
+            REPLY_EMAIL => self.prepare_reply_for_approval(call.as_local_ref()).await,
+            _ => Ok(None),
         }
     }
 
