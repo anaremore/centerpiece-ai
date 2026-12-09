@@ -1169,3 +1169,114 @@ async fn a_bare_every_is_offered_no_schedule_tools() {
     .expect("request");
     assert!(!schedules(&request).is_empty(), "{:?}", names(&request));
 }
+
+/// Issue #110: `personal__search_conversations` is offered on local turns when the user asks
+/// about past conversations ("what did we discuss earlier about the lease?"), never offered for
+/// unrelated public queries ("Compare Postgres vs SQLite"), never offered on `ForceCloud`, never
+/// pulls purely `Public` queries off Cloud CLIs, and stays within the 4-tool local budget.
+#[tokio::test]
+async fn search_conversations_is_offered_only_on_local_past_chat_turns_and_never_pulls_public_off_cloud_cli() {
+    let hub = cli_hub(false).await;
+
+    // 1. Local past-conversation query: offered and pinned local on Auto and ForceLocal.
+    for req_body in [
+        auto_body("what did we discuss earlier about the lease?", false),
+        body("what did we discuss earlier about the lease?", &[], "force_local"),
+    ] {
+        let (request, _) = build_request(&hub.state, &req_body).await.expect("request");
+        let offered = names(&request);
+        assert!(
+            offered.contains(&"personal__search_conversations"),
+            "expected search_conversations: {offered:?}"
+        );
+        assert!(offered.len() <= crate::tools::MAX_OFFERED, "{offered:?}");
+        assert_eq!(request.target, RouteTarget::ForceLocal);
+    }
+
+    // 2. Unrelated query: NOT offered (on Auto or ForceLocal), and Auto stays Cloud-eligible.
+    for req_body in [
+        body("Compare Postgres vs SQLite", &["public"], "auto"),
+        body("Compare Postgres vs SQLite", &["public"], "force_local"),
+    ] {
+        let (request, _) = build_request(&hub.state, &req_body).await.expect("request");
+        let offered = names(&request);
+        assert!(
+            !offered.contains(&"personal__search_conversations"),
+            "unexpected search_conversations: {offered:?}"
+        );
+    }
+
+    // 3. Purely `Public` queries containing words like "chat" / "before" / "earlier" must NEVER
+    //    be offered `personal__search_conversations` or pulled off a Cloud CLI on `Auto`.
+    for prompt in [
+        "How does a chat server work?",
+        "What happened before Waterloo?",
+        "What happened earlier in 1805?",
+    ] {
+        let (request, _) = build_request(&hub.state, &body(prompt, &["public"], "auto"))
+            .await
+            .expect("request");
+        assert!(request.tools.is_empty(), "{prompt}: {:?}", names(&request));
+        assert_eq!(request.target, RouteTarget::Auto, "{prompt}");
+    }
+
+    // 4. `ForceCloud` NEVER offers `personal__search_conversations`.
+    let (forced_cloud, _) = build_request(
+        &hub.state,
+        &body("what did we discuss earlier about the lease?", &["notes"], "force_cloud"),
+    )
+    .await
+    .expect("request");
+    assert!(
+        !names(&forced_cloud).contains(&"personal__search_conversations"),
+        "{:?}",
+        names(&forced_cloud)
+    );
+
+    // 5. Combined with `remember` (which matches all 4 write tools), total offered tools stays <= 4
+    //    and still includes `personal__search_conversations`.
+    let (combined, _) = build_request(
+        &hub.state,
+        &auto_body("Do you remember what we discussed earlier about the lease?", false),
+    )
+    .await
+    .expect("request");
+    let combined_names = names(&combined);
+    assert!(combined_names.len() <= crate::tools::MAX_OFFERED, "{combined_names:?}");
+    assert!(
+        combined_names.contains(&"personal__search_conversations"),
+        "4-tool budget crowded out search_conversations: {combined_names:?}"
+    );
+    assert_eq!(combined.target, RouteTarget::ForceLocal);
+
+    // 6. On a tool-capable HTTP cloud even under `OpenDefault`, `personal__search_conversations`
+    //    is pinned local (`ForceLocal`) so it can never be sent to the cloud model.
+    let http_state = state().await;
+    assert!(
+        crate::os_tools::register_personal_tools(http_state.mcp(), Arc::clone(&http_state.store))
+            .await
+            .expect("register personal")
+    );
+    http_state
+        .router
+        .update_policy(PrivacyPolicy::from_preset(core_types::PrivacyPreset::OpenDefault))
+        .await;
+    let (http_req, _) = build_request(
+        &http_state,
+        &auto_body("what did we discuss earlier about the lease?", false),
+    )
+    .await
+    .expect("request");
+    assert!(
+        names(&http_req).contains(&"personal__search_conversations"),
+        "{:?}",
+        names(&http_req)
+    );
+    assert_eq!(
+        http_req.target,
+        RouteTarget::ForceLocal,
+        "search_conversations must stay pinned local even under OpenDefault"
+    );
+
+    hub.state.hue.shutdown().await;
+}

@@ -156,6 +156,9 @@ pub fn follow_up(
     for (call, output) in results {
         next.input_domains.extend(output.domains().iter().copied());
         next.input_trust = next.input_trust.combine(output.trust());
+        if output.is_force_local_only() {
+            next.force_local_only = true;
+        }
         let result = output.as_local_ref();
         let mut text = result.text();
         if text.is_empty() {

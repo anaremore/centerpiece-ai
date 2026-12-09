@@ -159,6 +159,22 @@ pub(super) async fn offered_tools(
             && (web_images_allowed || !is_web_images)
             && (!may_leave || cloud_allowed(&tool.server_id))
     });
+    // Issue #110: offer `personal__search_conversations` only on local turns when the user asks
+    // about past chats/conversations, keeping the 4-tool local budget clean and never pulling
+    // purely `Public` queries off Cloud CLIs or offering it to a cloud model.
+    let search_conversations = search_conversations_offered(
+        state,
+        body,
+        request,
+        cloud_tools,
+        stays_local,
+    );
+    if search_conversations {
+        if tools.len() >= tools::MAX_OFFERED {
+            tools.truncate(tools::MAX_OFFERED - 1);
+        }
+        tools.push(crate::os_tools::search_conversations_tool_definition());
+    }
     // Issue #97b (`ADR-030`): only when a provider is configured, so a hub without one keeps the
     // tool slot and the turn's local ambient context.
     let provider_configured = state.web_images.search.configured(&state.store).await;
@@ -171,16 +187,17 @@ pub(super) async fn offered_tools(
         thread_taint: &thread.taint_domains,
         request,
     });
-    if web_search && searches && tools.len() < tools::MAX_OFFERED {
+    if !search_conversations && web_search && searches && tools.len() < tools::MAX_OFFERED {
         tools.push(crate::web_search::tool_definition());
     }
-    let mut pin_local = cloud_takes_tools
+    let mut pin_local = (cloud_takes_tools
         && body.target == RouteTarget::Auto
         && tools.iter().any(|tool| {
             tool.name
                 .split_once("__")
                 .is_none_or(|(server, _)| !cloud_allowed(server))
-        });
+        }))
+        || (search_conversations && body.target == RouteTarget::Auto);
     // Issue #53 (`ADR-031`): ground the `hue__*` schemas in the live room, scene, light and plug
     // names, but only on an offer no cloud model can receive: a text-only (or absent) cloud gets
     // no tools at all, and a `force_local` or pinned turn (`ForceLocal`) never leaves. Names of
@@ -195,6 +212,49 @@ pub(super) async fn offered_tools(
         pin_local |= grounded && body.target == RouteTarget::Auto;
     }
     ToolOffer { tools, pin_local }
+}
+
+/// Issue #110: whether `personal__search_conversations` may be offered on this turn.
+///
+/// Requires:
+/// - the built-in local `personal__search_conversations` tool is registered,
+/// - the message asks to check, find, or quote past chats/conversations,
+/// - and the turn is a local turn (never `ForceCloud`, and on `Auto` with a cloud configured
+///   never a purely `Public` turn that would otherwise route to a Cloud CLI or cloud API).
+fn search_conversations_offered(
+    state: &AppState,
+    body: &ChatRequest,
+    request: &RouteRequest,
+    cloud_tools: Option<bool>,
+    stays_local: bool,
+) -> bool {
+    if body.target == RouteTarget::ForceCloud {
+        return false;
+    }
+    let registered = state.mcp.locality(crate::os_tools::PERSONAL_SERVER_ID)
+        == Some(core_mcp::McpServerLocality::LocalStdio)
+        && state.mcp.tools().iter().any(|tool| {
+            tool.server_id == crate::os_tools::PERSONAL_SERVER_ID
+                && tool.name == crate::os_tools::SEARCH_CONVERSATIONS
+        });
+    if !registered || !crate::os_tools::asks_for_past_conversations(&body.message) {
+        return false;
+    }
+    let is_purely_public = !request.input_domains.is_empty()
+        && request.input_domains.iter().all(|d| *d == DomainTag::Public)
+        && request
+            .retrieved_memories
+            .iter()
+            .all(|m| m.domain == DomainTag::Public)
+        && request
+            .verified_cards
+            .iter()
+            .all(|c| c.taint_domains().into_iter().all(|d| d == DomainTag::Public));
+    match body.target {
+        RouteTarget::ForceCloud => false,
+        RouteTarget::ForceLocal => true,
+        RouteTarget::Auto => stays_local || cloud_tools.is_none() || !is_purely_public,
+    }
 }
 
 /// Issue #112: whether `web__search_images` may be offered to the model on this turn.

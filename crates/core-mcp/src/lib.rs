@@ -26,5 +26,6 @@ pub use registry::{
     MAX_TOOLS_PER_LOCAL_TURN, MAX_TOOLS_PER_SERVER,
 };
 pub use transport::{
-    CloudBackedStdio, LocalMcpTransport, RemoteMcpTransport, StdioServerConfig, StdioTransport,
+    CloudBackedStdio, LocalMcpTransport, LocalOutputTaint, RemoteMcpTransport, StdioServerConfig,
+    StdioTransport,
 };

@@ -18,7 +18,7 @@ use crate::error::{McpError, McpResult};
 use crate::registry::{
     EffectClass, McpServerConfig, McpServerLocality, RegisteredTool, ToolDescriptor, ToolRegistry,
 };
-use crate::transport::{digest, LocalMcpTransport, RemoteMcpTransport};
+use crate::transport::{digest, LocalMcpTransport, LocalOutputTaint, RemoteMcpTransport};
 
 /// How long an approval can be granted and executed, unless configured otherwise.
 pub const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(60 * 60);
@@ -280,6 +280,19 @@ impl McpHost {
     pub fn locality(&self, server_id: &str) -> Option<McpServerLocality> {
         self.inner
             .with_servers(|servers| servers.registry.locality(server_id))
+    }
+
+    /// Configured [`EffectClass`] of `(server_id, tool_name)`, or `None` if unknown.
+    /// Callers deciding concurrency must fail closed and treat `None` as sequential.
+    #[must_use]
+    pub fn effect_class(&self, server_id: &str, tool_name: &str) -> Option<EffectClass> {
+        self.inner.with_servers(|servers| {
+            servers
+                .registry
+                .tool(server_id, tool_name)
+                .ok()
+                .map(|tool| tool.effect)
+        })
     }
 
     /// The text an approval for `call` must show. Whoever writes a `PendingApproval` without
@@ -650,13 +663,16 @@ impl Inner {
         )
         .await?;
 
-        let result = match dispatch {
-            Dispatch::Local(transport, call) => transport.call_tool_tainted(&call).await,
-            Dispatch::Remote(transport, call) => transport.call_tool(call).await,
+        let result: McpResult<(McpToolOutput, LocalOutputTaint)> = match dispatch {
+            Dispatch::Local(transport, call) => transport.call_tool_tainted_with_output(&call).await,
+            Dispatch::Remote(transport, call) => transport
+                .call_tool(call)
+                .await
+                .map(|output| (output, LocalOutputTaint::default())),
         };
 
         let (outcome, detail) = match &result {
-            Ok(output) if output.is_error => ("failed", "tool_error"),
+            Ok((output, _)) if output.is_error => ("failed", "tool_error"),
             Ok(_) => ("succeeded", ""),
             Err(McpError::Timeout) => ("failed", "timeout"),
             Err(_) => ("failed", "transport_error"),
@@ -669,8 +685,14 @@ impl Inner {
             tracing::error!(%err, server_id = target.tool.server_id, "could not record the outcome of an MCP call");
         }
 
-        // The output may repeat the arguments, so it also inherits where they came from.
-        let mut output = TaintedContext::new(result?, target.domain, TrustTaint::UntrustedExternal);
+        let (raw_output, extra_taint) = result?;
+        // The output may repeat the arguments, so it also inherits where they came from, plus any
+        // extra domains and local-only lock observed by an in-process local transport.
+        let mut output = TaintedContext::new(raw_output, target.domain, TrustTaint::UntrustedExternal)
+            .with_domains(extra_taint.domains);
+        if extra_taint.force_local_only {
+            output = output.force_local();
+        }
         output.merge_taint_from(&taint.restore(()));
         Ok(output)
     }

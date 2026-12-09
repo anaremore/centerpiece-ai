@@ -289,6 +289,11 @@ pub struct RouteRequest {
     /// (no image pre-hydration, and neither `web__search_images` nor `web__search` is offered), and
     /// the router also suppresses subscription CLI server-side `allow_web_search` (`ADR-058`).
     pub public_search_blocked: bool,
+    /// Issue #110: host-set local-only lock carried from a `TaintedContext` tool output (such as
+    /// `personal__search_conversations`). Ensures the follow-up turn stays local and its stored
+    /// reply is `pinned_local = true`, even when every domain in `input_domains` is `CloudAllowed`
+    /// under the active privacy preset.
+    pub force_local_only: bool,
 }
 
 /// Issue #74: how old a [`RouteRequest::prompt_time`] may be. A tool round that took longer gets
@@ -321,6 +326,7 @@ impl fmt::Debug for RouteRequest {
             .field("answer_only", &self.answer_only)
             .field("has_image_query", &self.image_query.is_some())
             .field("public_search_blocked", &self.public_search_blocked)
+            .field("force_local_only", &self.force_local_only)
             .field("response_format", &self.response_format)
             .field("target", &self.target)
             .field("priority", &self.priority)
@@ -377,6 +383,7 @@ impl RouteRequest {
             prompt_time: None,
             image_query: None,
             public_search_blocked: false,
+            force_local_only: false,
         }
     }
 
@@ -1892,6 +1899,7 @@ impl ModelRouter {
         // `locked_local` on the thread is now only an explicit lock (a thread created locked);
         // the router never sets it.
         let force_local = thread.locked_local
+            || req.force_local_only
             || unclassified_input
             || turn_domains.is_empty()
             || leans_on_local_only
