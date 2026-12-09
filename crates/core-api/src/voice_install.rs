@@ -1297,7 +1297,6 @@ pub(crate) fn managed_status(state: &AppState) -> ManagedVoiceStatus {
     } else {
         prefs
             .voice
-            .or_else(|| engine_defaults.as_ref().map(|(voice, _)| voice.clone()))
             .unwrap_or_else(|| core_voice::DEFAULT_TTS_VOICE.to_owned())
     };
     let tts_speed = if state.setup.managed.audio {
@@ -1305,10 +1304,7 @@ pub(crate) fn managed_status(state: &AppState) -> ManagedVoiceStatus {
             .as_ref()
             .map_or(core_voice::DEFAULT_KOKORO_SPEED, |(_, speed)| *speed)
     } else {
-        prefs
-            .speed
-            .or_else(|| engine_defaults.as_ref().map(|(_, speed)| *speed))
-            .unwrap_or(core_voice::DEFAULT_KOKORO_SPEED)
+        prefs.speed.unwrap_or(core_voice::DEFAULT_KOKORO_SPEED)
     };
     ManagedVoiceStatus {
         available: installer.layout.is_some() && installer.pins.is_some(),

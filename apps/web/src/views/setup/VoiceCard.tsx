@@ -138,10 +138,12 @@ export function VoiceCard(props: {
           }
         } catch (cause) {
           if (!mounted.current) return;
-          onRollback();
+          if (prefsWaiting.current === 1) {
+            onRollback();
+            setPrefsSaveState("idle");
+          }
           prefsFailed.current = true;
           setPrefsError(message(cause));
-          if (prefsWaiting.current === 1) setPrefsSaveState("idle");
         } finally {
           prefsWaiting.current -= 1;
         }
@@ -152,7 +154,6 @@ export function VoiceCard(props: {
 
   const chooseVoice = (next: string) => {
     touchedPrefs.current.voice = true;
-    const rollbackTo = savedVoice.current;
     setSelectedVoice(next);
     queuePrefSave(
       { voice: next },
@@ -160,7 +161,7 @@ export function VoiceCard(props: {
         savedVoice.current = next;
       },
       () => {
-        setSelectedVoice(rollbackTo);
+        setSelectedVoice(savedVoice.current);
       },
     );
   };
@@ -168,14 +169,13 @@ export function VoiceCard(props: {
   const commitSpeed = useCallback(
     (next: number) => {
       const clamped = clampTtsSpeed(next);
-      const rollbackTo = savedSpeed.current;
       queuePrefSave(
         { speed: clamped },
         () => {
           savedSpeed.current = clamped;
         },
         () => {
-          setSelectedSpeed(rollbackTo);
+          setSelectedSpeed(savedSpeed.current);
         },
       );
     },

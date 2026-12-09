@@ -663,8 +663,12 @@ pub async fn tts(
         .voice
         .as_deref()
         .map(str::trim)
-        .or(saved.voice.as_deref());
-    let effective_speed = request.speed.or(saved.speed);
+        .or(saved.voice.as_deref())
+        .or_else(|| (!state.setup.managed.audio).then_some(core_voice::DEFAULT_TTS_VOICE));
+    let effective_speed = request
+        .speed
+        .or(saved.speed)
+        .or_else(|| (!state.setup.managed.audio).then_some(core_voice::DEFAULT_KOKORO_SPEED));
     let spoken = Zeroizing::new(strip_markdown_for_speech(&text));
     drop(text);
     let chunks = speech_chunks(&spoken);
