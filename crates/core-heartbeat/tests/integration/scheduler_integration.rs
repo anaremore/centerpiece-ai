@@ -88,6 +88,7 @@ impl JobExecutor for RecordingExecutor {
         Ok(JobExecutionOutput {
             summary: Some(format!("ran {}", job.name)),
             proposed_mutations,
+            queued_approval_ids: Vec::new(),
         })
     }
 }
@@ -532,6 +533,7 @@ async fn b1_user_disabling_and_revoking_cloud_mid_run_is_preserved() {
                 Ok(JobExecutionOutput {
                     summary: Some("finished".to_owned()),
                     proposed_mutations: vec![],
+                    queued_approval_ids: Vec::new(),
                 })
             }
         },
@@ -577,6 +579,7 @@ async fn b1_user_deleting_job_mid_run_never_reinserts_or_errors() {
                 Ok(JobExecutionOutput {
                     summary: Some("ran before delete".to_owned()),
                     proposed_mutations: vec![],
+                    queued_approval_ids: Vec::new(),
                 })
             }
         },
@@ -710,6 +713,7 @@ async fn b1_panicking_executor_fires_once_and_does_not_block_job2() {
                 Ok(JobExecutionOutput {
                     summary: Some("healthy ok".to_owned()),
                     proposed_mutations: vec![],
+                    queued_approval_ids: Vec::new(),
                 })
             }
         },
@@ -1228,6 +1232,7 @@ async fn n1_run_timeout_aborts_stuck_job_and_runs_healthy_job_behind_it() {
             Ok(JobExecutionOutput {
                 summary: Some("healthy completed".to_owned()),
                 proposed_mutations: vec![],
+                queued_approval_ids: Vec::new(),
             })
         },
     });

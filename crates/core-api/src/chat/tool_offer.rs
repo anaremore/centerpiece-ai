@@ -237,6 +237,8 @@ fn web_images_offered(
 ///   zone, light or scene ("make it cozy in the office"; [`crate::hue_tools::mentions_live_name`]).
 /// - The built-in `spotify` server: only for a `media` turn, or one that opens with a playback
 ///   command ("play some jazz"; [`crate::spotify_tools::asks_for_playback`]).
+/// - The `schedules` server (Issue #101 review SF1): only for a turn that asks for a schedule; a
+///   bare "every" is not enough ([`crate::schedule_tools::asks_for_schedule`]).
 ///
 /// Decided once per turn, from in-RAM state only; the live names never leave this function.
 fn builtin_server_offered(
@@ -254,9 +256,11 @@ fn builtin_server_offered(
     let spotify = !builtin_spotify
         || domains.contains(&DomainTag::Media)
         || crate::spotify_tools::asks_for_playback(message);
+    let schedules = crate::schedule_tools::asks_for_schedule(message);
     move |server_id: &str| match server_id {
         crate::hue_tools::HUE_SERVER_ID => hue,
         crate::spotify_tools::SPOTIFY_SERVER_ID => spotify,
+        crate::schedule_tools::SCHEDULES_SERVER_ID => schedules,
         _ => true,
     }
 }

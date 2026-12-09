@@ -739,6 +739,10 @@ pub enum MisfirePolicy {
 }
 
 /// Declarative action executed by a `ScheduledJob`.
+///
+/// Issue #101 (`ADR-062`): `Notify`, `RunPrompt` and `InvokeTool` are the three typed primitives
+/// of the general-purpose wall-clock scheduler. Their text (`message`, `prompt`, `arguments_json`)
+/// is sealed at rest with the vault AEAD, bound to the row, its kind and its `created_trust`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JobAction {
@@ -750,6 +754,56 @@ pub enum JobAction {
         prompt: String,
         domains: Vec<DomainTag>,
     },
+    /// A reminder or timer: an actionable `ProactiveInsight` in Pulse whose OS/push notification
+    /// is metadata-only. No model is involved.
+    Notify {
+        message: String,
+        /// The reminder task this notification is about (`personal__schedule_reminder`), which
+        /// Pulse's "Done" completes. A reminder whose task is already closed is not sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<Uuid>,
+    },
+    /// A saved prompt answered strictly on this device (`ForceLocal`, background priority, a
+    /// locked-local thread, no outbound search), whatever the job's `allow_cloud` says.
+    RunPrompt {
+        prompt: String,
+        #[serde(default)]
+        domains: Vec<DomainTag>,
+    },
+    /// One MCP tool call through `McpHost::invoke_scheduled`: read-only and `LowRiskLocal` tools
+    /// of local servers run on schedule for a `TrustedUser` job; anything else becomes a 1-tap
+    /// approval when the job fires.
+    InvokeTool {
+        server_id: String,
+        tool_name: String,
+        arguments_json: String,
+    },
+}
+
+impl JobAction {
+    /// Stable snake_case kind, equal to the serialized `kind` tag. Metadata only.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::HeartbeatSweep => "heartbeat_sweep",
+            Self::ConsolidateMemories => "consolidate_memories",
+            Self::MorningBriefing => "morning_briefing",
+            Self::WeeklyReview => "weekly_review",
+            Self::CustomPrompt { .. } => "custom_prompt",
+            Self::Notify { .. } => "notify",
+            Self::RunPrompt { .. } => "run_prompt",
+            Self::InvokeTool { .. } => "invoke_tool",
+        }
+    }
+
+    /// One of the Issue #101 user-facing primitives (`Notify`, `RunPrompt`, `InvokeTool`).
+    #[must_use]
+    pub const fn is_user_action(&self) -> bool {
+        matches!(
+            self,
+            Self::Notify { .. } | Self::RunPrompt { .. } | Self::InvokeTool { .. }
+        )
+    }
 }
 
 impl fmt::Debug for JobAction {
@@ -763,6 +817,26 @@ impl fmt::Debug for JobAction {
                 .debug_struct("CustomPrompt")
                 .field("prompt", &"[REDACTED]")
                 .field("domains", domains)
+                .finish(),
+            Self::Notify { task_id, .. } => f
+                .debug_struct("Notify")
+                .field("message", &"[REDACTED]")
+                .field("task_id", task_id)
+                .finish(),
+            Self::RunPrompt { domains, .. } => f
+                .debug_struct("RunPrompt")
+                .field("prompt", &"[REDACTED]")
+                .field("domains", domains)
+                .finish(),
+            Self::InvokeTool {
+                server_id,
+                tool_name,
+                ..
+            } => f
+                .debug_struct("InvokeTool")
+                .field("server_id", server_id)
+                .field("tool_name", tool_name)
+                .field("arguments_json", &"[REDACTED]")
                 .finish(),
         }
     }
@@ -820,6 +894,22 @@ pub struct ScheduledJob {
     /// `pending_approvals` and never execute directly unattended.
     #[serde(default = "default_true")]
     pub mutating_actions_require_approval: bool,
+    /// Issue #101 (`ADR-062`): who the schedule speaks for. `TrustedUser` only for a schedule the
+    /// owner made in person (loopback REST, or a chat tool call with nothing untrusted in the
+    /// turn); a schedule created by approving an untrusted proposal stays `UntrustedExternal`, so
+    /// every tool call it makes waits for a fresh approval. Defaults to untrusted (fail closed).
+    #[serde(default = "untrusted")]
+    pub created_trust: TrustTaint,
+    /// Issue #101 review (B1/B2): the privacy domains of the turn that created the schedule
+    /// (after the ambient release of `ADR-038`). A scheduled tool call is tainted with them, so a
+    /// call made from a `health` turn can never carry its arguments to a remote server; a reminder
+    /// is stored under the strictest of them. Empty for a schedule the owner wrote in the app.
+    #[serde(default)]
+    pub origin_domains: BTreeSet<DomainTag>,
+    /// Issue #101 review (B1): the creating turn was locked to this device (a `locked_local`
+    /// thread, or a turn that saw `LocalOnly` data). Its scheduled tool calls stay local too.
+    #[serde(default)]
+    pub origin_local_only: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -828,10 +918,14 @@ const fn default_true() -> bool {
     true
 }
 
+const fn untrusted() -> TrustTaint {
+    TrustTaint::UntrustedExternal
+}
+
 impl ScheduledJob {
     /// Creates a new enabled `ScheduledJob` with safe unattended defaults
     /// (`allow_cloud = false`, `mutating_actions_require_approval = true`,
-    /// `misfire_policy = MisfirePolicy::CoalesceOnce`).
+    /// `misfire_policy = MisfirePolicy::CoalesceOnce`, `created_trust = UntrustedExternal`).
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -848,6 +942,9 @@ impl ScheduledJob {
             status: JobStatus::default(),
             allow_cloud: false,
             mutating_actions_require_approval: true,
+            created_trust: TrustTaint::UntrustedExternal,
+            origin_domains: BTreeSet::new(),
+            origin_local_only: false,
             created_at: now,
             updated_at: now,
         }
@@ -868,6 +965,9 @@ impl fmt::Debug for ScheduledJob {
                 "mutating_actions_require_approval",
                 &self.mutating_actions_require_approval,
             )
+            .field("created_trust", &self.created_trust)
+            .field("origin_domains", &self.origin_domains)
+            .field("origin_local_only", &self.origin_local_only)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()
@@ -1127,5 +1227,29 @@ mod tests {
         };
         let run_dbg = format!("{run:?}");
         assert!(!run_dbg.contains(sentinel));
+
+        // Issue #101: the three scheduler primitives never print what the user wrote.
+        for action in [
+            JobAction::Notify {
+                message: sentinel.to_owned(),
+                task_id: None,
+            },
+            JobAction::RunPrompt {
+                prompt: sentinel.to_owned(),
+                domains: vec![DomainTag::Finance],
+            },
+            JobAction::InvokeTool {
+                server_id: "hue".to_owned(),
+                tool_name: "set_room_light".to_owned(),
+                arguments_json: format!("{{\"room\":\"{sentinel}\"}}"),
+            },
+        ] {
+            let dbg = format!("{action:?}");
+            assert!(!dbg.contains(sentinel), "{dbg}");
+            assert!(action.is_user_action());
+            let tagged = serde_json::to_value(&action).expect("json");
+            assert_eq!(tagged["kind"], action.kind());
+        }
+        assert_eq!(job.created_trust, TrustTaint::UntrustedExternal, "fails closed");
     }
 }

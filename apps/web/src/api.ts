@@ -841,7 +841,11 @@ export type JobAction =
   | { kind: "consolidate_memories" }
   | { kind: "morning_briefing" }
   | { kind: "weekly_review" }
-  | { kind: "custom_prompt"; prompt: string; domains: Domain[] };
+  | { kind: "custom_prompt"; prompt: string; domains: Domain[] }
+  // Issue #101 (ADR-062): the wall-clock scheduler's primitives.
+  | { kind: "notify"; message: string; task_id?: string }
+  | { kind: "run_prompt"; prompt: string; domains: Domain[] }
+  | { kind: "invoke_tool"; server_id: string; tool_name: string; arguments_json: string };
 
 export interface JobStatus {
   enabled: boolean;
@@ -859,6 +863,12 @@ export interface ScheduledJob {
   status: JobStatus;
   allow_cloud: boolean;
   mutating_actions_require_approval: boolean;
+  /** Issue #101: whose schedule it is; an untrusted one's tool calls always wait for approval. */
+  created_trust: "trusted_user" | "untrusted_external";
+  /** Issue #101 review: the privacy domains of the turn that created it (empty when made here). */
+  origin_domains: Domain[];
+  /** Issue #101 review: the creating turn was locked to this device, so its calls stay local. */
+  origin_local_only: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -1928,6 +1938,10 @@ export const api = {
     (await json<{ schedules: ScheduledJob[] }>("GET", "/schedules")).schedules,
   createSchedule: (body: NewSchedule) => json<ScheduledJob>("POST", "/schedules", body),
   deleteSchedule: (id: string) => json<{ deleted: boolean }>("DELETE", `/schedules/${id}`),
+  /** Issue #101: also on paired devices. */
+  pauseSchedule: (id: string) => json<ScheduledJob>("POST", `/schedules/${id}/pause`),
+  /** Issue #101: this machine only. */
+  resumeSchedule: (id: string) => json<ScheduledJob>("POST", `/schedules/${id}/resume`),
   listScheduleRuns: async (id: string, limit?: number) =>
     (await json<{ runs: JobRun[] }>("GET", `/schedules/${id}/runs${query({ limit })}`)).runs,
   /** Runs a schedule once, now; its next scheduled run stays where it was. */

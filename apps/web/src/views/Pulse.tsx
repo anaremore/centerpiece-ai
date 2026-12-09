@@ -881,7 +881,12 @@ function DailyBriefings({
   );
 }
 
-type ActionKind = JobAction["kind"];
+/** The actions the form can create. Reminders, local prompts and tool calls (Issue #101) are made
+ * from a chat, which checks them; here they are only listed, paused and resumed. */
+type ActionKind = Extract<
+  JobAction["kind"],
+  "morning_briefing" | "weekly_review" | "heartbeat_sweep" | "consolidate_memories" | "custom_prompt"
+>;
 type TriggerKind = "interval" | "wall_clock";
 
 function SchedulesSection({ schedules }: { schedules: Schedules }) {
@@ -943,17 +948,15 @@ function SchedulesSection({ schedules }: { schedules: Schedules }) {
     });
   }
 
+  /** Issue #101: the dedicated routes, so pausing works on a paired device too and switching a
+   * schedule on or off never re-saves (and re-validates) what it does. */
   function toggleJob(job: ScheduledJob) {
     void action.run(async () => {
-      await api.createSchedule({
-        id: job.id,
-        name: job.name,
-        trigger: job.trigger,
-        misfire_policy: job.misfire_policy,
-        action: job.action,
-        enabled: !job.status.enabled,
-        allow_cloud: job.allow_cloud,
-      });
+      if (job.status.enabled) {
+        await api.pauseSchedule(job.id);
+      } else {
+        await api.resumeSchedule(job.id);
+      }
       await schedules.reload();
     });
   }

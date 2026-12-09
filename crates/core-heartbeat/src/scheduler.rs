@@ -11,7 +11,7 @@ use core_types::{
     ApprovalStatus, JobRun, JobRunOutcome, MisfirePolicy, PendingApproval, ScheduledJob,
     TriggerSpec, MAX_SCHEDULER_YEAR, MIN_SCHEDULER_INTERVAL_SECS, MIN_SCHEDULER_YEAR,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 use crate::error::{HeartbeatError, HeartbeatResult};
@@ -65,6 +65,10 @@ impl Drop for AbortOnDrop {
 pub struct JobExecutionOutput {
     pub summary: Option<String>,
     pub proposed_mutations: Vec<ProposedMutation>,
+    /// Issue #101 (`ADR-062`): approvals the executor already queued itself through the MCP
+    /// gate (`McpHost::invoke_scheduled`), which binds them to the call's provenance and server.
+    /// Recorded on the run like the approvals of `proposed_mutations`.
+    pub queued_approval_ids: Vec<Uuid>,
 }
 
 impl fmt::Debug for JobExecutionOutput {
@@ -72,6 +76,7 @@ impl fmt::Debug for JobExecutionOutput {
         f.debug_struct("JobExecutionOutput")
             .field("summary", &self.summary.as_ref().map(|_| "[REDACTED]"))
             .field("proposed_mutations", &self.proposed_mutations)
+            .field("queued_approval_ids", &self.queued_approval_ids)
             .finish()
     }
 }
@@ -140,6 +145,21 @@ pub fn validate_misfire_policy(policy: MisfirePolicy) -> HeartbeatResult<()> {
                 "catch_up max_catchup_runs must be at least 1".to_owned(),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Issue #101 (`ADR-062`): the scheduler's user actions (`Notify`, `RunPrompt`, `InvokeTool`)
+/// never replay missed slots. After a sleep they fire at most once (`CoalesceOnce`) or not at all
+/// (`SkipIfStale`), so a laptop that wakes after a week never toggles a light or raises a
+/// reminder twenty times in a row. `CatchUp` is refused for them.
+pub fn validate_job_policy(job: &ScheduledJob) -> HeartbeatResult<()> {
+    validate_misfire_policy(job.misfire_policy)?;
+    if job.action.is_user_action() && matches!(job.misfire_policy, MisfirePolicy::CatchUp { .. }) {
+        return Err(HeartbeatError::InvalidSchedule(format!(
+            "a {} schedule fires at most once after missed slots; use coalesce_once or skip_if_stale",
+            job.action.kind()
+        )));
     }
     Ok(())
 }
@@ -416,6 +436,9 @@ pub struct SchedulerEngine {
     clock: Arc<dyn Clock>,
     run_timeout: StdDuration,
     tick_lock: Mutex<()>,
+    /// Issue #101: woken whenever a job is saved, so the daemon's loop re-reads the next due time
+    /// at once instead of finishing a sleep computed before the change.
+    wake: Arc<Notify>,
 }
 
 impl SchedulerEngine {
@@ -434,7 +457,21 @@ impl SchedulerEngine {
             clock,
             run_timeout: StdDuration::from_secs(DEFAULT_RUN_TIMEOUT_SECS),
             tick_lock: Mutex::new(()),
+            wake: Arc::new(Notify::new()),
         }
+    }
+
+    /// Issue #101: notified each time [`Self::schedule_job`] saved a job (a new reminder, a
+    /// paused or resumed schedule). The daemon's loop waits on it next to its sleep.
+    #[must_use]
+    pub fn wake_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    /// Issue #101: the earliest `next_run_at` of any enabled job (`None`: nothing scheduled, or a
+    /// store without the query), so the loop can sleep until it.
+    pub async fn next_due_at(&self) -> HeartbeatResult<Option<DateTime<Utc>>> {
+        Ok(self.jobs.next_scheduled_run_at().await?)
     }
 
     /// Overrides the per-run executor timeout (defaults to `DEFAULT_RUN_TIMEOUT_SECS`).
@@ -473,7 +510,7 @@ impl SchedulerEngine {
     /// disabled to enabled; and persists the `ScheduledJob`.
     pub async fn schedule_job(&self, mut job: ScheduledJob) -> HeartbeatResult<ScheduledJob> {
         validate_trigger(&job.trigger)?;
-        validate_misfire_policy(job.misfire_policy)?;
+        validate_job_policy(&job)?;
         if let Some(next_run) = job.status.next_run_at {
             validate_timestamp(next_run, "status.next_run_at")?;
         }
@@ -504,6 +541,7 @@ impl SchedulerEngine {
         }
         job.updated_at = now;
         self.jobs.upsert_scheduled_job(&job).await?;
+        self.wake.notify_one();
         Ok(job)
     }
 
@@ -564,7 +602,7 @@ impl SchedulerEngine {
             }
 
             if let Err(err) =
-                validate_trigger(&job.trigger).and_then(|()| validate_misfire_policy(job.misfire_policy))
+                validate_trigger(&job.trigger).and_then(|()| validate_job_policy(&job))
             {
                 let claimed = match self
                     .jobs
@@ -828,11 +866,11 @@ impl SchedulerEngine {
             Ok(Ok(output)) => {
                 // ADR-013: Unattended mutations ALWAYS route through `pending_approvals` and
                 // never execute directly or get silently dropped, regardless of job flags.
+                let already_queued = output.queued_approval_ids;
                 if !output.proposed_mutations.is_empty() {
                     match &self.approvals {
                         Some(approval_store) => {
-                            let mut approval_ids =
-                                Vec::with_capacity(output.proposed_mutations.len());
+                            let mut approval_ids = already_queued;
                             let mut queue_error = None;
                             for mutation in output.proposed_mutations {
                                 let ttl = if mutation.ttl_secs == 0 {
@@ -902,21 +940,28 @@ impl SchedulerEngine {
                                 outcome: JobRunOutcome::Failed,
                                 summary: output.summary,
                                 error: Some(msg),
-                                approval_ids: Vec::new(),
+                                approval_ids: already_queued,
                             }
                         }
                     }
                 } else {
+                    // Issue #101: a call the gate itself queued for approval (`InvokeTool` of a
+                    // tool that may not run unattended) is a queued run, not a silent success.
+                    let outcome = if already_queued.is_empty() {
+                        JobRunOutcome::Succeeded
+                    } else {
+                        JobRunOutcome::ApprovalQueued
+                    };
                     JobRun {
                         id: Uuid::new_v4(),
                         job_id: job.id,
                         scheduled_for,
                         started_at,
                         finished_at,
-                        outcome: JobRunOutcome::Succeeded,
+                        outcome,
                         summary: output.summary,
                         error: None,
-                        approval_ids: Vec::new(),
+                        approval_ids: already_queued,
                     }
                 }
             }
@@ -1137,6 +1182,7 @@ mod tests {
         let output = JobExecutionOutput {
             summary: Some(format!("Summary {sentinel}")),
             proposed_mutations: vec![mutation],
+            queued_approval_ids: Vec::new(),
         };
         let out_dbg = format!("{output:?}");
         assert!(!out_dbg.contains(sentinel));
@@ -1160,5 +1206,187 @@ mod tests {
         };
         let rep_dbg = format!("{report:?}");
         assert!(!rep_dbg.contains(sentinel));
+    }
+
+    /// Issue #101 test helpers: a clock the test moves, and an executor that counts its runs.
+    struct StepClock(std::sync::Mutex<DateTime<Utc>>);
+
+    impl Clock for StepClock {
+        fn now(&self) -> DateTime<Utc> {
+            *self.0.lock().expect("clock")
+        }
+    }
+
+    impl StepClock {
+        fn set(&self, at: DateTime<Utc>) {
+            *self.0.lock().expect("clock") = at;
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingExecutor(std::sync::Mutex<Vec<DateTime<Utc>>>);
+
+    #[async_trait]
+    impl JobExecutor for CountingExecutor {
+        async fn execute(
+            &self,
+            _job: &ScheduledJob,
+            ctx: &JobExecutionContext,
+        ) -> HeartbeatResult<JobExecutionOutput> {
+            self.0.lock().expect("runs").push(ctx.scheduled_for);
+            Ok(JobExecutionOutput::default())
+        }
+    }
+
+    fn engine(
+        start: DateTime<Utc>,
+    ) -> (
+        SchedulerEngine,
+        Arc<StepClock>,
+        Arc<CountingExecutor>,
+        Arc<core_store::SqliteStore>,
+    ) {
+        let store = Arc::new(
+            core_store::SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([9; 32]))
+                .expect("store"),
+        );
+        let clock = Arc::new(StepClock(std::sync::Mutex::new(start)));
+        let executor = Arc::new(CountingExecutor::default());
+        let engine = SchedulerEngine::with_store_and_clock(
+            Arc::clone(&store),
+            Arc::clone(&executor) as _,
+            Arc::clone(&clock) as _,
+        );
+        (engine, clock, executor, store)
+    }
+
+    fn notify(message: &str) -> core_types::JobAction {
+        core_types::JobAction::Notify {
+            message: message.to_owned(),
+            task_id: None,
+        }
+    }
+
+    /// Issue #101: a one-shot `Notify` fires once and disables itself; a later tick, or the same
+    /// tick repeated, never fires it again.
+    #[tokio::test]
+    async fn one_shot_notify_fires_once_and_disables_itself() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 8, 17, 0, 0).unwrap();
+        let (engine, clock, executor, store) = engine(t0);
+        let run_at = t0 + Duration::minutes(45);
+        let job = engine
+            .schedule_job(ScheduledJob::new(
+                "Dentist",
+                TriggerSpec::Once { run_at },
+                notify("Call the dentist"),
+                t0,
+            ))
+            .await
+            .expect("schedule");
+        assert_eq!(job.status.next_run_at, Some(run_at));
+
+        clock.set(run_at - Duration::seconds(1));
+        assert!(engine.tick().await.expect("tick").runs_recorded.is_empty());
+        clock.set(run_at + Duration::seconds(5));
+        assert_eq!(engine.tick().await.expect("tick").runs_recorded.len(), 1);
+        for later in [10, 3600, 86_400] {
+            clock.set(run_at + Duration::seconds(later));
+            assert!(engine.tick().await.expect("tick").runs_recorded.is_empty());
+        }
+        assert_eq!(executor.0.lock().expect("runs").len(), 1);
+        let stored = store.get_scheduled_job(job.id).await.expect("get").expect("row");
+        assert!(!stored.status.enabled, "a fired one-shot is disabled");
+        assert_eq!(stored.status.next_run_at, None);
+    }
+
+    /// Issue #101 anti-stampede: a nightly 22:00 light schedule whose machine slept for a week
+    /// fires exactly once on wake, then is next due the coming night.
+    #[tokio::test]
+    async fn missed_recurring_slots_fire_at_most_once_after_a_week_asleep() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let (engine, clock, executor, _) = engine(t0);
+        let trigger = TriggerSpec::WallClock {
+            hour: 22,
+            minute: 0,
+            weekdays: Vec::new(),
+            timezone: "America/Chicago".to_owned(),
+        };
+        let action = core_types::JobAction::InvokeTool {
+            server_id: "hue".to_owned(),
+            tool_name: "set_room_light".to_owned(),
+            arguments_json: "{}".to_owned(),
+        };
+        let mut job = ScheduledJob::new("Lights", trigger, action, t0);
+        job.misfire_policy = MisfirePolicy::SkipIfStale {
+            max_staleness_secs: 7 * 86_400,
+        };
+        engine.schedule_job(job).await.expect("schedule");
+
+        let woke = t0 + Duration::days(7);
+        clock.set(woke);
+        let report = engine.tick().await.expect("tick");
+        assert_eq!(report.runs_recorded.len(), 1, "seven missed nights, one run");
+        assert_eq!(engine.tick().await.expect("again").runs_recorded.len(), 0);
+        assert_eq!(executor.0.lock().expect("runs").len(), 1);
+        let next = engine.next_due_at().await.expect("next").expect("scheduled");
+        assert!(next > woke && next <= woke + Duration::days(1), "{next}");
+    }
+
+    /// Issue #101: the user actions refuse `CatchUp` (which could replay up to 50 missed slots in
+    /// a row), at save time and, for a row that got one anyway, at tick time. Fails without
+    /// `validate_job_policy`: the 7-day sleep would run the light schedule seven times.
+    #[tokio::test]
+    async fn user_actions_refuse_catch_up_replays() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let (engine, clock, executor, store) = engine(t0);
+        let mut job = ScheduledJob::new(
+            "Lights",
+            TriggerSpec::Interval { every_secs: 86_400 },
+            notify("Lights"),
+            t0,
+        );
+        job.misfire_policy = MisfirePolicy::CatchUp {
+            max_catchup_runs: 20,
+        };
+        assert!(matches!(
+            engine.schedule_job(job.clone()).await,
+            Err(HeartbeatError::InvalidSchedule(_))
+        ));
+        // A row written past the engine (an older build, a hand edit) is not replayed either.
+        job.status.next_run_at = Some(t0 + Duration::days(1));
+        store.upsert_scheduled_job(&job).await.expect("raw upsert");
+        clock.set(t0 + Duration::days(8));
+        let report = engine.tick().await.expect("tick");
+        assert!(executor.0.lock().expect("runs").is_empty(), "{report:?}");
+        let legacy = ScheduledJob {
+            action: core_types::JobAction::HeartbeatSweep,
+            ..job
+        };
+        assert!(validate_job_policy(&legacy).is_ok(), "maintenance jobs keep CatchUp");
+    }
+
+    /// Issue #101: saving a job wakes the daemon's loop.
+    #[tokio::test]
+    async fn saving_a_job_wakes_the_loop() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 8, 17, 0, 0).unwrap();
+        let (engine, _, _, _) = engine(t0);
+        let wake = engine.wake_handle();
+        let woken = wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        engine
+            .schedule_job(ScheduledJob::new(
+                "Timer",
+                TriggerSpec::Once {
+                    run_at: t0 + Duration::minutes(20),
+                },
+                notify("Tea"),
+                t0,
+            ))
+            .await
+            .expect("schedule");
+        tokio::time::timeout(StdDuration::from_secs(1), woken)
+            .await
+            .expect("woken");
     }
 }

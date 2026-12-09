@@ -1,7 +1,7 @@
 //! The approval gate: the only way from a tool call to a server.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -105,6 +105,25 @@ pub struct McpHost {
     approval_ttl: Duration,
 }
 
+/// Issue #101: a handle to an [`McpHost`] that does not keep it alive, for an in-process tool
+/// server registered on that same host (which would otherwise own itself through its transport).
+#[derive(Clone)]
+pub struct WeakMcpHost {
+    inner: Weak<Inner>,
+    approval_ttl: Duration,
+}
+
+impl WeakMcpHost {
+    /// The host, while it still exists.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<McpHost> {
+        self.inner.upgrade().map(|inner| McpHost {
+            inner,
+            approval_ttl: self.approval_ttl,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Servers {
     registry: ToolRegistry,
@@ -127,6 +146,15 @@ impl McpHost {
                 servers: RwLock::default(),
             }),
             approval_ttl: DEFAULT_APPROVAL_TTL,
+        }
+    }
+
+    /// Issue #101: see [`WeakMcpHost`].
+    #[must_use]
+    pub fn downgrade(&self) -> WeakMcpHost {
+        WeakMcpHost {
+            inner: Arc::downgrade(&self.inner),
+            approval_ttl: self.approval_ttl,
         }
     }
 
@@ -327,6 +355,58 @@ impl McpHost {
             Err(err) => {
                 return Err(self.inner.blocked(&target, &taint, None, err).await);
             }
+        }
+        self.queue(&call, &target).await
+    }
+
+    /// Issue #101 (`ADR-062`): runs the tool call of a schedule that just fired. Nobody is
+    /// waiting, so the call always counts as background (`is_unattended`), and only this decides
+    /// whether it runs now:
+    ///
+    /// - `ReadOnly`: runs, after the privacy gate (a remote server still needs
+    ///   `background_allow_cloud`, as for any unattended call).
+    /// - `LowRiskLocal` on a **local** server: runs only if the call is `TrustedUser`, i.e. the
+    ///   schedule was set up by the owner in person (`ScheduledJob::created_trust`). This is the
+    ///   standing authorization a schedule carries; [`Self::invoke`] would queue it, because it
+    ///   cannot tell a schedule the owner made from any other background call.
+    /// - Anything else (`LowRiskLocal` of an untrusted schedule, `LowRisk` on a remote server,
+    ///   `Mutating`): nothing is sent; it becomes a `PendingApproval` bound to the call's taint and
+    ///   server, exactly as [`Self::invoke`] would queue it, or is refused outright when the
+    ///   privacy policy forbids it anyway.
+    ///
+    /// Audited like every call (`mcp_tool_call`, with `background: true`, never the arguments).
+    pub async fn invoke_scheduled(
+        &self,
+        call: TaintedContext<McpToolCall>,
+        policy: &PrivacyPolicy,
+    ) -> McpResult<McpInvokeOutcome> {
+        let call = call.as_background();
+        let gate = GateContext {
+            policy,
+            consent: None,
+            is_unattended: true,
+        };
+        let target = self.inner.resolve(call.as_local_ref())?;
+        let taint = ApprovalProvenance::capture(&call);
+        let may_run_unattended = match target.tool.effect {
+            EffectClass::ReadOnly => true,
+            EffectClass::LowRiskLocal => {
+                matches!(target.transport, Transport::Local(_))
+                    && call.trust() == TrustTaint::TrustedUser
+            }
+            EffectClass::LowRisk | EffectClass::Mutating => false,
+        };
+        if may_run_unattended {
+            let dispatch = match clear(call, &target, &gate) {
+                Ok(dispatch) => dispatch,
+                Err(err) => return Err(self.inner.blocked(&target, &taint, None, err).await),
+            };
+            let output = self.inner.run(dispatch, target, &taint, None).await?;
+            return Ok(McpInvokeOutcome::Completed { output });
+        }
+        match clear(call.clone(), &target, &gate) {
+            Ok(_) | Err(CloudGateError::ConsentRequired { .. }) => {}
+            Err(err) => return Err(self.inner.blocked(&target, &taint, None, err).await),
         }
         self.queue(&call, &target).await
     }
@@ -622,5 +702,247 @@ impl Inner {
         };
         self.audit.append_audit_event(&event).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Issue #101 (`ADR-062`): the scheduled entry point of the gate.
+
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use core_store::{ApprovalFilter, AuditFilter, SqliteStore, StoreKey};
+    use serde_json::{Map, Value};
+
+    use super::*;
+
+    const SECRET: &str = "Bedroom-of-the-owner";
+
+    #[derive(Default)]
+    struct Lamp(Mutex<Vec<String>>);
+
+    struct LocalLamp(Arc<Lamp>);
+    struct RemoteLamp(Arc<Lamp>);
+
+    impl Lamp {
+        fn tools() -> Vec<ToolDescriptor> {
+            ["read_it", "dim", "unplug"]
+                .map(|name| ToolDescriptor {
+                    name: name.to_owned(),
+                    description: "A lamp".to_owned(),
+                    input_schema: json!({ "type": "object" }),
+                })
+                .into()
+        }
+
+        fn answer(&self, call: &McpToolCall) -> McpToolOutput {
+            self.0.lock().expect("calls").push(call.tool_name().to_owned());
+            McpToolOutput {
+                content: vec![json!({ "type": "text", "text": "ok" })],
+                structured_content: None,
+                is_error: false,
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.0.lock().expect("calls").clone()
+        }
+    }
+
+    #[async_trait]
+    impl LocalMcpTransport for LocalLamp {
+        fn fingerprint(&self) -> String {
+            "local-lamp".to_owned()
+        }
+        async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+            Ok(Lamp::tools())
+        }
+        async fn call_tool(&self, call: &McpToolCall) -> McpResult<McpToolOutput> {
+            Ok(self.0.answer(call))
+        }
+    }
+
+    #[async_trait]
+    impl RemoteMcpTransport for RemoteLamp {
+        fn fingerprint(&self) -> String {
+            "remote-lamp".to_owned()
+        }
+        async fn list_tools(&self) -> McpResult<Vec<ToolDescriptor>> {
+            Ok(Lamp::tools())
+        }
+        async fn call_tool(&self, call: CloudCleared<McpToolCall>) -> McpResult<McpToolOutput> {
+            Ok(self.0.answer(call.payload()))
+        }
+    }
+
+    struct Fixture {
+        host: McpHost,
+        store: Arc<SqliteStore>,
+        local: Arc<Lamp>,
+        remote: Arc<Lamp>,
+    }
+
+    async fn fixture() -> Fixture {
+        let store =
+            Arc::new(SqliteStore::open_in_memory(StoreKey::from_bytes([4; 32])).expect("store"));
+        let host = McpHost::new(Arc::clone(&store));
+        let (local, remote) = (Arc::new(Lamp::default()), Arc::new(Lamp::default()));
+        let effects = |id: &str, domain| {
+            McpServerConfig::new(id, domain)
+                .with_effect("read_it", EffectClass::ReadOnly)
+                .with_effect("dim", EffectClass::LowRiskLocal)
+                .with_effect("unplug", EffectClass::Mutating)
+        };
+        host.register_local(
+            effects("home", DomainTag::SmartHome),
+            Arc::new(LocalLamp(Arc::clone(&local))),
+        )
+        .expect("home");
+        host.register_remote(
+            McpServerConfig::new("cloudlamp", DomainTag::Public)
+                .with_effect("read_it", EffectClass::ReadOnly)
+                .with_effect("dim", EffectClass::LowRisk),
+            Arc::new(RemoteLamp(Arc::clone(&remote))),
+        )
+        .expect("remote");
+        for server in ["home", "cloudlamp"] {
+            host.refresh_tools(server).await.expect("tools");
+        }
+        Fixture {
+            host,
+            store,
+            local,
+            remote,
+        }
+    }
+
+    fn call(server: &str, tool: &str, trust: TrustTaint) -> TaintedContext<McpToolCall> {
+        let mut args = Map::new();
+        args.insert("room".to_owned(), Value::String(SECRET.to_owned()));
+        let call = McpToolCall::new(server, tool, &args).expect("call");
+        // A `LocalOnly` domain would be refused outright on the remote server, never queued.
+        let domain = if server == "cloudlamp" {
+            DomainTag::Public
+        } else {
+            DomainTag::SmartHome
+        };
+        TaintedContext::new(call, domain, trust)
+    }
+
+    impl Fixture {
+        async fn scheduled(
+            &self,
+            server: &str,
+            tool: &str,
+            trust: TrustTaint,
+        ) -> McpResult<McpInvokeOutcome> {
+            let policy = PrivacyPolicy {
+                background_allow_cloud: true,
+                ..PrivacyPolicy::default()
+            };
+            self.host
+                .invoke_scheduled(call(server, tool, trust), &policy)
+                .await
+        }
+
+        async fn pending(&self) -> Vec<PendingApproval> {
+            self.store
+                .list_approvals(&ApprovalFilter::default())
+                .await
+                .expect("approvals")
+        }
+    }
+
+    /// Issue #101: a `LowRiskLocal` tool of a schedule the owner made runs on time, through the
+    /// gate, and is audited without its arguments. Fails without `invoke_scheduled` (the plain
+    /// unattended `invoke` queues it for approval).
+    #[tokio::test]
+    async fn a_trusted_schedule_runs_low_risk_local_tools_and_audits_metadata_only() {
+        let fx = fixture().await;
+        let outcome = fx
+            .scheduled("home", "dim", TrustTaint::TrustedUser)
+            .await
+            .expect("scheduled");
+        assert!(matches!(outcome, McpInvokeOutcome::Completed { .. }), "{outcome:?}");
+        assert_eq!(fx.local.calls(), ["dim"]);
+        assert!(fx.pending().await.is_empty());
+
+        let events = fx
+            .store
+            .query_audit_events(&AuditFilter::default())
+            .await
+            .expect("audit");
+        let outcomes: Vec<&str> = events.iter().map(|e| e.outcome.as_str()).collect();
+        assert!(outcomes.contains(&"dispatched") && outcomes.contains(&"succeeded"));
+        for event in &events {
+            assert!(!event.detail_json.contains(SECRET), "{}", event.detail_json);
+            let detail: Value = serde_json::from_str(&event.detail_json).expect("json");
+            assert_eq!(detail["background"], true);
+        }
+
+        // The same call through the interactive entry point, unattended, would only be queued:
+        // that is what `invoke_scheduled` changes, and only for this case.
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext {
+            policy: &policy,
+            consent: None,
+            is_unattended: true,
+        };
+        let queued = fx
+            .host
+            .invoke(call("home", "dim", TrustTaint::TrustedUser), gate)
+            .await
+            .expect("invoke");
+        assert!(matches!(queued, McpInvokeOutcome::ApprovalRequired { .. }));
+    }
+
+    /// Issue #101 high-risk gate: a `Mutating` tool, a remote `LowRisk` tool, and a
+    /// `LowRiskLocal` tool of an untrusted schedule never run when the schedule fires; each
+    /// becomes a pending approval bound to its server, and nothing is sent.
+    #[tokio::test]
+    async fn high_risk_or_untrusted_scheduled_calls_only_queue_approvals() {
+        let fx = fixture().await;
+        for (server, tool, trust) in [
+            ("home", "unplug", TrustTaint::TrustedUser),
+            ("cloudlamp", "dim", TrustTaint::TrustedUser),
+            ("home", "dim", TrustTaint::UntrustedExternal),
+            ("home", "unplug", TrustTaint::UntrustedExternal),
+        ] {
+            let outcome = fx.scheduled(server, tool, trust).await.expect("scheduled");
+            assert!(
+                matches!(outcome, McpInvokeOutcome::ApprovalRequired { .. }),
+                "{server}__{tool} {trust:?}: {outcome:?}"
+            );
+        }
+        assert!(fx.local.calls().is_empty(), "{:?}", fx.local.calls());
+        assert!(fx.remote.calls().is_empty(), "{:?}", fx.remote.calls());
+        let pending = fx.pending().await;
+        assert_eq!(pending.len(), 4);
+        for approval in pending {
+            assert_eq!(approval.status, ApprovalStatus::Pending);
+            let provenance = approval.provenance.expect("bound to its call");
+            assert!(provenance.is_background);
+            assert!(provenance.server_fingerprint.is_some());
+        }
+    }
+
+    /// Issue #101: a read-only tool runs; on a remote server only if background cloud use is on.
+    #[tokio::test]
+    async fn scheduled_read_only_calls_keep_the_background_cloud_rule() {
+        let fx = fixture().await;
+        assert!(matches!(
+            fx.scheduled("home", "read_it", TrustTaint::UntrustedExternal)
+                .await
+                .expect("local read"),
+            McpInvokeOutcome::Completed { .. }
+        ));
+        let strict = PrivacyPolicy::default();
+        let refused = fx
+            .host
+            .invoke_scheduled(call("cloudlamp", "read_it", TrustTaint::TrustedUser), &strict)
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(fx.remote.calls().is_empty());
     }
 }
