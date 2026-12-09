@@ -1510,12 +1510,17 @@ mod tests {
             }
         }
         // Linear at scale; one personal cue anywhere taints it.
+        // Generous ceiling for unoptimized Windows CI debug runners while still catching O(N^2).
         let many = "I want to learn about history. ".repeat(10_000);
         let started = std::time::Instant::now();
         assert_eq!(classify_floor(&many).domains, vec![Public]);
         assert_eq!(domains(&many), vec![Notes]);
         assert_eq!(classify_floor(&format!("{many} my wife")).domains, vec![Notes]);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "linear-time floor check took {elapsed:?}"
+        );
     }
 
 
