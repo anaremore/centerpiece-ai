@@ -18,7 +18,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use core_mcp::{
     EffectClass, LocalMcpTransport, LocalOutputTaint, McpError, McpHost, McpResult,
     McpServerConfig, McpToolCall, McpToolOutput, ToolDescriptor,
@@ -316,7 +316,13 @@ fn local_midnight_utc(date: NaiveDate) -> DateTime<Utc> {
         )
 }
 
-/// Parses a `YYYY-MM-DD` (in local timezone) or RFC 3339 timestamp.
+/// Bounded 4-digit year range accepted by date/timestamp query parameters (Issue #115a SF1).
+/// Keeps RFC 3339 TEXT sorting in SQLite exact and prevents `chrono` overflow panics on extreme
+/// years like `+262142-01-01` or `9999-12-31 + 1 day`.
+const MIN_QUERY_YEAR: i32 = 1970;
+const MAX_QUERY_YEAR: i32 = 2200;
+
+/// Parses a `YYYY-MM-DD` (in local timezone) or RFC 3339 timestamp within `1970..=2200`.
 /// When `end_of_day` is `true` and the input is a plain date `YYYY-MM-DD`, returns the exclusive
 /// next-day local midnight UTC so the given date is included in full.
 fn parse_date_bound(
@@ -326,23 +332,41 @@ fn parse_date_bound(
 ) -> Result<(DateTime<Utc>, NaiveDate), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_DATE_BYTES {
-        return Err(format!("`{field}` must be a YYYY-MM-DD date or RFC 3339 timestamp."));
+        return Err(format!(
+            "`{field}` must be a YYYY-MM-DD date or RFC 3339 timestamp between {MIN_QUERY_YEAR} and {MAX_QUERY_YEAR}."
+        ));
     }
-    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        let bound = if end_of_day {
-            local_midnight_utc(date + Duration::days(1))
-        } else {
-            local_midnight_utc(date)
-        };
-        return Ok((bound, date));
+    if trimmed.len() == 10 {
+        if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+            if !(MIN_QUERY_YEAR..=MAX_QUERY_YEAR).contains(&date.year()) {
+                return Err(format!(
+                    "`{field}` year must be between {MIN_QUERY_YEAR} and {MAX_QUERY_YEAR}."
+                ));
+            }
+            let bound_date = if end_of_day {
+                date.checked_add_signed(Duration::days(1)).ok_or_else(|| {
+                    format!("`{field}` date is out of supported range.")
+                })?
+            } else {
+                date
+            };
+            return Ok((local_midnight_utc(bound_date), date));
+        }
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         let utc = dt.with_timezone(&Utc);
         let local_date = utc.with_timezone(&Local).date_naive();
+        if !(MIN_QUERY_YEAR..=MAX_QUERY_YEAR).contains(&utc.year())
+            || !(MIN_QUERY_YEAR..=MAX_QUERY_YEAR).contains(&local_date.year())
+        {
+            return Err(format!(
+                "`{field}` year must be between {MIN_QUERY_YEAR} and {MAX_QUERY_YEAR}."
+            ));
+        }
         return Ok((utc, local_date));
     }
     Err(format!(
-        "`{field}` must be a YYYY-MM-DD date (e.g. 2027-01-15) or RFC 3339 timestamp."
+        "`{field}` must be a YYYY-MM-DD date (e.g. 2027-01-15) or RFC 3339 timestamp between {MIN_QUERY_YEAR} and {MAX_QUERY_YEAR}."
     ))
 }
 
@@ -442,15 +466,22 @@ impl CalendarQueryTools {
 
         let (from, to, local_date_range) = match (from_parsed, to_parsed) {
             (Some((f, fd)), Some((t, td))) => (Some(f), Some(t), Some((fd, td))),
-            (Some((f, fd)), None) => (Some(f), None, Some((fd, fd + Duration::days(3650)))),
-            (None, Some((t, td))) => (None, Some(t), Some((td - Duration::days(3650), td))),
+            (Some((f, fd)), None) => {
+                let far = fd.checked_add_signed(Duration::days(3650)).unwrap_or(fd);
+                (Some(f), None, Some((fd, far)))
+            }
+            (None, Some((t, td))) => {
+                let far = td.checked_sub_signed(Duration::days(3650)).unwrap_or(td);
+                (None, Some(t), Some((far, td)))
+            }
             (None, None) if query.is_some() => (None, None, None),
             (None, None) => {
                 let today = Utc::now().with_timezone(&Local).date_naive();
-                let last = today + Duration::days(29);
+                let last = today.checked_add_signed(Duration::days(29)).unwrap_or(today);
+                let after = last.checked_add_signed(Duration::days(1)).unwrap_or(last);
                 (
                     Some(local_midnight_utc(today)),
-                    Some(local_midnight_utc(last + Duration::days(1))),
+                    Some(local_midnight_utc(after)),
                     Some((today, last)),
                 )
             }

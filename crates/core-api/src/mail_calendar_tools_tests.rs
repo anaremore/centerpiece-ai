@@ -365,16 +365,48 @@ async fn calendar_and_email_tools_query_ranges_dedup_and_enforce_untrusted_force
     assert!(!crumbs.contains("Orion"), "email query leaked: {crumbs}");
     assert!(!crumbs.contains("sam@example.com"), "email from leaked: {crumbs}");
     assert!(crumbs.contains("2027-01-01"), "safe ISO date kept: {crumbs}");
+
+    // Review SF1: extreme chrono boundary dates / 5-digit years MUST return clean `is_error`
+    // tool outputs (never panic!) while still carrying `force_local_only` + `UntrustedExternal`.
+    for bad_cal in [
+        json!({ "from": "+262142-01-01" }),
+        json!({ "to": "9999-12-31" }),
+        json!({ "from": "2027-01-01", "to": "+262142-12-31" }),
+        json!({ "from": "1969-12-31" }),
+    ] {
+        let map = bad_cal.as_object().unwrap().clone();
+        let call = McpToolCall::new(CALENDAR_SERVER_ID, LIST_EVENTS, &map).expect("call");
+        let tainted = TaintedContext::new(call, DomainTag::Calendar, TrustTaint::TrustedUser);
+        let McpInvokeOutcome::Completed { output } =
+            mcp.invoke(tainted, gate).await.expect("invoke bad cal")
+        else {
+            panic!("expected completed error output");
+        };
+        assert!(output.as_local_ref().is_error, "expected error for {bad_cal}");
+        assert!(output.is_force_local_only());
+        assert_eq!(output.trust(), TrustTaint::UntrustedExternal);
+    }
+    for bad_mail in [
+        json!({ "since": "+262142-01-01" }),
+        json!({ "until": "9999-12-31" }),
+    ] {
+        let map = bad_mail.as_object().unwrap().clone();
+        let call = McpToolCall::new(EMAIL_SERVER_ID, SEARCH_MESSAGES, &map).expect("call");
+        let tainted = TaintedContext::new(call, DomainTag::Email, TrustTaint::TrustedUser);
+        let McpInvokeOutcome::Completed { output } =
+            mcp.invoke(tainted, gate).await.expect("invoke bad mail")
+        else {
+            panic!("expected completed error output");
+        };
+        assert!(output.as_local_ref().is_error, "expected error for {bad_mail}");
+        assert!(output.is_force_local_only());
+        assert_eq!(output.trust(), TrustTaint::UntrustedExternal);
+    }
 }
 
 #[tokio::test]
 async fn calendar_followup_offers_tool_and_never_exposes_to_cloud_and_suppresses_write_intent_cards() {
     let state = test_state().await;
-    // Switch policy to `OpenDefault` to prove tools STILL pin local and never go to cloud!
-    state
-        .router
-        .update_policy(PrivacyPolicy::from_preset(PrivacyPreset::OpenDefault))
-        .await;
 
     let now = Utc::now();
     state
@@ -405,8 +437,13 @@ async fn calendar_followup_offers_tool_and_never_exposes_to_cloud_and_suppresses
         .await
         .expect("seed email");
 
-    // 1. Seed a thread with an earlier Calendar turn, then ask `"what about next month?"`
-    //    and `"and the week after?"` — both MUST offer `calendar__list_events` and pin local!
+    // 1. Seed a thread with an earlier Calendar turn. Under `StrictLocal` (`stays_local == true`),
+    //    short follow-ups `"what about next month?"` and `"and the week after?"` offer
+    //    `calendar__list_events` and pin local!
+    state
+        .router
+        .update_policy(PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal))
+        .await;
     let thread_id = fresh_thread(&state).await;
     state
         .store
@@ -432,28 +469,71 @@ async fn calendar_followup_offers_tool_and_never_exposes_to_cloud_and_suppresses
         let tool_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
         assert!(
             tool_names.contains(&"calendar__list_events"),
-            "follow-up {followup:?} must offer calendar__list_events: {tool_names:?}"
+            "follow-up {followup:?} must offer calendar__list_events on local turn: {tool_names:?}"
         );
+        assert_eq!(req.target, RouteTarget::ForceLocal);
+    }
+
+    // 2. Email read turn & SF5 noun-phrase `"email from Sam"` offer `email__search_messages`
+    //    (and keep EMAIL card!) on local turns.
+    for msg in ["search my emails from Sam", "email from Sam"] {
+        let email_thread = fresh_thread(&state).await;
+        let (email_req, _) = build_request(&state, &chat_body(email_thread, msg, "auto"))
+            .await
+            .expect("req");
+        let email_tools: Vec<&str> = email_req.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            email_tools.contains(&"email__search_messages"),
+            "{msg:?} must offer email__search_messages: {email_tools:?}"
+        );
+        assert!(
+            email_req
+                .verified_cards
+                .iter()
+                .any(|c| c.domain == DomainTag::Email),
+            "{msg:?} must NOT suppress EMAIL card"
+        );
+        assert_eq!(email_req.target, RouteTarget::ForceLocal);
+    }
+
+    // 3. Review B4: under `BalancedAsk` (`AskBeforeCloud`) and `OpenDefault` (`CloudAllowed`)
+    //    with a cloud configured, `Auto` turns MUST NOT be hijacked to `ForceLocal` by
+    //    `email__search_messages` / `calendar__list_events` (so `BalancedAsk` still emits
+    //    `event: consent_required` and `OpenDefault` still routes to cloud unless `ForceLocal`
+    //    or `stays_local`).
+    for preset in [PrivacyPreset::BalancedAsk, PrivacyPreset::OpenDefault] {
+        state
+            .router
+            .update_policy(PrivacyPolicy::from_preset(preset))
+            .await;
+        let t = fresh_thread(&state).await;
+        let (req, _) = build_request(&state, &chat_body(t, "whats my latest email?", "auto"))
+            .await
+            .expect("req");
         assert_eq!(
             req.target,
-            RouteTarget::ForceLocal,
-            "calendar__list_events must pin Auto turn local even under OpenDefault"
+            RouteTarget::Auto,
+            "{preset:?} Auto turn must not be hijacked to ForceLocal"
+        );
+        assert!(
+            req.tools
+                .iter()
+                .all(|t| t.name != "email__search_messages" && t.name != "calendar__list_events"),
+            "{preset:?} Auto turn must not carry local-only query tools to cloud: {:?}",
+            req.tools
+        );
+        // Explicit `ForceLocal` under the same preset DOES offer `email__search_messages`.
+        let (local_req, _) =
+            build_request(&state, &chat_body(t, "whats my latest email?", "force_local"))
+                .await
+                .expect("local req");
+        assert!(
+            local_req.tools.iter().any(|t| t.name == "email__search_messages"),
+            "{preset:?} ForceLocal turn must offer email__search_messages"
         );
     }
 
-    // 2. Email read turn offers `email__search_messages` and pins local.
-    let email_thread = fresh_thread(&state).await;
-    let (email_req, _) = build_request(
-        &state,
-        &chat_body(email_thread, "search my emails from Sam", "auto"),
-    )
-    .await
-    .expect("req");
-    let email_tools: Vec<&str> = email_req.tools.iter().map(|t| t.name.as_str()).collect();
-    assert!(email_tools.contains(&"email__search_messages"), "{email_tools:?}");
-    assert_eq!(email_req.target, RouteTarget::ForceLocal);
-
-    // 3. `ForceCloud` NEVER offers `calendar__list_events` or `email__search_messages`.
+    // 4. `ForceCloud` NEVER offers `calendar__list_events` or `email__search_messages`.
     let (cloud_cal, _) = build_request(
         &state,
         &chat_body(thread_id, "what about next month?", "force_cloud"),
@@ -469,7 +549,7 @@ async fn calendar_followup_offers_tool_and_never_exposes_to_cloud_and_suppresses
         cloud_cal.tools
     );
 
-    // 4. Purely `Public` turn on `Auto` NEVER gets calendar/email tools and stays `Auto`.
+    // 5. Purely `Public` turn on `Auto` NEVER gets calendar/email tools and stays `Auto`.
     let pub_thread = fresh_thread(&state).await;
     let (pub_req, _) = build_request(
         &state,
@@ -487,11 +567,12 @@ async fn calendar_followup_offers_tool_and_never_exposes_to_cloud_and_suppresses
     );
     assert_eq!(pub_req.target, RouteTarget::Auto);
 
-    // 5. Write-intent card suppression through `build_request`:
-    //    "send an email to Sam saying I'm running late" -> NO EMAIL card, STILL Email-tainted!
+    // 6. Write-intent card suppression through `build_request`:
+    //    "send an email to Sam saying I'm running late" -> NO EMAIL card, STILL Email-tainted,
+    //    and under `StrictLocal` (where Email is `LocalOnly`) stays local (never cloud)!
     state
         .router
-        .update_policy(PrivacyPolicy::default())
+        .update_policy(PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal))
         .await;
     let write_thread = fresh_thread(&state).await;
     let (write_req, _) = build_request(
@@ -513,6 +594,14 @@ async fn calendar_followup_offers_tool_and_never_exposes_to_cloud_and_suppresses
         write_req.input_domains.contains(&DomainTag::Email),
         "privacy taint MUST remain Email: {:?}",
         write_req.input_domains
+    );
+    assert!(
+        crate::chat::turn_stays_local(
+            &PrivacyPolicy::from_preset(PrivacyPreset::StrictLocal),
+            &write_req,
+            false,
+        ),
+        "write-intent email turn MUST stay local when Email is LocalOnly"
     );
     assert!(
         write_req
@@ -558,11 +647,47 @@ async fn calendar_followup_offers_tool_and_never_exposes_to_cloud_and_suppresses
 async fn connector_disconnect_routes_erase_encrypted_emails_and_calendar_events() {
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
-    use core_store::{CalendarEventFilter, EmailFilter, SecretVaultStore};
+    use core_store::{
+        CalendarEventFilter, EmailFilter, RawCaptureFilter, RawCaptureStore, SecretVaultStore,
+    };
+    use core_types::RawCapture;
     use tower::ServiceExt;
 
     let state = test_state().await;
     let now = Utc::now();
+
+    // Seed matching legacy `raw_captures` too to verify disconnect erases them AND restart
+    // backfill never resurrects disconnected rows (B2a).
+    state
+        .store
+        .insert_raw_capture(&RawCapture {
+            id: Uuid::new_v4(),
+            source: "imap:workmail".to_owned(),
+            content: "Subject: Status\nFrom: boss@work.example\n\nHi".to_owned(),
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(json!({ "subject": "Status", "from": "boss@work.example", "received_at": now.to_rfc3339() }).to_string()),
+            captured_at: now,
+            expires_at: now + Duration::days(30),
+            consolidated: false,
+        })
+        .await
+        .expect("imap raw capture");
+    state
+        .store
+        .insert_raw_capture(&RawCapture {
+            id: Uuid::new_v4(),
+            source: "caldav:workcal".to_owned(),
+            content: "Work Cal".to_owned(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(json!({ "calendar_id": "primary", "event_id": "ev-workcal", "summary": "Work Cal", "start_utc": (now + Duration::hours(3)).to_rfc3339(), "end_utc": (now + Duration::hours(4)).to_rfc3339() }).to_string()),
+            captured_at: now,
+            expires_at: now + Duration::days(30),
+            consolidated: false,
+        })
+        .await
+        .expect("caldav raw capture");
 
     // Seed stored vault secrets + first-class rows for Google, IMAP, and CalDAV connectors.
     state
@@ -670,4 +795,45 @@ async fn connector_disconnect_routes_erase_encrypted_emails_and_calendar_events(
         .expect("events");
     assert_eq!(events_after.len(), 1);
     assert_eq!(events_after[0].source, "google:me:calendar");
+
+    // Verify matching `raw_captures` were erased and restart backfill resurrects 0 rows (B2a).
+    let raw_imap = state
+        .store
+        .list_raw_captures(&RawCaptureFilter {
+            source: Some("imap:workmail".to_owned()),
+            ..RawCaptureFilter::default()
+        })
+        .await
+        .expect("raw imap");
+    assert!(raw_imap.is_empty(), "disconnect must erase imap raw_captures");
+    let raw_caldav = state
+        .store
+        .list_raw_captures(&RawCaptureFilter {
+            source: Some("caldav:workcal".to_owned()),
+            ..RawCaptureFilter::default()
+        })
+        .await
+        .expect("raw caldav");
+    assert!(raw_caldav.is_empty(), "disconnect must erase caldav raw_captures");
+
+    state
+        .store
+        .backfill_email_and_calendar_from_raw_captures()
+        .await
+        .expect("restart backfill");
+    assert_eq!(
+        state.store.list_emails(&EmailFilter::default()).await.expect("emails").len(),
+        1,
+        "restart backfill must not resurrect disconnected imap emails"
+    );
+    assert_eq!(
+        state
+            .store
+            .list_calendar_events(&CalendarEventFilter::default())
+            .await
+            .expect("events")
+            .len(),
+        1,
+        "restart backfill must not resurrect disconnected caldav events"
+    );
 }

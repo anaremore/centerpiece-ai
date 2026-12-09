@@ -2325,11 +2325,17 @@ fn imap_message_to_ingest_item(
         .unwrap_or(now);
 
     let source = format!("imap:{source_slug}");
+    let norm_mailbox = {
+        let t = mailbox.trim();
+        if t.is_empty() { "INBOX" } else { t }
+    };
     let email_record = EmailRecord {
         id,
         source: source.clone(),
-        external_id: format!("{mailbox}:{uid_validity}:{}", msg.uid),
-        thread_key: headers.message_id.clone(),
+        external_id: format!("{norm_mailbox}:{uid_validity}:{}", msg.uid),
+        // Never copy RFC 5322 Message-ID into `thread_key` (B1): keep `message_id` inside the
+        // encrypted payload only.
+        thread_key: None,
         message_id: headers.message_id.clone(),
         from: from.to_owned(),
         to: to
@@ -2342,7 +2348,7 @@ fn imap_message_to_ingest_item(
         subject: subject.to_owned(),
         snippet: imap_snippet(body_trimmed),
         body_preview: body_trimmed.to_owned(),
-        labels: vec![mailbox.to_owned()],
+        labels: vec![norm_mailbox.to_owned()],
         account_label: Some(source_slug.to_owned()),
         received_at,
         is_unread: false,

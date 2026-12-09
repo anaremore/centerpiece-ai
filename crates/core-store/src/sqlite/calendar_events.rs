@@ -1,11 +1,12 @@
 //! Encrypted first-class calendar event store (`calendar_events`, Issue #115a, `ADR-063`).
 //!
-//! Every PII field (`title`, `location`, `description_preview`, `attendees`, `organizer`,
-//! `html_link`, `recurrence_id`, `local_date`, `tzid`) is sealed inside `payload_enc` via
-//! [`VaultCipher`] under a row-bound AEAD AAD
-//! (`calendar_events:payload:{id}:{source_len}:{source}:{cal_len}:{calendar_id}:{ext_len}:{external_id}:{trust}`).
-//! Time-window, source, and cancellation filters run on indexed SQLite columns; text queries run
-//! strictly in RAM after decryption.
+//! Every PII field (`external_id`, `calendar_id`, `title`, `location`, `description_preview`,
+//! `attendees`, `organizer`, `html_link`, `recurrence_id`, `local_date`, `tzid`) is sealed inside
+//! `payload_enc` via [`VaultCipher`] under a row-bound AEAD AAD that binds all query-critical
+//! SQLite columns (`id`, `source`, `calendar_id_index`, `external_id_index`, `starts_at`,
+//! `ends_at`, `all_day`, `status`, `trust`). Lookup/uniqueness columns store only keyed
+//! HMAC-SHA256 `VaultCipher::blind_index` tokens. Time-window, source, and cancellation filters
+//! run on indexed SQLite columns; text queries run strictly in RAM after decryption.
 
 use std::str::FromStr;
 
@@ -30,8 +31,10 @@ use super::{fmt_ts, limit_to_i64, parse_trust, parse_ts, parse_uuid, SqliteStore
 /// Maximum calendar rows decrypted and scanned in RAM during a text search or local-date filter.
 pub const MAX_CALENDAR_SEARCH_SCAN: usize = 2_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CalendarEventPayload {
+    external_id: String,
+    calendar_id: String,
     title: String,
     #[serde(default)]
     location: Option<String>,
@@ -51,21 +54,40 @@ struct CalendarEventPayload {
     tzid: Option<String>,
 }
 
-/// Row-bound AEAD AAD for `calendar_events.payload_enc`. Length-prefixed on variable fields so
-/// `:` inside connector slugs (`google:personal:calendar`), calendar ids, or event ids can never
-/// collide across field boundaries.
+/// Keyed HMAC-SHA256 blind index for `calendar_events.calendar_id_index`.
+pub(crate) fn calendar_id_index(cipher: &VaultCipher, calendar_id: &str) -> String {
+    cipher.blind_index("calendar_events:calendar_id", calendar_id)
+}
+
+/// Keyed HMAC-SHA256 blind index for `calendar_events.external_id_index`.
+pub(crate) fn calendar_external_id_index(cipher: &VaultCipher, external_id: &str) -> String {
+    cipher.blind_index("calendar_events:external_id", external_id)
+}
+
+/// Row-bound AEAD AAD for `calendar_events.payload_enc`. Binds all query-critical SQLite metadata
+/// columns (`id`, `source`, `calendar_id_index`, `external_id_index`, `starts_at`, `ends_at`,
+/// `all_day`, `status`, `trust`) with length prefixes on variable fields so tampering with any
+/// column (including flipping `status` from `'cancelled'` back to `'confirmed'`) or swapping
+/// ciphertext across rows fails decryption.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn calendar_event_payload_aad(
     id: &str,
     source: &str,
-    calendar_id: &str,
-    external_id: &str,
+    calendar_id_index: &str,
+    external_id_index: &str,
+    starts_at: &str,
+    ends_at: &str,
+    all_day: i64,
+    status: &str,
     trust: &str,
 ) -> String {
     format!(
-        "calendar_events:payload:{id}:{}:{source}:{}:{calendar_id}:{}:{external_id}:{trust}",
+        "calendar_events:payload:v2:{id}:{}:{source}:{}:{calendar_id_index}:{}:{external_id_index}:{}:{starts_at}:{}:{ends_at}:{all_day}:{status}:{trust}",
         source.len(),
-        calendar_id.len(),
-        external_id.len(),
+        calendar_id_index.len(),
+        external_id_index.len(),
+        starts_at.len(),
+        ends_at.len(),
     )
 }
 
@@ -86,6 +108,74 @@ fn parse_status(s: &str) -> StoreResult<CalendarEventStatus> {
     CalendarEventStatus::from_str(s).map_err(|err| StoreError::InvalidData(err.to_string()))
 }
 
+type ExistingCalendarRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    Vec<u8>,
+);
+
+fn find_existing_calendar_event(
+    tx: &rusqlite::Transaction<'_>,
+    source: &str,
+    cal_idx: &str,
+    ext_idx: &str,
+    fallback_id: &str,
+) -> StoreResult<Option<ExistingCalendarRow>> {
+    let by_key = tx
+        .query_row(
+            "SELECT id, calendar_id_index, external_id_index, starts_at, ends_at, all_day, status,
+                    trust, payload_enc
+             FROM calendar_events
+             WHERE source = ?1 AND calendar_id_index = ?2 AND external_id_index = ?3",
+            params![source, cal_idx, ext_idx],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    if by_key.is_some() {
+        return Ok(by_key);
+    }
+    tx.query_row(
+        "SELECT id, calendar_id_index, external_id_index, starts_at, ends_at, all_day, status,
+                trust, payload_enc
+         FROM calendar_events
+         WHERE id = ?1 AND source = ?2",
+        params![fallback_id, source],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 pub(crate) fn upsert_calendar_event_tx(
     tx: &rusqlite::Transaction<'_>,
     cipher: &VaultCipher,
@@ -100,39 +190,50 @@ pub(crate) fn upsert_calendar_event_tx(
     } else {
         event.calendar_id.as_str()
     };
+    let cal_idx = calendar_id_index(cipher, calendar_id);
+    let ext_idx = calendar_external_id_index(cipher, &event.external_id);
+    let fallback_id = event.id.to_string();
+    let status_s = event.status.as_str();
 
-    let existing: Option<(String, String, String, i64, String, Vec<u8>)> = tx
-        .query_row(
-            "SELECT id, starts_at, ends_at, all_day, trust, payload_enc
-             FROM calendar_events
-             WHERE source = ?1 AND calendar_id = ?2 AND external_id = ?3",
-            params![&event.source, calendar_id, &event.external_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
-        )
-        .optional()?;
+    let existing = find_existing_calendar_event(tx, &event.source, &cal_idx, &ext_idx, &fallback_id)?;
 
     let is_bare_tombstone = event.status == CalendarEventStatus::Cancelled
         && (event.title.trim().is_empty() || event.title.trim() == "(No title)");
 
-    if let Some((row_id, ex_starts, ex_ends, ex_all_day, ex_trust, ex_payload_enc)) = existing {
+    if let Some((
+        row_id,
+        ex_cal_idx,
+        ex_ext_idx,
+        ex_starts,
+        ex_ends,
+        ex_all_day,
+        ex_status,
+        ex_trust,
+        ex_payload_enc,
+    )) = existing
+    {
+        let ex_aad = calendar_event_payload_aad(
+            &row_id,
+            &event.source,
+            &ex_cal_idx,
+            &ex_ext_idx,
+            &ex_starts,
+            &ex_ends,
+            ex_all_day,
+            &ex_status,
+            &ex_trust,
+        );
+        let ex_plain = cipher.decrypt_bytes(&ex_aad, &ex_payload_enc)?;
+        let ex_payload: CalendarEventPayload = serde_json::from_slice(&ex_plain)?;
+
         // When a bare Google Calendar cancellation tombstone arrives (no title/start/end), preserve
         // the existing event's payload and timestamps while flipping `status = 'cancelled'`.
-        let (starts_s, ends_s, all_day_i, payload_json) = if is_bare_tombstone {
-            let ex_aad =
-                calendar_event_payload_aad(&row_id, &event.source, calendar_id, &event.external_id, &ex_trust);
-            let kept_plain = cipher.decrypt_bytes(&ex_aad, &ex_payload_enc)?;
-            (ex_starts, ex_ends, ex_all_day, kept_plain)
+        let (starts_s, ends_s, all_day_i, new_payload) = if is_bare_tombstone {
+            (ex_starts.clone(), ex_ends.clone(), ex_all_day, ex_payload.clone())
         } else {
             let payload = CalendarEventPayload {
+                external_id: event.external_id.clone(),
+                calendar_id: calendar_id.to_owned(),
                 title: event.title.clone(),
                 location: event.location.clone(),
                 description_preview: event.description_preview.clone(),
@@ -147,39 +248,74 @@ pub(crate) fn upsert_calendar_event_tx(
                 fmt_ts(event.starts_at),
                 fmt_ts(event.ends_at),
                 i64::from(event.all_day),
-                Zeroizing::new(serde_json::to_vec(&payload)?),
+                payload,
             )
         };
 
-        let aad =
-            calendar_event_payload_aad(&row_id, &event.source, calendar_id, &event.external_id, trust_s);
+        // If nothing changed on re-poll, skip the write so original `ingested_at`, `updated_at`,
+        // and any cached embedding remain intact (prevents unchanged CalDAV re-polls from being
+        // wiped by `forget_since`).
+        if ex_payload == new_payload
+            && ex_cal_idx == cal_idx
+            && ex_ext_idx == ext_idx
+            && ex_starts == starts_s
+            && ex_ends == ends_s
+            && ex_all_day == all_day_i
+            && ex_status == status_s
+            && ex_trust == trust_s
+        {
+            return Ok(());
+        }
+
+        let payload_json = Zeroizing::new(serde_json::to_vec(&new_payload)?);
+        let aad = calendar_event_payload_aad(
+            &row_id,
+            &event.source,
+            &cal_idx,
+            &ext_idx,
+            &starts_s,
+            &ends_s,
+            all_day_i,
+            status_s,
+            trust_s,
+        );
         let payload_enc = cipher.encrypt_bytes(&aad, &payload_json)?;
         tx.execute(
             "UPDATE calendar_events
-             SET starts_at = ?1,
-                 ends_at = ?2,
-                 all_day = ?3,
-                 status = ?4,
-                 trust = ?5,
-                 payload_enc = ?6,
+             SET calendar_id_index = ?1,
+                 external_id_index = ?2,
+                 starts_at = ?3,
+                 ends_at = ?4,
+                 all_day = ?5,
+                 status = ?6,
+                 trust = ?7,
+                 payload_enc = ?8,
                  embedding_enc = NULL,
                  embedding_model = NULL,
-                 updated_at = ?7
-             WHERE id = ?8",
+                 updated_at = ?9,
+                 ingested_at = ?10
+             WHERE id = ?11",
             params![
+                cal_idx,
+                ext_idx,
                 starts_s,
                 ends_s,
                 all_day_i,
-                event.status.as_str(),
+                status_s,
                 trust_s,
                 payload_enc,
                 fmt_ts(event.updated_at),
+                fmt_ts(now),
                 row_id,
             ],
         )?;
     } else {
-        let row_id = event.id.to_string();
+        let starts_s = fmt_ts(event.starts_at);
+        let ends_s = fmt_ts(event.ends_at);
+        let all_day_i = i64::from(event.all_day);
         let payload = CalendarEventPayload {
+            external_id: event.external_id.clone(),
+            calendar_id: calendar_id.to_owned(),
             title: event.title.clone(),
             location: event.location.clone(),
             description_preview: event.description_preview.clone(),
@@ -191,23 +327,32 @@ pub(crate) fn upsert_calendar_event_tx(
             tzid: event.tzid.clone(),
         };
         let payload_json = Zeroizing::new(serde_json::to_vec(&payload)?);
-        let aad =
-            calendar_event_payload_aad(&row_id, &event.source, calendar_id, &event.external_id, trust_s);
+        let aad = calendar_event_payload_aad(
+            &fallback_id,
+            &event.source,
+            &cal_idx,
+            &ext_idx,
+            &starts_s,
+            &ends_s,
+            all_day_i,
+            status_s,
+            trust_s,
+        );
         let payload_enc = cipher.encrypt_bytes(&aad, &payload_json)?;
         tx.execute(
             "INSERT INTO calendar_events
-                (id, source, external_id, calendar_id, starts_at, ends_at, all_day, status,
-                 trust, payload_enc, updated_at, ingested_at)
+                (id, source, external_id_index, calendar_id_index, starts_at, ends_at, all_day,
+                 status, trust, payload_enc, updated_at, ingested_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
-                row_id,
+                fallback_id,
                 event.source,
-                event.external_id,
-                calendar_id,
-                fmt_ts(event.starts_at),
-                fmt_ts(event.ends_at),
-                i64::from(event.all_day),
-                event.status.as_str(),
+                ext_idx,
+                cal_idx,
+                starts_s,
+                ends_s,
+                all_day_i,
+                status_s,
                 trust_s,
                 payload_enc,
                 fmt_ts(event.updated_at),
@@ -221,8 +366,8 @@ pub(crate) fn upsert_calendar_event_tx(
 fn read_calendar_event_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<CalendarEventRecord> {
     let id_str: String = row.get(0)?;
     let source: String = row.get(1)?;
-    let external_id: String = row.get(2)?;
-    let calendar_id: String = row.get(3)?;
+    let external_id_index: String = row.get(2)?;
+    let calendar_id_index: String = row.get(3)?;
     let starts_at_s: String = row.get(4)?;
     let ends_at_s: String = row.get(5)?;
     let all_day: i64 = row.get(6)?;
@@ -231,16 +376,25 @@ fn read_calendar_event_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<C
     let payload_enc: Vec<u8> = row.get(9)?;
     let updated_at_s: String = row.get(10)?;
 
-    let aad =
-        calendar_event_payload_aad(&id_str, &source, &calendar_id, &external_id, &trust_s);
+    let aad = calendar_event_payload_aad(
+        &id_str,
+        &source,
+        &calendar_id_index,
+        &external_id_index,
+        &starts_at_s,
+        &ends_at_s,
+        all_day,
+        &status_s,
+        &trust_s,
+    );
     let plain = cipher.decrypt_bytes(&aad, &payload_enc)?;
     let payload: CalendarEventPayload = serde_json::from_slice(&plain)?;
 
     Ok(CalendarEventRecord {
         id: parse_uuid(&id_str)?,
         source,
-        external_id,
-        calendar_id,
+        external_id: payload.external_id,
+        calendar_id: payload.calendar_id,
         starts_at: parse_ts(&starts_at_s)?,
         ends_at: parse_ts(&ends_at_s)?,
         all_day: all_day != 0,
@@ -284,7 +438,9 @@ fn all_day_overlaps_local_dates(
         .unwrap_or_else(|| event.starts_at.date_naive());
     let span_days = (event.ends_at.date_naive() - event.starts_at.date_naive()).num_days();
     let ev_last = if span_days > 1 {
-        ev_first + Duration::days(span_days - 1)
+        ev_first
+            .checked_add_signed(Duration::days(span_days - 1))
+            .unwrap_or(ev_first)
     } else {
         ev_first
     };
@@ -364,10 +520,11 @@ impl CalendarEventStore for SqliteStore {
         filter: &CalendarEventFilter,
     ) -> StoreResult<Vec<CalendarEventRecord>> {
         let filter = filter.clone();
+        let now_s = fmt_ts(Utc::now());
         self.with_reader(move |conn, cipher| {
             let mut sql = String::from(
-                "SELECT id, source, external_id, calendar_id, starts_at, ends_at, all_day,
-                        status, trust, payload_enc, updated_at
+                "SELECT id, source, external_id_index, calendar_id_index, starts_at, ends_at,
+                        all_day, status, trust, payload_enc, updated_at
                  FROM calendar_events WHERE 1 = 1",
             );
             let mut p: Vec<Value> = Vec::new();
@@ -379,24 +536,27 @@ impl CalendarEventStore for SqliteStore {
                 p.push(Value::Text(source.clone()));
             }
             // Push time bounds into indexed `(starts_at, ends_at)` columns; widen all-day SQL
-            // bounds by ±1 day so any local UTC offset (-12..+14) is captured before exact check.
+            // bounds by ±1 day (with checked arithmetic) so any local UTC offset (-12..+14) is
+            // captured before exact check without overflowing on extreme dates.
             if filter.from.is_some() || filter.to.is_some() {
                 let mut timed = Vec::new();
                 let mut all_day = Vec::new();
                 let mut timed_p = Vec::new();
                 let mut all_day_p = Vec::new();
                 if let Some(to) = filter.to {
+                    let wide_to = to.checked_add_signed(Duration::days(1)).unwrap_or(to);
                     timed.push("starts_at < ?");
                     timed_p.push(Value::Text(fmt_ts(to)));
                     all_day.push("starts_at < ?");
-                    all_day_p.push(Value::Text(fmt_ts(to + Duration::days(1))));
+                    all_day_p.push(Value::Text(fmt_ts(wide_to)));
                 }
                 if let Some(from) = filter.from {
+                    let wide_from = from.checked_sub_signed(Duration::days(1)).unwrap_or(from);
                     timed.push("(ends_at > ? OR starts_at >= ?)");
                     timed_p.push(Value::Text(fmt_ts(from)));
                     timed_p.push(Value::Text(fmt_ts(from)));
                     all_day.push("ends_at > ?");
-                    all_day_p.push(Value::Text(fmt_ts(from - Duration::days(1))));
+                    all_day_p.push(Value::Text(fmt_ts(wide_from)));
                 }
                 sql.push_str(" AND ((all_day = 0 AND ");
                 sql.push_str(&timed.join(" AND "));
@@ -406,11 +566,15 @@ impl CalendarEventStore for SqliteStore {
                 p.extend(timed_p);
                 p.extend(all_day_p);
             } else if let Some((first, last)) = filter.local_date_range {
-                let low = (first - Duration::days(1))
+                let low = first
+                    .checked_sub_signed(Duration::days(1))
+                    .unwrap_or(first)
                     .and_hms_opt(0, 0, 0)
                     .unwrap_or_default()
                     .and_utc();
-                let high = (last + Duration::days(2))
+                let high = last
+                    .checked_add_signed(Duration::days(2))
+                    .unwrap_or(last)
                     .and_hms_opt(0, 0, 0)
                     .unwrap_or_default()
                     .and_utc();
@@ -419,13 +583,31 @@ impl CalendarEventStore for SqliteStore {
                 p.push(Value::Text(fmt_ts(low)));
             }
 
-            sql.push_str(" ORDER BY starts_at ASC, id ASC");
-
             let query_needles = filter
                 .query
                 .as_deref()
                 .map(query_terms)
                 .unwrap_or_default();
+
+            // Review N2: when searching by keyword with no explicit date bounds ("when's my
+            // dentist appointment?"), prioritize upcoming/in-progress events (soonest-first)
+            // ahead of historical events (most-recent-first) so upcoming matches are never
+            // hidden behind 2,000 old events.
+            if filter.from.is_none()
+                && filter.to.is_none()
+                && filter.local_date_range.is_none()
+                && !query_needles.is_empty()
+            {
+                sql.push_str(
+                    " ORDER BY CASE WHEN ends_at >= ? THEN 0 ELSE 1 END ASC,
+                               CASE WHEN ends_at >= ? THEN starts_at END ASC,
+                               starts_at DESC, id DESC",
+                );
+                p.push(Value::Text(now_s.clone()));
+                p.push(Value::Text(now_s));
+            } else {
+                sql.push_str(" ORDER BY starts_at ASC, id ASC");
+            }
             let needs_ram_pass =
                 !query_needles.is_empty() || filter.local_date_range.is_some() || filter.from.is_some() || filter.to.is_some();
 

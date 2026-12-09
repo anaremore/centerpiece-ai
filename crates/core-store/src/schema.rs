@@ -672,26 +672,36 @@ CREATE INDEX IF NOT EXISTS idx_chat_threads_scheduled_job
 /// Non-PII metadata columns stay indexed in SQLite for fast date-range, source, unread, and status
 /// queries; every PII field (`from`, `to`, `cc`, `subject`, `snippet`, `body_preview`, `labels`,
 /// `title`, `location`, `description_preview`, `attendees`, `organizer`, `html_link`, etc.) is
-/// sealed in `payload_enc` via `VaultCipher` under a row-bound AEAD AAD (`emails:payload:...` /
-/// `calendar_events:payload:...`), and optional embeddings are sealed in `embedding_enc` under
-/// `emails:embedding:...` / `calendar_events:embedding:...`. No plaintext PII or FTS copy exists
-/// on disk.
+/// Issue #115a (`ADR-063`): first-class encrypted `emails` and `calendar_events` tables, plus a
+/// `vault_meta` table for one-shot migration markers.
+///
+/// Every PII field — including `external_id`, `thread_key`, and `calendar_id` (which may carry
+/// IMAP folder names, RFC 5322 Message-IDs, CalDAV UIDs, or Google calendar email addresses) — is
+/// sealed in `payload_enc` via `VaultCipher` under a row-bound AEAD AAD that binds all query-
+/// critical metadata columns. SQLite lookup/uniqueness columns store only keyed HMAC-SHA256
+/// `VaultCipher::blind_index` tokens (`*_index`). Optional embeddings are sealed in
+/// `embedding_enc`. No plaintext PII or FTS copy exists on disk.
 const MIGRATION_V20: &str = r#"
+CREATE TABLE IF NOT EXISTS vault_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS emails (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,
-    external_id TEXT NOT NULL,
-    thread_key TEXT,
+    external_id_index TEXT NOT NULL,
+    thread_key_index TEXT,
     received_at TEXT NOT NULL,
     is_unread INTEGER NOT NULL DEFAULT 0 CHECK (is_unread IN (0, 1)),
-    trust TEXT NOT NULL DEFAULT 'untrusted_external',
+    trust TEXT NOT NULL DEFAULT 'untrusted_external' CHECK (trust = 'untrusted_external'),
     payload_enc BLOB NOT NULL,
     embedding_enc BLOB,
     embedding_model TEXT,
     updated_at TEXT NOT NULL,
     deleted_at TEXT,
     ingested_at TEXT,
-    UNIQUE(source, external_id)
+    UNIQUE(source, external_id_index)
 );
 CREATE INDEX IF NOT EXISTS idx_emails_received_at ON emails(received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_emails_source_received ON emails(source, received_at DESC);
@@ -701,19 +711,19 @@ CREATE INDEX IF NOT EXISTS idx_emails_embedding_model ON emails(embedding_model)
 CREATE TABLE IF NOT EXISTS calendar_events (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,
-    external_id TEXT NOT NULL,
-    calendar_id TEXT NOT NULL DEFAULT 'primary',
+    external_id_index TEXT NOT NULL,
+    calendar_id_index TEXT NOT NULL,
     starts_at TEXT NOT NULL,
     ends_at TEXT NOT NULL,
     all_day INTEGER NOT NULL DEFAULT 0 CHECK (all_day IN (0, 1)),
     status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed', 'tentative', 'cancelled')),
-    trust TEXT NOT NULL DEFAULT 'untrusted_external',
+    trust TEXT NOT NULL DEFAULT 'untrusted_external' CHECK (trust = 'untrusted_external'),
     payload_enc BLOB NOT NULL,
     embedding_enc BLOB,
     embedding_model TEXT,
     updated_at TEXT NOT NULL,
     ingested_at TEXT,
-    UNIQUE(source, calendar_id, external_id)
+    UNIQUE(source, calendar_id_index, external_id_index)
 );
 CREATE INDEX IF NOT EXISTS idx_calendar_events_starts_ends ON calendar_events(starts_at, ends_at);
 CREATE INDEX IF NOT EXISTS idx_calendar_events_source_starts ON calendar_events(source, starts_at);
@@ -1898,7 +1908,7 @@ mod tests {
             .expect("v20");
         assert_eq!(v20, 1);
 
-        for table in ["emails", "calendar_events"] {
+        for table in ["emails", "calendar_events", "vault_meta"] {
             let exists: bool = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -1907,7 +1917,11 @@ mod tests {
                 )
                 .expect("table");
             assert!(exists, "{table}");
-            // Verify zero plaintext PII columns exist on disk.
+            if table == "vault_meta" {
+                continue;
+            }
+            // Verify zero plaintext PII columns exist on disk (including raw external_id,
+            // calendar_id, and thread_key which must be blind-indexed).
             let cols: Vec<String> = conn
                 .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
                 .expect("cols")
@@ -1915,7 +1929,18 @@ mod tests {
                 .expect("rows")
                 .collect::<Result<_, _>>()
                 .expect("names");
-            for forbidden in ["subject", "from", "snippet", "body", "title", "location", "attendees"] {
+            for forbidden in [
+                "subject",
+                "from",
+                "snippet",
+                "body",
+                "title",
+                "location",
+                "attendees",
+                "external_id",
+                "calendar_id",
+                "thread_key",
+            ] {
                 assert!(
                     !cols.iter().any(|c| c == forbidden),
                     "{table} must not store plaintext column {forbidden}: {cols:?}"
@@ -1923,18 +1948,32 @@ mod tests {
             }
         }
 
-        // Closed CHECK constraints reject invalid calendar event status and non-boolean flags.
+        // Closed CHECK constraints reject invalid calendar status, non-boolean flags, and non-untrusted trust.
         assert!(conn
             .execute(
-                "INSERT INTO calendar_events (id, source, external_id, starts_at, ends_at, status, payload_enc, updated_at)
-                 VALUES ('c1', 's', 'e1', '2026-12-09T00:00:00Z', '2026-12-09T01:00:00Z', 'bogus', x'00', '2026-12-09T00:00:00Z')",
+                "INSERT INTO calendar_events (id, source, external_id_index, calendar_id_index, starts_at, ends_at, status, payload_enc, updated_at)
+                 VALUES ('c1', 's', 'e1', 'cal1', '2026-12-09T00:00:00Z', '2026-12-09T01:00:00Z', 'bogus', x'00', '2026-12-09T00:00:00Z')",
                 [],
             )
             .is_err());
         assert!(conn
             .execute(
-                "INSERT INTO emails (id, source, external_id, received_at, is_unread, payload_enc, updated_at)
+                "INSERT INTO calendar_events (id, source, external_id_index, calendar_id_index, starts_at, ends_at, trust, payload_enc, updated_at)
+                 VALUES ('c2', 's', 'e2', 'cal1', '2026-12-09T00:00:00Z', '2026-12-09T01:00:00Z', 'trusted_user', x'00', '2026-12-09T00:00:00Z')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO emails (id, source, external_id_index, received_at, is_unread, payload_enc, updated_at)
                  VALUES ('e1', 's', 'm1', '2026-12-09T00:00:00Z', 2, x'00', '2026-12-09T00:00:00Z')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO emails (id, source, external_id_index, received_at, trust, payload_enc, updated_at)
+                 VALUES ('e2', 's', 'm2', '2026-12-09T00:00:00Z', 'trusted_user', x'00', '2026-12-09T00:00:00Z')",
                 [],
             )
             .is_err());

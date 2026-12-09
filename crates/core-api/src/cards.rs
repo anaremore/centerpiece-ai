@@ -262,10 +262,18 @@ pub(crate) fn is_email_write_intent(message: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let starts_write_verb = matches!(
-        trimmed[0].as_str(),
-        "send" | "draft" | "compose" | "write" | "reply" | "respond" | "forward" | "email"
-    );
+    // `"email"` is only an imperative compose verb when followed by a recipient/target, NOT a
+    // noun-phrase read query like `"email from Sam"` or `"email about the flight"` (SF5).
+    let starts_write_verb = match trimmed[0].as_str() {
+        "send" | "draft" | "compose" | "write" | "reply" | "respond" | "forward" => true,
+        "email" => trimmed.get(1).is_some_and(|next| {
+            !matches!(
+                next.as_str(),
+                "from" | "about" | "by" | "regarding" | "with" | "on" | "received" | "sent"
+            )
+        }),
+        _ => false,
+    };
     if starts_write_verb {
         return true;
     }
@@ -906,11 +914,18 @@ fn matches_tokens(tokens: &[String], text: &str) -> bool {
 
 /// Deduplicates identical emails synced across overlapping connectors (e.g. `gmail` and
 /// `google:google:gmail`, or `imap:personal` and `google:personal:gmail`). Messages from the SAME
-/// connector source are already keyed by `(source, external_id)` in SQLite and are never collapsed
-/// against each other here.
+/// connector source are already keyed by `(source, external_id_index)` in SQLite and are never
+/// collapsed against each other here.
+///
+/// Issue #115a review SF2: when two messages BOTH carry non-empty, distinct RFC 5322
+/// `Message-ID`s, they are guaranteed to be distinct emails (e.g. two 2FA codes in the same minute)
+/// and are NEVER collapsed by the `(from, subject, minute, snippet)` fallback. The fallback only
+/// applies when at least one message lacks a `Message-ID`.
 pub(crate) fn dedup_emails_across_sources(emails: Vec<EmailRecord>) -> Vec<EmailRecord> {
+    type Sig = (String, String, i64, String);
     let mut seen_msg_ids: BTreeMap<String, String> = BTreeMap::new();
-    let mut seen_sigs: BTreeMap<(String, String, i64), String> = BTreeMap::new();
+    let mut seen_any_sigs: BTreeMap<Sig, String> = BTreeMap::new();
+    let mut seen_no_mid_sigs: BTreeMap<Sig, String> = BTreeMap::new();
     let mut out = Vec::with_capacity(emails.len());
     for email in emails {
         let norm_msg_id = email
@@ -918,27 +933,44 @@ pub(crate) fn dedup_emails_across_sources(emails: Vec<EmailRecord>) -> Vec<Email
             .as_deref()
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
+        let sig: Sig = (
+            email.from.trim().to_lowercase(),
+            email.subject.trim().to_lowercase(),
+            email.received_at.timestamp().div_euclid(60),
+            email.snippet.trim().to_lowercase(),
+        );
         if let Some(ref mid) = norm_msg_id {
             if let Some(prev_source) = seen_msg_ids.get(mid) {
                 if prev_source != &email.source {
                     continue;
                 }
             }
-        }
-        let sig = (
-            email.from.trim().to_lowercase(),
-            email.subject.trim().to_lowercase(),
-            email.received_at.timestamp().div_euclid(60),
-        );
-        if let Some(prev_source) = seen_sigs.get(&sig) {
-            if prev_source != &email.source {
-                continue;
+            // Only fall back to signature comparison against earlier messages that lacked a
+            // Message-ID (e.g. JMAP without Message-ID vs Gmail with Message-ID).
+            if let Some(prev_source) = seen_no_mid_sigs.get(&sig) {
+                if prev_source != &email.source {
+                    continue;
+                }
             }
+            seen_msg_ids
+                .entry(mid.clone())
+                .or_insert_with(|| email.source.clone());
+            seen_any_sigs
+                .entry(sig)
+                .or_insert_with(|| email.source.clone());
+        } else {
+            if let Some(prev_source) = seen_any_sigs.get(&sig) {
+                if prev_source != &email.source {
+                    continue;
+                }
+            }
+            seen_no_mid_sigs
+                .entry(sig.clone())
+                .or_insert_with(|| email.source.clone());
+            seen_any_sigs
+                .entry(sig)
+                .or_insert_with(|| email.source.clone());
         }
-        if let Some(mid) = norm_msg_id {
-            seen_msg_ids.entry(mid).or_insert_with(|| email.source.clone());
-        }
-        seen_sigs.entry(sig).or_insert_with(|| email.source.clone());
         out.push(email);
     }
     out
@@ -2742,12 +2774,17 @@ mod tests {
             );
         }
 
-        // Negative controls for email: reading, past-tense questions, or read+draft keep EMAIL card.
+        // Negative controls for email: reading, past-tense questions, noun-phrase queries ("email
+        // from Sam", "email about the flight" — SF5), or read+draft keep EMAIL card.
         for prompt in [
             "check my latest emails",
             "did Sam send me an email?",
             "check my inbox and draft a reply to Sam",
             "show my unread emails",
+            "email from Sam",
+            "email about the flight",
+            "email received yesterday",
+            "email",
         ] {
             let domains = BTreeSet::from([DomainTag::Email]);
             let cards = card_domains_for_message(&domains, prompt);
@@ -2756,6 +2793,12 @@ mod tests {
                 "EMAIL card must NOT be suppressed for {prompt:?}: {cards:?}"
             );
         }
+        // Imperative `"email <recipient> ..."` STILL suppresses the inbox-reading card.
+        let email_sam_cards = card_domains_for_message(
+            &BTreeSet::from([DomainTag::Email]),
+            "email Sam saying I'm running late",
+        );
+        assert!(!email_sam_cards.contains(&DomainTag::Email));
 
         // 2. Recurring reminder / schedule creation suppresses CALENDAR and TASKS read cards,
         //    while preserving Calendar + Tasks domains in classification/taint.
@@ -2814,6 +2857,26 @@ mod tests {
         };
         assert_eq!(messages.len(), 1, "overlapping connectors deduplicated");
         assert_eq!(total_matched, Some(1));
+
+        // Review SF2: two distinct emails in the SAME minute with identical from/subject across
+        // two connectors that BOTH carry non-empty, DISTINCT RFC 5322 Message-IDs MUST NOT collapse.
+        let mut otp1 = stored_email("google:a:gmail", 10);
+        otp1.from = "noreply@github.com".to_owned();
+        otp1.subject = "Your GitHub verification code".to_owned();
+        otp1.snippet = "Use code 111111".to_owned();
+        otp1.message_id = Some("<otp-111@github.com>".to_owned());
+        otp1.received_at = now - Duration::minutes(1);
+        let mut otp2 = otp1.clone();
+        otp2.id = uuid::Uuid::new_v4();
+        otp2.source = "imap:b".to_owned();
+        otp2.external_id = "otp-2".to_owned();
+        otp2.message_id = Some("<otp-222@github.com>".to_owned());
+        let both = dedup_emails_across_sources(vec![otp1, otp2]);
+        assert_eq!(
+            both.len(),
+            2,
+            "distinct RFC 5322 Message-IDs in the same minute must NEVER be collapsed"
+        );
 
         // LastMonth calendar window queries the previous local month directly.
         let jan10 = NaiveDate::from_ymd_opt(2027, 1, 10).expect("d");

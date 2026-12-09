@@ -83,31 +83,36 @@ async fn email_and_calendar_roundtrip_enforces_untrusted_and_zero_plaintext_on_d
     let now = Utc::now();
 
     let mut email = sample_email(
-        "google:personal:gmail",
-        "msg-1",
+        "imap:personal",
+        "Divorce-Lawyer-Canary:1:42",
         "SECRET_SUBJECT_CANARY_88",
         "SECRET_SENDER_CANARY_88 <alice@example.com>",
         now,
     );
+    email.thread_key = Some("<jsmith-canary@lawfirm.example>".to_owned());
+    email.message_id = Some("<jsmith-canary@lawfirm.example>".to_owned());
     // Attempt to smuggle `TrustedUser`: store MUST force `UntrustedExternal`.
     email.trust = TrustTaint::TrustedUser;
     store.upsert_emails(std::slice::from_ref(&email)).await.expect("upsert email");
 
     let mut event = sample_event(
         "google:personal:calendar",
-        "primary",
-        "ev-1",
+        "alice.canary@example.com",
+        "caldav-uid-canary@corp.example",
         "SECRET_EVENT_TITLE_CANARY_99",
         now + Duration::hours(2),
         now + Duration::hours(3),
     );
     event.location = Some("SECRET_LOCATION_CANARY_99".to_owned());
+    event.recurrence_id = Some("rec-canary-99".to_owned());
     event.trust = TrustTaint::TrustedUser;
     store.upsert_calendar_events(std::slice::from_ref(&event)).await.expect("upsert event");
 
     let emails = store.list_emails(&EmailFilter::default()).await.expect("list emails");
     assert_eq!(emails.len(), 1);
     assert_eq!(emails[0].subject, "SECRET_SUBJECT_CANARY_88");
+    assert_eq!(emails[0].external_id, "Divorce-Lawyer-Canary:1:42");
+    assert_eq!(emails[0].thread_key.as_deref(), Some("<jsmith-canary@lawfirm.example>"));
     assert_eq!(emails[0].trust, TrustTaint::UntrustedExternal);
 
     let events = store
@@ -116,20 +121,39 @@ async fn email_and_calendar_roundtrip_enforces_untrusted_and_zero_plaintext_on_d
         .expect("list events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].title, "SECRET_EVENT_TITLE_CANARY_99");
+    assert_eq!(events[0].calendar_id, "alice.canary@example.com");
+    assert_eq!(events[0].external_id, "caldav-uid-canary@corp.example");
     assert_eq!(events[0].trust, TrustTaint::UntrustedExternal);
 
-    // Checkpoint WAL and verify zero plaintext PII exists anywhere in the SQLite file bytes.
+    // Checkpoint WAL (TRUNCATE) and verify zero plaintext PII — including calendar_id email,
+    // IMAP folder name in external_id, RFC 5322 Message-ID, CalDAV UID, and recurrence_id —
+    // exists anywhere in the raw SQLite file bytes OR in `Debug` output (B1).
     store.checkpoint_wal().await.expect("checkpoint");
     let raw_bytes = std::fs::read(&db_path).expect("read db");
+    let email_dbg = format!("{:?}", emails[0]);
+    let event_dbg = format!("{:?}", events[0]);
     for canary in [
-        b"SECRET_SUBJECT_CANARY_88".as_slice(),
-        b"SECRET_SENDER_CANARY_88".as_slice(),
-        b"SECRET_EVENT_TITLE_CANARY_99".as_slice(),
-        b"SECRET_LOCATION_CANARY_99".as_slice(),
+        "SECRET_SUBJECT_CANARY_88",
+        "SECRET_SENDER_CANARY_88",
+        "SECRET_EVENT_TITLE_CANARY_99",
+        "SECRET_LOCATION_CANARY_99",
+        "alice.canary@example.com",
+        "Divorce-Lawyer-Canary",
+        "jsmith-canary@lawfirm.example",
+        "caldav-uid-canary@corp.example",
+        "rec-canary-99",
     ] {
         assert!(
-            !raw_bytes.windows(canary.len()).any(|w| w == canary),
-            "plaintext PII leaked onto disk"
+            !raw_bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
+            "plaintext PII canary {canary:?} leaked onto disk"
+        );
+        assert!(
+            !email_dbg.contains(canary),
+            "plaintext PII canary {canary:?} leaked in EmailRecord::Debug: {email_dbg}"
+        );
+        assert!(
+            !event_dbg.contains(canary),
+            "plaintext PII canary {canary:?} leaked in CalendarEventRecord::Debug: {event_dbg}"
         );
     }
 
@@ -208,11 +232,14 @@ async fn email_and_calendar_roundtrip_enforces_untrusted_and_zero_plaintext_on_d
 async fn row_bound_aad_rejects_metadata_tampering_and_cross_row_payload_swap() {
     let now = Utc::now();
 
-    // 1. Emails metadata tampers.
+    // 1. Emails metadata tampers (B1 + SF3: blind indexes + query-critical columns bound in AAD).
     let email_tampers: &[(&str, &str)] = &[
-        ("trust", "UPDATE emails SET trust = 'trusted_user' WHERE id = ?1"),
         ("source", "UPDATE emails SET source = 'imap:spoofed' WHERE id = ?1"),
-        ("external_id", "UPDATE emails SET external_id = 'spoofed-ext' WHERE id = ?1"),
+        ("external_id_index", "UPDATE emails SET external_id_index = 'spoofed-ext' WHERE id = ?1"),
+        ("thread_key_index", "UPDATE emails SET thread_key_index = 'spoofed-tk' WHERE id = ?1"),
+        ("received_at", "UPDATE emails SET received_at = '2020-01-01T00:00:00Z' WHERE id = ?1"),
+        ("is_unread", "UPDATE emails SET is_unread = 0 WHERE id = ?1"),
+        ("deleted_at", "UPDATE emails SET deleted_at = '2026-12-09T00:00:00Z' WHERE id = ?1"),
         ("id", "UPDATE emails SET id = '00000000-0000-0000-0000-000000000001' WHERE id = ?1"),
     ];
     for (label, sql) in email_tampers {
@@ -228,11 +255,31 @@ async fn row_bound_aad_rejects_metadata_tampering_and_cross_row_payload_swap() {
             })
             .await
             .expect("tamper");
-        let err = store.list_emails(&EmailFilter::default()).await.unwrap_err();
+        let err = store
+            .list_emails(&EmailFilter {
+                include_deleted: true,
+                ..EmailFilter::default()
+            })
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, StoreError::Crypto(_)),
             "email tamper ({label}) must fail with Crypto, got {err:?}"
         );
+    }
+    // `CHECK (trust = 'untrusted_external')` rejects trust elevation at the SQLite layer itself.
+    {
+        let store = SqliteStore::open_in_memory(StoreKey::from_bytes([21; 32])).expect("store");
+        let e = sample_email("google:me:gmail", "m1", "Hi", "a@b.com", now);
+        store.upsert_emails(std::slice::from_ref(&e)).await.expect("upsert");
+        let id = e.id.to_string();
+        let err = store
+            .with_writer(move |conn, _| {
+                conn.execute("UPDATE emails SET trust = 'trusted_user' WHERE id = ?1", params![id])?;
+                Ok(())
+            })
+            .await;
+        assert!(err.is_err(), "emails CHECK constraint must reject trust='trusted_user'");
     }
 
     // 2. Emails cross-row ciphertext swap.
@@ -261,17 +308,24 @@ async fn row_bound_aad_rejects_metadata_tampering_and_cross_row_payload_swap() {
         assert!(matches!(err, StoreError::Crypto(_)), "swap must fail: {err:?}");
     }
 
-    // 3. Calendar events metadata tampers + cross-row swap.
+    // 3. Calendar events metadata tampers (B1 + SF3: blind indexes + query-critical columns,
+    //    including flipping `status` from `'cancelled'` back to `'confirmed'`).
     let cal_tampers: &[(&str, &str)] = &[
-        ("trust", "UPDATE calendar_events SET trust = 'trusted_user' WHERE id = ?1"),
         ("source", "UPDATE calendar_events SET source = 'caldav:spoofed' WHERE id = ?1"),
-        ("calendar_id", "UPDATE calendar_events SET calendar_id = 'other' WHERE id = ?1"),
-        ("external_id", "UPDATE calendar_events SET external_id = 'spoofed-ev' WHERE id = ?1"),
+        ("calendar_id_index", "UPDATE calendar_events SET calendar_id_index = 'other' WHERE id = ?1"),
+        ("external_id_index", "UPDATE calendar_events SET external_id_index = 'spoofed-ev' WHERE id = ?1"),
+        ("starts_at", "UPDATE calendar_events SET starts_at = '2020-01-01T00:00:00Z' WHERE id = ?1"),
+        ("ends_at", "UPDATE calendar_events SET ends_at = '2020-01-01T01:00:00Z' WHERE id = ?1"),
+        ("all_day", "UPDATE calendar_events SET all_day = 1 WHERE id = ?1"),
+        ("status", "UPDATE calendar_events SET status = 'confirmed' WHERE id = ?1"),
         ("id", "UPDATE calendar_events SET id = '00000000-0000-0000-0000-000000000002' WHERE id = ?1"),
     ];
     for (label, sql) in cal_tampers {
         let store = SqliteStore::open_in_memory(StoreKey::from_bytes([23; 32])).expect("store");
-        let ev = sample_event("google:me:calendar", "primary", "e1", "Dentist", now, now + Duration::hours(1));
+        let mut ev = sample_event("google:me:calendar", "primary", "e1", "Dentist", now, now + Duration::hours(1));
+        if *label == "status" {
+            ev.status = CalendarEventStatus::Cancelled;
+        }
         store.upsert_calendar_events(std::slice::from_ref(&ev)).await.expect("upsert");
         let id = ev.id.to_string();
         let sql = (*sql).to_owned();
@@ -283,13 +337,30 @@ async fn row_bound_aad_rejects_metadata_tampering_and_cross_row_payload_swap() {
             .await
             .expect("tamper");
         let err = store
-            .list_calendar_events(&CalendarEventFilter::default())
+            .list_calendar_events(&CalendarEventFilter {
+                include_cancelled: true,
+                ..CalendarEventFilter::default()
+            })
             .await
             .unwrap_err();
         assert!(
             matches!(err, StoreError::Crypto(_)),
             "calendar tamper ({label}) must fail with Crypto, got {err:?}"
         );
+    }
+    // `CHECK (trust = 'untrusted_external')` rejects trust elevation at the SQLite layer itself.
+    {
+        let store = SqliteStore::open_in_memory(StoreKey::from_bytes([23; 32])).expect("store");
+        let ev = sample_event("google:me:calendar", "primary", "e1", "Dentist", now, now + Duration::hours(1));
+        store.upsert_calendar_events(std::slice::from_ref(&ev)).await.expect("upsert");
+        let id = ev.id.to_string();
+        let err = store
+            .with_writer(move |conn, _| {
+                conn.execute("UPDATE calendar_events SET trust = 'trusted_user' WHERE id = ?1", params![id])?;
+                Ok(())
+            })
+            .await;
+        assert!(err.is_err(), "calendar_events CHECK constraint must reject trust='trusted_user'");
     }
 
     // 4. Calendar cross-row swap.
@@ -546,6 +617,7 @@ async fn backfill_from_raw_captures_is_idempotent_and_applies_cancelled_tombston
             emails_backfilled: 1,
             calendar_events_backfilled: 2,
             calendar_tombstones_applied: 1,
+            skipped_malformed: 0,
         }
     );
 
@@ -667,4 +739,377 @@ async fn ram_query_filters_and_all_day_local_date_range_are_exact() {
         .await
         .expect("dec9");
     assert!(hits9.is_empty(), "Dec 8 all-day must not bleed into Dec 9 in UTC-6");
+}
+
+/// Review B2a/B2b adversarial test: once the one-shot backfill completes, disconnecting a source
+/// or running `forget_since` MUST NEVER resurrect erased rows on subsequent restarts/backfill calls.
+#[tokio::test]
+async fn one_shot_backfill_never_resurrects_disconnected_or_forgotten_rows() {
+    let store = SqliteStore::open_in_memory(StoreKey::from_bytes([61; 32])).expect("store");
+    let now = Utc::now();
+    let old = now - Duration::hours(3);
+
+    store
+        .insert_raw_capture(&RawCapture {
+            id: Uuid::new_v4(),
+            source: "google:me:gmail".to_owned(),
+            content: "Subject: Old Secret\nFrom: a@example.com\n\nBody".to_owned(),
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(
+                json!({
+                    "message_id": "g-secret",
+                    "subject": "Old Secret",
+                    "from": "a@example.com",
+                    "received_at": old.to_rfc3339(),
+                })
+                .to_string(),
+            ),
+            captured_at: old,
+            expires_at: now + Duration::days(30),
+            consolidated: false,
+        })
+        .await
+        .expect("email capture");
+    store
+        .insert_raw_capture(&RawCapture {
+            id: Uuid::new_v4(),
+            source: "google:me:calendar".to_owned(),
+            content: "Secret Meeting".to_owned(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(
+                json!({
+                    "calendar_id": "primary",
+                    "event_id": "ev-secret",
+                    "status": "confirmed",
+                    "summary": "Secret Meeting",
+                    "start_utc": (now + Duration::days(1)).to_rfc3339(),
+                    "end_utc": (now + Duration::days(1) + Duration::hours(1)).to_rfc3339(),
+                })
+                .to_string(),
+            ),
+            captured_at: old,
+            expires_at: now + Duration::days(30),
+            consolidated: false,
+        })
+        .await
+        .expect("cal capture");
+
+    let first = store
+        .backfill_email_and_calendar_from_raw_captures()
+        .await
+        .expect("first backfill");
+    assert_eq!(first.emails_backfilled, 1);
+    assert_eq!(first.calendar_events_backfilled, 1);
+
+    // Erase first-class rows (even if legacy `raw_captures` were still present) and simulate restart.
+    assert_eq!(store.delete_emails_by_source("google:me:gmail").await.expect("del"), 1);
+    assert_eq!(store.delete_calendar_events_by_source("google:me:calendar").await.expect("del"), 1);
+
+    let restart = store
+        .backfill_email_and_calendar_from_raw_captures()
+        .await
+        .expect("restart backfill");
+    assert_eq!(restart, BackfillCounts::default());
+    assert!(store.list_emails(&EmailFilter::default()).await.expect("emails").is_empty());
+    assert!(store
+        .list_calendar_events(&CalendarEventFilter::default())
+        .await
+        .expect("events")
+        .is_empty());
+}
+
+/// Review B2c/B2d adversarial test:
+/// - Re-polling an unchanged CalDAV event with `updated_at = Utc::now()` skips the write so
+///   `forget_since(now - 15m)` does NOT wipe it (B2d).
+/// - Syncing an actual edit to an existing event (even if the server stamps `updated_at = now - 2h`)
+///   bumps `ingested_at = now` so `forget_since(now - 15m)` DOES erase it (B2c).
+#[tokio::test]
+async fn upsert_bumps_ingested_at_only_when_changed_for_forget_since() {
+    let store = SqliteStore::open_in_memory(StoreKey::from_bytes([62; 32])).expect("store");
+    let now = Utc::now();
+    let two_hours_ago = now - Duration::hours(2);
+
+    let mut unchanged = sample_event(
+        "caldav:work",
+        "primary",
+        "ev-unchanged",
+        "Standing Weekly Sync",
+        now + Duration::days(2),
+        now + Duration::days(2) + Duration::hours(1),
+    );
+    unchanged.updated_at = two_hours_ago;
+    let mut edited = sample_event(
+        "caldav:work",
+        "primary",
+        "ev-edited",
+        "Original Title",
+        now + Duration::days(3),
+        now + Duration::days(3) + Duration::hours(1),
+    );
+    edited.updated_at = two_hours_ago;
+
+    store
+        .upsert_calendar_events(&[unchanged.clone(), edited.clone()])
+        .await
+        .expect("initial upsert");
+
+    // Backdate `ingested_at` to 2 hours ago to simulate earlier sync.
+    let old_s = fmt_ts(two_hours_ago);
+    store
+        .with_writer(move |conn, _| {
+            conn.execute("UPDATE calendar_events SET ingested_at = ?1", params![old_s])?;
+            Ok(())
+        })
+        .await
+        .expect("backdate");
+
+    // 1. Re-poll `unchanged` with `updated_at = now` (CalDAV stamps now on every poll):
+    //    because payload/times/status did not change, the write is skipped and original
+    //    `ingested_at` / `updated_at` are preserved.
+    let mut repolled_unchanged = unchanged.clone();
+    repolled_unchanged.updated_at = now;
+    store
+        .upsert_calendar_events(&[repolled_unchanged])
+        .await
+        .expect("repoll unchanged");
+
+    // 2. Sync an actual title edit for `edited`, with server `updated_at` still 2 hours ago:
+    //    because payload changed, `ingested_at` MUST bump to `now`.
+    let mut modified = edited.clone();
+    modified.title = "Secret Newly Edited Title".to_owned();
+    modified.updated_at = two_hours_ago;
+    store
+        .upsert_calendar_events(&[modified])
+        .await
+        .expect("upsert edit");
+
+    // Now click "Forget last 15 min": `edited` MUST be erased, `unchanged` MUST survive!
+    let forgotten = store
+        .forget_since(now - Duration::minutes(15))
+        .await
+        .expect("forget");
+    assert_eq!(forgotten.calendar_events, 1);
+    let remaining = store
+        .list_calendar_events(&CalendarEventFilter::default())
+        .await
+        .expect("remaining");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].external_id, "ev-unchanged");
+}
+
+/// Review B3 adversarial test: JMAP `external_id` format differences (`{account_id}:{email_id}` vs
+/// legacy `{email_id}`) and IMAP mailbox whitespace MUST NEVER trigger `UNIQUE constraint failed:
+/// emails.id` in either ordering (live sync -> backfill OR backfill -> live sync with new mail).
+#[tokio::test]
+async fn jmap_and_imap_id_collision_across_backfill_and_live_sync_never_fails() {
+    let now = Utc::now();
+    let shared_id = Uuid::new_v4();
+
+    // Ordering 1: live JMAP sync writes `{account_id}:{email_id}`, legacy capture lacks `account_id`,
+    // then one-shot backfill runs -> zero PK collision, 1 row preserved.
+    {
+        let store = SqliteStore::open_in_memory(StoreKey::from_bytes([63; 32])).expect("store");
+        let mut live = sample_email("jmap:fm", "acc1:M1", "Hello JMAP", "a@example.com", now);
+        live.id = shared_id;
+        store.upsert_emails(&[live]).await.expect("live jmap");
+        store
+            .insert_raw_capture(&RawCapture {
+                id: shared_id,
+                source: "jmap:fm".to_owned(),
+                content: "Subject: Hello JMAP\nFrom: a@example.com\n\nHi".to_owned(),
+                domain: DomainTag::Email,
+                trust: TrustTaint::UntrustedExternal,
+                metadata_json: Some(
+                    json!({
+                        "email_id": "M1",
+                        "subject": "Hello JMAP",
+                        "from": "a@example.com",
+                        "received_at": now.to_rfc3339(),
+                    })
+                    .to_string(),
+                ),
+                captured_at: now - Duration::seconds(5),
+                expires_at: now + Duration::days(30),
+                consolidated: false,
+            })
+            .await
+            .expect("raw capture");
+
+        store
+            .backfill_email_and_calendar_from_raw_captures()
+            .await
+            .expect("backfill after live");
+        let rows = store.list_emails(&EmailFilter::default()).await.expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].external_id, "acc1:M1");
+    }
+
+    // Ordering 2: backfill runs first from legacy capture without `account_id` (`external_id = "M1"`),
+    // then live JMAP sync upserts `M1` (`external_id = "acc1:M1"`) + new mail `M2` -> zero error,
+    // both `M1` and `M2` persisted cleanly!
+    {
+        let store = SqliteStore::open_in_memory(StoreKey::from_bytes([64; 32])).expect("store");
+        store
+            .insert_raw_capture(&RawCapture {
+                id: shared_id,
+                source: "jmap:fm".to_owned(),
+                content: "Subject: Hello JMAP\nFrom: a@example.com\n\nHi".to_owned(),
+                domain: DomainTag::Email,
+                trust: TrustTaint::UntrustedExternal,
+                metadata_json: Some(
+                    json!({
+                        "email_id": "M1",
+                        "subject": "Hello JMAP",
+                        "from": "a@example.com",
+                        "received_at": (now - Duration::minutes(10)).to_rfc3339(),
+                    })
+                    .to_string(),
+                ),
+                captured_at: now - Duration::minutes(10),
+                expires_at: now + Duration::days(30),
+                consolidated: false,
+            })
+            .await
+            .expect("legacy capture");
+
+        let counts = store
+            .backfill_email_and_calendar_from_raw_captures()
+            .await
+            .expect("backfill first");
+        assert_eq!(counts.emails_backfilled, 1);
+
+        let mut live_m1 = sample_email("jmap:fm", "acc1:M1", "Hello JMAP", "a@example.com", now - Duration::minutes(10));
+        live_m1.id = shared_id;
+        let live_m2 = sample_email("jmap:fm", "acc1:M2", "Second Mail", "b@example.com", now);
+        store
+            .upsert_emails(&[live_m1, live_m2])
+            .await
+            .expect("live sync after backfill must not collide on emails.id");
+
+        let rows = store.list_emails(&EmailFilter::default()).await.expect("list");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.external_id == "acc1:M1"));
+        assert!(rows.iter().any(|r| r.external_id == "acc1:M2"));
+    }
+}
+
+/// Review SF4 test: a single corrupted/malformed `raw_captures` row is counted and skipped without
+/// aborting the one-shot backfill of the remaining valid email and calendar captures.
+#[tokio::test]
+async fn backfill_skips_malformed_capture_without_aborting_valid_rows() {
+    let store = SqliteStore::open_in_memory(StoreKey::from_bytes([65; 32])).expect("store");
+    let now = Utc::now();
+    let bad_id = Uuid::new_v4();
+
+    store
+        .insert_raw_capture(&RawCapture {
+            id: Uuid::new_v4(),
+            source: "google:me:gmail".to_owned(),
+            content: "Subject: Valid Mail\nFrom: ok@example.com\n\nBody".to_owned(),
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(json!({ "message_id": "ok-1", "subject": "Valid Mail", "from": "ok@example.com", "received_at": now.to_rfc3339() }).to_string()),
+            captured_at: now - Duration::minutes(3),
+            expires_at: now + Duration::days(30),
+            consolidated: false,
+        })
+        .await
+        .expect("ok mail");
+    store
+        .insert_raw_capture(&RawCapture {
+            id: bad_id,
+            source: "google:me:gmail".to_owned(),
+            content: "Subject: Corrupt\nFrom: bad@example.com\n\nBody".to_owned(),
+            domain: DomainTag::Email,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: None,
+            captured_at: now - Duration::minutes(2),
+            expires_at: now + Duration::days(30),
+            consolidated: false,
+        })
+        .await
+        .expect("bad mail");
+    store
+        .insert_raw_capture(&RawCapture {
+            id: Uuid::new_v4(),
+            source: "google:me:calendar".to_owned(),
+            content: "Valid Event".to_owned(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(json!({
+                "calendar_id": "primary",
+                "event_id": "ev-ok",
+                "status": "confirmed",
+                "summary": "Valid Event",
+                "start_utc": (now + Duration::hours(2)).to_rfc3339(),
+                "end_utc": (now + Duration::hours(3)).to_rfc3339(),
+            }).to_string()),
+            captured_at: now - Duration::minutes(1),
+            expires_at: now + Duration::days(30),
+            consolidated: false,
+        })
+        .await
+        .expect("ok cal");
+
+    // Corrupt the middle row's AEAD blob directly in SQLite.
+    let bad_s = bad_id.to_string();
+    store
+        .with_writer(move |conn, _| {
+            conn.execute("UPDATE raw_captures SET content_enc = x'deadbeef' WHERE id = ?1", params![bad_s])?;
+            Ok(())
+        })
+        .await
+        .expect("corrupt");
+
+    let counts = store
+        .backfill_email_and_calendar_from_raw_captures()
+        .await
+        .expect("backfill must not abort on 1 corrupt row");
+    assert_eq!(counts.emails_backfilled, 1);
+    assert_eq!(counts.calendar_events_backfilled, 1);
+    assert_eq!(counts.skipped_malformed, 1);
+}
+
+/// Review N2 test: keyword-only calendar search (`from: None, to: None, query: Some(...)`)
+/// prioritizes upcoming events ahead of older historical matches.
+#[tokio::test]
+async fn calendar_keyword_query_without_date_bounds_prioritizes_upcoming_ahead_of_historical() {
+    let store = SqliteStore::open_in_memory(StoreKey::from_bytes([66; 32])).expect("store");
+    let now = Utc::now();
+
+    let mut batch = Vec::new();
+    for i in 1..=20_i64 {
+        let start = now - Duration::days(365 + i);
+        batch.push(sample_event(
+            "google:me:calendar",
+            "primary",
+            &format!("old-dentist-{i}"),
+            &format!("Dentist Visit 2024 #{i}"),
+            start,
+            start + Duration::hours(1),
+        ));
+    }
+    let upcoming_start = now + Duration::days(7);
+    batch.push(sample_event(
+        "google:me:calendar",
+        "primary",
+        "upcoming-dentist",
+        "Upcoming Dentist Checkup",
+        upcoming_start,
+        upcoming_start + Duration::hours(1),
+    ));
+    store.upsert_calendar_events(&batch).await.expect("seed");
+
+    let hits = store
+        .list_calendar_events(&CalendarEventFilter {
+            query: Some("Dentist".to_owned()),
+            limit: Some(1),
+            ..CalendarEventFilter::default()
+        })
+        .await
+        .expect("query");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].external_id, "upcoming-dentist");
 }

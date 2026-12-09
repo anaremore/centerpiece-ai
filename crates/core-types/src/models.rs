@@ -1163,8 +1163,8 @@ impl fmt::Debug for EmailRecord {
         f.debug_struct("EmailRecord")
             .field("id", &self.id)
             .field("source", &self.source)
-            .field("external_id", &self.external_id)
-            .field("thread_key", &self.thread_key)
+            .field("external_id", &"[REDACTED]")
+            .field("thread_key", &self.thread_key.as_ref().map(|_| "[REDACTED]"))
             .field("from", &"[REDACTED]")
             .field("to_count", &self.to.len())
             .field("cc_count", &self.cc.len())
@@ -1278,8 +1278,8 @@ impl fmt::Debug for CalendarEventRecord {
         f.debug_struct("CalendarEventRecord")
             .field("id", &self.id)
             .field("source", &self.source)
-            .field("external_id", &self.external_id)
-            .field("calendar_id", &self.calendar_id)
+            .field("external_id", &"[REDACTED]")
+            .field("calendar_id", &"[REDACTED]")
             .field("starts_at", &self.starts_at)
             .field("ends_at", &self.ends_at)
             .field("all_day", &self.all_day)
@@ -1296,7 +1296,10 @@ impl fmt::Debug for CalendarEventRecord {
             .field("attendees_count", &self.attendees.len())
             .field("organizer", &self.organizer.as_ref().map(|_| "[REDACTED]"))
             .field("html_link", &self.html_link.as_ref().map(|_| "[REDACTED]"))
-            .field("recurrence_id", &self.recurrence_id)
+            .field(
+                "recurrence_id",
+                &self.recurrence_id.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("updated_at", &self.updated_at)
             .finish()
     }
@@ -1483,8 +1486,8 @@ mod tests {
         let email = EmailRecord {
             id: Uuid::new_v4(),
             source: "google:personal:gmail".to_owned(),
-            external_id: "msg-1".to_owned(),
-            thread_key: Some("thr-1".to_owned()),
+            external_id: format!("Divorce-Lawyer-{sentinel}:1:42"),
+            thread_key: Some(format!("<{sentinel}@lawfirm.example>")),
             message_id: Some(format!("<{sentinel}@example.com>")),
             from: sentinel.to_owned(),
             to: vec![sentinel.to_owned()],
@@ -1506,8 +1509,8 @@ mod tests {
         let cal = CalendarEventRecord {
             id: Uuid::new_v4(),
             source: "google:personal:calendar".to_owned(),
-            external_id: "ev-1".to_owned(),
-            calendar_id: "primary".to_owned(),
+            external_id: format!("uid-{sentinel}@example.com"),
+            calendar_id: format!("alice.{sentinel}@example.com"),
             starts_at: now,
             ends_at: now,
             all_day: false,
@@ -1521,7 +1524,7 @@ mod tests {
             attendees: vec![sentinel.to_owned()],
             organizer: Some(sentinel.to_owned()),
             html_link: Some(format!("https://calendar.example/{sentinel}")),
-            recurrence_id: None,
+            recurrence_id: Some(format!("rec-{sentinel}")),
             updated_at: now,
         };
         assert!(!format!("{cal:?}").contains(sentinel));

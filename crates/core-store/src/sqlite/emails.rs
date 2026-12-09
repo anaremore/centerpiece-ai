@@ -1,10 +1,11 @@
 //! Encrypted first-class email store (`emails`, Issue #115a, `ADR-063`).
 //!
-//! Every PII field (`from`, `to`, `cc`, `subject`, `snippet`, `body_preview`, `labels`,
-//! `account_label`, `message_id`) is sealed inside `payload_enc` via [`VaultCipher`] under a
-//! row-bound AEAD AAD (`emails:payload:{id}:{source_len}:{source}:{ext_len}:{external_id}:{trust}`).
-//! Query and sender filtering run strictly in RAM after decryption — no plaintext PII or FTS copy
-//! ever touches SQLite.
+//! Every PII field (`external_id`, `thread_key`, `from`, `to`, `cc`, `subject`, `snippet`,
+//! `body_preview`, `labels`, `account_label`, `message_id`) is sealed inside `payload_enc` via
+//! [`VaultCipher`] under a row-bound AEAD AAD that binds all query-critical SQLite columns.
+//! Lookup/uniqueness columns store only keyed HMAC-SHA256 `VaultCipher::blind_index` tokens
+//! (`external_id_index`, `thread_key_index`). Query and sender filtering run strictly in RAM after
+//! decryption — no plaintext PII or FTS copy ever touches SQLite.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -27,8 +28,11 @@ use super::{fmt_ts, limit_to_i64, parse_trust, parse_ts, parse_uuid, SqliteStore
 /// Maximum email rows decrypted and scanned in RAM during a text/sender search.
 pub const MAX_EMAIL_SEARCH_SCAN: usize = 2_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct EmailPayload {
+    external_id: String,
+    #[serde(default)]
+    thread_key: Option<String>,
     from: String,
     #[serde(default)]
     to: Vec<String>,
@@ -47,13 +51,46 @@ struct EmailPayload {
     has_attachment: bool,
 }
 
-/// Row-bound AEAD AAD for `emails.payload_enc`. Length-prefixed on variable fields so `:` inside
-/// connector slugs (`google:personal:gmail`) or provider ids can never cause a boundary collision.
-pub(crate) fn email_payload_aad(id: &str, source: &str, external_id: &str, trust: &str) -> String {
+/// Keyed HMAC-SHA256 blind index for `emails.external_id_index`.
+pub(crate) fn email_external_id_index(cipher: &VaultCipher, external_id: &str) -> String {
+    cipher.blind_index("emails:external_id", external_id)
+}
+
+/// Keyed HMAC-SHA256 blind index for `emails.thread_key_index`.
+pub(crate) fn email_thread_key_index(
+    cipher: &VaultCipher,
+    thread_key: Option<&str>,
+) -> Option<String> {
+    thread_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| cipher.blind_index("emails:thread_key", k))
+}
+
+/// Row-bound AEAD AAD for `emails.payload_enc`. Binds all query-critical SQLite metadata columns
+/// (`id`, `source`, `external_id_index`, `thread_key_index`, `received_at`, `is_unread`, `trust`,
+/// `deleted_at`) with length prefixes on variable fields so tampering with any column or swapping
+/// ciphertext across rows fails decryption.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn email_payload_aad(
+    id: &str,
+    source: &str,
+    external_id_index: &str,
+    thread_key_index: Option<&str>,
+    received_at: &str,
+    is_unread: i64,
+    trust: &str,
+    deleted_at: Option<&str>,
+) -> String {
+    let tk = thread_key_index.unwrap_or("");
+    let del = deleted_at.unwrap_or("");
     format!(
-        "emails:payload:{id}:{}:{source}:{}:{external_id}:{trust}",
+        "emails:payload:v2:{id}:{}:{source}:{}:{external_id_index}:{}:{tk}:{}:{received_at}:{is_unread}:{trust}:{}:{del}",
         source.len(),
-        external_id.len(),
+        external_id_index.len(),
+        tk.len(),
+        received_at.len(),
+        del.len(),
     )
 }
 
@@ -63,6 +100,71 @@ pub(crate) fn email_embedding_aad(id: &str, source: &str, trust: &str, model: &s
         "emails:embedding:{id}:{}:{source}:{trust}:{model}",
         source.len(),
     )
+}
+
+type ExistingEmailRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    i64,
+    String,
+    Vec<u8>,
+    Option<String>,
+);
+
+fn find_existing_email(
+    tx: &rusqlite::Transaction<'_>,
+    source: &str,
+    external_id_idx: &str,
+    fallback_id: &str,
+) -> StoreResult<Option<ExistingEmailRow>> {
+    let by_ext = tx
+        .query_row(
+            "SELECT id, external_id_index, thread_key_index, received_at, is_unread, trust,
+                    payload_enc, deleted_at
+             FROM emails WHERE source = ?1 AND external_id_index = ?2",
+            params![source, external_id_idx],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    if by_ext.is_some() {
+        return Ok(by_ext);
+    }
+    // Fallback by `(id, source)` prevents `UNIQUE constraint failed: emails.id` when legacy
+    // backfill and live connector sync derive the same deterministic row `id` with a normalized
+    // `external_id` (e.g. JMAP `{account_id}:{email_id}` vs `{email_id}` or trimmed IMAP mailbox).
+    tx.query_row(
+        "SELECT id, external_id_index, thread_key_index, received_at, is_unread, trust,
+                payload_enc, deleted_at
+         FROM emails WHERE id = ?1 AND source = ?2",
+        params![fallback_id, source],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 pub(crate) fn upsert_email_tx(
@@ -75,6 +177,8 @@ pub(crate) fn upsert_email_tx(
     let trust = TrustTaint::UntrustedExternal;
     let trust_s = trust.as_str();
     let payload = EmailPayload {
+        external_id: email.external_id.clone(),
+        thread_key: email.thread_key.clone(),
         from: email.from.clone(),
         to: email.to.clone(),
         cc: email.cc.clone(),
@@ -86,61 +190,120 @@ pub(crate) fn upsert_email_tx(
         message_id: email.message_id.clone(),
         has_attachment: email.has_attachment,
     };
-    let payload_json = Zeroizing::new(serde_json::to_vec(&payload)?);
 
-    let existing_id: Option<String> = tx
-        .query_row(
-            "SELECT id FROM emails WHERE source = ?1 AND external_id = ?2",
-            params![&email.source, &email.external_id],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let ext_idx = email_external_id_index(cipher, &email.external_id);
+    let tk_idx = email_thread_key_index(cipher, email.thread_key.as_deref());
+    let received_at_s = fmt_ts(email.received_at);
+    let is_unread_i = i64::from(email.is_unread);
+    let deleted_at_s = email.deleted_at.map(fmt_ts);
+    let fallback_id = email.id.to_string();
 
-    let row_id = existing_id.clone().unwrap_or_else(|| email.id.to_string());
-    let aad = email_payload_aad(&row_id, &email.source, &email.external_id, trust_s);
-    let payload_enc = cipher.encrypt_bytes(&aad, &payload_json)?;
+    let existing = find_existing_email(tx, &email.source, &ext_idx, &fallback_id)?;
 
-    if existing_id.is_some() {
+    if let Some((
+        row_id,
+        ex_ext_idx,
+        ex_tk_idx,
+        ex_received_at,
+        ex_is_unread,
+        ex_trust,
+        ex_payload_enc,
+        ex_deleted_at,
+    )) = existing
+    {
+        let ex_aad = email_payload_aad(
+            &row_id,
+            &email.source,
+            &ex_ext_idx,
+            ex_tk_idx.as_deref(),
+            &ex_received_at,
+            ex_is_unread,
+            &ex_trust,
+            ex_deleted_at.as_deref(),
+        );
+        let ex_plain = cipher.decrypt_bytes(&ex_aad, &ex_payload_enc)?;
+        let ex_payload: EmailPayload = serde_json::from_slice(&ex_plain)?;
+        // If nothing changed on re-poll, skip the write so `ingested_at`, `updated_at`, and any
+        // cached embedding remain intact (prevents `forget_since` from wiping unchanged mail).
+        if ex_payload == payload
+            && ex_ext_idx == ext_idx
+            && ex_tk_idx == tk_idx
+            && ex_received_at == received_at_s
+            && ex_is_unread == is_unread_i
+            && ex_trust == trust_s
+            && ex_deleted_at == deleted_at_s
+        {
+            return Ok(());
+        }
+
+        let payload_json = Zeroizing::new(serde_json::to_vec(&payload)?);
+        let aad = email_payload_aad(
+            &row_id,
+            &email.source,
+            &ext_idx,
+            tk_idx.as_deref(),
+            &received_at_s,
+            is_unread_i,
+            trust_s,
+            deleted_at_s.as_deref(),
+        );
+        let payload_enc = cipher.encrypt_bytes(&aad, &payload_json)?;
         tx.execute(
             "UPDATE emails
-             SET thread_key = ?1,
-                 received_at = ?2,
-                 is_unread = ?3,
-                 trust = ?4,
-                 payload_enc = ?5,
+             SET external_id_index = ?1,
+                 thread_key_index = ?2,
+                 received_at = ?3,
+                 is_unread = ?4,
+                 trust = ?5,
+                 payload_enc = ?6,
                  embedding_enc = NULL,
                  embedding_model = NULL,
-                 updated_at = ?6,
-                 deleted_at = ?7
-             WHERE id = ?8",
+                 updated_at = ?7,
+                 deleted_at = ?8,
+                 ingested_at = ?9
+             WHERE id = ?10",
             params![
-                email.thread_key,
-                fmt_ts(email.received_at),
-                i64::from(email.is_unread),
+                ext_idx,
+                tk_idx,
+                received_at_s,
+                is_unread_i,
                 trust_s,
                 payload_enc,
                 fmt_ts(email.updated_at),
-                email.deleted_at.map(fmt_ts),
+                deleted_at_s,
+                fmt_ts(now),
                 row_id,
             ],
         )?;
     } else {
+        let payload_json = Zeroizing::new(serde_json::to_vec(&payload)?);
+        let aad = email_payload_aad(
+            &fallback_id,
+            &email.source,
+            &ext_idx,
+            tk_idx.as_deref(),
+            &received_at_s,
+            is_unread_i,
+            trust_s,
+            deleted_at_s.as_deref(),
+        );
+        let payload_enc = cipher.encrypt_bytes(&aad, &payload_json)?;
         tx.execute(
             "INSERT INTO emails
-                (id, source, external_id, thread_key, received_at, is_unread, trust,
+                (id, source, external_id_index, thread_key_index, received_at, is_unread, trust,
                  payload_enc, updated_at, deleted_at, ingested_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
-                row_id,
+                fallback_id,
                 email.source,
-                email.external_id,
-                email.thread_key,
-                fmt_ts(email.received_at),
-                i64::from(email.is_unread),
+                ext_idx,
+                tk_idx,
+                received_at_s,
+                is_unread_i,
                 trust_s,
                 payload_enc,
                 fmt_ts(email.updated_at),
-                email.deleted_at.map(fmt_ts),
+                deleted_at_s,
                 fmt_ts(now),
             ],
         )?;
@@ -151,8 +314,8 @@ pub(crate) fn upsert_email_tx(
 fn read_email_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<EmailRecord> {
     let id_str: String = row.get(0)?;
     let source: String = row.get(1)?;
-    let external_id: String = row.get(2)?;
-    let thread_key: Option<String> = row.get(3)?;
+    let external_id_index: String = row.get(2)?;
+    let thread_key_index: Option<String> = row.get(3)?;
     let received_at_s: String = row.get(4)?;
     let is_unread: i64 = row.get(5)?;
     let trust_s: String = row.get(6)?;
@@ -160,15 +323,24 @@ fn read_email_row(row: &Row<'_>, cipher: &VaultCipher) -> StoreResult<EmailRecor
     let updated_at_s: String = row.get(8)?;
     let deleted_at_s: Option<String> = row.get(9)?;
 
-    let aad = email_payload_aad(&id_str, &source, &external_id, &trust_s);
+    let aad = email_payload_aad(
+        &id_str,
+        &source,
+        &external_id_index,
+        thread_key_index.as_deref(),
+        &received_at_s,
+        is_unread,
+        &trust_s,
+        deleted_at_s.as_deref(),
+    );
     let plain = cipher.decrypt_bytes(&aad, &payload_enc)?;
     let payload: EmailPayload = serde_json::from_slice(&plain)?;
 
     Ok(EmailRecord {
         id: parse_uuid(&id_str)?,
         source,
-        external_id,
-        thread_key,
+        external_id: payload.external_id,
+        thread_key: payload.thread_key,
         message_id: payload.message_id,
         from: payload.from,
         to: payload.to,
@@ -262,7 +434,7 @@ impl EmailStore for SqliteStore {
         let filter = filter.clone();
         self.with_reader(move |conn, cipher| {
             let mut sql = String::from(
-                "SELECT id, source, external_id, thread_key, received_at, is_unread, trust,
+                "SELECT id, source, external_id_index, thread_key_index, received_at, is_unread, trust,
                         payload_enc, updated_at, deleted_at
                  FROM emails WHERE 1 = 1",
             );

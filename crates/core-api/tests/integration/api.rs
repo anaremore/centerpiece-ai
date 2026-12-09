@@ -239,6 +239,10 @@ impl Daemon {
         if let Some(tts) = tts {
             state = state.with_tts(tts);
         }
+        // Mirror `daemon/src/main.rs` built-in local email/calendar query tools (#115a B4) so
+        // integration tests exercise the real production tool set (including `consent_required`
+        // under `BalancedAsk`).
+        core_api::start_mail_calendar_tools(&state).await;
         tokio::spawn(async move { axum::serve(listener, core_api::app(state)).await });
         Self {
             addr,

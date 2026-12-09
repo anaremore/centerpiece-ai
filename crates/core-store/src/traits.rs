@@ -699,6 +699,8 @@ pub trait RawCaptureStore: Send + Sync {
     async fn purge_expired_raw_captures(&self, now: DateTime<Utc>) -> StoreResult<u64>;
     /// Panic "Forget Last 15m / 1h" control: deletes all raw captures with `captured_at >= since`.
     async fn purge_since(&self, since: DateTime<Utc>) -> StoreResult<u64>;
+    /// Deletes every raw capture belonging to `source` (connector disconnect / scope-narrowing cleanup).
+    async fn delete_raw_captures_by_source(&self, source: &str) -> StoreResult<u64>;
 }
 
 /// Issue #100 (`ADR-061`): encrypted local semantic hybrid recall over vault captures (mail,
@@ -1149,4 +1151,7 @@ pub struct BackfillCounts {
     pub emails_backfilled: usize,
     pub calendar_events_backfilled: usize,
     pub calendar_tombstones_applied: usize,
+    /// Malformed or unreadable `raw_captures` rows skipped during one-shot backfill so a single
+    /// bad capture never aborts migration of the rest of the vault (Issue #115a review SF4).
+    pub skipped_malformed: usize,
 }

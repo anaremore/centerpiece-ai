@@ -149,6 +149,16 @@ impl RawCaptureStore for SqliteStore {
         })
         .await
     }
+
+    async fn delete_raw_captures_by_source(&self, source: &str) -> StoreResult<u64> {
+        let source = source.to_owned();
+        self.with_writer(move |conn, _| {
+            let deleted =
+                conn.execute("DELETE FROM raw_captures WHERE source = ?1", params![source])?;
+            Ok(deleted as u64)
+        })
+        .await
+    }
 }
 
 

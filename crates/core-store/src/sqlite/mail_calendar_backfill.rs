@@ -12,10 +12,18 @@ use serde_json::Value;
 use crate::error::StoreResult;
 use crate::traits::BackfillCounts;
 
-use super::calendar_events::upsert_calendar_event_tx;
-use super::emails::upsert_email_tx;
+use super::calendar_events::{
+    calendar_external_id_index, calendar_id_index, upsert_calendar_event_tx,
+};
+use super::emails::{email_external_id_index, upsert_email_tx};
 use super::raw_captures::{read_capture_row, CAPTURE_COLUMNS};
 use super::{fmt_ts, parse_ts, SqliteStore};
+
+/// `vault_meta` key marking that the one-shot pre-V20 `raw_captures` backfill has completed.
+pub(crate) const BACKFILL_V20_META_KEY: &str = "mail_calendar_backfill_v20_done";
+
+/// Maximum `raw_captures` rows scanned per batch during the one-shot backfill (SF4).
+const BACKFILL_BATCH_SIZE: i64 = 500;
 
 fn meta_json(capture: &RawCapture) -> Value {
     capture
@@ -90,15 +98,20 @@ fn account_label_of_source(source: &str) -> Option<String> {
 
 fn capture_to_email(capture: &RawCapture) -> EmailRecord {
     let meta = meta_json(capture);
-    let external_id = meta_str(&meta, "email_id")
-        .or_else(|| {
-            let uid = meta.get("uid").and_then(Value::as_u64)?;
-            let uv = meta.get("uid_validity").and_then(Value::as_u64).unwrap_or(0);
-            let mb = meta_str(&meta, "mailbox").unwrap_or_else(|| "INBOX".to_owned());
-            Some(format!("{mb}:{uv}:{uid}"))
-        })
-        .or_else(|| meta_str(&meta, "message_id"))
-        .unwrap_or_else(|| capture.id.to_string());
+    let external_id = if let Some(email_id) = meta_str(&meta, "email_id") {
+        match meta_str(&meta, "account_id") {
+            Some(account_id) => format!("{account_id}:{email_id}"),
+            None => email_id,
+        }
+    } else if let Some(uid) = meta.get("uid").and_then(Value::as_u64) {
+        let uv = meta.get("uid_validity").and_then(Value::as_u64).unwrap_or(0);
+        let mb = meta_str(&meta, "mailbox").unwrap_or_else(|| "INBOX".to_owned());
+        format!("{mb}:{uv}:{uid}")
+    } else if let Some(mid) = meta_str(&meta, "message_id") {
+        mid
+    } else {
+        capture.id.to_string()
+    };
     let from = meta_str(&meta, "from")
         .or_else(|| header_line(&capture.content, "From"))
         .unwrap_or_default();
@@ -190,7 +203,7 @@ fn capture_to_calendar_event(capture: &RawCapture) -> Option<CalendarEventRecord
     let (starts_at, ends_at) = if let Some(start) = start_utc {
         let end = end_utc.unwrap_or_else(|| {
             if all_day {
-                start + Duration::days(1)
+                start.checked_add_signed(Duration::days(1)).unwrap_or(start)
             } else {
                 start
             }
@@ -198,7 +211,7 @@ fn capture_to_calendar_event(capture: &RawCapture) -> Option<CalendarEventRecord
         (start, end)
     } else if let Some(date) = local_date {
         let start = date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc();
-        let end = end_utc.unwrap_or_else(|| start + Duration::days(1));
+        let end = end_utc.unwrap_or_else(|| start.checked_add_signed(Duration::days(1)).unwrap_or(start));
         (start, end)
     } else if cancelled {
         // Bare Google Calendar tombstone (no summary, no start/end).
@@ -207,16 +220,11 @@ fn capture_to_calendar_event(capture: &RawCapture) -> Option<CalendarEventRecord
         return None;
     };
 
-    let title = meta_str(&meta, "summary").unwrap_or_else(|| {
-        if cancelled {
-            String::new()
-        } else {
-            "(No title)".to_owned()
-        }
-    });
-    if !cancelled && meta_str(&meta, "summary").is_none() {
-        return None;
-    }
+    let title = match meta_str(&meta, "summary") {
+        Some(summary) => summary,
+        None if cancelled => String::new(),
+        None => return None,
+    };
 
     let description_preview = capture
         .content
@@ -250,90 +258,167 @@ fn capture_to_calendar_event(capture: &RawCapture) -> Option<CalendarEventRecord
 }
 
 impl SqliteStore {
-    /// Idempotent startup backfill from non-expired `raw_captures` (`email` and `calendar`
+    /// One-shot batched startup backfill from non-expired `raw_captures` (`email` and `calendar`
     /// domains) into first-class encrypted `emails` and `calendar_events` tables (Issue #115a,
     /// `ADR-063`).
     ///
-    /// Processes captures oldest-first so newer edits and cancelled calendar tombstones supersede
-    /// older captures, and never overwrites rows in `emails`/`calendar_events` whose `updated_at`
-    /// is already at or after the capture's timestamp.
+    /// Guarded by a completion marker in `vault_meta` so it runs once on upgrade from pre-V20 and
+    /// never resurrects rows later erased by connector disconnect or `forget_since`. Processes
+    /// captures in bounded batches (500 rows) oldest-first so newer edits and cancelled calendar
+    /// tombstones supersede older captures, and counts/skips any malformed capture rather than
+    /// aborting migration of the rest of the vault.
     pub async fn backfill_email_and_calendar_from_raw_captures(&self) -> StoreResult<BackfillCounts> {
         let now = Utc::now();
+        let now_s = fmt_ts(now);
         self.with_writer(move |conn, cipher| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let sql = format!(
-                "SELECT {CAPTURE_COLUMNS} FROM raw_captures
-                 WHERE expires_at > ?1 AND domain IN ('email', 'calendar')
-                 ORDER BY captured_at ASC, rowid ASC"
-            );
-            let captures = {
-                let mut stmt = tx.prepare(&sql)?;
-                let mut rows = stmt.query(params![fmt_ts(now)])?;
-                let mut list = Vec::new();
-                while let Some(row) = rows.next()? {
-                    list.push(read_capture_row(row, cipher)?);
-                }
-                list
-            };
+            let already_done: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM vault_meta WHERE key = ?1",
+                    params![BACKFILL_V20_META_KEY],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if already_done.as_deref() == Some("1") {
+                return Ok(BackfillCounts::default());
+            }
 
             let mut counts = BackfillCounts::default();
-            for capture in &captures {
-                match capture.domain {
-                    DomainTag::Email => {
-                        let email = capture_to_email(capture);
-                        let existing_updated: Option<String> = tx
-                            .query_row(
-                                "SELECT updated_at FROM emails WHERE source = ?1 AND external_id = ?2",
-                                params![&email.source, &email.external_id],
-                                |r| r.get(0),
-                            )
-                            .optional()?;
-                        if let Some(existing_s) = existing_updated {
-                            if parse_ts(&existing_s)? >= email.updated_at {
-                                continue;
-                            }
+            let mut cursor: Option<(String, i64)> = None;
+            let first_sql = format!(
+                "SELECT {CAPTURE_COLUMNS}, rowid FROM raw_captures
+                 WHERE expires_at > ?1 AND domain IN ('email', 'calendar')
+                 ORDER BY captured_at ASC, rowid ASC
+                 LIMIT ?2"
+            );
+            let next_sql = format!(
+                "SELECT {CAPTURE_COLUMNS}, rowid FROM raw_captures
+                 WHERE expires_at > ?1 AND domain IN ('email', 'calendar')
+                   AND (captured_at > ?2 OR (captured_at = ?2 AND rowid > ?3))
+                 ORDER BY captured_at ASC, rowid ASC
+                 LIMIT ?4"
+            );
+
+            loop {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut batch: Vec<Result<RawCapture, ()>> = Vec::new();
+                let mut last_cursor: Option<(String, i64)> = None;
+                {
+                    let mut stmt = if cursor.is_none() {
+                        tx.prepare(&first_sql)?
+                    } else {
+                        tx.prepare(&next_sql)?
+                    };
+                    let mut rows = match &cursor {
+                        None => stmt.query(params![&now_s, BACKFILL_BATCH_SIZE])?,
+                        Some((ts, rowid)) => {
+                            stmt.query(params![&now_s, ts, rowid, BACKFILL_BATCH_SIZE])?
                         }
-                        upsert_email_tx(&tx, cipher, &email, now)?;
-                        counts.emails_backfilled += 1;
-                    }
-                    DomainTag::Calendar => {
-                        let Some(event) = capture_to_calendar_event(capture) else {
-                            continue;
-                        };
-                        let existing: Option<(String, String)> = tx
-                            .query_row(
-                                "SELECT status, updated_at FROM calendar_events
-                                 WHERE source = ?1 AND calendar_id = ?2 AND external_id = ?3",
-                                params![&event.source, &event.calendar_id, &event.external_id],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
-                            )
-                            .optional()?;
-                        if let Some((existing_status, existing_s)) = existing {
-                            let existing_ts = parse_ts(&existing_s)?;
-                            // Never let an older capture resurrect a cancelled event, and skip
-                            // captures already applied at or after this timestamp.
-                            let already_cancelled = existing_status == "cancelled";
-                            let is_newer_tombstone =
-                                event.status == CalendarEventStatus::Cancelled && !already_cancelled;
-                            if existing_ts > event.updated_at
-                                || (existing_ts == event.updated_at && !is_newer_tombstone)
-                                || (already_cancelled && event.status != CalendarEventStatus::Cancelled && existing_ts >= event.updated_at)
-                            {
-                                continue;
-                            }
-                        }
-                        let is_tombstone = event.status == CalendarEventStatus::Cancelled;
-                        upsert_calendar_event_tx(&tx, cipher, &event, now)?;
-                        if is_tombstone {
-                            counts.calendar_tombstones_applied += 1;
-                        } else {
-                            counts.calendar_events_backfilled += 1;
+                    };
+                    while let Some(row) = rows.next()? {
+                        let raw_captured_at: String = row.get(6)?;
+                        let rowid: i64 = row.get(9)?;
+                        last_cursor = Some((raw_captured_at, rowid));
+                        match read_capture_row(row, cipher) {
+                            Ok(cap) => batch.push(Ok(cap)),
+                            Err(_) => batch.push(Err(())),
                         }
                     }
-                    _ => {}
                 }
+
+                let fetched = batch.len() as i64;
+                for item in batch {
+                    let Ok(capture) = item else {
+                        counts.skipped_malformed += 1;
+                        continue;
+                    };
+                    match capture.domain {
+                        DomainTag::Email => {
+                            let email = capture_to_email(&capture);
+                            let ext_idx = email_external_id_index(cipher, &email.external_id);
+                            let existing_updated: Option<String> = tx
+                                .query_row(
+                                    "SELECT updated_at FROM emails
+                                     WHERE (source = ?1 AND external_id_index = ?2)
+                                        OR (id = ?3 AND source = ?1)",
+                                    params![&email.source, &ext_idx, email.id.to_string()],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            if let Some(existing_s) = existing_updated {
+                                if parse_ts(&existing_s).is_ok_and(|ts| ts >= email.updated_at) {
+                                    continue;
+                                }
+                            }
+                            if upsert_email_tx(&tx, cipher, &email, now).is_ok() {
+                                counts.emails_backfilled += 1;
+                            } else {
+                                counts.skipped_malformed += 1;
+                            }
+                        }
+                        DomainTag::Calendar => {
+                            let Some(event) = capture_to_calendar_event(&capture) else {
+                                counts.skipped_malformed += 1;
+                                continue;
+                            };
+                            let cal_idx = calendar_id_index(cipher, &event.calendar_id);
+                            let ext_idx = calendar_external_id_index(cipher, &event.external_id);
+                            let existing: Option<(String, String)> = tx
+                                .query_row(
+                                    "SELECT status, updated_at FROM calendar_events
+                                     WHERE (source = ?1 AND calendar_id_index = ?2 AND external_id_index = ?3)
+                                        OR (id = ?4 AND source = ?1)",
+                                    params![
+                                        &event.source,
+                                        &cal_idx,
+                                        &ext_idx,
+                                        event.id.to_string(),
+                                    ],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .optional()?;
+                            if let Some((existing_status, existing_s)) = existing {
+                                if let Ok(existing_ts) = parse_ts(&existing_s) {
+                                    let already_cancelled = existing_status == "cancelled";
+                                    let is_newer_tombstone =
+                                        event.status == CalendarEventStatus::Cancelled
+                                            && !already_cancelled;
+                                    if existing_ts > event.updated_at
+                                        || (existing_ts == event.updated_at && !is_newer_tombstone)
+                                        || (already_cancelled
+                                            && event.status != CalendarEventStatus::Cancelled
+                                            && existing_ts >= event.updated_at)
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let is_tombstone = event.status == CalendarEventStatus::Cancelled;
+                            if upsert_calendar_event_tx(&tx, cipher, &event, now).is_ok() {
+                                if is_tombstone {
+                                    counts.calendar_tombstones_applied += 1;
+                                } else {
+                                    counts.calendar_events_backfilled += 1;
+                                }
+                            } else {
+                                counts.skipped_malformed += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                if fetched < BACKFILL_BATCH_SIZE {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?1, '1')",
+                        params![BACKFILL_V20_META_KEY],
+                    )?;
+                    tx.commit()?;
+                    break;
+                }
+                tx.commit()?;
+                cursor = last_cursor;
             }
-            tx.commit()?;
+
             Ok(counts)
         })
         .await

@@ -179,22 +179,32 @@ pub(super) async fn offered_tools(
         tools.push(crate::os_tools::search_conversations_tool_definition());
     }
     // Issue #115a (`ADR-063`): offer built-in `ReadOnly` local query tools `calendar__list_events`
-    // and `email__search_messages` only on local turns when the turn or carried follow-up touches
-    // `Calendar` / `Email` and the corresponding store/connector is active. Never offered on
-    // `ForceCloud` or purely `Public` turns; pins `Auto` turns local even under `OpenDefault`.
-    let calendar_query = calendar_query_offered(state, body, request, domains).await;
+    // and `email__search_messages` only on turns that are already running locally (`ForceLocal`,
+    // `stays_local`, or no cloud configured) when the turn or carried follow-up touches `Calendar`
+    // / `Email` and the corresponding store/connector is active. Never offered on `ForceCloud`,
+    // purely `Public` turns, or `Auto` turns that may ask for cloud consent (`BalancedAsk`) or
+    // route to cloud (`OpenDefault`).
+    let calendar_query =
+        calendar_query_offered(state, body, request, domains, cloud_tools, stays_local).await;
     if calendar_query {
-        if tools.len() >= tools::MAX_OFFERED {
-            tools.truncate(tools::MAX_OFFERED - 1);
+        let def = crate::mail_calendar_tools::list_events_tool_definition();
+        if !tools.iter().any(|t| t.name == def.name) {
+            if tools.len() >= tools::MAX_OFFERED {
+                tools.truncate(tools::MAX_OFFERED - 1);
+            }
+            tools.push(def);
         }
-        tools.push(crate::mail_calendar_tools::list_events_tool_definition());
     }
-    let email_query = email_query_offered(state, body, request, domains).await;
+    let email_query =
+        email_query_offered(state, body, request, domains, cloud_tools, stays_local).await;
     if email_query {
-        if tools.len() >= tools::MAX_OFFERED {
-            tools.truncate(tools::MAX_OFFERED - 1);
+        let def = crate::mail_calendar_tools::search_messages_tool_definition();
+        if !tools.iter().any(|t| t.name == def.name) {
+            if tools.len() >= tools::MAX_OFFERED {
+                tools.truncate(tools::MAX_OFFERED - 1);
+            }
+            tools.push(def);
         }
-        tools.push(crate::mail_calendar_tools::search_messages_tool_definition());
     }
     // Issue #97b (`ADR-030`): only when a provider is configured, so a hub without one keeps the
     // tool slot and the turn's local ambient context.
@@ -326,16 +336,25 @@ fn is_request_purely_public(request: &RouteRequest) -> bool {
 
 /// Issue #115a (`ADR-063`): whether `calendar__list_events` may be offered on this turn.
 ///
-/// Offered only on local turns (never `ForceCloud`, never purely `Public`) when the turn or
-/// carried follow-up touches `Calendar`, is not a reminder/schedule creation prompt, and a
-/// calendar connector or stored `calendar_events` row is active.
+/// Offered only on turns already running locally (`ForceLocal`, `stays_local`, or no cloud
+/// configured — never `ForceCloud`, never purely `Public`, never hijacking `AskBeforeCloud`
+/// `consent_required` or `OpenDefault` cloud routing) when the turn or carried follow-up touches
+/// `Calendar`, is not a reminder/schedule creation prompt, and a calendar connector or stored
+/// `calendar_events` row is active.
 async fn calendar_query_offered(
     state: &AppState,
     body: &ChatRequest,
     request: &RouteRequest,
     domains: &BTreeSet<DomainTag>,
+    cloud_tools: Option<bool>,
+    stays_local: bool,
 ) -> bool {
-    if body.target == RouteTarget::ForceCloud || is_request_purely_public(request) {
+    let local_turn = match body.target {
+        RouteTarget::ForceCloud => false,
+        RouteTarget::ForceLocal => true,
+        RouteTarget::Auto => stays_local || cloud_tools.is_none(),
+    };
+    if !local_turn || is_request_purely_public(request) {
         return false;
     }
     let registered = state
@@ -375,16 +394,25 @@ async fn calendar_query_offered(
 
 /// Issue #115a (`ADR-063`): whether `email__search_messages` may be offered on this turn.
 ///
-/// Offered only on local turns (never `ForceCloud`, never purely `Public`) when the turn or
-/// carried follow-up touches `Email`, is not an email compose/send or reminder-creation prompt,
-/// and an email connector or stored `emails` row is active.
+/// Offered only on turns already running locally (`ForceLocal`, `stays_local`, or no cloud
+/// configured — never `ForceCloud`, never purely `Public`, never hijacking `AskBeforeCloud`
+/// `consent_required` or `OpenDefault` cloud routing) when the turn or carried follow-up touches
+/// `Email`, is not an email compose/send or reminder-creation prompt, and an email connector or
+/// stored `emails` row is active.
 async fn email_query_offered(
     state: &AppState,
     body: &ChatRequest,
     request: &RouteRequest,
     domains: &BTreeSet<DomainTag>,
+    cloud_tools: Option<bool>,
+    stays_local: bool,
 ) -> bool {
-    if body.target == RouteTarget::ForceCloud || is_request_purely_public(request) {
+    let local_turn = match body.target {
+        RouteTarget::ForceCloud => false,
+        RouteTarget::ForceLocal => true,
+        RouteTarget::Auto => stays_local || cloud_tools.is_none(),
+    };
+    if !local_turn || is_request_purely_public(request) {
         return false;
     }
     let registered = state

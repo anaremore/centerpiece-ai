@@ -1094,6 +1094,7 @@ fn email_to_ingest_item(
     }
 
     let metadata_json = serde_json::to_string(&json!({
+        "account_id": account_id,
         "email_id": email.id,
         "thread_id": email.thread_id,
         "subject": subject,
