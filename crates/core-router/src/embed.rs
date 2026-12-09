@@ -39,17 +39,6 @@ pub(crate) const EMBED_NUM_GPU: u32 = 0;
 pub const MAX_EMBED_INPUT_CHARS: usize = 8_000;
 /// Largest embedding accepted from the server.
 pub const MAX_EMBED_DIMS: usize = core_store::sqlite::MAX_EMBEDDING_DIMS;
-/// Embedding model families picked when none is configured, best first.
-pub const PREFERRED_EMBEDDING_MODELS: &[&str] = &[
-    "nomic-embed-text",
-    "mxbai-embed-large",
-    "snowflake-arctic-embed2",
-    "snowflake-arctic-embed",
-    "bge-m3",
-    "qwen3-embedding",
-    "embeddinggemma",
-    "all-minilm",
-];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -88,8 +77,9 @@ fn endpoint(root: &Url, path: &str) -> String {
     format!("{}{path}", root.as_str().trim_end_matches('/'))
 }
 
-/// The installed embedding model to use: `configured` if installed, otherwise the first family
-/// of [`PREFERRED_EMBEDDING_MODELS`] that is installed. Cloud tags are never chosen.
+/// The installed embedding model to use: `configured` if installed, otherwise the first preferred
+/// embedding model from the bundled `models.json` catalog ([`crate::catalog::model_catalog`]) that
+/// is installed. Cloud tags are never chosen.
 #[must_use]
 pub fn choose_embedding_model(installed: &[LocalModelInfo], configured: Option<&str>) -> Option<String> {
     let usable = |name: &str| validate_local_model_tag(name).is_ok();
@@ -107,14 +97,17 @@ pub fn choose_embedding_model(installed: &[LocalModelInfo], configured: Option<&
                 .map(|info| info.name.clone());
         }
     }
-    PREFERRED_EMBEDDING_MODELS.iter().find_map(|family| {
-        installed
-            .iter()
-            .map(|info| info.name.as_str())
-            .filter(|name| usable(name))
-            .find(|name| name.split(':').next() == Some(*family))
-            .map(str::to_owned)
-    })
+    crate::catalog::model_catalog()
+        .preferred_embedding_tags()
+        .find_map(|tag| {
+            let family = tag.split(':').next().unwrap_or(tag);
+            installed
+                .iter()
+                .map(|info| info.name.as_str())
+                .filter(|name| usable(name))
+                .find(|name| name.split(':').next() == Some(family))
+                .map(str::to_owned)
+        })
 }
 
 impl LocalEmbedder {

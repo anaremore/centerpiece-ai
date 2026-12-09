@@ -98,9 +98,6 @@ pub const VISION_SIBLING_KEEP_ALIVE: &str = "2m";
 /// Issue #95: upper bound on `options.num_ctx` for an auto-routed sibling vision model.
 pub const VISION_SIBLING_MAX_NUM_CTX: u32 = 16_384;
 
-/// Issue #95: default VRAM-safe Ollama vision model tag when hardware memory is unknown or `< 8 GiB`.
-pub const DEFAULT_RECOMMENDED_VISION_MODEL: &str = "gemma3:4b";
-
 /// Issue #74: Ollama `num_ctx` when the GPU is unknown: room for a full local prompt (Zone 1
 /// with tools, about 6,000 tokens of Zone 2, Zone 3 and the answer).
 pub const DEFAULT_OLLAMA_NUM_CTX: u32 = 16_384;
@@ -108,22 +105,12 @@ pub const DEFAULT_OLLAMA_NUM_CTX: u32 = 16_384;
 /// Smallest and largest `num_ctx` accepted from the configuration.
 pub const OLLAMA_NUM_CTX_RANGE: std::ops::RangeInclusive<u32> = 2_048..=262_144;
 
-/// Issue #74: the Ollama `num_ctx` for the memory a model can use (GiB of VRAM, or the usable
-/// share of unified memory; `None` when unknown). Tiered like the recommended models (ADR-031):
-/// the KV cache of a context this long fits next to the model the tier recommends.
-///
-/// - `>= 24 GiB` (`qwen3:30b-a3b`): 32,768
-/// - `>= 12 GiB` (`qwen3:14b` / `qwen3:8b`): 16,384
-/// - `< 12 GiB` (`qwen3:8b` on 8 GiB, small models): 12,288
-/// - unknown: [`DEFAULT_OLLAMA_NUM_CTX`]
+/// Issue #74 / Issue #111: the Ollama `num_ctx` for the memory a model can use (GiB of VRAM, or
+/// the usable share of unified memory; `None` when unknown), sourced from the bundled `models.json`
+/// catalog ([`crate::catalog::model_catalog`]).
 #[must_use]
 pub fn ollama_num_ctx_for_memory(usable_gib: Option<f64>) -> u32 {
-    match usable_gib {
-        Some(gib) if gib >= 24.0 => 32_768,
-        Some(gib) if gib >= 12.0 => 16_384,
-        Some(_) => 12_288,
-        None => DEFAULT_OLLAMA_NUM_CTX,
-    }
+    crate::catalog::model_catalog().ollama_num_ctx_for_memory(usable_gib)
 }
 
 /// Issue #74: an Ollama `keep_alive`: a whole number of seconds (`"-1"` keeps the model loaded,

@@ -1,0 +1,214 @@
+{
+  "catalog_version": 1,
+  "updated_at": "2026-12-09",
+  "unknown_hardware_tags": [
+    "qwen2.5:3b",
+    "qwen2.5:7b"
+  ],
+  "tiers": [
+    {
+      "tag": "qwen2.5:3b",
+      "fallbacks": [],
+      "min_memory_gib": 0.0,
+      "num_ctx": 12288,
+      "family": "qwen2.5",
+      "notes": "Baseline tier for < 8 GiB usable memory (e.g. 6 GiB VRAM or 8 GiB unified Apple Silicon at 75%). Initial ADR-031 baseline; promote newer small open-weight models via eval-harness.",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "qwen3:8b",
+      "fallbacks": [
+        "qwen2.5:7b"
+      ],
+      "min_memory_gib": 8.0,
+      "num_ctx": 12288,
+      "family": "qwen3",
+      "notes": "8-11.9 GiB usable memory (~5 GB Q4 with 12k KV cache headroom). Initial ADR-031 baseline.",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "qwen3:8b",
+      "fallbacks": [
+        "qwen2.5:7b"
+      ],
+      "min_memory_gib": 12.0,
+      "num_ctx": 16384,
+      "family": "qwen3",
+      "notes": "12-13.9 GiB usable memory (e.g. RTX 3060 12 GB or 16 GiB unified Apple Silicon at 75%). Fits 8B Q4 with 16k context KV cache. Initial ADR-031 baseline.",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "qwen3:14b",
+      "fallbacks": [
+        "qwen3:8b"
+      ],
+      "min_memory_gib": 14.0,
+      "num_ctx": 16384,
+      "family": "qwen3",
+      "notes": "14-23.9 GiB usable memory (e.g. RTX 4080/5080 16 GB or 24 GiB unified Apple Silicon at 75%). ~9 GB Q4 with 16k KV cache headroom. Initial ADR-031 baseline.",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "qwen3:30b-a3b",
+      "fallbacks": [
+        "qwen3:14b",
+        "qwen3:8b"
+      ],
+      "min_memory_gib": 24.0,
+      "num_ctx": 32768,
+      "family": "qwen3",
+      "notes": "24-47.9 GiB usable memory (e.g. RTX 3090/4090 24 GB or 32 GiB unified Apple Silicon at 75%). 30B-A3B MoE (~19 GB Q4, 3B active) with 32k KV cache. Initial ADR-031 baseline.",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "qwen3:30b-a3b",
+      "fallbacks": [
+        "qwen3:14b",
+        "qwen3:8b"
+      ],
+      "min_memory_gib": 48.0,
+      "num_ctx": 32768,
+      "family": "qwen3",
+      "notes": "48 GiB+ usable memory (e.g. 64 GiB+ unified Apple Silicon or dual-24 GB workstation). Tracks the 24 GiB MoE baseline until a larger open-weight model passes eval-harness.",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    }
+  ],
+  "vision_tiers": [
+    {
+      "tag": "gemma3:4b",
+      "min_memory_gib": 0.0,
+      "family": "gemma3",
+      "notes": "Default VRAM-safe local vision model for unknown hardware or < 8 GiB usable memory (~3.3 GB at Q4; Issue #95).",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "qwen2.5vl:7b",
+      "min_memory_gib": 8.0,
+      "family": "qwen2.5vl",
+      "notes": "Local vision model for >= 8 GiB usable memory (~6 GB at Q4; Issue #95).",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    }
+  ],
+  "embed_models": [
+    {
+      "tag": "nomic-embed-text",
+      "min_memory_gib": 0.0,
+      "family": "nomic-embed-text",
+      "notes": "Default local embedding model; runs on CPU (num_gpu: 0, ADR-027/ADR-031) so it never evicts the resident GPU chat model.",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "mxbai-embed-large",
+      "min_memory_gib": 0.0,
+      "family": "mxbai-embed-large",
+      "notes": "High-accuracy local embedding fallback; CPU-pinned (num_gpu: 0).",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "snowflake-arctic-embed2",
+      "min_memory_gib": 0.0,
+      "family": "snowflake-arctic-embed2",
+      "notes": "Multilingual local embedding fallback; CPU-pinned (num_gpu: 0).",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "snowflake-arctic-embed",
+      "min_memory_gib": 0.0,
+      "family": "snowflake-arctic-embed",
+      "notes": "Local embedding fallback; CPU-pinned (num_gpu: 0).",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "bge-m3",
+      "min_memory_gib": 0.0,
+      "family": "bge-m3",
+      "notes": "Multilingual dense local embedding fallback; CPU-pinned (num_gpu: 0).",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "qwen3-embedding",
+      "min_memory_gib": 0.0,
+      "family": "qwen3-embedding",
+      "notes": "Qwen3 local embedding fallback; CPU-pinned (num_gpu: 0).",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "embeddinggemma",
+      "min_memory_gib": 0.0,
+      "family": "embeddinggemma",
+      "notes": "Gemma local embedding fallback; CPU-pinned (num_gpu: 0).",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    },
+    {
+      "tag": "all-minilm",
+      "min_memory_gib": 0.0,
+      "family": "all-minilm",
+      "notes": "Lightweight local embedding fallback; CPU-pinned (num_gpu: 0).",
+      "eval_verified": {
+        "replay_cases": 0,
+        "tool_ast_accuracy": null,
+        "date": "2026-04-01"
+      }
+    }
+  ]
+}
