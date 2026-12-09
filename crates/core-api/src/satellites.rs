@@ -1849,6 +1849,7 @@ impl SatelliteBrain for StateBrain {
             request.surface = TurnSurface::QuickChat;
             request.effort = ReasoningEffort::Off;
             request.max_tokens = Some(MAX_CHAT_TOKENS);
+            let request = crate::weather::with_prehydrated_card(&self.state, request).await;
             let _foreground_guard = self.state.router.begin_foreground_turn();
             let mut stream = self
                 .state
@@ -1912,6 +1913,7 @@ impl SatelliteBrain for StateBrain {
             request.surface = TurnSurface::QuickChat;
             request.effort = ReasoningEffort::Off;
             request.max_tokens = Some(MAX_CHAT_TOKENS);
+            let request = crate::weather::with_prehydrated_card(&self.state, request).await;
             let _foreground_guard = self.state.router.begin_foreground_turn();
             let mut stream = self
                 .state
