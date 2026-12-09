@@ -25,7 +25,7 @@ use core_connectors::{hue::parse_hue_color, HueSnapshot};
 use serde_json::{json, Map, Value};
 
 use crate::hue_tools::{ACTIVATE_SCENE, HUE_SERVER_ID, SET_LIGHT, SET_ROOM_LIGHT};
-use crate::spotify_tools::{CONTROL, SPOTIFY_SERVER_ID};
+use crate::spotify_tools::{CONTROL, PLAY, SPOTIFY_SERVER_ID};
 use crate::AppState;
 
 /// Longest message (in characters) that can be a reflex. Commands are short; anything longer is
@@ -150,6 +150,9 @@ fn spotify_action(utterance: &str) -> Option<ReflexAction> {
             ("previous", "Back one track.".to_owned())
         }
         _ => {
+            if let Some(play) = spotify_play_action(utterance) {
+                return Some(play);
+            }
             let percent = volume_percent(utterance)?;
             let mut arguments = Map::new();
             arguments.insert("action".to_owned(), json!("volume"));
@@ -167,6 +170,66 @@ fn spotify_action(utterance: &str) -> Option<ReflexAction> {
     Some(ReflexAction {
         server: SPOTIFY_SERVER_ID,
         tool: CONTROL,
+        arguments,
+        confirmation,
+    })
+}
+
+/// Matches `"play <query> [on spotify]"` (e.g. `"play the rolling stones on spotify"`,
+/// `"play some jazz"`, `"play playlist chill"`, `"play music"`). Rejects non-playback idioms
+/// (`"play chess"`, `"play around with rust"`) via [`crate::spotify_tools::asks_for_playback`].
+fn spotify_play_action(utterance: &str) -> Option<ReflexAction> {
+    if !crate::spotify_tools::asks_for_playback(utterance) {
+        return None;
+    }
+    let rest = if utterance == "play" {
+        ""
+    } else {
+        utterance.strip_prefix("play ")?.trim()
+    };
+    let rest = rest
+        .strip_suffix(" on spotify")
+        .or_else(|| rest.strip_suffix(" from spotify"))
+        .or_else(|| rest.strip_suffix(" in spotify"))
+        .unwrap_or(rest)
+        .trim();
+
+    let (kind, query) = if let Some(q) = rest
+        .strip_prefix("playlist ")
+        .or_else(|| rest.strip_prefix("the playlist "))
+        .or_else(|| rest.strip_prefix("my playlist "))
+    {
+        (Some("playlist"), q.trim())
+    } else if let Some(q) = rest.strip_suffix(" playlist") {
+        let q = q.strip_prefix("the ").or_else(|| q.strip_prefix("my ")).unwrap_or(q);
+        (Some("playlist"), q.trim())
+    } else if let Some(q) = rest
+        .strip_prefix("album ")
+        .or_else(|| rest.strip_prefix("the album "))
+    {
+        (Some("album"), q.trim())
+    } else if let Some(q) = rest.strip_suffix(" album") {
+        let q = q.strip_prefix("the ").unwrap_or(q);
+        (Some("album"), q.trim())
+    } else {
+        (None, rest)
+    };
+
+    let mut arguments = Map::new();
+    let confirmation = match query {
+        "" | "music" | "some music" | "something" | "spotify" => "Playing.".to_owned(),
+        q => {
+            let q = q.strip_prefix("some ").unwrap_or(q).trim();
+            arguments.insert("query".to_owned(), json!(q));
+            if let Some(k) = kind {
+                arguments.insert("kind".to_owned(), json!(k));
+            }
+            format!("Playing {q}.")
+        }
+    };
+    Some(ReflexAction {
+        server: SPOTIFY_SERVER_ID,
+        tool: PLAY,
         arguments,
         confirmation,
     })

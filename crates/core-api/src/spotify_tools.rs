@@ -85,7 +85,7 @@ fn match_preferred_device<'a>(
 }
 
 const STATUS: &str = "status";
-const PLAY: &str = "play";
+pub(crate) const PLAY: &str = "play";
 pub(crate) const CONTROL: &str = "control";
 const LIBRARY: &str = "library";
 /// Results a `play` search asks for (at most `MAX_SEARCH_LIMIT`, 10).

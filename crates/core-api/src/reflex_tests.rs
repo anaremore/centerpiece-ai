@@ -207,8 +207,8 @@ fn anything_uncertain_falls_through_to_the_model() {
         "dim office to 30.5%",
         "volume 101",
         "make the office #ff00ff",
-        // Not a transport command.
-        "play some jazz",
+        // Not a playback/transport command.
+        "play chess",
         "pause the office lights",
         "what's next",
         "",
@@ -670,5 +670,33 @@ fn local_time_and_date_reflexes_answer_unambiguous_queries_and_skip_ambiguous_on
         "What time is my next meeting?",
     ] {
         assert_eq!(match_local_reply_at(q, fixed), None, "{q}");
+    }
+}
+
+#[test]
+fn spotify_play_reflex_matches_queries_and_rejects_non_playback_idioms() {
+    let sources = ReflexSources {
+        hue: None,
+        spotify: true,
+    };
+
+    let stones = match_reflex("Play the Rolling Stones on Spotify.", &sources)
+        .expect("rolling stones matched");
+    assert_eq!(stones.server, "spotify");
+    assert_eq!(stones.tool, "play");
+    assert_eq!(stones.arguments.get("query"), Some(&json!("the rolling stones")));
+
+    let playlist = match_reflex("play my chill vibes playlist", &sources)
+        .expect("playlist matched");
+    assert_eq!(playlist.tool, "play");
+    assert_eq!(playlist.arguments.get("query"), Some(&json!("chill vibes")));
+    assert_eq!(playlist.arguments.get("kind"), Some(&json!("playlist")));
+
+    let bare = match_reflex("play some music", &sources).expect("bare music matched");
+    assert_eq!(bare.tool, "play");
+    assert!(bare.arguments.is_empty());
+
+    for non_music in ["play chess", "play around with rust", "play games"] {
+        assert_eq!(match_reflex(non_music, &sources), None, "{non_music}");
     }
 }

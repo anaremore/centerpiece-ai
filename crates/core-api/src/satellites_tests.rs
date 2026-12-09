@@ -1961,13 +1961,52 @@ async fn satellite_create_and_patch_normalize_empty_spotify_device_id() {
     state.satellites().shutdown().await;
 }
 
-/// Issue #116 (SF-2): `StateBrain::reflex` preserves `ADR-057`'s strict `force_local()` privacy
-/// boundary on voice satellite turns, blocking `RemoteCloud` Spotify Web API calls even when
-/// `DomainPolicy::CloudAllowed` is configured (zero outbound Spotify requests).
+/// Issue #116 / `ADR-057` Media amendment: Spotify reflexes on voice satellites honor
+/// `Settings -> Privacy -> Media`:
+/// - When `Media` is `LocalOnly`, the remote Spotify Web API call is refused (zero outbound writes).
+/// - When `Media` is `CloudAllowed`, the Spotify reflex runs and targets the satellite's room
+///   speaker, while all room audio, transcripts, and LLM chat turns remain strictly `force_local()`.
 #[tokio::test]
 async fn satellite_reflex_enforces_local_only_boundary_for_remote_spotify() {
     use core_connectors::spotify::fake::{connect_account, FakeSpotifyWeb, NoTokenEndpoint};
 
+    let satellite = SatelliteContext {
+        id: "kitchen".into(),
+        name: "Kitchen Satellite".into(),
+        room: Some("Kitchen".into()),
+        host_ip: lan(50),
+        spotify_device_id: None,
+        spotify_bridge_enabled: true,
+    };
+
+    // 1. Media = LocalOnly -> refused, zero outbound Spotify requests.
+    let mut local_media_policy = open_policy();
+    local_media_policy.set_policy(DomainTag::Media, DomainPolicy::LocalOnly);
+    let daemon = crate::test_support::TestDaemon::with_policy(local_media_policy).await;
+    let web = FakeSpotifyWeb::new();
+    web.on("PUT", "/v1/me/player/pause", 204, "");
+    let state = daemon
+        .state
+        .clone()
+        .with_spotify_transports(Arc::new(NoTokenEndpoint), Arc::clone(&web) as _);
+    connect_account(state.spotify().provider(), "spotify").await;
+    crate::spotify_tools::sync_spotify_tools(&state).await;
+
+    let brain = StateBrain::new(state);
+    let reply = brain
+        .reflex("pause", &satellite)
+        .await
+        .expect("spotify reflex matched");
+    assert!(
+        reply.contains("only use this hub"),
+        "LocalOnly media policy must refuse remote Spotify call: {reply}"
+    );
+    assert!(
+        web.writes().is_empty(),
+        "zero outbound Spotify HTTP requests when Media is LocalOnly"
+    );
+
+    // 2. Media = CloudAllowed -> Spotify reflex runs cleanly against the API.
     let daemon = crate::test_support::TestDaemon::with_policy(open_policy()).await;
     let web = FakeSpotifyWeb::new();
     web.on("PUT", "/v1/me/player/pause", 204, "");
@@ -1979,26 +2018,12 @@ async fn satellite_reflex_enforces_local_only_boundary_for_remote_spotify() {
     crate::spotify_tools::sync_spotify_tools(&state).await;
 
     let brain = StateBrain::new(state);
-    let satellite = SatelliteContext {
-        id: "kitchen".into(),
-        name: "Kitchen Satellite".into(),
-        room: Some("Kitchen".into()),
-        host_ip: lan(50),
-        spotify_device_id: None,
-        spotify_bridge_enabled: true,
-    };
     let reply = brain
         .reflex("pause", &satellite)
         .await
         .expect("spotify reflex matched");
-    assert!(
-        reply.contains("only use this hub"),
-        "ADR-057 must refuse remote Spotify call on satellite turn: {reply}"
-    );
-    assert!(
-        web.writes().is_empty(),
-        "zero outbound Spotify HTTP requests from local-only satellite turn"
-    );
+    assert_eq!(reply, "Paused.");
+    assert_eq!(web.writes().len(), 1, "CloudAllowed media reflex calls Spotify");
 }
 
 /// Streaming LLM tokens into `SatelliteChunker` + pipelined Kokoro TTS must start synthesizing

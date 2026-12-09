@@ -1775,9 +1775,14 @@ impl SatelliteBrain for StateBrain {
             if let Some(domain) = self.state.mcp.domain(action.server) {
                 domains.insert(domain);
             }
-            // A satellite's command is local-only whatever the policy says (ADR-057).
-            let tainted =
-                TaintedContext::new_multi(call, domains, TrustTaint::TrustedUser).force_local();
+            // ADR-057: satellite commands are local-only, with one narrow owner-governed exception
+            // for built-in Spotify (`DomainTag::Media`) reflexes so room satellites can play/control
+            // Spotify when `Settings -> Privacy -> Media` is `CloudAllowed` (room audio, transcripts,
+            // LLM turns, and every other domain remain strictly `force_local()`).
+            let mut tainted = TaintedContext::new_multi(call, domains, TrustTaint::TrustedUser);
+            if action.server != crate::spotify_tools::SPOTIFY_SERVER_ID {
+                tainted = tainted.force_local();
+            }
             let policy = self.state.router.policy().await;
             let gate = GateContext {
                 policy: &policy,
@@ -1788,6 +1793,18 @@ impl SatelliteBrain for StateBrain {
                 Ok(McpInvokeOutcome::Completed { output }) => {
                     if output.as_local_ref().is_error {
                         "That could not be done.".to_owned()
+                    } else if action.server == crate::spotify_tools::SPOTIFY_SERVER_ID
+                        && action.tool == crate::spotify_tools::PLAY
+                    {
+                        output
+                            .as_local_ref()
+                            .content
+                            .iter()
+                            .find_map(|item| item.get("text").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or(action.confirmation)
                     } else {
                         action.confirmation
                     }
