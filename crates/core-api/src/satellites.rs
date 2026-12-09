@@ -515,7 +515,9 @@ struct CaptureStep {
 /// - `trailing_silence_ms = 1_100`: natural conversational pause after speech.
 /// - `max_utterance_ms = 30_000`: aligns with `MAX_CAPTURE_BYTES` (30 s at 16 kHz i16).
 /// - `max_initial_silence_ms = 5_000`: cleanly close false wake-word triggers in 5 s.
-/// - `min_rms_threshold = 0.012`: far-field ES7210 room-mic floor (adaptive 2.5x noise floor).
+/// - `min_rms_threshold = 0.0025`: far-field ES7210 room-mic floor (`~82` / `32768`, ~4–5× above
+///   the Waveshare ESP32-S3-Audio-Board idle noise floor of `14–20`, with adaptive `2.5×` noise
+///   tracking so noisier rooms automatically raise the floor).
 fn satellite_endpointer() -> SpeechEndpointer {
     let config = EndpointerConfig {
         sample_rate_hz: 16_000,
@@ -523,10 +525,37 @@ fn satellite_endpointer() -> SpeechEndpointer {
         trailing_silence_ms: 1_100,
         max_utterance_ms: 30_000,
         max_initial_silence_ms: 5_000,
-        min_rms_threshold: 0.012,
+        min_rms_threshold: 0.0025,
         speech_multiplier: 2.5,
     };
     SpeechEndpointer::new(config).expect("valid static satellite endpointer config")
+}
+
+/// Applies bounded peak normalization in-place to captured 16-bit LE satellite PCM so quiet
+/// far-field ES7210 room speech (typically `-35` to `-40 dBFS` after SpeexDSP AEC) reaches
+/// Parakeet STT at a healthy level (`-6 dBFS` target, max `+24 dB` gain), while leaving pure
+/// silence (`peak < 64` ≈ `-54 dBFS`) untouched.
+fn normalize_satellite_pcm16_le_in_place(pcm_le: &mut [u8]) {
+    const TARGET_PEAK: f32 = 16_384.0; // -6 dBFS
+    const MIN_PEAK: u32 = 64; // ~ -54 dBFS: leave silence untouched
+    const MAX_GAIN: f32 = 16.0; // +24 dB ceiling
+
+    let mut peak: u32 = 0;
+    for chunk in pcm_le.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(*chunk);
+        peak = peak.max(sample.unsigned_abs() as u32);
+    }
+    if peak < MIN_PEAK || (peak as f32) >= TARGET_PEAK {
+        return;
+    }
+    let gain = (TARGET_PEAK / peak as f32).min(MAX_GAIN);
+    for chunk in pcm_le.as_chunks_mut::<2>().0 {
+        let sample = i16::from_le_bytes(*chunk);
+        let scaled = (f32::from(sample) * gain)
+            .round()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        *chunk = scaled.to_le_bytes();
+    }
 }
 
 impl Capture {
@@ -1105,8 +1134,9 @@ async fn run_turn(parts: &TurnParts, satellite: &SatelliteContext, audio: Zeroiz
 async fn turn_steps(
     parts: &TurnParts,
     satellite: &SatelliteContext,
-    audio: Zeroizing<Vec<u8>>,
+    mut audio: Zeroizing<Vec<u8>>,
 ) -> Result<(&'static str, bool), TurnError> {
+    normalize_satellite_pcm16_le_in_place(&mut audio);
     let wav = pcm16_16k_wav(&audio);
     drop(audio);
     let transcript = parts.brain.transcribe(wav).await?;
