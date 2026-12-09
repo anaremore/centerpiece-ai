@@ -27,6 +27,7 @@ Updated by the Planner on every dispatch, review transition, and merge (periodic
     - **#108b (Tier B, speed win):** Streaming VAD-endpointed STT (Silero VAD auto-stop + chunked 16 kHz WebSocket audio streaming on desktop Quick Chat & mobile, cutting ~400–800 ms off voice turnaround).
     - **#108c (Tier B, hands-free desktop):** Pure-Rust `openWakeWord` ONNX (`melspectrogram.onnx` + `embedding.onnx`) inside `core-voice` (`ort`, ~1% CPU, zero Python/cloud) for always-on desktop wake-word.
     - **#108d (Tier A, room-mic privacy):** Local `ECAPA-TDNN` ONNX speaker verification in `core-voice` for ESP32-S3 room satellites — guests/TV audio stay restricted to `Public`/`SmartHome`, while the Owner's enrolled voiceprint unlocks personal vault domains.
+11. **#109 (`v0.9`, Tier B):** **Zero-Key Local Weather Tool & `ResponseCard::Weather` (Open-Meteo)** — optional user-configured city/coordinates in Settings (never auto-GPS or IP geolocation), strictly-`{Public}` pinned-DNS HTTPS fetch to Open-Meteo (`api.open-meteo.com`), compact `ResponseCard::Weather` card + morning-briefing integration with `#101`.
 
 ---
 
