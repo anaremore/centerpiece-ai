@@ -233,6 +233,38 @@ pub fn downmix_to_mono_f32<T: Copy>(
     }
 }
 
+/// Target peak amplitude (~-6 dBFS) for bounded in-place normalization of raw WASAPI/CoreAudio
+/// Push-to-Talk clips, matching browser `getUserMedia` AGC levels without clipping.
+const NORMALIZE_TARGET_PEAK: f32 = 16_384.0;
+/// Below this peak (~-54 dBFS) a clip is treated as room silence and left un-amplified.
+const NORMALIZE_MIN_PEAK: u16 = 65;
+/// Maximum gain applied (+24 dB) so quiet speech reaches VAD/ASR cleanly without boosting noise.
+const NORMALIZE_MAX_GAIN: f32 = 16.0;
+
+/// Applies bounded peak normalization in-place to 16-bit little-endian mono PCM.
+///
+/// Raw OS microphone streams (`cpal`/WASAPI) have no browser AGC, so normal speech can sit around
+/// -38 dBFS (below the daemon's 0.02 RMS VAD floor) even while the level meter visibly bounces.
+/// Pure room silence (< -54 dBFS) and already-loud clips (>= -6 dBFS) are left untouched.
+pub fn normalize_pcm16_le_in_place(pcm: &mut [u8]) {
+    let mut peak: u16 = 0;
+    for &chunk in pcm.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(chunk);
+        peak = peak.max(sample.unsigned_abs());
+    }
+    if peak < NORMALIZE_MIN_PEAK || f32::from(peak) >= NORMALIZE_TARGET_PEAK {
+        return;
+    }
+    let gain = (NORMALIZE_TARGET_PEAK / f32::from(peak)).min(NORMALIZE_MAX_GAIN);
+    for chunk in pcm.as_chunks_mut::<2>().0 {
+        let sample = i16::from_le_bytes(*chunk);
+        let scaled = (f32::from(sample) * gain)
+            .round()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        *chunk = scaled.to_le_bytes();
+    }
+}
+
 /// Drains all currently available samples from `consumer` through `resampler` into `out`,
 /// feeding `meter` if given. Returns `true` if `max_bytes` was reached.
 pub fn drain_consumer(
@@ -281,6 +313,7 @@ impl CaptureCtx {
         while let Ok(reply) = self.snapshots.try_recv() {
             let mut copy = Zeroizing::new(Vec::with_capacity(pcm.len()));
             copy.extend_from_slice(pcm);
+            normalize_pcm16_le_in_place(&mut copy);
             let _ = reply.try_send(copy);
         }
     }
@@ -658,12 +691,48 @@ fn run_capture_thread(mut ctx: CaptureCtx) -> Result<Zeroizing<Vec<u8>>, String>
         None,
     );
 
+    normalize_pcm16_le_in_place(&mut pcm);
     Ok(pcm)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_pcm16_boosts_quiet_speech_and_leaves_silence_and_loud_clips_alone() {
+        // Quiet raw WASAPI speech (~-38 dBFS, peak 410): boosted by 16x to ~6560.
+        let mut quiet = Vec::new();
+        for s in [410_i16, -410, 200, -200] {
+            quiet.extend_from_slice(&s.to_le_bytes());
+        }
+        normalize_pcm16_le_in_place(&mut quiet);
+        let boosted: Vec<i16> = quiet
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(boosted, vec![6560, -6560, 3200, -3200]);
+
+        // Room silence (< -54 dBFS, peak 30): untouched so silence stays silent.
+        let mut silence = Vec::new();
+        for s in [30_i16, -20, 10, 0] {
+            silence.extend_from_slice(&s.to_le_bytes());
+        }
+        let before = silence.clone();
+        normalize_pcm16_le_in_place(&mut silence);
+        assert_eq!(silence, before);
+
+        // Already-loud clip (>= -6 dBFS, peak 20000): untouched.
+        let mut loud = Vec::new();
+        for s in [20_000_i16, -15_000] {
+            loud.extend_from_slice(&s.to_le_bytes());
+        }
+        let before_loud = loud.clone();
+        normalize_pcm16_le_in_place(&mut loud);
+        assert_eq!(loud, before_loud);
+    }
 
     #[test]
     fn resampler_identity_at_16khz() {
