@@ -129,9 +129,9 @@ pub use lan::{
 pub use relay::{start_relay, stop_relay, RelayClient};
 pub use satellite_audio::{
     is_allowed_audio_peer, satellite_audio_router, AudioStreamFormat, LibrespotBridgeControl,
-    NoopLibrespotBridge, SatelliteAudioBridge, AUDIO_CHANNEL_CAPACITY,
-    MAX_BUFFER_BYTES_PER_SATELLITE, MAX_PCM_CHUNK_BYTES, SATELLITE_AUDIO_PATH_PREFIX,
-    STREAM_TOKEN_BYTES, STREAM_TOKEN_LEN,
+    NoopLibrespotBridge, ResolvedAudioStream, SatelliteAudioBridge, AUDIO_CHANNEL_CAPACITY,
+    AUDIO_HEADER_READ_TIMEOUT, MAX_BUFFER_BYTES_PER_SATELLITE, MAX_PCM_CHUNK_BYTES,
+    SATELLITE_AUDIO_PATH_PREFIX, STREAM_TOKEN_BYTES, STREAM_TOKEN_LEN,
 };
 pub use satellites::{
     start_satellites, SatelliteManager, MAX_CAPTURE_BYTES, MAX_SATELLITES,

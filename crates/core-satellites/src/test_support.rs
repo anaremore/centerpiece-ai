@@ -18,7 +18,8 @@ use tokio::task::JoinHandle;
 
 use crate::noise::{FrameReader, MAX_FRAME_LEN};
 use crate::proto::{
-    DeviceInfoResponse, HelloResponse, ListEntitiesMediaPlayerResponse, Message,
+    DeviceInfoResponse, HelloResponse, ListEntitiesMediaPlayerResponse, MediaPlayerStateResponse,
+    Message,
 };
 
 /// ESPHome's protocol name, written out (not `crate::noise::NOISE_PATTERN`).
@@ -124,6 +125,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MockConn<S> {
         Ok(MockSession {
             conn: self,
             transport: responder.into_transport_mode().expect("transport"),
+            states_subscribed: false,
         })
     }
 }
@@ -132,6 +134,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MockConn<S> {
 pub struct MockSession<S> {
     pub conn: MockConn<S>,
     pub transport: TransportState,
+    pub states_subscribed: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> MockSession<S> {
@@ -164,6 +167,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MockSession<S> {
     pub async fn send_message(&mut self, message: &Message) {
         self.send(message.msg_type(), &message.encode().expect("encode"))
             .await;
+    }
+
+    /// Sends `MediaPlayerStateResponse` ONLY after the client has sent `SubscribeStatesRequest`,
+    /// matching real ESPHome firmware behavior (returns `false` and sends nothing if unsubscribed).
+    pub async fn send_media_player_state(&mut self, state: &MediaPlayerStateResponse) -> bool {
+        if !self.states_subscribed {
+            return false;
+        }
+        self.send_message(&Message::MediaPlayerStateResponse(state.clone()))
+            .await;
+        true
     }
 
     pub async fn recv(&mut self) -> (u16, Vec<u8>) {
@@ -247,6 +261,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MockSession<S> {
                             .await;
                     }
                     self.send_message(&Message::ListEntitiesDoneResponse).await;
+                }
+                Message::SubscribeStatesRequest => {
+                    self.states_subscribed = true;
                 }
                 Message::SubscribeVoiceAssistantRequest(request) => return Some(request.flags),
                 _ => {}

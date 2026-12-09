@@ -669,20 +669,32 @@ impl SpotifyTools {
         let args: ControlArgs = parse(call)?;
         let slug = self.slug().await?;
         let api = &self.api;
-        let room_device_id = if matches!(args.action, ControlAction::Pause | ControlAction::Resume) {
-            if let Some(room_preferred) = current_turn_spotify_device() {
-                api.devices(&slug)
-                    .await
-                    .ok()
-                    .and_then(|devices| {
+        let room_device_id = match args.action {
+            // Pause targets the room speaker ONLY if it is currently active; otherwise pass `None`
+            // so Spotify pauses whatever device is actually playing instead of failing on an idle
+            // room speaker.
+            ControlAction::Pause => {
+                if let Some(room_preferred) = current_turn_spotify_device() {
+                    api.devices(&slug).await.ok().and_then(|devices| {
+                        match_preferred_device(&devices, &room_preferred)
+                            .filter(|d| d.is_active)
+                            .and_then(|d| d.id.clone())
+                    })
+                } else {
+                    None
+                }
+            }
+            ControlAction::Resume => {
+                if let Some(room_preferred) = current_turn_spotify_device() {
+                    api.devices(&slug).await.ok().and_then(|devices| {
                         match_preferred_device(&devices, &room_preferred)
                             .and_then(|d| d.id.clone())
                     })
-            } else {
-                None
+                } else {
+                    None
+                }
             }
-        } else {
-            None
+            _ => None,
         };
         match args.action {
             ControlAction::Pause => api

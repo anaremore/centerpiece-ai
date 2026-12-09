@@ -155,6 +155,12 @@ impl SessionSender {
         self.send(Message::ListEntitiesRequest).await
     }
 
+    /// Sends `SubscribeStatesRequest` so the device pushes entity state updates
+    /// (`MediaPlayerStateResponse`).
+    pub async fn subscribe_states(&self) -> SatelliteResult<()> {
+        self.send(Message::SubscribeStatesRequest).await
+    }
+
     /// Dispatches a `MediaPlayerCommandRequest` on this session.
     pub async fn send_media_player_command(
         &self,
@@ -254,12 +260,14 @@ pub struct SatelliteSession {
 
 impl SatelliteSession {
     /// Discovers any `MediaPlayer` entity (`ListEntitiesRequest` → `ListEntitiesDoneResponse`)
-    /// on `client`, then spawns the full-duplex session task seeded with that entity.
+    /// on `client`, subscribes to entity state updates (`SubscribeStatesRequest`), then spawns the
+    /// full-duplex session task seeded with that entity.
     pub async fn connect_and_discover<S>(mut client: SatelliteClient<S>) -> SatelliteResult<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let media_player = client.list_media_players().await?.into_iter().next();
+        client.send_message(&Message::SubscribeStatesRequest).await?;
         let (sender, receiver, task) = spawn_session_with_media_player(client, media_player);
         Ok(Self {
             sender,

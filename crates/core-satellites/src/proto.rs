@@ -14,6 +14,7 @@
 //! | 9/10| `DeviceInfoRequest` / `DeviceInfoResponse` | client / device |
 //! | 11  | `ListEntitiesRequest`            | client           |
 //! | 19  | `ListEntitiesDoneResponse`       | device           |
+//! | 20  | `SubscribeStatesRequest`         | client           |
 //! | 63  | `ListEntitiesMediaPlayerResponse`| device           |
 //! | 64  | `MediaPlayerStateResponse`       | device           |
 //! | 65  | `MediaPlayerCommandRequest`      | client           |
@@ -60,6 +61,7 @@ pub mod msg_type {
     pub const DEVICE_INFO_RESPONSE: u16 = 10;
     pub const LIST_ENTITIES_REQUEST: u16 = 11;
     pub const LIST_ENTITIES_DONE_RESPONSE: u16 = 19;
+    pub const SUBSCRIBE_STATES_REQUEST: u16 = 20;
     pub const LIST_ENTITIES_MEDIA_PLAYER_RESPONSE: u16 = 63;
     pub const MEDIA_PLAYER_STATE_RESPONSE: u16 = 64;
     pub const MEDIA_PLAYER_COMMAND_REQUEST: u16 = 65;
@@ -755,6 +757,7 @@ pub enum Message {
     DeviceInfoResponse(Box<DeviceInfoResponse>),
     ListEntitiesRequest,
     ListEntitiesDoneResponse,
+    SubscribeStatesRequest,
     ListEntitiesMediaPlayerResponse(ListEntitiesMediaPlayerResponse),
     MediaPlayerStateResponse(MediaPlayerStateResponse),
     MediaPlayerCommandRequest(MediaPlayerCommandRequest),
@@ -785,6 +788,7 @@ impl Message {
             Self::DeviceInfoResponse(_) => t::DEVICE_INFO_RESPONSE,
             Self::ListEntitiesRequest => t::LIST_ENTITIES_REQUEST,
             Self::ListEntitiesDoneResponse => t::LIST_ENTITIES_DONE_RESPONSE,
+            Self::SubscribeStatesRequest => t::SUBSCRIBE_STATES_REQUEST,
             Self::ListEntitiesMediaPlayerResponse(_) => t::LIST_ENTITIES_MEDIA_PLAYER_RESPONSE,
             Self::MediaPlayerStateResponse(_) => t::MEDIA_PLAYER_STATE_RESPONSE,
             Self::MediaPlayerCommandRequest(_) => t::MEDIA_PLAYER_COMMAND_REQUEST,
@@ -840,6 +844,7 @@ impl Message {
             | Self::DeviceInfoRequest
             | Self::ListEntitiesRequest
             | Self::ListEntitiesDoneResponse
+            | Self::SubscribeStatesRequest
             | Self::Unknown { .. } => {}
             Self::ListEntitiesMediaPlayerResponse(m) => {
                 w.string(1, &m.object_id)?;
@@ -1015,6 +1020,10 @@ impl Message {
             t::LIST_ENTITIES_DONE_RESPONSE => {
                 skip_all(payload)?;
                 Self::ListEntitiesDoneResponse
+            }
+            t::SUBSCRIBE_STATES_REQUEST => {
+                skip_all(payload)?;
+                Self::SubscribeStatesRequest
             }
             t::LIST_ENTITIES_MEDIA_PLAYER_RESPONSE => {
                 let mut m = ListEntitiesMediaPlayerResponse::default();

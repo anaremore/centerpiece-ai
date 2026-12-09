@@ -33,6 +33,7 @@ fn samples() -> Vec<Message> {
         Message::DeviceInfoRequest,
         Message::ListEntitiesRequest,
         Message::ListEntitiesDoneResponse,
+        Message::SubscribeStatesRequest,
         Message::ListEntitiesMediaPlayerResponse(ListEntitiesMediaPlayerResponse {
             object_id: "speaker_media_player".into(),
             key: 0xdead_beef,
@@ -350,7 +351,7 @@ impl Rng {
 
 #[test]
 fn fuzz_decoding_never_panics() {
-    let types: Vec<u16> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 63, 64, 65, 89, 90, 91, 92, 106, 999];
+    let types: Vec<u16> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 20, 63, 64, 65, 89, 90, 91, 92, 106, 999];
     let seeds: Vec<Vec<u8>> = samples()
         .iter()
         .map(|m| m.encode().expect("encode").to_vec())

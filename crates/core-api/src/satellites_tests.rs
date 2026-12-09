@@ -1228,6 +1228,21 @@ async fn satellite_audio_bridge_enforces_lan_peer_and_constant_time_token() {
     let pcm = wav_to_pcm16_mono(&body).expect("valid 400ms test chime WAV");
     assert_eq!(pcm.sample_rate, 16_000);
     assert_eq!(pcm.samples.len(), 6_400, "400 ms at 16 kHz");
+
+    // N-2: one-shot chime token is removed on first fetch (replaying it returns 401).
+    let mut replay = Request::builder()
+        .uri(format!("/lan/satellite-audio/{}", token.as_str()))
+        .body(Body::empty())
+        .expect("req");
+    replay
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(lan(40), 55000)));
+    let replay_resp = app.clone().oneshot(replay).await.expect("resp");
+    assert_eq!(
+        replay_resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "one-shot chime token must not replay"
+    );
 }
 
 #[tokio::test]
@@ -1438,15 +1453,22 @@ async fn satellite_voice_turn_ducks_and_resumes_media_player() {
     let mut device = accept_device_with_media_player(&listener, MAC, MP_KEY).await;
     wait_for(|| state.satellites().is_media_player_ready("kitchen")).await;
 
-    // Report that the satellite's media_player is currently playing music.
-    device
-        .send_message(&Message::MediaPlayerStateResponse(MediaPlayerStateResponse {
-            key: MP_KEY,
-            state: MediaPlayerState::Playing,
-            volume: 0.7,
-            muted: false,
-        }))
-        .await;
+    // Report that the satellite's media_player is currently playing music (only emitted if the
+    // supervisor sent SubscribeStatesRequest during setup — SF-1 fail-without-fix).
+    assert!(
+        device.states_subscribed,
+        "supervisor must send SubscribeStatesRequest during session setup"
+    );
+    assert!(
+        device
+            .send_media_player_state(&MediaPlayerStateResponse {
+                key: MP_KEY,
+                state: MediaPlayerState::Playing,
+                volume: 0.7,
+                muted: false,
+            })
+            .await
+    );
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Wake word arrives -> hub must immediately duck (Pause) before VoiceAssistantResponse.
@@ -1497,14 +1519,20 @@ async fn satellite_voice_turn_does_not_resume_when_user_asked_to_pause() {
     let mut device = accept_device_with_media_player(&listener, MAC, MP_KEY).await;
     wait_for(|| state.satellites().is_media_player_ready("kitchen")).await;
 
-    device
-        .send_message(&Message::MediaPlayerStateResponse(MediaPlayerStateResponse {
-            key: MP_KEY,
-            state: MediaPlayerState::Playing,
-            volume: 0.7,
-            muted: false,
-        }))
-        .await;
+    assert!(
+        device.states_subscribed,
+        "supervisor must send SubscribeStatesRequest during session setup"
+    );
+    assert!(
+        device
+            .send_media_player_state(&MediaPlayerStateResponse {
+                key: MP_KEY,
+                state: MediaPlayerState::Playing,
+                volume: 0.7,
+                muted: false,
+            })
+            .await
+    );
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     device.send_message(&wake()).await;
@@ -1657,5 +1685,186 @@ async fn satellite_turn_spotify_device_overrides_global_preferred_speaker() {
             .iter()
             .any(|req| req.path.contains("device_id=devKitchen2")),
         "Spotify PUT /play must target devKitchen2, got: {writes:?}"
+    );
+}
+
+/// Issue #116 (N-1): rotating a live stream token invalidates the old token while preserving the
+/// broadcast channel.
+#[tokio::test]
+async fn satellite_audio_live_token_rotation_invalidates_previous_token() {
+    let bridge = Arc::new(SatelliteAudioBridge::default());
+    let first = bridge.ensure_slot("kitchen", AudioStreamFormat::LIBRESPOT_PCM);
+    let second = bridge
+        .rotate_slot_token("kitchen")
+        .expect("rotated token");
+    assert_ne!(first.as_str(), second.as_str());
+    assert!(
+        bridge.lookup_token(&first).is_none(),
+        "previous token must be invalidated after rotation"
+    );
+    assert!(
+        bridge.lookup_token(&second).is_some(),
+        "new rotated token must resolve to the live slot"
+    );
+}
+
+/// Issue #116 (SF-4): the LAN audio listener bounds concurrent TCP connections at accept time
+/// BEFORE spawning an HTTP handler, dropping excess connections until a permit is freed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_audio_listener_bounds_connections_at_accept_time() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::{watch, Semaphore};
+
+    let bridge = Arc::new(SatelliteAudioBridge::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let conn_slots = Arc::new(Semaphore::new(2));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let router = satellite_audio_router(Arc::clone(&bridge));
+    let server = tokio::spawn(crate::satellite_audio::run_lan_audio_listeners_with(
+        vec![(addr.ip(), listener)],
+        router,
+        Arc::clone(&conn_slots),
+        Duration::from_secs(5),
+        stop_rx,
+    ));
+
+    // Occupy all 2 accept-time permits with idle TCP connections sending no headers yet.
+    let c1 = TcpStream::connect(addr).await.expect("c1");
+    let c2 = TcpStream::connect(addr).await.expect("c2");
+    wait_for(|| conn_slots.available_permits() == 0).await;
+
+    // A 3rd connection must be dropped at accept time (cannot complete an HTTP request).
+    let token = bridge.register_test_chime();
+    let mut c3 = TcpStream::connect(addr).await.expect("c3");
+    let _ = c3
+        .write_all(
+            format!(
+                "GET /lan/satellite-audio/{} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                token.as_str()
+            )
+            .as_bytes(),
+        )
+        .await;
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), c3.read(&mut buf))
+        .await
+        .expect("dropped promptly")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "excess connection beyond semaphore cap must be dropped before HTTP");
+
+    // Releasing one idle connection frees a permit so a valid fetch succeeds.
+    drop(c1);
+    wait_for(|| conn_slots.available_permits() >= 1).await;
+    let resp = reqwest::get(format!("http://{addr}/lan/satellite-audio/{}", token.as_str()))
+        .await
+        .expect("fetch after permit freed");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    drop(c2);
+    stop_tx.send_replace(true);
+    let _ = tokio::time::timeout(LONG, server).await;
+}
+
+/// Issue #116 (SF-4): slow/stalled unauthenticated LAN hosts sending incomplete HTTP headers are
+/// disconnected after the header-read timeout and their connection permit is returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn satellite_audio_listener_enforces_header_read_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::{watch, Semaphore};
+
+    let bridge = Arc::new(SatelliteAudioBridge::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let conn_slots = Arc::new(Semaphore::new(2));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let router = satellite_audio_router(Arc::clone(&bridge));
+    let server = tokio::spawn(crate::satellite_audio::run_lan_audio_listeners_with(
+        vec![(addr.ip(), listener)],
+        router,
+        Arc::clone(&conn_slots),
+        Duration::from_millis(150),
+        stop_rx,
+    ));
+
+    let mut slow = TcpStream::connect(addr).await.expect("slow connect");
+    slow.write_all(b"GET /lan/satellite-audio/partial")
+        .await
+        .expect("partial write");
+    let mut buf = [0u8; 64];
+    let res = tokio::time::timeout(Duration::from_secs(2), slow.read(&mut buf))
+        .await
+        .expect("header-read timeout must close stalled socket");
+    assert_eq!(res.unwrap_or(0), 0, "stalled client must see EOF/close");
+    wait_for(|| conn_slots.available_permits() == 2).await;
+
+    stop_tx.send_replace(true);
+    let _ = tokio::time::timeout(LONG, server).await;
+}
+
+/// Issue #116 (N-7): empty `spotify_device_id: ""` normalizes to `null` consistently on both
+/// `POST /api/v1/satellites` and `PATCH /api/v1/satellites/:id`.
+#[tokio::test]
+async fn satellite_create_and_patch_normalize_empty_spotify_device_id() {
+    let state = state_with(Vec::new(), Vec::new(), ScriptedBrain::new("", "", 1)).await;
+    let app = crate::app(state.clone());
+
+    let mut body = pairing("192.168.1.50", Some("Kitchen"));
+    body["spotify_device_id"] = json!("   ");
+    let (status, created, _) = call(&app, Method::POST, "/api/v1/satellites", Some(body), false).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["spotify_device_id"], Value::Null);
+
+    let (status, patched, _) = call(
+        &app,
+        Method::PATCH,
+        "/api/v1/satellites/kitchen",
+        Some(json!({ "spotify_device_id": "" })),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["spotify_device_id"], Value::Null);
+
+    state.satellites().shutdown().await;
+}
+
+/// Issue #116 (SF-2): `StateBrain::reflex` preserves `ADR-057`'s strict `force_local()` privacy
+/// boundary on voice satellite turns, blocking `RemoteCloud` Spotify Web API calls even when
+/// `DomainPolicy::CloudAllowed` is configured (zero outbound Spotify requests).
+#[tokio::test]
+async fn satellite_reflex_enforces_local_only_boundary_for_remote_spotify() {
+    use core_connectors::spotify::fake::{connect_account, FakeSpotifyWeb, NoTokenEndpoint};
+
+    let daemon = crate::test_support::TestDaemon::with_policy(open_policy()).await;
+    let web = FakeSpotifyWeb::new();
+    web.on("PUT", "/v1/me/player/pause", 204, "");
+    let state = daemon
+        .state
+        .clone()
+        .with_spotify_transports(Arc::new(NoTokenEndpoint), Arc::clone(&web) as _);
+    connect_account(state.spotify().provider(), "spotify").await;
+    crate::spotify_tools::sync_spotify_tools(&state).await;
+
+    let brain = StateBrain::new(state);
+    let satellite = SatelliteContext {
+        id: "kitchen".into(),
+        name: "Kitchen Satellite".into(),
+        room: Some("Kitchen".into()),
+        host_ip: lan(50),
+        spotify_device_id: None,
+        spotify_bridge_enabled: true,
+    };
+    let reply = brain
+        .reflex("pause", &satellite)
+        .await
+        .expect("spotify reflex matched");
+    assert!(
+        reply.contains("only use this hub"),
+        "ADR-057 must refuse remote Spotify call on satellite turn: {reply}"
+    );
+    assert!(
+        web.writes().is_empty(),
+        "zero outbound Spotify HTTP requests from local-only satellite turn"
     );
 }

@@ -248,10 +248,14 @@ Note the device's LAN IP address and MAC address printed in the ESPHome log afte
 
 ## 4. Optional: Native Spotify Connect Playback on the ESP32-S3 Speaker
 
-You have two ways to route Spotify commands spoken in this room:
+You have two ways to associate a Spotify speaker with this room:
 
-1. **Existing Spotify Connect speaker:** In the satellite's **Room Spotify speaker** dropdown, pick any Sonos, desktop, phone, or dedicated speaker already linked to Spotify. Commands spoken to this satellite automatically target that speaker instead of your global default.
-2. **On-device ESP32-S3 speaker (via `librespot`):** Stream Spotify directly out of the ESP32-S3's speaker via a local `librespot` process managed by your hub (zero disk cache, RAM-only LAN WAV stream).
+1. **Existing Spotify Connect speaker:** In the satellite's **Room Spotify speaker** dropdown, pick any Sonos, desktop, phone, or dedicated speaker already linked to Spotify to record this room's preferred speaker.
+2. **On-device ESP32-S3 speaker (via `librespot`):** Stream Spotify directly out of the ESP32-S3's speaker via a local `librespot` process managed by your hub (zero disk cache, real-time paced RAM-only LAN WAV stream).
+
+> **Privacy note (ADR-057):** Satellite voice turns remain strictly local-only (`force_local`) and never send microphone transcripts to cloud services — including Spotify's Web API (`spotify__play` / `spotify__control`). Start and control Spotify playback on `"<Room> Speaker"` from the Spotify app or from your hub app; on the satellite itself, wake-word ducking automatically pauses the ESP32-S3 speaker locally on the LAN while listening and keeps it paused if you say `"pause"`, `"stop"`, or `"mute"`.
+>
+> **LAN visibility note:** When the on-device `librespot` bridge is enabled, `librespot` advertises `_spotify-connect._tcp.local.` on your local LAN with the plaintext speaker name (for example `Kitchen Speaker`) so Spotify apps on the same Wi-Fi network can discover and cast to it.
 
 ### Install `librespot` on Your Hub Machine
 

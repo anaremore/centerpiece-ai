@@ -201,14 +201,28 @@ async fn satellite_session_discovers_media_player_and_dispatches_commands() {
         .await;
         s.send_message(&Message::ListEntitiesDoneResponse).await;
 
-        // Device pushes a playing state update.
-        s.send_message(&Message::MediaPlayerStateResponse(MediaPlayerStateResponse {
-            key: MP_KEY,
-            state: MediaPlayerState::Playing,
-            volume: 0.6,
-            muted: false,
-        }))
-        .await;
+        // Device only pushes MediaPlayerStateResponse after receiving SubscribeStatesRequest.
+        assert!(
+            !s.send_media_player_state(&MediaPlayerStateResponse {
+                key: MP_KEY,
+                state: MediaPlayerState::Idle,
+                volume: 0.5,
+                muted: false,
+            })
+            .await,
+            "mock must refuse to emit state before SubscribeStatesRequest"
+        );
+        assert_eq!(s.recv_message().await, Message::SubscribeStatesRequest);
+        s.states_subscribed = true;
+        assert!(
+            s.send_media_player_state(&MediaPlayerStateResponse {
+                key: MP_KEY,
+                state: MediaPlayerState::Playing,
+                volume: 0.6,
+                muted: false,
+            })
+            .await
+        );
 
         let Message::MediaPlayerCommandRequest(play_url) = s.recv_message().await else {
             panic!("expected play_media_url command");

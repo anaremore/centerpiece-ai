@@ -854,7 +854,7 @@ pub(crate) async fn run_voice_loop_with_media(
                                 bridge_pending_resume = true;
                             } else {
                                 let ctx = satellite.borrow().clone();
-                                if let Some(token) = audio.slot_token(&ctx.id) {
+                                if let Some(token) = audio.rotate_slot_token(&ctx.id) {
                                     if let Ok(url) = audio.stream_url_for(ctx.host_ip, &token).await {
                                         if sender.play_media_url(&url, false).await.is_ok() {
                                             bridge_playing = true;
@@ -938,7 +938,7 @@ async fn resume_ducked_media(
     if *bridge_pending_resume {
         *bridge_pending_resume = false;
         let ctx = satellite.borrow().clone();
-        if let Some(token) = audio.slot_token(&ctx.id) {
+        if let Some(token) = audio.rotate_slot_token(&ctx.id) {
             if let Ok(url) = audio.stream_url_for(ctx.host_ip, &token).await {
                 if sender.play_media_url(&url, false).await.is_ok() {
                     *bridge_playing = true;
@@ -1868,6 +1868,7 @@ impl Supervisor {
             setup = async {
                 client.connect().await?;
                 let media_player = client.list_media_players().await?.into_iter().next();
+                client.send_message(&Message::SubscribeStatesRequest).await?;
                 client
                     .send_message(&Message::SubscribeVoiceAssistantRequest(
                         SubscribeVoiceAssistantRequest {
@@ -2198,7 +2199,11 @@ pub async fn create(
     )
     .and_then(|cfg| {
         cfg.with_spotify(
-            request.spotify_device_id.as_deref().map(str::trim),
+            request
+                .spotify_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
             request.spotify_bridge_enabled,
         )
     })

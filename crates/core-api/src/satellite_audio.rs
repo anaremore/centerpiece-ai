@@ -40,6 +40,7 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
+use tower::ServiceExt;
 use tracing::{debug, info};
 use zeroize::Zeroizing;
 
@@ -61,9 +62,12 @@ pub const MAX_ONE_SHOT_CHIMES: usize = 16;
 pub const CHIME_TTL: Duration = Duration::from_secs(30);
 /// Most concurrent HTTP connections served by the dedicated LAN audio listener.
 pub const MAX_AUDIO_CONNECTIONS: usize = 16;
+/// Maximum time allowed for an unauthenticated LAN host to send HTTP request headers.
+pub const AUDIO_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Lowest explicit non-zero port accepted for the LAN audio listener.
 pub const MIN_AUDIO_PORT: u16 = 1024;
 
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Audio stream parameters for the WAV header emitted to ESPHome `media_player`.
@@ -118,6 +122,11 @@ pub trait LibrespotBridgeControl: Send + Sync {
 
     /// Stops and kills every running `librespot` child (daemon shutdown).
     async fn shutdown(&self);
+
+    /// Last surfaced supervisor error for `satellite_id` (for example after repeated fast crashes).
+    fn last_error(&self, _satellite_id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Default no-op `librespot` controller when `librespot` is absent or not wired.
@@ -351,6 +360,16 @@ impl SatelliteAudioBridge {
             .map(|slot| slot.token.clone())
     }
 
+    /// Rotates and returns a fresh 256-bit stream token for an existing live slot, invalidating
+    /// any previously advertised URL for new HTTP fetches while preserving the broadcast channel.
+    pub fn rotate_slot_token(&self, satellite_id: &str) -> Option<Zeroizing<String>> {
+        let mut slots = self.slots.write().unwrap_or_else(PoisonError::into_inner);
+        let slot = slots.get_mut(satellite_id)?;
+        let next = generate_stream_token();
+        slot.token = next.clone();
+        Some(next)
+    }
+
     /// Removes the live broadcast slot for `satellite_id`, closing any active HTTP stream for it.
     pub fn remove_slot(&self, satellite_id: &str) {
         self.slots
@@ -427,12 +446,18 @@ impl SatelliteAudioBridge {
             let now = Instant::now();
             let mut chimes = self.chimes.lock().unwrap_or_else(PoisonError::into_inner);
             chimes.retain(|entry| entry.expires_at > now);
-            for entry in chimes.iter() {
+            let mut matched_idx: Option<usize> = None;
+            for (idx, entry) in chimes.iter().enumerate() {
                 if entry.token.len() == STREAM_TOKEN_LEN
                     && bool::from(entry.token.as_bytes().ct_eq(candidate_bytes))
                 {
                     chime_match = Some(Arc::clone(&entry.wav));
+                    matched_idx = Some(idx);
                 }
+            }
+            if let Some(idx) = matched_idx {
+                // True one-shot consumption: remove the chime token on first valid fetch.
+                chimes.swap_remove(idx);
             }
         }
         live_match.or_else(|| chime_match.map(ResolvedAudioStream::OneShotWav))
@@ -478,7 +503,14 @@ impl SatelliteAudioBridge {
         let bound_ips: Vec<IpAddr> = bound_listeners.iter().map(|(ip, _)| *ip).collect();
         let (stop_tx, stop_rx) = watch::channel(false);
         let router = satellite_audio_router(Arc::clone(self));
-        let task = tokio::spawn(run_lan_audio_listeners(bound_listeners, router, stop_rx));
+        let conn_slots = Arc::new(Semaphore::new(MAX_AUDIO_CONNECTIONS));
+        let task = tokio::spawn(run_lan_audio_listeners_with(
+            bound_listeners,
+            router,
+            conn_slots,
+            AUDIO_HEADER_READ_TIMEOUT,
+            stop_rx,
+        ));
         info!(port = chosen_port, interfaces = bound_ips.len(), "LAN satellite audio bridge listening");
         *guard = Some(LanAudioListener {
             port: chosen_port,
@@ -615,27 +647,74 @@ pub async fn serve_satellite_audio(
 }
 
 /// Runs the LAN-only audio HTTP listeners until `stop` becomes `true`.
-/// Every request is verified against [`is_allowed_audio_peer`] and bounded by [`MAX_AUDIO_CONNECTIONS`].
-async fn run_lan_audio_listeners(
+///
+/// Every accepted TCP connection is checked against [`is_allowed_audio_peer`] and must acquire a
+/// `conn_slots` semaphore permit (`MAX_AUDIO_CONNECTIONS`) **before** spawning an HTTP/1.1 handler
+/// (matching `crates/core-api/src/lan.rs`), and each connection enforces `header_read_timeout` with
+/// keep-alive disabled so unauthenticated LAN hosts cannot exhaust file descriptors or hold slots.
+pub(crate) async fn run_lan_audio_listeners_with(
     listeners: Vec<(IpAddr, TcpListener)>,
     router: Router,
+    conn_slots: Arc<Semaphore>,
+    header_read_timeout: Duration,
     mut stop: watch::Receiver<bool>,
 ) {
+    let max_permits = u32::try_from(conn_slots.available_permits()).unwrap_or(u32::MAX);
     let mut set = JoinSet::new();
     for (_ip, listener) in listeners {
-        let app = router
-            .clone()
-            .into_make_service_with_connect_info::<SocketAddr>();
+        let router = router.clone();
+        let slots = Arc::clone(&conn_slots);
         let mut listener_stop = stop.clone();
         set.spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = listener_stop.wait_for(|s| *s).await;
-                })
-                .await;
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = listener_stop.wait_for(|s| *s) => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((tcp, peer)) = accepted else {
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                };
+                if !is_allowed_audio_peer(peer.ip()) {
+                    drop(tcp);
+                    continue;
+                }
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    drop(tcp);
+                    continue;
+                };
+                let router = router.clone();
+                let mut conn_stop = listener_stop.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = tcp.set_nodelay(true);
+                    let svc = hyper::service::service_fn(
+                        move |mut req: hyper::Request<hyper::body::Incoming>| {
+                            let router = router.clone();
+                            async move {
+                                req.extensions_mut().insert(ConnectInfo(peer));
+                                let req = req.map(Body::new);
+                                router.oneshot(req).await
+                            }
+                        },
+                    );
+                    let conn = hyper::server::conn::http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(header_read_timeout)
+                        .keep_alive(false)
+                        .serve_connection(hyper_util::rt::TokioIo::new(tcp), svc);
+                    tokio::select! {
+                        biased;
+                        _ = conn_stop.wait_for(|s| *s) => {}
+                        _ = conn => {}
+                    }
+                });
+            }
         });
     }
     let _ = stop.wait_for(|s| *s).await;
     set.abort_all();
     while set.join_next().await.is_some() {}
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, conn_slots.acquire_many(max_permits)).await;
 }
