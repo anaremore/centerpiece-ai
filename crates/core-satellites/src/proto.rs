@@ -12,6 +12,12 @@
 //! | 5/6 | `DisconnectRequest` / `DisconnectResponse` | both |
 //! | 7/8 | `PingRequest` / `PingResponse`   | both             |
 //! | 9/10| `DeviceInfoRequest` / `DeviceInfoResponse` | client / device |
+//! | 11  | `ListEntitiesRequest`            | client           |
+//! | 19  | `ListEntitiesDoneResponse`       | device           |
+//! | 20  | `SubscribeStatesRequest`         | client           |
+//! | 63  | `ListEntitiesMediaPlayerResponse`| device           |
+//! | 64  | `MediaPlayerStateResponse`       | device           |
+//! | 65  | `MediaPlayerCommandRequest`      | client           |
 //! | 89  | `SubscribeVoiceAssistantRequest` | client           |
 //! | 90  | `VoiceAssistantRequest`          | device           |
 //! | 91  | `VoiceAssistantResponse`         | client           |
@@ -53,6 +59,12 @@ pub mod msg_type {
     pub const PING_RESPONSE: u16 = 8;
     pub const DEVICE_INFO_REQUEST: u16 = 9;
     pub const DEVICE_INFO_RESPONSE: u16 = 10;
+    pub const LIST_ENTITIES_REQUEST: u16 = 11;
+    pub const LIST_ENTITIES_DONE_RESPONSE: u16 = 19;
+    pub const SUBSCRIBE_STATES_REQUEST: u16 = 20;
+    pub const LIST_ENTITIES_MEDIA_PLAYER_RESPONSE: u16 = 63;
+    pub const MEDIA_PLAYER_STATE_RESPONSE: u16 = 64;
+    pub const MEDIA_PLAYER_COMMAND_REQUEST: u16 = 65;
     pub const SUBSCRIBE_VOICE_ASSISTANT_REQUEST: u16 = 89;
     pub const VOICE_ASSISTANT_REQUEST: u16 = 90;
     pub const VOICE_ASSISTANT_RESPONSE: u16 = 91;
@@ -203,6 +215,13 @@ fn as_f32(number: u32, value: &Value<'_>) -> ProtoResult<f32> {
     }
 }
 
+fn as_fixed32(number: u32, value: &Value<'_>) -> ProtoResult<u32> {
+    match value {
+        Value::Fixed32(bits) => Ok(*bits),
+        _ => Err(ProtoError::WrongWireType(number)),
+    }
+}
+
 fn as_bytes<'a>(number: u32, value: &Value<'a>, max: usize) -> ProtoResult<&'a [u8]> {
     match value {
         Value::Bytes(bytes) if bytes.len() > max => Err(ProtoError::BytesTooLong),
@@ -277,6 +296,13 @@ impl Writer {
         if value.to_bits() != 0 {
             self.key(number, WIRE_FIXED32);
             self.0.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+    }
+
+    fn fixed32(&mut self, number: u32, value: u32) {
+        if value != 0 {
+            self.key(number, WIRE_FIXED32);
+            self.0.extend_from_slice(&value.to_le_bytes());
         }
     }
 
@@ -380,6 +406,190 @@ pub struct DeviceInfoResponse {
     pub api_encryption_supported: bool,
     /// The device accepts the all-zero provisioning PSK. This crate never uses that key.
     pub api_encryption_provisionable: bool,
+}
+
+/// `MediaPlayerState` (ESPHome `api.proto`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaPlayerState {
+    #[default]
+    None,
+    Idle,
+    Playing,
+    Paused,
+    Announcing,
+    Off,
+    On,
+    /// A value this crate does not know, kept as received.
+    Other(u32),
+}
+
+impl MediaPlayerState {
+    #[must_use]
+    pub const fn from_u32(value: u32) -> Self {
+        match value {
+            0 => Self::None,
+            1 => Self::Idle,
+            2 => Self::Playing,
+            3 => Self::Paused,
+            4 => Self::Announcing,
+            5 => Self::Off,
+            6 => Self::On,
+            other => Self::Other(other),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Idle => 1,
+            Self::Playing => 2,
+            Self::Paused => 3,
+            Self::Announcing => 4,
+            Self::Off => 5,
+            Self::On => 6,
+            Self::Other(value) => value,
+        }
+    }
+
+    /// Lowercase status label for API responses.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Idle => "idle",
+            Self::Playing => "playing",
+            Self::Paused => "paused",
+            Self::Announcing => "announcing",
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Other(_) => "unknown",
+        }
+    }
+}
+
+/// `MediaPlayerCommand` (ESPHome `api.proto`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaPlayerCommand {
+    #[default]
+    Play,
+    Pause,
+    Stop,
+    Mute,
+    Unmute,
+    Toggle,
+    VolumeUp,
+    VolumeDown,
+    Enqueue,
+    RepeatOne,
+    RepeatOff,
+    ClearPlaylist,
+    TurnOn,
+    TurnOff,
+    /// A value this crate does not know, kept as received.
+    Other(u32),
+}
+
+impl MediaPlayerCommand {
+    #[must_use]
+    pub const fn from_u32(value: u32) -> Self {
+        match value {
+            0 => Self::Play,
+            1 => Self::Pause,
+            2 => Self::Stop,
+            3 => Self::Mute,
+            4 => Self::Unmute,
+            5 => Self::Toggle,
+            6 => Self::VolumeUp,
+            7 => Self::VolumeDown,
+            8 => Self::Enqueue,
+            9 => Self::RepeatOne,
+            10 => Self::RepeatOff,
+            11 => Self::ClearPlaylist,
+            12 => Self::TurnOn,
+            13 => Self::TurnOff,
+            other => Self::Other(other),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Play => 0,
+            Self::Pause => 1,
+            Self::Stop => 2,
+            Self::Mute => 3,
+            Self::Unmute => 4,
+            Self::Toggle => 5,
+            Self::VolumeUp => 6,
+            Self::VolumeDown => 7,
+            Self::Enqueue => 8,
+            Self::RepeatOne => 9,
+            Self::RepeatOff => 10,
+            Self::ClearPlaylist => 11,
+            Self::TurnOn => 12,
+            Self::TurnOff => 13,
+            Self::Other(value) => value,
+        }
+    }
+}
+
+/// `ListEntitiesMediaPlayerResponse` (63): entity metadata for an ESPHome `media_player`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListEntitiesMediaPlayerResponse {
+    pub object_id: String,
+    pub key: u32,
+    pub name: String,
+    pub unique_id: String,
+    pub supports_pause: bool,
+    pub feature_flags: u32,
+}
+
+/// `MediaPlayerStateResponse` (64): playback state, volume and mute flag of a `media_player`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MediaPlayerStateResponse {
+    pub key: u32,
+    pub state: MediaPlayerState,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+/// `MediaPlayerCommandRequest` (65): play/pause/stop/volume/URL command to a `media_player`.
+/// `Debug` redacts `media_url` because LAN stream URLs carry a 256-bit bearer token.
+#[derive(Clone, Default, PartialEq)]
+pub struct MediaPlayerCommandRequest {
+    pub key: u32,
+    pub has_command: bool,
+    pub command: MediaPlayerCommand,
+    pub has_volume: bool,
+    pub volume: f32,
+    pub has_media_url: bool,
+    pub media_url: String,
+    pub has_announcement: bool,
+    pub announcement: bool,
+}
+
+impl fmt::Debug for MediaPlayerCommandRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaPlayerCommandRequest")
+            .field("key", &self.key)
+            .field("has_command", &self.has_command)
+            .field("command", &self.command)
+            .field("has_volume", &self.has_volume)
+            .field("volume", &self.volume)
+            .field("has_media_url", &self.has_media_url)
+            .field(
+                "media_url",
+                if self.media_url.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("has_announcement", &self.has_announcement)
+            .field("announcement", &self.announcement)
+            .finish()
+    }
 }
 
 /// `SubscribeVoiceAssistantRequest` (89).
@@ -545,6 +755,12 @@ pub enum Message {
     PingResponse,
     DeviceInfoRequest,
     DeviceInfoResponse(Box<DeviceInfoResponse>),
+    ListEntitiesRequest,
+    ListEntitiesDoneResponse,
+    SubscribeStatesRequest,
+    ListEntitiesMediaPlayerResponse(ListEntitiesMediaPlayerResponse),
+    MediaPlayerStateResponse(MediaPlayerStateResponse),
+    MediaPlayerCommandRequest(MediaPlayerCommandRequest),
     SubscribeVoiceAssistantRequest(SubscribeVoiceAssistantRequest),
     VoiceAssistantRequest(VoiceAssistantRequest),
     VoiceAssistantResponse(VoiceAssistantResponse),
@@ -570,6 +786,12 @@ impl Message {
             Self::PingResponse => t::PING_RESPONSE,
             Self::DeviceInfoRequest => t::DEVICE_INFO_REQUEST,
             Self::DeviceInfoResponse(_) => t::DEVICE_INFO_RESPONSE,
+            Self::ListEntitiesRequest => t::LIST_ENTITIES_REQUEST,
+            Self::ListEntitiesDoneResponse => t::LIST_ENTITIES_DONE_RESPONSE,
+            Self::SubscribeStatesRequest => t::SUBSCRIBE_STATES_REQUEST,
+            Self::ListEntitiesMediaPlayerResponse(_) => t::LIST_ENTITIES_MEDIA_PLAYER_RESPONSE,
+            Self::MediaPlayerStateResponse(_) => t::MEDIA_PLAYER_STATE_RESPONSE,
+            Self::MediaPlayerCommandRequest(_) => t::MEDIA_PLAYER_COMMAND_REQUEST,
             Self::SubscribeVoiceAssistantRequest(_) => t::SUBSCRIBE_VOICE_ASSISTANT_REQUEST,
             Self::VoiceAssistantRequest(_) => t::VOICE_ASSISTANT_REQUEST,
             Self::VoiceAssistantResponse(_) => t::VOICE_ASSISTANT_RESPONSE,
@@ -591,6 +813,7 @@ impl Message {
                     .map(|e| e.name.len() + e.value.len() + 16)
                     .sum::<usize>()
             }
+            Self::MediaPlayerCommandRequest(m) => m.media_url.len() + 48,
             _ => 256,
         }
     }
@@ -619,7 +842,35 @@ impl Message {
             | Self::PingRequest
             | Self::PingResponse
             | Self::DeviceInfoRequest
+            | Self::ListEntitiesRequest
+            | Self::ListEntitiesDoneResponse
+            | Self::SubscribeStatesRequest
             | Self::Unknown { .. } => {}
+            Self::ListEntitiesMediaPlayerResponse(m) => {
+                w.string(1, &m.object_id)?;
+                w.fixed32(2, m.key);
+                w.string(3, &m.name)?;
+                w.string(4, &m.unique_id)?;
+                w.bool(8, m.supports_pause);
+                w.uint32(11, m.feature_flags);
+            }
+            Self::MediaPlayerStateResponse(m) => {
+                w.fixed32(1, m.key);
+                w.uint32(2, m.state.as_u32());
+                w.float(3, m.volume);
+                w.bool(4, m.muted);
+            }
+            Self::MediaPlayerCommandRequest(m) => {
+                w.fixed32(1, m.key);
+                w.bool(2, m.has_command);
+                w.uint32(3, m.command.as_u32());
+                w.bool(4, m.has_volume);
+                w.float(5, m.volume);
+                w.bool(6, m.has_media_url);
+                w.string(7, &m.media_url)?;
+                w.bool(8, m.has_announcement);
+                w.bool(9, m.announcement);
+            }
             Self::DeviceInfoResponse(m) => {
                 w.bool(1, m.uses_password);
                 w.string(2, &m.name)?;
@@ -762,6 +1013,67 @@ impl Message {
                 Self::DeviceInfoRequest
             }
             t::DEVICE_INFO_RESPONSE => Self::DeviceInfoResponse(Box::new(decode_device_info(payload)?)),
+            t::LIST_ENTITIES_REQUEST => {
+                skip_all(payload)?;
+                Self::ListEntitiesRequest
+            }
+            t::LIST_ENTITIES_DONE_RESPONSE => {
+                skip_all(payload)?;
+                Self::ListEntitiesDoneResponse
+            }
+            t::SUBSCRIBE_STATES_REQUEST => {
+                skip_all(payload)?;
+                Self::SubscribeStatesRequest
+            }
+            t::LIST_ENTITIES_MEDIA_PLAYER_RESPONSE => {
+                let mut m = ListEntitiesMediaPlayerResponse::default();
+                for_each_field(payload, |n, v| {
+                    match n {
+                        1 => m.object_id = as_string(n, v)?,
+                        2 => m.key = as_fixed32(n, v)?,
+                        3 => m.name = as_string(n, v)?,
+                        4 => m.unique_id = as_string(n, v)?,
+                        8 => m.supports_pause = as_bool(n, v)?,
+                        11 => m.feature_flags = as_u32(n, v)?,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                Self::ListEntitiesMediaPlayerResponse(m)
+            }
+            t::MEDIA_PLAYER_STATE_RESPONSE => {
+                let mut m = MediaPlayerStateResponse::default();
+                for_each_field(payload, |n, v| {
+                    match n {
+                        1 => m.key = as_fixed32(n, v)?,
+                        2 => m.state = MediaPlayerState::from_u32(as_u32(n, v)?),
+                        3 => m.volume = as_f32(n, v)?,
+                        4 => m.muted = as_bool(n, v)?,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                Self::MediaPlayerStateResponse(m)
+            }
+            t::MEDIA_PLAYER_COMMAND_REQUEST => {
+                let mut m = MediaPlayerCommandRequest::default();
+                for_each_field(payload, |n, v| {
+                    match n {
+                        1 => m.key = as_fixed32(n, v)?,
+                        2 => m.has_command = as_bool(n, v)?,
+                        3 => m.command = MediaPlayerCommand::from_u32(as_u32(n, v)?),
+                        4 => m.has_volume = as_bool(n, v)?,
+                        5 => m.volume = as_f32(n, v)?,
+                        6 => m.has_media_url = as_bool(n, v)?,
+                        7 => m.media_url = as_string(n, v)?,
+                        8 => m.has_announcement = as_bool(n, v)?,
+                        9 => m.announcement = as_bool(n, v)?,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                Self::MediaPlayerCommandRequest(m)
+            }
             t::SUBSCRIBE_VOICE_ASSISTANT_REQUEST => {
                 let mut m = SubscribeVoiceAssistantRequest::default();
                 for_each_field(payload, |n, v| {

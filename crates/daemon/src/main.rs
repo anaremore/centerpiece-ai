@@ -10,6 +10,7 @@ mod launch;
 mod pdf_worker;
 mod satellites;
 mod secrets;
+mod spotify_bridge;
 mod voice;
 
 use std::{
@@ -936,9 +937,9 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     core_api::start_hue_bridges(&state)
         .await
         .context("cannot read the paired Hue bridges")?;
-    // Voice satellites paired in the web app (Issue #92): one LAN-only supervisor each, every
-    // turn on this machine. `POST /satellites` and `DELETE /satellites/:id` start and stop them.
-    satellites::start(&state).await?;
+    // Voice satellites paired in the web app (Issue #92 / #116): one LAN-only supervisor each,
+    // every turn on this machine, plus optional local `librespot` Spotify Connect bridge.
+    satellites::start(&state, &config.daemon.satellites).await?;
     // Spotify accounts connected in the web app (Issue #26b): their listening-history pollers and
     // the built-in `spotify` tools. The OAuth callback and disconnect start and stop them live.
     core_api::start_spotify_accounts(&state)
@@ -992,11 +993,26 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     let served = async {
         match listener_v6 {
             Some(listener_v6) => tokio::try_join!(
-                axum::serve(listener, app.clone()).into_future(),
-                axum::serve(listener_v6, app).into_future(),
+                axum::serve(
+                    listener,
+                    app.clone()
+                        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .into_future(),
+                axum::serve(
+                    listener_v6,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .into_future(),
             )
             .map(|_| ()),
-            None => axum::serve(listener, app).await,
+            None => {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await
+            }
         }
     };
     tokio::select! {

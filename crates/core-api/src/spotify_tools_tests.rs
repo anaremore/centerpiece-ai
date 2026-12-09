@@ -636,3 +636,47 @@ fn only_a_leading_playback_command_asks_for_playback() {
         assert!(!asks_for_playback(not), "{not}");
     }
 }
+
+/// Issue #116 (SF-3): `ControlAction::Pause` must only target the room speaker when that room
+/// speaker is currently active; otherwise it passes `None` so Spotify pauses whatever device is
+/// playing. `ControlAction::Resume` continues targeting the room speaker even when idle.
+#[tokio::test]
+async fn pause_targets_active_device_unless_room_speaker_is_active() {
+    let rig = rig().await;
+    // In `DEVICES`, `dev1` ("Office") is active and `dev2` ("Kitchen") is inactive.
+    let (pause_text, pause_err) = with_turn_spotify_device(Some("Kitchen".to_owned()), async {
+        run(&rig, CONTROL, json!({ "action": "pause" })).await
+    })
+    .await;
+    assert!(!pause_err, "{pause_text}");
+    assert_eq!(pause_text, "Paused.");
+    let writes = rig.web.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0].path, "/v1/me/player/pause",
+        "inactive room speaker must not be forced on pause: {:?}",
+        writes[0].path
+    );
+
+    // Resume still targets the room speaker (`dev2`) even though it is not yet active.
+    let (resume_text, resume_err) = with_turn_spotify_device(Some("Kitchen".to_owned()), async {
+        run(&rig, CONTROL, json!({ "action": "resume" })).await
+    })
+    .await;
+    assert!(!resume_err, "{resume_text}");
+    assert_eq!(resume_text, "Resumed.");
+    let writes = rig.web.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[1].path, "/v1/me/player/play?device_id=dev2");
+
+    // When the room speaker IS active, Pause targets it explicitly.
+    let (active_pause_text, active_pause_err) =
+        with_turn_spotify_device(Some("Office".to_owned()), async {
+            run(&rig, CONTROL, json!({ "action": "pause" })).await
+        })
+        .await;
+    assert!(!active_pause_err, "{active_pause_text}");
+    let writes = rig.web.writes();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[2].path, "/v1/me/player/pause?device_id=dev1");
+}

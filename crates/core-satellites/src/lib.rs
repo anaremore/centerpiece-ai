@@ -45,13 +45,20 @@ pub use error::{SatelliteError, SatelliteResult, Stage};
 pub use noise::{
     ServerHello, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, MAX_FRAME_LEN, NOISE_PATTERN, WRITE_TIMEOUT,
 };
-pub use proto::{Message, ProtoError};
+pub use proto::{
+    ListEntitiesMediaPlayerResponse, MediaPlayerCommand, MediaPlayerCommandRequest,
+    MediaPlayerState, MediaPlayerStateResponse, Message, ProtoError,
+};
 pub use psk::SatellitePsk;
 pub use registry::{
-    connect_verified, connect_verified_with, valid_room, verify_identity, DiscoveredSatellite,
-    SatelliteConfig, ESPHOME_SERVICE_TYPE, MAX_ROOM_LEN, VAULT_KEY_PREFIX,
+    bridge_speaker_name, connect_verified, connect_verified_with, valid_room,
+    valid_spotify_device, verify_identity, DiscoveredSatellite, SatelliteConfig,
+    ESPHOME_SERVICE_TYPE, MAX_ROOM_LEN, MAX_SPOTIFY_DEVICE_LEN, VAULT_KEY_PREFIX,
 };
-pub use session::{spawn_session, SessionReceiver, SessionSender};
+pub use session::{
+    spawn_session, spawn_session_with_media_player, MediaPlayerSnapshot, SatelliteSession,
+    SessionReceiver, SessionSender,
+};
 
 #[cfg(test)]
 mod tests;

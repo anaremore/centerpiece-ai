@@ -7,10 +7,11 @@ use super::{psk, CLIENT_INFO, PSK_BYTES};
 use crate::client::SatelliteClient;
 use crate::error::SatelliteError;
 use crate::proto::{
-    Message, VoiceAssistantAudio, VoiceAssistantEvent, VoiceAssistantEventData,
-    VoiceAssistantEventResponse,
+    ListEntitiesMediaPlayerResponse, MediaPlayerCommand, MediaPlayerState,
+    MediaPlayerStateResponse, Message, VoiceAssistantAudio, VoiceAssistantEvent,
+    VoiceAssistantEventData, VoiceAssistantEventResponse,
 };
-use crate::session::spawn_session;
+use crate::session::{spawn_session, SatelliteSession};
 
 const LONG: Duration = Duration::from_secs(5);
 
@@ -177,4 +178,113 @@ async fn an_inbound_burst_never_blocks_outbound_writes() {
     let outcome = tokio::time::timeout(LONG, task).await.expect("bounded").expect("joined");
     assert!(outcome.is_ok(), "{outcome:?}");
     server.await.expect("device saw the event and the goodbye");
+}
+
+#[tokio::test]
+async fn satellite_session_discovers_media_player_and_dispatches_commands() {
+    const MP_KEY: u32 = 0x1234_5678;
+    let (addr, server) = mock::spawn(|conn| async move {
+        let mut s = conn.handshake(&PSK_BYTES).await.ok().expect("handshake");
+        assert_eq!(s.recv_message().await, Message::ListEntitiesRequest);
+        // Unrelated entity (e.g. a light or binary sensor) is skipped.
+        s.send(12, &[0x0a, 0x03, b'l', b'e', b'd']).await;
+        s.send_message(&Message::ListEntitiesMediaPlayerResponse(
+            ListEntitiesMediaPlayerResponse {
+                object_id: "media_player".into(),
+                key: MP_KEY,
+                name: "Kitchen Speaker".into(),
+                unique_id: "kitchen-mp".into(),
+                supports_pause: true,
+                feature_flags: 0x3f,
+            },
+        ))
+        .await;
+        s.send_message(&Message::ListEntitiesDoneResponse).await;
+
+        // Device only pushes MediaPlayerStateResponse after receiving SubscribeStatesRequest.
+        assert!(
+            !s.send_media_player_state(&MediaPlayerStateResponse {
+                key: MP_KEY,
+                state: MediaPlayerState::Idle,
+                volume: 0.5,
+                muted: false,
+            })
+            .await,
+            "mock must refuse to emit state before SubscribeStatesRequest"
+        );
+        assert_eq!(s.recv_message().await, Message::SubscribeStatesRequest);
+        s.states_subscribed = true;
+        assert!(
+            s.send_media_player_state(&MediaPlayerStateResponse {
+                key: MP_KEY,
+                state: MediaPlayerState::Playing,
+                volume: 0.6,
+                muted: false,
+            })
+            .await
+        );
+
+        let Message::MediaPlayerCommandRequest(play_url) = s.recv_message().await else {
+            panic!("expected play_media_url command");
+        };
+        assert_eq!(play_url.key, MP_KEY);
+        assert!(play_url.has_media_url);
+        assert_eq!(play_url.media_url, "http://192.168.1.10:49000/lan/satellite-audio/tok");
+        assert!(play_url.has_announcement && play_url.announcement);
+
+        let Message::MediaPlayerCommandRequest(vol) = s.recv_message().await else {
+            panic!("expected set_volume command");
+        };
+        assert_eq!(vol.key, MP_KEY);
+        assert!(vol.has_volume && (vol.volume - 0.45).abs() < 1e-6);
+
+        for expected in [
+            MediaPlayerCommand::Pause,
+            MediaPlayerCommand::Play,
+            MediaPlayerCommand::Stop,
+        ] {
+            let Message::MediaPlayerCommandRequest(cmd) = s.recv_message().await else {
+                panic!("expected media command {expected:?}");
+            };
+            assert_eq!(cmd.key, MP_KEY);
+            assert!(cmd.has_command && cmd.command == expected);
+        }
+
+        assert!(matches!(s.recv_message().await, Message::DisconnectRequest(_)));
+        s.send_message(&Message::DisconnectResponse).await;
+    })
+    .await;
+
+    let client = SatelliteClient::connect_loopback_for_test(addr, &psk(), CLIENT_INFO, LONG)
+        .await
+        .expect("handshake");
+    let mut session = SatelliteSession::connect_and_discover(client)
+        .await
+        .expect("discover");
+    assert_eq!(session.media_player_key(), Some(MP_KEY));
+
+    // Wait for the state update to be processed.
+    let msg = tokio::time::timeout(LONG, session.receiver_mut().recv())
+        .await
+        .expect("bounded")
+        .expect("open");
+    assert!(matches!(msg, Message::MediaPlayerStateResponse(_)));
+    assert_eq!(session.media_player_state(), Some(MediaPlayerState::Playing));
+
+    session
+        .play_media_url("http://192.168.1.10:49000/lan/satellite-audio/tok", true)
+        .await
+        .expect("play_media_url");
+    session.set_volume(0.45).await.expect("set_volume");
+    assert!(session.set_volume(1.5).await.is_err());
+    assert!(session.set_volume(f32::NAN).await.is_err());
+    session.pause().await.expect("pause");
+    session.play().await.expect("play");
+    session.stop().await.expect("stop");
+
+    let (sender, receiver, task) = session.into_parts();
+    drop((sender, receiver));
+    let outcome = tokio::time::timeout(LONG, task).await.expect("bounded").expect("joined");
+    assert!(outcome.is_ok(), "{outcome:?}");
+    server.await.expect("device finished");
 }

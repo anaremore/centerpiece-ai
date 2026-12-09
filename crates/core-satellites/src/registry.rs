@@ -32,6 +32,8 @@ pub const MAX_LABEL_LEN: usize = 128;
 /// Longest room (Issue #92). The room is a trusted hint the daemon puts into a spoken command
 /// ("turn off the lights" -> "turn off the kitchen lights"), so it is short and plain text.
 pub const MAX_ROOM_LEN: usize = 64;
+/// Longest per-room Spotify Connect device id or speaker name (Issue #116).
+pub const MAX_SPOTIFY_DEVICE_LEN: usize = 128;
 /// Version of [`SatelliteConfig::to_vault_bytes`]'s payload.
 const VAULT_VERSION: u32 = 1;
 /// Most addresses kept per discovered device.
@@ -82,6 +84,28 @@ pub fn valid_room(room: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '<' | '>'))
 }
 
+/// Whether `device` may be stored as a satellite's preferred Spotify device ID / speaker name.
+#[must_use]
+pub fn valid_spotify_device(device: &str) -> bool {
+    !device.trim().is_empty()
+        && device.chars().count() <= MAX_SPOTIFY_DEVICE_LEN
+        && !device
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>'))
+}
+
+/// Spotify Connect name advertised by the optional local `librespot` bridge for a satellite:
+/// `"<Room> Speaker"` when a room is assigned, else `"<Name> Speaker"`.
+#[must_use]
+pub fn bridge_speaker_name(name: &str, room: Option<&str>) -> String {
+    let base = room
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| name.trim());
+    let base = if base.is_empty() { "Satellite" } else { base };
+    format!("{base} Speaker")
+}
+
 /// The vault key of satellite `id`.
 #[must_use]
 pub fn vault_key(id: &str) -> String {
@@ -104,6 +128,8 @@ pub struct SatelliteConfig {
     port: u16,
     mac: String,
     psk: SatellitePsk,
+    spotify_device_id: Option<String>,
+    spotify_bridge_enabled: bool,
 }
 
 impl fmt::Debug for SatelliteConfig {
@@ -116,6 +142,8 @@ impl fmt::Debug for SatelliteConfig {
             .field("port", &self.port)
             .field("mac", &self.mac)
             .field("psk", &"[REDACTED]")
+            .field("spotify_device_id", &self.spotify_device_id)
+            .field("spotify_bridge_enabled", &self.spotify_bridge_enabled)
             .finish()
     }
 }
@@ -152,6 +180,8 @@ impl SatelliteConfig {
             port,
             mac,
             psk,
+            spotify_device_id: None,
+            spotify_bridge_enabled: false,
         })
     }
 
@@ -196,9 +226,28 @@ impl SatelliteConfig {
         &self.psk
     }
 
-    /// This configuration with another display name and room (validated like [`Self::new`]).
+    /// Optional per-room Spotify Connect device ID or speaker name (Issue #116).
+    #[must_use]
+    pub fn spotify_device_id(&self) -> Option<&str> {
+        self.spotify_device_id.as_deref()
+    }
+
+    /// Whether the opt-in local `librespot` → ESPHome `media_player` bridge is enabled (Issue #116).
+    #[must_use]
+    pub const fn spotify_bridge_enabled(&self) -> bool {
+        self.spotify_bridge_enabled
+    }
+
+    /// Spotify Connect speaker name advertised when [`Self::spotify_bridge_enabled`] is true.
+    #[must_use]
+    pub fn bridge_speaker_name(&self) -> String {
+        bridge_speaker_name(&self.name, self.room.as_deref())
+    }
+
+    /// This configuration with another display name and room (validated like [`Self::new`]),
+    /// preserving its Spotify routing settings.
     pub fn with_labels(&self, name: &str, room: Option<&str>) -> SatelliteResult<Self> {
-        Self::new(
+        let mut next = Self::new(
             &self.id,
             name,
             room,
@@ -206,7 +255,33 @@ impl SatelliteConfig {
             self.port,
             &self.mac,
             self.psk.clone(),
-        )
+        )?;
+        next.spotify_device_id = self.spotify_device_id.clone();
+        next.spotify_bridge_enabled = self.spotify_bridge_enabled;
+        Ok(next)
+    }
+
+    /// This configuration with updated per-room Spotify routing settings (validated).
+    pub fn with_spotify(
+        &self,
+        spotify_device_id: Option<&str>,
+        spotify_bridge_enabled: bool,
+    ) -> SatelliteResult<Self> {
+        let spotify_device_id = match spotify_device_id {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if !valid_spotify_device(trimmed) {
+                    return Err(SatelliteError::InvalidConfig("spotify_device_id"));
+                }
+                Some(trimmed.to_owned())
+            }
+        };
+        Ok(Self {
+            spotify_device_id,
+            spotify_bridge_enabled,
+            ..self.clone()
+        })
     }
 
     /// This configuration at another address (validated like [`Self::new`]).
@@ -231,6 +306,8 @@ impl SatelliteConfig {
             port: self.port,
             mac: &self.mac,
             psk_base64: psk.as_str(),
+            spotify_device_id: self.spotify_device_id.as_deref(),
+            spotify_bridge_enabled: self.spotify_bridge_enabled,
         };
         serde_json::to_vec(&stored)
             .map(Zeroizing::new)
@@ -246,7 +323,7 @@ impl SatelliteConfig {
             return Err(SatelliteError::InvalidConfig("unknown vault payload version"));
         }
         let psk = SatellitePsk::from_base64(&stored.psk_base64)?;
-        Self::new(
+        let config = Self::new(
             &stored.id,
             &stored.name,
             stored.room.as_deref(),
@@ -254,6 +331,10 @@ impl SatelliteConfig {
             stored.port,
             &stored.mac,
             psk,
+        )?;
+        config.with_spotify(
+            stored.spotify_device_id.as_deref(),
+            stored.spotify_bridge_enabled,
         )
     }
 }
@@ -269,6 +350,10 @@ struct StoredSatelliteRef<'a> {
     port: u16,
     mac: &'a str,
     psk_base64: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spotify_device_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    spotify_bridge_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -283,6 +368,10 @@ struct StoredSatellite {
     port: u16,
     mac: String,
     psk_base64: String,
+    #[serde(default)]
+    spotify_device_id: Option<String>,
+    #[serde(default)]
+    spotify_bridge_enabled: bool,
 }
 
 impl Drop for StoredSatellite {

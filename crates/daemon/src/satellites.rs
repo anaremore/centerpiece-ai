@@ -5,13 +5,27 @@
 //! module is only the daemon's start and stop. With nothing paired it reads the vault once and
 //! spawns nothing: no task, no socket, no mDNS browse.
 
+use std::sync::Arc;
+
 use anyhow::Context;
 use core_api::AppState;
 use tracing::info;
 
-/// Starts a supervisor for every satellite sealed in the vault. A damaged entry, or one whose
+use crate::config::SatellitesSection;
+use crate::spotify_bridge::LibrespotSupervisor;
+
+/// Configures the optional local `librespot` bridge (never auto-downloaded) and LAN audio port,
+/// then starts a supervisor for every satellite sealed in the vault. A damaged entry, or one whose
 /// inner id does not match its key, is skipped (and logged by `core_api`), never followed.
-pub(crate) async fn start(state: &AppState) -> anyhow::Result<usize> {
+pub(crate) async fn start(
+    state: &AppState,
+    settings: &SatellitesSection,
+) -> anyhow::Result<usize> {
+    state.satellites().set_audio_port(settings.audio_port);
+    let bridge = Arc::new(LibrespotSupervisor::detect(
+        settings.librespot_path.as_deref(),
+    ));
+    state.satellites().set_librespot(bridge);
     let count = core_api::start_satellites(state)
         .await
         .context("cannot read the paired voice satellites")?;
@@ -68,7 +82,12 @@ mod tests {
     #[tokio::test]
     async fn nothing_paired_starts_nothing() {
         let (state, _store) = state().await;
-        assert_eq!(start(&state).await.expect("start"), 0);
+        assert_eq!(
+            start(&state, &SatellitesSection::default())
+                .await
+                .expect("start"),
+            0
+        );
         assert!(state.satellites().running_ids().is_empty());
         stop(&state).await;
     }
@@ -93,7 +112,12 @@ mod tests {
         store.put_secret(&vault_key("den"), &sealed).await.expect("put");
         store.put_secret(&vault_key("broken"), b"{not json").await.expect("put");
         store.put_secret(&vault_key("empty"), b"").await.expect("put");
-        assert_eq!(start(&state).await.expect("start"), 0);
+        assert_eq!(
+            start(&state, &SatellitesSection::default())
+                .await
+                .expect("start"),
+            0
+        );
         assert!(state.satellites().running_ids().is_empty());
         stop(&state).await;
     }

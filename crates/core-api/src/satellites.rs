@@ -58,7 +58,7 @@ use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock,
+    Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock, Weak,
 };
 use std::time::Duration;
 
@@ -78,14 +78,15 @@ use core_satellites::{
         pcm16_16k_wav, pcm_chunks, test_chime_pcm, tts_wav_to_satellite_pcm,
         SATELLITE_BYTES_PER_SECOND, TTS_CHUNK_BYTES,
     },
+    bridge_speaker_name,
     proto::{
-        SubscribeVoiceAssistantRequest, VoiceAssistantAudio, VoiceAssistantEvent,
-        VoiceAssistantEventData, VoiceAssistantEventResponse, VoiceAssistantResponse,
-        MAX_STRING_LEN, VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO,
+        MediaPlayerState, SubscribeVoiceAssistantRequest, VoiceAssistantAudio,
+        VoiceAssistantEvent, VoiceAssistantEventData, VoiceAssistantEventResponse,
+        VoiceAssistantResponse, MAX_STRING_LEN, VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO,
     },
     registry::{id_of_vault_key, vault_key, DiscoveredSatellite, HEAL_TIMEOUT},
-    Message, SatelliteClient, SatelliteConfig, SatelliteError, SatellitePsk, SatelliteResult,
-    SessionReceiver, SessionSender, DEFAULT_PORT,
+    spawn_session_with_media_player, Message, SatelliteClient, SatelliteConfig, SatelliteError,
+    SatellitePsk, SatelliteResult, SessionReceiver, SessionSender, DEFAULT_PORT,
 };
 use core_store::{AuditStore, SecretVaultStore, SqliteStore, StoreResult, ThreadStore};
 use core_types::{
@@ -104,6 +105,9 @@ use crate::{
     auth::Actor,
     error::{ApiError, ApiPath},
     records::audit_event,
+    satellite_audio::{
+        AudioStreamFormat, LibrespotBridgeControl, NoopLibrespotBridge, SatelliteAudioBridge,
+    },
     to_completion, AppState,
 };
 
@@ -182,6 +186,9 @@ pub(crate) struct SatelliteContext {
     /// Trusted: set by the owner on this machine, validated by
     /// [`core_satellites::valid_room`].
     pub room: Option<String>,
+    pub host_ip: IpAddr,
+    pub spotify_device_id: Option<String>,
+    pub spotify_bridge_enabled: bool,
 }
 
 impl SatelliteContext {
@@ -190,8 +197,64 @@ impl SatelliteContext {
             id: config.id().to_owned(),
             name: config.name().to_owned(),
             room: config.room().map(str::to_owned),
+            host_ip: config.host_ip(),
+            spotify_device_id: config.spotify_device_id().map(str::to_owned),
+            spotify_bridge_enabled: config.spotify_bridge_enabled(),
         }
     }
+}
+
+/// Resolves the per-room preferred Spotify Connect speaker name or device ID for a voice turn
+/// originating from `satellite` (Issue #116):
+/// 1. When `spotify_bridge_enabled` is `true` (or `spotify_device_id == Some("bridge")`): returns
+///    the satellite's bridge speaker name (`"<Room> Speaker"` or `"<Name> Speaker"`).
+/// 2. Else if `spotify_device_id` is configured: returns that device ID / speaker name.
+/// 3. Else `None` (caller falls back to the global preferred Spotify speaker).
+#[must_use]
+pub(crate) fn resolve_satellite_spotify_device(satellite: &SatelliteContext) -> Option<String> {
+    if satellite.spotify_bridge_enabled
+        || satellite
+            .spotify_device_id
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case("bridge"))
+    {
+        return Some(bridge_speaker_name(
+            &satellite.name,
+            satellite.room.as_deref(),
+        ));
+    }
+    satellite
+        .spotify_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Whether `transcript` explicitly asks to pause or stop playback so ducked media stays paused.
+fn is_pause_or_stop_utterance(transcript: &str) -> bool {
+    let lower = transcript
+        .trim()
+        .to_lowercase()
+        .replace('\u{2019}', "'");
+    let body = lower.trim_end_matches(['.', '!']).trim();
+    let body = body.strip_prefix("please ").unwrap_or(body);
+    let body = body.strip_suffix(" please").unwrap_or(body).trim();
+    matches!(
+        body,
+        "pause"
+            | "pause music"
+            | "pause the music"
+            | "pause spotify"
+            | "pause playback"
+            | "stop"
+            | "stop music"
+            | "stop the music"
+            | "stop playing"
+            | "stop spotify"
+            | "stop playback"
+            | "mute"
+    )
 }
 
 /// Why a turn failed. The code goes to the device in the `Error` event; nothing here carries
@@ -596,8 +659,21 @@ enum Phase {
 
 /// What the voice loop can be asked from outside.
 pub(crate) enum Control {
-    /// Plays the test chime if no run is active (`Err("busy")` otherwise).
+    /// Plays the test chime over the voice assistant pipeline (`Err("busy")` if active).
     Chime(oneshot::Sender<Result<(), &'static str>>),
+    /// Plays a RAM-only 400 ms dual-tone sine chime WAV via the satellite's ESPHome `media_player`.
+    TestMedia(oneshot::Sender<Result<(), &'static str>>),
+    /// Starts streaming the satellite's `librespot` bridge audio URL to its `media_player` (or
+    /// queues resume if ducked behind an active voice turn).
+    PlayBridgeStream,
+    /// Stops any active `librespot` bridge stream on the satellite's `media_player`.
+    StopBridgeStream,
+}
+
+/// Completion notice from a spawned voice turn or chime task.
+struct TurnDone {
+    run: u64,
+    keep_paused: bool,
 }
 
 /// Why the voice loop ended.
@@ -630,7 +706,7 @@ async fn pause_or_stop(stop: &mut watch::Receiver<bool>, pause: Duration) -> boo
 struct TurnParts {
     sender: SessionSender,
     brain: Arc<dyn SatelliteBrain>,
-    done: mpsc::Sender<u64>,
+    done: mpsc::Sender<TurnDone>,
     timings: VoiceTimings,
 }
 
@@ -678,8 +754,8 @@ fn spawn_turn(
 ) -> Phase {
     let parts = parts.clone();
     let task = AbortOnDrop::spawn(async move {
-        run_turn(&parts, &satellite, audio).await;
-        let _ = parts.done.send(run).await;
+        let keep_paused = run_turn(&parts, &satellite, audio).await;
+        let _ = parts.done.send(TurnDone { run, keep_paused }).await;
     });
     Phase::Responding { run, task }
 }
@@ -687,7 +763,26 @@ fn spawn_turn(
 /// Runs the voice loop over one session until it ends (see the module docs). A requested `stop`
 /// ends the active run (its `RunEnd` is sent) and returns [`LoopEnd::Stopped`]; dropping the
 /// session handles then lets the session task say goodbye.
+#[cfg(test)]
 pub(crate) async fn run_voice_loop(
+    sender: SessionSender,
+    receiver: SessionReceiver,
+    brain: Arc<dyn SatelliteBrain>,
+    satellite: watch::Receiver<SatelliteContext>,
+    control: &mut mpsc::Receiver<Control>,
+    stop: &mut watch::Receiver<bool>,
+    timings: VoiceTimings,
+) -> LoopEnd {
+    let audio = Arc::new(SatelliteAudioBridge::default());
+    let status = Arc::new(StdMutex::new(SatelliteStatus::connected()));
+    run_voice_loop_with_media(
+        sender, receiver, brain, satellite, control, stop, timings, audio, status,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_voice_loop_with_media(
     sender: SessionSender,
     mut receiver: SessionReceiver,
     brain: Arc<dyn SatelliteBrain>,
@@ -695,8 +790,10 @@ pub(crate) async fn run_voice_loop(
     control: &mut mpsc::Receiver<Control>,
     stop: &mut watch::Receiver<bool>,
     timings: VoiceTimings,
+    audio: Arc<SatelliteAudioBridge>,
+    status: Arc<StdMutex<SatelliteStatus>>,
 ) -> LoopEnd {
-    let (done_tx, mut done_rx) = mpsc::channel::<u64>(4);
+    let (done_tx, mut done_rx) = mpsc::channel::<TurnDone>(4);
     let parts = TurnParts {
         sender: sender.clone(),
         brain,
@@ -706,6 +803,15 @@ pub(crate) async fn run_voice_loop(
     let mut phase = Phase::Idle;
     let mut runs: u64 = 0;
     let mut last_seen = Instant::now();
+    let mut ducked_media_player = false;
+    let mut bridge_playing = false;
+    let mut bridge_pending_resume = false;
+    {
+        let snap = sender.media_player();
+        let mut guard = status.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.media_player_ready = snap.ready();
+        guard.media_player_state = snap.state();
+    }
     let mut tick = tokio::time::interval(timings.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive =
@@ -723,7 +829,32 @@ pub(crate) async fn run_voice_loop(
                 };
                 last_seen = Instant::now();
                 match message {
+                    Message::ListEntitiesMediaPlayerResponse(_) => {
+                        let mut guard = status.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.media_player_ready = true;
+                    }
+                    Message::MediaPlayerStateResponse(state) => {
+                        let mut guard = status.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.media_player_state = Some(state.state);
+                        if !ducked_media_player
+                            && matches!(
+                                state.state,
+                                MediaPlayerState::Idle | MediaPlayerState::Off
+                            )
+                        {
+                            bridge_playing = false;
+                        }
+                    }
                     Message::VoiceAssistantRequest(request) if request.start => {
+                        // Duck active media_player playback while the voice turn is running.
+                        if !ducked_media_player
+                            && sender.media_player_key().is_some()
+                            && (bridge_playing
+                                || sender.media_player_state() == Some(MediaPlayerState::Playing))
+                        {
+                            ducked_media_player = true;
+                            let _ = sender.pause().await;
+                        }
                         // Barge-in: whatever runs now ends first, then the new run starts.
                         end_active_run(&sender, &mut phase).await;
                         runs += 1;
@@ -735,6 +866,16 @@ pub(crate) async fn run_voice_loop(
                     Message::VoiceAssistantRequest(_) => {
                         // The device stopped the run itself.
                         end_active_run(&sender, &mut phase).await;
+                        resume_ducked_media(
+                            &sender,
+                            &satellite,
+                            &audio,
+                            &mut ducked_media_player,
+                            &mut bridge_playing,
+                            &mut bridge_pending_resume,
+                            false,
+                        )
+                        .await;
                     }
                     // The chunk (decrypted room audio) is wiped when dropped at the end of this arm.
                     Message::VoiceAssistantAudio(chunk) => {
@@ -756,6 +897,16 @@ pub(crate) async fn run_voice_loop(
                                 Some(Err(err)) => {
                                     phase = Phase::Idle;
                                     fail_run(&sender, err).await;
+                                    resume_ducked_media(
+                                        &sender,
+                                        &satellite,
+                                        &audio,
+                                        &mut ducked_media_player,
+                                        &mut bridge_playing,
+                                        &mut bridge_pending_resume,
+                                        false,
+                                    )
+                                    .await;
                                 }
                                 Some(Ok(())) => {
                                     if let Phase::Capturing(capture) =
@@ -772,24 +923,91 @@ pub(crate) async fn run_voice_loop(
                 }
             }
             Some(finished) = done_rx.recv() => {
-                if matches!(phase, Phase::Responding { run, .. } if run == finished) {
+                if matches!(phase, Phase::Responding { run, .. } if run == finished.run) {
                     phase = Phase::Idle;
+                    resume_ducked_media(
+                        &sender,
+                        &satellite,
+                        &audio,
+                        &mut ducked_media_player,
+                        &mut bridge_playing,
+                        &mut bridge_pending_resume,
+                        finished.keep_paused,
+                    )
+                    .await;
                 }
             }
             Some(command) = control.recv() => {
-                let Control::Chime(reply) = command;
-                if matches!(phase, Phase::Idle) {
-                    runs += 1;
-                    let run = runs;
-                    let chime_parts = parts.clone();
-                    let task = AbortOnDrop::spawn(async move {
-                        play_chime(&chime_parts).await;
-                        let _ = chime_parts.done.send(run).await;
-                    });
-                    phase = Phase::Responding { run, task };
-                    let _ = reply.send(Ok(()));
-                } else {
-                    let _ = reply.send(Err("busy"));
+                match command {
+                    Control::Chime(reply) => {
+                        if matches!(phase, Phase::Idle) {
+                            runs += 1;
+                            let run = runs;
+                            let chime_parts = parts.clone();
+                            let task = AbortOnDrop::spawn(async move {
+                                play_chime(&chime_parts).await;
+                                let _ = chime_parts
+                                    .done
+                                    .send(TurnDone {
+                                        run,
+                                        keep_paused: false,
+                                    })
+                                    .await;
+                            });
+                            phase = Phase::Responding { run, task };
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            let _ = reply.send(Err("busy"));
+                        }
+                    }
+                    Control::TestMedia(reply) => {
+                        if sender.media_player_key().is_none() {
+                            let _ = reply.send(Err("no_media_player"));
+                        } else {
+                            let host_ip = satellite.borrow().host_ip;
+                            let token = audio.register_test_chime();
+                            match audio.stream_url_for(host_ip, &token).await {
+                                Ok(url) => match sender.play_media_url(&url, true).await {
+                                    Ok(()) => {
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                    Err(_) => {
+                                        let _ = reply.send(Err("session_error"));
+                                    }
+                                },
+                                Err(_) => {
+                                    let _ = reply.send(Err("lan_unavailable"));
+                                }
+                            }
+                        }
+                    }
+                    Control::PlayBridgeStream => {
+                        if sender.media_player_key().is_some() {
+                            if !matches!(phase, Phase::Idle) {
+                                ducked_media_player = true;
+                                bridge_pending_resume = true;
+                            } else {
+                                let ctx = satellite.borrow().clone();
+                                if let Some(token) = audio.rotate_slot_token(&ctx.id) {
+                                    if let Ok(url) = audio.stream_url_for(ctx.host_ip, &token).await {
+                                        if sender.play_media_url(&url, false).await.is_ok() {
+                                            bridge_playing = true;
+                                            bridge_pending_resume = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Control::StopBridgeStream => {
+                        let was_playing = bridge_playing;
+                        bridge_playing = false;
+                        bridge_pending_resume = false;
+                        ducked_media_player = false;
+                        if was_playing && sender.media_player_key().is_some() {
+                            let _ = sender.stop().await;
+                        }
+                    }
                 }
             }
             _ = tick.tick() => {
@@ -798,6 +1016,16 @@ pub(crate) async fn run_voice_loop(
                     if let Phase::Capturing(capture) = std::mem::replace(&mut phase, Phase::Idle) {
                         if capture.audio.is_empty() {
                             fail_run(&sender, TurnError::NoAudio).await;
+                            resume_ducked_media(
+                                &sender,
+                                &satellite,
+                                &audio,
+                                &mut ducked_media_player,
+                                &mut bridge_playing,
+                                &mut bridge_pending_resume,
+                                false,
+                            )
+                            .await;
                         } else {
                             let context = satellite.borrow().clone();
                             phase = spawn_turn(&parts, context, capture.audio, runs);
@@ -817,23 +1045,68 @@ pub(crate) async fn run_voice_loop(
     }
 }
 
-/// One turn from captured audio to `RunEnd` (see the module docs).
-async fn run_turn(parts: &TurnParts, satellite: &SatelliteContext, audio: Zeroizing<Vec<u8>>) {
-    match turn_steps(parts, satellite, audio).await {
-        Ok(lane) => parts.brain.record(satellite, lane).await,
+/// Resumes media_player playback after a voice turn if it was ducked and the turn did not ask to
+/// pause/stop.
+async fn resume_ducked_media(
+    sender: &SessionSender,
+    satellite: &watch::Receiver<SatelliteContext>,
+    audio: &Arc<SatelliteAudioBridge>,
+    ducked_media_player: &mut bool,
+    bridge_playing: &mut bool,
+    bridge_pending_resume: &mut bool,
+    keep_paused: bool,
+) {
+    if !*ducked_media_player {
+        return;
+    }
+    *ducked_media_player = false;
+    if keep_paused {
+        *bridge_playing = false;
+        *bridge_pending_resume = false;
+        return;
+    }
+    if sender.media_player_key().is_none() {
+        *bridge_pending_resume = false;
+        return;
+    }
+    if *bridge_pending_resume {
+        *bridge_pending_resume = false;
+        let ctx = satellite.borrow().clone();
+        if let Some(token) = audio.rotate_slot_token(&ctx.id) {
+            if let Ok(url) = audio.stream_url_for(ctx.host_ip, &token).await {
+                if sender.play_media_url(&url, false).await.is_ok() {
+                    *bridge_playing = true;
+                    return;
+                }
+            }
+        }
+    }
+    let _ = sender.play().await;
+}
+
+/// One turn from captured audio to `RunEnd` (see the module docs). Returns `true` if the user
+/// asked to pause or stop media so ducked playback stays paused.
+async fn run_turn(parts: &TurnParts, satellite: &SatelliteContext, audio: Zeroizing<Vec<u8>>) -> bool {
+    let keep_paused = match turn_steps(parts, satellite, audio).await {
+        Ok((lane, keep_paused)) => {
+            parts.brain.record(satellite, lane).await;
+            keep_paused
+        }
         Err(err) => {
             send_error(&parts.sender, err).await;
             parts.brain.record(satellite, err.code()).await;
+            false
         }
-    }
+    };
     let _ = send_event(&parts.sender, VoiceAssistantEvent::RunEnd, &[]).await;
+    keep_paused
 }
 
 async fn turn_steps(
     parts: &TurnParts,
     satellite: &SatelliteContext,
     audio: Zeroizing<Vec<u8>>,
-) -> Result<&'static str, TurnError> {
+) -> Result<(&'static str, bool), TurnError> {
     let wav = pcm16_16k_wav(&audio);
     drop(audio);
     let transcript = parts.brain.transcribe(wav).await?;
@@ -841,13 +1114,14 @@ async fn turn_steps(
     if text.is_empty() {
         return Err(TurnError::NothingHeard);
     }
+    let keep_paused = is_pause_or_stop_utterance(text);
     send_event(&parts.sender, VoiceAssistantEvent::SttEnd, &[("text", text)]).await?;
     send_event(&parts.sender, VoiceAssistantEvent::IntentStart, &[]).await?;
     let (reply, lane) = respond(parts.brain.as_ref(), text, satellite).await?;
     let reply = Zeroizing::new(reply);
     send_event(&parts.sender, VoiceAssistantEvent::IntentEnd, &[]).await?;
     speak(parts, &reply).await?;
-    Ok(lane)
+    Ok((lane, keep_paused))
 }
 
 /// Keeps TTS audio at most `prebuffer` ahead of real time, so the satellite's playback buffer
@@ -1035,38 +1309,42 @@ impl SatelliteBrain for StateBrain {
             .map_err(|_| TurnError::SttFailed)
     }
 
-    async fn reflex(&self, utterance: &str, _satellite: &SatelliteContext) -> Option<String> {
-        let action = crate::reflex::match_for_state(&self.state, utterance)?;
-        let Ok(call) = McpToolCall::new(action.server, action.tool, &action.arguments) else {
-            return Some("That command could not be run.".to_owned());
-        };
-        let mut domains =
-            crate::chat::turn_domains(utterance, None, ActiveCapabilities::ALL);
-        if let Some(domain) = self.state.mcp.domain(action.server) {
-            domains.insert(domain);
-        }
-        // A satellite's command is local-only whatever the policy says (ADR-057).
-        let tainted =
-            TaintedContext::new_multi(call, domains, TrustTaint::TrustedUser).force_local();
-        let policy = self.state.router.policy().await;
-        let gate = GateContext {
-            policy: &policy,
-            consent: None,
-            is_unattended: false,
-        };
-        Some(match self.state.mcp.invoke(tainted, gate).await {
-            Ok(McpInvokeOutcome::Completed { output }) => {
-                if output.as_local_ref().is_error {
-                    "That could not be done.".to_owned()
-                } else {
-                    action.confirmation
+    async fn reflex(&self, utterance: &str, satellite: &SatelliteContext) -> Option<String> {
+        let preferred_spotify = resolve_satellite_spotify_device(satellite);
+        crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
+            let action = crate::reflex::match_for_state(&self.state, utterance)?;
+            let Ok(call) = McpToolCall::new(action.server, action.tool, &action.arguments) else {
+                return Some("That command could not be run.".to_owned());
+            };
+            let mut domains =
+                crate::chat::turn_domains(utterance, None, ActiveCapabilities::ALL);
+            if let Some(domain) = self.state.mcp.domain(action.server) {
+                domains.insert(domain);
+            }
+            // A satellite's command is local-only whatever the policy says (ADR-057).
+            let tainted =
+                TaintedContext::new_multi(call, domains, TrustTaint::TrustedUser).force_local();
+            let policy = self.state.router.policy().await;
+            let gate = GateContext {
+                policy: &policy,
+                consent: None,
+                is_unattended: false,
+            };
+            Some(match self.state.mcp.invoke(tainted, gate).await {
+                Ok(McpInvokeOutcome::Completed { output }) => {
+                    if output.as_local_ref().is_error {
+                        "That could not be done.".to_owned()
+                    } else {
+                        action.confirmation
+                    }
                 }
-            }
-            Ok(McpInvokeOutcome::ApprovalRequired { .. }) => {
-                "That needs your approval in the app first.".to_owned()
-            }
-            Err(err) => satellite_tool_refusal(&err).to_owned(),
+                Ok(McpInvokeOutcome::ApprovalRequired { .. }) => {
+                    "That needs your approval in the app first.".to_owned()
+                }
+                Err(err) => satellite_tool_refusal(&err).to_owned(),
+            })
         })
+        .await
     }
 
     async fn chat_local(
@@ -1074,56 +1352,60 @@ impl SatelliteBrain for StateBrain {
         transcript: &str,
         satellite: &SatelliteContext,
     ) -> Result<String, TurnError> {
-        let thread_id = self.thread_for(satellite).await?;
-        let mut domains = crate::chat::turn_domains(transcript, None, ActiveCapabilities::ALL);
-        domains.insert(DomainTag::Audio);
-        // Room audio and spoken commands never leave the LAN: locked before anything routes it.
-        let context = TaintedContext::new_multi(
-            transcript.to_owned(),
-            domains,
-            TrustTaint::TrustedUser,
-        )
-        .with_thread_id(thread_id)
-        .force_local();
-        if !context.is_force_local_only() {
-            return Err(TurnError::NotLocal);
-        }
-        let mut request = RouteRequest::new(
-            thread_id,
-            context.as_local_ref().clone(),
-            context.domains().iter().copied(),
-            context.trust(),
-        );
-        request.target = RouteTarget::ForceLocal;
-        request.surface = TurnSurface::QuickChat;
-        request.max_tokens = Some(MAX_CHAT_TOKENS);
-        let _foreground_guard = self.state.router.begin_foreground_turn();
-        let mut stream = self
-            .state
-            .router
-            .route_stream(request)
-            .await
-            .map_err(|_| TurnError::ChatFailed)?;
-        // Fail closed if the router ever decided otherwise: nothing is read, stored or spoken.
-        if stream.decision.backend != SelectedBackend::Local || !stream.decision.pinned_local {
-            return Err(TurnError::NotLocal);
-        }
-        while let Some(chunk) = stream.next_chunk().await {
-            match chunk {
-                Ok(StreamChunk::Done) => break,
-                Ok(_) => {}
-                Err(_) => return Err(TurnError::ChatFailed),
+        let preferred_spotify = resolve_satellite_spotify_device(satellite);
+        crate::spotify_tools::with_turn_spotify_device(preferred_spotify, async {
+            let thread_id = self.thread_for(satellite).await?;
+            let mut domains = crate::chat::turn_domains(transcript, None, ActiveCapabilities::ALL);
+            domains.insert(DomainTag::Audio);
+            // Room audio and spoken commands never leave the LAN: locked before anything routes it.
+            let context = TaintedContext::new_multi(
+                transcript.to_owned(),
+                domains,
+                TrustTaint::TrustedUser,
+            )
+            .with_thread_id(thread_id)
+            .force_local();
+            if !context.is_force_local_only() {
+                return Err(TurnError::NotLocal);
             }
-        }
-        stream.settle_usage().await;
-        let answer = stream.accumulated_text().trim().to_owned();
-        if answer.is_empty() {
-            return Err(TurnError::ChatFailed);
-        }
-        if let Err(err) = stream.persist_turn().await {
-            warn!(error = %err, "could not store a satellite turn");
-        }
-        Ok(answer)
+            let mut request = RouteRequest::new(
+                thread_id,
+                context.as_local_ref().clone(),
+                context.domains().iter().copied(),
+                context.trust(),
+            );
+            request.target = RouteTarget::ForceLocal;
+            request.surface = TurnSurface::QuickChat;
+            request.max_tokens = Some(MAX_CHAT_TOKENS);
+            let _foreground_guard = self.state.router.begin_foreground_turn();
+            let mut stream = self
+                .state
+                .router
+                .route_stream(request)
+                .await
+                .map_err(|_| TurnError::ChatFailed)?;
+            // Fail closed if the router ever decided otherwise: nothing is read, stored or spoken.
+            if stream.decision.backend != SelectedBackend::Local || !stream.decision.pinned_local {
+                return Err(TurnError::NotLocal);
+            }
+            while let Some(chunk) = stream.next_chunk().await {
+                match chunk {
+                    Ok(StreamChunk::Done) => break,
+                    Ok(_) => {}
+                    Err(_) => return Err(TurnError::ChatFailed),
+                }
+            }
+            stream.settle_usage().await;
+            let answer = stream.accumulated_text().trim().to_owned();
+            if answer.is_empty() {
+                return Err(TurnError::ChatFailed);
+            }
+            if let Err(err) = stream.persist_turn().await {
+                warn!(error = %err, "could not store a satellite turn");
+            }
+            Ok(answer)
+        })
+        .await
     }
 
     async fn synthesize(&self, sentence: &str) -> Result<Zeroizing<Vec<u8>>, TurnError> {
@@ -1239,9 +1521,11 @@ impl SatelliteNet {
 /// Live connection state of a satellite supervisor, shown in `GET /satellites`.
 /// Never carries PSK material, device text or internal socket details.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SatelliteStatus {
+pub(crate) struct SatelliteStatus {
     state: &'static str,
     last_error: Option<String>,
+    media_player_ready: bool,
+    media_player_state: Option<MediaPlayerState>,
 }
 
 impl SatelliteStatus {
@@ -1249,6 +1533,8 @@ impl SatelliteStatus {
         Self {
             state: "connecting",
             last_error: None,
+            media_player_ready: false,
+            media_player_state: None,
         }
     }
 
@@ -1256,6 +1542,8 @@ impl SatelliteStatus {
         Self {
             state: "connected",
             last_error: None,
+            media_player_ready: false,
+            media_player_state: None,
         }
     }
 
@@ -1263,6 +1551,8 @@ impl SatelliteStatus {
         Self {
             state: "disconnected",
             last_error: None,
+            media_player_ready: false,
+            media_player_state: None,
         }
     }
 
@@ -1270,6 +1560,8 @@ impl SatelliteStatus {
         Self {
             state: "error",
             last_error: Some(message.to_owned()),
+            media_player_ready: false,
+            media_player_state: None,
         }
     }
 }
@@ -1329,12 +1621,17 @@ pub struct SatelliteManager {
     timings: VoiceTimings,
     /// For tests: a scripted brain instead of [`StateBrain`].
     brain: StdRwLock<Option<Arc<dyn SatelliteBrain>>>,
+    /// RAM-only LAN WAV streaming hub for ESPHome `media_player` playback (Issue #116).
+    audio: Arc<SatelliteAudioBridge>,
+    /// Optional local `librespot` child supervisor (never auto-downloaded; Issue #116).
+    librespot: StdRwLock<Arc<dyn LibrespotBridgeControl>>,
 }
 
 impl std::fmt::Debug for SatelliteManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SatelliteManager")
             .field("running", &self.running_ids())
+            .field("librespot_available", &self.librespot_available())
             .finish_non_exhaustive()
     }
 }
@@ -1353,6 +1650,86 @@ impl SatelliteManager {
             write: tokio::sync::Mutex::default(),
             timings,
             brain: StdRwLock::default(),
+            audio: Arc::new(SatelliteAudioBridge::default()),
+            librespot: StdRwLock::new(Arc::new(NoopLibrespotBridge)),
+        }
+    }
+
+    /// Returns the shared RAM-only LAN audio stream bridge.
+    #[must_use]
+    pub fn audio_bridge(&self) -> Arc<SatelliteAudioBridge> {
+        Arc::clone(&self.audio)
+    }
+
+    /// Installs the daemon's local `librespot` supervisor (called at startup before satellites
+    /// start).
+    pub fn set_librespot(&self, bridge: Arc<dyn LibrespotBridgeControl>) {
+        *self
+            .librespot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = bridge;
+    }
+
+    /// Configures an explicit LAN audio stream port (`0` for ephemeral, or `>= 1024`).
+    pub fn set_audio_port(&self, port: u16) {
+        self.audio.set_configured_port(port);
+    }
+
+    fn librespot_bridge(&self) -> Arc<dyn LibrespotBridgeControl> {
+        Arc::clone(
+            &self
+                .librespot
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Whether a local `librespot` binary was detected on this machine (never auto-downloaded).
+    #[must_use]
+    pub fn librespot_available(&self) -> bool {
+        self.librespot_bridge().is_available()
+    }
+
+    /// Whether satellite `id` has discovered an ESPHome `media_player` entity on its live session.
+    #[must_use]
+    pub fn is_media_player_ready(&self, id: &str) -> bool {
+        self.status_of(id).media_player_ready
+    }
+
+    /// Synchronizes the optional local `librespot` bridge process for `config`.
+    async fn sync_librespot(self: &Arc<Self>, config: &SatelliteConfig) {
+        let librespot = self.librespot_bridge();
+        let id = config.id().to_owned();
+        if config.spotify_bridge_enabled() && librespot.is_available() {
+            let speaker_name = config.bridge_speaker_name();
+            let _token = self
+                .audio
+                .ensure_slot(&id, AudioStreamFormat::LIBRESPOT_PCM);
+            let weak: Weak<Self> = Arc::downgrade(self);
+            let sat_id = id.clone();
+            let on_activity: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Some(manager) = weak.upgrade() {
+                    if let Some((control, connected)) = manager.control(&sat_id) {
+                        if connected {
+                            let _ = control.try_send(Control::PlayBridgeStream);
+                        }
+                    }
+                }
+            });
+            if let Err(err) = librespot
+                .ensure_running(&id, &speaker_name, Arc::clone(&self.audio), on_activity)
+                .await
+            {
+                warn!(%id, reason = %err, "could not start local librespot bridge for satellite");
+            }
+        } else {
+            librespot.stop(&id).await;
+            self.audio.remove_slot(&id);
+            if let Some((control, connected)) = self.control(&id) {
+                if connected {
+                    let _ = control.try_send(Control::StopBridgeStream);
+                }
+            }
         }
     }
 
@@ -1438,8 +1815,10 @@ impl SatelliteManager {
     }
 
     /// Stops the supervisor of `id` and waits until its session said goodbye and closed (bounded
-    /// by [`STOP_TIMEOUT`]). `false` if none ran.
+    /// by [`STOP_TIMEOUT`]). `false` if none ran. Also stops any `librespot` bridge for `id`.
     pub(crate) async fn stop(&self, id: &str) -> bool {
+        self.librespot_bridge().stop(id).await;
+        self.audio.remove_slot(id);
         let Some(running) = self.running().remove(id) else {
             return false;
         };
@@ -1447,11 +1826,14 @@ impl SatelliteManager {
         true
     }
 
-    /// Stops every supervisor at once (at daemon shutdown), each as [`Self::stop`] does.
+    /// Stops every supervisor at once (at daemon shutdown), each as [`Self::stop`] does, then
+    /// stops all `librespot` bridges and the LAN audio stream listener.
     pub async fn shutdown(&self) {
         let all: Vec<RunningSatellite> =
             std::mem::take(&mut *self.running()).into_values().collect();
         futures_util::future::join_all(all.into_iter().map(RunningSatellite::close)).await;
+        self.librespot_bridge().shutdown().await;
+        self.audio.shutdown().await;
     }
 
     fn relabel(&self, config: &SatelliteConfig) {
@@ -1612,12 +1994,15 @@ impl Supervisor {
         control: &mut mpsc::Receiver<Control>,
         stop: &mut watch::Receiver<bool>,
     ) -> SatelliteResult<LoopEnd> {
-        // Legacy authentication (a no-op on ESPHome 2026.1+), then audio over this connection.
+        // Legacy authentication (a no-op on ESPHome 2026.1+), entity discovery for any
+        // `media_player`, then voice assistant audio over this connection.
         let setup = tokio::select! {
             biased;
             () = stop_requested(stop) => None,
             setup = async {
                 client.connect().await?;
+                let media_player = client.list_media_players().await?.into_iter().next();
+                client.send_message(&Message::SubscribeStatesRequest).await?;
                 client
                     .send_message(&Message::SubscribeVoiceAssistantRequest(
                         SubscribeVoiceAssistantRequest {
@@ -1625,19 +2010,20 @@ impl Supervisor {
                             flags: VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO,
                         },
                     ))
-                    .await
+                    .await?;
+                Ok::<_, SatelliteError>(media_player)
             } => Some(setup),
         };
-        match setup {
+        let media_player = match setup {
             None => {
                 let _ = client.disconnect().await;
                 return Ok(LoopEnd::Stopped);
             }
             Some(setup) => setup?,
-        }
-        let (sender, receiver, mut task) = core_satellites::spawn_session(client);
+        };
+        let (sender, receiver, mut task) = spawn_session_with_media_player(client, media_player);
         let _connected = ConnectedGuard::new(&self.connected, &self.status);
-        let end = run_voice_loop(
+        let end = run_voice_loop_with_media(
             sender,
             receiver,
             Arc::clone(&self.brain),
@@ -1645,6 +2031,8 @@ impl Supervisor {
             control,
             stop,
             self.manager.timings,
+            self.manager.audio_bridge(),
+            Arc::clone(&self.status),
         )
         .await;
         // Every sender is gone with the loop, so the session task says goodbye and ends.
@@ -1725,6 +2113,7 @@ pub async fn start_satellites(state: &AppState) -> StoreResult<usize> {
     for config in &configs {
         info!(id = %config.id(), "following the paired voice satellite");
         state.satellites.start(state, config.clone());
+        state.satellites.sync_librespot(config).await;
     }
     Ok(configs.len())
 }
@@ -1807,7 +2196,11 @@ fn slug_of(name: &str) -> String {
 }
 
 /// What the API shows of a satellite. Never the key.
-fn public_view(config: &SatelliteConfig, status: &SatelliteStatus) -> Value {
+fn public_view(
+    config: &SatelliteConfig,
+    status: &SatelliteStatus,
+    librespot_available: bool,
+) -> Value {
     json!({
         "id": config.id(),
         "name": config.name(),
@@ -1818,6 +2211,12 @@ fn public_view(config: &SatelliteConfig, status: &SatelliteStatus) -> Value {
         "connected": status.state == "connected",
         "state": status.state,
         "last_error": status.last_error,
+        "media_player_ready": status.media_player_ready,
+        "media_player_state": status.media_player_state.map(MediaPlayerState::as_str),
+        "spotify_device_id": config.spotify_device_id(),
+        "spotify_bridge_enabled": config.spotify_bridge_enabled(),
+        "spotify_bridge_speaker_name": config.bridge_speaker_name(),
+        "librespot_available": librespot_available,
     })
 }
 
@@ -1831,11 +2230,21 @@ async fn audit(state: &AppState, actor: Actor, outcome: &str, id: &str) -> Resul
 pub async fn list(State(state): State<AppState>, actor: Actor) -> Result<Json<Value>, ApiError> {
     this_machine_only(actor)?;
     let configs = load_configs(&state.store).await?;
+    let librespot_available = state.satellites.librespot_available();
     let satellites: Vec<Value> = configs
         .iter()
-        .map(|config| public_view(config, &state.satellites.status_of(config.id())))
+        .map(|config| {
+            public_view(
+                config,
+                &state.satellites.status_of(config.id()),
+                librespot_available,
+            )
+        })
         .collect();
-    Ok(Json(json!({ "satellites": satellites })))
+    Ok(Json(json!({
+        "satellites": satellites,
+        "librespot_available": librespot_available,
+    })))
 }
 
 /// `POST /satellites/discover`: browses `_esphomelib._tcp.local.` on private LAN interfaces and
@@ -1886,6 +2295,10 @@ pub struct NewSatellite {
     /// The 44-character base64 `api: encryption: key:`. Wiped when dropped; never echoed.
     #[serde(with = "crate::connectors::zstr")]
     psk: Zeroizing<String>,
+    #[serde(default)]
+    spotify_device_id: Option<String>,
+    #[serde(default)]
+    spotify_bridge_enabled: bool,
 }
 
 /// `POST /satellites`: validates (LAN unicast address, port of at least 1024, canonical base64
@@ -1918,6 +2331,16 @@ pub async fn create(
         &request.mac,
         psk,
     )
+    .and_then(|cfg| {
+        cfg.with_spotify(
+            request
+                .spotify_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            request.spotify_bridge_enabled,
+        )
+    })
     .map_err(|err| config_error(&err))?;
     to_completion(async move {
         let _ordered = state.satellites.write.lock().await;
@@ -1948,10 +2371,15 @@ pub async fn create(
         state.store.put_secret(&key, &sealed).await?;
         drop(sealed);
         state.satellites.start(&state, config.clone());
+        state.satellites.sync_librespot(&config).await;
         audit(&state, actor, "satellite_paired", config.id()).await?;
         info!(id = %config.id(), "voice satellite paired");
         let status = state.satellites.status_of(config.id());
-        Ok((StatusCode::CREATED, Json(public_view(&config, &status))))
+        let librespot_available = state.satellites.librespot_available();
+        Ok((
+            StatusCode::CREATED,
+            Json(public_view(&config, &status, librespot_available)),
+        ))
     })
     .await
 }
@@ -1970,9 +2398,15 @@ pub struct SatellitePatch {
     /// `null` clears the room.
     #[serde(default, deserialize_with = "present")]
     room: Option<Option<String>>,
+    /// `null` clears the room's Spotify speaker override (falls back to global preferred speaker).
+    #[serde(default, deserialize_with = "present")]
+    spotify_device_id: Option<Option<String>>,
+    /// Opt-in on-device Spotify Connect bridge via local `librespot` → ESPHome `media_player`.
+    #[serde(default)]
+    spotify_bridge_enabled: Option<bool>,
 }
 
-/// `PATCH /satellites/:id`: renames it or changes its room; the next turn uses the new room.
+/// `PATCH /satellites/:id`: updates name, room, or Spotify speaker routing; takes effect live.
 pub async fn update(
     State(state): State<AppState>,
     actor: Actor,
@@ -1984,8 +2418,14 @@ pub async fn update(
         return Err(ApiError::not_found("voice satellite"));
     }
     let patch = body(request)?;
-    if patch.name.is_none() && patch.room.is_none() {
-        return Err(ApiError::invalid("name or room must be given"));
+    if patch.name.is_none()
+        && patch.room.is_none()
+        && patch.spotify_device_id.is_none()
+        && patch.spotify_bridge_enabled.is_none()
+    {
+        return Err(ApiError::invalid(
+            "at least one of name, room, spotify_device_id or spotify_bridge_enabled must be given",
+        ));
     }
     to_completion(async move {
         let _ordered = state.satellites.write.lock().await;
@@ -1997,16 +2437,29 @@ pub async fn update(
             None => current.room(),
             Some(room) => room.as_deref().map(str::trim),
         };
+        let spotify_device_id = match &patch.spotify_device_id {
+            None => current.spotify_device_id(),
+            Some(dev) => dev
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        };
+        let spotify_bridge_enabled = patch
+            .spotify_bridge_enabled
+            .unwrap_or_else(|| current.spotify_bridge_enabled());
         let updated = current
             .with_labels(name, room)
+            .and_then(|cfg| cfg.with_spotify(spotify_device_id, spotify_bridge_enabled))
             .map_err(|err| config_error(&err))?;
         let sealed = updated.to_vault_bytes().map_err(|err| config_error(&err))?;
         state.store.put_secret(&vault_key(&id), &sealed).await?;
         drop(sealed);
         state.satellites.relabel(&updated);
+        state.satellites.sync_librespot(&updated).await;
         audit(&state, actor, "satellite_updated", &id).await?;
         let status = state.satellites.status_of(&id);
-        Ok(Json(public_view(&updated, &status)))
+        let librespot_available = state.satellites.librespot_available();
+        Ok(Json(public_view(&updated, &status, librespot_available)))
     })
     .await
 }
@@ -2070,6 +2523,52 @@ pub async fn test_chime(
             StatusCode::CONFLICT,
             "busy",
             "The voice satellite is answering right now. Try again in a moment.",
+        )),
+        _ => Err(not_connected()),
+    }
+}
+
+/// `POST /satellites/:id/test-media`: plays a pure-Rust 400 ms dual-tone sine chime WAV in RAM
+/// via the satellite's discovered ESPHome `media_player` entity (loopback-only).
+pub async fn test_media(
+    State(state): State<AppState>,
+    actor: Actor,
+    ApiPath(id): ApiPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    this_machine_only(actor)?;
+    if !valid_id(&id) {
+        return Err(ApiError::not_found("voice satellite"));
+    }
+    let not_connected = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "not_connected",
+            "The voice satellite is not connected right now.",
+        )
+    };
+    let (control, connected) = state
+        .satellites
+        .control(&id)
+        .ok_or_else(|| ApiError::not_found("voice satellite"))?;
+    if !connected {
+        return Err(not_connected());
+    }
+    let (reply, started) = oneshot::channel();
+    control
+        .send(Control::TestMedia(reply))
+        .await
+        .map_err(|_| not_connected())?;
+    match tokio::time::timeout(CHIME_START_TIMEOUT, started).await {
+        Ok(Ok(Ok(()))) => Ok((StatusCode::ACCEPTED, Json(json!({ "status": "playing" })))),
+        Ok(Ok(Err("no_media_player"))) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "media_player_unavailable",
+            "This satellite does not expose an ESPHome media_player entity.",
+        )),
+        Ok(Ok(Err("lan_unavailable"))) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lan_audio_unavailable",
+            "Could not bind a private LAN interface to stream test audio to this satellite.",
         )),
         _ => Err(not_connected()),
     }

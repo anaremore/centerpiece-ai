@@ -33,7 +33,7 @@ use crate::error::{SatelliteError, SatelliteResult, Stage};
 use crate::noise::{NoiseStream, ServerHello, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT};
 use crate::proto::{
     msg_type, ConnectRequest, DeviceInfoResponse, DisconnectRequest, HelloRequest, HelloResponse,
-    Message, MAX_STRING_LEN,
+    ListEntitiesMediaPlayerResponse, Message, MAX_STRING_LEN,
 };
 use crate::psk::SatellitePsk;
 
@@ -52,6 +52,10 @@ pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Most unrelated messages kept while waiting for a response; one more closes the session.
 pub const MAX_PENDING_MESSAGES: usize = 64;
+/// Most entity messages read during one `ListEntitiesRequest` exchange.
+pub const MAX_LIST_ENTITIES: usize = 256;
+/// Most `MediaPlayer` entities kept from one `ListEntitiesRequest`.
+pub const MAX_MEDIA_PLAYERS: usize = 16;
 /// Longest `client_info` accepted.
 pub const MAX_CLIENT_INFO_LEN: usize = 64;
 
@@ -259,6 +263,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SatelliteClient<S> {
         self.send_message(&Message::PingRequest).await?;
         self.request(msg_type::PING_RESPONSE).await?;
         Ok(())
+    }
+
+    /// Sends `ListEntitiesRequest` and collects any `ListEntitiesMediaPlayerResponse` entities
+    /// until `ListEntitiesDoneResponse`. Unrecognized entity messages are skipped; other unrelated
+    /// messages are queued in `pending` up to [`MAX_PENDING_MESSAGES`]. Fails closed on timeout.
+    pub async fn list_media_players(&mut self) -> SatelliteResult<Vec<ListEntitiesMediaPlayerResponse>> {
+        self.send_message(&Message::ListEntitiesRequest).await?;
+        self.awaiting_response = true;
+        let limit = self.response_timeout;
+        let wait = async {
+            let mut players = Vec::new();
+            let mut seen = 0usize;
+            loop {
+                let message = self.recv_inner().await?;
+                match message {
+                    Message::ListEntitiesDoneResponse => return Ok(players),
+                    Message::ListEntitiesMediaPlayerResponse(player) => {
+                        seen += 1;
+                        if players.len() < MAX_MEDIA_PLAYERS {
+                            players.push(player);
+                        }
+                    }
+                    Message::Unknown { .. } => {
+                        seen += 1;
+                    }
+                    other => {
+                        if self.pending.len() >= MAX_PENDING_MESSAGES {
+                            self.noise.shutdown().await;
+                            return Err(SatelliteError::Protocol("too many unsolicited messages"));
+                        }
+                        self.pending.push_back(other);
+                        continue;
+                    }
+                }
+                if seen > MAX_LIST_ENTITIES {
+                    self.noise.shutdown().await;
+                    return Err(SatelliteError::Protocol("too many entity responses"));
+                }
+            }
+        };
+        let outcome = tokio::time::timeout(limit, wait).await;
+        self.awaiting_response = false;
+        match outcome {
+            Ok(result) => result,
+            Err(_) => {
+                self.noise.close_now();
+                self.noise.shutdown().await;
+                Err(SatelliteError::Timeout(Stage::Response))
+            }
+        }
     }
 
     /// Encodes and sends one message, bounded by [`crate::WRITE_TIMEOUT`] (which closes the

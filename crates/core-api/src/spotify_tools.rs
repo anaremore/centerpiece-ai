@@ -37,6 +37,53 @@ use crate::AppState;
 /// The server id: tools are offered as `spotify__<tool>`.
 pub const SPOTIFY_SERVER_ID: &str = "spotify";
 
+tokio::task_local! {
+    /// Per-turn preferred Spotify speaker name or device ID (Issue #116: set for voice turns
+    /// originating from a room satellite, overriding the global `PREFERRED_DEVICE_KEY` when set).
+    static TURN_PREFERRED_SPOTIFY_DEVICE: Option<String>;
+}
+
+/// Runs `future` with `preferred_device` scoped as the turn's room-specific preferred Spotify
+/// device (device ID or speaker name).
+pub(crate) async fn with_turn_spotify_device<F, T>(
+    preferred_device: Option<String>,
+    future: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    TURN_PREFERRED_SPOTIFY_DEVICE
+        .scope(preferred_device, future)
+        .await
+}
+
+/// Returns the current turn's room-specific preferred Spotify device, if one is scoped.
+pub(crate) fn current_turn_spotify_device() -> Option<String> {
+    TURN_PREFERRED_SPOTIFY_DEVICE
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Finds a usable (non-restricted, with id) device matching `wanted` either by exact Spotify
+/// device ID or by normalized device name.
+fn match_preferred_device<'a>(
+    devices: &'a [SpotifyDevice],
+    wanted: &str,
+) -> Option<&'a SpotifyDevice> {
+    let trimmed = wanted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let wanted_norm = normalize(trimmed);
+    devices.iter().find(|d| {
+        !d.is_restricted
+            && d.id.is_some()
+            && (d.id.as_deref() == Some(trimmed) || normalize(&d.name) == wanted_norm)
+    })
+}
+
 const STATUS: &str = "status";
 const PLAY: &str = "play";
 pub(crate) const CONTROL: &str = "control";
@@ -502,8 +549,9 @@ impl SpotifyTools {
         Ok(lines.join("\n"))
     }
 
-    /// The device to play on: the one named, else the preferred speaker if it is awake, else
-    /// Spotify's active device (`None`). An error if no device is awake at all.
+    /// The device to play on: the one named, else the turn's room-scoped speaker (Issue #116),
+    /// else the global preferred speaker if it is awake, else Spotify's active device (`None`). An
+    /// error if no device is awake at all.
     async fn play_device(
         &self,
         devices: &[SpotifyDevice],
@@ -517,9 +565,13 @@ impl SpotifyTools {
             let device = pick(&all, name, "Spotify device")?;
             return Ok((Some(usable(device)?), Some(device.name.clone())));
         }
+        if let Some(room_preferred) = current_turn_spotify_device() {
+            if let Some(device) = match_preferred_device(devices, &room_preferred) {
+                return Ok((device.id.clone(), Some(device.name.clone())));
+            }
+        }
         if let Ok(Some(preferred)) = preferred_device(&self.store).await {
-            let wanted = normalize(&preferred);
-            if let Some((_, device)) = all.iter().find(|(n, d)| normalize(n) == wanted && !d.is_restricted) {
+            if let Some(device) = match_preferred_device(devices, &preferred) {
                 return Ok((device.id.clone(), Some(device.name.clone())));
             }
         }
@@ -617,10 +669,40 @@ impl SpotifyTools {
         let args: ControlArgs = parse(call)?;
         let slug = self.slug().await?;
         let api = &self.api;
+        let room_device_id = match args.action {
+            // Pause targets the room speaker ONLY if it is currently active; otherwise pass `None`
+            // so Spotify pauses whatever device is actually playing instead of failing on an idle
+            // room speaker.
+            ControlAction::Pause => {
+                if let Some(room_preferred) = current_turn_spotify_device() {
+                    api.devices(&slug).await.ok().and_then(|devices| {
+                        match_preferred_device(&devices, &room_preferred)
+                            .filter(|d| d.is_active)
+                            .and_then(|d| d.id.clone())
+                    })
+                } else {
+                    None
+                }
+            }
+            ControlAction::Resume => {
+                if let Some(room_preferred) = current_turn_spotify_device() {
+                    api.devices(&slug).await.ok().and_then(|devices| {
+                        match_preferred_device(&devices, &room_preferred)
+                            .and_then(|d| d.id.clone())
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         match args.action {
-            ControlAction::Pause => api.pause(&slug, None).await.map(|()| "Paused.".to_owned()),
+            ControlAction::Pause => api
+                .pause(&slug, room_device_id.as_deref())
+                .await
+                .map(|()| "Paused.".to_owned()),
             ControlAction::Resume => api
-                .play(&slug, &PlayTarget::Resume, None)
+                .play(&slug, &PlayTarget::Resume, room_device_id.as_deref())
                 .await
                 .map(|()| "Resumed.".to_owned()),
             ControlAction::Next => api.next(&slug).await.map(|()| "Skipped to the next track.".to_owned()),

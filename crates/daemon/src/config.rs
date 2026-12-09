@@ -223,6 +223,19 @@ pub struct DaemonSection {
     pub lan: LanSection,
     /// Issue #97b (`ADR-059`): the provider of the daemon's `web__search`.
     pub web_search: WebSearchSection,
+    /// Issue #116 (`ADR-073`): optional local `librespot` path and LAN audio port for voice satellites.
+    pub satellites: SatellitesSection,
+}
+
+/// `[daemon.satellites]`: optional settings for ESPHome voice satellites and their local
+/// `librespot` Spotify Connect audio bridge (never auto-downloaded).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SatellitesSection {
+    /// Explicit path to an already-installed `librespot` binary. When omitted, `PATH` is searched.
+    pub librespot_path: Option<PathBuf>,
+    /// Fixed port (`>= 1024`) for the LAN-only RAM audio stream HTTP server, or `0` for ephemeral.
+    pub audio_port: u16,
 }
 
 /// `[daemon.web_search]`: an optional self-hosted SearXNG for `web__search`. It pins the address
@@ -291,6 +304,7 @@ impl Default for DaemonSection {
             quota_probe_cmd: None,
             lan: LanSection::default(),
             web_search: WebSearchSection::default(),
+            satellites: SatellitesSection::default(),
         }
     }
 }
@@ -512,6 +526,10 @@ impl Config {
         ensure!(
             daemon.lan.port >= 1024,
             "daemon.lan.port must be 1024 or higher"
+        );
+        ensure!(
+            daemon.satellites.audio_port == 0 || daemon.satellites.audio_port >= 1024,
+            "daemon.satellites.audio_port must be 0 (ephemeral) or 1024 or higher"
         );
         if let Some(url) = &daemon.web_search.searxng_url {
             let target = core_api::parse_searxng_url(url).context("in [daemon.web_search]")?;

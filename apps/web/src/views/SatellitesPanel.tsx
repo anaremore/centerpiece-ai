@@ -1,8 +1,9 @@
-import { Bell, Plus, Radio, Search, Trash2 } from "lucide-react";
+import { Bell, Plus, Radio, Search, Trash2, Volume2 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import {
   api,
   type DiscoveredVoiceSatellite,
+  type SpotifyDevice,
   type VoiceSatellite,
 } from "../api";
 import { Section } from "../components";
@@ -10,13 +11,19 @@ import { BottomSheet } from "../components/BottomSheet";
 import { Badge, Button, ErrorNote, Input } from "../components/ui";
 import { message, useAction, useResource } from "../hooks";
 import {
+  bridgeSpeakerName,
+  buildRoomSpeakerPatch,
   canManageSatellites,
+  canTestSatelliteMedia,
   dedupeDiscoveredSatellites,
   formatMac,
   humanizeInstanceName,
+  LIBRESPOT_MISSING_NOTE,
   type PairingDraft,
   type PairingField,
   REMOTE_SATELLITES_NOTE,
+  resolveRoomSpeakerSelection,
+  SATELLITE_BRIDGE_OPTION,
   SATELLITE_DEFAULT_PORT,
   SATELLITE_MAX_NAME_LEN,
   SATELLITE_MAX_ROOM_LEN,
@@ -76,8 +83,11 @@ export function SatellitesPanel({
 }
 
 function SatellitesLocal({ onChange }: { onChange?: () => void }) {
-  const list = useResource(api.satellites, "", "satellites");
-  const satellites = list.data ?? [];
+  const list = useResource(api.satellitesList, "", "satellites");
+  const satellites = list.data?.satellites ?? [];
+  const librespotAvailable = Boolean(list.data?.librespot_available);
+  const spotify = useResource(api.spotifyPlayer, "", "spotify-player-satellites");
+  const spotifyDevices: SpotifyDevice[] = spotify.data?.connected ? spotify.data.devices : [];
   const scan = useAction();
   const pairing = useAction();
   const removing = useAction();
@@ -475,6 +485,8 @@ function SatellitesLocal({ onChange }: { onChange?: () => void }) {
               <SatelliteRow
                 key={satellite.id}
                 satellite={satellite}
+                librespotAvailable={satellite.librespot_available ?? librespotAvailable}
+                spotifyDevices={spotifyDevices}
                 removing={removing.busy}
                 onUpdated={async () => {
                   await list.reload();
@@ -492,22 +504,32 @@ function SatellitesLocal({ onChange }: { onChange?: () => void }) {
 
 function SatelliteRow({
   satellite,
+  librespotAvailable,
+  spotifyDevices,
   removing,
   onUpdated,
   onRemove,
 }: {
   satellite: VoiceSatellite;
+  librespotAvailable: boolean;
+  spotifyDevices: SpotifyDevice[];
   removing: boolean;
   onUpdated: () => Promise<void>;
   onRemove: () => void;
 }) {
   const status = satelliteStatusInfo(satellite);
+  const canTestSpeaker = canTestSatelliteMedia(satellite);
+  const speakerLabel = bridgeSpeakerName(satellite);
+  const currentSpeaker = resolveRoomSpeakerSelection(satellite);
+  const speakerSelectId = useId();
   const [editingRoom, setEditingRoom] = useState(false);
   const [roomDraft, setRoomDraft] = useState(satellite.room ?? "");
   const [roomError, setRoomError] = useState<string>();
   const roomAction = useAction();
+  const speakerAction = useAction();
 
   const chimeAction = useAction();
+  const mediaAction = useAction();
   const [chimeFeedback, setChimeFeedback] = useState<string>();
   const feedbackTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
@@ -551,7 +573,37 @@ function SatelliteRow({
     });
   }
 
+  function playTestSpeaker() {
+    setChimeFeedback(undefined);
+    if (feedbackTimer.current) clearTimeout(feedbackTimer.current);
+    void mediaAction.run(async () => {
+      await api.testSatelliteMedia(satellite.id);
+      setChimeFeedback("Speaker chime played");
+      feedbackTimer.current = setTimeout(() => setChimeFeedback(undefined), 4000);
+    });
+  }
+
+  function saveRoomSpeaker(selection: string) {
+    if (selection === currentSpeaker) return;
+    const patch = buildRoomSpeakerPatch(selection);
+    void speakerAction.run(async () => {
+      await api.updateSatellite(satellite.id, patch);
+      await onUpdated();
+    });
+  }
+
   const chimeErr = chimeAction.error ? message(chimeAction.error) : undefined;
+  const mediaErr = mediaAction.error ? message(mediaAction.error) : undefined;
+  const speakerErr = speakerAction.error ? message(speakerAction.error) : undefined;
+
+  // Preserve a saved device name even if that Spotify speaker is currently asleep.
+  const deviceOptions = spotifyDevices
+    .map((device) => device.name.trim())
+    .filter((name, index, arr) => name.length > 0 && name !== speakerLabel && arr.indexOf(name) === index);
+  const savedExternal =
+    currentSpeaker && currentSpeaker !== SATELLITE_BRIDGE_OPTION && !deviceOptions.includes(currentSpeaker)
+      ? currentSpeaker
+      : undefined;
 
   return (
     <li className="cv-row flex flex-col gap-3 rounded-xl border border-line bg-panel p-4">
@@ -568,6 +620,11 @@ function SatelliteRow({
               />
               {status.label}
             </span>
+            {satellite.media_player_ready && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-line bg-raised px-2.5 py-0.5 text-xs font-medium text-lamp">
+                Media player ready
+              </span>
+            )}
             {!editingRoom && (
               satellite.room ? (
                 <Badge>{satellite.room}</Badge>
@@ -597,6 +654,16 @@ function SatelliteRow({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {satellite.media_player_ready && (
+            <Button
+              disabled={!canTestSpeaker || mediaAction.busy || removing}
+              aria-label={`Test speaker on ${satellite.name}`}
+              onClick={playTestSpeaker}
+            >
+              <Volume2 aria-hidden className="size-4" />
+              {mediaAction.busy ? "Testing…" : "Test speaker"}
+            </Button>
+          )}
           <Button
             disabled={!status.canChime || chimeAction.busy || removing}
             aria-label={`Chime / Test ${satellite.name}`}
@@ -623,6 +690,45 @@ function SatelliteRow({
         </p>
       )}
       {chimeErr && <ErrorNote>{chimeErr}</ErrorNote>}
+      {mediaErr && <ErrorNote>{mediaErr}</ErrorNote>}
+
+      <div className="flex flex-col gap-1.5 border-t border-line pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label htmlFor={speakerSelectId} className="text-xs font-medium text-muted">
+            Room Spotify speaker
+          </label>
+          <select
+            id={speakerSelectId}
+            aria-label={`Room Spotify speaker for ${satellite.name}`}
+            className="min-h-9 rounded-lg border border-line bg-raised px-2.5 py-1.5 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-50"
+            value={currentSpeaker}
+            disabled={speakerAction.busy || removing}
+            onChange={(event) => saveRoomSpeaker(event.target.value)}
+          >
+            <option value="">Global preferred speaker (default)</option>
+            <option value={SATELLITE_BRIDGE_OPTION}>
+              On-device ESP32 speaker (via librespot — {speakerLabel})
+            </option>
+            {savedExternal && <option value={savedExternal}>{savedExternal} (offline)</option>}
+            {deviceOptions.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </div>
+        {currentSpeaker === SATELLITE_BRIDGE_OPTION && (
+          librespotAvailable ? (
+            <p className="text-xs text-muted">
+              Advertises <span className="font-medium text-ink">{speakerLabel}</span> on Spotify
+              Connect and streams RAM-only WAV to this satellite&apos;s speaker over your LAN.
+            </p>
+          ) : (
+            <p className="text-xs text-muted">{LIBRESPOT_MISSING_NOTE}</p>
+          )
+        )}
+        {speakerErr && <ErrorNote>{speakerErr}</ErrorNote>}
+      </div>
 
       {editingRoom && (
         <form

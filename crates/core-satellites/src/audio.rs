@@ -442,6 +442,57 @@ pub fn pcm16_wav(samples: &[i16], sample_rate: u32) -> Zeroizing<Vec<u8>> {
     out
 }
 
+/// Builds a 44-byte streaming PCM WAV header with RIFF and `data` chunk sizes set to `0xFFFFFFFF`,
+/// which ESPHome's `media_player` (`speaker_media_player`) plays natively as a live HTTP stream.
+#[must_use]
+pub fn streaming_wav_header(sample_rate: u32, channels: u16, bits_per_sample: u16) -> [u8; WAV_HEADER_LEN] {
+    let block_align = channels.saturating_mul(bits_per_sample / 8);
+    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
+    let mut out = [0u8; WAV_HEADER_LEN];
+    out[0..4].copy_from_slice(b"RIFF");
+    out[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out[8..12].copy_from_slice(b"WAVE");
+    out[12..16].copy_from_slice(b"fmt ");
+    out[16..20].copy_from_slice(&16u32.to_le_bytes());
+    out[20..22].copy_from_slice(&WAVE_FORMAT_PCM.to_le_bytes());
+    out[22..24].copy_from_slice(&channels.to_le_bytes());
+    out[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    out[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    out[32..34].copy_from_slice(&block_align.to_le_bytes());
+    out[34..36].copy_from_slice(&bits_per_sample.to_le_bytes());
+    out[36..40].copy_from_slice(b"data");
+    out[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    out
+}
+
+/// A pleasant 400 ms dual-tone harmonic sine chime (523.25 Hz C5 + 659.25 Hz E5 → 783.99 Hz G5 +
+/// 1046.5 Hz C6) as a complete 16 kHz 16-bit mono WAV in RAM (zero files), for testing a
+/// satellite's ESPHome `media_player` speaker (`POST /api/v1/satellites/:id/test-media`).
+#[must_use]
+pub fn test_media_chime_wav() -> Zeroizing<Vec<u8>> {
+    const TONE_MS: usize = 200;
+    let per_tone = SATELLITE_SAMPLE_RATE as usize * TONE_MS / 1000;
+    let fade = per_tone / 8;
+    let mut samples = Zeroizing::new(Vec::with_capacity(per_tone * 2));
+    for (f1, f2) in [(523.25f64, 659.25f64), (783.99f64, 1046.5f64)] {
+        for i in 0..per_tone {
+            let t = i as f64 / f64::from(SATELLITE_SAMPLE_RATE);
+            let envelope = if i < fade {
+                i as f64 / fade as f64
+            } else if i + fade > per_tone {
+                (per_tone - i) as f64 / fade as f64
+            } else {
+                1.0
+            };
+            let wave = 0.5 * (2.0 * std::f64::consts::PI * f1 * t).sin()
+                + 0.5 * (2.0 * std::f64::consts::PI * f2 * t).sin();
+            let value = wave * envelope * 0.35;
+            samples.push((value * f64::from(i16::MAX)) as i16);
+        }
+    }
+    pcm16_wav(&samples, SATELLITE_SAMPLE_RATE)
+}
+
 /// A short two-tone chime (880 Hz then 1320 Hz, 150 ms each, gentle fade) as 16 kHz PCM bytes,
 /// for `POST /satellites/:id/test-chime`. Synthesized; no asset file.
 #[must_use]
