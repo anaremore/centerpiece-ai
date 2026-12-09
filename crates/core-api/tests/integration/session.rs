@@ -634,6 +634,8 @@ fn insight(title: &str) -> ProactiveInsight {
         created_at: Utc::now(),
         snoozed_until: None,
         task_id: None,
+        expires_at: None,
+        resolution_reason: None,
     }
 }
 

@@ -2642,4 +2642,143 @@ mod write_tool_tests {
             "{toggle_err}"
         );
     }
+
+    /// Issue #104 (`ADR-066`): executing an approved `calendar__update_event` auto-resolves the
+    /// event's stale pre-reschedule `MeetingPrep` insight with `ApprovalExecuted`, without
+    /// touching another meeting's `MeetingPrep` insight.
+    #[tokio::test]
+    async fn approved_calendar_update_event_resolves_stale_meeting_prep_insight() {
+        use core_store::{InsightFilter, InsightStore};
+        use core_types::{InsightResolutionReason, InsightSeverity, ProactiveInsight};
+
+        let (state, api) = write_test_state().await;
+        set_google_scopes(
+            &state,
+            "google",
+            &[GoogleScope::CalendarReadonly, GoogleScope::CalendarEvents],
+        )
+        .await;
+        let orig_start = DateTime::parse_from_rfc3339("2027-05-10T14:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let orig_end = orig_start + Duration::hours(1);
+        let other_start = orig_start + Duration::hours(3);
+        let ev = CalendarEventRecord {
+            source: "google:google:calendar".to_owned(),
+            external_id: "ev_resched_1".to_owned(),
+            calendar_id: "primary".to_owned(),
+            ..make_event(
+                "ev_resched_1",
+                "Phoenix Design Review",
+                orig_start,
+                orig_end,
+                false,
+                Some("2027-05-10"),
+                CalendarEventStatus::Confirmed,
+            )
+        };
+        state
+            .store
+            .upsert_calendar_events(std::slice::from_ref(&ev))
+            .await
+            .expect("seed event");
+
+        let target_fp = core_heartbeat::MeetingPrepRule::namespaced_fingerprint_for_google_event(
+            "primary",
+            "ev_resched_1",
+            orig_start,
+        );
+        let other_fp = core_heartbeat::MeetingPrepRule::namespaced_fingerprint_for_google_event(
+            "primary",
+            "ev_other_2",
+            other_start,
+        );
+        let target_insight = ProactiveInsight {
+            id: Uuid::new_v4(),
+            fingerprint: target_fp,
+            title: "Meeting prep for 14:00: 1 related email".to_owned(),
+            body: "Open the app to look them over.".to_owned(),
+            redacted_summary: "Upcoming meeting prep — open app to view".to_owned(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            severity: InsightSeverity::Info,
+            acknowledged: false,
+            created_at: Utc::now(),
+            snoozed_until: None,
+            task_id: None,
+            expires_at: Some(orig_end),
+            resolution_reason: None,
+        };
+        let other_insight = ProactiveInsight {
+            id: Uuid::new_v4(),
+            fingerprint: other_fp,
+            ..target_insight.clone()
+        };
+        state
+            .store
+            .insert_insight(&target_insight)
+            .await
+            .expect("insert target");
+        state
+            .store
+            .insert_insight(&other_insight)
+            .await
+            .expect("insert other");
+
+        let policy = PrivacyPolicy::default();
+        let gate = GateContext {
+            policy: &policy,
+            consent: None,
+            is_unattended: false,
+        };
+        let upd_call = McpToolCall::new(
+            CALENDAR_SERVER_ID,
+            UPDATE_EVENT,
+            json!({
+                "event_id": ev.id.to_string(),
+                "start": "2027-05-10T16:00:00Z",
+                "end": "2027-05-10T17:00:00Z",
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .expect("call");
+        let McpInvokeOutcome::ApprovalRequired { approval_id, .. } = state
+            .mcp
+            .invoke(
+                TaintedContext::new(upd_call, DomainTag::Calendar, TrustTaint::TrustedUser),
+                gate,
+            )
+            .await
+            .expect("queue")
+        else {
+            panic!("expected ApprovalRequired");
+        };
+        state
+            .store
+            .decide_approval(approval_id, ApprovalStatus::Approved, Utc::now())
+            .await
+            .expect("approve");
+        let out = state
+            .mcp
+            .execute_approved(approval_id, &policy, None)
+            .await
+            .expect("execute");
+        assert!(!out.as_local_ref().is_error, "{}", out.as_local_ref().text());
+        assert_eq!(api.recorded().len(), 1);
+
+        let all = state
+            .store
+            .list_insights(&InsightFilter::default())
+            .await
+            .expect("list");
+        let by_id = |id: Uuid| all.iter().find(|i| i.id == id).expect("row");
+        assert!(by_id(target_insight.id).acknowledged);
+        assert_eq!(
+            by_id(target_insight.id).resolution_reason,
+            Some(InsightResolutionReason::ApprovalExecuted)
+        );
+        assert!(!by_id(other_insight.id).acknowledged);
+        assert_eq!(by_id(other_insight.id).resolution_reason, None);
+    }
 }

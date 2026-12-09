@@ -84,6 +84,9 @@ pub struct CalendarEvent {
     /// The event's title. External text: used for matching only, never put in an insight.
     pub(crate) title: String,
     pub start_utc: Option<DateTime<Utc>>,
+    /// Issue #104 (`ADR-066`): event end time (`end_utc` / `dtend_utc`), used to expire
+    /// `MeetingPrepRule` insights automatically once the meeting ends.
+    pub end_utc: Option<DateTime<Utc>>,
     pub all_day: bool,
     /// The event's own local date (Google `local_date`, CalDAV `DTSTART` date), if known.
     pub local_date: Option<NaiveDate>,
@@ -96,6 +99,7 @@ impl fmt::Debug for CalendarEvent {
             .field("key", &"[REDACTED]")
             .field("title", &"[REDACTED]")
             .field("start_utc", &self.start_utc)
+            .field("end_utc", &self.end_utc)
             .field("all_day", &self.all_day)
             .field("local_date", &self.local_date)
             .field("trust", &self.trust)
@@ -169,8 +173,9 @@ fn parse(capture: &RawCapture, zone: DayZone) -> Option<Parsed> {
         .get("all_day")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // Google (`start_utc`) or CalDAV (`dtstart_utc`).
+    // Google (`start_utc`/`end_utc`) or CalDAV (`dtstart_utc`/`dtend_utc`).
     let start_utc = meta_time(&meta, "start_utc").or_else(|| meta_time(&meta, "dtstart_utc"));
+    let end_utc = meta_time(&meta, "end_utc").or_else(|| meta_time(&meta, "dtend_utc"));
     let local_date = meta_str(&meta, "local_date")
         .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
         .or_else(|| {
@@ -185,6 +190,7 @@ fn parse(capture: &RawCapture, zone: DayZone) -> Option<Parsed> {
         key,
         title,
         start_utc,
+        end_utc,
         all_day,
         local_date,
         trust: capture.trust,

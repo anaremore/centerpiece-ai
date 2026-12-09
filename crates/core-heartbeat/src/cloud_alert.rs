@@ -94,6 +94,8 @@ impl CloudExhaustionAlert {
             created_at: now,
             snoozed_until: None,
             task_id: None,
+            expires_at: None,
+            resolution_reason: None,
         };
         self.push.dispatch(&insight).await.map(Some)
     }

@@ -128,6 +128,9 @@ pub struct RuleCandidate {
     /// Issue #69: the single task this candidate is about, stored as `ProactiveInsight::task_id`
     /// so Pulse's "Mark done" completes it. `None` when the candidate covers zero or several tasks.
     pub task_id: Option<Uuid>,
+    /// Issue #104 (`ADR-066`): when this time-bound candidate expires automatically from Pulse.
+    /// `None` for event-driven or user-resolved insights.
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl RuleCandidate {
@@ -153,6 +156,7 @@ impl fmt::Debug for RuleCandidate {
             .field("severity", &self.severity)
             .field("cooldown_override", &self.cooldown_override)
             .field("task_id", &self.task_id)
+            .field("expires_at", &self.expires_at)
             .finish()
     }
 }
@@ -445,6 +449,7 @@ impl HeartbeatRule for LowSleepRecoveryRule {
             severity,
             cooldown_override: None,
             task_id: None,
+            expires_at: Some(ctx.now + Duration::hours(18)),
         }])
     }
 }
@@ -573,6 +578,7 @@ impl HeartbeatRule for SpendingAnomalyRule {
             severity,
             cooldown_override: None,
             task_id: None,
+            expires_at: None,
         }])
     }
 }
@@ -691,6 +697,7 @@ impl HeartbeatRule for OverdueTasksRule {
                     [only] => Some(only.id),
                     _ => None,
                 },
+                expires_at: None,
             });
         }
 

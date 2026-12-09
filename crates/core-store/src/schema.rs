@@ -731,6 +731,26 @@ CREATE INDEX IF NOT EXISTS idx_calendar_events_ingested ON calendar_events(inges
 CREATE INDEX IF NOT EXISTS idx_calendar_events_embedding_model ON calendar_events(embedding_model);
 "#;
 
+/// Issue #104 (`ADR-066`): Pulse matter lifecycles (`expires_at` + `resolution_reason`).
+///
+/// `expires_at` (fixed-width UTC RFC 3339, `NULL` for event-driven/manual insights) lets
+/// time-bound cards leave Pulse automatically when their window closes.
+/// `resolution_reason` records *why* a row became `acknowledged = 1`, with a closed SQLite
+/// `CHECK` constraint; only `'dismissed'` feeds the Issue #72 notification fatigue guard.
+const MIGRATION_V21: &str = r#"
+ALTER TABLE proactive_insights ADD COLUMN expires_at TEXT;
+ALTER TABLE proactive_insights ADD COLUMN resolution_reason TEXT
+    CHECK (resolution_reason IS NULL OR resolution_reason IN (
+        'dismissed', 'done', 'expired', 'resolved_in_chat', 'oauth_healed', 'approval_executed'
+    ));
+CREATE INDEX IF NOT EXISTS idx_proactive_insights_ack_expires
+    ON proactive_insights(acknowledged, expires_at);
+CREATE INDEX IF NOT EXISTS idx_proactive_insights_ack_task
+    ON proactive_insights(acknowledged, task_id);
+CREATE INDEX IF NOT EXISTS idx_proactive_insights_ack_fingerprint
+    ON proactive_insights(acknowledged, fingerprint);
+"#;
+
 /// Applies all SQLite schema migrations that this database still needs.
 pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
     let tx = conn.transaction()?;
@@ -959,6 +979,18 @@ pub fn apply_migrations(conn: &mut Connection) -> StoreResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![20_i64, &now],
+        )?;
+    }
+    let has_v21: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 21)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v21 {
+        tx.execute_batch(MIGRATION_V21)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![21_i64, &now],
         )?;
     }
     tx.commit()?;
@@ -1977,5 +2009,93 @@ mod tests {
                 [],
             )
             .is_err());
+    }
+
+    /// Issue #104 (`ADR-066`): a version-20 database upgrades idempotently to version 21,
+    /// preserving pre-V21 insights with `expires_at = NULL` and `resolution_reason = NULL`, and
+    /// enforces the closed `CHECK` constraint on `resolution_reason`.
+    #[test]
+    fn version_20_database_gains_insight_lifecycles_and_enforces_reason_check() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        for batch in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+            MIGRATION_V14,
+            MIGRATION_V15,
+            MIGRATION_V16,
+            MIGRATION_V17,
+            MIGRATION_V18,
+            MIGRATION_V19,
+            MIGRATION_V20,
+        ] {
+            conn.execute_batch(batch).expect("v20 schema");
+        }
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at)
+                VALUES (1, ''), (2, ''), (3, ''), (4, ''), (5, ''), (6, ''), (7, ''), (8, ''), (9, ''), (10, ''),
+                       (11, ''), (12, ''), (13, ''), (14, ''), (15, ''), (16, ''), (17, ''), (18, ''), (19, ''), (20, '');
+             INSERT INTO proactive_insights
+                (id, fingerprint, title_enc, body_enc, redacted_summary, domain, trust, severity, acknowledged, created_at)
+             VALUES ('pre-v21', 'fp:old', x'00', x'00', 'safe', 'tasks', 'trusted_user', 'info', 0, '2026-12-09T00:00:00Z');",
+        )
+        .expect("v20 seed");
+
+        apply_migrations(&mut conn).expect("upgrade to v21");
+        apply_migrations(&mut conn).expect("reopen is idempotent");
+
+        let v21: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version = 21",
+                [],
+                |r| r.get(0),
+            )
+            .expect("v21");
+        assert_eq!(v21, 1);
+
+        let (expires_at, reason): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT expires_at, resolution_reason FROM proactive_insights WHERE id = 'pre-v21'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("preserved row");
+        assert_eq!(expires_at, None);
+        assert_eq!(reason, None);
+
+        // Closed CHECK constraint rejects any unknown resolution_reason.
+        assert!(conn
+            .execute(
+                "UPDATE proactive_insights SET resolution_reason = 'invalid_reason' WHERE id = 'pre-v21'",
+                [],
+            )
+            .is_err());
+
+        // Every valid reason (and NULL) is accepted.
+        for valid in [
+            Some("dismissed"),
+            Some("done"),
+            Some("expired"),
+            Some("resolved_in_chat"),
+            Some("oauth_healed"),
+            Some("approval_executed"),
+            None,
+        ] {
+            conn.execute(
+                "UPDATE proactive_insights SET resolution_reason = ?1 WHERE id = 'pre-v21'",
+                rusqlite::params![valid],
+            )
+            .unwrap_or_else(|err| panic!("reason {valid:?} should be accepted: {err}"));
+        }
     }
 }

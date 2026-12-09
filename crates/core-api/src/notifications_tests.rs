@@ -94,6 +94,8 @@ fn insight(rule: &str, severity: InsightSeverity, created_at: DateTime<Utc>) -> 
         created_at,
         snoozed_until: None,
         task_id: None,
+        expires_at: None,
+        resolution_reason: None,
     }
 }
 
@@ -425,4 +427,99 @@ async fn spending_anomaly_is_pulse_only_by_default() {
     assert_eq!(status, StatusCode::OK);
     let body = pulse(&state, Caller::Local).await;
     assert!(pulse_insight(&body, spend).unwrap()["notify_at"].is_string(), "the user's choice wins");
+}
+
+/// Issue #104 (`ADR-066`): expiring or auto-resolving 5+ insights of the same registered rule
+/// (`Expired`, `ResolvedInChat`, `OauthHealed`, `ApprovalExecuted`, `Done`) NEVER increments the
+/// `#72` dismissal fatigue streak or demotes the rule — even if a stale client subsequently sends
+/// `POST /insights/:id/acknowledge` for an already auto-resolved insight. Three explicit user
+/// dismissals of active insights still demote the rule as before.
+#[tokio::test]
+async fn expiry_and_auto_resolution_never_trip_notification_fatigue_guard() {
+    use core_types::InsightResolutionReason;
+
+    let state = state().await;
+    let now = Utc::now();
+
+    // 1. Expire 5 insights of `builtin.meeting_prep` via `expire_stale_insights`.
+    let mut expired_ids = Vec::new();
+    for i in 0..5 {
+        let mut item = insight(
+            core_heartbeat::MEETING_PREP_RULE_ID,
+            InsightSeverity::Info,
+            now - Duration::hours(2) + Duration::seconds(i),
+        );
+        item.expires_at = Some(now - Duration::seconds(1));
+        state.store.insert_insight(&item).await.expect("insert");
+        expired_ids.push(item.id);
+    }
+    assert_eq!(state.store.expire_stale_insights(now).await.expect("expire"), 5);
+
+    // 2. Auto-resolve 5 insights of `builtin.overdue_tasks` across non-dismissal reasons.
+    let mut resolved_ids = Vec::new();
+    for (idx, reason) in [
+        InsightResolutionReason::ResolvedInChat,
+        InsightResolutionReason::ResolvedInChat,
+        InsightResolutionReason::OauthHealed,
+        InsightResolutionReason::ApprovalExecuted,
+        InsightResolutionReason::Done,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = stored(
+            &state,
+            OVERDUE,
+            InsightSeverity::Info,
+            now - Duration::minutes(10) + Duration::seconds(idx as i64),
+        )
+        .await;
+        assert!(state.store.resolve_insight(id, reason).await.expect("resolve"));
+        resolved_ids.push(id);
+    }
+
+    // Even a stale dismiss request against an already auto-resolved/expired insight MUST NOT
+    // increment the fatigue streak!
+    for id in [expired_ids[0], resolved_ids[0], resolved_ids[1], resolved_ids[2]] {
+        let (status, _) = call(
+            &state,
+            Caller::Local,
+            Method::POST,
+            &format!("/api/v1/insights/{id}/acknowledge"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let prefs = crate::notifications::load_prefs(&state.store).await.expect("load");
+    assert!(
+        prefs.fatigue.is_empty(),
+        "non-dismissal lifecycles must never increment fatigue: {prefs:?}"
+    );
+    assert!(audit(&state, "notification_rule_demoted").await.is_empty());
+    let body = pulse(&state, Caller::Local).await;
+    assert_eq!(body["demoted_rules"], json!([]));
+
+    // Contrast: 3 explicit user dismissals of ACTIVE insights still demote the rule (#72 intact).
+    for i in 0..3 {
+        let id = stored(
+            &state,
+            OVERDUE,
+            InsightSeverity::Info,
+            now - Duration::minutes(5) + Duration::seconds(i),
+        )
+        .await;
+        let (status, _) = call(
+            &state,
+            Caller::Local,
+            Method::POST,
+            &format!("/api/v1/insights/{id}/acknowledge"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let prefs = crate::notifications::load_prefs(&state.store).await.expect("load");
+    assert!(prefs.is_demoted(OVERDUE), "3 explicit dismissals must still demote");
 }

@@ -43,7 +43,8 @@ use core_connectors::{
     GooglePhotosPickerClient, GoogleService, GoogleWorkspaceConfig, GoogleWorkspaceSource,
     GoogleWorkspaceWriter, HttpsGoogleApiTransport,
 };
-use core_store::{AuditStore, SecretVaultStore, SqliteStore, SyncCursorStore};
+use core_store::{AuditStore, InsightStore, SecretVaultStore, SqliteStore, SyncCursorStore};
+use core_types::InsightResolutionReason;
 use serde::Deserialize;
 use serde_json::json;
 use tracing::{info, warn};
@@ -529,6 +530,25 @@ async fn finish(
         warn!(%slug, ?err, "could not record the Google OAuth audit event");
     }
     if page == CallbackPage::Connected {
+        // Issue #104 (`ADR-066`): clear any stale reconnect card for this exact Google account
+        // (`google_reauth:{slug}` or colon-scoped suffix) without touching other accounts or
+        // tripping the `#72` fatigue guard.
+        let exact = format!("google_reauth:{slug}");
+        let prefix = format!("google_reauth:{slug}:");
+        if let Err(err) = state
+            .store
+            .resolve_insights_by_fingerprint(&exact, InsightResolutionReason::OauthHealed)
+            .await
+        {
+            warn!(%slug, error = %err, "could not resolve Google reconnect insight");
+        }
+        if let Err(err) = state
+            .store
+            .resolve_insights_by_dedup_prefix(&prefix, InsightResolutionReason::OauthHealed)
+            .await
+        {
+            warn!(%slug, error = %err, "could not resolve Google reconnect prefix insights");
+        }
         // Live: pollers for the granted services start now (Zone 1 topology follows). Under the
         // connector lock, and from the stored grant, so a disconnect that ran meanwhile wins.
         let _ordered = state.connectors.write.lock().await;
@@ -1790,5 +1810,83 @@ mod tests {
             !calls.iter().any(|(ep, _)| *ep == GoogleEndpoint::Revoke),
             "same-client scope narrowing must NOT call /revoke: {calls:?}"
         );
+    }
+
+    /// Issue #104 (`ADR-066`): completing Google OAuth `finish()` for slug `"me"` auto-resolves
+    /// `"google_reauth:me"` with `OauthHealed` while leaving `"google_reauth:me-work"` (prefix
+    /// collision trap!) and `"google_reauth:other"` active and untouched.
+    #[tokio::test]
+    async fn oauth_finish_auto_resolves_only_reconnected_accounts_reauth_insight() {
+        use core_store::InsightFilter;
+        use core_types::{DomainTag, InsightResolutionReason, InsightSeverity, ProactiveInsight, TrustTaint};
+
+        let (state, _fake, store) = setup().await;
+        let now = Utc::now();
+        let make_reauth = |slug: &str| ProactiveInsight {
+            id: uuid::Uuid::new_v4(),
+            fingerprint: format!("google_reauth:{slug}"),
+            title: "Reconnect your Google account".to_owned(),
+            body: format!("Account {slug} needs reconnect"),
+            redacted_summary: "A connected account needs to be reconnected.".to_owned(),
+            domain: DomainTag::Email,
+            trust: TrustTaint::TrustedUser,
+            severity: InsightSeverity::Warning,
+            acknowledged: false,
+            created_at: now,
+            snoozed_until: None,
+            task_id: None,
+            expires_at: None,
+            resolution_reason: None,
+        };
+        let target = make_reauth("me");
+        let prefix_trap = make_reauth("me-work");
+        let other = make_reauth("other");
+        for item in [&target, &prefix_trap, &other] {
+            store.insert_insight(item).await.expect("insert");
+        }
+
+        let app = crate::app(state);
+        let (status, text) = send(
+            &app,
+            Method::POST,
+            "/api/v1/connectors/google/oauth/start",
+            Some(
+                json!({
+                    "slug": "me",
+                    "client_secret_json": client_json(),
+                    "scopes": ["gmail_readonly"],
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let start_json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let auth_url =
+            url::Url::parse(start_json["authorize_url"].as_str().expect("url")).expect("url");
+        let oauth_state = auth_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .expect("state")
+            .1
+            .into_owned();
+
+        let (cb_status, _) = callback(&app, &format!("code=heal-code&state={oauth_state}")).await;
+        assert_eq!(cb_status, StatusCode::OK);
+
+        let all = store
+            .list_insights(&InsightFilter::default())
+            .await
+            .expect("list");
+        let by_id = |id: uuid::Uuid| all.iter().find(|i| i.id == id).expect("row");
+        assert!(by_id(target.id).acknowledged);
+        assert_eq!(
+            by_id(target.id).resolution_reason,
+            Some(InsightResolutionReason::OauthHealed)
+        );
+        assert!(!by_id(prefix_trap.id).acknowledged, "slug prefix collision must not heal me-work");
+        assert_eq!(by_id(prefix_trap.id).resolution_reason, None);
+        assert!(!by_id(other.id).acknowledged);
+        assert_eq!(by_id(other.id).resolution_reason, None);
     }
 }

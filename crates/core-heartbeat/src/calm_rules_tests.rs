@@ -770,6 +770,8 @@ async fn weekly_review_waits_for_spacing_after_last_weeks_review() {
             created_at: last_night,
             snoozed_until: None,
             task_id: None,
+            expires_at: None,
+            resolution_reason: None,
         })
         .await
         .expect("insight");
@@ -859,4 +861,151 @@ fn spending_anomaly_defaults_to_pulse_only_and_the_user_can_still_choose() {
     // The defaults are never stored.
     let stored = serde_json::to_value(&prefs).expect("json");
     assert!(stored.get("rule_defaults").is_none(), "{stored}");
+}
+
+/// Issue #104 (`ADR-066`): time-bound rules emit deterministic `expires_at` (`MeetingPrepRule` =
+/// meeting end or start + 60m; `BusyDayShortNightRule` & `LowSleepRecoveryRule` = +18h;
+/// `WeeklyStaleTasksRule` = +7d), while event-driven/manual rules leave `expires_at: None`.
+#[tokio::test]
+async fn time_bound_rules_set_deterministic_expires_at() {
+    let store = store();
+    let now = monday_morning();
+
+    // 1. MeetingPrepRule: one meeting with explicit 45m end_utc, one without end_utc -> +60m.
+    let start_a = now + Duration::minutes(30);
+    let end_a = start_a + Duration::minutes(45);
+    let start_b = now + Duration::minutes(60);
+    store
+        .insert_raw_capture(&RawCapture {
+            id: Uuid::new_v4(),
+            source: "google:me:calendar".to_owned(),
+            content: "event".to_owned(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(
+                json!({
+                    "calendar_id": "primary",
+                    "event_id": "ev-with-end",
+                    "summary": "Phoenix architecture sync",
+                    "start_utc": start_a.to_rfc3339(),
+                    "end_utc": end_a.to_rfc3339(),
+                    "all_day": false,
+                })
+                .to_string(),
+            ),
+            captured_at: now - Duration::minutes(5),
+            consolidated: false,
+            expires_at: now + Duration::days(30),
+        })
+        .await
+        .expect("ev a");
+    store
+        .insert_raw_capture(&RawCapture {
+            id: Uuid::new_v4(),
+            source: "google:me:calendar".to_owned(),
+            content: "event".to_owned(),
+            domain: DomainTag::Calendar,
+            trust: TrustTaint::UntrustedExternal,
+            metadata_json: Some(
+                json!({
+                    "calendar_id": "primary",
+                    "event_id": "ev-no-end",
+                    "summary": "Orion roadmap review",
+                    "start_utc": start_b.to_rfc3339(),
+                    "all_day": false,
+                })
+                .to_string(),
+            ),
+            captured_at: now - Duration::minutes(4),
+            consolidated: false,
+            expires_at: now + Duration::days(30),
+        })
+        .await
+        .expect("ev b");
+    for (subject, sender) in [
+        ("Phoenix architecture notes", "Alice <alice@example.com>"),
+        ("Orion roadmap priorities", "Bob <bob@example.com>"),
+    ] {
+        store
+            .insert_raw_capture(&email(subject, sender, now - Duration::hours(2)))
+            .await
+            .expect("email");
+    }
+
+    let prep = MeetingPrepRule::default()
+        .evaluate(&ctx(&store, now))
+        .await
+        .expect("prep");
+    assert_eq!(prep.len(), 2, "{prep:?}");
+    assert_eq!(prep[0].expires_at, Some(end_a));
+    assert_eq!(prep[1].expires_at, Some(start_b + Duration::minutes(60)));
+    assert_eq!(
+        format!("{MEETING_PREP_RULE_ID}:{}", prep[0].fingerprint),
+        MeetingPrepRule::namespaced_fingerprint_for_google_event("primary", "ev-with-end", start_a)
+    );
+
+    // 2. BusyDayShortNightRule & LowSleepRecoveryRule: +18h.
+    sleep_hours(&store, 4.5, now - Duration::hours(2)).await;
+    events_today(&store, 4, now).await;
+    let busy = BusyDayShortNightRule::default()
+        .evaluate(&ctx(&store, now))
+        .await
+        .expect("busy");
+    assert_eq!(busy.len(), 1);
+    assert_eq!(busy[0].expires_at, Some(now + Duration::hours(18)));
+
+    let low_sleep = LowSleepRecoveryRule::default()
+        .evaluate(&ctx(&store, now))
+        .await
+        .expect("low sleep");
+    assert_eq!(low_sleep.len(), 1);
+    assert_eq!(low_sleep[0].expires_at, Some(now + Duration::hours(18)));
+
+    // 3. WeeklyStaleTasksRule: +7d; OverdueTasksRule: None.
+    store
+        .upsert_task(&TaskItem {
+            id: Uuid::new_v4(),
+            title: "Sort garage boxes".to_owned(),
+            notes: None,
+            status: TaskStatus::Open,
+            priority: 1,
+            due_at: None,
+            domain: DomainTag::Tasks,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: now - Duration::days(20),
+            updated_at: now - Duration::days(20),
+        })
+        .await
+        .expect("stale task");
+    store
+        .upsert_task(&TaskItem {
+            id: Uuid::new_v4(),
+            title: "Pay electric bill".to_owned(),
+            notes: None,
+            status: TaskStatus::Open,
+            priority: 1,
+            due_at: Some(now - Duration::hours(1)),
+            domain: DomainTag::Tasks,
+            trust: TrustTaint::TrustedUser,
+            source_ref: None,
+            created_at: now - Duration::days(2),
+            updated_at: now - Duration::days(2),
+        })
+        .await
+        .expect("overdue task");
+
+    let stale = WeeklyStaleTasksRule::default()
+        .evaluate(&ctx(&store, now))
+        .await
+        .expect("stale");
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].expires_at, Some(now + Duration::days(7)));
+
+    let overdue = crate::rules::OverdueTasksRule::default()
+        .evaluate(&ctx(&store, now))
+        .await
+        .expect("overdue");
+    assert_eq!(overdue.len(), 1);
+    assert_eq!(overdue[0].expires_at, None);
 }

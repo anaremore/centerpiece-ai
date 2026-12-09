@@ -58,9 +58,10 @@ pub use effort::{EffectiveEffort, EffortReason, EffortSupport, ReasoningEffort, 
 pub use models::{
     ApprovalProvenance, ApprovalStatus, AuditEvent, CalendarEventRecord, CalendarEventStatus,
     ChatMessage, ChatRole, ChatThread, DeliveryOutcome, DevicePlatform, DeviceRole, EmailRecord,
-    HealthMetric, InsightSeverity, JobAction, JobRun, JobRunOutcome, JobStatus, LedgerTransaction,
-    MemoryEntry, MisfirePolicy, PairedDevice, ParseCalendarEventStatusError,
-    ParseDeliveryOutcomeError, ParseJobRunOutcomeError, PendingApproval, ProactiveInsight,
+    HealthMetric, InsightResolutionReason, InsightSeverity, JobAction, JobRun, JobRunOutcome,
+    JobStatus, LedgerTransaction, MemoryEntry, MisfirePolicy, PairedDevice,
+    ParseCalendarEventStatusError, ParseDeliveryOutcomeError, ParseInsightResolutionReasonError,
+    ParseJobRunOutcomeError, PendingApproval, ProactiveInsight,
     RawCapture, ScheduledJob, TaskItem, TaskStatus, TriggerSpec, UnknownName, MAX_SCHEDULER_YEAR,
     MIN_SCHEDULER_INTERVAL_SECS, MIN_SCHEDULER_YEAR,
 };
