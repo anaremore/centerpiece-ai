@@ -13,6 +13,7 @@ import { message, useAction, useResource } from "../hooks";
 import {
   bridgeSpeakerName,
   buildRoomSpeakerPatch,
+  builtInSpotifyBridgeHint,
   canManageSatellites,
   canTestSatelliteMedia,
   dedupeDiscoveredSatellites,
@@ -707,7 +708,7 @@ function SatelliteRow({
           >
             <option value="">Global preferred speaker (default)</option>
             <option value={SATELLITE_BRIDGE_OPTION}>
-              On-device ESP32 speaker (via librespot — {speakerLabel})
+              On-device ESP32 speaker ({speakerLabel})
             </option>
             {savedExternal && <option value={savedExternal}>{savedExternal} (offline)</option>}
             {deviceOptions.map((name) => (
@@ -718,14 +719,9 @@ function SatelliteRow({
           </select>
         </div>
         {currentSpeaker === SATELLITE_BRIDGE_OPTION && (
-          librespotAvailable ? (
-            <p className="text-xs text-muted">
-              Advertises <span className="font-medium text-ink">{speakerLabel}</span> on Spotify
-              Connect and streams RAM-only WAV to this satellite&apos;s speaker over your LAN.
-            </p>
-          ) : (
-            <p className="text-xs text-muted">{LIBRESPOT_MISSING_NOTE}</p>
-          )
+          <p className="text-xs text-muted">
+            {librespotAvailable ? builtInSpotifyBridgeHint(speakerLabel) : LIBRESPOT_MISSING_NOTE}
+          </p>
         )}
         {speakerErr && <ErrorNote>{speakerErr}</ErrorNote>}
       </div>

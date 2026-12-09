@@ -14,9 +14,10 @@ use tracing::info;
 use crate::config::SatellitesSection;
 use crate::spotify_bridge::LibrespotSupervisor;
 
-/// Configures the optional local `librespot` bridge (never auto-downloaded) and LAN audio port,
-/// then starts a supervisor for every satellite sealed in the vault. A damaged entry, or one whose
-/// inner id does not match its key, is skipped (and logged by `core_api`), never followed.
+/// Configures the local `librespot` Spotify Connect bridge (embedded pure-Rust by default, or
+/// explicit `[daemon.satellites] librespot_path` override; never auto-downloaded) and LAN audio
+/// port, then starts a supervisor for every satellite sealed in the vault. A damaged entry, or one
+/// whose inner id does not match its key, is skipped (and logged by `core_api`), never followed.
 pub(crate) async fn start(
     state: &AppState,
     settings: &SatellitesSection,

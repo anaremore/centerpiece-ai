@@ -228,11 +228,14 @@ pub struct DaemonSection {
 }
 
 /// `[daemon.satellites]`: optional settings for ESPHome voice satellites and their local
-/// `librespot` Spotify Connect audio bridge (never auto-downloaded).
+/// `librespot` Spotify Connect audio bridge (embedded pure-Rust by default, with optional
+/// external binary override; never auto-downloaded).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SatellitesSection {
-    /// Explicit path to an already-installed `librespot` binary. When omitted, `PATH` is searched.
+    /// Optional explicit path to an external `librespot` binary. When omitted, the daemon uses its
+    /// built-in pure-Rust `librespot` receiver (or searches `PATH` when built without
+    /// `embedded-spotify-bridge`).
     pub librespot_path: Option<PathBuf>,
     /// Fixed port (`>= 1024`) for the LAN-only RAM audio stream HTTP server, or `0` for ephemeral.
     pub audio_port: u16,

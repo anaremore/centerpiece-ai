@@ -12,7 +12,15 @@ name = "centerpieced"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["embedded-spotify-bridge"]
+# Embedded pure-Rust librespot Spotify Connect receiver (Issue #116b, ADR-073 addendum).
+embedded-spotify-bridge = [
+    "dep:futures-util",
+    "dep:librespot-connect",
+    "dep:librespot-core",
+    "dep:librespot-discovery",
+    "dep:librespot-playback",
+]
 # Page-level database encryption. Production builds must enable it.
 sqlcipher = ["core-store/sqlcipher"]
 
@@ -33,6 +41,12 @@ core-store = { path = "../core-store" }
 core-types = { path = "../core-types" }
 # The managed local voice sidecar (`voice-serve`, Issue #35a), run as a child of the daemon.
 core-voice = { path = "../core-voice" }
+futures-util = { workspace = true, optional = true }
+# Pure-Rust embedded Spotify Connect bridge (Issue #116b): zero native audio drivers, zero C TLS/mDNS.
+librespot-connect = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
+librespot-discovery = { version = "0.8", default-features = false, features = ["with-libmdns", "rustls-tls-webpki-roots"], optional = true }
+librespot-playback = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"], optional = true }
 # Opens the browser on a `#launch=` link. Only ever given `http://localhost:<u16>/#launch=<base64url>`.
 open = "5.3"
 # Runs the voice sidecar in a kill-on-close Job Object / its own process group (Issue #35a).

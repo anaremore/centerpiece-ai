@@ -1,18 +1,21 @@
-//! Optional local `librespot` child supervisor for ESPHome voice satellites (Issue #116, ADR-073).
+//! Local `librespot` Spotify Connect bridge for ESPHome voice satellites (Issue #116 / #116b,
+//! ADR-073).
 //!
-//! - **Zero auto-downloads:** Detects an already-installed `librespot` binary from optional
-//!   `[daemon.satellites] librespot_path` or `PATH`. When absent, `is_available()` returns `false`
-//!   and the daemon degrades cleanly with no errors and no background tasks.
-//! - **Hardened child management:** Spawns `librespot --name=<Room> Speaker --backend pipe
-//!   --format S16 --bitrate 160 --disable-audio-cache` with `.env_clear()` + a small OS allowlist,
-//!   `stdin(null)`, `stdout(piped)`, `stderr(null)`, and `process-wrap` (`KillOnDrop` + Job Object
-//!   / `CREATE_NO_WINDOW` on Windows, `ProcessGroup::leader()` on Unix), supervised with bounded
-//!   exponential backoff on unexpected exits.
-//! - **Real-time paced, RAM-only PCM pipe:** Reads 4-byte-aligned 44.1 kHz stereo S16LE PCM frames
-//!   from `stdout` paced to real-time (`176_400` bytes/sec with a 250 ms prebuffer) directly into
-//!   [`SatelliteAudioBridge::publish_pcm`] (zero disk writes). Once active audio starts, silent
-//!   frames are forwarded continuously across quiet musical passages and only transition back to
-//!   idle after a sustained silence window (`SILENCE_IDLE_TIMEOUT`).
+//! - **Built-in pure-Rust receiver by default (`embedded-spotify-bridge`):** Announces each
+//!   enabled satellite over LAN Zeroconf (`libmdns`) as a Spotify Connect speaker (`DeviceType::Speaker`),
+//!   decodes Spotify audio in pure Rust (`librespot-core`, `librespot-connect`, `librespot-playback`,
+//!   `librespot-discovery`), and pipes 4-byte-aligned 44.1 kHz stereo S16LE PCM directly into
+//!   [`SatelliteAudioBridge::publish_pcm`] via a custom RAM-only [`SatelliteAudioSink`] (no
+//!   persistent audio cache or credential files; `librespot-audio` may use transient encrypted
+//!   temp files during streaming, zero native audio drivers).
+//! - **Optional external binary override (`[daemon.satellites] librespot_path`):** If an explicit
+//!   `librespot_path` is configured in `config.toml` (or when built without `embedded-spotify-bridge`
+//!   and `librespot` is on `PATH`), falls back to the hardened child supervisor (`process-wrap` with
+//!   `KillOnDrop` + Job Object / `CREATE_NO_WINDOW` on Windows, `ProcessGroup::leader()` on Unix).
+//!   Never auto-downloads any binary.
+//! - **Real-time paced, RAM-only PCM:** Both backends share [`PcmPacer`] (`176_400` bytes/sec with
+//!   a 250 ms prebuffer) and [`SILENCE_IDLE_TIMEOUT`] (8 s), forwarding quiet musical passages
+//!   continuously and re-triggering `on_activity` on idle→active transitions.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -20,7 +23,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 
 use async_trait::async_trait;
 use core_api::{LibrespotBridgeControl, SatelliteAudioBridge, MAX_PCM_CHUNK_BYTES};
@@ -126,11 +129,11 @@ pub(crate) fn has_nonzero_pcm(pcm: &[u8]) -> bool {
     pcm.iter().any(|&b| b != 0)
 }
 
-/// Wall-clock pacer keeping `librespot --backend pipe` reads at real-time playback speed
-/// (`176_400` bytes/sec with a small initial prebuffer) so the OS pipe backpressures `librespot`
-/// cleanly at 1.0x speed and the ESPHome HTTP stream client does not lag or drop frames.
+/// Wall-clock pacer keeping `librespot` PCM delivery at real-time playback speed
+/// (`176_400` bytes/sec with a small initial prebuffer) so backpressure holds 1.0x speed and
+/// the ESPHome HTTP stream client does not lag or drop frames.
 struct PcmPacer {
-    started: Option<Instant>,
+    started: Option<StdInstant>,
     sent: Duration,
     prebuffer: Duration,
     bytes_per_second: usize,
@@ -151,28 +154,47 @@ impl PcmPacer {
         self.sent = Duration::ZERO;
     }
 
-    /// Waits until publishing `bytes` will stay at most `prebuffer` ahead of real time.
-    /// Returns `false` if `stop` fired while waiting.
-    async fn pace(&mut self, bytes: usize, stop: &mut watch::Receiver<bool>) -> bool {
-        let now = Instant::now();
+    /// Computes how long to wait so publishing `bytes` stays at most `prebuffer` ahead of real
+    /// time, then accounts for `bytes` in `self.sent`.
+    fn next_wait(&mut self, bytes: usize, now: StdInstant) -> Option<Duration> {
         let started = *self.started.get_or_insert(now);
         let elapsed = now.saturating_duration_since(started);
-        if elapsed > self.sent + self.prebuffer {
+        let wait = if elapsed > self.sent + self.prebuffer {
             // Producer paused/stalled: re-anchor so the next burst cannot build unbounded credit.
             self.started = Some(now);
             self.sent = Duration::ZERO;
+            None
         } else {
             let ahead = self.sent.saturating_sub(elapsed);
-            if ahead > self.prebuffer {
-                let wait = ahead - self.prebuffer;
-                tokio::select! {
-                    biased;
-                    _ = stop.wait_for(|s| *s) => return false,
-                    () = tokio::time::sleep(wait) => {}
-                }
+            (ahead > self.prebuffer).then(|| ahead - self.prebuffer)
+        };
+        self.sent += Duration::from_secs_f64(bytes as f64 / self.bytes_per_second as f64);
+        wait
+    }
+
+    /// Waits asynchronously until publishing `bytes` stays at most `prebuffer` ahead of real time.
+    /// Returns `false` if `stop` fired while waiting.
+    async fn pace(&mut self, bytes: usize, stop: &mut watch::Receiver<bool>) -> bool {
+        if let Some(wait) = self.next_wait(bytes, StdInstant::now()) {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => return false,
+                () = tokio::time::sleep(wait) => {}
             }
         }
-        self.sent += Duration::from_secs_f64(bytes as f64 / self.bytes_per_second as f64);
+        true
+    }
+
+    /// Waits synchronously (interruptible via [`StopSignal`]) until publishing `bytes` stays at
+    /// most `prebuffer` ahead of real time. Returns `false` if `stop` fired.
+    #[cfg(feature = "embedded-spotify-bridge")]
+    fn pace_sync(&mut self, bytes: usize, stop: &embedded::StopSignal) -> bool {
+        if stop.is_stopped() {
+            return false;
+        }
+        if let Some(wait) = self.next_wait(bytes, StdInstant::now()) {
+            return stop.sleep_interruptible(wait);
+        }
         true
     }
 }
@@ -284,26 +306,73 @@ impl ManagedBridge {
     }
 }
 
-/// Daemon-side supervisor managing optional per-satellite `librespot` bridge child processes.
+/// Selected Spotify Connect backend for [`LibrespotSupervisor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BridgeBackend {
+    /// Embedded pure-Rust `librespot` receiver (default when `embedded-spotify-bridge` is enabled
+    /// and no explicit `[daemon.satellites] librespot_path` override is configured).
+    #[cfg(feature = "embedded-spotify-bridge")]
+    Embedded,
+    /// External `librespot` child binary (explicit `librespot_path` override, or `PATH` fallback
+    /// when built without `embedded-spotify-bridge`).
+    External(PathBuf),
+    /// No bridge backend available (missing explicit `librespot_path`, or built without
+    /// `embedded-spotify-bridge` and no `librespot` on `PATH`).
+    Unavailable,
+}
+
+/// Daemon-side supervisor managing per-satellite Spotify Connect receivers (embedded pure-Rust
+/// `librespot` by default, or optional external `librespot` child processes).
 pub(crate) struct LibrespotSupervisor {
-    binary: Option<PathBuf>,
+    backend: BridgeBackend,
     running: Mutex<HashMap<String, ManagedBridge>>,
     errors: Arc<StdMutex<HashMap<String, String>>>,
 }
 
 impl LibrespotSupervisor {
-    /// Probes for an already-installed `librespot` binary (from `configured_path` or `PATH`).
-    /// Never downloads anything.
+    /// Resolves the Spotify Connect bridge backend (never downloads anything):
+    /// 1. If `[daemon.satellites] librespot_path` is explicitly configured and exists, uses the
+    ///    external child supervisor (power-user / test override). If configured but missing,
+    ///    degrades gracefully (`is_available() == false`).
+    /// 2. Otherwise, when compiled with `embedded-spotify-bridge` (default), uses the built-in
+    ///    pure-Rust `librespot` receiver.
+    /// 3. Otherwise (compiled without `embedded-spotify-bridge`), searches `PATH` for `librespot`.
     #[must_use]
     pub(crate) fn detect(configured_path: Option<&Path>) -> Self {
-        let binary = detect_librespot(configured_path);
-        if binary.is_some() {
-            info!("detected local librespot binary for optional satellite Spotify Connect bridge");
-        } else {
-            debug!("librespot not installed; satellite Spotify Connect bridge will remain inactive");
-        }
+        let backend = match configured_path {
+            Some(path) => match detect_librespot(Some(path)) {
+                Some(found) => {
+                    info!("using configured external librespot binary for satellite Spotify Connect bridge");
+                    BridgeBackend::External(found)
+                }
+                None => {
+                    warn!("configured [daemon.satellites] librespot_path was not found; satellite Spotify Connect bridge inactive");
+                    BridgeBackend::Unavailable
+                }
+            },
+            None => {
+                #[cfg(feature = "embedded-spotify-bridge")]
+                {
+                    info!("using built-in pure-Rust librespot receiver for satellite Spotify Connect bridge");
+                    BridgeBackend::Embedded
+                }
+                #[cfg(not(feature = "embedded-spotify-bridge"))]
+                {
+                    match detect_librespot(None) {
+                        Some(found) => {
+                            info!("detected local librespot binary for optional satellite Spotify Connect bridge");
+                            BridgeBackend::External(found)
+                        }
+                        None => {
+                            debug!("librespot not installed; satellite Spotify Connect bridge will remain inactive");
+                            BridgeBackend::Unavailable
+                        }
+                    }
+                }
+            }
+        };
         Self {
-            binary,
+            backend,
             running: Mutex::default(),
             errors: Arc::default(),
         }
@@ -320,7 +389,7 @@ impl LibrespotSupervisor {
 #[async_trait]
 impl LibrespotBridgeControl for LibrespotSupervisor {
     fn is_available(&self) -> bool {
-        self.binary.is_some()
+        !matches!(self.backend, BridgeBackend::Unavailable)
     }
 
     async fn ensure_running(
@@ -330,9 +399,9 @@ impl LibrespotBridgeControl for LibrespotSupervisor {
         audio: Arc<SatelliteAudioBridge>,
         on_activity: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<(), String> {
-        let Some(binary) = self.binary.clone() else {
+        if matches!(self.backend, BridgeBackend::Unavailable) {
             return Err("librespot is not installed on this machine".to_owned());
-        };
+        }
         let mut guard = self.running.lock().await;
         if let Some(existing) = guard.get(satellite_id) {
             if existing.speaker_name == speaker_name && !existing.task.is_finished() {
@@ -344,21 +413,44 @@ impl LibrespotBridgeControl for LibrespotSupervisor {
         }
         self.clear_error(satellite_id);
 
-        let args = build_librespot_args(speaker_name);
-        let initial = spawn_librespot_child(&binary, &args)?;
         let (stop_tx, stop_rx) = watch::channel(false);
         let sat_id = satellite_id.to_owned();
         let errors = Arc::clone(&self.errors);
-        let task = tokio::spawn(supervise_librespot(
-            sat_id,
-            binary,
-            args,
-            initial,
-            audio,
-            on_activity,
-            errors,
-            stop_rx,
-        ));
+        let task = match &self.backend {
+            #[cfg(feature = "embedded-spotify-bridge")]
+            BridgeBackend::Embedded => {
+                let (session_config, initial_discovery) =
+                    embedded::prepare_embedded_discovery(&sat_id, speaker_name)?;
+                tokio::spawn(embedded::supervise_embedded_librespot(
+                    sat_id,
+                    speaker_name.to_owned(),
+                    session_config,
+                    initial_discovery,
+                    audio,
+                    on_activity,
+                    errors,
+                    stop_rx,
+                ))
+            }
+            BridgeBackend::External(binary) => {
+                let binary = binary.clone();
+                let args = build_librespot_args(speaker_name);
+                let initial = spawn_librespot_child(&binary, &args)?;
+                tokio::spawn(supervise_librespot(
+                    sat_id,
+                    binary,
+                    args,
+                    initial,
+                    audio,
+                    on_activity,
+                    errors,
+                    stop_rx,
+                ))
+            }
+            BridgeBackend::Unavailable => {
+                return Err("librespot is not installed on this machine".to_owned());
+            }
+        };
         guard.insert(
             satellite_id.to_owned(),
             ManagedBridge {
@@ -591,6 +683,578 @@ async fn pipe_pcm_stream<R: AsyncRead + Unpin>(
                 }
                 audio.publish_pcm(satellite_id, pcm);
             }
+        }
+    }
+}
+
+#[cfg(feature = "embedded-spotify-bridge")]
+pub(crate) mod embedded {
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
+    use std::sync::{Arc, Condvar, Mutex as StdMutex, PoisonError};
+    use std::time::{Duration, Instant as StdInstant};
+
+    use core_api::{SatelliteAudioBridge, MAX_PCM_CHUNK_BYTES};
+    use futures_util::StreamExt;
+    use librespot_connect::{ConnectConfig, Spirc};
+    use librespot_core::authentication::Credentials;
+    use librespot_core::config::{DeviceType, SessionConfig};
+    use librespot_core::session::Session;
+    use librespot_discovery::Discovery;
+    use librespot_playback::audio_backend::{Sink, SinkError, SinkResult};
+    use librespot_playback::config::{Bitrate, PlayerConfig};
+    use librespot_playback::convert::Converter;
+    use librespot_playback::decoder::AudioPacket;
+    use librespot_playback::mixer::softmixer::SoftMixer;
+    use librespot_playback::mixer::{Mixer, MixerConfig};
+    use librespot_playback::player::Player;
+    use sha2::{Digest, Sha256};
+    use tokio::sync::watch;
+    use tokio::task::JoinHandle;
+    use tracing::{debug, info, warn};
+
+    use super::{
+        has_nonzero_pcm, run_supervised_loop, PcmPacer, RestartBackoff, LIBRESPOT_BYTES_PER_SECOND,
+        MAX_CONSECUTIVE_CRASHES, PCM_PACER_PREBUFFER, RESTART_BACKOFF_MAX, RESTART_BACKOFF_MIN,
+        SILENCE_IDLE_TIMEOUT, STABLE_RUNTIME, STEREO_S16_FRAME_BYTES,
+    };
+
+    /// Bounded timeout for waiting on `Spirc` / `Player` / `Discovery` shutdown so total teardown
+    /// stays strictly within `STOP_TIMEOUT` (2 s).
+    const SPIRC_SHUTDOWN_WAIT: Duration = Duration::from_millis(600);
+    const PLAYER_DROP_WAIT: Duration = Duration::from_millis(600);
+    const DISCOVERY_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
+
+    /// Interruptible synchronous stop signal shared between the async bridge supervisor and
+    /// [`SatelliteAudioSink`] running on `librespot_playback`'s dedicated player thread.
+    #[derive(Clone, Default)]
+    pub(crate) struct StopSignal {
+        inner: Arc<(StdMutex<bool>, Condvar)>,
+    }
+
+    impl StopSignal {
+        pub(crate) fn is_stopped(&self) -> bool {
+            *self.inner.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub(crate) fn trigger(&self) {
+            let mut stopped = self.inner.0.lock().unwrap_or_else(PoisonError::into_inner);
+            *stopped = true;
+            self.inner.1.notify_all();
+        }
+
+        /// Sleeps up to `duration`, returning `true` when the wait completes normally or `false`
+        /// immediately if [`Self::trigger`] fires.
+        pub(crate) fn sleep_interruptible(&self, duration: Duration) -> bool {
+            let (lock, cvar) = &*self.inner;
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if *guard {
+                return false;
+            }
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, duration, |stopped| !*stopped)
+                .unwrap_or_else(PoisonError::into_inner);
+            !*guard
+        }
+    }
+
+    /// Derives a deterministic, non-reversible Spotify Connect `device_id` (64-char lowercase hex)
+    /// from `satellite_id` using `SHA-256("{SLUG}-spotify-bridge-v1:{satellite_id}")` (never raw
+    /// MAC addresses or secrets).
+    #[must_use]
+    pub(crate) fn derive_spotify_device_id(satellite_id: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(core_types::SLUG.as_bytes());
+        hasher.update(b"-spotify-bridge-v1:");
+        hasher.update(satellite_id.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    /// Pure-Rust, RAM-only `librespot_playback::audio_backend::Sink` publishing 4-byte-aligned
+    /// 44.1 kHz stereo S16LE PCM directly into [`SatelliteAudioBridge`] with real-time pacing and
+    /// quiet-passage / sustained-silence tracking. Zero disk writes.
+    pub(crate) struct SatelliteAudioSink {
+        satellite_id: String,
+        audio: Arc<SatelliteAudioBridge>,
+        on_activity: Arc<dyn Fn() + Send + Sync>,
+        stop: StopSignal,
+        pacer: PcmPacer,
+        silence_idle_timeout: Duration,
+        active: bool,
+        last_nonzero: Option<StdInstant>,
+        carry: [u8; STEREO_S16_FRAME_BYTES],
+        carry_len: usize,
+        pcm_buf: Vec<u8>,
+    }
+
+    impl SatelliteAudioSink {
+        pub(crate) fn new(
+            satellite_id: String,
+            audio: Arc<SatelliteAudioBridge>,
+            on_activity: Arc<dyn Fn() + Send + Sync>,
+            stop: StopSignal,
+        ) -> Self {
+            Self::with_timing(
+                satellite_id,
+                audio,
+                on_activity,
+                stop,
+                PCM_PACER_PREBUFFER,
+                SILENCE_IDLE_TIMEOUT,
+            )
+        }
+
+        pub(crate) fn with_timing(
+            satellite_id: String,
+            audio: Arc<SatelliteAudioBridge>,
+            on_activity: Arc<dyn Fn() + Send + Sync>,
+            stop: StopSignal,
+            prebuffer: Duration,
+            silence_idle_timeout: Duration,
+        ) -> Self {
+            Self {
+                satellite_id,
+                audio,
+                on_activity,
+                stop,
+                pacer: PcmPacer::new(prebuffer, LIBRESPOT_BYTES_PER_SECOND),
+                silence_idle_timeout,
+                active: false,
+                last_nonzero: None,
+                carry: [0u8; STEREO_S16_FRAME_BYTES],
+                carry_len: 0,
+                pcm_buf: Vec::with_capacity(MAX_PCM_CHUNK_BYTES),
+            }
+        }
+    }
+
+    impl Sink for SatelliteAudioSink {
+        fn start(&mut self) -> SinkResult<()> {
+            if self.stop.is_stopped() {
+                return Err(SinkError::NotConnected(
+                    "spotify bridge stopped".to_owned(),
+                ));
+            }
+            self.carry_len = 0;
+            self.pacer.reset();
+            Ok(())
+        }
+
+        fn stop(&mut self) -> SinkResult<()> {
+            self.active = false;
+            self.last_nonzero = None;
+            self.carry_len = 0;
+            self.pacer.reset();
+            Ok(())
+        }
+
+        fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+            if self.stop.is_stopped() {
+                return Err(SinkError::NotConnected(
+                    "spotify bridge stopped".to_owned(),
+                ));
+            }
+
+            self.pcm_buf.clear();
+            if self.carry_len > 0 {
+                self.pcm_buf
+                    .extend_from_slice(&self.carry[..self.carry_len]);
+            }
+            match packet {
+                AudioPacket::Samples(samples) => {
+                    let byte_len = samples.len().saturating_mul(2);
+                    self.pcm_buf.reserve(byte_len);
+                    // Preserve pure digital silence as exact zero bytes even if `converter`
+                    // carries a ditherer, so silence-idle tracking remains deterministic.
+                    if samples.iter().all(|&s| s == 0.0) {
+                        self.pcm_buf.resize(self.pcm_buf.len() + byte_len, 0);
+                    } else {
+                        let converted = converter.f64_to_s16(&samples);
+                        for sample in converted {
+                            self.pcm_buf.extend_from_slice(&sample.to_le_bytes());
+                        }
+                    }
+                }
+                AudioPacket::Raw(raw) => {
+                    self.pcm_buf.extend_from_slice(&raw);
+                }
+            }
+
+            let total = self.pcm_buf.len();
+            let aligned = total - (total % STEREO_S16_FRAME_BYTES);
+            self.carry_len = total - aligned;
+            if self.carry_len > 0 {
+                self.carry[..self.carry_len]
+                    .copy_from_slice(&self.pcm_buf[aligned..total]);
+            }
+            if aligned == 0 {
+                return Ok(());
+            }
+
+            let mut offset = 0;
+            while offset < aligned {
+                let end = (offset + MAX_PCM_CHUNK_BYTES).min(aligned);
+                let chunk_len = end - offset;
+                let nonzero = has_nonzero_pcm(&self.pcm_buf[offset..end]);
+                let now = StdInstant::now();
+                let timed_out = self.last_nonzero.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= self.silence_idle_timeout
+                });
+                if nonzero {
+                    let trigger = !self.active || timed_out;
+                    if trigger {
+                        self.active = true;
+                        self.pacer.reset();
+                    }
+                    if !self.pacer.pace_sync(chunk_len, &self.stop) {
+                        return Err(SinkError::NotConnected(
+                            "spotify bridge stopped".to_owned(),
+                        ));
+                    }
+                    self.last_nonzero = Some(StdInstant::now());
+                    self.audio
+                        .publish_pcm(&self.satellite_id, &self.pcm_buf[offset..end]);
+                    if trigger {
+                        (self.on_activity)();
+                    }
+                } else if self.active {
+                    if timed_out {
+                        self.active = false;
+                        self.pacer.reset();
+                    } else {
+                        if !self.pacer.pace_sync(chunk_len, &self.stop) {
+                            return Err(SinkError::NotConnected(
+                                "spotify bridge stopped".to_owned(),
+                            ));
+                        }
+                        self.audio
+                            .publish_pcm(&self.satellite_id, &self.pcm_buf[offset..end]);
+                    }
+                }
+                offset = end;
+            }
+            Ok(())
+        }
+    }
+
+    /// Prepares the deterministic `SessionConfig` and starts pure-Rust `libmdns` Zeroconf
+    /// Spotify Connect discovery for `satellite_id` under `speaker_name`.
+    pub(crate) fn prepare_embedded_discovery(
+        satellite_id: &str,
+        speaker_name: &str,
+    ) -> Result<(SessionConfig, Discovery), String> {
+        let session_config = SessionConfig {
+            device_id: derive_spotify_device_id(satellite_id),
+            ..SessionConfig::default()
+        };
+        let discovery = launch_discovery(&session_config, speaker_name)?;
+        Ok((session_config, discovery))
+    }
+
+    fn launch_discovery(
+        session_config: &SessionConfig,
+        speaker_name: &str,
+    ) -> Result<Discovery, String> {
+        Discovery::builder(
+            session_config.device_id.clone(),
+            session_config.client_id.clone(),
+        )
+        .name(speaker_name.to_owned())
+        .device_type(DeviceType::Speaker)
+        .launch()
+        .map_err(|err| format!("failed to start embedded Spotify Connect discovery: {err}"))
+    }
+
+    struct ActiveSpircSession {
+        spirc: Spirc,
+        spirc_handle: JoinHandle<()>,
+        player: Arc<Player>,
+        session: Session,
+        sink_stop: StopSignal,
+    }
+
+    /// Awaits or aborts `spirc_handle` unless it was already polled to completion (e.g., by the
+    /// `LoopEvent::SessionEnded` select arm — polling a completed `JoinHandle` a second time
+    /// panics in Tokio).
+    pub(crate) async fn finish_spirc_handle(
+        mut spirc_handle: JoinHandle<()>,
+        already_completed: bool,
+    ) {
+        if already_completed {
+            return;
+        }
+        if tokio::time::timeout(SPIRC_SHUTDOWN_WAIT, &mut spirc_handle)
+            .await
+            .is_err()
+        {
+            spirc_handle.abort();
+            let _ = spirc_handle.await;
+        }
+    }
+
+    async fn shutdown_active_session(active: ActiveSpircSession, spirc_already_ended: bool) {
+        let ActiveSpircSession {
+            spirc,
+            spirc_handle,
+            player,
+            session,
+            sink_stop,
+        } = active;
+        // Wake any paced `SatelliteAudioSink::write` immediately before stopping Player/Spirc.
+        sink_stop.trigger();
+        let _ = spirc.shutdown();
+        player.stop();
+        session.shutdown();
+        finish_spirc_handle(spirc_handle, spirc_already_ended).await;
+        // `Player::drop` joins its dedicated OS thread synchronously; keep that off Tokio workers.
+        let drop_player = tokio::task::spawn_blocking(move || drop(player));
+        let _ = tokio::time::timeout(PLAYER_DROP_WAIT, drop_player).await;
+        drop(session);
+    }
+
+    async fn start_spirc_session(
+        satellite_id: &str,
+        speaker_name: &str,
+        session_config: &SessionConfig,
+        credentials: Credentials,
+        audio: Arc<SatelliteAudioBridge>,
+        on_activity: Arc<dyn Fn() + Send + Sync>,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<Option<ActiveSpircSession>, String> {
+        // Explicitly pass `cache: None` so Spotify credentials and persistent audio cache are
+        // never written to disk; credentials live strictly in RAM for the duration of this session
+        // (`librespot-audio` may still use transient encrypted temp files during streaming).
+        let session = Session::new(session_config.clone(), None);
+        let mixer: Arc<dyn Mixer> = Arc::new(
+            SoftMixer::open(MixerConfig::default())
+                .map_err(|err| format!("failed to initialize soft mixer: {err}"))?,
+        );
+        let sink_stop = StopSignal::default();
+        let sink_stop_for_player = sink_stop.clone();
+        let sat_id_for_sink = satellite_id.to_owned();
+        let player_config = PlayerConfig {
+            bitrate: Bitrate::Bitrate160,
+            ditherer: None,
+            ..PlayerConfig::default()
+        };
+        let player = Player::new(
+            player_config,
+            session.clone(),
+            mixer.get_soft_volume(),
+            move || {
+                Box::new(SatelliteAudioSink::new(
+                    sat_id_for_sink,
+                    audio,
+                    on_activity,
+                    sink_stop_for_player,
+                ))
+            },
+        );
+        let connect_config = ConnectConfig {
+            name: speaker_name.to_owned(),
+            device_type: DeviceType::Speaker,
+            ..ConnectConfig::default()
+        };
+
+        let spirc_init = Spirc::new(
+            connect_config,
+            session.clone(),
+            credentials,
+            Arc::clone(&player),
+            mixer,
+        );
+        let outcome = tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => None,
+            res = spirc_init => Some(res),
+        };
+        match outcome {
+            None => {
+                sink_stop.trigger();
+                player.stop();
+                session.shutdown();
+                let drop_player = tokio::task::spawn_blocking(move || drop(player));
+                let _ = tokio::time::timeout(PLAYER_DROP_WAIT, drop_player).await;
+                drop(session);
+                Ok(None)
+            }
+            Some(Ok((spirc, spirc_task))) => {
+                let spirc_handle = tokio::spawn(spirc_task);
+                Ok(Some(ActiveSpircSession {
+                    spirc,
+                    spirc_handle,
+                    player,
+                    session,
+                    sink_stop,
+                }))
+            }
+            Some(Err(err)) => {
+                sink_stop.trigger();
+                player.stop();
+                session.shutdown();
+                let drop_player = tokio::task::spawn_blocking(move || drop(player));
+                let _ = tokio::time::timeout(PLAYER_DROP_WAIT, drop_player).await;
+                drop(session);
+                Err(format!("Spotify Connect session failed: {err}"))
+            }
+        }
+    }
+
+    async fn run_embedded_once(
+        satellite_id: &str,
+        speaker_name: &str,
+        session_config: &SessionConfig,
+        mut discovery: Discovery,
+        audio: &Arc<SatelliteAudioBridge>,
+        on_activity: &Arc<dyn Fn() + Send + Sync>,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let mut active: Option<ActiveSpircSession> = None;
+        let mut exit_result: Result<(), String> = Ok(());
+
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            enum LoopEvent {
+                Stop,
+                SessionEnded,
+                Credentials(Credentials),
+                DiscoveryClosed,
+            }
+
+            let event = tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => LoopEvent::Stop,
+                () = async {
+                    if let Some(running) = active.as_mut() {
+                        let _ = (&mut running.spirc_handle).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if active.is_some() => LoopEvent::SessionEnded,
+                next_creds = discovery.next() => match next_creds {
+                    Some(creds) => LoopEvent::Credentials(creds),
+                    None => LoopEvent::DiscoveryClosed,
+                },
+            };
+
+            match event {
+                LoopEvent::Stop => break,
+                LoopEvent::SessionEnded => {
+                    debug!(%satellite_id, "embedded Spotify Connect session ended; awaiting next connection");
+                    if let Some(ended) = active.take() {
+                        shutdown_active_session(ended, true).await;
+                    }
+                }
+                LoopEvent::DiscoveryClosed => {
+                    exit_result = Err("embedded Spotify Connect discovery stopped".to_owned());
+                    break;
+                }
+                LoopEvent::Credentials(credentials) => {
+                    if let Some(prev) = active.take() {
+                        shutdown_active_session(prev, false).await;
+                    }
+                    match start_spirc_session(
+                        satellite_id,
+                        speaker_name,
+                        session_config,
+                        credentials,
+                        Arc::clone(audio),
+                        Arc::clone(on_activity),
+                        stop,
+                    )
+                    .await
+                    {
+                        Ok(Some(started)) => {
+                            info!(%satellite_id, %speaker_name, "embedded Spotify Connect session connected");
+                            active = Some(started);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            warn!(%satellite_id, reason = %err, "embedded Spotify Connect login failed");
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(running) = active.take() {
+            shutdown_active_session(running, false).await;
+        }
+        let _ = tokio::time::timeout(DISCOVERY_SHUTDOWN_WAIT, discovery.shutdown()).await;
+        exit_result
+    }
+
+    /// Supervises the embedded pure-Rust Spotify Connect receiver with bounded exponential backoff
+    /// on unexpected discovery failures until `stop` is signalled.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn supervise_embedded_librespot(
+        satellite_id: String,
+        speaker_name: String,
+        session_config: SessionConfig,
+        initial_discovery: Discovery,
+        audio: Arc<SatelliteAudioBridge>,
+        on_activity: Arc<dyn Fn() + Send + Sync>,
+        errors: Arc<StdMutex<HashMap<String, String>>>,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        let mut initial = Some(initial_discovery);
+        let backoff = RestartBackoff::new(
+            RESTART_BACKOFF_MIN,
+            RESTART_BACKOFF_MAX,
+            STABLE_RUNTIME,
+            MAX_CONSECUTIVE_CRASHES,
+        );
+        let result = run_supervised_loop(
+            backoff,
+            &mut stop,
+            |mut stop_rx| {
+                let sat_id = satellite_id.clone();
+                let speaker = speaker_name.clone();
+                let cfg = session_config.clone();
+                let audio = Arc::clone(&audio);
+                let on_activity = Arc::clone(&on_activity);
+                let next_discovery = initial.take();
+                async move {
+                    let discovery = match next_discovery {
+                        Some(d) => d,
+                        None => launch_discovery(&cfg, &speaker)?,
+                    };
+                    run_embedded_once(
+                        &sat_id,
+                        &speaker,
+                        &cfg,
+                        discovery,
+                        &audio,
+                        &on_activity,
+                        &mut stop_rx,
+                    )
+                    .await
+                }
+            },
+            |delay, attempt| {
+                warn!(
+                    %satellite_id,
+                    delay_secs = delay.as_secs(),
+                    attempt,
+                    "embedded Spotify Connect receiver exited unexpectedly; scheduling restart"
+                );
+            },
+        )
+        .await;
+
+        if let Err(message) = result {
+            warn!(%satellite_id, reason = %message, "embedded Spotify Connect bridge stopped after repeated failures");
+            errors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(satellite_id, message);
         }
     }
 }
@@ -895,5 +1559,287 @@ mod tests {
         assert!(err.contains("not installed"));
         assert!(supervisor.last_error("kitchen").is_none());
         supervisor.shutdown().await;
+    }
+
+    #[cfg(feature = "embedded-spotify-bridge")]
+    mod embedded_tests {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use librespot_playback::audio_backend::Sink;
+        use librespot_playback::config::{mk_ditherer, TriangularDitherer};
+        use librespot_playback::convert::Converter;
+        use librespot_playback::decoder::AudioPacket;
+
+        use super::*;
+        use crate::spotify_bridge::embedded::{
+            derive_spotify_device_id, SatelliteAudioSink, StopSignal,
+        };
+
+        #[test]
+        fn embedded_bridge_is_available_by_default_without_external_binary() {
+            let supervisor = LibrespotSupervisor::detect(None);
+            assert!(
+                supervisor.is_available(),
+                "embedded-spotify-bridge must make is_available() true out of the box"
+            );
+            assert_eq!(supervisor.backend, BridgeBackend::Embedded);
+
+            // Explicit librespot_path override takes precedence when the file exists.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let fake = dir.path().join("librespot");
+            std::fs::write(&fake, b"stub").expect("write");
+            let override_sup = LibrespotSupervisor::detect(Some(&fake));
+            assert!(override_sup.is_available());
+            assert_eq!(override_sup.backend, BridgeBackend::External(fake));
+        }
+
+        #[test]
+        fn device_id_derivation_is_deterministic_hex_and_distinct_per_satellite() {
+            let kitchen_a = derive_spotify_device_id("kitchen");
+            let kitchen_b = derive_spotify_device_id("kitchen");
+            let office = derive_spotify_device_id("office");
+
+            assert_eq!(kitchen_a, kitchen_b, "device_id must be stable per satellite_id");
+            assert_ne!(kitchen_a, office, "device_id must differ across satellites");
+            assert_eq!(kitchen_a.len(), 64, "SHA-256 hex digest must be 64 chars");
+            assert!(
+                kitchen_a.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "device_id must be lowercase ASCII hex"
+            );
+            assert!(
+                !kitchen_a.contains("kitchen"),
+                "device_id must be hashed, not raw satellite_id"
+            );
+        }
+
+        #[tokio::test]
+        async fn satellite_audio_sink_converts_s16le_paces_preserves_quiet_passages_and_idles() {
+            let audio = Arc::new(SatelliteAudioBridge::default());
+            let token = audio.ensure_slot("office", AudioStreamFormat::LIBRESPOT_PCM);
+            let Some(ResolvedAudioStream::Live { mut rx, .. }) = audio.lookup_token(&token) else {
+                panic!("expected live stream");
+            };
+
+            let received = Arc::new(StdMutex::new(Vec::<Vec<u8>>::new()));
+            let recv_clone = Arc::clone(&received);
+            let collector = tokio::spawn(async move {
+                while let Ok(chunk) = rx.recv().await {
+                    recv_clone
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(chunk.to_vec());
+                }
+            });
+
+            let activities = Arc::new(AtomicUsize::new(0));
+            let act_clone = Arc::clone(&activities);
+            let stop = StopSignal::default();
+
+            // Run synchronous Sink calls on a blocking thread (matching librespot's player thread).
+            let audio_for_sink = Arc::clone(&audio);
+            let (elapsed_quiet_run, after_first_act, after_quiet_act, after_retrigger_act) =
+                tokio::task::spawn_blocking(move || {
+                    let mut sink = SatelliteAudioSink::with_timing(
+                        "office".to_owned(),
+                        audio_for_sink,
+                        Arc::new(move || {
+                            act_clone.fetch_add(1, Ordering::SeqCst);
+                        }),
+                        stop,
+                        Duration::from_millis(60),
+                        Duration::from_millis(180),
+                    );
+                    sink.start().expect("start");
+                    // Include a ditherer to prove pure 0.0 silence still yields exact zero bytes.
+                    let mut converter =
+                        Converter::new(Some(mk_ditherer::<TriangularDitherer>));
+
+                    // Verify exact S16LE conversion & 4-byte carry alignment with an odd sample count.
+                    let mut raw_converter = Converter::new(None);
+                    sink.write(AudioPacket::Samples(vec![0.5, -0.5, 0.25]), &mut raw_converter)
+                        .expect("odd packet");
+                    sink.write(AudioPacket::Samples(vec![-0.25]), &mut raw_converter)
+                        .expect("completing odd packet");
+                    let act1 = activities.load(Ordering::SeqCst);
+
+                    // 60 ms audio + 80 ms short quiet passage (< 180 ms idle timeout) + 60 ms audio
+                    // = 200 ms total with 60 ms prebuffer -> paced >= 90 ms, single activity trigger.
+                    let samples_60ms = (LIBRESPOT_BYTES_PER_SECOND / 2) * 60 / 1000;
+                    let samples_80ms = (LIBRESPOT_BYTES_PER_SECOND / 2) * 80 / 1000;
+                    let started = StdInstant::now();
+                    sink.write(
+                        AudioPacket::Samples(vec![0.25; samples_60ms]),
+                        &mut converter,
+                    )
+                    .expect("audio 1");
+                    sink.write(
+                        AudioPacket::Samples(vec![0.0; samples_80ms]),
+                        &mut converter,
+                    )
+                    .expect("short quiet passage");
+                    sink.write(
+                        AudioPacket::Samples(vec![0.125; samples_60ms]),
+                        &mut converter,
+                    )
+                    .expect("audio 2");
+                    let quiet_elapsed = started.elapsed();
+                    let act2 = activities.load(Ordering::SeqCst);
+
+                    // Sustained silence exceeding 180 ms transitions back to idle and stops forwarding.
+                    std::thread::sleep(Duration::from_millis(210));
+                    sink.write(AudioPacket::Samples(vec![0.0; 2048]), &mut converter)
+                        .expect("idle silence");
+                    // Next non-zero packet re-triggers on_activity.
+                    sink.write(AudioPacket::Samples(vec![0.5; 256]), &mut converter)
+                        .expect("retrigger audio");
+                    let act3 = activities.load(Ordering::SeqCst);
+
+                    sink.stop().expect("stop");
+                    (quiet_elapsed, act1, act2, act3)
+                })
+                .await
+                .expect("sink blocking task");
+
+            audio.remove_slot("office");
+            let _ = collector.await;
+
+            assert_eq!(after_first_act, 1, "first non-zero audio triggers on_activity");
+            assert_eq!(
+                after_quiet_act, 1,
+                "short quiet passage must not re-trigger on_activity"
+            );
+            assert_eq!(
+                after_retrigger_act, 2,
+                "non-zero audio after sustained silence must re-trigger on_activity"
+            );
+            assert!(
+                elapsed_quiet_run >= Duration::from_millis(70),
+                "expected real-time pacing over 200ms PCM with 60ms prebuffer, got {elapsed_quiet_run:?}"
+            );
+
+            let chunks = received.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(!chunks.is_empty(), "expected published PCM chunks in RAM");
+            for chunk in chunks.iter() {
+                assert_eq!(
+                    chunk.len() % STEREO_S16_FRAME_BYTES,
+                    0,
+                    "every published PCM chunk must be 4-byte stereo S16 frame aligned"
+                );
+                assert!(
+                    chunk.len() <= MAX_PCM_CHUNK_BYTES,
+                    "chunk must respect MAX_PCM_CHUNK_BYTES"
+                );
+            }
+
+            // First 8 bytes decode to the exact expected S16LE samples [16384, -16384, 8192, -8192].
+            let all_bytes: Vec<u8> = chunks.iter().flatten().copied().collect();
+            let first_four: Vec<i16> = all_bytes[..8]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| i16::from_le_bytes(pair))
+                .collect();
+            assert_eq!(first_four, vec![16_384, -16_384, 8_192, -8_192]);
+        }
+
+        #[tokio::test]
+        async fn stop_signal_interrupts_paced_sink_write_immediately() {
+            let audio = Arc::new(SatelliteAudioBridge::default());
+            let _token = audio.ensure_slot("den", AudioStreamFormat::LIBRESPOT_PCM);
+            let stop = StopSignal::default();
+            let stop_for_trigger = stop.clone();
+
+            let handle = tokio::task::spawn_blocking(move || {
+                let mut sink = SatelliteAudioSink::with_timing(
+                    "den".to_owned(),
+                    audio,
+                    Arc::new(|| {}),
+                    stop,
+                    Duration::from_millis(10),
+                    SILENCE_IDLE_TIMEOUT,
+                );
+                sink.start().expect("start");
+                let mut converter = Converter::new(None);
+                // 1 second of stereo audio would otherwise pace for ~990 ms; StopSignal must cut
+                // it short promptly.
+                let one_sec_samples = LIBRESPOT_BYTES_PER_SECOND / 2;
+                let started = StdInstant::now();
+                let res = sink.write(
+                    AudioPacket::Samples(vec![0.25; one_sec_samples]),
+                    &mut converter,
+                );
+                (res, started.elapsed())
+            });
+
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            stop_for_trigger.trigger();
+            let (res, elapsed) = handle.await.expect("join");
+            assert!(res.is_err(), "stopped sink write must return SinkError");
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "StopSignal must interrupt paced write promptly, took {elapsed:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn embedded_supervisor_stop_and_shutdown_cancel_cleanly_without_hanging() {
+            let supervisor = LibrespotSupervisor::detect(None);
+            assert!(supervisor.is_available());
+            let audio = Arc::new(SatelliteAudioBridge::default());
+            let _token = audio.ensure_slot("office", AudioStreamFormat::LIBRESPOT_PCM);
+
+            supervisor
+                .ensure_running("office", "Office Speaker", Arc::clone(&audio), Arc::new(|| {}))
+                .await
+                .expect("start embedded office bridge");
+            // Idempotent re-call with same speaker name succeeds without restarting.
+            supervisor
+                .ensure_running("office", "Office Speaker", Arc::clone(&audio), Arc::new(|| {}))
+                .await
+                .expect("idempotent ensure_running");
+
+            let stop_started = StdInstant::now();
+            tokio::time::timeout(STOP_TIMEOUT + Duration::from_secs(1), supervisor.stop("office"))
+                .await
+                .expect("stop must complete promptly without hanging");
+            assert!(
+                stop_started.elapsed() <= STOP_TIMEOUT + Duration::from_millis(250),
+                "stop exceeded STOP_TIMEOUT: {:?}",
+                stop_started.elapsed()
+            );
+
+            // Re-start and verify full shutdown() also completes promptly.
+            supervisor
+                .ensure_running("office", "Office Speaker", audio, Arc::new(|| {}))
+                .await
+                .expect("restart embedded office bridge");
+            let shutdown_started = StdInstant::now();
+            tokio::time::timeout(STOP_TIMEOUT + Duration::from_secs(1), supervisor.shutdown())
+                .await
+                .expect("shutdown must complete promptly without hanging");
+            assert!(
+                shutdown_started.elapsed() <= STOP_TIMEOUT + Duration::from_millis(250),
+                "shutdown exceeded STOP_TIMEOUT: {:?}",
+                shutdown_started.elapsed()
+            );
+            assert!(supervisor.last_error("office").is_none());
+        }
+
+        #[tokio::test]
+        async fn finish_spirc_handle_does_not_repoll_completed_join_handle() {
+            // Regression test for Issue #116b B1: when `LoopEvent::SessionEnded` polls
+            // `spirc_handle` to completion, tearing down the session must NOT poll that
+            // `JoinHandle` a second time (which panics in Tokio with
+            // "JoinHandle polled after completion").
+            let mut handle = tokio::spawn(async {});
+            (&mut handle).await.expect("initial completion");
+            embedded::finish_spirc_handle(handle, true).await;
+
+            // Active handles are still awaited/aborted cleanly when `already_completed` is false.
+            let active = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+            embedded::finish_spirc_handle(active, false).await;
+        }
     }
 }
