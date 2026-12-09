@@ -1206,12 +1206,13 @@ async fn end_audio_stream(sender: &SessionSender) -> Result<(), TurnError> {
         }))
         .await
         .map_err(|_| TurnError::Session)?;
-    send_event(sender, VoiceAssistantEvent::TtsStreamEnd, &[]).await?;
-    send_event(sender, VoiceAssistantEvent::TtsEnd, &[]).await
+    send_event(sender, VoiceAssistantEvent::TtsStreamEnd, &[]).await
 }
 
-/// Speaks `reply`: `TtsStart`, `TtsStreamStart`, the audio sentence by sentence (the next
-/// sentence is synthesized while the current one streams), `TtsStreamEnd`, `TtsEnd`.
+/// Speaks `reply`: `TtsStart`, `TtsEnd` (with a non-empty `url` so ESPHome transitions from
+/// `AWAITING_RESPONSE` into `STREAMING_RESPONSE` and drains `speaker_buffer_` in real time),
+/// `TtsStreamStart`, the audio sentence by sentence (the next sentence is synthesized while the
+/// current one streams), `TtsStreamEnd`.
 async fn speak(parts: &TurnParts, reply: &str) -> Result<(), TurnError> {
     let spoken = Zeroizing::new(core_audio::strip_markdown_for_speech(reply));
     let bounded: Zeroizing<String> = Zeroizing::new(spoken.chars().take(MAX_SPOKEN_CHARS).collect());
@@ -1224,6 +1225,7 @@ async fn speak(parts: &TurnParts, reply: &str) -> Result<(), TurnError> {
     }
     send_event(&parts.sender, VoiceAssistantEvent::TtsStart, &[("text", bounded.as_str())])
         .await?;
+    send_event(&parts.sender, VoiceAssistantEvent::TtsEnd, &[("url", "local://tts")]).await?;
     send_event(&parts.sender, VoiceAssistantEvent::TtsStreamStart, &[]).await?;
     let synthesize = |sentence: Zeroizing<String>| {
         let brain = Arc::clone(&parts.brain);
@@ -1252,6 +1254,7 @@ async fn play_chime(parts: &TurnParts) {
     let steps = async {
         send_event(sender, VoiceAssistantEvent::RunStart, &[]).await?;
         send_event(sender, VoiceAssistantEvent::TtsStart, &[("text", "Test chime")]).await?;
+        send_event(sender, VoiceAssistantEvent::TtsEnd, &[("url", "local://chime")]).await?;
         send_event(sender, VoiceAssistantEvent::TtsStreamStart, &[]).await?;
         let mut pacer = Pacer::new(parts.timings.tts_prebuffer);
         stream_pcm(sender, &mut pacer, &test_chime_pcm()).await?;

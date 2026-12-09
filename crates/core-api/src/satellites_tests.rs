@@ -419,9 +419,9 @@ async fn satellite_full_voice_turn_uses_the_room_and_streams_16k_audio() {
             VoiceAssistantEvent::IntentStart,
             VoiceAssistantEvent::IntentEnd,
             VoiceAssistantEvent::TtsStart,
+            VoiceAssistantEvent::TtsEnd,
             VoiceAssistantEvent::TtsStreamStart,
             VoiceAssistantEvent::TtsStreamEnd,
-            VoiceAssistantEvent::TtsEnd,
             VoiceAssistantEvent::RunEnd,
         ]
     );
@@ -569,9 +569,9 @@ async fn satellite_voice_loop_survives_a_burst_larger_than_the_session_queue() {
             VoiceAssistantEvent::IntentStart,
             VoiceAssistantEvent::IntentEnd,
             VoiceAssistantEvent::TtsStart,
+            VoiceAssistantEvent::TtsEnd,
             VoiceAssistantEvent::TtsStreamStart,
             VoiceAssistantEvent::TtsStreamEnd,
-            VoiceAssistantEvent::TtsEnd,
             VoiceAssistantEvent::RunEnd,
         ]
     );
@@ -638,7 +638,7 @@ async fn satellite_delete_closes_the_session_before_it_answers() {
         .expect("device");
     let seen_events = events(&seen);
     assert_eq!(seen_events.last(), Some(&VoiceAssistantEvent::RunEnd), "the active run is closed: {seen_events:?}");
-    assert!(!seen_events.contains(&VoiceAssistantEvent::TtsEnd), "the reply was cut, not finished");
+    assert!(!seen_events.contains(&VoiceAssistantEvent::TtsStreamEnd), "the reply was cut, not finished");
     assert!(after.is_none(), "nothing after the goodbye; the socket is closed");
     assert!(state.satellites().running_ids().is_empty());
     assert!(!state.satellites().is_connected("kitchen"));
@@ -825,9 +825,9 @@ async fn satellite_test_chime_plays_over_the_session() {
         vec![
             VoiceAssistantEvent::RunStart,
             VoiceAssistantEvent::TtsStart,
+            VoiceAssistantEvent::TtsEnd,
             VoiceAssistantEvent::TtsStreamStart,
             VoiceAssistantEvent::TtsStreamEnd,
-            VoiceAssistantEvent::TtsEnd,
             VoiceAssistantEvent::RunEnd,
         ]
     );
