@@ -30,7 +30,7 @@ pub const KOKORO_MAX_TOKENS: usize = 500;
 const MAX_OUTPUT_SAMPLES: usize = 4 * 1024 * 1024 - 64;
 
 /// Only the English voices: the G2P is English. `a` American, `b` British; `f`/`m`.
-fn is_english_voice(name: &str) -> bool {
+pub fn is_english_voice(name: &str) -> bool {
     ["af_", "am_", "bf_", "bm_"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -97,6 +97,7 @@ impl TextToSpeech for KokoroEngine {
         voice: &str,
         speed: f32,
     ) -> VoiceResult<Zeroizing<Vec<f32>>> {
+        let speed = crate::catalog::validate_kokoro_speed(speed)?;
         let phonemes = Zeroizing::new(
             self.g2p
                 .convert(text)

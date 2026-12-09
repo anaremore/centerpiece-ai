@@ -97,6 +97,23 @@ describe("speakReplyOver (Issue #44)", () => {
     assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), clip);
   });
 
+  it("forwards optional voice and speed overrides without sending them when omitted", async () => {
+    const clip = wav(100);
+    const sent: unknown[] = [];
+    const transport: Pick<ApiTransport, "request"> = {
+      async request(method, path, body) {
+        sent.push({ method, path, body });
+        return new Response(clip, { headers: { "content-type": "audio/wav" } }) as unknown as TransportResponse;
+      },
+    };
+    await speakReplyOver(transport, "Preview.", undefined, { voice: "bf_emma", speed: 1.15 });
+    await speakReplyOver(transport, "Default.");
+    assert.deepEqual(sent, [
+      { method: "POST", path: "/audio/tts", body: { text: "Preview.", voice: "bf_emma", speed: 1.15 } },
+      { method: "POST", path: "/audio/tts", body: { text: "Default." } },
+    ]);
+  });
+
   it("refuses an empty answer, non-WAV bytes, or one larger than the daemon ever sends", async () => {
     const answer = (body: BodyInit | null): Pick<ApiTransport, "request"> => ({
       request: async () => new Response(body) as unknown as TransportResponse,
@@ -140,7 +157,7 @@ describe("spoken reply wiring in api.ts (Issue #44)", () => {
   const api = source("../api.ts");
 
   it("routes both the Settings test and Read aloud through speakReplyOver on the body transport", () => {
-    assert.match(api, /return \(await speakReplyOver\(bodyTransport\(\), text, signal\)\)\.arrayBuffer\(\);/u);
+    assert.match(api, /return \(await speakReplyOver\(bodyTransport\(\), text, signal, options\)\)\.arrayBuffer\(\);/u);
     assert.match(api, /function speakReply\(text: string, signal\?: AbortSignal\): Promise<Blob> \{\s*return speakReplyOver\(bodyTransport\(\), text, signal\);/u);
     // Never `response.body` twice (once to test, once to read): the relay's body is single-use.
     assert.doesNotMatch(api, /new Response\(response\.body\)/u);

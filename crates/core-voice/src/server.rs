@@ -28,7 +28,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use core_audio::{MAX_TTS_AUDIO_BYTES, MAX_TTS_INPUT_CHARS, TTS_SPEED_RANGE};
+use core_audio::{MAX_TTS_AUDIO_BYTES, MAX_TTS_INPUT_CHARS};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -36,6 +36,9 @@ use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::{
+    catalog::{
+        kokoro_voices_for_pack, validate_kokoro_speed, DEFAULT_KOKORO_SPEED,
+    },
     decode_wav_16k, encode_wav_pcm16_mono,
     layout::{VoiceComponent, VoiceLayout},
     parse_voice_mix, KokoroEngine, ParakeetEngine, SpeechToText, TextToSpeech, VoiceError,
@@ -188,7 +191,11 @@ async fn voices(State(state): State<VoiceServerState>) -> Response {
             "text-to-speech is not installed",
         );
     }
-    Json(json!({ "voices": *state.voices })).into_response()
+    Json(json!({
+        "voices": *state.voices,
+        "catalog": kokoro_voices_for_pack(&state.voices),
+    }))
+    .into_response()
 }
 
 async fn transcriptions(State(state): State<VoiceServerState>, mut form: Multipart) -> Response {
@@ -361,10 +368,8 @@ fn validate_speech(
         None | Some("wav") => {}
         Some(_) => return Err("response_format must be wav".to_owned()),
     }
-    let speed = request.speed.unwrap_or(1.0);
-    if !speed.is_finite() || !TTS_SPEED_RANGE.contains(&speed) {
-        return Err("speed must be between 0.25 and 4".to_owned());
-    }
+    let speed = validate_kokoro_speed(request.speed.unwrap_or(DEFAULT_KOKORO_SPEED))
+        .map_err(|err| err.to_string())?;
     let voice = request
         .voice
         .as_deref()
@@ -759,7 +764,15 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(json_of(&body)["voices"].as_array().unwrap().len(), 3);
+        let voices_json = json_of(&body);
+        assert_eq!(voices_json["voices"].as_array().unwrap().len(), 3);
+        let catalog_ids: Vec<&str> = voices_json["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(catalog_ids, vec!["af_heart", "af_bella", "af_sky"]);
         // Only what is installed is listed.
         let (_, body, _) = send(
             app(true, false),
@@ -890,6 +903,12 @@ mod tests {
             json!({"input": "hi", "voice": "af_bella(0)"}),
             json!({"input": "hi", "speed": 9.0}),
             json!({"input": "hi", "speed": 0.0}),
+            json!({"input": "hi", "speed": 0.1}),
+            json!({"input": "hi", "speed": 0.74}),
+            json!({"input": "hi", "speed": 1.51}),
+            json!({"input": "hi", "speed": 5.0}),
+            json!({"input": "hi", "voice": "../etc/passwd"}),
+            json!({"input": "hi", "voice": "unknown_voice"}),
             json!({"input": "hi", "response_format": "mp3"}),
             json!({"input": "hi", "model": "m".repeat(MAX_MODEL_CHARS + 1)}),
             json!({"input": "hi", "api_key": "x"}),

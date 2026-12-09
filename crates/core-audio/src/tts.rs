@@ -715,6 +715,7 @@ pub fn validate_tts_endpoint(base_url: &str) -> AudioResult<Url> {
 pub fn validate_tts_voice(voice: &str) -> AudioResult<()> {
     let ok = !voice.is_empty()
         && voice.chars().count() <= MAX_VOICE_CHARS
+        && !voice.contains("..")
         && voice
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '(' | ')'));
@@ -847,6 +848,18 @@ impl LocalHttpTtsEngine {
     #[must_use]
     pub fn endpoint(&self) -> &Url {
         &self.endpoint
+    }
+
+    /// Configured default voice name.
+    #[must_use]
+    pub fn voice(&self) -> &str {
+        &self.voice
+    }
+
+    /// Configured default speaking rate.
+    #[must_use]
+    pub const fn speed(&self) -> f32 {
+        self.speed
     }
 
     /// Speaks `text` (plain text, at most [`MAX_TTS_INPUT_CHARS`]) and returns the WAV audio, in

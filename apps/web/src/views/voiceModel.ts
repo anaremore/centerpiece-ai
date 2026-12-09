@@ -1,4 +1,11 @@
-import type { ManagedVoiceStatus, VoiceInstallProgress, VoiceStatus } from "../api.ts";
+import type {
+  KokoroVoiceInfo,
+  ManagedVoiceStatus,
+  SetupSettings,
+  SpeakReplyOptions,
+  VoiceInstallProgress,
+  VoiceStatus,
+} from "../api.ts";
 
 /**
  * The voice card of Models & Voice (Issue #35b), shared by the first-run wizard and Settings. Kept
@@ -232,4 +239,78 @@ export function micErrorText(error: unknown): string {
   }
   if (error instanceof Error && error.message) return error.message;
   return "The microphone could not be used.";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kokoro multi-voice selector & speaking-rate control (Issue #108a, ADR-068)
+// ---------------------------------------------------------------------------------------------
+
+export const DEFAULT_TTS_VOICE = "af_heart";
+export const DEFAULT_TTS_SPEED = 1.0;
+export const MIN_TTS_SPEED = 0.75;
+export const MAX_TTS_SPEED = 1.5;
+export const TTS_SPEED_STEP = 0.05;
+export const TTS_SPEED_PRESETS = [0.85, 1.0, 1.15, 1.3] as const;
+
+/** Fallback curated Kokoro catalog used until `GET /setup/voice/status` responds. */
+export const FALLBACK_KOKORO_VOICES: readonly KokoroVoiceInfo[] = [
+  { id: "af_heart", label: "Heart (US, warm)", accent: "US", gender: "female" },
+  { id: "af_bella", label: "Bella (US)", accent: "US", gender: "female" },
+  { id: "af_nicole", label: "Nicole (US, soft)", accent: "US", gender: "female" },
+  { id: "af_sarah", label: "Sarah (US)", accent: "US", gender: "female" },
+  { id: "af_sky", label: "Sky (US, crisp)", accent: "US", gender: "female" },
+  { id: "am_adam", label: "Adam (US)", accent: "US", gender: "male" },
+  { id: "am_michael", label: "Michael (US)", accent: "US", gender: "male" },
+  { id: "bf_emma", label: "Emma (UK)", accent: "UK", gender: "female" },
+  { id: "bf_isabella", label: "Isabella (UK)", accent: "UK", gender: "female" },
+  { id: "bm_george", label: "George (UK)", accent: "UK", gender: "male" },
+  { id: "bm_lewis", label: "Lewis (UK)", accent: "UK", gender: "male" },
+];
+
+/** Clamps a speaking rate into `[0.75, 1.50]` rounded to 2 decimal places (`1.0` for non-finite). */
+export function clampTtsSpeed(speed: number | null | undefined): number {
+  if (typeof speed !== "number" || !Number.isFinite(speed)) return DEFAULT_TTS_SPEED;
+  const clamped = Math.min(MAX_TTS_SPEED, Math.max(MIN_TTS_SPEED, speed));
+  return Math.round(clamped * 100) / 100;
+}
+
+/** Formats a speaking rate cleanly with `×`, e.g. `1.0×`, `1.15×`, `0.75×`. */
+export function formatTtsSpeed(speed: number | null | undefined): string {
+  const value = clampTtsSpeed(speed);
+  const hundredths = Math.round(value * 100);
+  return `${hundredths % 10 === 0 ? value.toFixed(1) : value.toFixed(2)}×`;
+}
+
+/** Picks the active voice from `voices`: `selected` if present, else `af_heart`, else first item. */
+export function resolveVoiceChoice(
+  selected: string | null | undefined,
+  voices: readonly KokoroVoiceInfo[],
+): string {
+  const trimmed = selected?.trim();
+  if (trimmed && voices.some((voice) => voice.id === trimmed)) return trimmed;
+  if (voices.some((voice) => voice.id === DEFAULT_TTS_VOICE)) return DEFAULT_TTS_VOICE;
+  return voices[0]?.id ?? DEFAULT_TTS_VOICE;
+}
+
+/** Shapes the partial `PUT /setup/settings` body for voice & speaking-rate preferences. */
+export function voicePrefsPayload(patch: {
+  voice?: string;
+  speed?: number;
+}): Pick<SetupSettings, "tts_voice" | "tts_speed"> {
+  const body: Pick<SetupSettings, "tts_voice" | "tts_speed"> = {};
+  if (patch.voice !== undefined) body.tts_voice = patch.voice.trim();
+  if (patch.speed !== undefined) body.tts_speed = clampTtsSpeed(patch.speed);
+  return body;
+}
+
+/** Shapes the live `[Test speaker]` preview overrides for `POST /audio/tts`. */
+export function testSpeakerOptions(
+  voice: string | undefined,
+  speed: number | undefined,
+): SpeakReplyOptions {
+  const options: SpeakReplyOptions = {};
+  const trimmed = voice?.trim();
+  if (trimmed) options.voice = trimmed;
+  if (speed !== undefined) options.speed = clampTtsSpeed(speed);
+  return options;
 }

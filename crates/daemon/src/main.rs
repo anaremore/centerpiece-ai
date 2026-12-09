@@ -691,6 +691,28 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
     }
     let access = AccessPolicy::new(&token, addr)?;
     let voice_dir = config.data_dir.join("voice");
+    let voice_pack_ids =
+        core_voice::installed_voice_pack_ids(&core_voice::VoiceLayout::new(&voice_dir));
+    let saved_tts_voice = (!config.managed.audio)
+        .then(|| {
+            vault
+                .as_ref()
+                .and_then(|v| v.tts_voice.as_deref())
+                .map(str::trim)
+                .filter(|id| {
+                    core_voice::validate_kokoro_voice_id(id, voice_pack_ids.as_deref()).is_ok()
+                })
+                .map(str::to_owned)
+        })
+        .flatten();
+    let saved_tts_speed = (!config.managed.audio)
+        .then(|| {
+            vault
+                .as_ref()
+                .and_then(|v| v.tts_speed)
+                .filter(|&speed| core_voice::validate_kokoro_speed(speed).is_ok())
+        })
+        .flatten();
     let voice_sidecar = match voice::SidecarCommand::voice_serve(&voice_dir) {
         Ok(command) => Some(Arc::new(voice::VoiceSidecarSupervisor::new(command))),
         Err(err) => {
@@ -737,6 +759,8 @@ async fn serve_with(args: &ServeArgs, mut config: Config) -> anyhow::Result<()> 
             .as_ref()
             .and_then(|vault| vault.voice_managed_enabled)
             != Some(false),
+        tts_voice: saved_tts_voice,
+        tts_speed: saved_tts_speed,
         ..SetupOptions::default()
     });
     // Issue #63a: the owner's `quota_probe_cmd`, only if configured. Without it nothing is spawned.

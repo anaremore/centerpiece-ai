@@ -14,7 +14,7 @@
 use std::{
     collections::BTreeSet,
     path::{Component, Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc, Mutex as StdMutex},
+    sync::{atomic::AtomicBool, Arc, Mutex as StdMutex, RwLock as StdRwLock},
     time::Duration,
 };
 
@@ -126,6 +126,12 @@ pub struct VaultSettings {
     /// IP-geolocated; only set explicitly in Settings.
     #[serde(default)]
     pub weather_location: Option<WeatherLocation>,
+    /// Preferred Kokoro voice id (Issue #108a, ADR-068). `None`: default (`af_heart`).
+    #[serde(default)]
+    pub tts_voice: Option<String>,
+    /// Preferred Kokoro speaking rate in `0.75..=1.50` (Issue #108a, ADR-068). `None`: `1.0`.
+    #[serde(default)]
+    pub tts_speed: Option<f32>,
 }
 
 impl VaultSettings {
@@ -239,6 +245,10 @@ pub struct SetupOptions {
     pub voice_pins: Option<VoicePins>,
     /// `voice_managed_enabled != Some(false)` in the saved settings.
     pub voice_managed_enabled: bool,
+    /// Preferred Kokoro voice id loaded from `VaultSettings` (Issue #108a).
+    pub tts_voice: Option<String>,
+    /// Preferred Kokoro speaking rate loaded from `VaultSettings` (Issue #108a).
+    pub tts_speed: Option<f32>,
 }
 
 impl Default for SetupOptions {
@@ -258,8 +268,17 @@ impl Default for SetupOptions {
             voice_source: Arc::new(HttpsArtifactSource),
             voice_pins: VoicePins::official(),
             voice_managed_enabled: true,
+            tts_voice: None,
+            tts_speed: None,
         }
     }
+}
+
+/// Live Kokoro voice and speaking-rate preferences (Issue #108a, ADR-068).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TtsPrefs {
+    pub voice: Option<String>,
+    pub speed: Option<f32>,
 }
 
 pub(crate) struct SetupContext {
@@ -276,6 +295,8 @@ pub(crate) struct SetupContext {
     pub(crate) voice_install: VoiceInstaller,
     pub(crate) voice_sidecar: Option<Arc<dyn ManagedVoiceControl>>,
     pub(crate) voice_enabled: AtomicBool,
+    /// Saved Kokoro voice id & speaking rate, updated live on `PUT /setup/settings` (Issue #108a).
+    pub(crate) tts_prefs: StdRwLock<TtsPrefs>,
     /// Issue #95: cached hardware probe for VRAM-appropriate vision model recommendations.
     pub(crate) hardware: tokio::sync::OnceCell<crate::discovery::Hardware>,
 }
@@ -292,6 +313,40 @@ impl SetupContext {
             })
             .await
             .clone()
+    }
+
+    /// English voice IDs present in the installed `voices-v1.0.bin` pack, if TTS is installed and
+    /// the pack is readable.
+    pub(crate) fn installed_pack_voices(&self) -> Option<Vec<String>> {
+        self.voice_install
+            .layout
+            .as_ref()
+            .and_then(core_voice::installed_voice_pack_ids)
+    }
+
+    /// Curated Kokoro voices available on this machine (filtered against the installed pack when
+    /// present, or the curated catalog otherwise).
+    pub(crate) fn available_kokoro_voices(&self) -> Vec<core_voice::KokoroVoiceInfo> {
+        self.voice_install
+            .layout
+            .as_ref()
+            .map_or_else(core_voice::kokoro_voice_catalog, core_voice::kokoro_voices_in_layout)
+    }
+
+    pub(crate) fn tts_prefs(&self) -> TtsPrefs {
+        self.tts_prefs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_tts_prefs(&self, voice: Option<String>, speed: Option<f32>) {
+        let mut guard = self
+            .tts_prefs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.voice = voice;
+        guard.speed = speed;
     }
 }
 
@@ -315,6 +370,10 @@ impl From<SetupOptions> for SetupContext {
             ),
             voice_sidecar: options.voice_sidecar,
             voice_enabled: AtomicBool::new(options.voice_managed_enabled),
+            tts_prefs: StdRwLock::new(TtsPrefs {
+                voice: options.tts_voice,
+                speed: options.tts_speed,
+            }),
             hardware: tokio::sync::OnceCell::new(),
         }
     }
@@ -405,6 +464,11 @@ pub struct SettingsRequest {
     /// Opt-in weather location (Issue #109). `null` clears it; omitted leaves it unchanged.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     weather_location: Option<Option<WeatherLocation>>,
+    /// Preferred Kokoro voice id (Issue #108a). An empty string resets to the default voice.
+    tts_voice: Option<String>,
+    /// Preferred Kokoro speaking rate in `0.75..=1.50` (Issue #108a). `null` resets to `1.0`.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    tts_speed: Option<Option<f32>>,
 }
 
 impl SettingsRequest {
@@ -418,6 +482,8 @@ impl SettingsRequest {
         self.audio_stt_base_url.is_some()
             || self.audio_tts_base_url.is_some()
             || self.voice_managed_enabled.is_some()
+            || self.tts_voice.is_some()
+            || self.tts_speed.is_some()
     }
 
     /// Names of the fields sent, for the audit log. Never their values.
@@ -433,6 +499,8 @@ impl SettingsRequest {
             ("voice_managed_enabled", self.voice_managed_enabled.is_some()),
             ("relay_url", self.relay_url.is_some()),
             ("weather_location", self.weather_location.is_some()),
+            ("tts_voice", self.tts_voice.is_some()),
+            ("tts_speed", self.tts_speed.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, sent)| sent.then_some(name))
@@ -499,10 +567,20 @@ fn valid_cli_model(provider: CliProvider, model: &str) -> Result<(), ApiError> {
 }
 
 /// Checks a request against the managed fields and the rules, and merges it into `current`.
+#[cfg(test)]
 fn merged(
     managed: ManagedByConfig,
     current: &VaultSettings,
     request: &SettingsRequest,
+) -> Result<VaultSettings, ApiError> {
+    merged_with_voices(managed, current, request, None)
+}
+
+fn merged_with_voices(
+    managed: ManagedByConfig,
+    current: &VaultSettings,
+    request: &SettingsRequest,
+    available_voices: Option<&[String]>,
 ) -> Result<VaultSettings, ApiError> {
     if managed.local_model && request.touches_local() {
         return Err(managed_error("The local model"));
@@ -589,6 +667,25 @@ fn merged(
             ),
         };
     }
+    if let Some(voice) = &request.tts_voice {
+        let trimmed = voice.trim();
+        if trimmed.is_empty() {
+            next.tts_voice = None;
+        } else {
+            core_voice::validate_kokoro_voice_id(trimmed, available_voices)
+                .map_err(|err| ApiError::invalid(err.to_string()))?;
+            next.tts_voice = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(speed) = request.tts_speed {
+        next.tts_speed = match speed {
+            None => None,
+            Some(value) => Some(
+                core_voice::validate_kokoro_speed(value)
+                    .map_err(|err| ApiError::invalid(err.to_string()))?,
+            ),
+        };
+    }
     Ok(next)
 }
 
@@ -642,7 +739,15 @@ pub(crate) fn adopt_detected_voice(state: &AppState, detected: &DetectedVoice) -
     }
     if voice.tts.is_none() && !voice.tts_turned_off && state.tts_service().is_none() {
         if let Some(found) = &detected.tts {
-            match LocalHttpTtsEngine::new(&LocalHttpTtsConfig::new(found.base_url.as_str())) {
+            let mut config = LocalHttpTtsConfig::new(found.base_url.as_str());
+            let prefs = state.setup.tts_prefs();
+            if let Some(voice_id) = prefs.voice {
+                config.voice = voice_id;
+            }
+            if let Some(speed) = prefs.speed {
+                config.speed = speed;
+            }
+            match LocalHttpTtsEngine::new(&config) {
                 Ok(engine) => {
                     state.set_tts_service(Some(TtsService::new(engine)));
                     info!(
@@ -723,11 +828,20 @@ async fn prepare(
     let tts = if request.audio_tts_base_url.is_some() {
         match &next.audio_tts_base_url {
             None => Some(None),
-            Some(url) => Some(Some(TtsService::new(
-                LocalHttpTtsEngine::new(&LocalHttpTtsConfig::new(url.as_str())).map_err(|_| {
-                    ApiError::invalid("audio_tts_base_url cannot be used for text-to-speech")
-                })?,
-            ))),
+            Some(url) => {
+                let mut config = LocalHttpTtsConfig::new(url.as_str());
+                if let Some(voice) = &next.tts_voice {
+                    config.voice.clone_from(voice);
+                }
+                if let Some(speed) = next.tts_speed {
+                    config.speed = speed;
+                }
+                Some(Some(TtsService::new(
+                    LocalHttpTtsEngine::new(&config).map_err(|_| {
+                        ApiError::invalid("audio_tts_base_url cannot be used for text-to-speech")
+                    })?,
+                )))
+            }
         }
     } else {
         None
@@ -796,7 +910,13 @@ async fn save(
         // The same lock as the privacy policy routes, because a preset replaces the policy.
         let _ordered = state.policy_write.lock().await;
         let current = load_vault_settings(&state.store).await?.unwrap_or_default();
-        let mut next = merged(state.setup.managed, &current, &request)?;
+        let pack_voices = state.setup.installed_pack_voices();
+        let mut next = merged_with_voices(
+            state.setup.managed,
+            &current,
+            &request,
+            pack_voices.as_deref(),
+        )?;
         if complete {
             next.completed = true;
         }
@@ -845,6 +965,11 @@ async fn save(
         if let Some(on) = request.voice_managed_enabled {
             crate::managed_voice::set_enabled(&state, on).await;
         }
+        if request.tts_voice.is_some() || request.tts_speed.is_some() {
+            state
+                .setup
+                .set_tts_prefs(next.tts_voice.clone(), next.tts_speed);
+        }
         if let Some(relay) = prepared.relay {
             // Live: the relay client restarts on the new relay, or stops (Issue #42).
             crate::relay::apply_relay_url(&state, relay).await?;
@@ -862,6 +987,8 @@ async fn save(
             "privacy_preset": next.privacy_preset,
             "relay_configured": next.relay_url.is_some(),
             "weather_configured": next.weather_location.is_some(),
+            "tts_voice": next.tts_voice,
+            "tts_speed_bucket": next.tts_speed.map(core_voice::speed_bucket),
         });
         let outcome = if complete { "completed" } else { "updated" };
         let event = audit_event(actor, "setup_settings", outcome, detail);
@@ -1229,5 +1356,275 @@ mod tests {
         assert!(!local.allow_non_loopback);
         assert_eq!(local.model, "qwen3:8b");
         assert!(VaultSettings::default().local_config(&base).is_none());
+    }
+
+    #[tokio::test]
+    async fn tts_voice_and_speed_round_trip_encrypted_in_vault_settings() {
+        let store =
+            SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([7; 32])).expect("store");
+        // Legacy VaultSettings without tts_voice/tts_speed still deserializes cleanly.
+        let legacy: VaultSettings =
+            serde_json::from_value(json!({"completed": true})).expect("legacy");
+        assert_eq!(legacy.tts_voice, None);
+        assert_eq!(legacy.tts_speed, None);
+
+        let saved = VaultSettings {
+            completed: true,
+            tts_voice: Some("bf_emma".to_owned()),
+            tts_speed: Some(1.15),
+            ..VaultSettings::default()
+        };
+        save_vault_settings(&store, &saved).await.expect("save");
+        let loaded = load_vault_settings(&store)
+            .await
+            .expect("load")
+            .expect("present");
+        assert_eq!(loaded.tts_voice.as_deref(), Some("bf_emma"));
+        assert_eq!(loaded.tts_speed, Some(1.15));
+    }
+
+    #[test]
+    fn tts_voice_and_speed_validation_rejects_invalid_and_managed_values() {
+        let none = ManagedByConfig::default();
+        let current = VaultSettings::default();
+        let ok = merged(
+            none,
+            &current,
+            &request(json!({"tts_voice": "bm_george", "tts_speed": 1.25})),
+        )
+        .expect("valid voice & speed");
+        assert_eq!(ok.tts_voice.as_deref(), Some("bm_george"));
+        assert_eq!(ok.tts_speed, Some(1.25));
+
+        // Resetting back to defaults via empty string / null works.
+        let reset = merged(
+            none,
+            &ok,
+            &request(json!({"tts_voice": " ", "tts_speed": null})),
+        )
+        .expect("reset");
+        assert_eq!(reset.tts_voice, None);
+        assert_eq!(reset.tts_speed, None);
+
+        for bad in [
+            json!({"tts_voice": "unknown_voice"}),
+            json!({"tts_voice": "../etc/passwd"}),
+            json!({"tts_voice": "AF_HEART"}),
+            json!({"tts_voice": "af_bella(2)+af_sky(1)"}),
+            json!({"tts_speed": 0.1}),
+            json!({"tts_speed": 0.74}),
+            json!({"tts_speed": 1.51}),
+            json!({"tts_speed": 5.0}),
+        ] {
+            let err = merged(none, &current, &request(bad.clone())).expect_err("invalid");
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        // Non-finite floats cannot come through JSON, verify directly against merged().
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let req = SettingsRequest {
+                tts_speed: Some(Some(non_finite)),
+                ..SettingsRequest::default()
+            };
+            let err = merged(none, &current, &req).expect_err("non-finite");
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // `[daemon.audio]` in config.toml pins voice & speed as managed_by_config (409).
+        let managed = ManagedByConfig {
+            audio: true,
+            ..ManagedByConfig::default()
+        };
+        for body in [json!({"tts_voice": "bf_emma"}), json!({"tts_speed": 1.1})] {
+            let err = merged(managed, &current, &request(body.clone())).expect_err("managed");
+            assert_eq!(err.status(), StatusCode::CONFLICT, "{body}");
+            assert_eq!(err.code(), "managed_by_config", "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_settings_and_audio_tts_forward_saved_voice_and_speed_with_overrides() {
+        use axum::{
+            body::Body,
+            http::{header, Method, Request},
+            routing::post,
+            Router,
+        };
+        use tower::ServiceExt;
+
+        let seen: Arc<StdMutex<Vec<serde_json::Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_in = Arc::clone(&seen);
+        // Tiny 24 kHz mono 16-bit PCM WAV with 4 samples.
+        let mut wav_bytes = Vec::new();
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36_u32 + 8).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVEfmt ");
+        wav_bytes.extend_from_slice(&16_u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1_u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&1_u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&24_000_u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&(24_000_u32 * 2).to_le_bytes());
+        wav_bytes.extend_from_slice(&2_u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16_u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&8_u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&[0_u8; 8]);
+        let wav_reply = Arc::new(wav_bytes);
+
+        let mock_app = Router::new().route(
+            "/v1/audio/speech",
+            post({
+                let seen_in = Arc::clone(&seen_in);
+                let wav_reply = Arc::clone(&wav_reply);
+                move |Json(payload): Json<serde_json::Value>| async move {
+                    seen_in.lock().unwrap().push(payload);
+                    (
+                        [(header::CONTENT_TYPE, "audio/wav")],
+                        (*wav_reply).clone(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let tts_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let store = Arc::new(
+            SqliteStore::open_in_memory(core_store::StoreKey::from_bytes([11; 32])).expect("store"),
+        );
+        let router = Arc::new(
+            core_router::ModelRouter::new(
+                core_router::RouterConfig::default(),
+                PrivacyPolicy::default(),
+                Arc::clone(&store) as _,
+                Arc::clone(&store) as _,
+            )
+            .expect("router"),
+        );
+        let devices = Arc::new(
+            crate::DeviceService::load(
+                Arc::clone(&store),
+                crate::PairingConfig {
+                    app_url: "http://127.0.0.1:8420".to_owned(),
+                    relay_url: None,
+                },
+            )
+            .await
+            .expect("devices"),
+        );
+        let token = "0123456789abcdef0123456789abcdef";
+        let access = crate::AccessPolicy::new(token, "127.0.0.1:8420".parse().unwrap())
+            .expect("access");
+        let engine =
+            LocalHttpTtsEngine::new(&LocalHttpTtsConfig::new(tts_url)).expect("tts engine");
+        let state = AppState::new(Arc::clone(&store), router, devices, access)
+            .with_tts(TtsService::new(engine));
+        let app = crate::app(state);
+
+        let send = |method: Method, path: &str, body: Option<serde_json::Value>| {
+            let app = app.clone();
+            let path = path.to_owned();
+            async move {
+                let builder = Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header(header::HOST, "127.0.0.1:8420")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"));
+                let req = match body {
+                    Some(val) => builder
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(val.to_string()))
+                        .unwrap(),
+                    None => builder.body(Body::empty()).unwrap(),
+                };
+                let resp = app.oneshot(req).await.expect("resp");
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("bytes");
+                (status, bytes.to_vec())
+            }
+        };
+
+        // 1. GET /setup/voice/status exposes the curated catalog and default prefs.
+        let (status, body) = send(Method::GET, "/api/v1/setup/voice/status", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let voice_status: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(voice_status["tts_voice"], "af_heart");
+        assert_eq!(voice_status["tts_speed"], 1.0);
+        assert_eq!(voice_status["voices"].as_array().unwrap().len(), 11);
+
+        // 2. PUT /setup/settings rejects invalid voice/speed with 400.
+        for bad in [
+            json!({"tts_voice": "not_a_real_voice"}),
+            json!({"tts_voice": "../etc/passwd"}),
+            json!({"tts_speed": 0.1}),
+            json!({"tts_speed": 5.0}),
+        ] {
+            let (status, _) = send(Method::PUT, "/api/v1/setup/settings", Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        // 3. PUT /setup/settings saves valid Kokoro voice & speed encrypted and updates live state.
+        let (status, _) = send(
+            Method::PUT,
+            "/api/v1/setup/settings",
+            Some(json!({"tts_voice": "bf_emma", "tts_speed": 1.15})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let persisted = load_vault_settings(&store)
+            .await
+            .expect("load")
+            .expect("vault");
+        assert_eq!(persisted.tts_voice.as_deref(), Some("bf_emma"));
+        assert_eq!(persisted.tts_speed, Some(1.15));
+
+        let (status, body) = send(Method::GET, "/api/v1/setup/voice/status", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let updated: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(updated["tts_voice"], "bf_emma");
+        assert!((updated["tts_speed"].as_f64().unwrap() - 1.15).abs() < 1e-5);
+
+        // 4. POST /audio/tts without overrides forwards saved voice & speed to TTS backend.
+        let (status, _) = send(
+            Method::POST,
+            "/api/v1/audio/tts",
+            Some(json!({"text": "Hello from saved settings."})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 5. POST /audio/tts with per-request override previews immediately without saving.
+        let (status, _) = send(
+            Method::POST,
+            "/api/v1/audio/tts",
+            Some(json!({"text": "Previewing George.", "voice": "bm_george", "speed": 0.85})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 6. POST /audio/tts rejects invalid voice/speed override with 400 before calling backend.
+        for bad in [
+            json!({"text": "Hi.", "voice": "unknown_voice"}),
+            json!({"text": "Hi.", "voice": "../etc/passwd"}),
+            json!({"text": "Hi.", "speed": 0.1}),
+            json!({"text": "Hi.", "speed": 5.0}),
+        ] {
+            let (status, _) = send(Method::POST, "/api/v1/audio/tts", Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["voice"], "bf_emma");
+        assert!((calls[0]["speed"].as_f64().unwrap() - 1.15).abs() < 1e-5);
+        assert_eq!(calls[1]["voice"], "bm_george");
+        assert!((calls[1]["speed"].as_f64().unwrap() - 0.85).abs() < 1e-5);
+
+        server.abort();
     }
 }
