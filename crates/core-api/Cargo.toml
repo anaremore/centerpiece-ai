@@ -41,6 +41,9 @@ reqwest.workspace = true
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
 # `debug-embed` so that tests serve the same bundled files as a release build.
 rust-embed = { version = "8.7", features = ["debug-embed", "mime-guess"] }
+# Issue #105 (`ADR-071`): ephemeral in-memory read-only SQLite tabular engine (`:memory:` only,
+# hardened with authorizer allowlist, progress_handler deadline, and sqlite3_limit caps).
+rusqlite = { version = "0.32", features = ["bundled", "hooks", "limits"] }
 # Only for the TLS side of relay connections; same provider and roots as `reqwest` uses.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true

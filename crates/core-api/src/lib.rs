@@ -57,6 +57,7 @@ mod simplefin_claim;
 mod spotify_oauth;
 mod spotify_player;
 mod spotify_tools;
+pub mod tabular;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod tools;
@@ -67,7 +68,7 @@ mod web_images;
 mod web_search;
 
 use std::sync::{
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, Ordering},
     Arc, RwLock as StdRwLock,
 };
 
@@ -171,6 +172,18 @@ pub use mail_calendar_tools::{
 };
 pub use os_tools::{start_personal_tools, PERSONAL_SERVER_ID};
 pub use schedule_tools::{start_schedule_tools, SCHEDULES_SERVER_ID};
+pub use tabular::{
+    detect_tabular_format, has_tabular_attachments, register_data_tools, start_data_tools,
+    with_turn_data, BufferError, BufferHandleSummary, BufferMetadata, BufferReadResult,
+    BufferSearchMatch, BufferSearchResult, ColumnSchema, ColumnType, QueryResult, TableSchema,
+    TabularEngine, TabularError, TabularFormat, TabularInput, TabularParseNotice, TurnBufferPool,
+    TurnDataContext, BUFFER_PREVIEW_CHARS, DATA_SERVER_ID, DEFAULT_BUFFER_SLICE_CHARS,
+    DEFAULT_QUERY_TIMEOUT, MAX_BUFFERS_PER_TURN, MAX_BUFFER_BYTES, MAX_BUFFER_SEARCH_MATCHES,
+    MAX_BUFFER_SLICE_CHARS, MAX_CELL_BYTES, MAX_DATA_TOOL_ROUNDS, MAX_INLINE_TABULAR_CHARS,
+    MAX_QUERY_OUTPUT_CHARS, MAX_QUERY_ROWS, MAX_SQL_BYTES, MAX_TABULAR_COLS,
+    MAX_TABULAR_INPUT_BYTES, MAX_TABULAR_ROWS, MAX_TOTAL_BUFFER_BYTES,
+    OVERSIZED_TOOL_RESULT_CHARS, SAMPLE_ROW_COUNT,
+};
 pub use web_images::{
     check_fetch_url, read_capped, start_web_tools, validate_raster_image, HttpsWebImagesNet,
     ImageCache, ImageFormat, ImageRejection, RasterInfo, WebImageError, WebImages, WebImagesNet,
@@ -291,6 +304,9 @@ pub struct AppState {
     base_mcp_domains: Arc<std::collections::BTreeSet<core_types::DomainTag>>,
     /// Issue #106 (`ADR-070`): read-only startup/host metadata for `GET /api/v1/diagnostics/doctor`.
     doctor_context: Arc<diagnostics::DoctorContext>,
+    /// Issue #105 (`ADR-071`): `true` only when `start_data_tools` registered the built-in
+    /// `DataLocalTools` server (never set for a user-configured external MCP server named `data`).
+    builtin_data_tools: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -418,6 +434,7 @@ impl AppState {
             intent,
             base_mcp_domains,
             doctor_context,
+            builtin_data_tools: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -777,6 +794,16 @@ impl AppState {
     /// The host to register MCP servers with.
     pub fn mcp(&self) -> &McpHost {
         &self.mcp
+    }
+
+    /// Issue #105 (`ADR-071`): whether the built-in local `data` MCP server (`DataLocalTools`)
+    /// is registered on this daemon.
+    pub(crate) fn has_builtin_data_tools(&self) -> bool {
+        self.builtin_data_tools.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_builtin_data_tools(&self, enabled: bool) {
+        self.builtin_data_tools.store(enabled, Ordering::SeqCst);
     }
 
     /// Issue #112: recomputes `OsTopology.mcp_tool_domains` from the `config.toml` base domains

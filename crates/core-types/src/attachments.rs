@@ -28,6 +28,10 @@ pub const MAX_ATTACHMENTS_PER_TURN: usize = 4;
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
 /// Largest text file, in bytes of UTF-8.
 pub const MAX_TEXT_ATTACHMENT_BYTES: usize = 256 * 1024;
+/// Largest tabular text file (CSV, TSV, JSONL/NDJSON), in bytes of UTF-8 (Issue #105, `ADR-071`).
+/// Parsed in RAM into an ephemeral `:memory:` SQLite database; only a bounded preview is inlined
+/// into the prompt when larger than the inline threshold.
+pub const MAX_TABULAR_ATTACHMENT_BYTES: usize = MAX_TOTAL_ATTACHMENT_BYTES;
 /// Largest PDF (Issue #77), decoded. Only its extracted text, at most
 /// [`MAX_TEXT_ATTACHMENT_BYTES`], reaches the local model.
 pub const MAX_PDF_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
@@ -75,7 +79,9 @@ pub enum TextFormat {
     Plain,
     Markdown,
     Csv,
+    Tsv,
     Json,
+    Jsonl,
 }
 
 impl TextFormat {
@@ -85,8 +91,16 @@ impl TextFormat {
             Self::Plain => "text/plain",
             Self::Markdown => "text/markdown",
             Self::Csv => "text/csv",
+            Self::Tsv => "text/tab-separated-values",
             Self::Json => "application/json",
+            Self::Jsonl => "application/x-ndjson",
         }
+    }
+
+    /// Whether this declared format is tabular (CSV, TSV, or JSONL/NDJSON) for Issue #105.
+    #[must_use]
+    pub const fn is_tabular(self) -> bool {
+        matches!(self, Self::Csv | Self::Tsv | Self::Jsonl)
     }
 }
 
@@ -120,8 +134,15 @@ impl DeclaredType {
             | "application/toml" | "text/x-toml" | "application/xml" | "text/xml"
             | "text/html" | "text/css" => Self::Text(TextFormat::Plain),
             "text/markdown" | "text/x-markdown" => Self::Text(TextFormat::Markdown),
-            "text/csv" | "text/tab-separated-values" => Self::Text(TextFormat::Csv),
+            "text/csv" => Self::Text(TextFormat::Csv),
+            "text/tab-separated-values" => Self::Text(TextFormat::Tsv),
             "application/json" | "application/ld+json" => Self::Text(TextFormat::Json),
+            "application/x-ndjson"
+            | "application/ndjson"
+            | "application/jsonl"
+            | "application/jsonlines"
+            | "text/jsonl"
+            | "text/x-ndjson" => Self::Text(TextFormat::Jsonl),
             "application/pdf" | "application/x-pdf" => Self::Pdf,
             _ => Self::Other,
         }
@@ -135,7 +156,7 @@ pub enum AttachmentRejection {
     TooMany,
     #[error("an image can be at most 4 MiB")]
     ImageTooLarge,
-    #[error("a text file can be at most 256 KiB")]
+    #[error("a text file can be at most 256 KiB (or 8 MiB for CSV, TSV, or JSONL files)")]
     TextTooLarge,
     #[error("the attached files can be at most 8 MiB together")]
     TotalTooLarge,
@@ -239,7 +260,16 @@ pub fn is_pdf(bytes: &[u8]) -> bool {
 /// not a PDF (a PDF is not text, even when its bytes happen to be ASCII). A leading UTF-8 byte
 /// order mark is dropped.
 pub fn validate_attachment_text(bytes: &[u8]) -> Result<&str, AttachmentRejection> {
-    if bytes.len() > MAX_TEXT_ATTACHMENT_BYTES {
+    validate_attachment_text_with_cap(bytes, MAX_TEXT_ATTACHMENT_BYTES)
+}
+
+/// Like [`validate_attachment_text`], with an explicit maximum byte cap (for example,
+/// [`MAX_TABULAR_ATTACHMENT_BYTES`] for tabular CSV/TSV/JSONL attachments in Issue #105).
+pub fn validate_attachment_text_with_cap(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<&str, AttachmentRejection> {
+    if bytes.len() > max_bytes {
         return Err(AttachmentRejection::TextTooLarge);
     }
     if is_pdf(bytes) {
@@ -482,6 +512,51 @@ mod tests {
         assert!(!format!("{summary:?}").contains("photo"));
         assert_eq!(format_attachment_size(900), "900 B");
         assert_eq!(format_attachment_size(3 * 1024 * 1024 + 400 * 1024), "3.4 MiB");
+    }
+
+    #[test]
+    fn tabular_mime_types_and_size_caps() {
+        assert_eq!(
+            DeclaredType::from_mime("text/tab-separated-values"),
+            DeclaredType::Text(TextFormat::Tsv)
+        );
+        assert_eq!(TextFormat::Tsv.mime(), "text/tab-separated-values");
+        assert!(TextFormat::Tsv.is_tabular());
+        assert!(TextFormat::Csv.is_tabular());
+        assert!(TextFormat::Jsonl.is_tabular());
+        assert!(!TextFormat::Plain.is_tabular());
+        assert!(!TextFormat::Json.is_tabular());
+
+        for mime in [
+            "application/x-ndjson",
+            "application/ndjson",
+            "application/jsonl",
+            "application/jsonlines",
+            "text/jsonl",
+            "text/x-ndjson",
+        ] {
+            assert_eq!(
+                DeclaredType::from_mime(mime),
+                DeclaredType::Text(TextFormat::Jsonl),
+                "{mime}"
+            );
+        }
+        assert_eq!(TextFormat::Jsonl.mime(), "application/x-ndjson");
+
+        // 300 KiB CSV/tabular fits under MAX_TABULAR_ATTACHMENT_BYTES (8 MiB), while regular text
+        // fails under MAX_TEXT_ATTACHMENT_BYTES (256 KiB).
+        let three_hundred_kib = vec![b'a'; 300 * 1024];
+        assert!(
+            validate_attachment_text_with_cap(&three_hundred_kib, MAX_TABULAR_ATTACHMENT_BYTES)
+                .is_ok()
+        );
+        assert_eq!(
+            validate_attachment_text(&three_hundred_kib),
+            Err(AttachmentRejection::TextTooLarge)
+        );
+        let msg = AttachmentRejection::TextTooLarge.to_string();
+        assert!(msg.contains("256 KiB"), "{msg}");
+        assert!(msg.contains("8 MiB"), "{msg}");
     }
 
     #[test]

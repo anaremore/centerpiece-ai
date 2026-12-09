@@ -1,6 +1,8 @@
 //! A routed turn as server-sent events: `start`, its cards, `delta`/`reasoning`, `failover` and
 //! `status` events, then `done` or `error`, read to its end when the client hangs up (Issue #67).
 
+use std::sync::Arc;
+
 use axum::response::sse::Event;
 use chrono::{DateTime, Utc};
 use core_router::{
@@ -8,7 +10,7 @@ use core_router::{
     RouteRequest, RoutedStream, RouterError, RoutingDecision, StreamChunk, ToolCallDelta,
     TurnStatus, TurnStatusSink,
 };
-use core_types::{HydratedCard, CARD_SCHEMA};
+use core_types::{HydratedCard, TaintedContext, CARD_SCHEMA};
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -86,7 +88,7 @@ pub(super) async fn run_cancellable_turn(
 async fn run_turn(
     foreground_guard: ForegroundTurnGuard,
     state: AppState,
-    request: RouteRequest,
+    mut request: RouteRequest,
     asked: Asked,
     thread_updated_at: DateTime<Utc>,
     profile_update: Option<RevisionView>,
@@ -94,6 +96,70 @@ async fn run_turn(
 ) {
     // Issue #101b: kept alive across all rounds and tool calls; dropped on completion or cancel.
     let _foreground_guard = foreground_guard;
+    // Issue #105 (`ADR-071`): build the ephemeral in-memory `:memory:` SQLite tabular engine
+    // (if the turn carries CSV/TSV/JSONL attachments, is not `ForceCloud`, and the built-in
+    // `data` tools are registered) inside `spawn_blocking` and bind a fresh per-turn
+    // `TurnDataContext` (tabular engine + RAM-only `TurnBufferPool`) strictly for the duration
+    // of this turn. Dropped on completion, error, cancel, or panic (zeroizing `TurnBufferPool`
+    // buffers and freeing the `:memory:` SQLite connection).
+    let tabular_engine = if request.target != core_router::RouteTarget::ForceCloud {
+        if let Some(attachments) = request.attachments.clone() {
+            if crate::tabular::has_tabular_attachments(attachments.as_local_ref()) {
+                let built = if state.has_builtin_data_tools() {
+                    let domains = attachments.domains().clone();
+                    let raw = Arc::clone(attachments.as_local_ref());
+                    tokio::task::spawn_blocking(move || {
+                        crate::tabular::TabularEngine::from_turn_attachments(&raw, domains)
+                            .map(Arc::new)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
+                // Always compact oversized tabular attachments (> 4,000 chars) on local turns so
+                // an 8 MiB file is never inlined verbatim even if the engine failed to build or
+                // built-in `data` tools are shadowed by config.toml.
+                let compacted = crate::tabular::compact_tabular_attachments_for_prompt(
+                    attachments.as_local_ref(),
+                    built.as_deref(),
+                );
+                let mut rebuilt = TaintedContext::new_multi(
+                    Arc::new(compacted),
+                    attachments.domains().iter().copied(),
+                    attachments.trust(),
+                );
+                if attachments.is_force_local_only() {
+                    rebuilt = rebuilt.force_local();
+                }
+                request.attachments = Some(rebuilt);
+                built
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let turn_data = Arc::new(crate::tabular::TurnDataContext::new(tabular_engine));
+    crate::tabular::with_turn_data(
+        turn_data,
+        run_turn_inner(state, request, asked, thread_updated_at, profile_update, events),
+    )
+    .await;
+}
+
+async fn run_turn_inner(
+    state: AppState,
+    request: RouteRequest,
+    asked: Asked,
+    thread_updated_at: DateTime<Utc>,
+    profile_update: Option<RevisionView>,
+    events: mpsc::Sender<Event>,
+) {
     // A quiet inline confirmation with `[Undo]`, before the answer starts.
     if let Some(update) = profile_update {
         let _ = events.send(event("profile_updated", update)).await;
@@ -114,14 +180,14 @@ async fn run_turn(
     let last = match state.router.route_stream(routed.clone()).await {
         Ok(stream) => match relay(&state, stream, &events, retrieved, &recalled, failovers, true).await {
             Relayed::Finished(last) => last,
-            Relayed::WantsTools(decision, calls, persisted) => {
+            Relayed::WantsTools(decision, calls, persisted_done) => {
                 let mut request = routed;
                 // The cards were stored with the first part of the answer and are shown already:
                 // the answer to the tool results is not given them a second time.
-                if persisted {
+                if persisted_done.is_some() {
                     request.verified_cards.clear();
                 }
-                use_tools(&state, &request, &decision, &calls, &events).await
+                use_tools(&state, &request, &decision, &calls, persisted_done, &events).await
             }
         },
         Err(RouterError::ConsentRequired {
@@ -166,8 +232,9 @@ async fn run_turn(
 pub(super) enum Relayed {
     /// With the final event.
     Finished(Event),
-    /// The answer, if there was any, has been stored (`true`: it was, with the turn's cards).
-    WantsTools(RoutingDecision, Vec<ToolCallDelta>, bool),
+    /// The answer, if there was any, has been stored (`Some(done_event)`: it was, with the turn's
+    /// cards; `None`: no prose was persisted yet).
+    WantsTools(RoutingDecision, Vec<ToolCallDelta>, Option<Event>),
 }
 
 /// The `event: cards` payload (Issue #17a).
@@ -302,7 +369,7 @@ pub(super) async fn relay(
         && !cut;
     if stream.accumulated_text().is_empty() && !cards_alone {
         if wants_tools {
-            return Relayed::WantsTools(stream.decision.clone(), calls, false);
+            return Relayed::WantsTools(stream.decision.clone(), calls, None);
         }
         return Relayed::Finished(failure.unwrap_or_else(|| {
             if cut {
@@ -313,20 +380,25 @@ pub(super) async fn relay(
         }));
     }
     Relayed::Finished(match stream.persist_turn().await {
-        Ok(_) if wants_tools => return Relayed::WantsTools(stream.decision.clone(), calls, true),
-        Ok(message_id) => failure.unwrap_or_else(|| {
-            let usage = stream.usage();
-            event(
-                "done",
-                json!({
-                    "message_id": message_id,
-                    // The model that answered, which failover may have changed since `start`.
-                    "model": stream.decision.model,
-                    "prompt_tokens": usage.prompt_tokens,
-                    "completion_tokens": usage.completion_tokens,
-                }),
-            )
-        }),
+        Ok(message_id) => {
+            let done_ev = || {
+                let usage = stream.usage();
+                event(
+                    "done",
+                    json!({
+                        "message_id": message_id,
+                        // The model that answered, which failover may have changed since `start`.
+                        "model": stream.decision.model,
+                        "prompt_tokens": usage.prompt_tokens,
+                        "completion_tokens": usage.completion_tokens,
+                    }),
+                )
+            };
+            if wants_tools {
+                return Relayed::WantsTools(stream.decision.clone(), calls, Some(done_ev()));
+            }
+            failure.unwrap_or_else(done_ev)
+        }
         Err(err) => router_error(&err),
     })
 }

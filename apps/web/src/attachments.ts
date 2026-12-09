@@ -15,6 +15,8 @@ export const MAX_ATTACHMENTS = 4;
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 /** `core_types::MAX_TEXT_ATTACHMENT_BYTES`. */
 export const MAX_TEXT_BYTES = 256 * 1024;
+/** `core_types::MAX_TABULAR_ATTACHMENT_BYTES` (Issue #105). */
+export const MAX_TABULAR_BYTES = 8 * 1024 * 1024;
 /** `core_types::MAX_PDF_ATTACHMENT_BYTES` (Issue #77). */
 export const MAX_PDF_BYTES = 8 * 1024 * 1024;
 /** `core_types::MAX_TOTAL_ATTACHMENT_BYTES`. */
@@ -80,8 +82,14 @@ const TEXT_TYPES: Record<string, string> = {
   "text/markdown": "text/markdown",
   "text/x-markdown": "text/markdown",
   "text/csv": "text/csv",
-  "text/tab-separated-values": "text/csv",
+  "text/tab-separated-values": "text/tab-separated-values",
   "application/json": "application/json",
+  "application/x-ndjson": "application/x-ndjson",
+  "application/ndjson": "application/x-ndjson",
+  "application/jsonl": "application/x-ndjson",
+  "application/jsonlines": "application/x-ndjson",
+  "text/jsonl": "application/x-ndjson",
+  "text/x-ndjson": "application/x-ndjson",
 };
 /** Extensions sent as text. Browsers often give such files an empty or odd type. */
 const TEXT_EXTENSIONS: Record<string, string> = {
@@ -90,8 +98,10 @@ const TEXT_EXTENSIONS: Record<string, string> = {
   md: "text/markdown",
   markdown: "text/markdown",
   csv: "text/csv",
-  tsv: "text/csv",
+  tsv: "text/tab-separated-values",
   json: "application/json",
+  jsonl: "application/x-ndjson",
+  ndjson: "application/x-ndjson",
   yaml: "text/plain",
   yml: "text/plain",
   toml: "text/plain",
@@ -113,6 +123,8 @@ const TEXT_EXTENSIONS: Record<string, string> = {
   sql: "text/plain",
   ini: "text/plain",
 };
+const TABULAR_MIMES = new Set(["text/csv", "text/tab-separated-values", "application/x-ndjson"]);
+const TABULAR_EXTENSIONS = new Set(["csv", "tsv", "jsonl", "ndjson"]);
 const PDF_TYPES = new Set(["application/pdf", "application/x-pdf"]);
 const WAV_TYPES = new Set(["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"]);
 
@@ -160,9 +172,17 @@ export function routeFile(file: FileLike): FileRoute {
       : undefined) ??
     (type.startsWith("text/") ? "text/plain" : undefined);
   if (text) {
-    return file.size > MAX_TEXT_BYTES
-      ? { route: "reject", reason: `${file.name}: text files can be at most 256 KiB.` }
-      : { route: "attach", kind: "text", mime: text };
+    const isTabular = TABULAR_MIMES.has(text) || TABULAR_EXTENSIONS.has(ext);
+    const maxBytes = isTabular ? MAX_TABULAR_BYTES : MAX_TEXT_BYTES;
+    if (file.size > maxBytes) {
+      return {
+        route: "reject",
+        reason: isTabular
+          ? `${file.name}: tabular files (CSV, TSV, JSONL) can be at most 8 MiB.`
+          : `${file.name}: text files can be at most 256 KiB.`,
+      };
+    }
+    return { route: "attach", kind: "text", mime: text };
   }
   return {
     route: "reject",

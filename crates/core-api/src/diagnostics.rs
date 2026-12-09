@@ -40,6 +40,7 @@ use crate::{
     records::STRICT_LATCH_KEY,
     schedule_tools::SCHEDULES_SERVER_ID,
     spotify_tools::SPOTIFY_SERVER_ID,
+    tabular::DATA_SERVER_ID,
     weather::WEATHER_SERVER_ID,
     web_images::WEB_SERVER_ID,
     AppState,
@@ -58,6 +59,7 @@ const BUILTIN_MCP_SERVERS: &[&str] = &[
     SCHEDULES_SERVER_ID,
     EMAIL_SERVER_ID,
     CALENDAR_SERVER_ID,
+    DATA_SERVER_ID,
 ];
 
 /// Built-in high-risk external-comms write tools that must stay `Mutating` and `refuse_unattended`.

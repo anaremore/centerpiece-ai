@@ -101,6 +101,15 @@ pub(super) fn running_tool_label(server: &str, tool: &str) -> String {
         (crate::mail_calendar_tools::EMAIL_SERVER_ID, crate::mail_calendar_tools::REPLY_EMAIL) => {
             "Drafting email reply…".to_owned()
         }
+        (crate::tabular::DATA_SERVER_ID, crate::tabular::INSPECT) => {
+            "Inspecting attached data…".to_owned()
+        }
+        (crate::tabular::DATA_SERVER_ID, crate::tabular::QUERY) => {
+            "Running local data query…".to_owned()
+        }
+        (crate::tabular::DATA_SERVER_ID, crate::tabular::READ_BUFFER) => {
+            "Reading buffered output…".to_owned()
+        }
         _ => {
             let clean = |name: &str| -> String {
                 name.chars()
@@ -340,113 +349,251 @@ pub(crate) async fn execute_tool_calls(
 }
 
 /// Carries out the calls of a model as far as the host permits, and returns the final event.
+///
+/// Issue #105 (`ADR-071`): supports up to [`crate::tabular::MAX_DATA_TOOL_ROUNDS`] bounded
+/// read-only `data__*` follow-up rounds ONLY when a tool output exceeded the inline context
+/// threshold (creating a RAM buffer handle `buf_N`) or when a `data__*` tool ran. Ordinary
+/// non-data turns with normal-sized results keep the exact single-round `answer_only = true`
+/// contract (preserving Zone 1 KV cache stability and never running Round 2 tool calls).
 pub(super) async fn use_tools(
     state: &AppState,
     request: &RouteRequest,
     decision: &RoutingDecision,
     calls: &[ToolCallDelta],
+    initial_persisted_done: Option<Event>,
     events: &mpsc::Sender<Event>,
 ) -> Event {
     let policy = state.router.policy().await;
     // What the turn recalled before any tool ran; tool results are not recalled records.
     let recalled = recalled_items(&request.retrieved_memories);
     let status = status_sink(events);
-    let ToolBatchOutcome { results, notes } = execute_tool_calls(
-        state,
-        request,
-        decision,
-        &policy,
-        tools::requested_calls(calls, &request.tools),
-        &status,
-        events,
-    )
-    .await;
+    let turn_data = crate::tabular::current_turn_data();
+    let builtin_data_tools = state.has_builtin_data_tools();
+    let mut current_request = request.clone();
+    let mut current_decision = decision.clone();
+    let mut current_calls = calls.to_vec();
+    let mut all_breadcrumbs: Vec<String> = Vec::new();
+    let mut last = initial_persisted_done
+        .unwrap_or_else(|| error_event("empty_reply", "The model returned an empty answer."));
+    let mut last_round_persisted = false;
 
-    let mut last = error_event("empty_reply", "The model returned an empty answer.");
-    if !notes.is_empty() {
-        let note = ChatMessage {
-            id: Uuid::new_v4(),
-            thread_id: decision.thread_id,
-            role: ChatRole::Assistant,
-            content: notes.join("\n"),
-            domains: decision.domains.clone(),
-            trust: decision.trust,
-            model_used: None,
-            created_at: Utc::now(),
-            cards: Vec::new(),
-            pinned_local: decision.pinned_local,
+    for round in 0..crate::tabular::MAX_DATA_TOOL_ROUNDS {
+        let mut requested = tools::requested_calls(&current_calls, &current_request.tools);
+        if round > 0 {
+            // Follow-up rounds may ONLY invoke built-in read-only `data__*` tools; never allow
+            // mutating or external tools to chain across rounds.
+            let mut valid_data = Vec::new();
+            let mut skipped_notes = Vec::new();
+            for item in requested {
+                match item {
+                    Ok(call) if builtin_data_tools && crate::tabular::is_data_tool(&call) => {
+                        valid_data.push(Ok(call));
+                    }
+                    Ok(call) => {
+                        skipped_notes.push(format!(
+                            "Skipped `{}__{}`: follow-up rounds only allow read-only `data__*` tools.",
+                            call.server_id(),
+                            call.tool_name()
+                        ));
+                    }
+                    Err(core_mcp::McpError::InvalidArguments(msg)) => {
+                        skipped_notes.push(format!(
+                            "A follow-up data tool call had invalid arguments ({msg}) and was skipped."
+                        ));
+                    }
+                    Err(_) => {
+                        skipped_notes.push(
+                            "Skipped disallowed tool call: follow-up rounds only allow read-only `data__*` tools."
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            if valid_data.is_empty() {
+                if last_round_persisted {
+                    // The previous round already persisted prose; emit its clean `done` event
+                    // instead of `error_event("empty_reply")`.
+                    return last;
+                }
+                // Run one final `answer_only = true` completion pass so the model answers from
+                // already-fetched tool/data context instead of failing with `empty_reply`.
+                let mut final_req = current_request.clone();
+                final_req.answer_only = true;
+                final_req.effort = current_decision.effort.into();
+                final_req.action_breadcrumbs = all_breadcrumbs.clone();
+                if !skipped_notes.is_empty() {
+                    final_req
+                        .retrieved_memories
+                        .push(core_router::RetrievedContext {
+                            content: skipped_notes.join("\n"),
+                            domain: DomainTag::Notes,
+                            trust: core_types::TrustTaint::UntrustedExternal,
+                            source_ref: Some("data__follow_up_note".to_owned()),
+                        });
+                }
+                let retrieved = final_req.retrieved_memories.len();
+                let failovers = Failovers::starting_on(state);
+                return match state.router.route_stream(final_req).await {
+                    Ok(stream) => {
+                        match relay(state, stream, events, retrieved, &recalled, failovers, false)
+                            .await
+                        {
+                            Relayed::Finished(ev) => ev,
+                            Relayed::WantsTools(_, _, Some(done_ev)) => done_ev,
+                            Relayed::WantsTools(_, _, None) => last,
+                        }
+                    }
+                    Err(err) => router_error(&err),
+                };
+            }
+            requested = valid_data;
+        }
+        let ToolBatchOutcome { results, notes } = execute_tool_calls(
+            state,
+            &current_request,
+            &current_decision,
+            &policy,
+            requested,
+            &status,
+            events,
+        )
+        .await;
+
+        if !notes.is_empty() {
+            let note = ChatMessage {
+                id: Uuid::new_v4(),
+                thread_id: current_decision.thread_id,
+                role: ChatRole::Assistant,
+                content: notes.join("\n"),
+                domains: current_decision.domains.clone(),
+                trust: current_decision.trust,
+                model_used: None,
+                created_at: Utc::now(),
+                cards: Vec::new(),
+                pinned_local: current_decision.pinned_local,
+            };
+            if let Err(err) = state.store.append_message(&note).await {
+                return router_error(&err.into());
+            }
+            let text = format!("\n{}\n", note.content);
+            let _ = events.send(event("delta", json!({ "text": text }))).await;
+            last = event("done", json!({ "message_id": note.id }));
+        }
+        if results.is_empty() {
+            return last;
+        }
+        // Issue #26b: after a Spotify tool ran, the `media` card is read again, so the turn shows
+        // what plays now. It replaces the turn's cards on the client, so the others come along.
+        let touched_spotify = results
+            .iter()
+            .any(|(call, _)| call.server_id() == crate::spotify_tools::SPOTIFY_SERVER_ID);
+        // Issue #29a: after a personal tool created, finished or moved a task, the `tasks` card is
+        // read again, so the user sees the change above the answer.
+        let touched_tasks = results
+            .iter()
+            .any(|(call, output)| crate::os_tools::touches_tasks(call, output.as_local_ref()));
+        // Issue #48: after a Hue tool ran, the `smart_home` card is read again, so the card and the
+        // answer to the tool results show the lights as they are now, not as they were.
+        let touched_hue = results
+            .iter()
+            .any(|(call, _)| call.server_id() == crate::hue_tools::HUE_SERVER_ID);
+        // Issue #39a: the images `web__search_images` found are shown as a `web_images` card.
+        let web_card = crate::web_images::card_from_results(
+            &state.web_images,
+            &results,
+            current_decision.thread_id,
+        );
+        // Issue #97 (`ADR-059`): the sources `web__search` found are shown as a `web_search` card,
+        // `UntrustedExternal`, which the answer and its stored reply then carry.
+        let search_card = crate::web_search::card_from_results(&state.web_images, &results);
+        // Issue #109: the forecast `weather__get_forecast` fetched is shown as a `weather` card.
+        let weather_card = crate::weather::card_from_results(&state.weather, &results);
+        let follow = tools::follow_up_with_buffers(
+            &state.mcp,
+            &current_request,
+            current_decision.prompt_time,
+            results,
+            turn_data.as_deref(),
+            builtin_data_tools,
+        );
+        let mut next = follow.request;
+        all_breadcrumbs.extend(next.action_breadcrumbs);
+        all_breadcrumbs.truncate(core_router::MAX_ACTION_BREADCRUMBS);
+        next.action_breadcrumbs = all_breadcrumbs.clone();
+
+        let wants_continuation = builtin_data_tools
+            && round + 1 < crate::tabular::MAX_DATA_TOOL_ROUNDS
+            && (follow.stored_new_buffer || follow.used_data_tool);
+        let continuation_tools = if wants_continuation {
+            crate::tabular::continuation_data_tools(state, turn_data.as_deref())
+        } else {
+            Vec::new()
         };
-        if let Err(err) = state.store.append_message(&note).await {
-            return router_error(&err.into());
+        let can_continue_data = !continuation_tools.is_empty();
+        if can_continue_data {
+            // Continuation rounds offer ONLY the registered built-in `data__*` tools — never
+            // non-`data__*` tools, never mutating tools, and never truncating `data__query`.
+            next.answer_only = false;
+            next.tools = continuation_tools;
+            next.on_device_tools = tools::on_device_tools(&state.mcp, &next.tools);
         }
-        let text = format!("\n{}\n", note.content);
-        let _ = events.send(event("delta", json!({ "text": text }))).await;
-        last = event("done", json!({ "message_id": note.id }));
-    }
-    if results.is_empty() {
-        return last;
-    }
-    // Issue #26b: after a Spotify tool ran, the `media` card is read again, so the turn shows
-    // what plays now. It replaces the turn's cards on the client, so the others come along.
-    let touched_spotify = results
-        .iter()
-        .any(|(call, _)| call.server_id() == crate::spotify_tools::SPOTIFY_SERVER_ID);
-    // Issue #29a: after a personal tool created, finished or moved a task, the `tasks` card is
-    // read again, so the user sees the change above the answer.
-    let touched_tasks = results
-        .iter()
-        .any(|(call, output)| crate::os_tools::touches_tasks(call, output.as_local_ref()));
-    // Issue #48: after a Hue tool ran, the `smart_home` card is read again, so the card and the
-    // answer to the tool results show the lights as they are now, not as they were.
-    let touched_hue = results
-        .iter()
-        .any(|(call, _)| call.server_id() == crate::hue_tools::HUE_SERVER_ID);
-    // Issue #39a: the images `web__search_images` found are shown as a `web_images` card.
-    let web_card =
-        crate::web_images::card_from_results(&state.web_images, &results, decision.thread_id);
-    // Issue #97 (`ADR-059`): the sources `web__search` found are shown as a `web_search` card,
-    // `UntrustedExternal`, which the answer and its stored reply then carry.
-    let search_card = crate::web_search::card_from_results(&state.web_images, &results);
-    // Issue #109: the forecast `weather__get_forecast` fetched is shown as a `weather` card.
-    let weather_card = crate::weather::card_from_results(&state.weather, &results);
-    let mut next = tools::follow_up(&state.mcp, request, decision.prompt_time, results);
-    for card in [web_card, search_card, weather_card].into_iter().flatten() {
-        let cards = crate::web_images::with_web_card(&next.verified_cards, card);
-        let _ = events.send(cards_event(&cards)).await;
-        next.verified_cards = cards;
-    }
-    if touched_spotify {
-        if let Some(cards) = refreshed_media_cards(state, &next.verified_cards).await {
+
+        for card in [web_card, search_card, weather_card].into_iter().flatten() {
+            let cards = crate::web_images::with_web_card(&next.verified_cards, card);
             let _ = events.send(cards_event(&cards)).await;
             next.verified_cards = cards;
         }
-    }
-    if touched_tasks {
-        if let Some(cards) = refreshed_tasks_cards(state, &next.verified_cards).await {
-            let _ = events.send(cards_event(&cards)).await;
-            next.verified_cards = cards;
+        if touched_spotify {
+            if let Some(cards) = refreshed_media_cards(state, &next.verified_cards).await {
+                let _ = events.send(cards_event(&cards)).await;
+                next.verified_cards = cards;
+            }
+        }
+        if touched_tasks {
+            if let Some(cards) = refreshed_tasks_cards(state, &next.verified_cards).await {
+                let _ = events.send(cards_event(&cards)).await;
+                next.verified_cards = cards;
+            }
+        }
+        if touched_hue {
+            if let Some(cards) = refreshed_smart_home_cards(state, &next.verified_cards).await {
+                let _ = events.send(cards_event(&cards)).await;
+                next.verified_cards = cards;
+            }
+        }
+        // The answer to the tool results runs at the level the turn already resolved: tool output is
+        // untrusted, so it is never re-read for cues (Issue #12e).
+        next.effort = current_decision.effort.into();
+        let retrieved = next.retrieved_memories.len();
+        let failovers = Failovers::starting_on(state);
+        match state.router.route_stream(next.clone()).await {
+            // Cards were announced with the first `start` of the turn.
+            Ok(stream) => {
+                match relay(state, stream, events, retrieved, &recalled, failovers, false).await {
+                    Relayed::Finished(ev) => return ev,
+                    Relayed::WantsTools(next_decision, next_calls, persisted_done) => {
+                        let persisted = persisted_done.is_some();
+                        if let Some(done_ev) = persisted_done {
+                            last = done_ev;
+                            next.verified_cards.clear();
+                            // Previous round's breadcrumbs were already stored on the persisted
+                            // assistant message; clear so subsequent rounds never duplicate them.
+                            all_breadcrumbs.clear();
+                        }
+                        if !can_continue_data {
+                            return last;
+                        }
+                        last_round_persisted = persisted;
+                        current_request = next;
+                        current_decision = next_decision;
+                        current_calls = next_calls;
+                    }
+                }
+            }
+            Err(err) => return router_error(&err),
         }
     }
-    if touched_hue {
-        if let Some(cards) = refreshed_smart_home_cards(state, &next.verified_cards).await {
-            let _ = events.send(cards_event(&cards)).await;
-            next.verified_cards = cards;
-        }
-    }
-    // The answer to the tool results runs at the level the turn already resolved: tool output is
-    // untrusted, so it is never re-read for cues (Issue #12e).
-    next.effort = decision.effort.into();
-    let retrieved = next.retrieved_memories.len();
-    let failovers = Failovers::starting_on(state);
-    match state.router.route_stream(next).await {
-        // Cards were announced with the first `start` of the turn.
-        Ok(stream) => match relay(state, stream, events, retrieved, &recalled, failovers, false).await {
-            Relayed::Finished(last) => last,
-            // It was offered none.
-            Relayed::WantsTools(..) => last,
-        },
-        Err(err) => router_error(&err),
-    }
+    last
 }
 
 /// The `approval_required` payload (Issue #30): everything the client needs to show the call and

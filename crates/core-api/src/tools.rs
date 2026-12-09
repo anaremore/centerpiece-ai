@@ -117,6 +117,14 @@ pub fn requested_calls(
         .collect()
 }
 
+/// Built follow-up request plus Issue #105 metadata indicating whether an oversized tool result
+/// was stored in [`crate::tabular::TurnBufferPool`] or whether a `data__*` tool ran.
+pub(crate) struct FollowUpBuild {
+    pub(crate) request: RouteRequest,
+    pub(crate) stored_new_buffer: bool,
+    pub(crate) used_data_tool: bool,
+}
+
 /// The request that lets a model answer with what the tools returned.
 ///
 /// It runs on the local model whatever the first one ran on, because nobody has agreed to send the
@@ -137,19 +145,37 @@ pub fn follow_up(
     prompt_time: DateTime<Utc>,
     results: Vec<(McpToolCall, TaintedContext<McpToolOutput>)>,
 ) -> RouteRequest {
+    follow_up_with_buffers(mcp, request, prompt_time, results, None, false).request
+}
+
+/// Like [`follow_up`], diverting any oversized non-`data__*` tool output
+/// (`> OVERSIZED_TOOL_RESULT_CHARS`) into the turn's RAM-only [`crate::tabular::TurnBufferPool`]
+/// when `turn_data` is present and `builtin_data_tools` is enabled (Issue #105, `ADR-071`),
+/// returning a bounded preview + `buf_N` handle instead of blowing up the local model's context
+/// window.
+pub(crate) fn follow_up_with_buffers(
+    mcp: &McpHost,
+    request: &RouteRequest,
+    prompt_time: DateTime<Utc>,
+    results: Vec<(McpToolCall, TaintedContext<McpToolOutput>)>,
+    turn_data: Option<&crate::tabular::TurnDataContext>,
+    builtin_data_tools: bool,
+) -> FollowUpBuild {
     let mut next = request.clone();
     next.continues_turn = true;
     next.target = RouteTarget::ForceLocal;
     next.consent_grant = None;
     next.answer_only = true;
     next.prompt_time = Some(prompt_time);
+    let mut stored_new_buffer = false;
+    let mut used_data_tool = false;
     next.action_breadcrumbs = results
         .iter()
         .take(MAX_ACTION_BREADCRUMBS)
         .map(|(call, _)| {
-            // Issue #110 review (N1) & Issues #115a/#115b: never echo PII search queries,
-            // recipients, subjects, bodies, event titles, locations, or attendees into stored
-            // `[Action run: ...]` breadcrumbs.
+            // Issue #110 review (N1), Issues #115a/#115b, and Issue #105: never echo PII search
+            // queries, SQL query literals, buffer search terms, recipients, subjects, bodies,
+            // event titles, locations, or attendees into stored `[Action run: ...]` breadcrumbs.
             let redacted: String;
             let args_json = if call.server_id() == crate::os_tools::PERSONAL_SERVER_ID
                 && call.tool_name() == crate::os_tools::SEARCH_CONVERSATIONS
@@ -159,6 +185,9 @@ pub fn follow_up(
                 || call.server_id() == crate::mail_calendar_tools::EMAIL_SERVER_ID
             {
                 redacted = crate::mail_calendar_tools::redact_mail_calendar_breadcrumb_args(call);
+                &redacted
+            } else if builtin_data_tools && crate::tabular::is_data_tool(call) {
+                redacted = crate::tabular::redact_data_breadcrumb_args(call);
                 &redacted
             } else {
                 call.arguments_json()
@@ -170,6 +199,10 @@ pub fn follow_up(
         })
         .collect();
     for (call, output) in results {
+        let is_builtin_data = builtin_data_tools && crate::tabular::is_data_tool(&call);
+        if is_builtin_data {
+            used_data_tool = true;
+        }
         next.input_domains.extend(output.domains().iter().copied());
         next.input_trust = next.input_trust.combine(output.trust());
         if output.is_force_local_only() {
@@ -189,14 +222,54 @@ pub fn follow_up(
         else {
             continue;
         };
+        let source_tool = format!("{}__{}", call.server_id(), call.tool_name());
+        // Built-in `data__*` tools (`inspect`, `query`, `read_buffer`) already bound their own
+        // outputs cleanly; never divert them into `TurnBufferPool`.
+        let content = if builtin_data_tools
+            && !is_builtin_data
+            && text.chars().count() > crate::tabular::OVERSIZED_TOOL_RESULT_CHARS
+        {
+            if let Some(ctx) = turn_data {
+                let mut buf_domains = output.domains().clone();
+                buf_domains.insert(domain);
+                let head_snapshot = zeroize::Zeroizing::new(
+                    text.chars()
+                        .take(crate::tabular::OVERSIZED_TOOL_RESULT_CHARS)
+                        .collect::<String>(),
+                );
+                if let Some(handle) = ctx.store_oversized_output(
+                    source_tool.clone(),
+                    text,
+                    buf_domains,
+                    output.trust(),
+                    output.is_force_local_only(),
+                ) {
+                    stored_new_buffer = true;
+                    crate::tabular::format_buffered_preview(&head_snapshot, &handle)
+                } else {
+                    format!(
+                        "{}\n\n[Output truncated: turn RAM buffer pool limit reached.]",
+                        core_router::sanitize_context_data(head_snapshot.as_str())
+                    )
+                }
+            } else {
+                text.chars().take(MAX_RESULT_CHARS).collect()
+            }
+        } else {
+            text.chars().take(MAX_RESULT_CHARS).collect()
+        };
         next.retrieved_memories.push(RetrievedContext {
-            content: text.chars().take(MAX_RESULT_CHARS).collect(),
+            content,
             domain,
             trust: output.trust(),
-            source_ref: Some(format!("{}__{}", call.server_id(), call.tool_name())),
+            source_ref: Some(source_tool),
         });
     }
-    next
+    FollowUpBuild {
+        request: next,
+        stored_new_buffer,
+        used_data_tool,
+    }
 }
 
 #[cfg(test)]

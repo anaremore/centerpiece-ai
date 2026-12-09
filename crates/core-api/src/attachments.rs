@@ -24,10 +24,11 @@ use base64ct::{Base64, Encoding};
 use core_connectors::{pdf::PdfLimits, pdf_sandbox::extract_pdf};
 use core_router::{AttachedImage, AttachedText, TurnAttachments};
 use core_types::{
-    base64_len, is_pdf, sanitize_attachment_name, validate_attachment_text, AttachmentKind,
-    AttachmentRejection, AttachmentSummary, DeclaredType, DomainTag, PdfRejection, TaintedContext,
-    TrustTaint, MAX_ATTACHMENTS_PER_TURN, MAX_IMAGE_ATTACHMENT_BYTES, MAX_PDF_ATTACHMENT_BYTES,
-    MAX_TEXT_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES,
+    base64_len, is_pdf, sanitize_attachment_name, validate_attachment_text_with_cap,
+    AttachmentKind, AttachmentRejection, AttachmentSummary, DeclaredType, DomainTag, PdfRejection,
+    TaintedContext, TrustTaint, MAX_ATTACHMENTS_PER_TURN, MAX_IMAGE_ATTACHMENT_BYTES,
+    MAX_PDF_ATTACHMENT_BYTES, MAX_TABULAR_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES,
+    MAX_TOTAL_ATTACHMENT_BYTES,
 };
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
@@ -128,8 +129,11 @@ async fn validate_inner(
     for input in inputs.iter_mut() {
         let name = sanitize_attachment_name(&input.name);
         let declared = DeclaredType::from_mime(&input.mime_type);
+        let is_tabular_text = matches!(declared, DeclaredType::Text(fmt) if fmt.is_tabular())
+            || (matches!(declared, DeclaredType::Text(_)) && has_tabular_extension(&name));
         let cap = match declared {
             DeclaredType::Image => MAX_IMAGE_ATTACHMENT_BYTES,
+            DeclaredType::Text(_) if is_tabular_text => MAX_TABULAR_ATTACHMENT_BYTES,
             DeclaredType::Text(_) => MAX_TEXT_ATTACHMENT_BYTES,
             DeclaredType::Pdf => MAX_PDF_ATTACHMENT_BYTES,
             DeclaredType::Other => return Err(AttachmentRejection::UnsupportedType),
@@ -195,7 +199,7 @@ async fn validate_inner(
                 (AttachmentKind::Image, mime)
             }
             DeclaredType::Text(format) => {
-                let text = validate_attachment_text(&bytes)?;
+                let text = validate_attachment_text_with_cap(&bytes, cap)?;
                 files.texts.push(AttachedText {
                     name: name.clone(),
                     mime: format.mime(),
@@ -227,6 +231,15 @@ fn decode(encoded: &str) -> Result<Zeroizing<Vec<u8>>, AttachmentRejection> {
         .len();
     out.truncate(len);
     Ok(out)
+}
+
+/// Whether `name` ends with a tabular extension (`.csv`, `.tsv`, `.jsonl`, `.ndjson`).
+fn has_tabular_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".csv")
+        || lower.ends_with(".tsv")
+        || lower.ends_with(".jsonl")
+        || lower.ends_with(".ndjson")
 }
 
 #[cfg(test)]
@@ -413,6 +426,58 @@ mod tests {
         assert_eq!(rejected(&mut bad).await, AttachmentRejection::BadEncoding);
         let mut empty = [input("a.txt", "text/plain", b"")];
         assert_eq!(rejected(&mut empty).await, AttachmentRejection::Empty);
+    }
+
+    #[tokio::test]
+    async fn tabular_attachments_allow_8_mib_preserve_tsv_and_accept_jsonl_while_txt_caps_at_256_kib()
+    {
+        // 300 KiB CSV accepted under the 8 MiB tabular cap.
+        let mut csv = b"id,val\n".to_vec();
+        while csv.len() < 300 * 1024 {
+            csv.extend_from_slice(b"1,abcdef0123456789\n");
+        }
+        let mut csv_inputs = [input("big.csv", "text/csv", &csv)];
+        let validated_csv = validate_attachments(&mut csv_inputs)
+            .await
+            .expect("300 KiB csv must be accepted")
+            .expect("some");
+        assert_eq!(validated_csv.as_local_ref().texts[0].mime, "text/csv");
+
+        // 50 B JSONL accepted under application/jsonl and application/x-ndjson.
+        let jsonl = br#"{"id":1,"name":"Ada","score":42.5,"ok":true}
+"#;
+        assert!(jsonl.len() <= 50);
+        for mime in ["application/x-ndjson", "application/jsonl", "application/jsonlines"] {
+            let mut inputs = [input("events.jsonl", mime, jsonl)];
+            let validated = validate_attachments(&mut inputs)
+                .await
+                .expect("jsonl must be accepted")
+                .expect("some");
+            assert_eq!(validated.as_local_ref().texts[0].mime, "application/x-ndjson");
+        }
+
+        // TSV preserves `text/tab-separated-values` MIME (never rewritten to text/csv).
+        let mut tsv_inputs = [input("sheet.tsv", "text/tab-separated-values", b"a\tb\n1\t2\n")];
+        let validated_tsv = validate_attachments(&mut tsv_inputs)
+            .await
+            .expect("tsv must be accepted")
+            .expect("some");
+        assert_eq!(
+            validated_tsv.as_local_ref().texts[0].mime,
+            "text/tab-separated-values"
+        );
+        assert_eq!(
+            validated_tsv.as_local_ref().summaries[0].mime,
+            "text/tab-separated-values"
+        );
+
+        // 300 KiB plain .txt is still rejected at the 256 KiB non-tabular text cap.
+        let big_txt = vec![b'x'; 300 * 1024];
+        let mut txt_inputs = [input("notes.txt", "text/plain", &big_txt)];
+        assert_eq!(
+            rejected(&mut txt_inputs).await,
+            AttachmentRejection::TextTooLarge
+        );
     }
 
     #[tokio::test]

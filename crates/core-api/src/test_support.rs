@@ -379,6 +379,12 @@ impl TestDaemon {
         }
     }
 
+    /// Temporary data directory backing this test daemon's store.
+    #[must_use]
+    pub fn data_dir(&self) -> &std::path::Path {
+        self._dir.path()
+    }
+
     /// Registers the remote MCP server `web` (`public`) with the default fake tools.
     ///
     /// # Panics
