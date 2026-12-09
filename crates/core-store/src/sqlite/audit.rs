@@ -81,8 +81,7 @@ fn append_cursor_filter(
 ) {
     match cursor {
         Some(BatchCursor::Keyset(ts, id)) => {
-            clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
-            p.push(Value::Text(ts.clone()));
+            clauses.push("(created_at, id) < (?, ?)");
             p.push(Value::Text(ts.clone()));
             p.push(Value::Text(id.clone()));
         }

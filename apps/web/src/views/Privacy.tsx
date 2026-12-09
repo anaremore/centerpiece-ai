@@ -349,7 +349,11 @@ export function DevicesSection() {
           columns={auditColumns}
           rows={audit.events}
           rowKey={(event) => event.id}
-          empty={auditEmptyMessage({ eventType, query: activeQuery })}
+          empty={
+            audit.hasMore && audit.nextCursor
+              ? "No matches in the most recent entries — load older entries below."
+              : auditEmptyMessage({ eventType, query: activeQuery })
+          }
           mobileRow={(event) => <AuditMobileRow event={event} />}
         />
         {audit.hasMore && audit.nextCursor && (
