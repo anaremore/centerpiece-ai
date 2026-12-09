@@ -340,7 +340,7 @@ impl InsightStore for SqliteStore {
             // Only the status changes: it is not part of any sealed column's AAD.
             let task_completed = match task_id {
                 Some(task) => {
-                    tx.execute(
+                    let completed = tx.execute(
                         "UPDATE tasks SET status = ?1, updated_at = ?2
                          WHERE id = ?3 AND status IN (?4, ?5)",
                         params![
@@ -350,7 +350,16 @@ impl InsightStore for SqliteStore {
                             TaskStatus::Open.as_str(),
                             TaskStatus::InProgress.as_str(),
                         ],
-                    )? > 0
+                    )? > 0;
+                    // Issue #104 (`ADR-066`): also resolve any sibling active insights pointing at
+                    // the same completed task in this transaction.
+                    tx.execute(
+                        "UPDATE proactive_insights
+                         SET acknowledged = 1, resolution_reason = ?1
+                         WHERE acknowledged = 0 AND task_id = ?2",
+                        params![InsightResolutionReason::Done.as_str(), task.to_string()],
+                    )?;
+                    completed
                 }
                 None => false,
             };

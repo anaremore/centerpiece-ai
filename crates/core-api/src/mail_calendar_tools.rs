@@ -1762,22 +1762,26 @@ impl CalendarQueryTools {
         if let Err(err) = self.store.upsert_calendar_events(std::slice::from_ref(&record)).await {
             tracing::warn!(error = %err, "failed to write updated calendar event back to local store");
         }
-        // Issue #104 (`ADR-066`): if this event had an active pre-update MeetingPrep insight,
-        // resolve it cleanly with `ApprovalExecuted` (0 LLM tokens, never trips #72 fatigue).
-        let prep_fp = core_heartbeat::MeetingPrepRule::namespaced_fingerprint_for_google_event(
-            &existing.calendar_id,
-            &existing.external_id,
-            existing.starts_at,
-        );
-        if let Err(err) = self
-            .store
-            .resolve_insights_by_fingerprint(&prep_fp, InsightResolutionReason::ApprovalExecuted)
-            .await
-        {
-            tracing::warn!(
-                error = %err,
-                "could not resolve stale meeting prep insight after calendar__update_event"
+        // Issue #104 (`ADR-066`): if this event was rescheduled (`starts_at` changed) and had an
+        // active pre-reschedule MeetingPrep insight, resolve it cleanly with `ApprovalExecuted`
+        // (0 LLM tokens, never trips #72 fatigue). Leave the prep card intact on title/location-only
+        // edits where the meeting still starts at the same time.
+        if record.starts_at != existing.starts_at {
+            let prep_fp = core_heartbeat::MeetingPrepRule::namespaced_fingerprint_for_google_event(
+                &existing.calendar_id,
+                &existing.external_id,
+                existing.starts_at,
             );
+            if let Err(err) = self
+                .store
+                .resolve_insights_by_fingerprint(&prep_fp, InsightResolutionReason::ApprovalExecuted)
+                .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    "could not resolve stale meeting prep insight after calendar__update_event"
+                );
+            }
         }
         let title = sanitize_field(&record.title, MAX_FIELD_CHARS);
         Ok((

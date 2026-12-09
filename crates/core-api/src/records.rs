@@ -236,10 +236,13 @@ pub async fn set_task_status(
     // Issue #104 (`ADR-066`): completing or cancelling a task auto-resolves its active Pulse
     // insights with `Done` (0 LLM tokens, never trips #72 fatigue).
     if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
-        state
+        if let Err(err) = state
             .store
             .resolve_insights_by_task(task.id, InsightResolutionReason::Done)
-            .await?;
+            .await
+        {
+            tracing::warn!(error = %err, "could not auto-resolve Pulse insights after task status update");
+        }
     }
     // Issue #99: a task that is no longer open leaves the vault entity index.
     state.invalidate_entities();
@@ -318,10 +321,13 @@ pub async fn update_task(
         // Issue #104 (`ADR-066`): completing or cancelling a task auto-resolves its active Pulse
         // insights with `Done` (0 LLM tokens, never trips #72 fatigue).
         if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
-            state
+            if let Err(err) = state
                 .store
                 .resolve_insights_by_task(task.id, InsightResolutionReason::Done)
-                .await?;
+                .await
+            {
+                tracing::warn!(error = %err, "could not auto-resolve Pulse insights after task patch");
+            }
         }
         state.invalidate_entities();
         // Issue #100: an edited title or notes dropped the sealed embedding (in the store); the
@@ -349,10 +355,13 @@ pub async fn delete_task(
             return Err(ApiError::not_found("task"));
         }
         // Issue #104 (`ADR-066`): deleting a task auto-resolves its active Pulse insights.
-        state
+        if let Err(err) = state
             .store
             .resolve_insights_by_task(id, InsightResolutionReason::Done)
-            .await?;
+            .await
+        {
+            tracing::warn!(error = %err, "could not auto-resolve Pulse insights after task delete");
+        }
         // Issue #99 review: its title leaves RAM now, not when the index expires.
         state.invalidate_entities();
         let mut event = audit_event(actor, "task_deleted", "deleted", json!({ "task_id": id }));
