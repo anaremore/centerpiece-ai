@@ -685,6 +685,18 @@ fn spotify_play_reflex_matches_queries_and_rejects_non_playback_idioms() {
     assert_eq!(stones.server, "spotify");
     assert_eq!(stones.tool, "play");
     assert_eq!(stones.arguments.get("query"), Some(&json!("the rolling stones")));
+    assert_eq!(stones.arguments.get("device_name"), None);
+
+    let on_speaker = match_reflex("Play The Rolling Stones on Office Speaker", &sources)
+        .expect("rolling stones on office speaker matched");
+    assert_eq!(on_speaker.tool, "play");
+    assert_eq!(on_speaker.arguments.get("query"), Some(&json!("the rolling stones")));
+    assert_eq!(on_speaker.arguments.get("device_name"), Some(&json!("office speaker")));
+
+    let song_with_on = match_reflex("play knockin on heavens door", &sources)
+        .expect("song with 'on' stays in query");
+    assert_eq!(song_with_on.arguments.get("query"), Some(&json!("knockin on heavens door")));
+    assert_eq!(song_with_on.arguments.get("device_name"), None);
 
     let playlist = match_reflex("play my chill vibes playlist", &sources)
         .expect("playlist matched");

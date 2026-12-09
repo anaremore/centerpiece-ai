@@ -175,9 +175,36 @@ fn spotify_action(utterance: &str) -> Option<ReflexAction> {
     })
 }
 
-/// Matches `"play <query> [on spotify]"` (e.g. `"play the rolling stones on spotify"`,
-/// `"play some jazz"`, `"play playlist chill"`, `"play music"`). Rejects non-playback idioms
-/// (`"play chess"`, `"play around with rust"`) via [`crate::spotify_tools::asks_for_playback`].
+/// Splits a trailing `" on <speaker>"` target off a Spotify play query when `<speaker>` looks
+/// like a playback device/room (e.g. `"office speaker"`, `"kitchen echo"`, `"living room"`),
+/// without breaking song titles like `"knockin on heavens door"`.
+fn split_play_device(rest: &str) -> (&str, Option<&str>) {
+    const DEVICE_HINTS: &[&str] = &[
+        "speaker", "speakers", "satellite", "echo", "sonos", "homepod", "tv", "room", "office",
+        "kitchen", "bedroom", "desk", "studio", "garage", "patio", "mac", "pc", "computer",
+        "phone", "ipad", "iphone",
+    ];
+    let Some((head, tail)) = rest.rsplit_once(" on ") else {
+        return (rest, None);
+    };
+    let tail_clean = tail.trim().strip_prefix("the ").unwrap_or(tail.trim());
+    if head.trim().is_empty() || tail_clean.is_empty() {
+        return (rest, None);
+    }
+    let matches_device = tail_clean
+        .split_whitespace()
+        .any(|w| DEVICE_HINTS.contains(&w));
+    if matches_device {
+        (head.trim(), Some(tail_clean))
+    } else {
+        (rest, None)
+    }
+}
+
+/// Matches `"play <query> [on <speaker>] [on spotify]"` (e.g. `"play the rolling stones on spotify"`,
+/// `"play the rolling stones on office speaker"`, `"play some jazz"`, `"play playlist chill"`).
+/// Rejects non-playback idioms (`"play chess"`, `"play around with rust"`) via
+/// [`crate::spotify_tools::asks_for_playback`].
 fn spotify_play_action(utterance: &str) -> Option<ReflexAction> {
     if !crate::spotify_tools::asks_for_playback(utterance) {
         return None;
@@ -193,6 +220,7 @@ fn spotify_play_action(utterance: &str) -> Option<ReflexAction> {
         .or_else(|| rest.strip_suffix(" in spotify"))
         .unwrap_or(rest)
         .trim();
+    let (rest, device_name) = split_play_device(rest);
 
     let (kind, query) = if let Some(q) = rest
         .strip_prefix("playlist ")
@@ -216,15 +244,27 @@ fn spotify_play_action(utterance: &str) -> Option<ReflexAction> {
     };
 
     let mut arguments = Map::new();
+    if let Some(dev) = device_name {
+        arguments.insert("device_name".to_owned(), json!(dev));
+    }
+    let on_suffix = device_name
+        .map(|d| format!(" on {d}"))
+        .unwrap_or_default();
     let confirmation = match query {
-        "" | "music" | "some music" | "something" | "spotify" => "Playing.".to_owned(),
+        "" | "music" | "some music" | "something" | "spotify" => {
+            if on_suffix.is_empty() {
+                "Playing.".to_owned()
+            } else {
+                format!("Playing{on_suffix}.")
+            }
+        }
         q => {
             let q = q.strip_prefix("some ").unwrap_or(q).trim();
             arguments.insert("query".to_owned(), json!(q));
             if let Some(k) = kind {
                 arguments.insert("kind".to_owned(), json!(k));
             }
-            format!("Playing {q}.")
+            format!("Playing {q}{on_suffix}.")
         }
     };
     Some(ReflexAction {

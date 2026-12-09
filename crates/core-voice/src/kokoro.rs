@@ -100,9 +100,10 @@ impl TextToSpeech for KokoroEngine {
         speed: f32,
     ) -> VoiceResult<Zeroizing<Vec<f32>>> {
         let speed = crate::catalog::validate_kokoro_speed(speed)?;
+        let normalized = Zeroizing::new(normalize_for_speech(text));
         let phonemes = Zeroizing::new(
             self.g2p
-                .convert(text)
+                .convert(&normalized)
                 .map_err(|_| VoiceError::invalid("the text cannot be spoken"))?,
         );
         let chunks = phoneme_chunks(&phonemes, KOKORO_MAX_TOKENS);
@@ -137,6 +138,243 @@ impl TextToSpeech for KokoroEngine {
             append_zeroizing(&mut audio, samples);
         }
         Ok(audio)
+    }
+}
+
+/// Normalizes numbers, times (`5:36`), temperatures (`72°F`, `-5°C`), percentages (`30%`),
+/// decimals (`98.6`), and ordinals (`9th`) into plain English words before `voice-g2p` runs.
+/// Because `voice-g2p`'s `espeak-ng` fallback is disabled, raw digits attached to punctuation
+/// (`5:36`, `72°F`) are otherwise dropped by G2P / `KOKORO_VOCAB` ("It's 5:36 PM" -> "It's 36 PM").
+pub(crate) fn normalize_for_speech(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut i = 0;
+
+    while i < chars.len() {
+        // Negative sign directly before a digit (e.g. "-5°F" or "-10") when not after an alnum.
+        let prev_is_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+        if chars[i] == '-'
+            && !prev_is_alnum
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_digit()
+        {
+            out.push_str("minus ");
+            i += 1;
+            continue;
+        }
+
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let int_str: String = chars[start..i].iter().collect();
+
+            // 1. Time: `H:MM` or `HH:MM` (e.g. `5:36`, `12:05`, `5:00`).
+            if i + 2 < chars.len()
+                && chars[i] == ':'
+                && chars[i + 1].is_ascii_digit()
+                && chars[i + 2].is_ascii_digit()
+                && !(i + 3 < chars.len() && chars[i + 3].is_ascii_digit())
+            {
+                let min_str: String = chars[i + 1..i + 3].iter().collect();
+                if let (Ok(h), Ok(m)) = (int_str.parse::<u64>(), min_str.parse::<u64>()) {
+                    if h <= 23 && m <= 59 {
+                        out.push_str(&number_to_words(h));
+                        if m == 0 {
+                            // Leave "5:00 PM" as "five PM", and bare "5:00" as "five o'clock".
+                            let rest: String = chars[i + 3..].iter().take(6).collect();
+                            let trimmed = rest.trim_start().to_ascii_lowercase();
+                            if !(trimmed.starts_with("am")
+                                || trimmed.starts_with("pm")
+                                || trimmed.starts_with("a.m")
+                                || trimmed.starts_with("p.m"))
+                            {
+                                out.push_str(" o'clock");
+                            }
+                        } else if m < 10 {
+                            out.push_str(" oh ");
+                            out.push_str(&number_to_words(m));
+                        } else {
+                            out.push(' ');
+                            out.push_str(&number_to_words(m));
+                        }
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // 2. Decimal: `98.6`
+            if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                let frac_start = i + 1;
+                let mut frac_end = frac_start;
+                while frac_end < chars.len() && chars[frac_end].is_ascii_digit() {
+                    frac_end += 1;
+                }
+                if let Ok(whole) = int_str.parse::<u64>() {
+                    out.push_str(&number_to_words(whole));
+                    out.push_str(" point");
+                    for &d in &chars[frac_start..frac_end] {
+                        out.push(' ');
+                        out.push_str(&number_to_words(u64::from(d as u8 - b'0')));
+                    }
+                    i = frac_end;
+                    i = consume_unit_suffix(&chars, i, &mut out);
+                    continue;
+                }
+            }
+
+            // 3. Ordinals: `1st`, `2nd`, `3rd`, `9th`, `21st`
+            if i + 1 < chars.len() {
+                let suf: String = chars[i..i + 2].iter().collect();
+                let suf_lower = suf.to_ascii_lowercase();
+                let after_is_alpha = i + 2 < chars.len() && chars[i + 2].is_ascii_alphabetic();
+                if !after_is_alpha && matches!(suf_lower.as_str(), "st" | "nd" | "rd" | "th") {
+                    if let Ok(n) = int_str.parse::<u64>() {
+                        if n <= 999 {
+                            out.push_str(&ordinal_to_words(n));
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 4. Plain integer (or temperature/percent suffix right after)
+            if let Ok(n) = int_str.parse::<u64>() {
+                if n <= 999_999 {
+                    out.push_str(&number_to_words(n));
+                } else {
+                    for (idx, d) in int_str.bytes().enumerate() {
+                        if idx > 0 {
+                            out.push(' ');
+                        }
+                        out.push_str(&number_to_words(u64::from(d - b'0')));
+                    }
+                }
+            } else {
+                out.push_str(&int_str);
+            }
+
+            // Range hyphen between two numbers: `195-205` -> `... to ...`
+            if i + 1 < chars.len() && matches!(chars[i], '-' | '–' | '—') && chars[i + 1].is_ascii_digit() {
+                out.push_str(" to ");
+                i += 1;
+                continue;
+            }
+
+            i = consume_unit_suffix(&chars, i, &mut out);
+            continue;
+        }
+
+        // Degree symbol not directly handled above
+        if chars[i] == '°' {
+            out.push_str(" degrees");
+            i += 1;
+            continue;
+        }
+
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn consume_unit_suffix(chars: &[char], mut i: usize, out: &mut String) -> usize {
+    // Allow optional single space before `°` (e.g. `72 °F`).
+    let mut look = i;
+    if look < chars.len() && chars[look] == ' ' && look + 1 < chars.len() && chars[look + 1] == '°' {
+        look += 1;
+    }
+    if look < chars.len() && chars[look] == '°' {
+        look += 1;
+        let next = chars.get(look).copied();
+        let after_is_alpha = chars.get(look + 1).is_some_and(|c| c.is_ascii_alphabetic());
+        if !after_is_alpha && matches!(next, Some('F' | 'f')) {
+            out.push_str(" degrees Fahrenheit");
+            return look + 1;
+        }
+        if !after_is_alpha && matches!(next, Some('C' | 'c')) {
+            out.push_str(" degrees Celsius");
+            return look + 1;
+        }
+        out.push_str(" degrees");
+        return look;
+    }
+    if i < chars.len() && chars[i] == '%' {
+        out.push_str(" percent");
+        i += 1;
+    }
+    i
+}
+
+fn number_to_words(n: u64) -> String {
+    const ONES: &[&str] = &[
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+        "nineteen",
+    ];
+    const TENS: &[&str] = &[
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    match n {
+        0..=19 => ONES[n as usize].to_owned(),
+        20..=99 => {
+            let t = TENS[(n / 10) as usize];
+            let r = n % 10;
+            if r == 0 {
+                t.to_owned()
+            } else {
+                format!("{t} {}", ONES[r as usize])
+            }
+        }
+        100..=999 => {
+            let h = ONES[(n / 100) as usize];
+            let r = n % 100;
+            if r == 0 {
+                format!("{h} hundred")
+            } else {
+                format!("{h} hundred {}", number_to_words(r))
+            }
+        }
+        1000..=999_999 => {
+            let th = number_to_words(n / 1000);
+            let r = n % 1000;
+            if r == 0 {
+                format!("{th} thousand")
+            } else {
+                format!("{th} thousand {}", number_to_words(r))
+            }
+        }
+        _ => n.to_string(),
+    }
+}
+
+fn ordinal_to_words(n: u64) -> String {
+    match n {
+        1 => "first".to_owned(),
+        2 => "second".to_owned(),
+        3 => "third".to_owned(),
+        5 => "fifth".to_owned(),
+        8 => "eighth".to_owned(),
+        9 => "ninth".to_owned(),
+        12 => "twelfth".to_owned(),
+        20..=99 if n % 10 != 0 => {
+            let tens = number_to_words((n / 10) * 10);
+            format!("{tens} {}", ordinal_to_words(n % 10))
+        }
+        _ => {
+            let base = number_to_words(n);
+            if let Some(stem) = base.strip_suffix('y') {
+                format!("{stem}ieth")
+            } else if let Some(stem) = base.strip_suffix('e') {
+                format!("{stem}th")
+            } else {
+                format!("{base}th")
+            }
+        }
     }
 }
 
@@ -285,5 +523,25 @@ mod tests {
         append_zeroizing(&mut buffer, &[1.0, 2.0]);
         append_zeroizing(&mut buffer, &[3.0]);
         assert_eq!(buffer.as_slice(), &[1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn normalize_for_speech_expands_times_temperatures_percentages_and_decimals() {
+        assert_eq!(normalize_for_speech("It's 5:36 PM."), "It's five thirty six PM.");
+        assert_eq!(normalize_for_speech("It's 5:05 AM."), "It's five oh five AM.");
+        assert_eq!(normalize_for_speech("It's 5:00 PM."), "It's five PM.");
+        assert_eq!(normalize_for_speech("At 5:00"), "At five o'clock");
+        assert_eq!(
+            normalize_for_speech("It is 72°F outside, low of -5°C."),
+            "It is seventy two degrees Fahrenheit outside, low of minus five degrees Celsius."
+        );
+        assert_eq!(
+            normalize_for_speech("Use 195-205°F water at 30% volume."),
+            "Use one hundred ninety five to two hundred five degrees Fahrenheit water at thirty percent volume."
+        );
+        assert_eq!(
+            normalize_for_speech("Today is December 9th, 98.6 degrees."),
+            "Today is December ninth, ninety eight point six degrees."
+        );
     }
 }
